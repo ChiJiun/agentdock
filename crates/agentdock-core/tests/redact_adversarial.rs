@@ -317,6 +317,123 @@ fn known_secret_overlapping_other_rules_is_fully_removed() {
 }
 
 #[test]
+fn header_named_keys_redact_array_and_object_values_but_not_scalars() {
+    let v = serde_json::json!({
+        "set-cookie": ["sid=FAKE1", "b=FAKE2"],
+        "Cookie": {"sid": "FAKE3"},
+        "HTTP_AUTHORIZATION": "Basic ZmFrZQ==",
+        "authorization": null,
+        "proxy-authorization": 7,
+        "cookie ": true
+    });
+    let out = r().redact_json(&v);
+    assert_eq!(
+        out.value,
+        serde_json::json!({
+            "set-cookie": "[REDACTED:auth_header]",
+            "Cookie": "[REDACTED:auth_header]",
+            "HTTP_AUTHORIZATION": "[REDACTED:auth_header]",
+            "authorization": null,
+            "proxy-authorization": 7,
+            "cookie ": true
+        })
+    );
+}
+
+#[test]
+fn more_text_header_spellings_are_redacted() {
+    let cases = [
+        r#"{\"Authorization\":\"Basic FAKEB64\",\"x\":1}"#,
+        "HTTP_AUTHORIZATION=Basic FAKEB64",
+        "HTTP_COOKIE=sid=FAKEB64",
+        "HTTP_PROXY_AUTHORIZATION=Basic FAKEB64",
+        "('Authorization', 'Basic FAKEB64')",
+        "(\"Cookie\", \"sid=FAKEB64\")",
+        "{'set-cookie': ['sid=FAKEB64']}",
+        "{'set-cookie': [\n  'sid=FAKEB64',\n  'b=FAKEB64'\n], 'x': 1}",
+        "Cookie: [\n 'FAKEB64'\n]",
+    ];
+    for c in cases {
+        let out = r().redact_text(c);
+        assert!(
+            !out.value.contains("FAKEB64"),
+            "case {c:?} -> {:?}",
+            out.value
+        );
+        assert!(
+            out.applied.contains(&RedactionRule::AuthHeader),
+            "case {c:?}"
+        );
+        assert_eq!(r().redact_text(&out.value).value, out.value, "stable {c:?}");
+    }
+    // The multi-line array is removed through its closing bracket, text after it survives.
+    let out = r().redact_text("{'set-cookie': [\n 'a=FAKEB64'\n]}\nnext");
+    assert!(out.value.ends_with("\nnext"));
+}
+
+#[test]
+fn truncation_point_inside_home_path_is_stable() {
+    // The cut lands right after `C:\Users\alice` (followed by a name character in the input, so the
+    // path did not match before the cut but does once the truncation marker follows it).
+    let mut saw_marker_after_path = false;
+    for pad in 36..46usize {
+        let head = "x".repeat(MAX_TEXT_CHARS - 80 + pad);
+        let text = format!("{head} C:\\Users\\alice9{}", "y".repeat(200));
+        let once = r().redact_text(&text);
+        assert!(once.value.chars().count() <= MAX_TEXT_CHARS);
+        assert!(!once.value.contains("alice…"), "pad {pad}");
+        assert_eq!(r().redact_text(&once.value).value, once.value, "pad {pad}");
+        saw_marker_after_path |= once.value.contains("~…[truncated");
+    }
+    assert!(
+        saw_marker_after_path,
+        "no pad put the cut right after the path"
+    );
+}
+
+#[test]
+fn derived_home_path_forms_are_generalized() {
+    assert_eq!(r().redact_text("file:///home/alice/x").value, "file://~/x");
+    assert_eq!(r().redact_text("/c/Users/Alice/repo").value, "~/repo");
+    assert_eq!(
+        r().redact_text("at /mnt/c/Users/alice/repo").value,
+        "at ~/repo"
+    );
+    assert_eq!(
+        r().redact_text("file:///C:/Users/alice/x").value,
+        "file:///~/x"
+    );
+    // Not a home directory of the configured user.
+    assert_eq!(
+        r().redact_text("/mnt/home/alice/x /mnt/d/Users/bob/x /ab/c/Users/alice")
+            .value,
+        "/mnt/home/alice/x /mnt/d/Users/bob/x /ab/c/Users/alice"
+    );
+}
+
+#[test]
+fn overlapping_known_secrets_leave_no_tail() {
+    let red = Redactor::new(&["abcdefgh".into(), "efghijkl".into()], &[]);
+    assert_eq!(
+        red.redact_text("x abcdefghijkl y").value,
+        "x [REDACTED:known_secret] y"
+    );
+    let red = Redactor::new(&["aaaaaaaa".into()], &[]);
+    assert_eq!(
+        red.redact_text("b aaaaaaaaaaaa c").value,
+        "b [REDACTED:known_secret] c"
+    );
+    let red = Redactor::new(
+        &["abcdefgh".into(), "cdefghij".into(), "zzzzzzzz".into()],
+        &[],
+    );
+    assert_eq!(
+        red.redact_text("abcdefghij zzzzzzzz").value,
+        "[REDACTED:known_secret] [REDACTED:known_secret]"
+    );
+}
+
+#[test]
 fn pgp_private_key_block_is_removed() {
     let t =
         "a\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nFAKE\n-----END PGP PRIVATE KEY BLOCK-----\nb";

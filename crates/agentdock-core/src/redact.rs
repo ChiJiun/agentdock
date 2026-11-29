@@ -12,14 +12,17 @@
 //!   that straddles two streamed chunks is not seen by either call. Callers that coalesce a
 //!   stream (P3-5) must keep at least 256 characters of the previous chunk's tail in the scanned
 //!   window.
-//! - Redacting already redacted text is stable, except that text which was truncated once and is
-//!   still longer than [`MAX_TEXT_CHARS`] (marker included) is truncated again.
+//! - Redacting already redacted text gives the same text (`redact(redact(x)) == redact(x)`).
+//!   After a truncation the rules run again on the cut text until it no longer changes (at most
+//!   [`MAX_STABILIZE_PASSES`] times), because the cut can leave a fragment that only matches once
+//!   the truncation marker follows it.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use aho_corasick::AhoCorasick;
 use regex::{Regex, RegexBuilder};
 
 /// Version of the rule table below. Later versions may only get stricter.
@@ -30,6 +33,9 @@ pub const MAX_TEXT_CHARS: usize = 65_536;
 pub const MAX_JSON_DEPTH: usize = 128;
 /// Known secrets shorter than this are ignored so common words are not redacted.
 pub const MIN_KNOWN_SECRET_LEN: usize = 8;
+
+/// Upper bound for the re-redaction passes that follow a truncation.
+pub const MAX_STABILIZE_PASSES: usize = 8;
 
 const TRUNCATED_MARKER: &str = "[REDACTED:truncated]";
 
@@ -71,8 +77,10 @@ pub struct Redacted<T> {
 struct Patterns {
     /// `-----BEGIN ... PRIVATE KEY-----` through the matching END line, or to end of string.
     private_key: Regex,
-    /// Header name is kept (group 1), the rest of the line is redacted.
+    /// Header name is kept (group 1), the rest of the line is redacted (single-line values).
     auth_header: Regex,
+    /// Same header names, value is an array (`[` through the next `]`, may span lines).
+    auth_header_array: Regex,
     /// `Bearer <token>`; the word is kept (group 1).
     bearer: Regex,
     github_token: Regex,
@@ -86,13 +94,20 @@ fn compile(pattern: &str) -> Regex {
     Regex::new(pattern).expect("static redaction pattern must compile")
 }
 
+const AUTH_PREFIX: &str = r#"(?im)(\b(?:http_)?(?:(?:proxy[-_])?authorization|(?:set[-_])?cookie)(?:(?:\\*["'])[ \t]*[:=,]|[ \t]*[:=])[ \t]*(?:\\*["'])?)"#;
+
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     private_key: compile(
         r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
     ),
-    auth_header: compile(
-        r#"(?im)(\b(?:proxy-authorization|authorization|set-cookie|cookie)["']?[ \t]*[:=][ \t]*["']?)[^\r\n]+"#,
-    ),
+    // Header name forms: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie` and the CGI
+    // environment forms `HTTP_AUTHORIZATION`, `HTTP_PROXY_AUTHORIZATION`, `HTTP_COOKIE`.
+    // Separator forms: `name: v`, `name=v`, and with a quoted name (plain or JSON-escaped `\"`)
+    // `"name": v`, `'name': v`, `('name', v)`. An opening quote of the value is part of group 1.
+    auth_header: compile(&format!(
+        r#"{AUTH_PREFIX}(?:[^\r\n\[ \t\\"']|\+[^\r\n\[\\"']|\*["'][^\r\n\[])[^\r\n]*"#
+    )),
+    auth_header_array: compile(&format!(r"{AUTH_PREFIX}\[[^\]]*(?:\]|\z)")),
     bearer: compile(r"(?i)(\bBearer[ \t]+)[A-Za-z0-9._~+/=-]{8,}"),
     github_token: compile(r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"),
     // `sk-ant-...` is covered by the `sk-` alternative because `-` is in its character class.
@@ -106,7 +121,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
 /// Every externally sourced text must pass through this before it is written to an event.
 /// See the module documentation for the single-chunk limit and the "best effort" caveat.
 pub struct Redactor {
-    known_re: Option<Regex>,
+    known_ac: Option<AhoCorasick>,
     /// Used only if the combined known-secret regex could not be built (fail closed).
     known_secrets: Vec<String>,
     /// Windows-form home directories (case-insensitive; the drive letter anchors the left side).
@@ -138,24 +153,18 @@ impl Redactor {
             .filter(|s| s.chars().count() >= MIN_KNOWN_SECRET_LEN)
             .cloned()
             .collect();
-        // Longest first so the leftmost-first alternation prefers the longest secret.
         secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
 
-        let known_re = if secrets.is_empty() {
+        let known_ac = if secrets.is_empty() {
             None
         } else {
-            let alt = secrets
-                .iter()
-                .map(|s| regex::escape(s))
-                .collect::<Vec<_>>()
-                .join("|");
-            RegexBuilder::new(&alt).size_limit(64 << 20).build().ok()
+            AhoCorasick::new(&secrets).ok()
         };
 
         let (home_win, home_unix) = build_home_regexes(home_dirs);
         Self {
-            known_re,
+            known_ac,
             known_secrets: secrets,
             home_win,
             home_unix,
@@ -168,47 +177,84 @@ impl Redactor {
     /// is removed instead of being left half visible.
     pub fn redact_text(&self, input: &str) -> Redacted<String> {
         let mut applied = BTreeSet::new();
+        let text = self.apply_rules(input, &mut applied);
+        let (mut out, cut) = bound_text_within(&text, MAX_TEXT_CHARS);
+        if cut {
+            applied.insert(RedactionRule::Truncated);
+            // The cut can leave a fragment that only matches once the marker follows it (for
+            // example `C:\Users\alice` followed by `9` in the input, then by `…` after the cut).
+            // Run the rules again until the text is stable so that redact(redact(x)) == redact(x).
+            for _ in 0..MAX_STABILIZE_PASSES {
+                let mut extra = BTreeSet::new();
+                let again = self.apply_rules(&out, &mut extra);
+                if again == out {
+                    break;
+                }
+                applied.extend(extra);
+                let (next, cut_again) = bound_text_within(&again, MAX_TEXT_CHARS);
+                if cut_again {
+                    applied.insert(RedactionRule::Truncated);
+                }
+                out = next;
+            }
+        }
+        Redacted {
+            value: out,
+            applied,
+        }
+    }
+
+    /// All rules except the length bound.
+    fn apply_rules(&self, input: &str, applied: &mut BTreeSet<RedactionRule>) -> String {
         let mut text = input.to_owned();
+        let applied = &mut *applied;
         let p = &*PATTERNS;
 
         // Known secrets first, on the original text, so no other rule's marker can split one and
         // leave its tail visible.
-        self.apply_known(&mut text, &mut applied);
+        self.apply_known(&mut text, applied);
         // Multi-line private keys next so later rules do not see their body.
         apply(
             &p.private_key,
             &mut text,
             "[REDACTED:private_key]",
             RedactionRule::PrivateKey,
-            &mut applied,
+            applied,
+        );
+        apply(
+            &p.auth_header_array,
+            &mut text,
+            "${1}[REDACTED:auth_header]",
+            RedactionRule::AuthHeader,
+            applied,
         );
         apply(
             &p.auth_header,
             &mut text,
             "${1}[REDACTED:auth_header]",
             RedactionRule::AuthHeader,
-            &mut applied,
+            applied,
         );
         apply(
             &p.bearer,
             &mut text,
             "${1}[REDACTED:auth_header]",
             RedactionRule::AuthHeader,
-            &mut applied,
+            applied,
         );
         apply(
             &p.github_token,
             &mut text,
             "[REDACTED:github_token]",
             RedactionRule::GithubToken,
-            &mut applied,
+            applied,
         );
         apply(
             &p.api_key,
             &mut text,
             "[REDACTED:api_key]",
             RedactionRule::ApiKey,
-            &mut applied,
+            applied,
         );
         if let Some(home) = &self.home_win {
             apply(
@@ -216,7 +262,7 @@ impl Redactor {
                 &mut text,
                 "~${tail}",
                 RedactionRule::HomePath,
-                &mut applied,
+                applied,
             );
         }
         if let Some(home) = &self.home_unix {
@@ -228,16 +274,12 @@ impl Redactor {
                     &mut text,
                     "${head}~${tail}",
                     RedactionRule::HomePath,
-                    &mut applied,
+                    applied,
                 );
             }
         }
 
-        let (value, cut) = bound_text_within(&text, MAX_TEXT_CHARS);
-        if cut {
-            applied.insert(RedactionRule::Truncated);
-        }
-        Redacted { value, applied }
+        text
     }
 
     /// Walks every string value in a JSON tree (keys are left as-is) and redacts it. Subtrees
@@ -274,8 +316,10 @@ impl Redactor {
             Value::Object(map) => Value::Object(
                 map.iter()
                     .map(|(k, v)| {
-                        if is_auth_header_name(k) && v.is_string() {
-                            // Header-shaped object: the key says the value is a credential.
+                        let scalar = matches!(v, Value::Null | Value::Bool(_) | Value::Number(_));
+                        if is_auth_header_name(k) && !scalar {
+                            // Header-shaped object: the key says the whole value (string, array
+                            // or object) is a credential.
                             applied.insert(RedactionRule::AuthHeader);
                             return (
                                 k.clone(),
@@ -292,17 +336,47 @@ impl Redactor {
 
     fn apply_known(&self, text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
         const MARKER: &str = "[REDACTED:known_secret]";
-        if let Some(re) = &self.known_re {
-            apply(re, text, MARKER, RedactionRule::KnownSecret, applied);
-        } else {
-            // Fail closed: plain substring replacement if the combined regex was not built.
+        let Some(ac) = &self.known_ac else {
+            // Fail closed: plain substring replacement if the automaton was not built.
             for secret in &self.known_secrets {
                 if text.contains(secret.as_str()) {
                     *text = text.replace(secret.as_str(), MARKER);
                     applied.insert(RedactionRule::KnownSecret);
                 }
             }
+            return;
+        };
+        // Overlapping matches (secrets that share a prefix or suffix, or a secret that overlaps
+        // itself) are merged into one span so that no tail of any of them stays visible.
+        let mut spans: Vec<(usize, usize)> = ac
+            .find_overlapping_iter(text.as_str())
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        if spans.is_empty() {
+            return;
         }
+        spans.sort_unstable();
+        let mut out = String::with_capacity(text.len());
+        let mut pos = 0;
+        let mut iter = spans.into_iter();
+        let mut cur = iter.next();
+        while let Some((start, mut end)) = cur {
+            cur = None;
+            for (s2, e2) in iter.by_ref() {
+                if s2 <= end {
+                    end = end.max(e2);
+                } else {
+                    cur = Some((s2, e2));
+                    break;
+                }
+            }
+            out.push_str(text.get(pos..start).unwrap_or_default());
+            out.push_str(MARKER);
+            pos = end;
+        }
+        out.push_str(text.get(pos..).unwrap_or_default());
+        *text = out;
+        applied.insert(RedactionRule::KnownSecret);
     }
 }
 
@@ -318,26 +392,29 @@ fn apply(
         Cow::Borrowed(_) => None,
     };
     if let Some(s) = replaced {
-        *text = s;
-        applied.insert(rule);
+        if s != *text {
+            *text = s;
+            applied.insert(rule);
+        }
     }
 }
 
 fn is_auth_header_name(key: &str) -> bool {
-    [
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-    ]
-    .iter()
-    .any(|h| key.trim().eq_ignore_ascii_case(h))
+    let norm = key.trim().to_ascii_lowercase().replace('_', "-");
+    let name = norm.strip_prefix("http-").unwrap_or(&norm);
+    matches!(
+        name,
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    )
 }
 
 /// Builds the (Windows-form, Unix-form) home directory regexes. A match must end at a path
 /// separator, end of text or any other non-name character, so `/home/alice2` is not treated as
 /// `/home/alice`. Unix paths also need a left boundary so `/mnt/home/alice` is left alone.
 /// Windows separators match one or more `\` or `/`, which covers JSON-escaped `C:\\Users\\alice`.
+/// From a Windows home `C:\Users\alice` the Git Bash form `/c/Users/alice` and the WSL form
+/// `/mnt/c/Users/alice` are derived as well (case-insensitive). A `file://` prefix counts as a left
+/// boundary, so `file:///home/alice/x` is generalized too.
 fn build_home_regexes(home_dirs: &[PathBuf]) -> (Option<Regex>, Option<Regex>) {
     let mut win: Vec<String> = Vec::new();
     let mut unix: Vec<String> = Vec::new();
@@ -355,6 +432,24 @@ fn build_home_regexes(home_dirs: &[PathBuf]) -> (Option<Regex>, Option<Regex>) {
                 .collect::<Vec<_>>()
                 .join(r"[\\/]+");
             win.push(format!("(?i:{body})"));
+            // Derived Unix-style forms of a drive-letter path.
+            let mut chars = trimmed.chars();
+            if let (Some(drive), Some(':')) = (chars.next(), chars.next()) {
+                if drive.is_ascii_alphabetic() {
+                    let rest = trimmed
+                        .get(2..)
+                        .unwrap_or_default()
+                        .split(['\\', '/'])
+                        .filter(|seg| !seg.is_empty())
+                        .map(regex::escape)
+                        .collect::<Vec<_>>()
+                        .join("/+");
+                    if !rest.is_empty() {
+                        unix.push(format!("(?i:/mnt/{drive}/+{rest})"));
+                        unix.push(format!("(?i:/{drive}/+{rest})"));
+                    }
+                }
+            }
         } else {
             unix.push(regex::escape(trimmed));
         }
@@ -373,7 +468,7 @@ fn build_home_regexes(home_dirs: &[PathBuf]) -> (Option<Regex>, Option<Regex>) {
     };
     (
         build(&mut win, ""),
-        build(&mut unix, r"(?P<head>^|[^A-Za-z0-9_./~-])"),
+        build(&mut unix, r"(?P<head>^|file://|[^A-Za-z0-9_./~-])"),
     )
 }
 
