@@ -32,6 +32,23 @@ const MAX_ENV_VALUE_CHARS: usize = 1024;
 /// Ids a user file may not use. `mock` belongs to the built-in test adapter.
 const RESERVED_IDS: &[&str] = &["mock"];
 
+/// The only names `extra_env` accepts (fail closed, exact upper-case spelling). They are
+/// harmless presentation or logging switches. Names the child already receives from the host
+/// (`agentdock_process::env::ENV_ALLOWLIST`: `TERM`, `LANG`, `LC_ALL`, ...) are refused too, so
+/// the file cannot override a host value. Anything else, however innocent it looks, is refused:
+/// agents read many variables that replace a shell, wrap commands or redirect keyed requests
+/// (`CLAUDE_CODE_SHELL`, `CLAUDE_ENV_FILE`, `ANTHROPIC_BASE_URL`, ...), and a denylist cannot
+/// keep up with that.
+pub const EXTRA_ENV_ALLOWLIST: &[&str] = &[
+    "NO_COLOR",
+    "FORCE_COLOR",
+    "CLICOLOR",
+    "CLICOLOR_FORCE",
+    "LOG_LEVEL",
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+];
+
 /// Names (upper-cased before comparing) that change which program runs, widen what an agent
 /// may do, or redirect configuration, credentials or network traffic. Secrets are covered
 /// separately by [`SECRET_SUFFIXES`]: they go in `auth_env_names`.
@@ -61,6 +78,13 @@ const FORBIDDEN_NAMES: &[&str] = &[
     "CODEX_HOME",
     "CLAUDE_CODE_EXECUTABLE",
     "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_ENV_FILE",
+    "CLAUDE_CODE_GIT_BASH_PATH",
+    "ANTHROPIC_BASE_URL",
+    "OPENAI_BASE_URL",
+    "PSMODULEPATH",
     "INITIAL_AGENT_MODE",
     // Trust store and traffic redirection.
     "SSL_CERT_FILE",
@@ -232,7 +256,10 @@ impl AdapterConfig {
         }
         for (i, (name, value)) in self.extra_env.iter().enumerate() {
             let upper = name.to_ascii_uppercase();
-            if !is_plain_env_name(name)
+            if !EXTRA_ENV_ALLOWLIST.contains(&name.as_str())
+                || agentdock_process::env::ENV_ALLOWLIST
+                    .iter()
+                    .any(|host| host.eq_ignore_ascii_case(name))
                 || is_forbidden_name(&upper)
                 || has_secret_suffix(&upper)
                 || SECRET_VALUE_PREFIXES.iter().any(|p| value.starts_with(p))
@@ -311,11 +338,15 @@ pub fn builtin_mock(program: PathBuf) -> AdapterConfig {
 /// file-system-free checks run (see [`AdapterFile::validate_static`]); call
 /// [`AdapterFile::validate`] before launching. Never call this with a path inside a repository.
 pub fn load_adapter_file(path: &Path) -> Result<AdapterFile, AdapterError> {
-    let meta = match std::fs::metadata(path) {
+    // A link could point at a file elsewhere (or be swapped later): refuse it, do not follow it.
+    let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(AdapterFile::empty()),
         Err(e) => return Err(AdapterError::Io(format!("{:?}", e.kind()))),
     };
+    if meta.file_type().is_symlink() {
+        return Err(AdapterError::Io("symbolic link".into()));
+    }
     if !meta.is_file() {
         return Err(AdapterError::Io("not a regular file".into()));
     }
@@ -349,7 +380,17 @@ pub fn save_adapter_file(path: &Path, file: &AdapterFile) -> Result<(), AdapterE
         std::fs::create_dir_all(parent).map_err(io)?;
     }
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    // Unique per call, so two saves in one process never share (and overwrite) a temp file.
+    static SAVE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    tmp_name.push(format!(
+        ".tmp-{}-{}-{nanos}",
+        std::process::id(),
+        SAVE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let tmp = path.with_file_name(tmp_name);
     let written = (|| {
         use std::io::Write;
@@ -457,7 +498,13 @@ fn check_script(script: &Path) -> Result<(), AdapterError> {
     let inside_package = names
         .iter()
         .rposition(|n| n.eq_ignore_ascii_case("node_modules"))
-        .is_some_and(|i| names.len() >= i + 3);
+        .is_some_and(|i| {
+            // `@scope/pkg/file` needs one more component than `pkg/file`.
+            let scoped = names
+                .get(i + 1)
+                .is_some_and(|n| n.to_string_lossy().starts_with('@'));
+            names.len() >= i + if scoped { 4 } else { 3 }
+        });
     if ext_ok && inside_package {
         Ok(())
     } else {
@@ -541,15 +588,79 @@ mod tests {
         }
         assert!(!forbidden(vec![("NO_COLOR", "1")]));
         assert!(!forbidden(vec![
+            ("RUST_LOG", "debug"),
+            ("FORCE_COLOR", "0")
+        ]));
+        assert!(!forbidden(vec![
             ("FORCE_COLOR", "0"),
             ("LOG_LEVEL", "info")
         ]));
     }
 
     #[test]
+    fn extra_env_is_an_allowlist_and_cannot_override_host_variables() {
+        for name in [
+            "CLAUDE_CODE_SHELL",
+            "CLAUDE_CODE_SHELL_PREFIX",
+            "CLAUDE_ENV_FILE",
+            "CLAUDE_CODE_GIT_BASH_PATH",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "PSMODULEPATH",
+            "PSModulePath",
+            "PROGRAMFILES",
+            "ProgramFiles",
+            "SystemDrive",
+            "NUMBER_OF_PROCESSORS",
+            "TERM",
+            "LANG",
+            "LC_ALL",
+            "no_color",
+            "SOMETHING_NEW_AND_INNOCENT",
+        ] {
+            assert!(forbidden(vec![(name, "x")]), "{name}");
+        }
+        // Names of the process crate's host allow-list are never accepted from the file.
+        for host in agentdock_process::env::ENV_ALLOWLIST {
+            assert!(forbidden(vec![(host, "x")]), "{host}");
+        }
+        // The same names stay forbidden as auth names (second layer).
+        let mut c = cfg(vec![]);
+        for name in ["CLAUDE_CODE_SHELL", "CLAUDE_ENV_FILE", "ANTHROPIC_BASE_URL"] {
+            c.auth_env_names = vec![name.into()];
+            assert!(
+                matches!(c.validate_static(), Err(AdapterError::ForbiddenEnv(_))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn script_needs_a_package_directory_below_node_modules() {
+        let sep = std::path::MAIN_SEPARATOR.to_string();
+        let p = |rel: &str| {
+            PathBuf::from(format!(
+                "{sep}n{sep}node_modules{sep}{}",
+                rel.replace('/', &sep)
+            ))
+        };
+        assert_eq!(check_script(&p("pkg/index.js")), Ok(()));
+        assert_eq!(check_script(&p("@scope/pkg/dist/index.js")), Ok(()));
+        assert_eq!(check_script(&p("index.js")), Err(AdapterError::BadScript));
+        assert_eq!(
+            check_script(&p("@scope/x.js")),
+            Err(AdapterError::BadScript)
+        );
+        assert_eq!(
+            check_script(&p("pkg/run.exe")),
+            Err(AdapterError::BadScript)
+        );
+    }
+
+    #[test]
     fn credential_looking_values_are_forbidden_under_any_name() {
         for value in ["sk-ant-fake", "ghp_fake", "github_pat_fake", "Bearer abc"] {
-            assert!(forbidden(vec![("NOTE", value)]), "{value}");
+            assert!(forbidden(vec![("NO_COLOR", value)]), "{value}");
         }
     }
 
@@ -580,12 +691,12 @@ mod tests {
             Err(AdapterError::BadArg)
         );
         assert_eq!(
-            cfg(vec![("NOTE", "a\0b")]).validate_static(),
+            cfg(vec![("LOG_LEVEL", "a\0b")]).validate_static(),
             Err(AdapterError::BadArg)
         );
         let long = "a".repeat(MAX_ENV_VALUE_CHARS + 1);
         assert_eq!(
-            cfg(vec![("NOTE", &long)]).validate_static(),
+            cfg(vec![("LOG_LEVEL", &long)]).validate_static(),
             Err(AdapterError::BadArg)
         );
     }

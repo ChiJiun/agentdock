@@ -295,22 +295,31 @@ fn discover_finds_npm_global_installs() {
     assert!(!dir.path().join("adapters.json").exists());
 }
 
+/// A directory created under the current directory (the package root while tests run) and
+/// removed on drop. The test only reads the current directory; it never changes it.
+struct RelDir(PathBuf);
+
+impl Drop for RelDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn discover_skips_relative_path_entries() {
     let dir = TempDir::new("adapter-relative");
     let root = dir.path().join("node_modules");
     fake_npm_global(&root, "0.109.1");
-    // A node that exists, but only reachable through relative PATH entries.
-    node_in(dir.path());
+    // A node that exists *relative to the current directory*: a lookup that did not skip
+    // relative entries would find it.
+    let name = format!("agentdock-rel-{}", std::process::id());
+    let rel = RelDir(std::env::current_dir().expect("cwd").join(&name));
+    touch(&rel.0.join(if cfg!(windows) { "node.exe" } else { "node" }));
     let env = DiscoverEnv {
         npm_global_roots: vec![root],
-        path_dirs: vec![PathBuf::from("."), PathBuf::from("bin"), PathBuf::new()],
+        path_dirs: vec![PathBuf::from(&name), PathBuf::from("."), PathBuf::new()],
     };
-    // Run from the directory that holds `bin/node`, so a relative lookup would succeed.
-    let previous = std::env::current_dir().expect("cwd");
-    std::env::set_current_dir(dir.path()).expect("chdir");
     let found = discover(&env);
-    std::env::set_current_dir(previous).expect("restore cwd");
     assert!(found.is_empty(), "{found:?}");
 }
 
