@@ -306,13 +306,23 @@ fn every_session_triple_matches_transitions_json() {
         for &to in SessionState::ALL {
             for &actor in ActorKind::ALL {
                 for &trigger in SessionTrigger::ALL {
-                    let listed = raw_listed(
+                    let mut listed = raw_listed(
                         "session",
                         from.map(SessionState::as_str),
                         to.as_str(),
                         actor.as_str(),
                         trigger.as_str(),
                     );
+                    // The table lists actors and triggers per edge, not per pair; for the
+                    // "process went away" edges (to disconnected from a live state) only the
+                    // recovery actor may use host_recovery and it may use nothing else.
+                    if to == SessionState::Disconnected
+                        && from.is_some_and(|f| f.is_live())
+                        && (actor == ActorKind::Recovery)
+                            != (trigger == SessionTrigger::HostRecovery)
+                    {
+                        listed = false;
+                    }
                     let (payload, facts) = session_permissive(*from, to, trigger);
                     let req = SessionTransitionRequest {
                         from: *from,
@@ -357,6 +367,22 @@ fn terminal_states_match_is_terminal() {
         .map(|s| s.as_str())
         .collect();
     assert_eq!(task_terminal, code_terminal);
+}
+
+#[test]
+fn session_terminal_states_match_is_terminal() {
+    let table_terminal: BTreeSet<&str> = raw_table()["session"]["terminal"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let code_terminal: BTreeSet<&str> = SessionState::ALL
+        .iter()
+        .filter(|s| s.is_terminal())
+        .map(|s| s.as_str())
+        .collect();
+    assert_eq!(table_terminal, code_terminal);
 }
 
 #[test]
@@ -808,6 +834,42 @@ mod transitions_conditions {
             },
         );
         failed("T28", Condition::NoUnreconciledOperations, r);
+    }
+
+    #[test]
+    fn recovery_actor_and_host_recovery_go_together() {
+        // S04, S08, S12, S16, S19: every "process went away" edge.
+        let edges = [
+            SessionState::Starting,
+            SessionState::Idle,
+            SessionState::Active,
+            SessionState::AwaitingPermission,
+            SessionState::Suspended,
+        ];
+        for from in edges {
+            let run = |actor, trigger| {
+                session_run(
+                    from,
+                    SessionState::Disconnected,
+                    trigger,
+                    actor,
+                    Some(LaunchMethod::Load),
+                    |_| {},
+                )
+            };
+            assert!(run(ActorKind::Adapter, SessionTrigger::ProcessExited).is_ok());
+            assert!(run(ActorKind::Recovery, SessionTrigger::HostRecovery).is_ok());
+            for (actor, trigger) in [
+                (ActorKind::Adapter, SessionTrigger::HostRecovery),
+                (ActorKind::Recovery, SessionTrigger::ProcessExited),
+            ] {
+                let r = run(actor, trigger);
+                assert!(
+                    matches!(r, Err(TransitionError::ActorTriggerPairing { .. })),
+                    "{from:?} {actor:?} {trigger:?}: {r:?}"
+                );
+            }
+        }
     }
 
     fn interruption_phase_err(
@@ -1425,6 +1487,8 @@ mod transitions_property {
         actor: usize,
         trigger: usize,
         resume_phase: usize,
+        /// 0: random rule; 1, 2: the rule furthest along the workflow; 3: interrupt or resume.
+        mode: usize,
         local: (u32, bool),
         ci: (u32, bool),
         pushed: bool,
@@ -1438,7 +1502,7 @@ mod transitions_property {
 
     fn step() -> impl Strategy<Value = Step> {
         (
-            (0usize..64, 0usize..8, 0usize..8, 0usize..6),
+            (0usize..64, 0usize..8, 0usize..8, 0usize..6, 0usize..4),
             ((0u32..3, any::<bool>()), (0u32..3, any::<bool>())),
             (
                 any::<bool>(),
@@ -1452,7 +1516,7 @@ mod transitions_property {
         )
             .prop_map(
                 |(
-                    (pick, actor, trigger, resume_phase),
+                    (pick, actor, trigger, resume_phase, mode),
                     (local, ci),
                     (pushed, merged, unknown_op, armed, due, resolved, phase_ok),
                 )| Step {
@@ -1460,6 +1524,7 @@ mod transitions_property {
                     actor,
                     trigger,
                     resume_phase,
+                    mode,
                     local,
                     ci,
                     pushed,
@@ -1511,7 +1576,31 @@ mod transitions_property {
                 }
                 return Ok(());
             }
-            let rule = candidates[s.pick % candidates.len()];
+            // Purely random picks almost never walk the long paths that matter (for example
+            // ci -> running -> interrupted -> resume), so most steps are biased.
+            let rank = |r: &TransitionRule| match r.to.as_str() {
+                "preparing" => 1,
+                "running" => 2,
+                "verifying" => 3,
+                "review" => 4,
+                "pr" => 5,
+                "ci" => 6,
+                _ => 0,
+            };
+            let random = candidates[s.pick % candidates.len()];
+            let rule = match s.mode {
+                1 | 2 => candidates
+                    .iter()
+                    .copied()
+                    .max_by_key(|r| rank(r))
+                    .unwrap_or(random),
+                3 => candidates
+                    .iter()
+                    .find(|r| matches!(r.to.as_str(), "interrupted" | "queued" | "preparing"))
+                    .copied()
+                    .unwrap_or(random),
+                _ => random,
+            };
             let to: TaskState = parse_wire(&rule.to);
             let actor = rule.actors[s.actor % rule.actors.len()];
             let trigger: TaskTrigger = parse_wire(&rule.triggers[s.trigger % rule.triggers.len()]);
@@ -1590,7 +1679,12 @@ mod transitions_property {
 
             // The transition happened: update facts and progress.
             let from = self.state;
-            let interrupted_phase = expected_phase(from, &self.facts);
+            // Record what the payload said, not what it should have said: a missing phase check
+            // then lets a wrong phase into the facts and the property can fail.
+            let interrupted_phase = payload
+                .interruption
+                .as_ref()
+                .map_or(ResumePhase::Running, |i| i.phase);
             if to == TaskState::Interrupted {
                 self.facts.current_interruption = Some(InterruptionFacts {
                     phase: interrupted_phase,
@@ -1642,7 +1736,7 @@ mod transitions_property {
 
     proptest! {
         #![proptest_config(ProptestConfig {
-            cases: 512,
+            cases: 4096,
             failure_persistence: None,
             ..ProptestConfig::default()
         })]

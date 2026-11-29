@@ -28,6 +28,9 @@ use crate::{
     TaskTrigger, Timestamp,
 };
 
+/// `version` of `transitions.json` this build understands.
+const SUPPORTED_TABLE_VERSION: u32 = 1;
+
 const TRANSITIONS_JSON: &str = include_str!("../../../../docs/contracts/transitions.json");
 
 /// What must be durable before what (`transitions.json` `durability`).
@@ -74,7 +77,6 @@ pub enum TableError {
 struct RawFile {
     task: RawGraph,
     session: RawGraph,
-    #[allow(dead_code)]
     version: serde_json::Value,
     #[serde(rename = "$comment")]
     #[allow(dead_code)]
@@ -240,6 +242,12 @@ pub(crate) fn parse_table(json: &str) -> Result<TransitionTable, TableError> {
     if let Some(key) = raw.extra.keys().next() {
         return Err(parse_err(format!("unknown top-level key {key:?}")));
     }
+    if raw.version != serde_json::json!(SUPPORTED_TABLE_VERSION) {
+        return Err(parse_err(format!(
+            "unsupported table version {} (this build reads {SUPPORTED_TABLE_VERSION})",
+            raw.version
+        )));
+    }
     Ok(TransitionTable {
         task: convert_graph::<TaskState, TaskTrigger>(
             raw.task,
@@ -301,6 +309,14 @@ pub enum TransitionError {
     Actor { rule: String, actor: ActorKind },
     #[error("{rule}: trigger {trigger} not allowed")]
     Trigger { rule: String, trigger: String },
+    /// `host_recovery` belongs to the recovery actor and `process_exited` to the adapter
+    /// (state-machines.md, "Triggers and actors"); the table cannot express the pairing.
+    #[error("{rule}: actor {actor:?} may not use trigger {trigger}")]
+    ActorTriggerPairing {
+        rule: String,
+        actor: ActorKind,
+        trigger: String,
+    },
     #[error("{rule}: condition {condition:?} failed: {detail}")]
     Condition {
         rule: String,
@@ -397,6 +413,30 @@ fn check_actor_and_trigger(
     Ok(())
 }
 
+/// Rules that list both `host_recovery` and `process_exited` (S04, S08, S12, S16, S19) are the
+/// "process went away" edges: the recovery actor must use `host_recovery` and only the recovery
+/// actor may (state-machines.md, "Triggers and actors"). Derived from the table, not hard-coded.
+fn check_recovery_pairing(
+    rule: &TransitionRule,
+    actor: ActorKind,
+    trigger: SessionTrigger,
+) -> Result<(), TransitionError> {
+    let lists = |name: &str| rule.triggers.iter().any(|t| t == name);
+    if lists(SessionTrigger::HostRecovery.as_str()) && lists(SessionTrigger::ProcessExited.as_str())
+    {
+        let is_recovery = actor == ActorKind::Recovery;
+        let is_host_recovery = trigger == SessionTrigger::HostRecovery;
+        if is_recovery != is_host_recovery {
+            return Err(TransitionError::ActorTriggerPairing {
+                rule: rule.id.clone(),
+                actor,
+                trigger: trigger.as_str().to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// `interruption.phase` must be the phase being left (state-machines.md "Interruption phase",
 /// `validate_fixtures.py` lines 480-487): the state left if it is a phase; the approval's
 /// `return_state` when leaving `awaiting_approval`; the recorded `resume_phase` (or `running`)
@@ -476,6 +516,7 @@ pub fn check_session_transition<'t>(
         req.to.as_str(),
     )?;
     check_actor_and_trigger(rule, req.actor, req.trigger.as_str())?;
+    check_recovery_pairing(rule, req.actor, req.trigger)?;
     for &condition in &rule.conditions {
         conditions::check_session_condition(condition, req, facts).map_err(|detail| {
             TransitionError::Condition {
@@ -561,6 +602,18 @@ mod tests {
                     serde_json::json!(["launch_method_advertised"])
             }),
             "session condition on a task rule",
+        );
+    }
+
+    #[test]
+    fn unsupported_version_fails_closed() {
+        assert_parse_err(&mutated(|v| v["version"] = 2.into()), "version 2");
+        assert_parse_err(&mutated(|v| v["version"] = "1".into()), "version as text");
+        assert_parse_err(
+            &mutated(|v| {
+                v.as_object_mut().unwrap().remove("version");
+            }),
+            "no version",
         );
     }
 

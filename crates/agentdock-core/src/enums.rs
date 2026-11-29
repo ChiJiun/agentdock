@@ -350,6 +350,11 @@ impl TaskState {
 }
 
 impl SessionState {
+    /// Terminal in the state-machine sense: nothing leaves `closed` or `failed`.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, SessionState::Closed | SessionState::Failed)
+    }
+
     /// The agent process/session still exists (possibly suspended).
     pub fn is_live(self) -> bool {
         matches!(
