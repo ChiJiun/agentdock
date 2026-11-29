@@ -1,0 +1,88 @@
+# Real agent E2E (owner steps)
+
+These tests start the real Claude Code and Codex ACP adapters and need accounts, network and a logged-in machine, so only the owner runs them. A model must never claim they passed. They are `#[ignore]`d, and when the configuration is missing they **fail** (a skipped test looks like a passed one, ADR-0002 X-4).
+
+Tests live in `crates/agentdock-acp/tests/real_agent_e2e.rs` (the packet names `agentdock-orchestrator`, which does not exist yet; see the file header).
+
+## 1. Install the agents (your decision)
+
+Global npm installs change your machine; AgentDock never downloads or bundles agents (ADR-0002 decision 4), and an implementer must ask before installing anything.
+
+```bash
+npm install -g @agentclientprotocol/claude-agent-acp   # needs Node >= 22
+npm install -g @agentclientprotocol/codex-acp
+```
+
+Use these package names. `@zed-industries/codex-acp` is a different repository. For Claude you can instead download the standalone release binary of claude-agent-acp (no Node.js needed) and use the `executable` launch method.
+
+## 2. Log in
+
+Log in with each agent's own tool in a terminal (Claude Code login; Codex login or `CODEX_API_KEY` / `OPENAI_API_KEY`; `ANTHROPIC_API_KEY` for Claude). AgentDock does not touch credentials. Keep both agents in their normal permission mode: if an agent runs in bypass or full-access mode the permission test fails on purpose (ADR-0002 APR-11).
+
+## 3. Create the adapters file for the test
+
+Either use the app's discovery (it only suggests; you confirm and it writes `adapters.json` in the app data directory) and copy that file, or write one by hand. Paths must be absolute and exist. Windows example (adjust the user name and versions):
+
+```json
+{
+  "version": 1,
+  "adapters": [
+    {
+      "id": "claude",
+      "label": "Claude Code (claude-agent-acp)",
+      "launch": {
+        "type": "node_script",
+        "node": "C:\\Program Files\\nodejs\\node.exe",
+        "script": "C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\@agentclientprotocol\\claude-agent-acp\\dist\\index.js"
+      },
+      "auth_env_names": ["ANTHROPIC_API_KEY"]
+    },
+    {
+      "id": "codex",
+      "label": "Codex (codex-acp)",
+      "launch": {
+        "type": "node_script",
+        "node": "C:\\Program Files\\nodejs\\node.exe",
+        "script": "C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\@agentclientprotocol\\codex-acp\\dist\\index.js"
+      },
+      "auth_env_names": ["CODEX_API_KEY", "OPENAI_API_KEY"]
+    }
+  ]
+}
+```
+
+Do not put API keys in this file: `auth_env_names` lists names only, and the values are copied from your environment at launch. The file is validated like the app does (no `.cmd` shims, no relative paths, script inside `node_modules`, no forbidden `extra_env`).
+
+## 4. Run
+
+Linux (Bash):
+
+```bash
+AGENTDOCK_REAL_AGENT_E2E=1 AGENTDOCK_E2E_ADAPTERS=/path/to/adapters.json \
+  cargo test -p agentdock-acp --test real_agent_e2e -- --ignored --test-threads=1
+```
+
+Windows (PowerShell):
+
+```powershell
+$env:AGENTDOCK_REAL_AGENT_E2E = "1"
+$env:AGENTDOCK_E2E_ADAPTERS = "C:\path\to\adapters.json"
+cargo test -p agentdock-acp --test real_agent_e2e -- --ignored --test-threads=1
+```
+
+`git` must be on `PATH` (each test makes a temporary repository). Run a single agent with a name filter, for example `-- --ignored claude_`.
+
+Expected: 8 tests pass (`claude_` and `codex_` times `prompt_roundtrip`, `cancel_midturn`, `permission_forwarded`, `shutdown_reaps_tree`). With the variables unset the same command fails with a message saying what is missing.
+
+| Test | What it proves | If it fails |
+| --- | --- | --- |
+| `*_prompt_roundtrip` | initialize, `session/new`, a streamed reply containing `pong`, stop reason `EndTurn` | Check the login and the Node version (stderr is not shown by this test; run the adapter by hand to read it). |
+| `*_cancel_midturn` | `session/cancel` after the first streamed text ends the turn as `Cancelled` within 10 s | Record the agent version in the matrix. |
+| `*_permission_forwarded` | at least one permission request arrives, every one is rejected, and `agentdock-e2e.txt` does not exist | "may be in bypass/full-access mode": check the agent's own settings. |
+| `*_shutdown_reaps_tree` | `shutdown` returns within 5 s and the last event is `Closed(ShutDown)` | While it runs, check Task Manager (`ps` on Linux): no `node` or agent child may remain afterwards. The test cannot see the agent's pid, so this last step is manual. |
+
+Not covered because P3-5b (`SessionRuntime`, store) is not merged: the session being `idle` in the store and the closing transition carrying `outcome: cancelled`.
+
+## 5. Fill the matrix
+
+Edit `docs/compatibility/acp-agents.md`: one row per agent, launch method and OS, with the exact agent version (`package.json` `version`), Node version, OS build, date and the AgentDock commit. Write `fail (<reason>)` rather than leaving `not run` when a test failed. Commit the matrix change in a PR.

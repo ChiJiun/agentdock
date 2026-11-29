@@ -7,7 +7,12 @@ mod smoke;
 /// Builds the Tauri app and runs it. On failure prints the error and exits with code 1.
 pub fn run() {
     let result = tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![commands::app_info])
+        .invoke_handler(tauri::generate_handler![
+            commands::app_info,
+            commands::adapters_list,
+            commands::adapters_discover,
+            commands::adapters_save
+        ])
         .setup(|app| {
             smoke::install(app);
             Ok(())

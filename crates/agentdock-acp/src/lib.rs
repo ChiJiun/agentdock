@@ -9,10 +9,16 @@
 //!   SDK. It starts the agent through `agentdock-process` (P3-2) and exposes only AgentDock
 //!   types: `initialize`, `session/new`, `session/prompt` with streamed updates,
 //!   `session/cancel` and permission forwarding.
+//! - [`adapters`] (P3-6): the user-level adapter file (app data directory only), launch methods
+//!   (`executable`, `node_script`), validation and discovery of npm-installed agents.
 
+pub mod adapters;
 pub mod client;
 pub mod framing;
 
+pub use adapters::{
+    load_adapter_file, save_adapter_file, AdapterConfig, AdapterError, AdapterFile, Launch,
+};
 pub use client::{
     AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason, InitializeInfo,
     PermissionDecision, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
