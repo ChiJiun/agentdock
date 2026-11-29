@@ -57,7 +57,9 @@ version = "0.1.0"
 dependencies = [
  "agent-client-protocol",
  "agentdock-process",
+ "dunce",
  "futures",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -79,6 +81,7 @@ dependencies = [
 name = "agentdock-desktop"
 version = "0.1.0"
 dependencies = [
+ "agentdock-acp",
  "agentdock-core",
  "serde",
  "serde_json",

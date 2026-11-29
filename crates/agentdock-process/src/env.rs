@@ -25,6 +25,11 @@ pub const ENV_ALLOWLIST: &[&str] = &[
     "APPDATA",
     "LOCALAPPDATA",
     "ProgramData",
+    // P3-6: Windows runtime basics an adapter cannot add through `extra_env` (its names must
+    // be upper-case). Non-secret, host-derived, and none of them chooses a program to run.
+    "SystemDrive",
+    "ProgramFiles",
+    "NUMBER_OF_PROCESSORS",
     "LANG",
     "LC_ALL",
     "TERM",
@@ -117,6 +122,18 @@ mod tests {
         ];
         let env = child_env(&host, &[], &[]).unwrap();
         assert_eq!(env, vec![pair("PATH", "/usr/bin")]);
+    }
+
+    #[test]
+    fn windows_runtime_basics_are_allowlisted() {
+        let host = vec![
+            pair("SystemDrive", "C:"),
+            pair("ProgramFiles", "C:/Program Files"),
+            pair("NUMBER_OF_PROCESSORS", "8"),
+            pair("PROCESSOR_IDENTIFIER", "x"),
+        ];
+        let env = child_env(&host, &[], &[]).unwrap();
+        assert_eq!(env.len(), 3);
     }
 
     #[test]

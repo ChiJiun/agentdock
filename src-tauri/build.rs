@@ -2,7 +2,12 @@
 #![allow(clippy::expect_used)]
 
 fn main() {
-    let attrs = tauri_build::Attributes::new()
-        .app_manifest(tauri_build::AppManifest::new().commands(&["app_info"]));
+    let attrs =
+        tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
+            "app_info",
+            "adapters_list",
+            "adapters_discover",
+            "adapters_save",
+        ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }
