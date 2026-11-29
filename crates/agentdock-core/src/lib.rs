@@ -8,6 +8,7 @@ pub mod ids;
 pub mod payload;
 pub mod redact;
 pub mod time;
+pub mod transitions;
 
 pub use crate::time::{Timestamp, TimestampError};
 pub use canonical::{

@@ -18,3 +18,6 @@ ulid = "3.0.0"
 sha2 = "0.11.1"
 regex = "1.13.2"
 aho-corasick = "1.1.5"
+
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }

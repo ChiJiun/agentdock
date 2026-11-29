@@ -17,6 +17,7 @@ crate-type = ["rlib"]
 tauri-build = { version = "2.7.6", features = [] }
 
 [dependencies]
+agentdock-acp = { path = "../crates/agentdock-acp" }
 agentdock-core = { path = "../crates/agentdock-core" }
 tauri = { version = "2.12.7", features = [] }
 serde = { version = "1.0.229", features = ["derive"] }

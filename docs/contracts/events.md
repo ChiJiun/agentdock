@@ -122,3 +122,4 @@ Redaction happens in the Rust ingestion path before persistence and before any e
 - Paths outside the task's workspace may be generalized (`home_path` rule) in titles/locations.
 - `redaction.policy_version` lets a later stricter policy be applied by re-compacting, never by "un-redacting".
 - Fixtures contain no real secrets (roadmap CI rule).
+- The fixed acceptance checklist for `Authorization`/`Cookie`/`Bearer` redaction (names, spellings, invariants, and what is out of scope) is `docs/contracts/redaction-acceptance.md`.

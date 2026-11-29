@@ -1,0 +1,59 @@
+# Redaction 固定驗收清單（auth header／Bearer）
+
+> 範圍：`crates/agentdock-core/src/redact.rs` 對 `Authorization`、`Cookie` 這類憑證的遮蔽。契約依據是 `docs/contracts/events.md` 的 "Redaction"（`Authorization`／cookie header 不得儲存）。
+> 這份清單是**固定的**：reviewer 的 blocking 只能依本清單判定，清單外的寫法一律列為建議（follow-up），不退回 PR。要擴充清單，需要新開一個 PR 修改本文件並同步新增測試，且 `REDACTION_POLICY_VERSION` 只能變嚴格。
+> 測試：`crates/agentdock-core/tests/redact_acceptance.rs`（每一項一個測試，名稱與編號對應）。假值一律是 `FAKEVAL9`。
+
+Redaction 是盡力而為的 pattern 比對，不是完整的機密偵測；UI 與文件不得宣稱「已移除所有機密」。
+
+## A. 要遮的名稱
+
+不分大小寫，包括 `HTTP_` 前綴與 `-`、`_` 變體（`Proxy-Authorization`、`Proxy_Authorization`、`HTTP_PROXY_AUTHORIZATION`、`Http-Cookie` 都算）。
+
+- `Authorization`、`Proxy-Authorization`、`Cookie`、`Set-Cookie`
+- 獨立出現的 `Bearer <token>`（token 至少 8 個字元，字元集 `[A-Za-z0-9._~+/=-]`）
+
+名稱前面必須是邊界：行首、非單字字元，或字面的跳脫序列 `\n`／`\r`／`\t`。`xAuthorization:` 是另一個名稱，不遮。
+
+測試：`a_names_in_every_case_and_separator_variant_text_and_json_key`、`a_standalone_bearer_token`。
+
+## B. 要遮的寫法
+
+| # | 寫法 | 測試 |
+| --- | --- | --- |
+| 1 | curl `-H "Name: value"`／`--header` | `b01_curl_header_arguments` |
+| 2 | HTTP 原始請求（真的 CRLF），以及字面跳脫的 `\r\n`、`\n`、`\t` 緊接名稱或 `Bearer` | `b02_http_raw_request_real_and_literal_escapes` |
+| 3 | curl `-v` 的 `>`、`<` 行 | `b03_curl_verbose_lines` |
+| 4 | YAML 單行值、TOML `=`、logfmt、`Name=value` | `b04_yaml_toml_logfmt_and_name_equals_value` |
+| 5 | Go 的 `map[Authorization:[…]]` | `b05_go_map_formatting` |
+| 6 | Python tuple 與 JS entries 的文字形式，例如 `[('Authorization', '…')]` | `b06_python_tuple_and_js_entries_text` |
+| 7 | PHP／Ruby 的 `=>` | `b07_php_and_ruby_fat_arrow` |
+| 8 | PowerShell 的 `$env:HTTP_AUTHORIZATION` | `b08_powershell_env` |
+| 9 | JSON key，包括多層跳脫（`\"`、`\\\"`、…），以及值以空白或跳脫引號開頭 | `b09_json_key_text_with_nested_escapes_and_odd_value_starts` |
+| 10 | JSON key 下的值是陣列或物件；Cookie 陣列有多個（含巢狀、跨行）元素時每個元素都要遮 | `b10_arrays_and_objects_under_a_header_key_every_element` |
+| 11 | JSON 樹中的 `{name, value}` 與 `[name, value]`（`redact_json`） | `b11_name_value_object_and_pair_array_in_the_json_tree` |
+
+單行值遮到行尾（或字面跳脫序列之後的行尾）；陣列值遮到對應的 `]`（巢狀 `],[`、`]]` 一併遮，沒有 `]` 就到文字結尾）。key 或 `name` 不分大小寫等於 A 的名稱、且值不是 null／bool／數字時，整個值（字串、陣列、物件）換成 `"[REDACTED:auth_header]"`，key 與 `name` 保留。
+
+## C. 不變式
+
+1. 上述任何寫法，假值都不能出現在輸出中。測試：B 的各項測試，加上 `c_fuzz_header_spellings_never_leak_in_any_context_over_100k_strings`（100,000 筆：隨機前後文＋17 種寫法）。
+2. 任何輸入的輸出長度都不超過 65,536 字元（含截斷標記）。測試：`c_output_never_exceeds_the_limit_for_hostile_long_inputs`，以及 fuzz 測試內的長度斷言。
+3. 任何輸入都滿足 `redact(redact(x)) == redact(x)`，且重 redact 不再回報任何規則。測試：
+   - `c_fuzz_idempotent_and_bounded_over_200k_short_strings`（200,000 筆短字串，片語包含家目錄、Bearer、引號、跳脫、標記、多位元組）
+   - `c_fuzz_json_trees_are_idempotent`（20,000 棵 JSON 樹）
+   - `c_home_path_and_bearer_combinations_are_stable`（家目錄與 Bearer 組合）
+   - `c_concatenated_home_paths_converge_in_few_passes_for_any_length`（家目錄串接 2、3、12、50、400 次）
+4. 收斂不能依賴固定輪數上限：每條規則在單趟內就要冪等（家目錄規則不消耗前後字元），`redact_text` 回傳整條流程的不動點，`MAX_STABILIZE_PASSES`（64）只是限制工作量的保險絲。測試：`c_concatenated_home_paths_converge_in_few_passes_for_any_length` 斷言任何長度的串接都在 3 趟內收斂（`Redactor::redact_text_counting`）。
+
+可用 `REDACT_FUZZ_SEED=<n>` 換種子做額外探索（預設種子固定，CI 結果可重現）。
+
+## D. 清單外（只列為建議，不阻擋 PR）
+
+- N3 值跨行（單行值規則只到行尾）。
+- N4 其他認證寫法：curl `--cookie`／`-b`、`-u`、URL userinfo（`https://user:pass@host`）、XML、Markdown 表格等。
+- N5 known secret 區間收集的效能（`find_overlapping_iter` 在大量重疊命中時可能偏慢）。
+- N6 debug 建置下的效能（時間預算測試在 debug 下較慢）。
+- N7 Windows 家目錄規則沒有左邊界；`Regex` 建構失敗時靜默 `.ok()`（home 規則會被略過，沒有告警）。
+- 非認證名稱的 MCP header（例如 `X-Api-Key`）與環境變數的值：由 P3-4／P3-5 負責不儲存（`events.md` 的 "Never stored"），`redact.rs` 不處理，也不從名稱猜測。
+- 其他機密形狀（JWT、Stripe、`password=` 等）：之後提高 `REDACTION_POLICY_VERSION` 時再加。

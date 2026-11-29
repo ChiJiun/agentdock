@@ -3,13 +3,27 @@
 
 //! AgentDock ACP facade.
 //!
-//! P3-1 only provides byte-level line framing (ADR-0002): agent stdout bytes are split into lines
-//! here, with a per-line cap and lossy UTF-8 decoding, and then handed to the SDK's
-//! `agent_client_protocol::Lines` transport. Process supervision, the mock agent and the
-//! initialize/session facade belong to later packets.
+//! - [`framing`] (P3-1): agent stdout bytes are split into lines with a per-line cap and lossy
+//!   UTF-8 decoding, then handed to the SDK's `agent_client_protocol::Lines` transport.
+//! - [`client`] (P3-4): [`AcpConnection`], the only place in AgentDock that touches the ACP
+//!   SDK. It starts the agent through `agentdock-process` (P3-2) and exposes only AgentDock
+//!   types: `initialize`, `session/new`, `session/prompt` with streamed updates,
+//!   `session/cancel` and permission forwarding.
+//! - [`adapters`] (P3-6): the user-level adapter file (app data directory only), launch methods
+//!   (`executable`, `node_script`), validation and discovery of npm-installed agents.
 
+pub mod adapters;
+pub mod client;
 pub mod framing;
 
+pub use adapters::{
+    load_adapter_file, save_adapter_file, AdapterConfig, AdapterError, AdapterFile, Launch,
+};
+pub use client::{
+    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason, InitializeInfo,
+    PermissionDecision, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
+    EVENT_CHANNEL_CAPACITY,
+};
 pub use framing::{
     framed_lines, line_sink, FrameError, FramingStats, LineFramer, DEFAULT_MAX_LINE_BYTES,
 };
