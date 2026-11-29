@@ -363,7 +363,18 @@ async fn graceful_close_still_reaps_leftover_grandchild() {
     let mut agent = AgentProcess::spawn(&tree_cmd(&["--tree-exit-on-eof"])).unwrap();
     let (stdin, stdout) = agent.take_stdio().unwrap();
     let (child, me) = read_pids(&mut BufReader::new(stdout).lines()).await;
+    // The caller closes stdin itself (the `take_stdio` contract) and the agent may finish
+    // before `shutdown` even starts. Wait for that on purpose so the race that made this
+    // test flaky on Linux CI is always taken: it must still count as a graceful close.
     drop(stdin);
+    assert!(
+        gone_within_5s(me).await,
+        "direct child did not exit on stdin EOF"
+    );
+    assert!(
+        process_alive(child),
+        "grandchild must outlive its parent here"
+    );
     assert_eq!(agent.shutdown(PATIENT).await, ExitKind::ClosedGracefully);
     assert_gone(&[child, me]).await;
 }

@@ -80,9 +80,12 @@ impl Default for ShutdownTimeouts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitKind {
-    /// The agent had already ended on its own before `shutdown` started.
+    /// The agent had already ended on its own: its exit was observed through
+    /// [`AgentProcess::wait`] before `shutdown` started (e.g. a crash a caller's wait task saw).
     Exited { code: Option<i32> },
-    /// The agent exited within `stdin_grace` after stdin was closed.
+    /// The agent exited without being killed, within `stdin_grace` after stdin was closed,
+    /// by `shutdown` or by the caller just before it. An exit that `wait()` had not observed
+    /// before `shutdown` counts here, whatever its exit code.
     ClosedGracefully,
     /// The Job / process group was killed.
     Terminated,
@@ -289,10 +292,12 @@ impl AgentProcess {
     }
 
     async fn shutdown_inner(&mut self, t: ShutdownTimeouts) -> ExitKind {
-        let already = match self.exit_code {
-            Some(code) => Some(code),
-            None => self.try_wait_direct().map(|s| s.code()),
-        };
+        // Only an exit already observed through `wait()` counts as "ended on its own". An exit
+        // first seen here is not probed with `try_wait`: a caller that took stdio closes stdin
+        // itself just before calling `shutdown` (see `take_stdio`), so the agent may finish on
+        // that EOF before this line runs, and classifying it by that race made the result
+        // timing-dependent. Such an exit falls through to the grace wait, which returns at once.
+        let already = self.exit_code;
         drop(self.child.stdin().take());
         // Nobody reads stdout any more; an agent blocked on a full stdout pipe gets EPIPE.
         drop(self.child.stdout().take());
@@ -339,13 +344,6 @@ impl AgentProcess {
             return child.wait().await;
         }
         self.child.wait().await
-    }
-
-    fn try_wait_direct(&mut self) -> Option<ExitStatus> {
-        if let Some(child) = self.direct_child() {
-            return child.try_wait().ok().flatten();
-        }
-        self.child.try_wait().ok().flatten()
     }
 }
 
