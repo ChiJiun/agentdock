@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use agentdock_core::enums::*;
+use agentdock_core::payload::common::{Failure, Interruption};
 use agentdock_core::payload::{SessionStateChangedPayload, TaskStateChangedPayload};
 use agentdock_core::transitions::*;
 use agentdock_core::{ApprovalId, Timestamp};
@@ -77,6 +78,67 @@ fn session_payload(
     }
 }
 
+fn interruption(phase: ResumePhase) -> Interruption {
+    Interruption {
+        reason: InterruptionReason::UserPaused,
+        phase,
+        detail: None,
+        retry_hint: None,
+        auto_resume_armed: false,
+        summary_id: None,
+        open_operation_ids: None,
+    }
+}
+
+fn failure() -> Failure {
+    Failure {
+        code: "test_failure".to_owned(),
+        message: None,
+    }
+}
+
+/// The phase an interruption leaving `from` must record (state-machines.md "Interruption
+/// phase"). Written independently of the code under test.
+fn expected_phase(from: TaskState, facts: &TaskFacts) -> ResumePhase {
+    match from {
+        TaskState::AwaitingApproval => match facts.awaiting.as_ref().map(|(_, rs)| *rs) {
+            Some(ApprovalReturnState::Pr) => ResumePhase::Pr,
+            Some(ApprovalReturnState::Ci) => ResumePhase::Ci,
+            _ => ResumePhase::Running,
+        },
+        TaskState::Preparing => facts.recorded_resume_phase.unwrap_or(ResumePhase::Running),
+        other => phase_of(other).unwrap_or(ResumePhase::Running),
+    }
+}
+
+/// `transitions.json` as raw JSON, so the expected results do not depend on the loader.
+fn raw_table() -> &'static serde_json::Value {
+    static RAW: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    RAW.get_or_init(|| {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/contracts/transitions.json");
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    })
+}
+
+/// Is `(from, to, actor, trigger)` listed by some rule of `graph` in the raw JSON?
+fn raw_listed(graph: &str, from: Option<&str>, to: &str, actor: &str, trigger: &str) -> bool {
+    raw_table()[graph]["transitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| {
+            r["from"].as_str() == from
+                && r["to"] == to
+                && r["actors"].as_array().unwrap().iter().any(|a| a == actor)
+                && r["triggers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t == trigger)
+        })
+}
+
 /// A payload that agrees with the request and satisfies the schema rules for `(from, to)` and facts that satisfy every
 /// condition, so only `(from, to, actor, trigger)` decide the result.
 fn permissive_for(
@@ -122,9 +184,17 @@ fn permissive_for(
     }
     if from == Some(TaskState::AwaitingApproval) {
         payload.approval_id = Some(apr(1));
-        if let Some(rs) = return_state_of(to) {
-            facts.awaiting = Some((apr(1), rs));
+        // Leaving to interrupted/cancelled: the approval was waiting for a return to ci.
+        let rs = return_state_of(to).unwrap_or(ApprovalReturnState::Ci);
+        facts.awaiting = Some((apr(1), rs));
+    }
+    if to == TaskState::Interrupted {
+        if let Some(from) = from {
+            payload.interruption = Some(interruption(expected_phase(from, &facts)));
         }
+    }
+    if to == TaskState::Failed {
+        payload.failure = Some(failure());
     }
     (from.map(|_| payload), facts)
 }
@@ -157,12 +227,13 @@ fn every_task_triple_matches_transitions_json() {
         for &to in TaskState::ALL {
             for &actor in ActorKind::ALL {
                 for &trigger in TaskTrigger::ALL {
-                    let mut listed = table.task.iter().any(|r| {
-                        r.from.as_deref() == from.map(TaskState::as_str)
-                            && r.to == to.as_str()
-                            && r.actors.contains(&actor)
-                            && r.triggers.iter().any(|t| t == trigger.as_str())
-                    });
+                    let mut listed = raw_listed(
+                        "task",
+                        from.map(TaskState::as_str),
+                        to.as_str(),
+                        actor.as_str(),
+                        trigger.as_str(),
+                    );
                     // T44: the condition orchestrator_only_if_auto_resume_armed_and_due pins the
                     // trigger per actor (user: resume_requested, orchestrator: scheduled_resume),
                     // which the table's actor x trigger cross product cannot express.
@@ -209,9 +280,12 @@ fn session_permissive(
     };
     let payload = from.map(|f| SessionStateChangedPayload {
         approval_id: Some(apr(1)),
+        // A reattach names its method in the payload; otherwise the store's record decides.
+        launch_method: (trigger == SessionTrigger::ReattachAttempt).then_some(LaunchMethod::Load),
         ..session_payload(f, to, trigger)
     });
     let facts = SessionFacts {
+        launch_method: Some(LaunchMethod::Load),
         snapshot_for_this_launch: Some(both),
         latest_snapshot: Some(both),
         external_session_id_known: true,
@@ -232,12 +306,13 @@ fn every_session_triple_matches_transitions_json() {
         for &to in SessionState::ALL {
             for &actor in ActorKind::ALL {
                 for &trigger in SessionTrigger::ALL {
-                    let listed = table.session.iter().any(|r| {
-                        r.from.as_deref() == from.map(SessionState::as_str)
-                            && r.to == to.as_str()
-                            && r.actors.contains(&actor)
-                            && r.triggers.iter().any(|t| t == trigger.as_str())
-                    });
+                    let listed = raw_listed(
+                        "session",
+                        from.map(SessionState::as_str),
+                        to.as_str(),
+                        actor.as_str(),
+                        trigger.as_str(),
+                    );
                     let (payload, facts) = session_permissive(*from, to, trigger);
                     let req = SessionTransitionRequest {
                         from: *from,
@@ -245,7 +320,6 @@ fn every_session_triple_matches_transitions_json() {
                         actor,
                         trigger,
                         payload: payload.as_ref(),
-                        launch_method: Some(LaunchMethod::Load),
                     };
                     let got = check_session_transition(table, &req, &facts);
                     assert_eq!(
@@ -267,45 +341,11 @@ fn every_session_triple_matches_transitions_json() {
     );
 }
 
-/// The JSON keys the loader knows. Unknown keys are not rejected (`deny_unknown_fields` would
-/// make every additive contract change fail the build, CONVENTIONS section 7), so this test
-/// flags a new key until somebody decides whether the loader must act on it.
+/// The loader checks the shape of the table itself (see `transitions::tests`); this checks that
+/// the table's terminal states agree with `TaskState::is_terminal`.
 #[test]
-fn transitions_json_shape_is_known() {
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../docs/contracts/transitions.json");
-    let json: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
-    let allowed = [
-        "id",
-        "from",
-        "to",
-        "actors",
-        "triggers",
-        "durability",
-        "conditions",
-        "event",
-    ];
-    for graph in ["task", "session"] {
-        let g = &json[graph];
-        let rules = g["transitions"].as_array().unwrap();
-        for r in rules {
-            for key in r.as_object().unwrap().keys() {
-                assert!(allowed.contains(&key.as_str()), "{graph}: new key {key:?}");
-            }
-        }
-        let creation: Vec<_> = rules.iter().filter(|r| r["from"].is_null()).collect();
-        assert_eq!(creation.len(), 1, "{graph}: exactly one creation rule");
-        assert_eq!(g["initial"], creation[0]["to"], "{graph}: initial");
-        // Terminal states have no outgoing rule.
-        for t in g["terminal"].as_array().unwrap() {
-            assert!(
-                rules.iter().all(|r| r["from"] != *t),
-                "{graph}: terminal {t} has an exit"
-            );
-        }
-    }
-    let task_terminal: BTreeSet<&str> = json["task"]["terminal"]
+fn terminal_states_match_is_terminal() {
+    let task_terminal: BTreeSet<&str> = raw_table()["task"]["terminal"]
         .as_array()
         .unwrap()
         .iter()
@@ -770,6 +810,237 @@ mod transitions_conditions {
         failed("T28", Condition::NoUnreconciledOperations, r);
     }
 
+    fn interruption_phase_err(
+        rule: &str,
+        expected: Option<ResumePhase>,
+        got: Option<ResumePhase>,
+    ) -> TaskResult {
+        Err(TransitionError::InterruptionPhase {
+            rule: rule.to_owned(),
+            expected,
+            got,
+        })
+    }
+
+    #[test]
+    fn wrong_interruption_phase() {
+        // Leaving a phase: the phase being left.
+        let r = run(
+            S::Running,
+            S::Interrupted,
+            A::Orchestrator,
+            T::Interruption,
+            |p, _| {
+                p.interruption = Some(interruption(ResumePhase::Ci));
+            },
+        );
+        assert_eq!(
+            r,
+            interruption_phase_err("T14", Some(ResumePhase::Running), Some(ResumePhase::Ci))
+        );
+        // Missing interruption.
+        let r = run(
+            S::Review,
+            S::Interrupted,
+            A::Orchestrator,
+            T::Interruption,
+            |p, _| {
+                p.interruption = None;
+            },
+        );
+        assert_eq!(
+            r,
+            interruption_phase_err("T30", Some(ResumePhase::Review), None)
+        );
+        // Leaving awaiting_approval: the approval's return_state.
+        let r = run(
+            S::AwaitingApproval,
+            S::Interrupted,
+            A::Recovery,
+            T::Interruption,
+            |p, f| {
+                f.awaiting = Some((apr(1), ApprovalReturnState::Pr));
+                p.interruption = Some(interruption(ResumePhase::Running));
+            },
+        );
+        assert_eq!(
+            r,
+            interruption_phase_err("T20", Some(ResumePhase::Pr), Some(ResumePhase::Running))
+        );
+        // Leaving preparing: the recorded resume_phase, or running when none was recorded.
+        let r = run(
+            S::Preparing,
+            S::Interrupted,
+            A::Recovery,
+            T::Interruption,
+            |p, f| {
+                f.recorded_resume_phase = Some(ResumePhase::Verifying);
+                p.interruption = Some(interruption(ResumePhase::Running));
+            },
+        );
+        assert_eq!(
+            r,
+            interruption_phase_err(
+                "T09",
+                Some(ResumePhase::Verifying),
+                Some(ResumePhase::Running)
+            )
+        );
+        let ok = run(
+            S::Preparing,
+            S::Interrupted,
+            A::Recovery,
+            T::Interruption,
+            |p, f| {
+                f.recorded_resume_phase = None;
+                p.interruption = Some(interruption(ResumePhase::Running));
+            },
+        );
+        assert_eq!(ok.unwrap(), "T09");
+    }
+
+    /// Reviewer-found bypass: after a CI failure the task is back in `running`; interrupting
+    /// there with `phase = ci` and resuming into `ci` would skip verifying and review.
+    #[test]
+    fn ci_failure_bypass_is_closed() {
+        // Step 1: T14 running -> interrupted claiming phase ci is rejected.
+        let r = run(
+            S::Running,
+            S::Interrupted,
+            A::Orchestrator,
+            T::Interruption,
+            |p, _| {
+                p.interruption = Some(interruption(ResumePhase::Ci));
+            },
+        );
+        assert_eq!(
+            r,
+            interruption_phase_err("T14", Some(ResumePhase::Running), Some(ResumePhase::Ci))
+        );
+        // Step 2: an honest interruption records running, so resuming into ci is rejected.
+        let r = run(
+            S::Interrupted,
+            S::Queued,
+            A::User,
+            T::ResumeRequested,
+            |p, f| {
+                p.resume_phase = Some(ResumePhase::Ci);
+                f.current_interruption = Some(InterruptionFacts {
+                    phase: ResumePhase::Running,
+                    auto_resume_armed: false,
+                    not_before: None,
+                });
+            },
+        );
+        failed("T44", Condition::ResumePhaseWithinInterruptedPhase, r);
+        // Step 3: and T08 needs the recorded resume_phase, which cannot be ci.
+        let r = run(
+            S::Preparing,
+            S::Ci,
+            A::Orchestrator,
+            T::ResumePhaseRestored,
+            |_, f| {
+                f.recorded_resume_phase = Some(ResumePhase::Running);
+            },
+        );
+        failed("T08", Condition::ResumePhaseEqualsTo, r);
+    }
+
+    #[test]
+    fn payload_lies_about_launch_method() {
+        // The store recorded a `load` launch; the payload claims `new`.
+        let (mut payload, mut facts) = session_permissive(
+            Some(SessionState::Starting),
+            SessionState::Idle,
+            SessionTrigger::SessionReady,
+        );
+        payload.as_mut().unwrap().launch_method = Some(LaunchMethod::New);
+        facts.launch_method = Some(LaunchMethod::Load);
+        facts.snapshot_for_this_launch = Some(LaunchCapabilities {
+            load_session: false,
+            resume_session: true,
+        });
+        let req = SessionTransitionRequest {
+            from: Some(SessionState::Starting),
+            to: SessionState::Idle,
+            actor: ActorKind::Adapter,
+            trigger: SessionTrigger::SessionReady,
+            payload: payload.as_ref(),
+        };
+        assert_eq!(
+            check_session_transition(try_table().unwrap(), &req, &facts).map(|r| r.id.clone()),
+            Err(TransitionError::PayloadMismatch {
+                field: "launch_method"
+            })
+        );
+        // Without the lie, the load launch is rejected for the missing feature.
+        let r = session_run(
+            SessionState::Starting,
+            SessionState::Idle,
+            SessionTrigger::SessionReady,
+            ActorKind::Adapter,
+            Some(LaunchMethod::Load),
+            |f| {
+                f.snapshot_for_this_launch = Some(LaunchCapabilities {
+                    load_session: false,
+                    resume_session: true,
+                })
+            },
+        );
+        assert!(matches!(
+            r,
+            Err(TransitionError::Condition {
+                condition: Condition::LaunchMethodAdvertised,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn reattach_switches_to_load() {
+        let resume_only = LaunchCapabilities {
+            load_session: false,
+            resume_session: true,
+        };
+        // The session was launched with `resume`; the reattach asks for `load` but the latest
+        // snapshot only advertises resume_session.
+        let r = session_run(
+            SessionState::Disconnected,
+            SessionState::Starting,
+            SessionTrigger::ReattachAttempt,
+            ActorKind::Orchestrator,
+            Some(LaunchMethod::Load),
+            |f| {
+                f.launch_method = Some(LaunchMethod::Resume);
+                f.latest_snapshot = Some(resume_only);
+            },
+        );
+        assert!(matches!(
+            r,
+            Err(TransitionError::Condition {
+                condition: Condition::ReattachCapabilityRequired,
+                ..
+            })
+        ));
+        // After a reattach with `load` the store records `load` for this launch: the new
+        // process must advertise load_session before the session is ready (S02).
+        let r = session_run(
+            SessionState::Starting,
+            SessionState::Idle,
+            SessionTrigger::SessionReady,
+            ActorKind::Adapter,
+            Some(LaunchMethod::Load),
+            |f| f.snapshot_for_this_launch = Some(resume_only),
+        );
+        assert!(matches!(
+            r,
+            Err(TransitionError::Condition {
+                condition: Condition::LaunchMethodAdvertised,
+                ..
+            })
+        ));
+    }
+
     fn session_run(
         from: SessionState,
         to: SessionState,
@@ -778,7 +1049,12 @@ mod transitions_conditions {
         launch_method: Option<LaunchMethod>,
         tweak: impl FnOnce(&mut SessionFacts),
     ) -> Result<String, TransitionError> {
-        let (payload, mut facts) = session_permissive(Some(from), to, trigger);
+        let (mut payload, mut facts) = session_permissive(Some(from), to, trigger);
+        if trigger == SessionTrigger::ReattachAttempt {
+            payload.as_mut().unwrap().launch_method = launch_method;
+        } else {
+            facts.launch_method = launch_method;
+        }
         tweak(&mut facts);
         let req = SessionTransitionRequest {
             from: Some(from),
@@ -786,7 +1062,6 @@ mod transitions_conditions {
             actor,
             trigger,
             payload: payload.as_ref(),
-            launch_method,
         };
         check_session_transition(try_table().unwrap(), &req, &facts).map(|r| r.id.clone())
     }
@@ -985,7 +1260,6 @@ mod transitions_payload {
             actor: ActorKind::Adapter,
             trigger: SessionTrigger::TurnEnded,
             payload: None,
-            launch_method: None,
         };
         assert_eq!(
             check_session_transition(try_table().unwrap(), &req, &SessionFacts::default())
@@ -1057,10 +1331,12 @@ mod transitions_payload {
                 actor: ActorKind::Adapter,
                 trigger,
                 payload: Some(p),
-                launch_method: lm,
             };
-            check_session_transition(try_table().unwrap(), &req, &SessionFacts::default())
-                .map(|r| r.id.clone())
+            let facts = SessionFacts {
+                launch_method: lm,
+                ..SessionFacts::default()
+            };
+            check_session_transition(try_table().unwrap(), &req, &facts).map(|r| r.id.clone())
         };
         assert_eq!(
             check(&session_payload(from, to, trigger), None).unwrap(),
@@ -1157,6 +1433,7 @@ mod transitions_property {
         armed: bool,
         due: bool,
         resolved: bool,
+        phase_ok: bool,
     }
 
     fn step() -> impl Strategy<Value = Step> {
@@ -1170,13 +1447,14 @@ mod transitions_property {
                 any::<bool>(),
                 any::<bool>(),
                 any::<bool>(),
+                any::<bool>(),
             ),
         )
             .prop_map(
                 |(
                     (pick, actor, trigger, resume_phase),
                     (local, ci),
-                    (pushed, merged, unknown_op, armed, due, resolved),
+                    (pushed, merged, unknown_op, armed, due, resolved, phase_ok),
                 )| Step {
                     pick,
                     actor,
@@ -1190,6 +1468,7 @@ mod transitions_property {
                     armed,
                     due,
                     resolved,
+                    phase_ok,
                 },
             )
     }
@@ -1282,6 +1561,21 @@ mod transitions_property {
                 payload.approval_id = Some(apr(1));
             }
 
+            // Interruptions carry a phase that is right half of the time and random otherwise;
+            // the check must reject every wrong one.
+            let expected = expected_phase(self.state, &self.facts);
+            if to == TaskState::Interrupted {
+                let phase = if s.phase_ok {
+                    expected
+                } else {
+                    ResumePhase::ALL[s.resume_phase % ResumePhase::ALL.len()]
+                };
+                payload.interruption = Some(interruption(phase));
+            }
+            if to == TaskState::Failed {
+                payload.failure = Some(failure());
+            }
+
             let req = TaskTransitionRequest {
                 from: Some(self.state),
                 to,
@@ -1296,23 +1590,7 @@ mod transitions_property {
 
             // The transition happened: update facts and progress.
             let from = self.state;
-            let interrupted_phase = match from {
-                TaskState::AwaitingApproval => self
-                    .facts
-                    .awaiting
-                    .as_ref()
-                    .map(|(_, rs)| match rs {
-                        ApprovalReturnState::Running => ResumePhase::Running,
-                        ApprovalReturnState::Pr => ResumePhase::Pr,
-                        ApprovalReturnState::Ci => ResumePhase::Ci,
-                    })
-                    .unwrap_or(ResumePhase::Running),
-                TaskState::Preparing => self
-                    .facts
-                    .recorded_resume_phase
-                    .unwrap_or(ResumePhase::Running),
-                other => phase_of(other).unwrap_or(ResumePhase::Running),
-            };
+            let interrupted_phase = expected_phase(from, &self.facts);
             if to == TaskState::Interrupted {
                 self.facts.current_interruption = Some(InterruptionFacts {
                     phase: interrupted_phase,

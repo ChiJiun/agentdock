@@ -8,7 +8,7 @@
 //! types, so the store builds facts straight from the persisted events.
 
 use crate::payload::common::{CapabilityFeatures, Interruption};
-use crate::{ApprovalId, ApprovalReturnState, ResumePhase, Timestamp};
+use crate::{ApprovalId, ApprovalReturnState, LaunchMethod, ResumePhase, Timestamp};
 
 /// What the guards need from the `Interruption` of the task's current interruption.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,9 @@ pub struct TaskFacts {
 /// Facts about one session.
 #[derive(Debug, Clone, Default)]
 pub struct SessionFacts {
+    /// Launch method of the current launch: `session.created`'s, replaced by each
+    /// `reattach_attempt` (P2-5 computes it). `launch_method_advertised` reads it.
+    pub launch_method: Option<LaunchMethod>,
     /// Features of the process started for this launch; `None` if no snapshot was recorded.
     pub snapshot_for_this_launch: Option<LaunchCapabilities>,
     /// Features of the latest snapshot of the session.

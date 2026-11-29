@@ -103,7 +103,7 @@ impl Condition {
 }
 
 /// The phase a task state stands for, if it is one of the five resumable phases.
-fn phase_of(state: TaskState) -> Option<ResumePhase> {
+pub(crate) fn phase_of(state: TaskState) -> Option<ResumePhase> {
     match state {
         TaskState::Running => Some(ResumePhase::Running),
         TaskState::Verifying => Some(ResumePhase::Verifying),
@@ -304,7 +304,11 @@ pub(crate) fn check_session_condition(
             "an approval of the session is still pending",
         ),
         Condition::LaunchMethodAdvertised => {
-            let method = req.launch_method.ok_or("launch_method is missing")?;
+            // The method of this launch as the store recorded it (a payload may not claim
+            // another one, see `cross_check_session`).
+            let method = facts
+                .launch_method
+                .ok_or("no launch method recorded for this launch")?;
             // A snapshot for this launch is required for every method, `new` included.
             let caps = facts
                 .snapshot_for_this_launch
@@ -313,7 +317,11 @@ pub(crate) fn check_session_condition(
             ensure(advertises(caps, method), "launch method is not advertised")
         }
         Condition::ReattachCapabilityRequired => {
-            let method = req.launch_method.ok_or("launch_method is missing")?;
+            // The reattach names the method it will use in its own payload (schema: required).
+            let method = req
+                .payload
+                .and_then(|p| p.launch_method)
+                .ok_or("payload has no launch_method")?;
             ensure(method != LaunchMethod::New, "reattach needs load or resume")?;
             let caps = facts
                 .latest_snapshot
