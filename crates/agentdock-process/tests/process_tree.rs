@@ -148,6 +148,27 @@ async fn assert_gone(pids: &[u32]) {
     assert!(alive.is_empty(), "still running after 5 s: {alive:?}");
 }
 
+/// Kills only `pid` (one process this test started), not its descendants: `taskkill /F` without
+/// `/T` on Windows (exit code 1), `kill -9` on Unix (killed by a signal, no exit code).
+fn kill_direct_child_only(pid: u32) {
+    #[cfg(windows)]
+    let status = {
+        let root = std::env::var_os("SystemRoot").unwrap();
+        let taskkill = Path::new(&root).join("System32").join("taskkill.exe");
+        std::process::Command::new(taskkill)
+            .args(["/PID", &pid.to_string(), "/F"])
+            .output()
+            .unwrap()
+            .status
+    };
+    #[cfg(unix)]
+    let status = std::process::Command::new("/bin/kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 #[tokio::test]
 async fn rejects_relative_program() {
     let mut cmd = tree_cmd(&[]);
@@ -186,23 +207,7 @@ async fn agent_crash_still_reaps_grandchild() {
     let (stdin, stdout) = agent.take_stdio().unwrap();
     let (child, me) = read_pids(&mut BufReader::new(stdout).lines()).await;
 
-    // Kill only the direct child: no /T on Windows, a single PID on Unix.
-    #[cfg(windows)]
-    let status = {
-        let root = std::env::var_os("SystemRoot").unwrap();
-        let taskkill = Path::new(&root).join("System32").join("taskkill.exe");
-        std::process::Command::new(taskkill)
-            .args(["/PID", &me.to_string(), "/F"])
-            .output()
-            .unwrap()
-            .status
-    };
-    #[cfg(unix)]
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-9", &me.to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    kill_direct_child_only(me);
 
     tokio::time::timeout(Duration::from_secs(5), agent.wait())
         .await
@@ -363,9 +368,74 @@ async fn graceful_close_still_reaps_leftover_grandchild() {
     let mut agent = AgentProcess::spawn(&tree_cmd(&["--tree-exit-on-eof"])).unwrap();
     let (stdin, stdout) = agent.take_stdio().unwrap();
     let (child, me) = read_pids(&mut BufReader::new(stdout).lines()).await;
+    // The caller closes stdin itself (the `take_stdio` contract) and the agent may finish
+    // before `shutdown` even starts. Wait for that on purpose so this test always takes that
+    // path (a timing race on any platform): a clean exit on EOF must still count as graceful.
     drop(stdin);
+    assert!(
+        gone_within_5s(me).await,
+        "direct child did not exit on stdin EOF"
+    );
+    assert!(
+        process_alive(child),
+        "grandchild must outlive its parent here"
+    );
     assert_eq!(agent.shutdown(PATIENT).await, ExitKind::ClosedGracefully);
     assert_gone(&[child, me]).await;
+}
+
+/// Nobody took or closed stdin and the agent ended on its own before `shutdown`: `Exited`.
+#[tokio::test]
+async fn exit_before_shutdown_with_stdin_held_is_exited() {
+    let mut agent = AgentProcess::spawn(&tree_cmd(&["--print-cwd"])).unwrap();
+    let me = agent.pid().unwrap();
+    assert!(gone_within_5s(me).await, "--print-cwd did not exit");
+    assert_eq!(
+        agent.shutdown(FAST).await,
+        ExitKind::Exited { code: Some(0) }
+    );
+}
+
+/// The caller took stdin and still holds it; the direct child is killed from outside and
+/// nobody called `wait()`. It did not close on EOF, so it is `Exited`, not a graceful close.
+#[tokio::test]
+async fn killed_while_caller_holds_stdin_is_exited() {
+    let mut agent = AgentProcess::spawn(&tree_cmd(&["--exit-on-eof"])).unwrap();
+    let (stdin, stdout) = agent.take_stdio().unwrap();
+    let me = agent.pid().unwrap();
+    kill_direct_child_only(me);
+    assert!(gone_within_5s(me).await, "direct child was not killed");
+    let kind = agent.shutdown(FAST).await;
+    #[cfg(windows)]
+    assert_eq!(kind, ExitKind::Exited { code: Some(1) });
+    #[cfg(unix)]
+    assert_eq!(kind, ExitKind::Exited { code: None });
+    drop((stdin, stdout));
+}
+
+/// The caller closes stdin and the agent exits non-zero on that EOF: `Exited` with the code,
+/// whether the exit is seen before `shutdown` starts or during its grace wait.
+#[tokio::test]
+async fn nonzero_exit_on_eof_is_exited() {
+    // Exit seen during the grace wait (most of the time; either order must give the same).
+    let mut agent = AgentProcess::spawn(&tree_cmd(&["--fail-on-eof"])).unwrap();
+    let (stdin, _stdout) = agent.take_stdio().unwrap();
+    drop(stdin);
+    assert_eq!(
+        agent.shutdown(PATIENT).await,
+        ExitKind::Exited { code: Some(3) }
+    );
+
+    // Exit already happened before `shutdown` starts.
+    let mut agent = AgentProcess::spawn(&tree_cmd(&["--fail-on-eof"])).unwrap();
+    let (stdin, _stdout) = agent.take_stdio().unwrap();
+    let me = agent.pid().unwrap();
+    drop(stdin);
+    assert!(gone_within_5s(me).await, "--fail-on-eof did not exit");
+    assert_eq!(
+        agent.shutdown(FAST).await,
+        ExitKind::Exited { code: Some(3) }
+    );
 }
 
 #[tokio::test]
