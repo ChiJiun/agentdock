@@ -6,6 +6,7 @@
 //! - `--stderr-flood`: write 10 MiB to stderr, then print `DONE` on stdout and exit;
 //! - `--print-cwd`: print the current directory and exit;
 //! - `--exit-on-eof`: read stdin to EOF, then exit 0;
+//! - `--fail-on-eof`: read stdin to EOF, then exit 3;
 //! - `--tree-exit-on-eof`: like no arguments, but exit 0 at stdin EOF and leave the grandchild
 //!   running (a launcher such as `npx` that exits while the real agent lives on).
 #![forbid(unsafe_code)]
@@ -56,6 +57,11 @@ fn main() -> std::io::Result<()> {
         Some("--exit-on-eof") => {
             let mut sink = Vec::new();
             std::io::stdin().read_to_end(&mut sink)?;
+        }
+        Some("--fail-on-eof") => {
+            let mut sink = Vec::new();
+            std::io::stdin().read_to_end(&mut sink)?;
+            std::process::exit(3);
         }
         Some(_) => std::process::exit(2),
     }

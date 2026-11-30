@@ -80,9 +80,18 @@ impl Default for ShutdownTimeouts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitKind {
-    /// The agent had already ended on its own before `shutdown` started.
+    /// The agent ended on its own, not as a clean reaction to stdin EOF:
+    /// - its exit was observed through [`AgentProcess::wait`] before `shutdown`; or
+    /// - stdin was still held by `AgentProcess` and the agent had already exited when
+    ///   `shutdown` started; or
+    /// - stdin was no longer held by `AgentProcess` when `shutdown` started (taken with
+    ///   `take_stdio`, or closed by `wait`) and the agent exited, before or during
+    ///   `stdin_grace`, with a non-zero code or by a signal (`code: None`).
     Exited { code: Option<i32> },
-    /// The agent exited within `stdin_grace` after stdin was closed.
+    /// The agent exited without being killed within `stdin_grace` after stdin was closed:
+    /// - `shutdown` closed stdin: any exit code;
+    /// - stdin was no longer held by `AgentProcess` (see above): exit code 0 only, whether the
+    ///   exit happened before `shutdown` started or during the grace wait.
     ClosedGracefully,
     /// The Job / process group was killed.
     Terminated,
@@ -289,9 +298,18 @@ impl AgentProcess {
     }
 
     async fn shutdown_inner(&mut self, t: ShutdownTimeouts) -> ExitKind {
+        // stdin is no longer held here when the caller took it (`take_stdio`, which closes it
+        // just before `shutdown`) or an earlier `wait()` closed it. An exit not yet observed by
+        // `wait()` may then be the agent's normal reaction to that EOF, and whether it happens
+        // before or after this line is a race. Such an exit is classified by its code in both
+        // places (here and in the grace wait), so the race does not change the result.
+        let stdin_closed_before = self.child.stdin().is_none();
         let already = match self.exit_code {
             Some(code) => Some(code),
-            None => self.try_wait_direct().map(|s| s.code()),
+            None => self
+                .try_wait_direct()
+                .map(|s| s.code())
+                .filter(|&code| !(stdin_closed_before && code == Some(0))),
         };
         drop(self.child.stdin().take());
         // Nobody reads stdout any more; an agent blocked on a full stdout pipe gets EPIPE.
@@ -305,9 +323,14 @@ impl AgentProcess {
 
         match tokio::time::timeout(t.stdin_grace, self.wait_direct()).await {
             Ok(Ok(status)) => {
-                self.exit_code = Some(status.code());
+                let code = status.code();
+                self.exit_code = Some(code);
                 self.kill_tree();
-                ExitKind::ClosedGracefully
+                if stdin_closed_before && code != Some(0) {
+                    ExitKind::Exited { code }
+                } else {
+                    ExitKind::ClosedGracefully
+                }
             }
             _ => {
                 self.kill_tree();
