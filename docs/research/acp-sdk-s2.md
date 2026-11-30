@@ -31,6 +31,7 @@ Wrapper stack in `crates/agentdock-process/src/lib.rs` (`build_command`):
 | Drop without shutdown | `drop_without_shutdown_reaps_tree` | pass | pass | pass |
 | **AgentDock itself killed** | `host_killed_reaps_tree` (supervisor host killed with `Child::kill()` = TerminateProcess) | pass | pass | Windows-only (known Unix gap below) |
 | Orderly shutdown (stdin close, grace, kill) | `graceful_close_when_agent_exits_on_stdin_eof`, `shutdown_kills_grandchild` | pass | pass | pass |
+| `ExitKind` classification (added in PR #97, see below) | `exit_before_shutdown_with_stdin_held_is_exited`, `killed_while_caller_holds_stdin_is_exited`, `nonzero_exit_on_eof_is_exited`, `graceful_close_still_reaps_leftover_grandchild` | pass | see PR #97 CI | see PR #97 CI |
 | stderr drained continuously | `stderr_flood_does_not_stall` (10 MiB to stderr, `DONE` within 10 s, tail <= 64 KiB) | pass | pass | pass |
 | cwd with spaces and CJK | `cwd_with_space_and_cjk` (`agent dock 測試-…`) | pass | pass | pass |
 | `.cmd` argument escaping (BatBadBut) | not tested: `.cmd` / `.bat` / `.ps1` are rejected (`rejects_cmd_shim_case_insensitive`); P3-6 resolves npm shims to `node.exe <script>` | reject: pass | pass | n/a |
@@ -41,7 +42,20 @@ Mutation checks run locally on Windows (reverted afterwards):
 - Removing `KillOnDrop` from the wrapper stack makes `host_killed_reaps_tree` fail (spawn-tree and its grandchild still running after 5 s), confirming the packet's warning about `KILL_ON_JOB_CLOSE`.
 - Removing the `start_kill()` after a graceful exit (and in `Drop`) makes `graceful_close_still_reaps_leftover_grandchild` fail.
 
-Totals: Windows 11 local and `rust-windows` CI 11/11 `process_tree` tests passed; `rust-linux` CI 9/9 (the two Windows-only tests are not compiled there). Unit tests: 17 on Windows (16 on Linux, `allowlist_is_case_insensitive_on_windows` is Windows-only). CI ran the tests in parallel (default test threads), local runs used `--test-threads=1` and were repeated three more times without failure. After every local run `tasklist` showed no `agentdock-test-*` process left.
+Totals: Windows 11 local and `rust-windows` CI 11/11 `process_tree` tests passed; `rust-linux` CI 9/9 (the two Windows-only tests are not compiled there). After PR #97 there are 14 `process_tree` tests (12 on Linux). Unit tests: 17 on Windows (16 on Linux, `allowlist_is_case_insensitive_on_windows` is Windows-only). CI ran the tests in parallel (default test threads), local runs used `--test-threads=1` and were repeated three more times without failure. After every local run `tasklist` showed no `agentdock-test-*` process left.
+
+## `ExitKind` classification (PR #97)
+
+The first version decided "ended on its own" with a `try_wait` at the start of `shutdown`. A caller that took stdio drops stdin just before `shutdown` (the `take_stdio` contract), so an agent that exits cleanly on that EOF was `Exited { code: Some(0) }` when it won the race and `ClosedGracefully` otherwise; `rust-linux` on main failed on it (run 46252272663), and it reproduces on Windows when the test waits for the exit first.
+
+By the user's decision (it departs from the packet's original rule, which did not look at the exit code):
+
+- An exit observed through `wait()` before `shutdown`: `Exited { code }`.
+- stdin still held by `AgentProcess`: an exit found by the `try_wait` is `Exited { code }`; an exit during `stdin_grace` is `ClosedGracefully`, any code (as before).
+- stdin already closed before `shutdown` (taken and dropped by the caller, or closed by `wait()`): the same rule before and during the grace wait, so timing does not matter. Code 0 is `ClosedGracefully`; a non-zero code or a signal (`code: None`) is `Exited { code }`.
+- The whole Job / group is still killed in every case.
+
+`agentdock-acp`'s `supervise` keeps a `wait()` running, so at that layer a clean close can still be reported as `Exited { code: Some(0) }` when the `wait()` branch fires first; that is a follow-up for P3-4 / P3-5, not covered here.
 
 ## Observations about `process-wrap` 10.0.1
 

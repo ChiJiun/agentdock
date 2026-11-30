@@ -62,8 +62,8 @@ impl Default for ShutdownTimeouts { /* 1500 ms, 3000 ms */ }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExitKind {
-    Exited { code: Option<i32> },     // agent ended on its own
-    ClosedGracefully,                 // exited after stdin close within grace
+    Exited { code: Option<i32> },     // agent ended on its own (see the rule in step 6)
+    ClosedGracefully,                 // exited after stdin close within grace (see step 6)
     Terminated,                       // job/group was killed
 }
 
@@ -127,6 +127,9 @@ Windows environment names are case-insensitive: under `cfg(windows)`, `child_env
 6. `shutdown`:
    1. `take` and drop stdin (if `take_stdio` already took it, the caller must drop it first; document this).
    2. `tokio::time::timeout(stdin_grace, child.wait())`: exited → `ClosedGracefully`, but **still** call `start_kill()` once to collect leftover grandchildren (Windows `JobObjectChild::start_kill` terminates the whole Job; Unix kills the group; both work when the direct child already exited).
+      - **Classification rule (amended in PR #97 by the user's decision; the original text did not look at the exit code).** An exit already observed through `wait()` before `shutdown` is `Exited { code }`. Otherwise it depends on whether stdin was still held by `AgentProcess` when `shutdown` started:
+        - Still held (`shutdown` closes it): a `try_wait` before closing stdin that finds the agent already exited gives `Exited { code }`; an exit during `stdin_grace` gives `ClosedGracefully`, any code.
+        - Already closed (taken with `take_stdio` and dropped by the caller, or closed by `wait()`): the agent may exit on that EOF before or after `shutdown` starts, so both places use the same rule: exit code 0 → `ClosedGracefully`; non-zero or killed by a signal (`code: None`) → `Exited { code }`. This keeps the result independent of that timing.
    3. Timeout → `start_kill()` (Windows: TerminateJobObject; Unix: SIGKILL to the group. Sending SIGTERM first would need `nix`; alpha kills directly and documents it) → `timeout(term_grace, wait())` → `Terminated`.
    4. An `AtomicBool` makes a second call return the first result immediately.
 7. `agentdock-test-spawn-tree`: without arguments, starts itself with `--child` via `std::env::current_exe()` (`std::process::Command`, null stdio), prints `CHILD_PID=<pid>` and `SELF_PID=<pid>` to stdout, flushes, sleeps 600 s. With `--child`, only sleeps 600 s. Extra modes: `--stderr-flood` (write 10 MiB to stderr, then print `DONE` on stdout), `--print-cwd`, `--exit-on-eof` (read stdin to EOF, then exit 0).
