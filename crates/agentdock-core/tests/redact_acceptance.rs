@@ -414,40 +414,101 @@ const JUNK: &[&str] = &[
     "😀",
 ];
 
-const HEADER_TEMPLATES: &[&str] = &[
-    "Authorization: Basic FAKEVAL9",
-    "Authorization: Bearer FAKEVAL9",
-    "cookie: sid=FAKEVAL9",
-    "Set-Cookie: sid=FAKEVAL9; Path=/",
-    "Proxy-Authorization: Basic FAKEVAL9",
-    "HTTP_AUTHORIZATION=Basic FAKEVAL9",
-    "$env:HTTP_COOKIE='sid=FAKEVAL9'",
-    "\"Authorization\":\"Basic FAKEVAL9\"",
-    "\\\"Authorization\\\":\\\"Basic FAKEVAL9\\\"",
-    "{'Cookie': 'sid=FAKEVAL9'}",
-    "('Authorization', 'Basic FAKEVAL9')",
-    "'Authorization' => 'Basic FAKEVAL9'",
-    "map[Authorization:[Basic FAKEVAL9]]",
-    "\"Cookie\": [[\"sid\",\"FAKEVAL9\"],[\"b\",\"FAKEVAL9\"]]",
-    "\"Authorization\": \" Basic FAKEVAL9\"",
-    "Bearer FAKEVAL9",
-    "authorization=\"Basic FAKEVAL9\"",
+/// `{V}` is replaced by a value from the matching value list; every value list entry carries the
+/// fake secret. Bare forms take any value, quoted forms take values without quotes or backslashes.
+const BARE_FORMS: &[&str] = &[
+    "Authorization: {V}",
+    "cookie: {V}",
+    "Set-Cookie: {V}; Path=/",
+    "Proxy-Authorization: {V}",
+    "HTTP_AUTHORIZATION={V}",
+    "HTTP_COOKIE={V}",
+    "$env:HTTP_COOKIE={V}",
+    "cookie={V}",
+    "> Authorization: {V}",
+    "x\\r\\nAuthorization: {V}",
 ];
+const QUOTED_FORMS: &[&str] = &[
+    "\"Authorization\":\"{V}\"",
+    "{\\\"Cookie\\\":\\\"{V}\\\"}",
+    "{'Cookie': '{V}'}",
+    "('Authorization', '{V}')",
+    "curl -H \"Authorization: {V}\" https://x.test",
+    "curl -H 'Cookie: {V}' https://x.test",
+    "\"Authorization\": \" {V}\"",
+    "'Authorization' => '{V}'",
+];
+const BEARER_FORMS: &[&str] = &[
+    "Bearer {V}",
+    "bearer\t{V}",
+    "x\\nBearer {V}",
+    "\"Bearer {V}\"",
+];
+const ARRAY_FORMS: &[&str] = &[
+    "\"Cookie\": [{V}]",
+    "Cookie: [{V}]",
+    "{'set-cookie': [{V}]}",
+    "map[Cookie:[{V}]]",
+    "\"Set-Cookie\":[ {V} ]",
+    "Cookie: [\n{V}\n]",
+];
+
+const BARE_VALUES: &[&str] = &[
+    "FAKEVAL9",
+    "Basic FAKEVAL9",
+    "s3cr3t-value-123; csrf=FAKEVAL9",
+    "s3cr3t-value-123 FAKEVAL9",
+    "s3cr3t-value-123FAKEVAL9",
+    "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY----- FAKEVAL9",
+    "-----BEGIN PRIVATE KEY-----FAKEVAL9",
+    "a]b FAKEVAL9",
+    "[x] FAKEVAL9",
+    "[[a],[b]] FAKEVAL9",
+    "[REDACTED:known_secret] FAKEVAL9",
+    "[REDACTED:private_key]FAKEVAL9",
+];
+const QUOTED_VALUES: &[&str] = &[
+    "FAKEVAL9",
+    "Basic FAKEVAL9",
+    "s3cr3t-value-123 FAKEVAL9",
+    "s3cr3t-value-123FAKEVAL9",
+    "a]b FAKEVAL9",
+    " FAKEVAL9",
+    "[x] FAKEVAL9",
+];
+const TOKEN_VALUES: &[&str] = &[
+    "FAKEVAL9",
+    "s3cr3t-value-123FAKEVAL9",
+    "my-Bearer FAKEVAL9",
+    "x/Bearer FAKEVAL9",
+    "a.b-bearer  FAKEVAL9",
+    "x/Bearer y/Bearer FAKEVAL9",
+];
+const ARRAY_CONTENTS: &[&str] = &[
+    "\"a]b\", \"FAKEVAL9\"",
+    "{\"a\":[\"x\"]}, {\"v\":\"FAKEVAL9\"}",
+    "[\"sid\",\"FAKEVAL9\"],[\"c\",\"FAKEVAL9\"]",
+    "[[\"a\"],[\"b\",[\"FAKEVAL9\"]]]",
+    "\"s3cr3t-value-123\", \"FAKEVAL9\"",
+    "'a]b', 'FAKEVAL9'",
+    "\\\"a]b\\\", \\\"FAKEVAL9\\\"",
+    "\"x\" , [\"FAKEVAL9\"]",
+    "\"a\\\"]b\", \"FAKEVAL9\"",
+];
+
+fn header_case(rng: &mut Rng) -> String {
+    let (forms, values) = match rng.next() % 4 {
+        0 => (BARE_FORMS, BARE_VALUES),
+        1 => (QUOTED_FORMS, QUOTED_VALUES),
+        2 => (BEARER_FORMS, TOKEN_VALUES),
+        _ => (ARRAY_FORMS, ARRAY_CONTENTS),
+    };
+    rng.pick(forms).replace("{V}", rng.pick(values))
+}
 
 fn junk(rng: &mut Rng, max_parts: u64) -> String {
     let n = rng.next() % (max_parts + 1);
     (0..n).map(|_| rng.pick(JUNK)).collect()
-}
-
-/// Junk without a second `Bearer` keyword: a `Bearer` token that itself contains the word
-/// `Bearer` (`bearer x/Bearer FAKE`) is one token for the rule, which is out of the checklist.
-fn junk_without_bearer(rng: &mut Rng, max_parts: u64) -> String {
-    loop {
-        let j = junk(rng, max_parts);
-        if !j.to_ascii_lowercase().contains("bearer") {
-            return j;
-        }
-    }
 }
 
 #[test]
@@ -469,10 +530,17 @@ fn c_fuzz_header_spellings_never_leak_in_any_context_over_100k_strings() {
     let r = red();
     let mut rng = Rng::seeded(0xD1B5_4A32_D192_ED03);
     for i in 0..100_000u32 {
-        // Junk before, one known header spelling carrying the fake value, junk after.
-        // A header name glued to a preceding word character (`xAuthorization`) is a different
-        // name, so such a prefix gets a space.
-        let mut before = junk_without_bearer(&mut rng, 4);
+        // Junk before, one header spelling whose value varies (and always carries the fake
+        // secret), junk after. A header name glued to a preceding word character (`xAuthorization`)
+        // is a different name, so such a prefix gets a space.
+        // (No private key BEGIN in the junk before: it would pair with the END inside the form's
+        // value and swallow the form's own header name, which is the private key rule working.)
+        let mut before = loop {
+            let j = junk(&mut rng, 4);
+            if !j.contains("BEGIN") {
+                break j;
+            }
+        };
         if before
             .chars()
             .last()
@@ -480,17 +548,14 @@ fn c_fuzz_header_spellings_never_leak_in_any_context_over_100k_strings() {
         {
             before.push(' ');
         }
-        let input = format!(
-            "{before}{}{}",
-            rng.pick(HEADER_TEMPLATES),
-            junk(&mut rng, 4)
-        );
+        let input = format!("{before}{}{}", header_case(&mut rng), junk(&mut rng, 4));
         let out = r.redact_text(&input);
         assert!(
             !out.value.contains(FAKE),
             "case {i} leaked\n  input:  {input:?}\n  output: {:?}",
             out.value
         );
+        assert!(out.value.chars().count() <= MAX_TEXT_CHARS);
         assert_eq!(
             r.redact_text(&out.value).value,
             out.value,
@@ -513,4 +578,108 @@ fn c_fuzz_json_trees_are_idempotent() {
         let twice = r.redact_json(&once.value);
         assert_eq!(twice.value, once.value, "case {i}: {v}");
     }
+}
+
+// ---- Regression tests for review round 4 (each input is a reproduction from the review) ----
+
+#[test]
+fn r4_b1_known_secret_or_private_key_at_value_start_does_not_hide_the_rest() {
+    assert_all_clean(&[
+        "Cookie: s3cr3t-value-123; csrf=FAKEVAL9",
+        "Authorization: s3cr3t-value-123 FAKEVAL9",
+        "curl -H \"Authorization: s3cr3t-value-123 FAKEVAL9\" https://x.test",
+        r#"{"Authorization":"s3cr3t-value-123 FAKEVAL9"}"#,
+        "Bearer s3cr3t-value-123FAKEVAL9",
+        "Authorization: -----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY----- FAKEVAL9",
+        "Cookie: -----BEGIN PRIVATE KEY-----FAKEVAL9",
+        // markers typed by the input itself are not special
+        "Cookie: [REDACTED:known_secret] FAKEVAL9",
+        "Authorization: [REDACTED:private_key] FAKEVAL9",
+    ]);
+}
+
+#[test]
+fn r4_b2_bearer_token_containing_bearer_does_not_hide_the_next_token() {
+    assert_all_clean(&[
+        "bearer x/Bearer FAKEVAL9",
+        "Bearer my-Bearer FAKEVAL9",
+        "Bearer a/Bearer b-bearer FAKEVAL9",
+        "bearer\tabcdefgh/c/Users/alice/Bearer FAKEVAL9HTTP_COOKIEC:\\Users\\alice",
+    ]);
+    // Ordinary words after `bearer` are still left alone (the 8-character minimum).
+    assert_eq!(
+        red().redact_text("the bearer of bad news").value,
+        "the bearer of bad news"
+    );
+}
+
+#[test]
+fn r4_b3_arrays_are_redacted_through_the_matching_bracket() {
+    assert_all_clean(&[
+        r#""Cookie": ["a]b", "FAKEVAL9"]"#,
+        r#""Cookie": [{"a":["x"]}, {"v":"FAKEVAL9"}]"#,
+        "Cookie: [x] FAKEVAL9",
+        "Cookie: [[a],[b]] FAKEVAL9",
+        r#"Cookie: [\"a]b\", \"FAKEVAL9\"]"#,
+        "Cookie: [\n  [\"a\"],\n  [\"b\", \"FAKEVAL9\"]\n] FAKEVAL9",
+        "Cookie: [unterminated FAKEVAL9",
+    ]);
+    // `]]` does not eat the next line, and a line break ends the text a `]` extends over.
+    let out = red().redact_text("map[Cookie:[a]]\nnext log line FAKEVAL9");
+    assert_eq!(
+        out.value,
+        "map[Cookie:[REDACTED:auth_header]\nnext log line FAKEVAL9"
+    );
+}
+
+#[test]
+fn r4_b4_known_secret_that_is_part_of_a_marker_converges() {
+    for secret in [
+        "REDACTED",
+        "known_secret",
+        "auth_header",
+        "REDACTED:",
+        "[REDACTED",
+        "truncated",
+        "chars]",
+    ] {
+        let r = Redactor::new(&[secret.to_string()], &[]);
+        let input = format!("x {secret} y Cookie: z {secret} [REDACTED:known_secret]");
+        let (out, passes) = r.redact_text_counting(&input);
+        assert!(passes <= 3, "{secret}: {passes} passes");
+        assert!(out.value.chars().count() < 200, "{secret}: {}", out.value);
+        assert_eq!(r.redact_text(&out.value).value, out.value, "{secret}");
+        assert!(r.redact_text(&out.value).applied.is_empty(), "{secret}");
+    }
+    let r = Redactor::new(&["REDACTED".into()], &[]);
+    assert_eq!(
+        r.redact_text("x REDACTED y").value,
+        "x [REDACTED:known_secret] y"
+    );
+}
+
+#[test]
+fn r4_rerunning_redact_json_and_home_tilde_report_no_rules() {
+    let v = json!({
+        "headers": [{"name": "Authorization", "value": "Basic FAKEVAL9"}, ["Cookie", "sid=FAKEVAL9"]],
+        "Cookie": ["a", "b"],
+        "deep": nested(140),
+    });
+    let once = red().redact_json(&v);
+    let twice = red().redact_json(&once.value);
+    assert_eq!(twice.value, once.value);
+    assert!(twice.applied.is_empty(), "{:?}", twice.applied);
+
+    let tilde = Redactor::new(&[], &["~".into()]);
+    let out = tilde.redact_text("a ~ b ~/x");
+    assert_eq!(out.value, "a ~ b ~/x");
+    assert!(out.applied.is_empty());
+}
+
+fn nested(levels: usize) -> serde_json::Value {
+    let mut v = json!("leaf");
+    for _ in 0..levels {
+        v = serde_json::Value::Array(vec![v]);
+    }
+    v
 }

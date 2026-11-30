@@ -86,8 +86,8 @@ struct Patterns {
     private_key: Regex,
     /// Header name is kept (`hdr`), the rest of the line is redacted (single-line values).
     auth_header: Regex,
-    /// Same header names, value is an array (`[` through its closing `]`, may span lines and nest).
-    auth_header_array: Regex,
+    /// Header name followed by `[`: the array itself is scanned by `replace_header_arrays`.
+    auth_header_array_start: Regex,
     /// `Bearer <token>`; the word is kept (`hdr`).
     bearer: Regex,
     github_token: Regex,
@@ -124,13 +124,12 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
         r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
     ),
     auth_header: compile(&format!(r"(?im){PRE}{HDR}{VALUE_START}[^\r\n]*")),
-    // After the first `]` the array continues if another bracket follows (`],[`, `]]`), so nested
-    // arrays are consumed whole; otherwise that `]` ends it. No `]` at all: to end of text.
-    auth_header_array: compile(&format!(
-        r"(?im){PRE}{HDR}\[(?:[^\]]|\][ \t\r\n]*(?:,[ \t\r\n]*)?[\[\]])*(?:\]|\z)"
-    )),
+    auth_header_array_start: compile(&format!(r"(?im){PRE}{HDR}\[")),
+    // Token characters include the two placeholders (known secret, private key) so that a token
+    // made of, or containing, a secret that was already replaced is still one token. A token that
+    // contains a placeholder is redacted whatever its length.
     bearer: compile(&format!(
-        r"(?i){PRE}(?P<hdr>Bearer[ \t]+)[A-Za-z0-9._~+/=-]{{8,}}"
+        r"(?i){PRE}(?P<hdr>Bearer[ \t]+)(?:{TOKEN}{{8,}}|{TOKEN}*[\x{{E000}}\x{{E001}}]{TOKEN}*)"
     )),
     github_token: compile(r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"),
     // `sk-ant-...` is covered by the `sk-` alternative because `-` is in its character class.
@@ -139,7 +138,29 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     ),
 });
 
+/// `Bearer` token characters, plus the placeholders below. At least 8 characters are required so
+/// that ordinary words (`bearer of bad news`) are not redacted.
+const TOKEN: &str = r"[A-Za-z0-9._~+/=\x{E000}\x{E001}-]";
+
 const HEADER_REPLACEMENT: &str = "${pre}${hdr}[REDACTED:auth_header]";
+
+/// Private-use placeholders for the markers that begin with `[`. A header value that starts with
+/// `[` is an array to the header rules, so a known secret or private key that was already replaced
+/// by `[REDACTED:...]` would hide the rest of the value. The placeholders are ordinary value and
+/// token characters while the rules run and become the real markers at the end of the pass.
+const PH_KNOWN: char = '\u{E000}';
+const PH_KEY: char = '\u{E001}';
+const KNOWN_MARKER: &str = "[REDACTED:known_secret]";
+const KEY_MARKER: &str = "[REDACTED:private_key]";
+
+/// Markers (and the truncation marker) that this module writes. Known secrets are never matched
+/// inside them, otherwise a secret that is a substring of a marker (`REDACTED`) would be replaced
+/// again on every pass.
+static MARKERS: LazyLock<Regex> = LazyLock::new(|| {
+    compile(
+        r"\[REDACTED:(?:api_key|github_token|auth_header|private_key|known_secret|home_path|truncated)\]|…\[truncated [0-9]+ chars\]",
+    )
+});
 
 /// Scrubs secrets, home directories and over-long text from externally sourced text.
 ///
@@ -233,8 +254,22 @@ impl Redactor {
 
     /// All rules except the length bound, one pass.
     fn apply_rules(&self, input: &str, applied: &mut BTreeSet<RedactionRule>) -> String {
-        let mut text = input.to_owned();
         let p = &*PATTERNS;
+        // The placeholders are reserved: a hostile input must not smuggle them in.
+        let mut text: String = if input.contains([PH_KNOWN, PH_KEY]) {
+            input
+                .chars()
+                .map(|c| {
+                    if c == PH_KNOWN || c == PH_KEY {
+                        '\u{FFFD}'
+                    } else {
+                        c
+                    }
+                })
+                .collect()
+        } else {
+            input.to_owned()
+        };
 
         // Known secrets first, on the original text, so no other rule's marker can split one and
         // leave its tail visible.
@@ -248,17 +283,11 @@ impl Redactor {
         apply(
             &p.private_key,
             &mut text,
-            "[REDACTED:private_key]",
+            &PH_KEY.to_string(),
             RedactionRule::PrivateKey,
             applied,
         );
-        apply(
-            &p.auth_header_array,
-            &mut text,
-            HEADER_REPLACEMENT,
-            RedactionRule::AuthHeader,
-            applied,
-        );
+        replace_header_arrays(&mut text, applied);
         apply(
             &p.auth_header,
             &mut text,
@@ -266,13 +295,7 @@ impl Redactor {
             RedactionRule::AuthHeader,
             applied,
         );
-        apply(
-            &p.bearer,
-            &mut text,
-            HEADER_REPLACEMENT,
-            RedactionRule::AuthHeader,
-            applied,
-        );
+        replace_bearer(&mut text, applied);
         apply(
             &p.github_token,
             &mut text,
@@ -287,6 +310,11 @@ impl Redactor {
             RedactionRule::ApiKey,
             applied,
         );
+        if text.contains([PH_KNOWN, PH_KEY]) {
+            text = text
+                .replace(PH_KNOWN, KNOWN_MARKER)
+                .replace(PH_KEY, KEY_MARKER);
+        }
         text
     }
 
@@ -306,7 +334,10 @@ impl Redactor {
     ) -> serde_json::Value {
         use serde_json::Value;
         if depth > MAX_JSON_DEPTH {
-            applied.insert(RedactionRule::Truncated);
+            // A marker that an earlier run left here is kept without reporting the rule again.
+            if value.as_str() != Some(TRUNCATED_MARKER) {
+                applied.insert(RedactionRule::Truncated);
+            }
             return Value::String(TRUNCATED_MARKER.to_owned());
         }
         match value {
@@ -328,8 +359,7 @@ impl Redactor {
                         .enumerate()
                         .map(|(i, v)| {
                             if pair_header && i == 1 && !is_scalar(v) {
-                                applied.insert(RedactionRule::AuthHeader);
-                                return Value::String(HEADER_MARKER.to_owned());
+                                return header_marker_value(v, applied);
                             }
                             self.walk(v, depth + 1, applied)
                         })
@@ -349,8 +379,7 @@ impl Redactor {
                             if (header_key || header_value) && !is_scalar(v) {
                                 // The key (or the sibling `name`) says the whole value (string,
                                 // array or object) is a credential.
-                                applied.insert(RedactionRule::AuthHeader);
-                                return (k.clone(), Value::String(HEADER_MARKER.to_owned()));
+                                return (k.clone(), header_marker_value(v, applied));
                             }
                             (k.clone(), self.walk(v, depth + 1, applied))
                         })
@@ -362,25 +391,32 @@ impl Redactor {
     }
 
     fn apply_known(&self, text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
-        const MARKER: &str = "[REDACTED:known_secret]";
-        let Some(ac) = &self.known_ac else {
-            // Fail closed: plain substring replacement if the automaton was not built.
-            for secret in &self.known_secrets {
-                if text.contains(secret.as_str()) {
-                    *text = text.replace(secret.as_str(), MARKER);
-                    applied.insert(RedactionRule::KnownSecret);
-                }
-            }
-            return;
+        let mut spans: Vec<(usize, usize)> = match &self.known_ac {
+            // Overlapping matches (secrets that share a prefix or suffix, or a secret that overlaps
+            // itself); they are merged below so that no tail of any of them stays visible.
+            Some(ac) => ac
+                .find_overlapping_iter(text.as_str())
+                .map(|m| (m.start(), m.end()))
+                .collect(),
+            // Fail closed if the automaton could not be built: plain substring search.
+            None => naive_spans(text, &self.known_secrets),
         };
-        // Overlapping matches (secrets that share a prefix or suffix, or a secret that overlaps
-        // itself) are merged into one span so that no tail of any of them stays visible.
-        let mut spans: Vec<(usize, usize)> = ac
-            .find_overlapping_iter(text.as_str())
-            .map(|m| (m.start(), m.end()))
-            .collect();
         if spans.is_empty() {
             return;
+        }
+        // Matches that touch one of this module's own markers are skipped (see `MARKERS`).
+        let markers: Vec<(usize, usize)> = MARKERS
+            .find_iter(text.as_str())
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        if !markers.is_empty() {
+            spans.retain(|&(s, e)| {
+                let i = markers.partition_point(|&(_, me)| me <= s);
+                markers.get(i).is_none_or(|&(ms, _)| ms >= e)
+            });
+            if spans.is_empty() {
+                return;
+            }
         }
         spans.sort_unstable();
         let mut out = String::with_capacity(text.len());
@@ -398,12 +434,192 @@ impl Redactor {
                 }
             }
             out.push_str(text.get(pos..start).unwrap_or_default());
-            out.push_str(MARKER);
+            out.push(PH_KNOWN);
             pos = end;
         }
         out.push_str(text.get(pos..).unwrap_or_default());
         *text = out;
         applied.insert(RedactionRule::KnownSecret);
+    }
+}
+
+fn naive_spans(text: &str, secrets: &[String]) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
+    for secret in secrets {
+        let mut from = 0;
+        while let Some(i) = text.get(from..).and_then(|t| t.find(secret.as_str())) {
+            let start = from + i;
+            spans.push((start, start + secret.len()));
+            from = start
+                + text
+                    .get(start..)
+                    .and_then(|t| t.chars().next())
+                    .map_or(1, char::len_utf8);
+        }
+    }
+    spans
+}
+
+fn header_marker_value(
+    old: &serde_json::Value,
+    applied: &mut BTreeSet<RedactionRule>,
+) -> serde_json::Value {
+    // Running over an earlier result: the value is already the marker, nothing new fired.
+    if old.as_str() != Some(HEADER_MARKER) {
+        applied.insert(RedactionRule::AuthHeader);
+    }
+    serde_json::Value::String(HEADER_MARKER.to_owned())
+}
+
+/// Header names followed by a `[`: the value is the array through its matching `]` plus whatever
+/// follows on that line. The array is found by a linear bracket scan, not a regex.
+fn replace_header_arrays(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
+    let re = &PATTERNS.auth_header_array_start;
+    let mut out = String::new();
+    let mut last = 0;
+    let mut pos = 0;
+    let mut changed = false;
+    while pos <= text.len() {
+        let Some(caps) = re.captures_at(text.as_str(), pos) else {
+            break;
+        };
+        let (Some(whole), Some(pre), Some(hdr)) = (caps.get(0), caps.name("pre"), caps.name("hdr"))
+        else {
+            break;
+        };
+        let end = array_end(text, whole.end().saturating_sub(1));
+        if end <= whole.end() || pre.start() < last {
+            break;
+        }
+        out.push_str(text.get(last..pre.start()).unwrap_or_default());
+        out.push_str(pre.as_str());
+        out.push_str(hdr.as_str());
+        out.push_str(HEADER_MARKER);
+        last = end;
+        pos = end;
+        changed = true;
+    }
+    if changed {
+        out.push_str(text.get(last..).unwrap_or_default());
+        if out != *text {
+            *text = out;
+            applied.insert(RedactionRule::AuthHeader);
+        }
+    }
+}
+
+/// End (exclusive) of the value of a header whose array opens at `open` (`text[open] == '['`):
+/// the matching `]`, then the rest of that line, and if that rest opens another `[` that is still
+/// open at the line break, on through its `]` and the rest of that line. No closing `]`: the end of
+/// text. Quotes hide brackets; quote state resets at a line break. The text may be JSON that was
+/// escaped one or more times (`[\"a]b\"]`), where every quote is preceded by backslashes, so the
+/// scan runs twice, once honoring backslash escapes (a quote preceded by an odd number of
+/// backslashes is not a quote) and once ignoring them, and the larger end wins: more is redacted,
+/// never less.
+fn array_end(text: &str, open: usize) -> usize {
+    bracket_scan(text, open, true).max(bracket_scan(text, open, false))
+}
+
+fn bracket_scan(text: &str, open: usize, honor_escapes: bool) -> usize {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut backslashes = 0usize;
+    // Once the array has closed, the rest of the line is not parsed as strings any more: a stray
+    // quote there must not hide a `[` that opens the next header's array.
+    let mut closed = false;
+    for (i, &c) in bytes.iter().enumerate().skip(open) {
+        let escaped = honor_escapes && backslashes % 2 == 1;
+        if c == b'\n' || c == b'\r' {
+            quote = None;
+            if depth == 0 {
+                return i;
+            }
+        } else if closed && (c == b'"' || c == b'\'') {
+            // see `closed`
+        } else if let Some(q) = quote {
+            if c == q && !escaped {
+                quote = None;
+            }
+        } else if (c == b'"' || c == b'\'') && !escaped {
+            quote = Some(c);
+        } else if c == b'[' {
+            depth += 1;
+        } else if c == b']' {
+            depth = depth.saturating_sub(1);
+            closed |= depth == 0;
+        }
+        backslashes = if c == b'\\' { backslashes + 1 } else { 0 };
+    }
+    bytes.len()
+}
+
+/// `Bearer <token>` with the word kept. A token that ends in `<boundary>bearer` followed by a
+/// space and another token is really two credentials (`Bearer x/Bearer SECRET`); the redaction
+/// continues through the following token(s).
+fn replace_bearer(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
+    let re = &PATTERNS.bearer;
+    let is_token = |c: char| {
+        c.is_ascii_alphanumeric() || "._~+/=-".contains(c) || c == PH_KNOWN || c == PH_KEY
+    };
+    let mut out = String::new();
+    let mut last = 0;
+    let mut pos = 0;
+    let mut changed = false;
+    while pos <= text.len() {
+        let Some(caps) = re.captures_at(text.as_str(), pos) else {
+            break;
+        };
+        let (Some(whole), Some(pre), Some(hdr)) = (caps.get(0), caps.name("pre"), caps.name("hdr"))
+        else {
+            break;
+        };
+        let mut end = whole.end();
+        let mut token_start = hdr.end();
+        loop {
+            let ends_with_bearer = end >= token_start + 6
+                && text
+                    .get(end - 6..end)
+                    .is_some_and(|w| w.eq_ignore_ascii_case("bearer"))
+                && text
+                    .get(..end - 6)
+                    .and_then(|t| t.chars().next_back())
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '_'));
+            if !ends_with_bearer {
+                break;
+            }
+            let rest = text.get(end..).unwrap_or_default();
+            let spaces = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+            let token_len: usize = rest
+                .get(spaces..)
+                .unwrap_or_default()
+                .chars()
+                .take_while(|&c| is_token(c))
+                .map(char::len_utf8)
+                .sum();
+            if spaces == 0 || token_len == 0 {
+                break;
+            }
+            token_start = end + spaces;
+            end = token_start + token_len;
+        }
+        if end <= hdr.end() || pre.start() < last {
+            break;
+        }
+        out.push_str(text.get(last..pre.start()).unwrap_or_default());
+        out.push_str(pre.as_str());
+        out.push_str(hdr.as_str());
+        out.push_str(HEADER_MARKER);
+        last = end;
+        pos = end;
+        changed = true;
+    }
+    if changed {
+        out.push_str(text.get(last..).unwrap_or_default());
+        if out != *text {
+            *text = out;
+            applied.insert(RedactionRule::AuthHeader);
+        }
     }
 }
 
@@ -459,8 +675,11 @@ fn replace_home(re: &Regex, text: &mut String, applied: &mut BTreeSet<RedactionR
     }
     if changed {
         out.push_str(text.get(last..).unwrap_or_default());
-        *text = out;
-        applied.insert(RedactionRule::HomePath);
+        if out != *text {
+            // (A home directory configured as `~` is replaced by the same text: no change.)
+            *text = out;
+            applied.insert(RedactionRule::HomePath);
+        }
     }
 }
 
