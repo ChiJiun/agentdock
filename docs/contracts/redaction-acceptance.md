@@ -27,17 +27,17 @@ Redaction 是盡力而為的 pattern 比對，不是完整的機密偵測；UI �
 | 4 | YAML 單行值、TOML `=`、logfmt、`Name=value` | `b04_yaml_toml_logfmt_and_name_equals_value` |
 | 5 | Go 的 `map[Authorization:[…]]` | `b05_go_map_formatting` |
 | 6 | Python tuple 與 JS entries 的文字形式，例如 `[('Authorization', '…')]` | `b06_python_tuple_and_js_entries_text` |
-| 7 | PHP／Ruby 的 `=>` | `b07_php_and_ruby_fat_arrow` |
+| 7 | PHP／Ruby 的 `=>`，值可以是字串或陣列（含跨行：`'Cookie' => [` 換行 `'…',` 換行 `]`） | `b07_php_and_ruby_fat_arrow`、`r6_b3_fat_arrow_with_array_values_including_multiline` |
 | 8 | PowerShell 的 `$env:HTTP_AUTHORIZATION` | `b08_powershell_env` |
 | 9 | JSON key，包括多層跳脫（`\"`、`\\\"`、…），以及值以空白或跳脫引號開頭 | `b09_json_key_text_with_nested_escapes_and_odd_value_starts` |
-| 10 | JSON key 下的值是陣列或物件；Cookie 陣列有多個（含巢狀、跨行）元素時每個元素都要遮 | `b10_arrays_and_objects_under_a_header_key_every_element` |
+| 10 | JSON key 下的值是陣列或物件；Cookie 陣列有多個（含巢狀、跨行）元素時每個元素都要遮；同一行有兩個 header、第二個是元素含 `]` 的跨行陣列也要遮 | `b10_arrays_and_objects_under_a_header_key_every_element`、`r6_b1_second_header_array_on_the_same_line_keeps_tracking_its_strings` |
 | 11 | JSON 樹中的 `{name, value}` 與 `[name, value]`（`redact_json`） | `b11_name_value_object_and_pair_array_in_the_json_tree` |
 
-單行值遮到行尾。值以 `[` 開頭時，用線性掃描器數 `[`／`]` 的深度（引號內不算，引號前的反斜線奇數個才是跳脫；同時以「忽略跳脫」再掃一次，取較遠的結尾，所以多層跳脫的 JSON 文字也成立），遮到配對的 `]`，再遮到該行行尾；行尾仍有未配對的 `[` 時繼續遮到它的 `]` 與其行尾；沒有 `]` 就到文字結尾。known secret 與 private key 先換成不以 `[` 開頭的暫存字元，最後才換回 `[REDACTED:...]`，所以值以它們開頭時，其餘部分照樣被遮。key 或 `name` 不分大小寫等於 A 的名稱、且值不是 null／bool／數字時，整個值（字串、陣列、物件）換成 `"[REDACTED:auth_header]"`，key 與 `name` 保留。
+單行值遮到行尾；值以反斜線加 `[` 開頭（`Cookie: \[x …`）是單行值，不是陣列（`r6_b2_value_starting_with_backslash_and_bracket_is_redacted`）。值以 `[` 開頭時，用線性掃描器數 `[`／`]` 的深度（引號內不算，引號前的反斜線奇數個才是跳脫；同時以「忽略跳脫」再掃一次，取較遠的結尾，所以多層跳脫的 JSON 文字也成立），遮到配對的 `]`，再遮到該行行尾；行尾仍有未配對的 `[` 時繼續遮到它的 `]` 與其行尾；沒有 `]` 就到文字結尾。known secret 與 private key 先換成不以 `[` 開頭的暫存字元，最後才換回 `[REDACTED:...]`，所以值以它們開頭時，其餘部分照樣被遮。key 或 `name` 不分大小寫等於 A 的名稱、且值不是 null／bool／數字時，整個值（字串、陣列、物件）換成 `"[REDACTED:auth_header]"`，key 與 `name` 保留。
 
 ## C. 不變式
 
-1. 上述任何寫法，假值都不能出現在輸出中。測試：B 的各項測試、`r4_b1_*`／`r4_b2_*`／`r4_b3_*`（第 4 輪 review 的重現輸入），加上 `c_fuzz_header_spellings_never_leak_in_any_context_over_100k_strings`（100,000 筆：隨機前後文＋約 30 種寫法＋值的變化：以 known secret 或 private key 開頭、含 `]`、以 `[` 開頭、token 內含 `Bearer`、多層巢狀陣列）。
+1. 上述任何寫法，假值都不能出現在輸出中。測試：B 的各項測試、`r4_b1_*`／`r4_b2_*`／`r4_b3_*`（第 4 輪 review 的重現輸入），加上 `c_fuzz_header_spellings_never_leak_in_any_context_over_100k_strings`（fuzz 的前綴雜訊刻意排除含 `BEGIN` 的片段：它會和寫法裡的 `END` 配成一個 private key 區塊，吃掉那個寫法自己的 header 名稱，這是 private key 規則本身的行為，不是漏遮；100,000 筆：隨機前後文＋約 30 種寫法＋值的變化：以 known secret 或 private key 開頭、含 `]`、以 `[` 開頭、token 內含 `Bearer`、多層巢狀陣列）。
 2. 任何輸入的輸出長度都不超過 65,536 字元（含截斷標記）。測試：`c_output_never_exceeds_the_limit_for_hostile_long_inputs`，以及 fuzz 測試內的長度斷言。
 3. 任何輸入都滿足 `redact(redact(x)) == redact(x)`，且重 redact 不再回報任何規則。測試：
    - `c_fuzz_idempotent_and_bounded_over_200k_short_strings`（200,000 筆短字串，片語包含家目錄、Bearer、引號、跳脫、標記、多位元組）

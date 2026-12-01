@@ -427,6 +427,12 @@ const BARE_FORMS: &[&str] = &[
     "cookie={V}",
     "> Authorization: {V}",
     "x\\r\\nAuthorization: {V}",
+    // value starting with a backslash and `[` (round 6, B-2)
+    "Cookie: \\[x {V}",
+    "authorization=\\[{V}",
+    "Cookie: \\\\[{V}",
+    // PHP/Ruby fat arrow with a bare value (round 6, B-3)
+    "Cookie => {V}",
 ];
 const QUOTED_FORMS: &[&str] = &[
     "\"Authorization\":\"{V}\"",
@@ -451,6 +457,13 @@ const ARRAY_FORMS: &[&str] = &[
     "map[Cookie:[{V}]]",
     "\"Set-Cookie\":[ {V} ]",
     "Cookie: [\n{V}\n]",
+    // PHP/Ruby fat arrow with an array, also over several lines (round 6, B-3)
+    "'Cookie' => [{V}]",
+    "'Cookie' => [\n {V},\n]",
+    "\"Set-Cookie\" => [\n  {V}\n]",
+    // two headers on one line, the second one a multi-line array (round 6, B-1)
+    "{\"Cookie\": [\"a\"], \"Set-Cookie\": [\n  {V}\n]}",
+    "Cookie: [a] Set-Cookie: [\n{V}\n]",
 ];
 
 const BARE_VALUES: &[&str] = &[
@@ -674,6 +687,41 @@ fn r4_rerunning_redact_json_and_home_tilde_report_no_rules() {
     let out = tilde.redact_text("a ~ b ~/x");
     assert_eq!(out.value, "a ~ b ~/x");
     assert!(out.applied.is_empty());
+}
+
+// ---- Regression tests for review round 6 (inputs from the review) ----
+
+#[test]
+fn r6_b1_second_header_array_on_the_same_line_keeps_tracking_its_strings() {
+    assert_all_clean(&[
+        "{\"Cookie\": [\"a\"], \"Set-Cookie\": [\n  \"x]y\",\n  \"FAKEVAL9\"\n]}",
+        "{\"Cookie\": [\"a\"], \"Set-Cookie\": [\n  \"x]y\",\n  [\"z]\", \"FAKEVAL9\"]\n]}",
+        "Cookie: [a] Set-Cookie: [\n'p]q',\n'FAKEVAL9'\n]",
+        // three headers on one line
+        "Cookie: [a] Cookie: [b] Set-Cookie: [\n\"]\", FAKEVAL9\n]",
+    ]);
+}
+
+#[test]
+fn r6_b2_value_starting_with_backslash_and_bracket_is_redacted() {
+    assert_all_clean(&[
+        r"Cookie: \[x FAKEVAL9",
+        r"authorization=\[FAKEVAL9",
+        r"Cookie: \\[FAKEVAL9",
+        r#"{"Cookie": "\[FAKEVAL9"}"#,
+    ]);
+}
+
+#[test]
+fn r6_b3_fat_arrow_with_array_values_including_multiline() {
+    assert_all_clean(&[
+        "'Cookie' => [\n 'FAKEVAL9',\n]",
+        "\"Set-Cookie\" => [\n  \"a]b\",\n  \"FAKEVAL9\"\n]",
+        "$h = ['Cookie' => ['FAKEVAL9'], 'Accept' => 'x'];",
+        "{ 'Authorization' => [ 'Basic FAKEVAL9' ] }",
+        "Cookie => FAKEVAL9",
+        "Cookie=>FAKEVAL9",
+    ]);
 }
 
 fn nested(levels: usize) -> serde_json::Value {

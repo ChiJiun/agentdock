@@ -110,14 +110,15 @@ const PRE: &str = r"(?P<pre>^|[^A-Za-z0-9_]|\\[nrt])";
 /// Names: `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie` and the CGI forms
 /// `HTTP_AUTHORIZATION`, `HTTP_PROXY_AUTHORIZATION`, `HTTP_COOKIE` (case-insensitive).
 /// Separators: `name: v`, `name=v`, and with a quoted name (plain or escaped any number of times,
-/// `\"`, `\\\"`) `"name": v`, `'name': v`, `('name', v)`. An opening quote of the value belongs to
-/// `hdr`.
-const HDR: &str = r#"(?P<hdr>(?:http_)?(?:(?:proxy[-_])?authorization|(?:set[-_])?cookie)(?:(?:\\*["'])[ \t]*[:=,]|[ \t]*[:=])[ \t]*(?:\\*["'])?)"#;
+/// `\"`, `\\\"`) `"name": v`, `'name': v`, `('name', v)`, `'name' => v` (PHP, Ruby; also unquoted
+/// `name => v`). An opening quote of the value belongs to `hdr`.
+const HDR: &str = r#"(?P<hdr>(?:http_)?(?:(?:proxy[-_])?authorization|(?:set[-_])?cookie)(?:(?:\\*["'])[ \t]*(?:=>|[:=,])|[ \t]*(?:=>|[:=]))[ \t]*(?:\\*["'])?)"#;
 
 /// First characters a single-line value may start with: not `[` (arrays have their own rule), and
 /// after optional spaces (a quoted value may start with a space) either a plain character, a run
-/// of backslashes before a non-quote character, or an (escaped) quote before a non-`[` character.
-const VALUE_START: &str = r#"[ \t]*(?:[^\r\n\[ \t\\"']|\\+[^\r\n\[\\"']|\\*["'][^\r\n\[])"#;
+/// of backslashes before any non-quote character (so `\[x` is a value, not an array), or an
+/// (escaped) quote before a non-`[` character.
+const VALUE_START: &str = r#"[ \t]*(?:[^\r\n\[ \t\\"']|\\+[^\r\n\\"']|\\*["'][^\r\n\[])"#;
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     private_key: compile(
@@ -544,6 +545,12 @@ fn bracket_scan(text: &str, open: usize, honor_escapes: bool) -> usize {
         } else if (c == b'"' || c == b'\'') && !escaped {
             quote = Some(c);
         } else if c == b'[' {
+            if depth == 0 {
+                // A new array opens after the first one closed (a second header on the same
+                // line): track its strings again, so a `]` inside one of its elements is hidden.
+                closed = false;
+                quote = None;
+            }
             depth += 1;
         } else if c == b']' {
             depth = depth.saturating_sub(1);
