@@ -113,6 +113,7 @@ version = "0.1.0"
 dependencies = [
  "agentdock-core",
  "agentdock-store",
+ "proptest",
  "rusqlite",
  "serde",
  "serde_json",

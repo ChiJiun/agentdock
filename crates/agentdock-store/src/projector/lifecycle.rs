@@ -4,8 +4,8 @@
 //! The reference is `docs/contracts/validate_fixtures.py` (`class Replay`); each rule names the
 //! handler it mirrors and keeps its message, so a mutation is rejected with the same text. Every
 //! read goes through the append transaction. Not here: the recovery bracket and the recovery
-//! allow-list (P2-6), the "waiting session" archive rules that need attention (P8-1), and task
-//! deletion.
+//! allow-list (`recovery_rules`, P2-6), the "waiting session" archive rules outside the bracket
+//! that need attention (P8-1), and task deletion.
 
 use agentdock_core::payload::common::{AcknowledgementMethod, CapabilitySnapshot};
 use agentdock_core::payload::operation::{
@@ -21,7 +21,7 @@ use agentdock_core::{
 };
 use rusqlite::{OptionalExtension, Transaction};
 
-use super::{name, wire, Reject};
+use super::{name, recovery_rules, wire, Reject};
 
 type R<T> = std::result::Result<T, Reject>;
 
@@ -640,15 +640,28 @@ fn session_unarchived(
         UnarchivedBy::User => ensure(actor(ev) == ActorKind::User, || {
             "unarchived by 'user' must have a user actor".into()
         }),
-        // Which of the two depends on the recovery bracket (P2-6).
-        UnarchivedBy::System => ensure(
-            matches!(actor(ev), ActorKind::Orchestrator | ActorKind::Recovery),
-            || {
+        UnarchivedBy::System => {
+            let recovering = recovery_rules::bracket(tx)?.is_some();
+            let writer = if recovering {
+                ActorKind::Recovery
+            } else {
+                ActorKind::Orchestrator
+            };
+            ensure(actor(ev) == writer, || {
                 "a system unarchive is written by the orchestrator, or by the recovery actor \
                  while recovery is in progress"
                     .into()
-            },
-        ),
+            })?;
+            // Outside the bracket "waiting" needs derived attention (P8-1).
+            ensure(
+                !recovering || recovery_rules::waiting(tx, ev_task(ev)?)?.contains(ev_session(ev)?),
+                || {
+                    "a system unarchive happens only when the archived session is waiting for \
+                     the user"
+                        .into()
+                },
+            )
+        }
     }
 }
 

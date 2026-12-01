@@ -9,6 +9,8 @@
 //!   [`StreamItem::Lagged`] and pages from [`Store::events_after`].
 //! * [`ContractProjector`] (P2-5): the default projector; checks transitions and keeps the
 //!   projection tables, read back through [`Store::task`], [`Store::tasks`], [`Store::sessions_of`].
+//! * [`Store::recover`] (P2-6): startup crash recovery inside `system.recovery_started` …
+//!   `system.recovery_completed`; the projector enforces the recovery bracket.
 //!
 //! The lock is not reliable on network drives (SMB/NFS); such database paths are unsupported.
 //! Every method blocks (SQLite I/O, `busy_timeout`): call it from a dedicated thread or
@@ -23,6 +25,7 @@ mod migrate;
 mod open;
 mod projector;
 mod read;
+mod recovery;
 #[cfg(any(test, feature = "fixture-replay"))]
 mod replay;
 mod subscribe;
@@ -37,6 +40,7 @@ use rusqlite::Connection;
 pub use append::{NewEvent, Tx};
 pub use error::{Error, Result};
 pub use projector::{ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionRow, TaskRow};
+pub use recovery::RecoveryReport;
 pub use subscribe::{StreamItem, Subscription, SUBSCRIBER_BUFFER};
 
 /// Where the database lives and which authority this host writes for.
@@ -87,6 +91,10 @@ pub static MIGRATIONS: &[Migration] = &[Migration {
 }];
 
 /// Fields drop in declaration order: the connection is closed before the file lock is released.
+///
+/// After [`Store::open`] the caller (the P3-7 app bootstrap) must run [`Store::recover`] before
+/// processing any command; the projector's recovery bracket rejects non-recovery events while a
+/// recovery is in progress as a second line of defence.
 pub struct Store {
     inner: Mutex<Inner>,
     hub: subscribe::Hub,
