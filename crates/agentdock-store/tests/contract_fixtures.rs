@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use agentdock_core::transitions::try_table;
 use agentdock_core::{EventBody, EventId, Timestamp};
@@ -68,6 +68,182 @@ fn every_transition_in_table_is_exercised_by_some_fixture() {
     assert_eq!((task_table.len(), session_table.len()), (47, 25));
     assert_eq!(task_seen, task_table);
     assert_eq!(session_seen, session_table);
+}
+
+/// `{"x": ..}` -> wire name.
+fn wire<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_value(v)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+type Rows = Vec<(String, String, bool)>;
+
+/// What the projections must hold after a fixture, derived from its events without the store:
+/// per task its branch, interruption, awaiting approval, and its approvals (id, state, consumed),
+/// operations (id, state) and checks (id, state) in event order.
+#[derive(Default, Debug, PartialEq)]
+struct TaskView {
+    branch: Option<String>,
+    interruption: Option<serde_json::Value>,
+    awaiting: Option<(String, String)>,
+    approvals: Rows,
+    operations: Rows,
+    checks: Rows,
+}
+
+fn derive(events: &[agentdock_core::EventEnvelope]) -> BTreeMap<String, TaskView> {
+    use agentdock_core::payload::operation::ReconcileFinding;
+    use agentdock_core::{InterruptionReason, TaskState};
+    let mut tasks: BTreeMap<String, TaskView> = BTreeMap::new();
+    let set = |rows: &mut Rows, id: &str, state: String| {
+        rows.iter_mut().find(|r| r.0 == id).unwrap().1 = state;
+    };
+    for env in events {
+        let Some(tid) = env.task_id.as_ref().map(|t| t.as_str().to_owned()) else {
+            continue;
+        };
+        let t = tasks.entry(tid).or_default();
+        match env.body().unwrap() {
+            EventBody::TaskCreated(p) => t.branch = p.branch,
+            EventBody::TaskStateChanged(p) => {
+                if p.from == TaskState::Interrupted {
+                    t.interruption = None;
+                }
+                if p.to == TaskState::Interrupted {
+                    t.interruption = Some(serde_json::to_value(&p.interruption).unwrap());
+                }
+                if p.from == TaskState::AwaitingApproval {
+                    t.awaiting = None;
+                }
+                if p.to == TaskState::AwaitingApproval {
+                    t.awaiting = Some((
+                        p.approval_id.unwrap().as_str().to_owned(),
+                        p.return_state.unwrap().as_str().to_owned(),
+                    ));
+                }
+            }
+            EventBody::TaskPolicyUpdated(p) => {
+                // Disabling the matching flag disarms a pending auto-resume.
+                if let Some(i) = t.interruption.as_mut() {
+                    let on = match i["reason"].as_str() {
+                        Some(r) if r == wire(&InterruptionReason::QuotaExhausted) => {
+                            p.auto_resume_policy.on_quota_reset
+                        }
+                        Some(r) if r == wire(&InterruptionReason::RateLimited) => {
+                            p.auto_resume_policy.on_rate_limit
+                        }
+                        _ => false,
+                    };
+                    if !on {
+                        i["auto_resume_armed"] = false.into();
+                    }
+                }
+            }
+            EventBody::ApprovalRequested(p) => {
+                t.approvals
+                    .push((p.approval_id.as_str().to_owned(), "pending".into(), false))
+            }
+            EventBody::ApprovalResolved(p) => {
+                set(&mut t.approvals, p.approval_id.as_str(), wire(&p.state))
+            }
+            EventBody::OperationRecorded(p) => {
+                t.operations
+                    .push((p.operation_id.as_str().to_owned(), "recorded".into(), false))
+            }
+            EventBody::OperationStarted(p) => {
+                set(&mut t.operations, p.operation_id.as_str(), "started".into());
+                let a = t
+                    .approvals
+                    .iter_mut()
+                    .find(|r| r.0 == p.approval_id.as_str());
+                a.unwrap().2 = true;
+            }
+            EventBody::OperationSucceeded(p) => set(
+                &mut t.operations,
+                p.operation_id.as_str(),
+                "succeeded".into(),
+            ),
+            EventBody::OperationFailed(p) => {
+                set(&mut t.operations, p.operation_id.as_str(), "failed".into())
+            }
+            EventBody::OperationOutcomeUnknown(p) => set(
+                &mut t.operations,
+                p.operation_id.as_str(),
+                "outcome_unknown".into(),
+            ),
+            EventBody::OperationAbandoned(p) => set(
+                &mut t.operations,
+                p.operation_id.as_str(),
+                "abandoned".into(),
+            ),
+            EventBody::OperationReconciled(p) => {
+                let state = match p.finding {
+                    ReconcileFinding::Applied => "reconciled_applied",
+                    ReconcileFinding::NotApplied => "reconciled_not_applied",
+                    ReconcileFinding::Undeterminable => "reconciled_undeterminable",
+                };
+                set(&mut t.operations, p.operation_id.as_str(), state.into())
+            }
+            EventBody::CheckStarted(p) => {
+                t.checks
+                    .push((p.check_id.as_str().to_owned(), "running".into(), false))
+            }
+            EventBody::CheckFinished(p) => set(&mut t.checks, p.check_id.as_str(), wire(&p.state)),
+            _ => {}
+        }
+    }
+    tasks
+}
+
+/// expected.json only lists final states; the other projection columns and the approval /
+/// operation / check rows are compared with an independent pass over the same events.
+#[test]
+fn fixture_projections_match_an_independent_derivation() {
+    for fx in common::load_fixtures() {
+        let name = &fx.name;
+        let dir = common::temp_dir();
+        let store = Store::open(common::opts(&dir)).unwrap();
+        for env in fx.events.clone() {
+            store.replay_fixture_event(env).unwrap();
+        }
+        let mut got = BTreeMap::new();
+        for task in store.tasks().unwrap() {
+            let view = TaskView {
+                branch: task.branch.clone(),
+                interruption: task
+                    .interruption
+                    .as_ref()
+                    .map(|i| serde_json::to_value(i).unwrap()),
+                awaiting: task
+                    .awaiting
+                    .as_ref()
+                    .map(|(a, r)| (a.as_str().to_owned(), r.as_str().to_owned())),
+                approvals: store
+                    .approvals_of(&task.id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|a| (a.id.as_str().to_owned(), wire(&a.state), a.consumed))
+                    .collect(),
+                operations: store
+                    .operations_of(&task.id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|o| (o.id.as_str().to_owned(), wire(&o.state), false))
+                    .collect(),
+                checks: store
+                    .checks_of(&task.id)
+                    .unwrap()
+                    .into_iter()
+                    .map(|c| (c.id.as_str().to_owned(), wire(&c.state), false))
+                    .collect(),
+            };
+            got.insert(task.id.as_str().to_owned(), view);
+        }
+        assert_eq!(got, derive(&fx.events), "{name}");
+    }
 }
 
 fn rejected(r: agentdock_store::Result<()>) -> String {

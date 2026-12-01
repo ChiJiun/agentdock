@@ -36,7 +36,7 @@ use rusqlite::Connection;
 
 pub use append::{NewEvent, Tx};
 pub use error::{Error, Result};
-pub use projector::{ContractProjector, SessionRow, TaskRow};
+pub use projector::{ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionRow, TaskRow};
 pub use subscribe::{StreamItem, Subscription, SUBSCRIBER_BUFFER};
 
 /// Where the database lives and which authority this host writes for.
@@ -105,8 +105,7 @@ struct Inner {
 impl Store {
     /// Opens with [`ContractProjector`]; fails closed if `transitions.json` cannot be loaded.
     pub fn open(opts: OpenOptions) -> Result<Store> {
-        let projector =
-            ContractProjector::new().map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        let projector = ContractProjector::new().map_err(Error::TransitionTable)?;
         Store::open_with(opts, Box::new(projector), MIGRATIONS)
     }
 

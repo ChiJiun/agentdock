@@ -7,17 +7,23 @@
 //! whole transaction back. No state is cached in memory: concurrent writers see each other's
 //! committed projections because every read goes through `tx`.
 //!
-//! Not here yet: the approval / operation / check lifecycle and actor rules (P2-5b), the recovery
-//! bracket (P2-6) and task deletion (no packet yet). `projects` has no event and stays empty.
+//! Before each projection update `lifecycle` applies the approval / operation / check lifecycle,
+//! actor and archive rules (P2-5b). Not here yet: the recovery bracket (P2-6), the "waiting for the
+//! user" rules that need derived attention (P8-1) and task deletion (no packet yet). `projects` has
+//! no event and stays empty.
 
 mod apply;
 mod facts;
+mod lifecycle;
 
 use agentdock_core::payload::common::Interruption;
+use agentdock_core::payload::operation::OperationTarget;
 use agentdock_core::transitions::{try_table, TransitionTable};
 use agentdock_core::{
-    AdapterId, ApprovalId, ApprovalReturnState, EventBody, EventEnvelope, ProjectId, SessionId,
-    SessionRole, SessionState, TaskId, TaskState,
+    AdapterId, ApprovalId, ApprovalReturnState, ApprovalScope, ApprovalSource, ApprovalState,
+    CheckId, CheckOrigin, CheckState, EventBody, EventEnvelope, OperationId, OperationKind,
+    OperationState, PolicyClass, ProjectId, SessionId, SessionRole, SessionState, Sha256Hex,
+    TaskId, TaskState, Timestamp,
 };
 use rusqlite::types::Type;
 use serde::de::DeserializeOwned;
@@ -33,7 +39,7 @@ pub struct ContractProjector {
 impl ContractProjector {
     /// Fails closed: without a loadable `transitions.json` the store must not start.
     pub fn new() -> std::result::Result<Self, String> {
-        let table = try_table().map_err(|e| format!("transition table: {e}"))?;
+        let table = try_table().map_err(|e| e.to_string())?;
         Ok(ContractProjector { table })
     }
 }
@@ -97,6 +103,46 @@ pub struct SessionRow {
     pub last_seq: u64,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ApprovalRow {
+    pub id: ApprovalId,
+    pub task_id: TaskId,
+    pub session_id: Option<SessionId>,
+    pub source: ApprovalSource,
+    pub operation_kind: String,
+    pub classified_kind: Option<PolicyClass>,
+    pub fingerprint: Sha256Hex,
+    pub state: ApprovalState,
+    pub scope: ApprovalScope,
+    pub return_state: Option<ApprovalReturnState>,
+    pub expires_at: Option<Timestamp>,
+    /// An operation started with this grant (checkpoint-and-replay.md Rule 4).
+    pub consumed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationRow {
+    pub id: OperationId,
+    pub task_id: TaskId,
+    pub kind: OperationKind,
+    pub idempotency_key: Sha256Hex,
+    pub state: OperationState,
+    pub approval_id: ApprovalId,
+    pub target: OperationTarget,
+    pub supersedes: Option<OperationId>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckRow {
+    pub id: CheckId,
+    pub task_id: TaskId,
+    pub name: String,
+    pub origin: CheckOrigin,
+    pub state: CheckState,
+    pub exit_code: Option<i64>,
+    pub started_seq: u64,
+}
+
 /// A column that does not decode (written by a newer build or edited by hand).
 fn bad<E: std::error::Error + Send + Sync + 'static>(col: usize, e: E) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(col, Type::Text, Box::new(e))
@@ -147,6 +193,55 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
     })
 }
 
+fn enum_col<T: DeserializeOwned>(row: &rusqlite::Row<'_>, col: usize) -> rusqlite::Result<T> {
+    wire(&row.get::<_, String>(col)?).map_err(|e| bad(col, e))
+}
+
+const APPROVAL_COLUMNS: &str = "approval_id, task_id, session_id, source, operation_kind, \
+     classified_kind, operation_fingerprint, state, scope, return_state, expires_at, consumed";
+
+fn approval_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRow> {
+    Ok(ApprovalRow {
+        id: ApprovalId::parse(&row.get::<_, String>(0)?).map_err(|e| bad(0, e))?,
+        task_id: TaskId::parse(&row.get::<_, String>(1)?).map_err(|e| bad(1, e))?,
+        session_id: opt(2, row.get(2)?, |s| Ok(SessionId::parse(s)?))?,
+        source: enum_col(row, 3)?,
+        operation_kind: row.get(4)?,
+        classified_kind: opt(5, row.get(5)?, |s| Ok(wire::<PolicyClass>(s)?))?,
+        fingerprint: Sha256Hex::parse(&row.get::<_, String>(6)?).map_err(|e| bad(6, e))?,
+        state: enum_col(row, 7)?,
+        scope: enum_col(row, 8)?,
+        return_state: opt(9, row.get(9)?, |s| Ok(wire::<ApprovalReturnState>(s)?))?,
+        expires_at: opt(10, row.get(10)?, |s| Ok(Timestamp::parse(s)?))?,
+        consumed: row.get(11)?,
+    })
+}
+
+fn operation_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OperationRow> {
+    Ok(OperationRow {
+        id: OperationId::parse(&row.get::<_, String>(0)?).map_err(|e| bad(0, e))?,
+        task_id: TaskId::parse(&row.get::<_, String>(1)?).map_err(|e| bad(1, e))?,
+        kind: enum_col(row, 2)?,
+        idempotency_key: Sha256Hex::parse(&row.get::<_, String>(3)?).map_err(|e| bad(3, e))?,
+        state: enum_col(row, 4)?,
+        approval_id: ApprovalId::parse(&row.get::<_, String>(5)?).map_err(|e| bad(5, e))?,
+        target: serde_json::from_str(&row.get::<_, String>(6)?).map_err(|e| bad(6, e))?,
+        supersedes: opt(7, row.get(7)?, |s| Ok(OperationId::parse(s)?))?,
+    })
+}
+
+fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
+    Ok(CheckRow {
+        id: CheckId::parse(&row.get::<_, String>(0)?).map_err(|e| bad(0, e))?,
+        task_id: TaskId::parse(&row.get::<_, String>(1)?).map_err(|e| bad(1, e))?,
+        name: row.get(2)?,
+        origin: enum_col(row, 3)?,
+        state: enum_col(row, 4)?,
+        exit_code: row.get(5)?,
+        started_seq: seq(6, row.get(6)?)?,
+    })
+}
+
 impl Store {
     pub fn task(&self, id: &TaskId) -> Result<Option<TaskRow>> {
         let guard = self.lock();
@@ -175,6 +270,38 @@ impl Store {
              last_seq FROM sessions WHERE task_id = ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map([task.as_str()], session_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The task's approvals, in request order.
+    pub fn approvals_of(&self, task: &TaskId) -> Result<Vec<ApprovalRow>> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(&format!(
+            "SELECT {APPROVAL_COLUMNS} FROM approvals WHERE task_id = ?1 ORDER BY requested_seq"
+        ))?;
+        let rows = stmt.query_map([task.as_str()], approval_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The task's operations, in recording order.
+    pub fn operations_of(&self, task: &TaskId) -> Result<Vec<OperationRow>> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(
+            "SELECT operation_id, task_id, kind, idempotency_key, state, approval_id, target_json, \
+             supersedes_operation_id FROM operations WHERE task_id = ?1 ORDER BY recorded_seq",
+        )?;
+        let rows = stmt.query_map([task.as_str()], operation_row)?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// The task's checks, in start order.
+    pub fn checks_of(&self, task: &TaskId) -> Result<Vec<CheckRow>> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(
+            "SELECT check_id, task_id, name, origin, state, exit_code, started_seq FROM checks \
+             WHERE task_id = ?1 ORDER BY started_seq",
+        )?;
+        let rows = stmt.query_map([task.as_str()], check_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 }

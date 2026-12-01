@@ -20,6 +20,7 @@ use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
 
 use super::facts::{load_session, load_task, session_facts, task_facts};
+use super::lifecycle;
 use super::{name, Reject};
 
 type R<T> = std::result::Result<T, Reject>;
@@ -76,6 +77,7 @@ pub(super) fn apply(
         session: ev.session_id.as_ref().map(|s| s.as_str()),
     };
     route(tx, &ids, body)?;
+    lifecycle::before(tx, ev, body)?;
     match body {
         EventBody::TaskCreated(p) => task_created(table, tx, ev, &ids, p),
         EventBody::TaskStateChanged(p) => task_state_changed(table, tx, ev, &ids, p),
@@ -111,8 +113,14 @@ pub(super) fn apply(
         ),
         // TODO(task-deletion packet): deletion and tombstoning are not implemented; fail closed.
         EventBody::TaskDeleted(_) => Err(Reject("task deletion is not supported yet".into())),
-        // The checkpoint itself is the event; P2-5b adds the `phase` and push-binding rules.
-        EventBody::TaskCheckpointRecorded(_) => Ok(()),
+        // The latest checkpoint binds the next git_push (checkpoint-and-replay.md Rule 9).
+        EventBody::TaskCheckpointRecorded(p) => update_one(
+            tx,
+            "UPDATE tasks SET checkpoint_seq = ?2, checkpoint_worktree_json = ?3 \
+             WHERE task_id = ?1",
+            params![ids.task()?, ids.seq, opt_json(p.worktree.as_ref())?],
+            "task",
+        ),
         EventBody::SessionCreated(p) => session_created(table, tx, ev, &ids, p),
         EventBody::SessionCapabilitiesDetected(p) => update_one(
             tx,
@@ -125,12 +133,14 @@ pub(super) fn apply(
         EventBody::SessionResultAcknowledged(p) => update_one(
             tx,
             "UPDATE sessions SET result_acknowledged_at = ?2, \
-             result_opened_at = CASE WHEN ?3 THEN ?2 ELSE result_opened_at END \
+             result_opened_at = CASE WHEN ?3 THEN ?2 ELSE result_opened_at END, \
+             result_opened_seq = CASE WHEN ?3 THEN ?4 ELSE result_opened_seq END \
              WHERE session_id = ?1",
             params![
                 ids.session()?,
                 ids.at,
-                p.method == AcknowledgementMethod::Opened
+                p.method == AcknowledgementMethod::Opened,
+                ids.seq
             ],
             "session",
         ),
@@ -152,17 +162,25 @@ pub(super) fn apply(
         EventBody::ApprovalResolved(p) => approval_resolved(tx, ev, &ids, p),
         EventBody::OperationRecorded(p) => operation_recorded(tx, &ids, p),
         EventBody::OperationStarted(p) => {
-            set_op(tx, &p.operation_id, OperationState::Started, None, None)?;
+            set_op(
+                tx,
+                &ids,
+                &p.operation_id,
+                OperationState::Started,
+                None,
+                None,
+            )?;
             // Consumed in the same transaction as the start (checkpoint-and-replay.md Rule 4).
             update_one(
                 tx,
-                "UPDATE approvals SET consumed = 1 WHERE approval_id = ?1",
-                [p.approval_id.as_str()],
+                "UPDATE approvals SET consumed = 1 WHERE approval_id = ?1 AND task_id = ?2",
+                params![p.approval_id.as_str(), ids.task()?],
                 "approval",
             )
         }
         EventBody::OperationSucceeded(p) => set_op(
             tx,
+            &ids,
             &p.operation_id,
             OperationState::Succeeded,
             Some(ids.seq),
@@ -170,6 +188,7 @@ pub(super) fn apply(
         ),
         EventBody::OperationFailed(p) => set_op(
             tx,
+            &ids,
             &p.operation_id,
             OperationState::Failed,
             None,
@@ -177,6 +196,7 @@ pub(super) fn apply(
         ),
         EventBody::OperationOutcomeUnknown(p) => set_op(
             tx,
+            &ids,
             &p.operation_id,
             OperationState::OutcomeUnknown,
             None,
@@ -190,16 +210,30 @@ pub(super) fn apply(
                     (OperationState::ReconciledUndeterminable, None)
                 }
             };
-            set_op(tx, &p.operation_id, state, done, None)
+            set_op(tx, &ids, &p.operation_id, state, done, None)
         }
-        EventBody::OperationAbandoned(p) => {
-            set_op(tx, &p.operation_id, OperationState::Abandoned, None, None)
-        }
+        EventBody::OperationAbandoned(p) => set_op(
+            tx,
+            &ids,
+            &p.operation_id,
+            OperationState::Abandoned,
+            None,
+            None,
+        ),
         EventBody::CheckStarted(p) => check_started(tx, &ids, p),
         EventBody::CheckFinished(p) => check_finished(tx, &ids, p),
+        // A turn exists once its prompt is recorded; turn triggers must name one. Like the
+        // validator, the latest prompt of a turn id decides its session.
+        EventBody::SessionPromptSubmitted(p) => {
+            tx.execute(
+                "INSERT INTO turns (turn_id, session_id) VALUES (?1, ?2) \
+                 ON CONFLICT (turn_id) DO UPDATE SET session_id = excluded.session_id",
+                params![p.turn_id.as_str(), ids.session()?],
+            )?;
+            Ok(())
+        }
         // Transcript, usage and recovery bookkeeping events have no projection row.
-        EventBody::SessionPromptSubmitted(_)
-        | EventBody::SessionMessageDelta(_)
+        EventBody::SessionMessageDelta(_)
         | EventBody::SessionToolCall(_)
         | EventBody::SessionPlanUpdated(_)
         | EventBody::SessionSummaryRecorded(_)
@@ -305,6 +339,7 @@ fn task_state_changed(
         now: ev.recorded_at,
     };
     check_task_transition(table, &req, &facts)?;
+    lifecycle::task_transition(tx, ev, task, p)?;
 
     // What the transition records (mirrors validate_fixtures.py `task_state_changed`).
     let (from, to) = (core.state, p.to);
@@ -432,6 +467,7 @@ fn session_state_changed(
         payload: Some(p),
     };
     check_session_transition(table, &req, &facts)?;
+    lifecycle::session_transition(tx, session, core.state, p)?;
 
     let (mut method, mut launch_seq) = (core.launch_method, core.launch_seq);
     if p.trigger == SessionTrigger::ReattachAttempt {
@@ -444,10 +480,18 @@ fn session_state_changed(
         external = p.external_session_id.clone().or(external);
     }
     let ended = matches!(p.to, SessionState::Closed | SessionState::Failed);
+    // The approval the session waits on (S13 names it; permission_resolved must name it too).
+    let waiting = match p.trigger {
+        SessionTrigger::PermissionRequested => p.approval_id.as_ref().map(|a| a.as_str()),
+        _ => None,
+    };
     tx.execute(
         "UPDATE sessions SET state = ?2, launch_method = ?3, launch_seq = ?4, \
          external_session_id = ?5, outcome = CASE WHEN ?6 THEN ?7 ELSE outcome END, \
-         closed_at = CASE WHEN ?6 THEN ?8 ELSE closed_at END WHERE session_id = ?1",
+         closed_at = CASE WHEN ?6 THEN ?8 ELSE closed_at END, \
+         closed_seq = CASE WHEN ?6 THEN ?9 ELSE closed_seq END, \
+         waiting_approval_id = COALESCE(?10, waiting_approval_id) \
+         WHERE session_id = ?1",
         params![
             session,
             p.to.as_str(),
@@ -457,6 +501,8 @@ fn session_state_changed(
             ended,
             opt_name(p.outcome.as_ref())?,
             ids.at,
+            ids.seq,
+            waiting,
         ],
     )?;
     Ok(())
@@ -498,7 +544,7 @@ fn approval_resolved(
     update_one(
         tx,
         "UPDATE approvals SET state = ?2, scope = COALESCE(?3, scope), selected_option_id = ?4, \
-         decided_at = ?5, decided_by_json = ?6 WHERE approval_id = ?1",
+         decided_at = ?5, decided_by_json = ?6 WHERE approval_id = ?1 AND task_id = ?7",
         params![
             p.approval_id.as_str(),
             name(&p.state)?,
@@ -506,6 +552,7 @@ fn approval_resolved(
             p.acp_outcome.as_ref().and_then(|o| o.option_id.as_deref()),
             ids.at,
             json(&ev.actor)?,
+            ids.task()?,
         ],
         "approval",
     )
@@ -535,6 +582,7 @@ fn operation_recorded(tx: &Transaction<'_>, ids: &Ids<'_>, p: &OperationRecorded
 
 fn set_op(
     tx: &Transaction<'_>,
+    ids: &Ids<'_>,
     id: &OperationId,
     state: OperationState,
     done_seq: Option<i64>,
@@ -545,17 +593,17 @@ fn set_op(
         "UPDATE operations SET state = ?2, done_seq = COALESCE(?3, done_seq), \
          failure_effect = COALESCE(?4, failure_effect), \
          attempt_count = CASE WHEN ?2 = 'started' THEN 1 ELSE attempt_count END \
-         WHERE operation_id = ?1",
-        params![id.as_str(), name(&state)?, done_seq, effect],
+         WHERE operation_id = ?1 AND task_id = ?5",
+        params![id.as_str(), name(&state)?, done_seq, effect, ids.task()?],
         "operation",
     )
 }
 
 fn check_started(tx: &Transaction<'_>, ids: &Ids<'_>, p: &CheckStartedPayload) -> R<()> {
-    tx.execute(
+    let inserted = tx.execute(
         "INSERT INTO checks (check_id, task_id, session_id, name, origin, state, command_json, \
          cwd, external_url, started_at, started_seq) \
-         VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, 'running', ?6, ?7, ?8, ?9, ?10) ON CONFLICT DO NOTHING",
         params![
             p.check_id.as_str(),
             ids.task()?,
@@ -569,20 +617,24 @@ fn check_started(tx: &Transaction<'_>, ids: &Ids<'_>, p: &CheckStartedPayload) -
             ids.seq,
         ],
     )?;
-    Ok(())
+    match inserted {
+        1 => Ok(()),
+        _ => Err(Reject("check already exists".into())),
+    }
 }
 
 fn check_finished(tx: &Transaction<'_>, ids: &Ids<'_>, p: &CheckFinishedPayload) -> R<()> {
     update_one(
         tx,
         "UPDATE checks SET state = ?2, exit_code = ?3, artifact_json = ?4, finished_at = ?5 \
-         WHERE check_id = ?1",
+         WHERE check_id = ?1 AND task_id = ?6",
         params![
             p.check_id.as_str(),
             name(&p.state)?,
             p.exit_code,
             opt_json(p.artifact.as_ref())?,
             ids.at,
+            ids.task()?,
         ],
         "check",
     )
