@@ -471,13 +471,12 @@ fn replace_headers(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
         let Some(caps) = re.captures_at(text.as_str(), pos) else {
             break;
         };
-        let (Some(whole), Some(pre), Some(hdr)) = (caps.get(0), caps.name("pre"), caps.name("hdr"))
-        else {
+        let (Some(whole), Some(hdr)) = (caps.get(0), caps.name("hdr")) else {
             break;
         };
         let vstart = hdr.end();
         let mut end = header_value_end(text, vstart, &mut budget);
-        if end <= vstart || pre.start() < last {
+        if end <= vstart {
             pos = whole.end().max(pos + 1);
             continue;
         }
@@ -489,7 +488,12 @@ fn replace_headers(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
             if p2.start() >= end {
                 break;
             }
-            end = end.max(header_value_end(text, h2.end(), &mut budget));
+            // Only a structured value can end later than the value it sits in (a plain one ends
+            // at its own line end, never past `end`); skipping plain ones keeps this loop linear
+            // however many headers share a line.
+            if matches!(text.as_bytes().get(h2.end()), Some(b'[' | b'{')) {
+                end = end.max(header_value_end(text, h2.end(), &mut budget));
+            }
             nested = h2.end().saturating_sub(1).max(nested + 1);
         }
         out.push_str(text.get(last..vstart).unwrap_or_default());
@@ -514,22 +518,42 @@ fn header_value_end(text: &str, start: usize, budget: &mut usize) -> usize {
     let bytes = text.as_bytes();
     match bytes.get(start) {
         None | Some(b'\r' | b'\n') => start,
-        Some(b'[' | b'{') => scan_structured(bytes, start, true, budget)
-            .max(scan_structured(bytes, start, false, budget)),
-        Some(_) => bytes
-            .get(start..)
-            .and_then(|t| t.iter().position(|&c| c == b'\n' || c == b'\r'))
-            .map_or(bytes.len(), |n| start + n),
+        Some(b'[' | b'{') => [(true, true), (false, true), (true, false), (false, false)]
+            .into_iter()
+            .map(|(honor, reset)| scan_structured(bytes, start, honor, reset, budget))
+            .max()
+            .unwrap_or(bytes.len()),
+        Some(_) => {
+            let mut i = start;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'\n' || c == b'\r' {
+                    return i;
+                }
+                if *budget == 0 {
+                    return bytes.len();
+                }
+                *budget -= 1;
+                i += 1;
+            }
+            bytes.len()
+        }
     }
 }
 
 /// One pass over a structured value. Brackets and braces are counted outside quoted strings; once
 /// the opening one is closed the rest of the line is plain text (a stray quote there hides
-/// nothing). Quote state resets at a line break. The text may be JSON escaped one or more times
-/// (`[\"a]b\"]`), where every quote is preceded by backslashes, so the caller runs this twice, once
-/// honoring backslash escapes and once ignoring them, and takes the larger end: more is redacted,
-/// never less.
-fn scan_structured(bytes: &[u8], start: usize, honor_escapes: bool, budget: &mut usize) -> usize {
+/// nothing). The text may be JSON escaped one or more times (`[\"a]b\"]`), where every quote is
+/// preceded by backslashes, and a string element may contain a real line break (`'a<LF>]'`, triple
+/// quotes), so the caller runs this in four modes (honoring or ignoring backslash escapes,
+/// resetting or keeping the quote state at a line break) and takes the largest end: more is
+/// redacted, never less. All modes draw on the same `budget`.
+fn scan_structured(
+    bytes: &[u8],
+    start: usize,
+    honor_escapes: bool,
+    reset_quote_at_eol: bool,
+    budget: &mut usize,
+) -> usize {
     let mut depth = 0usize;
     let mut opened = false;
     let mut quote: Option<u8> = None;
@@ -540,7 +564,9 @@ fn scan_structured(bytes: &[u8], start: usize, honor_escapes: bool, budget: &mut
         }
         *budget -= 1;
         if c == b'\n' || c == b'\r' {
-            quote = None;
+            if reset_quote_at_eol {
+                quote = None;
+            }
             if opened && depth == 0 {
                 return i;
             }

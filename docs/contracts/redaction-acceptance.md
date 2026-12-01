@@ -33,7 +33,7 @@ Redaction 是盡力而為的 pattern 比對，不是完整的機密偵測；UI �
 | 10 | JSON key 下的值是陣列或物件；Cookie 陣列有多個（含巢狀、跨行）元素時每個元素都要遮；同一行有兩個 header、第二個是元素含 `]` 的跨行陣列也要遮 | `b10_arrays_and_objects_under_a_header_key_every_element`、`r6_b1_second_header_array_on_the_same_line_keeps_tracking_its_strings`、`r7_junk_between_two_headers_on_one_line_never_hides_the_second_array`；物件值跨行也要遮 |
 | 11 | JSON 樹中的 `{name, value}` 與 `[name, value]`（`redact_json`） | `b11_name_value_object_and_pair_array_in_the_json_tree` |
 
-header 值的結尾由結構化掃描器（`replace_headers`／`header_value_end`／`scan_structured`）決定，regex 只負責找 header 名稱與分隔符。一般值遮到行尾；值以反斜線加 `[` 開頭（`Cookie: \[x …`）是一般值（`r6_b2_value_starting_with_backslash_and_bracket_is_redacted`）。值以 `[` 或 `{` 開頭時是結構化值：單趟線性掃描，數括號深度（引號內不算，引號前的反斜線奇數個才是跳脫；同時以「忽略跳脫」再掃一次，取較遠的結尾，所以多層跳脫的 JSON 文字也成立），配對關閉後該行其餘部分一律當一般文字（不再解析引號），仍未關閉時換行繼續遮，沒有關閉就到文字結尾。值之中又出現的 header（同行第二個 header，中間夾任何雜訊）各自算出結尾，取聯集的最遠者，所以不會留下半截可見。掃描有總工作量上限（文字長度的 16 倍加 4096），用盡就遮到文字結尾（多遮不少遮）。`=>` 與 `:`／`=` 同屬分隔符，保留在輸出中，第二趟不再變動（`r7_fat_arrow_converges_in_two_passes_and_keeps_the_separator`）；物件值可跨行（`r7_object_value_is_redacted_through_its_closing_brace_over_lines`），輸出格式為「名稱 分隔符 標記」（`r7_output_format_is_name_separator_marker`），大量未關閉 header 維持線性（`r7_many_open_headers_stay_linear`）。known secret 與 private key 先換成不以 `[` 開頭的暫存字元，最後才換回 `[REDACTED:...]`，所以值以它們開頭時，其餘部分照樣被遮。key 或 `name` 不分大小寫等於 A 的名稱、且值不是 null／bool／數字時，整個值（字串、陣列、物件）換成 `"[REDACTED:auth_header]"`，key 與 `name` 保留。
+header 值的結尾由結構化掃描器（`replace_headers`／`header_value_end`／`scan_structured`）決定，regex 只負責找 header 名稱與分隔符。一般值遮到行尾；值以反斜線加 `[` 開頭（`Cookie: \[x …`）是一般值（`r6_b2_value_starting_with_backslash_and_bracket_is_redacted`）。值以 `[` 或 `{` 開頭時是結構化值：單趟線性掃描，數括號深度（引號內不算，引號前的反斜線奇數個才是跳脫；同時以「忽略跳脫」再掃一次；字串元素含真換行時，另有「換行不重設引號」的模式，共四種模式取最遠的結尾，共用同一個工作量上限，所以多層跳脫的 JSON 文字與 `'a<LF>]'` 也成立，測試 `r8_string_elements_with_a_real_line_break_do_not_end_the_array`；一般值的掃描也計入上限，`r8_many_plain_headers_on_one_line_are_linear`），配對關閉後該行其餘部分一律當一般文字（不再解析引號），仍未關閉時換行繼續遮，沒有關閉就到文字結尾。值之中又出現的 header（同行第二個 header，中間夾任何雜訊）各自算出結尾，取聯集的最遠者，所以不會留下半截可見。掃描有總工作量上限（文字長度的 16 倍加 4096），用盡就遮到文字結尾（多遮不少遮）。`=>` 與 `:`／`=` 同屬分隔符，保留在輸出中，第二趟不再變動（`r7_fat_arrow_converges_in_two_passes_and_keeps_the_separator`）；物件值可跨行（`r7_object_value_is_redacted_through_its_closing_brace_over_lines`），輸出格式為「名稱 分隔符 標記」（`r7_output_format_is_name_separator_marker`），大量未關閉 header 維持線性（`r7_many_open_headers_stay_linear`）。known secret 與 private key 先換成不以 `[` 開頭的暫存字元，最後才換回 `[REDACTED:...]`，所以值以它們開頭時，其餘部分照樣被遮。key 或 `name` 不分大小寫等於 A 的名稱、且值不是 null／bool／數字時，整個值（字串、陣列、物件）換成 `"[REDACTED:auth_header]"`，key 與 `name` 保留。
 
 ## C. 不變式
 
@@ -53,6 +53,8 @@ header 值的結尾由結構化掃描器（`replace_headers`／`header_value_end
 ## D. 清單外（只列為建議，不阻擋 PR）
 
 - N3 一般（非 `[`／`{` 開頭）值跨行：仍只遮到行尾；結構化值（陣列、物件）已移到 B10。
+- N3a 值從下一行才開始（例：`[('Cookie',` 換行 `  'FAKEVAL9')]`、`"Cookie":` 換行 `["FAKEVAL9"]`）不保證遮蔽；多層跳脫的 JSON 中夾真換行也不保證。
+- N3b 取捨：一般程式碼（`cookie => {` 區塊、`const cookie = {...}`）會被多遮，因為 `{` 開頭的值一律視為結構化值，沒關閉就遮到文字結尾。
 - N4 其他認證寫法：curl `--cookie`／`-b`、`-u`、URL userinfo（`https://user:pass@host`）、XML、Markdown 表格等。
 - N5 known secret 區間收集的效能（`find_overlapping_iter` 在大量重疊命中時可能偏慢）。
 - N6 debug 建置下的效能（時間預算測試在 debug 下較慢）。

@@ -469,6 +469,13 @@ const ARRAY_FORMS: &[&str] = &[
     "{\"Cookie\": [\"a\"{J}], \"Set-Cookie\": [\n  {V}\n]}",
     "Authorization: x{J} Cookie: [\n{V}\n]",
     "'Cookie' => [a]{J} 'Set-Cookie' => [\n{V}\n]",
+    // CRLF and lone CR line breaks, string elements with a real line break (round 8)
+    "Cookie: [\r\n{V}\r\n]",
+    "Cookie: [\r{V}\r]",
+    "'Cookie' => ['a\n]',\n{V}]",
+    "\"Cookie\" => [\"a\n]\",\n{V}]",
+    "{'Cookie': ['''a\n]''',\n{V}]}",
+    "Cookie: [\"a\r\n]\",\r\n{V}]",
     // object values, also over several lines
     "Cookie: {\"k\": \"v\",\n \"w\": [{V}]\n}",
 ];
@@ -802,6 +809,37 @@ fn r7_many_open_headers_stay_linear() {
     let out = r.redact_text(&input).value;
     assert!(!out.contains(FAKE));
     assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
+}
+
+// ---- Regression tests for review round 8 ----
+
+#[test]
+fn r8_many_plain_headers_on_one_line_are_linear() {
+    let r = red();
+    for unit in ["Cookie:a ", "Authorization: x ", "Cookie=a; "] {
+        let input = unit.repeat(200_000) + FAKE;
+        let start = std::time::Instant::now();
+        let out = r.redact_text(&input);
+        assert!(!out.value.contains(FAKE), "{unit:?}");
+        // Quadratic behavior took 90 s and more; the linear scan takes well under a second.
+        assert!(
+            start.elapsed().as_secs() < 30,
+            "{unit:?} took {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn r8_string_elements_with_a_real_line_break_do_not_end_the_array() {
+    assert_all_clean(&[
+        "'Cookie' => ['a\n]',\n'FAKEVAL9']",
+        "\"Cookie\" => [\"a\n]\",\n\"FAKEVAL9\"]",
+        "{'Cookie': ['''a\n]''',\n'FAKEVAL9']}",
+        "Cookie: [\"a\r\n]\",\r\n\"FAKEVAL9\"]",
+        "Cookie: [\r\n'x',\r\n'FAKEVAL9'\r\n]",
+        "Cookie: [\r'x',\r'FAKEVAL9'\r]",
+    ]);
 }
 
 fn nested(levels: usize) -> serde_json::Value {
