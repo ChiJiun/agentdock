@@ -15,6 +15,17 @@ pub struct NewEvent {
     pub envelope: EventEnvelope,
 }
 
+/// Who sets `seq` and `recorded_at` of an appended event.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Stamp {
+    /// The store: the caller passes `seq = 0`; `seq = head + 1`, `recorded_at = max(now, last)`.
+    Store,
+    /// Fixture replay keeps both; `seq` must still be `head + 1` and `recorded_at` must not
+    /// decrease. Every other check is the same as for [`Stamp::Store`].
+    #[cfg(any(test, feature = "fixture-replay"))]
+    Keep,
+}
+
 /// One open `BEGIN IMMEDIATE` transaction (see [`Store::transact`]).
 pub struct Tx<'c> {
     sql: rusqlite::Transaction<'c>,
@@ -78,20 +89,57 @@ impl Tx<'_> {
     /// assigns `seq = head + 1`, sets `recorded_at = max(now, last recorded_at)`, inserts, calls
     /// the projector.
     pub fn append(&mut self, ev: NewEvent) -> Result<EventEnvelope> {
+        self.append_stamped(ev.envelope, Stamp::Store)
+    }
+
+    /// [`Tx::append`] with the choice of who stamps `seq` / `recorded_at` (see [`Stamp`]).
+    pub(crate) fn append_stamped(
+        &mut self,
+        mut env: EventEnvelope,
+        stamp: Stamp,
+    ) -> Result<EventEnvelope> {
         if let Some(reason) = &self.failed {
             return Err(Error::Rejected(format!(
                 "an earlier append in this transaction failed: {reason}"
             )));
         }
-        let mut env = ev.envelope;
+        let next = self.head + 1;
+        let recorded_at = match stamp {
+            Stamp::Store => {
+                if env.seq != 0 {
+                    return Err(Error::Rejected(format!(
+                        "seq must be 0 (the store assigns it), got {}",
+                        env.seq
+                    )));
+                }
+                let now = Timestamp::now();
+                match self.last_recorded {
+                    Some(last) if last > now => last,
+                    _ => now,
+                }
+            }
+            #[cfg(any(test, feature = "fixture-replay"))]
+            Stamp::Keep => {
+                if env.seq != next {
+                    return Err(Error::Rejected(format!(
+                        "replayed seq {} is not head + 1 ({next})",
+                        env.seq
+                    )));
+                }
+                if self
+                    .last_recorded
+                    .is_some_and(|last| env.recorded_at < last)
+                {
+                    return Err(Error::Rejected(
+                        "replayed recorded_at is before the previous event's".to_owned(),
+                    ));
+                }
+                env.recorded_at
+            }
+        };
         let body = self.check(&env)?;
 
-        let now = Timestamp::now();
-        let recorded_at = match self.last_recorded {
-            Some(last) if last > now => last,
-            _ => now,
-        };
-        env.seq = self.head + 1;
+        env.seq = next;
         env.recorded_at = recorded_at;
         env.validate().map_err(|e| Error::Rejected(e.to_string()))?;
         let json = serde_json::to_string(&env).map_err(|e| Error::Rejected(e.to_string()))?;
@@ -117,12 +165,6 @@ impl Tx<'_> {
     /// Checks that need no database access. Returns the typed body.
     fn check(&self, env: &EventEnvelope) -> Result<EventBody> {
         let reject = |msg: String| Err(Error::Rejected(msg));
-        if env.seq != 0 {
-            return reject(format!(
-                "seq must be 0 (the store assigns it), got {}",
-                env.seq
-            ));
-        }
         if env.authority_id != *self.authority {
             return reject(format!(
                 "authority_id {} is not this store's authority {}",

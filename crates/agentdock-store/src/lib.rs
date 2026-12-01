@@ -7,6 +7,8 @@
 //!   events only after `COMMIT` (`docs/contracts/checkpoint-and-replay.md` "Durability ordering").
 //! * [`Store::subscribe`]: bounded live stream; a subscriber that falls behind gets
 //!   [`StreamItem::Lagged`] and pages from [`Store::events_after`].
+//! * [`ContractProjector`] (P2-5): the default projector; checks transitions and keeps the
+//!   projection tables, read back through [`Store::task`], [`Store::tasks`], [`Store::sessions_of`].
 //!
 //! The lock is not reliable on network drives (SMB/NFS); such database paths are unsupported.
 //! Every method blocks (SQLite I/O, `busy_timeout`): call it from a dedicated thread or
@@ -19,7 +21,10 @@ mod append;
 mod error;
 mod migrate;
 mod open;
+mod projector;
 mod read;
+#[cfg(any(test, feature = "fixture-replay"))]
+mod replay;
 mod subscribe;
 
 use std::fs::File;
@@ -31,6 +36,7 @@ use rusqlite::Connection;
 
 pub use append::{NewEvent, Tx};
 pub use error::{Error, Result};
+pub use projector::{ContractProjector, SessionRow, TaskRow};
 pub use subscribe::{StreamItem, Subscription, SUBSCRIBER_BUFFER};
 
 /// Where the database lives and which authority this host writes for.
@@ -41,7 +47,7 @@ pub struct OpenOptions {
     pub authority: AuthorityId,
 }
 
-/// Updates projections inside the append transaction (filled in by P2-5).
+/// Updates projections inside the append transaction ([`ContractProjector`] by default).
 pub trait Projector: Send + Sync {
     /// Called inside the transaction after the event row is inserted. Returning Err rolls back
     /// the whole transaction.
@@ -53,7 +59,7 @@ pub trait Projector: Send + Sync {
     ) -> std::result::Result<(), String>;
 }
 
-/// A projector that accepts every event and writes nothing.
+/// A projector that accepts every event and writes nothing (tests of the store mechanics).
 pub struct NoopProjector;
 
 impl Projector for NoopProjector {
@@ -97,8 +103,11 @@ struct Inner {
 }
 
 impl Store {
+    /// Opens with [`ContractProjector`]; fails closed if `transitions.json` cannot be loaded.
     pub fn open(opts: OpenOptions) -> Result<Store> {
-        Store::open_with(opts, Box::new(NoopProjector), MIGRATIONS)
+        let projector =
+            ContractProjector::new().map_err(|e| Error::Io(std::io::Error::other(e)))?;
+        Store::open_with(opts, Box::new(projector), MIGRATIONS)
     }
 
     /// Like [`Store::open`] with an explicit projector and migration list (tests inject both).
