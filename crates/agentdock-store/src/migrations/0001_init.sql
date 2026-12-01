@@ -78,6 +78,8 @@ CREATE TABLE tasks (
   entered_verifying_seq INTEGER,
   entered_ci_seq INTEGER,
   pr_round_start_seq INTEGER,
+  checkpoint_seq INTEGER,
+  checkpoint_worktree_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_seq INTEGER NOT NULL
@@ -102,15 +104,24 @@ CREATE TABLE sessions (
   outcome TEXT,
   result_acknowledged_at TEXT,
   result_opened_at TEXT,
+  result_opened_seq INTEGER,
+  waiting_approval_id TEXT,
   archived INTEGER NOT NULL CHECK (archived IN (0, 1)),
   archived_by TEXT CHECK (archived_by IN ('user', 'auto')),
   restored_by_user INTEGER CHECK (restored_by_user IN (0, 1)),
   created_at TEXT NOT NULL,
   closed_at TEXT,
+  closed_seq INTEGER,
   last_seq INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX sessions_task ON sessions(task_id);
+
+-- Turns announced by session.prompt_submitted; S05/S17 name one of their session's turns.
+CREATE TABLE turns (
+  turn_id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL
+) STRICT;
 
 CREATE TABLE approvals (
   approval_id TEXT PRIMARY KEY,

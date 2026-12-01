@@ -16,6 +16,9 @@ pub enum Error {
     Rejected(String),
     #[error("busy: another writer held the lock too long")]
     Busy,
+    /// `docs/contracts/transitions.json` could not be loaded; the store refuses to start.
+    #[error("transition table could not be loaded: {0}")]
+    TransitionTable(String),
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
     #[error(transparent)]
