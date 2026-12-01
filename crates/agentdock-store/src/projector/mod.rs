@@ -8,13 +8,16 @@
 //! committed projections because every read goes through `tx`.
 //!
 //! Before each projection update `lifecycle` applies the approval / operation / check lifecycle,
-//! actor and archive rules (P2-5b). Not here yet: the recovery bracket (P2-6), the "waiting for the
-//! user" rules that need derived attention (P8-1) and task deletion (no packet yet). `projects` has
-//! no event and stays empty.
+//! actor and archive rules (P2-5b); after it `recovery_rules` checks the crash-recovery bracket
+//! (P2-6). Not here yet: the "waiting for the user" rules outside the bracket, which need derived
+//! attention (P8-1), and task deletion (no packet yet). `projects` has no event and stays empty.
 
 mod apply;
 mod facts;
 mod lifecycle;
+mod recovery_rules;
+
+pub(crate) use recovery_rules::{bracket, Bracket};
 
 use agentdock_core::payload::common::Interruption;
 use agentdock_core::payload::operation::OperationTarget;
@@ -51,7 +54,9 @@ impl Projector for ContractProjector {
         event: &EventEnvelope,
         body: &EventBody,
     ) -> std::result::Result<(), String> {
-        apply::apply(self.table, tx, event, body).map_err(|Reject(msg)| msg)
+        apply::apply(self.table, tx, event, body)
+            .and_then(|()| recovery_rules::apply(tx, event, body))
+            .map_err(|Reject(msg)| msg)
     }
 }
 

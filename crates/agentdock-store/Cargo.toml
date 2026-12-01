@@ -20,6 +20,12 @@ name = "agentdock-store-append-loop"
 path = "src/bin/agentdock-store-append-loop.rs"
 test = false
 
+[[bin]]
+# Child process for the crash-recovery kill tests (P2-6); not a product binary.
+name = "agentdock-store-crash-harness"
+path = "src/bin/agentdock-store-crash-harness.rs"
+test = false
+
 [dependencies]
 agentdock-core = { path = "../agentdock-core" }
 # `bundled` compiles the SQLite C sources (one SQLite version on every platform); `backup` gives
@@ -33,4 +39,5 @@ tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 [dev-dependencies]
 # Self dev-dependency: integration tests (and `cargo test --workspace` in CI) get `fixture-replay`.
 agentdock-store = { path = ".", features = ["fixture-replay"] }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 tempfile = "3.27.0"
