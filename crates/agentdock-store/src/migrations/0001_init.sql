@@ -46,7 +46,8 @@ END;
 
 -- Projection tables: created empty here, filled by the P2-5 projector inside the append
 -- transaction. Columns follow the schema definitions Project, Task, Session, Approval,
--- Operation and Check; nested objects are stored as JSON text (*_json).
+-- Operation and Check; nested objects are stored as JSON text (*_json). The *_seq columns record
+-- the `seq` of the event that set them; the projector builds transition facts from them (P2-5).
 
 CREATE TABLE projects (
   project_id TEXT PRIMARY KEY,
@@ -72,6 +73,11 @@ CREATE TABLE tasks (
   failure_json TEXT,
   auto_resume_policy_json TEXT NOT NULL,
   outcome_acknowledged_at TEXT,
+  awaiting_approval_id TEXT,
+  awaiting_return_state TEXT,
+  entered_verifying_seq INTEGER,
+  entered_ci_seq INTEGER,
+  pr_round_start_seq INTEGER,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_seq INTEGER NOT NULL
@@ -88,9 +94,11 @@ CREATE TABLE sessions (
   state TEXT NOT NULL,
   external_session_id TEXT,
   launch_method TEXT NOT NULL,
+  launch_seq INTEGER NOT NULL,
   supersedes_session_id TEXT,
   handoff_summary_id TEXT,
   capability_snapshot_json TEXT,
+  snapshot_seq INTEGER,
   outcome TEXT,
   result_acknowledged_at TEXT,
   result_opened_at TEXT,
@@ -98,7 +106,8 @@ CREATE TABLE sessions (
   archived_by TEXT CHECK (archived_by IN ('user', 'auto')),
   restored_by_user INTEGER CHECK (restored_by_user IN (0, 1)),
   created_at TEXT NOT NULL,
-  closed_at TEXT
+  closed_at TEXT,
+  last_seq INTEGER NOT NULL
 ) STRICT;
 
 CREATE INDEX sessions_task ON sessions(task_id);
@@ -121,7 +130,9 @@ CREATE TABLE approvals (
   requested_at TEXT NOT NULL,
   expires_at TEXT,
   decided_at TEXT,
-  decided_by_json TEXT
+  decided_by_json TEXT,
+  requested_seq INTEGER NOT NULL,
+  consumed INTEGER NOT NULL DEFAULT 0 CHECK (consumed IN (0, 1))
 ) STRICT;
 
 CREATE INDEX approvals_task ON approvals(task_id);
@@ -140,7 +151,10 @@ CREATE TABLE operations (
     'reconciled_applied', 'reconciled_not_applied', 'reconciled_undeterminable', 'abandoned'
   )),
   attempt_count INTEGER NOT NULL CHECK (attempt_count IN (0, 1)),
-  supersedes_operation_id TEXT
+  supersedes_operation_id TEXT,
+  failure_effect TEXT,
+  recorded_seq INTEGER,
+  done_seq INTEGER
 ) STRICT;
 
 CREATE INDEX operations_task ON operations(task_id);
@@ -164,6 +178,7 @@ CREATE TABLE checks (
   artifact_json TEXT,
   external_url TEXT,
   started_at TEXT NOT NULL,
+  started_seq INTEGER NOT NULL,
   finished_at TEXT
 ) STRICT;
 

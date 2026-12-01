@@ -32,7 +32,6 @@ fn main() -> ExitCode {
         }
     };
     let project = ProjectId::generate();
-    let task = TaskId::generate();
     let body = EventBody::TaskCreated(TaskCreatedPayload {
         objective: "append loop".to_owned(),
         state: TaskState::Queued,
@@ -46,11 +45,13 @@ fn main() -> ExitCode {
     });
     let mut out = std::io::stdout().lock();
     loop {
+        // A new task per event: the contract projector refuses a second `task.created`.
+        let task = TaskId::generate();
         let now = Timestamp::now();
         let envelope = EventEnvelope::new_live(
             AuthorityId::local(),
             Some(project.clone()),
-            Some(task.clone()),
+            Some(task),
             None,
             Actor {
                 kind: ActorKind::User,

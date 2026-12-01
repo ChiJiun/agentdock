@@ -112,6 +112,7 @@ name = "agentdock-store"
 version = "0.1.0"
 dependencies = [
  "agentdock-core",
+ "agentdock-store",
  "rusqlite",
  "serde",
  "serde_json",

@@ -9,6 +9,11 @@ rust-version.workspace = true
 [lints]
 workspace = true
 
+[features]
+# `Store::replay_fixture_event`: appends contract fixture events with their own seq/recorded_at
+# (tests only; never enabled by product crates).
+fixture-replay = []
+
 [[bin]]
 # Child process for the hard-kill tests (P2-4); not a product binary.
 name = "agentdock-store-append-loop"
@@ -26,4 +31,6 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 
 [dev-dependencies]
+# Self dev-dependency: integration tests (and `cargo test --workspace` in CI) get `fixture-replay`.
+agentdock-store = { path = ".", features = ["fixture-replay"] }
 tempfile = "3.27.0"
