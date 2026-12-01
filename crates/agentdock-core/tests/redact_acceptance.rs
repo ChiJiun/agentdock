@@ -464,6 +464,13 @@ const ARRAY_FORMS: &[&str] = &[
     // two headers on one line, the second one a multi-line array (round 6, B-1)
     "{\"Cookie\": [\"a\"], \"Set-Cookie\": [\n  {V}\n]}",
     "Cookie: [a] Set-Cookie: [\n{V}\n]",
+    // junk between two headers on one line (round 7); `{J}` is filled in by `header_case`
+    "Cookie: [a]{J} Set-Cookie: [\n{V}\n]",
+    "{\"Cookie\": [\"a\"{J}], \"Set-Cookie\": [\n  {V}\n]}",
+    "Authorization: x{J} Cookie: [\n{V}\n]",
+    "'Cookie' => [a]{J} 'Set-Cookie' => [\n{V}\n]",
+    // object values, also over several lines
+    "Cookie: {\"k\": \"v\",\n \"w\": [{V}]\n}",
 ];
 
 const BARE_VALUES: &[&str] = &[
@@ -516,7 +523,12 @@ fn header_case(rng: &mut Rng) -> String {
         2 => (BEARER_FORMS, TOKEN_VALUES),
         _ => (ARRAY_FORMS, ARRAY_CONTENTS),
     };
-    rng.pick(forms).replace("{V}", rng.pick(values))
+    let form = rng.pick(forms).replace("{V}", rng.pick(values));
+    if form.contains("{J}") {
+        let j = junk(rng, 3);
+        return form.replace("{J}", &j);
+    }
+    form
 }
 
 fn junk(rng: &mut Rng, max_parts: u64) -> String {
@@ -722,6 +734,74 @@ fn r6_b3_fat_arrow_with_array_values_including_multiline() {
         "Cookie => FAKEVAL9",
         "Cookie=>FAKEVAL9",
     ]);
+}
+
+// ---- Regression tests for review round 7 (header values are found by a linear scanner) ----
+
+#[test]
+fn r7_junk_between_two_headers_on_one_line_never_hides_the_second_array() {
+    assert_all_clean(&[
+        "Cookie: [a]\"x Set-Cookie: [\n  \"y]\", FAKEVAL9\n]",
+        "Cookie: [a]' Set-Cookie: [\n  'y]', FAKEVAL9\n]",
+        "Cookie: [a]\\\" Set-Cookie: [\n\"]\", FAKEVAL9\n]",
+        "{\"Cookie\": [\"a\"], \"x\": \"q, \"Set-Cookie\": [\n  \"]\", FAKEVAL9\n]}",
+        "Authorization: x [ Cookie: [\n\"]\", FAKEVAL9\n]",
+    ]);
+}
+
+#[test]
+fn r7_fat_arrow_converges_in_two_passes_and_keeps_the_separator() {
+    let r = red();
+    for input in [
+        "Authorization => FAKEVAL9",
+        "'Cookie' => 'FAKEVAL9'",
+        "Cookie=>FAKEVAL9",
+        "authorization =>FAKEVAL9",
+    ] {
+        let (out, passes) = r.redact_text_counting(input);
+        assert!(passes <= 2, "{input:?}: {passes} passes");
+        assert!(out.value.contains("=>"), "{input:?} -> {:?}", out.value);
+        assert!(!out.value.contains(FAKE));
+        assert_eq!(r.redact_text(&out.value).value, out.value);
+    }
+}
+
+#[test]
+fn r7_object_value_is_redacted_through_its_closing_brace_over_lines() {
+    let r = red();
+    let input = "Cookie: {\"k\": \"}\",\n \"w\": \"FAKEVAL9\"\n} tail FAKEVAL9\nnext line";
+    let out = r.redact_text(input).value;
+    assert_eq!(out, "Cookie: [REDACTED:auth_header]\nnext line");
+    assert_eq!(r.redact_text(&out).value, out);
+}
+
+#[test]
+fn r7_output_format_is_name_separator_marker() {
+    let r = red();
+    assert_eq!(
+        r.redact_text("Authorization: Basic FAKEVAL9 trailing")
+            .value,
+        "Authorization: [REDACTED:auth_header]"
+    );
+    assert_eq!(
+        r.redact_text("{\"Cookie\": [\"a\", \"FAKEVAL9\"]} more")
+            .value,
+        "{\"Cookie\": [REDACTED:auth_header]"
+    );
+    assert_eq!(
+        r.redact_text("Cookie:\nFAKEVAL9").value,
+        "Cookie:\nFAKEVAL9"
+    );
+}
+
+#[test]
+fn r7_many_open_headers_stay_linear() {
+    let r = red();
+    let input = "Cookie: [\n".repeat(20_000) + FAKE;
+    let start = std::time::Instant::now();
+    let out = r.redact_text(&input).value;
+    assert!(!out.contains(FAKE));
+    assert!(start.elapsed().as_secs() < 20, "took {:?}", start.elapsed());
 }
 
 fn nested(levels: usize) -> serde_json::Value {

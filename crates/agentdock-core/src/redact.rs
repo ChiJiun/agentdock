@@ -84,10 +84,9 @@ pub struct Redacted<T> {
 struct Patterns {
     /// `-----BEGIN ... PRIVATE KEY-----` through the matching END line, or to end of string.
     private_key: Regex,
-    /// Header name is kept (`hdr`), the rest of the line is redacted (single-line values).
-    auth_header: Regex,
-    /// Header name followed by `[`: the array itself is scanned by `replace_header_arrays`.
-    auth_header_array_start: Regex,
+    /// Header name plus separator (`hdr`) only. Where its value ends is decided by the linear
+    /// scanner behind `replace_headers`, not by a regex.
+    auth_header_start: Regex,
     /// `Bearer <token>`; the word is kept (`hdr`).
     bearer: Regex,
     github_token: Regex,
@@ -114,18 +113,11 @@ const PRE: &str = r"(?P<pre>^|[^A-Za-z0-9_]|\\[nrt])";
 /// `name => v`). An opening quote of the value belongs to `hdr`.
 const HDR: &str = r#"(?P<hdr>(?:http_)?(?:(?:proxy[-_])?authorization|(?:set[-_])?cookie)(?:(?:\\*["'])[ \t]*(?:=>|[:=,])|[ \t]*(?:=>|[:=]))[ \t]*(?:\\*["'])?)"#;
 
-/// First characters a single-line value may start with: not `[` (arrays have their own rule), and
-/// after optional spaces (a quoted value may start with a space) either a plain character, a run
-/// of backslashes before any non-quote character (so `\[x` is a value, not an array), or an
-/// (escaped) quote before a non-`[` character.
-const VALUE_START: &str = r#"[ \t]*(?:[^\r\n\[ \t\\"']|\\+[^\r\n\\"']|\\*["'][^\r\n\[])"#;
-
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     private_key: compile(
         r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
     ),
-    auth_header: compile(&format!(r"(?im){PRE}{HDR}{VALUE_START}[^\r\n]*")),
-    auth_header_array_start: compile(&format!(r"(?im){PRE}{HDR}\[")),
+    auth_header_start: compile(&format!(r"(?im){PRE}{HDR}")),
     // Token characters include the two placeholders (known secret, private key) so that a token
     // made of, or containing, a secret that was already replaced is still one token. A token that
     // contains a placeholder is redacted whatever its length.
@@ -142,8 +134,6 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
 /// `Bearer` token characters, plus the placeholders below. At least 8 characters are required so
 /// that ordinary words (`bearer of bad news`) are not redacted.
 const TOKEN: &str = r"[A-Za-z0-9._~+/=\x{E000}\x{E001}-]";
-
-const HEADER_REPLACEMENT: &str = "${pre}${hdr}[REDACTED:auth_header]";
 
 /// Private-use placeholders for the markers that begin with `[`. A header value that starts with
 /// `[` is an array to the header rules, so a known secret or private key that was already replaced
@@ -288,14 +278,7 @@ impl Redactor {
             RedactionRule::PrivateKey,
             applied,
         );
-        replace_header_arrays(&mut text, applied);
-        apply(
-            &p.auth_header,
-            &mut text,
-            HEADER_REPLACEMENT,
-            RedactionRule::AuthHeader,
-            applied,
-        );
+        replace_headers(&mut text, applied);
         replace_bearer(&mut text, applied);
         apply(
             &p.github_token,
@@ -472,14 +455,18 @@ fn header_marker_value(
     serde_json::Value::String(HEADER_MARKER.to_owned())
 }
 
-/// Header names followed by a `[`: the value is the array through its matching `]` plus whatever
-/// follows on that line. The array is found by a linear bracket scan, not a regex.
-fn replace_header_arrays(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
-    let re = &PATTERNS.auth_header_array_start;
+/// Header rule: every header name plus separator is kept and its value is replaced by the marker.
+/// The regex only finds the name; where the value ends is decided by [`header_value_end`], a
+/// linear scan (no regex, no repeated re-scans of the same text). The value of a header that is
+/// found inside another header's value extends the outer value if it ends later, so a second
+/// header on the same line, whatever junk sits between the two, is never left half visible.
+fn replace_headers(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
+    let re = &PATTERNS.auth_header_start;
+    // Bytes the scanners may look at in total. A text that exhausts it is redacted to its end.
+    let mut budget = text.len().saturating_mul(16).saturating_add(4096);
     let mut out = String::new();
     let mut last = 0;
     let mut pos = 0;
-    let mut changed = false;
     while pos <= text.len() {
         let Some(caps) = re.captures_at(text.as_str(), pos) else {
             break;
@@ -488,19 +475,29 @@ fn replace_header_arrays(text: &mut String, applied: &mut BTreeSet<RedactionRule
         else {
             break;
         };
-        let end = array_end(text, whole.end().saturating_sub(1));
-        if end <= whole.end() || pre.start() < last {
-            break;
+        let vstart = hdr.end();
+        let mut end = header_value_end(text, vstart, &mut budget);
+        if end <= vstart || pre.start() < last {
+            pos = whole.end().max(pos + 1);
+            continue;
         }
-        out.push_str(text.get(last..pre.start()).unwrap_or_default());
-        out.push_str(pre.as_str());
-        out.push_str(hdr.as_str());
+        let mut nested = vstart.saturating_sub(1);
+        while let Some(c2) = re.captures_at(text.as_str(), nested) {
+            let (Some(p2), Some(h2)) = (c2.name("pre"), c2.name("hdr")) else {
+                break;
+            };
+            if p2.start() >= end {
+                break;
+            }
+            end = end.max(header_value_end(text, h2.end(), &mut budget));
+            nested = h2.end().saturating_sub(1).max(nested + 1);
+        }
+        out.push_str(text.get(last..vstart).unwrap_or_default());
         out.push_str(HEADER_MARKER);
         last = end;
         pos = end;
-        changed = true;
     }
-    if changed {
+    if last > 0 {
         out.push_str(text.get(last..).unwrap_or_default());
         if out != *text {
             *text = out;
@@ -509,52 +506,60 @@ fn replace_header_arrays(text: &mut String, applied: &mut BTreeSet<RedactionRule
     }
 }
 
-/// End (exclusive) of the value of a header whose array opens at `open` (`text[open] == '['`):
-/// the matching `]`, then the rest of that line, and if that rest opens another `[` that is still
-/// open at the line break, on through its `]` and the rest of that line. No closing `]`: the end of
-/// text. Quotes hide brackets; quote state resets at a line break. The text may be JSON that was
-/// escaped one or more times (`[\"a]b\"]`), where every quote is preceded by backslashes, so the
-/// scan runs twice, once honoring backslash escapes (a quote preceded by an odd number of
-/// backslashes is not a quote) and once ignoring them, and the larger end wins: more is redacted,
-/// never less.
-fn array_end(text: &str, open: usize) -> usize {
-    bracket_scan(text, open, true).max(bracket_scan(text, open, false))
+/// End (exclusive) of the header value that starts at `start`; `start` itself when the value is
+/// empty. A value that starts with `[` or `{` is structured (array, object, tuple): it runs to the
+/// matching close and then to the end of that line, across line breaks while still open. Anything
+/// else is a plain value to the end of the line.
+fn header_value_end(text: &str, start: usize, budget: &mut usize) -> usize {
+    let bytes = text.as_bytes();
+    match bytes.get(start) {
+        None | Some(b'\r' | b'\n') => start,
+        Some(b'[' | b'{') => scan_structured(bytes, start, true, budget)
+            .max(scan_structured(bytes, start, false, budget)),
+        Some(_) => bytes
+            .get(start..)
+            .and_then(|t| t.iter().position(|&c| c == b'\n' || c == b'\r'))
+            .map_or(bytes.len(), |n| start + n),
+    }
 }
 
-fn bracket_scan(text: &str, open: usize, honor_escapes: bool) -> usize {
-    let bytes = text.as_bytes();
+/// One pass over a structured value. Brackets and braces are counted outside quoted strings; once
+/// the opening one is closed the rest of the line is plain text (a stray quote there hides
+/// nothing). Quote state resets at a line break. The text may be JSON escaped one or more times
+/// (`[\"a]b\"]`), where every quote is preceded by backslashes, so the caller runs this twice, once
+/// honoring backslash escapes and once ignoring them, and takes the larger end: more is redacted,
+/// never less.
+fn scan_structured(bytes: &[u8], start: usize, honor_escapes: bool, budget: &mut usize) -> usize {
     let mut depth = 0usize;
+    let mut opened = false;
     let mut quote: Option<u8> = None;
     let mut backslashes = 0usize;
-    // Once the array has closed, the rest of the line is not parsed as strings any more: a stray
-    // quote there must not hide a `[` that opens the next header's array.
-    let mut closed = false;
-    for (i, &c) in bytes.iter().enumerate().skip(open) {
-        let escaped = honor_escapes && backslashes % 2 == 1;
+    for (i, &c) in bytes.iter().enumerate().skip(start) {
+        if *budget == 0 {
+            return bytes.len();
+        }
+        *budget -= 1;
         if c == b'\n' || c == b'\r' {
             quote = None;
-            if depth == 0 {
+            if opened && depth == 0 {
                 return i;
             }
-        } else if closed && (c == b'"' || c == b'\'') {
-            // see `closed`
-        } else if let Some(q) = quote {
-            if c == q && !escaped {
-                quote = None;
+        } else if opened && depth == 0 {
+            // rest of the line after the value closed
+        } else {
+            let escaped = honor_escapes && backslashes % 2 == 1;
+            if let Some(q) = quote {
+                if c == q && !escaped {
+                    quote = None;
+                }
+            } else if (c == b'"' || c == b'\'') && !escaped {
+                quote = Some(c);
+            } else if c == b'[' || c == b'{' {
+                depth += 1;
+                opened = true;
+            } else if c == b']' || c == b'}' {
+                depth = depth.saturating_sub(1);
             }
-        } else if (c == b'"' || c == b'\'') && !escaped {
-            quote = Some(c);
-        } else if c == b'[' {
-            if depth == 0 {
-                // A new array opens after the first one closed (a second header on the same
-                // line): track its strings again, so a `]` inside one of its elements is hidden.
-                closed = false;
-                quote = None;
-            }
-            depth += 1;
-        } else if c == b']' {
-            depth = depth.saturating_sub(1);
-            closed |= depth == 0;
         }
         backslashes = if c == b'\\' { backslashes + 1 } else { 0 };
     }
