@@ -128,11 +128,11 @@ fn turn_byte_cap_emits_limited_once_and_drops_rest() {
         GovernorOutput::Limited {
             limit: LimitKind::MaxTurnBytes,
             action: LimitAction::Truncated,
-            dropped_bytes: 1000
+            dropped_bytes: 1256
         }
     ));
     assert!(texts(&out).len() <= 1000);
-    assert_eq!(texts(&out).len(), 1000);
+    assert_eq!(texts(&out).len(), 1000 - 256);
 }
 
 #[test]
@@ -148,12 +148,12 @@ fn turn_byte_cap_reports_dropped_bytes() {
     assert!(matches!(
         limited(&out)[0],
         GovernorOutput::Limited {
-            dropped_bytes: 2000,
+            dropped_bytes: 2256,
             ..
         }
     ));
     g.push_chunk(Channel::AgentMessage, &"z".repeat(500), 1, &red());
-    assert_eq!(g.dropped_bytes(), 2500);
+    assert_eq!(g.dropped_bytes(), 2756);
 }
 
 #[test]
@@ -283,7 +283,7 @@ fn cap_cuts_on_a_utf8_boundary() {
     out.extend(g.end_turn(&red()));
     let t = texts(&out);
     assert!(t.len() <= 1000);
-    assert_eq!(t.chars().count(), 333);
+    assert_eq!(t.chars().count(), 333 - 256);
 }
 
 #[test]
@@ -395,4 +395,326 @@ fn a_marker_is_never_split_across_deltas() {
         }
     }
     assert!(texts(&out).contains("[REDACTED:github_token]"));
+}
+
+// ----- Regression tests for the review of 4484cde (B1, B2 and follow-ups) -----
+
+/// (name, full secret text, the part that must never show up: 8-character windows of it).
+fn secrets() -> Vec<(&'static str, String, String)> {
+    let sk = format!("sk-ant-api03-{}", "Ab1".repeat(30));
+    let pat = format!("github_pat_{}", "A1b2C3d4E5".repeat(8));
+    let bearer_tok = "FAKEtok12345678SECRETTAILXYZ0123456789".to_string();
+    // Built from parts so that the source file holds no literal token shape (push protection).
+    let slack = format!(
+        "{}-1234567890-FAKESLACKTAILabcdefghijklmnop",
+        ["xo", "xb"].concat()
+    );
+    vec![
+        ("sk", sk.clone(), sk),
+        ("github_pat", pat.clone(), pat),
+        ("bearer", format!("Bearer {bearer_tok}"), bearer_tok),
+        ("slack", slack.clone(), slack),
+    ]
+}
+
+fn assert_no_window(all: &str, token: &str, what: &str) {
+    let chars: Vec<char> = token.chars().collect();
+    for w in chars.windows(8) {
+        let s: String = w.iter().collect();
+        assert!(!all.contains(&s), "{what}: leaked {s:?} in {all:?}");
+    }
+}
+
+fn split_at_char(s: &str, n: usize) -> (&str, &str) {
+    let i = s.char_indices().nth(n).map_or(s.len(), |(i, _)| i);
+    s.split_at(i)
+}
+
+#[test]
+fn b1_secret_cut_at_flush_points_never_leaks() {
+    for (name, secret, token) in secrets() {
+        let (a, b) = split_at_char(&secret, 40.min(secret.len() - 1));
+        // 1. coalescing window (no flush before the end)
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = g.push_chunk(Channel::AgentMessage, "hello ", 0, &red());
+        out.extend(g.push_chunk(Channel::AgentMessage, a, 100, &red()));
+        out.extend(g.push_chunk(Channel::AgentMessage, b, 110, &red()));
+        out.extend(g.end_turn(&red()));
+        assert_no_window(&texts(&out), &token, &format!("{name}/interval"));
+        assert!(texts(&out).contains("[REDACTED:"), "{name}/interval");
+
+        // 2. tick flush between the halves
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = g.push_chunk(Channel::AgentMessage, a, 0, &red());
+        out.extend(g.tick(100, &red()));
+        out.extend(g.push_chunk(Channel::AgentMessage, b, 120, &red()));
+        out.extend(g.end_turn(&red()));
+        assert_no_window(&texts(&out), &token, &format!("{name}/tick"));
+
+        // 3. one big chunk, secret starts before a segment boundary (and other offsets)
+        for pad in [32_738usize, 8_192 - 30, 8_192 - 1, 100] {
+            let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+            let input = format!("{} {} end", "a".repeat(pad), secret);
+            let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
+            out.extend(g.end_turn(&red()));
+            let all = texts(&out);
+            assert_no_window(&all, &token, &format!("{name}/segment pad {pad}"));
+            assert!(all.ends_with(" end"), "{name}/segment pad {pad}");
+            assert!(all.starts_with(&"a".repeat(pad)), "{name}/segment");
+        }
+
+        // 4. flush_bytes tiny: every push flushes
+        let mut g = gov(
+            OutputLimits {
+                flush_bytes: 1,
+                ..Default::default()
+            },
+            LimitAction::Truncated,
+        );
+        let mut out = vec![];
+        for (i, ch) in format!("zzz {secret} yyy").chars().enumerate() {
+            out.extend(g.push_chunk(Channel::AgentMessage, &ch.to_string(), i as u64, &red()));
+        }
+        out.extend(g.end_turn(&red()));
+        assert_no_window(&texts(&out), &token, &format!("{name}/char by char"));
+    }
+}
+
+#[test]
+fn b2_cap_inside_a_secret_removes_the_whole_secret() {
+    let known = "FAKEKNOWNSECRETVALUE";
+    let r = Redactor::new(&[known.to_string()], &[]);
+    let mut g = gov(
+        OutputLimits {
+            max_turn_bytes: 20,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    let mut out = g.push_chunk(
+        Channel::AgentMessage,
+        "0123456789FAKEKNOWNSECRETVALUE tail",
+        0,
+        &r,
+    );
+    out.extend(g.end_turn(&r));
+    assert!(!texts(&out).contains("FAKE"));
+
+    for (name, secret, token) in secrets() {
+        for cap in [25usize, 30, 40, 60] {
+            let mut g = gov(
+                OutputLimits {
+                    max_turn_bytes: cap,
+                    ..Default::default()
+                },
+                LimitAction::Truncated,
+            );
+            let mut out =
+                g.push_chunk(Channel::AgentMessage, &format!("hello {secret}"), 0, &red());
+            out.extend(g.end_turn(&red()));
+            assert_no_window(&texts(&out), &token, &format!("{name}/cap {cap}"));
+        }
+        // text before the cut still comes out, the secret does not
+        let mut g = gov(
+            OutputLimits {
+                max_turn_bytes: 950,
+                ..Default::default()
+            },
+            LimitAction::Truncated,
+        );
+        let mut out = g.push_chunk(
+            Channel::AgentMessage,
+            &format!("{} {secret}", "z".repeat(900)),
+            0,
+            &red(),
+        );
+        out.extend(g.end_turn(&red()));
+        assert_no_window(&texts(&out), &token, &format!("{name}/cap 950"));
+        assert!(texts(&out).starts_with("zzzz"));
+    }
+}
+
+#[test]
+fn long_marker_expansion_is_not_truncated_and_stays_within_schema() {
+    // 9 chars become ~30: well over 3x.
+    let n = 30_000 / 9 + 1;
+    let input = "cookie=x\n".repeat(n);
+    let mut g = gov(
+        OutputLimits {
+            flush_bytes: 1024 * 1024,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
+    out.extend(g.end_turn(&red()));
+    for o in &out {
+        if let GovernorOutput::Delta { text, .. } = o {
+            assert!(text.chars().count() <= 65_536);
+        }
+    }
+    let all = texts(&out);
+    assert!(!all.contains("truncated"));
+    assert_eq!(all.matches("cookie=[REDACTED:auth_header]").count(), n);
+}
+
+#[test]
+fn applied_reflects_only_the_text_of_each_delta() {
+    let r = Redactor::new(&[], &[std::path::PathBuf::from("/home/alice")]);
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    g.push_chunk(
+        Channel::AgentMessage,
+        &format!("{} /home/alice/file", "x".repeat(500)),
+        0,
+        &r,
+    );
+    let first = g.tick(100, &r);
+    let last = g.end_turn(&r);
+    assert!(texts(&first).starts_with("xxx") && !texts(&first).contains('~'));
+    match &first[0] {
+        GovernorOutput::Delta { applied, .. } => assert!(applied.is_empty(), "{applied:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(texts(&last).ends_with("~/file"));
+    match &last[0] {
+        GovernorOutput::Delta { applied, .. } => {
+            assert!(applied.contains(&RedactionRule::HomePath), "{applied:?}")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn dropped_bytes_stays_readable_after_end_turn_until_next_turn() {
+    let mut g = gov(
+        OutputLimits {
+            max_turn_bytes: 100,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    g.push_chunk(Channel::AgentMessage, &"a".repeat(300), 0, &red());
+    // 200 beyond the cap + the 100 admitted characters (all within the discarded tail).
+    assert_eq!(g.dropped_bytes(), 300);
+    g.end_turn(&red());
+    assert_eq!(g.dropped_bytes(), 300);
+    g.push_chunk(Channel::AgentMessage, "b", 0, &red());
+    assert_eq!(g.dropped_bytes(), 0);
+}
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+}
+
+#[test]
+fn fuzz_random_chunks_never_leak_fake_secrets() {
+    let mut all_secrets = secrets();
+    let ghp = format!("ghp_{}", "0".repeat(36));
+    all_secrets.push(("ghp", ghp.clone(), ghp));
+    let ghp_long = format!("ghp_{}", "1".repeat(60));
+    all_secrets.push(("ghp_long", ghp_long.clone(), ghp_long));
+    let words = ["lorem", "ipsum", "dolor", "sit", "amet", "tool", "result"];
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for case in 0..400 {
+        // Build text and remember the byte spans of secrets (ASCII only).
+        let mut text = String::new();
+        let mut spans: Vec<(usize, usize)> = vec![];
+        let mut tokens: Vec<String> = vec![];
+        let parts = 1 + rng.below(40);
+        for _ in 0..parts {
+            if rng.below(6) == 0 {
+                let (_, full, token) = &all_secrets[rng.below(all_secrets.len() as u64) as usize];
+                text.push(' ');
+                let start = text.len();
+                text.push_str(full);
+                spans.push((start, text.len()));
+                tokens.push(token.clone());
+                text.push(' ');
+            } else {
+                for _ in 0..(1 + rng.below(60)) {
+                    text.push_str(words[rng.below(words.len() as u64) as usize]);
+                    text.push(if rng.below(10) == 0 { '\n' } else { ' ' });
+                }
+            }
+        }
+        let limits = OutputLimits {
+            flush_bytes: [1usize, 16, 300, 16 * 1024][rng.below(4) as usize],
+            carry_chars: [256usize, 256, 64][rng.below(3) as usize],
+            ..Default::default()
+        };
+        let mut g = gov(limits, LimitAction::Truncated);
+        let mut out = vec![];
+        let mut now = 0u64;
+        let mut pos = 0;
+        while pos < text.len() {
+            let len = (1 + rng.below(400) as usize).min(text.len() - pos);
+            let chunk = &text[pos..pos + len];
+            pos += len;
+            now = match rng.below(8) {
+                0 => now.saturating_sub(rng.below(50)),
+                1 => now + 150,
+                _ => now + rng.below(20),
+            };
+            out.extend(g.push_chunk(Channel::AgentMessage, chunk, now, &red()));
+            if rng.below(4) == 0 {
+                now += rng.below(150);
+                out.extend(g.tick(now, &red()));
+            }
+            // An event between the halves of a secret splits two different messages, which the
+            // module documents as a limit; only call it at boundaries outside a secret.
+            let inside = spans.iter().any(|&(s, e)| pos > s && pos < e);
+            if !inside && rng.below(5) == 0 {
+                out.extend(g.before_other_event(now, &red()));
+            }
+        }
+        out.extend(g.end_turn(&red()));
+        let all = texts(&out);
+        for token in &tokens {
+            assert_no_window(&all, token, &format!("fuzz case {case}"));
+        }
+    }
+}
+
+#[test]
+#[ignore = "perf measurement; run with: cargo test --release -p agentdock-core --test output_governor -- --ignored --nocapture"]
+fn perf_single_chunk_scales_linearly() {
+    let mut last = 0.0f64;
+    for mib in [1usize, 2, 4, 8] {
+        let ghp = format!("ghp_{}", "0".repeat(36));
+        let unit = format!(
+            "{} {} {ghp}\n",
+            "lorem ipsum dolor sit amet ".repeat(30),
+            "Authorization: Bearer FAKEtok12345678SECRET",
+        );
+        let input = unit.repeat(mib * 1024 * 1024 / unit.len());
+        let mut g = gov(
+            OutputLimits {
+                max_turn_bytes: usize::MAX,
+                max_message_bytes: usize::MAX,
+                max_turn_events: u32::MAX,
+                ..Default::default()
+            },
+            LimitAction::Truncated,
+        );
+        let t = std::time::Instant::now();
+        let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
+        out.extend(g.end_turn(&red()));
+        let secs = t.elapsed().as_secs_f64();
+        println!(
+            "{mib} MiB: {secs:.3}s ({:.2}x previous), {} deltas",
+            if last > 0.0 { secs / last } else { 1.0 },
+            out.len()
+        );
+        assert!(!texts(&out).contains("ghp_0000"));
+        last = secs;
+    }
 }
