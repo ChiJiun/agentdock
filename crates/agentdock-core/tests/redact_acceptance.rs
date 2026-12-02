@@ -523,6 +523,8 @@ const ARRAY_CONTENTS: &[&str] = &[
     "\"a\\\"]b\", \"FAKEVAL9\"",
     "'''a'x]''',\n'FAKEVAL9'",
     "\"\"\"a\"x]\"\"\",\n\"FAKEVAL9\"",
+    "'''a'''', 'x]',\n'FAKEVAL9'",
+    "\"\"\"a\"\"\"\", \"x]\",\n\"FAKEVAL9\"",
 ];
 
 fn header_case(rng: &mut Rng) -> String {

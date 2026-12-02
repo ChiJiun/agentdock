@@ -607,8 +607,14 @@ fn scan_structured(
                     if !triple {
                         quote = None;
                     } else if triple_at(q) {
+                        // TOML: the content may end in one or two quotes (`'''a''''`), so the
+                        // string ends at the end of the whole run of this quote character and
+                        // the last three of them are the delimiter.
+                        let run = bytes
+                            .get(i..)
+                            .map_or(0, |t| t.iter().take_while(|&&b| b == q).count());
                         quote = None;
-                        skip = 2;
+                        skip = run - 1;
                     }
                 }
             } else if (c == b'"' || c == b'\'') && !escaped {
@@ -843,7 +849,26 @@ fn bound_text_within(input: &str, max_chars: usize) -> (String, bool) {
     }
     // `digits(total)` is an upper bound for the digits of the removed count.
     let marker_len = "…[truncated  chars]".chars().count() + total.to_string().len();
-    bound_text(input, max_chars.saturating_sub(marker_len))
+    let mut keep = max_chars.saturating_sub(marker_len);
+    // Never cut through a `[REDACTED:...]` marker: a half marker is not a marker, so the next pass
+    // would treat it as data (and report rules again). Back up to the marker's opening bracket;
+    // the removed count then still equals what was really dropped.
+    if let Some((byte, _)) = input.char_indices().nth(keep) {
+        let head = input.get(..byte).unwrap_or_default();
+        if let Some(open) = head.rfind('[') {
+            let rest = input.get(open..).unwrap_or_default();
+            let split_marker = !head.get(open..).unwrap_or_default().contains(']')
+                && rest.strip_prefix("[REDACTED:").is_some_and(|r| {
+                    r.split_once(']').is_some_and(|(name, _)| {
+                        name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                    })
+                });
+            if split_marker {
+                keep = head.get(..open).unwrap_or_default().chars().count();
+            }
+        }
+    }
+    bound_text(input, keep)
 }
 
 /// Truncates to `max_chars` characters (not bytes) and appends `…[truncated N chars]`, where N is

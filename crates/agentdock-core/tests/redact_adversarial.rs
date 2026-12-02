@@ -460,6 +460,11 @@ fn triple_quoted_elements_with_inner_quote_and_bracket_do_not_end_the_value() {
         "{\"Cookie\": [\"\"\"a\"x]\"\"\",\n\"FAKEVAL9\"]}",
         "[('Cookie', ['''it's]''',\n'FAKEVAL9'])]",
         "Cookie = ['''a'x]''',\n'FAKEVAL9']",
+        // TOML: the content of a multi-line string may end in one or two quotes
+        "Cookie = ['''a'''', 'x]',\n'FAKEVAL9']",
+        "Cookie = [\"\"\"a\"\"\"\", \"x]\",\n\"FAKEVAL9\"]",
+        "Cookie = ['''a'''', 'x]', 'y',\n'FAKEVAL9']",
+        "Cookie = ['''a''''', 'x]',\n'FAKEVAL9']",
     ] {
         let out = r().redact_text(input);
         assert!(
@@ -492,6 +497,71 @@ fn truncation_marker_survives_a_second_pass_and_the_output_is_unchanged() {
         );
         let second = red.redact_text(&first.value);
         assert_eq!(second.value, first.value);
+        assert!(second.applied.is_empty(), "{:?}", second.applied);
         assert!(second.value.contains("…[truncated "));
     }
+}
+
+/// Splits a result into the kept text and the `N` of its trailing `…[truncated N chars]`.
+fn split_truncated(value: &str) -> (&str, usize) {
+    let at = value.rfind("…[truncated ").expect("truncation marker");
+    let n = value
+        .get(at + "…[truncated ".len()..)
+        .and_then(|t| t.strip_suffix(" chars]"))
+        .and_then(|t| t.parse().ok())
+        .expect("marker count");
+    (value.get(..at).unwrap_or_default(), n)
+}
+
+#[test]
+fn cut_never_lands_inside_a_marker_so_the_second_pass_is_a_no_op() {
+    let red = r();
+    // (text after the filler, length of that text once redacted); the redacted tail is always
+    // followed by 300 `y`.
+    let templates: [(&str, usize); 4] = [
+        (
+            "\nCookie: FAKEVAL9 x\n",
+            1 + "Cookie: [REDACTED:auth_header]".len() + 1,
+        ),
+        (
+            "\nAuthorization: Basic FAKEVAL9\n",
+            1 + "Authorization: [REDACTED:auth_header]".len() + 1,
+        ),
+        (
+            "\nx s3cr3t-value-123 x\n",
+            1 + "x [REDACTED:known_secret] x".len() + 1,
+        ),
+        (
+            "\nsk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789\n",
+            1 + "[REDACTED:api_key]".len() + 1,
+        ),
+    ];
+    let mut cuts_in_marker = 0;
+    for (template, redacted_len) in templates {
+        for pad in 0..60 {
+            let filler = MAX_TEXT_CHARS - 70 + pad;
+            let input = format!("{}{template}{}", "x".repeat(filler), "y".repeat(300));
+            let first = red.redact_text(&input);
+            assert!(first.value.chars().count() <= MAX_TEXT_CHARS);
+            let (kept, n) = split_truncated(&first.value);
+            // N is exactly what was dropped from the redacted text.
+            assert_eq!(
+                kept.chars().count() + n,
+                filler + redacted_len + 300,
+                "{template:?} pad {pad}"
+            );
+            assert!(!kept.contains("FAKEVAL9") && !kept.contains("s3cr3t"));
+            if kept.ends_with(' ') || kept.ends_with('\n') {
+                cuts_in_marker += 1;
+            }
+            let second = red.redact_text(&first.value);
+            assert_eq!(second.value, first.value, "{template:?} pad {pad}");
+            assert!(
+                second.applied.is_empty(),
+                "{template:?} pad {pad}: {:?}",
+                second.applied
+            );
+        }
+    }
+    assert!(cuts_in_marker > 0, "the scan never backed up from a marker");
 }
