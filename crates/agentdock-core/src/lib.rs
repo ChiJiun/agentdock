@@ -6,6 +6,7 @@ pub mod enums;
 pub mod event;
 pub mod ids;
 pub mod payload;
+pub mod redact;
 pub mod time;
 pub mod transitions;
 
