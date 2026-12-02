@@ -450,3 +450,48 @@ fn json_escaped_windows_home_and_unix_boundaries() {
     assert_eq!(out.value, "~ ~ ~");
     assert_eq!(r().redact_text("\"/home/alice/z\"").value, "\"~/z\"");
 }
+
+// ---- Review round 7 (second fresh review): triple-quoted string elements, truncation marker ----
+
+#[test]
+fn triple_quoted_elements_with_inner_quote_and_bracket_do_not_end_the_value() {
+    for input in [
+        "{'Cookie': ['''a'x]''',\n'FAKEVAL9']}",
+        "{\"Cookie\": [\"\"\"a\"x]\"\"\",\n\"FAKEVAL9\"]}",
+        "[('Cookie', ['''it's]''',\n'FAKEVAL9'])]",
+        "Cookie = ['''a'x]''',\n'FAKEVAL9']",
+    ] {
+        let out = r().redact_text(input);
+        assert!(
+            !out.value.contains("FAKEVAL9"),
+            "{input:?} -> {:?}",
+            out.value
+        );
+        assert_eq!(r().redact_text(&out.value).value, out.value, "{input:?}");
+    }
+}
+
+#[test]
+fn truncation_marker_survives_a_second_pass_and_the_output_is_unchanged() {
+    let red = r();
+    // Cut points that fall inside text a header rule would otherwise swallow with the marker.
+    let mut cases = vec![format!("{}tail", "a".repeat(MAX_TEXT_CHARS + 500))];
+    for pad in 0..40 {
+        cases.push(format!(
+            "{}\nAuthorization: Basic FAKEVAL9 and more\n{}",
+            "x".repeat(MAX_TEXT_CHARS - 60 + pad),
+            "y".repeat(200)
+        ));
+    }
+    for input in cases {
+        let first = red.redact_text(&input);
+        assert!(first.value.chars().count() <= MAX_TEXT_CHARS);
+        assert!(
+            first.value.contains("…[truncated "),
+            "no marker, first pass"
+        );
+        let second = red.redact_text(&first.value);
+        assert_eq!(second.value, first.value);
+        assert!(second.value.contains("…[truncated "));
+    }
+}

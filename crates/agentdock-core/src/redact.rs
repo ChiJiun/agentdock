@@ -89,6 +89,8 @@ struct Patterns {
     auth_header_start: Regex,
     /// `Bearer <token>`; the word is kept (`hdr`).
     bearer: Regex,
+    /// `…[truncated N chars]` at the very end: the marker `bound_text` appends.
+    truncated_tail: Regex,
     github_token: Regex,
     api_key: Regex,
 }
@@ -124,6 +126,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     bearer: compile(&format!(
         r"(?i){PRE}(?P<hdr>Bearer[ \t]+)(?:{TOKEN}{{8,}}|{TOKEN}*[\x{{E000}}\x{{E001}}]{TOKEN}*)"
     )),
+    truncated_tail: compile(r"…\[truncated [0-9]+ chars\]\z"),
     github_token: compile(r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,}"),
     // `sk-ant-...` is covered by the `sk-` alternative because `-` is in its character class.
     api_key: compile(
@@ -262,6 +265,17 @@ impl Redactor {
             input.to_owned()
         };
 
+        // A truncation marker this module appended last time is not part of the data: the header
+        // and token rules must not swallow it, so it is set aside and put back at the very end.
+        let kept_tail = p
+            .truncated_tail
+            .find(&text)
+            .map(|m| (m.start(), m.as_str().to_owned()));
+        let tail = kept_tail.map(|(start, marker)| {
+            text.truncate(start);
+            marker
+        });
+
         // Known secrets first, on the original text, so no other rule's marker can split one and
         // leave its tail visible.
         self.apply_known(&mut text, applied);
@@ -298,6 +312,9 @@ impl Redactor {
             text = text
                 .replace(PH_KNOWN, KNOWN_MARKER)
                 .replace(PH_KEY, KEY_MARKER);
+        }
+        if let Some(marker) = tail {
+            text.push_str(&marker);
         }
         text
     }
@@ -556,13 +573,23 @@ fn scan_structured(
 ) -> usize {
     let mut depth = 0usize;
     let mut opened = false;
-    let mut quote: Option<u8> = None;
+    // Open string: its quote character and whether it is a triple-quoted one (`'''`, `"""`), which
+    // only the same three quotes end; a single quote, a bracket or a line break inside it change
+    // nothing.
+    let mut quote: Option<(u8, bool)> = None;
+    let mut skip = 0usize;
     let mut backslashes = 0usize;
     for (i, &c) in bytes.iter().enumerate().skip(start) {
         if *budget == 0 {
             return bytes.len();
         }
         *budget -= 1;
+        if skip > 0 {
+            // second and third quote of a triple quote, already handled
+            skip -= 1;
+            backslashes = 0;
+            continue;
+        }
         if c == b'\n' || c == b'\r' {
             if reset_quote_at_eol {
                 quote = None;
@@ -574,12 +601,22 @@ fn scan_structured(
             // rest of the line after the value closed
         } else {
             let escaped = honor_escapes && backslashes % 2 == 1;
-            if let Some(q) = quote {
+            let triple_at = |q: u8| bytes.get(i + 1) == Some(&q) && bytes.get(i + 2) == Some(&q);
+            if let Some((q, triple)) = quote {
                 if c == q && !escaped {
-                    quote = None;
+                    if !triple {
+                        quote = None;
+                    } else if triple_at(q) {
+                        quote = None;
+                        skip = 2;
+                    }
                 }
             } else if (c == b'"' || c == b'\'') && !escaped {
-                quote = Some(c);
+                let triple = triple_at(c);
+                quote = Some((c, triple));
+                if triple {
+                    skip = 2;
+                }
             } else if c == b'[' || c == b'{' {
                 depth += 1;
                 opened = true;

@@ -48,13 +48,24 @@ header 值的結尾由結構化掃描器（`replace_headers`／`header_value_end
    - `c_concatenated_home_paths_converge_in_few_passes_for_any_length`（家目錄串接 2、3、12、50、400 次）
 4. 收斂不能依賴固定輪數上限：每條規則在單趟內就要冪等（家目錄規則不消耗前後字元），`redact_text` 回傳整條流程的不動點，`MAX_STABILIZE_PASSES`（64）只是限制工作量的保險絲。測試：`c_concatenated_home_paths_converge_in_few_passes_for_any_length` 斷言任何長度的串接都在 3 趟內收斂（`Redactor::redact_text_counting`）。
 
+5. 截斷標記在重 redact 後仍在，輸出不變：header、token 等規則不會吞掉結尾的 `…[truncated N chars]`（`apply_rules` 先把它拆下來，最後接回）。測試：`truncation_marker_survives_a_second_pass_and_the_output_is_unchanged`（`redact_adversarial.rs`）。
+
 可用 `REDACT_FUZZ_SEED=<n>` 換種子做額外探索（預設種子固定，CI 結果可重現）。
+
+## 凍結的驗收範圍（第 8 輪起）
+
+必須遮蔽（清單內，漏遮才算 blocking）：
+- 語法：JSON、Python repr（dict／list／tuple）、PHP／Ruby 陣列字面值、TOML 陣列。
+- 字串形式：一般單引號、雙引號、三單引號（`'''`）、三雙引號（`"""`），含反斜線跳脫。三引號字串內的單一引號、`]`、`}`、換行都不改變字串狀態，只有同樣的三個引號才結束它。測試：`triple_quoted_elements_with_inner_quote_and_bracket_do_not_end_the_value`（`redact_adversarial.rs`）、fuzz 的 `ARRAY_CONTENTS`。
+
+**凍結清單外的外洩不算 blocking**，只記為建議；要擴充需另開 PR 修改本文件並同步新增測試。
 
 ## D. 清單外（只列為建議，不阻擋 PR）
 
 - N3 一般（非 `[`／`{` 開頭）值跨行：仍只遮到行尾；結構化值（陣列、物件）已移到 B10。
 - N3a 值從下一行才開始（例：`[('Cookie',` 換行 `  'FAKEVAL9')]`、`"Cookie":` 換行 `["FAKEVAL9"]`）不保證遮蔽；多層跳脫的 JSON 中夾真換行也不保證。
 - N3b 取捨：一般程式碼（`cookie => {` 區塊、`const cookie = {...}`）會被多遮，因為 `{` 開頭的值一律視為結構化值，沒關閉就遮到文字結尾。
+- N3c 不保證（凍結範圍外的語法）：註解內含 `]`、JS template literal（反引號字串）、Ruby 字串插值（`#{...}`）、TOML 混合跳脫（literal 與 basic 字串的跳脫規則混用）、Go map 字面值，以及其他未列在凍結範圍的語法。
 - N4 其他認證寫法：curl `--cookie`／`-b`、`-u`、URL userinfo（`https://user:pass@host`）、XML、Markdown 表格等。
 - N5 known secret 區間收集的效能（`find_overlapping_iter` 在大量重疊命中時可能偏慢）。
 - N6 debug 建置下的效能（時間預算測試在 debug 下較慢）。
