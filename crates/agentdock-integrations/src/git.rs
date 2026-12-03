@@ -1,27 +1,26 @@
 //! Git CLI wrapper (P5-1, issue #9). Every `git` command AgentDock itself runs goes through
 //! [`Git`].
 //!
-//! # Guarantee levels (round 9, premise and window corrected in round 10)
+//! # Guarantee levels (round 12: G reduced to one statement)
 //!
-//! * **G (guaranteed)**, **on the premise that no process modifies the repository's files
-//!   (`.git`, including config, layout files and module directories) concurrently with the
-//!   call**: while the wrapper runs a supported subcommand it does not execute a program the
-//!   agent chose (hooks, filters, fsmonitor, `core.sshCommand`, a repository-level credential
-//!   helper, git-lfs, ...) and does not write outside the repository (this assumes there is no
-//!   link, symlink or junction directly inside a git dir; the wrapper refuses one, deeper ones
-//!   such as `refs/heads/<x>` are not looked at). git-lfs is switched off completely (see
-//!   below), so `.lfsconfig` is never read. **Without that premise** there is a window: the
-//!   watched files are compared once more right before the process is started (the comparison is
-//!   the last step, it takes 1 to 8 ms, and a change reruns the preflight), so the length of the
-//!   preflight (module directories, submodules) no longer widens it. What is left is the time
-//!   from the last comparison until git has read the config: measured on a Windows 11 development
-//!   machine, `CreateProcess` with the Job Object took 170 to 390 ms, and git needs more time
-//!   after that to start. It is independent of the repository, but an agent that writes at the
-//!   right moment (it can observe the wrapper's git starting, for example) is **not** stopped:
-//!   a change in that window is only reported after the run ([`GitError::ConfigChangedDuringRun`]),
-//!   when a filter may already have run. Round 9 wrongly described this as needing a tight loop;
-//!   a reviewer ran a planted filter with a window of about 10 s (32 module directories), which
-//!   the pre-spawn comparison now closes (`a_filter_planted_after_the_module_stage_never_runs`).
+//! * **G (guaranteed)** has exactly one statement and one premise: **provided that no process
+//!   modifies the repository's files (`.git`: config, layout files, module directories, state
+//!   files) while the call runs, git does not execute a program the agent chose** (hooks,
+//!   filters, fsmonitor, `core.sshCommand`, a repository-level credential helper, git-lfs, ...).
+//!   The premise is part of the guarantee, and it is what excludes the window described next. The
+//!   wrapper compares the watched files once more right before it starts the process (1 to 8 ms;
+//!   a change reruns the preflight, at most three times), but that does not close the window: it
+//!   runs from the last comparison until the **last child git has read its config**. `status` and
+//!   `diff` start another git for every populated submodule, so the window grows with the number
+//!   of submodules and an agent can stretch it with submodule content, with no exact timing
+//!   needed. The checkout of `worktree add` and the remote helper of `push` start more processes
+//!   of the same kind (inference, not tested). Starting one process took 170 to 390 ms on a
+//!   Windows 11 development machine (`CreateProcess` with the Job Object, git's own start-up not
+//!   included): that is a lower bound for one process, not the window. A change inside the window
+//!   is only reported afterwards ([`GitError::ConfigChangedDuringRun`]), possibly after a filter
+//!   ran. Round 9 wrongly said only a tight loop could trigger it, and round 10 wrongly called
+//!   the window independent of the repository; a reviewer ran a planted filter through windows of
+//!   about 10 s (32 module directories) and through submodule content.
 //! * **B (best effort)**: a path or setting the agent planted that makes git connect to a UNC
 //!   path (an NTLM authentication attempt) is blocked on every route known to us (layout files,
 //!   typed config values, alternates, legacy remotes, nested `.git` of untracked directories),
@@ -34,6 +33,13 @@
 //!   quietly, and a big untracked directory such as `node_modules` can use the bound up (ignored
 //!   directories are not skipped, because ignore rules would need git), so the nested `.git`
 //!   check is best effort. The same scan runs in the work tree of every populated submodule.
+//!   Also **B**: *not writing outside the repository*. A symlink, junction or other reparse point
+//!   directly inside a git dir is refused (`UnsafeRepoLayout`), but this is best effort. Not
+//!   covered: links deeper in a git dir (for example `refs/heads/<x>`); **hard links** (an agent
+//!   creates them in the work tree without privileges, and the link check cannot see them) that
+//!   make git write a file in place (`COMMIT_EDITMSG`, `logs/HEAD`, the index) into another file;
+//!   `worktree add <path>` writes wherever the caller says. On Linux a `.GIT` entry is not a
+//!   repository (and git does not treat it as one), so the nested `.git` scan does not enter it.
 //!   Inference, not verified: the agent runtime itself also runs git in the workspace (Claude
 //!   Code collects `git status`, for example), so such a connection cannot be prevented by
 //!   AgentDock alone; the real control is at the OS level (Windows "Restrict NTLM: Outgoing NTLM
@@ -143,9 +149,12 @@
 //!   an exceeded output cap kills the tree, not only the launcher (`Git\cmd\git.exe` starts
 //!   `mingw64\bin\git.exe`, which starts `sh`, editors, `git-daemon`, ...). Dropping the future
 //!   (caller cancelled) kills the tree too.
-//! * Time: the preflight (all its git runs together) gets `min(timeout, 30 s)` (plus 2 s per
-//!   populated submodule), the command gets `timeout`. Cost: two git processes per call (config
-//!   listing and gitlink listing), more with submodules.
+//! * Time: each preflight (all its git runs together) gets `min(timeout, 30 s)` plus 2 s per
+//!   populated submodule (at most 32); up to four preflights run before the command (the first
+//!   and up to three reruns because a watched file changed) and one after it, so the worst case
+//!   before the command starts is about 4 x (30 s + 2 s x submodules), and the command gets
+//!   `timeout`. Cost: two git processes per call (config listing and gitlink listing), more with
+//!   submodules.
 //! * stdout and stderr are drained concurrently with caps; stderr is lossy-decoded, redacted
 //!   (P2-7), whitespace-collapsed and cut to 240 characters before it reaches [`GitOutput`] or
 //!   [`GitError`].
@@ -190,10 +199,11 @@
 //!   and also covers files that do not exist yet (`config.worktree`, linked-worktree and
 //!   submodule configs). A program that ran in the window can restore the file afterwards, so
 //!   silence proves nothing. Since round 10 the files are also compared right before the process
-//!   starts (see "Guarantee levels"): the window is the process start (measured 170 to 390 ms
-//!   for `CreateProcess` plus git's own start-up on a Windows 11 development machine), not the
-//!   length of the preflight, and an agent that can time a write into it is not stopped. Alpha
-//!   agents run with the user's own privileges anyway. The owner signs this off.
+//!   starts, which removes the window that the length of the preflight used to open, but not
+//!   the one that remains: from the last comparison until the last child git has read its config
+//!   (see "Guarantee levels"; submodules start more git processes, so an agent can stretch it).
+//!   That is what the premise of G excludes. Alpha agents run with the user's own privileges
+//!   anyway. The owner signs this off.
 //! * Repository discovery is no longer done by git (see "Repository selection"), so the
 //!   round-6 window (git reading a UNC `core.worktree` or a bare-shaped `commondir` during the
 //!   preflight) is closed; measured with a local named pipe: plain git opens it, the wrapper's git
@@ -1392,6 +1402,11 @@ fn layout_watch(l: &Layout) -> Result<Vec<PathBuf>, GitError> {
         }
     }
     add(l.gitdir.join("commondir"));
+    // the state files `refuse_in_progress_state` looks at: one appearing between the checks is a
+    // change too (the comparison before the spawn then refuses a writing command)
+    for name in IN_PROGRESS_STATE {
+        add(l.gitdir.join(name));
+    }
     for name in ["alternates", "http-alternates"] {
         add(l.common.join("objects").join("info").join(name));
     }
@@ -1491,22 +1506,24 @@ fn scan_nested_git_bounded(
     Ok(())
 }
 
+const IN_PROGRESS_STATE: [&str; 8] = [
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "BISECT_LOG",
+    "BISECT_START",
+];
+
 /// State files of an operation that is in progress (`rebase`, `am`, `merge`, `cherry-pick`,
 /// `revert`, `bisect`). Some of them hold programs (`rebase-merge/git-rebase-todo` `exec` lines)
 /// that the next sequencer step would run, so a command that writes is refused while one exists.
 /// The wrapper never starts such an operation itself (those subcommands are unsupported); the
 /// state can only have been planted or left by the user.
 fn refuse_in_progress_state(l: &Layout) -> Result<(), GitError> {
-    for name in [
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-        "MERGE_HEAD",
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "BISECT_LOG",
-        "BISECT_START",
-    ] {
+    for name in IN_PROGRESS_STATE {
         if exists_at_all(&l.gitdir.join(name)) {
             return Err(GitError::UnsafeRepoLayout(
                 "rebase, merge or sequencer state in progress",
@@ -2255,9 +2272,11 @@ struct Spec {
     shape: ShapeFn,
 }
 
-type ShapeFn = fn(&[&str], &[&str]) -> bool;
+/// `(flags, positionals, dashes)`: `dashes` is the number of positionals before a `--` (`None` when
+/// there is no `--`).
+type ShapeFn = fn(&[&str], &[&str], Option<usize>) -> bool;
 
-fn any_shape(_flags: &[&str], _pos: &[&str]) -> bool {
+fn any_shape(_flags: &[&str], _pos: &[&str], _dashes: Option<usize>) -> bool {
     true
 }
 
@@ -2283,70 +2302,81 @@ const fn spec(
 /// `symbolic-ref` writes HEAD when it gets a second positional (`symbolic-ref HEAD refs/heads/x`)
 /// and any other first positional names a different symbolic ref: only the three read shapes
 /// `--short HEAD`, `-q HEAD` and `-q --short HEAD` pass.
-fn symbolic_ref_shape(flags: &[&str], pos: &[&str]) -> bool {
+fn symbolic_ref_shape(flags: &[&str], pos: &[&str], _dashes: Option<usize>) -> bool {
     pos == ["HEAD"] && matches!(flags, ["--short"] | ["-q"] | ["-q", "--short"])
 }
 
-fn no_leading_dash(pos: &[&str]) -> bool {
-    pos.iter().all(|p| !p.starts_with('-'))
+/// Every write shape below refuses a `--` unless it says otherwise: after `--` a word such as
+/// `-d` is an operand, and the checks on flags and operand counts would be about the wrong thing.
+fn no_dashes(dashes: Option<usize>) -> bool {
+    dashes.is_none()
 }
 
 /// `branch [--no-track] <name> [<start>]`: creates a branch; never lists, renames or deletes.
-fn branch_shape(_flags: &[&str], pos: &[&str]) -> bool {
-    (1..=2).contains(&pos.len()) && no_leading_dash(pos)
+fn branch_shape(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    no_dashes(dashes) && (1..=2).contains(&pos.len())
 }
 
-/// `update-ref -d <ref> [<old>]` or `update-ref <ref> <new> [<old>]`.
-fn update_ref_shape(flags: &[&str], pos: &[&str]) -> bool {
+/// `update-ref -d <ref> [<old>]` or `update-ref <ref> <new> [<old>]`. The ref is a full name
+/// below `refs/` (not `HEAD`, which would move the current branch, and nothing that starts with
+/// `-`).
+fn update_ref_shape(flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
     let n = pos.len();
-    if flags.contains(&"-d") {
+    let count_ok = if flags.contains(&"-d") {
         (1..=2).contains(&n)
     } else {
         (2..=3).contains(&n)
-    }
+    };
+    no_dashes(dashes)
+        && count_ok
+        && pos[0].starts_with("refs/")
+        && pos.iter().all(|p| !p.starts_with('-'))
 }
 
 /// `update-index [--add] --cacheinfo <mode>,<object>,<path>` (the single-argument form).
-fn update_index_shape(flags: &[&str], pos: &[&str]) -> bool {
-    flags.contains(&"--cacheinfo") && pos.len() == 1
+fn update_index_shape(flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    no_dashes(dashes) && flags.contains(&"--cacheinfo") && pos.len() == 1
 }
 
 /// `add -A` alone, or `add [--] <path>...`.
-fn add_shape(flags: &[&str], pos: &[&str]) -> bool {
+fn add_shape(flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
     if flags.contains(&"-A") {
-        pos.is_empty()
+        no_dashes(dashes) && pos.is_empty()
     } else {
-        !pos.is_empty()
+        // the `--`, when there is one, comes first
+        matches!(dashes, None | Some(0)) && !pos.is_empty()
     }
 }
 
 /// `reset -q` (the whole index) or `reset -q -- <path>...`; never a revision (`reset -q HEAD~1`
-/// moves the branch).
-fn reset_shape(flags: &[&str], pos: &[&str]) -> bool {
-    (flags == ["-q"] && pos.is_empty()) || (flags == ["-q", "--"] && !pos.is_empty())
+/// moves the branch, and `reset -q HEAD~1 --` is the same thing): with a `--` the flags are
+/// exactly `-q --` and no operand comes before it.
+fn reset_shape(flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    (flags == ["-q"] && pos.is_empty() && dashes.is_none())
+        || (flags == ["-q", "--"] && dashes == Some(0) && !pos.is_empty())
 }
 
 /// `commit -m <message>`: never without a message (no editor), never `--amend` and friends.
-fn commit_shape(flags: &[&str], pos: &[&str]) -> bool {
-    flags == ["-m"] && pos.is_empty()
+fn commit_shape(flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    flags == ["-m"] && pos.is_empty() && no_dashes(dashes)
 }
 
 /// `push [--porcelain] <remote> <refspec>`: both given, no force (`+`) and no delete (`:ref`).
-fn push_shape(_flags: &[&str], pos: &[&str]) -> bool {
-    pos.len() == 2 && !pos[1].starts_with('+') && !pos[1].starts_with(':')
+fn push_shape(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    no_dashes(dashes) && pos.len() == 2 && !pos[1].starts_with('+') && !pos[1].starts_with(':')
 }
 
 /// `worktree add [-b <branch>] <path> [<commit-ish>]`.
-fn worktree_add_shape(_flags: &[&str], pos: &[&str]) -> bool {
-    (1..=2).contains(&pos.len())
+fn worktree_add_shape(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    no_dashes(dashes) && (1..=2).contains(&pos.len())
 }
 
-fn one_positional(_flags: &[&str], pos: &[&str]) -> bool {
-    pos.len() == 1
+fn one_positional(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    no_dashes(dashes) && pos.len() == 1
 }
 
-fn two_positionals(_flags: &[&str], pos: &[&str]) -> bool {
-    pos.len() == 2
+fn two_positionals(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    no_dashes(dashes) && pos.len() == 2
 }
 
 struct Cmd {
@@ -2563,6 +2593,7 @@ fn validate_args(args: &[&str]) -> Result<bool, GitError> {
     let mut after_dashes = false;
     let mut flags: Vec<&str> = Vec::new();
     let mut pos: Vec<&str> = Vec::new();
+    let mut dashes: Option<usize> = None;
     while j < rest.len() {
         let a = rest[j];
         j += 1;
@@ -2572,6 +2603,7 @@ fn validate_args(args: &[&str]) -> Result<bool, GitError> {
         }
         if a == "--" {
             after_dashes = true;
+            dashes = Some(pos.len());
             flags.push(a);
         } else if spec.flags.contains(&a) || spec.prefixes.iter().any(|p| a.starts_with(p)) {
             flags.push(a);
@@ -2585,7 +2617,7 @@ fn validate_args(args: &[&str]) -> Result<bool, GitError> {
             return Err(GitError::BadArgument);
         }
     }
-    if !(spec.shape)(&flags, &pos) {
+    if !(spec.shape)(&flags, &pos, dashes) {
         return Err(GitError::BadArgument);
     }
     Ok(spec.read_only)
@@ -3930,6 +3962,7 @@ mod tests {
             vec!["branch", "--no-track", "b", "abc"],
             vec!["update-ref", "refs/heads/b", "abc"],
             vec!["update-ref", "-d", "refs/heads/b"],
+            vec!["update-ref", "-d", "refs/heads/b", "abc"],
             vec!["update-index", "--cacheinfo", "100644,abc,a.txt"],
             vec!["add", "a.txt"],
             vec!["add", "--", "a.txt"],
@@ -3972,6 +4005,24 @@ mod tests {
             vec!["add"],
             vec!["add", "-A", "a.txt"],
             vec!["reset", "-q", "HEAD~1"],
+            vec!["reset", "-q", "HEAD~1", "--"],
+            vec!["reset", "-q", "a.txt", "--", "b.txt"],
+            vec!["reset", "--", "-q"],
+            vec!["reset", "-q", "--"],
+            // `--` makes the next word an operand: none of these shapes is the one checked
+            vec!["update-ref", "--", "-d", "refs/heads/main"],
+            vec!["update-ref", "-d", "--", "refs/heads/main"],
+            vec!["update-ref", "HEAD", "abc"],
+            vec!["update-ref", "-d", "HEAD"],
+            vec!["update-ref", "heads/b", "abc"],
+            vec!["add", "a.txt", "--", "b.txt"],
+            vec!["add", "-A", "--"],
+            vec!["branch", "a", "--", "b"],
+            vec!["push", "origin", "--", "b"],
+            vec!["commit", "-m", "x", "--", "f"],
+            vec!["remote", "get-url", "--", "origin"],
+            vec!["worktree", "add", "--", "../wt"],
+            vec!["update-index", "--cacheinfo", "--", "x"],
             vec!["reset", "-q", "a.txt"],
             vec!["reset", "-q", "--"],
             vec!["reset"],

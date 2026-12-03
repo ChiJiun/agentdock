@@ -2187,10 +2187,10 @@ async fn module_directories_of_a_linked_worktree_are_checked() {
 }
 
 /// Round 10: the watched files are compared again right before the process starts. The hook runs
-/// where the preflight has finished (module stage included) and git has not been started yet: a
-/// filter planted there must be refused and must never run.
+/// where the preflight has finished and git has not been started yet: a filter planted in the
+/// repository config there must be refused and must never run.
 #[tokio::test]
-async fn a_filter_planted_after_the_module_stage_never_runs() {
+async fn a_filter_planted_in_the_config_after_the_preflight_never_runs() {
     let env = setup().await;
     commit_init(&env).await;
     std::fs::write(env.cwd.as_path().join(".gitattributes"), "* filter=x\n").unwrap();
@@ -2333,6 +2333,62 @@ async fn a_nested_git_in_a_populated_submodule_is_refused() {
     let r = env
         .git
         .run(&env.cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(matches!(r, Err(GitError::UnsafeRepoLayout(_))), "{r:?}");
+}
+
+/// The same for the config of a module directory (the last stage of the preflight): a filter
+/// planted in `.git/modules/<x>/config` after the preflight is refused before the spawn.
+#[tokio::test]
+async fn a_filter_planted_in_a_module_config_after_the_preflight_is_refused() {
+    let env = setup().await;
+    commit_init(&env).await;
+    let module = env.cwd.as_path().join(".git").join("modules").join("m");
+    std::fs::create_dir_all(&module).unwrap();
+    let file = module.join("config");
+    std::fs::write(&file, "[core]\n\tbare = false\n").unwrap();
+    let m = env.root.join("module-late.marker");
+    let body = format!("[filter \"x\"]\n\tclean = {}\n", marker_cmd(&m));
+    let mut hook = || std::fs::write(&file, &body).unwrap();
+    let r = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["status", "--porcelain=v2"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
+        .await;
+    match r {
+        Err(GitError::ConfigChangedDuringRun(entries)) => assert!(
+            entries.iter().any(|e| e.key == "filter.x.clean"),
+            "{entries:?}"
+        ),
+        other => panic!("expected ConfigChangedDuringRun, got {other:?}"),
+    }
+    assert!(!m.exists());
+}
+
+/// A rebase, merge or sequencer state file that appears after the preflight is watched: the
+/// comparison before the spawn notices it and a writing command is refused.
+#[tokio::test]
+async fn a_state_file_planted_after_the_preflight_refuses_a_writing_command() {
+    let env = setup().await;
+    commit_init(&env).await;
+    let file = env.cwd.as_path().join(".git").join("MERGE_HEAD");
+    let mut hook = || std::fs::write(&file, "0000000000000000000000000000000000000000\n").unwrap();
+    let r = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["add", "-A"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
         .await;
     assert!(matches!(r, Err(GitError::UnsafeRepoLayout(_))), "{r:?}");
 }
