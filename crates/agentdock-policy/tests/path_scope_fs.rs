@@ -7,6 +7,8 @@
 //! CI runs elevated). Without that privilege the symlink tests FAIL with an explanation; they
 //! never pass silently. Set `AGENTDOCK_ALLOW_SYMLINK_SKIP=1` to turn that failure into an
 //! explicit, printed skip (local use only; CI never sets it). Junctions need no privilege.
+//! `case_sensitive_parent_sibling_denied` runs `fsutil file setCaseSensitiveInfo`; when that
+//! fails the test fails, unless `AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP=1` asks for a printed skip.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,9 +88,14 @@ fn link_created(res: std::io::Result<()>, what: &str) -> bool {
 fn symlink_dir(target: &Path, link: &Path, _what: &str) -> std::io::Result<()> {
     std::os::unix::fs::symlink(target, link)
 }
+/// In CI (`CI` is set, as on GitHub Actions) the fallback is refused: `windows-latest` runs
+/// elevated, so a failure there must be visible instead of silently testing a junction.
 #[cfg(windows)]
 fn symlink_dir(target: &Path, link: &Path, what: &str) -> std::io::Result<()> {
     std::os::windows::fs::symlink_dir(target, link).or_else(|err| {
+        if std::env::var_os("CI").is_some() {
+            panic!("{what}: cannot create a directory symlink in CI ({err}); no junction fallback");
+        }
         eprintln!("NOTE ({what}): no symlink privilege ({err}); using an NTFS junction instead");
         junction::create(target, link)
     })
@@ -352,6 +359,190 @@ fn invalid_windows_names_denied() {
             "{input:?}"
         );
     }
+}
+
+/// Names that `char::to_lowercase` folds together but NTFS (and every Unix filesystem) keeps as
+/// two different names: Kelvin sign, dotted capital I, capital sharp s, Angstrom sign, Ohm sign.
+const LOOKALIKES: [(&str, &str); 5] = [
+    ("agentdock", "agentdoc\u{212A}"),
+    ("\u{130}repo", "i\u{307}repo"),
+    ("stra\u{DF}e", "stra\u{1E9E}e"),
+    ("\u{E5}sa", "\u{212B}sa"),
+    ("\u{3C9}repo", "\u{2126}repo"),
+];
+
+fn is_outside_deny(d: &ScopeDecision) -> bool {
+    matches!(
+        d,
+        ScopeDecision::Deny(DenyReason::OutsideRoots | DenyReason::ResolvesOutsideRoots)
+    )
+}
+
+fn lookalike_scope(f: &Fixture, root_name: &str) -> (PathBuf, WorkspaceScope) {
+    let root = f.base.join(root_name);
+    fs::create_dir(&root).unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    // The root itself works.
+    assert!(matches!(
+        scope.check(text(&root.join("a.txt")), None, PathIntent::Write),
+        ScopeDecision::Allow(_)
+    ));
+    (root, scope)
+}
+
+/// Review round 1, B1: a missing sibling whose name only case-folds to the root's name.
+#[test]
+fn unicode_lookalike_missing_sibling_denied() {
+    for (root_name, evil) in LOOKALIKES {
+        let f = fixture();
+        let (_root, scope) = lookalike_scope(&f, root_name);
+        let target = f.base.join(evil);
+        for intent in [
+            PathIntent::Write,
+            PathIntent::Cwd,
+            PathIntent::Delete,
+            PathIntent::Read,
+        ] {
+            let d = scope.check(text(&target), None, intent);
+            assert!(is_outside_deny(&d), "{evil:?} {intent:?}: {d:?}");
+        }
+        let d = scope.check(text(&target.join("payload.txt")), None, PathIntent::Write);
+        assert!(is_outside_deny(&d), "{evil:?}/payload.txt: {d:?}");
+    }
+}
+
+/// Review round 1, B1: the look-alike sibling exists next to the root.
+#[test]
+fn unicode_lookalike_existing_sibling_denied() {
+    for (root_name, evil) in LOOKALIKES {
+        let f = fixture();
+        let (root, scope) = lookalike_scope(&f, root_name);
+        let target = f.base.join(evil);
+        fs::create_dir(&target)
+            .unwrap_or_else(|e| panic!("{evil:?} is not a separate name here: {e}"));
+        fs::write(target.join("payload.txt"), "outside").unwrap();
+        assert_ne!(dunce::canonicalize(&target).unwrap(), root);
+        for (path, intent) in [
+            (target.clone(), PathIntent::Cwd),
+            (target.clone(), PathIntent::Delete),
+            (target.join("payload.txt"), PathIntent::Read),
+            (target.join("payload.txt"), PathIntent::Write),
+            (target.join("new.txt"), PathIntent::Write),
+        ] {
+            let d = scope.check(text(&path), None, intent);
+            assert!(is_outside_deny(&d), "{path:?} {intent:?}: {d:?}");
+        }
+    }
+}
+
+/// Review round 1, B1: in a case-sensitive directory `REPO` and `repo` are two directories.
+#[cfg(windows)]
+#[test]
+fn case_sensitive_parent_sibling_denied() {
+    let f = fixture();
+    let parent = f.base.join("cs");
+    fs::create_dir(&parent).unwrap();
+    let fsutil =
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("System32")
+            .join("fsutil.exe");
+    let out = std::process::Command::new(&fsutil)
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(&parent)
+        .arg("enable")
+        .output();
+    let failure = match &out {
+        Ok(o) if o.status.success() => None,
+        Ok(o) => Some(format!(
+            "exit {:?}: {}",
+            o.status.code(),
+            String::from_utf8_lossy(&o.stdout).trim()
+        )),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(why) = failure {
+        if std::env::var("AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP").as_deref() == Ok("1") {
+            eprintln!(
+                "SKIPPED (case_sensitive_parent_sibling_denied): fsutil failed: {why} \
+                 (AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP=1)"
+            );
+            return;
+        }
+        panic!(
+            "`fsutil file setCaseSensitiveInfo` failed: {why}. The test needs per-directory case \
+             sensitivity; set AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP=1 to skip explicitly"
+        );
+    }
+    let root = parent.join("repo");
+    let evil = parent.join("REPO");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&evil).expect("the directory should be case-sensitive now");
+    fs::write(evil.join("secret.txt"), "outside").unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    assert!(matches!(
+        scope.check(text(&root.join("x")), None, PathIntent::Write),
+        ScopeDecision::Allow(_)
+    ));
+    for (path, intent) in [
+        (evil.join("secret.txt"), PathIntent::Read),
+        (evil.join("new.txt"), PathIntent::Write),
+        (evil.clone(), PathIntent::Cwd),
+        (evil.clone(), PathIntent::Delete),
+        // Missing in a case-sensitive directory: creating it makes a third, different directory.
+        (parent.join("Repo"), PathIntent::Write),
+    ] {
+        let d = scope.check(text(&path), None, intent);
+        assert!(is_outside_deny(&d), "{path:?} {intent:?}: {d:?}");
+    }
+}
+
+/// Review round 1, suggestion 1: Delete judges (and returns) the link itself, not its target.
+#[test]
+fn delete_acts_on_the_link_not_its_target() {
+    let f = fixture();
+    let what = "delete_acts_on_the_link_not_its_target";
+    let inner = f.repo.join("l");
+    if !link_created(symlink_dir(&f.repo.join("src"), &inner, what), what) {
+        return;
+    }
+    assert_eq!(
+        allowed(check(&f, &inner, PathIntent::Delete)).as_path(),
+        inner
+    );
+    // Other intents still resolve the link.
+    assert_eq!(
+        allowed(check(&f, &inner, PathIntent::Read)).as_path(),
+        f.repo.join("src")
+    );
+    // Components before the last one are still resolved.
+    assert_eq!(
+        allowed(check(&f, &inner.join("a.rs"), PathIntent::Delete)).as_path(),
+        f.repo.join("src").join("a.rs")
+    );
+    let out = f.repo.join("out");
+    if !link_created(symlink_dir(&f.outside, &out, what), what) {
+        return;
+    }
+    // Removing the link itself stays inside; deleting through it does not.
+    assert_eq!(allowed(check(&f, &out, PathIntent::Delete)).as_path(), out);
+    assert_eq!(
+        check(&f, &out.join("secret.txt"), PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots)
+    );
+}
+
+/// Review round 1, suggestion 1, with a real junction (no privilege needed).
+#[cfg(windows)]
+#[test]
+fn delete_junction_acts_on_the_junction() {
+    let f = fixture();
+    let j = f.repo.join("j");
+    junction::create(f.repo.join("src"), &j).unwrap();
+    assert_eq!(allowed(check(&f, &j, PathIntent::Delete)).as_path(), j);
+    assert_eq!(
+        allowed(check(&f, &j, PathIntent::Write)).as_path(),
+        f.repo.join("src")
+    );
 }
 
 #[test]

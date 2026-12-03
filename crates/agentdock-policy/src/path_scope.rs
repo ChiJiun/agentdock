@@ -9,13 +9,40 @@
 //! 2. Relative inputs are joined to `base` (the session cwd, itself a [`ScopedPath`]).
 //! 3. The deepest existing ancestor is resolved with `dunce::canonicalize` (symlinks and
 //!    junctions; no `\\?\` prefix where avoidable); missing components are appended again.
-//! 4. Containment is decided component by component against the canonical roots
-//!    (case-insensitive on Windows, case-sensitive elsewhere). Never by string `starts_with`.
+//!    With [`PathIntent::Delete`] the last component is not resolved (only its parent is), so a
+//!    link is judged, and deleted, as the link itself, never as its target.
+//! 4. Containment is decided component by component against the canonical roots, by **exact**
+//!    UTF-16 (Windows) or byte (Unix) equality; only the drive letter ignores case. Never by
+//!    string `starts_with`.
+//!
+//! # Case on Windows (ADR-0002 WT-9)
+//!
+//! Case-insensitive matching is done by the filesystem itself: canonicalization maps `c:\REPO`
+//! to the real `C:\Repo`, so differently cased input reaches the same root. The canonical forms
+//! are then compared exactly. Comparing with our own case folding would be wider than NTFS
+//! (`char::to_lowercase` folds the Kelvin sign U+212A to `k`, while NTFS keeps `agentdocK` and
+//! `agentdock` as two names) and wrong in case-sensitive directories (`fsutil file
+//! setCaseSensitiveInfo`, WSL), where `REPO` and `repo` are different directories. A missing
+//! component is appended as typed and therefore only matches a root component that is exactly
+//! equal. Case folding is used only to pick the deny reason ([`DenyReason::ResolvesOutsideRoots`]
+//! vs [`DenyReason::OutsideRoots`]).
 //!
 //! # Rules for callers
 //!
 //! * Use [`ScopedPath::as_path`], never the raw input. The decision is about the resolved path.
 //! * [`ScopeDecision::Ask`] needs a user approval (P4-3). Never treat it as `Allow`.
+//! * For [`PathIntent::Delete`] the returned path may be a symlink or junction: remove it with an
+//!   operation that does not follow links (`remove_file` / `remove_dir` on the link itself).
+//! * A relative input cannot use `..` to climb above `base`, even if the result would still be
+//!   inside a root (`../Cargo.toml` from `<root>/src` is [`DenyReason::ParentEscapesRoot`]). Pass
+//!   an absolute path instead (relevant for the check runner, P6).
+//! * Fail-closed denials reuse the fixed [`DenyReason`] set, so the reason is not always precise:
+//!   a dangling link, a link loop, access denied or a name Windows rejects (`*`, `?`, `|`, control
+//!   characters) gives [`DenyReason::ResolvesOutsideRoots`] (or [`DenyReason::OutsideRoots`]
+//!   when the input did not even look inside a root).
+//! * Mapped network drives are canonicalized to their UNC form (`Z:\x` becomes
+//!   `\\server\share\x`). UNC *input* is always denied, so a root on a network share accepts no
+//!   input at all (fail closed).
 //! * **TOCTOU.** Between `check` and use, an agent can replace a directory with a symlink or
 //!   junction. Call `check` again right before use; when AgentDock writes a file itself, check the
 //!   opened file again afterwards. Full protection needs handle-level APIs and is not implemented
@@ -103,13 +130,24 @@ pub enum ScopeDecision {
 /// One comparison key per path component.
 type Keys = Vec<Vec<u32>>;
 
+/// How components are compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Match {
+    /// Containment: exact, except the drive letter.
+    Exact,
+    /// Deny reason only: case-folded on Windows (still exact on Unix).
+    Folded,
+}
+
 /// The allowed roots, canonicalized once.
 #[derive(Debug)]
 pub struct WorkspaceScope {
     roots: Vec<PathBuf>,
+    /// Exact keys of the canonical roots: the only keys that decide containment.
     root_keys: Vec<Keys>,
-    /// Keys of the roots as given; only used to pick between the two "outside" deny reasons.
-    given_keys: Vec<Keys>,
+    /// Folded keys of the canonical roots and of the roots as given; only used to pick between
+    /// the two "outside" deny reasons.
+    reason_keys: Vec<Keys>,
 }
 
 impl WorkspaceScope {
@@ -119,7 +157,7 @@ impl WorkspaceScope {
         let mut scope = Self {
             roots: Vec::with_capacity(roots.len()),
             root_keys: Vec::with_capacity(roots.len()),
-            given_keys: Vec::with_capacity(roots.len()),
+            reason_keys: Vec::with_capacity(roots.len() * 2),
         };
         for root in roots {
             if !root.is_absolute() {
@@ -129,8 +167,9 @@ impl WorkspaceScope {
             if !std::fs::metadata(&canonical).is_ok_and(|m| m.is_dir()) {
                 return Err(DenyReason::RootMissing);
             }
-            scope.root_keys.push(path_keys(&canonical));
-            scope.given_keys.push(path_keys(root));
+            scope.root_keys.push(path_keys(&canonical, Match::Exact));
+            scope.reason_keys.push(path_keys(&canonical, Match::Folded));
+            scope.reason_keys.push(path_keys(root, Match::Folded));
             scope.roots.push(canonical);
         }
         Ok(scope)
@@ -181,11 +220,10 @@ impl WorkspaceScope {
                 join_all(base, &lex.components),
             )
         };
-        let lexical_keys = path_keys(&lexical_path);
+        let lexical_keys = path_keys(&lexical_path, Match::Folded);
         let looked_inside = self
-            .root_keys
+            .reason_keys
             .iter()
-            .chain(&self.given_keys)
             .any(|root| within(&lexical_keys, root));
         let outside = if looked_inside {
             DenyReason::ResolvesOutsideRoots
@@ -193,11 +231,16 @@ impl WorkspaceScope {
             DenyReason::OutsideRoots
         };
 
-        // 3. Resolve the deepest existing ancestor; re-append the missing components.
-        let (resolved, missing) = resolve(&os_path, &outside)?;
+        // 3. Resolve the deepest existing ancestor; re-append the missing components. A delete
+        //    acts on the last component itself (a link is removed, not its target).
+        let (resolved, missing) = if intent == PathIntent::Delete {
+            resolve_parent(&os_path, &outside)?
+        } else {
+            resolve(&os_path, &outside)?
+        };
 
-        // 4. Component-wise containment; the most specific root wins.
-        let keys = path_keys(&resolved);
+        // 4. Exact component-wise containment; the most specific root wins.
+        let keys = path_keys(&resolved, Match::Exact);
         let root_index = self
             .root_keys
             .iter()
@@ -275,42 +318,64 @@ fn resolve(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize), DenyRe
     Ok((resolved, count))
 }
 
+/// Like [`resolve`], but the last component is appended as typed instead of being followed.
+fn resolve_parent(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize), DenyReason> {
+    let (parent, name) = match (path.parent(), path.components().next_back()) {
+        (Some(parent), Some(Component::Normal(name))) => (parent, name),
+        // Unix `x/..` as the target: deleting it would delete `x`'s parent.
+        (_, Some(Component::ParentDir)) => return Err(DenyReason::ParentEscapesRoot),
+        // A drive or filesystem root: resolve it as is (never inside a root unless it is one).
+        _ => return resolve(path, outside),
+    };
+    let (mut resolved, missing) = resolve(parent, outside)?;
+    resolved.push(name);
+    if missing > 0 {
+        return Ok((resolved, missing + 1));
+    }
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(_) => Ok((resolved, 0)),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok((resolved, 1)),
+        Err(_) => Err(outside.clone()),
+    }
+}
+
 /// `true` when `path` equals `root` or lies below it (whole components only).
 fn within(path: &[Vec<u32>], root: &[Vec<u32>]) -> bool {
     !root.is_empty() && path.len() >= root.len() && path[..root.len()] == *root
 }
 
-fn path_keys(path: &Path) -> Keys {
+fn path_keys(path: &Path, mode: Match) -> Keys {
     path.components()
         .map(|comp| match comp {
-            // `C:` and `\\?\C:` (long canonical paths) are the same drive.
+            // `C:`, `c:` and `\\?\C:` (long canonical paths) are the same drive.
             Component::Prefix(prefix) => match prefix.kind() {
                 Prefix::Disk(d) | Prefix::VerbatimDisk(d) => {
-                    str_key(&format!("{}:", char::from(d)), true)
+                    str_key(&format!("{}:", char::from(d.to_ascii_uppercase())), false)
                 }
                 Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => {
-                    let mut key = str_key(r"\\", true);
-                    key.extend(os_key(server));
-                    key.extend(str_key(r"\", true));
-                    key.extend(os_key(share));
+                    let mut key = str_key(r"\\", false);
+                    key.extend(os_key(server, mode));
+                    key.extend(str_key(r"\", false));
+                    key.extend(os_key(share, mode));
                     key
                 }
-                _ => os_key(prefix.as_os_str()),
+                _ => os_key(prefix.as_os_str(), mode),
             },
-            other => os_key(other.as_os_str()),
+            other => os_key(other.as_os_str(), mode),
         })
         .collect()
 }
 
-/// Comparison key of one component: case-folded on Windows (WT-9), exact bytes elsewhere.
+/// Comparison key of one component: exact UTF-16 units on Windows unless `mode` is
+/// [`Match::Folded`]; always exact bytes elsewhere (Unix names are case-sensitive).
 #[cfg(windows)]
-fn os_key(s: &OsStr) -> Vec<u32> {
+fn os_key(s: &OsStr, mode: Match) -> Vec<u32> {
     use std::os::windows::ffi::OsStrExt;
-    utf16_key(s.encode_wide(), true)
+    utf16_key(s.encode_wide(), mode == Match::Folded)
 }
 
 #[cfg(not(windows))]
-fn os_key(s: &OsStr) -> Vec<u32> {
+fn os_key(s: &OsStr, _mode: Match) -> Vec<u32> {
     use std::os::unix::ffi::OsStrExt;
     s.as_bytes().iter().copied().map(u32::from).collect()
 }
@@ -319,8 +384,9 @@ fn str_key(s: &str, case_insensitive: bool) -> Vec<u32> {
     utf16_key(s.encode_utf16(), case_insensitive)
 }
 
-/// ASCII and simple Unicode case folding (`char::to_lowercase`). Unpaired surrogates (possible
-/// in Windows names) are kept as distinct values above the Unicode range, never replaced.
+/// Exact code points, or (deny reason only) ASCII and simple Unicode case folding
+/// (`char::to_lowercase`), which is wider than NTFS. Unpaired surrogates (possible in Windows
+/// names) are kept as distinct values above the Unicode range, never replaced.
 fn utf16_key(units: impl Iterator<Item = u16>, case_insensitive: bool) -> Vec<u32> {
     let mut key = Vec::new();
     for unit in char::decode_utf16(units) {
@@ -387,13 +453,40 @@ mod tests {
     #[test]
     fn verbatim_and_plain_drive_prefixes_compare_equal() {
         assert_eq!(
-            path_keys(Path::new(r"\\?\C:\Repo\a")),
-            path_keys(Path::new(r"c:\repo\A"))
+            path_keys(Path::new(r"\\?\C:\Repo\a"), Match::Exact),
+            path_keys(Path::new(r"c:\Repo\a"), Match::Exact)
         );
         assert_ne!(
-            path_keys(Path::new(r"C:\repo")),
-            path_keys(Path::new(r"D:\repo"))
+            path_keys(Path::new(r"C:\repo"), Match::Exact),
+            path_keys(Path::new(r"D:\repo"), Match::Exact)
         );
+    }
+
+    /// Containment never folds case beyond the drive letter (B1: NTFS keeps `agentdocK` with a
+    /// Kelvin sign and `agentdock` apart, and case-sensitive directories keep `REPO` and `repo`).
+    #[cfg(windows)]
+    #[test]
+    fn containment_is_exact_except_the_drive_letter() {
+        let root = path_keys(Path::new(r"C:\work\agentdock"), Match::Exact);
+        for other in [
+            "C:\\work\\agentdoc\u{212A}\\x",
+            r"C:\work\AGENTDOCK\x",
+            r"C:\WORK\agentdock\x",
+        ] {
+            assert!(
+                !within(&path_keys(Path::new(other), Match::Exact), &root),
+                "{other:?}"
+            );
+            // The folded keys (deny reason only) do match.
+            assert!(within(
+                &path_keys(Path::new(other), Match::Folded),
+                &path_keys(Path::new(r"C:\work\agentdock"), Match::Folded)
+            ));
+        }
+        assert!(within(
+            &path_keys(Path::new(r"c:\work\agentdock\x"), Match::Exact),
+            &root
+        ));
     }
 
     #[test]
