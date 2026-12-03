@@ -134,6 +134,18 @@ const en = {
   'demo.message3': 'Standardize typed event names.',
   'demo.notice2': 'Demo only · A finished session is shown for layout evaluation.',
   'demo.notice3': 'Preview session · No runtime or remote worker is connected.',
+  'startup.checking': 'Checking the state of your last session…',
+  'startup.recovered': 'AgentDock did not close normally last time; {count} items were marked for your review.',
+  'startup.failedTitle': 'AgentDock could not start. The workspace is disabled; no data was deleted.',
+  'startup.failed.already_running': 'Another AgentDock is already using the same data. Close it, then start AgentDock again.',
+  'startup.failed.database_corrupt': 'The database failed its integrity check. The original file was kept and a copy was saved.',
+  'startup.failed.database_too_new': 'The database was written by a newer AgentDock version. Use that version or a newer one.',
+  'startup.failed.migration_failed': 'Upgrading the database failed. The database was restored from the backup.',
+  'startup.failed.recovery_failed': 'Recovering the state of your last session failed. The workspace stays disabled so that no stale state is shown.',
+  'startup.failed.startup_io': 'The app data folder could not be prepared.',
+  'startup.failed.other': 'An unexpected startup error occurred.',
+  'startup.backup': 'Backup: {path}',
+  'startup.code': 'Error code: {code} ({message})',
 } as const;
 
 export type MessageKey = keyof typeof en;
@@ -271,6 +283,18 @@ const zh: Record<MessageKey, string> = {
   'demo.message3': '統一使用型別化事件名稱。',
   'demo.notice2': '僅為展示 · 用已完成的模擬工作階段測試介面。',
   'demo.notice3': '預覽工作階段 · 尚未連接 Agent Runtime 或遠端 Worker。',
+  'startup.checking': '正在檢查上次工作階段的狀態…',
+  'startup.recovered': 'AgentDock 上次沒有正常關閉，已將 {count} 個項目標記為待你檢查。',
+  'startup.failedTitle': 'AgentDock 無法啟動，工作區已停用；沒有刪除任何資料。',
+  'startup.failed.already_running': '另一個 AgentDock 正在使用同一份資料。請先關閉它，再重新啟動 AgentDock。',
+  'startup.failed.database_corrupt': '資料庫完整性檢查失敗。原始檔案已保留，並另存了一份複本。',
+  'startup.failed.database_too_new': '資料庫是由較新版本的 AgentDock 寫入的。請改用該版本或更新的版本。',
+  'startup.failed.migration_failed': '資料庫升級失敗，已從備份還原。',
+  'startup.failed.recovery_failed': '恢復上次工作階段的狀態失敗。為避免顯示過時的狀態，工作區維持停用。',
+  'startup.failed.startup_io': '無法準備 App 資料資料夾。',
+  'startup.failed.other': '啟動時發生未預期的錯誤。',
+  'startup.backup': '備份：{path}',
+  'startup.code': '錯誤代碼：{code}（{message}）',
 };
 
 export const catalogs: Readonly<Record<Locale, Readonly<Record<MessageKey, string>>>> = {
