@@ -11,13 +11,15 @@ use agentdock_core::payload::common::{AcknowledgementMethod, CapabilitySnapshot}
 use agentdock_core::payload::operation::{
     FailureEffect, OperationTarget, OutcomeUnknownCause, ReconcileFinding,
 };
-use agentdock_core::payload::session::{ArchivedBy, OutputLimitAction, UnarchivedBy};
+use agentdock_core::payload::session::{
+    ArchivedBy, ClientFsDenyReason, ClientFsMethod, ConfigTrigger, OutputLimitAction, UnarchivedBy,
+};
 use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
 use agentdock_core::payload::*;
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalSource, ApprovalState, CheckState, EventBody,
     EventEnvelope, InterruptionReason, LaunchMethod, OperationKind, OperationState, PolicyClass,
-    Provenance, ReconcileStrategy, Repeatability, SessionState, TaskState,
+    Provenance, ReconcileStrategy, Repeatability, SessionRole, SessionState, TaskState,
 };
 use rusqlite::{OptionalExtension, Transaction};
 
@@ -419,6 +421,8 @@ pub(super) fn before(tx: &Transaction<'_>, ev: &EventEnvelope, body: &EventBody)
                 },
             )
         }
+        EventBody::SessionConfigReported(p) => config_reported(tx, ev, p),
+        EventBody::SessionClientMethodHandled(p) => client_method_handled(tx, ev, p),
         EventBody::SessionResultAcknowledged(p) => session_ack(tx, ev, p),
         EventBody::SessionArchived(p) => session_archived(tx, ev, p),
         EventBody::SessionUnarchived(p) => session_unarchived(tx, ev, p),
@@ -531,6 +535,101 @@ fn session_created(tx: &Transaction<'_>, ev: &EventEnvelope, p: &SessionCreatedP
     ensure(!t.state.is_terminal(), || {
         "no new sessions for a terminal task".into()
     })
+}
+
+/// `config_reported`: the launch snapshot and later agent updates (P2-8 §5). The validator-only
+/// rule that a `session_ready` snapshot is followed by the session's S02 is written by P3-10b in
+/// one transaction and is not checked here.
+fn config_reported(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    p: &SessionConfigReportedPayload,
+) -> R<()> {
+    ensure(actor(ev) == ActorKind::Adapter, || {
+        "session.config_reported is written by the adapter".into()
+    })?;
+    let s = known_session(tx, ev_session(ev)?)?;
+    let state = s.state;
+    ensure(
+        !matches!(
+            state,
+            SessionState::Closed | SessionState::Failed | SessionState::Disconnected
+        ),
+        || {
+            format!(
+                "session.config_reported needs a live session (session is {})",
+                state.as_str()
+            )
+        },
+    )?;
+    match p.trigger {
+        ConfigTrigger::SessionReady => ensure(state == SessionState::Starting, || {
+            format!(
+                "trigger session_ready is written only while the session is starting \
+                 (session is {})",
+                state.as_str()
+            )
+        }),
+        ConfigTrigger::AgentUpdate => ensure(
+            matches!(
+                state,
+                SessionState::Idle | SessionState::Active | SessionState::AwaitingPermission
+            ),
+            || {
+                format!(
+                    "trigger agent_update is written only while the session is idle, active or \
+                     awaiting_permission (session is {})",
+                    state.as_str()
+                )
+            },
+        ),
+    }
+}
+
+/// `client_method_handled`: one ACP fs request AgentDock executed or refused (P2-8 §5, P4-6).
+fn client_method_handled(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    p: &SessionClientMethodHandledPayload,
+) -> R<()> {
+    ensure(actor(ev) == ActorKind::Orchestrator, || {
+        "session.client_method_handled is written by the orchestrator".into()
+    })?;
+    let sid = ev_session(ev)?;
+    let s = known_session(tx, sid)?;
+    ensure(
+        matches!(
+            s.state,
+            SessionState::Active | SessionState::AwaitingPermission
+        ),
+        || {
+            format!(
+                "session.client_method_handled needs a session in a prompt turn (active or \
+                 awaiting_permission; session is {})",
+                s.state.as_str()
+            )
+        },
+    )?;
+    let role: String = tx.query_row(
+        "SELECT role FROM sessions WHERE session_id = ?1",
+        [sid],
+        |r| r.get(0),
+    )?;
+    let role: SessionRole = wire(&role)?;
+    let reviewer_write = role == SessionRole::Review && p.method == ClientFsMethod::FsWriteTextFile;
+    let read_only = p.deny_reason == Some(ClientFsDenyReason::ReadOnlySession);
+    if reviewer_write {
+        ensure(read_only, || {
+            "a fs_write_text_file of a review session must be denied with deny_reason \
+             read_only_session"
+                .into()
+        })
+    } else {
+        ensure(!read_only, || {
+            "deny_reason read_only_session is only for a fs_write_text_file of a review session"
+                .into()
+        })
+    }
 }
 
 fn session_ack(

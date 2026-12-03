@@ -1,0 +1,24 @@
+{
+  "fixture": "14-harness-additions.jsonl",
+  "description": "Contract additions for the alpha harness (P2-8). P2-8a: each session records its launch snapshot (session.config_reported{session_ready}) right before its S02, the coding agent reports a mode change (agent_update), and AgentDock records the ACP fs requests it handled: one read allowed and one write refused in the coding session, and the reviewer's write refused as read_only_session.",
+  "final_task_states": {
+    "tsk_01JDQ014000000000000000001": "review"
+  },
+  "final_session_states": {
+    "ses_01JDQ014000000000000000001": "idle",
+    "ses_01JDQ014000000000000000002": "closed"
+  },
+  "attention": [
+    {
+      "kind": "needs_reply",
+      "reason": "phase_decision_pending",
+      "task_id": "tsk_01JDQ014000000000000000001"
+    },
+    {
+      "kind": "needs_review",
+      "reason": "child_result_unviewed",
+      "task_id": "tsk_01JDQ014000000000000000001",
+      "session_id": "ses_01JDQ014000000000000000002"
+    }
+  ]
+}
