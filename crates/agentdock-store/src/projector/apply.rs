@@ -2,7 +2,7 @@
 
 use agentdock_core::payload::common::{AcknowledgementMethod, Interruption};
 use agentdock_core::payload::operation::ReconcileFinding;
-use agentdock_core::payload::session::UnarchivedBy;
+use agentdock_core::payload::session::{OutputLimitAction, UnarchivedBy};
 use agentdock_core::payload::{
     ApprovalRequestedPayload, ApprovalResolvedPayload, CheckFinishedPayload, CheckStartedPayload,
     OperationRecordedPayload, SessionCreatedPayload, SessionStateChangedPayload,
@@ -105,10 +105,11 @@ pub(super) fn apply(
             )?;
             Ok(())
         }
+        // ack_seq: the latest acknowledgement (attention "viewed" compares seqs, never time).
         EventBody::TaskOutcomeAcknowledged(_) => update_one(
             tx,
-            "UPDATE tasks SET outcome_acknowledged_at = ?2 WHERE task_id = ?1",
-            params![ids.task()?, ids.at],
+            "UPDATE tasks SET outcome_acknowledged_at = ?2, ack_seq = ?3 WHERE task_id = ?1",
+            params![ids.task()?, ids.at, ids.seq],
             "task",
         ),
         // TODO(task-deletion packet): deletion and tombstoning are not implemented; fail closed.
@@ -132,7 +133,7 @@ pub(super) fn apply(
         EventBody::SessionStateChanged(p) => session_state_changed(table, tx, ev, &ids, p),
         EventBody::SessionResultAcknowledged(p) => update_one(
             tx,
-            "UPDATE sessions SET result_acknowledged_at = ?2, \
+            "UPDATE sessions SET result_acknowledged_at = ?2, ack_seq = ?4, \
              result_opened_at = CASE WHEN ?3 THEN ?2 ELSE result_opened_at END, \
              result_opened_seq = CASE WHEN ?3 THEN ?4 ELSE result_opened_seq END \
              WHERE session_id = ?1",
@@ -232,12 +233,24 @@ pub(super) fn apply(
             )?;
             Ok(())
         }
+        // The turn an output limit cancelled: its `turn_ended{cancelled}` needs a reply
+        // (validate_fixtures.py lines 745-750; attention `output_limited`).
+        EventBody::SessionOutputLimited(p) => {
+            if p.action == OutputLimitAction::TurnCancelled {
+                update_one(
+                    tx,
+                    "UPDATE sessions SET limited_turn_id = ?2 WHERE session_id = ?1",
+                    params![ids.session()?, p.turn_id.as_ref().map(|t| t.as_str())],
+                    "session",
+                )?;
+            }
+            Ok(())
+        }
         // Transcript, usage and recovery bookkeeping events have no projection row.
         EventBody::SessionMessageDelta(_)
         | EventBody::SessionToolCall(_)
         | EventBody::SessionPlanUpdated(_)
         | EventBody::SessionSummaryRecorded(_)
-        | EventBody::SessionOutputLimited(_)
         | EventBody::UsageReported(_)
         | EventBody::SystemRecoveryStarted(_)
         | EventBody::SystemRecoveryCompleted(_) => Ok(()),
@@ -299,8 +312,8 @@ fn task_created(
         .ok_or_else(|| Reject("task.created has no project_id".into()))?;
     let inserted = tx.execute(
         "INSERT INTO tasks (task_id, project_id, objective, state, issue_url, branch, \
-         worktree_path, auto_resume_policy_json, created_at, updated_at, last_seq) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10) ON CONFLICT DO NOTHING",
+         worktree_path, auto_resume_policy_json, created_at, updated_at, last_seq, entered_seq) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?10, ?10) ON CONFLICT DO NOTHING",
         params![
             ids.task()?,
             project.as_str(),
@@ -387,7 +400,8 @@ fn task_state_changed(
         "UPDATE tasks SET state = ?2, resume_phase = ?3, interruption_json = ?4, \
          awaiting_approval_id = ?5, awaiting_return_state = ?6, entered_verifying_seq = ?7, \
          entered_ci_seq = ?8, pr_round_start_seq = ?9, \
-         failure_json = CASE WHEN ?10 THEN ?11 WHEN ?12 THEN NULL ELSE failure_json END \
+         failure_json = CASE WHEN ?10 THEN ?11 WHEN ?12 THEN NULL ELSE failure_json END, \
+         entered_seq = ?13 \
          WHERE task_id = ?1",
         params![
             task,
@@ -402,6 +416,9 @@ fn task_state_changed(
             to == TaskState::Failed,
             opt_json(p.failure.as_ref())?,
             from == TaskState::Failed,
+            // Every state change, an approval detour included (attention "viewed" is relative
+            // to the current state; validate_fixtures.py line 508).
+            ids.seq,
         ],
     )?;
     Ok(())
@@ -485,12 +502,24 @@ fn session_state_changed(
         SessionTrigger::PermissionRequested => p.approval_id.as_ref().map(|a| a.as_str()),
         _ => None,
     };
+    // last_stop (validate_fixtures.py lines 718-722): a finished turn records its stop reason, or
+    // `output_limited` when an output limit cancelled exactly this turn (`IS`: NULL = NULL, like
+    // the validator's `None == None`); a working or asking session has none.
+    let turn_ended = p.trigger == SessionTrigger::TurnEnded;
+    let working = matches!(
+        p.to,
+        SessionState::Active | SessionState::AwaitingPermission
+    );
     tx.execute(
         "UPDATE sessions SET state = ?2, launch_method = ?3, launch_seq = ?4, \
          external_session_id = ?5, outcome = CASE WHEN ?6 THEN ?7 ELSE outcome END, \
          closed_at = CASE WHEN ?6 THEN ?8 ELSE closed_at END, \
          closed_seq = CASE WHEN ?6 THEN ?9 ELSE closed_seq END, \
-         waiting_approval_id = COALESCE(?10, waiting_approval_id) \
+         waiting_approval_id = COALESCE(?10, waiting_approval_id), \
+         last_stop = CASE \
+           WHEN ?11 THEN CASE WHEN ?12 = 'cancelled' AND limited_turn_id IS ?13 \
+             THEN 'output_limited' ELSE ?12 END \
+           WHEN ?14 THEN NULL ELSE last_stop END \
          WHERE session_id = ?1",
         params![
             session,
@@ -503,6 +532,10 @@ fn session_state_changed(
             ids.at,
             ids.seq,
             waiting,
+            turn_ended,
+            opt_name(p.stop_reason.as_ref())?,
+            p.turn_id.as_ref().map(|t| t.as_str()),
+            working,
         ],
     )?;
     Ok(())

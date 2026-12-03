@@ -1385,7 +1385,9 @@ mod unreachable_start_branches {
     /// A recorded `pr_comment` of TASK (in `pr`); the approval row is the caller's.
     fn start_with_approval(task: &str, fingerprint: &str, consumed: bool) -> String {
         let mut conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(crate::MIGRATIONS[0].sql).unwrap();
+        for m in crate::MIGRATIONS {
+            conn.execute_batch(m.sql).unwrap();
+        }
         for t in [TASK, OTHER] {
             conn.execute(
                 "INSERT INTO tasks (task_id, project_id, objective, state, \
