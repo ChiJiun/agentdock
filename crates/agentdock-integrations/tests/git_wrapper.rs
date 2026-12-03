@@ -81,7 +81,13 @@ async fn setup() -> Env {
         git,
         cwd,
     };
-    ok(&env, &["init", "-q", "-b", "main"]).await;
+    // Plain git: in CI the temp dir lies inside the outer checkout, whose config (gc.auto, the
+    // http extraheader) the preflight would rightly refuse before the repository exists.
+    assert!(plain_git(env.cwd.as_path())
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
     // Local identity so commits do not depend on the machine's global config.
     for kv in [
         ("user.name", "t"),
