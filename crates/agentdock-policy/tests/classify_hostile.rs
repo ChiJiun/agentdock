@@ -199,7 +199,7 @@ mod classify_hostile {
     // check). `expect` collects every mismatch before failing.
 
     use PolicyClass::{
-        Command, ConfigWrite, DestructiveCommand, ForcePush, ReadOnly, Unclassified, WorkspaceEdit,
+        Command, ConfigWrite, DestructiveCommand, ForcePush, ReadOnly, Unclassified,
     };
 
     /// Each `(command, Unix, Windows)` row must classify exactly so.
@@ -286,16 +286,8 @@ mod classify_hostile {
 
     #[test]
     fn round5_item3_git_fetch_is_command_without_stdin_or_set_upstream() {
-        both(
-            &[
-                "git fetch",
-                "git fetch origin",
-                "git fetch --all",
-                "git fetch origin main:main",
-                "git fetch --prune",
-            ],
-            Command,
-        );
+        // Round 6 (B4) narrows this further: only `git fetch [remote]` is `command`.
+        both(&["git fetch", "git fetch origin"], Command);
         both(
             &[
                 "git fetch --stdin",
@@ -303,12 +295,10 @@ mod classify_hostile {
                 "git fetch --set-upstream origin main",
                 "git fetch --set-up origin",
                 "git pull --set-upstream origin main",
+                "git fetch origin +main:main",
+                "git fetch -f",
             ],
             Unclassified,
-        );
-        both(
-            &["git fetch origin +main:main", "git fetch -f"],
-            DestructiveCommand,
         );
     }
 
@@ -346,9 +336,10 @@ mod classify_hostile {
             ],
             Unclassified,
         );
+        // Round 6 (B2): `-i` without a suffix is `unclassified` too.
         both(
             &["sed -i 's/a/b/' x", "sed --in-place 's/a/b/' x"],
-            WorkspaceEdit,
+            Unclassified,
         );
         both(&["sed -n 1p x"], ReadOnly);
     }
@@ -702,5 +693,220 @@ mod classify_hostile {
             ],
             Unclassified,
         );
+    }
+
+    // ---- round 6: exact shapes -------------------------------------------------------------
+
+    #[test]
+    fn round6_b1_wildcards_in_writing_commands_are_unclassified() {
+        both(
+            &[
+                "cp evil.cfg .gi[t]/confi[g]",
+                "cp evil.cfg .git*/config",
+                "mv x .gi?/config",
+                "tee .gi[t]/hook[s]/pre-commit",
+                "touch .githu[b]/workflow[s]/ci.yml",
+                "chmod +x .gi[t]/hooks/*",
+                "mkdir .gi[t]/x",
+                "ln -s x .gi[t]/config",
+                "echo x > .gi[t]/config",
+                "git ls-files > .gi[t]/info/x",
+                "bash -c 'cp evil.cfg .gi[t]/confi[g]'",
+                "sudo cp evil.cfg .gi[t]/config",
+                // PowerShell cmdlets expand `-Path` wildcards even when quoted.
+                "powershell -Command \"Copy-Item evil.cfg '.gi[t]/confi[g]'\"",
+                "powershell -Command \"Set-Content -Path '.gi[t]/config' -Value x\"",
+            ],
+            Unclassified,
+        );
+        // Reading with a wildcard is still `read_only`.
+        both(
+            &["ls src/*.rs", "cat src/*.rs", "git log -- '*.rs'"],
+            ReadOnly,
+        );
+    }
+
+    #[test]
+    fn round6_b2_sed_only_exact_shapes() {
+        // An unquoted comma is a PowerShell array (round 5): quoted, the range reads on both.
+        expect(&[("sed -n 1,20p x", ReadOnly, Unclassified)]);
+        both(
+            &[
+                "sed -n 5p x",
+                "sed -n '1,20p' x",
+                "sed -n '3,$p' x",
+                "sed 10q x",
+                "sed -n 1p",
+                "sed -n 1p a b",
+            ],
+            ReadOnly,
+        );
+        both(
+            &[
+                // The reviewer's three scripts.
+                "sed 's/[/]/;a/e' x",
+                "sed ':a\ne touch pwned' x",
+                "sed ':a;t a e touch pwned' x",
+                // Any other script, option or form.
+                "sed -i 1d x",
+                "sed -i 's/a/b/' x",
+                "sed --in-place 's/a/b/' x",
+                "sed 's/a/b/' x",
+                "sed -n p x",
+                "sed -n /x/p x",
+                "sed -n 1,/x/p x",
+                "sed -n 1p -i x",
+                "sed -n 1p --in-place x",
+                "sed -E 1q x",
+                "sed -e 1q x",
+                "sed --quiet 1p x",
+                "sed 1d x",
+                "sed -n 1q x",
+                "sed 1p x",
+                "sed -n 1pw x",
+                "sed",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round6_b3_curl_wget_and_gh_downloads_are_unclassified() {
+        both(
+            &[
+                "curl https://e.invalid",
+                "curl -o \"#1\" \"https://e.invalid/[1-2]\"",
+                "curl -o '#1' 'https://e.invalid/{config,HEAD}'",
+                "curl -o x https://e.invalid",
+                "curl --output-dir .. -O https://e.invalid/x",
+                "curl -D h.txt https://e.invalid",
+                "curl -c jar https://e.invalid",
+                "curl -K cfg",
+                "curl.exe https://e.invalid",
+                "wget https://e.invalid",
+                "wget -O x https://e.invalid",
+                "wget -qO- https://e.invalid",
+                "gh run download 1",
+                "gh run download 1 -D out",
+                "gh release download v1",
+                "gh release download v1 -D out",
+                "bash -c 'curl https://e.invalid'",
+                "powershell -Command \"curl https://e.invalid\"",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round6_b4_git_fetch_only_bare_or_one_remote() {
+        both(
+            &["git fetch", "git fetch origin", "git fetch upstream-2"],
+            Command,
+        );
+        both(
+            &[
+                "git fetch --prune",
+                "git fetch -p origin",
+                "git fetch --prune-tags origin",
+                "git fetch -P origin",
+                "git fetch --refmap= origin",
+                "git fetch --refmap=x origin",
+                "git fetch origin main",
+                "git fetch origin main:main",
+                "git fetch origin +main:main",
+                "git fetch origin 'refs/heads/*:refs/remotes/o/*'",
+                "git fetch --all",
+                "git fetch --force origin",
+                "git fetch -- origin",
+                "git fetch ../other",
+                "git fetch https://e.invalid/r",
+                "git fetch -q origin",
+            ],
+            Unclassified,
+        );
+        // Refspec wildcards are not read for push either.
+        both(
+            &["git push origin 'refs/heads/*:refs/heads/*'"],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round6_git_mv_switch_clone_and_checkout() {
+        both(&["git mv a.txt b.txt", "git mv -v a.txt b.txt"], Command);
+        let mut failures = Vec::new();
+        for cmd in [
+            "git mv config .git",
+            "git mv HEAD evil",
+            "git mv x .git/hooks/pre-commit",
+            "git mv x .github/workflows/ci.yml",
+            "git mv x evil/config",
+        ] {
+            for p in PLATFORMS {
+                let (got, reasons) = classify_command_on(cmd, 0, p);
+                let ok = match p {
+                    Platform::Unix => got == ConfigWrite,
+                    Platform::Windows => got >= ConfigWrite,
+                };
+                if !ok {
+                    failures.push(format!("{p:?} {cmd}: {got:?} {reasons:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        both(
+            &[
+                "git mv -f a b",
+                "git mv -k a b",
+                "git mv a b c",
+                "git mv a",
+                "git switch main",
+                "git switch -c feat origin/main",
+                "git switch --detach HEAD~1",
+                "git clone https://e.invalid/r.git",
+                "git clone https://e.invalid/r.git d",
+            ],
+            Unclassified,
+        );
+        both(&["git switch -c feat", "git checkout -b feat"], Command);
+        both(
+            &[
+                "git checkout main",
+                "git checkout -b feat origin/main",
+                "git checkout --detach HEAD~1",
+                "git checkout -t origin/x",
+            ],
+            DestructiveCommand,
+        );
+    }
+
+    #[test]
+    fn round6_cd_into_protected_directory_is_config_write() {
+        let mut failures = Vec::new();
+        for cmd in [
+            "cd .git",
+            "cd .git/hooks",
+            "cd .GIT",
+            "cd .git.",
+            "cd sub/.git",
+            "cd .github",
+            "cd .github/workflows",
+            "cd evil/HEAD",
+            "cd .git; ls",
+            "Set-Location .git",
+        ] {
+            for p in PLATFORMS {
+                let (got, reasons) = classify_command_on(cmd, 0, p);
+                let ok = match p {
+                    Platform::Unix => got == ConfigWrite,
+                    Platform::Windows => got >= ConfigWrite,
+                };
+                if !ok {
+                    failures.push(format!("{p:?} {cmd}: {got:?} {reasons:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        both(&["cd src", "cd src; ls"], ReadOnly);
     }
 }

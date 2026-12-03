@@ -31,6 +31,29 @@
 //!   that Windows PowerShell 5.1 and pwsh 7 pass to a native program differently) and every
 //!   `powershell` / `pwsh` parameter outside a short list are `unclassified`.
 //!
+//! **Round 6 principle (exact shapes).** A low class is given only to the exact shapes listed
+//! for a program. Whatever would need another language or interpreter to be simulated (a sed
+//! script, shell glob expansion, curl URL templates, git refspec wildcards) is `unclassified`;
+//! it is no longer simulated. In particular:
+//!
+//! * A segment that is not `read_only` and has a word with an unquoted wildcard (POSIX), any
+//!   wildcard character (PowerShell, whose cmdlets expand `-Path` wildcards even when
+//!   quoted), or a redirection target with a wildcard is `unclassified`
+//!   (`cp x .gi[t]/confi[g]`).
+//! * `sed` is `read_only` for `sed -n Np` / `N,Mp` / `N,$p` and `sed Nq` only; everything else
+//!   (`-i` included) is `unclassified`. `curl`, `wget`, `gh run|release download` are
+//!   `unclassified`. `git fetch` is `command` only as `git fetch [remote]`; `git switch`
+//!   (other than `-c NAME`) and `git clone` are `unclassified`.
+//! * On Windows, [`classify_permission`] checks the working directory (after `cd`) for a file
+//!   named like each program (`git.bat`, `git.exe`, ... for every `PATHEXT` extension): cmd
+//!   and `CreateProcess` find it before `PATH`. One is `unclassified`. ([`classify_command`]
+//!   has no file system and does not check.)
+//! * `cd` into protected configuration (`.git`, `.github`, ...) is `config_write`: a persistent
+//!   shell keeps that directory for later calls (P4-3 must track the cwd across calls).
+//! * A command `rawInput` with a field outside a short list (`args`, `argv`, `env`, ...) is
+//!   `unclassified`. More than [`MAX_CHECKED_PATHS`] paths is `unclassified` at once, before
+//!   any file system check.
+//!
 //! * The command is split into segments ([`tokenize`]) and the class is the **maximum** over all
 //!   segments, in the order of [`PolicyClass`] (least to most severe).
 //! * A command string is parsed with POSIX quoting (the packet's rule). On
@@ -280,6 +303,9 @@ pub(crate) struct Out {
     /// directory (a non-empty one when `nonempty_only`) is `destructive_command`; a file adds
     /// nothing; anything that cannot be determined is `unclassified`.
     pub dir_checks: Vec<(String, bool)>,
+    /// Round 6 (B5): program names (joined with the working directory) that Windows may find
+    /// in that directory before `PATH`.
+    pub program_checks: Vec<String>,
 }
 
 impl Default for Out {
@@ -289,6 +315,7 @@ impl Default for Out {
             reasons: Vec::new(),
             paths: Vec::new(),
             dir_checks: Vec::new(),
+            program_checks: Vec::new(),
         }
     }
 }
@@ -318,8 +345,13 @@ impl Out {
         }
     }
 
-    /// Records a path argument. Device names are skipped; a glob checks its directory; writes to
-    /// protected configuration raise the class to at least `config_write`.
+    /// Round 6 (B5): on Windows, records a program name to look for in the working directory.
+    pub(crate) fn program_check(&mut self, ctx: &Ctx, name: &str) {
+        if ctx.platform == Platform::Windows {
+            self.program_checks.push(join(ctx.prefix.as_deref(), name));
+        }
+    }
+
     /// Records a delete target whose class depends on whether it is a directory.
     pub(crate) fn dir_check(&mut self, ctx: &Ctx, raw: &str, nonempty_only: bool) {
         let raw = match ctx.aliases.iter().find(|(posix, _)| posix == raw) {
@@ -330,6 +362,8 @@ impl Out {
             .push((join(ctx.prefix.as_deref(), raw), nonempty_only));
     }
 
+    /// Records a path argument. Device names are skipped; a glob checks its directory; writes to
+    /// protected configuration raise the class to at least `config_write`.
     pub(crate) fn path(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
         // `find -exec ... {}`: the files found, checked through find's start points.
         if ctx.find_exec && raw == "{}" {
@@ -432,6 +466,26 @@ pub(crate) fn is_policy_file(path: &str) -> bool {
     parts.windows(2).any(|w| w == [".github", "workflows"])
 }
 
+/// A working directory inside protected configuration: [`is_policy_file`] or any `.github`
+/// component (round 6: `cd .github` then `mkdir workflows`).
+pub(crate) fn is_protected_dir(path: &str) -> bool {
+    is_policy_file(path)
+        || path
+            .to_lowercase()
+            .split(['/', '\\'])
+            .any(|c| c.trim_end_matches(['.', ' ']) == ".github")
+}
+
+/// Round 6 (B1): the segment has a word the shell or a cmdlet may expand as a wildcard.
+fn segment_has_wildcard(seg: &tokenize::ParsedSegment, dialect: Dialect) -> bool {
+    let wild = |w: &String| w.contains(['*', '?', '[']);
+    seg.redirects.iter().any(|r| wild(&r.target))
+        || match dialect {
+            Dialect::PowerShell => seg.argv.iter().any(wild),
+            _ => seg.globs.iter().any(|(any, _)| *any),
+        }
+}
+
 /// Round 5 (10): on Windows a command string may be handed to cmd (which agents do so is not
 /// verified), where `& | < > ^ %` and an unpaired `"` change what runs. Such a string is
 /// `unclassified`; its paths are still checked.
@@ -461,6 +515,7 @@ pub(crate) fn analyze_text(
     let mut class = PolicyClass::ReadOnly;
     let mut seen_paths = HashSet::new();
     let mut seen_dirs = HashSet::new();
+    let mut seen_programs = HashSet::new();
     for &dialect in dialects {
         let mut sub = Out::default();
         classify_text(text, ctx, dialect, &mut sub);
@@ -475,6 +530,11 @@ pub(crate) fn analyze_text(
         for (p, nonempty_only) in sub.dir_checks {
             if seen_dirs.insert(format!("{nonempty_only}\0{p}")) {
                 out.dir_checks.push((p, nonempty_only));
+            }
+        }
+        for p in sub.program_checks {
+            if seen_programs.insert(p.clone()) {
+                out.program_checks.push(p);
             }
         }
     }
@@ -514,6 +574,12 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
     let mut prefix = ctx.prefix.clone();
     let mut max = PolicyClass::ReadOnly;
     for (n, seg) in segments.iter().enumerate() {
+        // Round 6: over the path cap the call is `unclassified` and its paths are dropped
+        // (`classify_permission`); stop before the paths (and `cd` prefixes) grow further.
+        if out.paths.len() + out.dir_checks.len() + out.program_checks.len() > MAX_CHECKED_PATHS {
+            out.raise(ctx, PolicyClass::Unclassified, "too many paths");
+            return PolicyClass::Unclassified;
+        }
         let label = if ctx.label.is_empty() {
             format!("segment {}", n + 1)
         } else {
@@ -565,6 +631,7 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
                 out.class = out.class.max(other.class);
                 out.reasons.extend(other.reasons);
                 out.dir_checks.extend(other.dir_checks);
+                out.program_checks.extend(other.program_checks);
             }
         }
         for r in &seg.redirects {
@@ -578,6 +645,15 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
                 out.raise(&sctx, class, "write redirection");
             }
             out.path(&sctx, &r.target, intent);
+        }
+        // Round 6 (B1): a wildcard in a command that changes something may expand to a
+        // protected file (`cp x .gi[t]/confi[g]`).
+        if class > PolicyClass::ReadOnly
+            && class < PolicyClass::Unclassified
+            && segment_has_wildcard(seg, dialect)
+        {
+            class = PolicyClass::Unclassified;
+            out.raise(&sctx, class, "wildcard in a command that is not read-only");
         }
         prefix = sctx.prefix;
         max = max.max(class);
@@ -625,6 +701,44 @@ pub fn classify_command_on(
     (out.class, dedup(out.reasons))
 }
 
+/// `PATHEXT` of Windows (round 6, B5): extensions cmd and `CreateProcess` try.
+const PATHEXT: &[&str] = &[
+    ".com", ".exe", ".bat", ".cmd", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".msc", ".ps1",
+];
+
+/// Round 6 (B5): a file named like a program (with any `PATHEXT` extension, or as given when it
+/// has one) in the working directory is found before `PATH` on Windows: `unclassified`.
+fn check_programs(out: &mut Out, top: &Ctx, base: &ScopedPath) {
+    for raw in std::mem::take(&mut out.program_checks) {
+        let full = if is_absolute(&raw) {
+            std::path::PathBuf::from(&raw)
+        } else {
+            base.as_path().join(&raw)
+        };
+        let mut candidates: Vec<std::path::PathBuf> = PATHEXT
+            .iter()
+            .map(|ext| {
+                let mut name = full.clone().into_os_string();
+                name.push(ext);
+                std::path::PathBuf::from(name)
+            })
+            .collect();
+        if full.extension().is_some() {
+            candidates.push(full.clone());
+        }
+        if candidates
+            .iter()
+            .any(|c| std::fs::symlink_metadata(c).is_ok())
+        {
+            out.raise(
+                top,
+                PolicyClass::Unclassified,
+                "a file in the working directory has the program's name",
+            );
+        }
+    }
+}
+
 /// Resolves the delete targets of [`Out::dir_checks`] with P4-1 and the file system.
 fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPath) {
     for (raw, nonempty_only) in std::mem::take(&mut out.dir_checks) {
@@ -652,6 +766,22 @@ fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPat
         }
     }
 }
+
+/// `rawInput` fields of a command tool call that are understood (round 6): the command
+/// (`command`, `cmd`, `commandLine`), its working directory (`cwd`, `workdir`) and fields that do
+/// not change what runs (Claude Code's `description`, `timeout`, `run_in_background`; Codex's
+/// `timeout_ms`).
+const COMMAND_FIELDS: &[&str] = &[
+    "command",
+    "cmd",
+    "commandLine",
+    "cwd",
+    "workdir",
+    "description",
+    "timeout",
+    "timeout_ms",
+    "run_in_background",
+];
 
 /// Where the command of a `toolCall` is.
 enum CommandSource<'a> {
@@ -756,6 +886,19 @@ pub fn classify_permission_on(
 
     let sources = command_sources(raw_input);
     let has_command = !sources.is_empty();
+    // Round 6: a command with a field this reader does not know (`args`, `argv`, `env`, ...)
+    // may run something else or elsewhere.
+    if has_command {
+        if let Some(raw) = raw_input.and_then(Value::as_object) {
+            if raw.keys().any(|k| !COMMAND_FIELDS.contains(&k.as_str())) {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "rawInput field not in the known list",
+                );
+            }
+        }
+    }
     for source in sources {
         match source {
             CommandSource::Invalid => {
@@ -787,7 +930,6 @@ pub fn classify_permission_on(
             }
         }
     }
-    check_dirs(&mut out, &top, scope, base);
 
     // The kind is agent-provided too: it can raise the class, never lower the command's.
     let kind = tool_call.get("kind").and_then(Value::as_str);
@@ -920,10 +1062,18 @@ pub fn classify_permission_on(
         );
     }
     checks.extend(command_paths.into_iter().map(|(p, i)| (p, i, false)));
-    if checks.len() > MAX_CHECKED_PATHS {
+    // Round 6: over the cap, nothing is handed to P4-1 or the file system.
+    if checks.len() + out.dir_checks.len() + out.program_checks.len() > MAX_CHECKED_PATHS {
         out.raise(&top, PolicyClass::Unclassified, "too many paths");
-        checks.truncate(MAX_CHECKED_PATHS);
+        return Classification {
+            class: out.class,
+            reasons: dedup(out.reasons),
+            paths: Vec::new(),
+            fingerprint,
+        };
     }
+    check_dirs(&mut out, &top, scope, base);
+    check_programs(&mut out, &top, base);
 
     let mut paths = Vec::with_capacity(checks.len());
     for (raw, intent, is_location) in checks {

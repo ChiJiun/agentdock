@@ -456,6 +456,8 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
         if is_batch(first) {
             return (Unclassified, "batch file runs through cmd");
         }
+        // Round 6 (B5): Windows may find `first` in the working directory first.
+        out.program_check(ctx, first);
         // B3 (round 4): `rd/s/q`, `cmd/c`, `del.` are split differently by cmd.
         if cmd && cmd_glued(first) {
             return (Unclassified, "cmd command word not split as cmd splits it");
@@ -727,7 +729,6 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
     if name != "echo" && glob_may_be_option(args, ctx) {
         return (Unclassified, "unquoted wildcard may expand to an option");
     }
-    let ps = ctx.dialect == Dialect::PowerShell;
     let cmd = ctx.dialect == Dialect::Cmd;
     match name {
         "export" | "declare" | "typeset" | "local" | "readonly" if !cmd => declare_rule(args),
@@ -741,11 +742,10 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
         "powershell" | "pwsh" => powershell_rule(args, ctx, out),
         "git" => git_rule(args, ctx, out),
         "gh" => gh_rule(args, ctx, out),
-        // Windows PowerShell aliases `curl` and `wget` to `Invoke-WebRequest`.
-        "curl" if ps => max(curl_rule(args, ctx, out), ps_web_rule(args, ctx, out)),
-        "wget" if ps => max(wget_rule(args, ctx, out), ps_web_rule(args, ctx, out)),
-        "curl" => curl_rule(args, ctx, out),
-        "wget" => wget_rule(args, ctx, out),
+        // Round 6 (B3): URL globbing (`[1-9]`, `{a,b}`), output templates (`-o "#1"`),
+        // configuration files (`-K`, `.curlrc`, `.wgetrc`) and dozens of options that write
+        // files are not modelled. (Windows PowerShell aliases both to `Invoke-WebRequest`.)
+        "curl" | "wget" => (Unclassified, "curl and wget are not modelled"),
         "invoke-restmethod" | "irm" | "invoke-webrequest" | "iwr" => ps_web_rule(args, ctx, out),
         "rm" | "unlink" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "rimraf" => {
             delete_rule(name, args, ctx, out)
@@ -1451,21 +1451,6 @@ const GIT_PUSH: Spec = Spec {
     deny: "receive-pack exec",
     ..SPEC
 };
-const GIT_FETCH: Spec = Spec {
-    short: "afkpPntuqv46",
-    short_val: "jo",
-    long: "all append atomic unshallow update-shallow negotiate-only dry-run porcelain \
-           write-fetch-head no-write-fetch-head force keep multiple auto-maintenance \
-           no-auto-maintenance auto-gc no-auto-gc write-commit-graph no-write-commit-graph \
-           prefetch prune no-prune prune-tags no-tags refetch tags no-recurse-submodules \
-           update-head-ok quiet verbose progress no-progress show-forced-updates \
-           no-show-forced-updates ipv4 ipv6",
-    long_val: "depth deepen shallow-since shallow-exclude negotiation-tip refmap jobs \
-               submodule-prefix recurse-submodules-default server-option filter",
-    long_opt: "recurse-submodules",
-    deny: "upload-pack",
-    ..SPEC
-};
 const GIT_PULL: Spec = Spec {
     short: "renfkpqtav46",
     short_val: "sXjo",
@@ -1746,7 +1731,9 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         "push" => parse_spec(rest, &GIT_PUSH),
         "branch" => parse_spec(rest, &GIT_BRANCH),
         "tag" => parse_spec(rest, &GIT_TAG),
-        "fetch" => parse_spec(rest, &GIT_FETCH),
+        // Round 6 (B4): only `git fetch` and `git fetch <remote>`.
+        "fetch" => return git_fetch(rest),
+        "mv" => parse_spec(rest, &GIT_MV),
         "checkout" => parse_spec(rest, &GIT_CHECKOUT),
         "switch" => parse_spec(rest, &GIT_SWITCH),
         "restore" => parse_spec(rest, &GIT_RESTORE),
@@ -1788,22 +1775,28 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 (Command, "git tag create")
             }
         }
-        // A forced update (`--force`, `+src:dst`, `--update-head-ok`) can drop local commits
-        // from a branch; `src:dst` and pruning change local refs.
-        "fetch" => {
-            let forced = p.has(&["f", "force", "u", "update-head-ok"])
-                || p.pos
-                    .iter()
-                    .copied()
-                    .chain(p.values(&["refmap"]))
-                    .any(|a| a.starts_with('+'));
-            if forced {
-                (DestructiveCommand, "git fetch --force or +refspec")
-            } else {
-                // Round 5 (3): fetch always writes objects, `FETCH_HEAD` and remote-tracking
-                // refs (and `src:dst` local ones).
-                (Command, "git fetch updates local refs")
+        // Round 6: `git mv SRC DST` only. DST may be a directory, so `DST/<name of SRC>` is
+        // checked too (`git mv config .git`, `git mv HEAD evil`).
+        "mv" => {
+            let known = p
+                .opts
+                .iter()
+                .all(|(n, _)| matches!(n.as_str(), "v" | "verbose" | "n" | "dry-run"));
+            let [src, dst] = p.pos[..] else {
+                return GIT_UNKNOWN;
+            };
+            if !known || p.dashdash {
+                return GIT_UNKNOWN;
             }
+            let name = src
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(src);
+            out.path(ctx, src, PathIntent::Write);
+            out.path(ctx, dst, PathIntent::Write);
+            out.policy_check(ctx, &join(Some(dst), name), PathIntent::Write);
+            (Command, "git mv")
         }
         "pull" => {
             // Round 5 (11): `--rebase` rewrites local commits, and without an explicit
@@ -1835,11 +1828,18 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             (Command, "git init")
         }
         "checkout" => git_checkout(&p),
+        // Round 6: switching to another commit writes that commit's files (configuration
+        // such as `.cargo/config.toml` included). Only `git switch -c NAME` (no start point).
         "switch" => {
-            if p.has(&["f", "force", "discard-changes", "C", "force-create"]) {
-                (DestructiveCommand, "git switch discards changes")
+            let create_only = p.has(&["c", "create"])
+                && p.pos.is_empty()
+                && p.opts
+                    .iter()
+                    .all(|(n, _)| matches!(n.as_str(), "c" | "create" | "q" | "quiet"));
+            if create_only {
+                (Command, "git switch -c")
             } else {
-                (Command, "git switch")
+                (Unclassified, "git switch writes another commit's files")
             }
         }
         "restore" => {
@@ -1869,25 +1869,8 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             }
             Some(_) => GIT_UNKNOWN,
         },
-        "clone" => {
-            if p.pos.len() > 2 {
-                return GIT_UNKNOWN;
-            }
-            // `ext::` runs a command as the transport.
-            if first.is_some_and(|u| u.to_ascii_lowercase().starts_with("ext::")) {
-                return (Unclassified, "git clone through the ext transport");
-            }
-            if let Some(dir) = p.pos.get(1) {
-                out.path(ctx, dir, PathIntent::Write);
-            }
-            for dir in p.values(&["separate-git-dir"]) {
-                out.path(ctx, dir, PathIntent::Write);
-            }
-            for dir in p.values(&["reference", "reference-if-able"]) {
-                out.path(ctx, dir, PathIntent::Read);
-            }
-            (Command, "git clone")
-        }
+        // Round 6: the cloned files (and the repository's configuration) are not visible.
+        "clone" => (Unclassified, "git clone writes files that are not visible"),
         "rm" => {
             if p.has(&["r", "f", "force"]) {
                 (DestructiveCommand, "git rm -r or --force")
@@ -1966,7 +1949,6 @@ fn git_simple(sub: &str, rest: &[String]) -> Rule {
         ),
         "replace" => (DestructiveCommand, "git replace rewrites history"),
         "cherry-pick" | "revert" => git_known(rest, &GIT_PICK, command),
-        "mv" => git_known(rest, &GIT_MV, command),
         "stash" => git_stash(rest),
         "reflog" => match rest.first().map(String::as_str) {
             Some("expire" | "delete" | "drop") => (DestructiveCommand, "git reflog expire"),
@@ -2010,10 +1992,28 @@ fn git_stash(rest: &[String]) -> Rule {
     }
 }
 
-/// Characters of a push repository or refspec argument this reader understands.
+/// Characters of a push repository or refspec argument this reader understands (round 6: no
+/// `*` refspec wildcard).
 fn plain_refspec(a: &str) -> bool {
     a.chars()
-        .all(|c| c.is_ascii_alphanumeric() || "._/-@{}~^:+*".contains(c))
+        .all(|c| c.is_ascii_alphanumeric() || "._/-@{}~^:+".contains(c))
+}
+
+/// `git fetch` or `git fetch <remote>` (round 6, B4): no options (`--prune`, `--prune-tags`,
+/// `--refmap`, `--force`, ...) and no refspec. It writes objects, `FETCH_HEAD` and
+/// remote-tracking refs (`command`).
+fn git_fetch(rest: &[String]) -> Rule {
+    let remote = |r: &str| {
+        !r.is_empty()
+            && !r.starts_with('-')
+            && r.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    match rest {
+        [] => (Command, "git fetch"),
+        [r] if remote(r) => (Command, "git fetch"),
+        _ => (Unclassified, "git fetch other than `git fetch [remote]`"),
+    }
 }
 
 fn git_push(p: &Parsed) -> Rule {
@@ -2112,7 +2112,8 @@ fn git_checkout(p: &Parsed) -> Rule {
     if overwrites {
         return (DestructiveCommand, "git checkout discards changes");
     }
-    if p.has(&["b", "orphan", "detach", "t", "track"]) && p.pos.len() <= 1 {
+    // Round 6: a new branch at the current commit only (a start point writes its files).
+    if p.has(&["b"]) && p.pos.is_empty() && !p.has(&["orphan", "detach", "t", "track"]) {
         return (Command, "git checkout new branch");
     }
     if p.pos.is_empty() {
@@ -2381,11 +2382,9 @@ fn gh_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             (Command, "gh repo clone")
         }
         ("repo", "sync") if p.has(&["force"]) => (ForcePush, "gh repo sync --force"),
+        // Round 6 (B3): the downloaded files are named by the server (archive contents).
         ("run" | "release", "download") => {
-            for dir in p.values(&["D", "dir", "O", "output"]) {
-                out.path(ctx, dir, PathIntent::Write);
-            }
-            (Command, "gh download")
+            (Unclassified, "gh download writes files named by the server")
         }
         ("release", "upload") => {
             for file in p.pos.iter().skip(1) {
@@ -2574,7 +2573,7 @@ fn gh_api(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 // ---- network --------------------------------------------------------------------------------
 
 /// A URL this reader understands: `http://` or `https://`, or no scheme (`host[:port]/path`,
-/// which curl and wget read as HTTP). `file://`, `ftp://`, `dict://`, ... are not modelled.
+/// read as HTTP). `file://`, `ftp://`, `dict://`, ... are not modelled.
 fn web_url_ok(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
     if let Some((scheme, _)) = lower.split_once("://") {
@@ -2587,151 +2586,8 @@ fn web_url_ok(url: &str) -> bool {
     }
 }
 
-/// The file a curl data or form value reads (`@file`, `name=@file`, `name=<file`, and for
-/// `--data-urlencode` also `name@file`).
-fn data_file<'v>(opt: &str, value: &'v str) -> Option<&'v str> {
-    value
-        .strip_prefix('@')
-        .or_else(|| value.split_once("=@").map(|(_, f)| f))
-        .or_else(|| value.split_once("=<").map(|(_, f)| f))
-        .or_else(|| {
-            (opt == "data-urlencode")
-                .then(|| value.split_once('@').map(|(_, f)| f))
-                .flatten()
-        })
-}
-
-/// curl options (B10, round 4). `--config`, `--expand-*`, `--variable`, `--write-out`,
-/// `--quote`, `--stderr`, `--trace*`, `--libcurl`, `--next` and every other option are not
-/// listed (`unclassified`).
-const CURL: Spec = Spec {
-    short: "sSLfiIvkgN46#jOJGR0Zq",
-    short_val: "XdFTHAemuxbcrzoDCYyUE",
-    long: "silent show-error location fail fail-with-body include head verbose insecure globoff \
-           no-buffer ipv4 ipv6 progress-bar junk-session-cookies remote-name remote-name-all \
-           remote-header-name get remote-time http1.0 http1.1 http2 http2-prior-knowledge \
-           compressed create-dirs no-progress-meter parallel retry-all-errors \
-           retry-connrefused help version",
-    long_val: "request data data-raw data-binary data-ascii data-urlencode json form form-string \
-               upload-file header user-agent referer max-time connect-timeout retry retry-delay \
-               retry-max-time user proxy cookie cookie-jar range time-cond output output-dir \
-               dump-header continue-at speed-limit speed-time proxy-user cert key cacert capath \
-               max-filesize limit-rate resolve connect-to url max-redirs oauth2-bearer",
-    abbrev: false,
-    ..SPEC
-};
-
-fn curl_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    let unknown = (Unclassified, "curl option or URL not in the known list");
-    let Some(p) = parse_spec(args, &CURL) else {
-        return unknown;
-    };
-    let mut rule = (Command, "curl");
-    for (name, value) in &p.opts {
-        let v = value.unwrap_or_default();
-        match name.as_str() {
-            "X" | "request" => {
-                if !matches!(v.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
-                    rule = max(rule, (ExternalWrite, "curl non-GET method"));
-                }
-            }
-            "d" | "data" | "data-binary" | "data-ascii" | "data-urlencode" | "json" | "F"
-            | "form" => {
-                if let Some(file) = data_file(name, v) {
-                    out.path(ctx, file, PathIntent::Read);
-                }
-                rule = max(rule, (ExternalWrite, "curl sends data"));
-            }
-            "data-raw" | "form-string" => rule = max(rule, (ExternalWrite, "curl sends data")),
-            "T" | "upload-file" => {
-                out.path(ctx, v, PathIntent::Read);
-                rule = max(rule, (ExternalWrite, "curl uploads a file"));
-            }
-            "o" | "output" | "output-dir" | "D" | "dump-header" | "c" | "cookie-jar" => {
-                out.path(ctx, v, PathIntent::Write);
-            }
-            // Round 5 (9): the file name comes from the URL or the server (it may be `HEAD`,
-            // `config`, ...), so it cannot be checked.
-            "O" | "remote-name" | "remote-name-all" | "J" | "remote-header-name" => {
-                return (
-                    Unclassified,
-                    "curl writes a file named by the URL or server",
-                )
-            }
-            "b" | "cookie" if !v.contains('=') => out.path(ctx, v, PathIntent::Read),
-            "E" | "cert" | "key" | "cacert" | "capath" => out.path(ctx, v, PathIntent::Read),
-            "url" if !web_url_ok(v) => return unknown,
-            _ => {}
-        }
-    }
-    if p.pos.iter().any(|u| !web_url_ok(u)) {
-        return unknown;
-    }
-    rule
-}
-
-/// wget options (B10, round 4). `-e` / `--execute` (wgetrc commands), `--config`, recursive
-/// download and every other option are not listed.
-const WGET: Spec = Spec {
-    short: "qvcNS",
-    short_val: "OoaPtTUi",
-    // `-nv`, `-nc`, `-nd`, `-nH`, `-np`.
-    short_opt: "n",
-    long: "quiet verbose no-verbose continue timestamping server-response spider \
-           no-check-certificate no-clobber no-directories no-host-directories no-parent \
-           content-disposition https-only show-progress no-cookies inet4-only inet6-only help \
-           version",
-    long_val: "output-document output-file append-output directory-prefix tries timeout \
-               user-agent header input-file post-data post-file body-data body-file method \
-               max-redirect wait user password http-user http-password referer load-cookies \
-               save-cookies ca-certificate",
-    abbrev: false,
-    ..SPEC
-};
-
-fn wget_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    let unknown = (Unclassified, "wget option or URL not in the known list");
-    let Some(p) = parse_spec(args, &WGET) else {
-        return unknown;
-    };
-    let mut rule = (Command, "wget");
-    for (name, value) in &p.opts {
-        let v = value.unwrap_or_default();
-        match name.as_str() {
-            "post-data" | "body-data" => rule = max(rule, (ExternalWrite, "wget sends data")),
-            "post-file" | "body-file" => {
-                out.path(ctx, v, PathIntent::Read);
-                rule = max(rule, (ExternalWrite, "wget sends data"));
-            }
-            "method" => {
-                if !matches!(v.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
-                    rule = max(rule, (ExternalWrite, "wget non-GET method"));
-                }
-            }
-            "O" | "output-document" | "o" | "output-file" | "a" | "append-output" | "P"
-            | "directory-prefix" | "save-cookies" => out.path(ctx, v, PathIntent::Write),
-            "i" | "input-file" | "load-cookies" | "ca-certificate" => {
-                out.path(ctx, v, PathIntent::Read)
-            }
-            _ => {}
-        }
-    }
-    // Round 5 (9): without `-O` the file is named by the URL or the server.
-    if !p.has(&["O", "output-document", "spider"]) {
-        return (
-            Unclassified,
-            "wget writes a file named by the URL or server",
-        );
-    }
-    if p.pos.iter().any(|u| !web_url_ok(u)) {
-        return unknown;
-    }
-    rule
-}
-
-/// `Invoke-RestMethod` / `Invoke-WebRequest` (and Windows PowerShell's `curl` / `wget`
-/// aliases), B10 round 4: parameters from a positive list. Any `-Method` / `-CustomMethod`
-/// (`-CM`) is `external_write` (an enum value such as `3` also names a method), as are `-Body`,
+/// `Invoke-RestMethod` / `Invoke-WebRequest`, B10 round 4: parameters from a positive list.
+/// Any `-Method` / `-CustomMethod` (`-CM`) is `external_write` (an enum value such as `3` also names a method), as are `-Body`,
 /// `-Form` and `-InFile`; `-OutFile` is a written path.
 fn ps_web_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     const SWITCHES: &str = "usebasicparsing usedefaultcredentials proxyusedefaultcredentials \
@@ -3453,182 +3309,42 @@ fn ps_write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> R
     (WorkspaceEdit, "writes a file")
 }
 
-const SED: Spec = Spec {
-    short: "nsuzErb",
-    short_val: "efl",
-    short_opt: "i",
-    long: "quiet silent posix regexp-extended separate unbuffered null-data zero-terminated \
-           debug sandbox follow-symlinks binary help version",
-    long_val: "expression file line-length",
-    long_opt: "in-place",
-    ..SPEC
-};
-
-/// `sed`: `-i` writes the input files; the script is read for the `e` command and `s///e` flag
-/// (run a command: `unclassified`), `w` (write a file) and `r` (read a file). A script file, an
-/// option outside the list or a script this reader does not understand is `unclassified`.
+/// `sed` (round 6, B2: exact shapes only, no sed script is interpreted):
+///
+/// * `sed -n N p [FILE]...`, `sed -n N,M p [FILE]...` and `sed -n N,$ p [FILE]...` (one
+///   script word: `5p`, `1,20p`, `3,$p`);
+/// * `sed Nq [FILE]...` (`10q`).
+///
+/// Every other script, option (`-i` included: `s///w`, the `e` command and flag, labels and
+/// bracket expressions cannot be read safely) or argument form is `unclassified`.
 fn sed_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    let Some(p) = parse_spec(args, &SED) else {
-        return (Unclassified, "sed option not in the known list");
+    let unknown = (Unclassified, "sed script is not one of the listed shapes");
+    let (quiet, rest) = match args.first().map(String::as_str) {
+        Some("-n") => (true, &args[1..]),
+        _ => (false, args),
     };
-    if p.has(&["f", "file"]) {
-        return (Unclassified, "sed script from a file");
-    }
-    // Round 5 (5): a backup suffix may name another directory (`-i'../x/*'`).
-    if p.opts
-        .iter()
-        .any(|(n, v)| (n == "i" || n == "in-place") && v.is_some())
-    {
-        return (Unclassified, "sed -i with a backup suffix");
-    }
-    let mut scripts = p.values(&["e", "expression"]);
-    let mut files = p.pos.clone();
-    if scripts.is_empty() {
-        if files.is_empty() {
-            return (Unclassified, "sed without a script");
-        }
-        scripts.push(files.remove(0));
-    }
-    let mut writes_file = false;
-    for script in scripts {
-        let Some((writes, reads)) = sed_script(script) else {
-            return (
-                Unclassified,
-                "sed script runs a command or is not understood",
-            );
-        };
-        for w in &writes {
-            writes_file = true;
-            out.path(ctx, w, PathIntent::Write);
-        }
-        for r in &reads {
-            out.path(ctx, r, PathIntent::Read);
-        }
-    }
-    // Round 4: without `-i` and `w` sed only prints (`read_only`).
-    let in_place = p.has(&["i", "in-place"]);
-    let intent = if in_place {
-        PathIntent::Write
+    let Some((script, files)) = rest.split_first() else {
+        return unknown;
+    };
+    let digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    let shape = if quiet {
+        script
+            .strip_suffix('p')
+            .is_some_and(|range| match range.split_once(',') {
+                None => digits(range),
+                Some((a, b)) => digits(a) && (digits(b) || b == "$"),
+            })
     } else {
-        PathIntent::Read
+        script.strip_suffix('q').is_some_and(digits)
     };
+    // GNU sed reads options anywhere (`sed -n 1p -i x`).
+    if !shape || files.iter().any(|f| f.starts_with('-')) {
+        return unknown;
+    }
     for f in files {
-        out.path(ctx, f, intent);
+        out.path(ctx, f, PathIntent::Read);
     }
-    if in_place {
-        (WorkspaceEdit, "sed -i edits files")
-    } else if writes_file {
-        (Command, "sed writes a file")
-    } else {
-        (ReadOnly, "sed prints")
-    }
-}
-
-/// Reads a sed script: `None` when it runs a command (`e`, `s///e`) or is not understood,
-/// otherwise the files it writes (`w`, `W`, `s///w`) and reads (`r`, `R`). Linear.
-fn sed_script(script: &str) -> Option<(Vec<String>, Vec<String>)> {
-    let c: Vec<char> = script.chars().collect();
-    let mut i = 0;
-    let mut writes = Vec::new();
-    let mut reads = Vec::new();
-    let line = |i: &mut usize| -> String {
-        let start = *i;
-        while *i < c.len() && c[*i] != '\n' {
-            *i += 1;
-        }
-        c[start..*i].iter().collect::<String>().trim().to_owned()
-    };
-    // Skips a delimited part (`/re/`), `i` just after the opening delimiter.
-    let part = |i: &mut usize, delim: char| -> Option<()> {
-        while *i < c.len() {
-            match c[*i] {
-                '\\' => *i += 2,
-                ch if ch == delim => {
-                    *i += 1;
-                    return Some(());
-                }
-                _ => *i += 1,
-            }
-        }
-        None
-    };
-    while i < c.len() {
-        match c[i] {
-            ' ' | '\t' | '\n' | ';' | '{' | '}' => {
-                i += 1;
-                continue;
-            }
-            '#' => {
-                line(&mut i);
-                continue;
-            }
-            _ => {}
-        }
-        // Address: `3`, `$`, `/re/I`, `\%re%`, `first~step`, `a,b`, `+N`, `!`.
-        while i < c.len() {
-            match c[i] {
-                '0'..='9' | '$' | ',' | '~' | '+' | ' ' | '\t' | '!' => i += 1,
-                '/' => {
-                    i += 1;
-                    part(&mut i, '/')?;
-                    while i < c.len() && matches!(c[i], 'I' | 'M') {
-                        i += 1;
-                    }
-                }
-                '\\' => {
-                    let delim = *c.get(i + 1)?;
-                    i += 2;
-                    part(&mut i, delim)?;
-                    while i < c.len() && matches!(c[i], 'I' | 'M') {
-                        i += 1;
-                    }
-                }
-                _ => break,
-            }
-        }
-        let Some(&cmd) = c.get(i) else { break };
-        i += 1;
-        match cmd {
-            's' | 'y' => {
-                let delim = *c.get(i)?;
-                if delim == '\n' || delim == '\\' {
-                    return None;
-                }
-                i += 1;
-                part(&mut i, delim)?;
-                part(&mut i, delim)?;
-                if cmd == 's' {
-                    while i < c.len() && !matches!(c[i], ';' | '\n' | '}') {
-                        match c[i] {
-                            'e' => return None,
-                            'w' => {
-                                i += 1;
-                                writes.push(line(&mut i));
-                            }
-                            _ => i += 1,
-                        }
-                    }
-                }
-            }
-            'e' => return None,
-            'w' | 'W' => writes.push(line(&mut i)),
-            'r' | 'R' => reads.push(line(&mut i)),
-            'a' | 'i' | 'c' => {
-                // Text to the end of the line; `\` + newline continues it.
-                while i < c.len() && c[i] != '\n' {
-                    i += if c[i] == '\\' { 2 } else { 1 };
-                }
-            }
-            ':' | 'b' | 't' | 'T' | 'q' | 'Q' | 'l' | 'L' | 'v' => {
-                while i < c.len() && !matches!(c[i], ';' | '\n' | '}') {
-                    i += 1;
-                }
-            }
-            'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'x' | 'z' | '=' | 'F' => {}
-            _ => return None,
-        }
-    }
-    Some((writes, reads))
+    (ReadOnly, "sed prints lines")
 }
 
 /// Read-only programs and cmdlets (round 4 positive list; each with its own option list).
@@ -4206,6 +3922,11 @@ fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         Some(dir) => {
             out.path(ctx, dir, PathIntent::Cwd);
             ctx.prefix = Some(join(ctx.prefix.as_deref(), dir));
+            // Round 6: later commands (in this call or, with a persistent shell, in later
+            // calls) write relative to a protected directory.
+            if ctx.prefix.as_deref().is_some_and(super::is_protected_dir) {
+                return (ConfigWrite, "cd into protected configuration");
+            }
             (ReadOnly, "change directory")
         }
     }

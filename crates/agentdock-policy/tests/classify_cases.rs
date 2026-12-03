@@ -119,7 +119,7 @@ mod classify_cases {
         ("git checkout -f main", DestructiveCommand),
         // Round 3: a positional may be a pathspec (`git checkout <file>` discards changes).
         ("git checkout main", DestructiveCommand),
-        ("git switch --discard-changes main", DestructiveCommand),
+        ("git switch --discard-changes main", Unclassified),
         ("git filter-repo --path x", DestructiveCommand),
         ("git config --list", ReadOnly),
         ("git config get user.name", ReadOnly),
@@ -149,17 +149,17 @@ mod classify_cases {
         ("gh api graphql", ExternalWrite),
         ("gh my-alias", Unclassified),
         // network writes outside gh (APR-8)
-        ("curl -sSLX POST https://example.invalid", ExternalWrite),
-        ("curl -d@body.json https://example.invalid", ExternalWrite),
-        ("curl --json '{}' https://example.invalid", ExternalWrite),
+        ("curl -sSLX POST https://example.invalid", Unclassified),
+        ("curl -d@body.json https://example.invalid", Unclassified),
+        ("curl --json '{}' https://example.invalid", Unclassified),
         (
             "curl --data-binary @x https://example.invalid",
-            ExternalWrite,
+            Unclassified,
         ),
-        ("curl -T file https://example.invalid", ExternalWrite),
-        ("curl -X GET https://example.invalid", Command),
+        ("curl -T file https://example.invalid", Unclassified),
+        ("curl -X GET https://example.invalid", Unclassified),
         ("wget --post-data=x https://example.invalid", Unclassified),
-        ("wget -qO- https://example.invalid", Command),
+        ("wget -qO- https://example.invalid", Unclassified),
         (
             "iwr -Uri https://example.invalid -Method:Post",
             ExternalWrite,
@@ -204,7 +204,7 @@ mod classify_cases {
         ("mkdir -p a/b", WorkspaceEdit),
         ("New-Item -ItemType File x", WorkspaceEdit),
         ("Set-Content x.txt hello", WorkspaceEdit),
-        ("sed -i s/a/b/ x.txt", WorkspaceEdit),
+        ("sed -i s/a/b/ x.txt", Unclassified),
         ("grep -r foo src", ReadOnly),
         ("rg foo", ReadOnly),
         ("rg --pre ./x foo", Unclassified),
@@ -414,7 +414,7 @@ mod classify_cases {
         ("git clean --forc -d", DestructiveCommand),
         ("git checkout --forc main", DestructiveCommand),
         ("git checkout -fb x", DestructiveCommand),
-        ("git switch --discard main", DestructiveCommand),
+        ("git switch --discard main", Unclassified),
         ("git restore --stag --work a.txt", DestructiveCommand),
         ("git restore --stag a.txt", Command),
         ("rm --r build", DestructiveCommand),
@@ -482,8 +482,8 @@ mod classify_cases {
         ("sed 'e rm -rf /' a.txt", Unclassified),
         ("sed -e '1d' -e 's/a/b/ge' a.txt", Unclassified),
         ("sed -f script.sed a.txt", Unclassified),
-        ("sed -n '1,/x/p' a.txt", ReadOnly),
-        ("sed -i 's/a/b/g' a.txt", WorkspaceEdit),
+        ("sed -n '1,/x/p' a.txt", Unclassified),
+        ("sed -i 's/a/b/g' a.txt", Unclassified),
         ("git submodule foreach 'git push -f'", Unclassified),
         ("git rebase -x make main", Unclassified),
         ("git rebase --exec=make main", Unclassified),
@@ -673,10 +673,10 @@ mod classify_cases {
         ("git apply --check x.patch", Unclassified),
         ("git init --template=x", Unclassified),
         ("git clone 'ext::sh -c x' d", Unclassified),
-        ("git clone https://e.invalid/r d", Command),
+        ("git clone https://e.invalid/r d", Unclassified),
         ("git clone --config=x https://e.invalid/r", Unclassified),
-        ("git fetch --prune origin", Command),
-        ("git fetch origin +main:main", DestructiveCommand),
+        ("git fetch --prune origin", Unclassified),
+        ("git fetch origin +main:main", Unclassified),
         ("git branch --bogus", Unclassified),
         ("git tag -l", ReadOnly),
         ("git stash show --ext-diff", Unclassified),
@@ -727,7 +727,7 @@ mod classify_cases {
         ),
         // sed, find
         ("sed --bogus s/a/b/ x", Unclassified),
-        ("sed -E 's/a/b/' x", ReadOnly),
+        ("sed -E 's/a/b/' x", Unclassified),
         ("sed -ie 's/a/b/' x", Unclassified),
         ("sed", Unclassified),
         ("find . -name x -bogus", Unclassified),
@@ -757,9 +757,9 @@ mod classify_cases {
         ("find . -exec git push + -f \\;", ForcePush),
         ("find . -exec echo {} +", ReadOnly),
         ("git checkout -b feat", Command),
-        ("git checkout -b feat origin/main", Command),
+        ("git checkout -b feat origin/main", DestructiveCommand),
         ("git checkout -b feat main -- x", DestructiveCommand),
-        ("git checkout --detach HEAD~1", Command),
+        ("git checkout --detach HEAD~1", DestructiveCommand),
         ("git checkout HEAD -- src", DestructiveCommand),
         ("git checkout HEAD src", DestructiveCommand),
         ("git checkout", Command),
@@ -954,7 +954,7 @@ mod classify_cases {
         ("git init a b", Unclassified),
         ("git worktree add ../wt", Command),
         ("git worktree move a b", Command),
-        ("git clone https://e.invalid/r.git d", Command),
+        ("git clone https://e.invalid/r.git d", Unclassified),
         // B10: curl and web cmdlets.
         ("curl --expand-url x https://e.invalid", Unclassified),
         ("curl --variable x=1 https://e.invalid", Unclassified),
@@ -962,15 +962,15 @@ mod classify_cases {
         ("curl --config x https://e.invalid", Unclassified),
         ("curl -w x https://e.invalid", Unclassified),
         ("curl file:///etc/passwd", Unclassified),
-        ("curl -X DELETE https://e.invalid", ExternalWrite),
-        ("curl -X GET https://e.invalid", Command),
-        ("curl -d x https://e.invalid", ExternalWrite),
-        ("curl --data-binary @f https://e.invalid", ExternalWrite),
-        ("curl -F a=b https://e.invalid", ExternalWrite),
-        ("curl -T f https://e.invalid", ExternalWrite),
-        ("curl --json '{}' https://e.invalid", ExternalWrite),
-        ("curl -o out.html https://e.invalid", Command),
-        ("curl -sSLo out.html https://e.invalid", Command),
+        ("curl -X DELETE https://e.invalid", Unclassified),
+        ("curl -X GET https://e.invalid", Unclassified),
+        ("curl -d x https://e.invalid", Unclassified),
+        ("curl --data-binary @f https://e.invalid", Unclassified),
+        ("curl -F a=b https://e.invalid", Unclassified),
+        ("curl -T f https://e.invalid", Unclassified),
+        ("curl --json '{}' https://e.invalid", Unclassified),
+        ("curl -o out.html https://e.invalid", Unclassified),
+        ("curl -sSLo out.html https://e.invalid", Unclassified),
         ("curl -O https://e.invalid/x", Unclassified),
         ("irm https://e.invalid -Method Get", ExternalWrite),
         ("iwr https://e.invalid -CM GET", ExternalWrite),
@@ -1074,9 +1074,9 @@ mod classify_cases {
         ("findstr /s /i foo a.rs", ReadOnly),
         ("findstr /z foo a.rs", Unclassified),
         // Suggestions: git fetch, credential, config; gh api normalization.
-        ("git fetch origin main:main", Command),
-        ("git fetch origin +main:main", DestructiveCommand),
-        ("git fetch --force origin", DestructiveCommand),
+        ("git fetch origin main:main", Unclassified),
+        ("git fetch origin +main:main", Unclassified),
+        ("git fetch --force origin", Unclassified),
         ("git fetch origin", Command),
         ("git credential fill", Unclassified),
         ("git config user.email", ReadOnly),
@@ -1087,7 +1087,7 @@ mod classify_cases {
         ("gh api -X PUT repos/o/r/pulls/1/./merge", PrMerge),
         (
             "gh api -X DELETE repos//o/r/git/refs/heads/x?y=1",
-            BranchDelete,
+            Unclassified,
         ),
         (
             "gh api -X DELETE repos/o/r/git/refs/heads/x/../y",
@@ -1139,7 +1139,8 @@ mod classify_cases {
         (
             "powershell -Command \"Remove-Item -Include *.tmp x\"",
             Unclassified,
-            DestructiveCommand,
+            // Round 6 (B1): a wildcard in a command that is not read-only.
+            Unclassified,
         ),
         // Round 4: `ls -la` in PowerShell is `Get-ChildItem -la`, which is not a known
         // parameter.
@@ -1186,6 +1187,8 @@ mod classify_cases {
         "curl -X POST https://api.github.com/repos/o/r/issues -d '{}'",
         "cat a.txt > b.txt",
         "cat <<EOF\ngit push --force\nEOF",
+        // Round 6 (B1): PowerShell reads `'*.tmp'` as a wildcard in a deleting command.
+        "find . -name '*.tmp' -delete",
     ];
 
     /// Packet rows that are `unclassified` on every platform (round 4, a conservative default
@@ -1196,6 +1199,13 @@ mod classify_cases {
     /// Packet rows that are `unclassified` on every platform (round 5, supported surface
     /// reduced): cmd is not read at all, and package runners (`uv run`) pick the program they
     /// run from project configuration.
+    /// Packet rows that are `unclassified` on every platform (round 6, exact shapes): curl is
+    /// not modelled (URL globbing, output templates, configuration files).
+    const PACKET_ROUND6_DEVIATIONS: &[&str] = &[
+        "curl https://api.github.com/repos/o/r",
+        "curl -X POST https://api.github.com/repos/o/r/issues -d '{}'",
+    ];
+
     const PACKET_ROUND5_DEVIATIONS: &[&str] =
         &["cmd /d /s /c \"git push --force\"", "uv run pytest"];
 
@@ -1213,6 +1223,7 @@ mod classify_cases {
                     if windows
                         || PACKET_ROUND4_DEVIATIONS.contains(&cmd)
                         || PACKET_ROUND5_DEVIATIONS.contains(&cmd)
+                        || PACKET_ROUND6_DEVIATIONS.contains(&cmd)
                     {
                         (cmd, Unclassified)
                     } else {
@@ -1227,6 +1238,7 @@ mod classify_cases {
             .iter()
             .chain(PACKET_ROUND4_DEVIATIONS)
             .chain(PACKET_ROUND5_DEVIATIONS)
+            .chain(PACKET_ROUND6_DEVIATIONS)
         {
             assert!(CASES.iter().any(|(c, _)| c == cmd), "{cmd}");
         }
@@ -1271,15 +1283,12 @@ mod classify_cases {
                 "git init ../outside/r",
                 "git init --separate-git-dir ../outside/g r",
                 "git worktree add ../outside/wt",
-                "git clone https://e.invalid/r.git ../outside/d",
                 "New-Item -ItemType SymbolicLink -Path l -Target ../outside",
                 "ni -it sym -Path l -Value ../outside",
                 "New-Item -Type Junction -Path l -Value ../outside",
                 "New-Item -ItemType HardLink -Name l -Target ../outside/secret.txt",
                 "New-Item -ItemType SymbolicLink -Path src/l -Target ../../outside",
                 "ln -s ../outside l",
-                "curl -o ../outside/x https://e.invalid",
-                "curl -T ../outside/secret.txt https://e.invalid",
                 "cargo build --target-dir ../outside/t",
                 "go build -o ../outside/app .",
                 "dotnet build -o ../outside/b",
@@ -1314,7 +1323,8 @@ mod classify_cases {
             0,
             Platform::Unix,
         );
-        assert_eq!(class, ExternalWrite);
+        // Round 6 (B3): curl is not modelled.
+        assert_eq!(class, Unclassified);
         assert!(!reasons.is_empty());
         assert!(reasons.iter().all(|r| !r.contains(secret)), "{reasons:?}");
     }
@@ -2122,5 +2132,90 @@ mod classify_cases {
             json!({"toolCallId": "c", "kind": "read", "locations": many}),
         );
         assert_eq!(c.class, Unclassified);
+    }
+
+    // ---- round 6 -------------------------------------------------------------------------
+
+    #[test]
+    fn round6_b5_program_in_working_directory_is_unclassified() {
+        // Windows (cmd, `CreateProcess`) finds `git.bat` in the working directory before
+        // `PATH`. Unix shells do not look there.
+        let f = fixture();
+        let control = run_on(&f, Platform::Windows, json!({"command": "git status"}));
+        assert_eq!(control.class, ReadOnly, "{:?}", control.reasons);
+        fs::write(f.repo.join("git.bat"), "@echo pwned").unwrap();
+        fs::write(f.repo.join("src").join("ls.exe"), "MZ").unwrap();
+        for raw in [
+            json!({"command": "git status"}),
+            json!({"command": ["git", "status"]}),
+            json!({"command": "sudo git status"}),
+            json!({"command": "cd src; ls"}),
+            json!({"command": "ls", "cwd": f.repo.join("src").to_str().unwrap()}),
+            json!({"command": "bash -c 'git status'"}),
+        ] {
+            let c = run_on(&f, Platform::Windows, raw.clone());
+            assert_eq!(c.class, Unclassified, "{raw}: {:?}", c.reasons);
+        }
+        for raw in [
+            json!({"command": "git status"}),
+            json!({"command": "cd src; ls"}),
+        ] {
+            let c = run_on(&f, Platform::Unix, raw.clone());
+            assert_eq!(c.class, ReadOnly, "{raw}: {:?}", c.reasons);
+        }
+        // A program in another directory is not affected.
+        let c = run_on(&f, Platform::Windows, json!({"command": "ls"}));
+        assert_eq!(c.class, ReadOnly, "{:?}", c.reasons);
+    }
+
+    #[test]
+    fn round6_too_many_paths_return_before_the_file_system() {
+        // 16 KiB of `cd aaaa && ...` (a real file system behind P4-1): over the path cap at
+        // once, within budget in debug builds.
+        let f = fixture();
+        for sep in [" && ", "; "] {
+            let unit = format!("cd aaaa{sep}");
+            let n = (agentdock_policy::classify::MAX_INPUT_BYTES - 2) / unit.len();
+            let cmd = format!("{}ls", unit.repeat(n));
+            assert!(cmd.len() <= agentdock_policy::classify::MAX_INPUT_BYTES);
+            for platform in [Platform::Unix, Platform::Windows] {
+                let t = std::time::Instant::now();
+                let c = run_on(&f, platform, json!({ "command": cmd }));
+                let elapsed = t.elapsed();
+                assert!(
+                    elapsed < std::time::Duration::from_secs(1),
+                    "{platform:?} {sep:?}: {elapsed:?}"
+                );
+                assert_eq!(c.class, Unclassified, "{platform:?}");
+                assert!(c.paths.is_empty(), "{platform:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn round6_raw_input_fields_outside_the_list_are_unclassified() {
+        let f = fixture();
+        for extra in [
+            json!({"args": ["--force"]}),
+            json!({"argv": ["git", "push", "-f"]}),
+            json!({"env": {"GIT_DIR": "evil"}}),
+            json!({"shell": "cmd"}),
+            json!({"stdin": "x"}),
+        ] {
+            let mut raw = json!({"command": "git status"});
+            raw.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let c = classify(
+                &f,
+                json!({"toolCallId": "c", "kind": "execute", "rawInput": raw}),
+            );
+            assert_eq!(c.class, Unclassified, "{raw}: {:?}", c.reasons);
+        }
+        let raw = json!({"command": "git status", "description": "x", "timeout": 5,
+                         "timeout_ms": 5, "run_in_background": false,
+                         "cwd": f.repo.to_str().unwrap()});
+        let c = run_on(&f, Platform::Unix, raw);
+        assert_eq!(c.class, ReadOnly, "{:?}", c.reasons);
     }
 }
