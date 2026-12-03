@@ -9,6 +9,9 @@
 //! explicit, printed skip (local use only; CI never sets it). Junctions need no privilege.
 //! `case_sensitive_parent_sibling_denied` runs `fsutil file setCaseSensitiveInfo`; when that
 //! fails the test fails, unless `AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP=1` asks for a printed skip.
+//! `delete_root_by_short_name_denied` needs 8.3 name generation on the temp volume; without it
+//! the test fails unless `AGENTDOCK_ALLOW_SHORT_NAME_SKIP=1`. Every `*_SKIP` variable is refused
+//! (panic) when `CI` is set.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -65,11 +68,23 @@ fn allowed(d: ScopeDecision) -> ScopedPath {
     }
 }
 
+/// `true` when the opt-in skip variable `var` is `1`. Setting it in CI (`CI` is set, as on
+/// GitHub Actions) is refused, so CI can never turn a missing capability into a skip.
+fn skip_requested(var: &str) -> bool {
+    if std::env::var(var).as_deref() != Ok("1") {
+        return false;
+    }
+    if std::env::var_os("CI").is_some() {
+        panic!("{var}=1 is not allowed in CI: these tests must run there");
+    }
+    true
+}
+
 /// `true` when the link exists; `false` only for an explicit, opted-in skip.
 fn link_created(res: std::io::Result<()>, what: &str) -> bool {
     match res {
         Ok(()) => true,
-        Err(err) if std::env::var("AGENTDOCK_ALLOW_SYMLINK_SKIP").as_deref() == Ok("1") => {
+        Err(err) if skip_requested("AGENTDOCK_ALLOW_SYMLINK_SKIP") => {
             eprintln!(
                 "SKIPPED ({what}): cannot create symlink: {err} (AGENTDOCK_ALLOW_SYMLINK_SKIP=1)"
             );
@@ -461,7 +476,7 @@ fn case_sensitive_parent_sibling_denied() {
         Err(e) => Some(e.to_string()),
     };
     if let Some(why) = failure {
-        if std::env::var("AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP").as_deref() == Ok("1") {
+        if skip_requested("AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP") {
             eprintln!(
                 "SKIPPED (case_sensitive_parent_sibling_denied): fsutil failed: {why} \
                  (AGENTDOCK_ALLOW_CASE_SENSITIVE_SKIP=1)"
@@ -538,10 +553,98 @@ fn delete_junction_acts_on_the_junction() {
     let f = fixture();
     let j = f.repo.join("j");
     junction::create(f.repo.join("src"), &j).unwrap();
+    // `resolve_delete` relies on std reporting a junction as a (name-surrogate) symlink.
+    assert!(fs::symlink_metadata(&j).unwrap().file_type().is_symlink());
     assert_eq!(allowed(check(&f, &j, PathIntent::Delete)).as_path(), j);
     assert_eq!(
         allowed(check(&f, &j, PathIntent::Write)).as_path(),
         f.repo.join("src")
+    );
+}
+
+/// Review round 2, B1: another spelling of a root (case on a case-insensitive volume) is still
+/// that root for Delete, also when it is nested inside another root.
+#[cfg(windows)]
+#[test]
+fn delete_root_with_other_case_denied() {
+    let f = fixture();
+    // Single root.
+    assert_eq!(
+        check(&f, &f.base.join("REPO"), PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::DeleteRoot)
+    );
+    // Nested roots.
+    let outer = f.base.join("outer");
+    let inner = outer.join("sub");
+    fs::create_dir_all(&inner).unwrap();
+    let scope = WorkspaceScope::new(&[outer.clone(), inner.clone()]).unwrap();
+    for spelling in ["sub", "SUB", "Sub"] {
+        let d = scope.check(text(&outer.join(spelling)), None, PathIntent::Delete);
+        assert_eq!(d, ScopeDecision::Deny(DenyReason::DeleteRoot), "{spelling}");
+    }
+    let p = allowed(scope.check(text(&outer.join("SUB").join("x")), None, PathIntent::Write));
+    assert_eq!(p.as_path(), inner.join("x"));
+    assert_eq!(p.root_index(), 1);
+}
+
+/// Review round 2, B1: an 8.3 short name of a nested root is `DeleteRoot`, not an ask.
+#[cfg(windows)]
+#[test]
+fn delete_root_by_short_name_denied() {
+    let f = fixture();
+    let outer = f.base.join("outer");
+    let inner = outer.join("subroot-long-name");
+    fs::create_dir_all(&inner).unwrap();
+    let short = outer.join("SUBROO~1");
+    let has_short_name = dunce::canonicalize(&short).is_ok_and(|p| p == inner);
+    if !has_short_name {
+        if skip_requested("AGENTDOCK_ALLOW_SHORT_NAME_SKIP") {
+            eprintln!(
+                "SKIPPED (delete_root_by_short_name_denied): the volume generated no 8.3 name \
+                 for {inner:?} (AGENTDOCK_ALLOW_SHORT_NAME_SKIP=1)"
+            );
+            return;
+        }
+        panic!(
+            "no 8.3 name `SUBROO~1` for {inner:?}: 8.3 name generation is off on this volume \
+             (`fsutil 8dot3name query`); set AGENTDOCK_ALLOW_SHORT_NAME_SKIP=1 to skip explicitly"
+        );
+    }
+    let scope = WorkspaceScope::new(&[outer.clone(), inner.clone()]).unwrap();
+    assert_eq!(
+        scope.check(text(&short), None, PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::DeleteRoot)
+    );
+    // Other intents through the short name still ask (APR-5).
+    assert_eq!(
+        scope.check(text(&short.join("x")), None, PathIntent::Write),
+        ScopeDecision::Ask(AskReason::ShortName83)
+    );
+}
+
+/// A root longer than the plain Windows path limit (CONVENTIONS section 7).
+#[test]
+fn long_root_path_allowed() {
+    let f = fixture();
+    let mut root = f.base.clone();
+    for i in 0..6 {
+        root.push(format!("{i}-{}", "長路徑-long-segment".repeat(3)));
+    }
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("a.rs"), "long").unwrap();
+    assert!(text(&root).encode_utf16().count() > 260, "{root:?}");
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    for (name, intent) in [("a.rs", PathIntent::Read), ("new.rs", PathIntent::Write)] {
+        let p = allowed(scope.check(text(&root.join(name)), None, intent));
+        // Windows: `dunce` keeps the verbatim form for long paths.
+        #[cfg(windows)]
+        assert!(text(p.as_path()).starts_with(r"\\?\"), "{p:?}");
+        assert!(p.as_path().ends_with(name));
+        assert_eq!(fs::read_to_string(root.join("a.rs")).unwrap(), "long");
+    }
+    assert_eq!(
+        scope.check(text(&root), None, PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::DeleteRoot)
     );
 }
 

@@ -9,8 +9,10 @@
 //! 2. Relative inputs are joined to `base` (the session cwd, itself a [`ScopedPath`]).
 //! 3. The deepest existing ancestor is resolved with `dunce::canonicalize` (symlinks and
 //!    junctions; no `\\?\` prefix where avoidable); missing components are appended again.
-//!    With [`PathIntent::Delete`] the last component is not resolved (only its parent is), so a
-//!    link is judged, and deleted, as the link itself, never as its target.
+//!    With [`PathIntent::Delete`], a last component that is a symlink or junction is not
+//!    followed (only its parent is resolved), so a link is judged, and deleted, as the link
+//!    itself, never as its target; any other last component is resolved fully, so `REPO` or
+//!    `SUBROO~1` naming a root is still [`DenyReason::DeleteRoot`].
 //! 4. Containment is decided component by component against the canonical roots, by **exact**
 //!    UTF-16 (Windows) or byte (Unix) equality; only the drive letter ignores case. Never by
 //!    string `starts_with`.
@@ -40,9 +42,17 @@
 //!   a dangling link, a link loop, access denied or a name Windows rejects (`*`, `?`, `|`, control
 //!   characters) gives [`DenyReason::ResolvesOutsideRoots`] (or [`DenyReason::OutsideRoots`]
 //!   when the input did not even look inside a root).
-//! * Mapped network drives are canonicalized to their UNC form (`Z:\x` becomes
-//!   `\\server\share\x`). UNC *input* is always denied, so a root on a network share accepts no
-//!   input at all (fail closed).
+//! * Network paths: UNC *input* (`\\server\share\x`) is always denied by the lexical rules. A
+//!   path on a mapped drive (`Z:\x`) is not UNC text, so it passes the lexical rules and is
+//!   canonicalized; Windows then normally returns the UNC form (`\\server\share\x`), and that form
+//!   is what is compared with the roots. A root configured through the same mapped drive is
+//!   canonicalized the same way and would match; a root on a local disk never matches. **Not
+//!   verified**: no test covers network drives (there is no share in CI), and the exact form
+//!   `dunce::canonicalize` returns for them was not checked.
+//! * Long paths: when a canonical path is longer than the plain Windows form allows (about 260
+//!   characters), `dunce` keeps the verbatim prefix, so [`ScopedPath::as_path`] starts with
+//!   `\\?\` (`\\?\C:\...`). Rust's `std::fs` accepts it, but an external program (check runner,
+//!   P6) may not, and `\\?\` disables Win32 normalization; pass it on knowingly.
 //! * **TOCTOU.** Between `check` and use, an agent can replace a directory with a symlink or
 //!   junction. Call `check` again right before use; when AgentDock writes a file itself, check the
 //!   opened file again afterwards. Full protection needs handle-level APIs and is not implemented
@@ -232,9 +242,9 @@ impl WorkspaceScope {
         };
 
         // 3. Resolve the deepest existing ancestor; re-append the missing components. A delete
-        //    acts on the last component itself (a link is removed, not its target).
+        //    of a link acts on the link itself, not its target.
         let (resolved, missing) = if intent == PathIntent::Delete {
-            resolve_parent(&os_path, &outside)?
+            resolve_delete(&os_path, &outside)?
         } else {
             resolve(&os_path, &outside)?
         };
@@ -250,7 +260,7 @@ impl WorkspaceScope {
             .map(|(i, _)| i)
             .ok_or(outside)?;
 
-        // 5. Never delete a root.
+        // 5. Never delete a root. Checked before any ask (8.3 or missing chain).
         if intent == PathIntent::Delete && self.root_keys.contains(&keys) {
             return Err(DenyReason::DeleteRoot);
         }
@@ -318,8 +328,12 @@ fn resolve(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize), DenyRe
     Ok((resolved, count))
 }
 
-/// Like [`resolve`], but the last component is appended as typed instead of being followed.
-fn resolve_parent(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize), DenyReason> {
+/// Delete target. A symlink or junction (`FileType::is_symlink`, which on Windows covers every
+/// name-surrogate reparse point) is judged as the link itself: only its parent is resolved and
+/// the name is appended as typed, so deleting the link never means deleting its target. Anything
+/// else is resolved fully like [`resolve`], so a differently cased or 8.3 spelling of a root
+/// still resolves to that root and hits [`DenyReason::DeleteRoot`].
+fn resolve_delete(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize), DenyReason> {
     let (parent, name) = match (path.parent(), path.components().next_back()) {
         (Some(parent), Some(Component::Normal(name))) => (parent, name),
         // Unix `x/..` as the target: deleting it would delete `x`'s parent.
@@ -327,14 +341,14 @@ fn resolve_parent(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize),
         // A drive or filesystem root: resolve it as is (never inside a root unless it is one).
         _ => return resolve(path, outside),
     };
-    let (mut resolved, missing) = resolve(parent, outside)?;
-    resolved.push(name);
-    if missing > 0 {
-        return Ok((resolved, missing + 1));
-    }
-    match std::fs::symlink_metadata(&resolved) {
-        Ok(_) => Ok((resolved, 0)),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok((resolved, 1)),
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let (mut resolved, missing) = resolve(parent, outside)?;
+            resolved.push(name);
+            Ok((resolved, missing))
+        }
+        Ok(_) => resolve(path, outside),
+        Err(err) if err.kind() == ErrorKind::NotFound => resolve(path, outside),
         Err(_) => Err(outside.clone()),
     }
 }
