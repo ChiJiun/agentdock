@@ -13,15 +13,15 @@ workspace = true
 agentdock-core = { path = "../agentdock-core" }
 agentdock-policy = { path = "../agentdock-policy" }
 agentdock-process = { path = "../agentdock-process" }
-thiserror = "2.0.21"
-# P7-3: parse `gh` JSON output and serialize the read-only evidence types (versions already in
-# Cargo.lock, CONVENTIONS section 0 rule 2 (b)). The fake gh test binary uses serde_json too.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+thiserror = "2.0.21"
 # Same pin and features as agentdock-process (ADR-0002): kill the whole git process tree.
 process-wrap = { version = "=10.0.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
 # `macros` for `try_join!` in the capped reader (P5-1 section 9 lists process, io-util, time).
 tokio = { version = "1.54.1", features = ["process", "io-util", "rt", "time", "macros"] }
+# `CancellationToken` for the check runner (P6-1a section 9; already in Cargo.lock).
+tokio-util = "0.7.20"
 
 [target.'cfg(windows)'.dependencies]
 # Must equal the `windows` version process-wrap 10.0.1 uses (CreationFlags takes its type).
@@ -38,6 +38,12 @@ tempfile = "3.27.0"
 [[bin]]
 name = "agentdock-test-marker"
 path = "src/bin/agentdock-test-marker.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "agentdock-test-check"
+path = "src/bin/agentdock-test-check.rs"
 test = false
 doc = false
 
