@@ -110,7 +110,7 @@ export function FsCoverageNote(props: { clientFs: boolean }): JSX.Element;
    5. Write: create or replace through a temp file in the same directory + rename (`ScopedPath` from step 2, never the raw string); create no directories (a missing parent chain is already `Ask`); keep the existing file's permissions; I/O error → `IoError`.
 3. `agent_config` = the effective P3-9 trust rules (built-in + user), loaded once per session start.
 4. Persist `session.client_method_handled` (actor `orchestrator`; `path` = workspace-relative when inside the scope, else `[outside workspace]`; through P2-7 redaction), **then** `respond_fs`. A store failure → answer `IoError` and stop handling further fs requests of that session (same "persist first" rule as approvals).
-5. A write that succeeds counts as an edit for P3-10b's `edits_without_permission` flag only when no permission request of the same turn was approved (P3-10b reads the events; nothing to do here beyond writing the event).
+5. Nothing to change in P3-10b: its `edits_without_permission` flag reads `session.tool_call` events only; fs writes are listed separately from `session.client_method_handled`.
 6. UI `FsCoverageNote`: on → "File reads and writes this agent sends through ACP are checked by AgentDock (workspace only, no secret files, no agent config). Files the agent reads or writes with its own tools or shell are not checked by AgentDock." Off → "AgentDock does not handle this agent's file access; the agent reads and writes files itself." Both locales.
 
 ## 6. Tests to write first
