@@ -824,3 +824,71 @@ fn new_live_builds_an_envelope_that_decodes_back() {
         agentdock_core::enums::Provenance::Recovery
     );
 }
+
+fn config_reported(p: Value) -> Value {
+    with_payload(fixture("session.config_reported", |_| true), p)
+}
+
+#[test]
+fn config_value_status_couples_value_and_source() {
+    let unknown = json!({"status": "unknown"});
+    let reported = json!({"status": "reported", "value": "default", "source": "acp_session_modes"});
+    let payload = |effort: Value| {
+        json!({"trigger": "session_ready", "permission_mode": reported, "model": unknown,
+            "effort": effort, "agent_version": unknown})
+    };
+    assert_eq!(outcome(&config_reported(payload(unknown.clone()))), Ok(()));
+    assert_eq!(outcome(&config_reported(payload(reported.clone()))), Ok(()));
+    // Every one of the four values is checked; `effort` stands for them here.
+    for missing in ["value", "source"] {
+        let mut bad = reported.clone();
+        bad.as_object_mut().unwrap().remove(missing);
+        assert_eq!(
+            outcome(&config_reported(payload(bad))),
+            Err(session::rule::CONFIG_REPORTED),
+            "reported without {missing}"
+        );
+    }
+    for (key, value) in [("value", "high"), ("source", "acp_config_options")] {
+        let mut bad = unknown.clone();
+        bad[key] = json!(value);
+        assert_eq!(
+            outcome(&config_reported(payload(bad))),
+            Err(session::rule::CONFIG_UNKNOWN),
+            "unknown with {key}"
+        );
+    }
+}
+
+fn client_fs(p: Value) -> Value {
+    with_payload(fixture("session.client_method_handled", |_| true), p)
+}
+
+#[test]
+fn client_fs_decision_couples_reason_and_bytes() {
+    let allowed = json!({"method": "fs_read_text_file", "decision": "allowed",
+        "path": "src/lib.rs", "bytes": 12});
+    assert_eq!(outcome(&client_fs(allowed.clone())), Ok(()));
+    let mut bad = allowed;
+    bad["deny_reason"] = json!("outside_scope");
+    assert_eq!(
+        outcome(&client_fs(bad)),
+        Err(session::rule::CLIENT_FS_ALLOWED)
+    );
+
+    let denied = json!({"method": "fs_write_text_file", "decision": "denied",
+        "deny_reason": "protected_path", "path": ".git/config"});
+    assert_eq!(outcome(&client_fs(denied.clone())), Ok(()));
+    let mut bad = denied.clone();
+    bad.as_object_mut().unwrap().remove("deny_reason");
+    assert_eq!(
+        outcome(&client_fs(bad)),
+        Err(session::rule::CLIENT_FS_DENIED)
+    );
+    let mut bad = denied;
+    bad["bytes"] = json!(1);
+    assert_eq!(
+        outcome(&client_fs(bad)),
+        Err(session::rule::CLIENT_FS_DENIED)
+    );
+}

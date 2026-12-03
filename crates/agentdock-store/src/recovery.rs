@@ -260,7 +260,15 @@ impl Store {
 
     /// Replays every event through the projector into empty projections, in one transaction.
     /// A refusal rolls everything back (fail closed).
-    fn rebuild_projections(&self) -> Result<()> {
+    ///
+    /// Public only for the store's own tests (`rebuild_matches_append_for_every_fixture`,
+    /// CONVENTIONS §0 rule 7); not product API. Preconditions: it takes the store mutex itself,
+    /// so never call it while holding it (for example inside [`Store::transact`]); it deletes
+    /// every projection row (`tasks`, `sessions`, `turns`, `approvals`, `operations`, `checks`)
+    /// and the `recovery_open` bracket in `meta`, then rebuilds them from the events; on any
+    /// refusal everything is rolled back and the previous projections stay.
+    #[doc(hidden)]
+    pub fn rebuild_projections(&self) -> Result<()> {
         let mut guard = self.lock();
         let tx = guard
             .conn

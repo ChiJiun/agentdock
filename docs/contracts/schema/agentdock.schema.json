@@ -575,6 +575,8 @@
         "archived": { "description": "UX 'archived' (docs/ux/states-and-indicators.md section 5). Shown under 'Show N archived sub-tasks'.", "type": "boolean" },
         "archived_by": { "type": "string", "enum": ["user", "auto"] },
         "restored_by_user": { "description": "The user unarchived it (Undo or Unarchive). Such a session is never auto-archived again.", "type": "boolean" },
+        "config_snapshot": { "description": "The payload of the session's latest session.config_reported (P3-10b).", "$ref": "#/$defs/SessionConfigReportedPayload" },
+        "permission_requests_received": { "description": "Number of approval.requested{source: acp_permission} of this session (P3-10b).", "type": "integer", "minimum": 0 },
         "created_at": { "$ref": "#/$defs/Timestamp" },
         "closed_at": { "$ref": "#/$defs/Timestamp" }
       }
@@ -691,6 +693,7 @@
         "session.created", "session.capabilities_detected", "session.state_changed", "session.prompt_submitted",
         "session.message_delta", "session.tool_call", "session.plan_updated", "session.summary_recorded",
         "session.output_limited", "session.result_acknowledged", "session.archived", "session.unarchived",
+        "session.config_reported", "session.client_method_handled",
         "approval.requested", "approval.resolved",
         "operation.recorded", "operation.started", "operation.succeeded", "operation.failed",
         "operation.outcome_unknown", "operation.reconciled", "operation.abandoned",
@@ -957,6 +960,61 @@
           "then": { "properties": { "action": { "const": "truncated" } } } }
       ]
     },
+    "ConfigValue": {
+      "description": "One setting as the agent reported it. 'unknown' when the agent did not report it: AgentDock never guesses a value or reads it from documentation. source names the ACP mechanism the value came from (for a permission mode AgentDock set with session/set_mode, the mechanism that set it).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["reported", "unknown"] },
+        "value": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "source": { "type": "string", "enum": ["acp_session_modes", "acp_config_options", "acp_agent_info"] }
+      },
+      "allOf": [
+        { "if": { "properties": { "status": { "const": "reported" } }, "required": ["status"] },
+          "then": { "required": ["value", "source"] } },
+        { "if": { "properties": { "status": { "const": "unknown" } }, "required": ["status"] },
+          "then": { "not": { "anyOf": [ { "required": ["value"] }, { "required": ["source"] } ] } } }
+      ]
+    },
+    "SessionConfigReportedPayload": {
+      "description": "What the agent of this session actually runs with (actor adapter). trigger session_ready: written in the same transaction as, and immediately before, the session's S02 starting -> idle; agent_update: a later current_mode_update / config_option_update changed one of the values. AgentDock only records what the agent reports and never sets model or effort.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trigger", "permission_mode", "model", "effort", "agent_version"],
+      "properties": {
+        "trigger": { "type": "string", "enum": ["session_ready", "agent_update"] },
+        "permission_mode": { "$ref": "#/$defs/ConfigValue" },
+        "model": { "$ref": "#/$defs/ConfigValue" },
+        "effort": { "$ref": "#/$defs/ConfigValue" },
+        "agent_version": { "$ref": "#/$defs/ConfigValue" },
+        "requested_permission_mode": { "description": "The mode AgentDock asked for with session/set_mode. Absent: AgentDock did not set one.", "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "SessionClientMethodHandledPayload": {
+      "description": "One ACP client fs request that AgentDock executed or refused in Rust (actor orchestrator), while the session was in a prompt turn. read_only_session: a write from a session whose role is review, refused before any other check.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "decision", "path"],
+      "properties": {
+        "method": { "type": "string", "enum": ["fs_read_text_file", "fs_write_text_file"] },
+        "decision": { "type": "string", "enum": ["allowed", "denied"] },
+        "deny_reason": {
+          "type": "string",
+          "enum": ["read_only_session", "not_absolute", "outside_scope", "needs_confirmation", "protected_path",
+                   "secret_path", "too_large", "not_utf8", "io_error", "client_fs_disabled"]
+        },
+        "path": { "description": "Workspace-relative with '/' when inside the task's scope; otherwise '[outside workspace]'. Redacted.", "$ref": "#/$defs/RedactedText", "maxLength": 4096 },
+        "bytes": { "description": "Bytes returned (read) or written (write); only when allowed.", "type": "integer", "minimum": 0 },
+        "turn_id": { "$ref": "#/$defs/TurnId" }
+      },
+      "allOf": [
+        { "if": { "properties": { "decision": { "const": "denied" } }, "required": ["decision"] },
+          "then": { "required": ["deny_reason"], "not": { "required": ["bytes"] } } },
+        { "if": { "properties": { "decision": { "const": "allowed" } }, "required": ["decision"] },
+          "then": { "not": { "required": ["deny_reason"] } } }
+      ]
+    },
     "EmptyPayload": { "type": "object", "additionalProperties": false, "properties": {} },
     "SessionArchivedPayload": {
       "description": "auto: a child session whose outcome is succeeded/cancelled, whose result was opened, and which the user never restored (the UI emits it only after the user navigated away). user: manual archive, only in a terminal state.",
@@ -1179,7 +1237,7 @@
         { "if": { "properties": { "type": { "enum": ["system.recovery_started", "system.recovery_completed"] } } },
           "then": { "not": { "anyOf": [ { "required": ["project_id"] }, { "required": ["task_id"] }, { "required": ["session_id"] } ] } },
           "else": { "required": ["project_id", "task_id"] } },
-        { "if": { "properties": { "type": { "enum": ["session.created", "session.capabilities_detected", "session.state_changed", "session.prompt_submitted", "session.message_delta", "session.tool_call", "session.plan_updated", "session.summary_recorded", "session.output_limited", "session.result_acknowledged", "session.archived", "session.unarchived", "usage.reported"] } } },
+        { "if": { "properties": { "type": { "enum": ["session.created", "session.capabilities_detected", "session.state_changed", "session.prompt_submitted", "session.message_delta", "session.tool_call", "session.plan_updated", "session.summary_recorded", "session.output_limited", "session.result_acknowledged", "session.archived", "session.unarchived", "session.config_reported", "session.client_method_handled", "usage.reported"] } } },
           "then": { "required": ["session_id"] } },
         { "if": { "properties": { "provenance": { "const": "acp_replay" } } },
           "then": { "properties": { "type": { "enum": ["session.message_delta", "session.tool_call", "session.plan_updated"] } } } },
@@ -1202,6 +1260,8 @@
             { "if": { "properties": { "type": { "const": "session.result_acknowledged" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionResultAcknowledgedPayload" } } } },
             { "if": { "properties": { "type": { "const": "session.archived" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionArchivedPayload" } } } },
             { "if": { "properties": { "type": { "const": "session.unarchived" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionUnarchivedPayload" } } } },
+            { "if": { "properties": { "type": { "const": "session.config_reported" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionConfigReportedPayload" } } } },
+            { "if": { "properties": { "type": { "const": "session.client_method_handled" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionClientMethodHandledPayload" } } } },
             { "if": { "properties": { "type": { "const": "approval.requested" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/ApprovalRequestedPayload" } } } },
             { "if": { "properties": { "type": { "const": "approval.resolved" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/ApprovalResolvedPayload" } } } },
             { "if": { "properties": { "type": { "const": "operation.recorded" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/OperationRecordedPayload" } } } },
