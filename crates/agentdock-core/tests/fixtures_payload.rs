@@ -124,6 +124,9 @@ mod all_optional_fields {
             "content": {"text": "t"}}));
         rt::<SessionOutputLimitedPayload>(json!({"turn_id": id("trn"), "limit": "max_turn_bytes",
             "action": "truncated", "dropped_bytes": 9}));
+        rt::<SessionOutputLimitedPayload>(
+            json!({"limit": "redaction_fallback", "action": "truncated"}),
+        );
     }
 
     #[test]

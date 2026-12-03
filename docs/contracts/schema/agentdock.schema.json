@@ -944,10 +944,18 @@
       "required": ["limit", "action"],
       "properties": {
         "turn_id": { "$ref": "#/$defs/TurnId" },
-        "limit": { "type": "string", "enum": ["max_turn_bytes", "max_turn_events", "max_message_bytes"] },
+        "limit": {
+          "description": "Which cap was hit. redaction_fallback is not a size cap: cross-chunk redaction found no safe cut point, so the rest of that message was dropped (fail closed); it is always written with action truncated.",
+          "type": "string",
+          "enum": ["max_turn_bytes", "max_turn_events", "max_message_bytes", "redaction_fallback"]
+        },
         "action": { "type": "string", "enum": ["truncated", "turn_cancelled"] },
         "dropped_bytes": { "type": "integer", "minimum": 0 }
-      }
+      },
+      "allOf": [
+        { "if": { "properties": { "limit": { "const": "redaction_fallback" } }, "required": ["limit"] },
+          "then": { "properties": { "action": { "const": "truncated" } } } }
+      ]
     },
     "EmptyPayload": { "type": "object", "additionalProperties": false, "properties": {} },
     "SessionArchivedPayload": {

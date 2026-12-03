@@ -264,7 +264,8 @@ impl PayloadRules for SessionSummaryRecordedPayload {
 string_enum!(OutputLimit {
     MaxTurnBytes,
     MaxTurnEvents,
-    MaxMessageBytes
+    MaxMessageBytes,
+    RedactionFallback
 });
 string_enum!(OutputLimitAction {
     Truncated,
@@ -281,7 +282,17 @@ pub struct SessionOutputLimitedPayload {
     pub dropped_bytes: Option<u64>,
 }
 
-impl PayloadRules for SessionOutputLimitedPayload {}
+impl PayloadRules for SessionOutputLimitedPayload {
+    fn validate(&self) -> Result<(), &'static str> {
+        // `redaction_fallback` drops the rest of one message; it never cancels the turn.
+        if self.limit == OutputLimit::RedactionFallback
+            && self.action != OutputLimitAction::Truncated
+        {
+            return Err("redaction_fallback output limits must use action truncated");
+        }
+        Ok(())
+    }
+}
 
 /// The user viewed a finished session's result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,3 +318,37 @@ pub struct SessionUnarchivedPayload {
 }
 
 impl PayloadRules for SessionUnarchivedPayload {}
+
+#[cfg(test)]
+mod output_limit_tests {
+    use super::*;
+
+    fn payload(limit: OutputLimit, action: OutputLimitAction) -> SessionOutputLimitedPayload {
+        SessionOutputLimitedPayload {
+            turn_id: None,
+            limit,
+            action,
+            dropped_bytes: None,
+        }
+    }
+
+    #[test]
+    fn redaction_fallback_only_truncates() {
+        assert!(
+            payload(OutputLimit::RedactionFallback, OutputLimitAction::Truncated)
+                .validate()
+                .is_ok()
+        );
+        assert!(payload(
+            OutputLimit::RedactionFallback,
+            OutputLimitAction::TurnCancelled
+        )
+        .validate()
+        .is_err());
+        assert!(
+            payload(OutputLimit::MaxTurnBytes, OutputLimitAction::TurnCancelled)
+                .validate()
+                .is_ok()
+        );
+    }
+}
