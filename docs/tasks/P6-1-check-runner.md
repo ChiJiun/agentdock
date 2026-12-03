@@ -52,12 +52,18 @@ P6-1a new:
 
 P6-1a modified: `crates/agentdock-integrations/src/lib.rs`, `crates/agentdock-integrations/Cargo.toml` (`tokio-util` for `CancellationToken`).
 
+Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit): `CheckDef` and `CheckFile` are new in this packet, so there is no hit on main today; if any part of P6-1a has merged before the `platforms` field is added, `rg -n "CheckDef \{|CheckFile \{" crates src-tauri` finds the struct literals that need `platforms: None`.
+
 P6-1b new:
 
 - `crates/agentdock-orchestrator/src/checks.rs` (`CheckService`)
 - `crates/agentdock-orchestrator/tests/check_events.rs`
 
 P6-1b modified: `crates/agentdock-orchestrator/src/lib.rs`.
+
+Modified (manifests, the `+` entries below, §9): `crates/agentdock-orchestrator/Cargo.toml`.
+
+Crate deps used: agentdock-integrations: agentdock-core, agentdock-policy, agentdock-process, +serde, +serde_json, thiserror, tokio, +tokio-util; agentdock-orchestrator: agentdock-core, +agentdock-integrations, agentdock-store, thiserror, tokio, +tokio-util
 
 ## 4. Public types and signatures
 
@@ -90,7 +96,18 @@ pub struct CheckDef {
     /// Non-secret variables only, e.g. ("CI","1"). See FORBIDDEN_ENV for rejected names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_env: Vec<(String, String)>,
+    /// Where this check can run (e.g. a verifier that needs Linux). None = every platform.
+    /// 1..=3 unique values. On another platform the check is not run and writes no events (P5-4 lists it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platforms: Option<Vec<CheckPlatform>>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+/// Named `CheckPlatform`, not `Platform`: P4-2's `agentdock_policy::classify::Platform` (#112 head `cdaa2b4`, `classify.rs` line 286) is a
+/// different enum, and both are imported in orchestrator code. Not IPC: `checks.json` file format only.
+pub enum CheckPlatform { Linux, Windows, Macos }
+impl CheckPlatform { pub fn current() -> CheckPlatform; }
 
 /// Rejected in extra_env (ASCII case-insensitive). Anything that changes Git/GitHub targets,
 /// carries credentials, or overrides the executable search path.
@@ -114,6 +131,8 @@ impl CheckFile {
     /// Missing file → Ok(empty). Invalid file → Err (never partially loaded).
     pub fn load(path: &std::path::Path) -> Result<CheckFile, CheckConfigError>;
     pub fn for_project(&self, project_id: &str) -> &[CheckDef];
+    /// The project's checks that run on `CheckPlatform::current()`; the others are reported by P5-4, never run.
+    pub fn runnable_for_project(&self, project_id: &str) -> Vec<&CheckDef>;
 }
 impl CheckDef {
     pub fn validate(&self) -> Result<(), &'static str>;
@@ -187,8 +206,9 @@ impl CheckService {
     pub async fn run(&self, task_id: &TaskId, check_name: &str,
         cancel: tokio_util::sync::CancellationToken)
         -> Result<agentdock_core::payload::CheckFinishedPayload, CheckServiceError>;
-    /// Runs every configured check of the task's project in order; stops at the first non-passed
-    /// one only if `stop_on_failure` (default true).
+    /// Runs every configured check of the task's project that runs on this platform
+    /// (`runnable_for_project`), in order; stops at the first non-passed one only if
+    /// `stop_on_failure` (default true).
     pub async fn run_all(&self, task_id: &TaskId, stop_on_failure: bool,
         cancel: tokio_util::sync::CancellationToken)
         -> Result<Vec<agentdock_core::payload::CheckFinishedPayload>, CheckServiceError>;
@@ -229,7 +249,8 @@ impl CheckService {
    6. Log layout: header `# head_before / head_after / exit_code / error / stdout_truncated`, then `## stdout`, then `## stderr`; run the whole text through `Redactor::redact_text`; `artifacts.put(bytes, "log")`.
    7. Append `check.finished { check_id, state, exit_code, duration_ms, artifact }`, actor `orchestrator`.
    8. Any error after step 4 (including artifact write failure) must still write `check.finished{state: errored}`; never leave a check unfinished. If the store write itself fails, recovery handles it (next start ends it as `outcome_unknown`).
-3. State transitions are not here: P8-3 reads the projection's `local_checks` facts and decides T22/T23.
+3. `run_all` runs only `runnable_for_project` (checks whose `platforms` exclude this OS are not run, write no events and do not count). If **no** check is runnable on this platform (none configured, or all limited to other platforms), `run_all` returns `Ok(vec![])` and writes nothing. That is BLOCKED, never a pass: the contract's `local_checks_passed` requires at least one `local` check started since the task last entered `verifying`, so T23 is impossible; P8-3 keeps the task in `verifying` and attention shows `needs_reply / phase_decision_pending` (owner decision, README open question 25).
+4. State transitions are not here: P8-3 reads the projection's `local_checks` facts and decides T22/T23.
 
 ## 6. Tests to write first
 
@@ -264,6 +285,7 @@ Process liveness in tests: `cfg(unix)` `libc::kill(pid, 0)` (or `/proc/<pid>` ex
 | `rejects_too_many_and_duplicates` | 17 entries → `TooMany`; two with the same name → `DuplicateName` |
 | `one_bad_entry_rejects_whole_file` | third entry invalid → `Err`, first two not returned |
 | `json_error_hides_content` | broken JSON containing `ghp_000…` → error message does not contain it |
+| `platforms_validated_and_filtered` | `platforms: []` or a duplicate → `Invalid`; a check with only another platform is absent from `runnable_for_project` and present in `for_project` |
 
 `tests/check_runner.rs` (temp repo via P5-1's `git init` helper; path contains a space and CJK):
 
@@ -298,14 +320,15 @@ Process liveness in tests: `cfg(unix)` `libc::kill(pid, 0)` (or `/proc/<pid>` ex
 | `spawn_failure_still_finishes` | nonexistent program → `check.started` + `check.finished{errored}`, no exit_code |
 | `crash_mid_check_becomes_outcome_unknown` | after `check.started`, drop the service (simulated crash) → reopen store, run P2-6 recovery → `check.finished{outcome_unknown}`, actor `recovery` |
 | `busy_task_rejects_second_run` | second `run` while `sleep 5` is running → `Busy` |
+| `no_runnable_check_is_blocked` | the project's only check has `platforms` = another OS → `run_all` returns `[]`, no events; projection fact `local_checks == {started: 0}`; `check_task_transition(T23)` rejected |
 | `relocated_worktree_rejected` | worktree folder replaced by a symlink/junction (as in P5-3) → `WorktreeNotReady`, no events |
 
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-integrations checks                                     # 10 config unit tests pass (9 on Linux; shell-shim test is cfg(windows))
+cargo test -p agentdock-integrations checks                                     # 11 config unit tests pass (10 on Linux; shell-shim test is cfg(windows))
 cargo test -p agentdock-integrations --test check_runner -- --test-threads=1    # 13 pass
-cargo test -p agentdock-orchestrator --test check_events -- --test-threads=1    # 12 pass
+cargo test -p agentdock-orchestrator --test check_events -- --test-threads=1    # 13 pass
 cargo clippy -p agentdock-integrations -p agentdock-orchestrator --all-targets -- -D warnings
 ```
 
@@ -328,10 +351,12 @@ All line numbers refer to main `c9e33cf`.
 
 | crate | Version | Status |
 | --- | --- | --- |
-| `tokio-util` | 0.7.x (MIT) | needs audit (official tokio crate; skip if P3-5 already added it) |
+| `tokio-util` | `0.7.20` (MIT), the version in main `Cargo.lock` (`bba2620`; a transitive dependency there) | CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; each manifest gains it only if no earlier packet added it (README "Shared files"; P6-2 adds it to `src-tauri`) |
 | `libc` (dev, `cfg(unix)`) | reuse P3-2's | — |
 
 Everything else reused: `agentdock-process`, `agentdock-policy`, `serde`, `serde_json`, `thiserror`, `tokio`.
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `agentdock-integrations` gains `serde` (`features = ["derive"]`, `1.0.229` as in `agentdock-core`) and `serde_json` (`1.0.154`) for `CheckFile` / `CheckDef` (each only if no earlier packet added it, README "Shared files": P5-4 and P7-1 rely on it) and `tokio-util` (above); `agentdock-orchestrator` gains `agentdock-integrations` (path) for `CheckService` and `tokio-util` (the same version) for its `CancellationToken` (each only if no earlier packet added it, README "Shared files").
 
 ## 10. Model tier
 

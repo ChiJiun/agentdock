@@ -44,7 +44,11 @@ New:
 - `src/components/ChecksPanel.tsx`
 - `src/components/ChecksPanel.test.tsx`
 
-Modified: `src-tauri/src/commands/mod.rs` (register), `src-tauri/src/lib.rs` (`invoke_handler`), `src-tauri/build.rs` (add four commands to the AppManifest, as in P4-3a), `src-tauri/capabilities/default.json`, `src/App.tsx` (Inspector checks tab), `src/i18n/messages.ts` (both `en` and `zh`), `src/styles.css`.
+Modified: `src-tauri/src/state.rs` and `bootstrap.rs` (created by P3-7, a prerequisite, §2; `Ready` gains `checks: Arc<CheckService>`, built in `bootstrap` with P6-1b's constructor, and `check_tokens: std::sync::Mutex<HashMap<TaskId, CancellationToken>>` for `checks_run` / `checks_cancel`), `src-tauri/src/commands.rs` (module root on main: register the module), `src-tauri/src/lib.rs` (`invoke_handler`), `src-tauri/build.rs` (add four commands to the AppManifest, as in P4-3a), `src-tauri/capabilities/default.json`, `src/App.tsx` (Inspector checks tab), `src/i18n/messages.ts` (both `en` and `zh`), `src/styles.css`.
+
+Modified (manifests, the `+` entries below, §9): `src-tauri/Cargo.toml`.
+
+Crate deps used: src-tauri: agentdock-core, +agentdock-orchestrator, agentdock-store, serde, tauri, +tokio-util
 
 ## 4. Public types and signatures
 
@@ -114,7 +118,7 @@ export function failedCount(checks: CheckView[]): number;   // state === 'failed
 1. Write the §6 tests.
 2. Rust `checks_list`: read `checks_of(task)` from the projection, take `command` from the `check.started` event (or from the projection if P2-5 stores it); `has_log` = the finished event has an `artifact`.
 3. `check_log`: confirm `check_id` belongs to `task_id` (else `IpcError { code: "not_found", .. }`, never leaking another task's log); read via `ArtifactRef.path` from `ArtifactStore`; **the path must be inside the artifacts root** (check with P4-1 `WorkspaceScope::new(&[artifacts_root])` so a tampered path cannot read arbitrary files); read only the last 256 KiB.
-4. `checks_run`: call `CheckService::run_all(task, true, token)`, storing the token in `AppState`'s `HashMap<TaskId, CancellationToken>`; `WrongState` → `IpcError { code: "conflict", message: "task is not verifying" }`. `checks_cancel` takes the token and calls `cancel()`.
+4. `checks_run`: call `CheckService::run_all(task, true, token)`, storing the token (`tokio_util::sync::CancellationToken`, the type P6-1b's `run` / `run_all` take) in `Ready.check_tokens` and removing it when `run_all` returns; `WrongState` → `IpcError { code: "conflict", message: "task is not verifying" }`. `checks_cancel` takes the token and calls `cancel()`.
 5. `ChecksPanel`:
    - Icon + text per `badgeOf` (existing lucide icons: pass `CircleCheck`, fail `CircleX`, blocked `CircleSlash`, running `LoaderCircle`); the text is always visible, not only in `aria-label`.
    - Command: `<code>` with a text node of `displayCommand(command)`, untruncated, CSS `overflow-wrap: anywhere`.
@@ -177,6 +181,8 @@ All line numbers refer to main `c9e33cf`.
 ## 9. Dependencies
 
 No new packages. Icons reuse the existing `lucide-react`.
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `src-tauri` gains `agentdock-orchestrator` (path) for the `CheckService` the commands call, and `tokio-util` (`0.7.20`, the version in main `Cargo.lock` and the one P6-1 uses; CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit) for the `CancellationToken` that `checks_run` creates and `checks_cancel` cancels (each only if no earlier packet added it, README "Shared files"). The token stays in `src-tauri` rather than in a map inside `CheckService` because P6-1b's `run` / `run_all` take the token as a parameter and P8-3 calls `run_all` the same way; moving the map into the service would change P6-1b's API for one caller.
 
 ## 10. Model tier
 
