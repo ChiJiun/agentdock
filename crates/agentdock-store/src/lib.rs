@@ -11,6 +11,7 @@
 //!   projection tables, read back through [`Store::task`], [`Store::tasks`], [`Store::sessions_of`].
 //! * [`Store::recover`] (P2-6): startup crash recovery inside `system.recovery_started` …
 //!   `system.recovery_completed`; the projector enforces the recovery bracket.
+//! * [`ArtifactStore`] (P3-5b): content-addressed artifact files (redacted raw tool I/O).
 //!
 //! The lock is not reliable on network drives (SMB/NFS); such database paths are unsupported.
 //! Every method blocks (SQLite I/O, `busy_timeout`): call it from a dedicated thread or
@@ -20,6 +21,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod append;
+mod artifacts;
 mod error;
 mod migrate;
 mod open;
@@ -34,10 +36,13 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use agentdock_core::{AuthorityId, EventBody, EventEnvelope};
-use rusqlite::Connection;
+use agentdock_core::{
+    ApprovalId, AuthorityId, EventBody, EventEnvelope, ProjectId, SessionId, SessionState, TaskId,
+};
+use rusqlite::{Connection, OptionalExtension};
 
 pub use append::{NewEvent, Tx};
+pub use artifacts::ArtifactStore;
 pub use error::{Error, Result};
 pub use projector::{ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionRow, TaskRow};
 pub use recovery::RecoveryReport;
@@ -143,9 +148,64 @@ impl Store {
         &self.path
     }
 
+    /// The authority this store mints `seq` for (writers put it in `authority_id`).
+    pub fn authority(&self) -> &AuthorityId {
+        &self.authority
+    }
+
+    /// The session's routing ids and projected state (see [`SessionInfo`]).
+    pub fn session_info(&self, session: &SessionId) -> Result<Option<SessionInfo>> {
+        read_session_info(&self.lock().conn, session)
+    }
+
     /// A poisoned mutex only means a closure panicked; the transaction was rolled back when it
     /// was dropped during unwinding, so the connection is still consistent.
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// A session's routing ids, projected state and pending approval (P3-5b). Writers that choose a
+/// session transition read it through [`Tx::session_info`] inside the transaction that writes
+/// (P4-3 §5A rule 7), so the state cannot change between the read and the append.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    pub task_id: TaskId,
+    pub project_id: ProjectId,
+    pub state: SessionState,
+    /// The oldest approval of this session that is still `pending`.
+    pub pending_approval: Option<ApprovalId>,
+}
+
+impl Tx<'_> {
+    /// [`Store::session_info`] as seen by this transaction.
+    pub fn session_info(&self, session: &SessionId) -> Result<Option<SessionInfo>> {
+        read_session_info(self.sql(), session)
+    }
+}
+
+fn read_session_info(conn: &Connection, session: &SessionId) -> Result<Option<SessionInfo>> {
+    let row: Option<(String, String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT s.task_id, t.project_id, s.state, \
+             (SELECT a.approval_id FROM approvals a WHERE a.session_id = s.session_id \
+              AND a.state = 'pending' ORDER BY a.requested_seq LIMIT 1) \
+             FROM sessions s JOIN tasks t ON t.task_id = s.task_id WHERE s.session_id = ?1",
+            [session.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    let Some((task, project, state, pending)) = row else {
+        return Ok(None);
+    };
+    let bad = |e: String| Error::Rejected(format!("sessions projection: {e}"));
+    Ok(Some(SessionInfo {
+        task_id: TaskId::parse(&task).map_err(|e| bad(e.to_string()))?,
+        project_id: ProjectId::parse(&project).map_err(|e| bad(e.to_string()))?,
+        state: projector::wire(&state).map_err(|e| bad(e.to_string()))?,
+        pending_approval: pending
+            .map(|a| ApprovalId::parse(&a))
+            .transpose()
+            .map_err(|e| bad(e.to_string()))?,
+    }))
 }

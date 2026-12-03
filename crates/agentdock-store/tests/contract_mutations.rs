@@ -2159,6 +2159,38 @@ fn turn_cancelled_limit_while_idle() {
     );
 }
 
+/// Inserts a `session.output_limited` event with `limit: redaction_fallback` into F01 at seq 22.
+fn insert_redaction_fallback(ev: &mut Ev, action: &str) {
+    let mut e = new_event(
+        ev,
+        20,
+        "session.output_limited",
+        adapter(),
+        json!({"turn_id": ev[6]["payload"]["turn_id"], "limit": "redaction_fallback",
+            "action": action}),
+        1,
+    );
+    e["session_id"] = ev[2]["session_id"].clone();
+    ev.insert(21, e);
+}
+
+#[test]
+fn redaction_fallback_with_turn_cancelled() {
+    check(
+        F01,
+        22,
+        "redaction_fallback output limits must use action truncated",
+        |ev| insert_redaction_fallback(ev, "turn_cancelled"),
+    );
+}
+
+#[test]
+fn redaction_fallback_with_truncated_is_accepted() {
+    let mut ev = load(F01);
+    insert_redaction_fallback(&mut ev, "truncated");
+    assert_eq!(first_rejection(&mut ev), None);
+}
+
 #[test]
 fn usage_of_other_session() {
     check(F01, 19, "usage ids must match the envelope", |ev| {
