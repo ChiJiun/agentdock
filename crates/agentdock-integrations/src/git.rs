@@ -4202,12 +4202,14 @@ mod tests {
             std::fs::create_dir_all(d).unwrap();
             std::fs::write(d.join(".git"), "gitdir: //host/share/x\n").unwrap();
         };
-        // 20 plain directories first (breadth-first order), the planted one last
+        // 20 plain directories at depth 1 and the planted one at depth 2: the walk is breadth-first,
+        // so every depth-1 directory is visited before it, whatever order `read_dir` returns
         for i in 0..20 {
             std::fs::create_dir(top.join(format!("d{i:02}"))).unwrap();
         }
-        bad(&top.join("zzz"));
-        // bound of 10 directories: the top and 9 of the plain ones are visited, `zzz` is not
+        bad(&top.join("d07").join("deep"));
+        // bound of 10 directories: the top and 9 of the 20 depth-1 directories are visited, the
+        // depth-2 one is not
         assert!(scan_nested_git_bounded(top, 10, Duration::from_secs(60)).is_ok());
         // bound large enough: refused
         assert!(matches!(
