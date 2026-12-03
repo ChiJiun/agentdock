@@ -1,0 +1,102 @@
+//! CONVENTIONS §0 rule 8: every Tauri command is registered in all three places. A command
+//! missing from one of them is refused by Tauri at run time and no other test notices.
+//!
+//! Set equalities, never substring searches: (1) the quoted names in `build.rs`'s
+//! `.commands(&[..])`; (2) the `allow-*` permissions of `capabilities/default.json`, `allow-`
+//! removed and `-` replaced by `_` (other entries such as `core:default` are ignored); (3) the
+//! items of `generate_handler![..]` in `src/lib.rs`, each reduced to its last `::` segment.
+
+use std::collections::BTreeSet;
+
+/// Every `#[tauri::command]` of the app. A packet that adds a command adds it here.
+const COMMANDS: &[&str] = &[
+    "app_info",
+    "adapters_list",
+    "adapters_discover",
+    "adapters_save",
+    "startup_status",
+    "session_config",
+];
+
+const BUILD_RS: &str = include_str!("../build.rs");
+const CAPABILITY: &str = include_str!("../capabilities/default.json");
+const LIB_RS: &str = include_str!("../src/lib.rs");
+
+fn expected() -> BTreeSet<String> {
+    let set: BTreeSet<String> = COMMANDS.iter().map(|c| c.to_string()).collect();
+    assert_eq!(set.len(), COMMANDS.len(), "duplicate in COMMANDS");
+    set
+}
+
+/// The text between `open` (first occurrence) and the next `close`.
+fn between<'a>(text: &'a str, open: &str, close: &str) -> &'a str {
+    let start = text
+        .find(open)
+        .unwrap_or_else(|| panic!("{open} not found"))
+        + open.len();
+    let len = text[start..]
+        .find(close)
+        .unwrap_or_else(|| panic!("{close} not found after {open}"));
+    &text[start..start + len]
+}
+
+fn build_rs_commands() -> BTreeSet<String> {
+    let list = between(BUILD_RS, ".commands(&[", "]");
+    let names: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("not a quoted name in build.rs: {s}"))
+                .to_string()
+        })
+        .collect();
+    let set: BTreeSet<String> = names.iter().cloned().collect();
+    assert_eq!(set.len(), names.len(), "duplicate in build.rs");
+    set
+}
+
+fn capability_commands() -> BTreeSet<String> {
+    let json: serde_json::Value = serde_json::from_str(CAPABILITY).unwrap();
+    let permissions = json["permissions"].as_array().expect("permissions array");
+    let names: Vec<String> = permissions
+        .iter()
+        .filter_map(|p| p.as_str())
+        .filter_map(|p| p.strip_prefix("allow-"))
+        .map(|p| p.replace('-', "_"))
+        .collect();
+    let set: BTreeSet<String> = names.iter().cloned().collect();
+    assert_eq!(set.len(), names.len(), "duplicate in default.json");
+    set
+}
+
+fn handler_commands() -> BTreeSet<String> {
+    let list = between(LIB_RS, "generate_handler![", "]");
+    let names: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.rsplit("::").next().unwrap_or(s).to_string())
+        .collect();
+    let set: BTreeSet<String> = names.iter().cloned().collect();
+    assert_eq!(set.len(), names.len(), "duplicate in generate_handler!");
+    set
+}
+
+#[test]
+fn every_command_is_registered() {
+    let want = expected();
+    assert_eq!(
+        build_rs_commands(),
+        want,
+        "src-tauri/build.rs AppManifest commands"
+    );
+    assert_eq!(
+        capability_commands(),
+        want,
+        "capabilities/default.json allow-*"
+    );
+    assert_eq!(handler_commands(), want, "src/lib.rs generate_handler!");
+}

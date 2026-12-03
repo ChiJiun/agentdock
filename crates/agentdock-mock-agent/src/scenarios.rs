@@ -705,6 +705,12 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
         end_turn(id);
     } else if let Some(path) = directive(text, "EDIT-PATH") {
         scripted_edit(ctx, id, path, on_cancel);
+    } else if let Some(path) = directive(text, "EDIT-UNASKED") {
+        // P3-10b: an edit the agent reports without asking for permission (nothing is written).
+        send(&wire::tool_call_edit("call_1", "Edit file", path));
+        send(&wire::tool_call_done("call_1", "completed"));
+        send(&wire::text_chunk("edited without asking"));
+        end_turn(id);
     } else if let Some(value) = directive(text, "TICKS") {
         ticks(ctx, id, value, on_cancel);
     } else if let Some(say) = directive(text, "SAY") {

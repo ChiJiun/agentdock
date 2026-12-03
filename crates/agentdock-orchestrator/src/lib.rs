@@ -5,12 +5,16 @@
 //!   into session events in the store, in contract order; permissions go to a
 //!   [`PermissionHandler`] (P4-3). Cancel, shutdown and close follow the single state table of
 //!   `docs/tasks/P4-3-approval-engine.md` §5A (rows owned by `SessionRuntime` only).
+//! - [`config_snapshot`] (P3-10b): what the agent reports it runs with (permission mode, model,
+//!   effort, agent version) → `session.config_reported` payloads; unreported values are
+//!   `unknown`, never guessed.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod acp_map;
 mod bound;
+pub mod config_snapshot;
 mod error;
 pub mod session_runtime;
 

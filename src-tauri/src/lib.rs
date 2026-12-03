@@ -23,7 +23,8 @@ pub fn run() {
             commands::adapters_list,
             commands::adapters_discover,
             commands::adapters_save,
-            commands::startup::startup_status
+            commands::startup::startup_status,
+            commands::session_config::session_config
         ])
         .setup(|app| {
             smoke::install(app);

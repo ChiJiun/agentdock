@@ -12,6 +12,8 @@
 //! * [`Store::recover`] (P2-6): startup crash recovery inside `system.recovery_started` …
 //!   `system.recovery_completed`; the projector enforces the recovery bracket.
 //! * [`ArtifactStore`] (P3-5b): content-addressed artifact files (redacted raw tool I/O).
+//! * [`Store::session_config`] (P3-10b): the session's latest config snapshot and the facts the
+//!   "edited without asking" hint is derived from.
 //!
 //! The lock is not reliable on network drives (SMB/NFS); such database paths are unsupported.
 //! Every method blocks (SQLite I/O, `busy_timeout`): call it from a dedicated thread or
@@ -44,7 +46,9 @@ use rusqlite::{Connection, OptionalExtension};
 pub use append::{NewEvent, Tx};
 pub use artifacts::ArtifactStore;
 pub use error::{Error, Result};
-pub use projector::{ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionRow, TaskRow};
+pub use projector::{
+    ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionConfigRow, SessionRow, TaskRow,
+};
 pub use recovery::RecoveryReport;
 pub use subscribe::{StreamItem, Subscription, SUBSCRIBER_BUFFER};
 
@@ -90,10 +94,17 @@ pub struct Migration {
 }
 
 /// The schema of this build, oldest first; versions are `1..=n` without gaps.
-pub static MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("migrations/0001_init.sql"),
-}];
+pub static MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("migrations/0001_init.sql"),
+    },
+    // P3-10b: the session's latest config snapshot and permission request count, backfilled.
+    Migration {
+        version: 2,
+        sql: include_str!("migrations/0002_session_config.sql"),
+    },
+];
 
 /// Fields drop in declaration order: the connection is closed before the file lock is released.
 ///

@@ -331,3 +331,61 @@ fn replay_keeps_the_cursor_rules_and_runs_the_projector() {
     assert!(rejected(store.replay_fixture_event(second)).contains("projector"));
     assert_eq!(store.head_seq(&first.authority_id).unwrap(), 2);
 }
+
+/// `(session_id, config_snapshot_json, permission_requests_received)` of every session row; the
+/// snapshot parsed, since the backfill keeps the envelope's key order and the projector writes
+/// serde's (the column is only ever read back through serde).
+fn session_config_columns(path: &std::path::Path) -> Vec<(String, Option<serde_json::Value>, i64)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, config_snapshot_json, permission_requests_received FROM sessions \
+             ORDER BY session_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows.into_iter()
+        .map(|(id, snap, n)| (id, snap.map(|s| serde_json::from_str(&s).unwrap()), n))
+        .collect()
+}
+
+/// P3-10b: migration 0002's backfill gives a v1 database's rows the values the projector gives
+/// the same events (fixtures with `session.config_reported` and `acp_permission` requests).
+#[test]
+fn migration_0002_backfill_matches_the_projector() {
+    let (mut snapshots, mut requests) = (0, 0);
+    for fx in common::load_fixtures() {
+        let name = &fx.name;
+        let dir = common::temp_dir();
+        let path = common::opts(&dir).path;
+        {
+            let store = Store::open(common::opts(&dir)).unwrap();
+            for env in fx.events.clone() {
+                store.replay_fixture_event(env).unwrap();
+            }
+        }
+        let projected = session_config_columns(&path);
+        snapshots += projected.iter().filter(|r| r.1.is_some()).count();
+        requests += projected.iter().map(|r| r.2).sum::<i64>();
+        // Back to a v1 database: the rows a v1 build projected, without the new columns.
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "ALTER TABLE sessions DROP COLUMN config_snapshot_json;
+                 ALTER TABLE sessions DROP COLUMN permission_requests_received;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        drop(Store::open(common::opts(&dir)).unwrap());
+        assert_eq!(session_config_columns(&path), projected, "{name}");
+    }
+    // The fixtures exercise both columns, so the comparison is not vacuous.
+    assert!(snapshots > 0 && requests > 0, "{snapshots} {requests}");
+}
