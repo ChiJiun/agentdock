@@ -6,7 +6,8 @@
 //! Only the values of [`LOGGED_ENV`] are logged; every other variable is logged by name only.
 //!
 //! Script: `{"rules": [{"argv_prefix": [...], "contains": "...", "max_uses": n, "exit": 0,
-//! "stdout": "...", "stdout_repeat": n, "stderr": "...", "sleep_ms": 0}]}`. A rule matches when
+//! "stdout": "...", "stdout_repeat": n, "stderr": "...", "sleep_ms": 0,
+//! "touch_after_sleep": "file-name"}]}`. A rule matches when
 //! the arguments start with `argv_prefix`, the arguments joined with spaces contain `contains`
 //! (optional) and the rule was used fewer than `max_uses` times before (optional; counted from
 //! the log). The first matching rule wins; no match exits with 99.
@@ -80,6 +81,10 @@ fn run() -> i32 {
     };
     if let Some(ms) = rule.get("sleep_ms").and_then(Value::as_u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+    // Proves the process was (not) killed during the sleep: only a survivor creates the file.
+    if let Some(name) = rule.get("touch_after_sleep").and_then(Value::as_str) {
+        let _ = std::fs::File::create(dir.join(name));
     }
     let stdout = rule.get("stdout").and_then(Value::as_str).unwrap_or("");
     let repeat = rule

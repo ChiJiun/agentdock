@@ -6,14 +6,16 @@
 #[path = "support/fake_gh.rs"]
 mod fake_gh;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use agentdock_integrations::github::shapes::GhRequest;
 
 use agentdock_integrations::github::read::{
     ci_for_pr, default_branch, open_issues, parse_created_pr_url, pr_head, pr_lookup_by_head,
     CiBucket, CiVerdict, PrState,
 };
-use agentdock_integrations::github::{Gh, GhError, GitHubRepo, MAX_STDOUT};
+use agentdock_integrations::github::{Gh, GhError, GitHubRepo, GH_TIMEOUT, MAX_STDOUT};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 use serde_json::{json, Value};
 
@@ -418,38 +420,185 @@ async fn failure_never_surfaces_stderr() {
     }
 }
 
+/// Deviation from P7-3 section 6 ("`Timeout` within 3 s"): a wall-clock bound that tight failed
+/// under parallel load on Windows (review round 1). The test proves the kill instead: the fake
+/// gh sleeps, then creates a marker file; after the timeout the test waits past the end of the
+/// sleep and the marker must not exist. No wall-clock bound on the call itself: `Timeout` (and
+/// not `Ok`) already shows the call did not wait for the process to finish on its own.
 #[tokio::test]
 async fn timeout_kills() {
+    const SLEEP_MS: u64 = 5000;
     let mut warm_up = api("repos/acme/widget", &json!({ "default_branch": "main" }));
     warm_up["max_uses"] = json!(1);
+    warm_up["sleep_ms"] = json!(100);
+    warm_up["touch_after_sleep"] = json!("control.marker");
     let mut slow = api("repos/acme/widget", &json!({ "default_branch": "main" }));
-    slow["sleep_ms"] = json!(5000);
+    slow["sleep_ms"] = json!(SLEEP_MS);
+    slow["touch_after_sleep"] = json!("survived.marker");
     let f = fx(json!({ "rules": [warm_up, slow] })).await;
-    let gh = f.gh.clone().with_limits(Duration::from_secs(1), MAX_STDOUT);
     // The first start of a freshly copied executable can take seconds on Windows (antivirus
-    // scan); that is not what this test measures.
-    default_branch(&gh, &f.cwd, &repo(), &f.env).await.unwrap();
-    let started = Instant::now();
+    // scan); warm up with the default limits, that is not what this test measures. The warm-up
+    // is also the positive control: a process that is not killed does create its marker.
+    default_branch(&f.gh, &f.cwd, &repo(), &f.env)
+        .await
+        .unwrap();
+    assert!(f.bin.join("control.marker").exists());
+    let gh = f.gh.clone().with_limits(Duration::from_secs(1), MAX_STDOUT);
     let err = default_branch(&gh, &f.cwd, &repo(), &f.env)
         .await
         .unwrap_err();
     assert_eq!(err, GhError::Timeout);
-    assert!(
-        started.elapsed() < Duration::from_secs(3),
-        "{:?}",
-        started.elapsed()
+    // The process started before the call returned, so a survivor creates the marker before
+    // this deadline.
+    let deadline = Instant::now() + Duration::from_millis(SLEEP_MS + 2000);
+    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
+    assert!(!f.bin.join("survived.marker").exists());
+    assert_eq!(fake_gh::log(&f.bin).len(), 2);
+}
+
+/// The cap is what rejects the output: the same valid JSON is accepted without a small cap.
+#[tokio::test]
+async fn oversized_stdout_rejected() {
+    let body = json!({ "default_branch": "main", "pad": "x".repeat(2048) });
+    let f = fx(json!({ "rules": [api("repos/acme/widget", &body)] })).await;
+    assert_eq!(
+        default_branch(&f.gh, &f.cwd, &repo(), &f.env)
+            .await
+            .unwrap(),
+        "main"
+    );
+    let capped = f.gh.clone().with_limits(GH_TIMEOUT, 1024);
+    let err = default_branch(&capped, &f.cwd, &repo(), &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::BadResponse);
+}
+
+#[tokio::test]
+async fn issues_max_pages_of_prs_report_truncated() {
+    let rules: Vec<Value> = (1..=5u32)
+        .map(|p| {
+            let rows: Vec<Value> = (1..=100u64)
+                .map(|i| pr_row(u64::from(p - 1) * 100 + i))
+                .collect();
+            api(&issues_path(p), &json!(rows))
+        })
+        .collect();
+    let f = fx(json!({ "rules": rules })).await;
+    let list = open_issues(&f.gh, &f.cwd, &repo(), &f.env).await.unwrap();
+    assert!(list.items.is_empty());
+    assert!(list.truncated);
+    assert_eq!(fake_gh::log(&f.bin).len(), 5);
+}
+
+#[tokio::test]
+async fn lookup_full_page_without_open_is_incomplete() {
+    let rows: Vec<Value> = (1..=10u64)
+        .map(|n| pull(n, SHA_A, "closed", false, n % 2 == 0, "acme/widget"))
+        .collect();
+    let f = fx(json!({ "rules": [api("pulls?state=all", &json!(rows))] })).await;
+    let err = pr_lookup_by_head(&f.gh, &f.cwd, &repo(), "agentdock/task-1", &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::Incomplete);
+}
+
+/// `pr create` through the fake gh: every field reaches gh as exactly one argument, unchanged
+/// (on Windows this goes through the command-line quoting of std and back).
+#[tokio::test]
+async fn pr_create_round_trip_exact_argv() {
+    let url = "https://github.com/acme/widget/pull/12";
+    let f =
+        fx(json!({ "rules": [rule(&["pr", "create"], None, 0, &format!("{url}\n"), "")] })).await;
+    let body_file = f.bin.parent().unwrap().join("PR 內文 body's.md");
+    std::fs::write(&body_file, "body").unwrap();
+    let titles = [
+        "-x --repo=evil/x",
+        "--",
+        "say \"hi\" \\ trailing\\",
+        "back\\\\\"slash\\\"",
+        "中文標題：修正 'quotes' & spaces  ",
+    ];
+    for (i, title) in titles.iter().enumerate() {
+        let req = GhRequest::PrCreate {
+            repo: repo(),
+            head: "agentdock/task-1".into(),
+            base: "main".into(),
+            title: (*title).to_string(),
+            body_file: body_file.clone(),
+            draft: i % 2 == 0,
+        };
+        let out = f.gh.request(&f.cwd, &req, &f.env).await.unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            parse_created_pr_url(&out, &repo()),
+            Some((12, url.to_string()))
+        );
+        let logged = fake_gh::argvs(&f.bin).pop().unwrap();
+        assert_eq!(logged, req.argv().unwrap(), "{title}");
+    }
+    // A failing `pr create` is `Failed`, whatever gh printed.
+    fake_gh::write_script(
+        &f.bin,
+        &json!({ "rules": [rule(&["pr", "create"], None, 1, url, "pull request create failed")] }),
+    );
+    let req = GhRequest::PrCreate {
+        repo: repo(),
+        head: "agentdock/task-1".into(),
+        base: "main".into(),
+        title: "t".into(),
+        body_file,
+        draft: false,
+    };
+    assert_eq!(
+        f.gh.request(&f.cwd, &req, &f.env).await.unwrap_err(),
+        GhError::Failed
     );
 }
 
 #[tokio::test]
-async fn oversized_stdout_rejected() {
-    let mut big = rule(API_PREFIX, None, 0, &"x".repeat(1024 * 1024), "");
-    big["stdout_repeat"] = json!(9);
-    let f = fx(json!({ "rules": [big] })).await;
-    let err = default_branch(&f.gh, &f.cwd, &repo(), &f.env)
-        .await
-        .unwrap_err();
-    assert_eq!(err, GhError::BadResponse);
+async fn discover_rejects_relative_paths_and_shims() {
+    let f = fx(json!({ "rules": [] })).await;
+    let exe = f.bin.join(if cfg!(windows) { "gh.exe" } else { "gh" });
+    assert!(Gh::discover(Some(&exe), &[]).await.is_ok());
+    // Relative paths are never used, neither explicit nor as PATH entries.
+    assert_eq!(
+        Gh::discover(Some(Path::new("gh")), &[]).await.unwrap_err(),
+        GhError::NotFound
+    );
+    assert_eq!(
+        Gh::discover(None, &[PathBuf::from("."), PathBuf::from("")])
+            .await
+            .unwrap_err(),
+        GhError::NotFound
+    );
+    // A missing explicit file is not replaced by a PATH search.
+    assert_eq!(
+        Gh::discover(Some(&f.bin.join("missing")), std::slice::from_ref(&f.bin))
+            .await
+            .unwrap_err(),
+        GhError::NotFound
+    );
+    // Windows: a `.cmd` / `.bat` / `.ps1` shim would need cmd.exe; never accepted.
+    if cfg!(windows) {
+        let shims = f.bin.parent().unwrap().join("shims 墊片");
+        std::fs::create_dir(&shims).unwrap();
+        for name in ["gh.cmd", "gh.bat", "gh.ps1", "gh.CMD"] {
+            let shim = shims.join(name);
+            std::fs::write(&shim, "@echo off\r\n").unwrap();
+            assert_eq!(
+                Gh::discover(Some(&shim), &[]).await.unwrap_err(),
+                GhError::NotFound,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            Gh::discover(None, std::slice::from_ref(&shims))
+                .await
+                .unwrap_err(),
+            GhError::NotFound
+        );
+    }
 }
 
 #[test]
