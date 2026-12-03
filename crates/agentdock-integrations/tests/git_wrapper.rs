@@ -89,7 +89,11 @@ async fn setup() -> Env {
         ("commit.gpgsign", "false"),
         ("core.autocrlf", "false"),
     ] {
-        ok(&env, &["config", kv.0, kv.1]).await;
+        assert!(plain_git(env.cwd.as_path())
+            .args(["config", "--local", kv.0, kv.1])
+            .status()
+            .unwrap()
+            .success());
     }
     env
 }
@@ -161,12 +165,13 @@ async fn fsmonitor_in_repo_config_is_not_executed() {
     let control = env.root.join("fsmonitor-control.marker");
     let cmd = |m: &Path| format!("\"{}\" \"{}\"", fwd(Path::new(MARKER_BIN)), fwd(m));
 
-    ok(&env, &["config", "core.fsmonitor", &cmd(&guarded)]).await;
-    ok(&env, &["status"]).await;
+    set_local(&env, "core.fsmonitor", &cmd(&guarded));
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    expect_untrusted(r, "core.fsmonitor");
     assert!(!guarded.exists(), "fsmonitor ran through the wrapper");
 
     // Control: plain git with the same repo config does run it, so the test can fail.
-    ok(&env, &["config", "core.fsmonitor", &cmd(&control)]).await;
+    set_local(&env, "core.fsmonitor", &cmd(&control));
     assert!(plain_git(env.cwd.as_path())
         .arg("status")
         .output()
@@ -323,4 +328,216 @@ async fn nul_in_argument_rejected() {
         .run(&env.cwd, &["status", "a\0b"], TIMEOUT_DEFAULT)
         .await;
     assert!(matches!(r, Err(GitError::BadArgument)), "{r:?}");
+}
+
+/// Writes a repository-level (untrusted) setting the way an agent could: straight into the
+/// repo's config, bypassing the wrapper.
+fn set_local(env: &Env, key: &str, value: &str) {
+    assert!(plain_git(env.cwd.as_path())
+        .args(["config", "--local", key, value])
+        .status()
+        .unwrap()
+        .success());
+}
+
+fn expect_untrusted(r: Result<agentdock_integrations::git::GitOutput, GitError>, key: &str) {
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => {
+            assert!(
+                entries.iter().any(|e| e.key.eq_ignore_ascii_case(key)),
+                "{key} not in {entries:?}"
+            );
+            let msg = GitError::UntrustedRepoConfig(entries).to_string();
+            assert!(msg.contains("git lfs install"), "{msg}");
+        }
+        other => panic!("expected UntrustedRepoConfig({key}), got {other:?}"),
+    }
+}
+
+fn marker_cmd(m: &Path) -> String {
+    format!("\"{}\" \"{}\"", fwd(Path::new(MARKER_BIN)), fwd(m))
+}
+
+#[tokio::test]
+async fn repo_level_program_settings_are_refused_before_running() {
+    let env = setup().await;
+    let m = env.root.join("settings.marker");
+    let cmd = marker_cmd(&m);
+    let settings = [
+        ("filter.x.clean", cmd.as_str()),
+        ("filter.x.smudge", cmd.as_str()),
+        ("filter.x.process", cmd.as_str()),
+        ("gpg.program", cmd.as_str()),
+        ("gpg.ssh.program", cmd.as_str()),
+        ("core.editor", cmd.as_str()),
+        ("sequence.editor", cmd.as_str()),
+        ("core.hooksPath", "/elsewhere"),
+        ("core.worktree", "/elsewhere"),
+        ("diff.x.textconv", cmd.as_str()),
+        ("merge.x.driver", cmd.as_str()),
+        ("core.pager", cmd.as_str()),
+        ("pager.log", cmd.as_str()),
+        ("credential.helper", cmd.as_str()),
+        ("core.sshCommand", cmd.as_str()),
+        ("remote.o.uploadpack", cmd.as_str()),
+        ("include.path", "/outside/the/repo.cfg"),
+    ];
+    // All at once (every git run costs ~0.3 s on Windows): one refusal must list every key.
+    for (key, value) in settings {
+        set_local(&env, key, value);
+    }
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => {
+            for (key, _) in settings {
+                assert!(
+                    entries.iter().any(|e| e.key.eq_ignore_ascii_case(key)),
+                    "{key} not refused: {entries:?}"
+                );
+            }
+            // values are never reported
+            let msg = GitError::UntrustedRepoConfig(entries).to_string();
+            assert!(!msg.contains("agentdock-test-marker"), "{msg}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!m.exists());
+}
+
+#[tokio::test]
+async fn clean_filter_from_repo_config_is_not_executed() {
+    let env = setup().await;
+    let guarded = env.root.join("filter-guarded.marker");
+    let control = env.root.join("filter-control.marker");
+    let repo = env.cwd.as_path();
+    std::fs::write(repo.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+    std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+
+    set_local(&env, "filter.x.clean", &marker_cmd(&guarded));
+    for args in [["add", "-A"], ["status", "--short"]] {
+        let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
+        expect_untrusted(r, "filter.x.clean");
+    }
+    assert!(!guarded.exists(), "clean filter ran through the wrapper");
+
+    // Control: plain git runs the filter on `add`.
+    set_local(&env, "filter.x.clean", &marker_cmd(&control));
+    let _ = plain_git(repo).args(["add", "-A"]).output().unwrap();
+    assert!(
+        control.exists(),
+        "control: plain git did not run the filter"
+    );
+}
+
+#[tokio::test]
+async fn config_hooks_are_refused_on_new_git() {
+    let env = setup().await;
+    if env.git.version() < (2, 54, 0) {
+        eprintln!(
+            "SKIPPED: git {:?} has no hook.<name>.command",
+            env.git.version()
+        );
+        return;
+    }
+    let m = env.root.join("confighook.marker");
+    set_local(&env, "hook.x.command", &marker_cmd(&m));
+    set_local(&env, "hook.x.event", "pre-commit");
+    let r = env
+        .git
+        .run(
+            &env.cwd,
+            &["commit", "--allow-empty", "-q", "-m", "x"],
+            TIMEOUT_DEFAULT,
+        )
+        .await;
+    expect_untrusted(r, "hook.x.command");
+    assert!(!m.exists(), "config hook ran through the wrapper");
+}
+
+#[tokio::test]
+async fn global_options_in_args_are_rejected() {
+    let env = setup().await;
+    let m = env.root.join("override.marker");
+    let cfg = format!("core.fsmonitor={}", marker_cmd(&m));
+    for args in [
+        vec!["-c", cfg.as_str(), "status"],
+        vec!["--exec-path=/x", "status"],
+        vec!["--git-dir=/x", "status"],
+        vec!["--work-tree=/x", "status"],
+    ] {
+        let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
+        assert!(matches!(r, Err(GitError::BadArgument)), "{args:?}: {r:?}");
+    }
+    assert!(!m.exists());
+    ok(&env, &["--no-optional-locks", "status"]).await;
+}
+
+#[tokio::test]
+async fn commit_without_message_does_not_open_an_editor() {
+    let env = setup().await;
+    let r = env
+        .git
+        .run(
+            &env.cwd,
+            &["commit", "--allow-empty"],
+            Duration::from_secs(20),
+        )
+        .await;
+    match r {
+        Ok(out) => assert_ne!(out.status, 0),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn timeout_kills_the_whole_process_tree() {
+    let env = setup().await;
+    // `git daemon` listens from a child process (on Windows `cmd\git.exe` starts
+    // `mingw64\bin\git.exe`, which starts `git-daemon`).
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let listen = "--listen=127.0.0.1";
+    let port_arg = format!("--port={port}");
+    let base = format!("--base-path={}", fwd(env.cwd.as_path()));
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    // Proves the daemon really was listening during the call (so the final check is not vacuous).
+    let poller = tokio::task::spawn_blocking(move || {
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < end {
+            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    });
+    let started = std::time::Instant::now();
+    let r = env
+        .git
+        .run(
+            &env.cwd,
+            &[
+                "daemon",
+                listen,
+                &port_arg,
+                "--reuseaddr",
+                &base,
+                "--export-all",
+            ],
+            Duration::from_secs(8),
+        )
+        .await;
+    assert!(matches!(r, Err(GitError::Timeout(_))), "{r:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "call did not return promptly"
+    );
+    assert!(poller.await.unwrap(), "git daemon never started listening");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err(),
+        "git daemon is still listening on {port}: process tree was not killed"
+    );
 }
