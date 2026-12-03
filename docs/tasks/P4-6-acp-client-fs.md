@@ -1,6 +1,6 @@
 # P4-6: ACP client file system (`fs/read_text_file`, `fs/write_text_file`) executed by the Rust backend inside the workspace scope
 
-> **繁中摘要**：兩個 PR。**P4-6a**（先做 spike）：用真實的 `claude-agent-acp` 與 `codex-acp` 實測「AgentDock 宣告 `fs` client capability 之後，agent 是否真的改走 `fs/read_text_file`／`fs/write_text_file`」，結果寫進 PR 描述與 adapter 範本註解；再讓 P3-4 的 facade 依 adapter 設定 `client_fs`（預設 `false`）宣告能力，並把 agent 的 fs 請求像 permission 一樣排進佇列、以 `AcpEvent::FsRequested` 交出去（SDK callback 內不做檔案 I/O）。**P4-6b**：orchestrator 的 `ClientFsService` 先拒絕 role `review` 的 session 送來的寫入（`read_only_session`，排在所有檢查之前），再用 P4-1 `WorkspaceScope` 檢查每個路徑，`Allow` 才由 Rust 讀寫（寫入用同目錄暫存檔＋rename），`Ask`／`Deny`、敏感檔讀取、受保護路徑寫入、超過 4 MiB、非 UTF-8 一律拒絕並回 JSON-RPC 錯誤；在 turn 內且通過 facade 參數檢查的請求，每次處理都寫 `session.client_method_handled`（P2-8a）；不留紀錄的四種情況列在 §11。UI 明白揭露涵蓋範圍：「只有 agent 透過 ACP fs 送來的讀寫受 AgentDock 檢查；agent 用自己的 shell 或內建工具讀寫的檔案不經過 AgentDock」。`terminal/*` 留在 V1。模型等級：強模型實作＋強模型審查。
+> **繁中摘要**：兩個 PR。**P4-6a**（先做 spike）：用真實的 `claude-agent-acp` 與 `codex-acp` 實測「AgentDock 宣告 `fs` client capability 之後，agent 是否真的改走 `fs/read_text_file`／`fs/write_text_file`」，結果寫進 PR 描述與 adapter 範本註解；再讓 P3-4 的 facade 依 adapter 設定 `client_fs`（預設 `false`）宣告能力，並把 agent 的 fs 請求像 permission 一樣排進佇列、以 `AcpEvent::FsRequested` 交出去（SDK callback 內不做檔案 I/O）。**P4-6b**：orchestrator 的 `ClientFsService` 先拒絕 role `review` 的 session 送來的寫入（`read_only_session`，排在所有檢查之前），再用 P4-1 `WorkspaceScope` 檢查每個路徑，`Allow` 才由 Rust 讀寫（寫入用同目錄暫存檔＋rename），`Ask`／`Deny`、敏感檔讀取、受保護路徑寫入、超過 4 MiB、非 UTF-8 一律拒絕並回 JSON-RPC 錯誤；在 turn 內且通過 facade 參數檢查的請求，每次處理都寫 `session.client_method_handled`（P2-8a）；不留紀錄的七種情況列在 §11。UI 明白揭露涵蓋範圍：「只有 agent 透過 ACP fs 送來的讀寫受 AgentDock 檢查；agent 用自己的 shell 或內建工具讀寫的檔案不經過 AgentDock」。`terminal/*` 留在 V1。模型等級：強模型實作＋強模型審查。
 
 Issues: #8 | Gate (#51): G7 (host policy) | Model tier: **St**
 
@@ -203,11 +203,14 @@ St: path handling on Windows and the "persist then answer" order decide whether 
 - Treating `Ask` as allowed because "the user is watching".
 - Checking the reviewer rule after the path checks, or only in the reviewer's `PermissionHandler`: `fs/*` never reaches that handler, so the role check in step 2.1 is the only thing that keeps a reviewer from writing through AgentDock.
 - Treating a projector rejection after a turn cancel as a broken store: it is an expected race (step 4); stopping the session's fs handling there breaks the next turn.
-- **Paths that leave no record** (the contract text P2-8a writes into `acp-capabilities.md` lists the same; change both together). Everything else, allowed or refused, gets exactly one `session.client_method_handled`:
-  1. A write whose `content` is over 4 MiB: the facade answers `-32602` itself (P4-6a step 4); AgentDock never sees the request.
-  2. A request whose turn has already ended when it is handled (the re-read before executing, step 2): refused "file operation failed", nothing executed.
-  3. The session leaves its turn between that re-read and the append (expected race, step 4): refused, nothing recorded; a write already renamed in this window stays on disk unrecorded and is logged at `warn` with its workspace-relative path.
-  4. The host crashes (or is killed) after a write's rename and before its append commits: the file is changed and no event says so. Recovery cannot detect it (no record of an intent exists; alpha writes none). Known gap; the agent's own `session.tool_call` events and the worktree diff (P7-1) still show the change.
+- **Paths that leave no record** (the contract text P2-8a writes into `acp-capabilities.md` lists the same seven; change both together). Every other request that reaches `ClientFsService::handle`, allowed or refused, gets exactly one `session.client_method_handled`:
+  1. A write whose `content` is over 4 MiB: the facade answers `-32602` itself (P4-6a step 4); `ClientFsService` never sees the request.
+  2. Requests still queued in the facade when the connection closes: the facade answers each `-32603` "connection closing" (P4-6a step 4); `ClientFsService` never sees them.
+  3. A request whose turn has already ended when it is handled (the re-read before executing, step 2): refused "file operation failed", nothing executed.
+  4. The session leaves its turn between that re-read and the append (expected race, step 4): refused, nothing recorded; a write already renamed in this window stays on disk unrecorded and is logged at `warn` with its workspace-relative path.
+  5. **Store failure** on the append (step 4, second case): refused `IoError`, nothing recorded; a write already renamed stays on disk unrecorded and is logged at `error` with its workspace-relative path.
+  6. Every later fs request of that session after a store failure: answered `IoError` without executing and without recording (step 4).
+  7. The host crashes (or is killed) after a write's rename and before its append commits: the file is changed and no event says so. Recovery cannot detect it (no record of an intent exists; alpha writes none). Known gap; the agent's own `session.tool_call` events and the worktree diff (P7-1) still show the change.
 - With `client_fs` off nothing is advertised and the SDK answers `-32601`: those requests are not "handled" at all and are not recorded either.
 
 ## 12. Reviewer checklist
