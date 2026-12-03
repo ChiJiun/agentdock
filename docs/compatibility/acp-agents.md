@@ -12,14 +12,41 @@ Status: living document (P3-6). A row is filled **only** from a run someone actu
 | claude-agent-acp | standalone release binary | executable | Windows 11 x64 | not run | not run | not run | not run | not run | not run | not run | not run | no Node.js needed (claude-agent-acp README "Standalone executables") |
 | codex-acp | 2.9.0 (npm, checked 2026-11-22) | node_script | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | package `@agentclientprotocol/codex-acp`, not `@zed-industries/codex-acp` |
 | codex-acp | 2.9.0 | node_script | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | |
+| Gemini CLI (`@google/gemini-cli`) | 0.72.0 (npm latest, checked 2026-12-03) | node_script, `args: ["--acp"]` | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | needs Node >= 20; Google login or `GEMINI_API_KEY`; see "Gemini CLI and Grok Build" below |
+| Gemini CLI (`@google/gemini-cli`) | 0.72.0 | node_script, `args: ["--acp"]` | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | |
+| Grok Build (`grok`) | not checked (npm `@xai-official/grok` was 1.0.100 on 2026-12-03; the installer's version was not checked) | executable, `args: ["agent", "stdio"]` | Windows 11 x64 | not run | not run | not run | not run | not run | not run | not run | not run | PowerShell installer; Windows is documented as "PowerShell or WSL"; see below |
+| Grok Build (`grok`) | not checked | executable, `args: ["agent", "stdio"]` | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | |
 
 Cell values: `pass`, `fail (<short reason>)`, `not run`, `n/a`. Put the exact `claude-agent-acp` / `codex-acp` version that `package.json` reports, the Node version and the OS build in the row, and the AgentDock commit the E2E ran at.
+
+## Gemini CLI and Grok Build (P3-8)
+
+Both are reached through **their own official CLI in ACP mode**. AgentDock does not call the Gemini or xAI API, does not run its own agent loop, and never sees a model request: it only speaks ACP over the agent's stdin/stdout. Nothing below has been run by AgentDock; every row above is `not run`.
+
+Facts checked on **2026-12-03** (they change; re-check before relying on them):
+
+| | Gemini CLI | Grok Build |
+| --- | --- | --- |
+| ACP start command | `gemini --acp` (`--debug` adds logging). Source: https://geminicli.com/docs/cli/acp-mode/ . The page does not mention the older `--experimental-acp`; a Gemini CLI too old for `--acp` would need that flag in `args` by hand (not verified). | `grok agent stdio`. Source: https://docs.grok.com/build/cli/headless-scripting (https://docs.x.ai/build/cli/headless-scripting redirects there with HTTP 301). The page also advises `--no-auto-update` for scripts and CI; where that flag goes on the command line is not stated, so the built-in settings do not use it. |
+| Install | `npm install -g @google/gemini-cli` (also `npx`, Homebrew, MacPorts). Source: https://github.com/google-gemini/gemini-cli . npm registry `@google/gemini-cli` 0.72.0: `bin.gemini = bundle/gemini.js`, `engines.node >= 20` (https://registry.npmjs.org/@google/gemini-cli/latest). | macOS/Linux `curl -fsSL https://x.ai/cli/unified/install.sh \| bash`; Windows PowerShell `irm https://x.ai/cli/unified/install.ps1 \| iex`. Source: https://docs.grok.com/build/overview . The page does not name the install directory (a third-party guide says `%USERPROFILE%\.grok\bin`; **not verified**). npm package `@xai-official/grok` 1.0.100 also exists (`bin.grok = bin/grok`, `postinstall`, per-platform optional packages, https://registry.npmjs.org/@xai-official/grok/latest); AgentDock does not discover that install because what `bin/grok` is was not checked. |
+| Windows | npm install works on Windows; the repository README does not mention Windows. The npm `gemini.cmd` shim is not started (CONVENTIONS section 7): the adapter is `node_script` pointing at `...\node_modules\@google\gemini-cli\bundle\gemini.js`. | The docs say "On Windows, use PowerShell or WSL." Prebuilt Windows binaries are installed by that script; an earlier research note in this repo (`docs/research/coding-harness-comparison.md`) records the Windows build as best-effort. The adapter is `executable` pointing at `grok.exe`. A WSL install is a Linux binary and cannot be launched by AgentDock on Windows. |
+| Login | Google sign-in (OAuth, state kept by the CLI) or `GEMINI_API_KEY`; Vertex AI uses `GOOGLE_API_KEY` + `GOOGLE_GENAI_USE_VERTEXAI=true`; an organization Code Assist license uses `GOOGLE_CLOUD_PROJECT`. | `grok login` (browser; `grok login --device-auth` on a remote machine) or `XAI_API_KEY`. |
+| Env names AgentDock suggests (`auth_env_names`) | `GEMINI_API_KEY` only. The Vertex names are the user's explicit choice: a third-party guide says `GOOGLE_API_KEY` takes precedence when set (not verified), which could silently change the login used. | `XAI_API_KEY` |
+
+Account status that affects whether a test can even run: https://github.com/google-gemini/gemini-cli and https://geminicli.com/docs/cli/acp-mode/ both say Gemini CLI was replaced by Antigravity CLI (`agy`) for free individual and Google AI Pro/Ultra accounts on 2026-06-18, and that Gemini CLI is meant for organizations with Code Assist Standard/Enterprise (legacy paid API and Vertex keys are still mentioned). A personal free Google login may therefore no longer work. Whether `agy` speaks ACP was **not checked** and it is not supported here.
+
+Open risks (all unverified until the owner runs the E2E):
+
+- The P3-4 facade does not call ACP `authenticate`. The Grok example client does call it (`xai.api_key` or `cached_token`), so Grok may refuse `session/new` until it is authenticated; the E2E failure message says so. Fixing that is a P3-4 change, not part of P3-8.
+- Both agents have vendor extensions and their own permission modes (Grok reads permission rules from other tools' settings, per the research note above). AgentDock only governs the permission requests an agent sends (ADR-0002 APR-11); `*_permission_forwarded` fails on purpose when the agent writes the file without asking.
+- Neither CLI's quota or subscription state is shown by AgentDock (CONVENTIONS section 6 invariant 7).
+- Adapter ids are `gemini` and `grok`; Grok Build licensing and the Issue #42 support decision still apply.
 
 ## Launch methods
 
 | Method | When | What AgentDock starts | Windows notes |
 | --- | --- | --- | --- |
-| `executable` | A real binary exists (claude-agent-acp standalone release, a Rust build) | `program args...` | Must be the real `.exe`. `.cmd`, `.bat` and `.ps1` are rejected case-insensitively (also `x.cmd.` and `x.cmd:stream`), and so are UNC paths. |
+| `executable` | A real binary exists (claude-agent-acp standalone release, Grok Build `grok.exe`, a Rust build) | `program args...` | Must be the real `.exe`. `.cmd`, `.bat` and `.ps1` are rejected case-insensitively (also `x.cmd.` and `x.cmd:stream`), and so are UNC paths. |
 | `node_script` | npm global install | `node <package>/dist/index.js args...` | `node` is `node.exe` found in an **absolute** `PATH` entry; the script must be a `.js`, `.mjs` or `.cjs` file inside a `node_modules` package. Replaces npm's `.cmd` shim. |
 
 ### Why not the npm `.cmd` shim

@@ -1,4 +1,5 @@
-//! P3-6 real agent E2E: Claude Code and Codex through `AcpConnection`. All tests are
+//! P3-6 / P3-8 real agent E2E: Claude Code, Codex, Gemini CLI and Grok Build through
+//! `AcpConnection`. All tests are
 //! `#[ignore]`: they need logged-in agents and are run by the owner (see
 //! `docs/dev/real-agent-e2e.md`). They never return early when the configuration is missing:
 //! a skipped test looks like a passed one (ADR-0002 X-4), so a missing variable, adapter file
@@ -8,6 +9,11 @@
 //! `SessionRuntime` (P3-5b). Neither exists on `main` yet, so these tests drive the P3-4
 //! facade directly. They therefore do not check the session store (`idle`) or the closing
 //! `outcome: cancelled` transition; move them to the orchestrator once P3-5b lands.
+//!
+//! P3-8 adds the `gemini_` and `grok_` tests. They follow the same rule (and the same
+//! ADR-0002 X-4 reasoning) as the other agents: a missing variable, adapter or login makes the
+//! test **fail with an explanation** instead of returning early, because a silent skip reads as
+//! a pass. Select one agent with a name filter (`-- --ignored gemini_`).
 //!
 //! ```text
 //! AGENTDOCK_REAL_AGENT_E2E=1 AGENTDOCK_E2E_ADAPTERS=/path/to/adapters.json \
@@ -59,6 +65,25 @@ fn config_or_fail(id: &str) -> agentdock_acp::AdapterConfig {
     config
 }
 
+/// Per-agent help for a start-up or `session/new` failure. Names only, never a value.
+fn login_hint(id: &str) -> &'static str {
+    match id {
+        "claude" => "Log in to Claude Code in a terminal first; claude-agent-acp needs Node >= 22.",
+        "codex" => "Log in to Codex first (or export CODEX_API_KEY / OPENAI_API_KEY).",
+        "gemini" => {
+            "Run `gemini` once in a terminal and sign in (or export GEMINI_API_KEY); Gemini CLI \
+             needs Node >= 20. Gemini CLI no longer serves free and Google AI Pro/Ultra \
+             accounts since 2026-06-18, so an API key or an organization license may be needed. \
+             A Gemini CLI older than the `--acp` flag needs `--experimental-acp` in `args`."
+        }
+        "grok" => {
+            "Run `grok login` first (or export XAI_API_KEY). AgentDock does not call ACP \
+             `authenticate` itself; if Grok insists on it, record the failure in the matrix."
+        }
+        _ => "Log in to the agent in a terminal first.",
+    }
+}
+
 /// A fresh git repository in a directory whose name has a space and CJK characters.
 fn temp_repo(tag: &str) -> TempDir {
     let dir = TempDir::new(tag);
@@ -85,17 +110,17 @@ async fn launch(id: &str, tag: &str) -> Live {
     let command = config.to_command(cwd.clone());
     let (conn, info, rx) = AcpConnection::start(&command, AcpTimeouts::default())
         .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "starting `{id}` failed: {e}. If the agent needs a login, log in to it in a \
-                 terminal first; claude-agent-acp also needs Node >= 22."
-            )
-        });
+        .unwrap_or_else(|e| panic!("starting `{id}` failed: {e}. {}", login_hint(id)));
     assert_eq!(info.protocol_version, 1);
-    let session = conn
-        .new_session(&cwd)
-        .await
-        .unwrap_or_else(|e| panic!("session/new on `{id}` failed: {e}"));
+    // The facade does not call ACP `authenticate` (P3-4). An agent that insists on it before
+    // `session/new` fails here; record that in the matrix instead of working around it.
+    let session = conn.new_session(&cwd).await.unwrap_or_else(|e| {
+        panic!(
+            "session/new on `{id}` failed: {e}. {} Advertised auth methods: {}.",
+            login_hint(id),
+            info.auth_methods.len()
+        )
+    });
     Live {
         conn: Arc::new(conn),
         rx,
@@ -326,6 +351,54 @@ async fn claude_shutdown_reaps_tree() {
 #[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
 async fn codex_shutdown_reaps_tree() {
     shutdown_reaps_tree("codex").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn gemini_prompt_roundtrip() {
+    prompt_roundtrip("gemini").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn gemini_cancel_midturn() {
+    cancel_midturn("gemini").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn gemini_permission_forwarded() {
+    permission_forwarded("gemini").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn gemini_shutdown_reaps_tree() {
+    shutdown_reaps_tree("gemini").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn grok_prompt_roundtrip() {
+    prompt_roundtrip("grok").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn grok_cancel_midturn() {
+    cancel_midturn("grok").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn grok_permission_forwarded() {
+    permission_forwarded("grok").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn grok_shutdown_reaps_tree() {
+    shutdown_reaps_tree("grok").await;
 }
 
 /// Not ignored: proves the configuration check fails loudly instead of returning, which is

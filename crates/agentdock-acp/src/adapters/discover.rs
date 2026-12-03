@@ -3,9 +3,14 @@
 //! existence of `node` in absolute `PATH` entries. The user confirms a candidate in the UI and
 //! only then does `save_adapter_file` store it.
 //!
-//! Package names come from `docs/sources.md` (`agentclientprotocol/claude-agent-acp` and
-//! `agentclientprotocol/codex-acp`). `@zed-industries/codex-acp` is a different repository and
-//! is deliberately not looked up.
+//! Package names for Claude and Codex come from `docs/sources.md`
+//! (`agentclientprotocol/claude-agent-acp` and `agentclientprotocol/codex-acp`).
+//! `@zed-industries/codex-acp` is a different repository and is deliberately not looked up.
+//!
+//! P3-8 adds two agents that speak ACP from their own official CLI (AgentDock does not call a
+//! model API itself): Gemini CLI (`@google/gemini-cli`, started as `gemini --acp`, an npm
+//! package so it uses `node_script`) and Grok Build (`grok agent stdio`, a standalone `grok`
+//! binary so it uses `executable`). Sources and check dates: `docs/compatibility/acp-agents.md`.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -19,32 +24,84 @@ use super::{AdapterConfig, Launch};
 /// Largest `package.json` read.
 const MAX_PACKAGE_JSON_BYTES: u64 = 256 * 1024;
 
-const SCOPE: &str = "@agentclientprotocol";
+/// Where an agent comes from and how it is started.
+enum Source {
+    /// An npm package inside a global `node_modules`; started as `node <bin> args...`.
+    Npm {
+        /// Full package name, for example `@google/gemini-cli` (also the directory below the
+        /// root and the `name` that `package.json` must carry).
+        package: &'static str,
+        /// Key of the `bin` entry that names the script.
+        bin: &'static str,
+    },
+    /// A standalone binary found on an absolute `PATH` entry or a vendor install directory.
+    Binary { name: &'static str },
+}
 
 struct Known {
     id: &'static str,
-    package: &'static str,
     label: &'static str,
+    source: Source,
+    /// Arguments that switch the program into ACP mode.
+    args: &'static [&'static str],
     auth_env_names: &'static [&'static str],
-    node_note: &'static str,
+    note: &'static str,
 }
 
-/// codex-acp README `e3a679f` lines 65 and 72-73 (auth variables); claude-agent-acp can also
-/// use Claude Code's own login state, which needs no variable.
+/// Claude and Codex: codex-acp README `e3a679f` lines 65 and 72-73 (auth variables);
+/// claude-agent-acp can also use Claude Code's own login state, which needs no variable.
+///
+/// Gemini CLI (checked 2026-12-03): `https://geminicli.com/docs/cli/acp-mode/` (`gemini --acp`),
+/// `https://github.com/google-gemini/gemini-cli` (API key `GEMINI_API_KEY`; Google login needs
+/// no variable), npm registry `@google/gemini-cli` 0.72.0 (`bin.gemini = bundle/gemini.js`,
+/// `engines.node >= 20`). Only `GEMINI_API_KEY` is suggested; `GOOGLE_API_KEY`,
+/// `GOOGLE_GENAI_USE_VERTEXAI` and `GOOGLE_CLOUD_PROJECT` (Vertex AI / Code Assist) are the
+/// user's explicit choice because `GOOGLE_API_KEY` can change which login the CLI prefers.
+///
+/// Grok Build (checked 2026-12-03): `https://docs.grok.com/build/cli/headless-scripting`
+/// (`grok agent stdio`, `grok login` or `XAI_API_KEY`), `https://docs.grok.com/build/overview`
+/// (Windows: PowerShell installer or WSL).
 const KNOWN: &[Known] = &[
     Known {
         id: "claude",
-        package: "claude-agent-acp",
         label: "Claude Code",
+        source: Source::Npm {
+            package: "@agentclientprotocol/claude-agent-acp",
+            bin: "claude-agent-acp",
+        },
+        args: &[],
         auth_env_names: &["ANTHROPIC_API_KEY"],
-        node_note: "needs Node >= 22 (not checked)",
+        note: "needs Node >= 22 (not checked)",
     },
     Known {
         id: "codex",
-        package: "codex-acp",
         label: "Codex",
+        source: Source::Npm {
+            package: "@agentclientprotocol/codex-acp",
+            bin: "codex-acp",
+        },
+        args: &[],
         auth_env_names: &["CODEX_API_KEY", "OPENAI_API_KEY"],
-        node_note: "Node version not checked",
+        note: "Node version not checked",
+    },
+    Known {
+        id: "gemini",
+        label: "Gemini CLI",
+        source: Source::Npm {
+            package: "@google/gemini-cli",
+            bin: "gemini",
+        },
+        args: &["--acp"],
+        auth_env_names: &["GEMINI_API_KEY"],
+        note: "needs Node >= 20 (not checked)",
+    },
+    Known {
+        id: "grok",
+        label: "Grok Build",
+        source: Source::Binary { name: "grok" },
+        args: &["agent", "stdio"],
+        auth_env_names: &["XAI_API_KEY"],
+        note: "version not checked",
     },
 ];
 
@@ -66,6 +123,11 @@ pub struct DiscoverEnv {
     /// Split from `PATH`. Relative and empty entries are ignored (they resolve against the
     /// current directory, which an agent can influence).
     pub path_dirs: Vec<PathBuf>,
+    /// Vendor install directories searched for standalone agent binaries in addition to
+    /// `path_dirs` (relative entries ignored). Production fills the per-user install directory
+    /// the Grok Build installer is reported to use: `%USERPROFILE%\.grok\bin` on Windows,
+    /// `$HOME/.grok/bin` on Unix. That location is the installer's convention, not a promise.
+    pub agent_bin_dirs: Vec<PathBuf>,
 }
 
 impl DiscoverEnv {
@@ -91,47 +153,42 @@ impl DiscoverEnv {
         let path_dirs = get("PATH")
             .map(|p| std::env::split_paths(&p).collect())
             .unwrap_or_default();
+        let home = if windows { "USERPROFILE" } else { "HOME" };
+        let agent_bin_dirs = var(home)
+            .map(|d| d.join(".grok").join("bin"))
+            .into_iter()
+            .collect();
         Self {
             npm_global_roots: roots,
             path_dirs,
+            agent_bin_dirs,
         }
     }
 }
 
-/// Looks for `<root>/@agentclientprotocol/{claude-agent-acp,codex-acp}/package.json` and for
-/// `node` in absolute `PATH` entries. Reads files only; runs no programs. Returns nothing when
-/// no `node` is found, because a `node_script` adapter needs one. Several installs of the same
-/// package (different roots) become several candidates with ids `claude`, `claude-2`, ...;
-/// the user picks. Candidates that would fail [`AdapterConfig::validate`] are dropped.
+/// Looks for the known agents (npm packages below the npm global roots, standalone binaries on
+/// absolute `PATH` entries and vendor install directories). Reads files only; runs no
+/// programs. An npm agent needs a `node`, so it is skipped when none is found on an absolute
+/// `PATH` entry. Several installs of the same agent become several candidates with ids
+/// `claude`, `claude-2`, ...; the user picks. Candidates that would fail
+/// [`AdapterConfig::validate`] are dropped.
 pub fn discover(env: &DiscoverEnv) -> Vec<Candidate> {
-    let Some(node) = find_node(&env.path_dirs) else {
-        return Vec::new();
-    };
-    let mut seen_scripts: HashSet<PathBuf> = HashSet::new();
+    let node = find_node(&env.path_dirs);
     let mut out = Vec::new();
     for known in KNOWN {
+        let mut seen: HashSet<PathBuf> = HashSet::new();
         let mut found = 0usize;
-        for root in env.npm_global_roots.iter().filter(|r| r.is_absolute()) {
-            let Some((script, version)) = read_package(root, known.package) else {
-                continue;
-            };
-            if !seen_scripts.insert(script.clone()) {
-                continue;
-            }
-            found += 1;
-            let id = if found == 1 {
+        let mut add = |launch: Launch, label: String, source: String| {
+            let id = if found == 0 {
                 known.id.to_string()
             } else {
-                format!("{}-{found}", known.id)
+                format!("{}-{}", known.id, found + 1)
             };
             let suggested = AdapterConfig {
                 id,
-                label: format!("{} ({} {version})", known.label, known.package),
-                launch: Launch::NodeScript {
-                    node: node.clone(),
-                    script,
-                },
-                args: Vec::new(),
+                label,
+                launch,
+                args: known.args.iter().map(|s| (*s).to_string()).collect(),
                 auth_env_names: known
                     .auth_env_names
                     .iter()
@@ -139,22 +196,74 @@ pub fn discover(env: &DiscoverEnv) -> Vec<Candidate> {
                     .collect(),
                 extra_env: Vec::new(),
             };
-            if suggested.validate().is_err() {
-                found -= 1;
-                continue;
+            if suggested.validate().is_ok() {
+                found += 1;
+                out.push(Candidate { suggested, source });
             }
-            out.push(Candidate {
-                suggested,
-                source: format!(
-                    "npm global install under {} (version {version}; first node on PATH: {}; {})",
-                    root.display(),
-                    node.display(),
-                    known.node_note
-                ),
-            });
+        };
+        match &known.source {
+            Source::Npm { package, bin } => {
+                let Some(node) = &node else {
+                    continue;
+                };
+                for root in env.npm_global_roots.iter().filter(|r| r.is_absolute()) {
+                    let Some((script, version)) = read_package(root, package, bin) else {
+                        continue;
+                    };
+                    if !seen.insert(script.clone()) {
+                        continue;
+                    }
+                    add(
+                        Launch::NodeScript {
+                            node: node.clone(),
+                            script,
+                        },
+                        format!("{} ({package} {version})", known.label),
+                        format!(
+                            "npm global install under {} (version {version}; first node on PATH: {}; {})",
+                            root.display(),
+                            node.display(),
+                            known.note
+                        ),
+                    );
+                }
+            }
+            Source::Binary { name } => {
+                let dirs = env.path_dirs.iter().chain(&env.agent_bin_dirs);
+                for dir in dirs.filter(|d| d.is_absolute()) {
+                    let Some(program) = find_binary(dir, name) else {
+                        continue;
+                    };
+                    if !seen.insert(program.clone()) {
+                        continue;
+                    }
+                    add(
+                        Launch::Executable {
+                            program: program.clone(),
+                        },
+                        format!("{} ({name})", known.label),
+                        format!("{name} binary at {} ({})", program.display(), known.note),
+                    );
+                }
+            }
         }
     }
     out
+}
+
+/// `<dir>/<name>` (`<name>.exe` on Windows) when it is a regular file, canonicalized. A `.cmd`
+/// shim is never looked for: [`AdapterConfig::validate`] would reject it anyway.
+fn find_binary(dir: &Path, name: &str) -> Option<PathBuf> {
+    let file = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    };
+    let path = dir.join(file);
+    if !path.is_file() {
+        return None;
+    }
+    dunce::canonicalize(path).ok()
 }
 
 /// First `node` / `node.exe` regular file in an absolute `PATH` entry, canonicalized.
@@ -168,23 +277,27 @@ fn find_node(path_dirs: &[PathBuf]) -> Option<PathBuf> {
         .find_map(|p| dunce::canonicalize(p).ok())
 }
 
-/// Canonical script path and a sanitized version for one package, or `None` when the package
-/// is absent or its `package.json` does not describe the expected package.
-fn read_package(root: &Path, package: &str) -> Option<(PathBuf, String)> {
-    let dir = root.join(SCOPE).join(package);
+/// Canonical script path and a sanitized version for one package (`@scope/name`), or `None`
+/// when the package is absent or its `package.json` does not describe the expected package.
+/// `bin_name` selects the `bin` entry when `bin` is an object.
+fn read_package(root: &Path, package: &str, bin_name: &str) -> Option<(PathBuf, String)> {
+    // `package` is a constant of this module (`@scope/name`), never text from a file.
+    let dir = package
+        .split('/')
+        .fold(root.to_path_buf(), |d, part| d.join(part));
     let manifest = dir.join("package.json");
     let meta = std::fs::metadata(&manifest).ok()?;
     if !meta.is_file() || meta.len() > MAX_PACKAGE_JSON_BYTES {
         return None;
     }
     let json: Value = serde_json::from_slice(&std::fs::read(&manifest).ok()?).ok()?;
-    if json.get("name").and_then(Value::as_str) != Some(&format!("{SCOPE}/{package}")) {
+    if json.get("name").and_then(Value::as_str) != Some(package) {
         return None;
     }
-    // `bin` is either `{ "<package>": "dist/index.js" }` or a plain string.
+    // `bin` is either `{ "<bin name>": "dist/index.js" }` or a plain string.
     let bin = match json.get("bin")? {
         Value::String(s) => s.as_str(),
-        Value::Object(map) => map.get(package)?.as_str()?,
+        Value::Object(map) => map.get(bin_name)?.as_str()?,
         _ => return None,
     };
     let relative = Path::new(bin);
@@ -228,6 +341,8 @@ fn sanitize_version(raw: &str) -> String {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    const SCOPE: &str = "@agentclientprotocol";
 
     /// Temp directory with a space and CJK characters; removed on drop. These tests only
     /// ever look inside it.
@@ -282,6 +397,7 @@ mod tests {
         DiscoverEnv {
             npm_global_roots: roots.iter().map(|r| tmp.0.join(r)).collect(),
             path_dirs: vec![tmp.0.join("bin")],
+            agent_bin_dirs: vec![],
         }
     }
 
@@ -372,6 +488,7 @@ mod tests {
         let env = DiscoverEnv {
             npm_global_roots: vec![tmp.0.join("g/node_modules")],
             path_dirs: vec![tmp.0.join("empty")],
+            agent_bin_dirs: vec![],
         };
         assert!(discover(&env).is_empty());
     }
@@ -410,6 +527,7 @@ mod tests {
             ]
         );
         assert_eq!(env.path_dirs.len(), if cfg!(windows) { 1 } else { 2 });
+        assert_eq!(env.agent_bin_dirs, [PathBuf::from("/home/u v/.grok/bin")]);
     }
 
     #[test]
@@ -429,6 +547,19 @@ mod tests {
             ]
         );
         assert!(env.path_dirs.is_empty());
+        assert!(
+            env.agent_bin_dirs.is_empty(),
+            "no USERPROFILE, no vendor dir"
+        );
+        let env = DiscoverEnv::from_vars(true, |name| {
+            (name == "USERPROFILE").then(|| "C:\\Users\\測試 user".into())
+        });
+        assert_eq!(
+            env.agent_bin_dirs,
+            [PathBuf::from("C:\\Users\\測試 user")
+                .join(".grok")
+                .join("bin")]
+        );
     }
 
     #[test]
@@ -442,6 +573,95 @@ mod tests {
         );
         let mut env = env_for(&tmp, &[]);
         env.npm_global_roots = vec![PathBuf::from("g/node_modules")];
+        assert!(discover(&env).is_empty());
+    }
+
+    fn install_gemini(tmp: &Tmp, root: &str, bin: &str) {
+        tmp.write(
+            &format!("{root}/@google/gemini-cli/package.json"),
+            &format!(
+                r#"{{"name":"@google/gemini-cli","version":"0.72.0","bin":{{"gemini":"{bin}"}}}}"#
+            ),
+        );
+        tmp.write(&format!("{root}/@google/gemini-cli/bundle/gemini.js"), "");
+    }
+
+    #[test]
+    fn gemini_is_a_node_script_with_the_acp_flag() {
+        let tmp = Tmp::new();
+        install_gemini(&tmp, "g/node_modules", "bundle/gemini.js");
+        let found = discover(&env_for(&tmp, &["g/node_modules"]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let c = &found[0].suggested;
+        assert_eq!(c.id, "gemini");
+        assert_eq!(c.args, ["--acp"]);
+        assert_eq!(c.auth_env_names, ["GEMINI_API_KEY"]);
+        assert!(c.extra_env.is_empty());
+        assert!(c.label.contains("@google/gemini-cli 0.72.0"));
+        assert!(matches!(c.launch, Launch::NodeScript { .. }));
+        // `args` stay script arguments: the command line is `node <script> --acp`.
+        let command = c.to_command(tmp.0.clone());
+        assert_eq!(command.args.len(), 2);
+        assert_eq!(command.args[1], "--acp");
+    }
+
+    #[test]
+    fn gemini_bin_that_escapes_the_package_is_ignored() {
+        let tmp = Tmp::new();
+        install_gemini(&tmp, "g/node_modules", "../../evil.js");
+        tmp.write("g/node_modules/evil.js", "");
+        assert!(discover(&env_for(&tmp, &["g/node_modules"])).is_empty());
+    }
+
+    fn grok_name() -> &'static str {
+        if cfg!(windows) {
+            "grok.exe"
+        } else {
+            "grok"
+        }
+    }
+
+    #[test]
+    fn grok_is_an_executable_with_agent_stdio_and_works_without_node() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("vendor/{}", grok_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("empty")],
+            agent_bin_dirs: vec![tmp.0.join("vendor")],
+        };
+        let found = discover(&env);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let c = &found[0].suggested;
+        assert_eq!(c.id, "grok");
+        assert_eq!(c.args, ["agent", "stdio"]);
+        assert_eq!(c.auth_env_names, ["XAI_API_KEY"]);
+        assert!(matches!(c.launch, Launch::Executable { .. }));
+        let command = c.to_command(tmp.0.clone());
+        assert_eq!(command.args, ["agent", "stdio"]);
+    }
+
+    #[test]
+    fn grok_on_path_and_in_the_vendor_dir_is_listed_once_per_file() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("a/{}", grok_name()), "");
+        tmp.write(&format!("b/{}", grok_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("a"), tmp.0.join("a")],
+            agent_bin_dirs: vec![tmp.0.join("b")],
+        };
+        let ids: Vec<_> = discover(&env).into_iter().map(|c| c.suggested.id).collect();
+        assert_eq!(ids, ["grok", "grok-2"]);
+    }
+
+    #[test]
+    fn relative_binary_dirs_are_ignored() {
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![PathBuf::from("."), PathBuf::new()],
+            agent_bin_dirs: vec![PathBuf::from("vendor")],
+        };
         assert!(discover(&env).is_empty());
     }
 }
