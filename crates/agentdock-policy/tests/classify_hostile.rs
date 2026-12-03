@@ -983,7 +983,9 @@ mod classify_hostile {
             Unclassified,
         );
         // `=` inside a word or quoted is text.
-        both(&["echo a=b", "rg -e=x foo"], ReadOnly);
+        both(&["rg -e=x foo"], ReadOnly);
+        // Round 10: echo words are identifiers (`=` is not in one).
+        both(&["echo a=b"], Unclassified);
         // Round 8: quotes are outside the allowlist.
         both(&["echo '=x'"], Unclassified);
     }
@@ -1337,7 +1339,8 @@ mod classify_hostile {
         expect(&[
             ("ls src/a.rs", ReadOnly, ReadOnly),
             ("cat a_b-c.txt", ReadOnly, ReadOnly),
-            ("echo user@host", ReadOnly, ReadOnly),
+            // Round 10: echo words are identifiers.
+            ("echo user@host", Unclassified, Unclassified),
             ("git log --since=2.weeks", ReadOnly, ReadOnly),
             ("cargo +stable test", Unclassified, Unclassified),
             ("cargo test -p agentdock-policy", Command, Command),
@@ -1345,7 +1348,8 @@ mod classify_hostile {
             ("git log --format=%H", Unclassified, Unclassified),
             ("ls a,b", ReadOnly, Unclassified),
             // `@` starts a PowerShell splat.
-            ("echo @x", ReadOnly, Unclassified),
+            // Round 10 (B4): `@` starts an argument file too.
+            ("echo @x", Unclassified, Unclassified),
             ("git push --force", ForcePush, ForcePush),
             ("git push origin main", GitPush, GitPush),
         ]);
@@ -1806,5 +1810,168 @@ mod classify_hostile {
             ],
             ReadOnly,
         );
+    }
+
+    // ---- round 10 -----------------------------------------------------------------------
+
+    /// Round 10 (B3): `git status -u` / `--untracked-files` / `--ignored` list untracked or
+    /// ignored files, walking directories (junctions included on Windows): not allowed. Other
+    /// git commands that list untracked or ignored files are not `read_only` either.
+    #[test]
+    fn round10_b3_git_untracked_and_ignored_listings_are_unclassified() {
+        both(
+            &[
+                "git status -uall",
+                "git status -u",
+                "git status -unormal",
+                "git status --untracked-files",
+                "git status --untracked-files=all",
+                "git status --ignored",
+                "git status --ignored=matching",
+                "git status -s --ignored",
+                "git ls-files -o",
+                "git ls-files --others",
+                "git ls-files -i --exclude-standard",
+                "git clean -n",
+                "git clean --dry-run",
+            ],
+            Unclassified,
+        );
+        expect(&[
+            ("git status", ReadOnly, ReadOnly),
+            ("git status -s", ReadOnly, ReadOnly),
+        ]);
+    }
+
+    /// Round 10 (B4): any token of a `read_only` or `command` rule that starts with `@` or `~`
+    /// (an argument file, a home directory), or holds `=@` / `=~`, is `unclassified`, option
+    /// values included (`pytest -k @args.txt` expands the file).
+    #[test]
+    fn round10_b4_at_and_tilde_tokens_are_unclassified() {
+        both(
+            &[
+                "pytest -k @args.txt",
+                "pytest -m @x",
+                "pytest @args.txt",
+                "dotnet build -c @x.rsp",
+                "dotnet test --filter @x",
+                "cargo test @x",
+                "cargo build -p @x",
+                "npm run @x",
+                "make @x",
+                "git log --author=@x",
+                "git log --grep @x",
+                "grep -e @x src",
+                "rg @x",
+                "ls @x",
+                "cat @x",
+                "go test -run @x ./...",
+                "echo @x",
+            ],
+            Unclassified,
+        );
+    }
+
+    /// Round 10 (direction): every option value and positional of a `read_only` or `command`
+    /// rule is a path (P4-1), a typed value (an integer, a listed name, or an identifier
+    /// `[A-Za-z0-9_.-]+` that does not start with `-` or `.` and has no `..`), or a search
+    /// pattern (grep, rg, Select-String). A value outside its type is `unclassified`.
+    #[test]
+    fn round10_value_types_are_enforced() {
+        both(
+            &[
+                // Integers.
+                "head -n x src/a.rs",
+                "tail -c 1.5 src/a.rs",
+                "grep -A x pat src",
+                "rg -m x pat",
+                "git log -n x",
+                "git log --max-count=x",
+                "find . -maxdepth x",
+                "find . -mtime x",
+                "cargo build -j x",
+                "pytest --maxfail x",
+                "go test -count x ./...",
+                // Listed names.
+                "git status --porcelain=v9",
+                "git log --date=format:x",
+                "git log --color=sometimes",
+                "ls --sort=owner",
+                "ls --format=custom",
+                "wc --total=sometimes",
+                "grep --binary-files=raw pat src",
+                "rg --sort=size pat",
+                "rg --engine=x pat",
+                "find . -type x",
+                "cargo build --message-format=x",
+                "cargo test -- --format=x",
+                "cargo clippy -- --cap-lints x",
+                "pytest --tb=x",
+                "go test -covermode x ./...",
+                "dotnet build -v x",
+                // Identifiers (no `/`, no leading `.` or `-`, no `..`, no `:`).
+                "ls -I a/b",
+                "ls --hide=.x",
+                "grep --include=a/b pat src",
+                "grep --exclude-dir=a..b pat src",
+                "rg -g a/b pat",
+                "rg -t a/b pat",
+                "find . -name a/b",
+                "find . -path ./src",
+                "git log --author=a/b",
+                "git log --since=a:b",
+                "cargo build -p a/b",
+                "cargo build --features a/b",
+                "cargo test a/b",
+                "cargo test -- a/b",
+                "cargo clippy -- -D clippy::all",
+                "npm run a.b/c",
+                "make a/b",
+                "make .x",
+                "pytest -k a/b",
+                "go test -run a/b ./...",
+                "go test -tags a,b ./...",
+                "dotnet build -c a/b",
+                "dotnet build -f .x",
+                "echo a/b",
+                "timeout 5/x ls",
+                "timeout -s a/b 5 ls",
+                "TZ=America/New_York ls",
+                "LANG=C:x ls",
+                "LC_ALL=../x ls",
+                "RUST_LOG=a/b cargo test",
+                "NO_COLOR= ls",
+                // Options without an audited value type.
+                "rg --colors match:fg:red pat",
+                "rg --type-add x:y pat",
+                "rg --path-separator x pat",
+                "find . -printf x",
+                "find . -context x",
+                "git log --relative=src",
+                "pytest --deselect a.py",
+            ],
+            Unclassified,
+        );
+        // Typed values that fit.
+        expect(&[
+            ("head -n 5 src/a.rs", ReadOnly, ReadOnly),
+            ("git log -n 5", ReadOnly, ReadOnly),
+            ("git log --date=iso --author=alice", ReadOnly, ReadOnly),
+            ("git status --porcelain=v1", ReadOnly, ReadOnly),
+            ("grep -A 3 -e pat src", ReadOnly, ReadOnly),
+            ("rg --sort path -t rust pat", ReadOnly, ReadOnly),
+            ("find . -name a.rs -type f -maxdepth 2", ReadOnly, ReadOnly),
+            ("cargo build -p agentdock-policy -j 4", Command, Command),
+            ("cargo test policy -- --test-threads 1", Command, Command),
+            ("cargo clippy -- -D warnings", Command, Command),
+            ("npm run build", Command, Command),
+            ("pytest -k test_x --maxfail 1 --tb short", Command, Command),
+            ("go test -run TestX -count 1 ./...", Command, Command),
+            ("make all", Command, Command),
+            ("dotnet build -c Release -v q", Command, Command),
+            ("TZ=UTC LANG=C.UTF-8 cargo test", Command, Command),
+            ("timeout 30s cargo test", Command, Command),
+            ("echo ok", ReadOnly, ReadOnly),
+        ]);
     }
 }

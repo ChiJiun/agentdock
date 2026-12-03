@@ -158,6 +158,26 @@
 //! * `kind` read, search and think accept a short list of `rawInput` fields; read and search
 //!   need a checked path or a location; `switch_mode` is `unclassified`.
 //!
+//! **Round 10 principle (typed values).** This supersedes the earlier rounds where they differ:
+//!
+//! * Every option value and positional of a rule that can give `read_only` or `command` is a
+//!   path (checked by P4-1), a typed value (an integer, a listed name, or an identifier
+//!   `[A-Za-z0-9_.-]+` that does not start with `-` or `.` and has no `..`), or a search
+//!   pattern (only the pattern of `grep`, `rg` and `Select-String`); the command string of
+//!   `bash -c` and `powershell -Command` is classified itself. Each option's type is in the
+//!   audit table (`rules::audit::AUDIT`); a value outside its type is `unclassified`.
+//! * Any word of such a command that starts with `@` or `~`, or holds `=@` or `=~` (an
+//!   argument file, a home directory), is `unclassified`.
+//! * Glob and path fields of read and search tools with `{`, `}` or a leading `~` are
+//!   `unclassified`; another glob sends its directory prefix to P4-1, and the prefix may not
+//!   hold `..`, be absolute or name a drive.
+//! * git finds its repository by walking up from the working directory: a `read_only` git
+//!   command is kept only when a workspace root holding the working directory has `.git`
+//!   itself ([`classify_permission`]; [`classify_command`] has no file system and does not
+//!   check).
+//! * `kind` fetch is `command` (the packet's mapping); P4-3 should not auto-approve it (the
+//!   URL is not checked here).
+//!
 //! # Limits (APR-11: defense in depth, not a guarantee)
 //!
 //! Classification is a heuristic over the text an agent shows before it acts. It cannot see
@@ -364,6 +384,9 @@ pub(crate) struct Out {
     /// Round 6 (B5): program names (joined with the working directory) that Windows may find
     /// in that directory before `PATH`.
     pub program_checks: Vec<String>,
+    /// Round 10 (B2): working directories of `read_only` git commands; a workspace root that
+    /// holds the directory must have `.git` itself (git would otherwise search above it).
+    pub git_checks: Vec<String>,
 }
 
 impl Default for Out {
@@ -374,6 +397,7 @@ impl Default for Out {
             paths: Vec::new(),
             dir_checks: Vec::new(),
             program_checks: Vec::new(),
+            git_checks: Vec::new(),
         }
     }
 }
@@ -407,6 +431,12 @@ impl Out {
     /// round 7, in the `PATH` directories inside the workspace (every platform).
     pub(crate) fn program_check(&mut self, ctx: &Ctx, name: &str) {
         self.program_checks.push(join(ctx.prefix.as_deref(), name));
+    }
+
+    /// Round 10 (B2): records the working directory of a `read_only` git command.
+    pub(crate) fn git_check(&mut self, ctx: &Ctx) {
+        self.git_checks
+            .push(ctx.prefix.clone().unwrap_or_else(|| ".".to_owned()));
     }
 
     /// Records a delete target whose class depends on whether it is a directory.
@@ -496,7 +526,9 @@ pub(crate) fn join(prefix: Option<&str>, raw: &str) -> String {
 /// `.cargo/config`, already a `config`), `.npmrc`, `rust-toolchain.toml`, `rust-toolchain`,
 /// and the directories `.claude`, `.vscode` and `.cargo` themselves (a moved directory brings
 /// its files). Round 9: also `.yarnrc.yml`, `.yarnrc`, `NuGet.Config` and `global.json`
-/// (package sources and SDK or toolchain selection). The list is not complete: other files
+/// (package sources and SDK or toolchain selection), and round 10 `Directory.Build.rsp`,
+/// `Directory.Build.props`, `Directory.Build.targets` and `Directory.Packages.props` (MSBuild
+/// reads them for every build below their directory). The list is not complete: other files
 /// that later commands read (for example `Directory.Build.props`, `Makefile`, `package.json`
 /// scripts) are workspace code, which `command` already covers.
 pub(crate) fn is_policy_file(path: &str) -> bool {
@@ -526,6 +558,10 @@ pub(crate) fn is_policy_file(path: &str) -> bool {
                 | ".yarnrc"
                 | "nuget.config"
                 | "global.json"
+                | "directory.build.rsp"
+                | "directory.build.props"
+                | "directory.build.targets"
+                | "directory.packages.props"
                 | "rust-toolchain.toml"
                 | "rust-toolchain"
                 | ".claude"
@@ -607,6 +643,11 @@ pub(crate) fn analyze_text(
                 out.program_checks.push(p);
             }
         }
+        for p in sub.git_checks {
+            if !out.git_checks.contains(&p) {
+                out.git_checks.push(p);
+            }
+        }
     }
     class
 }
@@ -643,7 +684,9 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
     for (n, seg) in segments.iter().enumerate() {
         // Round 6: over the path cap the call is `unclassified` and its paths are dropped
         // (`classify_permission`); stop before the paths (and `cd` prefixes) grow further.
-        if out.paths.len() + out.dir_checks.len() + out.program_checks.len() > MAX_CHECKED_PATHS {
+        if out.paths.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len()
+            > MAX_CHECKED_PATHS
+        {
             out.raise(ctx, PolicyClass::Unclassified, "too many paths");
             return PolicyClass::Unclassified;
         }
@@ -837,6 +880,33 @@ fn check_programs(
     }
 }
 
+/// Round 10 (B2): git finds its repository by walking up from the working directory, past the
+/// workspace when no `.git` stops it. A `read_only` git command is kept only when a workspace
+/// root that holds its working directory has `.git` itself (a directory or a gitfile; a link is
+/// not accepted). P5-1 (`agentdock-integrations` `git.rs`) instead selects the repository itself
+/// and sets `GIT_CEILING_DIRECTORIES`; an agent's git is not started that way, so the classifier
+/// checks the layout. Known limit: a gitfile (a linked worktree or a submodule) points at a git
+/// directory that may lie outside the workspace.
+fn check_git_roots(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPath) {
+    for raw in std::mem::take(&mut out.git_checks) {
+        let ok = match scope.check(&raw, Some(base), PathIntent::Cwd) {
+            ScopeDecision::Allow(dir) => scope.roots().iter().any(|root| {
+                dir.as_path().starts_with(root)
+                    && std::fs::symlink_metadata(root.join(".git"))
+                        .is_ok_and(|m| m.is_dir() || m.is_file())
+            }),
+            _ => false,
+        };
+        if !ok {
+            out.raise(
+                top,
+                PolicyClass::Unclassified,
+                "git: no .git at the workspace root (git would search above the workspace)",
+            );
+        }
+    }
+}
+
 /// Resolves the delete targets of [`Out::dir_checks`] with P4-1 and the file system.
 fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPath) {
     for (raw, nonempty_only) in std::mem::take(&mut out.dir_checks) {
@@ -995,26 +1065,35 @@ const PATH_FIELDS: &[&str] = &[
 /// as a glob too (stricter).
 const GLOB_FIELDS: &[&str] = &["pattern", "glob", "include", "exclude", "ignore"];
 
-/// Round 9 (B6): a glob whose root may lie outside the workspace: absolute, starting at a home
-/// directory (`~`), or with a `..` component, in any `{a,b}` alternative.
-fn glob_may_leave(glob: &str) -> bool {
-    glob.split(['{', '}', ',']).any(|alt| {
-        let alt = alt.trim();
-        alt.starts_with('~')
-            || is_absolute(alt)
-            || alt
-                .split(['/', '\\'])
-                .any(|c| c == ".." || c.starts_with('~'))
-    })
-}
-
 /// `*`, `?` or `[`: a path field that is a glob.
 fn has_glob_chars(p: &str) -> bool {
     p.contains(['*', '?', '['])
 }
 
+/// Round 10 (B1): the directory a glob starts from: the text before the first glob character,
+/// up to its last separator (with no glob character: the whole value when `whole`, otherwise
+/// up to the last separator). `None` (`unclassified`) for `{` or `}`, a leading `~`, a `..`
+/// component, or an absolute or drive prefix: what the glob reads may then lie outside its
+/// root. The prefix itself goes to P4-1.
+fn glob_prefix(glob: &str, whole: bool) -> Option<&str> {
+    if glob.contains(['{', '}']) || glob.starts_with('~') {
+        return None;
+    }
+    let first = glob.find(['*', '?', '[']);
+    let literal = &glob[..first.unwrap_or(glob.len())];
+    if is_absolute(literal) || literal.split(['/', '\\']).any(|c| c == "..") {
+        return None;
+    }
+    if first.is_none() && whole {
+        return Some(glob);
+    }
+    Some(literal.rfind(['/', '\\']).map_or("", |k| &glob[..k]))
+}
+
 /// Round 9 (B6): checks the `rawInput` of a read, search or think tool against its field list.
 /// Path fields are pushed to `checks` (reads, as locations); returns how many there are.
+/// Round 10 (B1): a path field that is a glob is checked through its prefix, and each glob
+/// field sends its prefix (joined to the path field, or the working directory) to P4-1.
 fn read_like_fields(
     kind: &str,
     raw: &serde_json::Map<String, Value>,
@@ -1027,17 +1106,31 @@ fn read_like_fields(
         "search" => SEARCH_FIELDS,
         _ => THINK_FIELDS,
     };
+    let bad_glob = |out: &mut Out| {
+        out.raise(
+            top,
+            PolicyClass::Unclassified,
+            "rawInput glob or path with braces, a leading ~, .., or an absolute or drive prefix",
+        );
+    };
+    // The directory that glob fields are relative to.
+    let root = raw
+        .iter()
+        .filter(|(k, _)| PATH_FIELDS.contains(&k.to_ascii_lowercase().as_str()))
+        .find_map(|(_, v)| v.as_str())
+        .map(str::to_owned);
     let mut named = 0;
     let mut path = |p: &str, out: &mut Out, checks: &mut Vec<(String, PathIntent, bool)>| {
-        if has_glob_chars(p) && glob_may_leave(p) {
-            out.raise(
-                top,
-                PolicyClass::Unclassified,
-                "rawInput glob may leave the workspace",
-            );
-        }
-        checks.push((p.to_owned(), PathIntent::Read, true));
         named += 1;
+        if !has_glob_chars(p) {
+            checks.push((p.to_owned(), PathIntent::Read, true));
+            return;
+        }
+        match glob_prefix(p, true) {
+            Some("") => checks.push((".".to_owned(), PathIntent::Read, true)),
+            Some(prefix) => checks.push((prefix.to_owned(), PathIntent::Read, true)),
+            None => bad_glob(out),
+        }
     };
     for (key, value) in raw {
         let k = key.to_ascii_lowercase();
@@ -1093,12 +1186,14 @@ fn read_like_fields(
                     continue;
                 }
             };
-            if globs.iter().any(|g| glob_may_leave(g)) {
-                out.raise(
-                    top,
-                    PolicyClass::Unclassified,
-                    "rawInput glob may leave the workspace",
-                );
+            for g in globs {
+                match glob_prefix(g, false) {
+                    None => bad_glob(out),
+                    Some("") => {}
+                    Some(prefix) => {
+                        checks.push((join(root.as_deref(), prefix), PathIntent::Read, true))
+                    }
+                }
             }
         } else if matches!(value, Value::Array(_) | Value::Object(_)) {
             malformed(out);
@@ -1624,7 +1719,9 @@ pub fn classify_permission_with_path(
     }
     checks.extend(command_paths.into_iter().map(|(p, i)| (p, i, false)));
     // Round 6: over the cap, nothing is handed to P4-1 or the file system.
-    if checks.len() + out.dir_checks.len() + out.program_checks.len() > MAX_CHECKED_PATHS {
+    if checks.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len()
+        > MAX_CHECKED_PATHS
+    {
         out.raise(&top, PolicyClass::Unclassified, "too many paths");
         return Classification {
             class: out.class,
@@ -1636,7 +1733,8 @@ pub fn classify_permission_with_path(
     // Round 7: a path too long or too deep is not handed to P4-1 or the file system.
     let too_large = checks.iter().any(|(p, _, _)| path_too_large(p))
         || out.dir_checks.iter().any(|(p, _)| path_too_large(p))
-        || out.program_checks.iter().any(|p| path_too_large(p));
+        || out.program_checks.iter().any(|p| path_too_large(p))
+        || out.git_checks.iter().any(|p| path_too_large(p));
     if too_large {
         out.raise(&top, PolicyClass::Unclassified, "path too long or too deep");
         return Classification {
@@ -1648,9 +1746,18 @@ pub fn classify_permission_with_path(
     }
     check_dirs(&mut out, &top, scope, base);
     check_programs(&mut out, &top, scope, base, path_var);
+    check_git_roots(&mut out, &top, scope, base);
 
     let mut paths = Vec::with_capacity(checks.len());
     for (raw, intent, is_location) in checks {
+        // Round 10 (B1, B5): a tool may expand `~` or `{a,b}` in a path it is given.
+        if is_location && (raw.starts_with('~') || raw.contains(['{', '}'])) {
+            out.raise(
+                &top,
+                PolicyClass::Unclassified,
+                "path with a leading ~ or braces",
+            );
+        }
         let decision = scope.check(&raw, Some(base), intent);
         let allowed = match &decision {
             ScopeDecision::Allow(p) => Some(p.as_path().to_owned()),

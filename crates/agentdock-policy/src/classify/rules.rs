@@ -196,6 +196,29 @@ const TIMEOUT: Opts = Opts {
     value: &["-s", "--signal", "-k", "--kill-after"],
     flags: &["--foreground", "--preserve-status", "-v", "--verbose"],
 };
+/// Round 10: the option values (`-s`, `--signal`, `-k`, `--kill-after`, separate or attached)
+/// and the duration of `timeout` are identifiers.
+fn timeout_typed(opts: &[String], duration: Option<&String>) -> bool {
+    let mut k = 0;
+    while let Some(a) = opts.get(k) {
+        k += 1;
+        let value = if TIMEOUT.value.contains(&a.as_str()) {
+            k += 1;
+            opts.get(k - 1).map(String::as_str)
+        } else if let Some((_, v)) = a.split_once('=') {
+            Some(v)
+        } else if a.starts_with("-s") || a.starts_with("-k") {
+            Some(&a[2..])
+        } else {
+            None
+        };
+        if value.is_some_and(|v| !is_ident(v)) {
+            return false;
+        }
+    }
+    duration.is_some_and(|d| is_ident(d))
+}
+
 /// The command after `-c` / `-S` style options, joined with the arguments after it.
 fn text_after(attached: Option<&str>, rest: &[String]) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
@@ -242,25 +265,30 @@ fn is_assignment(word: &str) -> bool {
 /// * `NODE_ENV`: a mode string read by JavaScript code (it loads nothing by itself).
 /// * `PYTHONUNBUFFERED`, `PYTHONDONTWRITEBYTECODE`: output buffering, no `.pyc` files.
 /// * `TZ`, `LANG`, `LC_ALL`: time zone and locale.
-const ALLOWED_ENV: &[&str] = &[
-    "RUST_LOG",
-    "RUST_BACKTRACE",
-    "RUST_LIB_BACKTRACE",
-    "CARGO_TERM_COLOR",
-    "FORCE_COLOR",
-    "NO_COLOR",
-    "CI",
-    "NODE_ENV",
-    "PYTHONUNBUFFERED",
-    "PYTHONDONTWRITEBYTECODE",
-    "TZ",
-    "LANG",
-    "LC_ALL",
+///
+/// Round 10: each value has a type; `TZ`, `LANG` and `LC_ALL` are identifiers (no `/`, `\` or
+/// `:`, which would name a zone or locale file).
+const ALLOWED_ENV: &[(&str, Val)] = &[
+    ("RUST_LOG", Val::Ident),
+    ("RUST_BACKTRACE", Val::Enum(&["0", "1", "full"])),
+    ("RUST_LIB_BACKTRACE", Val::Enum(&["0", "1", "full"])),
+    ("CARGO_TERM_COLOR", Val::Enum(COLOR_WHEN)),
+    ("FORCE_COLOR", Val::Ident),
+    ("NO_COLOR", Val::Ident),
+    ("CI", Val::Ident),
+    ("NODE_ENV", Val::Ident),
+    ("PYTHONUNBUFFERED", Val::Ident),
+    ("PYTHONDONTWRITEBYTECODE", Val::Ident),
+    ("TZ", Val::Ident),
+    ("LANG", Val::Ident),
+    ("LC_ALL", Val::Ident),
 ];
 
 /// Case-insensitive (Windows environment names are).
 fn allowed_env(name: &str) -> bool {
-    ALLOWED_ENV.iter().any(|a| a.eq_ignore_ascii_case(name))
+    ALLOWED_ENV
+        .iter()
+        .any(|(a, _)| a.eq_ignore_ascii_case(name))
 }
 
 /// The class an environment assignment adds: `None` for an allowed variable, `unclassified`
@@ -269,11 +297,14 @@ fn assignment_rule(word: &str) -> Option<Rule> {
     if !is_assignment(word) {
         return None;
     }
-    let name = word.split('=').next().unwrap_or_default();
-    if allowed_env(name) {
-        None
-    } else {
-        Some((Unclassified, "environment variable not in the allowed list"))
+    let (name, value) = word.split_once('=').unwrap_or_default();
+    match ALLOWED_ENV
+        .iter()
+        .find(|(a, _)| a.eq_ignore_ascii_case(name))
+    {
+        Some((_, ty)) if ty.accepts(value) => None,
+        Some(_) => Some((Unclassified, "environment variable value outside its type")),
+        None => Some((Unclassified, "environment variable not in the allowed list")),
     }
 }
 
@@ -489,8 +520,10 @@ fn strip_inner(
             "setsid" => skip(&SETSID, "unknown setsid option"),
             "stdbuf" => skip(&STDBUF, "unknown stdbuf option"),
             "timeout" => match skip(&TIMEOUT, "unknown timeout option") {
-                // The duration comes first.
-                Ok(n) => Ok((n + 1).min(argv.len())),
+                // The duration comes first. Round 10: the signal, the kill delay and the
+                // duration are identifiers.
+                Ok(n) if timeout_typed(&argv[i + 1..n], argv.get(n)) => Ok((n + 1).min(argv.len())),
+                Ok(_) => return (Unclassified, "timeout value outside its type"),
                 err => err,
             },
             // Round 8 (N1): the arguments come from standard input at run time.
@@ -720,11 +753,14 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
         WorkspaceEdit => false,
         _ => true,
     };
-    if kept {
-        rule
-    } else {
-        (Unclassified, "not in the exact table of low classes")
+    if !kept {
+        return (Unclassified, "not in the exact table of low classes");
     }
+    // Round 10 (B4): an argument file (`@x`) or a home directory (`~`), option values included.
+    if rule.0 <= Command && argv[1..].iter().any(|a| at_or_tilde(a)) {
+        return (Unclassified, "argument starting with @ or ~");
+    }
+    rule
 }
 
 fn program_rule_inner(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
@@ -1114,6 +1150,71 @@ struct Spec<'s> {
     numeric: bool,
     /// Unambiguous prefixes of long options (git, GNU getopt). gh (pflag) accepts none.
     abbrev: bool,
+    /// Round 10: the type of every option value (canonical name: the letter or the full long
+    /// name). `Some` for the audited specs: [`parse_spec`] refuses a value outside its type or
+    /// an option value without one.
+    types: Option<&'s [(&'s str, Val)]>,
+}
+
+/// Round 10: the type of an option value or a positional of an audited rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Val {
+    /// A path: the rule sends it to P4-1.
+    Path,
+    /// An integer, optionally signed (`find -mtime -3`).
+    Int,
+    /// One of the listed names (ASCII case-insensitive, as PowerShell compares them).
+    Enum(&'static [&'static str]),
+    /// [`is_ident`].
+    Ident,
+    /// A search pattern (`grep`, `rg`, `Select-String` only).
+    Pattern,
+}
+
+impl Val {
+    fn accepts(self, v: &str) -> bool {
+        match self {
+            Val::Path | Val::Pattern => true,
+            Val::Int => is_int(v),
+            Val::Enum(names) => names.iter().any(|n| n.eq_ignore_ascii_case(v)),
+            Val::Ident => is_ident(v),
+        }
+    }
+}
+
+/// Round 10: a value type table: option name and type.
+type ValTypes = [(&'static str, Val)];
+
+/// Round 10: an integer with an optional sign.
+fn is_int(v: &str) -> bool {
+    let digits = v.strip_prefix(['+', '-']).unwrap_or(v);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Round 10: an identifier: `[A-Za-z0-9_.-]+`, not starting with `-` or `.`, without `..`
+/// (never a path outside the working directory, an option, a drive or a URL).
+fn is_ident(v: &str) -> bool {
+    !v.is_empty()
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        && !v.starts_with(['-', '.'])
+        && !v.contains("..")
+}
+
+/// Round 10 (B4): a word that starts with `@` (an argument file) or `~` (a home directory), or
+/// holds `=@` or `=~` (the same as an option value).
+fn at_or_tilde(word: &str) -> bool {
+    word.starts_with(['@', '~']) || word.contains("=@") || word.contains("=~")
+}
+
+/// Round 10: `v` fits the type of option `name` in `types` (`#` is a `-<digits>` option, digits
+/// already).
+fn typed_value(types: &[(&str, Val)], name: &str, v: &str) -> bool {
+    name == "#"
+        || types
+            .iter()
+            .find(|(n, _)| *n == name)
+            .is_some_and(|(_, ty)| ty.accepts(v))
 }
 
 const SPEC: Spec<'static> = Spec {
@@ -1127,6 +1228,7 @@ const SPEC: Spec<'static> = Spec {
     negate: false,
     numeric: false,
     abbrev: true,
+    types: None,
 };
 
 /// Parsed options (canonical name: the letter or the full long name) and positionals.
@@ -1276,6 +1378,16 @@ fn parse_spec<'a>(args: &'a [String], spec: &Spec) -> Option<Parsed<'a>> {
             }
         }
     }
+    // Round 10: every value of an audited spec has its type.
+    if let Some(types) = spec.types {
+        let typed = p.opts.iter().all(|(n, v)| match v {
+            None => true,
+            Some(v) => typed_value(types, n, v),
+        });
+        if !typed {
+            return None;
+        }
+    }
     Some(p)
 }
 
@@ -1284,18 +1396,57 @@ const PS_COMMON: &str = "verbose debug whatif confirm vb db wi cf";
 const PS_COMMON_VAL: &str = "erroraction warningaction informationaction progressaction \
      errorvariable warningvariable informationvariable outvariable outbuffer pipelinevariable \
      ea wa infa proga ev wv iv ov ob pv";
+/// Round 10: `-ErrorAction` and the like take an action name.
+const PS_ACTIONS: &[&str] = &[
+    "break",
+    "continue",
+    "ignore",
+    "inquire",
+    "silentlycontinue",
+    "stop",
+    "suspend",
+];
+/// Round 10: the types of the common parameters' values (variable names are identifiers).
+const PS_COMMON_TYPES: &[(&str, Val)] = &[
+    ("erroraction", Val::Enum(PS_ACTIONS)),
+    ("warningaction", Val::Enum(PS_ACTIONS)),
+    ("informationaction", Val::Enum(PS_ACTIONS)),
+    ("progressaction", Val::Enum(PS_ACTIONS)),
+    ("ea", Val::Enum(PS_ACTIONS)),
+    ("wa", Val::Enum(PS_ACTIONS)),
+    ("infa", Val::Enum(PS_ACTIONS)),
+    ("proga", Val::Enum(PS_ACTIONS)),
+    ("errorvariable", Val::Ident),
+    ("warningvariable", Val::Ident),
+    ("informationvariable", Val::Ident),
+    ("outvariable", Val::Ident),
+    ("pipelinevariable", Val::Ident),
+    ("ev", Val::Ident),
+    ("wv", Val::Ident),
+    ("iv", Val::Ident),
+    ("ov", Val::Ident),
+    ("pv", Val::Ident),
+    ("outbuffer", Val::Int),
+    ("ob", Val::Int),
+];
 
 /// PowerShell parameters of a cmdlet: `-Name`, `-Name:value`, `-Name value`, case-insensitive,
 /// by exact name or unique prefix. `--` ends parameters. An argument with a comma (an array)
 /// is not modelled. `None` when a parameter is not known.
 fn parse_ps<'a>(args: &'a [String], switches: &str, values: &str) -> Option<Parsed<'a>> {
-    parse_ps_with(args, switches, values, true)
+    parse_ps_with(args, switches, values, true, None)
 }
 
 /// Round 9 (audit): [`parse_ps`] by exact name or listed alias only (no unique prefix), for
 /// the audited `read_only` cmdlets.
-fn parse_ps_exact<'a>(args: &'a [String], switches: &str, values: &str) -> Option<Parsed<'a>> {
-    parse_ps_with(args, switches, values, false)
+/// Round 10: every value has its type in `types` (or [`PS_COMMON_TYPES`]).
+fn parse_ps_exact<'a>(
+    args: &'a [String],
+    switches: &str,
+    values: &str,
+    types: &[(&str, Val)],
+) -> Option<Parsed<'a>> {
+    parse_ps_with(args, switches, values, false, Some(types))
 }
 
 fn parse_ps_with<'a>(
@@ -1303,6 +1454,7 @@ fn parse_ps_with<'a>(
     switches: &str,
     values: &str,
     prefixes_allowed: bool,
+    types: Option<&[(&str, Val)]>,
 ) -> Option<Parsed<'a>> {
     let mut p = Parsed {
         opts: Vec::new(),
@@ -1363,6 +1515,11 @@ fn parse_ps_with<'a>(
                 Some(v.as_str())
             }
         };
+        if let (Some(types), Some(v)) = (types, value) {
+            if !typed_value(types, full, v) && !typed_value(PS_COMMON_TYPES, full, v) {
+                return None;
+            }
+        }
         p.opts.push((full.to_owned(), value));
     }
     Some(p)
@@ -1405,6 +1562,7 @@ const GIT_LOG: Spec = Spec {
     negate: true,
     numeric: true,
     abbrev: true,
+    types: None,
 };
 const GIT_SHORTLOG: Spec = Spec {
     short: "nsec",
@@ -1415,13 +1573,15 @@ const GIT_SHORTLOG: Spec = Spec {
     ..SPEC
 };
 /// Round 9 (audit): exact names (no abbreviations); `-v` / `--verbose` (prints a diff, which
-/// runs the diff machinery) are not listed.
+/// runs the diff machinery) are not listed. Round 10 (B3): `-u` / `--untracked-files` and
+/// `--ignored` (list untracked or ignored files, walking directories and, on Windows,
+/// junctions) are not listed either.
 const GIT_STATUS: Spec = Spec {
     short: "sbz",
-    short_opt: "u",
     long: "short branch show-stash long null ahead-behind no-ahead-behind renames no-renames \
            no-column",
-    long_opt: "porcelain untracked-files ignore-submodules ignored column find-renames",
+    long_opt: "porcelain ignore-submodules column find-renames",
+    types: Some(GIT_STATUS_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -1430,7 +1590,7 @@ const GIT_STATUS: Spec = Spec {
 /// and `--submodule` (run programs or git in another repository), `--stdin` (reads a list),
 /// `-O` / `--orderfile` and `--output` (files), `--mailmap` / `--use-mailmap` (a file named by
 /// configuration), `-L` (reads a file's history ranges), `--no-index` (paths outside the
-/// repository).
+/// repository). Round 10: `--relative=<path>` is not listed (`--relative` alone is not either).
 const GIT_READ: Spec = Spec {
     short: "pusRwb",
     short_val: "nSG",
@@ -1443,11 +1603,78 @@ const GIT_READ: Spec = Spec {
            no-ext-diff no-textconv no-renames full-index",
     long_val: "format date since after until before author committer grep max-count skip \
                diff-filter",
-    long_opt: "pretty stat decorate color word-diff unified abbrev relative find-renames",
+    long_opt: "pretty stat decorate color word-diff unified abbrev find-renames",
     numeric: true,
+    types: Some(GIT_READ_TYPES),
     abbrev: false,
     ..SPEC
 };
+/// Round 10: value types of `git status`.
+const GIT_STATUS_TYPES: &[(&str, Val)] = &[
+    ("porcelain", Val::Enum(&["v1", "v2"])),
+    (
+        "ignore-submodules",
+        Val::Enum(&["none", "untracked", "dirty", "all"]),
+    ),
+    (
+        "column",
+        Val::Enum(&[
+            "always", "never", "auto", "column", "row", "plain", "dense", "nodense",
+        ]),
+    ),
+    ("find-renames", Val::Int),
+];
+/// Round 10: `--date` names (`format:` is not one).
+const GIT_DATES: &[&str] = &[
+    "relative",
+    "local",
+    "iso",
+    "iso8601",
+    "iso-strict",
+    "iso8601-strict",
+    "rfc",
+    "rfc2822",
+    "short",
+    "raw",
+    "human",
+    "unix",
+    "default",
+];
+/// Round 10: value types of `git log|show|diff`. `-S` and `-G` search history for a string:
+/// identifiers only (they are not `grep`'s pattern position).
+const GIT_READ_TYPES: &[(&str, Val)] = &[
+    ("n", Val::Int),
+    ("S", Val::Ident),
+    ("G", Val::Ident),
+    ("U", Val::Int),
+    ("M", Val::Int),
+    ("format", Val::Enum(GIT_PRETTY_NAMES)),
+    ("pretty", Val::Enum(GIT_PRETTY_NAMES)),
+    ("date", Val::Enum(GIT_DATES)),
+    ("since", Val::Ident),
+    ("after", Val::Ident),
+    ("until", Val::Ident),
+    ("before", Val::Ident),
+    ("author", Val::Ident),
+    ("committer", Val::Ident),
+    ("grep", Val::Ident),
+    ("max-count", Val::Int),
+    ("skip", Val::Int),
+    ("diff-filter", Val::Ident),
+    ("stat", Val::Int),
+    ("decorate", Val::Enum(&["short", "full", "auto", "no"])),
+    ("color", Val::Enum(COLOR_WHEN)),
+    (
+        "word-diff",
+        Val::Enum(&["color", "plain", "porcelain", "none"]),
+    ),
+    ("unified", Val::Int),
+    ("abbrev", Val::Int),
+    ("find-renames", Val::Int),
+];
+/// Round 10: `--color` of git, grep and cargo.
+const COLOR_WHEN: &[&str] = &["always", "never", "auto"];
+
 const GIT_BLAME: Spec = Spec {
     short: "blptfnsewc",
     short_val: "LS",
@@ -1871,7 +2098,11 @@ fn git_rule_inner(args: &[String], ctx: &mut Ctx, out: &mut Out, audited: &mut b
     let read = matches!(sub.as_str(), "status" | "diff" | "log" | "show")
         && !rest.iter().any(|a| a.starts_with("--no-index"));
     match rule.0 {
-        ReadOnly if read => rule,
+        // Round 10 (B2): kept only when the workspace root is the repository.
+        ReadOnly if read => {
+            out.git_check(ctx);
+            rule
+        }
         ConfigWrite if sub == "config" => rule,
         c if c >= GitPush => rule,
         _ => (Unclassified, "git subcommand not in the exact table"),
@@ -3707,6 +3938,7 @@ const LS: Spec = Spec {
     long_val: "block-size format hide ignore indicator-style quoting-style sort time \
                time-style tabsize width",
     long_opt: "color classify hyperlink",
+    types: Some(LS_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -3714,6 +3946,7 @@ const CAT: Spec = Spec {
     short: "AbeEnstTuv",
     long: "show-all number-nonblank show-ends number squeeze-blank show-tabs show-nonprinting \
            help version",
+    types: Some(&[]),
     abbrev: false,
     ..SPEC
 };
@@ -3723,6 +3956,7 @@ const HEAD: Spec = Spec {
     long: "quiet silent verbose zero-terminated help version",
     long_val: "bytes lines",
     numeric: true,
+    types: Some(HEAD_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -3735,6 +3969,7 @@ const TAIL: Spec = Spec {
     long: "quiet silent verbose zero-terminated help version",
     long_val: "bytes lines",
     numeric: true,
+    types: Some(HEAD_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -3743,6 +3978,7 @@ const WC: Spec = Spec {
     short: "cmlLw",
     long: "bytes chars lines words max-line-length help version",
     long_opt: "total",
+    types: Some(WC_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -3812,6 +4048,7 @@ const GREP: Spec = Spec {
                directories include exclude exclude-from exclude-dir",
     long_opt: "color colour",
     numeric: true,
+    types: Some(GREP_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -3830,11 +4067,171 @@ const RG: Spec = Spec {
            passthru max-columns-preview type-list no-config help version",
     long_val: "regexp file glob iglob type type-not max-count after-context before-context \
                context threads max-columns max-depth max-filesize replace sort sortr encoding \
-               color colors type-add type-clear engine context-separator \
-               field-match-separator field-context-separator path-separator ignore-file",
+               color type-clear engine ignore-file",
+    types: Some(RG_TYPES),
     abbrev: false,
     ..SPEC
 };
+/// Round 10: GNU `--color` / `--classify` / `--hyperlink` values.
+const GNU_WHEN: &[&str] = &[
+    "always", "yes", "force", "never", "no", "none", "auto", "tty", "if-tty",
+];
+/// Round 10: value types of `ls`.
+const LS_TYPES: &[(&str, Val)] = &[
+    ("I", Val::Ident),
+    ("T", Val::Int),
+    ("w", Val::Int),
+    ("block-size", Val::Ident),
+    (
+        "format",
+        Val::Enum(&[
+            "across",
+            "commas",
+            "horizontal",
+            "long",
+            "single-column",
+            "verbose",
+            "vertical",
+        ]),
+    ),
+    ("hide", Val::Ident),
+    ("ignore", Val::Ident),
+    (
+        "indicator-style",
+        Val::Enum(&["none", "slash", "file-type", "classify"]),
+    ),
+    (
+        "quoting-style",
+        Val::Enum(&[
+            "literal",
+            "locale",
+            "shell",
+            "shell-always",
+            "shell-escape",
+            "shell-escape-always",
+            "c",
+            "escape",
+        ]),
+    ),
+    (
+        "sort",
+        Val::Enum(&[
+            "none",
+            "size",
+            "time",
+            "version",
+            "extension",
+            "width",
+            "name",
+        ]),
+    ),
+    (
+        "time",
+        Val::Enum(&[
+            "atime",
+            "access",
+            "use",
+            "ctime",
+            "status",
+            "mtime",
+            "modification",
+            "birth",
+            "creation",
+        ]),
+    ),
+    (
+        "time-style",
+        Val::Enum(&["full-iso", "long-iso", "iso", "locale"]),
+    ),
+    ("tabsize", Val::Int),
+    ("width", Val::Int),
+    ("color", Val::Enum(GNU_WHEN)),
+    ("classify", Val::Enum(GNU_WHEN)),
+    ("hyperlink", Val::Enum(GNU_WHEN)),
+];
+/// Round 10: value types of `head` and `tail` (counts only; no unit suffixes).
+const HEAD_TYPES: &[(&str, Val)] = &[
+    ("n", Val::Int),
+    ("c", Val::Int),
+    ("bytes", Val::Int),
+    ("lines", Val::Int),
+];
+/// Round 10: value types of `wc`.
+const WC_TYPES: &[(&str, Val)] = &[("total", Val::Enum(&["auto", "always", "only", "never"]))];
+/// Round 10: value types of `grep`.
+const GREP_TYPES: &[(&str, Val)] = &[
+    ("e", Val::Pattern),
+    ("regexp", Val::Pattern),
+    ("f", Val::Path),
+    ("file", Val::Path),
+    ("exclude-from", Val::Path),
+    ("m", Val::Int),
+    ("max-count", Val::Int),
+    ("A", Val::Int),
+    ("B", Val::Int),
+    ("C", Val::Int),
+    ("after-context", Val::Int),
+    ("before-context", Val::Int),
+    ("context", Val::Int),
+    ("d", Val::Enum(&["read", "skip", "recurse"])),
+    ("directories", Val::Enum(&["read", "skip", "recurse"])),
+    ("label", Val::Ident),
+    (
+        "binary-files",
+        Val::Enum(&["binary", "text", "without-match"]),
+    ),
+    ("include", Val::Ident),
+    ("exclude", Val::Ident),
+    ("exclude-dir", Val::Ident),
+    ("color", Val::Enum(COLOR_WHEN)),
+    ("colour", Val::Enum(COLOR_WHEN)),
+];
+/// Round 10: value types of `rg`. `--colors`, `--type-add` and the separators are not listed
+/// (their values are not identifiers).
+const RG_TYPES: &[(&str, Val)] = &[
+    ("e", Val::Pattern),
+    ("regexp", Val::Pattern),
+    ("f", Val::Path),
+    ("file", Val::Path),
+    ("ignore-file", Val::Path),
+    ("E", Val::Ident),
+    ("encoding", Val::Ident),
+    ("g", Val::Ident),
+    ("glob", Val::Ident),
+    ("iglob", Val::Ident),
+    ("t", Val::Ident),
+    ("T", Val::Ident),
+    ("type", Val::Ident),
+    ("type-not", Val::Ident),
+    ("type-clear", Val::Ident),
+    ("m", Val::Int),
+    ("max-count", Val::Int),
+    ("A", Val::Int),
+    ("B", Val::Int),
+    ("C", Val::Int),
+    ("after-context", Val::Int),
+    ("before-context", Val::Int),
+    ("context", Val::Int),
+    ("j", Val::Int),
+    ("threads", Val::Int),
+    ("M", Val::Int),
+    ("max-columns", Val::Int),
+    ("max-depth", Val::Int),
+    ("max-filesize", Val::Ident),
+    ("r", Val::Ident),
+    ("replace", Val::Ident),
+    (
+        "sort",
+        Val::Enum(&["none", "path", "modified", "accessed", "created"]),
+    ),
+    (
+        "sortr",
+        Val::Enum(&["none", "path", "modified", "accessed", "created"]),
+    ),
+    ("color", Val::Enum(&["never", "auto", "always", "ansi"])),
+    ("engine", Val::Enum(&["default", "pcre2", "auto"])),
+];
+
 /// bash's `type` builtin (it prints how a name would run).
 const TYPE: Spec = Spec {
     short: "afptP",
@@ -3896,7 +4293,9 @@ fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
             }
             read
         }
-        "echo" => read,
+        // Round 10: words are identifiers.
+        "echo" if args.iter().all(|a| is_ident(a)) => read,
+        "echo" => (Unclassified, "echo word outside its type"),
         "pwd" => {
             if args.iter().all(|a| PWD_FLAGS.contains(&a.as_str())) {
                 read
@@ -4028,48 +4427,171 @@ const GCI_VALUES: &str = "path literalpath pspath lp filter include exclude attr
 /// `-Credential` are not audited.
 const GC_SWITCHES: &str = "raw asbytestream force";
 const GC_VALUES: &str = "path literalpath pspath lp totalcount head first tail last \
-                                    readcount delimiter encoding filter include exclude";
+                                    readcount encoding filter include exclude";
 /// Round 9 (audit): `Select-String` parameters (exact names).
 const SLS_SWITCHES: &str =
     "simplematch casesensitive quiet list notmatch allmatches raw noemphasis";
 const SLS_VALUES: &str = "pattern path literalpath pspath lp include exclude context \
-                                     encoding culture inputobject";
+                                     encoding culture";
 /// Round 9 (audit): `Write-Output` (`echo`) and `Get-Location` (`pwd`) parameters.
 const WRITE_OUTPUT_SWITCHES: &str = "noenumerate";
 const WRITE_OUTPUT_VALUES: &str = "inputobject";
 const GET_LOCATION_SWITCHES: &str = "stack";
 const GET_LOCATION_VALUES: &str = "psprovider psdrive stackname";
+/// Round 10: `Get-Content -Delimiter` and `Select-String -InputObject` are not listed (text that
+/// is not an identifier). The value types of the cmdlets:
+const PS_PATHS: [(&str, Val); 4] = [
+    ("path", Val::Path),
+    ("literalpath", Val::Path),
+    ("pspath", Val::Path),
+    ("lp", Val::Path),
+];
+const PS_ENCODINGS: &[&str] = &[
+    "ascii",
+    "ansi",
+    "bigendianunicode",
+    "bigendianutf32",
+    "byte",
+    "default",
+    "oem",
+    "string",
+    "unicode",
+    "unknown",
+    "utf7",
+    "utf8",
+    "utf8bom",
+    "utf8nobom",
+    "utf32",
+];
+const GCI_TYPES: &[(&str, Val)] = &[
+    PS_PATHS[0],
+    PS_PATHS[1],
+    PS_PATHS[2],
+    PS_PATHS[3],
+    ("filter", Val::Ident),
+    ("include", Val::Ident),
+    ("exclude", Val::Ident),
+    (
+        "attributes",
+        Val::Enum(&[
+            "archive",
+            "compressed",
+            "device",
+            "directory",
+            "encrypted",
+            "hidden",
+            "integritystream",
+            "normal",
+            "noscrubdata",
+            "notcontentindexed",
+            "offline",
+            "readonly",
+            "reparsepoint",
+            "sparsefile",
+            "system",
+            "temporary",
+        ]),
+    ),
+];
+const GC_TYPES: &[(&str, Val)] = &[
+    PS_PATHS[0],
+    PS_PATHS[1],
+    PS_PATHS[2],
+    PS_PATHS[3],
+    ("totalcount", Val::Int),
+    ("head", Val::Int),
+    ("first", Val::Int),
+    ("tail", Val::Int),
+    ("last", Val::Int),
+    ("readcount", Val::Int),
+    ("encoding", Val::Enum(PS_ENCODINGS)),
+    ("filter", Val::Ident),
+    ("include", Val::Ident),
+    ("exclude", Val::Ident),
+];
+const SLS_TYPES: &[(&str, Val)] = &[
+    ("pattern", Val::Pattern),
+    PS_PATHS[0],
+    PS_PATHS[1],
+    PS_PATHS[2],
+    PS_PATHS[3],
+    ("include", Val::Ident),
+    ("exclude", Val::Ident),
+    ("context", Val::Int),
+    ("encoding", Val::Enum(PS_ENCODINGS)),
+    ("culture", Val::Ident),
+];
+const WRITE_OUTPUT_TYPES: &[(&str, Val)] = &[("inputobject", Val::Ident)];
+const GET_LOCATION_TYPES: &[(&str, Val)] = &[
+    ("psprovider", Val::Ident),
+    ("psdrive", Val::Ident),
+    ("stackname", Val::Ident),
+];
+const SET_LOCATION_TYPES: &[(&str, Val)] = &PS_PATHS;
 
 /// Read-only cmdlets: parameters from a positive list, path parameters (named or positional)
 /// are read paths. Round 9 (audit): exact parameter names only for the `read_only` cmdlets.
 fn ps_read(cmdlet: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let unknown = (Unclassified, "cmdlet parameter not in the known list");
-    let (switches, values, roles): (&str, &str, &[&'static str]) = match cmdlet {
-        "get-childitem" => (GCI_SWITCHES, GCI_VALUES, &["path", "filter"]),
-        "get-content" => (GC_SWITCHES, GC_VALUES, &["path"]),
-        "select-string" => (SLS_SWITCHES, SLS_VALUES, &["pattern", "path"]),
-        "test-path" => (
-            "isvalid",
-            "path literalpath pspath lp filter include exclude pathtype olderthan newerthan \
-             credential",
-            &["path"],
-        ),
-        "get-item" => (
-            "force",
-            "path literalpath pspath lp filter include exclude stream credential",
-            &["path"],
-        ),
-        "get-location" => (GET_LOCATION_SWITCHES, GET_LOCATION_VALUES, &[]),
-        "write-output" => (WRITE_OUTPUT_SWITCHES, WRITE_OUTPUT_VALUES, &["*"]),
-        _ => return unknown,
+    // `test-path` and `get-item` are not in `READ_TABLE` (never `read_only`); their values
+    // are not typed.
+    let (switches, values, roles, types): (&str, &str, &[&'static str], Option<&ValTypes>) =
+        match cmdlet {
+            "get-childitem" => (
+                GCI_SWITCHES,
+                GCI_VALUES,
+                &["path", "filter"],
+                Some(GCI_TYPES),
+            ),
+            "get-content" => (GC_SWITCHES, GC_VALUES, &["path"], Some(GC_TYPES)),
+            "select-string" => (
+                SLS_SWITCHES,
+                SLS_VALUES,
+                &["pattern", "path"],
+                Some(SLS_TYPES),
+            ),
+            "test-path" => (
+                "isvalid",
+                "path literalpath pspath lp filter include exclude pathtype olderthan newerthan \
+                 credential",
+                &["path"],
+                None,
+            ),
+            "get-item" => (
+                "force",
+                "path literalpath pspath lp filter include exclude stream credential",
+                &["path"],
+                None,
+            ),
+            "get-location" => (
+                GET_LOCATION_SWITCHES,
+                GET_LOCATION_VALUES,
+                &[],
+                Some(GET_LOCATION_TYPES),
+            ),
+            "write-output" => (
+                WRITE_OUTPUT_SWITCHES,
+                WRITE_OUTPUT_VALUES,
+                &["*"],
+                Some(WRITE_OUTPUT_TYPES),
+            ),
+            _ => return unknown,
+        };
+    let parsed = match types {
+        Some(types) => parse_ps_exact(args, switches, values, types),
+        None => parse_ps_with(args, switches, values, false, None),
     };
-    let Some(p) = parse_ps_exact(args, switches, values) else {
+    let Some(p) = parsed else {
         return unknown;
     };
     let Some(bound) = bind_ps(&p, roles) else {
         return unknown;
     };
     for (role, v) in bound {
+        // Round 10: a positional `-Filter` and `Write-Output`'s words are identifiers.
+        if matches!(role, "filter" | "*") && !is_ident(v) {
+            return (Unclassified, "cmdlet value outside its type");
+        }
         if role == "path" {
             // Registry and other providers (`HKCU:\x`) are not files.
             if ps_provider_path(v) {
@@ -4212,7 +4734,12 @@ fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     }
     let target: Option<&str> =
         if ctx.dialect == Dialect::PowerShell || matches!(name, "set-location" | "sl") {
-            let Some(p) = parse_ps_exact(args, SET_LOCATION_SWITCHES, SET_LOCATION_VALUES) else {
+            let Some(p) = parse_ps_exact(
+                args,
+                SET_LOCATION_SWITCHES,
+                SET_LOCATION_VALUES,
+                SET_LOCATION_TYPES,
+            ) else {
                 return unknown;
             };
             let Some(bound) = bind_ps(&p, &["path"]) else {
@@ -4299,41 +4826,60 @@ const FIND_NULLARY: &[&str] = &[
     "--version",
 ];
 /// GNU find primaries with one argument that is not a path (`-fprint` and friends are handled
-/// separately). Round 9: `-xtype` (tests a link's target) and `-files0-from` (B2, a list of
-/// paths) are not listed; `-newerXY` is not either.
-const FIND_UNARY: &[&str] = &[
-    "-amin",
-    "-atime",
-    "-cmin",
-    "-ctime",
-    "-fstype",
-    "-gid",
-    "-group",
-    "-ilname",
-    "-iname",
-    "-inum",
-    "-ipath",
-    "-iregex",
-    "-iwholename",
-    "-links",
-    "-lname",
-    "-mmin",
-    "-mtime",
-    "-name",
-    "-path",
-    "-perm",
-    "-regex",
-    "-size",
-    "-type",
-    "-uid",
-    "-used",
-    "-user",
-    "-wholename",
-    "-context",
-    "-maxdepth",
-    "-mindepth",
-    "-regextype",
-    "-printf",
+/// separately), with the argument's type (round 10). Round 9: `-xtype` (tests a link's target)
+/// and `-files0-from` (B2, a list of paths) are not listed; `-newerXY` is not either. Round 10:
+/// `-printf` (a format) and `-context` (an SELinux context) are not listed.
+const FIND_UNARY: &[(&str, Val)] = &[
+    ("-amin", Val::Int),
+    ("-atime", Val::Int),
+    ("-cmin", Val::Int),
+    ("-ctime", Val::Int),
+    ("-mmin", Val::Int),
+    ("-mtime", Val::Int),
+    ("-used", Val::Int),
+    ("-gid", Val::Int),
+    ("-uid", Val::Int),
+    ("-inum", Val::Int),
+    ("-links", Val::Int),
+    ("-perm", Val::Int),
+    ("-size", Val::Int),
+    ("-maxdepth", Val::Int),
+    ("-mindepth", Val::Int),
+    ("-fstype", Val::Ident),
+    ("-group", Val::Ident),
+    ("-user", Val::Ident),
+    ("-name", Val::Ident),
+    ("-iname", Val::Ident),
+    ("-lname", Val::Ident),
+    ("-ilname", Val::Ident),
+    ("-path", Val::Ident),
+    ("-ipath", Val::Ident),
+    ("-wholename", Val::Ident),
+    ("-iwholename", Val::Ident),
+    ("-regex", Val::Ident),
+    ("-iregex", Val::Ident),
+    (
+        "-type",
+        Val::Enum(&["b", "c", "d", "p", "f", "l", "s", "D"]),
+    ),
+    (
+        "-regextype",
+        Val::Enum(&[
+            "findutils-default",
+            "ed",
+            "emacs",
+            "gnu-awk",
+            "grep",
+            "posix-awk",
+            "awk",
+            "posix-basic",
+            "posix-egrep",
+            "egrep",
+            "posix-extended",
+            "posix-minimal-basic",
+            "sed",
+        ]),
+    ),
 ];
 /// Round 9 (audit): find primaries whose argument is a path find reads (its times or identity):
 /// checked by P4-1.
@@ -4411,7 +4957,13 @@ fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 rule = max(rule, (Command, "find writes a file"));
             }
             s if FIND_NULLARY.contains(&s) => {}
-            s if FIND_UNARY.contains(&s) => k += 1,
+            s if FIND_UNARY.iter().any(|(n, _)| *n == s) => {
+                let ty = FIND_UNARY.iter().find(|(n, _)| *n == s).map(|(_, t)| *t);
+                match (ty, args.get(k)) {
+                    (Some(ty), Some(v)) if ty.accepts(v) => k += 1,
+                    _ => return (Unclassified, "find argument outside its type"),
+                }
+            }
             s if FIND_PATH_UNARY.contains(&s) => {
                 if let Some(file) = args.get(k) {
                     out.path(ctx, file, PathIntent::Read);
@@ -4496,14 +5048,6 @@ fn split_dashdash(args: &[String]) -> (&[String], Option<&[String]>) {
     }
 }
 
-/// A script, target or toolchain name: letters, digits and `:._-`, not starting with `-`.
-fn plain_name(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
-}
-
 /// Round 9 (audit): `--target` (a target description file may be named), `--target-dir`
 /// (writes) and `--timings` (writes a report) are not listed. `--manifest-path` is read
 /// (P4-1).
@@ -4515,14 +5059,73 @@ const CARGO_BUILD: Spec = Spec {
            no-fail-fast doc no-deps",
     long_val: "package jobs features exclude manifest-path profile bin example test bench color \
                message-format",
+    types: Some(CARGO_BUILD_TYPES),
     abbrev: false,
     ..SPEC
 };
+/// Round 10: value types of `cargo build|check|test|clippy`.
+const CARGO_BUILD_TYPES: &[(&str, Val)] = &[
+    ("p", Val::Ident),
+    ("package", Val::Ident),
+    ("j", Val::Int),
+    ("jobs", Val::Int),
+    ("F", Val::Ident),
+    ("features", Val::Ident),
+    ("exclude", Val::Ident),
+    ("manifest-path", Val::Path),
+    ("profile", Val::Ident),
+    ("bin", Val::Ident),
+    ("example", Val::Ident),
+    ("test", Val::Ident),
+    ("bench", Val::Ident),
+    ("color", Val::Enum(COLOR_WHEN)),
+    (
+        "message-format",
+        Val::Enum(&[
+            "human",
+            "short",
+            "json",
+            "json-diagnostic-short",
+            "json-diagnostic-rendered-ansi",
+            "json-render-diagnostics",
+        ]),
+    ),
+];
+const TEST_HARNESS_TYPES: &[(&str, Val)] = &[
+    ("test-threads", Val::Int),
+    ("skip", Val::Ident),
+    ("color", Val::Enum(COLOR_WHEN)),
+    ("format", Val::Enum(&["pretty", "terse", "json", "junit"])),
+];
+/// Lint names are identifiers (`clippy::all` is not one: `:`).
+const CLIPPY_TYPES: &[(&str, Val)] = &[
+    ("D", Val::Ident),
+    ("W", Val::Ident),
+    ("A", Val::Ident),
+    ("F", Val::Ident),
+    ("deny", Val::Ident),
+    ("warn", Val::Ident),
+    ("allow", Val::Ident),
+    ("forbid", Val::Ident),
+    ("cap-lints", Val::Enum(&["allow", "warn", "deny", "forbid"])),
+];
+const CARGO_FMT_TYPES: &[(&str, Val)] = &[
+    ("p", Val::Ident),
+    ("package", Val::Ident),
+    ("manifest-path", Val::Path),
+    (
+        "message-format",
+        Val::Enum(&["short", "json", "human", "checkstyle"]),
+    ),
+];
+const RUSTFMT_TYPES: &[(&str, Val)] = &[("edition", Val::Enum(&["2015", "2018", "2021", "2024"]))];
+
 /// libtest options after `cargo test --` (`--logfile` writes a file: not listed).
 const TEST_HARNESS: Spec = Spec {
     short: "q",
     long: "nocapture show-output ignored include-ignored exact quiet list",
     long_val: "test-threads skip color format",
+    types: Some(TEST_HARNESS_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -4530,6 +5133,7 @@ const TEST_HARNESS: Spec = Spec {
 const CLIPPY_LINTS: Spec = Spec {
     short_val: "DWAF",
     long_val: "deny warn allow forbid cap-lints",
+    types: Some(CLIPPY_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -4538,6 +5142,7 @@ const CARGO_FMT: Spec = Spec {
     short_val: "p",
     long: "all check quiet verbose",
     long_val: "package manifest-path message-format",
+    types: Some(CARGO_FMT_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -4545,6 +5150,7 @@ const CARGO_FMT: Spec = Spec {
 const RUSTFMT: Spec = Spec {
     long: "check",
     long_val: "edition",
+    types: Some(RUSTFMT_TYPES),
     abbrev: false,
     ..SPEC
 };
@@ -4595,12 +5201,15 @@ fn cargo_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
                 return unknown;
             };
             let test = matches!(sub.as_str(), "test" | "t");
-            if p.pos.len() > usize::from(test) {
+            // Round 10: the test name filter is an identifier.
+            if p.pos.len() > usize::from(test) || !p.pos.iter().all(|f| is_ident(f)) {
                 return unknown;
             }
             let after = after.unwrap_or_default();
             let tail = match sub.as_str() {
-                "test" | "t" => parse_spec(after, &TEST_HARNESS).map(|_| ()),
+                "test" | "t" => parse_spec(after, &TEST_HARNESS)
+                    .filter(|q| q.pos.iter().all(|f| is_ident(f)))
+                    .map(|_| ()),
                 "clippy" => parse_spec(after, &CLIPPY_LINTS)
                     .filter(|q| q.pos.is_empty())
                     .map(|_| ()),
@@ -4623,6 +5232,7 @@ const NPM_RUN: Spec = Spec {
     short_val: "w",
     long: "silent if-present workspaces include-workspace-root",
     long_val: "workspace",
+    types: Some(&[("w", Val::Path), ("workspace", Val::Path)]),
     abbrev: false,
     ..SPEC
 };
@@ -4633,11 +5243,13 @@ const PNPM_RUN: Spec = Spec {
     short_val: "C",
     long: "recursive silent if-present parallel",
     long_val: "dir",
+    types: Some(&[("C", Val::Path), ("dir", Val::Path)]),
     abbrev: false,
     ..SPEC
 };
 const YARN_RUN: Spec = Spec {
     long: "silent",
+    types: Some(&[]),
     abbrev: false,
     ..SPEC
 };
@@ -4699,7 +5311,8 @@ fn js_runner_rule(name: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule
             return (Unclassified, "run env prints the environment")
         }
         // bun runs a file when the name has a dot (`bun run x.ts`).
-        (false, [script]) if plain_name(script) && !(name == "bun" && script.contains('.')) => {}
+        // Round 10: the script name is an identifier.
+        (false, [script]) if is_ident(script) && !(name == "bun" && script.contains('.')) => {}
         _ => return unknown,
     }
     for dir in p.values(&["C", "dir"]) {
@@ -4713,17 +5326,35 @@ fn js_runner_rule(name: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule
 }
 
 /// pytest options (`-p` plugins, `-c` / `-o` configuration, `-W` warning filters that import
-/// modules, `--rootdir`, `--basetemp` and report files are not listed).
+/// modules, `--rootdir`, `--basetemp` and report files are not listed). Round 10:
+/// `--deselect` (a node id, not an identifier) is not listed.
 const PYTEST: Spec = Spec {
     short: "qvxsl",
     short_val: "kmnr",
     long: "verbose quiet exitfirst showlocals lf last-failed ff failed-first nf new-first sw \
            stepwise collect-only co strict-markers disable-warnings cache-clear no-header \
            no-summary",
-    long_val: "maxfail tb durations deselect ignore capture",
+    long_val: "maxfail tb durations ignore capture",
+    types: Some(PYTEST_TYPES),
     abbrev: false,
     ..SPEC
 };
+
+/// Round 10: value types of pytest.
+const PYTEST_TYPES: &[(&str, Val)] = &[
+    ("k", Val::Ident),
+    ("m", Val::Ident),
+    ("n", Val::Ident),
+    ("r", Val::Ident),
+    ("maxfail", Val::Int),
+    (
+        "tb",
+        Val::Enum(&["auto", "long", "short", "line", "native", "no"]),
+    ),
+    ("durations", Val::Int),
+    ("ignore", Val::Path),
+    ("capture", Val::Enum(&["fd", "sys", "no", "tee-sys"])),
+];
 
 fn pytest_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let Some(p) = parse_spec(args, &PYTEST) else {
@@ -4734,7 +5365,12 @@ fn pytest_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
         return (Unclassified, "pytest response file");
     }
     for f in p.pos.iter().copied().chain(p.values(&["ignore"])) {
-        let file = f.split("::").next().unwrap_or_default();
+        let mut parts = f.split("::");
+        let file = parts.next().unwrap_or_default();
+        // Round 10: the test id after `::` is identifiers.
+        if !parts.all(is_ident) {
+            return (Unclassified, "pytest test id outside its type");
+        }
         out.path(ctx, file, PathIntent::Read);
     }
     (Command, "pytest")
@@ -4813,20 +5449,21 @@ const GO_TEST_BOOL: &[&str] = &[
 ];
 /// Round 9 (audit): `go test` flags with a value. `-o` and `-coverprofile` (write files) and
 /// `-coverpkg` (package patterns) are not listed; `-mod` takes `readonly` or `vendor` only.
-const GO_TEST_VALUE: &[&str] = &[
-    "run",
-    "skip",
-    "count",
-    "timeout",
-    "bench",
-    "benchtime",
-    "cpu",
-    "parallel",
-    "tags",
-    "p",
-    "mod",
-    "covermode",
-    "shuffle",
+/// Round 10: with the type of each value.
+const GO_TEST_VALUE: &[(&str, Val)] = &[
+    ("run", Val::Ident),
+    ("skip", Val::Ident),
+    ("count", Val::Int),
+    ("timeout", Val::Ident),
+    ("bench", Val::Ident),
+    ("benchtime", Val::Ident),
+    ("cpu", Val::Int),
+    ("parallel", Val::Int),
+    ("tags", Val::Ident),
+    ("p", Val::Int),
+    ("mod", Val::Enum(GO_MOD_VALUES)),
+    ("covermode", Val::Enum(&["set", "count", "atomic"])),
+    ("shuffle", Val::Ident),
 ];
 /// Round 9 (B5): the `-mod` values allowed (`mod` updates `go.mod` and downloads modules).
 const GO_MOD_VALUES: &[&str] = &["readonly", "vendor"];
@@ -4865,7 +5502,7 @@ fn go_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
             if attached.is_some_and(|v| !matches!(v, "true" | "false")) {
                 return unknown;
             }
-        } else if GO_TEST_VALUE.contains(&name) {
+        } else if let Some((_, ty)) = GO_TEST_VALUE.iter().find(|(n, _)| *n == name) {
             let value = match attached {
                 Some(v) => v,
                 None => {
@@ -4876,8 +5513,8 @@ fn go_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
                     }
                 }
             };
-            if name == "mod" && !GO_MOD_VALUES.contains(&value) {
-                return (Unclassified, "go -mod value outside readonly and vendor");
+            if !ty.accepts(value) {
+                return (Unclassified, "go flag value outside its type");
             }
         } else {
             return unknown;
@@ -4902,9 +5539,18 @@ const MAKE: Spec = Spec {
     long: "keep-going dry-run just-print silent quiet always-make ignore-errors question",
     long_val: "directory",
     long_opt: "jobs",
+    types: Some(MAKE_TYPES),
     abbrev: false,
     ..SPEC
 };
+
+/// Round 10: value types of make.
+const MAKE_TYPES: &[(&str, Val)] = &[
+    ("C", Val::Path),
+    ("directory", Val::Path),
+    ("j", Val::Int),
+    ("jobs", Val::Int),
+];
 
 fn make_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let unknown = (
@@ -4914,7 +5560,8 @@ fn make_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let Some(p) = parse_spec(args, &MAKE) else {
         return unknown;
     };
-    if p.dashdash || !p.pos.iter().all(|t| plain_name(t)) {
+    // Round 10: targets are identifiers.
+    if p.dashdash || !p.pos.iter().all(|t| is_ident(t)) {
         return unknown;
     }
     let dirs = p.values(&["C", "directory"]);
@@ -4935,9 +5582,49 @@ const DOTNET: Spec = Spec {
     long: "no-restore no-build nologo no-incremental no-dependencies",
     short_val: "cfv",
     long_val: "configuration framework verbosity filter",
+    types: Some(DOTNET_TYPES),
     abbrev: false,
     ..SPEC
 };
+
+/// Round 10: value types of `dotnet build|test`.
+const DOTNET_TYPES: &[(&str, Val)] = &[
+    ("c", Val::Ident),
+    ("configuration", Val::Ident),
+    ("f", Val::Ident),
+    ("framework", Val::Ident),
+    (
+        "v",
+        Val::Enum(&[
+            "q",
+            "quiet",
+            "m",
+            "minimal",
+            "n",
+            "normal",
+            "d",
+            "detailed",
+            "diag",
+            "diagnostic",
+        ]),
+    ),
+    (
+        "verbosity",
+        Val::Enum(&[
+            "q",
+            "quiet",
+            "m",
+            "minimal",
+            "n",
+            "normal",
+            "d",
+            "detailed",
+            "diag",
+            "diagnostic",
+        ]),
+    ),
+    ("filter", Val::Ident),
+];
 
 fn dotnet_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let unknown = (
@@ -5007,67 +5694,148 @@ mod audit {
         }
     }
 
-    /// Items of a [`Spec`]: `-x`, `-x <v>`, `-x[v]`, `--name`, `--name <v>`, `--name[=v]`,
-    /// `-<n>`.
-    fn spec_items(spec: &Spec) -> Vec<String> {
+    /// A value type as the audit table writes it.
+    fn label(ty: Option<Val>) -> String {
+        match ty {
+            None => "UNTYPED".to_owned(),
+            Some(Val::Path) => "path".to_owned(),
+            Some(Val::Int) => "int".to_owned(),
+            Some(Val::Ident) => "ident".to_owned(),
+            Some(Val::Pattern) => "pattern".to_owned(),
+            Some(Val::Enum(names)) => format!("enum: {}", names.join(", ")),
+        }
+    }
+
+    fn lookup(types: &[(&str, Val)], name: &str) -> Option<Val> {
+        types.iter().find(|(n, _)| *n == name).map(|(_, t)| *t)
+    }
+
+    /// Items of a [`Spec`] with their value types (`-` for none): `-x`, `-x <v>`, `-x[v]`,
+    /// `--name`, `--name <v>`, `--name[=v]`, `-<n>`. Every typed name is an option with a value.
+    fn spec_items(spec: &Spec) -> Vec<(String, String)> {
         assert!(!spec.abbrev && !spec.negate && spec.deny.is_empty());
+        let types = spec.types.expect("an audited spec has value types");
+        let valued: Vec<String> = spec
+            .short_val
+            .chars()
+            .chain(spec.short_opt.chars())
+            .map(String::from)
+            .chain(spec.long_val.split_whitespace().map(str::to_owned))
+            .chain(spec.long_opt.split_whitespace().map(str::to_owned))
+            .collect();
+        for (n, _) in types {
+            assert!(
+                valued.iter().any(|v| v == n),
+                "type for {n}, which takes no value"
+            );
+        }
+        let ty = |n: &str| label(lookup(types, n));
         let mut v = Vec::new();
-        v.extend(spec.short.chars().map(|c| format!("-{c}")));
-        v.extend(spec.short_val.chars().map(|c| format!("-{c} <v>")));
-        v.extend(spec.short_opt.chars().map(|c| format!("-{c}[v]")));
-        v.extend(spec.long.split_whitespace().map(|n| format!("--{n}")));
+        v.extend(
+            spec.short
+                .chars()
+                .map(|c| (format!("-{c}"), "-".to_owned())),
+        );
+        v.extend(
+            spec.short_val
+                .chars()
+                .map(|c| (format!("-{c} <v>"), ty(&c.to_string()))),
+        );
+        v.extend(
+            spec.short_opt
+                .chars()
+                .map(|c| (format!("-{c}[v]"), ty(&c.to_string()))),
+        );
+        v.extend(
+            spec.long
+                .split_whitespace()
+                .map(|n| (format!("--{n}"), "-".to_owned())),
+        );
         v.extend(
             spec.long_val
                 .split_whitespace()
-                .map(|n| format!("--{n} <v>")),
+                .map(|n| (format!("--{n} <v>"), ty(n))),
         );
         v.extend(
             spec.long_opt
                 .split_whitespace()
-                .map(|n| format!("--{n}[=v]")),
+                .map(|n| (format!("--{n}[=v]"), ty(n))),
         );
         if spec.numeric {
-            v.push("-<n>".to_owned());
+            v.push(("-<n>".to_owned(), "int".to_owned()));
         }
         v
     }
 
-    /// Items of PowerShell parameter lists: `-name`, `-name <v>`.
-    fn ps_items(switches: &str, values: &str) -> Vec<String> {
-        let mut v: Vec<String> = switches
+    /// Items of PowerShell parameter lists with their value types: `-name`, `-name <v>`.
+    fn ps_items(switches: &str, values: &str, types: &[(&str, Val)]) -> Vec<(String, String)> {
+        let mut v: Vec<(String, String)> = switches
             .split_whitespace()
-            .map(|n| format!("-{n}"))
+            .map(|n| (format!("-{n}"), "-".to_owned()))
             .collect();
-        v.extend(values.split_whitespace().map(|n| format!("-{n} <v>")));
+        v.extend(values.split_whitespace().map(|n| {
+            let ty = lookup(types, n).or_else(|| lookup(PS_COMMON_TYPES, n));
+            (format!("-{n} <v>"), label(ty))
+        }));
         v
     }
 
-    fn flags(list: &[&str]) -> Vec<String> {
-        list.iter().map(|f| (*f).to_owned()).collect()
+    fn flags(list: &[&str]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|f| ((*f).to_owned(), "-".to_owned()))
+            .collect()
     }
 
-    /// The option sets the rules use, by rule name (positional shapes are not options and are
-    /// not compared).
-    fn surfaces() -> Vec<(&'static str, Vec<String>)> {
-        let mut timeout: Vec<String> = TIMEOUT.value.iter().map(|o| format!("{o} <v>")).collect();
+    fn valued(list: &[(&str, Val)], render: impl Fn(&str) -> String) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(n, t)| (render(n), label(Some(*t))))
+            .collect()
+    }
+
+    /// The option sets the rules use, by rule name, with each option's value type (positional
+    /// shapes are not options and are not compared here; [`value_types_are_enforced`] runs
+    /// them).
+    fn surfaces() -> Vec<(&'static str, Vec<(String, String)>)> {
+        let mut timeout: Vec<(String, String)> = TIMEOUT
+            .value
+            .iter()
+            .map(|o| (format!("{o} <v>"), "ident".to_owned()))
+            .collect();
         timeout.extend(flags(TIMEOUT.flags));
-        let shell_short: Vec<String> = SHELL_SHORT.chars().map(|c| format!("-{c}")).collect();
-        let mut shell = shell_short;
+        let mut shell: Vec<(String, String)> = SHELL_SHORT
+            .chars()
+            .map(|c| (format!("-{c}"), "-".to_owned()))
+            .collect();
         shell.extend(flags(SHELL_LONG));
-        let mut ps: Vec<String> = PS_EXE_SWITCHES.iter().map(|s| format!("-{s}")).collect();
-        ps.extend(PS_EXE_COMMAND.iter().map(|s| format!("-{s} <text>")));
-        ps.extend(PS_EXE_ENCODED.iter().map(|s| format!("-{s} <v>")));
-        let mut go: Vec<String> = GO_TEST_BOOL.iter().map(|f| format!("-{f}")).collect();
-        go.extend(GO_TEST_VALUE.iter().map(|f| format!("-{f} <v>")));
-        let mut find: Vec<String> = flags(FIND_LEADING);
+        let mut ps: Vec<(String, String)> = PS_EXE_SWITCHES
+            .iter()
+            .map(|s| (format!("-{s}"), "-".to_owned()))
+            .collect();
+        ps.extend(
+            PS_EXE_COMMAND
+                .iter()
+                .map(|s| (format!("-{s} <text>"), "command".to_owned())),
+        );
+        ps.extend(
+            PS_EXE_ENCODED
+                .iter()
+                .map(|s| (format!("-{s} <v>"), "command".to_owned())),
+        );
+        let mut go: Vec<(String, String)> = GO_TEST_BOOL
+            .iter()
+            .map(|f| (format!("-{f}"), "-".to_owned()))
+            .collect();
+        go.extend(valued(GO_TEST_VALUE, |n| format!("-{n} <v>")));
+        let mut find = flags(FIND_LEADING);
         find.extend(flags(FIND_NULLARY));
-        find.extend(FIND_UNARY.iter().map(|p| format!("{p} <v>")));
-        find.extend(FIND_PATH_UNARY.iter().map(|p| format!("{p} <v>")));
+        find.extend(valued(FIND_UNARY, |n| format!("{n} <v>")));
+        find.extend(
+            FIND_PATH_UNARY
+                .iter()
+                .map(|p| (format!("{p} <v>"), "path".to_owned())),
+        );
         vec![
-            (
-                "NAME=value",
-                ALLOWED_ENV.iter().map(|n| format!("{n}=<v>")).collect(),
-            ),
+            ("NAME=value", valued(ALLOWED_ENV, |n| format!("{n}=<v>"))),
             ("env", Vec::new()),
             ("time", Vec::new()),
             ("timeout", timeout),
@@ -5091,20 +5859,41 @@ mod audit {
             ("cd|chdir|pushd", flags(CD_POSIX_FLAGS)),
             (
                 "Set-Location",
-                ps_items(SET_LOCATION_SWITCHES, SET_LOCATION_VALUES),
+                ps_items(
+                    SET_LOCATION_SWITCHES,
+                    SET_LOCATION_VALUES,
+                    SET_LOCATION_TYPES,
+                ),
             ),
-            ("Get-ChildItem", ps_items(GCI_SWITCHES, GCI_VALUES)),
-            ("Get-Content", ps_items(GC_SWITCHES, GC_VALUES)),
-            ("Select-String", ps_items(SLS_SWITCHES, SLS_VALUES)),
+            (
+                "Get-ChildItem",
+                ps_items(GCI_SWITCHES, GCI_VALUES, GCI_TYPES),
+            ),
+            ("Get-Content", ps_items(GC_SWITCHES, GC_VALUES, GC_TYPES)),
+            (
+                "Select-String",
+                ps_items(SLS_SWITCHES, SLS_VALUES, SLS_TYPES),
+            ),
             (
                 "Write-Output",
-                ps_items(WRITE_OUTPUT_SWITCHES, WRITE_OUTPUT_VALUES),
+                ps_items(
+                    WRITE_OUTPUT_SWITCHES,
+                    WRITE_OUTPUT_VALUES,
+                    WRITE_OUTPUT_TYPES,
+                ),
             ),
             (
                 "Get-Location",
-                ps_items(GET_LOCATION_SWITCHES, GET_LOCATION_VALUES),
+                ps_items(
+                    GET_LOCATION_SWITCHES,
+                    GET_LOCATION_VALUES,
+                    GET_LOCATION_TYPES,
+                ),
             ),
-            ("PowerShell common", ps_items(PS_COMMON, PS_COMMON_VAL)),
+            (
+                "PowerShell common",
+                ps_items(PS_COMMON, PS_COMMON_VAL, PS_COMMON_TYPES),
+            ),
             ("cargo build|check|test|clippy", spec_items(&CARGO_BUILD)),
             ("cargo test --", spec_items(&TEST_HARNESS)),
             ("cargo clippy --", spec_items(&CLIPPY_LINTS)),
@@ -5121,142 +5910,233 @@ mod audit {
         ]
     }
 
-    /// The audit table: `(rule, effect, items, note)`, items separated by `"; "`. Items that
-    /// start with `<` are positional shapes (documented, not compared). The removed rows
-    /// (`List`, `Links`, `Exec`, `Other`) name notable options and are not complete: every
-    /// option that is not allowed makes the command unclassified.
-    const AUDIT: &[(&str, Fx, &str, &str)] = &[
-        ("NAME=value", Plain, "RUST_LOG=<v>; RUST_BACKTRACE=<v>; RUST_LIB_BACKTRACE=<v>; CARGO_TERM_COLOR=<v>; FORCE_COLOR=<v>; NO_COLOR=<v>; CI=<v>; NODE_ENV=<v>; PYTHONUNBUFFERED=<v>; PYTHONDONTWRITEBYTECODE=<v>; TZ=<v>; LANG=<v>; LC_ALL=<v>", "only these names; any other assignment is unclassified"),
-        ("env", Plain, "<NAME>=<v>", "assignments only, as for NAME=value"),
-        ("env", Other, "-i; -u <v>; -0; -v; --debug; --", "change where the program is found or are not needed"),
-        ("env", Other, "-S <v>; -C <v>", "split a string or change the working directory (unclassified)"),
-        ("time", Other, "-p; -v; -f <v>; -a; -q", "not needed (-o FILE writes)"),
-        ("timeout", Plain, "-s <v>; --signal <v>; -k <v>; --kill-after <v>; --foreground; --preserve-status; -v; --verbose", ""),
-        ("timeout", Plain, "<duration>", ""),
-        ("bash|sh|dash", Plain, "-c; -e; -u; -x; --norc; --noprofile; --posix", "-c takes one word; -e, -u and -x combine (-ec)"),
-        ("bash|sh|dash", Plain, "<command string>", "classified as a command"),
-        ("bash|sh|dash", Exec, "--debugger", "runs the debugger profile"),
-        ("bash|sh|dash", Exec, "-i; -l; --login; --rcfile <v>", "read startup files (unclassified)"),
-        ("bash|sh|dash", Other, "-o <v>; -O <v>; +<letters>; other letters", "change how the string runs"),
-        ("bash|sh|dash", Exec, "zsh; ksh; fish", "read startup files even with -c"),
-        ("powershell|pwsh", Plain, "-noprofile; -nop; -nologo; -nol; -noninteractive; -noni; -command <text>; -c <text>; -encodedcommand <v>; -e <v>; -enc <v>", "-NoProfile is required; -Command takes the rest of the line"),
-        ("powershell|pwsh", Exec, "(without -NoProfile)", "profile scripts outside the workspace run"),
-        ("powershell|pwsh", Other, "-sta; -mta; -executionpolicy <v>", "not needed"),
-        ("powershell|pwsh", Exec, "-file <v>; -commandwithargs <v>; -configurationname <v>; -settingsfile <v>", "run or load files (unclassified)"),
-        ("git (global)", Plain, "--no-pager; -P; --no-optional-locks; --no-advice; --literal-pathspecs; --glob-pathspecs; --noglob-pathspecs; --icase-pathspecs; --no-replace-objects; --no-lazy-fetch", ""),
-        ("git (global)", Exec, "-p; --paginate", "run the pager"),
-        ("git (global)", Other, "--list-cmds=<v>", "reads PATH directories outside the workspace"),
-        ("git (global)", Other, "--namespace <v>", "not needed"),
-        ("git (global)", Exec, "-C <v>; --git-dir <v>; --work-tree <v>; -c <v>; --config-env <v>; --exec-path <v>; --bare", "another repository or configuration, which may run programs (unclassified)"),
-        ("git status", Plain, "-s; -b; -z; -u[v]; --short; --branch; --show-stash; --long; --null; --ahead-behind; --no-ahead-behind; --renames; --no-renames; --no-column; --porcelain[=v]; --untracked-files[=v]; --ignore-submodules[=v]; --ignored[=v]; --column[=v]; --find-renames[=v]", "exact names, no abbreviations"),
-        ("git status", Path, "<pathspec>", ""),
-        ("git status", Exec, "-v; --verbose", "prints a diff (diff drivers and textconv)"),
-        ("git log|show|diff", Plain, "-p; -u; -s; -R; -w; -b; -n <v>; -S <v>; -G <v>; -U[v]; -M[v]; --oneline; --graph; --all; --abbrev-commit; --no-abbrev-commit; --name-only; --name-status; --numstat; --shortstat; --summary; --compact-summary; --patch; --no-patch; --raw; --reverse; --first-parent; --merges; --no-merges; --follow; --date-order; --topo-order; --left-right; --boundary; --parents; --children; --relative-date; --cached; --staged; --quiet; --exit-code; --check; --text; --ignore-all-space; --ignore-space-change; --ignore-blank-lines; --minimal; --patience; --histogram; --no-color; --no-ext-diff; --no-textconv; --no-renames; --full-index; --format <v>; --date <v>; --since <v>; --after <v>; --until <v>; --before <v>; --author <v>; --committer <v>; --grep <v>; --max-count <v>; --skip <v>; --diff-filter <v>; --pretty[=v]; --stat[=v]; --decorate[=v]; --color[=v]; --word-diff[=v]; --unified[=v]; --abbrev[=v]; --relative[=v]; --find-renames[=v]; -<n>", "exact names; --format and --pretty take a built-in name only (GIT_PRETTY_NAMES)"),
-        ("git log|show|diff", Path, "<revision or path>", "a revision cannot be told from a path, so every positional goes to P4-1"),
-        ("git log|show|diff", Exec, "--ext-diff; --textconv; --show-signature; --submodule[=v]; %G placeholders", "run diff programs, gpg or git in another repository"),
-        ("git log|show|diff", List, "--stdin", "reads revisions and paths from standard input"),
-        ("git log|show|diff", Other, "-O <v>; --orderfile <v>; --output <v>; --mailmap; --use-mailmap; -L <v>; --no-index", "files named by an option or configuration, or paths outside the repository"),
-        ("ls", Plain, "-a; -A; -b; -B; -c; -C; -d; -D; -f; -F; -g; -G; -h; -i; -k; -l; -m; -n; -N; -o; -p; -q; -Q; -r; -R; -s; -S; -t; -u; -U; -v; -x; -X; -Z; -1; -I <v>; -T <v>; -w <v>; --all; --almost-all; --author; --escape; --ignore-backups; --directory; --dired; --file-type; --full-time; --group-directories-first; --no-group; --human-readable; --si; --inode; --kibibytes; --literal; --numeric-uid-gid; --hide-control-chars; --show-control-chars; --quote-name; --recursive; --reverse; --size; --context; --zero; --help; --version; --block-size <v>; --format <v>; --hide <v>; --ignore <v>; --indicator-style <v>; --quoting-style <v>; --sort <v>; --time <v>; --time-style <v>; --tabsize <v>; --width <v>; --color[=v]; --classify[=v]; --hyperlink[=v]", ""),
-        ("ls", Path, "<path>", ""),
-        ("ls", Links, "-L; -H; --dereference; --dereference-command-line; --dereference-command-line-symlink-to-dir", ""),
-        ("cat", Plain, "-A; -b; -e; -E; -n; -s; -t; -T; -u; -v; --show-all; --number-nonblank; --show-ends; --number; --squeeze-blank; --show-tabs; --show-nonprinting; --help; --version", ""),
-        ("cat", Path, "<path>", ""),
-        ("head", Plain, "-q; -v; -z; -n <v>; -c <v>; --quiet; --silent; --verbose; --zero-terminated; --help; --version; --bytes <v>; --lines <v>; -<n>", ""),
-        ("head", Path, "<path>", ""),
-        ("tail", Plain, "-q; -v; -z; -n <v>; -c <v>; --quiet; --silent; --verbose; --zero-terminated; --help; --version; --bytes <v>; --lines <v>; -<n>", ""),
-        ("tail", Path, "<path>", ""),
-        ("tail", Other, "-f; -F; --follow[=v]; --retry; -s <v>; --sleep-interval <v>; --pid <v>; --max-unchanged-stats <v>", "reopen a path by name and never end"),
-        ("wc", Plain, "-c; -m; -l; -L; -w; --bytes; --chars; --lines; --words; --max-line-length; --help; --version; --total[=v]", ""),
-        ("wc", Path, "<path>", ""),
-        ("wc", List, "--files0-from <v>", ""),
-        ("grep", Plain, "-E; -F; -G; -P; -i; -y; -w; -x; -z; -s; -v; -V; -c; -L; -l; -H; -h; -n; -o; -b; -q; -r; -a; -I; -U; -T; -Z; -e <v>; -m <v>; -A <v>; -B <v>; -C <v>; -d <v>; --extended-regexp; --fixed-strings; --basic-regexp; --perl-regexp; --ignore-case; --no-ignore-case; --word-regexp; --line-regexp; --null-data; --no-messages; --invert-match; --version; --help; --count; --files-with-matches; --files-without-match; --only-matching; --quiet; --silent; --byte-offset; --with-filename; --no-filename; --line-number; --initial-tab; --null; --text; --recursive; --line-buffered; --binary; --regexp <v>; --max-count <v>; --label <v>; --context <v>; --after-context <v>; --before-context <v>; --binary-files <v>; --directories <v>; --include <v>; --exclude <v>; --exclude-dir <v>; --color[=v]; --colour[=v]; -<n>", "-r follows only links named on the command line (P4-1 resolves them)"),
-        ("grep", Path, "-f <v>; --file <v>; --exclude-from <v>", "the pattern or exclude file is read"),
-        ("grep", Path, "<path>", "after the pattern"),
-        ("grep", Links, "-R; --dereference-recursive", ""),
-        ("grep", Other, "-D <v>; --devices <v>", "read devices"),
-        ("rg", Plain, "-i; -S; -s; -F; -w; -x; -v; -c; -l; -n; -N; -H; -I; -o; -q; -U; -u; -a; -P; -.; -0; -h; -V; -b; -p; -e <v>; -E <v>; -g <v>; -t <v>; -T <v>; -m <v>; -A <v>; -B <v>; -C <v>; -j <v>; -M <v>; -r <v>; --ignore-case; --smart-case; --case-sensitive; --fixed-strings; --word-regexp; --line-regexp; --invert-match; --count; --count-matches; --files; --files-with-matches; --files-without-match; --line-number; --no-line-number; --with-filename; --no-filename; --only-matching; --quiet; --multiline; --multiline-dotall; --hidden; --no-hidden; --no-ignore; --no-ignore-vcs; --no-ignore-dot; --no-ignore-parent; --no-ignore-global; --no-ignore-files; --no-ignore-exclude; --no-follow; --pcre2; --json; --vimgrep; --heading; --no-heading; --column; --no-column; --trim; --stats; --sort-files; --no-messages; --null; --null-data; --text; --unrestricted; --byte-offset; --pretty; --crlf; --passthru; --max-columns-preview; --type-list; --no-config; --help; --version; --regexp <v>; --glob <v>; --iglob <v>; --type <v>; --type-not <v>; --max-count <v>; --after-context <v>; --before-context <v>; --context <v>; --threads <v>; --max-columns <v>; --max-depth <v>; --max-filesize <v>; --replace <v>; --sort <v>; --sortr <v>; --encoding <v>; --color <v>; --colors <v>; --type-add <v>; --type-clear <v>; --engine <v>; --context-separator <v>; --field-match-separator <v>; --field-context-separator <v>; --path-separator <v>", ""),
-        ("rg", Path, "-f <v>; --file <v>; --ignore-file <v>", "the pattern or ignore file is read"),
-        ("rg", Path, "<path>", "after the pattern"),
-        ("rg", Links, "-L; --follow", ""),
-        ("rg", Exec, "--pre <v>; --pre-glob <v>; -z; --search-zip; --hostname-bin <v>", ""),
-        ("find", Plain, "-P; -empty; -false; -nogroup; -nouser; -true; -depth; -d; -ignore_readdir_race; -mount; -noignore_readdir_race; -noleaf; -warn; -nowarn; -xdev; -ls; -print; -print0; -prune; -quit; -not; -a; -and; -o; -or; (; ); !; ,; -help; --help; -version; --version; -amin <v>; -atime <v>; -cmin <v>; -ctime <v>; -fstype <v>; -gid <v>; -group <v>; -ilname <v>; -iname <v>; -inum <v>; -ipath <v>; -iregex <v>; -iwholename <v>; -links <v>; -lname <v>; -mmin <v>; -mtime <v>; -name <v>; -path <v>; -perm <v>; -regex <v>; -size <v>; -type <v>; -uid <v>; -used <v>; -user <v>; -wholename <v>; -context <v>; -maxdepth <v>; -mindepth <v>; -regextype <v>; -printf <v>", ""),
-        ("find", Path, "-anewer <v>; -cnewer <v>; -newer <v>; -samefile <v>", "find reads the file's times or identity"),
-        ("find", Path, "<start point>", ""),
-        ("find", Links, "-H; -L; -follow; -xtype <v>; -readable; -writable; -executable", "follow links or test a link's target"),
-        ("find", List, "-files0-from <v>", ""),
-        ("find", Other, "-D <v>; -O<n>; -newerXY <v>", "not needed"),
-        ("sed", Plain, "-n", ""),
-        ("sed", Plain, "<script>", "Np, N,Mp, N,$p (with -n) or Nq only"),
-        ("sed", Path, "<path>", ""),
-        ("pwd", Plain, "-L; -P", ""),
-        ("echo", Plain, "<word>", "nothing is read"),
-        ("true|false", Plain, "<no arguments>", "any argument is unclassified"),
-        ("cd|chdir|pushd", Plain, "-L; -P", ""),
-        ("cd|chdir|pushd", Path, "<directory>", ""),
-        ("cd|chdir|pushd", Other, "-e; -@", "not needed"),
-        ("Set-Location", Plain, "-passthru", ""),
-        ("Set-Location", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", "the new working directory"),
-        ("Set-Location", Path, "<path>", ""),
-        ("Set-Location", Other, "-stackname <v>", "not needed"),
-        ("Get-ChildItem", Plain, "-force; -name; -directory; -file; -hidden; -readonly; -system; -ad; -af; -ah; -as; -filter <v>; -include <v>; -exclude <v>; -attributes <v>", "exact names (no prefixes); -Recurse and -Depth are not listed"),
-        ("Get-ChildItem", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
-        ("Get-ChildItem", Path, "<path>", ""),
-        ("Get-ChildItem", Links, "-recurse; -depth <v>; -followsymlink", "Windows PowerShell 5.1 has no -FollowSymlink; which version runs is not known"),
-        ("Get-Content", Plain, "-raw; -asbytestream; -force; -totalcount <v>; -head <v>; -first <v>; -tail <v>; -last <v>; -readcount <v>; -delimiter <v>; -encoding <v>; -filter <v>; -include <v>; -exclude <v>", "exact names (no prefixes)"),
-        ("Get-Content", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
-        ("Get-Content", Path, "<path>", ""),
-        ("Get-Content", Other, "-wait; -stream <v>; -credential <v>", "never ends, or not needed"),
-        ("Select-String", Plain, "-simplematch; -casesensitive; -quiet; -list; -notmatch; -allmatches; -raw; -noemphasis; -pattern <v>; -include <v>; -exclude <v>; -context <v>; -encoding <v>; -culture <v>; -inputobject <v>", "exact names (no prefixes)"),
-        ("Select-String", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
-        ("Select-String", Path, "<path>", "after -Pattern or the pattern"),
-        ("Write-Output", Plain, "-noenumerate; -inputobject <v>", ""),
-        ("Write-Output", Plain, "<word>", "nothing is read"),
-        ("Get-Location", Plain, "-stack; -psprovider <v>; -psdrive <v>; -stackname <v>", ""),
-        ("PowerShell common", Plain, "-verbose; -debug; -whatif; -confirm; -vb; -db; -wi; -cf; -erroraction <v>; -warningaction <v>; -informationaction <v>; -progressaction <v>; -errorvariable <v>; -warningvariable <v>; -informationvariable <v>; -outvariable <v>; -outbuffer <v>; -pipelinevariable <v>; -ea <v>; -wa <v>; -infa <v>; -proga <v>; -ev <v>; -wv <v>; -iv <v>; -ov <v>; -ob <v>; -pv <v>", "common parameters of the cmdlets above; *variable set PowerShell variables only"),
-        ("cargo build|check|test|clippy", Plain, "-q; -v; -r; -p <v>; -j <v>; -F <v>; --quiet; --verbose; --release; --workspace; --all; --exclude-all; --all-features; --no-default-features; --all-targets; --lib; --bins; --tests; --examples; --benches; --locked; --frozen; --offline; --keep-going; --no-run; --no-fail-fast; --doc; --no-deps; --package <v>; --jobs <v>; --features <v>; --exclude <v>; --profile <v>; --bin <v>; --example <v>; --test <v>; --bench <v>; --color <v>; --message-format <v>", "builds and runs workspace code and fetches declared dependencies (command)"),
-        ("cargo build|check|test|clippy", Path, "--manifest-path <v>", "the manifest is read"),
-        ("cargo build|check|test|clippy", Plain, "<test name filter>", "cargo test only"),
-        ("cargo build|check|test|clippy", Exec, "+<toolchain>", "rustup may download a toolchain"),
-        ("cargo build|check|test|clippy", Exec, "--config <v>; -Z <v>", "load other configuration or code (unclassified)"),
-        ("cargo build|check|test|clippy", Other, "--target <v>; --target-dir <v>; --timings[=v]", "a target file, or writes"),
-        ("cargo test --", Plain, "-q; --nocapture; --show-output; --ignored; --include-ignored; --exact; --quiet; --list; --test-threads <v>; --skip <v>; --color <v>; --format <v>", ""),
-        ("cargo test --", Other, "--logfile <v>", "writes"),
-        ("cargo clippy --", Plain, "-D <v>; -W <v>; -A <v>; -F <v>; --deny <v>; --warn <v>; --allow <v>; --forbid <v>; --cap-lints <v>", ""),
-        ("cargo fmt", Plain, "-q; -v; -p <v>; --all; --check; --quiet; --verbose; --package <v>; --message-format <v>", ""),
-        ("cargo fmt", Path, "--manifest-path <v>", "the manifest is read (written without --check)"),
-        ("cargo fmt --", Plain, "--check; --edition <v>", ""),
-        ("npm run|test", Plain, "-s; --silent; --if-present; --workspaces; --include-workspace-root", ""),
-        ("npm run|test", Path, "-w <v>; --workspace <v>", "a workspace may be named by its path"),
-        ("npm run|test", Plain, "<script>", "a script of package.json (workspace code)"),
-        ("npm run|test", Other, "run env", "prints the environment (tokens)"),
-        ("pnpm run|test", Plain, "-r; -s; --recursive; --silent; --if-present; --parallel", ""),
-        ("pnpm run|test", Path, "-C <v>; --dir <v>", "the working directory"),
-        ("pnpm run|test", Plain, "<script>", "a script of package.json (workspace code)"),
-        ("pnpm run|test", Other, "-F <v>; --filter <v>", "selectors that may name paths"),
-        ("pnpm run|test", Other, "run env", "not a built-in in pnpm; unclassified like npm and yarn"),
-        ("yarn run|test", Plain, "--silent", ""),
-        ("yarn run|test", Plain, "<script>", "a script of package.json (workspace code)"),
-        ("yarn run|test", Other, "run env", "prints the environment (tokens)"),
-        ("pytest", Plain, "-q; -v; -x; -s; -l; -k <v>; -m <v>; -n <v>; -r <v>; --verbose; --quiet; --exitfirst; --showlocals; --lf; --last-failed; --ff; --failed-first; --nf; --new-first; --sw; --stepwise; --collect-only; --co; --strict-markers; --disable-warnings; --cache-clear; --no-header; --no-summary; --maxfail <v>; --tb <v>; --durations <v>; --deselect <v>; --capture <v>", "--cache-clear clears pytest's cache in the workspace, which pytest writes anyway"),
-        ("pytest", Path, "--ignore <v>", "the ignored path"),
-        ("pytest", Path, "<path>[::<test>]", ""),
-        ("pytest", List, "@<file>", "a file of arguments"),
-        ("pytest", Exec, "-p <v>; -c <v>; -o <v>; -W <v>; --rootdir <v>; --basetemp <v>", "load plugins or configuration, or write (unclassified)"),
-        ("python -m pytest", Plain, "-B; -u", ""),
-        ("python -m pytest", Plain, "<-m pytest>", "the only form; then as pytest"),
-        ("go test", Plain, "-v; -race; -short; -failfast; -x; -n; -a; -trimpath; -cover; -json; -benchmem; -run <v>; -skip <v>; -count <v>; -timeout <v>; -bench <v>; -benchtime <v>; -cpu <v>; -parallel <v>; -tags <v>; -p <v>; -mod <v>; -covermode <v>; -shuffle <v>", "-mod takes readonly or vendor only"),
-        ("go test", Path, "<.>; <./dir>; <./dir/...>", "local packages only"),
-        ("go test", Exec, "<module path>; -mod=mod; -coverpkg <v>; -toolexec <v>; -exec <v>; -vettool <v>", "download or run programs"),
-        ("go test", Other, "-c; -o <v>; -coverprofile <v>; -msan; -asan", "write files or not needed"),
-        ("make", Plain, "-k; -n; -s; -B; -i; -q; -j[v]; --keep-going; --dry-run; --just-print; --silent; --quiet; --always-make; --ignore-errors; --question; --jobs[=v]", ""),
-        ("make", Path, "-C <v>; --directory <v>", "the working directory"),
-        ("make", Plain, "<target>", "targets of the workspace makefile"),
-        ("make", Exec, "-f <v>; -I <v>; --eval <v>; NAME=value", "load other makefiles or code (unclassified)"),
-        ("dotnet build|test", Plain, "-c <v>; -f <v>; -v <v>; --no-restore; --no-build; --nologo; --no-incremental; --no-dependencies; --configuration <v>; --framework <v>; --verbosity <v>; --filter <v>", ""),
-        ("dotnet build|test", Path, "<project>", ""),
-        ("dotnet build|test", List, "@<file>", "an MSBuild response file"),
-        ("dotnet build|test", Exec, "-r <v>; --runtime <v>; -a <v>; --arch <v>; --logger <v>; -p:<v>", "restore packs not declared, load loggers or set properties"),
-        ("dotnet build|test", Other, "-o <v>; --output <v>", "writes"),
+    /// The audit table: `(rule, effect, value type, items, note)`, items separated by `"; "`.
+    /// The value type (round 10) is `-` for an option without a value, `int`, `ident`, `path`,
+    /// `pattern`, `command` (classified itself), `enum: <names>`, or a shape for a positional.
+    /// Items that start with `<` are positional shapes (not options; [`value_types_are_enforced`]
+    /// runs the typed ones). The removed rows (`List`, `Links`, `Exec`, `Other`) name notable
+    /// options and are not complete: every option that is not allowed makes the command
+    /// unclassified.
+    const AUDIT: &[(&str, Fx, &str, &str, &str)] = &[
+        ("NAME=value", Plain, "ident", "RUST_LOG=<v>; FORCE_COLOR=<v>; NO_COLOR=<v>; CI=<v>; NODE_ENV=<v>; PYTHONUNBUFFERED=<v>; PYTHONDONTWRITEBYTECODE=<v>; TZ=<v>; LANG=<v>; LC_ALL=<v>", "only these names; any other assignment is unclassified"),
+        ("NAME=value", Plain, "enum: 0, 1, full", "RUST_BACKTRACE=<v>; RUST_LIB_BACKTRACE=<v>", ""),
+        ("NAME=value", Plain, "enum: always, never, auto", "CARGO_TERM_COLOR=<v>", ""),
+        ("env", Plain, "as NAME=value", "<NAME>=<v>", "assignments only, as for NAME=value"),
+        ("env", Other, "-", "-i; -u <v>; -0; -v; --debug; --", "change where the program is found or are not needed"),
+        ("env", Other, "-", "-S <v>; -C <v>", "split a string or change the working directory (unclassified)"),
+        ("time", Other, "-", "-p; -v; -f <v>; -a; -q", "not needed (-o FILE writes)"),
+        ("timeout", Plain, "ident", "-s <v>; --signal <v>; -k <v>; --kill-after <v>", ""),
+        ("timeout", Plain, "-", "--foreground; --preserve-status; -v; --verbose", ""),
+        ("timeout", Plain, "ident", "<duration>", ""),
+        ("bash|sh|dash", Plain, "-", "-c; -e; -u; -x; --norc; --noprofile; --posix", "-c takes one word; -e, -u and -x combine (-ec)"),
+        ("bash|sh|dash", Plain, "command", "<command string>", "classified as a command"),
+        ("bash|sh|dash", Exec, "-", "--debugger", "runs the debugger profile"),
+        ("bash|sh|dash", Exec, "-", "-i; -l; --login; --rcfile <v>", "read startup files (unclassified)"),
+        ("bash|sh|dash", Other, "-", "-o <v>; -O <v>; +<letters>; other letters", "change how the string runs"),
+        ("bash|sh|dash", Exec, "-", "zsh; ksh; fish", "read startup files even with -c"),
+        ("powershell|pwsh", Plain, "-", "-noprofile; -nop; -nologo; -nol; -noninteractive; -noni", "-NoProfile is required; -Command takes the rest of the line"),
+        ("powershell|pwsh", Plain, "command", "-command <text>; -c <text>; -encodedcommand <v>; -e <v>; -enc <v>", ""),
+        ("powershell|pwsh", Exec, "-", "(without -NoProfile)", "profile scripts outside the workspace run"),
+        ("powershell|pwsh", Other, "-", "-sta; -mta; -executionpolicy <v>", "not needed"),
+        ("powershell|pwsh", Exec, "-", "-file <v>; -commandwithargs <v>; -configurationname <v>; -settingsfile <v>", "run or load files (unclassified)"),
+        ("git (global)", Plain, "-", "--no-pager; -P; --no-optional-locks; --no-advice; --literal-pathspecs; --glob-pathspecs; --noglob-pathspecs; --icase-pathspecs; --no-replace-objects; --no-lazy-fetch", ""),
+        ("git (global)", Exec, "-", "-p; --paginate", "run the pager"),
+        ("git (global)", Other, "-", "--list-cmds=<v>", "reads PATH directories outside the workspace"),
+        ("git (global)", Other, "-", "--namespace <v>", "not needed"),
+        ("git (global)", Exec, "-", "-C <v>; --git-dir <v>; --work-tree <v>; -c <v>; --config-env <v>; --exec-path <v>; --bare", "another repository or configuration, which may run programs (unclassified)"),
+        ("git status", Plain, "-", "-s; -b; -z; --short; --branch; --show-stash; --long; --null; --ahead-behind; --no-ahead-behind; --renames; --no-renames; --no-column", "exact names, no abbreviations"),
+        ("git status", Plain, "enum: v1, v2", "--porcelain[=v]", ""),
+        ("git status", Plain, "enum: none, untracked, dirty, all", "--ignore-submodules[=v]", ""),
+        ("git status", Plain, "enum: always, never, auto, column, row, plain, dense, nodense", "--column[=v]", ""),
+        ("git status", Plain, "int", "--find-renames[=v]", ""),
+        ("git status", Path, "path", "<pathspec>", ""),
+        ("git status", Exec, "-", "-v; --verbose", "prints a diff (diff drivers and textconv)"),
+        ("git status", Links, "-", "-u[v]; --untracked-files[=v]; --ignored[=v]", "round 10 (B3): list untracked or ignored files, walking directories (junctions on Windows)"),
+        ("git log|show|diff", Plain, "-", "-p; -u; -s; -R; -w; -b; --oneline; --graph; --all; --abbrev-commit; --no-abbrev-commit; --name-only; --name-status; --numstat; --shortstat; --summary; --compact-summary; --patch; --no-patch; --raw; --reverse; --first-parent; --merges; --no-merges; --follow; --date-order; --topo-order; --left-right; --boundary; --parents; --children; --relative-date; --cached; --staged; --quiet; --exit-code; --check; --text; --ignore-all-space; --ignore-space-change; --ignore-blank-lines; --minimal; --patience; --histogram; --no-color; --no-ext-diff; --no-textconv; --no-renames; --full-index", "exact names; --format and --pretty take a built-in name only (GIT_PRETTY_NAMES)"),
+        ("git log|show|diff", Plain, "int", "-n <v>; -U[v]; -M[v]; --max-count <v>; --skip <v>; --stat[=v]; --unified[=v]; --abbrev[=v]; --find-renames[=v]; -<n>", ""),
+        ("git log|show|diff", Plain, "ident", "-S <v>; -G <v>; --since <v>; --after <v>; --until <v>; --before <v>; --author <v>; --committer <v>; --grep <v>; --diff-filter <v>", ""),
+        ("git log|show|diff", Plain, "enum: oneline, short, medium, full, fuller, reference, raw", "--format <v>; --pretty[=v]", ""),
+        ("git log|show|diff", Plain, "enum: relative, local, iso, iso8601, iso-strict, iso8601-strict, rfc, rfc2822, short, raw, human, unix, default", "--date <v>", ""),
+        ("git log|show|diff", Plain, "enum: short, full, auto, no", "--decorate[=v]", ""),
+        ("git log|show|diff", Plain, "enum: always, never, auto", "--color[=v]", ""),
+        ("git log|show|diff", Plain, "enum: color, plain, porcelain, none", "--word-diff[=v]", ""),
+        ("git log|show|diff", Path, "path", "<revision or path>", "a revision cannot be told from a path, so every positional goes to P4-1"),
+        ("git log|show|diff", Exec, "-", "--ext-diff; --textconv; --show-signature; --submodule[=v]; %G placeholders", "run diff programs, gpg or git in another repository"),
+        ("git log|show|diff", List, "-", "--stdin", "reads revisions and paths from standard input"),
+        ("git log|show|diff", Other, "-", "-O <v>; --orderfile <v>; --output <v>; --mailmap; --use-mailmap; -L <v>; --no-index", "files named by an option or configuration, or paths outside the repository"),
+        ("git log|show|diff", Other, "-", "--relative[=v]", "round 10: a path value"),
+        ("ls", Plain, "-", "-a; -A; -b; -B; -c; -C; -d; -D; -f; -F; -g; -G; -h; -i; -k; -l; -m; -n; -N; -o; -p; -q; -Q; -r; -R; -s; -S; -t; -u; -U; -v; -x; -X; -Z; -1; --all; --almost-all; --author; --escape; --ignore-backups; --directory; --dired; --file-type; --full-time; --group-directories-first; --no-group; --human-readable; --si; --inode; --kibibytes; --literal; --numeric-uid-gid; --hide-control-chars; --show-control-chars; --quote-name; --recursive; --reverse; --size; --context; --zero; --help; --version", ""),
+        ("ls", Plain, "ident", "-I <v>; --block-size <v>; --hide <v>; --ignore <v>", ""),
+        ("ls", Plain, "int", "-T <v>; -w <v>; --tabsize <v>; --width <v>", ""),
+        ("ls", Plain, "enum: across, commas, horizontal, long, single-column, verbose, vertical", "--format <v>", ""),
+        ("ls", Plain, "enum: none, slash, file-type, classify", "--indicator-style <v>", ""),
+        ("ls", Plain, "enum: literal, locale, shell, shell-always, shell-escape, shell-escape-always, c, escape", "--quoting-style <v>", ""),
+        ("ls", Plain, "enum: none, size, time, version, extension, width, name", "--sort <v>", ""),
+        ("ls", Plain, "enum: atime, access, use, ctime, status, mtime, modification, birth, creation", "--time <v>", ""),
+        ("ls", Plain, "enum: full-iso, long-iso, iso, locale", "--time-style <v>", ""),
+        ("ls", Plain, "enum: always, yes, force, never, no, none, auto, tty, if-tty", "--color[=v]; --classify[=v]; --hyperlink[=v]", ""),
+        ("ls", Path, "path", "<path>", ""),
+        ("ls", Links, "-", "-L; -H; --dereference; --dereference-command-line; --dereference-command-line-symlink-to-dir", ""),
+        ("cat", Plain, "-", "-A; -b; -e; -E; -n; -s; -t; -T; -u; -v; --show-all; --number-nonblank; --show-ends; --number; --squeeze-blank; --show-tabs; --show-nonprinting; --help; --version", ""),
+        ("cat", Path, "path", "<path>", ""),
+        ("head", Plain, "-", "-q; -v; -z; --quiet; --silent; --verbose; --zero-terminated; --help; --version", ""),
+        ("head", Plain, "int", "-n <v>; -c <v>; --bytes <v>; --lines <v>; -<n>", ""),
+        ("head", Path, "path", "<path>", ""),
+        ("tail", Plain, "-", "-q; -v; -z; --quiet; --silent; --verbose; --zero-terminated; --help; --version", ""),
+        ("tail", Plain, "int", "-n <v>; -c <v>; --bytes <v>; --lines <v>; -<n>", ""),
+        ("tail", Path, "path", "<path>", ""),
+        ("tail", Other, "-", "-f; -F; --follow[=v]; --retry; -s <v>; --sleep-interval <v>; --pid <v>; --max-unchanged-stats <v>", "reopen a path by name and never end"),
+        ("wc", Plain, "-", "-c; -m; -l; -L; -w; --bytes; --chars; --lines; --words; --max-line-length; --help; --version", ""),
+        ("wc", Plain, "enum: auto, always, only, never", "--total[=v]", ""),
+        ("wc", Path, "path", "<path>", ""),
+        ("wc", List, "-", "--files0-from <v>", ""),
+        ("grep", Plain, "-", "-E; -F; -G; -P; -i; -y; -w; -x; -z; -s; -v; -V; -c; -L; -l; -H; -h; -n; -o; -b; -q; -r; -a; -I; -U; -T; -Z; --extended-regexp; --fixed-strings; --basic-regexp; --perl-regexp; --ignore-case; --no-ignore-case; --word-regexp; --line-regexp; --null-data; --no-messages; --invert-match; --version; --help; --count; --files-with-matches; --files-without-match; --only-matching; --quiet; --silent; --byte-offset; --with-filename; --no-filename; --line-number; --initial-tab; --null; --text; --recursive; --line-buffered; --binary", "-r follows only links named on the command line (P4-1 resolves them)"),
+        ("grep", Plain, "pattern", "-e <v>; --regexp <v>", ""),
+        ("grep", Plain, "int", "-m <v>; -A <v>; -B <v>; -C <v>; --max-count <v>; --context <v>; --after-context <v>; --before-context <v>; -<n>", ""),
+        ("grep", Plain, "enum: read, skip, recurse", "-d <v>; --directories <v>", ""),
+        ("grep", Plain, "ident", "--label <v>; --include <v>; --exclude <v>; --exclude-dir <v>", ""),
+        ("grep", Plain, "enum: binary, text, without-match", "--binary-files <v>", ""),
+        ("grep", Plain, "enum: always, never, auto", "--color[=v]; --colour[=v]", ""),
+        ("grep", Path, "path", "-f <v>; --file <v>; --exclude-from <v>", "the pattern or exclude file is read"),
+        ("grep", Path, "path", "<path>", "after the pattern"),
+        ("grep", Links, "-", "-R; --dereference-recursive", ""),
+        ("grep", Other, "-", "-D <v>; --devices <v>", "read devices"),
+        ("rg", Plain, "-", "-i; -S; -s; -F; -w; -x; -v; -c; -l; -n; -N; -H; -I; -o; -q; -U; -u; -a; -P; -.; -0; -h; -V; -b; -p; --ignore-case; --smart-case; --case-sensitive; --fixed-strings; --word-regexp; --line-regexp; --invert-match; --count; --count-matches; --files; --files-with-matches; --files-without-match; --line-number; --no-line-number; --with-filename; --no-filename; --only-matching; --quiet; --multiline; --multiline-dotall; --hidden; --no-hidden; --no-ignore; --no-ignore-vcs; --no-ignore-dot; --no-ignore-parent; --no-ignore-global; --no-ignore-files; --no-ignore-exclude; --no-follow; --pcre2; --json; --vimgrep; --heading; --no-heading; --column; --no-column; --trim; --stats; --sort-files; --no-messages; --null; --null-data; --text; --unrestricted; --byte-offset; --pretty; --crlf; --passthru; --max-columns-preview; --type-list; --no-config; --help; --version", ""),
+        ("rg", Plain, "pattern", "-e <v>; --regexp <v>", ""),
+        ("rg", Plain, "ident", "-E <v>; -g <v>; -t <v>; -T <v>; -r <v>; --glob <v>; --iglob <v>; --type <v>; --type-not <v>; --max-filesize <v>; --replace <v>; --encoding <v>; --type-clear <v>", ""),
+        ("rg", Plain, "int", "-m <v>; -A <v>; -B <v>; -C <v>; -j <v>; -M <v>; --max-count <v>; --after-context <v>; --before-context <v>; --context <v>; --threads <v>; --max-columns <v>; --max-depth <v>", ""),
+        ("rg", Plain, "enum: none, path, modified, accessed, created", "--sort <v>; --sortr <v>", ""),
+        ("rg", Plain, "enum: never, auto, always, ansi", "--color <v>", ""),
+        ("rg", Plain, "enum: default, pcre2, auto", "--engine <v>", ""),
+        ("rg", Path, "path", "-f <v>; --file <v>; --ignore-file <v>", "the pattern or ignore file is read"),
+        ("rg", Path, "path", "<path>", "after the pattern"),
+        ("rg", Links, "-", "-L; --follow", ""),
+        ("rg", Exec, "-", "--pre <v>; --pre-glob <v>; -z; --search-zip; --hostname-bin <v>", ""),
+        ("rg", Other, "-", "--colors <v>; --type-add <v>; --context-separator <v>; --field-match-separator <v>; --field-context-separator <v>; --path-separator <v>", "round 10: values that are not identifiers"),
+        ("find", Plain, "-", "-P; -empty; -false; -nogroup; -nouser; -true; -depth; -d; -ignore_readdir_race; -mount; -noignore_readdir_race; -noleaf; -warn; -nowarn; -xdev; -ls; -print; -print0; -prune; -quit; -not; -a; -and; -o; -or; (; ); !; ,; -help; --help; -version; --version", ""),
+        ("find", Plain, "int", "-amin <v>; -atime <v>; -cmin <v>; -ctime <v>; -gid <v>; -inum <v>; -links <v>; -mmin <v>; -mtime <v>; -perm <v>; -size <v>; -uid <v>; -used <v>; -maxdepth <v>; -mindepth <v>", ""),
+        ("find", Plain, "ident", "-fstype <v>; -group <v>; -ilname <v>; -iname <v>; -ipath <v>; -iregex <v>; -iwholename <v>; -lname <v>; -name <v>; -path <v>; -regex <v>; -user <v>; -wholename <v>", ""),
+        ("find", Plain, "enum: b, c, d, p, f, l, s, D", "-type <v>", ""),
+        ("find", Plain, "enum: findutils-default, ed, emacs, gnu-awk, grep, posix-awk, awk, posix-basic, posix-egrep, egrep, posix-extended, posix-minimal-basic, sed", "-regextype <v>", ""),
+        ("find", Path, "path", "-anewer <v>; -cnewer <v>; -newer <v>; -samefile <v>", "find reads the file's times or identity"),
+        ("find", Path, "path", "<start point>", ""),
+        ("find", Links, "-", "-H; -L; -follow; -xtype <v>; -readable; -writable; -executable", "follow links or test a link's target"),
+        ("find", List, "-", "-files0-from <v>", ""),
+        ("find", Other, "-", "-D <v>; -O<n>; -newerXY <v>", "not needed"),
+        ("find", Other, "-", "-context <v>; -printf <v>", "round 10: a format or an SELinux context, not an identifier"),
+        ("sed", Plain, "-", "-n", ""),
+        ("sed", Plain, "shape", "<script>", "Np, N,Mp, N,$p (with -n) or Nq only"),
+        ("sed", Path, "path", "<path>", ""),
+        ("pwd", Plain, "-", "-L; -P", ""),
+        ("echo", Plain, "ident", "<word>", "nothing is read"),
+        ("true|false", Plain, "-", "<no arguments>", "any argument is unclassified"),
+        ("cd|chdir|pushd", Plain, "-", "-L; -P", ""),
+        ("cd|chdir|pushd", Path, "path", "<directory>", ""),
+        ("cd|chdir|pushd", Other, "-", "-e; -@", "not needed"),
+        ("Set-Location", Plain, "-", "-passthru", ""),
+        ("Set-Location", Path, "path", "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", "the new working directory"),
+        ("Set-Location", Path, "path", "<path>", ""),
+        ("Set-Location", Other, "-", "-stackname <v>", "not needed"),
+        ("Get-ChildItem", Plain, "-", "-force; -name; -directory; -file; -hidden; -readonly; -system; -ad; -af; -ah; -as", "exact names (no prefixes); -Recurse and -Depth are not listed"),
+        ("Get-ChildItem", Plain, "ident", "-filter <v>; -include <v>; -exclude <v>", ""),
+        ("Get-ChildItem", Plain, "enum: archive, compressed, device, directory, encrypted, hidden, integritystream, normal, noscrubdata, notcontentindexed, offline, readonly, reparsepoint, sparsefile, system, temporary", "-attributes <v>", ""),
+        ("Get-ChildItem", Path, "path", "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
+        ("Get-ChildItem", Path, "path", "<path>", ""),
+        ("Get-ChildItem", Links, "-", "-recurse; -depth <v>; -followsymlink", "Windows PowerShell 5.1 has no -FollowSymlink; which version runs is not known"),
+        ("Get-Content", Plain, "-", "-raw; -asbytestream; -force", "exact names (no prefixes)"),
+        ("Get-Content", Plain, "int", "-totalcount <v>; -head <v>; -first <v>; -tail <v>; -last <v>; -readcount <v>", ""),
+        ("Get-Content", Plain, "enum: ascii, ansi, bigendianunicode, bigendianutf32, byte, default, oem, string, unicode, unknown, utf7, utf8, utf8bom, utf8nobom, utf32", "-encoding <v>", ""),
+        ("Get-Content", Plain, "ident", "-filter <v>; -include <v>; -exclude <v>", ""),
+        ("Get-Content", Path, "path", "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
+        ("Get-Content", Path, "path", "<path>", ""),
+        ("Get-Content", Other, "-", "-wait; -stream <v>; -credential <v>", "never ends, or not needed"),
+        ("Get-Content", Other, "-", "-delimiter <v>", "round 10: text that is not an identifier"),
+        ("Select-String", Plain, "-", "-simplematch; -casesensitive; -quiet; -list; -notmatch; -allmatches; -raw; -noemphasis", "exact names (no prefixes)"),
+        ("Select-String", Plain, "pattern", "-pattern <v>", ""),
+        ("Select-String", Plain, "ident", "-include <v>; -exclude <v>; -culture <v>", ""),
+        ("Select-String", Plain, "int", "-context <v>", ""),
+        ("Select-String", Plain, "enum: ascii, ansi, bigendianunicode, bigendianutf32, byte, default, oem, string, unicode, unknown, utf7, utf8, utf8bom, utf8nobom, utf32", "-encoding <v>", ""),
+        ("Select-String", Path, "path", "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
+        ("Select-String", Path, "path", "<path>", "after -Pattern or the pattern"),
+        ("Select-String", Other, "-", "-inputobject <v>", "round 10: text that is not an identifier"),
+        ("Write-Output", Plain, "-", "-noenumerate", ""),
+        ("Write-Output", Plain, "ident", "-inputobject <v>", ""),
+        ("Write-Output", Plain, "ident", "<word>", "nothing is read"),
+        ("Get-Location", Plain, "-", "-stack", ""),
+        ("Get-Location", Plain, "ident", "-psprovider <v>; -psdrive <v>; -stackname <v>", ""),
+        ("PowerShell common", Plain, "-", "-verbose; -debug; -whatif; -confirm; -vb; -db; -wi; -cf", "common parameters of the cmdlets above; *variable set PowerShell variables only"),
+        ("PowerShell common", Plain, "enum: break, continue, ignore, inquire, silentlycontinue, stop, suspend", "-erroraction <v>; -warningaction <v>; -informationaction <v>; -progressaction <v>; -ea <v>; -wa <v>; -infa <v>; -proga <v>", ""),
+        ("PowerShell common", Plain, "ident", "-errorvariable <v>; -warningvariable <v>; -informationvariable <v>; -outvariable <v>; -pipelinevariable <v>; -ev <v>; -wv <v>; -iv <v>; -ov <v>; -pv <v>", ""),
+        ("PowerShell common", Plain, "int", "-outbuffer <v>; -ob <v>", ""),
+        ("cargo build|check|test|clippy", Plain, "-", "-q; -v; -r; --quiet; --verbose; --release; --workspace; --all; --exclude-all; --all-features; --no-default-features; --all-targets; --lib; --bins; --tests; --examples; --benches; --locked; --frozen; --offline; --keep-going; --no-run; --no-fail-fast; --doc; --no-deps", "builds and runs workspace code and fetches declared dependencies (command)"),
+        ("cargo build|check|test|clippy", Plain, "ident", "-p <v>; -F <v>; --package <v>; --features <v>; --exclude <v>; --profile <v>; --bin <v>; --example <v>; --test <v>; --bench <v>", ""),
+        ("cargo build|check|test|clippy", Plain, "int", "-j <v>; --jobs <v>", ""),
+        ("cargo build|check|test|clippy", Plain, "enum: always, never, auto", "--color <v>", ""),
+        ("cargo build|check|test|clippy", Plain, "enum: human, short, json, json-diagnostic-short, json-diagnostic-rendered-ansi, json-render-diagnostics", "--message-format <v>", ""),
+        ("cargo build|check|test|clippy", Path, "path", "--manifest-path <v>", "the manifest is read"),
+        ("cargo build|check|test|clippy", Plain, "ident", "<test name filter>", "cargo test only"),
+        ("cargo build|check|test|clippy", Exec, "-", "+<toolchain>", "rustup may download a toolchain"),
+        ("cargo build|check|test|clippy", Exec, "-", "--config <v>; -Z <v>", "load other configuration or code (unclassified)"),
+        ("cargo build|check|test|clippy", Other, "-", "--target <v>; --target-dir <v>; --timings[=v]", "a target file, or writes"),
+        ("cargo test --", Plain, "-", "-q; --nocapture; --show-output; --ignored; --include-ignored; --exact; --quiet; --list", ""),
+        ("cargo test --", Plain, "int", "--test-threads <v>", ""),
+        ("cargo test --", Plain, "ident", "--skip <v>", ""),
+        ("cargo test --", Plain, "enum: always, never, auto", "--color <v>", ""),
+        ("cargo test --", Plain, "enum: pretty, terse, json, junit", "--format <v>", ""),
+        ("cargo test --", Plain, "ident", "<filter>", "test name filters"),
+        ("cargo test --", Other, "-", "--logfile <v>", "writes"),
+        ("cargo clippy --", Plain, "ident", "-D <v>; -W <v>; -A <v>; -F <v>; --deny <v>; --warn <v>; --allow <v>; --forbid <v>", ""),
+        ("cargo clippy --", Plain, "enum: allow, warn, deny, forbid", "--cap-lints <v>", ""),
+        ("cargo fmt", Plain, "-", "-q; -v; --all; --check; --quiet; --verbose", ""),
+        ("cargo fmt", Plain, "ident", "-p <v>; --package <v>", ""),
+        ("cargo fmt", Plain, "enum: short, json, human, checkstyle", "--message-format <v>", ""),
+        ("cargo fmt", Path, "path", "--manifest-path <v>", "the manifest is read (written without --check)"),
+        ("cargo fmt --", Plain, "-", "--check", ""),
+        ("cargo fmt --", Plain, "enum: 2015, 2018, 2021, 2024", "--edition <v>", ""),
+        ("npm run|test", Plain, "-", "-s; --silent; --if-present; --workspaces; --include-workspace-root", ""),
+        ("npm run|test", Path, "path", "-w <v>; --workspace <v>", "a workspace may be named by its path"),
+        ("npm run|test", Plain, "ident", "<script>", "a script of package.json (workspace code)"),
+        ("npm run|test", Other, "-", "run env", "prints the environment (tokens)"),
+        ("pnpm run|test", Plain, "-", "-r; -s; --recursive; --silent; --if-present; --parallel", ""),
+        ("pnpm run|test", Path, "path", "-C <v>; --dir <v>", "the working directory"),
+        ("pnpm run|test", Plain, "ident", "<script>", "a script of package.json (workspace code)"),
+        ("pnpm run|test", Other, "-", "-F <v>; --filter <v>", "selectors that may name paths"),
+        ("pnpm run|test", Other, "-", "run env", "not a built-in in pnpm; unclassified like npm and yarn"),
+        ("yarn run|test", Plain, "-", "--silent", ""),
+        ("yarn run|test", Plain, "ident", "<script>", "a script of package.json (workspace code)"),
+        ("yarn run|test", Other, "-", "run env", "prints the environment (tokens)"),
+        ("pytest", Plain, "-", "-q; -v; -x; -s; -l; --verbose; --quiet; --exitfirst; --showlocals; --lf; --last-failed; --ff; --failed-first; --nf; --new-first; --sw; --stepwise; --collect-only; --co; --strict-markers; --disable-warnings; --cache-clear; --no-header; --no-summary", "--cache-clear clears pytest's cache in the workspace, which pytest writes anyway"),
+        ("pytest", Plain, "ident", "-k <v>; -m <v>; -n <v>; -r <v>", ""),
+        ("pytest", Plain, "int", "--maxfail <v>; --durations <v>", ""),
+        ("pytest", Plain, "enum: auto, long, short, line, native, no", "--tb <v>", ""),
+        ("pytest", Plain, "enum: fd, sys, no, tee-sys", "--capture <v>", ""),
+        ("pytest", Path, "path", "--ignore <v>", "the ignored path"),
+        ("pytest", Path, "path (:: ident)", "<path>[::<test>]", ""),
+        ("pytest", List, "-", "@<file>", "a file of arguments"),
+        ("pytest", Exec, "-", "-p <v>; -c <v>; -o <v>; -W <v>; --rootdir <v>; --basetemp <v>", "load plugins or configuration, or write (unclassified)"),
+        ("pytest", Other, "-", "--deselect <v>", "round 10: a node id, not an identifier"),
+        ("python -m pytest", Plain, "-", "-B; -u", ""),
+        ("python -m pytest", Plain, "-", "<-m pytest>", "the only form; then as pytest"),
+        ("go test", Plain, "-", "-v; -race; -short; -failfast; -x; -n; -a; -trimpath; -cover; -json; -benchmem", "-mod takes readonly or vendor only"),
+        ("go test", Plain, "ident", "-run <v>; -skip <v>; -timeout <v>; -bench <v>; -benchtime <v>; -tags <v>; -shuffle <v>", ""),
+        ("go test", Plain, "int", "-count <v>; -cpu <v>; -parallel <v>; -p <v>", ""),
+        ("go test", Plain, "enum: readonly, vendor", "-mod <v>", ""),
+        ("go test", Plain, "enum: set, count, atomic", "-covermode <v>", ""),
+        ("go test", Path, "path", "<.>; <./dir>; <./dir/...>", "local packages only"),
+        ("go test", Exec, "-", "<module path>; -mod=mod; -coverpkg <v>; -toolexec <v>; -exec <v>; -vettool <v>", "download or run programs"),
+        ("go test", Other, "-", "-c; -o <v>; -coverprofile <v>; -msan; -asan", "write files or not needed"),
+        ("make", Plain, "-", "-k; -n; -s; -B; -i; -q; --keep-going; --dry-run; --just-print; --silent; --quiet; --always-make; --ignore-errors; --question", ""),
+        ("make", Plain, "int", "-j[v]; --jobs[=v]", ""),
+        ("make", Path, "path", "-C <v>; --directory <v>", "the working directory"),
+        ("make", Plain, "ident", "<target>", "targets of the workspace makefile"),
+        ("make", Exec, "-", "-f <v>; -I <v>; --eval <v>; NAME=value", "load other makefiles or code (unclassified)"),
+        ("dotnet build|test", Plain, "ident", "-c <v>; -f <v>; --configuration <v>; --framework <v>; --filter <v>", ""),
+        ("dotnet build|test", Plain, "enum: q, quiet, m, minimal, n, normal, d, detailed, diag, diagnostic", "-v <v>; --verbosity <v>", ""),
+        ("dotnet build|test", Plain, "-", "--no-restore; --no-build; --nologo; --no-incremental; --no-dependencies", ""),
+        ("dotnet build|test", Path, "path", "<project>", ""),
+        ("dotnet build|test", List, "-", "@<file>", "an MSBuild response file"),
+        ("dotnet build|test", Exec, "-", "-r <v>; --runtime <v>; -a <v>; --arch <v>; --logger <v>; -p:<v>", "restore packs not declared, load loggers or set properties"),
+        ("dotnet build|test", Other, "-", "-o <v>; --output <v>", "writes"),
     ];
 
     fn items(text: &str) -> impl Iterator<Item = &str> {
@@ -5268,6 +6148,8 @@ mod audit {
         item.split([' ', '[']).next().unwrap_or(item)
     }
 
+    /// Round 10: the allowed items of each rule and their value types are exactly the rule's
+    /// (compared as `(item, type)` pairs); removed items are not allowed by the rule.
     #[test]
     fn audit_table_matches_the_rules() {
         let surfaces = surfaces();
@@ -5276,21 +6158,30 @@ mod audit {
             assert!(rules.contains(rule), "audit row for an unknown rule {rule}");
         }
         for (rule, code) in &surfaces {
-            let code_set: BTreeSet<&str> = code.iter().map(String::as_str).collect();
+            let code_set: BTreeSet<(&str, &str)> =
+                code.iter().map(|(i, t)| (i.as_str(), t.as_str())).collect();
             assert_eq!(
                 code_set.len(),
                 code.len(),
                 "{rule}: an option is listed twice in the code"
             );
-            let code_names: BTreeSet<&str> = code.iter().map(|i| name(i)).collect();
+            let code_names: BTreeSet<&str> = code.iter().map(|(i, _)| name(i)).collect();
             let mut allowed = BTreeSet::new();
-            for (_, fx, text, _) in AUDIT.iter().filter(|row| row.0 == *rule) {
+            for (_, fx, ty, text, _) in AUDIT.iter().filter(|row| row.0 == *rule) {
                 for item in items(text) {
                     if item.starts_with('<') {
                         continue;
                     }
                     if fx.allowed() {
-                        assert!(allowed.insert(item), "{rule}: {item} is in the table twice");
+                        assert_eq!(
+                            *fx == Path,
+                            *ty == "path",
+                            "{rule}: {item} ({ty}) is in a {fx:?} row"
+                        );
+                        assert!(
+                            allowed.insert((item, *ty)),
+                            "{rule}: {item} is in the table twice"
+                        );
                     } else {
                         assert!(
                             !code_names.contains(name(item)),
@@ -5301,7 +6192,7 @@ mod audit {
             }
             assert_eq!(
                 allowed, code_set,
-                "{rule}: the audit table and the rule differ"
+                "{rule}: the audit table (items and value types) and the rule differ"
             );
         }
     }
@@ -5341,7 +6232,27 @@ mod audit {
         }
     }
 
-    /// Commands for the rules with path items; `{}` is replaced by the rendered item.
+    /// The PowerShell rules (run on Windows).
+    const PS_RULES: &[&str] = &[
+        "Set-Location",
+        "Get-ChildItem",
+        "Get-Content",
+        "Select-String",
+        "Write-Output",
+        "Get-Location",
+        "PowerShell common",
+    ];
+
+    fn platform_of(rule: &str) -> crate::Platform {
+        if PS_RULES.contains(&rule) {
+            crate::Platform::Windows
+        } else {
+            crate::Platform::Unix
+        }
+    }
+
+    /// Commands for the rules with path items; `{}` is replaced by the rendered item. A rule may
+    /// have several templates (round 10: `rg --files`).
     const PATH_TEMPLATES: &[(&str, &str)] = &[
         ("git status", "git status {}"),
         ("git log|show|diff", "git log {}"),
@@ -5352,6 +6263,7 @@ mod audit {
         ("wc", "wc {}"),
         ("grep", "grep -e pat {}"),
         ("rg", "rg -e pat {}"),
+        ("rg", "rg --files {}"),
         ("find", "find . {}"),
         ("sed", "sed -n 1p {}"),
         ("cd|chdir|pushd", "cd {}"),
@@ -5372,34 +6284,39 @@ mod audit {
     /// Every path item, rendered with `value`, as a command (PowerShell rules on Windows).
     fn path_commands(value: &str) -> Vec<(&'static str, crate::Platform, String)> {
         let mut v = Vec::new();
-        for (rule, fx, text, _) in AUDIT {
+        for (rule, fx, _, text, _) in AUDIT {
             if *fx != Path {
                 continue;
             }
-            let template = PATH_TEMPLATES
+            let templates: Vec<&str> = PATH_TEMPLATES
                 .iter()
-                .find(|(r, _)| r == rule)
-                .unwrap_or_else(|| panic!("no command template for {rule}"))
-                .1;
-            let platform = if rule.starts_with(char::is_uppercase) {
-                crate::Platform::Windows
-            } else {
-                crate::Platform::Unix
-            };
+                .filter(|(r, _)| r == rule)
+                .map(|(_, t)| *t)
+                .collect();
+            assert!(!templates.is_empty(), "no command template for {rule}");
             for item in items(text) {
                 let arg = if item.starts_with('<') {
                     value.to_owned()
                 } else {
                     item.replace("<v>", value)
                 };
-                v.push((*rule, platform, template.replace("{}", &arg)));
+                for template in &templates {
+                    v.push((*rule, platform_of(rule), template.replace("{}", &arg)));
+                }
             }
         }
         v
     }
 
-    #[test]
-    fn path_options_reach_p4_1() {
+    /// A workspace `repo` (with `src/a.rs` and `.git`) next to `outside/secret.txt`.
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        scope: crate::path_scope::WorkspaceScope,
+        base: crate::path_scope::ScopedPath,
+        path_var: std::ffi::OsString,
+    }
+
+    fn fixture() -> Fixture {
         use crate::path_scope::{ScopeDecision, WorkspaceScope};
         let tmp = tempfile::Builder::new()
             .prefix("agentdock-audit-")
@@ -5409,6 +6326,8 @@ mod audit {
         let repo = root.join("repo");
         let outside = root.join("outside");
         std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::write(repo.join("src").join("a.rs"), "fn main() {}").unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "secret").unwrap();
         let scope = WorkspaceScope::new(std::slice::from_ref(&repo)).unwrap();
@@ -5417,20 +6336,33 @@ mod audit {
             panic!("repo root not allowed");
         };
         let path_var = std::env::join_paths([&outside]).unwrap();
-        let run = |platform, command: &str| {
-            let call = serde_json::json!({"toolCallId": "audit", "title": "t", "kind": "execute",
-                                          "rawInput": {"command": command}});
-            crate::classify::classify_permission_with_path(
-                &call,
-                &scope,
-                &base,
-                platform,
-                Some(&path_var),
-            )
-        };
+        Fixture {
+            _tmp: tmp,
+            scope,
+            base,
+            path_var,
+        }
+    }
+
+    fn run(f: &Fixture, platform: crate::Platform, command: &str) -> crate::Classification {
+        let call = serde_json::json!({"toolCallId": "audit", "title": "t", "kind": "execute",
+                                      "rawInput": {"command": command}});
+        crate::classify::classify_permission_with_path(
+            &call,
+            &f.scope,
+            &f.base,
+            platform,
+            Some(f.path_var.as_os_str()),
+        )
+    }
+
+    #[test]
+    fn path_options_reach_p4_1() {
+        use crate::path_scope::ScopeDecision;
+        let f = fixture();
         let mut failures = Vec::new();
         for (rule, platform, command) in path_commands("./../outside/secret.txt") {
-            let c = run(platform, &command);
+            let c = run(&f, platform, &command);
             if c.class != Unclassified
                 || !c
                     .paths
@@ -5444,7 +6376,7 @@ mod audit {
             }
         }
         for (rule, platform, command) in path_commands("./src") {
-            let c = run(platform, &command);
+            let c = run(&f, platform, &command);
             if c.class == Unclassified
                 || !c
                     .paths
@@ -5460,12 +6392,132 @@ mod audit {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
+    /// Commands for the typed items: `(rule, option template, positional template)`; `{}` is
+    /// replaced by the rendered item.
+    const VALUE_TEMPLATES: &[(&str, &str, &str)] = &[
+        ("NAME=value", "{} ls", ""),
+        ("timeout", "timeout {} 5 ls", "timeout {} ls"),
+        ("git status", "git status {}", ""),
+        ("git log|show|diff", "git log {}", ""),
+        ("ls", "ls {}", ""),
+        ("head", "head {} src/a.rs", ""),
+        ("tail", "tail {} src/a.rs", ""),
+        ("wc", "wc {} src/a.rs", ""),
+        ("grep", "grep -e pat {} src", ""),
+        ("rg", "rg -e pat {} src", ""),
+        ("find", "find . {}", ""),
+        ("echo", "", "echo {}"),
+        ("Get-ChildItem", "Get-ChildItem {}", ""),
+        ("Get-Content", "Get-Content -Path src/a.rs {}", ""),
+        (
+            "Select-String",
+            "Select-String -Pattern pat -Path src/a.rs {}",
+            "",
+        ),
+        ("Write-Output", "Write-Output {}", "Write-Output {}"),
+        ("Get-Location", "Get-Location {}", ""),
+        ("PowerShell common", "Get-ChildItem {}", ""),
+        (
+            "cargo build|check|test|clippy",
+            "cargo build {}",
+            "cargo test {}",
+        ),
+        ("cargo test --", "cargo test -- {}", "cargo test -- {}"),
+        ("cargo clippy --", "cargo clippy -- {}", ""),
+        ("cargo fmt", "cargo fmt --check {}", ""),
+        ("cargo fmt --", "cargo fmt --check -- {}", ""),
+        ("npm run|test", "", "npm run {}"),
+        ("pnpm run|test", "", "pnpm run {}"),
+        ("yarn run|test", "", "yarn run {}"),
+        ("pytest", "pytest {}", ""),
+        ("go test", "go test {} ./...", ""),
+        ("make", "make {}", "make {}"),
+        ("dotnet build|test", "dotnet test {}", ""),
+    ];
+
+    /// Rules of the table that are not in [`READ_TABLE`]: always `unclassified`, whatever the
+    /// values (their values are still typed).
+    const NEVER_LOW: &[&str] = &["Write-Output", "Get-Location"];
+
+    /// A value that fits `ty`, and one that does not (`None` when the type takes anything).
+    fn samples(ty: &str) -> Option<(&str, &str)> {
+        match ty {
+            "int" => Some(("5", "x5")),
+            "ident" => Some(("abc", "a/b")),
+            _ => ty
+                .strip_prefix("enum: ")
+                .map(|names| (names.split(", ").next().unwrap_or_default(), "zzz")),
+        }
+    }
+
+    /// `item` with `value`: `-x <v>` -> `-x value`, `-x[v]` -> `-xvalue`, `--x[=v]` ->
+    /// `--x=value`, `NAME=<v>` -> `NAME=value`, a positional -> `value`, `-<n>` -> `-value`.
+    fn render(item: &str, value: &str) -> String {
+        if item == "-<n>" {
+            format!("-{value}")
+        } else if item.starts_with('<') {
+            value.to_owned()
+        } else if item.ends_with("[=v]") {
+            item.replace("[=v]", &format!("={value}"))
+        } else if item.ends_with("[v]") {
+            item.replace("[v]", value)
+        } else {
+            item.replace("<v>", value)
+        }
+    }
+
+    /// Round 10: every `int`, `ident` and `enum` item of the table (options and positionals) is
+    /// enforced: a value that fits keeps the rule's class, one that does not is unclassified.
+    #[test]
+    fn value_types_are_enforced() {
+        let f = fixture();
+        let mut failures = Vec::new();
+        let mut tested = 0;
+        for (rule, fx, ty, text, _) in AUDIT {
+            if !fx.allowed() {
+                continue;
+            }
+            let Some((good, bad)) = samples(ty) else {
+                continue;
+            };
+            for item in items(text) {
+                let (_, option, positional) = VALUE_TEMPLATES
+                    .iter()
+                    .find(|(r, ..)| r == rule)
+                    .unwrap_or_else(|| panic!("no value template for {rule}"));
+                let template = if item.starts_with('<') {
+                    positional
+                } else {
+                    option
+                };
+                assert!(!template.is_empty(), "no template for {rule} {item}");
+                let platform = platform_of(rule);
+                let ok = template.replace("{}", &render(item, good));
+                let c = run(&f, platform, &ok);
+                if (c.class == Unclassified) != NEVER_LOW.contains(rule) {
+                    failures.push(format!("{rule}: `{ok}` -> {:?}", c.reasons));
+                }
+                // `-<n>` cannot hold a value of another type.
+                if item != "-<n>" {
+                    let not_ok = template.replace("{}", &render(item, bad));
+                    let c = run(&f, platform, &not_ok);
+                    if c.class != Unclassified {
+                        failures.push(format!("{rule}: `{not_ok}` -> {:?}", c.class));
+                    }
+                }
+                tested += 1;
+            }
+        }
+        assert!(tested > 100, "only {tested} typed items");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
     #[test]
     #[ignore = "prints the audit table as markdown for the PR description"]
     fn print_audit_table() {
-        println!("| 規則 | 判定 | 選項或位置參數 | 說明 |");
-        println!("| --- | --- | --- | --- |");
-        for (rule, fx, text, note) in AUDIT {
+        println!("| 規則 | 判定 | 值型別 | 選項或位置參數 | 說明 |");
+        println!("| --- | --- | --- | --- | --- |");
+        for (rule, fx, ty, text, note) in AUDIT {
             let fx = match fx {
                 Plain => "允許",
                 Path => "允許，(a) 路徑送 P4-1",
@@ -5478,19 +6530,24 @@ mod audit {
                 .map(|i| format!("`{}`", i.replace('|', "\\|")))
                 .collect::<Vec<_>>()
                 .join(" ");
+            let ty = if *ty == "-" {
+                "-".to_owned()
+            } else {
+                format!("`{ty}`")
+            };
             println!(
-                "| `{}` | {fx} | {text} | {note} |",
+                "| `{}` | {fx} | {ty} | {text} | {note} |",
                 rule.replace('|', "\\|")
             );
         }
     }
 
     #[test]
-    #[ignore = "prints the surfaces as table rows"]
+    #[ignore = "prints the surfaces with their value types"]
     fn print_surfaces() {
         for (rule, items) in surfaces() {
-            for i in items {
-                println!("        ({rule:?}, {i:?}, Plain, \"\"),");
+            for (i, t) in items {
+                println!("SURF\t{rule}\t{i}\t{t}");
             }
         }
     }

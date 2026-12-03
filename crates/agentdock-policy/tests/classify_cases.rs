@@ -1572,6 +1572,8 @@ mod classify_cases {
         let repo = root.join("repo");
         let outside = root.join("outside");
         fs::create_dir_all(repo.join("src")).unwrap();
+        // Round 10 (B2): the workspace root is a repository (`read_only` git needs it).
+        fs::create_dir_all(repo.join(".git")).unwrap();
         fs::write(repo.join("src").join("a.rs"), "inside").unwrap();
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("secret.txt"), "secret").unwrap();
@@ -2638,6 +2640,12 @@ mod classify_cases {
             &["NuGet.Config"],
             &["sub", "nuget.config"],
             &["global.json"],
+            // Round 10 (non-blocking): MSBuild files that every build in the directory reads.
+            &["Directory.Build.rsp"],
+            &["Directory.Build.props"],
+            &["Directory.Build.targets"],
+            &["Directory.Packages.props"],
+            &["sub", "directory.build.props"],
         ];
         for rel in protected {
             let mut p = f.repo.clone();
@@ -2974,6 +2982,192 @@ mod classify_cases {
                 assert_eq!(c.class, class, "{platform:?} {cmd}: {:?}", c.reasons);
                 let c = run(cmd, &relative);
                 assert_eq!(c.class, Unclassified, "{platform:?} {cmd}: {:?}", c.reasons);
+            }
+        }
+    }
+
+    // ---- round 10 -----------------------------------------------------------------------
+
+    /// Round 10 (B1, B5): a glob or path field of a read or search tool with `{` or `}`, or
+    /// starting with `~`, is `unclassified` (braces used to hide a `..` from the check); any
+    /// other glob sends its directory prefix (before the first glob character) to P4-1, and
+    /// that prefix may not hold `..`, be absolute or name a drive.
+    #[test]
+    fn round10_b1_b5_braces_tilde_and_glob_prefixes() {
+        let f = fixture();
+        let repo = f.repo.to_str().unwrap().to_owned();
+        let src = f.repo.join("src");
+        let src = src.to_str().unwrap().to_owned();
+        let a = f.repo.join("src").join("a.rs");
+        let a = a.to_str().unwrap().to_owned();
+        let call = |kind: &str, raw: serde_json::Value, locations: bool| {
+            let mut v = json!({"toolCallId": "c", "kind": kind, "rawInput": raw});
+            if locations {
+                v["locations"] = json!([{ "path": src }]);
+            }
+            classify(&f, v)
+        };
+        for (kind, raw, loc) in [
+            // B1: braces.
+            (
+                "search",
+                json!({"pattern": ".{./,x}outside/*", "path": src}),
+                false,
+            ),
+            ("search", json!({"pattern": "{.,x}./outside/*"}), true),
+            ("search", json!({"pattern": "{C,X}:/Windows/win.ini"}), true),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "glob": "{a,b}.rs"}),
+                false,
+            ),
+            (
+                "read",
+                json!({"file_path": a, "include": ".{./,x}outside/*"}),
+                false,
+            ),
+            (
+                "read",
+                json!({"file_path": a, "include": ["*.rs", "{..,x}/*"]}),
+                false,
+            ),
+            ("read", json!({"paths": ["src/{a,b}.rs"]}), false),
+            ("read", json!({"paths": ["{.,x}./outside/*"]}), false),
+            ("read", json!({"file_path": "src/{a}.rs"}), false),
+            // Glob prefixes that leave the workspace.
+            (
+                "search",
+                json!({"pattern": "../outside/*.txt", "path": src}),
+                false,
+            ),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "glob": "../*"}),
+                false,
+            ),
+            ("search", json!({"pattern": "C:/x/*", "path": src}), false),
+            ("search", json!({"pattern": "c:x/*", "path": src}), false),
+            ("search", json!({"pattern": "/etc/*", "path": src}), false),
+            ("read", json!({"paths": ["../outside/*.txt"]}), false),
+            ("read", json!({"paths": ["src/../../outside/*"]}), false),
+            ("read", json!({"paths": ["/etc/*"]}), false),
+            // B5: `~`.
+            ("search", json!({"pattern": "x", "path": "~"}), false),
+            ("search", json!({"pattern": "x", "path": "~/x"}), false),
+            ("read", json!({"file_path": "~/.ssh/id_rsa"}), false),
+            ("read", json!({"paths": ["~/x/*"]}), false),
+            ("search", json!({"pattern": "~/x/*"}), true),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "include": "~x"}),
+                false,
+            ),
+        ] {
+            let c = call(kind, raw.clone(), loc);
+            assert_eq!(c.class, Unclassified, "{kind} {raw}: {:?}", c.reasons);
+        }
+        // Globs whose prefix stays inside; the prefix goes to P4-1.
+        for (kind, raw, loc) in [
+            (
+                "search",
+                json!({"pattern": "src/*.rs", "path": repo}),
+                false,
+            ),
+            ("search", json!({"pattern": "**/*.rs", "path": src}), false),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "glob": "*.rs"}),
+                false,
+            ),
+            ("read", json!({"paths": ["src/*.rs"]}), false),
+            ("read", json!({"file_path": a}), false),
+        ] {
+            let c = call(kind, raw.clone(), loc);
+            assert_eq!(c.class, ReadOnly, "{kind} {raw}: {:?}", c.reasons);
+        }
+        let c = call(
+            "search",
+            json!({"pattern": "src/*.rs", "path": repo}),
+            false,
+        );
+        assert!(
+            c.paths
+                .iter()
+                .any(|(p, d)| p.ends_with("src") && matches!(d, ScopeDecision::Allow(_))),
+            "{:?}",
+            c.paths
+        );
+    }
+
+    /// Round 10 (B2): git finds its repository by walking up from the working directory. A
+    /// `read_only` git command is kept only when a workspace root holding the working directory
+    /// has `.git` itself (a directory or a gitfile); otherwise git may read a repository above
+    /// the workspace.
+    #[test]
+    fn round10_b2_git_needs_a_repository_at_the_workspace_root() {
+        let tmp = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        // An outer repository whose subdirectory is the workspace.
+        let outer = root.join("outer");
+        let ws = outer.join("ws");
+        fs::create_dir_all(outer.join(".git")).unwrap();
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        let scope = WorkspaceScope::new(std::slice::from_ref(&ws)).unwrap();
+        let ScopeDecision::Allow(base) = scope.check(ws.to_str().unwrap(), None, PathIntent::Cwd)
+        else {
+            panic!("workspace root not allowed");
+        };
+        let path_var = std::env::join_paths([&root]).unwrap();
+        let run = |platform: Platform, raw: serde_json::Value| {
+            let call = json!({"toolCallId": "c", "kind": "execute", "rawInput": raw});
+            classify_permission_with_path(&call, &scope, &base, platform, Some(&path_var))
+        };
+        let reads = [
+            json!({"command": "git status"}),
+            json!({"command": "git log -p"}),
+            json!({"command": "git show"}),
+            json!({"command": "git diff"}),
+            json!({"command": "git status", "cwd": "sub"}),
+        ];
+        for platform in [Platform::Unix, Platform::Windows] {
+            for raw in &reads {
+                let c = run(platform, raw.clone());
+                assert_eq!(
+                    c.class, Unclassified,
+                    "{platform:?} no .git {raw}: {:?}",
+                    c.reasons
+                );
+            }
+            // Classes from `config_write` up are kept.
+            let c = run(platform, json!({"command": "git push"}));
+            assert_eq!(c.class, GitPush, "{platform:?}: {:?}", c.reasons);
+        }
+        // A `.git` directory at the workspace root.
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        for platform in [Platform::Unix, Platform::Windows] {
+            for raw in &reads {
+                let c = run(platform, raw.clone());
+                assert_eq!(
+                    c.class, ReadOnly,
+                    "{platform:?} .git dir {raw}: {:?}",
+                    c.reasons
+                );
+            }
+        }
+        // A gitfile at the workspace root (a linked worktree).
+        fs::remove_dir(ws.join(".git")).unwrap();
+        fs::write(ws.join(".git"), "gitdir: ../.git/worktrees/ws\n").unwrap();
+        for platform in [Platform::Unix, Platform::Windows] {
+            for raw in &reads {
+                let c = run(platform, raw.clone());
+                assert_eq!(
+                    c.class, ReadOnly,
+                    "{platform:?} gitfile {raw}: {:?}",
+                    c.reasons
+                );
             }
         }
     }
