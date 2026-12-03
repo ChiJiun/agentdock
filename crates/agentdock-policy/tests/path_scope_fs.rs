@@ -648,6 +648,143 @@ fn long_root_path_allowed() {
     );
 }
 
+/// Review round 3, B1: a trailing separator or `.` makes delete tools act on the link's target
+/// (`rm -rf link/`, `rd /s /q link\`), so the link must be resolved then.
+#[test]
+fn delete_with_trailing_separator_follows_the_link() {
+    let f = fixture();
+    let what = "delete_with_trailing_separator_follows_the_link";
+    let out = f.repo.join("out");
+    let me = f.repo.join("self");
+    if !link_created(symlink_dir(&f.outside, &out, what), what)
+        || !link_created(symlink_dir(&f.repo, &me, what), what)
+    {
+        return;
+    }
+    // Without a trailing separator only the link itself is removed.
+    assert_eq!(allowed(check(&f, &out, PathIntent::Delete)).as_path(), out);
+    for suffix in ["/", "/."] {
+        let input = format!("{}{suffix}", text(&out));
+        assert_eq!(
+            f.scope.check(&input, None, PathIntent::Delete),
+            ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots),
+            "{input:?}"
+        );
+    }
+    // `out/src` does not exist: Windows collapses the input to `out` (target followed), Unix
+    // cannot walk `missing/..`. Either way it must not be the link-only `Allow`.
+    let input = format!("{}/src/..", text(&out));
+    let d = f.scope.check(&input, None, PathIntent::Delete);
+    assert!(matches!(d, ScopeDecision::Deny(_)), "{input:?}: {d:?}");
+    for suffix in ["/", "/.", "/src/.."] {
+        let input = format!("{}{suffix}", text(&me));
+        assert_eq!(
+            f.scope.check(&input, None, PathIntent::Delete),
+            ScopeDecision::Deny(DenyReason::DeleteRoot),
+            "{input:?}"
+        );
+    }
+    // Nested roots: `outer/j` points to the second root.
+    let outer = f.base.join("outer");
+    let real = f.base.join("real");
+    fs::create_dir_all(&outer).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    let j = outer.join("j");
+    if !link_created(symlink_dir(&real, &j, what), what) {
+        return;
+    }
+    let scope = WorkspaceScope::new(&[outer.clone(), j.clone()]).unwrap();
+    for suffix in ["/", "/."] {
+        let input = format!("{}{suffix}", text(&j));
+        assert_eq!(
+            scope.check(&input, None, PathIntent::Delete),
+            ScopeDecision::Deny(DenyReason::DeleteRoot),
+            "{input:?}"
+        );
+    }
+}
+
+/// Review round 3, B1, with real junctions and Windows separators.
+#[cfg(windows)]
+#[test]
+fn delete_junction_with_trailing_separator_follows_it() {
+    let f = fixture();
+    let out = f.repo.join("out");
+    let me = f.repo.join("self");
+    junction::create(&f.outside, &out).unwrap();
+    junction::create(&f.repo, &me).unwrap();
+    for suffix in [r"\", r"\.", r"\\"] {
+        let input = format!("{}{suffix}", text(&out));
+        assert_eq!(
+            f.scope.check(&input, None, PathIntent::Delete),
+            ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots),
+            "{input:?}"
+        );
+    }
+    for suffix in [r"\", r"\.", r"\src\.."] {
+        let input = format!("{}{suffix}", text(&me));
+        assert_eq!(
+            f.scope.check(&input, None, PathIntent::Delete),
+            ScopeDecision::Deny(DenyReason::DeleteRoot),
+            "{input:?}"
+        );
+    }
+    let outer = f.base.join("outer");
+    let real = f.base.join("real");
+    fs::create_dir_all(&outer).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    let j = outer.join("j");
+    junction::create(&real, &j).unwrap();
+    let scope = WorkspaceScope::new(&[outer.clone(), j.clone()]).unwrap();
+    assert_eq!(
+        scope.check(&format!(r"{}\", text(&j)), None, PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::DeleteRoot)
+    );
+    // Without the separator only the junction itself goes.
+    assert_eq!(
+        allowed(scope.check(text(&j), None, PathIntent::Delete)).as_path(),
+        j
+    );
+}
+
+/// Review round 3, suggestion 1: deleting an ancestor of a root deletes the root too.
+#[test]
+fn delete_ancestor_of_a_root_denied() {
+    let f = fixture();
+    let outer = f.base.join("outer");
+    let inner = outer.join("x").join("sub");
+    fs::create_dir_all(&inner).unwrap();
+    fs::create_dir_all(outer.join("y")).unwrap();
+    fs::create_dir_all(outer.join("x").join("other")).unwrap();
+    fs::write(inner.join("f.txt"), "f").unwrap();
+    let scope = WorkspaceScope::new(&[outer.clone(), inner.clone()]).unwrap();
+    for target in [outer.clone(), outer.join("x"), inner.clone()] {
+        assert_eq!(
+            scope.check(text(&target), None, PathIntent::Delete),
+            ScopeDecision::Deny(DenyReason::DeleteRoot),
+            "{target:?}"
+        );
+    }
+    for target in [
+        outer.join("y"),
+        outer.join("x").join("other"),
+        inner.join("f.txt"),
+    ] {
+        assert!(
+            matches!(
+                scope.check(text(&target), None, PathIntent::Delete),
+                ScopeDecision::Allow(_)
+            ),
+            "{target:?}"
+        );
+    }
+    // Only Delete is affected.
+    assert!(matches!(
+        scope.check(text(&outer.join("x")), None, PathIntent::Write),
+        ScopeDecision::Allow(_)
+    ));
+}
+
 #[test]
 fn missing_root_is_rejected() {
     let f = fixture();

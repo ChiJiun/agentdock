@@ -29,6 +29,15 @@ pub(crate) struct Lexical {
     pub(crate) absolute: bool,
     /// A component has the 8.3 short-name shape (`PROGRA~1`).
     pub(crate) short_name: bool,
+    /// The raw input does not end with a plain name: it ends with a separator, or its last raw
+    /// component is `.` or `..`. Tools then act through a final link (`rm -rf link/`,
+    /// `rd /s /q link\`), so a delete must follow it.
+    pub(crate) ends_with_non_name: bool,
+}
+
+/// See [`Lexical::ends_with_non_name`]; `last` is the last piece after splitting on separators.
+fn non_name(last: Option<&str>) -> bool {
+    matches!(last, None | Some("" | "." | ".."))
 }
 
 /// Pure lexical check. `windows` selects the Windows rules (a parameter, not `cfg!`, so Linux runs
@@ -125,6 +134,7 @@ fn analyze_windows(input: &str) -> Result<Lexical, DenyReason> {
         components,
         absolute: drive.is_some(),
         short_name,
+        ends_with_non_name: non_name(normalized.rsplit('\\').next()),
     })
 }
 
@@ -159,6 +169,7 @@ fn analyze_unix(input: &str) -> Result<Lexical, DenyReason> {
         os_components: with_root(raw),
         absolute,
         short_name: false,
+        ends_with_non_name: non_name(input.rsplit('/').next()),
     })
 }
 
@@ -451,5 +462,29 @@ mod tests {
         assert_eq!(lex.os_components, vec!["/", "repo", "link", "..", "x"]);
         let win = analyze(r"C:\repo\j\..\x", true).unwrap();
         assert_eq!(win.os_components, win.components);
+    }
+    #[test]
+    fn trailing_separator_dot_and_dotdot_are_flagged() {
+        let flag = |s: &str, w: bool| analyze(s, w).unwrap().ends_with_non_name;
+        for s in [
+            r"C:\repo\j\",
+            r"C:\repo\j/",
+            r"C:\repo\j\\",
+            r"C:\repo\j\.",
+            r"C:\repo\j\x\..",
+            r"C:\",
+            r"j\",
+        ] {
+            assert!(flag(s, true), "{s:?}");
+        }
+        for s in [r"C:\repo\j", r"C:\repo\.\j", r"j"] {
+            assert!(!flag(s, true), "{s:?}");
+        }
+        for s in ["/repo/j/", "/repo/j/.", "/repo/j/x/..", "/", "j//"] {
+            assert!(flag(s, false), "{s:?}");
+        }
+        for s in ["/repo/j", "/repo/./j", r"/repo/j\"] {
+            assert!(!flag(s, false), "{s:?}");
+        }
     }
 }

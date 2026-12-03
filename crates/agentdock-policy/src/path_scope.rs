@@ -12,7 +12,11 @@
 //!    With [`PathIntent::Delete`], a last component that is a symlink or junction is not
 //!    followed (only its parent is resolved), so a link is judged, and deleted, as the link
 //!    itself, never as its target; any other last component is resolved fully, so `REPO` or
-//!    `SUBROO~1` naming a root is still [`DenyReason::DeleteRoot`].
+//!    `SUBROO~1` naming a root is still [`DenyReason::DeleteRoot`]. When the raw input ends with
+//!    a separator, `.` or `..` (`link\`, `link/.`), delete tools act on the link's target, so the
+//!    link is followed then.
+//! 5. [`PathIntent::Delete`] on a root or on an ancestor of a root (which would delete the root
+//!    with it, e.g. the directory above a nested root) is [`DenyReason::DeleteRoot`].
 //! 4. Containment is decided component by component against the canonical roots, by **exact**
 //!    UTF-16 (Windows) or byte (Unix) equality; only the drive letter ignores case. Never by
 //!    string `starts_with`.
@@ -57,8 +61,12 @@
 //!   junction. Call `check` again right before use; when AgentDock writes a file itself, check the
 //!   opened file again afterwards. Full protection needs handle-level APIs and is not implemented
 //!   (`docs/tasks/README.md` "Not yet covered").
+//! * **Re-check with the original input** (or a path relative to `base`), not with
+//!   `ScopedPath::as_path()`: a long canonical path starts with `\\?\`, which the lexical rules
+//!   deny as [`DenyReason::DevicePath`], so re-checking it always fails (closed).
 //! * Hard links cannot be detected by path resolution: a hard link inside a root to a file
-//!   outside it passes. Not handled here.
+//!   outside it passes, and Read, Write and Delete through it act on that outside file. Not
+//!   handled here.
 //!
 //! # Platform semantics
 //!
@@ -120,7 +128,7 @@ pub enum DenyReason {
     TooLong,
     RootMissing,
     ResolvesOutsideRoots,
-    /// Delete intent on a root itself.
+    /// Delete intent on a root itself or on an ancestor of a root.
     DeleteRoot,
 }
 
@@ -243,7 +251,9 @@ impl WorkspaceScope {
 
         // 3. Resolve the deepest existing ancestor; re-append the missing components. A delete
         //    of a link acts on the link itself, not its target.
-        let (resolved, missing) = if intent == PathIntent::Delete {
+        //    A trailing separator, `.` or `..` makes delete tools act through the link, so then
+        //    the link is followed like for any other intent.
+        let (resolved, missing) = if intent == PathIntent::Delete && !lex.ends_with_non_name {
             resolve_delete(&os_path, &outside)?
         } else {
             resolve(&os_path, &outside)?
@@ -260,8 +270,10 @@ impl WorkspaceScope {
             .map(|(i, _)| i)
             .ok_or(outside)?;
 
-        // 5. Never delete a root. Checked before any ask (8.3 or missing chain).
-        if intent == PathIntent::Delete && self.root_keys.contains(&keys) {
+        // 5. Never delete a root, nor an ancestor of one (that deletes the root with it), e.g. the
+        //    directory above a nested root. Exact component comparison; checked before any ask
+        //    (8.3 or missing chain).
+        if intent == PathIntent::Delete && self.root_keys.iter().any(|root| within(root, &keys)) {
             return Err(DenyReason::DeleteRoot);
         }
         if lex.short_name {
