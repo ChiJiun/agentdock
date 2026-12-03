@@ -37,7 +37,7 @@ Non-goals: installing, upgrading or repairing anything (no `winget`, no `npm -g`
 ## 3. Files
 
 - New: `crates/agentdock-integrations/src/env_check.rs`, `crates/agentdock-integrations/tests/env_check.rs`, `src-tauri/src/commands/environment.rs`, `src/ipc/environment.ts`, `src/components/EnvironmentPanel.tsx`, `src/components/EnvironmentPanel.test.tsx`, `src/components/EnvironmentWarning.tsx` (the one-line launch warning), `docs/dev/windows-environment.md`.
-- Modified: `crates/agentdock-integrations/src/lib.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json`, `src/App.tsx` (renders `EnvironmentWarning` in the composer dock next to `compose-footnote`, App.tsx line 285; there is no separate task launch form yet), `src/i18n/messages.ts`.
+- Modified: `crates/agentdock-integrations/src/lib.rs` (created by P5-1, a prerequisite), the registration of `environment_report` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod environment;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-environment-report`), `src-tauri/tests/command_registration.rs` (`COMMANDS` gains `environment_report`), `src/App.tsx` (renders `EnvironmentWarning` in the composer dock next to `compose-footnote`, App.tsx line 285; there is no separate task launch form yet), `src/i18n/messages.ts`.
 - Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit): this packet adds no field or variant to a type that exists on main. The new command is registered where the existing ones are: `rg -n "generate_handler|commands::" src-tauri` (known at `bc75159`: `src-tauri/src/lib.rs` 10–14; P3-7 may have moved it).
 
 ## 4. Public types and signatures
@@ -113,9 +113,12 @@ export async function environmentReport(): Promise<EnvReport>;   // Tauri comman
 
 `EnvironmentPanel.test.tsx`: `blocking_shown_first`, `install_links_are_plain_links_no_auto_open`, `zh_tw_labels`; `EnvironmentWarning` is covered by `warning_only_for_blocking_or_adapter_advisory` in the same file.
 
+Command registration (CONVENTIONS §0 rule 8): adds `environment_report` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
+
 ## 7. Acceptance commands and expected results
 
 ```bash
+cargo test -p agentdock-desktop --test command_registration       # every_command_is_registered passes with environment_report
 cargo test -p agentdock-integrations --test env_check     # Linux: 6 pass; Windows: 10 pass
 npm test                                                  # 4 new tests
 ```

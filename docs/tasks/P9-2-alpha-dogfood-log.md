@@ -42,7 +42,7 @@ New:
 - `docs/dogfood/README.md`
 - `docs/dogfood/log-template.md`
 
-Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (dialog permission for save path), `src/App.tsx` (an "Export dogfood log" item in the settings/menu area), `src/i18n/messages.ts`.
+Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`, and the dialog permission for the save path), `src-tauri/tests/command_registration.rs` (`COMMANDS` gains both), `src/App.tsx` (an "Export dogfood log" item in the settings/menu area), `src/i18n/messages.ts`.
 
 ## 4. Public types and signatures
 
@@ -131,9 +131,12 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 
 `src-tauri` (`cargo test -p agentdock-desktop dogfood`): export refuses a path inside a registered repository without `confirm_inside_repo`; writes the file otherwise; the file content contains no `ghp_` fake token placed in an objective.
 
+Command registration (CONVENTIONS §0 rule 8): adds `dogfood_summary` and `dogfood_export` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
+
 ## 7. Acceptance commands and expected results
 
 ```bash
+cargo test -p agentdock-desktop --test command_registration       # every_command_is_registered passes with dogfood_summary and dogfood_export
 cargo test -p agentdock-core metrics::                     # 14 pass
 cargo test -p agentdock-core --test metrics_fixtures       # passes over all fixtures (14 once P2-8 lands)
 cargo test -p agentdock-desktop dogfood                    # export tests pass

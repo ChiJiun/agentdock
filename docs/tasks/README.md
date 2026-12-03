@@ -162,6 +162,7 @@ graph LR
   P3_10a --> P3_10b[P3-10b]
   P3_5b --> P3_10b
   P2_8a --> P3_10b
+  P3_7 --> P3_10b
   P4_3a --> P4_5a[P4-5a]
   P4_4 --> P4_5a
   P2_8b --> P4_5a
@@ -172,6 +173,7 @@ graph LR
   P3_5b --> P4_6b
   P2_8a --> P4_6b
   P3_9 --> P4_6b
+  P3_10b --> P4_6b
   P5_1 --> P5_4[P5-4]
   P3_7 --> P5_4
   P6_1a --> P5_4
@@ -198,8 +200,8 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 4 | P2-4, P3-5a, P3-6, P5-1 | P5-1 needs P2-7 |
 | 5 | P2-5, P5-2, P6-1a, P7-3, P3-8, P4-6a | P2-5 is the bottleneck for the store side; P3-8 needs only P3-6 and runs in parallel with P3-5, P3-7 and P4-*; P4-6a starts with the real-agent spike |
 | 6 | P2-6, P3-5b, P5-3, P2-8a, P2-8b, P2-8c, P3-10a | the three P2-8 sub-PRs are **sequential** (a → b → c): each edits the schema, the validator and fixture 14 on top of the previous one |
-| 7 | P3-7, P3-10b | P3-7 joins store, recovery and runtime in the desktop app |
-| 8 | P4-3a, P6-1b, P7-1a, P8-1, P3-9, P5-4, P6-3 | |
+| 7 | P3-7 | P3-7 joins store, recovery and runtime in the desktop app |
+| 8 | P4-3a, P6-1b, P7-1a, P8-1, P3-9, P5-4, P6-3, P3-10b | P3-10b needs P3-7 for its `session_config` command |
 | 9 | P4-3b, P4-4, P6-2, P7-1b, P4-6b | |
 | 10 | P7-2a, P8-2 (partial), P4-5a | |
 | 11 | P7-2b, P8-3a | P8-3a also needs P3-9 and P2-8b |
@@ -216,12 +218,13 @@ The 2026-12-03 additions do not lengthen it: each new packet has at least one wa
 
 Files more than one packet changes (merge one, rebase the other; re-run the searches after the rebase):
 
-- **Store migrations**: P2-8b (`approvals.request_kind` and `approvals.refusal`, one migration), P3-10b (session snapshot columns) and P6-3 (`tasks.acceptance_json`), and P8-1b (attention columns; its §3 still names the wrong directory, see "Existing document issues"), each add `crates/agentdock-store/src/migrations/000N_*.sql` and a row in `MIGRATIONS` (`crates/agentdock-store/src/lib.rs` line 88), taking the next free number when they merge. The **first** of them also makes the tests that assume the newest version is 1 version-agnostic: `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121 `v1_v2`, 212 `pre-v2`, 214, 217, 226, 254, 270 version asserts, 293 `supported == 1`; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
+- **Store migrations**: P2-8b (`approvals.request_kind` and `approvals.refusal`, one migration), P3-10b (session snapshot columns) and P6-3 (`tasks.acceptance_json`), and P8-1b (attention columns; its §3 still names the wrong directory, see "Existing document issues"), each add `crates/agentdock-store/src/migrations/000N_*.sql` and a row in `MIGRATIONS` (`crates/agentdock-store/src/lib.rs` line 93 on main `3584f3a`), taking the next free number when they merge. The **first** of them also makes the tests that assume the newest version is 1 version-agnostic: `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121 `v1_v2`, 212 `pre-v2`, 214, 217, 226, 254, 270 version asserts, 293 `supported == 1`; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
 - **`AdapterConfig`** (`crates/agentdock-acp/src/adapters.rs` line 144): P3-10a (`permission_mode`), P4-5a (`question_requests`) and P4-6a (`client_fs`) each add a field. `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal gets the new field (known: `adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 157).
 - **`AdapterError`** (`adapters.rs` line 205): P3-10a adds `ForbiddenMode`. `rg -n "AdapterError::" crates src-tauri`: every exhaustive `match` gets an arm (known: `src-tauri/src/commands.rs` 59–70, `adapter_error`, which maps each variant to a stable IPC error code).
 - **`crates/agentdock-store/src/projector/apply.rs`**: P2-8 puts the five new event types in the "no projection row" arm; P3-10b and P6-3 move theirs into their own arms (`rg -n "EventBody::" crates/agentdock-store/src/projector/apply.rs`).
 - **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b) add scenarios or `scripted` directives. `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: a new scenario needs the `Scenario` enum, `parse`, `dispatch`, `main.rs` when it exits early, and the `every_listed_scenario_parses` list.
 - **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12).
+- **Tauri command registration** (CONVENTIONS §0 rules 8 and 9): P3-9, P3-10b, P4-3a, P4-5a, P5-4, P6-3, P8-3a, P8-3b and P9-2 each add commands, so each edits `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` (`generate_handler!`), the module root `src-tauri/src/commands.rs` (P3-7, PR #116, keeps this file and adds `commands/startup.rs`; no packet creates `commands/mod.rs`, and older packets that name it mean `commands.rs`) and `src-tauri/tests/command_registration.rs`, which the first of them to merge creates (with every command already on main) and every later one extends. Conflicts are adjacent-line only. P4-6b adds no command: it extends P3-10b's `session_config`.
 - **P3-5b's runtime, on main since `3584f3a`** (merged from `feat/p3-5b-session-runtime`; the line numbers below are at `3584f3a` and equal those first checked at `21ecf02`) already contains uses that harness packets change. **The harness sub-PR that changes the type updates them**:
   - `crates/agentdock-orchestrator/src/session_runtime.rs` `on_event`: an exhaustive `match ev` over `AcpEvent` (line 826 on main) → P4-6a's `AcpEvent::FsRequested` needs an arm (`rg -n "match ev|AcpEvent::" crates src-tauri`).
   - `crates/agentdock-orchestrator/tests/common/mod.rs` struct literals on main: line 361 `TaskStateChangedPayload` (P2-8c `acceptance_ack: None`), 664 `AcpPermissionOption` (P2-8b `name: None`), 670 `ApprovalRequestedPayload` (P2-8b `request_kind: None`), 721 and 762 `ApprovalResolvedPayload` (P2-8b `refusal: None`) (`rg -n "(TaskStateChangedPayload|AcpPermissionOption|ApprovalRequestedPayload|ApprovalResolvedPayload) \{" crates src-tauri`).

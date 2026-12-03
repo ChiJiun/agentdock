@@ -36,7 +36,7 @@ New:
 - `crates/agentdock-orchestrator/tests/guarded_operations.rs` (P4-3b)
 - `src-tauri/src/commands/approvals.rs` (`approval_resolve`, `approvals_pending`)
 
-Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` and `bootstrap.rs` (add `approvals: Arc<ApprovalService>` to `Ready`, start the expiry loop), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json`.
+Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` and `bootstrap.rs` (add `approvals: Arc<ApprovalService>` to `Ready`, start the expiry loop), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-approvals-pending`, `allow-approval-resolve`), `src-tauri/src/commands.rs` (module root, `pub mod approvals;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/tests/command_registration.rs` (`COMMANDS` gains both; CONVENTIONS §0 rule 8). `state.rs` / `bootstrap.rs` are created by P3-7.
 
 ## 4. Public types and signatures
 
@@ -372,9 +372,12 @@ The rows above fix the normal path (events, order, actor, `outcome`) and must ma
 | `dropped_caller_writes_killed_once` | drop the `execute_guarded` future after `operation.started`; then call `abort_started_operations_for_task`; expected: exactly one `outcome_unknown{killed}` in total (§5A row O3); the effect's child is gone |
 | `abort_refuses_started_pr_merge` | an in-flight `pr_merge` (test-only effect that waits); expected: `abort_started_operations_for_task` → `Err(Uninterruptible)`; nothing written; the effect is still running and later `succeeded` is accepted |
 
+Command registration (CONVENTIONS §0 rule 8): P4-3a adds `approvals_pending` and `approval_resolve` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
+
 ## 7. Acceptance commands and expected results
 
 ```bash
+cargo test -p agentdock-desktop --test command_registration       # every_command_is_registered passes with approvals_pending and approval_resolve
 cargo test -p agentdock-policy rules                                                     # 6 pass
 cargo test -p agentdock-orchestrator --test approvals_adversarial -- --test-threads=1    # P4-3a: 23 pass
 cargo test -p agentdock-orchestrator --test guarded_operations -- --test-threads=1       # P4-3b: 15 pass

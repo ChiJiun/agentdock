@@ -27,7 +27,7 @@ Non-goals: flipping items from check results (V1; contract row "`orchestrator` w
 ## 3. Files
 
 - New: `crates/agentdock-orchestrator/src/acceptance.rs`, `crates/agentdock-orchestrator/tests/acceptance_flow.rs`, `crates/agentdock-store/src/migrations/000N_task_acceptance.sql` (next free number when it merges), `src-tauri/src/commands/acceptance.rs`, `src/ipc/acceptance.ts`, `src/components/AcceptanceChecklist.tsx`, `src/components/AcceptanceChecklist.test.tsx`.
-- Modified: `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 88, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `task.acceptance_recorded` out of the "no projection row" arm P2-8c put it in: → `tasks.acceptance_json`), `crates/agentdock-store/src/projector/mod.rs` (`TaskRow` (line 87), `TASK_COLUMNS` and `task_row` (lines 169–186) gain `acceptance_json`; `Store::task` / `tasks` read it), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` (`Ready` gets `acceptance: Arc<AcceptanceService>`), `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/i18n/messages.ts`.
+- Modified: `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 93 on main `3584f3a`, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `task.acceptance_recorded` out of the "no projection row" arm P2-8c put it in: → `tasks.acceptance_json`), `crates/agentdock-store/src/projector/mod.rs` (`TaskRow` (line 87), `TASK_COLUMNS` and `task_row` (lines 169–186) gain `acceptance_json`; `Store::task` / `tasks` read it), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` (created by P3-7, a prerequisite; `Ready` gets `acceptance: Arc<AcceptanceService>`), the registration of the commands `acceptance_define`, `acceptance_confirm` and `acceptance_reset` in `commands/acceptance.rs` (the three `src/ipc/acceptance.ts` wrappers of §4; CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod acceptance;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-acceptance-define`, `allow-acceptance-confirm`, `allow-acceptance-reset`), `src-tauri/tests/command_registration.rs`; `src/i18n/messages.ts`.
 - Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit; line numbers known at `bc75159`, orientation only):
   - `TaskRow.acceptance_json` → `rg -n "TaskRow \{|TASK_COLUMNS|FROM tasks" crates src-tauri`: every struct literal and column list (known: `projector/mod.rs` 87, 169, 175, 254, 265; `tests/recovery_kill.rs` 74 only names the type).
   - The migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
@@ -97,9 +97,12 @@ export async function acceptanceReset(taskId: string, itemId: string): Promise<v
 
 `AcceptanceChecklist.test.tsx`: `status_texts`, `confirm_dialog_shows_item_text`, `no_verify_all_button`, `description_rendered_as_text` (`<img onerror>`).
 
+Command registration (CONVENTIONS §0 rule 8): adds `acceptance_define`, `acceptance_confirm` and `acceptance_reset` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
+
 ## 7. Acceptance commands and expected results
 
 ```bash
+cargo test -p agentdock-desktop --test command_registration       # every_command_is_registered passes with acceptance_define, acceptance_confirm and acceptance_reset
 cargo test -p agentdock-orchestrator --test acceptance_flow -- --test-threads=1   # 10 pass
 cargo test -p agentdock-store                                                      # projector + migration (+ lock_and_migrate)
 npm test                                                                           # 4 new tests

@@ -21,7 +21,7 @@ Non-goals: choosing a default permission mode for the user (none is chosen; unse
 ## 2. Prerequisites and parallel work
 
 - P3-10a: P3-4 (merged facade), P3-3 (mock agent), P3-8 (merged as `30f7ece`, PR #103; the line numbers of `adapters_config.rs` and `adapters/discover.rs` at `bc75159` already include it).
-- P3-10b: P3-10a, P3-5b (`SessionRuntime`), P2-8a (event type), P2-5 (projector).
+- P3-10b: P3-10a, P3-5b (`SessionRuntime`), P2-8a (event type), P2-5 (projector), P3-7 (`AppState` / `state.ready()` for the `session_config` command, and the registration files it edits).
 - Parallel: P3-9, P4-*, P5-4, P6-*.
 
 ## 3. Files
@@ -33,12 +33,12 @@ P3-10a:
 - Modified (fixed files): `crates/agentdock-acp/src/client.rs` (`new_session_info`, `set_mode`, `set_mode_config_option`), `crates/agentdock-acp/src/client/events.rs` (view types), `crates/agentdock-acp/src/lib.rs` (re-export the new view types next to `PermissionOptionView`, lines 20–25), `crates/agentdock-acp/src/adapters.rs` (`AdapterConfig` (line 144) gains `#[serde(default)] permission_mode: Option<String>` + validation; `AdapterError` (line 205) gains `ForbiddenMode`), `crates/agentdock-acp/tests/client_mock.rs`, `crates/agentdock-acp/tests/adapters_config.rs`, `crates/agentdock-mock-agent/README.md` (the three scenarios), `docs/compatibility/acp-agents.md` (two new columns, all `not run`).
 - Ripple: `AdapterConfig.permission_mode` → `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal adds `permission_mode: None` (known: `crates/agentdock-acp/src/adapters.rs` 328 `builtin_mock` and 527 unit-test `cfg`, `adapters/discover.rs` 187 suggested config, `tests/adapters_config.rs` 44 `adapter()`, `src-tauri/src/commands.rs` 157 test `save_rejects_forbidden_env_and_writes_nothing`).
 - Ripple: `AdapterError::ForbiddenMode` → `rg -n "AdapterError::" crates src-tauri`: every exhaustive `match` gets an arm (known: `src-tauri/src/commands.rs` 59–70 `adapter_error`: `AdapterError::ForbiddenMode => "adapter_forbidden_mode"`, a stable snake_case IPC code like the others; extend its test `error_codes_are_stable_snake_case` (line 175) with it). The other hits are constructors and test assertions.
-- Ripple: mock scenarios `modes`, `config-options`, `no-modes` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: `Scenario` enum (`scenarios.rs` 19), `parse` (44), `dispatch`, the list in `every_listed_scenario_parses` (540).
+- Ripple: mock scenarios `modes`, `config-options`, `no-modes` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: `Scenario` enum (`scenarios.rs` 19), `parse` (44), `dispatch`, the list in `every_listed_scenario_parses` (598 on main `3584f3a`).
 
 P3-10b:
 
 - New: `crates/agentdock-orchestrator/src/config_snapshot.rs` (pure mapping), `crates/agentdock-store/src/migrations/000N_session_config.sql` (next free number when it merges), `src-tauri/src/commands/session_config.rs`, `src/ipc/sessionConfig.ts`, `src/components/SessionConfigBadge.tsx`, `src/components/SessionConfigBadge.test.tsx`.
-- Modified (fixed files): `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 88, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `session.config_reported` out of the "no projection row" arm P2-8a put it in, into its own arm), `crates/agentdock-store/src/projector/mod.rs` (the read model: `SessionRow` (line 100), `session_row` (line 188) and the column list of `sessions_of` (line 274) gain the snapshot columns; `read.rs` only reads events), `crates/agentdock-orchestrator/tests/real_agent_e2e.rs` or `crates/agentdock-acp/tests/real_agent_e2e.rs` (wherever P3-6/P3-8 put it: one `#[ignore]` test per agent), `src-tauri` registration files as in P3-7, `src/i18n/messages.ts`.
+- Modified (fixed files): `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 93 on main `3584f3a`, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `session.config_reported` out of the "no projection row" arm P2-8a put it in, into its own arm), `crates/agentdock-store/src/projector/mod.rs` (the read model: `SessionRow` (line 100), `session_row` (line 188) and the column list of `sessions_of` (line 274) gain the snapshot columns; `read.rs` only reads events), `crates/agentdock-acp/tests/real_agent_e2e.rs` (on main; P3-6 / P3-8 put it there, not in the orchestrator: one `#[ignore]` test per agent), the registration of `session_config` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod session_config;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-session-config`), `src-tauri/tests/command_registration.rs` (`COMMANDS` gains `session_config`), `src/i18n/messages.ts`.
 - Ripple: `SessionRow` gains columns → `rg -n "SessionRow \{|FROM sessions" crates src-tauri`: every literal and column list (known: `projector/mod.rs` 100, 189, 275).
 - Ripple: `SessionConfig.permission_mode: Option<String>` (P3-5b's type, `session_runtime.rs` 118 on main since `3584f3a`) → `rg -n "SessionConfig \{" crates src-tauri`: every literal adds it (README "Shared files", P3-5b item).
 - Ripple: the migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388).
@@ -149,9 +149,12 @@ P3-10b — `config_snapshot` unit tests in `crates/agentdock-orchestrator/src/co
 
 `SessionConfigBadge.test.tsx`: `unknown_values_say_unknown`, `mode_not_set_notice`, `drift_and_bypass_warnings_are_text`.
 
+Command registration (CONVENTIONS §0 rule 8): P3-10b adds `session_config` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
+
 ## 7. Acceptance commands and expected results
 
 ```bash
+cargo test -p agentdock-desktop --test command_registration       # P3-10b: every_command_is_registered passes with session_config
 cargo test -p agentdock-acp --test client_mock -- --test-threads=1        # P3-10a: previous count + 5
 cargo test -p agentdock-acp --test adapters_config                        # P3-10a: + 1
 cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threads=1   # P3-10b: previous count + 9

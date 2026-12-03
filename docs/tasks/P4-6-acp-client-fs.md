@@ -18,15 +18,15 @@ Goals:
 - **P4-6b**
   - `ClientFsService` (orchestrator) decides and executes each request in Rust, records `session.client_method_handled`, then answers.
   - Pure guards in `agentdock-policy`: secret-file reads and protected-path writes are refused.
-  - UI: per session, "File access through AgentDock: on / off" with the coverage note; the session timeline lists each handled request (method, workspace-relative path, allowed/denied, reason).
+  - UI: per session, "File access through AgentDock: on / off" with the coverage note, and a list of the session's handled requests (method, workspace-relative path, allowed/denied, reason), both next to P3-10b's `SessionConfigBadge` and fed by P3-10b's `session_config` command (no new command).
 
 Non-goals: ACP `terminal/*` (V1); routing `Ask` to an approval card (alpha refuses, see §5 and the owner decision in README); intercepting the agent's own file tools or shell (never: AGENTS.md "no hidden model or tool interception"); line-ending or encoding conversion; partial writes; diff previews before a write (the agent's `session/request_permission` already covers that, P4-3/P4-4).
 
 ## 2. Prerequisites and parallel work
 
 - P4-6a: P3-4, P3-3, P3-6 (adapter templates for the spike).
-- P4-6b: P4-6a, P4-1, P3-5b (`SessionRuntime` routes the event), P2-8a (`session.client_method_handled`), P3-9 (trust rules give the agent-config paths, §5 step 3).
-- Parallel: P3-10, P4-5, P5-4, P6-3.
+- P4-6b: P4-6a, P4-1, P3-5b (`SessionRuntime` routes the event), P2-8a (`session.client_method_handled`), P3-9 (trust rules give the agent-config paths, §5 step 3), P3-10b (the `session_config` command and `SessionConfigView` that P4-6b extends, §5 step 6).
+- Parallel: P3-10a, P4-5, P5-4, P6-3.
 
 ## 3. Files
 
@@ -37,13 +37,13 @@ P4-6a:
 - Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit; line numbers known at `bc75159`, orientation only):
   - `AdapterConfig.client_fs` → `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal adds `client_fs: false` (known: `crates/agentdock-acp/src/adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 157).
   - `AcpEvent::FsRequested` → `rg -n "match ev|match event|AcpEvent::" crates src-tauri`: every exhaustive `match` over `AcpEvent` gets an arm. Known on main: `crates/agentdock-acp/tests/real_agent_e2e.rs` 150–174 (no `_` arm: answer `denied`; it is never sent while `client_fs` is `false`). Known on main since P3-5b merged (`3584f3a`): `crates/agentdock-orchestrator/src/session_runtime.rs` `on_event` (line 826): P4-6a adds the arm (README "Shared files"); until P4-6b routes it, the arm answers the request `-32603` and logs it, it never executes it.
-  - mock scenario `fs-client` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: `Scenario` enum (`scenarios.rs` 19), `parse` (44), `dispatch`, `every_listed_scenario_parses` (540).
+  - mock scenario `fs-client` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: `Scenario` enum (`scenarios.rs` 19), `parse` (44), `dispatch`, `every_listed_scenario_parses` (598 on main `3584f3a`).
   - `AcpConnection::start` gains `opts: ClientOptions` (§4) → `rg -n "AcpConnection::start\(" crates src-tauri`: every call adds it. Known on main: `crates/agentdock-acp/tests/client_mock.rs` 32, 100, 124, 142 and `tests/real_agent_e2e.rs` 111 (`ClientOptions::default()`). Known on main since P3-5b merged (`3584f3a`): `session_runtime.rs` 1773 (`ClientOptions { client_fs: cfg.client_fs }`), together with `SessionConfig.client_fs: bool` (line 118; `rg -n "SessionConfig \{" crates src-tauri`, known `tests/common/mod.rs` 299): P4-6a adds them (README "Shared files").
 
 P4-6b:
 
-- New: `crates/agentdock-policy/src/fs_guard.rs`, `crates/agentdock-policy/tests/fs_guard_cases.rs`, `crates/agentdock-orchestrator/src/client_fs.rs`, `crates/agentdock-orchestrator/tests/client_fs_flow.rs`, `src/components/FsCoverageNote.tsx`, `src/components/FsCoverageNote.test.tsx`.
-- Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/sessions.rs` (session view: `client_fs` and the handled list), `src/i18n/messages.ts`.
+- New: `crates/agentdock-policy/src/fs_guard.rs`, `crates/agentdock-policy/tests/fs_guard_cases.rs`, `crates/agentdock-orchestrator/src/client_fs.rs`, `crates/agentdock-orchestrator/tests/client_fs_flow.rs`, `src/components/FsCoverageNote.tsx`, `src/components/FsCoverageNote.test.tsx`, `src/components/FsAccessList.tsx`, `src/components/FsAccessList.test.tsx`.
+- Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-store/src/read.rs` (on main: `Store::client_method_records`, §4), `src-tauri/src/commands/session_config.rs` and `src/ipc/sessionConfig.ts` (both created by P3-10b: `SessionConfigView` gains `client_fs` and `fs_requests`, §4), `src/components/SessionConfigBadge.tsx` (created by P3-10b: renders `FsCoverageNote` and `FsAccessList` below the badge), `src/i18n/messages.ts`. No new Tauri command, so no registration change (CONVENTIONS §0 rule 8).
 
 ## 4. Public types and signatures
 
@@ -82,7 +82,8 @@ pub fn is_secret_read(rel: &str) -> bool;       // .env, .env.* except .env.exam
 /// `builtin.instructions.` (a prefix match on the built-in id; the three ids are listed in P3-9 §4). A user rule is never
 /// excluded, whatever its id or effects (a user rule cannot use the `builtin.` prefix, P3-9 `load_rules`).
 pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // .git/**, .github/workflows/**, .gitmodules,
-                                                // P4-3's policy file name, and every agent_config entry (dir → prefix)
+                                                // `.git` exactly (the gitlink file of a worktree), P4-3's policy file name,
+                                                // and every agent_config entry (dir → prefix)
 
 // crates/agentdock-orchestrator/src/client_fs.rs
 pub struct ClientFsService { /* Arc<Store>, Redactor, trust rules snapshot */ }
@@ -98,9 +99,30 @@ impl ClientFsService {
 }
 ```
 
+```rust
+// crates/agentdock-store/src/read.rs (P4-6b)
+pub struct ClientMethodRecord { pub seq: i64, pub ts: String, pub method: String, pub path: String,
+                                pub decision: String /* allowed | denied */, pub deny_reason: Option<String> }
+impl Store {
+    /// The session's `session.client_method_handled` events, newest first, at most `limit` (the view asks for 200).
+    pub fn client_method_records(&self, session: &SessionId, limit: usize) -> Result<Vec<ClientMethodRecord>>;
+}
+// src-tauri/src/commands/session_config.rs (P3-10b's view; P4-6b adds two fields)
+//   SessionConfigView { .., client_fs: bool /* true when the session's `session.capabilities_detected` has `client_advertised.fs.writeTextFile` or `readTextFile` true */,
+//                       fs_requests: Vec<ClientMethodRecord> /* newest first, max 200 */ }
+```
+
 ```ts
+// src/ipc/sessionConfig.ts (P4-6b additions to SessionConfigView)
+client_fs: boolean;
+fs_requests: { seq: number; ts: string; method: 'read_text_file' | 'write_text_file'; path: string;
+               decision: 'allowed' | 'denied'; deny_reason?: FsDenyReason }[];
+// FsDenyReason: the P2-8a `deny_reason` values (`read_only_session`, `not_absolute`, ...)
+
 // src/components/FsCoverageNote.tsx
 export function FsCoverageNote(props: { clientFs: boolean }): JSX.Element;
+// src/components/FsAccessList.tsx
+export function FsAccessList(props: { requests: SessionConfigView['fs_requests'] }): JSX.Element;
 ```
 
 ## 5. Implementation steps
@@ -144,7 +166,7 @@ P4-6a — `crates/agentdock-acp/tests/client_fs.rs` (mock agent):
 | `oversized_write_rejected_by_facade` | content 4 MiB + 1 → `-32602`, no event |
 | `close_drains_fs_queue` | shutdown with an unanswered request → agent sees `-32603`; `respond_fs` afterwards → `Err(UnknownTicket)` |
 
-P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git/hooks/pre-commit`, `.github/workflows/ci.yml`, `.claude/settings.json`, `.mcp.json` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`).
+P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git` (the gitlink file), `.git/hooks/pre-commit`, `.github/workflows/ci.yml`, `.claude/settings.json`, `.mcp.json` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`).
 
 P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree, mock `fs-client`):
 
@@ -163,16 +185,16 @@ P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree
 | `cancelled_turn_race_keeps_fs_running` | a test hook cancels the turn (session `active → idle`) after the decision and before the append → the request is answered refused, no `session.client_method_handled` for it, no `error` log; in the next turn an fs request is handled normally (`allowed`, recorded) |
 | `path_swapped_before_rename_denied` | a test hook runs between the temp write and the rename and replaces the target's parent with a junction (Windows) / symlink (Unix) to a directory outside the worktree → `denied/outside_scope`; the outside file is unchanged; no temp file left behind |
 
-`FsCoverageNote.test.tsx`: `on_text_mentions_own_tools_not_checked`, `off_text`.
+`FsCoverageNote.test.tsx`: `on_text_mentions_own_tools_not_checked`, `off_text`. `FsAccessList.test.tsx`: `lists_each_request_as_text` (two records, one `allowed` read and one `denied/read_only_session` write; method, path and a localized reason label per row, newest first; a path containing `<img onerror>` renders as text), `empty_list_says_none` ("No file access through AgentDock yet"). `client_fs_flow.rs` `session_view_lists_handled_requests`: after one allowed read and one denied write, `Store::client_method_records(session, 200)` returns both, newest first, with the stored `deny_reason` (the `session_config` command only maps these records into `SessionConfigView.fs_requests`).
 
 ## 7. Acceptance commands and expected results
 
 ```bash
 cargo test -p agentdock-acp --test client_fs                      # P4-6a: 5 pass
 cargo test -p agentdock-policy --test fs_guard_cases              # P4-6b: 4 pass
-cargo test -p agentdock-orchestrator --test client_fs_flow -- --test-threads=1   # P4-6b: 12 pass on Windows, 11 elsewhere (`junction_escape_denied` is Windows-only)
-npm test                                                          # P4-6b: 2 new tests
-npm run typecheck                                                 # P4-6b: the timeline's deny-reason labels include `read_only_session` (CONVENTIONS §0 rule 6)
+cargo test -p agentdock-orchestrator --test client_fs_flow -- --test-threads=1   # P4-6b: 13 pass on Windows, 12 elsewhere (`junction_escape_denied` is Windows-only)
+npm test                                                          # P4-6b: 4 new tests
+npm run typecheck                                                 # P4-6b: `FsAccessList`'s deny-reason labels include `read_only_session` (CONVENTIONS §0 rule 6)
 python -B -I docs/contracts/validate_fixtures.py
 cargo clippy --workspace --all-targets -- -D warnings             # every test target of every workspace member compiles (§3 ripple hits)
 ```
