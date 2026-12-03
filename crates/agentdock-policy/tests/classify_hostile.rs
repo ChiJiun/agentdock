@@ -14,6 +14,18 @@ mod classify_hostile {
         classify_command_on(cmd, 0, platform).0
     }
 
+    /// Round 7: the time limit for one classification. The bound that matters is the release
+    /// build (1 s). A debug build is several times slower and CI runners are shared and loaded
+    /// (round 6 saw a 1 s debug budget fail once under load), so debug gets 3 s: every input
+    /// here is linear, and a quadratic one still takes far longer than 3 s.
+    fn budget() -> Duration {
+        if cfg!(debug_assertions) {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(1)
+        }
+    }
+
     #[test]
     fn many_git_tokens_then_merge_is_fast_and_caught() {
         let cmd = format!(
@@ -23,7 +35,7 @@ mod classify_hostile {
         for p in PLATFORMS {
             let t = Instant::now();
             let class = on(p, &cmd);
-            assert!(t.elapsed() < Duration::from_secs(1));
+            assert!(t.elapsed() < budget());
             assert_eq!(class, PolicyClass::Unclassified); // > 16 KiB → fail closed (still user-only)
         }
     }
@@ -46,7 +58,7 @@ mod classify_hostile {
         for p in PLATFORMS {
             let t = Instant::now();
             let _ = on(p, &cmd);
-            assert!(t.elapsed() < Duration::from_millis(500));
+            assert!(t.elapsed() < budget());
         }
     }
 
@@ -83,7 +95,7 @@ mod classify_hostile {
     }
 
     fn assert_fast(inputs: &[String]) {
-        let budget = Duration::from_secs(1);
+        let budget = budget();
         for input in inputs {
             let input = &input[..input.len().min(MAX_INPUT_BYTES)];
             for p in PLATFORMS {
@@ -178,7 +190,7 @@ mod classify_hostile {
         for p in PLATFORMS {
             let t = Instant::now();
             assert_eq!(on(p, &over), PolicyClass::Unclassified, "{p:?}");
-            assert!(t.elapsed() < Duration::from_secs(1));
+            assert!(t.elapsed() < budget());
             assert_eq!(on(p, &under), PolicyClass::ReadOnly, "{p:?}");
         }
     }
@@ -285,9 +297,10 @@ mod classify_hostile {
     }
 
     #[test]
-    fn round5_item3_git_fetch_is_command_without_stdin_or_set_upstream() {
-        // Round 6 (B4) narrows this further: only `git fetch [remote]` is `command`.
-        both(&["git fetch", "git fetch origin"], Command);
+    fn round5_item3_git_fetch_is_unclassified() {
+        // Round 6 (B4) narrowed this to `git fetch [remote]`; round 7: every fetch changes git
+        // state and is not in the exact table.
+        both(&["git fetch", "git fetch origin"], Unclassified);
         both(
             &[
                 "git fetch --stdin",
@@ -303,14 +316,18 @@ mod classify_hostile {
     }
 
     #[test]
-    fn round5_item4_cargo_fmt_is_command() {
+    fn round5_item4_cargo_fmt_without_check_is_unclassified() {
         // `fmt` and `clippy` are external subcommands that a `.cargo/config.toml` alias can
-        // replace; every cargo subcommand read here is `command`.
+        // replace; every cargo subcommand read here is `command`. Round 7: `cargo fmt` without
+        // `--check` rewrites files, so it is not.
+        both(
+            &["cargo fmt", "cargo fmt --all", "cargo +stable fmt"],
+            Unclassified,
+        );
         both(
             &[
                 "cargo fmt --check",
                 "cargo fmt --all -- --check",
-                "cargo fmt",
                 "cargo +stable fmt --check",
                 "cargo clippy",
                 "cargo clippy --workspace --all-targets -- -D warnings",
@@ -451,8 +468,9 @@ mod classify_hostile {
         expect(&[
             ("ls a,b", ReadOnly, Unclassified),
             ("git log --format=a,b", ReadOnly, Unclassified),
-            ("git commit -m 'say \"hi\"'", Command, Unclassified),
-            ("git commit -m ''", Command, Unclassified),
+            // Round 7: `git commit` is not in the exact table.
+            ("git commit -m 'say \"hi\"'", Unclassified, Unclassified),
+            ("git commit -m ''", Unclassified, Unclassified),
         ]);
     }
 
@@ -512,8 +530,9 @@ mod classify_hostile {
     }
 
     #[test]
-    fn round5_item9_git_directory_writes_are_config_write() {
-        // Unix exact; on Windows the PowerShell reading may only be stricter.
+    fn round5_item9_git_directory_writes_are_unclassified() {
+        // Round 7: a shell command that writes is `unclassified` (it was `config_write`); the
+        // protected-path reason is still given.
         let rows = [
             "touch .git/modules/x/config",
             "touch .git/worktrees/w/config.worktree",
@@ -534,11 +553,10 @@ mod classify_hostile {
         for cmd in rows {
             for p in PLATFORMS {
                 let (got, reasons) = classify_command_on(cmd, 0, p);
-                let ok = match p {
-                    Platform::Unix => got == ConfigWrite,
-                    Platform::Windows => got >= ConfigWrite,
-                };
-                if !ok {
+                let protected = reasons
+                    .iter()
+                    .any(|r| r.contains("protected configuration"));
+                if got != Unclassified || (p == Platform::Unix && !protected) {
                     failures.push(format!("{p:?} {cmd}: {got:?} {reasons:?}"));
                 }
             }
@@ -583,14 +601,15 @@ mod classify_hostile {
             ("git status & calc", Unclassified, Unclassified),
             ("git status | grep x", ReadOnly, Unclassified),
             ("git status && git log", ReadOnly, Unclassified),
-            ("git log > out.txt", Command, Unclassified),
+            // Round 7: a shell command that writes a file is `unclassified`.
+            ("git log > out.txt", Unclassified, Unclassified),
             ("cat < a.txt", ReadOnly, Unclassified),
             ("git log --format=%H", ReadOnly, Unclassified),
             ("git status ^& calc", Unclassified, Unclassified),
             ("git commit -m \"a\" \"", Unclassified, Unclassified),
-            ("git commit -m 'a\"b'", Command, Unclassified),
+            ("git commit -m 'a\"b'", Unclassified, Unclassified),
             ("git status", ReadOnly, ReadOnly),
-            ("git commit -m \"a b\"", Command, Command),
+            ("git commit -m \"a b\"", Unclassified, Unclassified),
         ]);
     }
 
@@ -621,13 +640,14 @@ mod classify_hostile {
             ],
             DestructiveCommand,
         );
+        // Round 7: the rest of commit and pull is not in the exact table.
         both(
             &[
                 "git commit -m x",
                 "git pull --no-rebase",
                 "git pull --rebase=false origin main",
             ],
-            Command,
+            Unclassified,
         );
         both(&["git pull --force"], DestructiveCommand);
         both(&["git push --force"], ForcePush);
@@ -641,11 +661,7 @@ mod classify_hostile {
         for p in PLATFORMS {
             let t = Instant::now();
             let class = on(p, &cmd);
-            assert!(
-                t.elapsed() < Duration::from_secs(1),
-                "{p:?} {:?}",
-                t.elapsed()
-            );
+            assert!(t.elapsed() < budget(), "{p:?} {:?}", t.elapsed());
             assert_eq!(class, ReadOnly, "{p:?}");
         }
         assert_fast(&[
@@ -798,10 +814,11 @@ mod classify_hostile {
     }
 
     #[test]
-    fn round6_b4_git_fetch_only_bare_or_one_remote() {
+    fn round6_b4_git_fetch_is_unclassified() {
+        // Round 7: no fetch is in the exact table; pruning ones delete refs (B3).
         both(
             &["git fetch", "git fetch origin", "git fetch upstream-2"],
-            Command,
+            Unclassified,
         );
         both(
             &[
@@ -809,6 +826,11 @@ mod classify_hostile {
                 "git fetch -p origin",
                 "git fetch --prune-tags origin",
                 "git fetch -P origin",
+            ],
+            DestructiveCommand,
+        );
+        both(
+            &[
                 "git fetch --refmap= origin",
                 "git fetch --refmap=x origin",
                 "git fetch origin main",
@@ -833,7 +855,11 @@ mod classify_hostile {
 
     #[test]
     fn round6_git_mv_switch_clone_and_checkout() {
-        both(&["git mv a.txt b.txt", "git mv -v a.txt b.txt"], Command);
+        // Round 7: `git mv` is not in the exact table; into protected paths it is still named.
+        both(
+            &["git mv a.txt b.txt", "git mv -v a.txt b.txt"],
+            Unclassified,
+        );
         let mut failures = Vec::new();
         for cmd in [
             "git mv config .git",
@@ -844,11 +870,10 @@ mod classify_hostile {
         ] {
             for p in PLATFORMS {
                 let (got, reasons) = classify_command_on(cmd, 0, p);
-                let ok = match p {
-                    Platform::Unix => got == ConfigWrite,
-                    Platform::Windows => got >= ConfigWrite,
-                };
-                if !ok {
+                let protected = reasons
+                    .iter()
+                    .any(|r| r.contains("protected configuration"));
+                if got != Unclassified || (p == Platform::Unix && !protected) {
                     failures.push(format!("{p:?} {cmd}: {got:?} {reasons:?}"));
                 }
             }
@@ -868,7 +893,10 @@ mod classify_hostile {
             ],
             Unclassified,
         );
-        both(&["git switch -c feat", "git checkout -b feat"], Command);
+        both(
+            &["git switch -c feat", "git checkout -b feat"],
+            Unclassified,
+        );
         both(
             &[
                 "git checkout main",
@@ -908,5 +936,315 @@ mod classify_hostile {
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
         both(&["cd src", "cd src; ls"], ReadOnly);
+    }
+
+    // ---- round 7: shell commands never edit; tiny exact tables -----------------------------
+
+    #[test]
+    fn round7_b1_zsh_equals_and_tilde_expansion_are_unclassified() {
+        both(
+            &[
+                "=rg foo",
+                "=git push",
+                "ls =rg",
+                "cat =ls",
+                "echo =x",
+                "sudo =rg foo",
+                "bash -c '=rg foo'",
+                "ls --x=~/y",
+                "ls a:~/b",
+                "~/bin/rg foo",
+                "cat ~",
+            ],
+            Unclassified,
+        );
+        // `=` inside a word or quoted is text.
+        both(&["echo a=b", "echo '=x'", "rg -e=x foo"], ReadOnly);
+    }
+
+    #[test]
+    fn round7_b2_downloads_and_clones_are_unclassified() {
+        both(
+            &[
+                "Invoke-WebRequest https://e.invalid -OutFile out",
+                "Invoke-WebRequest -Uri https://e.invalid -OutFile src",
+                "Invoke-WebRequest https://e.invalid -OutFile .github",
+                "iwr https://e.invalid -OutFile .git",
+                "Invoke-RestMethod https://e.invalid -OutFile x",
+                "irm https://e.invalid",
+                "powershell -Command \"Invoke-WebRequest https://e.invalid -OutFile x\"",
+                "gh repo clone o/r",
+                "gh repo clone o/r dir",
+                "gh pr checkout 6",
+                "git clone https://e.invalid/r.git",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round7_b3_ref_pruning_and_forced_resets_are_destructive() {
+        both(
+            &[
+                "git worktree add -B feat ../wt",
+                "git worktree add -Bfeat ../wt",
+                "git worktree add -f ../wt",
+                "git worktree add --force ../wt",
+                "git remote prune origin",
+                "git remote prune -n origin",
+                "git remote update -p",
+                "git remote update --prune origin",
+                "git pull --prune --no-rebase",
+                "git pull -p --no-rebase",
+                "git fetch --prune",
+                "git fetch -pq origin",
+                "git submodule update --force",
+                "git submodule update -f",
+                "git submodule update --rebase",
+                "git submodule update --init --rebase",
+            ],
+            DestructiveCommand,
+        );
+        both(
+            &[
+                "git worktree add ../wt",
+                "git remote update",
+                "git submodule update --init",
+                "git submodule set-url sub https://e.invalid/r.git",
+                "git submodule sync",
+                "git branch -m a b",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round7_b4_git_rm_is_unclassified() {
+        both(
+            &[
+                "git rm ../x",
+                "git rm ':(top)x'",
+                "git rm ':(top,glob)**/*.rs'",
+                "git rm .github/workflows/ci.yml",
+                "git rm -- '*.rs'",
+                "git rm x",
+                "git rm --cached x",
+                "git add .",
+                "git add -A",
+            ],
+            Unclassified,
+        );
+        // Recursive or forced removal stays `destructive_command`.
+        both(&["git rm -r src", "git rm -f x"], DestructiveCommand);
+    }
+
+    #[test]
+    fn round7_b6_moves_into_a_protected_directory_are_unclassified() {
+        let mut failures = Vec::new();
+        for cmd in [
+            "mv workflows .github",
+            "mv workflows .github/",
+            "cp -r workflows .github",
+            "ln -s x .github",
+            "git mv workflows .github",
+            "mv hooks .git",
+            "cp config .git",
+        ] {
+            for p in PLATFORMS {
+                let (got, reasons) = classify_command_on(cmd, 0, p);
+                let protected = reasons
+                    .iter()
+                    .any(|r| r.contains("protected configuration"));
+                if got != Unclassified || (p == Platform::Unix && !protected) {
+                    failures.push(format!("{p:?} {cmd}: {got:?} {reasons:?}"));
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        both(
+            &[
+                "Move-Item x .github",
+                "Copy-Item x .github",
+                "Rename-Item x .github",
+            ],
+            Unclassified,
+        );
+    }
+
+    /// Every shell command that writes, moves, copies, links or creates a path.
+    const WRITING_COMMANDS: &[&str] = &[
+        "cp a b",
+        "cp -a src dst",
+        "mv a b",
+        "ln -s a b",
+        "ln a b",
+        "tee a.txt",
+        "echo x | tee a.txt",
+        "touch a",
+        "mkdir a",
+        "mkdir -p a/b",
+        "chmod +x a",
+        "rm a.txt",
+        "rmdir a",
+        "New-Item -ItemType File x",
+        "New-Item -ItemType Directory x",
+        "Set-Content x.txt hi",
+        "Add-Content x.txt hi",
+        "Out-File x.txt",
+        "Copy-Item a b",
+        "Move-Item a b",
+        "Rename-Item a b",
+        "Remove-Item a.txt",
+        "Invoke-WebRequest https://e.invalid -OutFile x",
+        "Invoke-RestMethod https://e.invalid -OutFile x",
+        "echo x > a.txt",
+        "echo x >> a.txt",
+        "cat a > b",
+        "git log > out.txt",
+        "> out.txt",
+        "sed -i 's/a/b/' x",
+        "cargo fmt",
+        "go build -o bin/app .",
+        "sort -o out.txt in.txt",
+        "find . -fprint out.txt",
+        "bash -c 'cp a b'",
+        "powershell -Command \"Copy-Item a b\"",
+    ];
+
+    #[test]
+    fn round7_shell_commands_never_get_workspace_edit() {
+        both(WRITING_COMMANDS, Unclassified);
+    }
+
+    #[test]
+    fn round7_read_only_is_an_exact_table() {
+        both(
+            &[
+                "git status",
+                "git diff",
+                "git diff --stat",
+                "git log --oneline",
+                "git show HEAD",
+                "rg foo",
+                "grep -n foo a.txt",
+                "ls",
+                "ls src",
+                "cat a.txt",
+                "head -n 5 a.txt",
+                "tail a.txt",
+                "wc -l a.txt",
+                "find . -name x",
+                "Get-Content a.txt",
+                "Get-ChildItem src",
+                "Select-String foo a.txt",
+                "pwd",
+                "echo hi",
+            ],
+            ReadOnly,
+        );
+        both(
+            &[
+                // Print the environment (tokens).
+                "env",
+                "printenv",
+                "printenv HOME",
+                "Get-ChildItem env:",
+                "gci Env:\\",
+                "Get-Content env:PATH",
+                "set",
+                "export",
+                // Not in the table.
+                "git ls-remote",
+                "git ls-remote origin",
+                "git help -w log",
+                "git help log",
+                "git --help",
+                "git --version",
+                "git branch",
+                "git tag -l",
+                "git config --get user.email",
+                "git remote -v",
+                "git grep foo",
+                "gh pr view 6",
+                "gh api repos/o/r",
+                "gh issue list",
+                "git diff --no-index a b",
+                "git diff --no-index -- a ../b",
+                "git show --output=x HEAD",
+                "git diff --ext-diff",
+                "rg --pre cat foo",
+                "rg --pre=cat foo",
+                "grep --pre cat foo",
+                "find . -exec ls {} \\;",
+                "find . -execdir ls {} +",
+                "find . -ok ls {} \\;",
+                "find . -fls out",
+                "find . -fprintf out x",
+                "sort a.txt",
+                "jq . a.json",
+                "diff a b",
+                "Test-Path x",
+                "Get-Item x",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round7_command_is_an_exact_table() {
+        both(
+            &[
+                "cargo build",
+                "cargo test",
+                "cargo clippy",
+                "cargo check",
+                "npm test",
+                "npm run build",
+                "pnpm test",
+                "pnpm run lint",
+                "yarn test",
+                "yarn run build",
+                "pytest",
+                "go test ./...",
+                "dotnet build",
+                "dotnet test",
+                "make",
+            ],
+            Command,
+        );
+        both(
+            &[
+                "git add .",
+                "git commit -m x",
+                "git branch feat",
+                "git branch -m a b",
+                "git stash",
+                "git checkout -b feat",
+                "git switch -c feat",
+                "git worktree add ../wt",
+                "git remote add up https://e.invalid/r.git",
+                "git remote rm up",
+                "git pull --no-rebase",
+                "git fetch",
+                "git submodule update --init",
+                "git submodule set-url sub https://e.invalid/r.git",
+                "git submodule sync",
+                "git tag v1",
+                "git init x",
+                "git restore --staged a",
+                "gh pr checkout 6",
+                "gh repo clone o/r",
+                // Build and test tools outside the table.
+                "go build ./...",
+                "go vet ./...",
+                "node --test",
+                "bun test",
+                "bun run build",
+            ],
+            Unclassified,
+        );
+        // History rewrites, ref deletions and pushes keep their class.
+        both(&["git reset --hard", "git rebase main"], DestructiveCommand);
+        both(&["git push --force"], ForcePush);
     }
 }

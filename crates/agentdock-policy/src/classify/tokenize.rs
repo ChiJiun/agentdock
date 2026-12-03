@@ -84,6 +84,8 @@ pub(crate) enum OpaqueReason {
     /// native program differently (an embedded `"`, an empty string, or a space with a
     /// trailing `\`).
     NativeArgument,
+    /// Round 7: an unquoted word starting with `=` (zsh runs `=cmd` as the path of `cmd`).
+    EqualsExpansion,
 }
 
 impl fmt::Display for OpaqueReason {
@@ -110,6 +112,7 @@ impl fmt::Display for OpaqueReason {
             Self::ArrayOperator => "PowerShell array or comma operator",
             Self::ExtendedGlob => "extended glob or array assignment",
             Self::NativeArgument => "PowerShell argument passed differently by 5.1 and 7",
+            Self::EqualsExpansion => "word starting with = (zsh path expansion)",
         })
     }
 }
@@ -590,6 +593,14 @@ impl Parser<'_> {
             '%' if d == Dialect::Cmd => self.percent()?,
             '~' if d != Dialect::Cmd && self.word_is_empty() => {
                 return Err(OpaqueReason::Expansion)
+            }
+            // Round 7: bash and zsh expand `~` after `=` or `:` too (`--prefix=~/x`, `a:~/b`).
+            '~' if d == Dialect::Posix && self.word.ends_with(['=', ':']) => {
+                return Err(OpaqueReason::Expansion)
+            }
+            // Round 7 (B1): zsh `=rg` is the full path of `rg` (`=cmd` expansion).
+            '=' if d != Dialect::Cmd && self.word_is_empty() => {
+                return Err(OpaqueReason::EqualsExpansion)
             }
             '@' if d == Dialect::PowerShell && self.word_is_empty() => self.at_sign()?,
             other if !other.is_ascii() => return Err(OpaqueReason::Character),

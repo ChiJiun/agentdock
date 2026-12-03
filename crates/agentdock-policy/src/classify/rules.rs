@@ -29,7 +29,18 @@ pub(super) fn classify_argv(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Po
         out.raise(ctx, Unclassified, "unwrap depth over 4");
         return Unclassified;
     }
-    let (class, why) = strip_and_classify(argv, ctx, out);
+    let (paths_before, dirs_before) = (out.paths.len(), out.dir_checks.len());
+    let (mut class, mut why) = strip_and_classify(argv, ctx, out);
+    // Round 7: a shell command never gets `workspace_edit` (or any class below
+    // `destructive_command`) once it writes, moves, links, creates or deletes a path.
+    let writes = out.paths[paths_before.min(out.paths.len())..]
+        .iter()
+        .any(|(_, intent)| matches!(intent, PathIntent::Write | PathIntent::Delete))
+        || out.dir_checks.len() > dirs_before;
+    if writes && class < DestructiveCommand {
+        class = Unclassified;
+        why = "shell command writes files";
+    }
     out.raise(ctx, class, why);
     class
 }
@@ -614,7 +625,11 @@ fn env_wrapper(rest: &[String], floor: &mut Rule) -> EnvResult {
         }
         break;
     }
-    EnvResult::Next(k.min(rest.len()))
+    // Round 7: without a program, `env` prints the environment (tokens included).
+    if k >= rest.len() {
+        return EnvResult::Done((Unclassified, "env without a program prints the environment"));
+    }
+    EnvResult::Next(k)
 }
 
 /// `export` / `declare` / `typeset` / `local` / `readonly`: the assignments apply to the
@@ -715,10 +730,75 @@ fn glob_may_be_option(args: &[String], ctx: &Ctx) -> bool {
     false
 }
 
-/// Round 4: only programs in this positive list, with options and subcommands that pass their
-/// own positive lists, get `read_only`, `workspace_edit` or `command`; any other program is
-/// `unclassified` (stricter than the packet's "any other argv[0] → Command").
+/// Round 7: programs whose `read_only` result is kept (each with its own option list; paths
+/// go to P4-1 as reads). `env`, `printenv`, `set` and `Get-ChildItem env:` print tokens and
+/// are not here; git keeps its own table ([`git_rule`]). Shells and `powershell` pass their
+/// inner commands' class through (those are checked here too).
+const READ_TABLE: &[&str] = &[
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "rg",
+    "grep",
+    "find",
+    "pwd",
+    "echo",
+    "sed",
+    "get-content",
+    "gc",
+    "get-childitem",
+    "gci",
+    "select-string",
+    "sls",
+    "cd",
+    "chdir",
+    "pushd",
+    "set-location",
+    "sl",
+    "true",
+    "false",
+];
+
+/// Round 7: programs whose `command` result is kept: build and test tools, each with its own
+/// exact shapes (`cargo build|check|test|clippy`, `cargo fmt --check`, `npm|pnpm|yarn test`,
+/// `npm|pnpm|yarn run <script>`, `pytest`, `python -m pytest`, `go test`, `make`,
+/// `dotnet build|test`). `node` and `bun` are not in the table; `go` only for `go test`.
+const COMMAND_TABLE: &[&str] = &[
+    "cargo", "npm", "pnpm", "yarn", "pytest", "py.test", "go", "make", "dotnet",
+];
+
+/// `find` primaries that run a program or write a file.
+const FIND_ACTIONS: &[&str] = &[
+    "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf", "-fls",
+];
+
+/// Round 7 (exact tables): `read_only` and `command` are kept only for the programs of
+/// [`READ_TABLE`] and [`COMMAND_TABLE`] (git, shells and `powershell` check their own);
+/// `workspace_edit` never comes from a shell command. Classes from `config_write` up are kept.
 fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let rule = program_rule_inner(name, argv, ctx, out);
+    let passes = matches!(
+        name,
+        "git" | "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" | "powershell" | "pwsh"
+    );
+    let kept = match rule.0 {
+        ReadOnly if name == "find" => !argv[1..].iter().any(|a| FIND_ACTIONS.contains(&a.as_str())),
+        ReadOnly => passes || READ_TABLE.contains(&name),
+        Command if name == "go" => argv.get(1).is_some_and(|a| a == "test"),
+        Command => passes || COMMAND_TABLE.contains(&name) || is_python(name),
+        WorkspaceEdit => false,
+        _ => true,
+    };
+    if kept {
+        rule
+    } else {
+        (Unclassified, "not in the exact table of low classes")
+    }
+}
+
+fn program_rule_inner(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let args = &argv[1..];
     if ctx.dialect == Dialect::PowerShell && argv.iter().any(|a| names_command_drive(a)) {
         return (
@@ -1696,14 +1776,16 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             | "--no-optional-locks"
             | "--no-advice"
             | "--no-lazy-fetch" => k += 1,
-            "--version" | "--help" | "-h" | "-v" => return (ReadOnly, "git help"),
+            "--version" | "--help" | "-h" | "-v" => {
+                return (Unclassified, "git help is not in the exact table")
+            }
             s if s.starts_with("--namespace=") || s.starts_with("--list-cmds=") => k += 1,
             s if s.starts_with('-') => return (Unclassified, "unknown git option"),
             _ => break,
         }
     }
     let Some(sub) = args.get(k) else {
-        return (ReadOnly, "git help");
+        return (Unclassified, "git help is not in the exact table");
     };
     let rest = &args[k + 1..];
     // Options that make git run another program (any subcommand).
@@ -1713,7 +1795,65 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     ) {
         return (Unclassified, "git option that runs a program");
     }
-    git_sub(sub, rest, ctx, out)
+    // Round 7 (B3): ref deletions and forced resets that the per-subcommand rules below do
+    // not single out.
+    if let Some(why) = git_ref_rewrite(sub, rest) {
+        return (DestructiveCommand, why);
+    }
+    let rule = git_sub(sub, rest, ctx, out);
+    // Round 7: `read_only` only for `status`, `diff`, `log` and `show` (without `--no-index`,
+    // which reads paths outside the repository); every other change to git state below
+    // `git_push` (`add`, `rm`, `mv`, `commit`, `branch`, `remote`, `pull`, `fetch`, ...) is
+    // `unclassified`. `git config` writes stay `config_write`; pushes, ref deletions and
+    // history rewrites keep their class.
+    let read = matches!(sub.as_str(), "status" | "diff" | "log" | "show")
+        && !rest.iter().any(|a| a.starts_with("--no-index"));
+    match rule.0 {
+        ReadOnly if read => rule,
+        ConfigWrite if sub == "config" => rule,
+        c if c >= GitPush => rule,
+        _ => (Unclassified, "git subcommand not in the exact table"),
+    }
+}
+
+/// Round 7 (B3): `git worktree add -B|-f`, `git remote prune`, `git remote update -p`,
+/// `git pull|fetch --prune` (`-p`, `-P`, `--prune-tags`) and `git submodule update
+/// --force|--rebase` delete or reset refs (or discard submodule changes).
+fn git_ref_rewrite(sub: &str, rest: &[String]) -> Option<&'static str> {
+    let first = rest
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str);
+    let short = |letters: &[char]| {
+        rest.iter().any(|a| {
+            a.starts_with('-')
+                && !a.starts_with("--")
+                && a[1..].chars().any(|c| letters.contains(&c))
+        })
+    };
+    let long = |names: &[&str]| {
+        rest.iter().any(|a| {
+            names
+                .iter()
+                .any(|n| a == n || a.starts_with(&format!("{n}=")))
+        })
+    };
+    match (sub, first) {
+        ("worktree", Some("add")) if short(&['B', 'f']) || long(&["--force"]) => {
+            Some("git worktree add -B or --force resets a branch")
+        }
+        ("remote", Some("prune")) => Some("git remote prune deletes remote-tracking refs"),
+        ("remote", Some("update")) if short(&['p']) || long(&["--prune"]) => {
+            Some("git remote update --prune deletes remote-tracking refs")
+        }
+        ("pull" | "fetch", _) if short(&['p', 'P']) || long(&["--prune", "--prune-tags"]) => {
+            Some("git pull or fetch --prune deletes refs")
+        }
+        ("submodule", Some("update")) if short(&['f']) || long(&["--force", "--rebase"]) => {
+            Some("git submodule update --force or --rebase discards or rewrites commits")
+        }
+        _ => None,
+    }
 }
 
 /// `rule` when `rest` parses with `spec`, otherwise [`GIT_UNKNOWN`].
