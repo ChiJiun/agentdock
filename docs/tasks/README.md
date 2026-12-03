@@ -1,8 +1,8 @@
 # AgentDock alpha task packets
 
-> **繁中摘要**：這裡是 v0.1.0-alpha（P1–P9）的實作任務包，目標是讓能力較弱的模型（通常是透過 MCP 操作擁有者 Linux VM 的模型）照著做就能一次完成，再由 Codex／Claude Code 依每包的 §12 檢查清單 review。先讀 [CONVENTIONS.md](CONVENTIONS.md)（共用規則、12 節格式、Linux 前置套件、Windows CI 判讀）與 [ADR-0004](../decisions/0004-rust-primary-backend.md)（後端全 Rust、Node PR 只當行為參考）。本檔列出：任務包總覽與模型等級、依賴圖與平行化建議、#51 alpha gate 對照、尚未涵蓋的項目、待擁有者決定的問題、既有文件問題，以及 V1 待寫清單。行號一律以 main `c9e33cf` 為準。
+> **繁中摘要**：這裡是 v0.1.0-alpha（P1–P9）的實作任務包，目標是讓能力較弱的模型（通常是透過 MCP 操作擁有者 Linux VM 的模型）照著做就能一次完成，再由 Codex／Claude Code 依每包的 §12 檢查清單 review。先讀 [CONVENTIONS.md](CONVENTIONS.md)（共用規則、12 節格式、Linux 前置套件、Windows CI 判讀）與 [ADR-0004](../decisions/0004-rust-primary-backend.md)（後端全 Rust、Node PR 只當行為參考）。本檔列出：任務包總覽與模型等級、依賴圖與平行化建議、#51 alpha gate 對照、尚未涵蓋的項目、待擁有者決定的問題、既有文件問題，以及 V1 待寫清單。行號：2026-12-03 harness PR 新增與修改的內容以 main `3584f3a` 為準，其餘原始任務包以 main `c9e33cf` 為準，另有標示者除外。
 
-Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line numbers in every packet refer to main `c9e33cf` unless stated otherwise.
+Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line numbers: the packets and edits of the 2026-12-03 harness PR (P2-8, P3-9, P3-10, P4-5, P4-6, P5-4, P6-3 and the harness edits of P4-3, P4-4, P6-1, P8-3, P9-2, CONVENTIONS and this file) refer to main `3584f3a`; the rest of the original packets refer to main `c9e33cf`; a line that cites another commit says so.
 
 ## How to use
 
@@ -115,6 +115,7 @@ graph LR
   P4_1 --> P4_2[P4-2]
   P4_2 --> P4_3a[P4-3a]
   P3_7 --> P4_3a
+  P2_8b --> P4_3a
   P4_3a --> P4_3b[P4-3b]
   P4_3a --> P4_4[P4-4]
   P4_1 --> P5_1[P5-1]
@@ -224,7 +225,8 @@ Files more than one packet changes (merge one, rebase the other; re-run the sear
 - **`crates/agentdock-store/src/projector/apply.rs`**: P2-8 puts the five new event types in the "no projection row" arm; P3-10b and P6-3 move theirs into their own arms (`rg -n "EventBody::" crates/agentdock-store/src/projector/apply.rs`).
 - **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b) add scenarios or `scripted` directives. `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: a new scenario needs the `Scenario` enum, `parse`, `dispatch`, `main.rs` when it exits early, and the `every_listed_scenario_parses` list.
 - **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12).
-- **Tauri command registration** (CONVENTIONS §0 rules 8 and 9): P3-9, P3-10b, P4-3a, P4-5a, P5-4, P6-3, P8-3a, P8-3b and P9-2 each add commands, so each edits `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` (`generate_handler!`), the module root `src-tauri/src/commands.rs` (P3-7, PR #116, keeps this file and adds `commands/startup.rs`; no packet creates `commands/mod.rs`, and older packets that name it mean `commands.rs`) and `src-tauri/tests/command_registration.rs`, which the first of them to merge creates (with every command already on main) and every later one extends. Conflicts are adjacent-line only. P4-6b adds no command: it extends P3-10b's `session_config`.
+- **Tauri command registration** (CONVENTIONS §0 rules 8 and 9): P3-9, P3-10b, P4-3a, P4-5a, P5-4, P6-3, P8-3a, P8-3b and P9-2 each add commands, and so do the original packets P6-2, P7-1b, P7-2, P8-1, P8-2 and P8-4 (their §3 already lists `build.rs` and the capability; they predate rule 8, so whoever picks one up also adds its commands to `COMMANDS` in `command_registration.rs`). Each of them edits `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` (`generate_handler!`), the module root `src-tauri/src/commands.rs` (P3-7, PR #116, keeps this file and adds `commands/startup.rs`; no packet creates `commands/mod.rs`, and older packets that name it mean `commands.rs`) and `src-tauri/tests/command_registration.rs`, which the first of them to merge creates (with every command already on main) and every later one extends. Conflicts are adjacent-line only. P4-6b adds no command: it extends P3-10b's `session_config`.
+- **`src/ipc/contract.ts` and `src/ipc/contract.test.ts`** (CONVENTIONS §0 rule 10 (a)): P4-4, P4-5a, P4-6b and P8-3a mirror schema enums there (P4-5b extends P8-3a's notice, not these files); the first of them to merge creates both files, later ones add arrays. Conflicts are adjacent-line only.
 - **P3-5b's runtime, on main since `3584f3a`** (merged from `feat/p3-5b-session-runtime`; the line numbers below are at `3584f3a` and equal those first checked at `21ecf02`) already contains uses that harness packets change. **The harness sub-PR that changes the type updates them**:
   - `crates/agentdock-orchestrator/src/session_runtime.rs` `on_event`: an exhaustive `match ev` over `AcpEvent` (line 826 on main) → P4-6a's `AcpEvent::FsRequested` needs an arm (`rg -n "match ev|AcpEvent::" crates src-tauri`).
   - `crates/agentdock-orchestrator/tests/common/mod.rs` struct literals on main: line 361 `TaskStateChangedPayload` (P2-8c `acceptance_ack: None`), 664 `AcpPermissionOption` (P2-8b `name: None`), 670 `ApprovalRequestedPayload` (P2-8b `request_kind: None`), 721 and 762 `ApprovalResolvedPayload` (P2-8b `refusal: None`) (`rg -n "(TaskStateChangedPayload|AcpPermissionOption|ApprovalRequestedPayload|ApprovalResolvedPayload) \{" crates src-tauri`).

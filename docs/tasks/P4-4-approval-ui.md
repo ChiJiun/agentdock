@@ -32,6 +32,8 @@ New:
 - `src/components/ApprovalCard.test.tsx`
 - `src-tauri/tests/fixtures/ipc/approval_view.json` (IPC fixture shared by Rust and TS, same pattern as P1-2)
 - `src-tauri/tests/approval_view_fixture.rs`
+- `src-tauri/tests/fixtures/ipc/resolve_errors.json` (the `ResolveError` IPC codes as a JSON array; CONVENTIONS §0 rule 10 (a))
+- `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (CONVENTIONS §0 rule 10 (a)): new if no earlier packet created them (README "Shared files"), otherwise modified; P4-4 adds `POLICY_CLASSES`, `APPROVAL_SOURCES`, `APPROVAL_STATES` and their types
 
 Modified: `src/i18n/messages.ts` (add the same keys to both `en` and `zh`; `zh` is typed `Record<MessageKey, string>`, so a missing key fails to compile), `src/App.tsx` (real data only when `isTauri()`; demo mode unchanged), `src/styles.css`.
 
@@ -39,14 +41,19 @@ Modified: `src/i18n/messages.ts` (add the same keys to both `en` and `zh`; `zh` 
 
 ```ts
 // src/ipc/approvals.ts
-export type PolicyClass =
-  | 'read_only' | 'workspace_edit' | 'command' | 'config_write' | 'git_push' | 'pr_write' | 'external_write'
-  | 'pr_merge' | 'force_push' | 'branch_delete' | 'worktree_remove' | 'destructive_command' | 'unclassified';
+// Value sources (CONVENTIONS §0 rule 10 (a)). Schema enums come from src/ipc/contract.ts, never retyped here:
+//   POLICY_CLASSES ↔ schema `PolicyClass` (line 316 on main `3584f3a`), APPROVAL_SOURCES ↔ `ApprovalSource` (306),
+//   APPROVAL_STATES ↔ `ApprovalState` (302; P2-8b adds `answered`). IPC-only values name their Rust type:
+//   `policy_hint` ← the `ApprovalView` of `src-tauri/src/commands/approvals.rs` (P4-3a), checked by approval_view.json;
+//   `ResolveError` ← P4-3's `ResolveError` mapped in `commands/approvals.rs`, checked by resolve_errors.json (§6);
+//   the decision `'approve' | 'deny'` ← the `decision` parameter of `approval_resolve` (P4-3 §5 step 8).
+import { type PolicyClass, type ApprovalSource, type ApprovalState } from './contract';
+export type { PolicyClass };   // kept exported here for callers that import it from approvals.ts
 
 export interface ApprovalView {
   approval_id: string;          // apr_ + 26 Crockford chars
   task_id: string;
-  source: 'acp_permission' | 'host_policy';
+  source: ApprovalSource;
   classified_kind?: PolicyClass;     // acp_permission only
   operation_kind: string;            // "tool_call" or an OperationKind
   title: string;                     // already redacted by the backend; render as text, never as HTML
@@ -57,7 +64,8 @@ export interface ApprovalView {
   user_only: boolean;
   policy_hint: 'ask_user' | 'policy_denied' | 'policy_approved';
 }
-export type ResolveError = 'not_found' | 'not_pending' | 'expired' | 'wrong_task' | 'fingerprint_mismatch' | 'rejected';
+export const RESOLVE_ERRORS = ['not_found', 'not_pending', 'expired', 'wrong_task', 'fingerprint_mismatch', 'rejected'] as const;
+export type ResolveError = typeof RESOLVE_ERRORS[number];   // equal (as a set) to src-tauri/tests/fixtures/ipc/resolve_errors.json
 
 export function isApprovalView(v: unknown): v is ApprovalView;
 export async function approvalsPending(taskId: string): Promise<ApprovalView[]>;
@@ -70,7 +78,7 @@ export async function approvalResolve(taskId: string, approvalId: string, decisi
 export interface ApprovalCardProps {
   approval: ApprovalView;
   onResolve: (decision: 'approve' | 'deny') => Promise<void>;
-  resolved?: { outcome: 'approved' | 'denied' | 'expired' | 'cancelled' | 'invalidated' };
+  resolved?: { outcome: Exclude<ApprovalState, 'pending'> };
 }
 export function ApprovalCard(props: ApprovalCardProps): JSX.Element;
 
@@ -114,15 +122,17 @@ The Rust side (`src-tauri/src/commands/approvals.rs`, created by P4-3a) must ret
 | `resolved_line_texts` | each of the five `resolved.outcome` values shows the right text (once in `en`, once in `zh`) |
 | `ipc_fixture_matches_type_guard` | reading `src-tauri/tests/fixtures/ipc/approval_view.json` → `isApprovalView` is true |
 
-Rust: `src-tauri/tests/approval_view_fixture.rs` → an `ApprovalView` built in Rust serializes to exactly the fixture.
+Rust: `src-tauri/tests/approval_view_fixture.rs` → an `ApprovalView` built in Rust serializes to exactly the fixture; `resolve_errors_match_fixture`: the IPC code of every `ResolveError` variant (an exhaustive `match` in the test, so a new variant fails to compile until it is listed) equals, as a set, the array in `resolve_errors.json`.
+
+TS (CONVENTIONS §0 rule 10 (a)): `ApprovalCard.test.tsx` `resolve_errors_match_fixture` (`RESOLVE_ERRORS` equals the JSON array as a set); `contract.test.ts`'s table gains `POLICY_CLASSES`, `APPROVAL_SOURCES` and `APPROVAL_STATES` with their schema pointers (`mirrors_equal_schema_enums`, P4-4 writes it if it creates the file). Card test data starts from `approval_view.json` and overrides fields with values taken from the contract arrays (e.g. each of `POLICY_CLASSES`), never with a hand-typed enum string.
 
 ## 7. Acceptance commands and expected results
 
 ```bash
 npm run typecheck                                    # passes
-npm test                                             # 11 new tests pass; existing tests still pass
+npm test                                             # 12 new tests pass (13 if P4-4 creates contract.test.ts); existing tests still pass
 npm run build                                        # passes
-cargo test -p agentdock-desktop --test approval_view_fixture   # 1 pass
+cargo test -p agentdock-desktop --test approval_view_fixture   # 2 pass
 ```
 
 `agentdock-desktop` needs the Tauri Linux system libraries; see CONVENTIONS.md §1 "Linux VM prerequisites" (**ask the owner before installing system packages**).

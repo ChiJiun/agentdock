@@ -118,6 +118,8 @@ Never derived from adapter id, executable name, package version on disk, environ
 6. Tauri `session_config(session_id) -> SessionConfigView { permission_mode, model, effort, agent_version (each value or "unknown"), requested_permission_mode?, mode_drifted: bool, permission_requests_received, edits_without_permission: bool }`. `mode_drifted` = requested is set and the latest reported mode differs. `edits_without_permission` = the session has at least one `session.tool_call` with kind `edit`/`delete`/`move` and `permission_requests_received == 0`.
 7. `SessionConfigBadge`: one line "Mode · Model · Effort · Agent version" with `unknown` shown as "Unknown" / 「未知」; when `requested_permission_mode` is absent, "Mode not set by AgentDock"; when `mode_drifted`, "The agent changed its mode"; when `edits_without_permission`, "This session edited files without ever asking for permission. The agent may be running in its own auto or bypass mode; AgentDock cannot see or enforce that." (en + zh-TW, text nodes only).
 
+**Accepting rules for this packet's writes** (CONVENTIONS §0 rule 10 (b)): `session.config_reported` — P2-8 §5 line 168: `trigger: session_ready` only while the session is `starting` and immediately followed, in the same transaction, by that session's `S02 starting → idle` (the validator checks the next event; the store checks `starting`); `trigger: agent_update` only while the session is `idle`, `active` or `awaiting_permission`; the payload shape is P2-8 §4. Nothing else must follow it.
+
 ## 6. Tests to write first
 
 P3-10a (`client_mock.rs` / `adapters_config.rs`):

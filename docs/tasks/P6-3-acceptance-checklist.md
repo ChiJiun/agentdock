@@ -78,6 +78,8 @@ export async function acceptanceReset(taskId: string, itemId: string): Promise<v
 5. `unverified()` / `unverified_in()` read the projection only (no events). How P8-3b uses it (P8-3 §5 P8-3b step 5): inside the transaction that writes T28 / T29 it compares the current ids with the user's `acknowledged_ids` as a set; different → `Err(TaskError::UnverifiedItems { ids: current })`, no transition, the dialog is shown again (for T29 P8-3b also compares once under the task lock **before** `phase_exit` step 1, so a mismatch has no side effect); equal and non-empty → T28/T29 by `user` carrying `acceptance_ack{unverified_item_ids: ids}`; equal and empty → no `acceptance_ack` (P2-8c requires it exactly when an item is not `passed`, with matching ids).
 6. UI: statuses as text; "Mark verified" opens a dialog with the item description (text node) and "I checked this myself"; no bulk "verify all" button; no keyboard shortcut.
 
+**Accepting rules for this packet's writes** (CONVENTIONS §0 rule 10 (b)): `task.acceptance_recorded` — P2-8 §5 line 180 (`defined` only by `user`, every item `failing`, only while the task is `queued` / `preparing` / `running`; `item_changed` changes exactly one item, only along the legal moves listed there), payload shape P2-8 §4. Its effect on the T28 / T29 guard is P2-8 §5 line 179 (`acceptance_ack` equals the non-`passed` items of the latest checklist); P6-3 writes no task transition.
+
 ## 6. Tests to write first
 
 `crates/agentdock-orchestrator/tests/acceptance_flow.rs`:

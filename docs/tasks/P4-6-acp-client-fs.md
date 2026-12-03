@@ -43,7 +43,7 @@ P4-6a:
 P4-6b:
 
 - New: `crates/agentdock-policy/src/fs_guard.rs`, `crates/agentdock-policy/tests/fs_guard_cases.rs`, `crates/agentdock-orchestrator/src/client_fs.rs`, `crates/agentdock-orchestrator/tests/client_fs_flow.rs`, `src/components/FsCoverageNote.tsx`, `src/components/FsCoverageNote.test.tsx`, `src/components/FsAccessList.tsx`, `src/components/FsAccessList.test.tsx`.
-- Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-store/src/read.rs` (on main: `Store::client_method_records`, §4), `src-tauri/src/commands/session_config.rs` and `src/ipc/sessionConfig.ts` (both created by P3-10b: `SessionConfigView` gains `client_fs` and `fs_requests`, §4), `src/components/SessionConfigBadge.tsx` (created by P3-10b: renders `FsCoverageNote` and `FsAccessList` below the badge), `src/i18n/messages.ts`. No new Tauri command, so no registration change (CONVENTIONS §0 rule 8).
+- Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-store/src/read.rs` (on main: `Store::client_method_records`, §4), `src-tauri/src/commands/session_config.rs` and `src/ipc/sessionConfig.ts` (both created by P3-10b: `SessionConfigView` gains `client_fs` and `fs_requests`, §4), `src/components/SessionConfigBadge.tsx` (created by P3-10b: renders `FsCoverageNote` and `FsAccessList` below the badge), `src/i18n/messages.ts`, `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (CONVENTIONS §0 rule 10 (a): new if no earlier packet created them — README "Shared files" — otherwise extended with the three `FS_*` arrays). No new Tauri command, so no registration change (CONVENTIONS §0 rule 8).
 
 ## 4. Public types and signatures
 
@@ -81,9 +81,11 @@ pub fn is_secret_read(rel: &str) -> bool;       // .env, .env.* except .env.exam
 /// `agent_config` = rel paths of every effective P3-9 TrustRule (file or dir), excluding the rules whose id starts with
 /// `builtin.instructions.` (a prefix match on the built-in id; the three ids are listed in P3-9 §4). A user rule is never
 /// excluded, whatever its id or effects (a user rule cannot use the `builtin.` prefix, P3-9 `load_rules`).
-pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // .git/**, .github/workflows/**, .gitmodules,
-                                                // `.git` exactly (the gitlink file of a worktree), P4-3's policy file name,
-                                                // and every agent_config entry (dir → prefix)
+pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // any path whose components include `.git`
+                                                // (at any depth: `.git`, `.git/**`, `sub/.git`, `vendor/x/.git/hooks/y`; the gitlink
+                                                // file of a worktree and nested repositories alike; component compared
+                                                // case-insensitively on Windows), .github/workflows/**, .gitmodules,
+                                                // P4-3's policy file name, and every agent_config entry (dir → prefix)
 
 // crates/agentdock-orchestrator/src/client_fs.rs
 pub struct ClientFsService { /* Arc<Store>, Redactor, trust rules snapshot */ }
@@ -101,23 +103,41 @@ impl ClientFsService {
 
 ```rust
 // crates/agentdock-store/src/read.rs (P4-6b)
-pub struct ClientMethodRecord { pub seq: i64, pub ts: String, pub method: String, pub path: String,
-                                pub decision: String /* allowed | denied */, pub deny_reason: Option<String> }
+/// One `session.client_method_handled` event. The string fields hold the payload values unchanged (no mapping):
+/// authority = the P2-8a payload `SessionClientMethodHandledPayload` (P2-8 §4 lines 114–122; schema `$defs` added by P2-8a).
+pub struct ClientMethodRecord { pub seq: i64,
+                                pub occurred_at: String,   // the event envelope's `occurred_at` (when AgentDock handled it), not the read time
+                                pub method: String,        // "fs_read_text_file" | "fs_write_text_file"
+                                pub path: String,
+                                pub decision: String,      // "allowed" | "denied"
+                                pub deny_reason: Option<String> }
 impl Store {
     /// The session's `session.client_method_handled` events, newest first, at most `limit` (the view asks for 200).
     pub fn client_method_records(&self, session: &SessionId, limit: usize) -> Result<Vec<ClientMethodRecord>>;
 }
 // src-tauri/src/commands/session_config.rs (P3-10b's view; P4-6b adds two fields)
-//   SessionConfigView { .., client_fs: bool /* true when the session's `session.capabilities_detected` has `client_advertised.fs.writeTextFile` or `readTextFile` true */,
+//   SessionConfigView { .., client_fs: bool /* the session's latest `session.capabilities_detected` has
+//                         `client_advertised.fs_read_text_file || client_advertised.fs_write_text_file` (the stored field names:
+//                         schema 286–287, `agentdock-core/src/payload/common.rs` 261–262, mapped in
+//                         `agentdock-orchestrator/src/acp_map.rs` 258–259, all on main `3584f3a`); false when there is none */,
 //                       fs_requests: Vec<ClientMethodRecord> /* newest first, max 200 */ }
 ```
 
 ```ts
+// src/ipc/contract.ts (CONVENTIONS §0 rule 10 (a); create it if no earlier packet did) — mirrors of P2-8a's
+// SessionClientMethodHandledPayload enums, checked against the schema JSON by src/ipc/contract.test.ts
+export const FS_METHODS = ['fs_read_text_file', 'fs_write_text_file'] as const;
+export type FsMethod = typeof FS_METHODS[number];
+export const FS_DECISIONS = ['allowed', 'denied'] as const;
+export type FsDecision = typeof FS_DECISIONS[number];
+export const FS_DENY_REASONS = ['read_only_session', 'not_absolute', 'outside_scope', 'needs_confirmation', 'protected_path',
+  'secret_path', 'too_large', 'not_utf8', 'io_error', 'client_fs_disabled'] as const;
+export type FsDenyReason = typeof FS_DENY_REASONS[number];
+
 // src/ipc/sessionConfig.ts (P4-6b additions to SessionConfigView)
 client_fs: boolean;
-fs_requests: { seq: number; ts: string; method: 'read_text_file' | 'write_text_file'; path: string;
-               decision: 'allowed' | 'denied'; deny_reason?: FsDenyReason }[];
-// FsDenyReason: the P2-8a `deny_reason` values (`read_only_session`, `not_absolute`, ...)
+fs_requests: { seq: number; occurred_at: string; method: FsMethod; path: string;
+               decision: FsDecision; deny_reason?: FsDenyReason }[];
 
 // src/components/FsCoverageNote.tsx
 export function FsCoverageNote(props: { clientFs: boolean }): JSX.Element;
@@ -138,6 +158,7 @@ export function FsAccessList(props: { requests: SessionConfigView['fs_requests']
 ### P4-6b
 
 1. Write the §6 P4-6b tests.
+1b. **The scope**: `SessionRuntime` builds it once per launch, in `launch_inner` right after the session config is known, with `WorkspaceScope::new(&[cfg.cwd.clone()])` (P4-1, `path_scope.rs` 197 on main `3584f3a`: canonicalizes the root, so later checks compare canonical paths) and keeps it with the `ClientFsService` handle it passes to the spawned fs task. `cfg.cwd` is the session's worktree (the directory the agent was started in), so the scope is exactly that worktree; a reviewer's scope is its own `cwd` too. If `new` returns `Err` (the `cwd` vanished, `RootMissing`), the runtime keeps no scope and every fs request of that session is answered `IoError` and recorded `denied/io_error` without a path check (path `[outside workspace]`).
 2. Decision for each request, in order (first match wins):
    1. **Write from a session whose role is `review`** → `ReadOnlySession`, before any other check and without looking at the path (a reviewer is read-only, P8-3b; this is the backend rule, not only the reviewer's `PermissionHandler` wrapper, which never sees `fs/*`). Reads of a reviewer go on to the next checks like any other read.
    2. `client_fs` off for this session (should not happen: no handler) → `ClientFsDisabled`.
@@ -148,7 +169,7 @@ export function FsAccessList(props: { requests: SessionConfigView['fs_requests']
    7. **Re-check right before the rename**: call `scope.check(path, None, PathIntent::Write)` again after the temp file is written; anything other than `Allow` with a `ScopedPath` equal to step 2.3's → remove the temp file, deny with the new reason (`OutsideScope` / `NeedsConfirmation`), replace nothing. This narrows the TOCTOU window of a parent directory swapped for a junction or symlink during the write (P4-1 known gap: no handle-level protection).
    Right before executing an allowed read or write (2.5 / 2.6), re-read the session state: if it is no longer `active` / `awaiting_permission` (the user cancelled the turn, or the session closed, while the request waited), answer it refused with "file operation failed", execute nothing and record nothing (the contract only accepts the record during a turn, P2-8a; same as a late permission request, P4-3 §5A row C5).
 3. `agent_config` = the effective P3-9 trust rules (built-in + user), loaded once per session start.
-4. Persist `session.client_method_handled` (actor `orchestrator`; `path` = workspace-relative when inside the scope, else `[outside workspace]`; through P2-7 redaction), **then** `respond_fs`. If the append fails, tell the two cases apart:
+4. Persist `session.client_method_handled` (actor `orchestrator`; `path` = workspace-relative when inside the scope, else `[outside workspace]`; through P2-7 redaction), **then** `respond_fs`. Accepting rule (CONVENTIONS §0 rule 10 (b)): P2-8 §5 line 169 — the session is `active` or `awaiting_permission`, actor `orchestrator`, `read_only_session` only on a `fs_write_text_file` of a `review` session; the payload shape and the `decision`/`deny_reason`/`bytes` coupling are P2-8 §4 lines 114–122. Nothing has to follow it; it changes no session or task state. If the append fails, tell the two cases apart:
    - **Expected race**: `Err(Rejected)` and a re-read shows the session is no longer `active` / `awaiting_permission` (the turn was cancelled or the session closed between the state check and the append, so the projector refuses an fs record outside a turn). Not a store failure: answer the request refused ("file operation failed"), log at `info`, and **keep handling** the session's later fs requests (the next turn's are legal again). A write that was already renamed in this short window stays on disk without a record; log it at `warn` with the workspace-relative path (known gap, §11).
    - **Store failure**: any other error (I/O, `Busy`, or `Rejected` while the session is still in a turn, which means AgentDock built an event its own contract refuses) → answer `IoError`, log at `error`, and stop handling further fs requests of that session: each is answered `IoError` without executing (same "persist first" rule as approvals).
 5. Nothing to change in P3-10b: its `edits_without_permission` flag reads `session.tool_call` events only; fs writes are listed separately from `session.client_method_handled`.
@@ -166,7 +187,7 @@ P4-6a — `crates/agentdock-acp/tests/client_fs.rs` (mock agent):
 | `oversized_write_rejected_by_facade` | content 4 MiB + 1 → `-32602`, no event |
 | `close_drains_fs_queue` | shutdown with an unanswered request → agent sees `-32603`; `respond_fs` afterwards → `Err(UnknownTicket)` |
 
-P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git` (the gitlink file), `.git/hooks/pre-commit`, `.github/workflows/ci.yml`, `.claude/settings.json`, `.mcp.json` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`).
+P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git` (the gitlink file), `.git/hooks/pre-commit`, `sub/.git` (a nested gitlink), `vendor/lib/.git/hooks/post-checkout` (a nested repository), `.github/workflows/ci.yml`, `.claude/settings.json`, `.mcp.json`, and `.GIT/hooks/x` and `Sub/.Git/config` under `cfg(windows)` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`, `.gitignore`, `.gitattributes`, `my.git/notes.txt`, `docs/.github-notes.md`: a component that only starts or ends with `.git` is not `.git`).
 
 P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree, mock `fs-client`):
 
@@ -185,7 +206,7 @@ P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree
 | `cancelled_turn_race_keeps_fs_running` | a test hook cancels the turn (session `active → idle`) after the decision and before the append → the request is answered refused, no `session.client_method_handled` for it, no `error` log; in the next turn an fs request is handled normally (`allowed`, recorded) |
 | `path_swapped_before_rename_denied` | a test hook runs between the temp write and the rename and replaces the target's parent with a junction (Windows) / symlink (Unix) to a directory outside the worktree → `denied/outside_scope`; the outside file is unchanged; no temp file left behind |
 
-`FsCoverageNote.test.tsx`: `on_text_mentions_own_tools_not_checked`, `off_text`. `FsAccessList.test.tsx`: `lists_each_request_as_text` (two records, one `allowed` read and one `denied/read_only_session` write; method, path and a localized reason label per row, newest first; a path containing `<img onerror>` renders as text), `empty_list_says_none` ("No file access through AgentDock yet"). `client_fs_flow.rs` `session_view_lists_handled_requests`: after one allowed read and one denied write, `Store::client_method_records(session, 200)` returns both, newest first, with the stored `deny_reason` (the `session_config` command only maps these records into `SessionConfigView.fs_requests`).
+`FsCoverageNote.test.tsx`: `on_text_mentions_own_tools_not_checked`, `off_text`. `FsAccessList.test.tsx` (test data per CONVENTIONS §0 rule 10 (a): the records are built from the `session.client_method_handled` events of `docs/contracts/fixtures/14-harness-additions.jsonl`, read with `node:fs` and mapped field by field — `seq`, `occurred_at`, and `method` / `path` / `decision` / `deny_reason` from the payload unchanged — never typed into the test): `lists_each_request_as_text` (fixture 14's three records — the coding session's `allowed` and `denied` ones and the reviewer's `fs_write_text_file` `denied/read_only_session` (P2-8 line 94); a render test, so mixing two sessions does not matter; method, path and a localized reason label per row, newest first; one extra record copied from the first with its `path` replaced by `<img onerror=alert(1)>` renders as text), `every_deny_reason_has_a_label` (each value of `FS_DENY_REASONS` has a non-empty label in both locales), `empty_list_says_none` ("No file access through AgentDock yet"). `contract.test.ts`: the table that pairs each `src/ipc/contract.ts` array with its JSON pointer into `docs/contracts/schema/agentdock.schema.json` (read with `node:fs`) gains `FS_METHODS`, `FS_DECISIONS` and `FS_DENY_REASONS` (the pointers to the `method`, `decision` and `deny_reason` enums of P2-8a's `SessionClientMethodHandledPayload`); its test `mirrors_equal_schema_enums` asserts set equality for every row (P4-6b writes that test if it creates the file). `client_fs_flow.rs` `session_view_lists_handled_requests`: after one allowed read and one denied write, `Store::client_method_records(session, 200)` returns both, newest first, with the stored `deny_reason` (the `session_config` command only maps these records into `SessionConfigView.fs_requests`).
 
 ## 7. Acceptance commands and expected results
 
@@ -193,8 +214,8 @@ P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree
 cargo test -p agentdock-acp --test client_fs                      # P4-6a: 5 pass
 cargo test -p agentdock-policy --test fs_guard_cases              # P4-6b: 4 pass
 cargo test -p agentdock-orchestrator --test client_fs_flow -- --test-threads=1   # P4-6b: 13 pass on Windows, 12 elsewhere (`junction_escape_denied` is Windows-only)
-npm test                                                          # P4-6b: 4 new tests
-npm run typecheck                                                 # P4-6b: `FsAccessList`'s deny-reason labels include `read_only_session` (CONVENTIONS §0 rule 6)
+npm test                                                          # P4-6b: 5 new tests (6 if P4-6b creates contract.test.ts); mirrors_equal_schema_enums passes with the three FS_* rows
+npm run typecheck                                                 # P4-6b: `FsAccessList`'s label table is typed `Record<FsDenyReason, string>`, so a missing `read_only_session` fails (CONVENTIONS §0 rules 6 and 10)
 python -B -I docs/contracts/validate_fixtures.py
 cargo clippy --workspace --all-targets -- -D warnings             # every test target of every workspace member compiles (§3 ripple hits)
 ```
