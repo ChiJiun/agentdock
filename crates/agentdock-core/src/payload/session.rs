@@ -283,6 +283,7 @@ pub struct SessionOutputLimitedPayload {
 }
 
 impl PayloadRules for SessionOutputLimitedPayload {
+    /// Schema `SessionOutputLimitedPayload.allOf`: 1 clause.
     fn validate(&self) -> Result<(), &'static str> {
         // `redaction_fallback` drops the rest of one message; it never cancels the turn.
         if self.limit == OutputLimit::RedactionFallback
