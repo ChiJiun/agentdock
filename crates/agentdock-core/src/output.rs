@@ -12,31 +12,51 @@
 //! doubles each time), so a token that was already partially matched at the end of the window is
 //! never emitted half redacted. Clean text takes a fast path (one redaction pass).
 //!
-//! # Limits, to be repeated in any UI or doc that mentions this module
+//! # Guarantee (frozen scope)
 //!
-//! - Redaction stays best effort (see [`crate::redact`]). Matches are assumed to be shorter than
-//!   `carry_chars` (default 256) when they continue into text that has not arrived yet: a header
-//!   line or token longer than that that straddles a flush can still be left half visible.
+//! A secret whose single match is not longer than `carry_chars` (default 256) never has a
+//! substring of 8 or more characters in any `Delta`, however the text is cut into chunks, whatever
+//! the timing, and whether or not a limit fires.
+//!
+//! A match that is longer than that and for which no safe cut exists (a long header value, a long
+//! structured array) **fails closed**: the window is emitted redacted (its `applied` set gains
+//! `Truncated`) and the channel enters a dropping state. The rest of the interrupted match is
+//! dropped, counted in `dropped_bytes`, up to the next newline outside any open `[`/`{` (the
+//! structure depth is tracked conservatively: the larger of a quote-aware and a quote-blind
+//! count). The dropping state ends there (the newline itself is kept), or at `end_turn`, a
+//! channel change or `before_other_event`; it never lasts longer than the per-message and
+//! per-turn byte limits, which already bound every byte that can reach it. Better to drop too
+//! much than to leak.
+//!
+//! # Known limits, to be repeated in any UI or doc that mentions this module
+//!
+//! - Redaction stays best effort (see [`crate::redact`]).
+//! - Many whitespace characters after a header separator can put the two halves of one match
+//!   further apart than the carry.
+//! - A known secret or token longer than `carry_chars` that does not trigger the fallback can
+//!   still be cut by a flush.
+//! - A private key `BEGIN` line that is split by `before_other_event` (or a channel change) is
+//!   not detected; a `BEGIN` without `END` drops the rest of the turn's text on that channel.
 //! - The last `carry_chars` characters of a stream are held back. When a stream pauses they are
 //!   only sent after the next chunk, [`OutputGovernor::before_other_event`] or
 //!   [`OutputGovernor::end_turn`] (a tick flushes only what is older than the cut).
-//! - A private key that has a `BEGIN` line but never an `END` line makes the rest of the turn's
-//!   text on that channel disappear (until [`OutputGovernor::end_turn`]).
-//! - `before_other_event` and a channel change flush everything. A secret (or a private key
-//!   `BEGIN` line) that straddles such a flush is not detected: the two halves belong to
-//!   different events.
+//! - `before_other_event` and a channel change flush everything: a secret that straddles such a
+//!   flush is not detected (the halves belong to different events).
 //! - When a limit fires, the text before the cut is redacted first and the last `carry_chars`
 //!   characters (which could be the start of a secret) are discarded and counted as dropped.
-//! - A very long match (more than ~4096 characters, for example a one-line header value) can make
-//!   a flush fall back to emitting the whole window, which gives up the cross-chunk guarantee for
-//!   that match.
+//! - `carry_chars` larger than 4096 is clamped to 4096 by [`OutputGovernor::new`].
 //! - `now_ms` that goes backwards is treated as "no time has passed" (age saturates at 0).
+//! - A flush can cost tens of redaction passes over up to ~12,000 characters when a long match
+//!   keeps cuts unsafe (about 11 s per 8 MiB of unclosed structured value before the fail-closed
+//!   path, far less now). P3-5b must call this module from a blocking thread, never from an async
+//!   task.
 //!
 //! # `dropped_bytes`
 //!
 //! [`OutputGovernor::dropped_bytes`] counts bytes that were received but never emitted in the
 //! current turn: raw bytes of chunks after a limit fired or the part of a chunk beyond the limit,
-//! raw bytes of the discarded tail at a limit, and *redacted* bytes of deltas dropped because of
+//! raw bytes of the discarded tail at a limit, raw bytes dropped by the fail-closed state or
+//! inside a private key body, and *redacted* bytes of deltas dropped because of
 //! the event limit (so it mixes raw and redacted bytes and is only an indicator). The value in
 //! [`GovernorOutput::Limited`] is a snapshot at the moment the limit fired; the total, including
 //! what [`OutputGovernor::end_turn`] dropped while flushing, stays readable after `end_turn` until
@@ -58,6 +78,7 @@ const MAX_CARRY_CHARS: usize = 4096;
 /// Raw characters kept while a private key is open, so an `-----END ...-----` line that is split
 /// between two chunks is still recognized.
 const KEY_TAIL_CHARS: usize = 64;
+const MARKER_PREFIX: &str = "[REDACTED:";
 const CHANNELS: [Channel; 3] = [
     Channel::AgentMessage,
     Channel::AgentThought,
@@ -155,6 +176,77 @@ struct ChannelBuf {
     first_at_ms: u64,
     in_private_key: bool,
     key_tail: String,
+    /// Fail-closed state after a fallback: the rest of the interrupted match is dropped.
+    dropping: Option<DropState>,
+}
+
+/// Bracket depth of the match that a fallback interrupted, tracked in two ways (honoring quotes
+/// and blind to them); the larger depth decides, so the state never ends early.
+#[derive(Default)]
+struct DropState {
+    depth_quoted: u32,
+    depth_blind: u32,
+    quote: Option<char>,
+    escaped: bool,
+}
+
+impl DropState {
+    /// Depth after the text of the interrupted match: from the header name (found through the
+    /// marker the redactor left at the end of the window) or, when that is not possible, from the
+    /// start of the last line.
+    fn seed(window: &str, redacted: &str) -> Self {
+        let mut state = Self::default();
+        state.feed(seed_text(window, redacted), false);
+        state
+    }
+
+    /// Scans `text`; with `stop_at_newline`, returns the index of the first newline that is
+    /// outside every structure.
+    fn feed(&mut self, text: &str, stop_at_newline: bool) -> Option<usize> {
+        for (i, c) in text.char_indices() {
+            if c == '\n' && stop_at_newline && self.depth_quoted.max(self.depth_blind) == 0 {
+                return Some(i);
+            }
+            match c {
+                '[' | '{' => self.depth_blind = self.depth_blind.saturating_add(1),
+                ']' | '}' => self.depth_blind = self.depth_blind.saturating_sub(1),
+                _ => {}
+            }
+            if self.escaped {
+                self.escaped = false;
+            } else if c == '\\' {
+                self.escaped = true;
+            } else if let Some(q) = self.quote {
+                if c == q {
+                    self.quote = None;
+                }
+            } else if c == '"' || c == '\'' {
+                self.quote = Some(c);
+            } else if c == '[' || c == '{' {
+                self.depth_quoted = self.depth_quoted.saturating_add(1);
+            } else if c == ']' || c == '}' {
+                self.depth_quoted = self.depth_quoted.saturating_sub(1);
+            }
+        }
+        None
+    }
+}
+
+/// The part of `window` that belongs to the match that runs to the end of the window.
+fn seed_text<'a>(window: &'a str, redacted: &str) -> &'a str {
+    let last_line = window.rfind('\n').map_or(window, |i| &window[i + 1..]);
+    let Some(marker) = redacted
+        .rfind(MARKER_PREFIX)
+        .filter(|_| ends_with_marker(redacted))
+    else {
+        return last_line;
+    };
+    let line_start = redacted[..marker].rfind('\n').map_or(0, |i| i + 1);
+    let header = redacted[line_start..marker].trim();
+    if header.is_empty() {
+        return last_line;
+    }
+    window.rfind(header).map_or(last_line, |p| &window[p..])
 }
 
 struct Part {
@@ -194,7 +286,9 @@ pub struct OutputGovernor {
 }
 
 impl OutputGovernor {
-    pub fn new(limits: OutputLimits, on_limit: LimitAction) -> Self {
+    /// `limits.carry_chars` above 4096 is clamped to 4096.
+    pub fn new(mut limits: OutputLimits, on_limit: LimitAction) -> Self {
+        limits.carry_chars = limits.carry_chars.min(MAX_CARRY_CHARS);
         Self {
             limits,
             on_limit,
@@ -345,7 +439,9 @@ impl OutputGovernor {
         if buf.pending.is_empty() {
             return false;
         }
-        let floor = if buf.carry.len() > self.limits.carry_chars.saturating_mul(4) {
+        // Characters against characters decide "unusually long carry"; the floor itself is in bytes
+        // because it is compared with `pending.len()`.
+        let floor = if buf.carry.chars().count() > self.limits.carry_chars.saturating_mul(4) {
             buf.carry.len()
         } else {
             0
@@ -428,6 +524,9 @@ fn flush_buf(
     let mut parts = Vec::new();
     let mut discarded = 0u64;
     if buf.pending.is_empty() && (mode == Mode::Partial || buf.carry.is_empty()) {
+        if mode == Mode::Final {
+            buf.dropping = None;
+        }
         return (parts, discarded);
     }
     let raw = std::mem::take(&mut buf.pending);
@@ -446,6 +545,10 @@ fn flush_buf(
             break;
         }
         off = end;
+    }
+    if mode == Mode::Final {
+        // Another event or channel, or the end of the turn: the interrupted line is over.
+        buf.dropping = None;
     }
     (parts, discarded)
 }
@@ -473,19 +576,33 @@ impl ChannelBuf {
         parts: &mut Vec<Part>,
     ) -> u64 {
         let mut input = piece.to_owned();
+        let mut dropped = 0u64;
         if self.in_private_key {
             // The marker was already emitted; the key body is dropped until its END line.
             let hay = format!("{}{}", self.key_tail, piece);
             match KEY_END.find(&hay) {
                 Some(m) => {
+                    dropped += m.end().saturating_sub(self.key_tail.len()) as u64;
                     self.in_private_key = false;
                     self.key_tail.clear();
                     input = hay[m.end()..].to_owned();
                 }
                 None => {
                     self.key_tail = last_chars(&hay, KEY_TAIL_CHARS).to_owned();
-                    return 0;
+                    return piece.len() as u64;
                 }
+            }
+        }
+        if let Some(state) = self.dropping.as_mut() {
+            // Fail closed: the rest of the interrupted match is not emitted. The newline that
+            // ends it is kept.
+            match state.feed(&input, true) {
+                Some(i) => {
+                    dropped += i as u64;
+                    input = input[i..].to_owned();
+                    self.dropping = None;
+                }
+                None => return dropped + input.len() as u64,
             }
         }
         let mut window = std::mem::take(&mut self.carry);
@@ -498,24 +615,28 @@ impl ChannelBuf {
             self.in_private_key = true;
             self.key_tail = last_chars(&window, KEY_TAIL_CHARS).to_owned();
             self.emit(parts, r.value, r.applied);
-            return 0;
+            return dropped;
         }
         if mode == Mode::Final {
             let r = redactor.redact_text(&window);
             self.emit(parts, r.value, r.applied);
-            return 0;
+            return dropped;
         }
 
         let (cut, prefix) = safe_cut(&window, carry_chars, redactor);
         let tail = &window[cut..];
-        let mut discarded = 0;
+        let mut discarded = dropped;
         if mode == Mode::Limit {
-            discarded = tail.len() as u64;
+            discarded += tail.len() as u64;
         } else if cut == 0 && window.chars().count() > MAX_CARRY_CHARS {
-            // The carry cannot be held any longer: give up the guarantee for this match.
+            // No safe cut and the carry cannot grow any more: emit the redacted window and fail
+            // closed, dropping the rest of the interrupted match.
             let r = redactor.redact_text(&window);
-            self.emit(parts, r.value, r.applied);
-            return 0;
+            let mut applied = r.applied;
+            applied.insert(RedactionRule::Truncated);
+            self.dropping = Some(DropState::seed(&window, &r.value));
+            self.emit(parts, r.value, applied);
+            return dropped;
         } else {
             self.carry = tail.to_owned();
         }
@@ -554,7 +675,12 @@ fn safe_cut(
         let head_of = &window[..base];
         let line = head_of.rfind('\n').map(|i| i + 1);
         let word = head_of.rfind([' ', '\t']).map(|i| i + 1);
-        for c in [Some(base), line, word].into_iter().flatten() {
+        for (k, c) in [Some(base), line, word].into_iter().enumerate() {
+            let Some(c) = c else { continue };
+            // Same cut as an earlier candidate of this round: already tried.
+            if (k == 1 && line == Some(base)) || (k == 2 && (word == Some(base) || word == line)) {
+                continue;
+            }
             if c == 0 || window[c..].chars().count() > MAX_CARRY_CHARS.max(carry_chars) {
                 continue;
             }
@@ -576,7 +702,35 @@ fn safe_cut(
         }
         d = if d == 0 { 1 } else { d * 2 };
     }
+    // Last resort before failing closed: right after the last newline. No plain match and no
+    // token spans a newline, and the text after it (shorter than the usual carry) stays raw. Not
+    // allowed when a match runs to the end of the window (a structured value that is still
+    // open).
+    if !ends_with_marker(&whole.value) {
+        if let Some(nl) = window.rfind('\n') {
+            let c = nl + 1;
+            if window[c..].chars().count() <= MAX_CARRY_CHARS.max(carry_chars) {
+                let head = redactor.redact_text(&window[..c]);
+                let tail = redactor.redact_text(&window[c..]);
+                if head.value.len() + tail.value.len() == whole.value.len()
+                    && whole.value.starts_with(&head.value)
+                    && whole.value.ends_with(&tail.value)
+                {
+                    return (c, head);
+                }
+            }
+        }
+    }
     (0, none)
+}
+
+/// True when `redacted` ends with a complete `[REDACTED:...]` marker.
+fn ends_with_marker(redacted: &str) -> bool {
+    redacted.rfind(MARKER_PREFIX).is_some_and(|m| {
+        redacted[m..]
+            .find(']')
+            .is_some_and(|e| m + e + 1 == redacted.len())
+    })
 }
 
 /// True when the last `-----BEGIN ... PRIVATE KEY-----` of `text` has no END after it.

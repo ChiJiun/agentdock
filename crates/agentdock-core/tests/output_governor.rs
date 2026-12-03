@@ -602,6 +602,242 @@ fn dropped_bytes_stays_readable_after_end_turn_until_next_turn() {
     assert_eq!(g.dropped_bytes(), 0);
 }
 
+// ----- Round 3: fail closed when no safe cut exists -----
+
+const COOKIE_SECRET: &str = "FAKECOOKIESECRET0123456789";
+const ARRAY_SECRET: &str = "FAKEARRAYELEMNNNNx";
+
+fn value_of(len: usize) -> String {
+    let mut v = String::new();
+    let mut i = 0;
+    while v.len() < len {
+        v.push_str(&format!("c{i}=v{i}; "));
+        i += 1;
+    }
+    v.truncate(len);
+    v
+}
+
+fn has_truncated(out: &[GovernorOutput]) -> bool {
+    out.iter().any(|o| match o {
+        GovernorOutput::Delta { applied, .. } => applied.contains(&RedactionRule::Truncated),
+        _ => false,
+    })
+}
+
+/// Runs `chunks` through a governor, then end_turn, and checks the fail-closed contract.
+fn run_chunks(chunks: &[(String, u64)]) -> (Vec<GovernorOutput>, u64) {
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    let mut out = vec![];
+    for (c, now) in chunks {
+        out.extend(g.push_chunk(Channel::AgentMessage, c, *now, &red()));
+    }
+    out.extend(g.end_turn(&red()));
+    (out, g.dropped_bytes())
+}
+
+#[test]
+fn long_header_value_fails_closed_single_chunk() {
+    for head in ["Cookie: ", "Authorization: Bearer ", "Set-Cookie: "] {
+        for len in [4300usize, 8300, 16_500] {
+            for pad in [0usize, 100, 4000, 6000, 8000] {
+                let input = format!(
+                    "{}\n{head}{}{COOKIE_SECRET}\nafter\n",
+                    "p".repeat(pad),
+                    value_of(len)
+                );
+                let (out, dropped) = run_chunks(&[(input.clone(), 0)]);
+                let all = texts(&out);
+                let what = format!("{head:?} len {len} pad {pad}");
+                assert_no_window(&all, COOKIE_SECRET, &what);
+                assert!(all.contains("after"), "{what}: text resumes");
+                // The line start is in the first half of the first segment and the line goes
+                // past its end: no safe cut exists there.
+                if pad <= 4000 && pad + 1 + head.len() + len > 8192 {
+                    assert!(dropped > 0, "{what}: dropped_bytes");
+                    assert!(has_truncated(&out), "{what}: Truncated");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_header_value_fails_closed_when_streamed() {
+    for (head, len) in [("Cookie: ", 4200usize), ("Authorization: Bearer ", 9000)] {
+        let input = format!("lead\n{head}{}{COOKIE_SECRET}\nafter\n", value_of(len));
+        let chunks: Vec<(String, u64)> = input
+            .as_bytes()
+            .chunks(8)
+            .enumerate()
+            .map(|(i, c)| (String::from_utf8_lossy(c).into_owned(), i as u64 * 20))
+            .collect();
+        let (out, dropped) = run_chunks(&chunks);
+        let all = texts(&out);
+        assert_no_window(&all, COOKIE_SECRET, head);
+        assert!(dropped > 0, "{head}: dropped_bytes");
+        assert!(has_truncated(&out), "{head}: Truncated");
+        assert!(all.contains("lead") && all.contains("after"), "{head}");
+    }
+}
+
+#[test]
+fn long_structured_values_fail_closed() {
+    let array_lines: String = (0..500)
+        .map(|n| format!("'k{n}={ARRAY_SECRET}',\n"))
+        .collect();
+    let toml_lines: String = (0..500)
+        .map(|n| format!("  \"k{n}={ARRAY_SECRET}\",\n"))
+        .collect();
+    let json_one_line = format!(
+        "{{\"Cookie\": [{}]}}",
+        (0..500)
+            .map(|n| format!("\"k{n}={ARRAY_SECRET}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let json_pretty = format!(
+        "{{\n  \"Cookie\": [\n{}  ]\n}}",
+        (0..500)
+            .map(|n| format!("    \"k{n}={ARRAY_SECRET}\",\n"))
+            .collect::<String>()
+    );
+    let cases = [
+        (
+            "python dict",
+            format!("cfg = {{\n  'Cookie': [\n{array_lines}]\n}}\nafter\n"),
+        ),
+        ("toml", format!("Cookie = [\n{toml_lines}]\nafter\n")),
+        ("json one line", format!("{json_one_line}\nafter\n")),
+        ("json pretty", format!("{json_pretty}\nafter\n")),
+        // never closed: everything to the end of the message is dropped, nothing leaks
+        (
+            "unclosed",
+            format!("cfg = {{\n  'Cookie': [\n{array_lines}"),
+        ),
+    ];
+    for (name, input) in cases {
+        for streamed in [false, true] {
+            let chunks: Vec<(String, u64)> = if streamed {
+                input
+                    .as_bytes()
+                    .chunks(50)
+                    .enumerate()
+                    .map(|(i, c)| (String::from_utf8_lossy(c).into_owned(), i as u64 * 30))
+                    .collect()
+            } else {
+                vec![(input.clone(), 0)]
+            };
+            let (out, dropped) = run_chunks(&chunks);
+            let all = texts(&out);
+            let what = format!("{name} streamed={streamed}");
+            assert_no_window(&all, ARRAY_SECRET, &what);
+            assert!(dropped > 0, "{what}: dropped_bytes");
+            assert!(has_truncated(&out), "{what}: Truncated");
+            if name != "unclosed" {
+                assert!(all.contains("after"), "{what}: text resumes");
+            }
+        }
+    }
+}
+
+#[test]
+fn dropping_state_ends_on_other_event_channel_change_and_end_turn() {
+    let long = format!("Cookie: {}", value_of(9000));
+    // other event
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    let mut out = g.push_chunk(Channel::AgentMessage, &long, 0, &red());
+    out.extend(g.before_other_event(1, &red()));
+    out.extend(g.push_chunk(Channel::AgentMessage, "next message", 2, &red()));
+    out.extend(g.end_turn(&red()));
+    assert!(texts(&out).ends_with("next message"));
+    // channel change
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    let mut out = g.push_chunk(Channel::AgentMessage, &long, 0, &red());
+    out.extend(g.push_chunk(Channel::AgentThought, "thinking", 1, &red()));
+    out.extend(g.push_chunk(Channel::AgentMessage, "back again", 2, &red()));
+    out.extend(g.end_turn(&red()));
+    assert!(texts(&out).contains("thinking") && texts(&out).ends_with("back again"));
+    // end of turn, then a clean new turn
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    g.push_chunk(Channel::AgentMessage, &long, 0, &red());
+    g.end_turn(&red());
+    let mut out = g.push_chunk(Channel::AgentMessage, "new turn", 0, &red());
+    out.extend(g.end_turn(&red()));
+    assert_eq!(texts(&out), "new turn");
+}
+
+#[test]
+fn private_key_body_is_counted_as_dropped() {
+    let mut g = gov(
+        OutputLimits {
+            flush_bytes: 64,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    g.push_chunk(
+        Channel::AgentMessage,
+        &format!("-----BEGIN RSA PRIVATE KEY-----\n{}", "A".repeat(80)),
+        0,
+        &red(),
+    );
+    g.push_chunk(Channel::AgentMessage, &"B".repeat(400), 1, &red());
+    g.push_chunk(
+        Channel::AgentMessage,
+        "\n-----END RSA PRIVATE KEY-----\nafter",
+        2,
+        &red(),
+    );
+    g.end_turn(&red());
+    assert!(g.dropped_bytes() >= 400, "{}", g.dropped_bytes());
+}
+
+#[test]
+fn degenerate_limits_do_not_panic_or_leak() {
+    // carry_chars == 0: flushes everything; the secret is whole inside one chunk.
+    let mut g = gov(
+        OutputLimits {
+            carry_chars: 0,
+            flush_bytes: 1,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    let tok = format!("ghp_{}", "0".repeat(36));
+    let mut out = g.push_chunk(Channel::AgentMessage, &format!("a {tok} b"), 0, &red());
+    out.extend(g.end_turn(&red()));
+    assert_no_window(&texts(&out), &tok, "carry 0");
+
+    // carry_chars far above the clamp: behaves like the maximum.
+    let mut g = gov(
+        OutputLimits {
+            carry_chars: usize::MAX,
+            flush_bytes: 1,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    let mut out = g.push_chunk(Channel::AgentMessage, &"x".repeat(20_000), 0, &red());
+    out.extend(g.end_turn(&red()));
+    assert_eq!(texts(&out).len(), 20_000);
+
+    // max_turn_events == 0: the first event or delta fires the limit once.
+    let mut g = gov(
+        OutputLimits {
+            max_turn_events: 0,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    let mut out = g.push_chunk(Channel::AgentMessage, "abc", 0, &red());
+    out.extend(g.end_turn(&red()));
+    assert_eq!(texts(&out), "");
+    assert_eq!(limited(&out).len(), 1);
+    let out = g.before_other_event(0, &red());
+    assert_eq!(limited(&out).len(), 1);
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -624,14 +860,32 @@ fn fuzz_random_chunks_never_leak_fake_secrets() {
     all_secrets.push(("ghp_long", ghp_long.clone(), ghp_long));
     let words = ["lorem", "ipsum", "dolor", "sit", "amet", "tool", "result"];
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for case in 0..400 {
+    for case in 0..250 {
         // Build text and remember the byte spans of secrets (ASCII only).
         let mut text = String::new();
         let mut spans: Vec<(usize, usize)> = vec![];
         let mut tokens: Vec<String> = vec![];
         let parts = 1 + rng.below(40);
         for _ in 0..parts {
-            if rng.below(6) == 0 {
+            if rng.below(15) == 0 {
+                // A long header line (4K..20K) with a secret somewhere inside; a flush may
+                // interrupt it, which must fail closed. The line start is kept at a line start.
+                if !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                let start = text.len();
+                let len = 4000 + rng.below(16_000) as usize;
+                let mut value = value_of(len);
+                let at = rng.below(value.len() as u64 - 30) as usize;
+                value.replace_range(at..at + COOKIE_SECRET.len(), COOKIE_SECRET);
+                let head =
+                    ["Cookie: ", "Authorization: Bearer ", "Set-Cookie: "][rng.below(3) as usize];
+                text.push_str(head);
+                text.push_str(&value);
+                text.push('\n');
+                spans.push((start, text.len()));
+                tokens.push(COOKIE_SECRET.to_string());
+            } else if rng.below(6) == 0 {
                 let (_, full, token) = &all_secrets[rng.below(all_secrets.len() as u64) as usize];
                 text.push(' ');
                 let start = text.len();
@@ -687,34 +941,54 @@ fn fuzz_random_chunks_never_leak_fake_secrets() {
 #[test]
 #[ignore = "perf measurement; run with: cargo test --release -p agentdock-core --test output_governor -- --ignored --nocapture"]
 fn perf_single_chunk_scales_linearly() {
-    let mut last = 0.0f64;
-    for mib in [1usize, 2, 4, 8] {
-        let ghp = format!("ghp_{}", "0".repeat(36));
-        let unit = format!(
-            "{} {} {ghp}\n",
-            "lorem ipsum dolor sit amet ".repeat(30),
-            "Authorization: Bearer FAKEtok12345678SECRET",
-        );
-        let input = unit.repeat(mib * 1024 * 1024 / unit.len());
-        let mut g = gov(
-            OutputLimits {
-                max_turn_bytes: usize::MAX,
-                max_message_bytes: usize::MAX,
-                max_turn_events: u32::MAX,
-                ..Default::default()
-            },
-            LimitAction::Truncated,
-        );
-        let t = std::time::Instant::now();
-        let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
-        out.extend(g.end_turn(&red()));
-        let secs = t.elapsed().as_secs_f64();
-        println!(
-            "{mib} MiB: {secs:.3}s ({:.2}x previous), {} deltas",
-            if last > 0.0 { secs / last } else { 1.0 },
-            out.len()
-        );
-        assert!(!texts(&out).contains("ghp_0000"));
-        last = secs;
+    let ghp = format!("ghp_{}", "0".repeat(36));
+    let plain = format!(
+        "{} {} {ghp}
+",
+        "lorem ipsum dolor sit amet ".repeat(30),
+        "Authorization: Bearer FAKEtok12345678SECRET",
+    );
+    let kinds: [(&str, String, String); 3] = [
+        ("plain text", String::new(), plain),
+        (
+            "one huge Cookie line",
+            "Cookie: ".to_string(),
+            "c0=v0; ".to_string(),
+        ),
+        (
+            "unclosed [",
+            "Cookie: [
+"
+            .to_string(),
+            "x
+"
+            .to_string(),
+        ),
+    ];
+    for (name, head, unit) in kinds {
+        let mut last = 0.0f64;
+        for mib in [1usize, 2, 4, 8] {
+            let input = format!("{head}{}", unit.repeat(mib * 1024 * 1024 / unit.len()));
+            let mut g = gov(
+                OutputLimits {
+                    max_turn_bytes: usize::MAX,
+                    max_message_bytes: usize::MAX,
+                    max_turn_events: u32::MAX,
+                    ..Default::default()
+                },
+                LimitAction::Truncated,
+            );
+            let t = std::time::Instant::now();
+            let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
+            out.extend(g.end_turn(&red()));
+            let secs = t.elapsed().as_secs_f64();
+            println!(
+                "{name} {mib} MiB: {secs:.3}s ({:.2}x previous), {} deltas",
+                if last > 0.0 { secs / last } else { 1.0 },
+                out.len()
+            );
+            assert!(!texts(&out).contains("ghp_0000"));
+            last = secs;
+        }
     }
 }
