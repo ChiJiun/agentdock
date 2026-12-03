@@ -94,7 +94,7 @@ Never derived from adapter id, executable name, package version on disk, environ
 ### P3-10a
 
 1. Write the §6 P3-10a tests.
-2. `new_session_info`: parse `modes` and `configOptions` from the `session/new` response. If the pinned SDK (P3-1) exposes them only behind an `unstable_*` feature, **do not enable it**: read them from the raw response JSON with the same tap technique `initialize` uses (`InitTap`, client.rs ~line 630). If neither works, stop and report (do not guess).
+2. `new_session_info`: parse `modes` and `configOptions` from the `session/new` response. If the pinned SDK (P3-1) exposes them only behind an `unstable_*` feature, **do not enable it**: read them from the raw response JSON with the same tap technique `initialize` uses (`InitTap`, `struct InitTap` at client.rs ~line 677). If neither works, stop and report (do not guess).
 3. `set_mode` / `set_mode_config_option`: validate against the last `NewSessionInfo` of that session, send, await the response (timeout = `AcpTimeouts::new_session`).
 4. `AdapterConfig::validate`: `permission_mode` 1..=128 chars, no control characters; reject (case-insensitive) the bypass ids already named in P3-6 §11 — `bypassPermissions`, `agent-full-access` — with a new `AdapterError::ForbiddenMode` (alpha keeps APR-11 honest: AgentDock never itself puts an agent into a mode where it stops asking).
 5. Mock agent scenarios: `modes` (`session/new` returns `modes{currentModeId:"ask", availableModes:[ask, code]}`, accepts `session/set_mode`, then on the first prompt sends `current_mode_update{currentModeId:"code"}`); `config-options` (returns `configOptions` with categories `mode`, `model`, `thought_level`; records every `session/set_config_option` call and prints them in its final message so tests can assert none touched `model`/`thought_level`); `no-modes` (neither field).
@@ -136,6 +136,8 @@ P3-10b (`session_runtime_mock.rs`; `config_snapshot` unit tests):
 | `permission_request_count_projected` | scenario `permission` → `permission_requests_received == 1` |
 | `edits_without_permission_flag` | scripted edit tool call without a permission request → `edits_without_permission == true` |
 
+P3-10b — `config_snapshot` unit tests in `crates/agentdock-orchestrator/src/config_snapshot.rs` (`#[cfg(test)] mod tests`, 3 tests): `modes_win_over_config_option_mode` (both present → `source: acp_session_modes`), `config_option_mode_used_without_modes` (→ `acp_config_options`), `apply_update_ignores_identical_values` (same mode again → `None`).
+
 `SessionConfigBadge.test.tsx`: `unknown_values_say_unknown`, `mode_not_set_notice`, `drift_and_bypass_warnings_are_text`.
 
 ## 7. Acceptance commands and expected results
@@ -144,7 +146,7 @@ P3-10b (`session_runtime_mock.rs`; `config_snapshot` unit tests):
 cargo test -p agentdock-acp --test client_mock -- --test-threads=1        # P3-10a: previous count + 5
 cargo test -p agentdock-acp --test adapters_config                        # P3-10a: + 1
 cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threads=1   # P3-10b: previous count + 8
-cargo test -p agentdock-orchestrator config_snapshot                      # P3-10b unit tests
+cargo test -p agentdock-orchestrator --lib config_snapshot::             # P3-10b: the 3 unit tests above (the 8 runtime tests run in the session_runtime_mock line)
 npm test                                                                  # 3 new tests
 python -B -I docs/contracts/validate_fixtures.py
 ```

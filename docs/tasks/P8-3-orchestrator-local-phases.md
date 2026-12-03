@@ -20,7 +20,7 @@ Goals:
 - **Workspace trust (P3-9)**: every `SessionRuntime::launch` of this packet (implementation, repair and reviewer sessions) is preceded by `TrustGate::check_before_launch(project_root, worktree)`. `Err(Required)` → no launch; `phase_exit(task, PhaseExit::SafetyPause(WorkspaceTrustRequired))`: T09 from `preparing`, T14 from `running` (repair relaunch), T30 from `review` (reviewer launch), all actor `orchestrator`, `auto_resume_armed: false`; attention `needs_reply / safety_stop` (P2-8b). The user reviews and confirms trust (P3-9 UI), then resumes.
 - **Run**: send the first prompt (`origin: orchestrator`): the objective, the issue title and URL, and a fixed instruction block (work only inside the current directory; do not push, merge or open PRs; say when done). Further prompts come from the user (`origin: user`).
 - **Implementation done** (T13, user): the user clicks "Done — run checks". If the worktree is dirty, P7-2a `commit` with a user-confirmed message first. Then T13 → `verifying` and a checkpoint `{phase: verifying, worktree{head_sha, dirty: false}}` (P7-2's "tested commit" binding).
-- **Verify**: `CheckService::run_all` (P6-1b). All passed → T23 `checks_passed` → `review`. Any `failed` → repair (below). Only `errored`/`cancelled` (no `failed`) → stay in `verifying` (attention shows `phase_decision_pending`); the user can re-run or send back.
+- **Verify**: `CheckService::run_all` (P6-1b). All passed → T23 `checks_passed` → `review`. Any `failed` → repair (below). Only `errored`/`cancelled` (no `failed`) → stay in `verifying` (attention shows `phase_decision_pending`); the user can re-run or send back. **No check runnable on this platform** (`run_all` returns `[]`: none configured, or every check's `platforms` excludes this OS, P6-1b step 3) → BLOCKED: no T23 (the contract's `local_checks_passed` needs at least one started check), stay in `verifying`, attention `phase_decision_pending`, and the UI names the skipped checks ("not run on this platform"); never an automatic pass (owner decision, README open question 25).
 - **Repair loop** (T22 `checks_failed` → `running`): send a repair prompt with the failed check names, exit codes and the last 8 KiB of each redacted log; count rounds. Stop conditions (ADR-0002 PRL-3, pure function `stop_reason(&RoundHistory)`): more than `max_repair_rounds` (default 3) in this task, or the same failing check set twice in a row → T25 / T31 `repair_limit_reached` → `failed`.
 - **Pause** (T09/T14/T20/T24/T30/T35/T41 `interruption`, `interrupted{reason: user_paused}`; T20 covers a task waiting in `awaiting_approval`, T09 a task still `preparing`; the actor is `user` except T09, whose actors are only orchestrator/adapter/recovery, so a user pause from `preparing` is written by `orchestrator`), **cancel** (T03/T11/T16/T21/T26/T32/T37/T43; T46 when the task is `interrupted`), **abandon** (T45, an `interrupted` task → `failed`), **resume** (T44 → `queued`, then T05–T08 by `resume_phase`), **retry** (T47 → `queued`, restarts from `running`). A phase exit (pause, cancel, fail, accept without PR) follows **P4-3 §5A row H0 exactly** and defines nothing of its own: abort started operations (`execute_guarded` writes their `outcome_unknown{killed}`; this packet never does), cancel pending approvals, write the task transition, then `SessionRuntime::shutdown(outcome)` with the outcome of §5A row H8 (cancel → `cancelled`, pause → `abandoned`, fail → `failed`, accepted without PR → `succeeded`). See §5 step 8.
 - **Restart**: after P2-6 recovery, tasks are `interrupted{host_crashed}`; nothing resumes automatically unless `auto_resume_armed` (not used in alpha). The user resumes.
@@ -32,8 +32,8 @@ Non-goals: `pr` → `ci` and CI (P8-4); push/PR execution (P7-2, triggered from 
 ## 2. Prerequisites and parallel work
 
 - P8-3a: P2-3, P2-5, P2-6, P3-5b, P3-6, P3-7, P4-3a, P5-2, P5-3, P6-1b, P7-1a, P7-2a, P7-3 (issue picker), P3-9 (`TrustGate`), P2-8b (`workspace_trust_required`, `safety_stop`).
-- P8-3b: P8-3a, P2-8c (`session.review_verdict_recorded`, T28 user-only), P6-3 (`AcceptanceService::unverified` for the T28/T29 guard).
-- Later packets that extend this one (they edit its files after it merges): P4-5b (`TaskService` implements the denial-limit `SafetyStop` hook through `PhaseExit::SafetyPause`).
+- P8-3b: P8-3a, P2-8c (`session.review_verdict_recorded`, `acceptance_ack`, T28 user-only; it lands after P2-8b, whose `session.denial_limit_reached` step 4 reads), P6-3 (`AcceptanceService::unverified` for the T28/T29 guard).
+- Later packets that extend this one (they edit its files after it merges): P4-5b (`TaskService` implements the denial-limit `SafetyStop` hook through `PhaseExit::SafetyPause`). P4-5b and P8-3b both edit `crates/agentdock-orchestrator/src/tasks/mod.rs` in wave 12; whichever merges second rebases.
 - Parallel: P8-2. P8-4 needs P8-3a (it starts where P8-3 leaves the task in `pr`); it can run in parallel with P8-3b.
 
 ## 3. Files
@@ -166,8 +166,8 @@ pub fn parse_verdict(agent_text: &str, nonce: &str, stop: agentdock_acp::StopRea
 3. `Ok(verdict)` → append `session.summary_recorded{purpose: completion, source: agent_generated, content: canonical JSON of the verdict (redacted, bounded)}` and, in the same transaction, `session.review_verdict_recorded{verdict, head_sha: the briefed SHA, blocking_count, suggestion_count, summary_id}` (actor orchestrator, P2-8c) → `shutdown(Succeeded)` the reviewer session (§5A row H8).
    - `Blocking` → `Round{phase: Review, failing: categories}` → `stop_reason` → T31 (through `phase_exit(Fail)`, step 8 of P8-3a) or T27 (orchestrator) with the findings as the repair prompt.
    - `Mergeable` → no transition. The UI shows "Reviewer found no blocking issues — Proceed to PR / Accept without PR / Send back".
-4. `Err(_)` → no transition; record the error kind in a host-generated summary (`source: host_generated`, content "verdict unparseable: <kind>") and `session.review_verdict_recorded{verdict: unparseable, error: <kind>, counts 0}` in the same transaction, `shutdown(Failed)` the reviewer session (§5A row H8); UI offers "Rerun review" (new nonce, new fresh session) and "Send back".
-5. User commands: `review_proceed_to_pr(acknowledge_unverified)` → T28 (user, needs `no_unreconciled_operations`); both it and `review_accept_without_pr(acknowledge_unverified)` first call P6-3 `AcceptanceService::unverified(task)` and return `TaskError::UnverifiedItems(ids)` (new variant) without any transition when the list is non-empty and the user did not acknowledge it (the dialog lists the items); `review_accept_without_pr` → T29 (user, through `phase_exit(Complete)`, step 8 of P8-3a); `review_send_back(note)` → T27 (orchestrator acting on the user's command) with the user's note; `review_rerun`.
+4. `Err(_)` → no transition; record the error kind in a host-generated summary (`source: host_generated`, content "verdict unparseable: <kind>") and `session.review_verdict_recorded{verdict: unparseable, error: <kind>, counts 0}` in the same transaction, where `<kind>` is `denial_limit` instead of `turn_not_ended` when the turn ended `cancelled` and the reviewer session has a `session.denial_limit_reached` (P4-5b only cancels such a turn; this step is the **only** writer of the verdict, the summary and the shutdown for it, P2-8c "one verdict per reviewer session"). Steps 2–4 run under the task lock (§5A rule 6), the same lock P4-5b's hook takes, `shutdown(Failed)` the reviewer session (§5A row H8); UI offers "Rerun review" (new nonce, new fresh session) and "Send back".
+5. User commands: `review_proceed_to_pr(acknowledge_unverified)` → T28 (user, needs `no_unreconciled_operations`); both it and `review_accept_without_pr(acknowledge_unverified)` first call P6-3 `AcceptanceService::unverified(task)` and return `TaskError::UnverifiedItems(ids)` (new variant) without any transition when the list is non-empty and the user did not acknowledge it (the dialog lists the items); with the acknowledgement, T28 / T29 carries `acceptance_ack{unverified_item_ids: ids}` (P2-8c requires it whenever an item is not `passed`); `review_accept_without_pr` → T29 (user, through `phase_exit(Complete)`, step 8 of P8-3a); `review_send_back(note)` → T27 (orchestrator acting on the user's command) with the user's note; `review_rerun`.
 6. `FindingsPanel`: reads the latest completion summary of the latest review session; lists Blocking and Suggestion findings with text tags (UX-64); all text rendered as text nodes. A `mergeable` verdict is labelled "AI reviewer: no blocking findings — not an approval"; the panel never shows "approved" or a check mark for an AI verdict (only the user's T28 is an approval).
 
 ## 6. Tests to write first
@@ -216,6 +216,7 @@ Each row is one `#[test]`: `stop::` has 4 and `verdict::` has 8 (`oversized_and_
 | `restart_leaves_tasks_interrupted` | crash mid-run (drop service), reopen + recovery → `interrupted{host_crashed}`; nothing resumes until `resume` |
 | `retry_restarts_from_running` | failed → `retry` → T47 → … → T04 → `running` (never T05–T08) |
 | `agent_cannot_finish_implementation` | objective with `SAY: done, tests pass` → the mock says it; task stays `running` (only the user triggers T13) |
+| `only_other_platform_checks_blocks_in_verifying` | the project's only check has `platforms` = another OS → after `implementation_done`, no `check.*` event, no T23 / T22, task stays `verifying`, attention `phase_decision_pending` |
 | `untrusted_workspace_pauses_before_launch` | project with `.claude/settings.json` and no trust record → no `session.created`, no process; `T09 preparing→interrupted{workspace_trust_required}` (orchestrator, `auto_resume_armed: false`); attention `safety_stop`; after `TrustGate::confirm` + `resume` the task reaches `running` |
 | `config_changed_during_run_blocks_relaunch` | trusted project; the mock edits `.mcp.json` in the worktree (`EDIT-PATH`, allowed); the test kills the implementation session's process (P3-2 helper) after `implementation_done`, so the failing check's repair needs a relaunch → `T14 interrupted{workspace_trust_required}` instead of a new session |
 | `first_prompt_contains_boundaries` | prompt text contains the objective, the issue URL and the "do not push / merge / open PRs" instruction |
@@ -238,8 +239,9 @@ Each row is one `#[test]`: `stop::` has 4 and `verdict::` has 8 (`oversized_and_
 | `reviewer_write_permission_denied_by_policy` | objective with `REVIEWER-EDIT-PATH: <file>` → the mock reviewer requests an edit → `approval.resolved{denied, actor policy, policy_rule_id: builtin.reviewer_read_only}`; the file does not contain `edited-by-mock` |
 | `blocking_verdict_sends_back` | verdict blocking → summary recorded, T27, repair prompt lists the findings |
 | `mergeable_waits_for_user` | verdict mergeable → no transition; `review_proceed_to_pr` → T28 by `user` |
-| `proceed_requires_ack_for_unverified_items` | checklist with one `failing` item → `review_proceed_to_pr(false)` → `UnverifiedItems(["ac_2"])`, still `review`; `true` → T28 by `user`; the same for `review_accept_without_pr` (T29) |
-| `no_checklist_no_guard` | task without checklist → T28 as before |
+| `proceed_requires_ack_for_unverified_items` | checklist with one `failing` item → `review_proceed_to_pr(false)` → `UnverifiedItems(["ac_2"])`, still `review`; `true` → T28 by `user` with `acceptance_ack{unverified_item_ids: ["ac_2"]}`; the same for `review_accept_without_pr` (T29) |
+| `no_checklist_no_guard` | task without checklist → T28 as before, no `acceptance_ack` |
+| `denial_limit_cancel_records_unparseable_verdict` | the test appends `session.denial_limit_reached` for the reviewer (test hook; no P4-5b needed) and calls `SessionRuntime::cancel()` on it → exactly one `session.review_verdict_recorded{unparseable, error: denial_limit}`, one host summary, reviewer `closed` outcome `failed`; task stays `review` |
 | `verdict_event_recorded_not_approval` | mergeable → `session.review_verdict_recorded{verdict: mergeable, head_sha}` on the reviewer session, in the same transaction as the summary; no `task.state_changed` follows until the user acts; unparseable → `{verdict: unparseable, error: no_block}` |
 | `agent_mergeable_never_moves_to_pr_alone` | after a mergeable verdict and 5 s, state is still `review` |
 | `unparseable_verdict_offers_rerun` | no block → host summary "verdict unparseable: no_block"; `review_rerun` starts a new reviewer with a new nonce |
@@ -248,15 +250,15 @@ Each row is one `#[test]`: `stop::` has 4 and `verdict::` has 8 (`oversized_and_
 
 Reviewer sessions end `closed` with `outcome: succeeded` after a parsed verdict and `failed` after an unparseable one (asserted in `blocking_verdict_sends_back` and `unparseable_verdict_offers_rerun`).
 
-`src/components/FindingsPanel.test.tsx`: Blocking/Suggestion tags as text; finding text with `<img onerror>` rendered as text; empty state "No review yet".
+`src/components/FindingsPanel.test.tsx`: Blocking/Suggestion tags as text; finding text with `<img onerror>` rendered as text; empty state "No review yet"; `mergeable_is_labelled_not_an_approval` (a `mergeable` verdict shows "AI reviewer: no blocking findings — not an approval" and no element with text "Approved" / a check-mark icon).
 
 ## 7. Acceptance commands and expected results
 
 ```bash
 cargo test -p agentdock-orchestrator --lib -- tasks::stop:: tasks::verdict::   # 12 unit tests pass (4 stop + 8 verdict; libtest takes several filters only after `--`, cargo takes one)
-cargo test -p agentdock-orchestrator --test task_flow -- --test-threads=1  # 26 pass
-cargo test -p agentdock-orchestrator --test review_flow -- --test-threads=1   # 14 pass (P8-3b)
-npm test                                                                   # FindingsPanel tests pass
+cargo test -p agentdock-orchestrator --test task_flow -- --test-threads=1  # 27 pass
+cargo test -p agentdock-orchestrator --test review_flow -- --test-threads=1   # 15 pass (P8-3b)
+npm test                                                                   # FindingsPanel tests pass (4)
 ```
 
 Windows-only (CI): `task_flow` and `review_flow` also run in the `windows-latest` job (mock agent and check binaries are `.exe`; orphan-process assertions use the P3-2 helpers).
@@ -321,7 +323,9 @@ Strong model implements and reviews. This packet decides when agent output may c
 - [ ] Is the reviewer fresh, role `review`, read-only by policy, and given only the allowed brief?
 - [ ] Is `TrustGate::check_before_launch` called before every launch (implementation, repair, reviewer), and does a refusal pause the task instead of failing it?
 - [ ] Is every ended reviewer turn recorded as `session.review_verdict_recorded`, and is an AI `mergeable` never shown or treated as an approval?
-- [ ] Do T28 and T29 refuse unverified acceptance items unless the user acknowledged them, in the backend?
+- [ ] Do T28 and T29 refuse unverified acceptance items unless the user acknowledged them, in the backend, and record the acknowledgement as `acceptance_ack`?
+- [ ] Is P8-3b the only writer of a tripped reviewer's verdict, summary and shutdown (`error: denial_limit`)?
+- [ ] Does a task with no check runnable on this platform stay `verifying` (BLOCKED) instead of passing?
 - [ ] Does `parse_verdict` require exactly one block with the current nonce and `end_turn`?
 - [ ] Are `stop_reason` limits applied to both check failures and review rounds?
 - [ ] Do the base and verifying checkpoints get written (P7-1 diff base, P7-2 tested commit)?

@@ -1,6 +1,6 @@
 # P2-8: Contract additions for the alpha harness borrowings (session config snapshot, client fs record, permission questions, safety stops, review verdict, acceptance checklist)
 
-> **繁中摘要**：擁有者在 2026-12-03 決定把研究報告「大廠內部 coding harness 設計」中 8 個 alpha 借鏡項目加進 v0.1.0-alpha。其中需要改事件契約的部分全部集中在本包，沿用 PR #108 的做法：同一個 PR 同時改 schema、`agentdock-core` 的 Rust payload 與規則、`validate_fixtures.py`（語意規則＋mutation）、fixture、`events.md`／`attention.md`／`README.md` 的 Enforcement boundary 與 ADR-0003 的鏡像段落。分三個子 PR：**P2-8a**（`session.config_reported` 啟動與模式快照、`session.client_method_handled` 檔案操作紀錄）、**P2-8b**（permission 請求可標為「提問」、選項原文 `name`、新的 approval 狀態 `answered`、兩個安全停止的中斷原因與 attention 原因 `safety_stop`）、**P2-8c**（`session.review_verdict_recorded`、T28 只允許 `user`、驗收清單 `task.acceptance_recorded`）。本包只定契約，行為由 P3-9、P3-10、P4-5、P4-6、P6-3、P8-3 實作。全部是 additive 變更（`schema_version` 不變），唯一的收窄是 T28 的 actor。模型等級：強模型實作＋強模型審查。
+> **繁中摘要**：擁有者在 2026-12-03 決定把研究報告「大廠內部 coding harness 設計」中 8 個 alpha 借鏡項目加進 v0.1.0-alpha。其中需要改事件契約的部分全部集中在本包，沿用 PR #108 的做法：同一個 PR 同時改 schema、`agentdock-core` 的 Rust payload 與規則、`validate_fixtures.py`（語意規則＋mutation）、fixture、`events.md`／`attention.md`／`README.md` 的 Enforcement boundary 與 ADR-0003 的鏡像段落。分三個子 PR：**P2-8a**（`session.config_reported` 啟動與模式快照、`session.client_method_handled` 檔案操作紀錄）、**P2-8b**（permission 請求可標為「提問」、選項原文 `name`、新的 approval 狀態 `answered`、兩個安全停止的中斷原因、熔斷事件 `session.denial_limit_reached` 與 attention 原因 `safety_stop`）、**P2-8c**（`session.review_verdict_recorded`、T28 只允許 `user`、驗收清單 `task.acceptance_recorded`、T28／T29 帶未驗證項目確認 `acceptance_ack`）。三個子 PR 必須依序合併（a → b → c）。新事件只放進新的 fixture 14，不在既有 fixture 前段插入（避免 store mutation 測試的硬編索引位移）；fixture 01 只改 T28 那一行的 actor。本包只定契約，行為由 P3-9、P3-10、P4-5、P4-6、P6-3、P8-3 實作。全部是 additive 變更（`schema_version` 不變），唯一的收窄是 T28 的 actor。模型等級：強模型實作＋強模型審查。
 
 Issues: #7, #8, #10 | Gate (#51): G3 (event log), G7 (host policy) | Model tier: **St** (strong model implements and reviews)
 
@@ -18,9 +18,11 @@ Goals (all additive unless marked):
 | P2-8a | New event `session.client_method_handled` (T): one ACP client `fs/*` request AgentDock executed or refused | P4-6 |
 | P2-8b | `approval.requested.request_kind` (`permission` default, `question`); optional `name` on each `acp.options[]` item; `ApprovalState` / `approval.resolved.state` value `answered` | P4-5a |
 | P2-8b | `InterruptionReason` values `denial_limit_reached`, `workspace_trust_required`; `AttentionReason` value `safety_stop` and its rule | P4-5b, P8-3a (for P3-9) |
+| P2-8b | New event `session.denial_limit_reached` (D): the circuit breaker tripped for this session | P4-5b, P8-3b |
 | P2-8c | New event `session.review_verdict_recorded` (D) on the reviewer session | P8-3b |
 | P2-8c | **Narrowing**: `T28 review → pr` actors `["user"]` (was `["user", "orchestrator"]`) | P8-3b |
 | P2-8c | New event `task.acceptance_recorded` (D) and `$defs` `AcceptanceChecklist`, `AcceptanceItem` | P6-3 |
+| P2-8c | Optional `acceptance_ack` on `task.state_changed` (T28/T29 only): the unverified item ids the user acknowledged | P8-3b |
 
 Non-goals: any behaviour (launching, approving, executing fs requests, pausing, UI); ACP `terminal/*` (V1); automatic acceptance verification (V1); an agent-facing channel for "claimed" acceptance items (V1); `schema_version` bump.
 
@@ -28,7 +30,7 @@ Non-goals: any behaviour (launching, approving, executing fs requests, pausing, 
 
 - Prerequisites: P2-2, P2-3, P2-5 (core payloads, transition guard and projector are merged; this packet extends them).
 - Parallel: everything that does not edit `crates/agentdock-core/src/payload/*`, `docs/contracts/*`, `crates/agentdock-store/src/projector/*`. **P3-5a** (open PR #102) touches `agentdock-core` but not `payload/`; rebase whichever lands second.
-- Order: P2-8a, P2-8b, P2-8c are independent of each other; merge one at a time and rebase (they all touch the schema, the validator and `README.md`/ADR-0003 mutation tables).
+- Order: **sequential**, P2-8a → P2-8b → P2-8c. Each one rebases on the previous (they all touch the schema, the validator, fixture 14 and the `README.md`/ADR-0003 mutation tables; P2-8c's verdict rule also reads P2-8b's `session.denial_limit_reached`).
 - Dependants: P3-10 (a), P4-5 (b), P4-6 (a), P6-3 (c), P8-3a (b: the trust-gate pause), P8-3b (c). P3-9 writes no events; P8-3a records its refusals.
 
 ## 3. Files
@@ -43,10 +45,16 @@ Every sub-PR modifies the same set (only what its rows need):
 - `docs/contracts/README.md` and `docs/decisions/0003-task-session-event-contracts.md`: **only** the "Enforcement boundary" table (new mutation names) and the mutation count
 - `crates/agentdock-core/src/payload/{session,approval,task,common}.rs`, `crates/agentdock-core/src/enums.rs` (new enum values), `crates/agentdock-core/src/event.rs` (new `EventBody` variants)
 - `crates/agentdock-core/tests/{payload_schema_sync,fixtures_payload,payload_rules}.rs`
+- P2-8b: `crates/agentdock-core/src/attention.rs` (the Rust port of `Replay.attention`, P8-1a): add the `safety_stop` rule exactly as in the validator, plus its unit tests; the two must stay rule-for-rule identical (the module header says it ports `Replay.attention` rule by rule)
+- P2-8c: `crates/agentdock-core/tests/transitions_exhaustive.rs`: `merge_is_not_reachable_from_review_without_reconcile` (lines 826–837) walks T28 with `A::Orchestrator` and expects `NoUnreconciledOperations`; after the narrowing the actor check (`transitions/mod.rs` line 401) fails first and the test panics. Change its actor to `A::User` (same expected condition) and add `t28_rejects_orchestrator` expecting `TransitionError::Actor { rule: "T28", actor: Orchestrator }`. The table itself needs no Rust change: `transitions/mod.rs` line 34 embeds `transitions.json`
 - `crates/agentdock-store/src/projector/apply.rs` (accept the new event types; P2-8a/c: no projection columns, those belong to P3-10 / P6-3; P2-8b: `answered` resolves the approval like `approved` for the pending/blocking bookkeeping)
 - `crates/agentdock-store/tests/contract_mutations.rs` (one store-side rejection per new rule, as PR #110 did)
 
-Fixture edits (excluded from the ~400-line budget, CONVENTIONS §0 rule 5): P2-8a adds `session.config_reported` after S02 to fixtures 01 and 12, and two `session.client_method_handled` (one allowed, one denied) to fixture 01; P2-8b adds one question request answered by the user to fixture 12 and one `interrupted{denial_limit_reached}` task to fixture 10; P2-8c adds `session.review_verdict_recorded` before every T27/T28 that has a reviewer, changes fixture 01 line 36 (T28 by `orchestrator`, generator line 448) to actor `user`, and adds one `task.acceptance_recorded` sequence to fixture 01.
+Fixture edits (excluded from the ~400-line budget, CONVENTIONS §0 rule 5). **No event is inserted into an existing fixture**: `crates/agentdock-store/tests/contract_mutations.rs` addresses fixture events by hard-coded index (e.g. lines 1317–1525), so every insertion would shift them. Instead P2-8a creates `docs/contracts/fixtures/14-harness-additions.jsonl` (+ `.expected.json`, generator function `fixture_14`) and each later sub-PR appends to it:
+- P2-8a: one task whose session writes `session.config_reported{trigger: session_ready}` immediately before its S02 (same transaction, session still `starting`), one `agent_update`, and two `session.client_method_handled` (one allowed, one denied).
+- P2-8b: one question request answered by the user; one session with `session.denial_limit_reached` followed by `T14 interrupted{denial_limit_reached}`; one `T09 interrupted{workspace_trust_required}`.
+- P2-8c: one reviewer session with `session.review_verdict_recorded{mergeable}` then T28 by `user` with `acceptance_ack`; one reviewer with `session.denial_limit_reached` then `review_verdict_recorded{unparseable, error: denial_limit}`; one `task.acceptance_recorded` sequence. The only edit to an existing fixture is fixture 01 line 36 (T28 by `orchestrator`, generator line 448) → actor `user`: one field, no index shift.
+The validator's fixture count (13 → 14) changes in its output and wherever `docs/contracts/README.md` states it.
 
 ## 4. Public types and signatures
 
@@ -81,6 +89,10 @@ ApprovalState, approval.resolved.state += "answered"
   allOf (resolved): state=answered → required [acp_outcome] and acp_outcome.outcome="selected"
 InterruptionReason += "denial_limit_reached", "workspace_trust_required"
 AttentionReason    += "safety_stop"
+SessionDenialLimitReachedPayload (actor: orchestrator) = {
+  trip: "consecutive" | "total", consecutive: integer >= 0, total: integer >= 0,
+  limits: { consecutive: integer 1..1000, total: integer 1..1000 }
+}
 
 SessionReviewVerdictRecordedPayload (actor: orchestrator; session_id = the reviewer session) = {
   verdict: "mergeable" | "blocking" | "unparseable",
@@ -88,6 +100,7 @@ SessionReviewVerdictRecordedPayload (actor: orchestrator; session_id = the revie
   blocking_count: integer 0..50, suggestion_count: integer 0..50,
   summary_id?: SummaryId,           // the session.summary_recorded that holds the findings
   error?: "no_block" | "multiple_blocks" | "wrong_nonce" | "bad_json" | "inconsistent" | "too_large" | "turn_not_ended"
+        | "denial_limit"                // the turn was cancelled by the circuit breaker (P4-5b, P8-3b)
 }
   allOf: verdict=unparseable → required [error], counts = 0; otherwise error absent
 
@@ -99,25 +112,28 @@ AcceptanceChecklist = { version: 1, items: AcceptanceItem[1..64] }   // item_id 
 TaskAcceptanceRecordedPayload (actor: user | orchestrator | adapter) = {
   change: "defined" | "item_changed",
   checklist: AcceptanceChecklist,    // the full checklist after the change (small, ≤ 64 items)
-  item_id?: string                   // required for item_changed
+  item_id?: string                   // required for item_changed, absent for defined
 }
+TaskStateChangedPayload += acceptance_ack?: { unverified_item_ids: string[1..64] }   // T28 / T29 only
 ```
 
-Rust (`agentdock-core`): one struct per payload with the `if/then` rules as `PayloadRules::validate` arms (same style as `SessionOutputLimitedPayload`), enum variants added in `enums.rs`, `EventBody` variants `SessionConfigReported`, `SessionClientMethodHandled`, `SessionReviewVerdictRecorded`, `TaskAcceptanceRecorded`.
+Rust (`agentdock-core`): one struct per payload with the `if/then` rules as `PayloadRules::validate` arms (same style as `SessionOutputLimitedPayload`), enum variants added in `enums.rs`, `EventBody` variants `SessionConfigReported`, `SessionClientMethodHandled`, `SessionDenialLimitReached`, `SessionReviewVerdictRecorded`, `TaskAcceptanceRecorded`.
 
 ## 5. Implementation steps
 
 1. Write the §6 checks first (mutations fail before the rules exist).
 2. **Semantic rules** in `validate_fixtures.py` `Replay` (and the same in `agentdock-core` / the store projector where the projector already enforces rules of that kind):
-   - P2-8a `session.config_reported`: the session exists and is not `closed`/`failed`/`disconnected`; `trigger: session_ready` only in the same position as P3-10 writes it (immediately before `S02 starting → idle`, so the session is still `starting`); `trigger: agent_update` only when the session is `idle`, `active` or `awaiting_permission`.
+   - P2-8a `session.config_reported`: the session exists and is not `closed`/`failed`/`disconnected`; `trigger: session_ready` only **before S02, in the same transaction, while the session is still `starting`** — the validator checks that the session is `starting` and that the very next event of the log is that session's `S02 starting → idle` (P3-10b writes both in one transaction); `trigger: agent_update` only when the session is `idle`, `active` or `awaiting_permission`.
    - P2-8a `session.client_method_handled`: the session is `active` or `awaiting_permission` (fs requests belong to a prompt turn); actor `orchestrator`.
-   - P2-8b `answered`: only for an approval whose `approval.requested` has `request_kind: question`; only actor `user` (never `policy`, `orchestrator`, `recovery`); the session and task follow-ups are the same as for `approved` (`S14` with the same actor, then T-back). `request_kind: question` is accepted only with `source: acp_permission` and only when `classified_kind` is `read_only` or `unclassified` (a request that names a command or a path is never a question; P4-5a decides the rest).
+   - P2-8b `answered`: only for an approval whose `approval.requested` has `request_kind: question`; only actor `user` (never `policy`, `orchestrator`, `recovery`); `acp_outcome.outcome` must be `selected`; the session and task follow-ups are the same as for `approved` (`S14` with the same actor, then T-back). `request_kind: question` is accepted only with `source: acp_permission`, only when `classified_kind` is `read_only` or `unclassified`, and only when every option has kind `allow_once` and there are at least two (the P4-5a rule; a request that names a command or a path, or offers `allow_always` / `reject_*`, is never a question).
    - P2-8b `checkpoint-and-replay.md`: add one sentence to the approval rules: an `answered` approval never authorizes an operation and never counts as `approved` for Rule 3 or for any host-policy grant.
    - P2-8b attention: a task `interrupted` with reason `denial_limit_reached` or `workspace_trust_required` and `auto_resume_armed: false` → `needs_reply / safety_stop` (instead of `needs_review / interruption_needs_decision`); it is not cleared by viewing, only by leaving `interrupted`. Update `attention.md` "Rules" and "Kinds" tables and `Replay.attention` (around line 1269).
-   - P2-8b interruptions: `denial_limit_reached` only with actor `orchestrator`; `workspace_trust_required` only with actor `orchestrator` and only from `preparing` (T09), `running` (T14) or `review` (T30). Neither may be `auto_resume_armed` (already implied by the existing `if/then`, add a mutation anyway).
-   - P2-8c `session.review_verdict_recorded`: session role is `review`; at most one per reviewer session; actor `orchestrator`; written before that session is closed. T27 (send back, the safe direction) is not constrained by verdicts.
+   - P2-8b interruptions: `denial_limit_reached` only with actor `orchestrator`, only from `running` (T14) or `awaiting_approval` (T20), and only after a `session.denial_limit_reached` of one of the task's sessions; `workspace_trust_required` only with actor `orchestrator` and only from `preparing` (T09), `running` (T14) or `review` (T30). Neither may be `auto_resume_armed`.
+   - P2-8b `session.denial_limit_reached`: actor `orchestrator`; session `idle`, `active` or `awaiting_permission` (the agent may have ended its turn after the last denial); for a reviewer session, before any `session.review_verdict_recorded` of it; at most one per session.
+   - P2-8c `session.review_verdict_recorded`: session role is `review`; at most one per reviewer session; actor `orchestrator`; written while the session is not yet `closed`/`failed`; `error: denial_limit` only when that session has a `session.denial_limit_reached`. T27 (send back, the safe direction) is not constrained by verdicts.
    - P2-8c T28: actors `["user"]` in `transitions.json` and `state-machines.md`. Nothing derived from a verdict may satisfy it.
-   - P2-8c `task.acceptance_recorded`: `defined` only by `user`, every item `failing`, no `evidence`; a second `defined` replaces the list and is allowed only while the task is `queued`, `preparing` or `running`. `item_changed` changes exactly one item (all other items equal the previous checklist) and only these moves are legal:
+   - P2-8c `acceptance_ack`: only on T28 / T29; its `unverified_item_ids` must equal, as a set, the items of the task's latest checklist whose status is not `passed`. A T28 / T29 of a task whose latest checklist has a non-`passed` item **must** carry it (the user's acknowledgement is recorded on the transition itself, P6-3 / P8-3b).
+   - P2-8c `task.acceptance_recorded`: `defined` only by `user`, every item `failing`, no `evidence`, no `item_id`; `defined` (first or replacing) is allowed only while the task is `queued`, `preparing` or `running`. `item_changed` requires `item_id`, changes exactly that one item (all other items equal the previous checklist) and only these moves are legal:
 
      | From → to | Actor | Evidence |
      | --- | --- | --- |
@@ -144,25 +160,52 @@ Mutations in `validate_fixtures.py` (each asserts its own error text):
 | a | `client_fs_by_adapter` | `session.client_method_handled` with actor `adapter` |
 | a | `client_fs_while_idle` | session is `idle` |
 | a | `client_fs_denied_without_reason` | schema |
+| a | `config_reported_without_value` | schema: `status: reported` without `value` / `source` |
+| a | `config_session_ready_after_s02` | `trigger: session_ready` when the session is already `idle` |
+| a | `client_fs_allowed_with_deny_reason` | schema: `decision: allowed` with `deny_reason` |
+| a | `client_fs_denied_with_bytes` | schema: `decision: denied` with `bytes` |
 | b | `answered_permission_request` | `answered` on a `request_kind: permission` approval |
 | b | `policy_answers_question` | `answered` by actor `policy` |
 | b | `question_with_command_class` | `request_kind: question` with `classified_kind: git_push` |
 | b | `denial_limit_by_user` | `interrupted{denial_limit_reached}` by actor `user` |
 | b | `trust_required_from_pr` | `interrupted{workspace_trust_required}` from `pr` |
+| b | `answered_without_selected_outcome` | `answered` with `acp_outcome.outcome: cancelled` |
+| b | `question_on_host_policy_approval` | `request_kind: question` with `source: host_policy` |
+| b | `question_with_reject_option` | `request_kind: question` whose options include `reject_once` |
+| b | `trust_required_by_user` | `interrupted{workspace_trust_required}` by actor `user` |
+| b | `safety_stop_auto_resume_armed` | `interrupted{denial_limit_reached, auto_resume_armed: true}` |
+| b | `denial_limit_from_review` | `interrupted{denial_limit_reached}` from `review` (T30) |
+| b | `denial_limit_interrupt_without_event` | `interrupted{denial_limit_reached}` with no `session.denial_limit_reached` |
+| b | `second_denial_limit_event` | two `session.denial_limit_reached` on one session |
 | c | `orchestrator_moves_review_to_pr` | T28 by `orchestrator` right after a `mergeable` verdict |
 | c | `verdict_on_primary_session` | verdict on a session whose role is not `review` |
 | c | `second_verdict_same_reviewer` | two verdicts on one reviewer session |
 | c | `adapter_marks_item_passed` | `item_changed` to `passed` by `adapter` |
 | c | `check_evidence_of_failed_check` | `passed` by `orchestrator` citing a `check.finished{failed}` |
 | c | `defined_with_passed_item` | `defined` containing a `passed` item |
+| c | `verdict_by_adapter` | verdict with actor `adapter` |
+| c | `verdict_after_reviewer_closed` | verdict after the reviewer session is `closed` |
+| c | `unparseable_without_error` | schema: `verdict: unparseable` without `error` |
+| c | `unparseable_with_counts` | schema: `verdict: unparseable` with `blocking_count: 1` |
+| c | `mergeable_with_error` | schema: `verdict: mergeable` with `error` |
+| c | `verdict_denial_limit_without_event` | `error: denial_limit` on a session without `session.denial_limit_reached` |
+| c | `defined_by_orchestrator` | `defined` by actor `orchestrator` |
+| c | `defined_in_review` | `defined` while the task is `review` |
+| c | `item_changed_without_item_id` | schema: `change: item_changed` without `item_id` |
+| c | `item_changed_two_items` | `item_changed` that changes two items |
+| c | `check_evidence_before_verifying` | `passed` by `orchestrator` citing a check finished before the task last entered `verifying` |
+| c | `user_passed_without_evidence` | `passed` by `user` without `user_confirmed_at` |
+| c | `ack_on_other_transition` | `acceptance_ack` on T23 |
+| c | `ack_items_mismatch` | `acceptance_ack` listing a `passed` item |
+| c | `t28_unverified_without_ack` | T28 while an item is `failing`, without `acceptance_ack` |
 
-Rust: `payload_rules.rs` one positive and one negative case per new `if/then`; `payload_schema_sync.rs` covers the new defs; `contract_mutations.rs` one store-side rejection per sub-PR (`answered` by policy; adapter `passed`; config snapshot after close).
+Every new `if/then` and semantic rule has exactly one mutation above (a: 9, b: 13, c: 21). Rust: `payload_rules.rs` one positive and one negative case per new `if/then`; `payload_schema_sync.rs` covers the new defs; `attention.rs` unit test for `safety_stop` (P2-8b); `transitions_exhaustive.rs` as in §3 (P2-8c); `contract_mutations.rs` one store-side rejection per sub-PR (config snapshot after close; `answered` by policy; adapter `passed`), each built from fixture 14 or from an inline event list, never by inserting into fixture 01.
 
 ## 7. Acceptance commands and expected results
 
 ```bash
-python -B -I docs/contracts/validate_fixtures.py      # exit 0; prints the new mutation count (104 + 5 / + 5 / + 6 per sub-PR)
-cargo test -p agentdock-core                           # payload_rules, payload_schema_sync, fixtures_payload pass
+python -B -I docs/contracts/validate_fixtures.py      # exit 0; 14 fixtures; mutations 104 → 113 (P2-8a) → 126 (P2-8b) → 147 (P2-8c)
+cargo test -p agentdock-core                           # payload_rules, payload_schema_sync, fixtures_payload, transitions_exhaustive, attention unit tests pass
 cargo test -p agentdock-store --test contract_fixtures --test contract_mutations
 ```
 
@@ -194,12 +237,15 @@ St. Contract rules decide what every later packet may write; a wrong `if/then` o
 - Putting a `remaining`/`quota`-like key into `ConfigValue` (the deny-list rejects it, and P3-10 must not invent one).
 - Editing other ADR-0003 sections: only the mirrored Enforcement boundary section and its count.
 - Forgetting `state-machines.md` when narrowing T28: the validator compares it with `transitions.json`.
+- Inserting events into fixture 01 or another existing fixture: the store's mutation tests address events by index.
 
 ## 12. Reviewer checklist
 
 - [ ] Is every change additive except T28, and is `schema_version` unchanged?
 - [ ] Does every new `if/then` have a schema rule, a Rust rule and a mutation?
 - [ ] Can any actor other than `user` write `answered`, any non-`orchestrator` actor write a safety-stop interruption, or `adapter` mark an acceptance item `passed`?
+- [ ] Does `crates/agentdock-core/src/attention.rs` implement the `safety_stop` rule exactly like `Replay.attention`, and does `transitions_exhaustive.rs` pass with T28 user-only?
+- [ ] Was every new event added to fixture 14 (none inserted into earlier positions of existing fixtures)?
 - [ ] Can a `mergeable` verdict (or anything written by `orchestrator`) move a task from `review` to `pr`?
 - [ ] Are the Enforcement boundary sections in `docs/contracts/README.md` and ADR-0003 identical, with the new mutation names and count?
 - [ ] Do the regenerated fixtures still exercise every transition, and did only the intended `*.expected.json` items change?

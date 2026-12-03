@@ -130,7 +130,7 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 
 ```bash
 cargo test -p agentdock-core metrics::                     # 13 pass
-cargo test -p agentdock-core --test metrics_fixtures       # passes over all 13 fixtures
+cargo test -p agentdock-core --test metrics_fixtures       # passes over all fixtures (14 once P2-8 lands)
 cargo test -p agentdock-desktop dogfood                    # export tests pass
 npm run typecheck && npm test && npm run build
 ```

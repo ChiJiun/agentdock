@@ -241,7 +241,8 @@ impl CheckService {
    6. Log layout: header `# head_before / head_after / exit_code / error / stdout_truncated`, then `## stdout`, then `## stderr`; run the whole text through `Redactor::redact_text`; `artifacts.put(bytes, "log")`.
    7. Append `check.finished { check_id, state, exit_code, duration_ms, artifact }`, actor `orchestrator`.
    8. Any error after step 4 (including artifact write failure) must still write `check.finished{state: errored}`; never leave a check unfinished. If the store write itself fails, recovery handles it (next start ends it as `outcome_unknown`).
-3. State transitions are not here: P8-3 reads the projection's `local_checks` facts and decides T22/T23.
+3. `run_all` runs only `runnable_for_project` (checks whose `platforms` exclude this OS are not run, write no events and do not count). If **no** check is runnable on this platform (none configured, or all limited to other platforms), `run_all` returns `Ok(vec![])` and writes nothing. That is BLOCKED, never a pass: the contract's `local_checks_passed` requires at least one `local` check started since the task last entered `verifying`, so T23 is impossible; P8-3 keeps the task in `verifying` and attention shows `needs_reply / phase_decision_pending` (owner decision, README open question 25).
+4. State transitions are not here: P8-3 reads the projection's `local_checks` facts and decides T22/T23.
 
 ## 6. Tests to write first
 
@@ -311,6 +312,7 @@ Process liveness in tests: `cfg(unix)` `libc::kill(pid, 0)` (or `/proc/<pid>` ex
 | `spawn_failure_still_finishes` | nonexistent program → `check.started` + `check.finished{errored}`, no exit_code |
 | `crash_mid_check_becomes_outcome_unknown` | after `check.started`, drop the service (simulated crash) → reopen store, run P2-6 recovery → `check.finished{outcome_unknown}`, actor `recovery` |
 | `busy_task_rejects_second_run` | second `run` while `sleep 5` is running → `Busy` |
+| `no_runnable_check_is_blocked` | the project's only check has `platforms` = another OS → `run_all` returns `[]`, no events; projection fact `local_checks == {started: 0}`; `check_task_transition(T23)` rejected |
 | `relocated_worktree_rejected` | worktree folder replaced by a symlink/junction (as in P5-3) → `WorktreeNotReady`, no events |
 
 ## 7. Acceptance commands and expected results
@@ -318,7 +320,7 @@ Process liveness in tests: `cfg(unix)` `libc::kill(pid, 0)` (or `/proc/<pid>` ex
 ```bash
 cargo test -p agentdock-integrations checks                                     # 11 config unit tests pass (10 on Linux; shell-shim test is cfg(windows))
 cargo test -p agentdock-integrations --test check_runner -- --test-threads=1    # 13 pass
-cargo test -p agentdock-orchestrator --test check_events -- --test-threads=1    # 12 pass
+cargo test -p agentdock-orchestrator --test check_events -- --test-threads=1    # 13 pass
 cargo clippy -p agentdock-integrations -p agentdock-orchestrator --all-targets -- -D warnings
 ```
 

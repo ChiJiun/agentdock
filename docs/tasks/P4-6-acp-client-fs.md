@@ -108,6 +108,7 @@ export function FsCoverageNote(props: { clientFs: boolean }): JSX.Element;
    3. Read and `is_secret_read(rel)` → `SecretPath`. Write and `is_protected_write(rel, agent_config)` → `ProtectedPath` (ACP: the client SHOULD ask before writing agent config, hooks or MCP config; alpha refuses instead of asking).
    4. Read: file size > 4 MiB → `TooLarge`; not valid UTF-8 → `NotUtf8`; apply `line` (1-based) and `limit` on `\n` boundaries, keep line endings as they are.
    5. Write: create or replace through a temp file in the same directory + rename (`ScopedPath` from step 2, never the raw string); create no directories (a missing parent chain is already `Ask`); keep the existing file's permissions; I/O error → `IoError`.
+   6. **Re-check right before the rename**: call `scope.check(path, None, PathIntent::Write)` again after the temp file is written; anything other than `Allow` with a `ScopedPath` equal to step 2's → remove the temp file, deny with the new reason (`OutsideScope` / `NeedsConfirmation`), replace nothing. This narrows the TOCTOU window of a parent directory swapped for a junction or symlink during the write (P4-1 known gap: no handle-level protection).
 3. `agent_config` = the effective P3-9 trust rules (built-in + user), loaded once per session start.
 4. Persist `session.client_method_handled` (actor `orchestrator`; `path` = workspace-relative when inside the scope, else `[outside workspace]`; through P2-7 redaction), **then** `respond_fs`. A store failure → answer `IoError` and stop handling further fs requests of that session (same "persist first" rule as approvals).
 5. Nothing to change in P3-10b: its `edits_without_permission` flag reads `session.tool_call` events only; fs writes are listed separately from `session.client_method_handled`.
@@ -125,7 +126,7 @@ P4-6a — `crates/agentdock-acp/tests/client_fs.rs` (mock agent):
 | `oversized_write_rejected_by_facade` | content 4 MiB + 1 → `-32602`, no event |
 | `close_drains_fs_queue` | shutdown with an unanswered request → agent sees `-32603`; `respond_fs` afterwards → `Err(UnknownTicket)` |
 
-P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`: `.env` / `config/.env.local` / `keys/id_rsa.pub` / `.SSH/known_hosts` (Windows) secret; `.env.example` not secret; `.git/hooks/pre-commit`, `.github/workflows/ci.yml`, `.claude/settings.json`, `.mcp.json` protected; `src/main.rs`, `AGENTS.md` not protected.
+P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git/hooks/pre-commit`, `.github/workflows/ci.yml`, `.claude/settings.json`, `.mcp.json` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`).
 
 P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree, mock `fs-client`):
 
@@ -140,6 +141,7 @@ P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree
 | `non_utf8_read_denied` | bytes `FF FE` → `denied/not_utf8` |
 | `event_persisted_before_answer` | store write blocked → no answer until it fails; then `io_error` |
 | `relative_path_denied` | `src/x.rs` → `denied/not_absolute` |
+| `path_swapped_before_rename_denied` | a test hook runs between the temp write and the rename and replaces the target's parent with a junction (Windows) / symlink (Unix) to a directory outside the worktree → `denied/outside_scope`; the outside file is unchanged; no temp file left behind |
 
 `FsCoverageNote.test.tsx`: `on_text_mentions_own_tools_not_checked`, `off_text`.
 
@@ -147,8 +149,8 @@ P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree
 
 ```bash
 cargo test -p agentdock-acp --test client_fs                      # P4-6a: 5 pass
-cargo test -p agentdock-policy --test fs_guard_cases              # P4-6b
-cargo test -p agentdock-orchestrator --test client_fs_flow -- --test-threads=1   # P4-6b: 9 pass (junction test Windows-only)
+cargo test -p agentdock-policy --test fs_guard_cases              # P4-6b: 4 pass
+cargo test -p agentdock-orchestrator --test client_fs_flow -- --test-threads=1   # P4-6b: 10 pass on Windows, 9 elsewhere (`junction_escape_denied` is Windows-only)
 npm test                                                          # P4-6b: 2 new tests
 python -B -I docs/contracts/validate_fixtures.py
 ```
@@ -182,7 +184,7 @@ St: path handling on Windows and the "persist then answer" order decide whether 
 ## 12. Reviewer checklist
 
 - [ ] Is fs advertised only when `client_fs` is true, and does the SDK still answer `-32601` otherwise?
-- [ ] Does every request go through `WorkspaceScope::check` and act only on the returned `ScopedPath`?
+- [ ] Does every request go through `WorkspaceScope::check` and act only on the returned `ScopedPath`, and is the write re-checked right before the rename?
 - [ ] Are secret reads, protected writes, `Ask`, oversize and non-UTF-8 all refused with fixed messages and recorded?
 - [ ] Is the event persisted before the agent is answered?
 - [ ] Does the UI state the coverage honestly (agent's own tools are not covered), and does the PR include the spike table?

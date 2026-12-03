@@ -23,8 +23,8 @@ Goals:
   | `node` | absolute `PATH` entries; `node --version` | `node_script` adapters (P3-6) | `blocking` only if an adapter uses `node_script`, else `info` |
   | `wsl` | `%SystemRoot%\System32\wsl.exe` exists (never run) | information for Linux-only checks | `info` |
 
-- Platform-limited checks: list every P6-1 check whose `platforms` excludes the current OS, as "not run on this platform" (the field and its gate effect are defined in P6-1, §5 step 4).
-- UI: an "Environment" panel in settings and a one-line warning on the task launch form when a `blocking` probe failed or the chosen adapter has an `advisory` probe failed; both link to the vendor's install page (opened in the system browser by the user's click).
+- Platform-limited checks: list every P6-1 check whose `platforms` excludes the current OS, as "not run on this platform". The field is P6-1 §4 `CheckDef.platforms`; its gate effect (not run, not counted, and BLOCKED in `verifying` when no check is runnable on this OS) is P6-1 §5 P6-1b step 3 and P8-3 §1 "Verify".
+- UI: an "Environment" panel in settings and a one-line warning (`EnvironmentWarning`) in the composer dock when a `blocking` probe failed or the chosen adapter has an `advisory` probe failed; both link to the vendor's install page (opened in the system browser by the user's click).
 - `docs/dev/windows-environment.md`: what each probe means and where to install it.
 
 Non-goals: installing, upgrading or repairing anything (no `winget`, no `npm -g`, no PATH edits); writing `CLAUDE_CODE_GIT_BASH_PATH` or any agent setting (the agent owns its config); starting WSL or running Linux checks inside WSL (V1); shell probes for agents not in alpha (Kimi `KIMI_SHELL_PATH` and others are added with that adapter, research report line 132); running the probes from the agent process.
@@ -36,8 +36,8 @@ Non-goals: installing, upgrading or repairing anything (no `winget`, no `npm -g`
 
 ## 3. Files
 
-- New: `crates/agentdock-integrations/src/env_check.rs`, `crates/agentdock-integrations/tests/env_check.rs`, `src-tauri/src/commands/environment.rs`, `src/ipc/environment.ts`, `src/components/EnvironmentPanel.tsx`, `src/components/EnvironmentPanel.test.tsx`, `docs/dev/windows-environment.md`.
-- Modified: `crates/agentdock-integrations/src/lib.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json`, the task launch form component (warning line), `src/i18n/messages.ts`.
+- New: `crates/agentdock-integrations/src/env_check.rs`, `crates/agentdock-integrations/tests/env_check.rs`, `src-tauri/src/commands/environment.rs`, `src/ipc/environment.ts`, `src/components/EnvironmentPanel.tsx`, `src/components/EnvironmentPanel.test.tsx`, `src/components/EnvironmentWarning.tsx` (the one-line launch warning), `docs/dev/windows-environment.md`.
+- Modified: `crates/agentdock-integrations/src/lib.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json`, `src/App.tsx` (renders `EnvironmentWarning` in the composer dock next to `compose-footnote`, App.tsx line 285; there is no separate task launch form yet), `src/i18n/messages.ts`.
 
 ## 4. Public types and signatures
 
@@ -90,7 +90,7 @@ export async function environmentReport(): Promise<EnvReport>;   // Tauri comman
 3. Severity is computed from inputs, not hard-coded per probe: `node` is `blocking` iff an `AdapterUse` has `node_script` (the Tauri command maps P3-6 `Launch::NodeScript`); `git_bash` and `claude_git_bash_path` list the adapters whose id or launch path contains `claude` in `used_by` (only for display; no behaviour depends on it).
 4. `platform_skipped_checks`: names of the project's checks whose `platforms` does not contain the current OS.
 5. Tauri command runs `run` off the main thread; the panel has a "Check again" button; results are not stored in the event log (environment state is not task history).
-6. Launch form: show the warning, never block the launch for `advisory`; for `blocking` the existing errors of P5-1 / P3-6 already stop the launch, the panel explains why.
+6. `EnvironmentWarning`: show the warning, never block the launch for `advisory`; for `blocking` the existing errors of P5-1 / P3-6 already stop the launch, the panel explains why.
 7. `docs/dev/windows-environment.md`: links (checked 2026-12-03): Git for Windows https://git-scm.com/downloads/win; Claude Code Windows setup https://code.claude.com/docs/en/setup (Git Bash optional; without it Claude Code uses PowerShell; `CLAUDE_CODE_GIT_BASH_PATH`); PowerShell 7 install page from Microsoft Learn. State that installs are the user's decision.
 
 ## 6. Tests to write first
@@ -110,13 +110,13 @@ export async function environmentReport(): Promise<EnvReport>;   // Tauri comman
 | `platform_skipped_checks_listed` | all | a check with `platforms: ["linux"]` on Windows (or `["windows"]` on Linux) → listed |
 | `never_runs_shells` | all | fake `bash`/`pwsh`/`wsl` that create a marker file when run → markers absent |
 
-`EnvironmentPanel.test.tsx`: `blocking_shown_first`, `install_links_are_plain_links_no_auto_open`, `zh_tw_labels`.
+`EnvironmentPanel.test.tsx`: `blocking_shown_first`, `install_links_are_plain_links_no_auto_open`, `zh_tw_labels`; `EnvironmentWarning` is covered by `warning_only_for_blocking_or_adapter_advisory` in the same file.
 
 ## 7. Acceptance commands and expected results
 
 ```bash
 cargo test -p agentdock-integrations --test env_check     # Linux: 6 pass; Windows: 10 pass
-npm test                                                  # 3 new tests
+npm test                                                  # 4 new tests
 ```
 
 Windows-only (CI `rust-windows`): the four Windows-only tests pass on `windows-latest`. Manual (owner, Windows): open the panel on a machine with Git for Windows and one without `pwsh`; screenshot in the PR.
@@ -141,7 +141,7 @@ S. Read-only probes with injected inputs; the only risk is running something, wh
 - "Fixing" the environment: no install, no PATH edit, no `settings.json` write for the agent.
 - Claiming an agent needs Git Bash: Claude Code works without it (PowerShell tool); say "advisory" and link the doc.
 - Showing full home paths in screenshots or logs: replace the user profile prefix with `~`.
-- Treating a Linux-only check as passed on Windows: it is not run; P6-1 decides the gate effect.
+- Treating a Linux-only check as passed on Windows: it is not run and not counted; with no runnable check at all the task is BLOCKED in `verifying` (P6-1b step 3).
 
 ## 12. Reviewer checklist
 
