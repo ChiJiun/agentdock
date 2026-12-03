@@ -10,9 +10,9 @@ use agentdock_core::{EventBody, EventId, Timestamp};
 use agentdock_store::Store;
 
 #[test]
-fn all_13_fixtures_replay_and_match_expected_states() {
+fn all_14_fixtures_replay_and_match_expected_states() {
     let fixtures = common::load_fixtures();
-    assert_eq!(fixtures.len(), 13);
+    assert_eq!(fixtures.len(), 14);
     for fx in fixtures {
         let name = &fx.name;
         let dir = common::temp_dir();
@@ -243,6 +243,62 @@ fn fixture_projections_match_an_independent_derivation() {
             got.insert(task.id.as_str().to_owned(), view);
         }
         assert_eq!(got, derive(&fx.events), "{name}");
+    }
+}
+
+type Dump = BTreeMap<&'static str, Vec<Vec<String>>>;
+
+/// Every column of every projection table, rows ordered by primary key, read through a raw
+/// connection (the store's read API shows only some columns).
+fn dump_projections(db: &std::path::Path) -> Dump {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut out = BTreeMap::new();
+    for (table, key) in [
+        ("tasks", "task_id"),
+        ("sessions", "session_id"),
+        ("turns", "turn_id"),
+        ("approvals", "approval_id"),
+        ("operations", "operation_id"),
+        ("checks", "check_id"),
+    ] {
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY {key}"))
+            .unwrap();
+        let n = stmt.column_count();
+        let rows = stmt
+            .query_map([], |r| {
+                (0..n)
+                    .map(|i| Ok(format!("{:?}", r.get::<_, rusqlite::types::Value>(i)?)))
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        out.insert(table, rows);
+    }
+    out
+}
+
+/// CONVENTIONS §0 rule 7: projector rules read only events before the one being applied, so a
+/// rebuild (every later event already in `events`) gives exactly what appending gave.
+#[test]
+fn rebuild_matches_append_for_every_fixture() {
+    let fixtures = common::load_fixtures();
+    assert_eq!(fixtures.len(), 14);
+    for fx in fixtures {
+        let name = &fx.name;
+        let dir = common::temp_dir();
+        let store = Store::open(common::opts(&dir)).unwrap();
+        for env in fx.events.clone() {
+            store.replay_fixture_event(env).unwrap();
+        }
+        let db = common::opts(&dir).path;
+        let appended = dump_projections(&db);
+        assert!(!appended["tasks"].is_empty(), "{name}: no task rows");
+        store
+            .rebuild_projections()
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(dump_projections(&db), appended, "{name}");
     }
 }
 

@@ -338,6 +338,7 @@ class Replay:
         self.checkpoints = {}     # task_id -> worktree of the latest task.checkpoint_recorded
         self.must_unarchive = set()
         self.deleted_id_claims = []  # (recovery_completed event, key, ids claimed to belong to a deleted task)
+        self.ready_snapshot = None  # a session.config_reported{session_ready} waiting for its session's S02
 
     def err(self, ev, msg):
         self.errors.append(f"{self.name} seq={ev.get('seq')} {ev.get('type')}: {msg}")
@@ -749,6 +750,37 @@ class Replay:
                 self.err(ev, "turn_cancelled output limits apply to the session's active turn (turn_id required)")
             s["limited_turn"] = p.get("turn_id")
 
+    def config_reported(self, ev, p):
+        """P2-8 §5: the launch snapshot and later agent updates of what the agent reports it runs with."""
+        s = self.sessions[ev["session_id"]]
+        if ev["actor"]["kind"] != "adapter":
+            self.err(ev, "session.config_reported is written by the adapter")
+        if s["state"] in ("closed", "failed", "disconnected"):
+            return self.err(ev, f"session.config_reported needs a live session (session is {s['state']})")
+        if p["trigger"] == "session_ready":
+            if s["state"] != "starting":
+                self.err(ev, f"trigger session_ready is written only while the session is starting "
+                             f"(session is {s['state']})")
+            # validator-only: P3-10b writes it and the session's S02 in one transaction (checked in apply()).
+            self.ready_snapshot = ev
+        elif s["state"] not in ("idle", "active", "awaiting_permission"):
+            self.err(ev, f"trigger agent_update is written only while the session is idle, active or "
+                         f"awaiting_permission (session is {s['state']})")
+
+    def client_method_handled(self, ev, p):
+        """P2-8 §5: one ACP fs request AgentDock executed or refused (P4-6)."""
+        s = self.sessions[ev["session_id"]]
+        if ev["actor"]["kind"] != "orchestrator":
+            self.err(ev, "session.client_method_handled is written by the orchestrator")
+        if s["state"] not in ("active", "awaiting_permission"):
+            self.err(ev, f"session.client_method_handled needs a session in a prompt turn (active or "
+                         f"awaiting_permission; session is {s['state']})")
+        reviewer_write = s["role"] == "review" and p["method"] == "fs_write_text_file"
+        if reviewer_write and p.get("deny_reason") != "read_only_session":
+            self.err(ev, "a fs_write_text_file of a review session must be denied with deny_reason read_only_session")
+        elif not reviewer_write and p.get("deny_reason") == "read_only_session":
+            self.err(ev, "deny_reason read_only_session is only for a fs_write_text_file of a review session")
+
     def session_ack(self, ev, p):
         s = self.sessions[ev["session_id"]]
         if s["state"] not in ("closed", "failed"):
@@ -1159,6 +1191,9 @@ class Replay:
         """End-of-stream invariants."""
         if self.recovery is not None:
             self.errors.append(f"{self.name}: recovery never completed")
+        if self.ready_snapshot is not None:
+            self.err(self.ready_snapshot, "session.config_reported{trigger: session_ready} is the last event; its "
+                                          "session's S02 starting -> idle is missing")
         for oid, op in self.operations.items():
             a = self.approvals.get(op["approval"])
             if op["state"] == "recorded" and a and a["state"] in ("denied", "expired", "cancelled", "invalidated"):
@@ -1186,6 +1221,14 @@ class Replay:
                 self.err(ev, f"archived session {sid} is waiting for the user; session.unarchived{{by: system}} "
                              f"must be written in the same transaction")
             self.must_unarchive = set()
+        # P2-8 §5 (validator-only): the launch snapshot and the session's S02 are written in one transaction.
+        if self.ready_snapshot is not None:
+            sid = self.ready_snapshot["session_id"]
+            self.ready_snapshot = None
+            if not (ev["type"] == "session.state_changed" and "tombstone" not in ev and ev.get("session_id") == sid
+                    and ev["payload"].get("from") == "starting" and ev["payload"].get("to") == "idle"):
+                self.err(ev, f"session.config_reported{{trigger: session_ready}} of {sid} must be followed, in the "
+                             f"same transaction, by that session's S02 starting -> idle")
         if "tombstone" in ev or (ev.get("task_id") in self.deleted and ev["type"] != "task.deleted"):
             return
         # Unknown task/session ids were already reported by envelope(); do not replay against missing state.
@@ -1201,6 +1244,8 @@ class Replay:
             "session.created": self.session_created, "session.capabilities_detected": self.session_caps,
             "session.state_changed": self.session_state_changed, "session.prompt_submitted": self.prompt,
             "session.output_limited": self.output_limited,
+            "session.config_reported": self.config_reported,
+            "session.client_method_handled": self.client_method_handled,
             "session.result_acknowledged": self.session_ack, "session.archived": self.session_archived,
             "session.unarchived": self.session_unarchived, "session.summary_recorded": self.summary,
             "approval.requested": self.approval_requested, "approval.resolved": self.approval_resolved,
@@ -2416,6 +2461,84 @@ def _m_redaction_fallback_cancels_turn(ev):
     return ev
 
 
+# -- P2-8a: session config snapshot and ACP client fs records (fixture 14) ----------------------------------------
+def _f14_session(ev, role):
+    return next(e["session_id"] for e in ev if e["type"] == "session.created" and e["payload"]["role"] == role)
+
+
+def _m_config_reported_after_close(ev):
+    # The coding agent's mode update, copied to the reviewer after the reviewer closed.
+    rid = _f14_session(ev, "review")
+    i = _find(ev, "session.config_reported", lambda e: e["payload"]["trigger"] == "agent_update")
+    j = _find(ev, "session.state_changed", lambda e: e["session_id"] == rid and e["payload"]["to"] == "closed")
+    c = _clone(ev[i], 1, ev[j]["recorded_at"])
+    c["session_id"] = rid
+    ev.insert(j + 1, c)
+    return _renumber(ev)
+
+
+def _m_config_unknown_with_value(ev):
+    i = _find(ev, "session.config_reported", lambda e: e["payload"]["effort"]["status"] == "unknown")
+    ev[i]["payload"]["effort"]["value"] = "high"
+    return ev
+
+
+def _m_config_reported_without_value(ev):
+    i = _find(ev, "session.config_reported", lambda e: e["payload"]["model"]["status"] == "reported")
+    del ev[i]["payload"]["model"]["value"]
+    return ev
+
+
+def _m_config_session_ready_after_s02(ev):
+    # A second launch snapshot of the coding session, written after its S02 (the session is idle).
+    pid = _f14_session(ev, "primary")
+    i = _find(ev, "session.config_reported", lambda e: e["session_id"] == pid)
+    j = _find(ev, "session.state_changed", lambda e: e["session_id"] == pid and e["payload"]["to"] == "idle")
+    ev.insert(j + 1, _clone(ev[i], 1, ev[j]["recorded_at"]))
+    return _renumber(ev)
+
+
+def _m_client_fs_by_adapter(ev):
+    i = _find(ev, "session.client_method_handled")
+    ev[i]["actor"] = {"kind": "adapter", "id": "claude-code"}
+    return ev
+
+
+def _m_client_fs_while_idle(ev):
+    # The allowed read, copied to after the coding session's turn ended.
+    i = _find(ev, "session.client_method_handled", lambda e: e["payload"]["decision"] == "allowed")
+    sid = ev[i]["session_id"]
+    j = _find(ev, "session.state_changed", lambda e: e["session_id"] == sid and e["payload"]["trigger"] == "turn_ended")
+    ev.insert(j + 1, _clone(ev[i], 1, ev[j]["recorded_at"]))
+    return _renumber(ev)
+
+
+def _m_client_fs_denied_without_reason(ev):
+    i = _find(ev, "session.client_method_handled", lambda e: e["payload"]["decision"] == "denied")
+    del ev[i]["payload"]["deny_reason"]
+    return ev
+
+
+def _m_client_fs_allowed_with_deny_reason(ev):
+    i = _find(ev, "session.client_method_handled", lambda e: e["payload"]["decision"] == "allowed")
+    ev[i]["payload"]["deny_reason"] = "outside_scope"
+    return ev
+
+
+def _m_client_fs_denied_with_bytes(ev):
+    i = _find(ev, "session.client_method_handled", lambda e: e["payload"]["decision"] == "denied")
+    ev[i]["payload"]["bytes"] = 1
+    return ev
+
+
+def _m_client_fs_write_allowed_on_reviewer(ev):
+    i = _find(ev, "session.client_method_handled", lambda e: e["payload"].get("deny_reason") == "read_only_session")
+    p = ev[i]["payload"]
+    p["decision"], p["bytes"] = "allowed", 1
+    del p["deny_reason"]
+    return ev
+
+
 MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_gap, "cursor not gap-free"),
     ("01-happy-path-pr.jsonl", _m_illegal_transition, "illegal task transition"),
@@ -2527,6 +2650,22 @@ MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_r6_adapter_records_operation, "operation.recorded is written by the orchestrator"),
     ("09-pr-ci-edges.jsonl", _m_r5_merge_bound_to_earlier_success, "pr_merge expected_sha must equal the PR head AgentDock last pushed"),
     ("08-review-loop-pause-children.jsonl", _m_r5_archive_idle_child, "manual archive of a child session is offered only when it is closed, failed, suspended or disconnected (session is idle)"),
+    # P2-8a: session config snapshot and ACP client fs records
+    ("14-harness-additions.jsonl", _m_config_reported_after_close,
+     "session.config_reported needs a live session (session is closed)"),
+    ("14-harness-additions.jsonl", _m_config_unknown_with_value, "$.payload.effort: must not match"),
+    ("14-harness-additions.jsonl", _m_client_fs_by_adapter, "session.client_method_handled is written by the orchestrator"),
+    ("14-harness-additions.jsonl", _m_client_fs_while_idle,
+     "session.client_method_handled needs a session in a prompt turn (active or awaiting_permission; session is idle)"),
+    ("14-harness-additions.jsonl", _m_client_fs_denied_without_reason, "$.payload: missing required 'deny_reason'"),
+    ("14-harness-additions.jsonl", _m_config_reported_without_value, "$.payload.model: missing required 'value'"),
+    ("14-harness-additions.jsonl", _m_config_session_ready_after_s02,
+     "trigger session_ready is written only while the session is starting (session is idle)"),
+    ("14-harness-additions.jsonl", _m_client_fs_allowed_with_deny_reason,
+     "$.payload: must not match {\"required\": [\"deny_reason\"]}"),
+    ("14-harness-additions.jsonl", _m_client_fs_denied_with_bytes, "$.payload: must not match {\"required\": [\"bytes\"]}"),
+    ("14-harness-additions.jsonl", _m_client_fs_write_allowed_on_reviewer,
+     "a fs_write_text_file of a review session must be denied with deny_reason read_only_session"),
 ]
 
 
