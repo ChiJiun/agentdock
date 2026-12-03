@@ -13,6 +13,8 @@ workspace = true
 agentdock-core = { path = "../agentdock-core" }
 agentdock-policy = { path = "../agentdock-policy" }
 agentdock-process = { path = "../agentdock-process" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 thiserror = "2.0.21"
 # P5-2: canonical worktree paths (same version agentdock-policy uses) and the task slug hash
 # (same version agentdock-core uses); both already in Cargo.lock (CONVENTIONS section 0 rule 2 (b)).
@@ -23,6 +25,8 @@ process-wrap = { version = "=10.0.1", default-features = false, features = ["tok
 # `macros` for `try_join!` in the capped reader (P5-1 section 9 lists process, io-util, time);
 # `sync` for the per-repository create lock (P5-2).
 tokio = { version = "1.54.1", features = ["process", "io-util", "rt", "time", "macros", "sync"] }
+# `CancellationToken` for the check runner (P6-1a section 9; already in Cargo.lock).
+tokio-util = "0.7.20"
 
 [target.'cfg(windows)'.dependencies]
 # Must equal the `windows` version process-wrap 10.0.1 uses (CreationFlags takes its type).
@@ -41,5 +45,11 @@ tempfile = "3.27.0"
 [[bin]]
 name = "agentdock-test-marker"
 path = "src/bin/agentdock-test-marker.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "agentdock-test-check"
+path = "src/bin/agentdock-test-check.rs"
 test = false
 doc = false

@@ -103,10 +103,13 @@ dependencies = [
  "dunce",
  "junction",
  "process-wrap",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "windows",
 ]
 
