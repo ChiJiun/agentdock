@@ -516,6 +516,7 @@ async fn tmp_stress_exit_before_shutdown() {
     let runs = 200;
     let mut old_bad = 0;
     let mut new_bad = 0;
+    let mut timeouts = 0;
     for new_sync in [false, true] {
         for _ in 0..runs {
             let mut agent = AgentProcess::spawn(&tree_cmd(&["--print-cwd"])).unwrap();
@@ -525,7 +526,11 @@ async fn tmp_stress_exit_before_shutdown() {
             } else {
                 gone_within_5s(me).await
             };
-            assert!(exited);
+            if !exited {
+                // Under full CPU load a start can exceed 5 s (Windows Defender); not the race.
+                timeouts += 1;
+                continue;
+            }
             if agent.shutdown(FAST).await != (ExitKind::Exited { code: Some(0) }) {
                 if new_sync {
                     new_bad += 1;
@@ -540,9 +545,12 @@ async fn tmp_stress_exit_before_shutdown() {
         b.join().unwrap();
     }
     let report = format!(
-        "STRESS cpus={cpus} old_sync_mismatch={old_bad}/{runs} new_sync_mismatch={new_bad}/{runs}"
+        "STRESS cpus={cpus} old_sync_mismatch={old_bad}/{runs} new_sync_mismatch={new_bad}/{runs} \
+         exit_wait_timeouts={timeouts}"
     );
     eprintln!("{report}");
     println!("{report}");
     assert_eq!(new_bad, 0, "{report}");
+    // cargo test hides output of passing tests; fail on purpose so CI logs show the numbers.
+    panic!("INTENTIONAL, to print the report: {report}");
 }
