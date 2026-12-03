@@ -19,26 +19,45 @@
 //! the timing, and whether or not a limit fires.
 //!
 //! A match that is longer than that and for which no safe cut exists (a long header value, a long
-//! structured array) **fails closed**: the window is emitted redacted (its `applied` set gains
-//! `Truncated`) and the channel enters a dropping state. **All remaining output of that message
-//! is dropped**, counted in `dropped_bytes`, until the next message boundary: a channel change,
-//! [`OutputGovernor::before_other_event`], [`OutputGovernor::end_turn`], or a per-message or
-//! per-turn byte limit (which stops all text anyway). No structure is parsed: dropping too much is
-//! the point.
+//! structured array) **fails closed**: the channel enters a dropping state. **All remaining output
+//! of that message is dropped**, counted in `dropped_bytes`, until the next message boundary: a
+//! channel change, [`OutputGovernor::before_other_event`], [`OutputGovernor::end_turn`], or a
+//! per-message or per-turn byte limit (which stops all text anyway). No structure is parsed:
+//! dropping too much is the point.
 //!
-//! On entering that state only the redacted text up to and including the **last whitespace** of
-//! the redacted window is sent; the last (partial) word and everything after it is dropped and
-//! counted (no whitespace at all: the whole window is dropped). Safety argument: a secret that
-//! is complete inside the window and contains no whitespace is masked as a whole by the redactor
-//! (even when an inner part is matched by an earlier rule, the outer rule still sees the marker
-//! it left as part of the same word), so it ends before the cut or lies entirely after it, and
-//! the dropped word is never sent. A secret that contains whitespace and is not recognized yet
-//! (for example a multi-line key whose END has not arrived) is not covered by this argument.
-//! `applied` lists only the rules whose marker is in the kept text, plus `Truncated`.
+//! On entering that state the window `W` is cut at a **provably safe** point `c` and only
+//! `redact(W[..c])` is emitted (its `applied` set lists the rules whose marker is in that text,
+//! plus `Truncated`). `W[c..]` is dropped. `c` must satisfy all of
 //!
-//! `Suppressed` is not produced when a text limit (`Limited`) is already in effect for the turn:
-//! the limit event is the signal then. Each limit kind fires at most once per turn;
-//! `max_turn_events` keeps counting after a text limit.
+//! 1. at least `carry_chars` raw characters lie after `c`;
+//! 2. `c` is on a char boundary;
+//! 3. `redact(W[..c]) + redact(W[c..]) == redact(W)`.
+//!
+//! Unlike the cut of the normal path, the tail after `c` is not limited in length, because it is
+//! dropped anyway. Safety argument: take any secret whose single match is at most `carry_chars`
+//! characters and that crosses `c`. It starts before `c` and, because of condition 1, ends inside
+//! `W`, so `redact(W)` recognizes it whole. `redact(W[..c])` and `redact(W[c..])` each see only a
+//! piece of it, so the equality of condition 3 does not hold and that `c` is never chosen. (This
+//! does not depend on the secret containing no whitespace.) Matches longer than `carry_chars` are
+//! outside the guarantee, as everywhere else. With no qualifying `c` the whole window is dropped and
+//! the `Delta` that carries `Truncated` contains only the marker `[REDACTED:truncated]`.
+//!
+//! Cost: candidates are tried from the back, at most `FALLBACK_CANDIDATES` (32) of them (the
+//! earliest allowed position, then the position after each whitespace character to its left, then
+//! the line start); each costs two `redact_text` calls on at most one window (about 12,288
+//! characters). The fallback runs at most once per message, so the work is bounded by
+//! 33 window redactions per entry into the dropping state.
+//!
+//! Limits and events: each [`LimitKind`] is reported at most once per turn. `max_turn_events` keeps
+//! counting after a text limit, so a text limit can be followed by `Limited(MaxTurnEvents)`; the
+//! reverse does not happen (after the events limit text is already stopped, so no text limit is
+//! reported). In `TurnCancelled` mode that can mean two `Limited` events: downstream should act on
+//! [`OutputGovernor::cancel_requested`] and send `session/cancel` once. `Suppressed` is not produced
+//! when a text limit is already in effect: `Limited` is the signal then.
+//!
+//! [`GovernorOutput::Suppressed`] corresponds to the event `session.output_limited` with
+//! `limit: redaction_fallback` and `action: truncated` (see `docs/contracts/events.md`); P3-5b
+//! writes it. It is not a size cap.
 //!
 //! Each time a channel enters the state, [`GovernorOutput::Suppressed`] is produced once, after
 //! the delta that carries `Truncated`; P3-5b should write it as "the rest of this message is
@@ -189,8 +208,8 @@ pub enum GovernorOutput {
     /// documentation). Written once each time the dropping state is entered, after the `Delta`
     /// that carries `Truncated`. It does not count toward `max_turn_events`.
     Suppressed { channel: Channel },
-    /// Written once per turn, when the first limit fires. `dropped_bytes` is a snapshot; see the
-    /// module documentation.
+    /// Written once per [`LimitKind`] per turn, when that limit first fires. `dropped_bytes` is a
+    /// snapshot; see the module documentation.
     Limited {
         limit: LimitKind,
         action: LimitAction,
@@ -608,31 +627,20 @@ impl ChannelBuf {
         if mode == Mode::Limit {
             discarded += tail.len() as u64;
         } else if cut == 0 && window.chars().count() > MAX_CARRY_CHARS {
-            // No safe cut and the carry cannot grow any more: emit the redacted window and fail
-            // closed, dropping the rest of the interrupted match.
-            // Only the text up to and including the last whitespace of the redacted window is
-            // sent. Whatever follows is the (possibly partial) last word: it may be the front
-            // half of a short secret whose rule has not matched yet, or an outer secret whose
-            // inner part was masked first. No whitespace at all: everything is dropped.
-            let r = redactor.redact_text(&window);
-            let full_len = r.value.len();
-            let keep = r
-                .value
-                .char_indices()
-                .rev()
-                .find(|(_, c)| c.is_whitespace())
-                .map_or(0, |(i, c)| i + c.len_utf8());
-            let mut text = r.value;
-            text.truncate(keep);
-            let mut applied: std::collections::BTreeSet<RedactionRule> = r
-                .applied
-                .into_iter()
-                .filter(|rule| text.contains(&format!("[REDACTED:{}]", rule.as_str())))
-                .collect();
+            // No safe cut and the carry cannot grow any more: fail closed. Emit only up to a
+            // provably safe cut (see the module documentation) and drop the rest of the message.
+            let (c, head) = fallback_cut(&window, carry_chars, redactor);
+            let mut applied = head.applied;
             applied.insert(RedactionRule::Truncated);
             self.dropping = true;
             self.suppressed = true;
-            let lost = (full_len - keep) as u64;
+            let lost = (window.len() - c) as u64;
+            let mut text = head.value;
+            if text.is_empty() {
+                // Nothing could be kept: still send the visible truncation marker so that the
+                // `Truncated` rule is carried by a `Delta`.
+                text = format!("[REDACTED:{}]", RedactionRule::Truncated.as_str());
+            }
             self.emit(parts, text, applied);
             return dropped + lost;
         } else {
@@ -718,6 +726,63 @@ fn safe_cut(
                     return (c, head);
                 }
             }
+        }
+    }
+    (0, none)
+}
+
+/// Number of candidate cuts tried by [`fallback_cut`].
+const FALLBACK_CANDIDATES: usize = 32;
+
+/// Cut for the fail-closed fallback: a byte index `c` on a char boundary with at least
+/// `carry_chars` characters after it and `redact(w[..c]) + redact(w[c..]) == redact(w)`, with the
+/// redacted prefix. The tail length is not limited. `(0, empty)` when no candidate qualifies.
+fn fallback_cut(
+    window: &str,
+    carry_chars: usize,
+    redactor: &Redactor,
+) -> (usize, crate::redact::Redacted<String>) {
+    let none = crate::redact::Redacted {
+        value: String::new(),
+        applied: BTreeSet::new(),
+    };
+    let n = window.chars().count();
+    if n <= carry_chars {
+        return (0, none);
+    }
+    let whole = redactor.redact_text(window);
+    // Latest allowed cut: `carry_chars` characters before the end.
+    let latest = window
+        .char_indices()
+        .nth(n - carry_chars)
+        .map_or(window.len(), |(i, _)| i);
+    let mut cands: Vec<usize> = vec![latest];
+    let mut end = latest;
+    while cands.len() < FALLBACK_CANDIDATES - 1 {
+        match window[..end].rfind(char::is_whitespace) {
+            Some(i) => {
+                let ch = window[i..].chars().next().map_or(1, char::len_utf8);
+                end = i;
+                cands.push(i + ch);
+            }
+            None => break,
+        }
+    }
+    if let Some(nl) = window[..latest].rfind('\n') {
+        cands.push(nl + 1);
+    }
+    cands.dedup();
+    for c in cands {
+        if c == 0 || c > latest {
+            continue;
+        }
+        let head = redactor.redact_text(&window[..c]);
+        let tail = redactor.redact_text(&window[c..]);
+        if head.value.len() + tail.value.len() == whole.value.len()
+            && whole.value.starts_with(&head.value)
+            && whole.value.ends_with(&tail.value)
+        {
+            return (c, head);
         }
     }
     (0, none)

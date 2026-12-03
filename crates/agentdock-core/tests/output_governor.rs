@@ -1508,3 +1508,122 @@ fn r6_no_suppressed_when_a_limit_already_stopped_the_text() {
         "{out:?}"
     );
 }
+
+// ---- round 7: provable fallback cut; secrets that contain whitespace ----
+
+const SPACED_KNOWN: &str = "correct horse battery staple";
+const SPACED_HOME: &str = "C:\\Users\\Johnathan Smithers";
+
+/// A long token that forces the fallback, then `secret` split at char index `cut`, flushed
+/// between the halves. `mode` 0: tick between the halves; 1: single chunk; 2: streamed.
+fn run_fallback_split(r: &Redactor, secret: &str, cut: usize, mode: u8, n: usize) -> String {
+    let (a, b) = split_at_char(secret, cut);
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    let mut out = vec![];
+    let first = format!("lead Bearer {} {a}", "T".repeat(n));
+    let rest = format!("{b} tail\n");
+    match mode {
+        0 => {
+            out.extend(g.push_chunk(Channel::AgentMessage, &first, 0, r));
+            out.extend(g.tick(200, r));
+            out.extend(g.push_chunk(Channel::AgentMessage, &rest, 300, r));
+        }
+        1 => {
+            let all = format!("{first}{rest}");
+            out.extend(g.push_chunk(Channel::AgentMessage, &all, 0, r));
+        }
+        _ => {
+            let mut t = 0;
+            for (c, now) in chunked(&first, 40, 20) {
+                t = now;
+                out.extend(g.push_chunk(Channel::AgentMessage, &c, now, r));
+            }
+            out.extend(g.tick(t + 200, r));
+            out.extend(g.push_chunk(Channel::AgentMessage, &rest, t + 300, r));
+        }
+    }
+    out.extend(g.end_turn(r));
+    texts(&out)
+}
+
+fn spaced_redactors() -> Vec<(&'static str, Redactor, String)> {
+    let home = std::path::PathBuf::from(SPACED_HOME);
+    vec![
+        (
+            "known with spaces",
+            Redactor::new(&[SPACED_KNOWN.to_string()], &[]),
+            SPACED_KNOWN.to_string(),
+        ),
+        (
+            "home path with space",
+            Redactor::new(&[], &[home]),
+            format!("{SPACED_HOME}\\proj"),
+        ),
+        (
+            "password then sk-",
+            Redactor::new(&["MyDbPassw0rd!sk-0123456789abcdefghij".to_string()], &[]),
+            "MyDbPassw0rd!sk-0123456789abcdefghij".to_string(),
+        ),
+        (
+            "ghp_ with embedded AKIA",
+            Redactor::new(
+                &["ghp_AKIAIOSFODNN7EXAMPLEabcdefghijklmnop".to_string()],
+                &[],
+            ),
+            "ghp_AKIAIOSFODNN7EXAMPLEabcdefghijklmnop".to_string(),
+        ),
+        (
+            "github_pat_ known",
+            Redactor::new(&["github_pat_11ABCDEFG0abcdefghijkl_xyz".to_string()], &[]),
+            "github_pat_11ABCDEFG0abcdefghijkl_xyz".to_string(),
+        ),
+        (
+            "multi-word password",
+            Redactor::new(&["my pass phrase with spaces 42".to_string()], &[]),
+            "my pass phrase with spaces 42".to_string(),
+        ),
+    ]
+}
+
+#[test]
+fn r7_secrets_with_whitespace_never_leak_at_any_cut_of_the_fallback() {
+    for (name, r, secret) in spaced_redactors() {
+        let chars = secret.chars().count();
+        for cut in 1..chars {
+            for mode in 0..3u8 {
+                let all = run_fallback_split(&r, &secret, cut, mode, 5000);
+                assert_no_window(&all, &secret, &format!("r7 {name} cut={cut} mode={mode}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn r7_fallback_enters_the_dropping_state_and_reports_it() {
+    let r = Redactor::new(&[SPACED_KNOWN.to_string()], &[]);
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    let first = format!("lead Bearer {} correct ho", "T".repeat(5000));
+    let mut out = g.push_chunk(Channel::AgentMessage, &first, 0, &r);
+    out.extend(g.tick(200, &r));
+    assert!(g.is_dropping(Channel::AgentMessage));
+    assert!(has_truncated(&out));
+    assert!(out
+        .iter()
+        .any(|o| matches!(o, GovernorOutput::Suppressed { .. })));
+    assert!(g.dropped_bytes() > 0);
+}
+
+#[test]
+fn r7_fuzz_secrets_with_whitespace_across_modes_and_cuts() {
+    let mut rng = Rng(0x3C6E_F372_FE94_F82B);
+    let reds = spaced_redactors();
+    for case in 0..60 {
+        let (name, r, secret) = &reds[rng.below(reds.len() as u64) as usize];
+        let chars = secret.chars().count() as u64;
+        let cut = 1 + rng.below(chars - 1) as usize;
+        let mode = rng.below(3) as u8;
+        let n = 4300 + rng.below(6000) as usize;
+        let all = run_fallback_split(r, secret, cut, mode, n);
+        assert_no_window(&all, secret, &format!("r7 fuzz {case} {name} cut={cut}"));
+    }
+}
