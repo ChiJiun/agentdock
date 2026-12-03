@@ -28,6 +28,7 @@ Tier: **S** = standard model is enough; **S/R** = standard model implements, str
 | [P2-5](P2-5-projections-conformance.md) | Projections, invariants, fixture conformance | #7, #3, #8 | G3, G7, G8 | St |
 | [P2-6](P2-6-crash-recovery.md) | Startup crash recovery | #7, #8 | G3, G8 | St |
 | [P2-7](P2-7-redaction-bounds.md) | Redaction and length bounds | #7, #8 | G3, G2 | S (rule table reviewed by strong) |
+| [P2-8](P2-8-contract-harness-additions.md) | Contract additions for the harness borrowings (a: config snapshot + fs record, b: questions + safety stops, c: review verdict + T28 user-only + acceptance) | #7, #8, #10 | G3, G7 | St |
 | [P3-1](P3-1-acp-line-framing.md) | ACP crate, line framing, spike S1 | #6 | G2 | S |
 | [P3-2](P3-2-process-supervisor-windows.md) | Process supervision (Job Object / process group) | #6, #8 | G2, G8 | St |
 | [P3-3](P3-3-mock-acp-agent.md) | Mock ACP agent | #6 | G2, G8 | S |
@@ -36,15 +37,21 @@ Tier: **S** = standard model is enough; **S/R** = standard model implements, str
 | [P3-6](P3-6-adapter-registry-real-agents.md) | Adapter config, Claude/Codex, opt-in E2E | #6, #42 | G2 | S (E2E by a human) |
 | [P3-7](P3-7-desktop-app-state.md) | Desktop app state, recovery before commands | #14, #15 | G1, G3, G8 | S/R |
 | [P3-8](P3-8-grok-gemini-adapters.md) | Grok Build and Gemini CLI adapters (registry entries, discovery, opt-in E2E) | #6, #42 | G2 (extension) | S (E2E by a human) |
+| [P3-9](P3-9-workspace-trust-gate.md) | Workspace trust gate before launching agents on project-level agent config | #8, #6 | G7 | St |
+| [P3-10](P3-10-session-config-snapshot.md) | Session launch snapshot and explicit permission mode (a: ACP modes/config options, b: snapshot events and badge) | #6, #7 | G2, G3, G7 | a: S; b: S/R |
 | [P4-1](P4-1-workspace-path-scope.md) | Workspace path scope | #8 | G7 | St |
 | [P4-2](P4-2-operation-classification.md) | Operation classification | #8 | G7 | St |
 | [P4-3](P4-3-approval-engine.md) | Approval engine (a: ACP permissions, b: `execute_guarded`) | #8, #10 | G5, G7, G8 | St |
 | [P4-4](P4-4-approval-ui.md) | Approval UI | #8, #9 | G5, G7 | S |
+| [P4-5](P4-5-permission-options-and-denial-limit.md) | Permission options verbatim, questions recorded as answers (a), denial limit circuit breaker (b) | #8, #15 | G5, G7 | St |
+| [P4-6](P4-6-acp-client-fs.md) | ACP client `fs/*` executed in Rust inside the workspace scope (a: spike + facade, b: execution + record + disclosure) | #8 | G7 | St |
 | [P5-1](P5-1-git-cli-wrapper.md) | Git CLI wrapper | #9 | G4, G5 | S |
 | [P5-2](P5-2-worktree-create.md) | Create task worktree | #9 | G4 | St |
 | [P5-3](P5-3-worktree-reconcile-scope.md) | Worktree probe and per-task scope | #9, #8 | G4, G7, G3 | St |
+| [P5-4](P5-4-windows-environment-check.md) | Windows environment check (Git for Windows, shells, platform-limited checks; read-only) | #6, #10 | G1 | S |
 | [P6-1](P6-1-check-runner.md) | Controlled check runner (a: runner, b: events) | #10, #47 | G6, G8 | a: S; b: S/R |
 | [P6-2](P6-2-check-ui.md) | Checks tab | #10, #2 | G6 | S |
+| [P6-3](P6-3-acceptance-checklist.md) | Acceptance checklist (JSON, items start failing, user flips in alpha) | #10, #47 | G6 | S/R |
 | [P7-1](P7-1-git-status-diff.md) | Git status and diff (a: backend, b: Changes tab) | #9, #2 | G5 | S |
 | [P7-2](P7-2-commit-push-pr.md) | Commit, push, create PR (a: commit/push, b: PR) | #10, #9, #8 | G5, G7, G8 | St |
 | [P7-3](P7-3-github-readonly-evidence.md) | GitHub CLI wrapper, read-only evidence | #10, #15 | G5, G6 | S/R |
@@ -56,6 +63,21 @@ Tier: **S** = standard model is enough; **S/R** = standard model implements, str
 | [P9-2](P9-2-alpha-dogfood-log.md) | Alpha dogfood log | #51 | G8, self-hosting | S |
 
 Honest note on tiers: "S" means the packet's rules are fully tabulated, not that the area is trivial. Every packet touching process lifetime, event ordering, approvals or Git writes is **St**; do not downgrade it to save cost.
+
+### Harness borrowings added to alpha (owner decision, 2026-12-03)
+
+Eight items from the owner's research report (untracked `reports/大廠內部 coding harness 設計.md`, lines 112–119) joined the alpha scope. Packets that are merged or in progress were not edited; the work went into new packets, plus small edits to packets that have not started (P4-3, P4-4, P6-1, P8-3). Every contract change is in P2-8 (same pattern as PR #108: schema, Rust payload rule, validator mutation, fixture, store rejection test).
+
+| # | Item | Packets |
+| --- | --- | --- |
+| 1 | Workspace trust gate before an agent reads project-level agent config | P3-9 (gate), P8-3a (called before every launch; refusal = safety pause), P2-8b (`workspace_trust_required`) |
+| 2 | Session launch snapshot; explicit permission mode; unknown recorded as unknown; never touch effort | P3-10, P2-8a (`session.config_reported`) |
+| 3 | A permission request may be a question; options shown verbatim; an answer is never recorded as approval | P4-5a, P2-8b (`request_kind`, option `name`, `answered`), P4-4 (button row kept swappable) |
+| 4 | Denial limit: 3 consecutive / 20 total → pause and "needs you"; unattended session ends | P4-5b, P2-8b (`denial_limit_reached`, `safety_stop`), P8-3a (`PhaseExit::SafetyPause`) |
+| 5 | AI review verdict and human approval are different event types; AI "mergeable" never satisfies approval | P2-8c (`session.review_verdict_recorded`, T28 user-only), P8-3b (writes it; UI never shows it as approval) |
+| 6 | ACP `fs` executed by the Rust backend inside the workspace scope; coverage disclosed; adapter usage verified by a spike | P4-6 (`terminal/*` stays V1), P2-8a (`session.client_method_handled`), P4-3 (non-goal updated) |
+| 7 | Windows environment check; Linux-only verifiers marked; never install anything | P5-4, P6-1 (`CheckDef.platforms`) |
+| 8 | Acceptance checklist JSON, items start failing, only AgentDock checks or a human flip them, agents only claim | P6-3 (format, rules, user flips), P2-8c (`task.acceptance_recorded`), P8-3b (T28/T29 guard); automatic verification is V1 |
 
 ## Dependency graph
 
@@ -130,9 +152,39 @@ graph LR
   P1_3 --> P9_1[P9-1]
   P3_7 --> P9_1
   P8_3 --> P9_2[P9-2]
+  P2_5 --> P2_8a[P2-8a]
+  P2_5 --> P2_8b[P2-8b]
+  P2_5 --> P2_8c[P2-8c]
+  P4_1 --> P3_9[P3-9]
+  P3_7 --> P3_9
+  P3_4 --> P3_10a[P3-10a]
+  P3_8 --> P3_10a
+  P3_10a --> P3_10b[P3-10b]
+  P3_5b --> P3_10b
+  P2_8a --> P3_10b
+  P4_3a --> P4_5a[P4-5a]
+  P4_4 --> P4_5a
+  P2_8b --> P4_5a
+  P4_5a --> P4_5b[P4-5b]
+  P8_3 --> P4_5b
+  P3_6 --> P4_6a[P4-6a]
+  P4_6a --> P4_6b[P4-6b]
+  P3_5b --> P4_6b
+  P2_8a --> P4_6b
+  P3_9 --> P4_6b
+  P5_1 --> P5_4[P5-4]
+  P3_7 --> P5_4
+  P6_1a --> P5_4
+  P2_8c --> P6_3[P6-3]
+  P6_1a --> P6_3
+  P3_7 --> P6_3
+  P3_9 --> P8_3
+  P2_8b --> P8_3
+  P2_8c --> P8_3
+  P6_3 --> P8_3
 ```
 
-The graph shows the main edges; each packet's §2 is authoritative (some list extra prerequisites such as P2-2 payload types).
+The graph shows the main edges; each packet's §2 is authoritative (some list extra prerequisites such as P2-2 payload types). `P8_3` stands for both sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3b; P4-5b needs P8-3a.
 
 ## Parallelization
 
@@ -144,17 +196,19 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 2 | P1-2, P1-3, P2-1, P3-1, P3-2, P3-3, P4-1 | seven independent tracks |
 | 3 | P2-2, P2-3, P2-7, P3-4 (after P3-1..3), P4-2 | |
 | 4 | P2-4, P3-5a, P3-6, P5-1 | P5-1 needs P2-7 |
-| 5 | P2-5, P5-2, P6-1a, P7-3, P3-8 | P2-5 is the bottleneck for the store side; P3-8 needs only P3-6 and runs in parallel with P3-5, P3-7 and P4-* |
-| 6 | P2-6, P3-5b, P5-3 | |
-| 7 | P3-7 | joins store, recovery and runtime in the desktop app |
-| 8 | P4-3a, P6-1b, P7-1a, P8-1 | |
-| 9 | P4-3b, P4-4, P6-2, P7-1b | |
-| 10 | P7-2a, P8-2 (partial) | |
-| 11 | P7-2b, P8-3a | |
-| 12 | P8-3b, P8-4, P9-2 | |
+| 5 | P2-5, P5-2, P6-1a, P7-3, P3-8, P4-6a | P2-5 is the bottleneck for the store side; P3-8 needs only P3-6 and runs in parallel with P3-5, P3-7 and P4-*; P4-6a starts with the real-agent spike |
+| 6 | P2-6, P3-5b, P5-3, P2-8a, P2-8b, P2-8c, P3-10a | the three P2-8 sub-PRs all edit the schema and the validator: merge them one at a time and rebase the next |
+| 7 | P3-7, P3-10b | P3-7 joins store, recovery and runtime in the desktop app |
+| 8 | P4-3a, P6-1b, P7-1a, P8-1, P3-9, P5-4, P6-3 | |
+| 9 | P4-3b, P4-4, P6-2, P7-1b, P4-6b | |
+| 10 | P7-2a, P8-2 (partial), P4-5a | |
+| 11 | P7-2b, P8-3a | P8-3a also needs P3-9 and P2-8b |
+| 12 | P8-3b, P8-4, P9-2, P4-5b | P8-3b also needs P2-8c and P6-3 |
 | 13 | P9-1 (workflow can land earlier; release after P8) | |
 
 Critical path: P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P7-2b → P8-4 → P9-1. Strong-model capacity should go here first.
+
+The 2026-12-03 additions do not lengthen it: each new packet has at least one wave of slack (P3-9 wave 8 → P8-3a wave 11; P6-3 wave 8 → P8-3b wave 12; P4-5b in wave 12 runs beside P8-4). Two can still become critical if they slip: the P2-8 contract sub-PRs are sequential and gate P8-3a (P2-8b) and P8-3b (P2-8c), and P3-9 gates P8-3a. Schedule them early, with strong-model capacity. The release (P9-1) now also waits for P3-10b, P4-5b, P4-6b, P5-4 and P6-3.
 
 ## Issue #51 gate tracking
 
@@ -162,13 +216,13 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 
 | Gate | Meaning (summary of #51) | Proven by | Status |
 | --- | --- | --- | --- |
-| G1 | Reproducible build; install, start, close, reopen | P1-1, P1-2, P1-3, P3-7, P9-1 | not started |
-| G2 | Real agents (Claude Code, Codex) through ACP: session, prompt, stream, cancel | P3-1..P3-6, P8-3 | not started |
-| G3 | Event log persists; real state after interruption and reopen | P2-1..P2-7, P3-5, P3-7, P5-3, P8-1, P8-2, P8-3 | not started |
+| G1 | Reproducible build; install, start, close, reopen | P1-1, P1-2, P1-3, P3-7, P5-4, P9-1 | not started |
+| G2 | Real agents (Claude Code, Codex) through ACP: session, prompt, stream, cancel | P3-1..P3-6, P3-10, P8-3 | not started |
+| G3 | Event log persists; real state after interruption and reopen | P2-1..P2-8, P3-5, P3-7, P3-10, P5-3, P8-1, P8-2, P8-3 | not started |
 | G4 | Each task in its own worktree; two tasks in parallel without interference | P5-1, P5-2, P5-3, P8-3 | not started |
-| G5 | Git status/diff shown; commits; human confirmation before PR | P4-3, P4-4, P5-1, P7-1, P7-2, P7-3, P8-4 | not started |
-| G6 | Controlled runner runs tests; PASS/FAIL/BLOCKED with logs; no agent self-reported PASS; real CI evidence | P6-1, P6-2, P7-3, P8-3, P8-4 | not started |
-| G7 | Host policy and path escape: denied operations never run; no cross-task access | P2-5, P4-1, P4-2, P4-3, P4-4, P5-3, P7-2 | not started |
+| G5 | Git status/diff shown; commits; human confirmation before PR | P2-8c, P4-3, P4-4, P4-5, P5-1, P7-1, P7-2, P7-3, P8-3b, P8-4 | not started |
+| G6 | Controlled runner runs tests; PASS/FAIL/BLOCKED with logs; no agent self-reported PASS; real CI evidence | P6-1, P6-2, P6-3, P7-3, P8-3, P8-4 | not started |
+| G7 | Host policy and path escape: denied operations never run; no cross-task access | P2-5, P2-8, P3-9, P3-10, P4-1, P4-2, P4-3, P4-4, P4-5, P4-6, P5-3, P7-2 | not started |
 | G8 | 10 real tasks with the required mix; recovery without data loss; no orphan processes | P2-3, P2-4, P2-6, P3-2, P3-3, P6-1, P8-*, P9-2 | not started |
 | G9 | Release: traceable commit, release notes, known limits, installer checksum | P9-1 | not started |
 
@@ -182,7 +236,10 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 - Transcript compaction and retention; session reattach (S20).
 - Worktree removal (#37) and branch cleanup.
 - Detecting agents' native bypass/"yolo" modes (#26).
-- ACP `fs/*` and `terminal/*` client capabilities (not advertised in alpha).
+- ACP `terminal/*` (not advertised in alpha). ACP `fs/*` is advertised per adapter (`client_fs`, default off, P4-6); files the agent reads or writes with its own tools or shell are **not** checked by AgentDock, and the UI says so.
+- ACP fs paths that need confirmation (`Ask`: 8.3 short names, a missing parent chain) are refused, not sent to an approval card (P4-6).
+- Automatic acceptance verification (flipping items from check results) and an agent channel for "claimed" items (P6-3; the contract already allows both).
+- Running Linux-only checks inside WSL on Windows (P5-4 only reports them as not run).
 - Task deletion and tombstones.
 - Automatic resume after crash (alpha shows state; the user resumes).
 - "Mark all as read" in the Sentinel inbox.
@@ -222,6 +279,15 @@ Packets pick a default so work is not blocked; each needs confirmation.
 17. **Cancel, shutdown and close** — one state table in P4-3 §5A (who writes which event, in what order, with which actor and which session `outcome`); P3-4, P3-5 and P8-3 only refer to it. Host-initiated close waits up to 10 s for the turn to end after `session/cancel`; if the agent never ends it, the session is closed via S11 → S18 (active) or killed and recorded as S16 → S21 (awaiting permission). Tests assert the partial order of §5A, not a fixed order of `S15` and `T21`.
 18. **Session `outcome` when a task is paused** (P4-3 §5A row H8): a paused task's session is closed with `abandoned` (cancel → `cancelled`, task failed → `failed`, accepted without PR → `succeeded`, replaced after a crash → `superseded`). The contract allows any outcome on `closed`; `abandoned` for pause is the packets' choice and needs confirmation.
 19. **Task ends and who closes the session** (P8-3, P8-4): every task end (cancel, pause, T10/T25/T29/T31/T36/T39/T42, T45 abandon, T46 cancel of an `interrupted` task) goes through P8-3 `phase_exit` = P4-3 §5A row H0. T36 (`pr` → `failed`) is only written by the user's "Give up" after a failed push or PR creation (never automatically, P8-4); T45 closes the sessions with `abandoned`, T46 with `cancelled`; a session left `disconnected` by a restart is closed through `SessionRuntime::close_disconnected`. T30 (review interrupted by a closing session) is written only for a session with role `review`. Owner to confirm the T36 policy and these outcomes.
+20. **Harness borrowings (2026-12-03): question detection** (P4-5a): Kimi documents that questions fall back to `session/request_permission` but not their option shape. The packets treat a request as a question only when it names no command or path, is `read_only`/`unclassified`, and has ≥ 3 options or ≥ 2 options of the same kind. A question misread as a permission still asks the user; a permission is never read as a question when a command or path is visible.
+21. **Denial limit** (P4-5b): thresholds 3 consecutive / 20 total come from Anthropic's auto mode, where a classifier denies; here users and policy rules deny. Expired requests count as denials; cancelled/invalidated do not; the count is per session. "Unattended" means the reviewer session in alpha (it ends; the task stays in `review`); every other session pauses the task.
+22. **Workspace trust scope** (P3-9): the built-in rule list (Claude `.claude/settings*.json`, `.claude/` dir, `.mcp.json`; `.codex/`; `.gemini/settings.json`; `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`), scanning both the task worktree and the main checkout, and re-asking whenever any of them changes (including instruction files, which change often).
+23. **Permission mode per adapter** (P3-10): `permission_mode` is optional; unset → AgentDock sends no `session/set_mode` and the badge says "Mode not set by AgentDock". Which mode id each real adapter should use is not verified (owner E2E fills it). Bypass ids are refused.
+24. **ACP fs defaults** (P4-6): `client_fs` defaults to off and is turned on per adapter only after the spike shows the adapter routes its file tools through ACP; `Ask` paths are refused; the secret-read list and the protected-write list (`.git/**`, `.github/workflows/**`, agent config from P3-9) are the packets' proposal.
+25. **Platform-limited checks** (P6-1, P5-4): a check whose `platforms` excludes the current OS is not run and does not count toward `local_checks_passed`; it is listed as "not run on this platform". The alternative is to treat it as BLOCKED.
+26. **Unverified acceptance items at T28/T29** (P6-3, P8-3b): the user may proceed after acknowledging the list; the alternative is a hard block until every item is `passed`.
+27. **T28 narrowed to `user`** (P2-8c): `transitions.json` currently allows `orchestrator`; no packet writes T28 as orchestrator, but fixture 01 does and changes to `user`.
+28. **Attention for safety stops** (P2-8b): `needs_reply / safety_stop` (instead of `needs_review / interruption_needs_decision`) for `denial_limit_reached` and `workspace_trust_required`.
 
 ## Existing document issues
 
@@ -245,7 +311,8 @@ Not written yet; listed so the scope is visible.
 - Event-stream subscription replacing all polling (generic; P8-2 covers the first part).
 - Transcript compaction, retention and export.
 - Session reattach (S20) and automatic resume policy.
-- ACP `fs/*` / `terminal/*` capabilities with Rust-side scope enforcement.
+- ACP `terminal/*` capability with Rust-side scope enforcement (`fs/*` moved to alpha, P4-6); an approval card for `fs` paths that need confirmation.
+- Automatic acceptance verification and the agent "claimed" channel (P6-3 follow-up).
 - OS-level sandbox for agents (#62).
 - Nested job / CPU caps; Unix parent-death handling.
 - Code signing and auto-update; MSI / winget.

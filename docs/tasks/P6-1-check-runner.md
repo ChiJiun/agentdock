@@ -90,7 +90,16 @@ pub struct CheckDef {
     /// Non-secret variables only, e.g. ("CI","1"). See FORBIDDEN_ENV for rejected names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_env: Vec<(String, String)>,
+    /// Where this check can run (e.g. a verifier that needs Linux). None = every platform.
+    /// 1..=3 unique values. On another platform the check is not run and writes no events (P5-4 lists it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platforms: Option<Vec<Platform>>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Platform { Linux, Windows, Macos }
+impl Platform { pub fn current() -> Platform; }
 
 /// Rejected in extra_env (ASCII case-insensitive). Anything that changes Git/GitHub targets,
 /// carries credentials, or overrides the executable search path.
@@ -114,6 +123,8 @@ impl CheckFile {
     /// Missing file → Ok(empty). Invalid file → Err (never partially loaded).
     pub fn load(path: &std::path::Path) -> Result<CheckFile, CheckConfigError>;
     pub fn for_project(&self, project_id: &str) -> &[CheckDef];
+    /// The project's checks that run on `Platform::current()`; the others are reported by P5-4, never run.
+    pub fn runnable_for_project(&self, project_id: &str) -> Vec<&CheckDef>;
 }
 impl CheckDef {
     pub fn validate(&self) -> Result<(), &'static str>;
@@ -187,8 +198,9 @@ impl CheckService {
     pub async fn run(&self, task_id: &TaskId, check_name: &str,
         cancel: tokio_util::sync::CancellationToken)
         -> Result<agentdock_core::payload::CheckFinishedPayload, CheckServiceError>;
-    /// Runs every configured check of the task's project in order; stops at the first non-passed
-    /// one only if `stop_on_failure` (default true).
+    /// Runs every configured check of the task's project that runs on this platform
+    /// (`runnable_for_project`), in order; stops at the first non-passed one only if
+    /// `stop_on_failure` (default true).
     pub async fn run_all(&self, task_id: &TaskId, stop_on_failure: bool,
         cancel: tokio_util::sync::CancellationToken)
         -> Result<Vec<agentdock_core::payload::CheckFinishedPayload>, CheckServiceError>;
@@ -264,6 +276,7 @@ Process liveness in tests: `cfg(unix)` `libc::kill(pid, 0)` (or `/proc/<pid>` ex
 | `rejects_too_many_and_duplicates` | 17 entries → `TooMany`; two with the same name → `DuplicateName` |
 | `one_bad_entry_rejects_whole_file` | third entry invalid → `Err`, first two not returned |
 | `json_error_hides_content` | broken JSON containing `ghp_000…` → error message does not contain it |
+| `platforms_validated_and_filtered` | `platforms: []` or a duplicate → `Invalid`; a check with only another platform is absent from `runnable_for_project` and present in `for_project` |
 
 `tests/check_runner.rs` (temp repo via P5-1's `git init` helper; path contains a space and CJK):
 
@@ -303,7 +316,7 @@ Process liveness in tests: `cfg(unix)` `libc::kill(pid, 0)` (or `/proc/<pid>` ex
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-integrations checks                                     # 10 config unit tests pass (9 on Linux; shell-shim test is cfg(windows))
+cargo test -p agentdock-integrations checks                                     # 11 config unit tests pass (10 on Linux; shell-shim test is cfg(windows))
 cargo test -p agentdock-integrations --test check_runner -- --test-threads=1    # 13 pass
 cargo test -p agentdock-orchestrator --test check_events -- --test-threads=1    # 12 pass
 cargo clippy -p agentdock-integrations -p agentdock-orchestrator --all-targets -- -D warnings

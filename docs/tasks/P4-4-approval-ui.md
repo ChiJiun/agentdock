@@ -8,14 +8,14 @@ Issues: #8, #9 | Gate (#51): G5 (user confirmation before PR), G7 | Model tier: 
 
 Goal: the frontend shows P4-3's pending approvals and lets the user approve or deny them.
 
-- `ApprovalCard`: shows the operation class, the **full command** (wrapped, never truncated), the effect, the scope (`once`) and the rule (policy rule id or "needs your decision"), and whether only the user may approve. The only buttons are "Approve once" and "Deny" (UX-60).
+- `ApprovalCard`: shows the operation class, the **full command** (wrapped, never truncated), the effect, the scope (`once`) and the rule (policy rule id or "needs your decision"), and whether only the user may approve. The only buttons are "Approve once" and "Deny" (UX-60). Keep the button row a separate element of the card (one place to swap): P4-5a replaces it for ACP requests with one button per agent option (`ApprovalOptions`) and adds the question variant; host-policy approvals keep these two buttons.
 - No keyboard shortcut approves or denies (UX-61); inbox rows cannot approve (F2 Rules). Buttons may be focused with Tab and triggered with Enter/Space (normal button behavior, not a shortcut).
 - When the card scrolls off screen, show a sticky banner; "Show" moves focus to the card **heading**, not the approve button (UX-54).
 - A new approval is announced with `aria-live="assertive"`; only approvals use assertive (UX-52).
 - After a decision, the card collapses to a one-line result: "You denied — the command did not run" / "You approved once" / "Expired — treated as denied" / "Withdrawn because of cancel" / "Invalidated because AgentDock restarted".
 - Send `operation_fingerprint` with the decision; on backend `FingerprintMismatch` / `NotPending` / `Expired`, show the matching message and reload the list.
 
-Non-goals: policy rule settings screen (after alpha), bypass-mode indicator (#26, UX F8 / §9), inbox and sentinel integration (P8-2), generic event-stream subscription (P8-2; this packet polls).
+Non-goals: per-option buttons and question requests (P4-5a), policy rule settings screen (after alpha), bypass-mode indicator (#26, UX F8 / §9), inbox and sentinel integration (P8-2), generic event-stream subscription (P8-2; this packet polls).
 
 ## 2. Prerequisites and parallel work
 

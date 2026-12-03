@@ -1,0 +1,188 @@
+# P4-6: ACP client file system (`fs/read_text_file`, `fs/write_text_file`) executed by the Rust backend inside the workspace scope
+
+> **繁中摘要**：兩個 PR。**P4-6a**（先做 spike）：用真實的 `claude-agent-acp` 與 `codex-acp` 實測「AgentDock 宣告 `fs` client capability 之後，agent 是否真的改走 `fs/read_text_file`／`fs/write_text_file`」，結果寫進 PR 描述與 adapter 範本註解；再讓 P3-4 的 facade 依 adapter 設定 `client_fs`（預設 `false`）宣告能力，並把 agent 的 fs 請求像 permission 一樣排進佇列、以 `AcpEvent::FsRequested` 交出去（SDK callback 內不做檔案 I/O）。**P4-6b**：orchestrator 的 `ClientFsService` 用 P4-1 `WorkspaceScope` 檢查每個路徑，`Allow` 才由 Rust 讀寫（寫入用同目錄暫存檔＋rename），`Ask`／`Deny`、敏感檔讀取、受保護路徑寫入、超過 4 MiB、非 UTF-8 一律拒絕並回 JSON-RPC 錯誤；每次處理都寫 `session.client_method_handled`（P2-8a）。UI 明白揭露涵蓋範圍：「只有 agent 透過 ACP fs 送來的讀寫受 AgentDock 檢查；agent 用自己的 shell 或內建工具讀寫的檔案不經過 AgentDock」。`terminal/*` 留在 V1。模型等級：強模型實作＋強模型審查。
+
+Issues: #8 | Gate (#51): G7 (host policy) | Model tier: **St**
+
+Line numbers refer to main `bc75159` unless stated otherwise.
+
+## 1. Goal and non-goals
+
+Goals:
+
+- **P4-6a**
+  - Spike (manual, recorded): with `client_fs` advertised, does `claude-agent-acp` / `codex-acp` send `fs/read_text_file` / `fs/write_text_file`, for which of its tools, and does it still read or write files on its own? Record version, date, OS, tools observed and a redacted request sample.
+  - `AdapterConfig.client_fs: bool` (`#[serde(default)]`, default `false`). `start` advertises `fs.readTextFile` / `fs.writeTextFile` only when it is `true`; `terminal` stays `false`.
+  - The facade registers handlers for both methods only when advertised (otherwise the SDK keeps answering `-32601`, `client.rs` lines 18–20). Each request is queued with its responder and emitted as `AcpEvent::FsRequested`; the callback returns immediately (same rule as permissions, `client.rs` lines 13–16).
+  - `AcpConnection::respond_fs(ticket, FsResponse)`.
+- **P4-6b**
+  - `ClientFsService` (orchestrator) decides and executes each request in Rust, records `session.client_method_handled`, then answers.
+  - Pure guards in `agentdock-policy`: secret-file reads and protected-path writes are refused.
+  - UI: per session, "File access through AgentDock: on / off" with the coverage note; the session timeline lists each handled request (method, workspace-relative path, allowed/denied, reason).
+
+Non-goals: ACP `terminal/*` (V1); routing `Ask` to an approval card (alpha refuses, see §5 and the owner decision in README); intercepting the agent's own file tools or shell (never: AGENTS.md "no hidden model or tool interception"); line-ending or encoding conversion; partial writes; diff previews before a write (the agent's `session/request_permission` already covers that, P4-3/P4-4).
+
+## 2. Prerequisites and parallel work
+
+- P4-6a: P3-4, P3-3, P3-6 (adapter templates for the spike).
+- P4-6b: P4-6a, P4-1, P3-5b (`SessionRuntime` routes the event), P2-8a (`session.client_method_handled`), P3-9 (trust rules give the agent-config paths, §5 step 3).
+- Parallel: P3-10, P4-5, P5-4, P6-3.
+
+## 3. Files
+
+P4-6a:
+
+- New: `crates/agentdock-acp/src/client/fs_requests.rs` (ticket queue, like `permissions.rs`), `crates/agentdock-acp/tests/client_fs.rs`.
+- Modified: `crates/agentdock-acp/src/client.rs` (capabilities from config, handler registration, `respond_fs`), `crates/agentdock-acp/src/client/events.rs` (`FsRequested`), `crates/agentdock-acp/src/adapters.rs` (`client_fs`), `crates/agentdock-mock-agent/src/scenarios.rs` and `README.md` (scenario `fs-client`), adapter templates of P3-6 (comment with the spike result; the value stays `false` unless the spike shows the adapter uses ACP fs for its file tools).
+
+P4-6b:
+
+- New: `crates/agentdock-policy/src/fs_guard.rs`, `crates/agentdock-policy/tests/fs_guard_cases.rs`, `crates/agentdock-orchestrator/src/client_fs.rs`, `crates/agentdock-orchestrator/tests/client_fs_flow.rs`, `src/components/FsCoverageNote.tsx`, `src/components/FsCoverageNote.test.tsx`.
+- Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/sessions.rs` (session view: `client_fs` and the handled list), `src/i18n/messages.ts`.
+
+## 4. Public types and signatures
+
+```rust
+// crates/agentdock-acp/src/client/events.rs (addition)
+AcpEvent::FsRequested { ticket: FsTicket, session: AcpSessionId, request: FsRequest }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsRequest {
+    Read { path: String, line: Option<u32>, limit: Option<u32> },   // path as sent (untrusted)
+    Write { path: String, content: String },                         // content <= 4 MiB, else answered -32602 by the facade
+}
+#[derive(Debug)]
+pub enum FsResponse { ReadOk { content: String }, WriteOk, Refused { code: i32, message: &'static str } }
+// Refused messages are fixed English strings from AgentDock (never echo the path or agent text):
+// "path is outside the workspace", "path needs your confirmation", "AgentDock does not read this file",
+// "AgentDock does not write this path", "file too large", "file is not UTF-8 text", "file operation failed".
+
+// crates/agentdock-acp/src/client.rs (addition)
+impl AcpConnection {
+    /// Answers one queued fs request. Err(UnknownTicket) when already answered or the connection is closed.
+    pub fn respond_fs(&self, ticket: FsTicket, response: FsResponse) -> Result<(), AcpError>;
+}
+
+// crates/agentdock-policy/src/fs_guard.rs
+/// Workspace-relative path with '/' separators, compared case-insensitively on Windows.
+pub fn is_secret_read(rel: &str) -> bool;       // .env, .env.* except .env.example/.env.sample, *.pem, *.key, *.p12, *.pfx,
+                                                // id_rsa*, id_ed25519*, id_ecdsa*, .ssh/**, .npmrc, .pypirc, .netrc,
+                                                // .git-credentials, .aws/**, .azure/**, .config/gh/**
+/// `agent_config` = rel paths from P3-9 TrustRules whose kind is a file or dir, excluding `builtin.instructions`.
+pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // .git/**, .github/workflows/**, .gitmodules,
+                                                // P4-3's policy file name, and every agent_config entry (dir → prefix)
+
+// crates/agentdock-orchestrator/src/client_fs.rs
+pub struct ClientFsService { /* Arc<Store>, Redactor, trust rules snapshot */ }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsDenyReason { NotAbsolute, OutsideScope, NeedsConfirmation, ProtectedPath, SecretPath, TooLarge, NotUtf8, IoError, ClientFsDisabled }
+impl ClientFsService {
+    /// Decide → execute (only on Allow) → persist session.client_method_handled → respond_fs. Never panics on agent input.
+    pub async fn handle(&self, task_id: &TaskId, session_id: &SessionId, turn_id: Option<&TurnId>,
+                        scope: &agentdock_policy::path_scope::WorkspaceScope,
+                        conn: &agentdock_acp::AcpConnection, ticket: agentdock_acp::FsTicket,
+                        request: agentdock_acp::FsRequest);
+}
+```
+
+```ts
+// src/components/FsCoverageNote.tsx
+export function FsCoverageNote(props: { clientFs: boolean }): JSX.Element;
+```
+
+## 5. Implementation steps
+
+### P4-6a
+
+1. **Spike first** (no code merged from it): add `client_fs: true` locally to the `claude` and `codex` adapters, run one task each that reads and edits a file, capture the ACP traffic with the existing debug tap. Record in the PR description: adapter package and version, date, Windows version, which tools went through `fs/*`, which did not (shell, search, patch tools), and a redacted request sample. If an adapter never sends `fs/*`, say so; its template keeps `client_fs: false` and the UI note says "not used by this agent".
+2. Write the §6 P4-6a tests.
+3. `initialize` (`client.rs` around line 616): `FileSystemCapabilities::new().read_text_file(cfg.client_fs).write_text_file(cfg.client_fs)`. `InitializeInfo.client_capabilities` already records exactly what was sent (line 75).
+4. When `client_fs`: register the two request handlers. Each validates the params shape (SDK types), rejects `content` > 4 MiB with `-32602` itself, stores the responder in `fs_requests` keyed by a new `FsTicket`, sends `FsRequested` into the bounded event channel and returns. On connection close every queued fs request is answered `-32603` "connection closing" (same drain as permissions).
+5. Mock `fs-client`: on prompt, sends `fs/read_text_file` for `--arg <abs path>`, then `fs/write_text_file` for `<abs path>.out` with content `mock-wrote`, then text `read=<ok|error code> write=<ok|error code>` and `end_turn`.
+
+### P4-6b
+
+1. Write the §6 P4-6b tests.
+2. Decision for each request, in order (first match wins):
+   1. `client_fs` off for this session (should not happen: no handler) → `ClientFsDisabled`.
+   2. `scope.check(path, None, Read|Write)`: `Deny(NotAbsolute)` → `NotAbsolute`; any other `Deny` → `OutsideScope`; `Ask` → `NeedsConfirmation` (alpha never opens a card for it).
+   3. Read and `is_secret_read(rel)` → `SecretPath`. Write and `is_protected_write(rel, agent_config)` → `ProtectedPath` (ACP: the client SHOULD ask before writing agent config, hooks or MCP config; alpha refuses instead of asking).
+   4. Read: file size > 4 MiB → `TooLarge`; not valid UTF-8 → `NotUtf8`; apply `line` (1-based) and `limit` on `\n` boundaries, keep line endings as they are.
+   5. Write: create or replace through a temp file in the same directory + rename (`ScopedPath` from step 2, never the raw string); create no directories (a missing parent chain is already `Ask`); keep the existing file's permissions; I/O error → `IoError`.
+3. `agent_config` = the effective P3-9 trust rules (built-in + user), loaded once per session start.
+4. Persist `session.client_method_handled` (actor `orchestrator`; `path` = workspace-relative when inside the scope, else `[outside workspace]`; through P2-7 redaction), **then** `respond_fs`. A store failure → answer `IoError` and stop handling further fs requests of that session (same "persist first" rule as approvals).
+5. A write that succeeds counts as an edit for P3-10b's `edits_without_permission` flag only when no permission request of the same turn was approved (P3-10b reads the events; nothing to do here beyond writing the event).
+6. UI `FsCoverageNote`: on → "File reads and writes this agent sends through ACP are checked by AgentDock (workspace only, no secret files, no agent config). Files the agent reads or writes with its own tools or shell are not checked by AgentDock." Off → "AgentDock does not handle this agent's file access; the agent reads and writes files itself." Both locales.
+
+## 6. Tests to write first
+
+P4-6a — `crates/agentdock-acp/tests/client_fs.rs` (mock agent):
+
+| Test | Expected |
+| --- | --- |
+| `fs_not_advertised_by_default` | `client_capabilities.fs.readTextFile == false`; scenario `fs-client` gets `-32601` for both |
+| `fs_advertised_when_enabled` | `client_fs: true` → both `true`; two `FsRequested` events in order |
+| `respond_fs_answers_agent` | `ReadOk{"x"}`, `WriteOk` → mock text `read=ok write=ok` |
+| `oversized_write_rejected_by_facade` | content 4 MiB + 1 → `-32602`, no event |
+| `close_drains_fs_queue` | shutdown with an unanswered request → agent sees `-32603`; `respond_fs` afterwards → `Err(UnknownTicket)` |
+
+P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`: `.env` / `config/.env.local` / `keys/id_rsa.pub` / `.SSH/known_hosts` (Windows) secret; `.env.example` not secret; `.git/hooks/pre-commit`, `.github/workflows/ci.yml`, `.claude/settings.json`, `.mcp.json` protected; `src/main.rs`, `AGENTS.md` not protected.
+
+P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree, mock `fs-client`):
+
+| Test | Expected |
+| --- | --- |
+| `read_and_write_inside_scope` | file read; `<path>.out` contains `mock-wrote`; two events `allowed` with `bytes` |
+| `outside_scope_denied` | `--arg` outside the worktree → `denied/outside_scope`, path `[outside workspace]`, nothing written |
+| `junction_escape_denied` (Windows-only) | path through a junction to outside → `denied/outside_scope` |
+| `secret_read_denied` | `.env` → `denied/secret_path`; the agent gets the fixed message, no file content in events or logs |
+| `protected_write_denied` | write `.git/hooks/pre-commit` → `denied/protected_path`, file absent |
+| `new_dir_chain_needs_confirmation` | write `a/b/c.txt` with `a/` missing → `denied/needs_confirmation`, nothing created |
+| `non_utf8_read_denied` | bytes `FF FE` → `denied/not_utf8` |
+| `event_persisted_before_answer` | store write blocked → no answer until it fails; then `io_error` |
+| `relative_path_denied` | `src/x.rs` → `denied/not_absolute` |
+
+`FsCoverageNote.test.tsx`: `on_text_mentions_own_tools_not_checked`, `off_text`.
+
+## 7. Acceptance commands and expected results
+
+```bash
+cargo test -p agentdock-acp --test client_fs                      # P4-6a: 5 pass
+cargo test -p agentdock-policy --test fs_guard_cases              # P4-6b
+cargo test -p agentdock-orchestrator --test client_fs_flow -- --test-threads=1   # P4-6b: 9 pass (junction test Windows-only)
+npm test                                                          # P4-6b: 2 new tests
+python -B -I docs/contracts/validate_fixtures.py
+```
+
+Windows-only (CI `rust-windows`): `junction_escape_denied` passes on `windows-latest`. P4-6a PR description: the spike table (manual; cannot run in CI because it needs the user's agent login).
+
+## 8. Spec references and porting sources
+
+- ACP v1 File System: https://agentclientprotocol.com/protocol/v1/file-system (checked 2026-12-03): absolute paths; `line` 1-based, `limit` line count; write creates the file if missing; the client SHOULD ask before writing agent configuration, hooks or MCP configuration.
+- `docs/contracts/acp-capabilities.md` line 96 (`fs/*` executed by AgentDock under host policy, never silently), line 40 (`client_advertised`).
+- P4-1 (`WorkspaceScope`, `Ask` means "needs a user approval, never treat it as Allow", `path_scope.rs` line 59), P4-2 line 131 (policy, `.git/config`, `.git/hooks/*`, `.github/workflows/*` are config writes), P3-9 (agent config paths).
+- Research report line 117 (the owner's untracked file; borrowing "the client executes fs under its own policy"; alpha takes `fs` only, `terminal` stays V1). No third-party source is copied.
+
+## 9. Dependencies
+
+No new crate. The atomic write uses `tempfile` (`NamedTempFile::new_in(parent)` + `persist`), already in `Cargo.lock` as a dev-dependency of `agentdock-policy` and `agentdock-store` (`3.27.0`); P4-6b adds it as a normal dependency of `agentdock-orchestrator` at the same version (CONVENTIONS dependency rule: say so in the PR).
+
+## 10. Model tier
+
+St: path handling on Windows and the "persist then answer" order decide whether an agent can write outside the workspace or into its own config.
+
+## 11. Common mistakes and pitfalls
+
+- Doing file I/O inside the SDK callback: blocks the dispatch loop (`client.rs` lines 13–16).
+- Using the raw `path` string after the check instead of the `ScopedPath`: a junction swapped in between is the TOCTOU the scope check exists for; open the checked path, and re-check `Allow` for writes immediately before rename.
+- Echoing the path or file content in the JSON-RPC error message: agent-visible text must be the fixed strings.
+- Claiming "AgentDock controls all file access": it controls only what the agent sends through ACP fs. The UI note and the PR description must say so.
+- Turning `client_fs` on for an adapter the spike did not confirm.
+- Treating `Ask` as allowed because "the user is watching".
+
+## 12. Reviewer checklist
+
+- [ ] Is fs advertised only when `client_fs` is true, and does the SDK still answer `-32601` otherwise?
+- [ ] Does every request go through `WorkspaceScope::check` and act only on the returned `ScopedPath`?
+- [ ] Are secret reads, protected writes, `Ask`, oversize and non-UTF-8 all refused with fixed messages and recorded?
+- [ ] Is the event persisted before the agent is answered?
+- [ ] Does the UI state the coverage honestly (agent's own tools are not covered), and does the PR include the spike table?

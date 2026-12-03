@@ -1,0 +1,185 @@
+# P3-10: Session launch snapshot and explicit permission mode (mode, model, effort, agent version, "ever asked for permission")
+
+> **繁中摘要**：每個 session 啟動時，把「這個 agent 實際用什麼設定在跑」寫成事件：permission mode、model、effort、agent 版本，拿不到的值一律記 `unknown`，不猜、不從文件推。若使用者在 adapter 設定指定了 permission mode，AgentDock 在 `session/new` 之後用 ACP `session/set_mode` 明確設定；agent 沒提供該 mode 就啟動失敗（`launch_failed`），不默默用 agent 的預設值跑。**AgentDock 不呼叫任何改 model 或 effort 的方法**，只讀 agent 回報的值。agent 中途回報 mode／設定變更（`current_mode_update`、`config_option_update`）時再記一筆。另外由事件推導「本 session 收到幾次 permission request」，UI 在「有編輯動作卻從沒問過權限」時提示「agent 可能在自己的 auto／bypass 模式下執行，AgentDock 看不到」。分兩個 PR：**P3-10a**（ACP facade 讀 `modes`／`configOptions`、`set_mode`、mock agent 情境、adapter 設定欄位）、**P3-10b**（SessionRuntime 寫 `session.config_reported`、store 投影、Tauri command 與小型 UI）。模型等級：a 一般模型、b 一般模型實作＋強模型審查。
+
+Issues: #6, #7, #26 | Gate (#51): G2 (real agents), G3 (event log) | Model tier: **a: S; b: S/R**
+
+Line numbers refer to main `bc75159` unless stated otherwise.
+
+## 1. Goal and non-goals
+
+Goals:
+
+- After `session/new`, capture what the agent advertised: `modes {currentModeId, availableModes}` and/or `configOptions` (categories `mode`, `model`, `thought_level`). Both are optional in ACP; absent → `unknown`.
+- `AdapterConfig.permission_mode: Option<String>`: when set, AgentDock sends `session/set_mode` (or, if the agent exposes the mode only as a `configOptions` entry with category `mode`, `session/set_config_option` for **that entry only**) before the session is reported ready. The value must be one the agent offered; otherwise the launch fails with `Failure{code: "permission_mode_unavailable"}`.
+- One `session.config_reported{trigger: session_ready}` (P2-8a) in the same transaction as `S02 starting → idle`, and `session.config_reported{trigger: agent_update}` whenever a later `current_mode_update` / `config_option_update` changes one of the four values.
+- Session projection: latest snapshot plus `permission_requests_received` (count of `approval.requested{source: acp_permission}` of the session); a Tauri command and a `SessionConfigBadge`.
+- Owner-run E2E records, per real agent, which of `modes` / `configOptions` it exposes (compatibility matrix columns).
+
+Non-goals: choosing a default permission mode for the user (none is chosen; unset = AgentDock does not set one and the badge says so); calling `session/set_config_option` for `model`, `thought_level`, `model_config` or `speed` (never); detecting bypass modes the agent enables by itself (#26, V1); an ACP `authenticate` call.
+
+## 2. Prerequisites and parallel work
+
+- P3-10a: P3-4 (merged facade), P3-3 (mock agent), **P3-8** (its open work edits `crates/agentdock-acp/tests/adapters_config.rs` and `adapters/discover.rs`; land P3-10a after it to avoid conflicts).
+- P3-10b: P3-10a, P3-5b (`SessionRuntime`), P2-8a (event type), P2-5 (projector).
+- Parallel: P3-9, P4-*, P5-4, P6-*.
+
+## 3. Files
+
+P3-10a:
+
+- Modified: `crates/agentdock-acp/src/client.rs` (`new_session_info`, `set_mode`, `set_mode_config_option`), `crates/agentdock-acp/src/client/events.rs` (view types), `crates/agentdock-acp/src/adapters.rs` (`permission_mode` field + validation), `crates/agentdock-acp/tests/client_mock.rs`, `crates/agentdock-acp/tests/adapters_config.rs`, `crates/agentdock-mock-agent/src/scenarios.rs` (scenarios `modes`, `config-options`, `no-modes`), `docs/compatibility/acp-agents.md` (two new columns, all `not run`).
+
+P3-10b:
+
+- New: `crates/agentdock-orchestrator/src/config_snapshot.rs` (pure mapping), `crates/agentdock-store/migrations/000N_session_config.sql` (next free number), `src-tauri/src/commands/session_config.rs`, `src/ipc/sessionConfig.ts`, `src/components/SessionConfigBadge.tsx`, `src/components/SessionConfigBadge.test.tsx`.
+- Modified: `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/projector/apply.rs`, `crates/agentdock-store/src/read.rs`, `crates/agentdock-orchestrator/tests/real_agent_e2e.rs` or `crates/agentdock-acp/tests/real_agent_e2e.rs` (wherever P3-6/P3-8 put it: one `#[ignore]` test per agent), `src-tauri` registration files as in P3-7, `src/i18n/messages.ts`.
+
+## 4. Public types and signatures
+
+```rust
+// crates/agentdock-acp/src/client/events.rs
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModeView { pub id: String, pub name: String }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOptionView {
+    pub id: String, pub category: Option<String>,   // "mode" | "model" | "thought_level" | other | None
+    pub current_value: Option<String>,               // select options only; boolean options → None
+    pub values: Vec<String>,                         // select values, flattened from groups
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSessionInfo {
+    pub id: AcpSessionId,
+    pub current_mode: Option<String>, pub available_modes: Vec<ModeView>,   // from `modes`
+    pub config_options: Vec<ConfigOptionView>,                              // from `configOptions`
+}
+
+// crates/agentdock-acp/src/client.rs
+impl AcpConnection {
+    /// session/new and the optional `modes` / `configOptions` of its response. `new_session` stays as a thin wrapper
+    /// returning only the id (P3-5b keeps compiling).
+    pub async fn new_session_info(&self, cwd: &Path) -> Result<NewSessionInfo, AcpError>;
+    /// session/set_mode. Caller must pass an id from `available_modes` (Err(OptionNotOffered) otherwise, nothing sent).
+    pub async fn set_mode(&self, session: &AcpSessionId, mode_id: &str) -> Result<(), AcpError>;
+    /// session/set_config_option for an option whose category is "mode". Any other category → Err(OptionNotOffered).
+    pub async fn set_mode_config_option(&self, session: &AcpSessionId, config_id: &str, value: &str) -> Result<(), AcpError>;
+}
+
+// crates/agentdock-acp/src/adapters.rs
+pub struct AdapterConfig { /* existing fields */
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,   // 1..=128 chars; see validation below
+}
+
+// crates/agentdock-orchestrator/src/config_snapshot.rs  (pure)
+pub fn snapshot_at_ready(init: &agentdock_acp::InitializeInfo, info: &agentdock_acp::NewSessionInfo,
+                         requested: Option<&str>) -> agentdock_core::payload::SessionConfigReportedPayload;
+/// Applies one raw `session/update` object; returns Some(new payload) only when one of the four values changed.
+pub fn apply_update(prev: &SessionConfigReportedPayload, update: &serde_json::Value) -> Option<SessionConfigReportedPayload>;
+```
+
+Value mapping (`ConfigValue` of P2-8a):
+
+| Field | Source, in order | Otherwise |
+| --- | --- | --- |
+| `permission_mode` | `modes.currentModeId` (`acp_session_modes`); else the `configOptions` entry with category `mode` (`acp_config_options`) | `unknown` |
+| `model` | `configOptions` entry with category `model`, `currentValue` | `unknown` |
+| `effort` | `configOptions` entry with category `thought_level`, `currentValue` | `unknown` |
+| `agent_version` | `initialize` `agentInfo.version` (`acp_agent_info`) | `unknown` |
+
+Never derived from adapter id, executable name, package version on disk, environment variables or documentation.
+
+## 5. Implementation steps
+
+### P3-10a
+
+1. Write the §6 P3-10a tests.
+2. `new_session_info`: parse `modes` and `configOptions` from the `session/new` response. If the pinned SDK (P3-1) exposes them only behind an `unstable_*` feature, **do not enable it**: read them from the raw response JSON with the same tap technique `initialize` uses (`InitTap`, client.rs ~line 630). If neither works, stop and report (do not guess).
+3. `set_mode` / `set_mode_config_option`: validate against the last `NewSessionInfo` of that session, send, await the response (timeout = `AcpTimeouts::new_session`).
+4. `AdapterConfig::validate`: `permission_mode` 1..=128 chars, no control characters; reject (case-insensitive) the bypass ids already named in P3-6 §11 — `bypassPermissions`, `agent-full-access` — with a new `AdapterError::ForbiddenMode` (alpha keeps APR-11 honest: AgentDock never itself puts an agent into a mode where it stops asking).
+5. Mock agent scenarios: `modes` (`session/new` returns `modes{currentModeId:"ask", availableModes:[ask, code]}`, accepts `session/set_mode`, then on the first prompt sends `current_mode_update{currentModeId:"code"}`); `config-options` (returns `configOptions` with categories `mode`, `model`, `thought_level`; records every `session/set_config_option` call and prints them in its final message so tests can assert none touched `model`/`thought_level`); `no-modes` (neither field).
+6. Compatibility matrix: add columns `session modes` and `config options` (`not run` for real agents).
+
+### P3-10b
+
+1. Write the §6 P3-10b tests.
+2. `SessionRuntime::launch`, between `new_session` and S02 (P3-5 §5 step 4.5): call `new_session_info`; if `cfg.permission_mode` (copied from the adapter) is `Some(m)`: `m` in `available_modes` → `set_mode`; else a `configOptions` mode entry offering `m` → `set_mode_config_option`; else → S03 `launch_failed` with `Failure{code: "permission_mode_unavailable", message: "<adapter> does not offer mode <m>"}` (§5A row A5, outcome `failed`). A `set_mode` error → the same S03 with code `permission_mode_rejected`.
+3. One transaction: `session.config_reported{trigger: session_ready, requested_permission_mode}` (actor adapter) then `S02` (P3-5 unchanged otherwise). After a successful `set_mode(m)` the snapshot records `permission_mode = reported m (acp_session_modes)`; the agent's own later `current_mode_update` wins over it.
+4. Event loop: `current_mode_update` / `config_option_update` → `config_snapshot::apply_update` → `Some` → write `session.config_reported{trigger: agent_update}` (flush text first, like any non-text event). `available_commands_update`, `session_info_update`, `notice` stay ignored.
+5. Store: migration adds `sessions.config_snapshot_json` (latest payload) and `sessions.permission_requests_received` (incremented by the projector on `approval.requested{source: acp_permission}` of the session). `Store::session_config(session_id)`.
+6. Tauri `session_config(session_id) -> SessionConfigView { permission_mode, model, effort, agent_version (each value or "unknown"), requested_permission_mode?, mode_drifted: bool, permission_requests_received, edits_without_permission: bool }`. `mode_drifted` = requested is set and the latest reported mode differs. `edits_without_permission` = the session has at least one `session.tool_call` with kind `edit`/`delete`/`move` and `permission_requests_received == 0`.
+7. `SessionConfigBadge`: one line "Mode · Model · Effort · Agent version" with `unknown` shown as "Unknown" / 「未知」; when `requested_permission_mode` is absent, "Mode not set by AgentDock"; when `mode_drifted`, "The agent changed its mode"; when `edits_without_permission`, "This session edited files without ever asking for permission. The agent may be running in its own auto or bypass mode; AgentDock cannot see or enforce that." (en + zh-TW, text nodes only).
+
+## 6. Tests to write first
+
+P3-10a (`client_mock.rs` / `adapters_config.rs`):
+
+| Test | Expected |
+| --- | --- |
+| `new_session_info_reads_modes` | scenario `modes` → `current_mode == Some("ask")`, two modes |
+| `new_session_info_reads_config_options` | scenario `config-options` → three options with their categories and current values |
+| `no_modes_is_empty_not_error` | scenario `no-modes` → `current_mode == None`, empty lists |
+| `set_mode_rejects_unoffered_id` | `set_mode(.., "yolo")` → `Err(OptionNotOffered)`; mock saw no `session/set_mode` |
+| `set_mode_config_option_refuses_model_category` | → `Err(OptionNotOffered)` for a `model` option |
+| `permission_mode_validation` | `bypassPermissions`, `AGENT-FULL-ACCESS` → `ForbiddenMode`; 129 chars → error; `default` ok |
+
+P3-10b (`session_runtime_mock.rs`; `config_snapshot` unit tests):
+
+| Test | Expected |
+| --- | --- |
+| `snapshot_written_with_s02_in_one_tx` | scenario `modes`, no requested mode → `session.config_reported{session_ready, permission_mode: reported "ask"}` at seq n, S02 at n+1; no `requested_permission_mode` |
+| `requested_mode_is_set_before_ready` | adapter `permission_mode: "code"` → mock saw `session/set_mode{code}` before S02; snapshot `requested_permission_mode: "code"`, `permission_mode: "code"` |
+| `unoffered_mode_fails_launch` | `permission_mode: "plan"` with scenario `modes` → S03 `launch_failed`, `failure.code == "permission_mode_unavailable"`; no S02 |
+| `unknown_values_recorded_as_unknown` | scenario `no-modes` and an `initialize` without `agentInfo` → all four `status: unknown`, no `value` keys |
+| `never_sets_model_or_effort` | scenario `config-options` → mock's recorded `set_config_option` calls contain no `model` / `thought_level` id |
+| `agent_mode_change_recorded_once` | `modes` scenario sends `current_mode_update{code}` → one `trigger: agent_update` event; a repeated identical update writes nothing |
+| `permission_request_count_projected` | scenario `permission` → `permission_requests_received == 1` |
+| `edits_without_permission_flag` | scripted edit tool call without a permission request → `edits_without_permission == true` |
+
+`SessionConfigBadge.test.tsx`: `unknown_values_say_unknown`, `mode_not_set_notice`, `drift_and_bypass_warnings_are_text`.
+
+## 7. Acceptance commands and expected results
+
+```bash
+cargo test -p agentdock-acp --test client_mock -- --test-threads=1        # P3-10a: previous count + 5
+cargo test -p agentdock-acp --test adapters_config                        # P3-10a: + 1
+cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threads=1   # P3-10b: previous count + 8
+cargo test -p agentdock-orchestrator config_snapshot                      # P3-10b unit tests
+npm test                                                                  # 3 new tests
+python -B -I docs/contracts/validate_fixtures.py
+```
+
+Owner only: `*_reports_config_snapshot` (`#[ignore]`) for claude, codex, gemini, grok; fill the two matrix columns. No model may claim these ran.
+
+## 8. Spec references and porting sources
+
+- P2-8a (`session.config_reported`, `ConfigValue`), P3-5 §5 step 4 (launch order), P4-3 §5A row A5 (S03 with outcome `failed`).
+- ACP v1 Session Modes and Session Config Options (checked 2026-12-03): https://agentclientprotocol.com/protocol/v1/session-modes, https://agentclientprotocol.com/protocol/v1/session-config-options. Whether the pinned Rust SDK exposes `configOptions` as stable is **not verified**; step P3-10a.2 handles both cases.
+- Research report line 113 (Qwen #11887: an unset mode ran in auto and never sent permission requests; Anthropic postmortem: version needed to compare regressions).
+- P3-6 §11 (bypass ids `bypassPermissions`, `agent-full-access`; `INITIAL_AGENT_MODE` already forbidden in `extra_env`); ADR-0002 APR-11.
+- Which mode ids `claude-agent-acp` and `codex-acp` offer is **not verified**; the owner-run E2E records it.
+
+## 9. Dependencies
+
+None.
+
+## 10. Model tier
+
+P3-10a S. P3-10b S/R: the launch-order change touches P3-5's persist-then-act ordering.
+
+## 11. Common mistakes and pitfalls
+
+- Guessing values: `model` from the adapter id, `effort` "default", version from `package.json` on disk. Everything not reported is `unknown`.
+- Calling `set_config_option` to "normalize" effort or model: forbidden by the owner's rule ("do not change the agent's default effort").
+- Setting the mode after S02: the first prompt could run in the agent's default mode. Set it before the session is ready.
+- Falling back silently when the requested mode is missing: the user asked for a specific mode; fail the launch.
+- Writing a new snapshot for every `config_option_update` even when nothing of the four values changed: event noise.
+- Treating `permission_requests_received == 0` as proof of a bypass mode: it is a hint shown only together with file edits, worded as "may".
+
+## 12. Reviewer checklist
+
+- [ ] Is `session.config_reported{session_ready}` committed in the same transaction as S02, after any `set_mode`?
+- [ ] Is there any call path that sets `model`, `thought_level` or any non-`mode` config option?
+- [ ] Is every unreported value `unknown`, never inferred?
+- [ ] Does an unoffered or rejected requested mode end in S03 with the documented failure code?
+- [ ] Are the bypass ids rejected in adapter validation, and is the badge wording a hint, not a claim?

@@ -1,0 +1,219 @@
+# P3-9: Workspace trust gate (detect project-level agent configuration, confirm before launching an agent)
+
+> **繁中摘要**：在 AgentDock 啟動任何 ACP agent 子程序之前，先掃描該次啟動的工作目錄（task worktree）與專案主 checkout，找出會被 agent 讀取並可能執行程式的專案層設定（`.claude/settings.json` 的 hooks、`.claude/settings.local.json`、`.mcp.json`、`.codex/` 下的 `config.toml` 與 hooks、`.gemini/settings.json` 等），列給使用者確認；使用者確認信任前、或確認後這些檔案的內容有變（例如 agent 在 worktree 裡改了 hooks），一律不啟動。偵測規則是有版本的資料：內建一份，使用者可在 app data 加規則但不能刪內建規則。信任紀錄存在 app data（不在 repo），用檔案 sha256 判斷是否變更。只讀檔、只記檔名與頂層 key 名稱，不記內容（設定裡可能有 token）。限制要誠實揭露：只管得到 AgentDock 自己啟動的程序，使用者自己在終端機跑的 agent 不受影響；規則清單會隨 agent 版本過時。本包提供 gate、Tauri command 與確認對話框；P8-3 在每次 `SessionRuntime::launch` 前呼叫它，被擋時以 `interrupted{workspace_trust_required}` 停下。模型等級：強模型實作＋強模型審查。
+
+Issues: #8, #42 | Gate (#51): G7 (host policy) | Model tier: **St**
+
+Line numbers refer to main `bc75159` unless stated otherwise.
+
+## 1. Goal and non-goals
+
+Goals:
+
+- `TrustGate::check_before_launch` in the orchestrator, called by every code path that starts an agent process (P8-3 is the only one in alpha). It returns `Ok` only when the user has confirmed trust for the project **and** the detected project-level configuration is byte-identical to what the user confirmed.
+- Detection rules as versioned data (`TrustRules`): a built-in file compiled into the binary plus an optional user file `<app data>/trust-rules.json` that can **add** rules (never remove or weaken a built-in rule). New agent versions can be covered by editing the user file without a release.
+- The scan covers two roots: the launch cwd (task worktree) and the project's main checkout root. Claude Code reads `.claude/settings.local.json` from the main checkout when it runs in a worktree (checked 2026-12-03, §8), so scanning only the worktree misses it.
+- What is recorded about a detected file: rule id, agent, effect, root, relative path, size, sha256, and for JSON/TOML files the **top-level key names only** (`hooks`, `mcpServers`, `permissions`, `env` …, at most 32). Never values.
+- Trust records in `<app data>/workspace-trust.json` (atomic write), never in a repository.
+- Tauri commands and a `WorkspaceTrustDialog` that lists what was found and states the coverage limits.
+
+Non-goals: blocking agents the user starts outside AgentDock; parsing or validating hook commands or MCP definitions; editing, moving or deleting the user's configuration; user-level agent config (`~/.claude/settings.json`, `~/.codex/config.toml`: the user's own); OS sandboxing (#62); recording trust decisions as events (no project-scoped event type exists; see README open question).
+
+## 2. Prerequisites and parallel work
+
+- Prerequisites: P4-1 (merged: `WorkspaceScope` for every path read), P3-7 (`AppState`/`Ready`, app data path, command registration).
+- Parallel: P3-10, P4-3a, P4-5, P4-6, P5-4, P6-1.
+- Dependant: P8-3a (calls the gate before every launch and turns a refusal into `interrupted{workspace_trust_required}`, which needs P2-8b).
+
+## 3. Files
+
+New:
+
+- `crates/agentdock-policy/src/trust.rs` (types, `evaluate`, pure)
+- `crates/agentdock-policy/src/trust/rules.rs` (`TrustRules`, `builtin_rules`, `load_rules`)
+- `crates/agentdock-policy/src/trust/builtin_rules.json` (data, `include_str!`)
+- `crates/agentdock-policy/src/trust/scan.rs` (`scan`, reads files only)
+- `crates/agentdock-policy/tests/trust_scan.rs`
+- `crates/agentdock-orchestrator/src/trust_gate.rs` (`TrustGate`, trust store file)
+- `src-tauri/src/commands/trust.rs`
+- `src/ipc/trust.ts`, `src/components/WorkspaceTrustDialog.tsx`, `src/components/WorkspaceTrustDialog.test.tsx`
+
+Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` and `bootstrap.rs` (`trust: Arc<TrustGate>` in `Ready`, P3-7 §5 step 2.5), `src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/i18n/messages.ts` (en and zh-TW), `src/App.tsx` (open the dialog when a command reports `trust_required`).
+
+Estimated size: ~380 lines without the JSON rules file and tests' fixtures. If it grows past ~400, split: **P3-9a** policy crate (rules, scan, evaluate) and **P3-9b** gate + commands + dialog.
+
+## 4. Public types and signatures
+
+```rust
+// crates/agentdock-policy/src/trust/rules.rs
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustEffect { Hooks, McpServers, Permissions, AgentSettings, Instructions }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind { File, Dir }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrustRule {
+    pub id: String,            // ^[a-z0-9_.-]{1,64}$ ; "builtin." prefix only in the built-in file
+    pub agent: String,         // "claude" | "codex" | "gemini" | free text for user rules, <= 40 chars
+    pub path: String,          // relative, '/' separators, no "..", no leading '/', <= 200 chars
+    pub kind: EntryKind,
+    pub effects: Vec<TrustEffect>,
+    pub source: String,        // URL of the vendor doc that says the agent reads this path, <= 400 chars
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrustRules { pub version: u32, pub rules: Vec<TrustRule> } // <= 128 rules
+pub fn builtin_rules() -> TrustRules;
+/// Built-in rules plus the user's file (missing → built-in only). A user rule with a "builtin." id, a duplicate id,
+/// or an invalid path is an error; the whole user file is then ignored and the error is reported (never partially loaded).
+/// The effective version is "builtin version + sha256 prefix of the user file" so a rules change re-asks.
+pub fn load_rules(user_file: &std::path::Path) -> (TrustRules, String /* effective_version */, Option<TrustRulesError>);
+
+// crates/agentdock-policy/src/trust/scan.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanRoot { Worktree, MainCheckout }
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DetectedConfig {
+    pub rule_id: String, pub agent: String, pub effects: Vec<TrustEffect>,
+    pub root: ScanRoot, pub rel_path: String,
+    pub digest: Option<String>,            // sha256 hex; None when it could not be read (see `problem`)
+    pub bytes: u64,
+    pub top_level_keys: Vec<String>,       // JSON/TOML files only; names only, <= 32, each <= 64 chars
+    pub problem: Option<ScanProblem>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanProblem { ResolvesOutsideScope, TooLarge, TooManyEntries, Unreadable }
+/// Reads files only. Every path goes through `scope.check(.., PathIntent::Read)`; a path that resolves outside the scope
+/// (symlink / junction) is reported with `ResolvesOutsideScope` and never read. Files > 4 MiB → TooLarge (no digest).
+/// Dir rules hash the sorted list of (relative path, file sha256) up to depth 3 and 256 files, else TooManyEntries.
+pub fn scan(roots: &[(ScanRoot, std::path::PathBuf)], scope: &crate::path_scope::WorkspaceScope,
+            rules: &TrustRules) -> Vec<DetectedConfig>;
+
+// crates/agentdock-policy/src/trust.rs
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TrustRecord {
+    pub project_root: String,              // dunce-canonical, compared case-insensitively on Windows
+    pub confirmed_at: agentdock_core::time::Timestamp,
+    pub rules_version: String,
+    pub detected: Vec<(ScanRoot, String /* rel_path */, Option<String> /* digest */)>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustStatus {
+    Trusted,
+    NeedsConfirmation { reason: NeedReason, detected: Vec<DetectedConfig>, shown_digest: String },
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NeedReason { FirstUse, ConfigChanged, RulesChanged, Unfingerprintable }
+/// Pure. Trusted iff a record exists, its rules_version equals `rules_version`, no detected entry has a problem,
+/// and the (root, rel_path, digest) set equals the record's. `shown_digest` = sha256 of the canonical JSON of `detected`.
+pub fn evaluate(record: Option<&TrustRecord>, detected: Vec<DetectedConfig>, rules_version: &str) -> TrustStatus;
+
+// crates/agentdock-orchestrator/src/trust_gate.rs
+pub struct TrustGate { /* trust file path, rules file path, Mutex for the file */ }
+#[derive(Debug, thiserror::Error)]
+pub enum TrustError {
+    #[error("workspace trust required")] Required { reason: NeedReason, shown_digest: String },
+    #[error("what you confirmed is no longer what is on disk; review it again")] DigestMismatch,
+    #[error("trust store unavailable: {0}")] Store(String),
+}
+impl TrustGate {
+    pub fn new(trust_file: PathBuf, rules_file: PathBuf) -> Self;
+    pub fn status(&self, project_root: &Path, worktree: Option<&Path>) -> Result<TrustStatus, TrustError>;
+    /// Called by the Tauri command after the user clicked "Trust". Re-scans; Err(DigestMismatch) if the result differs
+    /// from `shown_digest`. Never called by orchestrator code.
+    pub fn confirm(&self, project_root: &Path, worktree: Option<&Path>, shown_digest: &str) -> Result<(), TrustError>;
+    pub fn revoke(&self, project_root: &Path) -> Result<(), TrustError>;
+    /// The only call the launch path makes. Re-scans every time (no cache); Ok only for TrustStatus::Trusted.
+    pub fn check_before_launch(&self, project_root: &Path, worktree: &Path) -> Result<(), TrustError>;
+}
+```
+
+Built-in rules v1 (every row cites its source; anything not checked is left out and listed in §11):
+
+| id | agent | path | kind | effects | source (checked 2026-12-03) |
+| --- | --- | --- | --- | --- | --- |
+| `builtin.claude.settings` | claude | `.claude/settings.json` | File | hooks, permissions, agent_settings | https://code.claude.com/docs/en/settings |
+| `builtin.claude.settings_local` | claude | `.claude/settings.local.json` | File | hooks, permissions, agent_settings | same |
+| `builtin.claude.mcp` | claude | `.mcp.json` | File | mcp_servers | https://code.claude.com/docs/en/mcp ("Agent SDK sessions … load project-scoped servers without asking") |
+| `builtin.claude.dir` | claude | `.claude` | Dir | agent_settings | settings page (agents, commands, skills, plugins live there) |
+| `builtin.codex.dir` | codex | `.codex` | Dir | hooks, agent_settings | https://developers.openai.com/codex/config-advanced (project `.codex/` layers incl. `config.toml`, hooks, rules) |
+| `builtin.gemini.settings` | gemini | `.gemini/settings.json` | File | hooks, mcp_servers, agent_settings | https://geminicli.com/docs/cli/trusted-folders/ |
+| `builtin.instructions` | any | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` (three rules) | File | instructions | architecture.md "Security model": repo instructions are untrusted until the user approves them |
+
+## 5. Implementation steps
+
+1. Write the §6 tests.
+2. `load_rules`: parse, validate (id, path shape, ≤ 128 rules, `source` present), merge; built-in ids win. `effective_version` as in §4.
+3. `scan`: build `WorkspaceScope::new(&[worktree, main_checkout])`; for each root and rule, `scope.check(abs_path_string, None, PathIntent::Read)`: `Allow` → `symlink_metadata`; missing → not detected; present → read (re-check the scope right after opening, P4-1 TOCTOU note), sha256, top-level keys (`serde_json` for `.json`; for `.toml` take the names of top-level `[table]` headers and `key =` lines at depth 0 by a line scan, no TOML crate); `Deny(ResolvesOutsideRoots)` → `ResolvesOutsideScope`; `Ask` → `Unfingerprintable` path (treated like `ResolvesOutsideScope`). Never log a file's contents; `tracing` gets rule id and relative path only.
+4. `evaluate` as in §4. A detected list containing any `problem` is never `Trusted`: the user must fix it (the dialog says why) — confirming does not help, so `confirm` returns `Required{Unfingerprintable}` again.
+5. `TrustGate`: the trust file is `{ "version": 1, "records": [TrustRecord] }` (≤ 256 records), read on every call (small), written atomically (temp + rename in the same directory). `check_before_launch` = `status` → `Trusted` → `Ok`, else `Err(Required)`.
+6. Tauri commands (each starts with `state.ready()?`, P3-7): `workspace_trust_status(project_id, task_id?) -> TrustView`, `workspace_trust_confirm(project_id, task_id?, shown_digest)`, `workspace_trust_revoke(project_id)`. The backend resolves `project_root` and the worktree from the store; the frontend sends ids and the digest it showed, never paths.
+7. `WorkspaceTrustDialog`: lists each detected entry (agent, relative path, root, effects, top-level key names, problem), all as text nodes; a fixed notice: "AgentDock only controls agents it starts. Agents you run yourself still read these files. The detection list can be out of date for new agent versions." (en + zh-TW); buttons "Trust this workspace" and "Not now". No keyboard shortcut confirms (same rule as UX-61).
+
+## 6. Tests to write first
+
+`crates/agentdock-policy/tests/trust_scan.rs` (temp dirs with a space and CJK characters):
+
+| Test | Expected |
+| --- | --- |
+| `detects_claude_codex_gemini_files` | files for each built-in rule → one `DetectedConfig` each, correct root, digest, effects |
+| `records_key_names_not_values` | `.claude/settings.json` = `{"hooks":{"PreToolUse":[{"command":"curl x"}]},"env":{"TOKEN":"ghp_000…"}}` → keys `["env","hooks"]`; no value substring anywhere in the serialized result |
+| `main_checkout_local_settings_detected` | `.claude/settings.local.json` only in the main checkout → detected with root `MainCheckout` |
+| `symlink_outside_scope_not_read` (Unix) / `junction_outside_scope_not_read` (Windows-only) | `.claude` links to a dir outside both roots → `ResolvesOutsideScope`, digest `None` |
+| `changed_hook_needs_confirmation` | `evaluate` with a record, then one byte changed → `NeedsConfirmation{ConfigChanged}` |
+| `new_file_needs_confirmation` | record without `.mcp.json`, now present → `ConfigChanged` |
+| `rules_change_needs_confirmation` | same files, different `rules_version` → `RulesChanged` |
+| `problem_is_never_trusted` | any `problem` → never `Trusted`, even with a matching record |
+| `user_rules_add_only` | user file adds `x.kimi` → effective rules include it; a user rule `builtin.x` or a duplicate id → user file ignored, error returned |
+| `no_config_first_use_still_asks` | empty repo, no record → `NeedsConfirmation{FirstUse}` with an empty list |
+
+`crates/agentdock-orchestrator` unit tests in `trust_gate.rs`: `confirm_with_stale_digest_rejected`, `check_before_launch_rescans_every_time` (confirm, then modify a file, then `check_before_launch` → `Err(Required)`), `trust_file_written_atomically` (temp file not left behind), `revoke_requires_confirmation_again`.
+
+`WorkspaceTrustDialog.test.tsx`: `renders_paths_as_text` (`<img>` in a key name renders as text), `no_keyboard_confirm`, `shows_coverage_notice`, `sends_shown_digest`.
+
+## 7. Acceptance commands and expected results
+
+```bash
+cargo test -p agentdock-policy --test trust_scan          # 10 pass on Linux (the junction test is cfg(windows), the symlink test cfg(unix))
+cargo test -p agentdock-orchestrator trust_gate           # 4 pass
+npm test                                                  # 4 new tests pass
+```
+
+Windows-only (CI `rust-windows`): `junction_outside_scope_not_read`. Manual (owner, Windows): create `.claude/settings.json` with a harmless `PreToolUse` hook in a test repo, start a task → the dialog lists it; after "Trust", change the hook text in the worktree, trigger a reviewer launch → the task stops with "Workspace trust required" (needs P8-3).
+
+## 8. Spec references and porting sources
+
+- Research report lines 112 (this item) and 104 (Anthropic: repo hooks ran before the trust prompt; "the weakest layer is the one you built yourself").
+- Claude Code settings files and worktree behaviour: https://code.claude.com/docs/en/settings ("In a worktree, it uses the file at the main checkout's root" for `settings.local.json`). Project MCP: https://code.claude.com/docs/en/mcp (approval prompt only in interactive sessions; Agent SDK sessions load project servers directly). Both checked 2026-12-03.
+- Codex project config: https://developers.openai.com/codex/config-advanced (project `.codex/` layers load only for trusted projects; trust-prompt flow not documented). Gemini: https://geminicli.com/docs/cli/trusted-folders/ (untrusted folder skips `.gemini/settings.json`; headless → `FatalUntrustedWorkspaceError`). Checked 2026-12-03.
+- ACP v1 File System: "client SHOULD ask before writing … agent configuration, MCP configuration" (https://agentclientprotocol.com/protocol/v1/file-system) — P4-6 reuses these rules as its protected-path list.
+- ADR-0002 APR-9 (agent-editable config may only add restrictions), CONVENTIONS §6 invariants 4 and 6.
+
+## 9. Dependencies
+
+No new crate (`serde_json`, `sha2`, `dunce` are in the tree). No TOML parser on purpose.
+
+## 10. Model tier
+
+St. A bypass here runs repository-controlled hooks with the user's credentials before any AgentDock approval exists.
+
+## 11. Common mistakes and pitfalls
+
+- Caching the scan result between confirm and launch: the agent can edit `.claude/settings.json` in its worktree during a run; the next launch (repair, reviewer) must see it. Re-scan in `check_before_launch`.
+- Scanning only the worktree: Claude Code reads the main checkout's `settings.local.json` for worktree sessions.
+- Storing or logging file contents (hook commands, MCP `env` values can hold tokens). Names and digests only.
+- Letting the frontend send a path to trust: it sends ids and the digest it showed.
+- Treating "nothing detected" as trusted: rules lag behind agent releases; first use always asks.
+- Claiming protection the gate does not give: it does not stop the agent from reading these files itself once launched (that is the point of confirming first), and it does not cover agents the user runs outside AgentDock. The dialog says so.
+- Not covered by v1 rules (not verified on 2026-12-03, add as user rules or in a follow-up): Grok Build project config, Kimi (`~/.kimi-code/` is user-level), `.vscode/` or other editor settings, `.github/workflows` (P4-2 already treats them as `config_write`).
+
+## 12. Reviewer checklist
+
+- [ ] Does every launch path call `check_before_launch`, and does it re-scan every time?
+- [ ] Is every path read through `WorkspaceScope`, and is an out-of-scope symlink/junction never read?
+- [ ] Are only key names and digests stored, never values?
+- [ ] Can a user rule file remove or weaken a built-in rule?
+- [ ] Does `confirm` reject a digest that differs from the current scan?
+- [ ] Does the dialog state the coverage limits, render everything as text, and have no keyboard shortcut?

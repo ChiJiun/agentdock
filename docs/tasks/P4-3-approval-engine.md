@@ -17,13 +17,13 @@ Goals:
 - Adversarial tests: forged, expired, replayed, cross-task, policy approving merge, cancel, restart.
 - **§5A is the single state table** for turn cancel, host shutdown, agent exit, protocol error, queued permissions and killed operations. P3-4, P3-5 and P8-3 implement their rows and define no ordering of their own.
 
-Non-goals: approval UI (P4-4), real Git/GitHub execution (P5, P7 call `execute_guarded`), executing `terminal/*` / `fs/*` (alpha does not advertise them), detecting agents' native bypass modes (#26).
+Non-goals: approval UI (P4-4), real Git/GitHub execution (P5, P7 call `execute_guarded`), executing `terminal/*` (V1) and `fs/*` (P4-6 executes them under the workspace scope, outside this engine), question-type permission requests, the user's choice among the agent's options and the denial limit (P4-5 builds them on this engine), detecting agents' native bypass modes (#26).
 
 ## 2. Prerequisites and parallel work
 
 - P4-3a prerequisites: P4-2, P3-5b, P2-5 (approval/operation projections and rules), P2-6 (recovery invalidates pending approvals), P3-7 (Tauri commands get the store and services from `AppState::ready()`; add `ApprovalService` to `Ready`).
 - P4-3b prerequisites: P4-3a.
-- Parallel: P5-*, P6-1. P4-4, P7-2, P8-3, P8-4 use this packet (P5-2 does not: worktree creation is not a guarded operation).
+- Parallel: P5-*, P6-1. P4-4, P4-5, P7-2, P8-3, P8-4 use this packet (P5-2 does not: worktree creation is not a guarded operation).
 
 ## 3. Files
 
