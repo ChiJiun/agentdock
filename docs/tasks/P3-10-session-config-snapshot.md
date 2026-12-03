@@ -20,20 +20,27 @@ Non-goals: choosing a default permission mode for the user (none is chosen; unse
 
 ## 2. Prerequisites and parallel work
 
-- P3-10a: P3-4 (merged facade), P3-3 (mock agent), **P3-8** (its open work edits `crates/agentdock-acp/tests/adapters_config.rs` and `adapters/discover.rs`; land P3-10a after it to avoid conflicts).
+- P3-10a: P3-4 (merged facade), P3-3 (mock agent), P3-8 (merged as `30f7ece`, PR #103; the line numbers of `adapters_config.rs` and `adapters/discover.rs` at `bc75159` already include it).
 - P3-10b: P3-10a, P3-5b (`SessionRuntime`), P2-8a (event type), P2-5 (projector).
 - Parallel: P3-9, P4-*, P5-4, P6-*.
 
 ## 3. Files
 
+Ripple changes are search-driven (CONVENTIONS §0 rule 6): re-run each command below on the current main over `crates`, `src-tauri` and every other workspace member before implementing and before opening the PR, and update every hit; the line numbers are the hits known at `bc75159`, for orientation only.
+
 P3-10a:
 
-- Modified: `crates/agentdock-acp/src/client.rs` (`new_session_info`, `set_mode`, `set_mode_config_option`), `crates/agentdock-acp/src/client/events.rs` (view types), `crates/agentdock-acp/src/lib.rs` (re-export the new view types next to `PermissionOptionView`, lines 20–25), `crates/agentdock-acp/src/adapters.rs` (`AdapterConfig` (line 144) gains `#[serde(default)] permission_mode: Option<String>` + validation; the struct literals at line 328 (`builtin_mock`) and line 527 (unit-test `cfg`) add `permission_mode: None`), `crates/agentdock-acp/src/adapters/discover.rs` (the suggested config literal at line 187: `None`), `crates/agentdock-acp/tests/client_mock.rs`, `crates/agentdock-acp/tests/adapters_config.rs` (the literal in `adapter()` at line 44), `crates/agentdock-mock-agent/src/scenarios.rs` (scenarios `modes`, `config-options`, `no-modes`: `Scenario` enum (line 19), `parse` (line 44), `dispatch`, and the list in `every_listed_scenario_parses` (line 540)), `crates/agentdock-mock-agent/README.md` (the three scenarios), `docs/compatibility/acp-agents.md` (two new columns, all `not run`).
+- Modified (fixed files): `crates/agentdock-acp/src/client.rs` (`new_session_info`, `set_mode`, `set_mode_config_option`), `crates/agentdock-acp/src/client/events.rs` (view types), `crates/agentdock-acp/src/lib.rs` (re-export the new view types next to `PermissionOptionView`, lines 20–25), `crates/agentdock-acp/src/adapters.rs` (`AdapterConfig` (line 144) gains `#[serde(default)] permission_mode: Option<String>` + validation; `AdapterError` (line 205) gains `ForbiddenMode`), `crates/agentdock-acp/tests/client_mock.rs`, `crates/agentdock-acp/tests/adapters_config.rs`, `crates/agentdock-mock-agent/README.md` (the three scenarios), `docs/compatibility/acp-agents.md` (two new columns, all `not run`).
+- Ripple: `AdapterConfig.permission_mode` → `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal adds `permission_mode: None` (known: `crates/agentdock-acp/src/adapters.rs` 328 `builtin_mock` and 527 unit-test `cfg`, `adapters/discover.rs` 187 suggested config, `tests/adapters_config.rs` 44 `adapter()`, `src-tauri/src/commands.rs` 157 test `save_rejects_forbidden_env_and_writes_nothing`).
+- Ripple: `AdapterError::ForbiddenMode` → `rg -n "AdapterError::" crates src-tauri`: every exhaustive `match` gets an arm (known: `src-tauri/src/commands.rs` 59–70 `adapter_error`: `AdapterError::ForbiddenMode => "adapter_forbidden_mode"`, a stable snake_case IPC code like the others; extend its test `error_codes_are_stable_snake_case` (line 175) with it). The other hits are constructors and test assertions.
+- Ripple: mock scenarios `modes`, `config-options`, `no-modes` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: `Scenario` enum (`scenarios.rs` 19), `parse` (44), `dispatch`, the list in `every_listed_scenario_parses` (540).
 
 P3-10b:
 
 - New: `crates/agentdock-orchestrator/src/config_snapshot.rs` (pure mapping), `crates/agentdock-store/src/migrations/000N_session_config.sql` (next free number when it merges), `src-tauri/src/commands/session_config.rs`, `src/ipc/sessionConfig.ts`, `src/components/SessionConfigBadge.tsx`, `src/components/SessionConfigBadge.test.tsx`.
-- Modified: `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 88, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `session.config_reported` out of the "no projection row" arm P2-8a put it in, into its own arm), `crates/agentdock-store/src/projector/mod.rs` (the read model: `SessionRow` (line 100), `session_row` (line 188) and the column list of `sessions_of` (line 274) gain the snapshot columns; `read.rs` only reads events), `crates/agentdock-store/tests/lock_and_migrate.rs` and the `lifecycle.rs` unit-test helper (line 1388) if this is the first migration to land (README "Shared files": they assume the newest version is 1 and build the schema from `MIGRATIONS[0]` only), `crates/agentdock-orchestrator/tests/real_agent_e2e.rs` or `crates/agentdock-acp/tests/real_agent_e2e.rs` (wherever P3-6/P3-8 put it: one `#[ignore]` test per agent), `src-tauri` registration files as in P3-7, `src/i18n/messages.ts`.
+- Modified (fixed files): `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 88, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `session.config_reported` out of the "no projection row" arm P2-8a put it in, into its own arm), `crates/agentdock-store/src/projector/mod.rs` (the read model: `SessionRow` (line 100), `session_row` (line 188) and the column list of `sessions_of` (line 274) gain the snapshot columns; `read.rs` only reads events), `crates/agentdock-orchestrator/tests/real_agent_e2e.rs` or `crates/agentdock-acp/tests/real_agent_e2e.rs` (wherever P3-6/P3-8 put it: one `#[ignore]` test per agent), `src-tauri` registration files as in P3-7, `src/i18n/messages.ts`.
+- Ripple: `SessionRow` gains columns → `rg -n "SessionRow \{|FROM sessions" crates src-tauri`: every literal and column list (known: `projector/mod.rs` 100, 189, 275).
+- Ripple: the migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388).
 
 ## 4. Public types and signatures
 
@@ -149,6 +156,7 @@ cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threa
 cargo test -p agentdock-orchestrator --lib config_snapshot::             # P3-10b: the 3 unit tests above (the 8 runtime tests run in the session_runtime_mock line)
 npm test                                                                  # 3 new tests
 python -B -I docs/contracts/validate_fixtures.py
+cargo clippy --workspace --all-targets -- -D warnings                     # every test target of every workspace member compiles (§3 ripple hits)
 ```
 
 Owner only: `*_reports_config_snapshot` (`#[ignore]`) for claude, codex, gemini, grok; fill the two matrix columns. No model may claim these ran.
@@ -185,3 +193,4 @@ P3-10a S. P3-10b S/R: the launch-order change touches P3-5's persist-then-act or
 - [ ] Is every unreported value `unknown`, never inferred?
 - [ ] Does an unoffered or rejected requested mode end in S03 with the documented failure code?
 - [ ] Are the bypass ids rejected in adapter validation, and is the badge wording a hint, not a claim?
+- [ ] Were the §3 search commands re-run on the current main (scope `crates`, `src-tauri` and every workspace member) and every hit updated, including `src-tauri/src/commands.rs`, and does `cargo clippy --workspace --all-targets -- -D warnings` pass?

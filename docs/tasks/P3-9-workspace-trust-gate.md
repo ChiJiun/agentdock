@@ -42,6 +42,8 @@ New:
 
 Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-policy/Cargo.toml` (adds `agentdock-core` (path), `serde`, `serde_json`, each only if P4-2 has not added it already; all are in `Cargo.lock`, no `sha2` here), `crates/agentdock-core/src/canonical.rs` and `lib.rs` (make the existing private `sha256_of(bytes) -> Sha256Hex` (line 72) public as `sha256_bytes` and re-export it; no behaviour change; file digests use it), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` and `bootstrap.rs` (`trust: Arc<TrustGate>` in `Ready`, P3-7 §5 step 2.5), `src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/i18n/messages.ts` (en and zh-TW), `src/App.tsx` (open the dialog when a command reports `trust_required`).
 
+Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit): renaming `sha256_of` to the public `sha256_bytes` → `rg -n "sha256_of|sha256_bytes" crates src-tauri` (known at `bc75159`: `crates/agentdock-core/src/canonical.rs` 39, 69, 72). This packet adds no field or variant to a type that exists on main.
+
 Estimated size: ~380 lines without the JSON rules file and tests' fixtures. If it grows past ~400, split: **P3-9a** policy crate (rules, scan, evaluate) and **P3-9b** gate + commands + dialog.
 
 ## 4. Public types and signatures
@@ -157,7 +159,7 @@ Built-in rules v1 (every row cites its source; anything not checked is left out 
 4. `evaluate` as in §4. A detected list containing any `problem` is never `Trusted`: the user must fix it (the dialog says why) — confirming does not help, so `confirm` returns `Required{Unfingerprintable}` again.
 5. `TrustGate`: the trust file is `{ "version": 1, "records": [TrustRecord] }` (≤ 256 records), read on every call (small), written atomically (temp + rename in the same directory). `check_before_launch` = `status` → `Trusted` → `Ok`, else `Err(Required)`.
 6. Tauri commands (each starts with `state.ready()?`, P3-7): `workspace_trust_status(project_id, task_id?) -> TrustView`, `workspace_trust_confirm(project_id, task_id?, shown_digest)`, `workspace_trust_revoke(project_id)`. The backend resolves `project_root` and the worktree from the store; the frontend sends ids and the digest it showed, never paths.
-7. `WorkspaceTrustDialog`: lists each detected entry (agent, relative path, root, effects, top-level key names, problem), all as text nodes; a fixed notice: "AgentDock only controls agents it starts. Agents you run yourself still read these files. The detection list can be out of date for new agent versions." (en + zh-TW); buttons "Trust this workspace" and "Not now". No keyboard shortcut confirms (same rule as UX-61).
+7. `WorkspaceTrustDialog`: lists each detected entry (agent, relative path, root, effects, top-level key names, problem), all as text nodes; a fixed notice: "AgentDock only controls agents it starts. Agents you run yourself still read these files. The detection list can be out of date for new agent versions." (en + zh-TW); buttons "Trust this workspace" and "Not now". No keyboard shortcut confirms (same rule as UX-61). This packet also owns the attention text for `safety_stop` with reason `workspace_trust_required` in `src/i18n/messages.ts` (en + zh-TW; P8-3a only writes the interruption, P4-5b owns the `denial_limit_reached` text): "Paused before starting the agent: this workspace has agent configuration you have not trusted yet. Review it, then resume or cancel."
 
 ## 6. Tests to write first
 
@@ -188,6 +190,7 @@ Built-in rules v1 (every row cites its source; anything not checked is left out 
 cargo test -p agentdock-policy --test trust_scan          # 12 pass on each OS (the junction test is cfg(windows), the symlink test cfg(unix))
 cargo test -p agentdock-orchestrator trust_gate           # 4 pass
 npm test                                                  # 4 new tests pass
+cargo clippy --workspace --all-targets -- -D warnings     # every test target of every workspace member compiles
 ```
 
 Windows-only (CI `rust-windows`): `junction_outside_scope_not_read`. Manual (owner, Windows): create `.claude/settings.json` with a harmless `PreToolUse` hook in a test repo, start a task → the dialog lists it; after "Trust", change the hook text in the worktree, trigger a reviewer launch → the task stops with "Workspace trust required" (needs P8-3).
@@ -227,3 +230,5 @@ St. A bypass here runs repository-controlled hooks with the user's credentials b
 - [ ] Can a user rule file remove or weaken a built-in rule?
 - [ ] Does `confirm` reject a digest that differs from the current scan?
 - [ ] Does the dialog state the coverage limits, render everything as text, and have no keyboard shortcut?
+- [ ] Is the `safety_stop` / `workspace_trust_required` attention text present in en and zh-TW?
+- [ ] Was the §3 search re-run on the current main (every `sha256_of` caller renamed), and does `cargo clippy --workspace --all-targets -- -D warnings` pass?

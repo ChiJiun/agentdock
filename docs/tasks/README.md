@@ -153,8 +153,8 @@ graph LR
   P3_7 --> P9_1
   P8_3 --> P9_2[P9-2]
   P2_5 --> P2_8a[P2-8a]
-  P2_5 --> P2_8b[P2-8b]
-  P2_5 --> P2_8c[P2-8c]
+  P2_8a --> P2_8b[P2-8b]
+  P2_8b --> P2_8c[P2-8c]
   P4_1 --> P3_9[P3-9]
   P3_7 --> P3_9
   P3_4 --> P3_10a[P3-10a]
@@ -212,15 +212,19 @@ The 2026-12-03 additions do not lengthen it: each new packet has at least one wa
 
 ### Shared files
 
-**§3 completeness audit (harness packets, 2026-12-03).** For P2-8, P3-9, P3-10, P4-5, P4-6, P5-4, P6-1, P6-3 and P8-3, every type, enum value, event name, field, fixture count and migration the packet adds or changes was searched with `rg` in `crates/` and `docs/contracts/` (main `bc75159`, plus the P3-5a files of `b500ee4`), including exhaustive `match`es, struct literals, hard-coded counts, actor tables and test assertions. Every hit that must change is listed in the packet's §3 with what changes; P2-8 §3 also lists the hits that need no change. Code that only exists after an unmerged prerequisite (orchestrator, integrations, `src-tauri` commands) cannot be searched yet: the packet that creates it owns those uses. New packets should repeat the audit before implementation, because main moves.
+**Search-driven §3 (harness packets, 2026-12-03; CONVENTIONS §0 rule 6).** P2-8, P3-9, P3-10, P4-5, P4-6, P5-4, P6-1, P6-3 and P8-3 give every ripple change (a new field, enum variant, event type, error variant, hard-coded count or migration) as a search command plus the hits known when the packet was written (main `bc75159`, plus the P3-5a files of `b500ee4`). The hand-written hit lists are not complete and go stale while several PRs run in parallel: re-run each command on the current main before implementing and before opening the PR, over `crates`, `src-tauri` and every other workspace member, and update every hit. `src-tauri` is a workspace member on main and is searched like the crates. Acceptance always includes `cargo clippy --workspace --all-targets -- -D warnings`.
 
-Files more than one packet changes (merge one, rebase the other):
+Files more than one packet changes (merge one, rebase the other; re-run the searches after the rebase):
 
-- **Store migrations**: P2-8b (`approvals.request_kind`), P3-10b (session snapshot columns) and P6-3 (`tasks.acceptance_json`), and P8-1b (attention columns; its §3 still names the wrong directory, see "Existing document issues"), each add `crates/agentdock-store/src/migrations/000N_*.sql` and a row in `MIGRATIONS` (`crates/agentdock-store/src/lib.rs` line 88), taking the next free number when they merge. The **first** of them also makes `crates/agentdock-store/tests/lock_and_migrate.rs` version-agnostic (`v1_v2`, lines 114–121; version asserts, lines 214, 217, 226; `supported == 1`, line 293) and makes the `lifecycle.rs` unit-test helper (line 1388) apply every migration instead of `MIGRATIONS[0]`.
-- **`AdapterConfig`** (`crates/agentdock-acp/src/adapters.rs` line 144): P3-10a (`permission_mode`), P4-5a (`question_requests`) and P4-6a (`client_fs`) each add a field, so each updates the four struct literals (`adapters.rs` lines 328 and 527, `adapters/discover.rs` line 187, `tests/adapters_config.rs` line 44).
-- **`crates/agentdock-store/src/projector/apply.rs`**: P2-8 puts the five new event types in the "no projection row" arm; P3-10b and P6-3 move theirs into their own arms.
-- **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b) add scenarios or `scripted` directives; a new scenario needs the `Scenario` enum, `parse`, `dispatch` and the `every_listed_scenario_parses` list.
+- **Store migrations**: P2-8b (`approvals.request_kind`), P3-10b (session snapshot columns) and P6-3 (`tasks.acceptance_json`), and P8-1b (attention columns; its §3 still names the wrong directory, see "Existing document issues"), each add `crates/agentdock-store/src/migrations/000N_*.sql` and a row in `MIGRATIONS` (`crates/agentdock-store/src/lib.rs` line 88), taking the next free number when they merge. The **first** of them also makes the tests that assume the newest version is 1 version-agnostic: `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121 `v1_v2`, 212 `pre-v2`, 214, 217, 226, 254, 270 version asserts, 293 `supported == 1`; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
+- **`AdapterConfig`** (`crates/agentdock-acp/src/adapters.rs` line 144): P3-10a (`permission_mode`), P4-5a (`question_requests`) and P4-6a (`client_fs`) each add a field. `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal gets the new field (known: `adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 157).
+- **`AdapterError`** (`adapters.rs` line 205): P3-10a adds `ForbiddenMode`. `rg -n "AdapterError::" crates src-tauri`: every exhaustive `match` gets an arm (known: `src-tauri/src/commands.rs` 59–70, `adapter_error`, which maps each variant to a stable IPC error code).
+- **`crates/agentdock-store/src/projector/apply.rs`**: P2-8 puts the five new event types in the "no projection row" arm; P3-10b and P6-3 move theirs into their own arms (`rg -n "EventBody::" crates/agentdock-store/src/projector/apply.rs`).
+- **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b) add scenarios or `scripted` directives. `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: a new scenario needs the `Scenario` enum, `parse`, `dispatch`, `main.rs` when it exits early, and the `every_listed_scenario_parses` list.
 - **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12).
+- **The unmerged P3-5b branch** (`feat/p3-5b-session-runtime`, checked at `751c52c`) already contains uses that harness packets change. **Whichever merges later handles them** (P3-5b if a harness sub-PR lands first, otherwise the harness sub-PR):
+  - `crates/agentdock-orchestrator/src/session_runtime.rs` `on_event`: an exhaustive `match ev` over `AcpEvent` (line 695 at `7827757`, 710 at `751c52c`) → P4-6a's `AcpEvent::FsRequested` needs an arm (`rg -n "match ev|AcpEvent::" crates src-tauri`).
+  - `crates/agentdock-orchestrator/tests/common/mod.rs` struct literals: line 352 `TaskStateChangedPayload` (P2-8c `acceptance_ack: None`), 655 `AcpPermissionOption` (P2-8b `name: None`), 661 `ApprovalRequestedPayload` (P2-8b `request_kind: None`) (`rg -n "(TaskStateChangedPayload|AcpPermissionOption|ApprovalRequestedPayload) \{" crates src-tauri`).
 
 ## Issue #51 gate tracking
 
@@ -313,6 +317,7 @@ Found while writing the packets; not fixed here (ADRs and contracts are not edit
 - PR #29's 16-state workflow doc differs from ADR-0003's 12 states (ADR-0004 open question 2).
 - `checkpoint-and-replay.md` line 54 says recovery writes "one transaction per entity", while line 65 says the completed list is written "in the recovery transaction" (singular). P2-6 follows line 54.
 - P8-1 §3 (line 35) names `crates/agentdock-store/migrations/000N_attention_columns.sql`; the store's migrations live in `crates/agentdock-store/src/migrations/` (P2-4) and also need a row in `MIGRATIONS`. P8-1 is not edited by the harness PR; fix the path when P8-1b is picked up (the rules of "Shared files" apply to its migration too).
+- P8-1 says "13 fixtures" (lines 153, 182 and 197, including the test name `all_13_fixtures_match_expected_attention`); after P2-8a there are 14 (fixture 14 also carries the `safety_stop` attention item of P2-8b). Fix it when P8-1b is picked up; if that test is already merged by then, P2-8a's search (P2-8 §3 R3) finds it and P2-8a updates it.
 - `operation.failed{effect: unknown}` is a dead end in the contract: it can be neither reconciled (`validate_fixtures.py` line 1063 accepts only `outcome_unknown`) nor superseded (lines 969–971). Packets therefore never write it: every effect with an unknown result is `outcome_unknown{cause: killed}` (P4-3b `EffectOutcome::Unknown`, P7-2).
 
 ## V1 packets still to write (after alpha)

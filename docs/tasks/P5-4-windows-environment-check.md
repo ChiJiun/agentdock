@@ -38,6 +38,7 @@ Non-goals: installing, upgrading or repairing anything (no `winget`, no `npm -g`
 
 - New: `crates/agentdock-integrations/src/env_check.rs`, `crates/agentdock-integrations/tests/env_check.rs`, `src-tauri/src/commands/environment.rs`, `src/ipc/environment.ts`, `src/components/EnvironmentPanel.tsx`, `src/components/EnvironmentPanel.test.tsx`, `src/components/EnvironmentWarning.tsx` (the one-line launch warning), `docs/dev/windows-environment.md`.
 - Modified: `crates/agentdock-integrations/src/lib.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json`, `src/App.tsx` (renders `EnvironmentWarning` in the composer dock next to `compose-footnote`, App.tsx line 285; there is no separate task launch form yet), `src/i18n/messages.ts`.
+- Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit): this packet adds no field or variant to a type that exists on main. The new command is registered where the existing ones are: `rg -n "generate_handler|commands::" src-tauri` (known at `bc75159`: `src-tauri/src/lib.rs` 10–14; P3-7 may have moved it).
 
 ## 4. Public types and signatures
 

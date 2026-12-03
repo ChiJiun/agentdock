@@ -33,7 +33,11 @@ Non-goals: ACP `terminal/*` (V1); routing `Ask` to an approval card (alpha refus
 P4-6a:
 
 - New: `crates/agentdock-acp/src/client/fs_requests.rs` (ticket queue, like `permissions.rs`), `crates/agentdock-acp/tests/client_fs.rs`.
-- Modified: `crates/agentdock-acp/src/client.rs` (capabilities from config, handler registration, `respond_fs`), `crates/agentdock-acp/src/client/events.rs` (`AcpEvent::FsRequested`), `crates/agentdock-acp/src/lib.rs` (re-export the fs ticket and response types, lines 20–25), `crates/agentdock-acp/src/adapters.rs` (`AdapterConfig` (line 144) gains `#[serde(default)] client_fs: bool`; the struct literals at line 328 and line 527 add `client_fs: false`), `crates/agentdock-acp/src/adapters/discover.rs` (literal at line 187: `false`), `crates/agentdock-acp/tests/adapters_config.rs` (literal in `adapter()` at line 44), `crates/agentdock-acp/tests/real_agent_e2e.rs` (the `match event` at lines 150–174 has no `_` arm: add `AcpEvent::FsRequested` (answer `denied`, it is never sent while `client_fs` is `false`)), `crates/agentdock-acp/tests/client_mock.rs` lines 89–91 stay valid (the default still advertises `false`), `crates/agentdock-mock-agent/src/scenarios.rs` (scenario `fs-client`: `Scenario` enum (line 19), `parse` (line 44), `dispatch`, `every_listed_scenario_parses` (line 540)) and `README.md`, adapter templates of P3-6 (comment with the spike result; the value stays `false` unless the spike shows the adapter uses ACP fs for its file tools).
+- Modified (fixed files): `crates/agentdock-acp/src/client.rs` (capabilities from config, handler registration, `respond_fs`), `crates/agentdock-acp/src/client/events.rs` (`AcpEvent::FsRequested`), `crates/agentdock-acp/src/lib.rs` (re-export the fs ticket and response types, lines 20–25), `crates/agentdock-acp/src/adapters.rs` (`AdapterConfig` (line 144) gains `#[serde(default)] client_fs: bool`), `crates/agentdock-acp/tests/adapters_config.rs` (default and round trip), `crates/agentdock-mock-agent/README.md`, adapter templates of P3-6 (comment with the spike result; the value stays `false` unless the spike shows the adapter uses ACP fs for its file tools). `crates/agentdock-acp/tests/client_mock.rs` lines 89–91 stay valid (the default still advertises `false`).
+- Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit; line numbers known at `bc75159`, orientation only):
+  - `AdapterConfig.client_fs` → `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal adds `client_fs: false` (known: `crates/agentdock-acp/src/adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 157).
+  - `AcpEvent::FsRequested` → `rg -n "match ev|match event|AcpEvent::" crates src-tauri`: every exhaustive `match` over `AcpEvent` gets an arm. Known on main: `crates/agentdock-acp/tests/real_agent_e2e.rs` 150–174 (no `_` arm: answer `denied`; it is never sent while `client_fs` is `false`). Known on the unmerged P3-5b branch: `crates/agentdock-orchestrator/src/session_runtime.rs` `on_event` (line 710 at `751c52c`): whichever of P3-5b and P4-6a merges later adds the arm (README "Shared files"); until P4-6b routes it, the arm answers the request `-32603` and logs it, it never executes it.
+  - mock scenario `fs-client` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: `Scenario` enum (`scenarios.rs` 19), `parse` (44), `dispatch`, `every_listed_scenario_parses` (540).
 
 P4-6b:
 
@@ -95,7 +99,7 @@ export function FsCoverageNote(props: { clientFs: boolean }): JSX.Element;
 
 1. **Spike first** (no code merged from it): add `client_fs: true` locally to the `claude` and `codex` adapters, run one task each that reads and edits a file, capture the ACP traffic with the existing debug tap. Record in the PR description: adapter package and version, date, Windows version, which tools went through `fs/*`, which did not (shell, search, patch tools), and a redacted request sample. If an adapter never sends `fs/*`, say so; its template keeps `client_fs: false` and the UI note says "not used by this agent".
 2. Write the §6 P4-6a tests.
-3. `initialize` (`client.rs` around line 616): `FileSystemCapabilities::new().read_text_file(cfg.client_fs).write_text_file(cfg.client_fs)`. `InitializeInfo.client_capabilities` already records exactly what was sent (line 75).
+3. `initialize` (`client.rs` around line 616): `FileSystemCapabilities::new().read_text_file(cfg.client_fs).write_text_file(cfg.client_fs)`. `InitializeInfo.client_advertised` already records exactly what was sent (`client.rs` line 76).
 4. When `client_fs`: register the two request handlers. Each validates the params shape (SDK types), rejects `content` > 4 MiB with `-32602` itself, stores the responder in `fs_requests` keyed by a new `FsTicket`, sends `FsRequested` into the bounded event channel and returns. On connection close every queued fs request is answered `-32603` "connection closing" (same drain as permissions).
 5. Mock `fs-client`: on prompt, sends `fs/read_text_file` for `--arg <abs path>`, then `fs/write_text_file` for `<abs path>.out` with content `mock-wrote`, then text `read=<ok|error code> write=<ok|error code>` and `end_turn`.
 
@@ -120,7 +124,7 @@ P4-6a — `crates/agentdock-acp/tests/client_fs.rs` (mock agent):
 
 | Test | Expected |
 | --- | --- |
-| `fs_not_advertised_by_default` | `client_capabilities.fs.readTextFile == false`; scenario `fs-client` gets `-32601` for both |
+| `fs_not_advertised_by_default` | `InitializeInfo.client_advertised["fs"]["readTextFile"] == false`; scenario `fs-client` gets `-32601` for both |
 | `fs_advertised_when_enabled` | `client_fs: true` → both `true`; two `FsRequested` events in order |
 | `respond_fs_answers_agent` | `ReadOk{"x"}`, `WriteOk` → mock text `read=ok write=ok` |
 | `oversized_write_rejected_by_facade` | content 4 MiB + 1 → `-32602`, no event |
@@ -153,6 +157,7 @@ cargo test -p agentdock-policy --test fs_guard_cases              # P4-6b: 4 pas
 cargo test -p agentdock-orchestrator --test client_fs_flow -- --test-threads=1   # P4-6b: 10 pass on Windows, 9 elsewhere (`junction_escape_denied` is Windows-only)
 npm test                                                          # P4-6b: 2 new tests
 python -B -I docs/contracts/validate_fixtures.py
+cargo clippy --workspace --all-targets -- -D warnings             # every test target of every workspace member compiles (§3 ripple hits)
 ```
 
 Windows-only (CI `rust-windows`): `junction_escape_denied` passes on `windows-latest`. P4-6a PR description: the spike table (manual; cannot run in CI because it needs the user's agent login).
@@ -160,7 +165,7 @@ Windows-only (CI `rust-windows`): `junction_escape_denied` passes on `windows-la
 ## 8. Spec references and porting sources
 
 - ACP v1 File System: https://agentclientprotocol.com/protocol/v1/file-system (checked 2026-12-03): absolute paths; `line` 1-based, `limit` line count; write creates the file if missing; the client SHOULD ask before writing agent configuration, hooks or MCP configuration.
-- `docs/contracts/acp-capabilities.md` line 96 (`fs/*` executed by AgentDock under host policy, never silently), line 40 (`client_advertised`).
+- `docs/contracts/acp-capabilities.md` line 96 (the `fs/*` row as P2-8a rewrites it: executed in Rust inside the workspace scope, never silently, every request recorded), line 40 (`client_advertised`).
 - P4-1 (`WorkspaceScope`, `Ask` means "needs a user approval, never treat it as Allow", `path_scope.rs` line 59), P4-2 line 131 (policy, `.git/config`, `.git/hooks/*`, `.github/workflows/*` are config writes), P3-9 (agent config paths).
 - Research report line 117 (the owner's untracked file; borrowing "the client executes fs under its own policy"; alpha takes `fs` only, `terminal` stays V1). No third-party source is copied.
 
@@ -184,6 +189,7 @@ St: path handling on Windows and the "persist then answer" order decide whether 
 ## 12. Reviewer checklist
 
 - [ ] Is fs advertised only when `client_fs` is true, and does the SDK still answer `-32601` otherwise?
+- [ ] Were the §3 search commands re-run on the current main and every hit updated (every `AdapterConfig` literal including `src-tauri/src/commands.rs`, every exhaustive `match` over `AcpEvent` including P3-5b's `on_event` if it has merged), and does `cargo clippy --workspace --all-targets -- -D warnings` pass?
 - [ ] Does every request go through `WorkspaceScope::check` and act only on the returned `ScopedPath`, and is the write re-checked right before the rename?
 - [ ] Are secret reads, protected writes, `Ask`, oversize and non-UTF-8 all refused with fixed messages and recorded?
 - [ ] Is the event persisted before the agent is answered?

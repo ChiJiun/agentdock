@@ -52,6 +52,8 @@ P6-1a new:
 
 P6-1a modified: `crates/agentdock-integrations/src/lib.rs`, `crates/agentdock-integrations/Cargo.toml` (`tokio-util` for `CancellationToken`).
 
+Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit): `CheckDef` and `CheckFile` are new in this packet, so there is no hit on main today; if any part of P6-1a has merged before the `platforms` field is added, `rg -n "CheckDef \{|CheckFile \{" crates src-tauri` finds the struct literals that need `platforms: None`.
+
 P6-1b new:
 
 - `crates/agentdock-orchestrator/src/checks.rs` (`CheckService`)

@@ -1,6 +1,6 @@
 # Task packet conventions (read this before any packet)
 
-> **繁中摘要**：所有任務包共用的規則。實作者通常是在擁有者 Linux VM 上操作的模型（能讀 repo、能跑指令），偶爾由 Codex／Claude Code 做 review。本檔規定：repo 佈局與 crate 依賴方向、Rust 慣例、依賴稽核、測試慣例（Linux 優先，Windows-only 測試交給 `windows-latest` CI）、全域安全不變式、Windows 共通陷阱、基本驗收指令、PR 規則，以及每包固定的 12 節格式。任務包與 ADR／契約矛盾時以 ADR／契約為準。
+> **繁中摘要**：所有任務包共用的規則。實作者通常是在擁有者 Linux VM 上操作的模型（能讀 repo、能跑指令），偶爾由 Codex／Claude Code 做 review。本檔規定：任務包 §3 以搜尋指令列出連動修改（實作前與開 PR 前重跑、更新所有命中處）、repo 佈局與 crate 依賴方向、Rust 慣例、依賴稽核、測試慣例（Linux 優先，Windows-only 測試交給 `windows-latest` CI）、全域安全不變式、Windows 共通陷阱、基本驗收指令、PR 規則，以及每包固定的 12 節格式。任務包與 ADR／契約矛盾時以 ADR／契約為準。
 
 Status: Proposed (reviewed together with `docs/tasks/`). Date: 2026-11-22. Decisions behind these rules: [ADR-0004](../decisions/0004-rust-primary-backend.md).
 
@@ -13,6 +13,7 @@ A packet only states what is specific to it. Every rule here applies even when a
 3. Write the §6 tests first (they fail), then implement until every §7 command gives the expected result. Run the tests yourself, repeatedly; do not stop at "should pass".
 4. If a packet contradicts an ADR or a contract, **the ADR/contract wins**; write the contradiction in the PR description. Do not edit ADRs or contracts.
 5. One packet ≈ one PR ≈ at most ~400 changed lines (excluding `Cargo.lock`, `package-lock.json` and test fixtures). Split larger work into the sub-PRs the packet names.
+6. **Search-driven §3.** When a packet adds a field, enum variant, event type or error variant to a type that already exists, or changes a hard-coded count, its §3 gives a search command (`rg -n …`) with the hits known when the packet was written; those line numbers are for orientation only and the list is not complete. Re-run every such command on the current main before implementing and again before opening the PR, and update **every** hit (rule 2 covers them). The search scope is always `crates` and `src-tauri` plus every other workspace member on main at that time (`[workspace] members` in the root `Cargo.toml`). The workspace-level `cargo clippy --workspace --all-targets -- -D warnings` of §8 is part of every such packet's acceptance: it compiles every test target and finds missed struct literals and exhaustive `match`es; hard-coded counts, string assertions and rules that silently reject a new value are found only by the search.
 
 ### Packet format (fixed)
 
