@@ -186,6 +186,7 @@ P3-10a S. P3-10b S/R: the launch-order change touches P3-5's persist-then-act or
 - Setting the mode after S02: the first prompt could run in the agent's default mode. Set it before the session is ready.
 - Falling back silently when the requested mode is missing: the user asked for a specific mode; fail the launch.
 - Writing a new snapshot for every `config_option_update` even when nothing of the four values changed: event noise.
+- Believing `ForbiddenMode` blocks every bypass mode. **Known limitation**: it rejects only the two ids P3-6 §11 verified (`bypassPermissions`, `agent-full-access`). The bypass or auto-approve mode ids of Gemini, Grok and other adapters are not verified, so a user can still configure one of them as `permission_mode`. Extend the list only after the owner's E2E records each adapter's mode ids (README open question 23, the PR #113 item "permission mode id per adapter"); do not add guessed ids.
 - Treating `permission_requests_received == 0` as proof of a bypass mode: it is a hint shown only together with file edits, worded as "may".
 
 ## 12. Reviewer checklist

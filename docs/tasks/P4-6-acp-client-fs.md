@@ -1,6 +1,6 @@
 # P4-6: ACP client file system (`fs/read_text_file`, `fs/write_text_file`) executed by the Rust backend inside the workspace scope
 
-> **繁中摘要**：兩個 PR。**P4-6a**（先做 spike）：用真實的 `claude-agent-acp` 與 `codex-acp` 實測「AgentDock 宣告 `fs` client capability 之後，agent 是否真的改走 `fs/read_text_file`／`fs/write_text_file`」，結果寫進 PR 描述與 adapter 範本註解；再讓 P3-4 的 facade 依 adapter 設定 `client_fs`（預設 `false`）宣告能力，並把 agent 的 fs 請求像 permission 一樣排進佇列、以 `AcpEvent::FsRequested` 交出去（SDK callback 內不做檔案 I/O）。**P4-6b**：orchestrator 的 `ClientFsService` 先拒絕 role `review` 的 session 送來的寫入（`read_only_session`，排在所有檢查之前），再用 P4-1 `WorkspaceScope` 檢查每個路徑，`Allow` 才由 Rust 讀寫（寫入用同目錄暫存檔＋rename），`Ask`／`Deny`、敏感檔讀取、受保護路徑寫入、超過 4 MiB、非 UTF-8 一律拒絕並回 JSON-RPC 錯誤；每次處理都寫 `session.client_method_handled`（P2-8a）。UI 明白揭露涵蓋範圍：「只有 agent 透過 ACP fs 送來的讀寫受 AgentDock 檢查；agent 用自己的 shell 或內建工具讀寫的檔案不經過 AgentDock」。`terminal/*` 留在 V1。模型等級：強模型實作＋強模型審查。
+> **繁中摘要**：兩個 PR。**P4-6a**（先做 spike）：用真實的 `claude-agent-acp` 與 `codex-acp` 實測「AgentDock 宣告 `fs` client capability 之後，agent 是否真的改走 `fs/read_text_file`／`fs/write_text_file`」，結果寫進 PR 描述與 adapter 範本註解；再讓 P3-4 的 facade 依 adapter 設定 `client_fs`（預設 `false`）宣告能力，並把 agent 的 fs 請求像 permission 一樣排進佇列、以 `AcpEvent::FsRequested` 交出去（SDK callback 內不做檔案 I/O）。**P4-6b**：orchestrator 的 `ClientFsService` 先拒絕 role `review` 的 session 送來的寫入（`read_only_session`，排在所有檢查之前），再用 P4-1 `WorkspaceScope` 檢查每個路徑，`Allow` 才由 Rust 讀寫（寫入用同目錄暫存檔＋rename），`Ask`／`Deny`、敏感檔讀取、受保護路徑寫入、超過 4 MiB、非 UTF-8 一律拒絕並回 JSON-RPC 錯誤；在 turn 內且通過 facade 參數檢查的請求，每次處理都寫 `session.client_method_handled`（P2-8a）；不留紀錄的四種情況列在 §11。UI 明白揭露涵蓋範圍：「只有 agent 透過 ACP fs 送來的讀寫受 AgentDock 檢查；agent 用自己的 shell 或內建工具讀寫的檔案不經過 AgentDock」。`terminal/*` 留在 V1。模型等級：強模型實作＋強模型審查。
 
 Issues: #8 | Gate (#51): G7 (host policy) | Model tier: **St**
 
@@ -77,7 +77,9 @@ impl AcpConnection {
 pub fn is_secret_read(rel: &str) -> bool;       // .env, .env.* except .env.example/.env.sample, *.pem, *.key, *.p12, *.pfx,
                                                 // id_rsa*, id_ed25519*, id_ecdsa*, .ssh/**, .npmrc, .pypirc, .netrc,
                                                 // .git-credentials, .aws/**, .azure/**, .config/gh/**
-/// `agent_config` = rel paths from P3-9 TrustRules whose kind is a file or dir, excluding `builtin.instructions`.
+/// `agent_config` = rel paths of every effective P3-9 TrustRule (file or dir), excluding the rules whose id starts with
+/// `builtin.instructions.` (a prefix match on the built-in id; the three ids are listed in P3-9 §4). A user rule is never
+/// excluded, whatever its id or effects (a user rule cannot use the `builtin.` prefix, P3-9 `load_rules`).
 pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // .git/**, .github/workflows/**, .gitmodules,
                                                 // P4-3's policy file name, and every agent_config entry (dir → prefix)
 
@@ -179,7 +181,7 @@ Windows-only (CI `rust-windows`): `junction_escape_denied` passes on `windows-la
 ## 8. Spec references and porting sources
 
 - ACP v1 File System: https://agentclientprotocol.com/protocol/v1/file-system (checked 2026-12-03): absolute paths; `line` 1-based, `limit` line count; write creates the file if missing; the client SHOULD ask before writing agent configuration, hooks or MCP configuration.
-- `docs/contracts/acp-capabilities.md` line 96 (the `fs/*` row as P2-8a rewrites it: executed in Rust inside the workspace scope, never silently, every request recorded), line 40 (`client_advertised`).
+- `docs/contracts/acp-capabilities.md` line 96 (the `fs/*` row as P2-8a rewrites it: executed in Rust inside the workspace scope, never silently, every request inside a turn that passes the facade checks recorded, with the §11 exceptions), line 40 (`client_advertised`).
 - P4-1 (`WorkspaceScope`, `Ask` means "needs a user approval, never treat it as Allow", `path_scope.rs` line 59), P4-2 line 131 (policy, `.git/config`, `.git/hooks/*`, `.github/workflows/*` are config writes), P3-9 (agent config paths).
 - Research report line 117 (the owner's untracked file; borrowing "the client executes fs under its own policy"; alpha takes `fs` only, `terminal` stays V1). No third-party source is copied.
 
@@ -201,7 +203,12 @@ St: path handling on Windows and the "persist then answer" order decide whether 
 - Treating `Ask` as allowed because "the user is watching".
 - Checking the reviewer rule after the path checks, or only in the reviewer's `PermissionHandler`: `fs/*` never reaches that handler, so the role check in step 2.1 is the only thing that keeps a reviewer from writing through AgentDock.
 - Treating a projector rejection after a turn cancel as a broken store: it is an expected race (step 4); stopping the session's fs handling there breaks the next turn.
-- Known gap: a write renamed between the state re-check and the append of a cancelled turn is on disk without a `session.client_method_handled` (step 4 logs it).
+- **Paths that leave no record** (the contract text P2-8a writes into `acp-capabilities.md` lists the same; change both together). Everything else, allowed or refused, gets exactly one `session.client_method_handled`:
+  1. A write whose `content` is over 4 MiB: the facade answers `-32602` itself (P4-6a step 4); AgentDock never sees the request.
+  2. A request whose turn has already ended when it is handled (the re-read before executing, step 2): refused "file operation failed", nothing executed.
+  3. The session leaves its turn between that re-read and the append (expected race, step 4): refused, nothing recorded; a write already renamed in this window stays on disk unrecorded and is logged at `warn` with its workspace-relative path.
+  4. The host crashes (or is killed) after a write's rename and before its append commits: the file is changed and no event says so. Recovery cannot detect it (no record of an intent exists; alpha writes none). Known gap; the agent's own `session.tool_call` events and the worktree diff (P7-1) still show the change.
+- With `client_fs` off nothing is advertised and the SDK answers `-32601`: those requests are not "handled" at all and are not recorded either.
 
 ## 12. Reviewer checklist
 

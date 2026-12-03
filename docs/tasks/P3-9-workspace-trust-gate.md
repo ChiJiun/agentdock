@@ -64,7 +64,7 @@ pub struct TrustRule {
     pub kind: EntryKind,
     pub effects: Vec<TrustEffect>,
     pub source: String,        // URL of the vendor doc that says the agent reads this path, <= 400 chars
-    /// Which roots to scan for this rule. Absent = both. `builtin.instructions.*` use `["main_checkout"]`.
+    /// Which roots to scan for this rule. Absent = both. The three `builtin.instructions.` rules (prefix; ids in the §4 table) use `["main_checkout"]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub roots: Option<Vec<crate::trust::scan::ScanRoot>>,
 }
@@ -149,7 +149,7 @@ Built-in rules v1 (every row cites its source; anything not checked is left out 
 | `builtin.claude.commands_dir` | claude | `.claude/commands` | Dir | agent_settings | settings page (project commands live there) |
 | `builtin.codex.dir` | codex | `.codex` | Dir | hooks, agent_settings | https://developers.openai.com/codex/config-advanced (project `.codex/` layers incl. `config.toml`, hooks, rules) |
 | `builtin.gemini.settings` | gemini | `.gemini/settings.json` | File | hooks, mcp_servers, agent_settings | https://geminicli.com/docs/cli/trusted-folders/ |
-| `builtin.instructions` | any | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` (three rules), `roots: ["main_checkout"]` | File | instructions | architecture.md "Security model": repo instructions are untrusted until the user approves them |
+| `builtin.instructions.agents_md`, `builtin.instructions.claude_md`, `builtin.instructions.gemini_md` (three rules; ids are unique, they share the prefix `builtin.instructions.`) | any | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` respectively, `roots: ["main_checkout"]` | File | instructions | architecture.md "Security model": repo instructions are untrusted until the user approves them |
 
 ## 5. Implementation steps
 
