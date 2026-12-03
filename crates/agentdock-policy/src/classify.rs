@@ -1074,14 +1074,20 @@ fn has_glob_chars(p: &str) -> bool {
 /// up to its last separator (with no glob character: the whole value when `whole`, otherwise
 /// up to the last separator). `None` (`unclassified`) for `{` or `}`, a leading `~`, a `..`
 /// component, or an absolute or drive prefix: what the glob reads may then lie outside its
-/// root. The prefix itself goes to P4-1.
+/// root. The prefix itself goes to P4-1. Any `..` component (after a wildcard too), and a
+/// wildcard component that starts with `.`, `[` or `?` (it may match `..`: `.[.]`, `[.][.]`,
+/// `?.`), are `None` as well.
 fn glob_prefix(glob: &str, whole: bool) -> Option<&str> {
     if glob.contains(['{', '}']) || glob.starts_with('~') {
         return None;
     }
+    let may_climb = |c: &str| c == ".." || (has_glob_chars(c) && c.starts_with(['.', '[', '?']));
+    if glob.split(['/', '\\']).any(may_climb) {
+        return None;
+    }
     let first = glob.find(['*', '?', '[']);
     let literal = &glob[..first.unwrap_or(glob.len())];
-    if is_absolute(literal) || literal.split(['/', '\\']).any(|c| c == "..") {
+    if is_absolute(literal) {
         return None;
     }
     if first.is_none() && whole {

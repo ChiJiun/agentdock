@@ -3051,6 +3051,34 @@ mod classify_cases {
             ("read", json!({"paths": ["../outside/*.txt"]}), false),
             ("read", json!({"paths": ["src/../../outside/*"]}), false),
             ("read", json!({"paths": ["/etc/*"]}), false),
+            // A wildcard component that may match `..` (`.[.]`, `[.][.]`, `.?`).
+            (
+                "search",
+                json!({"pattern": "src/.[.]/outside/*", "path": repo}),
+                false,
+            ),
+            ("read", json!({"paths": ["src/[.][.]/outside/*"]}), false),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "glob": ".?/outside/*"}),
+                false,
+            ),
+            (
+                "search",
+                json!({"pattern": "?./outside/*", "path": src}),
+                false,
+            ),
+            // `..` after a wildcard.
+            (
+                "search",
+                json!({"pattern": "*/../../../outside/*", "path": src}),
+                false,
+            ),
+            (
+                "read",
+                json!({"paths": ["src/*/../../../outside/x"]}),
+                false,
+            ),
             // B5: `~`.
             ("search", json!({"pattern": "x", "path": "~"}), false),
             ("search", json!({"pattern": "x", "path": "~/x"}), false),
