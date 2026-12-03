@@ -101,6 +101,7 @@ impl ApprovalService {
     /// for a tripped reviewer, so the reviewer's pending approval is recorded as the orchestrator's, and the
     /// `on_turn_cancel` that follows finds nothing pending and writes nothing. `Orchestrator` is used only for a
     /// non-blocking approval (task in `review`, no T-back); a blocking one with `Orchestrator` → Err(Rejected), nothing written.
+    /// P4-5b later adds one override: for a reviewer session in its tripped set, `by` is treated as `Orchestrator`.
     pub async fn cancel_for_session(&self, session_id: &SessionId, by: CancelActor) -> Result<(), ApprovalError>;
     /// Phase-exit step 2 (§5A row H0; P8-3 calls it after abort_started_operations_for_task and before the task transition): every pending approval of the task →
     /// cancelled (actor `by`) and the agent answered `cancelled` (facade drops the queue); host-policy operations of
