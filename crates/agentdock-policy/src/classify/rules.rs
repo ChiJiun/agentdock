@@ -361,13 +361,29 @@ fn is_batch(word: &str) -> bool {
     lower.ends_with(".bat") || lower.ends_with(".cmd")
 }
 
+/// Round 9 (audit): a wrapper outside the audited forms (`NAME=value`, `env NAME=value`,
+/// `time`, `timeout [options] DURATION`) keeps the classes from `config_write` up of the
+/// command it runs (so `sudo git push --force` is still `force_push`), but a lower class
+/// becomes `unclassified`: what the wrapper itself reads or runs is not audited.
 fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let mut floor: Rule = (ReadOnly, "no command");
-    let rule = strip_inner(argv, ctx, out, &mut floor);
-    max(rule, floor)
+    let mut gate: Option<&'static str> = None;
+    let rule = max(strip_inner(argv, ctx, out, &mut floor, &mut gate), floor);
+    match gate {
+        Some(why) if rule.0 < ConfigWrite => (Unclassified, why),
+        _ => rule,
+    }
 }
 
-fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) -> Rule {
+const UNAUDITED_WRAPPER: &str = "wrapper or option outside the audited forms";
+
+fn strip_inner(
+    argv: &[String],
+    ctx: &mut Ctx,
+    out: &mut Out,
+    floor: &mut Rule,
+    gate: &mut Option<&'static str>,
+) -> Rule {
     let mut i = 0;
     let cmd = ctx.dialect == Dialect::Cmd;
     loop {
@@ -410,18 +426,26 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
         } else {
             program_name(first)
         };
+        // Round 9 (audit): every wrapper below except `env`, `time` and `timeout` is outside
+        // the audited forms.
+        let gate_before = *gate;
+        if !matches!(name.as_str(), "env" | "time" | "timeout") {
+            *gate = Some(UNAUDITED_WRAPPER);
+        }
         let next = match name.as_str() {
             "call" if cmd => Ok(i + 1),
             "if" | "for" if cmd => return (Unclassified, "cmd if or for"),
             "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "fi" | "done"
             | "esac" | "try" | "finally" | "coproc" | "builtin" => Ok(i + 1),
-            "for" | "select" | "case" | "function" | "in" => return (ReadOnly, "shell keyword"),
+            "for" | "select" | "case" | "function" | "in" => {
+                return (Unclassified, "shell keyword")
+            }
             "sudo" => match skip(&SUDO, "unknown sudo option") {
                 Ok(n) if n >= argv.len() => return (Unclassified, "sudo without a command"),
                 other => other,
             },
             "doas" => skip(&DOAS, "unknown doas option"),
-            "env" => match env_wrapper(rest, floor) {
+            "env" => match env_wrapper(rest, floor, gate) {
                 EnvResult::Next(k) => Ok(i + 1 + k),
                 EnvResult::Done(rule) => return rule,
             },
@@ -444,10 +468,18 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
                 }
                 Ok(i + 1 + k.min(rest.len()))
             }
-            "time" => skip(&TIME, "unknown time option"),
+            // Round 9 (audit): `time` without options only.
+            "time" => match skip(&TIME, "unknown time option") {
+                Ok(n) if n > i + 1 => {
+                    *gate = Some(UNAUDITED_WRAPPER);
+                    Ok(n)
+                }
+                other => other,
+            },
+            // Round 9 (audit): `command -v` searches `PATH` directories (outside the workspace).
             "command" => {
                 if rest.first().is_some_and(|a| a == "-v" || a == "-V") {
-                    return (ReadOnly, "command lookup");
+                    return (Unclassified, "command lookup reads PATH directories");
                 }
                 skip(&COMMAND, "unknown command option")
             }
@@ -485,7 +517,11 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
             n if OPAQUE_WRAPPERS.contains(&n) => {
                 return (Unclassified, "wrapper whose command is not recovered")
             }
-            _ => break,
+            _ => {
+                // The program itself, not a wrapper: the gate set above does not apply.
+                *gate = gate_before;
+                break;
+            }
         };
         match next {
             Ok(n) => i = n,
@@ -507,8 +543,9 @@ enum EnvResult {
 }
 
 /// `env [options] [NAME=VALUE]... command`. Round 5: `-S` (env's own string splitting) and
-/// `-C` / `--chdir` (another working directory) are `unclassified`.
-fn env_wrapper(rest: &[String], floor: &mut Rule) -> EnvResult {
+/// `-C` / `--chdir` (another working directory) are `unclassified`. Round 9 (audit): any
+/// option (`-i` and `-u` change where the program is looked up) is outside the audited form.
+fn env_wrapper(rest: &[String], floor: &mut Rule, gate: &mut Option<&'static str>) -> EnvResult {
     let mut k = 0;
     while let Some(a) = rest.get(k) {
         if a.starts_with("-S") || a.starts_with("--split-string") {
@@ -518,10 +555,12 @@ fn env_wrapper(rest: &[String], floor: &mut Rule) -> EnvResult {
             return EnvResult::Done((Unclassified, "env changes the working directory"));
         }
         if a == "--" {
+            *gate = Some(UNAUDITED_WRAPPER);
             k += 1;
             break;
         }
         if a.starts_with('-') {
+            *gate = Some(UNAUDITED_WRAPPER);
             match opt_width(a, &ENV) {
                 Some(w) => k += w,
                 None => return EnvResult::Done((Unclassified, "unknown env option")),
@@ -668,9 +707,6 @@ const FIND_ACTIONS: &[&str] = &[
 /// [`READ_TABLE`] and [`COMMAND_TABLE`] (git, shells and `powershell` check their own);
 /// `workspace_edit` never comes from a shell command. Classes from `config_write` up are kept.
 fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    if let Some(why) = follows_links(name, &argv[1..]) {
-        return (Unclassified, why);
-    }
     let rule = program_rule_inner(name, argv, ctx, out);
     let passes = matches!(
         name,
@@ -691,21 +727,6 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
     }
 }
 
-/// Round 8 (N8): a recursive read that follows symbolic links (`grep -R`,
-/// `--dereference-recursive`, `rg --follow` / `-L`, `find -L` / `-follow`) can leave the
-/// workspace through a link that P4-1 never sees.
-fn follows_links(name: &str, args: &[String]) -> Option<&'static str> {
-    let short = |a: &str, c: char| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(c);
-    let hit = match name {
-        // GNU getopt accepts any unique prefix: `--der` is the shortest.
-        "grep" | "egrep" | "fgrep" => args.iter().any(|a| short(a, 'R') || a.starts_with("--der")),
-        "rg" => args.iter().any(|a| short(a, 'L') || a == "--follow"),
-        "find" => args.iter().any(|a| a == "-L" || a == "-follow"),
-        _ => false,
-    };
-    hit.then_some("recursive read follows symbolic links")
-}
-
 fn program_rule_inner(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let args = &argv[1..];
     if ctx.dialect == Dialect::PowerShell && argv.iter().any(|a| names_command_drive(a)) {
@@ -721,7 +742,7 @@ fn program_rule_inner(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out)
         "set" if cmd && !args.is_empty() => (Unclassified, "cmd set changes the environment"),
         "set" if cmd => (ReadOnly, "cmd set lists variables"),
         "true" | "false" if !cmd && args.is_empty() => (ReadOnly, "no-op"),
-        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => shell_rule(args, ctx, out),
+        "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => shell_rule(name, args, ctx, out),
         // Round 5 (8): the cmd dialect is not supported (`cmd /c`, `/k`, a string read by cmd).
         "cmd" | "forfiles" | "start" => (Unclassified, "cmd is not supported"),
         "powershell" | "pwsh" => powershell_rule(args, ctx, out),
@@ -766,14 +787,22 @@ fn program_rule_inner(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out)
 
 // ---- shells ---------------------------------------------------------------------------------
 
+/// Round 9 (audit): shells whose `-c` form is audited. zsh (`.zshenv`), fish (`config.fish`)
+/// and ksh read startup files even for `-c`.
+const AUDITED_SHELLS: &[&str] = &["bash", "sh", "dash"];
+/// Round 9 (audit): short options of an audited shell (`-c` plus `-e`, `-u`, `-x`, combined).
+const SHELL_SHORT: &str = "ceux";
+/// Round 9 (audit): long options of an audited shell.
+const SHELL_LONG: &[&str] = &["--norc", "--noprofile", "--posix"];
+
 /// `bash|sh|zsh|dash|ksh|fish [options] -c <string>`: the string is classified. A script file,
 /// standard input, or startup files (`-i`, `-l`, `--login`, `--rcfile`) run code that is not
-/// visible (`unclassified`, round 4).
-fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
-    const LONG_FLAGS: &[&str] = &[
-        "--norc",
-        "--noprofile",
-        "--posix",
+/// visible (`unclassified`, round 4). Round 9 (audit): outside [`AUDITED_SHELLS`],
+/// [`SHELL_SHORT`] and [`SHELL_LONG`] the string keeps a class from `config_write` up, and a
+/// lower one becomes `unclassified`.
+fn shell_rule(name: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    // Known options that are not audited (`--debugger` runs the debugger profile).
+    const OTHER_LONG: &[&str] = &[
         "--restricted",
         "--verbose",
         "--noediting",
@@ -782,39 +811,52 @@ fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
         "--no-config",
         "--private",
     ];
+    let mut audited = AUDITED_SHELLS.contains(&name);
     let mut k = 0;
     let mut cmd_mode = false;
     let mut stdin = false;
+    let mut text: Option<&str> = None;
     while let Some(a) = args.get(k) {
         if a == "--" || a == "-" {
             k += 1;
             break;
         }
-        if let Some(text) = a.strip_prefix("--command=") {
-            return unwrap_text(text, ctx, &[Dialect::Posix], out, "shell -c");
+        if let Some(t) = a.strip_prefix("--command=") {
+            audited = false;
+            text = Some(t);
+            break;
         }
         if a == "--command" {
+            audited = false;
             cmd_mode = true;
             k += 1;
             break;
         }
         if a.starts_with("--") {
-            if LONG_FLAGS.contains(&a.as_str()) {
-                k += 1;
-            } else {
+            if OTHER_LONG.contains(&a.as_str()) {
+                audited = false;
+            } else if !SHELL_LONG.contains(&a.as_str()) {
                 return (Unclassified, "unknown shell option or startup file");
             }
+            k += 1;
             continue;
         }
         if (a.starts_with('-') || a.starts_with('+')) && a.len() > 1 {
+            if a.starts_with('+') {
+                audited = false;
+            }
             let mut extra = 0;
             for ch in a[1..].chars() {
                 match ch {
                     'c' => cmd_mode = true,
                     's' => stdin = true,
                     'i' | 'l' => return (Unclassified, "shell reads startup files"),
-                    'o' | 'O' => extra += 1,
-                    c if c.is_ascii_alphabetic() => {}
+                    'o' | 'O' => {
+                        audited = false;
+                        extra += 1;
+                    }
+                    c if SHELL_SHORT.contains(c) => {}
+                    c if c.is_ascii_alphabetic() => audited = false,
                     _ => return (Unclassified, "unknown shell option"),
                 }
             }
@@ -823,10 +865,21 @@ fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
         }
         break;
     }
-    if cmd_mode {
-        return match args.get(k) {
-            Some(text) => unwrap_text(text, ctx, &[Dialect::Posix], out, "shell -c"),
-            None => (Unclassified, "shell -c without a command"),
+    if text.is_none() && cmd_mode {
+        text = args.get(k).map(String::as_str);
+        if text.is_none() {
+            return (Unclassified, "shell -c without a command");
+        }
+    }
+    if let Some(text) = text {
+        let rule = unwrap_text(text, ctx, &[Dialect::Posix], out, "shell -c");
+        return if !audited && rule.0 < ConfigWrite {
+            (
+                Unclassified,
+                "shell or shell option outside the audited forms",
+            )
+        } else {
+            rule
         };
     }
     if stdin || k >= args.len() || is_descriptor_path(&args[k]) {
@@ -875,6 +928,20 @@ fn decode_encoded_command(b64: &str) -> Option<String> {
     Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
 }
 
+/// Round 9 (audit): switches of `powershell` / `pwsh` that do not change what runs.
+const PS_EXE_SWITCHES: &[&str] = &[
+    "noprofile",
+    "nop",
+    "nologo",
+    "nol",
+    "noninteractive",
+    "noni",
+];
+/// Round 9 (audit): `-Command` and its alias (the rest of the arguments is the command).
+const PS_EXE_COMMAND: &[&str] = &["command", "c"];
+/// Round 9 (audit): `-EncodedCommand` and its aliases (one base64 value).
+const PS_EXE_ENCODED: &[&str] = &["encodedcommand", "e", "enc"];
+
 /// `powershell|pwsh [options] -Command <text>` or `-EncodedCommand <base64 UTF-16LE>`, the only
 /// forms read (round 5, item 6). A parameter is taken only by its full name or an alias that
 /// both pwsh 7 and Windows PowerShell 5.1 read the same way:
@@ -882,10 +949,12 @@ fn decode_encoded_command(b64: &str) -> Option<String> {
 /// * `-Command` / `-c`: the rest of the arguments is the command, classified as PowerShell;
 ///   `-` (standard input) is `unclassified`.
 /// * `-EncodedCommand` / `-e` / `-enc`: decoded (UTF-16LE) and classified.
-/// * `-NoProfile` / `-nop`, `-NoLogo` / `-nol`, `-NonInteractive` / `-noni`, `-Sta`, `-Mta`:
-///   switches that do not change what runs.
-/// * `-ExecutionPolicy` / `-ex` with one value: the script signing policy (no script file is
-///   run in the forms read here).
+/// * `-NoProfile` / `-nop`, `-NoLogo` / `-nol`, `-NonInteractive` / `-noni`: switches that do
+///   not change what runs.
+///
+/// Round 9 (audit): without `-NoProfile` the profile scripts (outside the workspace) run, and
+/// `-Sta`, `-Mta` and `-ExecutionPolicy` are not audited: the command keeps a class from
+/// `config_write` up, and a lower one becomes `unclassified`.
 ///
 /// Every other parameter of the two executables is `unclassified`: `-File` / `-f` and
 /// `-CommandWithArgs` / `-cwa` (run a file or take arguments), `-WorkingDirectory` / `-wd`
@@ -900,6 +969,18 @@ fn decode_encoded_command(b64: &str) -> Option<String> {
 /// `unclassified` too: pwsh 7 runs it as a file, Windows PowerShell 5.1 as a command.
 fn powershell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let mut k = 0;
+    let mut no_profile = false;
+    let mut other = false;
+    let gate = |rule: Rule, no_profile: bool, other: bool| -> Rule {
+        if (!no_profile || other) && rule.0 < ConfigWrite {
+            (
+                Unclassified,
+                "powershell without -NoProfile or with a parameter outside the audited forms",
+            )
+        } else {
+            rule
+        }
+    };
     while let Some(a) = args.get(k) {
         let Some(body) = a.strip_prefix('-') else {
             return (
@@ -911,41 +992,50 @@ fn powershell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
         if body.contains(':') {
             return (Unclassified, "powershell parameter with an attached value");
         }
-        match body.to_ascii_lowercase().as_str() {
-            "command" | "c" => {
-                return match text_after(None, &args[k + 1..]) {
-                    Some(text) if text.trim() == "-" => (
-                        Unclassified,
-                        "powershell reads commands from standard input",
-                    ),
-                    Some(text) => unwrap_text(
-                        &text,
-                        ctx,
-                        &[Dialect::PowerShell],
-                        out,
-                        "powershell -Command",
-                    ),
-                    None => (Unclassified, "powershell -Command without a command"),
-                };
-            }
-            "encodedcommand" | "e" | "enc" => {
-                // Exactly one value and nothing after it.
-                let value = args
-                    .get(k + 1)
-                    .filter(|_| args.len() == k + 2)
-                    .map(String::as_str);
-                return match value.and_then(decode_encoded_command) {
-                    Some(text) => unwrap_text(
-                        &text,
-                        ctx,
-                        &[Dialect::PowerShell],
-                        out,
-                        "powershell -EncodedCommand",
-                    ),
-                    None => (Unclassified, "powershell -EncodedCommand not decodable"),
-                };
-            }
-            "noprofile" | "nop" | "nologo" | "nol" | "noninteractive" | "noni" | "sta" | "mta" => {
+        let lower = body.to_ascii_lowercase();
+        if PS_EXE_COMMAND.contains(&lower.as_str()) {
+            let rule = match text_after(None, &args[k + 1..]) {
+                Some(text) if text.trim() == "-" => (
+                    Unclassified,
+                    "powershell reads commands from standard input",
+                ),
+                Some(text) => unwrap_text(
+                    &text,
+                    ctx,
+                    &[Dialect::PowerShell],
+                    out,
+                    "powershell -Command",
+                ),
+                None => (Unclassified, "powershell -Command without a command"),
+            };
+            return gate(rule, no_profile, other);
+        }
+        if PS_EXE_ENCODED.contains(&lower.as_str()) {
+            // Exactly one value and nothing after it.
+            let value = args
+                .get(k + 1)
+                .filter(|_| args.len() == k + 2)
+                .map(String::as_str);
+            let rule = match value.and_then(decode_encoded_command) {
+                Some(text) => unwrap_text(
+                    &text,
+                    ctx,
+                    &[Dialect::PowerShell],
+                    out,
+                    "powershell -EncodedCommand",
+                ),
+                None => (Unclassified, "powershell -EncodedCommand not decodable"),
+            };
+            return gate(rule, no_profile, other);
+        }
+        if PS_EXE_SWITCHES.contains(&lower.as_str()) {
+            no_profile |= matches!(lower.as_str(), "noprofile" | "nop");
+            k += 1;
+            continue;
+        }
+        match lower.as_str() {
+            "sta" | "mta" => {
+                other = true;
                 k += 1
             }
             "executionpolicy" | "ex" => {
@@ -955,6 +1045,7 @@ fn powershell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
                 {
                     return (Unclassified, "powershell -ExecutionPolicy value");
                 }
+                other = true;
                 k += 2
             }
             _ => return (Unclassified, "powershell parameter not in the known list"),
@@ -1198,6 +1289,21 @@ const PS_COMMON_VAL: &str = "erroraction warningaction informationaction progres
 /// by exact name or unique prefix. `--` ends parameters. An argument with a comma (an array)
 /// is not modelled. `None` when a parameter is not known.
 fn parse_ps<'a>(args: &'a [String], switches: &str, values: &str) -> Option<Parsed<'a>> {
+    parse_ps_with(args, switches, values, true)
+}
+
+/// Round 9 (audit): [`parse_ps`] by exact name or listed alias only (no unique prefix), for
+/// the audited `read_only` cmdlets.
+fn parse_ps_exact<'a>(args: &'a [String], switches: &str, values: &str) -> Option<Parsed<'a>> {
+    parse_ps_with(args, switches, values, false)
+}
+
+fn parse_ps_with<'a>(
+    args: &'a [String],
+    switches: &str,
+    values: &str,
+    prefixes_allowed: bool,
+) -> Option<Parsed<'a>> {
     let mut p = Parsed {
         opts: Vec::new(),
         pos: Vec::new(),
@@ -1242,7 +1348,7 @@ fn parse_ps<'a>(args: &'a [String], switches: &str, values: &str) -> Option<Pars
         }
         let (full, takes) = match exact {
             Some(e) => e,
-            None if prefixes == 1 => prefix?,
+            None if prefixes == 1 && prefixes_allowed => prefix?,
             None => return None,
         };
         let value = match (takes, attached) {
@@ -1308,12 +1414,38 @@ const GIT_SHORTLOG: Spec = Spec {
     numeric: true,
     ..SPEC
 };
+/// Round 9 (audit): exact names (no abbreviations); `-v` / `--verbose` (prints a diff, which
+/// runs the diff machinery) are not listed.
 const GIT_STATUS: Spec = Spec {
-    short: "sbvz",
+    short: "sbz",
     short_opt: "u",
-    long: "short branch show-stash long verbose null ahead-behind no-ahead-behind renames \
-           no-renames no-column",
+    long: "short branch show-stash long null ahead-behind no-ahead-behind renames no-renames \
+           no-column",
     long_opt: "porcelain untracked-files ignore-submodules ignored column find-renames",
+    abbrev: false,
+    ..SPEC
+};
+/// Round 9 (audit): the options of `git log`, `git show` and `git diff` (the `read_only` git
+/// subcommands), exact names only. Not listed: `--ext-diff`, `--textconv`, `--show-signature`
+/// and `--submodule` (run programs or git in another repository), `--stdin` (reads a list),
+/// `-O` / `--orderfile` and `--output` (files), `--mailmap` / `--use-mailmap` (a file named by
+/// configuration), `-L` (reads a file's history ranges), `--no-index` (paths outside the
+/// repository).
+const GIT_READ: Spec = Spec {
+    short: "pusRwb",
+    short_val: "nSG",
+    short_opt: "UM",
+    long: "oneline graph all abbrev-commit no-abbrev-commit name-only name-status numstat \
+           shortstat summary compact-summary patch no-patch raw reverse first-parent merges \
+           no-merges follow date-order topo-order left-right boundary parents children \
+           relative-date cached staged quiet exit-code check text ignore-all-space \
+           ignore-space-change ignore-blank-lines minimal patience histogram no-color \
+           no-ext-diff no-textconv no-renames full-index",
+    long_val: "format date since after until before author committer grep max-count skip \
+               diff-filter",
+    long_opt: "pretty stat decorate color word-diff unified abbrev relative find-renames",
+    numeric: true,
+    abbrev: false,
     ..SPEC
 };
 const GIT_BLAME: Spec = Spec {
@@ -1648,6 +1780,32 @@ const GIT_UNKNOWN: Rule = (Unclassified, "git option or argument not in the know
 /// `--config-env`, `--exec-path`, `--super-prefix`) are `unclassified`; git then reads that
 /// repository's configuration, which may run programs.
 fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let mut audited = true;
+    let rule = git_rule_inner(args, ctx, out, &mut audited);
+    if !audited && rule.0 < ConfigWrite {
+        (Unclassified, "git global option outside the audited list")
+    } else {
+        rule
+    }
+}
+
+/// Round 9 (audit): git global options that change nothing outside the repository
+/// (`-p` / `--paginate` run the pager, `--list-cmds` reads `PATH` directories and
+/// `--namespace` is not audited).
+const GIT_GLOBAL: &[&str] = &[
+    "--no-pager",
+    "-P",
+    "--no-optional-locks",
+    "--no-advice",
+    "--literal-pathspecs",
+    "--glob-pathspecs",
+    "--noglob-pathspecs",
+    "--icase-pathspecs",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+];
+
+fn git_rule_inner(args: &[String], ctx: &mut Ctx, out: &mut Out, audited: &mut bool) -> Rule {
     let mut k = 0;
     while let Some(a) = args.get(k) {
         match a.as_str() {
@@ -1668,23 +1826,22 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                     "git --exec-path changes the programs git runs",
                 )
             }
-            "--namespace" => k += 2,
-            "--no-pager"
-            | "-p"
-            | "-P"
-            | "--paginate"
-            | "--no-replace-objects"
-            | "--literal-pathspecs"
-            | "--glob-pathspecs"
-            | "--noglob-pathspecs"
-            | "--icase-pathspecs"
-            | "--no-optional-locks"
-            | "--no-advice"
-            | "--no-lazy-fetch" => k += 1,
+            "--namespace" => {
+                *audited = false;
+                k += 2
+            }
+            s if GIT_GLOBAL.contains(&s) => k += 1,
+            "-p" | "--paginate" => {
+                *audited = false;
+                k += 1
+            }
             "--version" | "--help" | "-h" | "-v" => {
                 return (Unclassified, "git help is not in the exact table")
             }
-            s if s.starts_with("--namespace=") || s.starts_with("--list-cmds=") => k += 1,
+            s if s.starts_with("--namespace=") || s.starts_with("--list-cmds=") => {
+                *audited = false;
+                k += 1
+            }
             s if s.starts_with('-') => return (Unclassified, "unknown git option"),
             _ => break,
         }
@@ -1772,7 +1929,8 @@ fn git_known(rest: &[String], spec: &Spec, rule: Rule) -> Rule {
 fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let read = (ReadOnly, "git read");
     let Some(p) = (match sub {
-        "log" | "show" | "diff" | "rev-list" | "whatchanged" => parse_spec(rest, &GIT_LOG),
+        "log" | "show" | "diff" => parse_spec(rest, &GIT_READ),
+        "rev-list" | "whatchanged" => parse_spec(rest, &GIT_LOG),
         "status" => parse_spec(rest, &GIT_STATUS),
         "push" => parse_spec(rest, &GIT_PUSH),
         "branch" => parse_spec(rest, &GIT_BRANCH),
@@ -2068,28 +2226,22 @@ fn git_stash(rest: &[String]) -> Rule {
     }
 }
 
-/// Round 8 (N4): a `--format` / `--pretty` value without signature placeholders (`%G`, which
-/// run gpg) that is a format string or a built-in name (any other name is read from
-/// configuration).
+/// Round 9 (B4): the `--format` / `--pretty` values allowed: built-in names only. A format
+/// string (`%`, `format:`, `tformat:`) may hold signature placeholders (`%G`, `%+G`, `%-G`,
+/// which run gpg); any other name is read from configuration. `email` and `mboxrd` (patch
+/// mail formats) are left out.
+const GIT_PRETTY_NAMES: &[&str] = &[
+    "oneline",
+    "short",
+    "medium",
+    "full",
+    "fuller",
+    "reference",
+    "raw",
+];
+
 fn git_pretty_ok(v: &str) -> bool {
-    if v.contains("%G") {
-        return false;
-    }
-    v.contains('%')
-        || v.starts_with("format:")
-        || v.starts_with("tformat:")
-        || matches!(
-            v,
-            "oneline"
-                | "short"
-                | "medium"
-                | "full"
-                | "fuller"
-                | "reference"
-                | "email"
-                | "raw"
-                | "mboxrd"
-        )
+    GIT_PRETTY_NAMES.contains(&v)
 }
 
 /// Round 8 (N10): a plain remote name (not a URL, a path or `user@host:path`).
@@ -2562,6 +2714,8 @@ fn gh_coarse(group: &str, cmd: Option<&str>, after: &[String]) -> Rule {
     let rule = match (group, cmd) {
         ("extension" | "ext", Some("exec")) => return (Unclassified, "gh extension exec"),
         ("pr" | "issue", Some(_)) => (PrWrite, "gh pr or issue write"),
+        // Round 9: `gh auth token` prints the token (stricter than a configuration write).
+        ("auth", Some("token")) => return (Unclassified, "gh auth token prints the token"),
         ("auth", Some(_)) => (ConfigWrite, "gh auth"),
         ("config" | "alias" | "extension" | "ext", Some("get" | "list" | "search" | "browse")) => {
             read
@@ -3473,10 +3627,13 @@ fn ps_write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> R
 ///
 /// Every other script, option (`-i` included: `s///w`, the `e` command and flag, labels and
 /// bracket expressions cannot be read safely) or argument form is `unclassified`.
+/// Round 9 (audit): the only `sed` option (`-n`, print only what the script prints).
+const SED_FLAGS: &[&str] = &["-n"];
+
 fn sed_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let unknown = (Unclassified, "sed script is not one of the listed shapes");
-    let (quiet, rest) = match args.first().map(String::as_str) {
-        Some("-n") => (true, &args[1..]),
+    let (quiet, rest) = match args.first() {
+        Some(a) if SED_FLAGS.contains(&a.as_str()) => (true, &args[1..]),
         _ => (false, args),
     };
     let Some((script, files)) = rest.split_first() else {
@@ -3538,12 +3695,13 @@ const READERS: &[&str] = &[
     "write-output",
 ];
 
+/// Round 9 (B3): `-L`, `-H`, `--dereference`, `--dereference-command-line` and
+/// `--dereference-command-line-symlink-to-dir` follow links: not listed.
 const LS: Spec = Spec {
-    short: "aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ1",
+    short: "aAbBcCdDfFgGhiklmnNopqQrRsStuUvxXZ1",
     short_val: "ITw",
     long: "all almost-all author escape ignore-backups directory dired file-type full-time \
-           group-directories-first no-group human-readable si dereference-command-line \
-           dereference-command-line-symlink-to-dir dereference inode kibibytes literal \
+           group-directories-first no-group human-readable si inode kibibytes literal \
            numeric-uid-gid hide-control-chars show-control-chars quote-name recursive reverse \
            size context zero help version",
     long_val: "block-size format hide ignore indicator-style quoting-style sort time \
@@ -3568,20 +3726,22 @@ const HEAD: Spec = Spec {
     abbrev: false,
     ..SPEC
 };
+/// Round 9 (audit): `-f`, `-F`, `--follow`, `--retry` and their companions (`-s`, `--pid`,
+/// `--sleep-interval`, `--max-unchanged-stats`) reopen a path by name and never end: not
+/// listed.
 const TAIL: Spec = Spec {
-    short: "fFqvz",
-    short_val: "ncs",
-    long: "retry quiet silent verbose zero-terminated help version",
-    long_val: "bytes lines pid sleep-interval max-unchanged-stats",
-    long_opt: "follow",
+    short: "qvz",
+    short_val: "nc",
+    long: "quiet silent verbose zero-terminated help version",
+    long_val: "bytes lines",
     numeric: true,
     abbrev: false,
     ..SPEC
 };
+/// Round 9 (B2): `--files0-from` reads a list of paths: not listed.
 const WC: Spec = Spec {
     short: "cmlLw",
     long: "bytes chars lines words max-line-length help version",
-    long_val: "files0-from",
     long_opt: "total",
     abbrev: false,
     ..SPEC
@@ -3604,7 +3764,9 @@ const UNIQ: Spec = Spec {
     abbrev: false,
     ..SPEC
 };
-/// `sort`: `-o` and `-T` write; `--compress-program` (runs a program) is not listed.
+/// `sort`: `-o` and `-T` write; `--compress-program` (runs a program) is not listed. Round 9
+/// (B2): `--files0-from` (a list of paths) is not listed either. (`sort` is not in
+/// [`READ_TABLE`]: never `read_only`.)
 const SORT: Spec = Spec {
     short: "bdfgiMhnRrVcCmsuz",
     short_val: "kotST",
@@ -3612,7 +3774,7 @@ const SORT: Spec = Spec {
            ignore-nonprinting month-sort human-numeric-sort numeric-sort random-sort reverse \
            version-sort merge stable unique zero-terminated debug help version",
     long_val: "sort key output field-separator buffer-size temporary-directory parallel \
-               batch-size files0-from random-source",
+               batch-size random-source",
     long_opt: "check",
     abbrev: false,
     ..SPEC
@@ -3635,32 +3797,35 @@ const DIFF: Spec = Spec {
     abbrev: false,
     ..SPEC
 };
+/// Round 9 (B3): `-R` / `--dereference-recursive` follow links and `-D` / `--devices` read
+/// devices: not listed. `-r` follows only links named on the command line (checked by P4-1).
+/// `-f` / `--file` and `--exclude-from` read a file (P4-1).
 const GREP: Spec = Spec {
-    short: "EFGPiywxzsvVcLlHhnobqrRaIUTZ",
-    short_val: "efmABCdD",
+    short: "EFGPiywxzsvVcLlHhnobqraIUTZ",
+    short_val: "efmABCd",
     long: "extended-regexp fixed-strings basic-regexp perl-regexp ignore-case no-ignore-case \
            word-regexp line-regexp null-data no-messages invert-match version help count \
            files-with-matches files-without-match only-matching quiet silent byte-offset \
            with-filename no-filename line-number initial-tab null text recursive \
-           dereference-recursive line-buffered binary",
+           line-buffered binary",
     long_val: "regexp file max-count label context after-context before-context binary-files \
-               devices directories include exclude exclude-from exclude-dir",
+               directories include exclude exclude-from exclude-dir",
     long_opt: "color colour",
     numeric: true,
     abbrev: false,
     ..SPEC
 };
 /// ripgrep: `--pre`, `--pre-glob`, `-z` / `--search-zip` and `--hostname-bin` run programs and
-/// are not listed.
+/// are not listed. Round 9 (B3): `-L` / `--follow` follow links: not listed. `-f` / `--file`
+/// and `--ignore-file` read a file (P4-1).
 const RG: Spec = Spec {
-    short: "iSsFwxvclLnNHIoqUuaP.0hVbp",
+    short: "iSsFwxvclnNHIoqUuaP.0hVbp",
     short_val: "eEfgtTmABCjMr",
     long: "ignore-case smart-case case-sensitive fixed-strings word-regexp line-regexp \
            invert-match count count-matches files files-with-matches files-without-match \
            line-number no-line-number with-filename no-filename only-matching quiet multiline \
            multiline-dotall hidden no-hidden no-ignore no-ignore-vcs no-ignore-dot \
-           no-ignore-parent no-ignore-global no-ignore-files no-ignore-exclude follow \
-           no-follow pcre2 json vimgrep heading no-heading column no-column trim stats \
+           no-ignore-parent no-ignore-global no-ignore-files no-ignore-exclude no-follow pcre2 json vimgrep heading no-heading column no-column trim stats \
            sort-files no-messages null null-data text unrestricted byte-offset pretty crlf \
            passthru max-columns-preview type-list no-config help version",
     long_val: "regexp file glob iglob type type-not max-count after-context before-context \
@@ -3733,7 +3898,7 @@ fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
         }
         "echo" => read,
         "pwd" => {
-            if args.iter().all(|a| a == "-L" || a == "-P") {
+            if args.iter().all(|a| PWD_FLAGS.contains(&a.as_str())) {
                 read
             } else {
                 unknown
@@ -3747,7 +3912,7 @@ fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
         "cat" => gnu_read(&CAT, args, 0, &[], ctx, out),
         "head" => gnu_read(&HEAD, args, 0, &[], ctx, out),
         "tail" => gnu_read(&TAIL, args, 0, &[], ctx, out),
-        "wc" => gnu_read(&WC, args, 0, &["files0-from"], ctx, out),
+        "wc" => gnu_read(&WC, args, 0, &[], ctx, out),
         "cut" => gnu_read(&CUT, args, 0, &[], ctx, out),
         "diff" => gnu_read(
             &DIFF,
@@ -3779,12 +3944,7 @@ fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
             let Some(p) = parse_spec(args, &SORT) else {
                 return unknown;
             };
-            for f in p
-                .pos
-                .iter()
-                .copied()
-                .chain(p.values(&["files0-from", "random-source"]))
-            {
+            for f in p.pos.iter().copied().chain(p.values(&["random-source"])) {
                 out.path(ctx, f, PathIntent::Read);
             }
             let writes = p.values(&["o", "output", "T", "temporary-directory"]);
@@ -3859,28 +4019,35 @@ fn cmd_dir_switch(a: &str) -> bool {
     })
 }
 
+/// Round 9 (audit): `Get-ChildItem` parameters (exact names). `-Recurse` and `-Depth` are not
+/// listed: Windows PowerShell 5.1 has no `-FollowSymlink` switch, and which version runs is not
+/// known here (`-FollowSymlink` itself follows links).
+const GCI_SWITCHES: &str = "force name directory file hidden readonly system ad af ah as";
+const GCI_VALUES: &str = "path literalpath pspath lp filter include exclude attributes";
+/// Round 9 (audit): `Get-Content` parameters (exact names). `-Wait` never ends; `-Stream` and
+/// `-Credential` are not audited.
+const GC_SWITCHES: &str = "raw asbytestream force";
+const GC_VALUES: &str = "path literalpath pspath lp totalcount head first tail last \
+                                    readcount delimiter encoding filter include exclude";
+/// Round 9 (audit): `Select-String` parameters (exact names).
+const SLS_SWITCHES: &str =
+    "simplematch casesensitive quiet list notmatch allmatches raw noemphasis";
+const SLS_VALUES: &str = "pattern path literalpath pspath lp include exclude context \
+                                     encoding culture inputobject";
+/// Round 9 (audit): `Write-Output` (`echo`) and `Get-Location` (`pwd`) parameters.
+const WRITE_OUTPUT_SWITCHES: &str = "noenumerate";
+const WRITE_OUTPUT_VALUES: &str = "inputobject";
+const GET_LOCATION_SWITCHES: &str = "stack";
+const GET_LOCATION_VALUES: &str = "psprovider psdrive stackname";
+
 /// Read-only cmdlets: parameters from a positive list, path parameters (named or positional)
-/// are read paths.
+/// are read paths. Round 9 (audit): exact parameter names only for the `read_only` cmdlets.
 fn ps_read(cmdlet: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let unknown = (Unclassified, "cmdlet parameter not in the known list");
     let (switches, values, roles): (&str, &str, &[&'static str]) = match cmdlet {
-        "get-childitem" => (
-            "recurse force name directory file hidden readonly system followsymlink ad af ah as",
-            "path literalpath pspath lp filter include exclude depth attributes",
-            &["path", "filter"],
-        ),
-        "get-content" => (
-            "raw asbytestream wait force",
-            "path literalpath pspath lp totalcount head first tail last readcount delimiter \
-             encoding filter include exclude stream credential",
-            &["path"],
-        ),
-        "select-string" => (
-            "simplematch casesensitive quiet list notmatch allmatches raw noemphasis",
-            "pattern path literalpath pspath lp include exclude context encoding culture \
-             inputobject",
-            &["pattern", "path"],
-        ),
+        "get-childitem" => (GCI_SWITCHES, GCI_VALUES, &["path", "filter"]),
+        "get-content" => (GC_SWITCHES, GC_VALUES, &["path"]),
+        "select-string" => (SLS_SWITCHES, SLS_VALUES, &["pattern", "path"]),
         "test-path" => (
             "isvalid",
             "path literalpath pspath lp filter include exclude pathtype olderthan newerthan \
@@ -3892,10 +4059,11 @@ fn ps_read(cmdlet: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
             "path literalpath pspath lp filter include exclude stream credential",
             &["path"],
         ),
-        "get-location" => ("stack", "psprovider psdrive stackname", &[]),
-        _ => ("noenumerate", "inputobject", &["*"]),
+        "get-location" => (GET_LOCATION_SWITCHES, GET_LOCATION_VALUES, &[]),
+        "write-output" => (WRITE_OUTPUT_SWITCHES, WRITE_OUTPUT_VALUES, &["*"]),
+        _ => return unknown,
     };
-    let Some(p) = parse_ps(args, switches, values) else {
+    let Some(p) = parse_ps_exact(args, switches, values) else {
         return unknown;
     };
     let Some(bound) = bind_ps(&p, roles) else {
@@ -4026,6 +4194,15 @@ fn jq_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     (ReadOnly, "jq")
 }
 
+/// Round 9 (audit): `cd` / `pushd` options (POSIX; `-e` and `-@` are not audited), cmd `cd`
+/// switches and `Set-Location` parameters (exact names; `-StackName` is not listed).
+const CD_POSIX_FLAGS: &[&str] = &["-L", "-P"];
+const CD_CMD_SWITCHES: &[&str] = &["/d"];
+const SET_LOCATION_SWITCHES: &str = "passthru";
+const SET_LOCATION_VALUES: &str = "path literalpath pspath lp";
+/// Round 9 (audit): `pwd` options.
+const PWD_FLAGS: &[&str] = &["-L", "-P"];
+
 /// `cd` / `chdir` / `pushd` / `Set-Location` (APR-4: later relative paths start there). An
 /// unknown target (`cd`, `cd -`, `popd`, `~`, `pushd +1`, another provider) is `unclassified`.
 fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
@@ -4035,12 +4212,9 @@ fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     }
     let target: Option<&str> =
         if ctx.dialect == Dialect::PowerShell || matches!(name, "set-location" | "sl") {
-            let Some(p) = parse_ps(args, "passthru", "path literalpath pspath lp stackname") else {
+            let Some(p) = parse_ps_exact(args, SET_LOCATION_SWITCHES, SET_LOCATION_VALUES) else {
                 return unknown;
             };
-            if p.has(&["stackname"]) {
-                return unknown;
-            }
             let Some(bound) = bind_ps(&p, &["path"]) else {
                 return unknown;
             };
@@ -4052,7 +4226,7 @@ fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         } else if ctx.dialect == Dialect::Cmd {
             let pos: Vec<&str> = args
                 .iter()
-                .filter(|a| !a.eq_ignore_ascii_case("/d"))
+                .filter(|a| !CD_CMD_SWITCHES.iter().any(|s| a.eq_ignore_ascii_case(s)))
                 .map(String::as_str)
                 .collect();
             if pos.len() != 1 || pos[0].starts_with('/') {
@@ -4063,7 +4237,7 @@ fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             let mut pos: Vec<&str> = Vec::new();
             for a in args {
                 match a.as_str() {
-                    "-L" | "-P" | "-e" | "-@" => {}
+                    s if CD_POSIX_FLAGS.contains(&s) => {}
                     s if s.starts_with('-') || s.starts_with('+') => return unknown,
                     s => pos.push(s),
                 }
@@ -4088,19 +4262,16 @@ fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     }
 }
 
-/// GNU find primaries without an argument.
+/// GNU find primaries without an argument. Round 9 (B3): `-follow` follows links, and
+/// `-readable`, `-writable` and `-executable` test a link's target: not listed.
 const FIND_NULLARY: &[&str] = &[
     "-empty",
-    "-executable",
     "-false",
     "-nogroup",
     "-nouser",
-    "-readable",
     "-true",
-    "-writable",
     "-depth",
     "-d",
-    "-follow",
     "-ignore_readdir_race",
     "-mount",
     "-noignore_readdir_race",
@@ -4108,7 +4279,6 @@ const FIND_NULLARY: &[&str] = &[
     "-warn",
     "-nowarn",
     "-xdev",
-    "-delete",
     "-ls",
     "-print",
     "-print0",
@@ -4128,13 +4298,13 @@ const FIND_NULLARY: &[&str] = &[
     "-version",
     "--version",
 ];
-/// GNU find primaries with one argument (`-fprint` and friends are handled separately).
+/// GNU find primaries with one argument that is not a path (`-fprint` and friends are handled
+/// separately). Round 9: `-xtype` (tests a link's target) and `-files0-from` (B2, a list of
+/// paths) are not listed; `-newerXY` is not either.
 const FIND_UNARY: &[&str] = &[
     "-amin",
-    "-anewer",
     "-atime",
     "-cmin",
-    "-cnewer",
     "-ctime",
     "-fstype",
     "-gid",
@@ -4150,43 +4320,37 @@ const FIND_UNARY: &[&str] = &[
     "-mmin",
     "-mtime",
     "-name",
-    "-newer",
     "-path",
     "-perm",
     "-regex",
-    "-samefile",
     "-size",
     "-type",
     "-uid",
     "-used",
     "-user",
     "-wholename",
-    "-xtype",
     "-context",
     "-maxdepth",
     "-mindepth",
     "-regextype",
-    "-files0-from",
     "-printf",
 ];
-
-/// `-newerXY` (X, Y in `aBcmt`).
-fn find_newer_xy(a: &str) -> bool {
-    a.strip_prefix("-newer")
-        .is_some_and(|xy| xy.len() == 2 && xy.chars().all(|c| "aBcmt".contains(c)))
-}
+/// Round 9 (audit): find primaries whose argument is a path find reads (its times or identity):
+/// checked by P4-1.
+const FIND_PATH_UNARY: &[&str] = &["-anewer", "-cnewer", "-newer", "-samefile"];
+/// Round 9 (B3): the only leading option (`-H` and `-L` follow links; `-D` and `-O` are not
+/// audited).
+const FIND_LEADING: &[&str] = &["-P"];
 
 fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let unknown = (Unclassified, "find primary not in the known list");
     let mut k = 0;
-    // Leading -H/-L/-P/-D x/-O<n>, then start points.
-    while let Some(a) = args.get(k) {
-        match a.as_str() {
-            "-H" | "-L" | "-P" => k += 1,
-            "-D" => k += 2,
-            s if s.starts_with("-O") => k += 1,
-            _ => break,
-        }
+    // Leading -P, then start points.
+    while args
+        .get(k)
+        .is_some_and(|a| FIND_LEADING.contains(&a.as_str()))
+    {
+        k += 1;
     }
     let mut starts = Vec::new();
     while let Some(a) = args.get(k) {
@@ -4247,11 +4411,10 @@ fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 rule = max(rule, (Command, "find writes a file"));
             }
             s if FIND_NULLARY.contains(&s) => {}
-            s if FIND_UNARY.contains(&s) || find_newer_xy(s) => {
-                if s == "-files0-from" {
-                    if let Some(file) = args.get(k) {
-                        out.path(ctx, file, PathIntent::Read);
-                    }
+            s if FIND_UNARY.contains(&s) => k += 1,
+            s if FIND_PATH_UNARY.contains(&s) => {
+                if let Some(file) = args.get(k) {
+                    out.path(ctx, file, PathIntent::Read);
                 }
                 k += 1;
             }
@@ -4341,15 +4504,17 @@ fn plain_name(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
 }
 
+/// Round 9 (audit): `--target` (a target description file may be named), `--target-dir`
+/// (writes) and `--timings` (writes a report) are not listed. `--manifest-path` is read
+/// (P4-1).
 const CARGO_BUILD: Spec = Spec {
     short: "qvr",
     short_val: "pjF",
     long: "quiet verbose release workspace all exclude-all all-features no-default-features \
            all-targets lib bins tests examples benches locked frozen offline keep-going no-run \
            no-fail-fast doc no-deps",
-    long_val: "package jobs features exclude target target-dir manifest-path profile bin example \
-               test bench color message-format",
-    long_opt: "timings",
+    long_val: "package jobs features exclude manifest-path profile bin example test bench color \
+               message-format",
     abbrev: false,
     ..SPEC
 };
@@ -4392,14 +4557,11 @@ fn cargo_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
         Unclassified,
         "cargo subcommand or option not in the known list",
     );
-    let mut rest = args;
-    if let Some(tc) = rest.first().and_then(|a| a.strip_prefix('+')) {
-        if !plain_name(tc) {
-            return unknown;
-        }
-        rest = &rest[1..];
+    // Round 9 (audit): `+toolchain` makes rustup pick (and possibly download) a toolchain.
+    if args.first().is_some_and(|a| a.starts_with('+')) {
+        return (Unclassified, "cargo +toolchain is not audited");
     }
-    let Some((sub, rest)) = rest.split_first() else {
+    let Some((sub, rest)) = args.split_first() else {
         return unknown;
     };
     let (before, after) = split_dashdash(rest);
@@ -4447,17 +4609,8 @@ fn cargo_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
             if tail.is_none() {
                 return unknown;
             }
-            for dir in p.values(&["target-dir"]) {
-                out.path(ctx, dir, PathIntent::Write);
-            }
             for f in p.values(&["manifest-path"]) {
                 out.path(ctx, f, PathIntent::Read);
-            }
-            // `--target <spec>.json` is a target description file.
-            for t in p.values(&["target"]) {
-                if t.ends_with(".json") {
-                    out.path(ctx, t, PathIntent::Read);
-                }
             }
             (Command, "cargo build or test")
         }
@@ -4473,11 +4626,13 @@ const NPM_RUN: Spec = Spec {
     abbrev: false,
     ..SPEC
 };
+/// Round 9 (audit): `-F` / `--filter` (selectors that may name paths or graphs) are not listed;
+/// `-C` / `--dir` is the working directory (P4-1).
 const PNPM_RUN: Spec = Spec {
     short: "rs",
-    short_val: "CF",
+    short_val: "C",
     long: "recursive silent if-present parallel",
-    long_val: "dir filter",
+    long_val: "dir",
     abbrev: false,
     ..SPEC
 };
@@ -4539,12 +4694,20 @@ fn js_runner_rule(name: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule
     }
     match (test, &p.pos[..]) {
         (true, []) => {}
+        // Round 9: `run env` prints the environment (tokens included) in npm and yarn.
+        (false, [script]) if script.eq_ignore_ascii_case("env") => {
+            return (Unclassified, "run env prints the environment")
+        }
         // bun runs a file when the name has a dot (`bun run x.ts`).
         (false, [script]) if plain_name(script) && !(name == "bun" && script.contains('.')) => {}
         _ => return unknown,
     }
     for dir in p.values(&["C", "dir"]) {
         out.path(ctx, dir, PathIntent::Cwd);
+    }
+    // Round 9 (audit): an npm workspace may be named by its path.
+    for ws in p.values(&["w", "workspace"]) {
+        out.path(ctx, ws, PathIntent::Read);
     }
     (Command, "package script")
 }
@@ -4566,6 +4729,10 @@ fn pytest_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let Some(p) = parse_spec(args, &PYTEST) else {
         return (Unclassified, "pytest option not in the known list");
     };
+    // Round 9: `@file` is a file of arguments (pytest 8.2).
+    if p.pos.iter().any(|a| a.starts_with('@')) {
+        return (Unclassified, "pytest response file");
+    }
     for f in p.pos.iter().copied().chain(p.values(&["ignore"])) {
         let file = f.split("::").next().unwrap_or_default();
         out.path(ctx, file, PathIntent::Read);
@@ -4581,13 +4748,16 @@ fn is_python(name: &str) -> bool {
             .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
 }
 
+/// Round 9 (audit): interpreter options before `-m pytest` (no `.pyc` files, unbuffered).
+const PYTHON_FLAGS: &[&str] = &["-B", "-u"];
+
 /// A Python interpreter only as `python [-B] [-u] -m pytest ...` (round 4: code from `-c`,
 /// standard input, a script or any other module is `unclassified`).
 fn python_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let mut k = 0;
     while args
         .get(k)
-        .is_some_and(|a| matches!(a.as_str(), "-B" | "-u"))
+        .is_some_and(|a| PYTHON_FLAGS.contains(&a.as_str()))
     {
         k += 1;
     }
@@ -4636,41 +4806,50 @@ fn node_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     (Command, "node --test")
 }
 
-/// `go build|test|vet` (round 4). Flags take one or two dashes and `=value` or a separate
-/// value. `-toolexec`, `-exec`, `-vettool`, `-ldflags`, `-gcflags`, `-asmflags`, `-overlay`,
-/// `-pgo` and `-args` run or load other programs or files: not listed.
+/// Round 9 (audit): `go test` flags without a value. `-c` (writes a test binary), `-msan` and
+/// `-asan` are not listed.
+const GO_TEST_BOOL: &[&str] = &[
+    "v", "race", "short", "failfast", "x", "n", "a", "trimpath", "cover", "json", "benchmem",
+];
+/// Round 9 (audit): `go test` flags with a value. `-o` and `-coverprofile` (write files) and
+/// `-coverpkg` (package patterns) are not listed; `-mod` takes `readonly` or `vendor` only.
+const GO_TEST_VALUE: &[&str] = &[
+    "run",
+    "skip",
+    "count",
+    "timeout",
+    "bench",
+    "benchtime",
+    "cpu",
+    "parallel",
+    "tags",
+    "p",
+    "mod",
+    "covermode",
+    "shuffle",
+];
+/// Round 9 (B5): the `-mod` values allowed (`mod` updates `go.mod` and downloads modules).
+const GO_MOD_VALUES: &[&str] = &["readonly", "vendor"];
+
+/// Round 9 (B5): a local package pattern: `.` or a relative path starting with `./` (`./...`
+/// included). Anything else may name a module that is downloaded and run.
+fn go_local_package(pkg: &str) -> bool {
+    pkg == "." || pkg.starts_with("./")
+}
+
+/// `go test` only (round 7; round 9 audit). Flags take one or two dashes and `=value` or a
+/// separate value. `-toolexec`, `-exec`, `-vettool`, `-ldflags`, `-gcflags`, `-asmflags`,
+/// `-overlay`, `-pgo` and `-args` run or load other programs or files: not listed. Packages
+/// are local ([`go_local_package`]) and go to P4-1 (the `...` suffix removed).
 fn go_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
-    const BOOL: &[&str] = &[
-        "v", "race", "short", "failfast", "x", "n", "a", "trimpath", "cover", "json", "benchmem",
-        "c", "msan", "asan",
-    ];
-    const VALUE: &[&str] = &[
-        "run",
-        "skip",
-        "count",
-        "timeout",
-        "bench",
-        "benchtime",
-        "cpu",
-        "parallel",
-        "tags",
-        "coverprofile",
-        "o",
-        "p",
-        "mod",
-        "covermode",
-        "coverpkg",
-        "shuffle",
-    ];
     let unknown = (Unclassified, "go subcommand or flag not in the known list");
     let Some((sub, rest)) = args.split_first() else {
         return unknown;
     };
-    if !matches!(sub.as_str(), "build" | "test" | "vet") {
+    if sub != "test" {
         return unknown;
     }
     let mut k = 0;
-    let mut writes: Vec<&str> = Vec::new();
     let mut pos: Vec<&str> = Vec::new();
     while let Some(a) = rest.get(k) {
         k += 1;
@@ -4682,42 +4861,36 @@ fn go_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
             Some((n, v)) => (n, Some(v)),
             None => (flag, None),
         };
-        let value = if BOOL.contains(&name) {
+        if GO_TEST_BOOL.contains(&name) {
             if attached.is_some_and(|v| !matches!(v, "true" | "false")) {
                 return unknown;
             }
-            None
-        } else if VALUE.contains(&name) {
-            match attached {
-                Some(v) => Some(v),
+        } else if GO_TEST_VALUE.contains(&name) {
+            let value = match attached {
+                Some(v) => v,
                 None => {
                     k += 1;
                     match rest.get(k - 1) {
-                        Some(v) => Some(v.as_str()),
+                        Some(v) => v.as_str(),
                         None => return unknown,
                     }
                 }
+            };
+            if name == "mod" && !GO_MOD_VALUES.contains(&value) {
+                return (Unclassified, "go -mod value outside readonly and vendor");
             }
         } else {
             return unknown;
-        };
-        if matches!(name, "o" | "coverprofile") {
-            writes.extend(value);
         }
     }
-    for f in writes {
-        out.path(ctx, f, PathIntent::Write);
-    }
-    // Package patterns: relative and absolute ones (and `.go` files) are directories here.
     for pkg in pos {
-        let fs = pkg.starts_with('.') || super::is_absolute(pkg) || pkg.contains('\\');
-        if fs || pkg.ends_with(".go") {
-            let dir = pkg.strip_suffix("...").unwrap_or(pkg);
-            let dir = if dir.is_empty() { "." } else { dir };
-            out.path(ctx, dir, PathIntent::Read);
+        if !go_local_package(pkg) {
+            return (Unclassified, "go package that is not a local path");
         }
+        let dir = pkg.strip_suffix("...").unwrap_or(pkg);
+        out.path(ctx, dir, PathIntent::Read);
     }
-    (Command, "go build or test")
+    (Command, "go test")
 }
 
 /// GNU make without `-f`, `--eval`, `-I`, `-e` or variable assignments; `-C` changes the
@@ -4756,10 +4929,12 @@ fn make_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
 
 /// `dotnet build|test` (round 4). MSBuild switches (`-p:`, `/p:`), `--logger` (loads an
 /// assembly), `--settings` and other options are not listed.
+/// Round 9 (audit): `-o` / `--output` (writes), `-r` / `--runtime` and `-a` / `--arch` (restore
+/// runtime packs the project does not declare) are not listed.
 const DOTNET: Spec = Spec {
     long: "no-restore no-build nologo no-incremental no-dependencies",
-    short_val: "cfvoar",
-    long_val: "configuration framework verbosity output arch runtime filter",
+    short_val: "cfv",
+    long_val: "configuration framework verbosity filter",
     abbrev: false,
     ..SPEC
 };
@@ -4781,18 +4956,505 @@ fn dotnet_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     if p.dashdash || p.pos.iter().any(|a| a.starts_with('/')) || p.pos.len() > 1 {
         return unknown;
     }
+    // Round 9: `@file` is an MSBuild response file.
+    if p.pos.iter().any(|a| a.starts_with('@')) {
+        return (Unclassified, "dotnet response file");
+    }
     if sub == "build" && p.has(&["filter"]) {
         return unknown;
-    }
-    let outputs = p.values(&["o", "output"]);
-    if outputs.iter().any(|o| o.starts_with(':')) {
-        return unknown;
-    }
-    for dir in outputs {
-        out.path(ctx, dir, PathIntent::Write);
     }
     for f in &p.pos {
         out.path(ctx, f, PathIntent::Read);
     }
     (Command, "dotnet build or test")
+}
+
+// ---- round 9 audit table --------------------------------------------------------------------
+
+/// Round 9: the option audit of every rule that can give `read_only` or `command`. The table
+/// ([`audit::AUDIT`]) lists each allowed option and positional shape with what it does, and
+/// notable options that were removed; `audit::audit_table_matches_the_rules` compares the
+/// allowed options with the sets the rules use, and `audit::path_options_reach_p4_1` checks
+/// that each path item goes to P4-1. The same table is in PR #112's description (section
+/// 「第 9 輪」, generated by `audit::print_audit_table`).
+#[cfg(test)]
+mod audit {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// What an item does.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Fx {
+        /// None of (a)-(d): allowed.
+        Plain,
+        /// (a) reads a path: allowed, checked by P4-1.
+        Path,
+        /// (b) reads a list of paths or an argument file: removed.
+        List,
+        /// (c) follows symbolic links or junctions: removed.
+        Links,
+        /// (d) runs a program, uses the network or downloads: removed.
+        Exec,
+        /// Removed for another reason (writes a file, never ends, changes where programs are
+        /// found, or not needed).
+        Other,
+    }
+    use Fx::*;
+
+    impl Fx {
+        fn allowed(self) -> bool {
+            matches!(self, Plain | Path)
+        }
+    }
+
+    /// Items of a [`Spec`]: `-x`, `-x <v>`, `-x[v]`, `--name`, `--name <v>`, `--name[=v]`,
+    /// `-<n>`.
+    fn spec_items(spec: &Spec) -> Vec<String> {
+        assert!(!spec.abbrev && !spec.negate && spec.deny.is_empty());
+        let mut v = Vec::new();
+        v.extend(spec.short.chars().map(|c| format!("-{c}")));
+        v.extend(spec.short_val.chars().map(|c| format!("-{c} <v>")));
+        v.extend(spec.short_opt.chars().map(|c| format!("-{c}[v]")));
+        v.extend(spec.long.split_whitespace().map(|n| format!("--{n}")));
+        v.extend(
+            spec.long_val
+                .split_whitespace()
+                .map(|n| format!("--{n} <v>")),
+        );
+        v.extend(
+            spec.long_opt
+                .split_whitespace()
+                .map(|n| format!("--{n}[=v]")),
+        );
+        if spec.numeric {
+            v.push("-<n>".to_owned());
+        }
+        v
+    }
+
+    /// Items of PowerShell parameter lists: `-name`, `-name <v>`.
+    fn ps_items(switches: &str, values: &str) -> Vec<String> {
+        let mut v: Vec<String> = switches
+            .split_whitespace()
+            .map(|n| format!("-{n}"))
+            .collect();
+        v.extend(values.split_whitespace().map(|n| format!("-{n} <v>")));
+        v
+    }
+
+    fn flags(list: &[&str]) -> Vec<String> {
+        list.iter().map(|f| (*f).to_owned()).collect()
+    }
+
+    /// The option sets the rules use, by rule name (positional shapes are not options and are
+    /// not compared).
+    fn surfaces() -> Vec<(&'static str, Vec<String>)> {
+        let mut timeout: Vec<String> = TIMEOUT.value.iter().map(|o| format!("{o} <v>")).collect();
+        timeout.extend(flags(TIMEOUT.flags));
+        let shell_short: Vec<String> = SHELL_SHORT.chars().map(|c| format!("-{c}")).collect();
+        let mut shell = shell_short;
+        shell.extend(flags(SHELL_LONG));
+        let mut ps: Vec<String> = PS_EXE_SWITCHES.iter().map(|s| format!("-{s}")).collect();
+        ps.extend(PS_EXE_COMMAND.iter().map(|s| format!("-{s} <text>")));
+        ps.extend(PS_EXE_ENCODED.iter().map(|s| format!("-{s} <v>")));
+        let mut go: Vec<String> = GO_TEST_BOOL.iter().map(|f| format!("-{f}")).collect();
+        go.extend(GO_TEST_VALUE.iter().map(|f| format!("-{f} <v>")));
+        let mut find: Vec<String> = flags(FIND_LEADING);
+        find.extend(flags(FIND_NULLARY));
+        find.extend(FIND_UNARY.iter().map(|p| format!("{p} <v>")));
+        find.extend(FIND_PATH_UNARY.iter().map(|p| format!("{p} <v>")));
+        vec![
+            (
+                "NAME=value",
+                ALLOWED_ENV.iter().map(|n| format!("{n}=<v>")).collect(),
+            ),
+            ("env", Vec::new()),
+            ("time", Vec::new()),
+            ("timeout", timeout),
+            ("bash|sh|dash", shell),
+            ("powershell|pwsh", ps),
+            ("git (global)", flags(GIT_GLOBAL)),
+            ("git status", spec_items(&GIT_STATUS)),
+            ("git log|show|diff", spec_items(&GIT_READ)),
+            ("ls", spec_items(&LS)),
+            ("cat", spec_items(&CAT)),
+            ("head", spec_items(&HEAD)),
+            ("tail", spec_items(&TAIL)),
+            ("wc", spec_items(&WC)),
+            ("grep", spec_items(&GREP)),
+            ("rg", spec_items(&RG)),
+            ("find", find),
+            ("sed", flags(SED_FLAGS)),
+            ("pwd", flags(PWD_FLAGS)),
+            ("echo", Vec::new()),
+            ("cd|chdir|pushd", flags(CD_POSIX_FLAGS)),
+            (
+                "Set-Location",
+                ps_items(SET_LOCATION_SWITCHES, SET_LOCATION_VALUES),
+            ),
+            ("Get-ChildItem", ps_items(GCI_SWITCHES, GCI_VALUES)),
+            ("Get-Content", ps_items(GC_SWITCHES, GC_VALUES)),
+            ("Select-String", ps_items(SLS_SWITCHES, SLS_VALUES)),
+            (
+                "Write-Output",
+                ps_items(WRITE_OUTPUT_SWITCHES, WRITE_OUTPUT_VALUES),
+            ),
+            (
+                "Get-Location",
+                ps_items(GET_LOCATION_SWITCHES, GET_LOCATION_VALUES),
+            ),
+            ("PowerShell common", ps_items(PS_COMMON, PS_COMMON_VAL)),
+            ("cargo build|check|test|clippy", spec_items(&CARGO_BUILD)),
+            ("cargo test --", spec_items(&TEST_HARNESS)),
+            ("cargo clippy --", spec_items(&CLIPPY_LINTS)),
+            ("cargo fmt", spec_items(&CARGO_FMT)),
+            ("cargo fmt --", spec_items(&RUSTFMT)),
+            ("npm run|test", spec_items(&NPM_RUN)),
+            ("pnpm run|test", spec_items(&PNPM_RUN)),
+            ("yarn run|test", spec_items(&YARN_RUN)),
+            ("pytest", spec_items(&PYTEST)),
+            ("python -m pytest", flags(PYTHON_FLAGS)),
+            ("go test", go),
+            ("make", spec_items(&MAKE)),
+            ("dotnet build|test", spec_items(&DOTNET)),
+        ]
+    }
+
+    /// The audit table: `(rule, effect, items, note)`, items separated by `"; "`. Items that
+    /// start with `<` are positional shapes (documented, not compared). The removed rows
+    /// (`List`, `Links`, `Exec`, `Other`) name notable options and are not complete: every
+    /// option that is not allowed makes the command unclassified.
+    const AUDIT: &[(&str, Fx, &str, &str)] = &[
+        ("NAME=value", Plain, "RUST_LOG=<v>; RUST_BACKTRACE=<v>; RUST_LIB_BACKTRACE=<v>; CARGO_TERM_COLOR=<v>; FORCE_COLOR=<v>; NO_COLOR=<v>; CI=<v>; NODE_ENV=<v>; PYTHONUNBUFFERED=<v>; PYTHONDONTWRITEBYTECODE=<v>; TZ=<v>; LANG=<v>; LC_ALL=<v>", "only these names; any other assignment is unclassified"),
+        ("env", Plain, "<NAME>=<v>", "assignments only, as for NAME=value"),
+        ("env", Other, "-i; -u <v>; -0; -v; --debug; --", "change where the program is found or are not needed"),
+        ("env", Other, "-S <v>; -C <v>", "split a string or change the working directory (unclassified)"),
+        ("time", Other, "-p; -v; -f <v>; -a; -q", "not needed (-o FILE writes)"),
+        ("timeout", Plain, "-s <v>; --signal <v>; -k <v>; --kill-after <v>; --foreground; --preserve-status; -v; --verbose", ""),
+        ("timeout", Plain, "<duration>", ""),
+        ("bash|sh|dash", Plain, "-c; -e; -u; -x; --norc; --noprofile; --posix", "-c takes one word; -e, -u and -x combine (-ec)"),
+        ("bash|sh|dash", Plain, "<command string>", "classified as a command"),
+        ("bash|sh|dash", Exec, "--debugger", "runs the debugger profile"),
+        ("bash|sh|dash", Exec, "-i; -l; --login; --rcfile <v>", "read startup files (unclassified)"),
+        ("bash|sh|dash", Other, "-o <v>; -O <v>; +<letters>; other letters", "change how the string runs"),
+        ("bash|sh|dash", Exec, "zsh; ksh; fish", "read startup files even with -c"),
+        ("powershell|pwsh", Plain, "-noprofile; -nop; -nologo; -nol; -noninteractive; -noni; -command <text>; -c <text>; -encodedcommand <v>; -e <v>; -enc <v>", "-NoProfile is required; -Command takes the rest of the line"),
+        ("powershell|pwsh", Exec, "(without -NoProfile)", "profile scripts outside the workspace run"),
+        ("powershell|pwsh", Other, "-sta; -mta; -executionpolicy <v>", "not needed"),
+        ("powershell|pwsh", Exec, "-file <v>; -commandwithargs <v>; -configurationname <v>; -settingsfile <v>", "run or load files (unclassified)"),
+        ("git (global)", Plain, "--no-pager; -P; --no-optional-locks; --no-advice; --literal-pathspecs; --glob-pathspecs; --noglob-pathspecs; --icase-pathspecs; --no-replace-objects; --no-lazy-fetch", ""),
+        ("git (global)", Exec, "-p; --paginate", "run the pager"),
+        ("git (global)", Other, "--list-cmds=<v>", "reads PATH directories outside the workspace"),
+        ("git (global)", Other, "--namespace <v>", "not needed"),
+        ("git (global)", Exec, "-C <v>; --git-dir <v>; --work-tree <v>; -c <v>; --config-env <v>; --exec-path <v>; --bare", "another repository or configuration, which may run programs (unclassified)"),
+        ("git status", Plain, "-s; -b; -z; -u[v]; --short; --branch; --show-stash; --long; --null; --ahead-behind; --no-ahead-behind; --renames; --no-renames; --no-column; --porcelain[=v]; --untracked-files[=v]; --ignore-submodules[=v]; --ignored[=v]; --column[=v]; --find-renames[=v]", "exact names, no abbreviations"),
+        ("git status", Path, "<pathspec>", ""),
+        ("git status", Exec, "-v; --verbose", "prints a diff (diff drivers and textconv)"),
+        ("git log|show|diff", Plain, "-p; -u; -s; -R; -w; -b; -n <v>; -S <v>; -G <v>; -U[v]; -M[v]; --oneline; --graph; --all; --abbrev-commit; --no-abbrev-commit; --name-only; --name-status; --numstat; --shortstat; --summary; --compact-summary; --patch; --no-patch; --raw; --reverse; --first-parent; --merges; --no-merges; --follow; --date-order; --topo-order; --left-right; --boundary; --parents; --children; --relative-date; --cached; --staged; --quiet; --exit-code; --check; --text; --ignore-all-space; --ignore-space-change; --ignore-blank-lines; --minimal; --patience; --histogram; --no-color; --no-ext-diff; --no-textconv; --no-renames; --full-index; --format <v>; --date <v>; --since <v>; --after <v>; --until <v>; --before <v>; --author <v>; --committer <v>; --grep <v>; --max-count <v>; --skip <v>; --diff-filter <v>; --pretty[=v]; --stat[=v]; --decorate[=v]; --color[=v]; --word-diff[=v]; --unified[=v]; --abbrev[=v]; --relative[=v]; --find-renames[=v]; -<n>", "exact names; --format and --pretty take a built-in name only (GIT_PRETTY_NAMES)"),
+        ("git log|show|diff", Path, "<revision or path>", "a revision cannot be told from a path, so every positional goes to P4-1"),
+        ("git log|show|diff", Exec, "--ext-diff; --textconv; --show-signature; --submodule[=v]; %G placeholders", "run diff programs, gpg or git in another repository"),
+        ("git log|show|diff", List, "--stdin", "reads revisions and paths from standard input"),
+        ("git log|show|diff", Other, "-O <v>; --orderfile <v>; --output <v>; --mailmap; --use-mailmap; -L <v>; --no-index", "files named by an option or configuration, or paths outside the repository"),
+        ("ls", Plain, "-a; -A; -b; -B; -c; -C; -d; -D; -f; -F; -g; -G; -h; -i; -k; -l; -m; -n; -N; -o; -p; -q; -Q; -r; -R; -s; -S; -t; -u; -U; -v; -x; -X; -Z; -1; -I <v>; -T <v>; -w <v>; --all; --almost-all; --author; --escape; --ignore-backups; --directory; --dired; --file-type; --full-time; --group-directories-first; --no-group; --human-readable; --si; --inode; --kibibytes; --literal; --numeric-uid-gid; --hide-control-chars; --show-control-chars; --quote-name; --recursive; --reverse; --size; --context; --zero; --help; --version; --block-size <v>; --format <v>; --hide <v>; --ignore <v>; --indicator-style <v>; --quoting-style <v>; --sort <v>; --time <v>; --time-style <v>; --tabsize <v>; --width <v>; --color[=v]; --classify[=v]; --hyperlink[=v]", ""),
+        ("ls", Path, "<path>", ""),
+        ("ls", Links, "-L; -H; --dereference; --dereference-command-line; --dereference-command-line-symlink-to-dir", ""),
+        ("cat", Plain, "-A; -b; -e; -E; -n; -s; -t; -T; -u; -v; --show-all; --number-nonblank; --show-ends; --number; --squeeze-blank; --show-tabs; --show-nonprinting; --help; --version", ""),
+        ("cat", Path, "<path>", ""),
+        ("head", Plain, "-q; -v; -z; -n <v>; -c <v>; --quiet; --silent; --verbose; --zero-terminated; --help; --version; --bytes <v>; --lines <v>; -<n>", ""),
+        ("head", Path, "<path>", ""),
+        ("tail", Plain, "-q; -v; -z; -n <v>; -c <v>; --quiet; --silent; --verbose; --zero-terminated; --help; --version; --bytes <v>; --lines <v>; -<n>", ""),
+        ("tail", Path, "<path>", ""),
+        ("tail", Other, "-f; -F; --follow[=v]; --retry; -s <v>; --sleep-interval <v>; --pid <v>; --max-unchanged-stats <v>", "reopen a path by name and never end"),
+        ("wc", Plain, "-c; -m; -l; -L; -w; --bytes; --chars; --lines; --words; --max-line-length; --help; --version; --total[=v]", ""),
+        ("wc", Path, "<path>", ""),
+        ("wc", List, "--files0-from <v>", ""),
+        ("grep", Plain, "-E; -F; -G; -P; -i; -y; -w; -x; -z; -s; -v; -V; -c; -L; -l; -H; -h; -n; -o; -b; -q; -r; -a; -I; -U; -T; -Z; -e <v>; -m <v>; -A <v>; -B <v>; -C <v>; -d <v>; --extended-regexp; --fixed-strings; --basic-regexp; --perl-regexp; --ignore-case; --no-ignore-case; --word-regexp; --line-regexp; --null-data; --no-messages; --invert-match; --version; --help; --count; --files-with-matches; --files-without-match; --only-matching; --quiet; --silent; --byte-offset; --with-filename; --no-filename; --line-number; --initial-tab; --null; --text; --recursive; --line-buffered; --binary; --regexp <v>; --max-count <v>; --label <v>; --context <v>; --after-context <v>; --before-context <v>; --binary-files <v>; --directories <v>; --include <v>; --exclude <v>; --exclude-dir <v>; --color[=v]; --colour[=v]; -<n>", "-r follows only links named on the command line (P4-1 resolves them)"),
+        ("grep", Path, "-f <v>; --file <v>; --exclude-from <v>", "the pattern or exclude file is read"),
+        ("grep", Path, "<path>", "after the pattern"),
+        ("grep", Links, "-R; --dereference-recursive", ""),
+        ("grep", Other, "-D <v>; --devices <v>", "read devices"),
+        ("rg", Plain, "-i; -S; -s; -F; -w; -x; -v; -c; -l; -n; -N; -H; -I; -o; -q; -U; -u; -a; -P; -.; -0; -h; -V; -b; -p; -e <v>; -E <v>; -g <v>; -t <v>; -T <v>; -m <v>; -A <v>; -B <v>; -C <v>; -j <v>; -M <v>; -r <v>; --ignore-case; --smart-case; --case-sensitive; --fixed-strings; --word-regexp; --line-regexp; --invert-match; --count; --count-matches; --files; --files-with-matches; --files-without-match; --line-number; --no-line-number; --with-filename; --no-filename; --only-matching; --quiet; --multiline; --multiline-dotall; --hidden; --no-hidden; --no-ignore; --no-ignore-vcs; --no-ignore-dot; --no-ignore-parent; --no-ignore-global; --no-ignore-files; --no-ignore-exclude; --no-follow; --pcre2; --json; --vimgrep; --heading; --no-heading; --column; --no-column; --trim; --stats; --sort-files; --no-messages; --null; --null-data; --text; --unrestricted; --byte-offset; --pretty; --crlf; --passthru; --max-columns-preview; --type-list; --no-config; --help; --version; --regexp <v>; --glob <v>; --iglob <v>; --type <v>; --type-not <v>; --max-count <v>; --after-context <v>; --before-context <v>; --context <v>; --threads <v>; --max-columns <v>; --max-depth <v>; --max-filesize <v>; --replace <v>; --sort <v>; --sortr <v>; --encoding <v>; --color <v>; --colors <v>; --type-add <v>; --type-clear <v>; --engine <v>; --context-separator <v>; --field-match-separator <v>; --field-context-separator <v>; --path-separator <v>", ""),
+        ("rg", Path, "-f <v>; --file <v>; --ignore-file <v>", "the pattern or ignore file is read"),
+        ("rg", Path, "<path>", "after the pattern"),
+        ("rg", Links, "-L; --follow", ""),
+        ("rg", Exec, "--pre <v>; --pre-glob <v>; -z; --search-zip; --hostname-bin <v>", ""),
+        ("find", Plain, "-P; -empty; -false; -nogroup; -nouser; -true; -depth; -d; -ignore_readdir_race; -mount; -noignore_readdir_race; -noleaf; -warn; -nowarn; -xdev; -ls; -print; -print0; -prune; -quit; -not; -a; -and; -o; -or; (; ); !; ,; -help; --help; -version; --version; -amin <v>; -atime <v>; -cmin <v>; -ctime <v>; -fstype <v>; -gid <v>; -group <v>; -ilname <v>; -iname <v>; -inum <v>; -ipath <v>; -iregex <v>; -iwholename <v>; -links <v>; -lname <v>; -mmin <v>; -mtime <v>; -name <v>; -path <v>; -perm <v>; -regex <v>; -size <v>; -type <v>; -uid <v>; -used <v>; -user <v>; -wholename <v>; -context <v>; -maxdepth <v>; -mindepth <v>; -regextype <v>; -printf <v>", ""),
+        ("find", Path, "-anewer <v>; -cnewer <v>; -newer <v>; -samefile <v>", "find reads the file's times or identity"),
+        ("find", Path, "<start point>", ""),
+        ("find", Links, "-H; -L; -follow; -xtype <v>; -readable; -writable; -executable", "follow links or test a link's target"),
+        ("find", List, "-files0-from <v>", ""),
+        ("find", Other, "-D <v>; -O<n>; -newerXY <v>", "not needed"),
+        ("sed", Plain, "-n", ""),
+        ("sed", Plain, "<script>", "Np, N,Mp, N,$p (with -n) or Nq only"),
+        ("sed", Path, "<path>", ""),
+        ("pwd", Plain, "-L; -P", ""),
+        ("echo", Plain, "<word>", "nothing is read"),
+        ("cd|chdir|pushd", Plain, "-L; -P", ""),
+        ("cd|chdir|pushd", Path, "<directory>", ""),
+        ("cd|chdir|pushd", Other, "-e; -@", "not needed"),
+        ("Set-Location", Plain, "-passthru", ""),
+        ("Set-Location", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", "the new working directory"),
+        ("Set-Location", Path, "<path>", ""),
+        ("Set-Location", Other, "-stackname <v>", "not needed"),
+        ("Get-ChildItem", Plain, "-force; -name; -directory; -file; -hidden; -readonly; -system; -ad; -af; -ah; -as; -filter <v>; -include <v>; -exclude <v>; -attributes <v>", "exact names (no prefixes); -Recurse and -Depth are not listed"),
+        ("Get-ChildItem", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
+        ("Get-ChildItem", Path, "<path>", ""),
+        ("Get-ChildItem", Links, "-recurse; -depth <v>; -followsymlink", "Windows PowerShell 5.1 has no -FollowSymlink; which version runs is not known"),
+        ("Get-Content", Plain, "-raw; -asbytestream; -force; -totalcount <v>; -head <v>; -first <v>; -tail <v>; -last <v>; -readcount <v>; -delimiter <v>; -encoding <v>; -filter <v>; -include <v>; -exclude <v>", "exact names (no prefixes)"),
+        ("Get-Content", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
+        ("Get-Content", Path, "<path>", ""),
+        ("Get-Content", Other, "-wait; -stream <v>; -credential <v>", "never ends, or not needed"),
+        ("Select-String", Plain, "-simplematch; -casesensitive; -quiet; -list; -notmatch; -allmatches; -raw; -noemphasis; -pattern <v>; -include <v>; -exclude <v>; -context <v>; -encoding <v>; -culture <v>; -inputobject <v>", "exact names (no prefixes)"),
+        ("Select-String", Path, "-path <v>; -literalpath <v>; -pspath <v>; -lp <v>", ""),
+        ("Select-String", Path, "<path>", "after -Pattern or the pattern"),
+        ("Write-Output", Plain, "-noenumerate; -inputobject <v>", ""),
+        ("Write-Output", Plain, "<word>", "nothing is read"),
+        ("Get-Location", Plain, "-stack; -psprovider <v>; -psdrive <v>; -stackname <v>", ""),
+        ("PowerShell common", Plain, "-verbose; -debug; -whatif; -confirm; -vb; -db; -wi; -cf; -erroraction <v>; -warningaction <v>; -informationaction <v>; -progressaction <v>; -errorvariable <v>; -warningvariable <v>; -informationvariable <v>; -outvariable <v>; -outbuffer <v>; -pipelinevariable <v>; -ea <v>; -wa <v>; -infa <v>; -proga <v>; -ev <v>; -wv <v>; -iv <v>; -ov <v>; -ob <v>; -pv <v>", "common parameters of the cmdlets above; *variable set PowerShell variables only"),
+        ("cargo build|check|test|clippy", Plain, "-q; -v; -r; -p <v>; -j <v>; -F <v>; --quiet; --verbose; --release; --workspace; --all; --exclude-all; --all-features; --no-default-features; --all-targets; --lib; --bins; --tests; --examples; --benches; --locked; --frozen; --offline; --keep-going; --no-run; --no-fail-fast; --doc; --no-deps; --package <v>; --jobs <v>; --features <v>; --exclude <v>; --profile <v>; --bin <v>; --example <v>; --test <v>; --bench <v>; --color <v>; --message-format <v>", "builds and runs workspace code and fetches declared dependencies (command)"),
+        ("cargo build|check|test|clippy", Path, "--manifest-path <v>", "the manifest is read"),
+        ("cargo build|check|test|clippy", Plain, "<test name filter>", "cargo test only"),
+        ("cargo build|check|test|clippy", Exec, "+<toolchain>", "rustup may download a toolchain"),
+        ("cargo build|check|test|clippy", Exec, "--config <v>; -Z <v>", "load other configuration or code (unclassified)"),
+        ("cargo build|check|test|clippy", Other, "--target <v>; --target-dir <v>; --timings[=v]", "a target file, or writes"),
+        ("cargo test --", Plain, "-q; --nocapture; --show-output; --ignored; --include-ignored; --exact; --quiet; --list; --test-threads <v>; --skip <v>; --color <v>; --format <v>", ""),
+        ("cargo test --", Other, "--logfile <v>", "writes"),
+        ("cargo clippy --", Plain, "-D <v>; -W <v>; -A <v>; -F <v>; --deny <v>; --warn <v>; --allow <v>; --forbid <v>; --cap-lints <v>", ""),
+        ("cargo fmt", Plain, "-q; -v; -p <v>; --all; --check; --quiet; --verbose; --package <v>; --message-format <v>", ""),
+        ("cargo fmt", Path, "--manifest-path <v>", "the manifest is read (written without --check)"),
+        ("cargo fmt --", Plain, "--check; --edition <v>", ""),
+        ("npm run|test", Plain, "-s; --silent; --if-present; --workspaces; --include-workspace-root", ""),
+        ("npm run|test", Path, "-w <v>; --workspace <v>", "a workspace may be named by its path"),
+        ("npm run|test", Plain, "<script>", "a script of package.json (workspace code)"),
+        ("npm run|test", Other, "run env", "prints the environment (tokens)"),
+        ("pnpm run|test", Plain, "-r; -s; --recursive; --silent; --if-present; --parallel", ""),
+        ("pnpm run|test", Path, "-C <v>; --dir <v>", "the working directory"),
+        ("pnpm run|test", Plain, "<script>", "a script of package.json (workspace code)"),
+        ("pnpm run|test", Other, "-F <v>; --filter <v>", "selectors that may name paths"),
+        ("pnpm run|test", Other, "run env", "not a built-in in pnpm; unclassified like npm and yarn"),
+        ("yarn run|test", Plain, "--silent", ""),
+        ("yarn run|test", Plain, "<script>", "a script of package.json (workspace code)"),
+        ("yarn run|test", Other, "run env", "prints the environment (tokens)"),
+        ("pytest", Plain, "-q; -v; -x; -s; -l; -k <v>; -m <v>; -n <v>; -r <v>; --verbose; --quiet; --exitfirst; --showlocals; --lf; --last-failed; --ff; --failed-first; --nf; --new-first; --sw; --stepwise; --collect-only; --co; --strict-markers; --disable-warnings; --cache-clear; --no-header; --no-summary; --maxfail <v>; --tb <v>; --durations <v>; --deselect <v>; --capture <v>", "--cache-clear clears pytest's cache in the workspace, which pytest writes anyway"),
+        ("pytest", Path, "--ignore <v>", "the ignored path"),
+        ("pytest", Path, "<path>[::<test>]", ""),
+        ("pytest", List, "@<file>", "a file of arguments"),
+        ("pytest", Exec, "-p <v>; -c <v>; -o <v>; -W <v>; --rootdir <v>; --basetemp <v>", "load plugins or configuration, or write (unclassified)"),
+        ("python -m pytest", Plain, "-B; -u", ""),
+        ("python -m pytest", Plain, "<-m pytest>", "the only form; then as pytest"),
+        ("go test", Plain, "-v; -race; -short; -failfast; -x; -n; -a; -trimpath; -cover; -json; -benchmem; -run <v>; -skip <v>; -count <v>; -timeout <v>; -bench <v>; -benchtime <v>; -cpu <v>; -parallel <v>; -tags <v>; -p <v>; -mod <v>; -covermode <v>; -shuffle <v>", "-mod takes readonly or vendor only"),
+        ("go test", Path, "<.>; <./dir>; <./dir/...>", "local packages only"),
+        ("go test", Exec, "<module path>; -mod=mod; -coverpkg <v>; -toolexec <v>; -exec <v>; -vettool <v>", "download or run programs"),
+        ("go test", Other, "-c; -o <v>; -coverprofile <v>; -msan; -asan", "write files or not needed"),
+        ("make", Plain, "-k; -n; -s; -B; -i; -q; -j[v]; --keep-going; --dry-run; --just-print; --silent; --quiet; --always-make; --ignore-errors; --question; --jobs[=v]", ""),
+        ("make", Path, "-C <v>; --directory <v>", "the working directory"),
+        ("make", Plain, "<target>", "targets of the workspace makefile"),
+        ("make", Exec, "-f <v>; -I <v>; --eval <v>; NAME=value", "load other makefiles or code (unclassified)"),
+        ("dotnet build|test", Plain, "-c <v>; -f <v>; -v <v>; --no-restore; --no-build; --nologo; --no-incremental; --no-dependencies; --configuration <v>; --framework <v>; --verbosity <v>; --filter <v>", ""),
+        ("dotnet build|test", Path, "<project>", ""),
+        ("dotnet build|test", List, "@<file>", "an MSBuild response file"),
+        ("dotnet build|test", Exec, "-r <v>; --runtime <v>; -a <v>; --arch <v>; --logger <v>; -p:<v>", "restore packs not declared, load loggers or set properties"),
+        ("dotnet build|test", Other, "-o <v>; --output <v>", "writes"),
+    ];
+
+    fn items(text: &str) -> impl Iterator<Item = &str> {
+        text.split("; ").map(str::trim).filter(|i| !i.is_empty())
+    }
+
+    /// An item's option name: `-f <v>` -> `-f`, `--follow[=v]` -> `--follow`.
+    fn name(item: &str) -> &str {
+        item.split([' ', '[']).next().unwrap_or(item)
+    }
+
+    #[test]
+    fn audit_table_matches_the_rules() {
+        let surfaces = surfaces();
+        let rules: BTreeSet<&str> = surfaces.iter().map(|(r, _)| *r).collect();
+        for (rule, ..) in AUDIT {
+            assert!(rules.contains(rule), "audit row for an unknown rule {rule}");
+        }
+        for (rule, code) in &surfaces {
+            let code_set: BTreeSet<&str> = code.iter().map(String::as_str).collect();
+            assert_eq!(
+                code_set.len(),
+                code.len(),
+                "{rule}: an option is listed twice in the code"
+            );
+            let code_names: BTreeSet<&str> = code.iter().map(|i| name(i)).collect();
+            let mut allowed = BTreeSet::new();
+            for (_, fx, text, _) in AUDIT.iter().filter(|row| row.0 == *rule) {
+                for item in items(text) {
+                    if item.starts_with('<') {
+                        continue;
+                    }
+                    if fx.allowed() {
+                        assert!(allowed.insert(item), "{rule}: {item} is in the table twice");
+                    } else {
+                        assert!(
+                            !code_names.contains(name(item)),
+                            "{rule}: removed item {item} is allowed by the rule"
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                allowed, code_set,
+                "{rule}: the audit table and the rule differ"
+            );
+        }
+    }
+
+    /// Commands for the rules with path items; `{}` is replaced by the rendered item.
+    const PATH_TEMPLATES: &[(&str, &str)] = &[
+        ("git status", "git status {}"),
+        ("git log|show|diff", "git log {}"),
+        ("ls", "ls {}"),
+        ("cat", "cat {}"),
+        ("head", "head {}"),
+        ("tail", "tail {}"),
+        ("wc", "wc {}"),
+        ("grep", "grep -e pat {}"),
+        ("rg", "rg -e pat {}"),
+        ("find", "find . {}"),
+        ("sed", "sed -n 1p {}"),
+        ("cd|chdir|pushd", "cd {}"),
+        ("Set-Location", "Set-Location {}"),
+        ("Get-ChildItem", "Get-ChildItem {}"),
+        ("Get-Content", "Get-Content {}"),
+        ("Select-String", "Select-String -Pattern pat {}"),
+        ("cargo build|check|test|clippy", "cargo build {}"),
+        ("cargo fmt", "cargo fmt --check {}"),
+        ("npm run|test", "npm run build {}"),
+        ("pnpm run|test", "pnpm run build {}"),
+        ("pytest", "pytest {}"),
+        ("go test", "go test {}"),
+        ("make", "make {}"),
+        ("dotnet build|test", "dotnet build {}"),
+    ];
+
+    /// Every path item, rendered with `value`, as a command (PowerShell rules on Windows).
+    fn path_commands(value: &str) -> Vec<(&'static str, crate::Platform, String)> {
+        let mut v = Vec::new();
+        for (rule, fx, text, _) in AUDIT {
+            if *fx != Path {
+                continue;
+            }
+            let template = PATH_TEMPLATES
+                .iter()
+                .find(|(r, _)| r == rule)
+                .unwrap_or_else(|| panic!("no command template for {rule}"))
+                .1;
+            let platform = if rule.starts_with(char::is_uppercase) {
+                crate::Platform::Windows
+            } else {
+                crate::Platform::Unix
+            };
+            for item in items(text) {
+                let arg = if item.starts_with('<') {
+                    value.to_owned()
+                } else {
+                    item.replace("<v>", value)
+                };
+                v.push((*rule, platform, template.replace("{}", &arg)));
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn path_options_reach_p4_1() {
+        use crate::path_scope::{ScopeDecision, WorkspaceScope};
+        let tmp = tempfile::Builder::new()
+            .prefix("agentdock-audit-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let scope = WorkspaceScope::new(std::slice::from_ref(&repo)).unwrap();
+        let ScopeDecision::Allow(base) = scope.check(repo.to_str().unwrap(), None, PathIntent::Cwd)
+        else {
+            panic!("repo root not allowed");
+        };
+        let path_var = std::env::join_paths([&outside]).unwrap();
+        let run = |platform, command: &str| {
+            let call = serde_json::json!({"toolCallId": "audit", "title": "t", "kind": "execute",
+                                          "rawInput": {"command": command}});
+            crate::classify::classify_permission_with_path(
+                &call,
+                &scope,
+                &base,
+                platform,
+                Some(&path_var),
+            )
+        };
+        let mut failures = Vec::new();
+        for (rule, platform, command) in path_commands("./../outside/secret.txt") {
+            let c = run(platform, &command);
+            if c.class != Unclassified
+                || !c
+                    .paths
+                    .iter()
+                    .any(|(p, d)| p.contains("outside") && matches!(d, ScopeDecision::Deny(_)))
+            {
+                failures.push(format!(
+                    "{rule}: `{command}` outside -> {:?} {:?}",
+                    c.class, c.paths
+                ));
+            }
+        }
+        for (rule, platform, command) in path_commands("./src") {
+            let c = run(platform, &command);
+            if c.class == Unclassified
+                || !c
+                    .paths
+                    .iter()
+                    .any(|(p, d)| p.contains("src") && matches!(d, ScopeDecision::Allow(_)))
+            {
+                failures.push(format!(
+                    "{rule}: `{command}` inside -> {:?} {:?} {:?}",
+                    c.class, c.reasons, c.paths
+                ));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    #[ignore = "prints the audit table as markdown for the PR description"]
+    fn print_audit_table() {
+        println!("| 規則 | 判定 | 選項或位置參數 | 說明 |");
+        println!("| --- | --- | --- | --- |");
+        for (rule, fx, text, note) in AUDIT {
+            let fx = match fx {
+                Plain => "允許",
+                Path => "允許，(a) 路徑送 P4-1",
+                List => "移除：(b) 路徑清單或參數檔",
+                Links => "移除：(c) 跟隨連結",
+                Exec => "移除：(d) 執行程式、連網或下載",
+                Other => "移除：其他原因",
+            };
+            let text = items(text)
+                .map(|i| format!("`{}`", i.replace('|', "\\|")))
+                .collect::<Vec<_>>()
+                .join(" ");
+            println!(
+                "| `{}` | {fx} | {text} | {note} |",
+                rule.replace('|', "\\|")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "prints the surfaces as table rows"]
+    fn print_surfaces() {
+        for (rule, items) in surfaces() {
+            for i in items {
+                println!("        ({rule:?}, {i:?}, Plain, \"\"),");
+            }
+        }
+    }
 }

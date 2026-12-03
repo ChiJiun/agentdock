@@ -327,15 +327,20 @@ mod classify_hostile {
         // `fmt` and `clippy` are external subcommands that a `.cargo/config.toml` alias can
         // replace; every cargo subcommand read here is `command`. Round 7: `cargo fmt` without
         // `--check` rewrites files, so it is not.
+        // Round 9 (audit): `+toolchain` is not audited.
         both(
-            &["cargo fmt", "cargo fmt --all", "cargo +stable fmt"],
+            &[
+                "cargo fmt",
+                "cargo fmt --all",
+                "cargo +stable fmt",
+                "cargo +stable fmt --check",
+            ],
             Unclassified,
         );
         both(
             &[
                 "cargo fmt --check",
                 "cargo fmt --all -- --check",
-                "cargo +stable fmt --check",
                 "cargo clippy",
                 "cargo clippy --workspace --all-targets -- -D warnings",
                 "cargo build",
@@ -440,13 +445,24 @@ mod classify_hostile {
         // The listed switches, by full name and by the aliases both versions read.
         both(
             &[
+                "powershell -NoProfile -NonInteractive -NoLogo -Command git status",
+                "pwsh -nop -noni -nol -c git status",
+                "PowerShell -NOPROFILE -COMMAND git status",
+            ],
+            ReadOnly,
+        );
+        // Round 9 (audit): without `-NoProfile`, or with `-Sta`, `-Mta` or
+        // `-ExecutionPolicy`, a low class is `unclassified`.
+        both(
+            &[
                 "powershell -NoProfile -NonInteractive -NoLogo -ExecutionPolicy Bypass -Command git status",
                 "pwsh -nop -noni -nol -ex Bypass -c git status",
                 "powershell -Sta -Command git status",
                 "pwsh -Mta -Command git status",
-                "PowerShell -NOPROFILE -COMMAND git status",
+                "powershell -NoProfile -Sta -Command git status",
+                "powershell -Command git status",
             ],
-            ReadOnly,
+            Unclassified,
         );
     }
 
@@ -613,7 +629,7 @@ mod classify_hostile {
             // Round 7: a shell command that writes a file is `unclassified`.
             ("git log > out.txt", Unclassified, Unclassified),
             ("cat < a.txt", Unclassified, Unclassified),
-            ("git log --format=%H", ReadOnly, Unclassified),
+            ("git log --format=%H", Unclassified, Unclassified),
             ("git status ^& calc", Unclassified, Unclassified),
             ("git commit -m \"a\" \"", Unclassified, Unclassified),
             ("git commit -m 'a\"b'", Unclassified, Unclassified),
@@ -665,7 +681,8 @@ mod classify_hostile {
     #[test]
     fn round5_item12_long_option_lookup_is_fast() {
         // The reviewer's input: 2300 abbreviated long options (16 KiB, under 4096 words).
-        let cmd = format!("git log {}", "--onel ".repeat(2_300).trim_end());
+        // Round 9 (audit): abbreviations are not read; the full name `--raw` is.
+        let cmd = format!("git log {}", "--raw ".repeat(2_300).trim_end());
         assert!(cmd.len() <= MAX_INPUT_BYTES);
         for p in PLATFORMS {
             let t = Instant::now();
@@ -696,7 +713,9 @@ mod classify_hostile {
             ],
             Unclassified,
         );
-        both(&["sudo git status", "env CI=1 git status"], ReadOnly);
+        both(&["env CI=1 git status"], ReadOnly);
+        // Round 9 (audit): `sudo` is not an audited wrapper.
+        both(&["sudo git status"], Unclassified);
     }
 
     #[test]
@@ -1320,10 +1339,10 @@ mod classify_hostile {
             ("cat a_b-c.txt", ReadOnly, ReadOnly),
             ("echo user@host", ReadOnly, ReadOnly),
             ("git log --since=2.weeks", ReadOnly, ReadOnly),
-            ("cargo +stable test", Command, Command),
+            ("cargo +stable test", Unclassified, Unclassified),
             ("cargo test -p agentdock-policy", Command, Command),
             // `%` is a cmd special character and `,` a PowerShell array on Windows.
-            ("git log --format=%H", ReadOnly, Unclassified),
+            ("git log --format=%H", Unclassified, Unclassified),
             ("ls a,b", ReadOnly, Unclassified),
             // `@` starts a PowerShell splat.
             ("echo @x", ReadOnly, Unclassified),
@@ -1396,7 +1415,8 @@ mod classify_hostile {
             ],
             Unclassified,
         );
-        expect(&[("git log --format=%H", ReadOnly, Unclassified)]);
+        // Round 9 (B4): any format string is `unclassified`.
+        expect(&[("git log --format=%H", Unclassified, Unclassified)]);
     }
 
     #[test]
@@ -1500,5 +1520,291 @@ mod classify_hostile {
                 ExternalWrite,
             ),
         ]);
+    }
+
+    // ---- round 9 ------------------------------------------------------------------------
+
+    /// Round 9 (B1): only the exact devices `/dev/null`, `/dev/stdin`, `/dev/stdout`,
+    /// `/dev/stderr` and `/dev/fd/<digits>` skip P4-1; any other `/dev/` path is
+    /// `unclassified` (`/dev/fd/..` used to leave the workspace without a check).
+    #[test]
+    fn round9_b1_dev_paths_are_exact() {
+        both(
+            &[
+                "cat /dev/fd/../../../etc/passwd",
+                "cat /dev/fd/0/../../etc/passwd",
+                "head /dev/fd/",
+                "cat /dev/fd/3x",
+                "cat /dev/tty",
+                "cat /dev/sda",
+                "wc /dev/./null",
+                "cat /DEV/FD/../x",
+                "grep foo /dev/stdin/..",
+            ],
+            Unclassified,
+        );
+        both(
+            &[
+                "cat /dev/null",
+                "cat /dev/stdin",
+                "cat /dev/fd/0",
+                "head -n 1 /dev/fd/12",
+            ],
+            ReadOnly,
+        );
+    }
+
+    /// Round 9 (B2): options that read a list of paths (`--files0-from`) are not allowed.
+    #[test]
+    fn round9_b2_path_list_options_are_unclassified() {
+        both(
+            &[
+                "wc --files0-from=list.txt",
+                "wc --files0-from list.txt",
+                "wc -l --files0-from=-",
+                "find . -files0-from list.txt",
+                "find -files0-from list.txt -name x",
+            ],
+            Unclassified,
+        );
+        both(&["wc -l a.txt", "find . -name x"], ReadOnly);
+    }
+
+    /// Round 9 (B3): every option that follows links is `unclassified`; on PowerShell any
+    /// recursion is (Windows PowerShell 5.1 has no `-FollowSymlink` switch to tell).
+    #[test]
+    fn round9_b3_link_following_options_are_unclassified() {
+        both(
+            &[
+                "ls -RL",
+                "ls -R --dereference",
+                "ls -L src",
+                "ls -H src",
+                "ls -lL src",
+                "ls --dereference-command-line src",
+                "ls --dereference-command-line-symlink-to-dir src",
+                "find -H src",
+                "find -L src -name x",
+                "find src -follow",
+                "find src -xtype f",
+                "find src -readable",
+                "rg -L foo",
+                "rg --follow foo",
+                "grep -R foo src",
+                "grep --dereference-recursive foo src",
+            ],
+            Unclassified,
+        );
+        expect(&[
+            (
+                "Get-ChildItem -Recurse -FollowSymlink",
+                Unclassified,
+                Unclassified,
+            ),
+            ("Get-ChildItem -Recurse src", Unclassified, Unclassified),
+            ("gci -Depth 2", Unclassified, Unclassified),
+            (
+                "Get-ChildItem -FollowSymlink src",
+                Unclassified,
+                Unclassified,
+            ),
+            ("ls -R src", ReadOnly, Unclassified),
+            ("Get-ChildItem src", ReadOnly, ReadOnly),
+        ]);
+        both(
+            &["grep -r foo src", "rg --no-follow foo", "find src -type f"],
+            ReadOnly,
+        );
+    }
+
+    /// Round 9 (B4): `--format` and `--pretty` take a built-in name only; any format string
+    /// (`%`, `format:`, `tformat:`) or other name is `unclassified`.
+    #[test]
+    fn round9_b4_git_formats_are_named_only() {
+        both(
+            &[
+                "git log --format=%+G",
+                "git log --format=%-G",
+                "git log --format=%H",
+                "git log --pretty=format:%h",
+                "git log --pretty=tformat:%h",
+                "git show --format=format:x HEAD",
+                "git log --format=myalias",
+                "git log --pretty=email",
+                "git log --pretty=mboxrd",
+                "git log --format=",
+            ],
+            Unclassified,
+        );
+        both(
+            &[
+                "git log --oneline",
+                "git log --pretty=oneline",
+                "git log --format=fuller",
+                "git show --format=raw HEAD",
+                "git log --pretty=reference",
+            ],
+            ReadOnly,
+        );
+    }
+
+    /// Round 9 (B5): `go test` takes `-mod=readonly|vendor` only and local packages only
+    /// (`.` or `./...`).
+    #[test]
+    fn round9_b5_go_test_is_local_only() {
+        both(
+            &[
+                "go test -mod=mod example.com/x",
+                "go test example.com/x",
+                "go test -mod=mod .",
+                "go test -mod mod .",
+                "go test -mod=x .",
+                "go test ../other",
+                "go test std",
+                "go test all",
+                "go test -c ./...",
+                "go test -o x.test ./...",
+                "go test -coverprofile=c.out ./...",
+                "go test -coverpkg=example.com/x ./...",
+                "go test x_test.go",
+            ],
+            Unclassified,
+        );
+        both(
+            &[
+                "go test",
+                "go test .",
+                "go test ./...",
+                "go test ./pkg/...",
+                "go test -mod=readonly ./...",
+                "go test -mod=vendor .",
+                "go test -mod vendor .",
+                "go test -run TestX -count=1 ./pkg",
+            ],
+            Command,
+        );
+    }
+
+    /// Round 9 (extra): response files (`@file`), `npm run env`, `yarn run env` and
+    /// `gh auth token`.
+    #[test]
+    fn round9_extras_response_files_env_and_tokens() {
+        both(
+            &[
+                "pytest @args.txt",
+                "pytest -q @args.txt",
+                "python -m pytest @args.txt",
+                "dotnet test @x.rsp",
+                "dotnet build @x.rsp",
+                "npm run env",
+                "yarn run env",
+                "pnpm run env",
+                "gh auth token",
+                "gh auth token --hostname github.com",
+            ],
+            Unclassified,
+        );
+        both(
+            &[
+                "pytest tests",
+                "dotnet test",
+                "npm run build",
+                "yarn run lint",
+            ],
+            Command,
+        );
+    }
+
+    /// Round 9 (audit): wrappers, shells and `powershell` keep a low class only in their
+    /// audited forms; elsewhere a low class becomes `unclassified` (severe classes stay).
+    #[test]
+    fn round9_audit_wrappers_and_shells() {
+        both(
+            &[
+                "sudo cat a.txt",
+                "doas cat a.txt",
+                "nice cat a.txt",
+                "nice -n 5 cargo test",
+                "nohup cargo test",
+                "setsid cat a.txt",
+                "stdbuf -o0 cat a.txt",
+                "exec cat a.txt",
+                "command cat a.txt",
+                "command -v ls",
+                "busybox cat a.txt",
+                "winpty cat a.txt",
+                "time -p cargo test",
+                "env -i cat a.txt",
+                "env -u HOME cat a.txt",
+                "zsh -c ls",
+                "fish -c ls",
+                "ksh -c ls",
+                "bash --debugger -c ls",
+                "bash -i -c ls",
+                "bash -o posix -c ls",
+                "bash -O extglob -c ls",
+                "powershell -Command Get-Location",
+                "pwsh -c Get-Location",
+                "powershell -NoProfile -Sta -Command Get-Location",
+                "powershell -NoProfile -ExecutionPolicy Bypass -Command Get-Location",
+                "git -p log",
+                "git --paginate log",
+                "git --list-cmds=main log",
+                "git --namespace=x log",
+                "cargo +nightly test",
+                "tail -f a.txt",
+                "tail -F a.txt",
+                "tail --follow a.txt",
+            ],
+            Unclassified,
+        );
+        expect(&[
+            ("sudo rm -rf /", DestructiveCommand, Unclassified),
+            ("nice git push --force origin main", ForcePush, ForcePush),
+            ("nohup git push origin :feature", BranchDelete, BranchDelete),
+            ("sudo git push --force origin main", ForcePush, ForcePush),
+            ("bash -c ls", ReadOnly, ReadOnly),
+            ("sh -ec ls", ReadOnly, ReadOnly),
+            ("dash -c ls", ReadOnly, ReadOnly),
+            ("bash --norc --noprofile -c ls", ReadOnly, ReadOnly),
+            (
+                "powershell -NoProfile -NonInteractive -Command Get-ChildItem",
+                ReadOnly,
+                ReadOnly,
+            ),
+            ("git --no-pager log", ReadOnly, ReadOnly),
+            ("git -P log --oneline", ReadOnly, ReadOnly),
+            ("timeout 60 cargo test", Command, Command),
+            ("timeout -s KILL 60 cargo test", Command, Command),
+            ("time cargo test", Command, Command),
+            ("env RUST_LOG=debug cargo test", Command, Command),
+            ("RUST_BACKTRACE=1 cargo test", Command, Command),
+            ("tail -n 5 a.txt", ReadOnly, ReadOnly),
+        ]);
+    }
+
+    /// Round 9 (audit): option names are matched exactly (no abbreviations) in the audited
+    /// read and command tables.
+    #[test]
+    fn round9_audit_options_are_exact_names() {
+        both(
+            &[
+                "git log --onel",
+                "git status --shor",
+                "git diff --stat --name-onl",
+                "Get-Content -Tot 5 a.txt",
+                "Select-String -Patt foo a.txt",
+            ],
+            Unclassified,
+        );
+        both(
+            &[
+                "git log --oneline",
+                "git status --short",
+                "Get-Content -TotalCount 5 a.txt",
+                "Select-String -Pattern foo a.txt",
+            ],
+            ReadOnly,
+        );
     }
 }

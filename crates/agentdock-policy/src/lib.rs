@@ -16,7 +16,8 @@ pub mod path_scope;
 
 pub use classify::{
     classify_command, classify_command_on, classify_permission, classify_permission_on,
-    Classification, Platform, PolicyClass, MAX_INPUT_BYTES, MAX_UNWRAP_DEPTH,
+    classify_permission_with_path, Classification, Platform, PolicyClass, MAX_INPUT_BYTES,
+    MAX_UNWRAP_DEPTH,
 };
 pub use path_scope::{
     AskReason, DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,

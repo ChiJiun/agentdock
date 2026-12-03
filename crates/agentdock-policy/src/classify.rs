@@ -116,8 +116,9 @@
 //! * An ACP edit, delete or move of protected configuration ([`is_policy_file`]: `.git`,
 //!   `.github`, and from round 8 `.claude/settings.json`, `.claude/settings.local.json`,
 //!   `.mcp.json`, `.vscode/tasks.json`, `.vscode/settings.json`, `.envrc`,
-//!   `.cargo/config.toml`, `.cargo/config`, `.npmrc`, `rust-toolchain.toml`, `rust-toolchain`)
-//!   is `unclassified`, as a shell write already was.
+//!   `.cargo/config.toml`, `.cargo/config`, `.npmrc`, `rust-toolchain.toml`, `rust-toolchain`,
+//!   and from round 9 `.yarnrc.yml`, `.yarnrc`, `NuGet.Config`, `global.json`; the list is not
+//!   complete) is `unclassified`, as a shell write already was.
 //! * `xargs`, `grep -R`, `rg --follow` / `-L`, `find -L` / `-follow`, `git log|show|diff
 //!   --format|--pretty` with `%G` (signature checks run gpg) or a pretty name that is not
 //!   built in (it comes from configuration), `git diff` with two positionals and no `--` (git
@@ -126,57 +127,36 @@
 //!   (`--body-file`, `--input`, `--notes-file`, `--template`, `--recover`, `-F`, `-T`, `@file`
 //!   values, release assets, `ssh-key|gpg-key add`) or is `gist`, `codespace` or
 //!   `attestation` are `unclassified`. The positionals of `git status|diff|log|show`
-//!   (revisions included, since they cannot be told from paths) and their file options (`-O`,
-//!   `--orderfile`) go to P4-1 as reads.
+//!   (revisions included, since they cannot be told from paths) go to P4-1 as reads; their
+//!   file options (`-O`, `--orderfile`) are `unclassified` from round 9.
 //! * A relative `PATH` entry, or an empty one on a host other than Windows (both mean the
 //!   working directory), is `unclassified` when a program is looked up.
-//! * The bullets below that describe quoting, escapes, redirections, heredocs, globs, several
-//!   segments per command line or the backslash form of a word describe earlier rounds; such
-//!   input is now `unclassified` before any of it is read.
-//!
-//! * The command is split into segments ([`tokenize`]) and the class is the **maximum** over all
-//!   segments, in the order of [`PolicyClass`] (least to most severe).
-//! * A command string is parsed with POSIX quoting (the packet's rule). On
-//!   [`Platform::Windows`] it is also parsed as PowerShell (agents there run commands through
-//!   PowerShell) and the stricter class wins; this deviates from the packet's nesting row,
-//!   which becomes `unclassified` on Windows (owner-approved, fail closed). Each POSIX word is
-//!   also kept with its backslashes (how PowerShell and cmd would pass `C:\x\git.exe`), and the
-//!   stricter class of the two forms wins. `powershell -Command` bodies are parsed as
-//!   PowerShell.
-//! * Wrappers are stripped (`sudo`, `env`, `nice`, `time`, `command`, `exec`, `nohup`,
-//!   `timeout`, `xargs`, shell keywords such as `if` and `then`) and shells are unwrapped
-//!   (`bash -c`, `powershell -Command` / `-EncodedCommand`, `find -exec`), at most
-//!   [`MAX_UNWRAP_DEPTH`] levels.
-//! * Anything that cannot be recovered (substitutions, expansions, unterminated quotes, input
-//!   over [`MAX_INPUT_BYTES`], deeper nesting, unknown options of a wrapper or shell, a command
-//!   that reads commands from standard input) is [`PolicyClass::Unclassified`], which only a user
-//!   may approve. Nothing here ever turns a failure into `read_only` (APR-2, APR-7).
-//! * Only a fully recognized command gets a low class (round 3). Before tokenizing, control
-//!   characters, lone carriage returns, mixed line endings and non-ASCII outside quotes are
-//!   `unclassified`; so is syntax a dialect does not model (PowerShell here-strings, a quote
-//!   followed by more text, `&` / `.` before anything but a plain command, provider drives such
-//!   as `alias:`; POSIX `read`, `printf -v`, `declare -n`, descriptor paths or standard input
-//!   as a script). git, gh, rm / rmdir / del / rd / `Remove-Item`, cp / mv / copy / move /
-//!   `Copy-Item` / `Move-Item`, sed and find are checked against positive option lists: an
-//!   option outside the list, an ambiguous abbreviation or an argument form not understood is
-//!   `unclassified`. Unlisted wrappers that run another command (`gsudo`, `strace`,
-//!   `parallel`, `fd -x`, ...) are `unclassified`.
-//! * Round 4 (stricter than the packet's "any other argv[0] → command", a conservative default
-//!   the owner can change): **every** program is a positive list. Only listed programs whose
-//!   subcommands and options pass their own lists get `read_only`, `workspace_edit` or
-//!   `command`: read-only tools (`ls`, `cat`, `grep`, `rg`, `sed -n`, `jq`, `Get-Content`, ...),
-//!   file writers whose output paths are all checked, and build / test tools (`cargo`,
-//!   `npm|pnpm|yarn|bun test|run`, `pytest`, `python -m pytest`, `node --test`,
-//!   `go build|test|vet`, `make`, `dotnet build|test`). Any other program, a command word with
-//!   an unquoted wildcard, an unquoted glob that may expand to an option, an environment
-//!   assignment outside a short list, a database client without a visible write, or more than
-//!   `MAX_WORDS` words is `unclassified`.
+//! * Nothing here ever turns a failure into `read_only` (APR-2, APR-7). The tokenizer is one
+//!   linear pass with no regex (APR-3); recursion happens only per unwrap level (`bash -c`,
+//!   `powershell -Command`), at most [`MAX_UNWRAP_DEPTH`] levels.
+//! * On [`Platform::Windows`] a command string is also read as PowerShell and the stricter
+//!   class wins; this deviates from the packet's nesting row, which becomes `unclassified` on
+//!   Windows (owner-approved, fail closed).
 //! * `del` on a directory and `Remove-Item` on a non-empty directory are destructive; that
 //!   needs the file system, so [`classify_command`] makes them `unclassified` and
-//!   [`classify_permission`] checks the target (a target that cannot be resolved is
-//!   `unclassified`).
-//! * The parser is one linear pass with an explicit state; no regex, no recursion on input
-//!   content (APR-3). Recursion happens only per unwrap level and is bounded by the depth limit.
+//!   [`classify_permission`] checks the target.
+//!
+//! **Round 9 principle (audited options only).** This supersedes the earlier rounds where they
+//! differ:
+//!
+//! * Every rule that can give `read_only` or `command` lists its options by exact name (no
+//!   abbreviations, no prefixes, no `--no-` forms). The audit table (`rules::audit::AUDIT`,
+//!   also in PR #112's description) says for each allowed option whether it reads a path
+//!   (checked by P4-1); options that read a list of paths or an argument file, follow
+//!   symbolic links or junctions, or run a program, use the network or download are not
+//!   allowed. A test compares the table with the option sets the rules use.
+//! * Wrappers and shells that were not audited (`sudo`, `nice`, `nohup`, `command`, `exec`,
+//!   `zsh`, options of `env` and `time`, `powershell` without `-NoProfile`, `git -p`) keep
+//!   classes from `config_write` up; anything lower becomes `unclassified`.
+//! * Device paths are exact (`/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
+//!   `/dev/fd/N`); any other `/dev` path is `unclassified`.
+//! * `kind` read, search and think accept a short list of `rawInput` fields; read and search
+//!   need a checked path or a location; `switch_mode` is `unclassified`.
 //!
 //! # Limits (APR-11: defense in depth, not a guarantee)
 //!
@@ -190,8 +170,8 @@
 //!
 //! # Paths
 //!
-//! Path arguments of file commands (round 8: including the positionals and `-O` /
-//! `--orderfile` of `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
+//! Path arguments of file commands (round 8: including the positionals of
+//! `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
 //! `git -C`, `rawInput.cwd`
 //! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
 //! `move_path`) of `rawInput.changes`, and every `locations[].path` are checked
@@ -442,27 +422,49 @@ impl Out {
         if ctx.find_exec && raw == "{}" {
             return;
         }
-        if raw.is_empty() || raw == "-" || is_device(raw) {
+        if raw.is_empty() || raw == "-" {
             return;
+        }
+        match device(raw) {
+            Some(true) => return,
+            Some(false) => {
+                self.raise(
+                    ctx,
+                    PolicyClass::Unclassified,
+                    "device path not in the exact list",
+                );
+                return;
+            }
+            None => {}
         }
         self.policy_check(ctx, raw, intent);
         self.paths.push((join(ctx.prefix.as_deref(), raw), intent));
     }
 }
 
-fn is_device(raw: &str) -> bool {
-    let l = raw.to_ascii_lowercase();
-    matches!(
-        l.as_str(),
-        "/dev/null"
-            | "/dev/stdout"
-            | "/dev/stderr"
-            | "/dev/stdin"
-            | "/dev/tty"
-            | "nul"
-            | "nul:"
-            | "$null"
-    ) || l.starts_with("/dev/fd/")
+/// Round 9 (B1): `Some(true)` for a device that skips P4-1, compared exactly (no prefix):
+/// `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/<digits>` and Windows
+/// `NUL` (`nul:`, PowerShell `$null`). `Some(false)` for any other path under `/dev`
+/// (`/dev/fd/../x`, `/dev/tty`, `/dev/sda`, any letter case): `unclassified`. `None` for a path
+/// that P4-1 checks.
+fn device(raw: &str) -> Option<bool> {
+    if matches!(
+        raw,
+        "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
+    ) {
+        return Some(true);
+    }
+    if raw
+        .strip_prefix("/dev/fd/")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Some(true);
+    }
+    let lower = raw.to_ascii_lowercase();
+    if matches!(lower.as_str(), "nul" | "nul:" | "$null") {
+        return Some(true);
+    }
+    (lower == "/dev" || lower.starts_with("/dev/") || lower.starts_with("/dev\\")).then_some(false)
 }
 
 pub(crate) fn is_absolute(raw: &str) -> bool {
@@ -493,7 +495,10 @@ pub(crate) fn join(prefix: Option<&str>, raw: &str) -> String {
 /// `.vscode/tasks.json`, `.vscode/settings.json`, `.envrc`, `.cargo/config.toml` (and
 /// `.cargo/config`, already a `config`), `.npmrc`, `rust-toolchain.toml`, `rust-toolchain`,
 /// and the directories `.claude`, `.vscode` and `.cargo` themselves (a moved directory brings
-/// its files).
+/// its files). Round 9: also `.yarnrc.yml`, `.yarnrc`, `NuGet.Config` and `global.json`
+/// (package sources and SDK or toolchain selection). The list is not complete: other files
+/// that later commands read (for example `Directory.Build.props`, `Makefile`, `package.json`
+/// scripts) are workspace code, which `command` already covers.
 pub(crate) fn is_policy_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     let parts: Vec<&str> = lower
@@ -517,6 +522,10 @@ pub(crate) fn is_policy_file(path: &str) -> bool {
             &(".mcp.json"
                 | ".envrc"
                 | ".npmrc"
+                | ".yarnrc.yml"
+                | ".yarnrc"
+                | "nuget.config"
+                | "global.json"
                 | "rust-toolchain.toml"
                 | "rust-toolchain"
                 | ".claude"
@@ -923,6 +932,225 @@ const WRITE_FIELDS: &[&str] = &[
     "old_path",
 ];
 
+/// Round 9 (B6): `rawInput` fields of a read tool (Claude Code `Read`; Gemini CLI `read_file`,
+/// `read_many_files`, `list_directory`), compared in lower case. Path fields go to P4-1 as
+/// reads; any other field is `unclassified`.
+const READ_FIELDS: &[&str] = &[
+    "file_path",
+    "path",
+    "absolute_path",
+    "notebook_path",
+    "dir_path",
+    "paths",
+    "offset",
+    "limit",
+    "pages",
+    "include",
+    "exclude",
+    "ignore",
+    "recursive",
+    "usedefaultexcludes",
+];
+
+/// Round 9 (B6): `rawInput` fields of a search tool (Claude Code `Grep`, `Glob`; Gemini CLI
+/// `search_file_content`, `glob`), compared in lower case.
+const SEARCH_FIELDS: &[&str] = &[
+    "pattern",
+    "path",
+    "dir_path",
+    "glob",
+    "include",
+    "exclude",
+    "ignore",
+    "type",
+    "output_mode",
+    "-a",
+    "-b",
+    "-c",
+    "-n",
+    "-i",
+    "head_limit",
+    "offset",
+    "multiline",
+    "case_sensitive",
+    "respect_git_ignore",
+    "respect_gemini_ignore",
+];
+
+/// Round 9 (B6): `rawInput` fields of a think tool (Claude Code `TodoWrite`, `Task`), compared
+/// in lower case. None names a path.
+const THINK_FIELDS: &[&str] = &["todos", "thought", "description", "prompt", "subagent_type"];
+
+/// Round 9 (B6): path fields of read and search tools (one path each; `paths` is a list).
+const PATH_FIELDS: &[&str] = &[
+    "file_path",
+    "path",
+    "absolute_path",
+    "notebook_path",
+    "dir_path",
+];
+
+/// Round 9 (B6): glob fields of read and search tools (a string or a list of strings),
+/// relative to the checked `path` (or the working directory). Grep's regex `pattern` is read
+/// as a glob too (stricter).
+const GLOB_FIELDS: &[&str] = &["pattern", "glob", "include", "exclude", "ignore"];
+
+/// Round 9 (B6): a glob whose root may lie outside the workspace: absolute, starting at a home
+/// directory (`~`), or with a `..` component, in any `{a,b}` alternative.
+fn glob_may_leave(glob: &str) -> bool {
+    glob.split(['{', '}', ',']).any(|alt| {
+        let alt = alt.trim();
+        alt.starts_with('~')
+            || is_absolute(alt)
+            || alt
+                .split(['/', '\\'])
+                .any(|c| c == ".." || c.starts_with('~'))
+    })
+}
+
+/// `*`, `?` or `[`: a path field that is a glob.
+fn has_glob_chars(p: &str) -> bool {
+    p.contains(['*', '?', '['])
+}
+
+/// Round 9 (B6): checks the `rawInput` of a read, search or think tool against its field list.
+/// Path fields are pushed to `checks` (reads, as locations); returns how many there are.
+fn read_like_fields(
+    kind: &str,
+    raw: &serde_json::Map<String, Value>,
+    checks: &mut Vec<(String, PathIntent, bool)>,
+    out: &mut Out,
+    top: &Ctx,
+) -> usize {
+    let list = match kind {
+        "read" => READ_FIELDS,
+        "search" => SEARCH_FIELDS,
+        _ => THINK_FIELDS,
+    };
+    let mut named = 0;
+    let mut path = |p: &str, out: &mut Out, checks: &mut Vec<(String, PathIntent, bool)>| {
+        if has_glob_chars(p) && glob_may_leave(p) {
+            out.raise(
+                top,
+                PolicyClass::Unclassified,
+                "rawInput glob may leave the workspace",
+            );
+        }
+        checks.push((p.to_owned(), PathIntent::Read, true));
+        named += 1;
+    };
+    for (key, value) in raw {
+        let k = key.to_ascii_lowercase();
+        if !list.contains(&k.as_str()) {
+            out.raise(
+                top,
+                PolicyClass::Unclassified,
+                "rawInput field not in the known list for this kind",
+            );
+            continue;
+        }
+        if kind == "think" {
+            continue;
+        }
+        let malformed = |out: &mut Out| {
+            out.raise(top, PolicyClass::Unclassified, "rawInput field malformed");
+        };
+        if PATH_FIELDS.contains(&k.as_str()) {
+            match value {
+                Value::Null => {}
+                Value::String(p) => path(p, out, checks),
+                _ => malformed(out),
+            }
+        } else if k == "paths" {
+            match value {
+                Value::Array(items) => {
+                    for item in items {
+                        match item.as_str() {
+                            Some(p) => path(p, out, checks),
+                            None => malformed(out),
+                        }
+                    }
+                }
+                Value::Null => {}
+                _ => malformed(out),
+            }
+        } else if GLOB_FIELDS.contains(&k.as_str()) {
+            let globs: Vec<&str> = match value {
+                Value::Null => Vec::new(),
+                Value::String(g) => vec![g.as_str()],
+                Value::Array(items) => {
+                    let strings: Option<Vec<&str>> = items.iter().map(Value::as_str).collect();
+                    match strings {
+                        Some(s) => s,
+                        None => {
+                            malformed(out);
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    malformed(out);
+                    continue;
+                }
+            };
+            if globs.iter().any(|g| glob_may_leave(g)) {
+                out.raise(
+                    top,
+                    PolicyClass::Unclassified,
+                    "rawInput glob may leave the workspace",
+                );
+            }
+        } else if matches!(value, Value::Array(_) | Value::Object(_)) {
+            malformed(out);
+        }
+    }
+    named
+}
+
+/// Round 9 (extra): keys of one `edits[]` item (Claude Code `MultiEdit`); `file_path` and
+/// `path` are written paths.
+const EDIT_ITEM_FIELDS: &[&str] = &[
+    "old_string",
+    "new_string",
+    "replace_all",
+    "file_path",
+    "path",
+];
+
+/// Round 9 (extra): keys of one Codex `changes` entry, and of its `add`, `update` or `delete`
+/// object.
+const CHANGE_FIELDS: &[&str] = &[
+    "type",
+    "content",
+    "unified_diff",
+    "move_path",
+    "add",
+    "update",
+    "delete",
+];
+const CHANGE_INNER_FIELDS: &[&str] = &["content", "unified_diff", "move_path"];
+
+/// Round 9 (extra): a Codex `changes` entry whose keys (and those of its inner object) are all
+/// in the lists, with a known `type`.
+fn change_entry_known(change: &serde_json::Map<String, Value>) -> bool {
+    let keys_ok = change.keys().all(|k| CHANGE_FIELDS.contains(&k.as_str()));
+    let type_ok = match change.get("type") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(t)) => matches!(t.as_str(), "add" | "update" | "delete"),
+        Some(_) => false,
+    };
+    let inner_ok = ["add", "update", "delete"]
+        .iter()
+        .all(|k| match change.get(*k) {
+            None | Some(Value::Null) => true,
+            Some(Value::Object(inner)) => inner
+                .keys()
+                .all(|i| CHANGE_INNER_FIELDS.contains(&i.as_str())),
+            Some(_) => false,
+        });
+    keys_ok && type_ok && inner_ok
+}
+
 /// Where the command of a `toolCall` is.
 enum CommandSource<'a> {
     Text(&'a str),
@@ -986,8 +1214,9 @@ pub fn classify_permission_on(
 }
 
 /// [`classify_permission_on`] with an explicit `PATH` value (the process's in production; a test
-/// passes its own instead of changing the environment of every test thread).
-fn classify_permission_with_path(
+/// passes its own instead of changing the environment of every test thread). Round 9 (B7):
+/// public, so that every test injects its `PATH` and none depends on the host's.
+pub fn classify_permission_with_path(
     tool_call: &Value,
     scope: &WorkspaceScope,
     base: &ScopedPath,
@@ -1151,7 +1380,12 @@ fn classify_permission_with_path(
             out.raise(&top, PolicyClass::Command, "fetch");
             Some(PathIntent::Read)
         }
-        Some("think" | "switch_mode") => Some(PathIntent::Read),
+        Some("think") => Some(PathIntent::Read),
+        // Round 9 (B6): a mode switch (plan mode off) changes what later calls may do.
+        Some("switch_mode") => {
+            out.raise(&top, PolicyClass::Unclassified, "switch_mode");
+            Some(PathIntent::Read)
+        }
         _ => {
             if !has_command {
                 out.raise(
@@ -1183,6 +1417,34 @@ fn classify_permission_with_path(
         }
         Some(_) => out.raise(&top, PolicyClass::Unclassified, "locations malformed"),
     }
+    // Round 9 (B6): read, search and think tools have their own field lists. A read or a
+    // search with neither a location nor a path field reads somewhere not checked.
+    let read_like = matches!(kind, Some("read" | "search" | "think"));
+    if let Some(k @ ("read" | "search" | "think")) = kind {
+        let raw_fields = match raw_input {
+            None | Some(Value::Null) => Some(serde_json::Map::new()),
+            Some(Value::Object(raw)) => Some(raw.clone()),
+            Some(_) => None,
+        };
+        let named = match raw_fields {
+            Some(raw) => read_like_fields(k, &raw, &mut checks, &mut out, &top),
+            None => {
+                out.raise(&top, PolicyClass::Unclassified, "rawInput malformed");
+                0
+            }
+        };
+        let has_locations = tool_call
+            .get("locations")
+            .and_then(Value::as_array)
+            .is_some_and(|l| !l.is_empty());
+        if k != "think" && named == 0 && !has_locations {
+            out.raise(
+                &top,
+                PolicyClass::Unclassified,
+                "read or search without a path to check",
+            );
+        }
+    }
     // File tools name their target in rawInput too (Claude Code: `file_path`, `notebook_path`,
     // search `path`); check it like a location.
     if let Some(raw) = raw_input.and_then(Value::as_object) {
@@ -1209,8 +1471,46 @@ fn classify_permission_with_path(
                 Some(Value::String(p)) => checks.push((p.clone(), PathIntent::Write, true)),
                 Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput path malformed"),
             }
+            // Round 9 (extra): `edits[]` items are a list of objects with known keys; a path
+            // in one is written.
+            match raw.get("edits") {
+                None | Some(Value::Null) => {}
+                Some(Value::Array(items)) => {
+                    for item in items {
+                        let Some(item) = item.as_object() else {
+                            out.raise(&top, PolicyClass::Unclassified, "rawInput edits malformed");
+                            continue;
+                        };
+                        for (key, value) in item {
+                            if !EDIT_ITEM_FIELDS.contains(&key.as_str()) {
+                                out.raise(
+                                    &top,
+                                    PolicyClass::Unclassified,
+                                    "edits item field not in the known list",
+                                );
+                            } else if matches!(key.as_str(), "file_path" | "path") {
+                                match value {
+                                    Value::String(p) => {
+                                        checks.push((p.clone(), PathIntent::Write, true))
+                                    }
+                                    Value::Null => {}
+                                    _ => out.raise(
+                                        &top,
+                                        PolicyClass::Unclassified,
+                                        "rawInput edits malformed",
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput edits malformed"),
+            }
         }
         for key in ["file_path", "path", "notebook_path"] {
+            if read_like {
+                break;
+            }
             match raw.get(key) {
                 None | Some(Value::Null) => {}
                 Some(Value::String(p)) => checks.push((p.clone(), location_intent, true)),
@@ -1241,8 +1541,9 @@ fn classify_permission_with_path(
                 }
             }
         }
-        // A list of paths (`paths`).
+        // A list of paths (`paths`; read and search tools above).
         match raw.get("paths") {
+            _ if read_like => {}
             None | Some(Value::Null) => {}
             Some(Value::Array(items)) => {
                 for item in items {
@@ -1273,6 +1574,14 @@ fn classify_permission_with_path(
                         );
                         continue;
                     };
+                    // Round 9 (extra): known keys only, inner objects included.
+                    if !change_entry_known(change) {
+                        out.raise(
+                            &top,
+                            PolicyClass::Unclassified,
+                            "changes entry field not in the known list",
+                        );
+                    }
                     let delete = change.get("type").and_then(Value::as_str) == Some("delete")
                         || change.contains_key("delete");
                     let intent = if delete {

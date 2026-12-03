@@ -8,8 +8,8 @@ mod classify_cases {
     use std::path::{Path, PathBuf};
 
     use agentdock_policy::classify::{
-        classify_command, classify_command_on, classify_permission, classify_permission_on,
-        Platform, PolicyClass, MAX_UNWRAP_DEPTH,
+        classify_command, classify_command_on, classify_permission_with_path, Platform,
+        PolicyClass, MAX_UNWRAP_DEPTH,
     };
     use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
     use base64::Engine as _;
@@ -208,7 +208,7 @@ mod classify_cases {
         ("grep -r foo src", ReadOnly),
         ("rg foo", ReadOnly),
         ("rg --pre ./x foo", Unclassified),
-        ("Get-ChildItem -Recurse", ReadOnly),
+        ("Get-ChildItem -Recurse", Unclassified),
         ("Get-Content a.txt | Select-String foo", Unclassified),
         ("find . -name '*.rs'", Unclassified),
         ("find . -fprint out.txt", Unclassified),
@@ -731,7 +731,7 @@ mod classify_cases {
         ("sed -ie 's/a/b/' x", Unclassified),
         ("sed", Unclassified),
         ("find . -name x -bogus", Unclassified),
-        ("find . -newermt 2024-01-01", ReadOnly),
+        ("find . -newermt 2024-01-01", Unclassified),
         ("find . -printf '%p'", Unclassified),
         // 5. Sensitive environment variables
         ("LESSOPEN='|x %s' less f", Unclassified),
@@ -786,7 +786,7 @@ mod classify_cases {
         ("fd -tf foo", Unclassified),
         ("xargs rm", Unclassified),
         ("setsid git push -f", ForcePush),
-        ("nohup git status", ReadOnly),
+        ("nohup git status", Unclassified),
         // 10. gh api endpoint paths
         ("gh api -X PUT repos/o/r/pulls/6/merge/", PrMerge),
         ("gh api -X PUT 'repos/o/r/pulls/6/merge?x=1'", Unclassified),
@@ -998,7 +998,7 @@ mod classify_cases {
         ("export RUST_LOG=debug", Unclassified),
         // Positive list: build and test tools.
         ("cargo build --release", Command),
-        ("cargo +nightly test -p x -- --nocapture", Command),
+        ("cargo +nightly test -p x -- --nocapture", Unclassified),
         ("cargo clippy --all-targets -- -D warnings", Command),
         ("cargo check --workspace", Command),
         ("cargo fmt", Unclassified),
@@ -1019,7 +1019,7 @@ mod classify_cases {
         ("npm install", Unclassified),
         ("pnpm run lint", Command),
         ("pnpm -C web test", Unclassified),
-        ("pnpm test --filter web", Command),
+        ("pnpm test --filter web", Unclassified),
         ("yarn test", Command),
         ("yarn run build", Command),
         ("bun run build", Unclassified),
@@ -1058,7 +1058,7 @@ mod classify_cases {
         ("jq -r --slurpfile s a.json '.x' b.json", Unclassified),
         ("jq --bogus . a.json", Unclassified),
         ("head -5 a.txt", ReadOnly),
-        ("tail -f log.txt", ReadOnly),
+        ("tail -f log.txt", Unclassified),
         ("wc -l a.txt", ReadOnly),
         ("rg --pre sh foo", Unclassified),
         ("rg -z foo", Unclassified),
@@ -1066,7 +1066,7 @@ mod classify_cases {
         ("Get-Location", Unclassified),
         ("Test-Path x", Unclassified),
         ("Get-Item x", Unclassified),
-        ("Get-ChildItem -Recurse src", ReadOnly),
+        ("Get-ChildItem -Recurse src", Unclassified),
         ("Get-Content -Tail 5 a.txt", ReadOnly),
         ("Get-Content -Bogus a.txt", Unclassified),
         ("Write-Output hi", Unclassified),
@@ -1324,9 +1324,6 @@ mod classify_cases {
                 "New-Item -ItemType HardLink -Name l -Target ../outside/secret.txt",
                 "New-Item -ItemType SymbolicLink -Path src/l -Target ../../outside",
                 "ln -s ../outside l",
-                "cargo build --target-dir ../outside/t",
-                "go build -o ../outside/app .",
-                "dotnet build -o ../outside/b",
                 "make -C ../outside",
                 "find ../outside -delete",
             ] {
@@ -1337,6 +1334,15 @@ mod classify_cases {
                     c.class,
                     c.paths
                 );
+            }
+            // Round 9 (audit): output options are no longer in the tables.
+            for cmd in [
+                "cargo build --target-dir ../outside/t",
+                "go build -o ../outside/app .",
+                "dotnet build -o ../outside/b",
+            ] {
+                let c = run_on(&f, platform, json!({ "command": cmd }));
+                assert_eq!(c.class, Unclassified, "{platform:?} {cmd}");
             }
         }
     }
@@ -1434,8 +1440,12 @@ mod classify_cases {
         // of the line; `bash -c` takes one word).
         assert_eq!(unix(&nest_bash(4, "ls"), 0), Unclassified);
         assert_eq!(unix(&nest_bash(4, "git push -f"), 0), Unclassified);
+        // Round 9 (audit): `-NoProfile` keeps the nested `powershell` in its audited form.
         let plain = |levels: usize, inner: &str| {
-            format!("{}{inner}", "powershell -Command ".repeat(levels))
+            format!(
+                "{}{inner}",
+                "powershell -NoProfile -Command ".repeat(levels)
+            )
         };
         assert_eq!(unix(&plain(4, "ls"), 0), ReadOnly);
         assert_eq!(unix(&plain(5, "ls"), 0), Unclassified);
@@ -1579,8 +1589,23 @@ mod classify_cases {
         }
     }
 
+    /// Round 9 (B7): the `PATH` every test classifies with: one absolute directory outside the
+    /// workspace, never this process's `PATH` (a relative entry there made tests fail).
+    fn test_path(f: &Fixture) -> std::ffi::OsString {
+        std::env::join_paths([&f.outside]).unwrap()
+    }
+
+    fn classify_with(
+        f: &Fixture,
+        tool_call: &serde_json::Value,
+        platform: Platform,
+    ) -> agentdock_policy::Classification {
+        let path = test_path(f);
+        classify_permission_with_path(tool_call, &f.scope, &f.base, platform, Some(&path))
+    }
+
     fn classify(f: &Fixture, tool_call: serde_json::Value) -> agentdock_policy::Classification {
-        classify_permission(&tool_call, &f.scope, &f.base)
+        classify_with(f, &tool_call, Platform::host())
     }
 
     fn denied(d: &ScopeDecision) -> bool {
@@ -1736,7 +1761,9 @@ mod classify_cases {
                        "rawInput": {"command": "git push --force"}}),
             );
             // Round 7: an edit tool with a command (and without locations) is not an edit.
-            let want = if kind == "edit" {
+            // Round 9 (B6): a command field is not in the read, search and think lists, and a
+            // mode switch is `unclassified`.
+            let want = if matches!(kind, "edit" | "read" | "search" | "think" | "switch_mode") {
                 Unclassified
             } else {
                 ForcePush
@@ -1764,7 +1791,8 @@ mod classify_cases {
         assert_eq!(k("delete"), WorkspaceEdit);
         assert_eq!(k("fetch"), Command);
         assert_eq!(k("think"), ReadOnly);
-        assert_eq!(k("switch_mode"), ReadOnly);
+        // Round 9 (B6): a mode switch is `unclassified`.
+        assert_eq!(k("switch_mode"), Unclassified);
         assert_eq!(k("execute"), Unclassified);
         assert_eq!(k("something_new"), Unclassified);
         // Deleting a directory is destructive.
@@ -1949,10 +1977,9 @@ mod classify_cases {
         platform: Platform,
         raw: serde_json::Value,
     ) -> agentdock_policy::Classification {
-        classify_permission_on(
+        classify_with(
+            f,
             &json!({"toolCallId": "c", "kind": "execute", "rawInput": raw}),
-            &f.scope,
-            &f.base,
             platform,
         )
     }
@@ -2157,8 +2184,8 @@ mod classify_cases {
         // Round 8: `,` is a PowerShell array, read only on Windows.
         let call = json!({"toolCallId": "c", "kind": "execute",
                           "rawInput": {"command": "ls src,x"}});
-        let unix = classify_permission_on(&call, &f.scope, &f.base, Platform::Unix);
-        let windows = classify_permission_on(&call, &f.scope, &f.base, Platform::Windows);
+        let unix = classify_with(&f, &call, Platform::Unix);
+        let windows = classify_with(&f, &call, Platform::Windows);
         assert_eq!(unix.class, ReadOnly, "{:?}", unix.reasons);
         assert_eq!(windows.class, Unclassified);
     }
@@ -2563,11 +2590,6 @@ mod classify_cases {
             for (cmd, target) in [
                 ("git log ../outside", "../outside"),
                 ("git show ../outside/secret.txt", "../outside/secret.txt"),
-                ("git diff -O../outside/secret.txt", "../outside/secret.txt"),
-                (
-                    "git diff --orderfile=../outside/secret.txt",
-                    "../outside/secret.txt",
-                ),
                 ("git status ../outside", "../outside"),
                 ("git diff -- ../outside", "../outside"),
             ] {
@@ -2582,6 +2604,11 @@ mod classify_cases {
             for cmd in ["git diff -- src", "git status src", "git log src/a.rs"] {
                 let c = run_on(&f, platform, json!({ "command": cmd }));
                 assert_eq!(c.class, ReadOnly, "{platform:?} {cmd}: {:?}", c.reasons);
+            }
+            // Round 9 (audit): `-O` / `--orderfile` are no longer in the table.
+            for cmd in ["git diff -Osrc/a.rs", "git diff --orderfile=src/a.rs"] {
+                let c = run_on(&f, platform, json!({ "command": cmd }));
+                assert_eq!(c.class, Unclassified, "{platform:?} {cmd}: {:?}", c.reasons);
             }
         }
     }
@@ -2605,6 +2632,12 @@ mod classify_cases {
             &["rust-toolchain.toml"],
             &["rust-toolchain"],
             &["sub", ".npmrc"],
+            // Round 9 (N5, optional): more tool configuration that runs or fetches programs.
+            &[".yarnrc.yml"],
+            &[".yarnrc"],
+            &["NuGet.Config"],
+            &["sub", "nuget.config"],
+            &["global.json"],
         ];
         for rel in protected {
             let mut p = f.repo.clone();
@@ -2701,6 +2734,246 @@ mod classify_cases {
                     "{platform:?} {argv}: {:?}",
                     c.reasons
                 );
+            }
+        }
+    }
+
+    // ---- round 9 ------------------------------------------------------------------------
+
+    /// Round 9 (B1): `/dev/fd/..` and any other `/dev/` path that is not an exact device are
+    /// `unclassified` (they used to skip P4-1 with no path recorded).
+    #[test]
+    fn round9_b1_dev_fd_dot_dot_is_unclassified() {
+        let f = fixture();
+        for platform in [Platform::Unix, Platform::Windows] {
+            for cmd in [
+                "cat /dev/fd/../../../etc/passwd",
+                "cat /dev/fd/0/../../etc/passwd",
+                "cat /dev/tty",
+            ] {
+                let c = run_on(&f, platform, json!({ "command": cmd }));
+                assert_eq!(c.class, Unclassified, "{platform:?} {cmd}: {:?}", c.reasons);
+            }
+            for cmd in ["cat /dev/null", "cat /dev/fd/0"] {
+                let c = run_on(&f, platform, json!({ "command": cmd }));
+                assert_eq!(c.class, ReadOnly, "{platform:?} {cmd}: {:?}", c.reasons);
+            }
+        }
+    }
+
+    /// Round 9 (B6): read, search and think have positive `rawInput` field lists (case
+    /// insensitive); path fields go to P4-1; a glob that may leave the workspace, a read or
+    /// search with nothing to check, and `switch_mode` are `unclassified`.
+    /// Round 9 (B6): where the `kind` mapping deviates from the packet (section 7: `read` /
+    /// `search` with every location allowed → `read_only`; `think` / `switch_mode` →
+    /// `read_only`). Each `(kind, rawInput, with a location inside the workspace)` is
+    /// `unclassified` here.
+    const PACKET_ROUND9_DEVIATIONS: &[(&str, &str, bool)] = &[
+        // A mode change is not a read (it may leave plan mode).
+        ("switch_mode", "{}", false),
+        // Nothing to check: no location and no path field.
+        ("read", "{}", false),
+        ("search", r#"{"pattern": "x"}"#, false),
+        // A field outside the read, search or think list.
+        ("read", r#"{"follow": true}"#, true),
+        ("search", r#"{"pattern": "x", "preprocessor": "cat"}"#, true),
+        ("think", r#"{"command": "ls"}"#, false),
+        // A glob whose root may leave the location.
+        ("search", r#"{"pattern": "../*"}"#, true),
+    ];
+
+    #[test]
+    fn packet_round9_kind_deviations() {
+        let f = fixture();
+        let a = f.repo.join("src").join("a.rs");
+        let a = a.to_str().unwrap().to_owned();
+        for (kind, raw, loc) in PACKET_ROUND9_DEVIATIONS {
+            let raw: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let mut v = json!({"toolCallId": "c", "kind": kind, "rawInput": raw});
+            if *loc {
+                v["locations"] = json!([{ "path": a }]);
+            }
+            let c = classify(&f, v);
+            assert_eq!(c.class, Unclassified, "{kind} {raw}: {:?}", c.reasons);
+        }
+    }
+
+    #[test]
+    fn round9_b6_read_search_think_fields_are_lists() {
+        let f = fixture();
+        let a = f.repo.join("src").join("a.rs");
+        let a = a.to_str().unwrap().to_owned();
+        let src = f.repo.join("src");
+        let src = src.to_str().unwrap().to_owned();
+        let secret = f.outside.join("secret.txt");
+        let secret = secret.to_str().unwrap().to_owned();
+        let call = |kind: &str, raw: serde_json::Value, locations: bool| {
+            let mut v = json!({"toolCallId": "c", "kind": kind, "rawInput": raw});
+            if locations {
+                v["locations"] = json!([{ "path": a }]);
+            }
+            classify(&f, v)
+        };
+        // Allowed shapes.
+        for (kind, raw, loc) in [
+            ("read", json!({"file_path": a}), false),
+            (
+                "read",
+                json!({"file_path": a, "offset": 1, "limit": 20}),
+                true,
+            ),
+            ("read", json!({"absolute_path": a}), false),
+            ("read", json!({"File_Path": a}), false),
+            ("read", json!({"paths": [a]}), false),
+            ("read", json!({}), true),
+            ("search", json!({"pattern": "fn main", "path": src}), false),
+            ("search", json!({"pattern": "**/*.rs", "path": src}), false),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "glob": "*.rs", "output_mode": "content",
+                       "-n": true, "-i": false, "head_limit": 5}),
+                false,
+            ),
+            ("search", json!({"pattern": "x"}), true),
+            (
+                "think",
+                json!({"todos": [{"content": "x", "status": "pending"}]}),
+                false,
+            ),
+            ("think", json!({}), false),
+        ] {
+            let c = call(kind, raw.clone(), loc);
+            assert_eq!(c.class, ReadOnly, "{kind} {raw}: {:?}", c.reasons);
+        }
+        // Unknown fields, malformed values, paths outside, globs that may leave, nothing to
+        // check, `switch_mode`.
+        for (kind, raw, loc) in [
+            ("read", json!({"file_path": a, "follow": true}), false),
+            ("read", json!({"file_path": a, "command": "ls"}), false),
+            ("read", json!({"file_path": secret}), false),
+            ("read", json!({"absolute_path": secret}), true),
+            ("read", json!({"paths": [a, secret]}), false),
+            ("read", json!({"file_path": 7}), false),
+            ("read", json!({"offset": 1}), false),
+            ("read", json!({}), false),
+            ("search", json!({"pattern": "x"}), false),
+            ("search", json!({"pattern": "x", "path": secret}), false),
+            (
+                "search",
+                json!({"pattern": "../**/*.rs", "path": src}),
+                false,
+            ),
+            ("search", json!({"pattern": "/etc/*", "path": src}), false),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "glob": "../*"}),
+                false,
+            ),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "include": "~/x"}),
+                false,
+            ),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "glob": {"a": 1}}),
+                false,
+            ),
+            (
+                "search",
+                json!({"pattern": "x", "path": src, "preprocessor": "cat"}),
+                false,
+            ),
+            ("think", json!({"command": "ls"}), false),
+            ("think", json!({"file_path": a}), false),
+            ("switch_mode", json!({}), false),
+            ("switch_mode", json!({"plan": "x"}), true),
+        ] {
+            let c = call(kind, raw.clone(), loc);
+            assert_eq!(c.class, Unclassified, "{kind} {raw}: {:?}", c.reasons);
+        }
+        // Path fields reach P4-1.
+        let c = call("read", json!({"absolute_path": secret}), false);
+        assert!(
+            c.paths.iter().any(|(p, d)| p == &secret && denied(d)),
+            "{:?}",
+            c.paths
+        );
+    }
+
+    /// Round 9 (extra): nested edit fields (`edits[]`, `changes` entries) are positive lists
+    /// too; a nested path goes to P4-1.
+    #[test]
+    fn round9_nested_edit_fields_are_lists() {
+        let f = fixture();
+        let a = f.repo.join("src").join("a.rs");
+        let a = a.to_str().unwrap().to_owned();
+        let secret = f.outside.join("x.rs");
+        let secret = secret.to_str().unwrap().to_owned();
+        let edit = |raw: serde_json::Value| {
+            classify(
+                &f,
+                json!({"toolCallId": "c", "kind": "edit", "locations": [{"path": a}],
+                       "rawInput": raw}),
+            )
+        };
+        for raw in [
+            json!({"file_path": a, "edits": [{"old_string": "x", "new_string": "y",
+                                               "replace_all": true}]}),
+            json!({"changes": {a.clone(): {"type": "update", "unified_diff": "@@"}}}),
+            json!({"changes": {a.clone(): {"update": {"unified_diff": "@@"}}}}),
+            json!({"changes": {a.clone(): {"add": {"content": "x"}}}}),
+            json!({"changes": {a.clone(): {"type": "add", "content": "x"}}}),
+        ] {
+            let c = edit(raw.clone());
+            assert_eq!(c.class, WorkspaceEdit, "{raw}: {:?}", c.reasons);
+        }
+        for raw in [
+            json!({"file_path": a, "edits": [{"old_string": "x", "new_string": "y",
+                                               "mode": "0755"}]}),
+            json!({"file_path": a, "edits": ["x"]}),
+            json!({"file_path": a, "edits": {"old_string": "x"}}),
+            json!({"file_path": a, "edits": [{"file_path": secret, "old_string": "x",
+                                               "new_string": "y"}]}),
+            json!({"changes": {a.clone(): {"type": "update", "unified_diff": "@@",
+                                           "chmod": "0755"}}}),
+            json!({"changes": {a.clone(): {"update": {"unified_diff": "@@", "x": 1}}}}),
+        ] {
+            let c = edit(raw.clone());
+            assert_eq!(c.class, Unclassified, "{raw}: {:?}", c.reasons);
+        }
+        let c = edit(json!({"file_path": a, "edits": [{"file_path": secret,
+                             "old_string": "x", "new_string": "y"}]}));
+        assert!(
+            c.paths.iter().any(|(p, d)| p == &secret && denied(d)),
+            "{:?}",
+            c.paths
+        );
+    }
+
+    /// Round 9 (B7): the classification uses the `PATH` it is given, never this process's
+    /// environment. A relative entry in the injected `PATH` is `unclassified`; an absolute
+    /// one outside the workspace changes nothing.
+    #[test]
+    fn round9_b7_injected_path_with_a_relative_entry() {
+        let f = fixture();
+        let outside_only = std::env::join_paths([&f.outside]).unwrap();
+        let relative = std::env::join_paths([f.outside.clone(), PathBuf::from("bin")]).unwrap();
+        for platform in [Platform::Unix, Platform::Windows] {
+            let run = |cmd: &str, path: &std::ffi::OsStr| {
+                classify_permission_with_path(
+                    &json!({"toolCallId": "c", "kind": "execute", "rawInput": {"command": cmd}}),
+                    &f.scope,
+                    &f.base,
+                    platform,
+                    Some(path),
+                )
+            };
+            for (cmd, class) in [("ls src", ReadOnly), ("cargo test", Command)] {
+                let c = run(cmd, &outside_only);
+                assert_eq!(c.class, class, "{platform:?} {cmd}: {:?}", c.reasons);
+                let c = run(cmd, &relative);
+                assert_eq!(c.class, Unclassified, "{platform:?} {cmd}: {:?}", c.reasons);
             }
         }
     }
