@@ -12,8 +12,8 @@ Goal: create the `agentdock-integrations` crate and the `Git` type; every Git co
 - Minimum Git 2.36 (needed for `git worktree list --porcelain -z`; PR #28 `worktrees.mjs` lines 7–8); clear error if older.
 - Environment: `env_clear()` + allowlist (P3-2's `ENV_ALLOWLIST`, plus `ProgramData`, `XDG_CONFIG_HOME`) + `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`. Inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` etc. are **never passed** (PR #28 lines 38–44).
 - Every call prepends fixed safety settings (`-c` pairs, §4 `safe_config`): disable `core.fsmonitor`, point `core.hooksPath` at AgentDock's own empty directory, forbid dangerous transports such as `ext::`. Reason: the agent can edit the repo's `.git/config` and hooks; AgentDock's `git status` / `git commit` must never run programs the agent planted.
-- Trust boundary for git configuration (owner decision, PR #111 review): the user's global and system config is **trusted** (identity, credential helper, git-lfs filters from `git lfs install`); the repository's own config (scope `local`, `worktree`, anything included from it, `.gitmodules`) is **not**, because the agent can edit it. `-c` pairs alone cannot cover every key that makes git run a program, so before every call a **preflight** (`git config --list --includes --show-origin --show-scope -z`, itself run with `safe_config`, a timeout and the output caps) lists the untrusted entries, and the call is refused with `GitError::UntrustedRepoConfig` (keys and origin files, never values) when a key of the blocklist (§4) is present. The blocklist is defense in depth and may be incomplete. Consequence: git-lfs installed with `git lfs install --local` is refused; install it globally.
-- Environment also sets `GIT_EDITOR=false` and `GIT_SEQUENCE_EDITOR=false` (no editor can start). `args` may only start with the harmless global flags of §4 (`SAFE_GLOBAL_FLAGS`); `-c`, `--git-dir`, `--exec-path` and the like are `BadArgument`.
+- Trust boundary for git configuration (owner decision, PR #111 review): the user's global and system config is **trusted** (identity, credential helper, git-lfs filters from `git lfs install`); the repository's own config (scope `local`, `worktree`, anything included from it, `.gitmodules`) is **not**, because the agent can edit it. `-c` pairs alone cannot cover every key that makes git run a program, so before every call a **preflight** (`git config --list --includes --show-origin --show-scope -z`, itself run with `safe_config`, a timeout and the output caps) lists the untrusted entries, and the call is refused with `GitError::UntrustedRepoConfig` (keys and origin files, never values) when a key of the blocklist (§4) is present. The blocklist is defense in depth and may be incomplete. Consequence: git-lfs installed with `git lfs install --local` is refused; install it globally. The same check runs for every **populated gitlink** (index mode 160000, found with `git ls-files --stage -z -- :/`, recursively; at most 32 in total and depth 4, otherwise `GitError::SubmoduleLimit`, fail closed): a nested repository or submodule has its own `.git/config`, and `git status` runs its clean filters. Hits are reported with the submodule path. `core.hooksPath`, `core.fsmonitor` and the pager keys are deliberately **not** blocked (the `-c` pairs and `--no-pager` / `GIT_PAGER=cat` neutralize them; husky writes `core.hooksPath` into the local config).
+- Environment also sets `GIT_EDITOR=false`, `GIT_SEQUENCE_EDITOR=false`, `GIT_PAGER=cat` and `PAGER=cat`; every call also gets `--no-pager`. `args` may only start with the harmless global flags of §4 (`SAFE_GLOBAL_FLAGS`); `-c`, `--git-dir`, `--exec-path` and the like are `BadArgument`.
 - Timeouts: 30 s default, 120 s for checkout-like operations (PR #28 lines 13–15). Output caps: 1 MB stdout / 64 KiB stderr; exceeding either kills the **whole process tree** (Windows Job Object, Unix process group, like `agentdock-process`) and returns an error. `Git/cmd/git.exe` is only a launcher: killing it alone leaves `mingw64/bin/git.exe`, `sh`, editors and `git-daemon` running.
 - Error messages carry only the first 240 characters of stderr (after P2-7 redaction), never URL credentials from the command line.
 
@@ -101,11 +101,15 @@ For the output-cap test, expose a crate-private `run_with_limits(&self, cwd, arg
 | `core.askPass` | empty string | no password dialog |
 | `credential.interactive` | `never` | GCM does not prompt |
 | `log.showSignature` | `false` | `log` would run `gpg.program` on a forged `gpgsig` header |
+| `submodule.recurse` | `false` | no recursion into a submodule's own config |
+| `fetch.recurseSubmodules` | `false` | same, for fetch |
 | `core.sshCommand` | **not overridden** | the user's own SSH setup must keep working (push) |
 
 Global flags allowed before the subcommand (`SAFE_GLOBAL_FLAGS`): `--no-optional-locks`, `--no-pager`, `--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs`, `--icase-pathspecs`, `--no-replace-objects`, `--no-lazy-fetch`.
 
-Repo-level keys refused by the preflight (`BLOCKED_REPO_KEYS`, compared case-insensitively, subsection wildcard; **defense in depth, may be incomplete**): `filter.*.clean|smudge|process`; `gpg.program`, `gpg.*.program`, `gpg.*.defaultKeyCommand`; `core.editor`, `sequence.editor`, `core.pager`, `pager.*`; `core.fsmonitor`, `core.hooksPath`, `hook.*` (Git 2.54+ config hooks); `core.worktree`, `core.alternateRefsCommand`; `diff.external`, `diff.*.command|textconv`, `merge.*.driver`, `difftool.*.cmd`, `mergetool.*.cmd`; `credential.helper`, `credential.*.helper`, `core.sshCommand`, `core.gitProxy`, `remote.*.uploadpack|receivepack|vcs`; `include.path`, `includeIf.*.path`. Trusted scopes: `system`, `global`, `command`; every other scope is untrusted. Not covered: `http.*`, `url.*`, `submodule.*.update`, `alias.*` and keys added by newer git versions (network settings are P7-2's boundary).
+Repo-level keys refused by the preflight (`BLOCKED_REPO_KEYS`, compared case-insensitively, subsection wildcard; **defense in depth, may be incomplete**): `filter.*.clean|smudge|process`; `gpg.program`, `gpg.*.program`, `gpg.*.defaultKeyCommand`; `core.editor`, `sequence.editor`, `interactive.diffFilter`, `trailer.*.cmd|command`, `gc.recentObjectsHook` (not known to be triggerable; blocked to be safe); `hook.*` (Git 2.54+ config hooks); `core.worktree`, `core.alternateRefsCommand`; `diff.external`, `diff.*.command|textconv`, `merge.*.driver`, `difftool.*.cmd|path`, `mergetool.*.cmd|path`; `credential.helper`, `credential.*.helper`, `core.sshCommand`, `core.gitProxy`, `remote.*.uploadpack|receivepack|vcs`; `include.path`, `includeIf.*.path`. Trusted scopes: `system`, `global`, `command`; every other scope is untrusted. Not covered: `http.*`, `url.*`, `submodule.*.update`, `alias.*` and keys added by newer git versions (network settings are P7-2's boundary).
+
+Residual risks (also in the `git.rs` module documentation): the blocklist may be incomplete; the preflight and the command are separate git runs, so a config edited in between can still run keys that `safe_config` does not override (`filter.*.clean`, ...); a global config that `include`s a file inside a workspace is trusted as `global`; on Unix a descendant that leaves the process group (`setsid`) is not killed; `.gitattributes` / `.gitmodules` are not inspected. Time and cost: the preflight gets `min(timeout, 30 s)` in total, so one call can take up to the caller's timeout plus 30 s; every call starts at least two extra git processes (config listing, gitlink listing), more with submodules.
 
 ## 5. Implementation steps
 
@@ -148,7 +152,7 @@ Unit tests (`git.rs`):
 | `discover_finds_git_and_checks_version` | `version() >= (2, 36, 0)` |
 | `discover_skips_relative_path_dirs` | `path_dirs = ["."]` with a fake `git` / `git.exe` (empty file) in the current directory → `NotFound` (the fake is never run) |
 | `inherited_git_dir_is_ignored` | set `GIT_DIR=<another repo>/.git` in the test process, call `run(["rev-parse","--show-toplevel"])` → returns `cwd`'s repo |
-| `fsmonitor_in_repo_config_is_not_executed` | set repo `.git/config` `core.fsmonitor = "<abs path of agentdock-test-marker>" "<marker path>"` → `run(["status"])` is refused (`UntrustedRepoConfig`) and the marker does not exist. **Control:** plain git `status` creates the marker |
+| `fsmonitor_in_repo_config_is_not_executed` | set repo `.git/config` `core.fsmonitor = "<abs path of agentdock-test-marker>" "<marker path>"` → `run(["status"])` succeeds (the `-c` override wins; not refused) and the marker does not exist. **Control:** plain git `status` creates the marker |
 | `repo_hooks_are_not_executed` | `.git/hooks/pre-commit` containing `#!/bin/sh`, newline, `"<agentdock-test-marker path>" "<marker path>"`; under `cfg(unix)` `chmod 0o755` (Git for Windows runs hooks with its bundled sh) → after `run(["commit","--allow-empty","-m","x"])` the marker does not exist. **Control:** the same command run without `safe_config` (plain `std::process::Command`) creates the marker, proving the test is effective |
 | `ext_protocol_is_blocked` | `run(["ls-remote","ext::sh -c true"])` (Windows: `ext::cmd /c echo x`) → non-zero status; do not assert on localized message text |
 | `timeout_kills_git` | `TIMEOUT = 1ms` running `log` → `Timeout` |
@@ -160,14 +164,19 @@ Unit tests (`git.rs`):
 | `clean_filter_from_repo_config_is_not_executed` | `filter.x.clean` + `.gitattributes` → `add -A` / `status` refused, marker absent. **Control:** plain git `add -A` creates the marker |
 | `config_hooks_are_refused_on_new_git` | git ≥ 2.54: `hook.x.command` + `hook.x.event=pre-commit` → `commit` refused, marker absent (prints SKIPPED on older git) |
 | `global_options_in_args_are_rejected` | `-c core.fsmonitor=...`, `--exec-path`, `--git-dir`, `--work-tree` → `BadArgument`; `--no-optional-locks` works |
+| `nested_repo_filter_is_refused_and_not_executed` | nested repo `sub` registered as gitlink, `filter.x.clean` in `sub`'s own config + same-size modified file → `status` (also from a subdirectory) refused with the submodule path, marker absent. **Control:** plain git `status` creates the marker |
+| `local_hooks_path_is_neutralized_not_refused` | local `core.hooksPath` pointing at a dir with a `pre-commit` hook → wrapper `commit` works, hook does not run. **Control:** plain git runs it |
+| `local_pager_settings_are_neutralized_not_refused` | local `core.pager` / `pager.log` → `log` works, nothing runs (no control: git never pages into a pipe) |
 | `commit_without_message_does_not_open_an_editor` | `commit --allow-empty` returns (non-zero), no hang |
 | `timeout_kills_the_whole_process_tree` | `git daemon` (spawns a grandchild) with a timeout → `Timeout`, the call returns, the listening port is closed afterwards |
+
+Tests that change process-global state (`inherited_git_dir_is_ignored`, `discover_skips_relative_path_dirs`) live in their own test binary `tests/git_process_globals.rs` (extra file, owner-approved) and serialize with a mutex.
 
 ## 7. Acceptance commands and expected results
 
 ```bash
 git --version                                   # must be >= 2.36
-cargo test -p agentdock-integrations git        # 5 unit + 11 integration tests pass
+cargo test -p agentdock-integrations            # 13 unit + 20 integration tests pass (18 in git_wrapper, 2 in git_process_globals)
 ```
 
 If the VM's Git is older than 2.36, stop and ask the owner before installing anything (`sudo apt-get install git` needs approval).

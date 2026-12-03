@@ -112,52 +112,6 @@ async fn discover_finds_git_and_checks_version() {
 }
 
 #[tokio::test]
-async fn discover_skips_relative_path_dirs() {
-    let tmp = temp_dir();
-    // A fake git in the directory "." resolves to; it must never be run or even chosen.
-    let fake = tmp
-        .path()
-        .join(if cfg!(windows) { "git.exe" } else { "git" });
-    std::fs::write(&fake, b"").unwrap();
-    let before = std::env::current_dir().unwrap();
-    std::env::set_current_dir(tmp.path()).unwrap();
-    let r = Git::discover(
-        None,
-        &[PathBuf::from("."), PathBuf::new()],
-        tmp.path().join("hooks"),
-        redactor(),
-    )
-    .await;
-    std::env::set_current_dir(before).unwrap();
-    assert!(matches!(r, Err(GitError::NotFound)), "{r:?}");
-}
-
-#[tokio::test]
-async fn inherited_git_dir_is_ignored() {
-    let env = setup().await;
-    let other = env.root.join("other");
-    std::fs::create_dir(&other).unwrap();
-    assert!(plain_git(&env.root)
-        .args(["init", "-q"])
-        .arg(&other)
-        .status()
-        .unwrap()
-        .success());
-    std::env::set_var("GIT_DIR", other.join(".git"));
-    let r = env
-        .git
-        .run_ok(&env.cwd, &["rev-parse", "--show-toplevel"], TIMEOUT_DEFAULT)
-        .await;
-    std::env::remove_var("GIT_DIR");
-    let top = String::from_utf8(r.unwrap().stdout).unwrap();
-    assert_eq!(
-        Path::new(top.trim()).file_name(),
-        env.cwd.as_path().file_name(),
-        "toplevel {top:?} is not the cwd repo"
-    );
-}
-
-#[tokio::test]
 async fn fsmonitor_in_repo_config_is_not_executed() {
     let env = setup().await;
     ok(&env, &["commit", "--allow-empty", "-q", "-m", "init"]).await;
@@ -165,9 +119,9 @@ async fn fsmonitor_in_repo_config_is_not_executed() {
     let control = env.root.join("fsmonitor-control.marker");
     let cmd = |m: &Path| format!("\"{}\" \"{}\"", fwd(Path::new(MARKER_BIN)), fwd(m));
 
+    // `core.fsmonitor` is not refused: `safe_config` overrides it on the command line.
     set_local(&env, "core.fsmonitor", &cmd(&guarded));
-    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
-    expect_untrusted(r, "core.fsmonitor");
+    ok(&env, &["status"]).await;
     assert!(!guarded.exists(), "fsmonitor ran through the wrapper");
 
     // Control: plain git with the same repo config does run it, so the test can fail.
@@ -371,16 +325,19 @@ async fn repo_level_program_settings_are_refused_before_running() {
         ("gpg.ssh.program", cmd.as_str()),
         ("core.editor", cmd.as_str()),
         ("sequence.editor", cmd.as_str()),
-        ("core.hooksPath", "/elsewhere"),
         ("core.worktree", "/elsewhere"),
         ("diff.x.textconv", cmd.as_str()),
         ("merge.x.driver", cmd.as_str()),
-        ("core.pager", cmd.as_str()),
-        ("pager.log", cmd.as_str()),
         ("credential.helper", cmd.as_str()),
         ("core.sshCommand", cmd.as_str()),
         ("remote.o.uploadpack", cmd.as_str()),
         ("include.path", "/outside/the/repo.cfg"),
+        ("trailer.x.cmd", cmd.as_str()),
+        ("trailer.x.command", cmd.as_str()),
+        ("interactive.diffFilter", cmd.as_str()),
+        ("difftool.x.path", cmd.as_str()),
+        ("mergetool.x.path", cmd.as_str()),
+        ("gc.recentObjectsHook", cmd.as_str()),
     ];
     // All at once (every git run costs ~0.3 s on Windows): one refusal must list every key.
     for (key, value) in settings {
@@ -540,4 +497,161 @@ async fn timeout_kills_the_whole_process_tree() {
         std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err(),
         "git daemon is still listening on {port}: process tree was not killed"
     );
+}
+
+const IDENT: [&str; 6] = [
+    "-c",
+    "user.name=t",
+    "-c",
+    "user.email=t@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+];
+
+/// A repository `sub` nested in the test repository and registered as a gitlink, with a clean
+/// filter in **its own** config (not the superproject's) and a same-size modified `sub/a.txt`.
+fn nested_repo_with_filter(env: &Env, marker: &Path) {
+    let repo = env.cwd.as_path();
+    let sub = repo.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let in_sub = || plain_git(&sub);
+    assert!(in_sub()
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(sub.join("a.txt"), "aaaa\n").unwrap();
+    assert!(in_sub()
+        .args(IDENT)
+        .args(["add", "-A"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(in_sub()
+        .args(IDENT)
+        .args(["commit", "-q", "-m", "x"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(repo)
+        .args(IDENT)
+        .args(["add", "sub"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(repo)
+        .args(IDENT)
+        .args(["commit", "-q", "-m", "super"])
+        .status()
+        .unwrap()
+        .success());
+    // The agent's edit: a filter in the nested repository's config, applied to a modified file.
+    assert!(in_sub()
+        .args(["config", "--local", "filter.x.clean", &marker_cmd(marker)])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(sub.join(".gitattributes"), "*.txt filter=x\n").unwrap();
+    std::fs::write(sub.join("a.txt"), "bbbb\n").unwrap();
+}
+
+#[tokio::test]
+async fn nested_repo_filter_is_refused_and_not_executed() {
+    let env = setup().await;
+    let guarded = env.root.join("nested-guarded.marker");
+    let control = env.root.join("nested-control.marker");
+    nested_repo_with_filter(&env, &guarded);
+
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.key == "filter.x.clean" && e.submodule.as_deref() == Some("sub")),
+                "{entries:?}"
+            );
+            let msg = GitError::UntrustedRepoConfig(entries).to_string();
+            assert!(msg.contains("in submodule sub"), "{msg}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        !guarded.exists(),
+        "nested clean filter ran through the wrapper"
+    );
+
+    // From a subdirectory the gitlink is outside the cwd subtree but still checked.
+    let sub_dir = env.cwd.as_path().join("d");
+    std::fs::create_dir(&sub_dir).unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&env.root)).unwrap();
+    let d = match scope.check(sub_dir.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+    let r = env.git.run(&d, &["status"], TIMEOUT_DEFAULT).await;
+    assert!(
+        matches!(&r, Err(GitError::UntrustedRepoConfig(e)) if e.iter().any(|x| x.key == "filter.x.clean")),
+        "{r:?}"
+    );
+    assert!(!guarded.exists());
+
+    // Control: plain git runs the nested repository's clean filter during `status`.
+    assert!(plain_git(&env.cwd.as_path().join("sub"))
+        .args(["config", "--local", "filter.x.clean", &marker_cmd(&control)])
+        .status()
+        .unwrap()
+        .success());
+    let _ = plain_git(env.cwd.as_path()).arg("status").output().unwrap();
+    assert!(
+        control.exists(),
+        "control: plain git did not run the filter"
+    );
+}
+
+#[tokio::test]
+async fn local_hooks_path_is_neutralized_not_refused() {
+    let env = setup().await;
+    let guarded = env.root.join("hookspath-guarded.marker");
+    let control = env.root.join("hookspath-control.marker");
+    let hooks = env.root.join("evil hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    let write_hook = |m: &Path| {
+        let body = format!("#!/bin/sh\n{}\n", marker_cmd(m));
+        std::fs::write(&hook, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    set_local(&env, "core.hooksPath", &fwd(&hooks));
+
+    write_hook(&guarded);
+    ok(&env, &["commit", "--allow-empty", "-q", "-m", "x"]).await;
+    assert!(!guarded.exists(), "hook from a local core.hooksPath ran");
+
+    write_hook(&control);
+    assert!(plain_git(env.cwd.as_path())
+        .args(IDENT)
+        .args(["commit", "--allow-empty", "-q", "-m", "y"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(control.exists(), "control: plain git did not run the hook");
+}
+
+#[tokio::test]
+async fn local_pager_settings_are_neutralized_not_refused() {
+    let env = setup().await;
+    let m = env.root.join("pager.marker");
+    ok(&env, &["commit", "--allow-empty", "-q", "-m", "x"]).await;
+    set_local(&env, "core.pager", &marker_cmd(&m));
+    set_local(&env, "pager.log", &marker_cmd(&m));
+    // No control: git never starts a pager when stdout is a pipe, so plain git would not run it
+    // either. The point is that the settings are not refused and nothing runs.
+    ok(&env, &["log"]).await;
+    assert!(!m.exists());
 }

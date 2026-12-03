@@ -15,7 +15,8 @@
 //!   other `GIT_*` name are never passed.
 //! * Every call is prefixed with [`safe_config`] (`-c` pairs; command-line config beats every
 //!   config file): `core.fsmonitor` off, `core.hooksPath` at an empty directory, no `ext::`
-//!   transport, no signature checks in `log`. `core.sshCommand` is deliberately not overridden.
+//!   transport, no signature checks in `log`, no submodule recursion. `core.sshCommand` is
+//!   deliberately not overridden. Every call also gets `--no-pager` and `GIT_PAGER=cat`.
 //! * **Trust boundary for configuration**: the user's global and system git config is trusted
 //!   (identity, credential helper, git-lfs filters installed with `git lfs install`). The
 //!   repository's own config (scope `local`, `worktree`, anything included from it, `.gitmodules`)
@@ -25,9 +26,21 @@
 //!   [`GitError::UntrustedRepoConfig`] when a key in [`BLOCKED_REPO_KEYS`] is present: those keys
 //!   make git run a program or change the work tree. Consequence: filters installed with
 //!   `git lfs install --local` are refused; install git-lfs globally.
+//!   `core.hooksPath`, `core.fsmonitor` and the pager keys are **not** on the list because
+//!   `safe_config` / `--no-pager` already neutralize them (husky writes `core.hooksPath` into
+//!   the local config; refusing it would reject most JS repositories).
+//! * **Nested repositories and submodules**: a populated gitlink (index mode 160000, found with
+//!   `git ls-files --stage`, recursively, at most 32 in total and depth 4, otherwise
+//!   [`GitError::SubmoduleLimit`]) has its own `.git/config`, which `git status` consults
+//!   (clean filters run there). The preflight applies the same check to each of them; their
+//!   `local` / `worktree` scopes are untrusted, and a hit is reported with the submodule path.
 //! * The whole process tree is supervised (Windows Job Object, Unix process group). A timeout or
 //!   an exceeded output cap kills the tree, not only the launcher (`Git\cmd\git.exe` starts
-//!   `mingw64\bin\git.exe`, which starts `sh`, editors, `git-daemon`, ...).
+//!   `mingw64\bin\git.exe`, which starts `sh`, editors, `git-daemon`, ...). Dropping the future
+//!   (caller cancelled) kills the tree too.
+//! * Time: the preflight (all its git runs together) gets `min(timeout, 30 s)`, the command gets
+//!   `timeout`; one call can take up to the caller's timeout plus 30 s. Cost: at least two git
+//!   processes per call (config listing and gitlink listing), more with submodules.
 //! * stdout and stderr are drained concurrently with caps; stderr is lossy-decoded, redacted
 //!   (P2-7), whitespace-collapsed and cut to 240 characters before it reaches [`GitOutput`] or
 //!   [`GitError`].
@@ -38,8 +51,13 @@
 //!   new ones appear in new versions. Keys not on the list (for example `http.*`, `url.*`,
 //!   `submodule.*.update`, `alias.*`) are not checked; the `.gitattributes` / `.gitmodules` files
 //!   themselves are not inspected.
-//! * The preflight and the real command are two git runs; a config edited in between is not
-//!   covered (the agent runs concurrently with AgentDock).
+//! * The preflight and the real command are separate git runs; a config edited in between is not
+//!   covered (the agent runs concurrently with AgentDock). In that window keys that `safe_config`
+//!   does not override (`filter.*.clean`, `gpg.program`, `diff.*.textconv`, ...) can still run.
+//! * Trust in the user's global config is by scope, not by file location: if it `include`s a file
+//!   inside a workspace the agent can write, that file is trusted as `global`.
+//! * Unix: a descendant that leaves the process group (`setsid`) is not reached by the kill.
+//!   On Windows a Job Object has no such escape.
 //! * A preflight that cannot be completed (non-zero exit, timeout, cap) fails closed.
 //! * Subcommand-level options (`--upload-pack=...`, `--config=...`) are not validated here;
 //!   callers pass ref names through [`check_ref_arg`].
@@ -49,7 +67,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agentdock_core::redact::Redactor;
 use agentdock_policy::path_scope::ScopedPath;
@@ -104,6 +122,9 @@ pub fn safe_config(empty_hooks_dir: &Path) -> Vec<String> {
         "credential.interactive=never".to_string(),
         // `log` would run `gpg.program` on a forged `gpgsig` header.
         "log.showSignature=false".to_string(),
+        // A submodule's own config (filters, ...) must not be pulled in by recursion.
+        "submodule.recurse=false".to_string(),
+        "fetch.recurseSubmodules=false".to_string(),
     ] {
         out.push("-c".to_string());
         out.push(pair);
@@ -134,14 +155,18 @@ const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
     // Signing programs (commit.gpgsign, log.showSignature, tag -s ...).
     ("gpg", Sub::Any, "program"),
     ("gpg", Sub::Some, "defaultkeycommand"),
-    // Editors, pagers, hooks.
+    // Editors and hooks. Not listed on purpose: `core.hooksPath` and `core.fsmonitor` (overridden
+    // by `safe_config`; command-line config wins), `core.pager` / `pager.*` (every call gets
+    // `--no-pager` and `GIT_PAGER=cat`; git never pages into a pipe anyway). Tools such as husky
+    // write `core.hooksPath` into the local config, so blocking it would refuse most JS repos.
     ("core", Sub::None, "editor"),
     ("sequence", Sub::None, "editor"),
-    ("core", Sub::None, "pager"),
-    ("pager", Sub::Any, "*"),
-    ("core", Sub::None, "fsmonitor"),
-    ("core", Sub::None, "hookspath"),
     ("hook", Sub::Any, "*"),
+    ("trailer", Sub::Some, "cmd"),
+    ("trailer", Sub::Some, "command"),
+    ("interactive", Sub::None, "difffilter"),
+    // Not known to be triggerable by the commands AgentDock runs; blocked to be safe.
+    ("gc", Sub::None, "recentobjectshook"),
     // Moves the work tree outside the scope-checked directory.
     ("core", Sub::None, "worktree"),
     ("core", Sub::None, "alternaterefscommand"),
@@ -151,7 +176,9 @@ const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
     ("diff", Sub::Some, "textconv"),
     ("merge", Sub::Some, "driver"),
     ("difftool", Sub::Some, "cmd"),
+    ("difftool", Sub::Some, "path"),
     ("mergetool", Sub::Some, "cmd"),
+    ("mergetool", Sub::Some, "path"),
     // Network helpers.
     ("credential", Sub::Any, "helper"),
     ("core", Sub::None, "sshcommand"),
@@ -191,6 +218,9 @@ fn is_blocked_key(key: &str) -> bool {
 /// One repository-level setting that made git run be refused. The value is never kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedConfig {
+    /// Path of the submodule / nested repository (relative to the repository AgentDock was
+    /// asked to use) whose own config holds the key; `None` for the repository itself.
+    pub submodule: Option<String>,
     pub key: String,
     /// `file:<path>` as printed by `git config --show-origin` (redacted).
     pub origin: String,
@@ -199,14 +229,21 @@ pub struct UntrustedConfig {
 fn describe_untrusted(entries: &[UntrustedConfig]) -> String {
     entries
         .iter()
-        .map(|e| format!("{} ({})", e.key, e.origin))
+        .map(|e| match &e.submodule {
+            Some(sub) => format!("{} ({}) in submodule {sub}", e.key, e.origin),
+            None => format!("{} ({})", e.key, e.origin),
+        })
         .collect::<Vec<_>>()
         .join(", ")
 }
 
 /// Parses `git config --list --show-origin --show-scope -z` (`scope NUL origin NUL key [LF value]
 /// NUL`, repeated) and returns the blocked keys in untrusted scopes.
-fn untrusted_entries(stdout: &[u8], redactor: &Redactor) -> Vec<UntrustedConfig> {
+fn untrusted_entries(
+    stdout: &[u8],
+    redactor: &Redactor,
+    submodule: Option<&str>,
+) -> Vec<UntrustedConfig> {
     let text = String::from_utf8_lossy(stdout);
     let fields: Vec<&str> = text.split('\0').collect();
     let mut out: Vec<UntrustedConfig> = Vec::new();
@@ -218,6 +255,7 @@ fn untrusted_entries(stdout: &[u8], redactor: &Redactor) -> Vec<UntrustedConfig>
         let key = kv.split_once('\n').map_or(*kv, |(k, _)| k);
         if is_blocked_key(key) {
             let entry = UntrustedConfig {
+                submodule: submodule.map(str::to_string),
                 key: key.to_string(),
                 origin: redactor.redact_text(origin).value,
             };
@@ -261,6 +299,13 @@ pub enum GitError {
         describe_untrusted(.0)
     )]
     UntrustedRepoConfig(Vec<UntrustedConfig>),
+    /// More submodules, deeper nesting or an unusual path than the preflight can check; refused
+    /// (fail closed) because an unchecked submodule could hold a filter in its own config.
+    #[error(
+        "repository has more submodules or deeper nesting than the preflight checks \
+         (at most 32 submodules, depth 4, UTF-8 paths)"
+    )]
+    SubmoduleLimit,
     #[error("io error: {0:?}")]
     Io(std::io::ErrorKind),
 }
@@ -287,7 +332,14 @@ impl Git {
         let exe = resolve_exe(explicit, path_dirs).ok_or(GitError::NotFound)?;
         let mut cmd = base_command(&exe);
         cmd.arg("--version");
-        let out = spawn_capped(cmd, TIMEOUT_DEFAULT, MAX_STDOUT, MAX_STDERR).await?;
+        let out = spawn_capped(
+            cmd,
+            TIMEOUT_DEFAULT,
+            MAX_STDOUT,
+            MAX_STDERR,
+            StdoutMode::Keep,
+        )
+        .await?;
         if out.status != 0 {
             return Err(GitError::NotFound);
         }
@@ -354,9 +406,10 @@ impl Git {
         max_stderr: usize,
     ) -> Result<GitOutput, GitError> {
         validate_args(args)?;
-        self.preflight(cwd, timeout.min(TIMEOUT_DEFAULT)).await?;
+        self.preflight(cwd.as_path(), timeout.min(TIMEOUT_DEFAULT))
+            .await?;
         let captured = self
-            .exec(cwd, args, timeout, max_stdout, max_stderr)
+            .exec(cwd.as_path(), args, timeout, max_stdout, max_stderr)
             .await?;
         Ok(GitOutput {
             status: captured.status,
@@ -365,11 +418,51 @@ impl Git {
         })
     }
 
-    /// Lists the repository-level config and refuses when it names a program to run.
-    async fn preflight(&self, cwd: &ScopedPath, timeout: Duration) -> Result<(), GitError> {
+    /// Lists the repository-level config of the repository and of every populated submodule /
+    /// nested repository (index entries of mode 160000, recursively) and refuses when one names
+    /// a program to run. `budget` is the time for the whole preflight.
+    async fn preflight(&self, cwd: &Path, budget: Duration) -> Result<(), GitError> {
+        let deadline = Instant::now() + budget;
+        let mut hits: Vec<UntrustedConfig> = Vec::new();
+        let mut checked = 0usize;
+        // (directory, label for messages, depth)
+        let mut stack: Vec<(PathBuf, Option<String>, usize)> = vec![(cwd.to_path_buf(), None, 0)];
+        while let Some((dir, label, depth)) = stack.pop() {
+            self.check_config(&dir, label.as_deref(), deadline, budget, &mut hits)
+                .await?;
+            for rel in self
+                .populated_gitlinks(&dir, deadline, budget, depth)
+                .await?
+            {
+                if depth + 1 > MAX_SUBMODULE_DEPTH || checked >= MAX_SUBMODULES {
+                    return Err(GitError::SubmoduleLimit);
+                }
+                checked += 1;
+                let shown = match &label {
+                    Some(parent) => format!("{parent}/{rel}"),
+                    None => rel.clone(),
+                };
+                stack.push((dir.join(&rel), Some(shown), depth + 1));
+            }
+        }
+        if hits.is_empty() {
+            Ok(())
+        } else {
+            Err(GitError::UntrustedRepoConfig(hits))
+        }
+    }
+
+    async fn check_config(
+        &self,
+        dir: &Path,
+        label: Option<&str>,
+        deadline: Instant,
+        budget: Duration,
+        hits: &mut Vec<UntrustedConfig>,
+    ) -> Result<(), GitError> {
         let captured = self
-            .exec(
-                cwd,
+            .exec_until(
+                dir,
                 &[
                     "config",
                     "--list",
@@ -378,9 +471,9 @@ impl Git {
                     "--show-scope",
                     "-z",
                 ],
-                timeout,
-                MAX_STDOUT,
-                MAX_STDERR,
+                deadline,
+                budget,
+                StdoutMode::Keep,
             )
             .await?;
         if captured.status != 0 {
@@ -389,29 +482,122 @@ impl Git {
                 stderr: sanitize_stderr(&self.redactor, &captured.stderr),
             });
         }
-        let hits = untrusted_entries(&captured.stdout, &self.redactor);
-        if hits.is_empty() {
-            Ok(())
-        } else {
-            Err(GitError::UntrustedRepoConfig(hits))
+        for entry in untrusted_entries(&captured.stdout, &self.redactor, label) {
+            if !hits.contains(&entry) {
+                hits.push(entry);
+            }
         }
+        Ok(())
     }
 
-    /// The only place that starts a git command: safe config, `-C`, the arguments.
+    /// Paths (relative to `dir`) of the gitlinks in the index whose directory holds a repository.
+    /// Outside a repository (`depth == 0`, `ls-files` fails) there are none.
+    async fn populated_gitlinks(
+        &self,
+        dir: &Path,
+        deadline: Instant,
+        budget: Duration,
+        depth: usize,
+    ) -> Result<Vec<String>, GitError> {
+        // `:/` = the whole repository; paths are printed relative to `dir`.
+        let captured = self
+            .exec_until(
+                dir,
+                &["ls-files", "--stage", "-z", "--", ":/"],
+                deadline,
+                budget,
+                StdoutMode::Gitlinks,
+            )
+            .await?;
+        if captured.status != 0 {
+            if depth == 0 {
+                return Ok(Vec::new());
+            }
+            return Err(GitError::Failed {
+                status: captured.status,
+                stderr: sanitize_stderr(&self.redactor, &captured.stderr),
+            });
+        }
+        let mut out = Vec::new();
+        for entry in captured.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+            // `160000 <sha> <stage>\t<path>`
+            let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
+                return Err(GitError::SubmoduleLimit);
+            };
+            let path = std::str::from_utf8(entry.get(tab + 1..).unwrap_or_default())
+                .map_err(|_| GitError::SubmoduleLimit)?;
+            // Only populated ones: an empty directory has no config of its own.
+            if dir.join(path).join(".git").exists() {
+                out.push(path.to_string());
+            }
+        }
+        Ok(out)
+    }
+
+    /// [`Git::exec`] with a shared deadline.
+    async fn exec_until(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        deadline: Instant,
+        budget: Duration,
+        mode: StdoutMode,
+    ) -> Result<Captured, GitError> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(GitError::Timeout(budget));
+        }
+        self.exec_mode(cwd, args, remaining, MAX_STDOUT, MAX_STDERR, mode)
+            .await
+            .map_err(|e| match e {
+                GitError::Timeout(_) => GitError::Timeout(budget),
+                other => other,
+            })
+    }
+
     async fn exec(
         &self,
-        cwd: &ScopedPath,
+        cwd: &Path,
         args: &[&str],
         timeout: Duration,
         max_stdout: usize,
         max_stderr: usize,
     ) -> Result<Captured, GitError> {
+        self.exec_mode(cwd, args, timeout, max_stdout, max_stderr, StdoutMode::Keep)
+            .await
+    }
+
+    /// The only place that starts a git command: safe config, `--no-pager`, `-C`, the arguments.
+    async fn exec_mode(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        timeout: Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+        mode: StdoutMode,
+    ) -> Result<Captured, GitError> {
         let mut cmd = base_command(&self.exe);
         cmd.args(safe_config(&self.hooks_dir));
-        cmd.arg("-C").arg(cwd.as_path());
+        cmd.arg("--no-pager");
+        cmd.arg("-C").arg(cwd);
         cmd.args(args);
-        spawn_capped(cmd, timeout, max_stdout, max_stderr).await
+        spawn_capped(cmd, timeout, max_stdout, max_stderr, mode).await
     }
+}
+
+/// Limits of the submodule walk in the preflight; beyond them the call is refused.
+const MAX_SUBMODULE_DEPTH: usize = 4;
+const MAX_SUBMODULES: usize = 32;
+
+/// What to keep of stdout.
+#[derive(Clone, Copy)]
+enum StdoutMode {
+    /// All of it, up to the cap.
+    Keep,
+    /// `ls-files --stage -z` entries of mode 160000 only (the index can be much larger than the
+    /// cap; gitlinks are few).
+    Gitlinks,
 }
 
 /// NUL bytes and global options other than [`SAFE_GLOBAL_FLAGS`] before the subcommand.
@@ -503,6 +689,9 @@ fn base_command(exe: &Path) -> Command {
     // No editor can start (`commit` without -m, `rebase -i`); `false` fails at once.
     cmd.env("GIT_EDITOR", OsString::from("false"));
     cmd.env("GIT_SEQUENCE_EDITOR", OsString::from("false"));
+    // Never a pager (git does not page into a pipe anyway; `--no-pager` is also passed).
+    cmd.env("GIT_PAGER", OsString::from("cat"));
+    cmd.env("PAGER", OsString::from("cat"));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -543,6 +732,16 @@ async fn wait_direct(child: &mut Box<dyn ChildWrapper>) -> std::io::Result<ExitS
     child.wait().await
 }
 
+/// Kills the whole process tree when dropped. `kill_on_drop` alone only kills the direct child
+/// (and on Unix not its group), so a cancelled call would leave git's children running.
+struct TreeGuard(Box<dyn ChildWrapper>);
+
+impl Drop for TreeGuard {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
 /// Kills the whole tree, then reaps the direct child (bounded).
 async fn kill_tree(child: &mut Box<dyn ChildWrapper>) {
     let _ = child.start_kill();
@@ -556,25 +755,31 @@ async fn spawn_capped(
     timeout: Duration,
     max_stdout: usize,
     max_stderr: usize,
+    mode: StdoutMode,
 ) -> Result<Captured, GitError> {
-    let mut child = wrap(cmd).spawn().map_err(|e| GitError::Io(e.kind()))?;
-    let stdout = child
-        .stdout()
-        .take()
-        .ok_or(GitError::Io(std::io::ErrorKind::Other))?;
-    let stderr = child
-        .stderr()
-        .take()
-        .ok_or(GitError::Io(std::io::ErrorKind::Other))?;
+    // Also kills the tree when this future is dropped (caller cancelled, runtime shutdown).
+    let mut guard = TreeGuard(wrap(cmd).spawn().map_err(|e| GitError::Io(e.kind()))?);
+    let child = &mut guard.0;
+    let Some(stdout) = child.stdout().take() else {
+        kill_tree(child).await;
+        return Err(GitError::Io(std::io::ErrorKind::Other));
+    };
+    let Some(stderr) = child.stderr().take() else {
+        kill_tree(child).await;
+        return Err(GitError::Io(std::io::ErrorKind::Other));
+    };
 
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
     // `try_join!` stops at the first error: a cap being exceeded or an I/O failure.
     let io = async {
-        tokio::try_join!(
-            read_capped(stdout, max_stdout),
-            read_capped(stderr, max_stderr)
-        )
+        let out = async {
+            match mode {
+                StdoutMode::Keep => read_capped(stdout, max_stdout).await,
+                StdoutMode::Gitlinks => read_gitlinks(stdout, max_stdout).await,
+            }
+        };
+        tokio::try_join!(out, read_capped(stderr, max_stderr))
     };
     tokio::pin!(io);
 
@@ -582,26 +787,26 @@ async fn spawn_capped(
         r = &mut io => match r {
             Ok(v) => v,
             Err(e) => {
-                kill_tree(&mut child).await;
+                kill_tree(child).await;
                 return Err(e);
             }
         },
         _ = &mut sleep => {
-            kill_tree(&mut child).await;
+            kill_tree(child).await;
             return Err(GitError::Timeout(timeout));
         }
     };
     // Both pipes are at EOF; wait for the exit code.
     let status = tokio::select! {
-        r = wait_direct(&mut child) => match r {
+        r = wait_direct(child) => match r {
             Ok(s) => s,
             Err(e) => {
-                kill_tree(&mut child).await;
+                kill_tree(child).await;
                 return Err(GitError::Io(e.kind()));
             }
         },
         _ = &mut sleep => {
-            kill_tree(&mut child).await;
+            kill_tree(child).await;
             return Err(GitError::Timeout(timeout));
         }
     };
@@ -612,6 +817,40 @@ async fn spawn_capped(
         stdout: out,
         stderr: err,
     })
+}
+
+/// Reads `ls-files --stage -z` output and keeps only the NUL-terminated entries of mode 160000
+/// (at most `max` bytes kept; a single entry longer than 64 KiB is an error).
+async fn read_gitlinks<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max: usize,
+) -> Result<Vec<u8>, GitError> {
+    const MAX_ENTRY: usize = 64 * 1024;
+    let mut kept = Vec::new();
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|e| GitError::Io(e.kind()))?;
+        if n == 0 {
+            return Ok(kept);
+        }
+        carry.extend_from_slice(chunk.get(..n).unwrap_or_default());
+        while let Some(pos) = carry.iter().position(|b| *b == 0) {
+            let entry: Vec<u8> = carry.drain(..=pos).collect();
+            if entry.starts_with(b"160000 ") {
+                if kept.len() + entry.len() > max {
+                    return Err(GitError::OutputTooLarge);
+                }
+                kept.extend_from_slice(&entry);
+            }
+        }
+        if carry.len() > MAX_ENTRY {
+            return Err(GitError::OutputTooLarge);
+        }
+    }
 }
 
 async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, max: usize) -> Result<Vec<u8>, GitError> {
@@ -733,8 +972,6 @@ mod tests {
             "core.editor",
             "core.Editor",
             "sequence.editor",
-            "core.fsmonitor",
-            "core.hooksPath",
             "hook.x.command",
             "hook.x.event",
             "core.worktree",
@@ -742,8 +979,6 @@ mod tests {
             "diff.word.textconv",
             "diff.x.command",
             "merge.x.driver",
-            "core.pager",
-            "pager.log",
             "credential.helper",
             "credential.https://h.example.helper",
             "core.sshCommand",
@@ -752,6 +987,13 @@ mod tests {
             "remote.origin.receivepack",
             "include.path",
             "includeIf.gitdir:/x/.path",
+            "trailer.x.cmd",
+            "trailer.x.command",
+            "interactive.diffFilter",
+            "difftool.x.path",
+            "mergetool.x.path",
+            "gc.recentObjectsHook",
+            "difftool.x.cmd",
         ] {
             assert!(is_blocked_key(key), "{key}");
         }
@@ -761,6 +1003,11 @@ mod tests {
     fn harmless_keys_are_not_blocked() {
         for key in [
             "user.name",
+            "core.hooksPath",
+            "core.fsmonitor",
+            "core.pager",
+            "pager.log",
+            "submodule.recurse",
             "core.autocrlf",
             "filter.lfs.required",
             "gpg.format",
@@ -815,11 +1062,35 @@ mod tests {
             ("local", "file:/r/.git/config", "user.name\nt"),
             ("local", "file:/r/.git/config", "core.bare"),
         ]);
-        let hits = untrusted_entries(&bytes, &r);
+        let hits = untrusted_entries(&bytes, &r, None);
         let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
         assert_eq!(keys, ["filter.x.clean", "core.editor", "hook.y.command"]);
         // values never appear in the entries
         assert!(hits.iter().all(|h| !h.origin.contains("prog")));
+    }
+
+    #[tokio::test]
+    async fn gitlink_reader_keeps_only_mode_160000() {
+        let mut input = Vec::new();
+        for i in 0..5000 {
+            input.extend_from_slice(format!("100644 {i:040} 0\tdir/file{i}.txt\0").as_bytes());
+            if i % 1000 == 0 {
+                input.extend_from_slice(format!("160000 {i:040} 0\tmods/sub{i}\0").as_bytes());
+            }
+        }
+        // far more than the cap overall, but only the 5 gitlinks are kept
+        let kept = read_gitlinks(&input[..], 4096).await.unwrap();
+        let text = String::from_utf8(kept).unwrap();
+        assert_eq!(text.matches("160000 ").count(), 5, "{text}");
+        assert!(!text.contains("100644"));
+        // too many gitlinks for the cap -> error, not silent truncation
+        let many: Vec<u8> = (0..100)
+            .flat_map(|i| format!("160000 {i:040} 0\tm/s{i}\0").into_bytes())
+            .collect();
+        assert!(matches!(
+            read_gitlinks(&many[..], 512).await,
+            Err(GitError::OutputTooLarge)
+        ));
     }
 
     #[test]
