@@ -1,18 +1,39 @@
 //! Git CLI wrapper (P5-1, issue #9). Every `git` command AgentDock itself runs goes through
 //! [`Git`].
 //!
-//! # Guarantee levels (round 9)
+//! # Guarantee levels (round 9, premise and window corrected in round 10)
 //!
-//! * **G (guaranteed)**: while the wrapper runs a supported subcommand it does not execute a
-//!   program the agent chose (hooks, filters, fsmonitor, `core.sshCommand`, a repository-level
-//!   credential helper, git-lfs, ...) and does not write outside the repository. git-lfs is
-//!   switched off completely (see below), so `.lfsconfig` is never read.
+//! * **G (guaranteed)**, **on the premise that no process modifies the repository's files
+//!   (`.git`, including config, layout files and module directories) concurrently with the
+//!   call**: while the wrapper runs a supported subcommand it does not execute a program the
+//!   agent chose (hooks, filters, fsmonitor, `core.sshCommand`, a repository-level credential
+//!   helper, git-lfs, ...) and does not write outside the repository (this assumes there is no
+//!   link, symlink or junction directly inside a git dir; the wrapper refuses one, deeper ones
+//!   such as `refs/heads/<x>` are not looked at). git-lfs is switched off completely (see
+//!   below), so `.lfsconfig` is never read. **Without that premise** there is a window: the
+//!   watched files are compared once more right before the process is started (the comparison is
+//!   the last step, it takes 1 to 8 ms, and a change reruns the preflight), so the length of the
+//!   preflight (module directories, submodules) no longer widens it. What is left is the time
+//!   from the last comparison until git has read the config: measured on a Windows 11 development
+//!   machine, `CreateProcess` with the Job Object took 170 to 390 ms, and git needs more time
+//!   after that to start. It is independent of the repository, but an agent that writes at the
+//!   right moment (it can observe the wrapper's git starting, for example) is **not** stopped:
+//!   a change in that window is only reported after the run ([`GitError::ConfigChangedDuringRun`]),
+//!   when a filter may already have run. Round 9 wrongly described this as needing a tight loop;
+//!   a reviewer ran a planted filter with a window of about 10 s (32 module directories), which
+//!   the pre-spawn comparison now closes (`a_filter_planted_after_the_module_stage_never_runs`).
 //! * **B (best effort)**: a path or setting the agent planted that makes git connect to a UNC
 //!   path (an NTLM authentication attempt) is blocked on every route known to us (layout files,
 //!   typed config values, alternates, legacy remotes, nested `.git` of untracked directories),
 //!   but this list is not claimed to be complete. Known residual risk: a `.git` (a gitfile, or a
 //!   `commondir`) deeper than the bounded scan of the untracked directories (see
 //!   `scan_nested_git`), which `status` and `add -A` read while they list untracked files.
+//!   Also not covered: an HTTPS remote (an allowed `remote.<n>.url`) whose server answers
+//!   `401 Negotiate` can make libcurl authenticate with the Windows credentials (SSPI); that is
+//!   the network boundary of **P7-2**, not of this wrapper. A scan that reaches its bound stops
+//!   quietly, and a big untracked directory such as `node_modules` can use the bound up (ignored
+//!   directories are not skipped, because ignore rules would need git), so the nested `.git`
+//!   check is best effort. The same scan runs in the work tree of every populated submodule.
 //!   Inference, not verified: the agent runtime itself also runs git in the workspace (Claude
 //!   Code collects `git status`, for example), so such a connection cannot be prevented by
 //!   AgentDock alone; the real control is at the OS level (Windows "Restrict NTLM: Outgoing NTLM
@@ -24,7 +45,7 @@
 //! The wrapper runs **only the subcommands P5 to P7 use**, each with an allowlist of flags
 //! (`COMMANDS`): `rev-parse`, `symbolic-ref`, `status`, `diff`, `show-ref`, `for-each-ref`,
 //! `cat-file`, `check-ref-format`, `ls-remote`, `branch --no-track`, `update-ref -d`,
-//! `update-index --add --cacheinfo`, `add -A`, `reset -q`, `commit -m`, `push --porcelain`,
+//! `update-index --add --cacheinfo`, `add -A`, `reset -q [-- <paths>]`, `commit -m`, `push --porcelain`,
 //! `worktree add|list`, `remote [get-url|set-url]`. Everything else, `rebase`, `am`,
 //! `cherry-pick`, `revert`, `merge`, `bisect`, `submodule`, `checkout`, `fetch`, `clone`, `init`,
 //! `config`, `worktree remove|prune`, `branch -D`, ... is [`GitError::UnsupportedSubcommand`]
@@ -168,8 +189,11 @@
 //!   a verified config). The snapshot is taken before the git process of each directory starts
 //!   and also covers files that do not exist yet (`config.worktree`, linked-worktree and
 //!   submodule configs). A program that ran in the window can restore the file afterwards, so
-//!   silence proves nothing. It needs an agent that writes the config in a tight loop around the
-//!   call; alpha agents run with the user's own privileges anyway. The owner signs this off.
+//!   silence proves nothing. Since round 10 the files are also compared right before the process
+//!   starts (see "Guarantee levels"): the window is the process start (measured 170 to 390 ms
+//!   for `CreateProcess` plus git's own start-up on a Windows 11 development machine), not the
+//!   length of the preflight, and an agent that can time a write into it is not stopped. Alpha
+//!   agents run with the user's own privileges anyway. The owner signs this off.
 //! * Repository discovery is no longer done by git (see "Repository selection"), so the
 //!   round-6 window (git reading a UNC `core.worktree` or a bare-shaped `commondir` during the
 //!   preflight) is closed; measured with a local named pipe: plain git opens it, the wrapper's git
@@ -1187,6 +1211,26 @@ struct Layout {
 /// Repo-level refusals: any `objects/info/alternates` or `http-alternates`, any file in
 /// `<common>/remotes` or `<common>/branches` (legacy remote definitions git still reads), a UNC
 /// value anywhere. (`.lfsconfig` is not read: git-lfs is switched off.)
+/// A link (symlink, junction or any other reparse point) directly inside a git dir could send a
+/// write (`objects`, `refs`, `hooks`, `modules`, ...) outside the repository.
+fn reject_links_in(gitdir: &Path) -> Result<(), GitError> {
+    for e in bounded_entries(gitdir)? {
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        let mut link = meta.file_type().is_symlink();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            link |= meta.file_attributes() & 0x400 != 0; // FILE_ATTRIBUTE_REPARSE_POINT
+        }
+        if link {
+            return Err(GitError::UnsafeRepoLayout("link inside the git dir"));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_layout(dir: &Path, depth: usize) -> Result<Option<Layout>, GitError> {
     let Some(w0) = own_worktree(dir) else {
         return Ok(None);
@@ -1287,6 +1331,10 @@ fn resolve_layout(dir: &Path, depth: usize) -> Result<Option<Layout>, GitError> 
         if used {
             return Err(bad(what));
         }
+    }
+    reject_links_in(&gitdir)?;
+    if !same_path(&gitdir, &common) {
+        reject_links_in(&common)?;
     }
     Ok(Some(Layout {
         worktree: w,
@@ -1393,14 +1441,24 @@ fn own_worktree(dir: &Path) -> Option<PathBuf> {
 /// at the bound (a huge `node_modules` is not a reason to refuse), so a `.git` deeper than the
 /// bound is a known residual risk.
 fn scan_nested_git(top: &Path) -> Result<(), GitError> {
-    const MAX_DIRS: usize = 3000;
-    const MAX_TIME: Duration = Duration::from_millis(250);
+    scan_nested_git_bounded(top, SCAN_MAX_DIRS, SCAN_MAX_TIME)
+}
+
+/// Bounds of [`scan_nested_git`].
+const SCAN_MAX_DIRS: usize = 3000;
+const SCAN_MAX_TIME: Duration = Duration::from_millis(250);
+
+fn scan_nested_git_bounded(
+    top: &Path,
+    max_dirs: usize,
+    max_time: Duration,
+) -> Result<(), GitError> {
     let start = Instant::now();
     let mut queue: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
     queue.push_back(top.to_path_buf());
     let mut visited = 0usize;
     while let Some(dir) = queue.pop_front() {
-        if visited >= MAX_DIRS || start.elapsed() > MAX_TIME {
+        if visited >= max_dirs || start.elapsed() > max_time {
             break;
         }
         visited += 1;
@@ -1408,7 +1466,9 @@ fn scan_nested_git(top: &Path) -> Result<(), GitError> {
             continue;
         };
         let entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
-        let has_git = entries.iter().any(|e| e.file_name() == ".git");
+        let has_git = entries
+            .iter()
+            .any(|e| e.file_name().eq_ignore_ascii_case(".git"));
         if has_git && dir != top {
             // a nested repository: git does not look inside it either
             resolve_layout(&dir, 0)?;
@@ -1416,7 +1476,7 @@ fn scan_nested_git(top: &Path) -> Result<(), GitError> {
         }
         for e in entries {
             let Ok(ft) = e.file_type() else { continue };
-            if e.file_name() != ".git" && ft.is_dir() && !ft.is_symlink() {
+            if !e.file_name().eq_ignore_ascii_case(".git") && ft.is_dir() && !ft.is_symlink() {
                 queue.push_back(e.path());
             }
         }
@@ -1705,13 +1765,40 @@ impl Git {
     ) -> Result<GitOutput, GitError> {
         let read_only = validate_args(args)?;
         let budget = timeout.min(TIMEOUT_DEFAULT);
-        let prepared = self.preflight(cwd.as_path(), budget).await?;
-        if !read_only {
-            if let Some(l) = &prepared.layout {
-                refuse_in_progress_state(l)?;
+        let mut prepared = self.preflight(cwd.as_path(), budget).await?;
+        // The preflight can take seconds (an agent can add module directories to stretch it), so
+        // the watched files are compared again right before the process is started; a change
+        // runs the preflight again (and the comparison again). What is left is the time between
+        // the last comparison and the start of the process, which does not depend on the
+        // repository. Three rounds at most, then the call is refused.
+        let mut hook = Some(after_preflight);
+        let mut rounds = 0;
+        loop {
+            if !read_only {
+                if let Some(l) = &prepared.layout {
+                    refuse_in_progress_state(l)?;
+                }
+            }
+            if let Some(h) = hook.take() {
+                h();
+            }
+            let changed = prepared
+                .watch
+                .iter()
+                .any(|(path, state)| snapshot_one(path) != *state);
+            if !changed {
+                break;
+            }
+            rounds += 1;
+            match self.preflight(cwd.as_path(), budget).await {
+                Ok(p) if rounds < 3 => prepared = p,
+                Ok(_) => return Err(GitError::ConfigChangedDuringRun(Vec::new())),
+                Err(GitError::UntrustedRepoConfig(entries)) => {
+                    return Err(GitError::ConfigChangedDuringRun(entries))
+                }
+                Err(_) => return Err(GitError::ConfigChangedDuringRun(Vec::new())),
             }
         }
-        after_preflight();
         let captured = self
             .exec(
                 cwd.as_path(),
@@ -1776,9 +1863,11 @@ impl Git {
             }
             if depth == 0 {
                 top = layout.clone();
-                if let Some(l) = &layout {
-                    scan_nested_git(&l.worktree)?;
-                }
+            }
+            if let Some(l) = &layout {
+                // the work tree of a populated submodule can hold untracked directories with a
+                // `.git` of their own just as well
+                scan_nested_git(&l.worktree)?;
             }
             let Some(l) = layout.as_ref() else {
                 // Not inside any repository: there is no repository config to check, and
@@ -2224,6 +2313,12 @@ fn add_shape(flags: &[&str], pos: &[&str]) -> bool {
     }
 }
 
+/// `reset -q` (the whole index) or `reset -q -- <path>...`; never a revision (`reset -q HEAD~1`
+/// moves the branch).
+fn reset_shape(flags: &[&str], pos: &[&str]) -> bool {
+    (flags == ["-q"] && pos.is_empty()) || (flags == ["-q", "--"] && !pos.is_empty())
+}
+
 /// `commit -m <message>`: never without a message (no editor), never `--amend` and friends.
 fn commit_shape(flags: &[&str], pos: &[&str]) -> bool {
     flags == ["-m"] && pos.is_empty()
@@ -2373,7 +2468,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         name: "reset",
         bare_ok: false,
-        spec: spec(&["-q"], &[], &[], false),
+        spec: shaped(spec(&["-q"], &[], &[], false), reset_shape),
         subs: &[],
     },
     Cmd {
@@ -3832,6 +3927,8 @@ mod tests {
             vec!["add", "a.txt"],
             vec!["add", "--", "a.txt"],
             vec!["commit", "-m", "x"],
+            vec!["reset", "-q"],
+            vec!["reset", "-q", "--", "a.txt"],
             vec!["push", "origin", "b"],
             vec!["worktree", "add", "../wt"],
         ] {
@@ -3867,6 +3964,10 @@ mod tests {
             vec!["update-index", "--cacheinfo"],
             vec!["add"],
             vec!["add", "-A", "a.txt"],
+            vec!["reset", "-q", "HEAD~1"],
+            vec!["reset", "-q", "a.txt"],
+            vec!["reset", "-q", "--"],
+            vec!["reset"],
             vec!["commit"],
             vec!["commit", "-m"],
             vec!["commit", "-m", "x", "extra"],
@@ -4054,6 +4155,64 @@ mod tests {
             panic!()
         };
         assert!(n.chars().count() <= 32 && !n.contains('\u{1b}'));
+    }
+
+    /// Every call pins these variables; dropping one (for example `GIT_NO_LAZY_FETCH`, which keeps
+    /// a partial clone from fetching on demand) fails here.
+    #[test]
+    fn every_command_gets_the_pinned_environment() {
+        let cmd = base_command(Path::new("git"));
+        let envs: std::collections::HashMap<_, _> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_os_string(), v.map(|v| v.to_os_string())))
+            .collect();
+        for (k, v) in [
+            ("GIT_NO_LAZY_FETCH", "1"),
+            ("GIT_LFS_SKIP_SMUDGE", "1"),
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GCM_INTERACTIVE", "never"),
+            ("GIT_EDITOR", "false"),
+            ("GIT_SEQUENCE_EDITOR", "false"),
+        ] {
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new(k)),
+                Some(&Some(std::ffi::OsString::from(v))),
+                "{k}"
+            );
+        }
+    }
+
+    /// The nested `.git` scan has a bound (directories); beyond it the scan stops quietly (a huge
+    /// `node_modules` is not a reason to refuse) and a `.git` there is not looked at. A planted
+    /// one inside the bound is refused.
+    #[test]
+    fn the_nested_git_scan_stops_quietly_at_its_bound() {
+        let t = tempfile::Builder::new().prefix("scan").tempdir().unwrap();
+        let top = t.path();
+        std::fs::create_dir(top.join(".git")).unwrap();
+        let bad = |d: &Path| {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join(".git"), "gitdir: //host/share/x\n").unwrap();
+        };
+        // 20 plain directories first (breadth-first order), the planted one last
+        for i in 0..20 {
+            std::fs::create_dir(top.join(format!("d{i:02}"))).unwrap();
+        }
+        bad(&top.join("zzz"));
+        // bound of 10 directories: the top and 9 of the plain ones are visited, `zzz` is not
+        assert!(scan_nested_git_bounded(top, 10, Duration::from_secs(60)).is_ok());
+        // bound large enough: refused
+        assert!(matches!(
+            scan_nested_git_bounded(top, 100, Duration::from_secs(60)),
+            Err(GitError::UnsafeRepoLayout(_))
+        ));
+        // the time bound stops the scan as well
+        assert!(scan_nested_git_bounded(top, 100, Duration::ZERO).is_ok());
+        assert_eq!(
+            (SCAN_MAX_DIRS, SCAN_MAX_TIME),
+            (3000, Duration::from_millis(250))
+        );
     }
 
     #[test]

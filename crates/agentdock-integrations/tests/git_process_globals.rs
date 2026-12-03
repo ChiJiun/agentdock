@@ -525,7 +525,16 @@ async fn git_lfs_is_never_started_and_never_contacts_the_server() {
     // machine's own configuration is not touched.
     let home = root.join("home");
     std::fs::create_dir(&home).unwrap();
-    let _env = EnvRestore::set(&[("HOME", &home), ("USERPROFILE", &home)]);
+    let global_config = home.join(".gitconfig");
+    // `git lfs install` writes the user-level config: HOME and USERPROFILE, but also the files
+    // named by `GIT_CONFIG_GLOBAL` and `XDG_CONFIG_HOME`, must point into the private home, or the
+    // test writes (and reads) the real one.
+    let _env = EnvRestore::set(&[
+        ("HOME", &home),
+        ("USERPROFILE", &home),
+        ("GIT_CONFIG_GLOBAL", &global_config),
+        ("XDG_CONFIG_HOME", &home),
+    ]);
     assert!(Command::new(git_exe())
         .args(["lfs", "install", "--skip-repo"])
         .status()

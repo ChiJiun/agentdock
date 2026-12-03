@@ -2185,3 +2185,154 @@ async fn module_directories_of_a_linked_worktree_are_checked() {
     }
     assert!(!guarded.exists());
 }
+
+/// Round 10: the watched files are compared again right before the process starts. The hook runs
+/// where the preflight has finished (module stage included) and git has not been started yet: a
+/// filter planted there must be refused and must never run.
+#[tokio::test]
+async fn a_filter_planted_after_the_module_stage_never_runs() {
+    let env = setup().await;
+    commit_init(&env).await;
+    std::fs::write(env.cwd.as_path().join(".gitattributes"), "* filter=x\n").unwrap();
+    std::fs::write(env.cwd.as_path().join("f.txt"), "x\n").unwrap();
+    let m = env.root.join("late.marker");
+    let cwd = env.cwd.as_path().to_path_buf();
+    let cmd = marker_cmd(&m);
+    let mut hook = || {
+        assert!(plain_git(&cwd)
+            .args(["config", "--local", "filter.x.clean", &cmd])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let r = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["add", "-A"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
+        .await;
+    match r {
+        Err(GitError::ConfigChangedDuringRun(entries)) => assert!(
+            entries.iter().any(|e| e.key == "filter.x.clean"),
+            "{entries:?}"
+        ),
+        other => panic!("expected ConfigChangedDuringRun, got {other:?}"),
+    }
+    assert!(!m.exists(), "the planted filter ran");
+    // control: the filter is effective (plain git runs it)
+    assert!(plain_git(&cwd)
+        .args(["add", "-A"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(
+        m.exists(),
+        "the control filter did not run: the test proves nothing"
+    );
+}
+
+/// A link (symlink, junction) directly inside the git dir could send writes outside the
+/// repository: refused.
+#[tokio::test]
+async fn a_link_inside_the_git_dir_is_refused() {
+    let env = setup().await;
+    commit_init(&env).await;
+    let outside = env.root.join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let link = env.cwd.as_path().join(".git").join("hooks-link");
+    #[cfg(windows)]
+    {
+        let st = Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&outside)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{st:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    let r = env
+        .git
+        .run(&env.cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(matches!(r, Err(GitError::UnsafeRepoLayout(_))), "{r:?}");
+}
+
+/// `.GIT` is a repository to git on a case-insensitive file system.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_nested_dot_git_in_another_case_is_scanned_too() {
+    let env = setup().await;
+    commit_init(&env).await;
+    let d = env.cwd.as_path().join("untracked");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join(".GIT"), "gitdir: //127.0.0.1/share/x\n").unwrap();
+    let r = env
+        .git
+        .run(&env.cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(matches!(r, Err(GitError::UnsafeRepoLayout(_))), "{r:?}");
+}
+
+/// The work tree of a populated submodule is scanned for nested `.git` as well.
+#[tokio::test]
+async fn a_nested_git_in_a_populated_submodule_is_refused() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    let src = env.root.join("src repo");
+    std::fs::create_dir(&src).unwrap();
+    assert!(plain_git(&src)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(src.join("f.txt"), "x\n").unwrap();
+    for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", "x"]] {
+        assert!(plain_git(&src)
+            .args(IDENT)
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(plain_git(repo)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(IDENT)
+        .args(["submodule", "add", "-q"])
+        .arg(&src)
+        .arg("sub")
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(repo)
+        .args(IDENT)
+        .args(["commit", "-q", "-m", "super"])
+        .status()
+        .unwrap()
+        .success());
+    for (cfg, key) in [
+        (repo.to_path_buf(), "submodule.sub.url"),
+        (repo.join("sub"), "remote.origin.url"),
+    ] {
+        assert!(plain_git(&cfg)
+            .args(["config", "--local", key, "https://example.invalid/sub.git"])
+            .status()
+            .unwrap()
+            .success());
+    }
+    ok(&env, &["status", "--porcelain=v2"]).await;
+    let d = repo.join("sub").join("untracked");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join(".git"), "gitdir: //127.0.0.1/share/x\n").unwrap();
+    let r = env
+        .git
+        .run(&env.cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(matches!(r, Err(GitError::UnsafeRepoLayout(_))), "{r:?}");
+}
