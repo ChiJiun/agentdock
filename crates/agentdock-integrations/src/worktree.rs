@@ -182,21 +182,7 @@ impl WorktreeManager {
         plan: &WorktreePlan,
         after_branch: &mut (dyn FnMut() + Send),
     ) -> Result<CreatedWorktree, WorktreeError> {
-        let lock = self.repo_lock(plan.repo.as_path());
-        let _guard = lock.lock().await;
-        self.create_locked(plan, after_branch).await
-    }
-
-    fn repo_lock(&self, repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        locks.entry(path_key(repo)).or_default().clone()
-    }
-
-    async fn create_locked(
-        &self,
-        plan: &WorktreePlan,
-        after_branch: &mut (dyn FnMut() + Send),
-    ) -> Result<CreatedWorktree, WorktreeError> {
+        // Read-only validation first (no lock needed).
         self.check_plan(plan)?;
         // `WorktreePlan` has public fields, so `repo` may not come from `plan`: it must be the
         // top level of its repository, and that top level must be approved (an approved
@@ -205,6 +191,28 @@ impl WorktreeManager {
         if !same_path(top.as_path(), plan.repo.as_path()) {
             return Err(WorktreeError::NotARepository);
         }
+        // The wrapper has validated the repository layout by now (it refuses network paths in
+        // layout files), so reading `.git` for the lock key is safe.
+        let lock = self.repo_lock(plan.repo.as_path());
+        let _guard = lock.lock().await;
+        self.create_locked(plan, after_branch).await
+    }
+
+    /// One lock per repository, keyed by its common git dir, so the main working tree and its
+    /// linked worktrees (which share `.git/worktrees`) take the same lock. Falls back to the
+    /// top level when the common dir cannot be read.
+    fn repo_lock(&self, repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let key = path_key(&common_dir(repo).unwrap_or_else(|| repo.to_path_buf()));
+        let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks.entry(key).or_default().clone()
+    }
+
+    /// Everything after validation; runs under the repository lock.
+    async fn create_locked(
+        &self,
+        plan: &WorktreePlan,
+        after_branch: &mut (dyn FnMut() + Send),
+    ) -> Result<CreatedWorktree, WorktreeError> {
         let branch_ref = format!("refs/heads/{}", plan.branch);
 
         // 1. The commit the new branch starts at.
@@ -267,7 +275,9 @@ impl WorktreeManager {
             Err(e) => return Err(GitError::Io(e.kind()).into()),
         }
 
-        // 3. The root, checked again right before it is used.
+        // 3. The root, checked again right before it is used: before `create_dir_all` (a link
+        //    on the existing part would otherwise receive the new directories) and after it.
+        check_root(&self.sources, &self.root)?;
         std::fs::create_dir_all(&self.root).map_err(|e| GitError::Io(e.kind()))?;
         check_root(&self.sources, &self.root)?;
 
@@ -632,6 +642,57 @@ fn overlaps(sources: &WorkspaceScope, root: &Path) -> Result<bool, WorktreeError
         }
     }
     Ok(false)
+}
+
+/// The common git dir of the repository whose top level is `top`, used only as a lock key:
+/// `<top>/.git` for a main working tree; for a linked worktree (a `.git` file `gitdir: <dir>`)
+/// the directory named by `<dir>/commondir` (or `<dir>` itself when it has none, as for a
+/// submodule). Paths are joined and normalized lexically; nothing is canonicalized, and a
+/// network path (`\\` or `//`) is never opened. `None` when anything is unexpected.
+fn common_dir(top: &Path) -> Option<PathBuf> {
+    fn resolve(base: &Path, value: &str) -> Option<PathBuf> {
+        let value = value.trim();
+        if value.is_empty() || value.starts_with("\\\\") || value.starts_with("//") {
+            return None;
+        }
+        let p = Path::new(value);
+        Some(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base.join(p)
+        })
+    }
+    let dot_git = top.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    if meta.is_dir() {
+        return Some(normalize(&dot_git));
+    }
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = resolve(top, text.lines().next()?.strip_prefix("gitdir:")?)?;
+    let common = match std::fs::read_to_string(gitdir.join("commondir")) {
+        Ok(c) => resolve(&gitdir, c.lines().next()?)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => gitdir,
+        Err(_) => return None,
+    };
+    Some(normalize(&common))
+}
+
+/// Removes `.` and folds `..` lexically (for lock keys only, never for access decisions).
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Comparison key: one entry per component; case-folded on Windows (WT-9), where `/` is a

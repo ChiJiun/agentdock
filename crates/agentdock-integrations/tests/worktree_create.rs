@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use agentdock_core::ids::TaskId;
 use agentdock_core::redact::Redactor;
-use agentdock_integrations::git::Git;
+use agentdock_integrations::git::{Git, GitError};
 use agentdock_integrations::worktree::{
     slug_for_task, WorktreeError, WorktreeManager, WorktreePlan,
 };
@@ -832,4 +832,115 @@ async fn registered_worktree_replaced_by_link_is_not_reused() {
     );
     assert!(moved.join("readme.txt").exists());
     assert!(branch_exists(&fx.src, &plan.branch));
+}
+
+// ---- Round 3 (review of PR #120) ----
+
+/// `WorktreePlan` has public fields: a hand-made `path` outside the root, inside the source,
+/// with another slug, or with `..` in it is refused before any Git write.
+#[tokio::test]
+async fn forged_plan_paths_are_rejected() {
+    let fx = fixture().await;
+    let id = TaskId::generate();
+    let plan = fx.plan(&id).await;
+    let slug = slug_for_task(&id);
+    let other_slug = slug_for_task(&TaskId::generate());
+    let before = branches(&fx.src);
+    let cases = [
+        fx.base.join("x"),
+        fx.src.join("x"),
+        fx.root.join(format!("task-{other_slug}")),
+        fx.root.join("x").join("..").join(format!("task-{slug}")),
+    ];
+    for path in cases {
+        let forged = WorktreePlan {
+            path: path.clone(),
+            ..plan.clone()
+        };
+        let r = fx.mgr.create(&forged).await;
+        assert!(
+            matches!(r, Err(WorktreeError::Git(GitError::BadArgument))),
+            "{path:?}: {r:?}"
+        );
+        assert!(!path.exists(), "{path:?} was created");
+        assert!(
+            !plan.path.exists(),
+            "{path:?}: the planned folder was created"
+        );
+        assert_eq!(branches(&fx.src), before, "{path:?}: a branch was created");
+    }
+}
+
+/// `plan.repo` must be the repository top level, even when a subdirectory of an approved
+/// repository is itself approved.
+#[tokio::test]
+async fn forged_plan_with_repo_subdirectory_is_rejected() {
+    let fx = fixture().await;
+    let sub = fx.src.join("sub dir");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    ok(&fx.src, &["add", "-A"]);
+    ok(&fx.src, &["commit", "-q", "-m", "sub"]);
+    let plan = fx.plan(&TaskId::generate()).await;
+    let scope = WorkspaceScope::new(std::slice::from_ref(&fx.src)).unwrap();
+    let ScopeDecision::Allow(repo) = scope.check(s(&sub), None, PathIntent::Read) else {
+        panic!("the subdirectory is approved");
+    };
+    let before = branches(&fx.src);
+    let forged = WorktreePlan {
+        repo,
+        ..plan.clone()
+    };
+    let r = fx.mgr.create(&forged).await;
+    assert!(matches!(r, Err(WorktreeError::NotARepository)), "{r:?}");
+    assert_eq!(branches(&fx.src), before);
+    assert!(!plan.path.exists());
+}
+
+/// The root's parent becomes a link after `new`: nothing is created through it, not even the
+/// empty root directory.
+#[tokio::test]
+async fn root_parent_link_after_new_writes_nothing() {
+    let fx = fixture().await;
+    let parent = fx.base.join("late parent");
+    let mgr = fx
+        .manager(std::slice::from_ref(&fx.src), parent.join("wt root"))
+        .unwrap();
+    let plan = mgr.plan(s(&fx.src), &TaskId::generate()).await.unwrap();
+    let target = fx.base.join("link target");
+    std::fs::create_dir_all(&target).unwrap();
+    make_dir_link(&target, &parent);
+    let before = branches(&fx.src);
+    let r = mgr.create(&plan).await;
+    assert!(matches!(r, Err(WorktreeError::RootIsLink)), "{r:?}");
+    assert!(entries(&target).is_empty(), "written through the link");
+    assert_eq!(branches(&fx.src), before);
+}
+
+/// The same task reached through the main working tree and through a linked worktree of the
+/// same repository: both share one lock, so exactly one creates and the other finds it.
+#[tokio::test]
+async fn same_repository_through_linked_worktree_shares_the_lock() {
+    let fx = fixture().await;
+    let linked = fx.base.join("linked wt");
+    ok(
+        &fx.src,
+        &["worktree", "add", "-q", "-b", "side", s(&linked)],
+    );
+    let mgr = fx
+        .manager(&[fx.src.clone(), linked.clone()], fx.root.clone())
+        .unwrap();
+    let id = TaskId::generate();
+    let via_main = mgr.plan(s(&fx.src), &id).await.unwrap();
+    let via_linked = mgr.plan(s(&linked), &id).await.unwrap();
+    assert_eq!(via_main.path, via_linked.path);
+    assert_ne!(via_main.repo, via_linked.repo);
+    let (a, b) = tokio::join!(mgr.create(&via_main), mgr.create(&via_linked));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    let existed = [a.already_existed, b.already_existed];
+    assert_eq!(existed.iter().filter(|x| **x).count(), 1, "{existed:?}");
+    assert_eq!(
+        ok(&via_main.path, &["symbolic-ref", "--short", "HEAD"]),
+        via_main.branch
+    );
 }
