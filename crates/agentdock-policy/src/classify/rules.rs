@@ -5087,6 +5087,7 @@ mod audit {
             ("sed", flags(SED_FLAGS)),
             ("pwd", flags(PWD_FLAGS)),
             ("echo", Vec::new()),
+            ("true|false", Vec::new()),
             ("cd|chdir|pushd", flags(CD_POSIX_FLAGS)),
             (
                 "Set-Location",
@@ -5189,6 +5190,7 @@ mod audit {
         ("sed", Path, "<path>", ""),
         ("pwd", Plain, "-L; -P", ""),
         ("echo", Plain, "<word>", "nothing is read"),
+        ("true|false", Plain, "<no arguments>", "any argument is unclassified"),
         ("cd|chdir|pushd", Plain, "-L; -P", ""),
         ("cd|chdir|pushd", Path, "<directory>", ""),
         ("cd|chdir|pushd", Other, "-e; -@", "not needed"),
@@ -5300,6 +5302,41 @@ mod audit {
             assert_eq!(
                 allowed, code_set,
                 "{rule}: the audit table and the rule differ"
+            );
+        }
+    }
+
+    /// Every program that can keep `read_only` or `command` ([`READ_TABLE`], [`COMMAND_TABLE`],
+    /// git, shells, `powershell`) has a rule in the table (aliases by their cmdlet).
+    #[test]
+    fn audit_covers_every_low_class_program() {
+        const ALIASES: &[(&str, &str)] = &[
+            ("gc", "get-content"),
+            ("gci", "get-childitem"),
+            ("sls", "select-string"),
+            ("sl", "set-location"),
+            ("py.test", "pytest"),
+        ];
+        let surfaces = surfaces();
+        let programs = READ_TABLE.iter().chain(COMMAND_TABLE).chain(&[
+            "git",
+            "bash",
+            "sh",
+            "dash",
+            "powershell",
+            "pwsh",
+            "python",
+        ]);
+        for name in programs {
+            let name = ALIASES
+                .iter()
+                .find(|(a, _)| a == name)
+                .map_or(*name, |(_, c)| *c);
+            assert!(
+                surfaces
+                    .iter()
+                    .any(|(rule, _)| rule.split(['|', ' ']).any(|w| w.eq_ignore_ascii_case(name))),
+                "{name} has no audit rule"
             );
         }
     }
