@@ -424,13 +424,22 @@ pub fn derive_attention(input: &AttentionInput, filter_archived: bool) -> Vec<At
         out.retain(|(item, _)| !hidden(item));
     }
     out.sort_by(|(a, sa), (b, sb)| {
-        (a.kind, Reverse(*sa), &a.task_id, &a.session_id, &a.ref_id).cmp(&(
-            b.kind,
-            Reverse(*sb),
-            &b.task_id,
-            &b.session_id,
-            &b.ref_id,
-        ))
+        (
+            a.kind,
+            Reverse(*sa),
+            &a.task_id,
+            &a.session_id,
+            &a.ref_id,
+            a.reason,
+        )
+            .cmp(&(
+                b.kind,
+                Reverse(*sb),
+                &b.task_id,
+                &b.session_id,
+                &b.ref_id,
+                b.reason,
+            ))
     });
     out.into_iter().map(|(item, _)| item).collect()
 }
@@ -912,7 +921,67 @@ mod tests {
         i
     }
 
+    #[test]
+    fn enums_match_the_json_schema() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/contracts/schema/agentdock.schema.json");
+        let schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let schema_set = |name: &str| -> std::collections::BTreeSet<String> {
+            schema["$defs"][name]["enum"]
+                .as_array()
+                .unwrap_or_else(|| panic!("schema has no enum {name}"))
+                .iter()
+                .map(|v| v.as_str().unwrap().to_owned())
+                .collect()
+        };
+        fn names<T: Serialize>(all: &[T]) -> std::collections::BTreeSet<String> {
+            let set: std::collections::BTreeSet<String> = all
+                .iter()
+                .map(|v| {
+                    serde_json::to_value(v)
+                        .unwrap()
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(set.len(), all.len(), "duplicate variant in ALL");
+            set
+        }
+        assert_eq!(names(AttentionKind::ALL), schema_set("AttentionKind"));
+        assert_eq!(names(AttentionReason::ALL), schema_set("AttentionReason"));
+    }
+
     proptest! {
+        #[test]
+        fn deterministic_with_duplicate_facts(
+            tasks in Just(scenario().tasks).prop_shuffle(),
+            sessions in Just(scenario().sessions).prop_shuffle(),
+            approvals in Just(scenario().approvals).prop_shuffle(),
+        ) {
+            // The same fact delivered twice (task and session rows, approvals) must not make the
+            // result depend on which copy comes first.
+            let base = scenario();
+            fn dup<T: Clone>(mut v: Vec<T>) -> Vec<T> {
+                let c = v.clone();
+                v.extend(c);
+                v
+            }
+            let a = AttentionInput {
+                tasks: dup(tasks),
+                sessions: dup(sessions),
+                approvals: dup(approvals),
+                operations: base.operations.clone(),
+                checks: base.checks.clone(),
+            };
+            let mut b = a.clone();
+            b.tasks.reverse();
+            b.sessions.reverse();
+            b.approvals.reverse();
+            prop_assert_eq!(derive_attention(&a, true), derive_attention(&b, true));
+        }
+
         #[test]
         fn deterministic_under_input_order(
             tasks in Just(scenario().tasks).prop_shuffle(),

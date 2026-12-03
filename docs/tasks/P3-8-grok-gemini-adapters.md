@@ -101,7 +101,7 @@ Windows-only: `grok_and_gemini_npm_cmd_shims_rejected` runs in CI `rust-windows`
 
 Facts checked **2026-12-03** (no code copied from any of them):
 
-- Gemini CLI ACP mode: https://geminicli.com/docs/cli/acp-mode/ (`gemini --acp`, `--debug`; no mention of `--experimental-acp`; no auth or Windows text).
+- Gemini CLI ACP mode: https://geminicli.com/docs/cli/acp-mode/ (`gemini --acp`, `--debug`; no mention of `--experimental-acp`; Core methods include `authenticate` ("Authenticates the user.") with no description of the auth flow; no Windows text).
 - Gemini CLI install, auth and notice: https://github.com/google-gemini/gemini-cli (`npm install -g @google/gemini-cli`; Google sign-in, `GEMINI_API_KEY`, Vertex `GOOGLE_API_KEY` + `GOOGLE_GENAI_USE_VERTEXAI`, `GOOGLE_CLOUD_PROJECT`; free individual and Google AI Pro/Ultra access moved to Antigravity CLI on 2026-06-18).
 - npm metadata: https://registry.npmjs.org/@google/gemini-cli/latest (0.72.0, `bin.gemini = bundle/gemini.js`, `engines.node >= 20`).
 - Grok Build ACP and auth: https://docs.grok.com/build/cli/headless-scripting (`grok agent stdio`; `grok login` or `XAI_API_KEY`; `--no-auto-update` for scripts). The old host https://docs.x.ai/build/cli/headless-scripting redirects here (HTTP 301).

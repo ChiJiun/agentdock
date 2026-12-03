@@ -84,6 +84,7 @@ const FORBIDDEN_NAMES: &[&str] = &[
     "CLAUDE_CODE_GIT_BASH_PATH",
     "ANTHROPIC_BASE_URL",
     "OPENAI_BASE_URL",
+    "GOOGLE_GEMINI_BASE_URL",
     "PSMODULEPATH",
     "INITIAL_AGENT_MODE",
     // Trust store and traffic redirection.

@@ -39,6 +39,7 @@ Open risks (all unverified until the owner runs the E2E):
 
 - The P3-4 facade does not call ACP `authenticate`. The Grok example client does call it (`xai.api_key` or `cached_token`), so Grok may refuse `session/new` until it is authenticated; the E2E failure message says so. Fixing that is a P3-4 change, not part of P3-8.
 - Both agents have vendor extensions and their own permission modes (Grok reads permission rules from other tools' settings, per the research note above). AgentDock only governs the permission requests an agent sends (ADR-0002 APR-11); `*_permission_forwarded` fails on purpose when the agent writes the file without asking.
+- Gemini CLI loads a `.env` file by itself: it searches up from the current directory and, if none is found, reads `~/.gemini/.env`; only the first file found is used (https://geminicli.com/docs/get-started/authentication/ , checked 2026-12-03). That path bypasses AgentDock's environment allowlist, so a `.env` in the project tree or the home directory can change the login the agent uses. A base-URL variable such as `GOOGLE_GEMINI_BASE_URL` could point it at a gateway; AgentDock refuses that name in `auth_env_names` and `extra_env`, but the authentication page does not mention that variable (not verified there), and AgentDock cannot see what Gemini reads from its own `.env`.
 - Neither CLI's quota or subscription state is shown by AgentDock (CONVENTIONS section 6 invariant 7).
 - Adapter ids are `gemini` and `grok`; Grok Build licensing and the Issue #42 support decision still apply.
 

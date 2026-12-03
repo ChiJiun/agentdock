@@ -115,6 +115,15 @@ cargo test -p agentdock-acp --test real_agent_e2e -- --ignored --test-threads=1
 
 Expected: 16 tests pass when all four agents are configured (`claude_`, `codex_`, `gemini_` and `grok_` times `prompt_roundtrip`, `cancel_midturn`, `permission_forwarded`, `shutdown_reaps_tree`). With the variables unset the same command fails with a message saying what is missing. An agent that is not in your adapters file, or is not installed or logged in, **fails** its tests with an explanation (it is never silently skipped, ADR-0002 X-4): run only the agents you set up, for example `-- --ignored gemini_` or `-- --ignored grok_`. CI never runs any of them.
 
+Before a manual Grok run, turn off its background self-update so the binary does not change mid-test: put `auto_update = false` under `[cli]` in `~/.grok/config.toml` (https://docs.grok.com/build/cli/headless-scripting , checked 2026-12-03; the page also offers `--no-auto-update` for a single run, but the built-in adapter settings do not pass it). Record the Grok version in the matrix.
+
+Ignored E2E tests (all in `crates/agentdock-acp/tests/real_agent_e2e.rs`; last passing commit: **none yet**, skipped is not green):
+
+- `claude_prompt_roundtrip`, `claude_cancel_midturn`, `claude_permission_forwarded`, `claude_shutdown_reaps_tree`
+- `codex_prompt_roundtrip`, `codex_cancel_midturn`, `codex_permission_forwarded`, `codex_shutdown_reaps_tree`
+- `gemini_prompt_roundtrip`, `gemini_cancel_midturn`, `gemini_permission_forwarded`, `gemini_shutdown_reaps_tree`
+- `grok_prompt_roundtrip`, `grok_cancel_midturn`, `grok_permission_forwarded`, `grok_shutdown_reaps_tree`
+
 Gemini and Grok specifics: the first run can be slow (cold Node start, token refresh). If `session/new` fails with an authentication message, record it in the matrix instead of working around it: AgentDock's ACP facade does not call `authenticate` yet (P3-4), and Grok's own example client does.
 
 | Test | What it proves | If it fails |
