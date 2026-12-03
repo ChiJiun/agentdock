@@ -119,7 +119,7 @@ Global flags allowed before the subcommand (`SAFE_GLOBAL_FLAGS`): `--no-optional
 Subcommands the wrapper accepts (`COMMANDS`; a flag not listed is `BadArgument`, positional arguments are not restricted; "writes" subcommands are refused while a rebase, merge, cherry-pick, revert or bisect is in progress; the unit test `the_task_doc_and_the_subcommand_allowlist_agree_both_ways` compares these lines with the code in both directions):
 
 - subcommand `rev-parse`: `--show-toplevel`, `--verify`, `--quiet`, `--abbrev-ref`; read-only
-- subcommand `symbolic-ref`: `--short`, `-q`, `--quiet`; read-only
+- subcommand `symbolic-ref`: `--short`, `-q`; read-only
 - subcommand `status`: `-z`, `--branch`, `--porcelain=<value>`, `--untracked-files=<value>`, `--ignored=<value>`; read-only
 - subcommand `diff`: `--name-status`, `--numstat`, `--name-only`, `-z`, `-M`, `--cached`, `--no-ext-diff`, `--no-textconv`, `--no-color`; read-only
 - subcommand `show-ref`: `--verify`, `--quiet`; read-only
@@ -139,6 +139,8 @@ Subcommands the wrapper accepts (`COMMANDS`; a flag not listed is `BadArgument`,
 - subcommand `remote (no verb)`: (no flags); read-only
 - subcommand `remote get-url`: (no flags); read-only
 - subcommand `remote set-url`: (no flags); writes
+
+Positional shapes (round 10): a positional argument must never turn a read into a write. `symbolic-ref` is exactly `--short HEAD`, `-q HEAD` or `-q --short HEAD`. `remote get-url` takes 1 operand and `set-url` 2. `branch [--no-track] <name> [<start>]` (1 to 2, no leading `-`), `update-ref [-d] ...` (2 to 3, or 1 to 2 with `-d`), `update-index --cacheinfo <spec>` (exactly 1), `add -A` or `add [--] <path>...`, `commit -m <message>` only, `push <remote> <refspec>` (exactly 2, refspec not starting with `+` or `:`), `worktree add` (1 to 2). Any other shape is `BadArgument`. Read-only commands without a shape (`rev-parse`, `status`, `diff`, ...) cannot write whatever their positionals are.
 
 Repo-level keys **allowed** in untrusted scopes (`ALLOWED_REPO_KEYS`), each with the type its value must have (section and variable case-insensitive, subsection `<n>` any; the unit test `the_task_doc_and_the_allowlist_agree_both_ways` fails if this list and the code diverge in either direction, types included). Value types: `Bool`, `Int`, `Enum`, `Name` (`[A-Za-z0-9][A-Za-z0-9._-]*`), `Ref` (ref/refspec characters, no leading `/` or `-`, no `//` or `::`), `Text` (no control characters, not UNC-like), `Color`, `Char` (one character or `auto`), `Url` (`https`, `ssh`, `git`, `git+ssh`, `ssh+git` in lower case, or scp form; user, host and numeric port checked part by part; `http://`, local paths, `file://`, `<helper>::...` and UNC refused). `[<n>.]` marks the only wildcard families (`color.*`, `advice.*`, `pager.<cmd>`), whose values still have a fixed type. `core.worktree` is special-cased (own work tree only). Every value that starts like a UNC path is refused whatever the key. Not accepted from the repository: `alias.*`, `filter.*`, `lfs.*` except the two listed, `credential.*`, `url.*`, `http.*` except `postBuffer`, `core.editor`, `core.sshCommand`, `core.hooksPath`, `core.pager`, `include*`, every tool `*.program|command|cmd|path`, and `user.signingkey`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`. `BLOCKED_REPO_KEYS` only labels a refusal.
 
@@ -292,7 +294,7 @@ Unit tests (`git.rs`):
 | `common_harmless_repo_settings_are_accepted` | `remote.*`, `branch.*`, `color.ui`, ... with values of the right type → accepted |
 | `unknown_alias_and_lfs_extension_keys_are_refused` | `alias.x`, an unknown key → refused as "not on the allowlist" |
 | `lfs_extension_in_repo_config_is_not_executed` (in `git_process_globals.rs`) | git-lfs installed locally + `lfs.extension.x.clean` → wrapper refuses, marker absent. **Control:** plain git `add` runs it. Skipped (prints why) without git-lfs |
-| `commit_without_message_does_not_open_an_editor` | `commit --allow-empty` returns (non-zero), no hang |
+| `commit_without_message_is_refused_so_no_editor_opens` | `commit` without `-m` is `BadArgument` before git starts (round 10; it used to be a non-zero exit) |
 | `timeout_kills_the_whole_process_tree` (unit test in `git.rs`, below the allowlist: `daemon` is not a supported subcommand) | `git daemon` (spawns a grandchild) with a timeout → `Timeout`, the call returns, the listening port is closed afterwards |
 
 Round 7 tests (all with a control run where the behavior can be shown with plain git; Windows-only ones count connections to a local named pipe):
@@ -335,6 +337,7 @@ Round 9 tests (git-lfs off, bounded nested-`.git` scan, P7 read commands, fail-c
 | `directory_walks_fail_closed_beyond_their_bound` | 257 directories under `.git/modules` -> `SubmoduleLimit` |
 | `module_directories_of_a_linked_worktree_are_checked` | `<gitdir>/worktrees/<id>/modules/x/config` with `core.fsmonitor` (the module has no `HEAD`, so `config --list` would not read it; it is read with `-f`): refused, marker absent |
 | unit: `only_the_supported_subcommands_and_flags_pass` (round 9: narrowed flags, `remote`, `symbolic-ref`) | every flag that no P5 to P7 packet uses is `BadArgument` |
+| unit: `positional_shapes_never_turn_a_read_into_a_write` (round 10) | `symbolic-ref` passes only as `--short HEAD`, `-q HEAD`, `-q --short HEAD`; two positionals (writes HEAD), another first positional, `--quiet`, `--` and other flag orders are `BadArgument`. The same for `remote get-url|set-url` operands, `branch` (needs a name, no dash-name), `update-ref`, `update-index` (needs `--cacheinfo`), `add`, `commit` (needs `-m`), `push` (remote and refspec, no `+` force and no `:` delete), `worktree add` |
 
 Tests that change process-global state (`inherited_git_dir_is_ignored`, `discover_skips_relative_path_dirs`) live in their own test binary `tests/git_process_globals.rs` (extra file, owner-approved) and serialize with a mutex.
 
@@ -342,7 +345,7 @@ Tests that change process-global state (`inherited_git_dir_is_ignored`, `discove
 
 ```bash
 git --version                                   # must be >= 2.36
-cargo test -p agentdock-integrations            # 38 unit (+1 ignored generator) + 50 integration tests pass (44 in git_wrapper, 4 of them Windows-only; 6 in git_process_globals)
+cargo test -p agentdock-integrations            # 39 unit (+1 ignored generator) + 50 integration tests pass (44 in git_wrapper, 4 of them Windows-only; 6 in git_process_globals)
 ```
 
 If the VM's Git is older than 2.36, stop and ask the owner before installing anything (`sudo apt-get install git` needs approval).

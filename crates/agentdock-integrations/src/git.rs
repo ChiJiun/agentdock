@@ -2145,7 +2145,7 @@ enum StdoutMode {
 /// The flags one (sub)command accepts. Anything that starts with `-` before a `--` must be listed
 /// here: `flags` as is, `values` as is followed by a value argument (which is never inspected),
 /// `prefixes` as `--name=value` forms. Positional arguments (revisions, paths, refspecs) are not
-/// restricted by this table.
+/// restricted by this table, but by the `shape` of each command that writes (round 10).
 struct Spec {
     flags: &'static [&'static str],
     values: &'static [&'static str],
@@ -2153,6 +2153,20 @@ struct Spec {
     /// Reads repository state only (no object, ref, index or config is written), so it may run
     /// while a rebase, merge or sequencer operation is in progress.
     read_only: bool,
+    /// The exact shape: called with the flags (in order, `--` included when present) and the
+    /// positional arguments. A spec without a shape accepts any positionals (read-only commands
+    /// only: a positional cannot turn them into a write).
+    shape: ShapeFn,
+}
+
+type ShapeFn = fn(&[&str], &[&str]) -> bool;
+
+fn any_shape(_flags: &[&str], _pos: &[&str]) -> bool {
+    true
+}
+
+const fn shaped(s: Spec, shape: ShapeFn) -> Spec {
+    Spec { shape, ..s }
 }
 
 const fn spec(
@@ -2166,7 +2180,71 @@ const fn spec(
         values,
         prefixes,
         read_only,
+        shape: any_shape,
     }
+}
+
+/// `symbolic-ref` writes HEAD when it gets a second positional (`symbolic-ref HEAD refs/heads/x`)
+/// and any other first positional names a different symbolic ref: only the three read shapes
+/// `--short HEAD`, `-q HEAD` and `-q --short HEAD` pass.
+fn symbolic_ref_shape(flags: &[&str], pos: &[&str]) -> bool {
+    pos == ["HEAD"] && matches!(flags, ["--short"] | ["-q"] | ["-q", "--short"])
+}
+
+fn no_leading_dash(pos: &[&str]) -> bool {
+    pos.iter().all(|p| !p.starts_with('-'))
+}
+
+/// `branch [--no-track] <name> [<start>]`: creates a branch; never lists, renames or deletes.
+fn branch_shape(_flags: &[&str], pos: &[&str]) -> bool {
+    (1..=2).contains(&pos.len()) && no_leading_dash(pos)
+}
+
+/// `update-ref -d <ref> [<old>]` or `update-ref <ref> <new> [<old>]`.
+fn update_ref_shape(flags: &[&str], pos: &[&str]) -> bool {
+    let n = pos.len();
+    if flags.contains(&"-d") {
+        (1..=2).contains(&n)
+    } else {
+        (2..=3).contains(&n)
+    }
+}
+
+/// `update-index [--add] --cacheinfo <mode>,<object>,<path>` (the single-argument form).
+fn update_index_shape(flags: &[&str], pos: &[&str]) -> bool {
+    flags.contains(&"--cacheinfo") && pos.len() == 1
+}
+
+/// `add -A` alone, or `add [--] <path>...`.
+fn add_shape(flags: &[&str], pos: &[&str]) -> bool {
+    if flags.contains(&"-A") {
+        pos.is_empty()
+    } else {
+        !pos.is_empty()
+    }
+}
+
+/// `commit -m <message>`: never without a message (no editor), never `--amend` and friends.
+fn commit_shape(flags: &[&str], pos: &[&str]) -> bool {
+    flags == ["-m"] && pos.is_empty()
+}
+
+/// `push [--porcelain] <remote> <refspec>`: both given, no force (`+`) and no delete (`:ref`).
+fn push_shape(_flags: &[&str], pos: &[&str]) -> bool {
+    pos.len() == 2 && !pos[1].starts_with('+') && !pos[1].starts_with(':')
+}
+
+/// `worktree add [-b <branch>] <path> [<commit-ish>]`.
+fn worktree_add_shape(_flags: &[&str], pos: &[&str]) -> bool {
+    (1..=2).contains(&pos.len())
+}
+
+fn one_positional(_flags: &[&str], pos: &[&str]) -> bool {
+    pos.len() == 1
+}
+
+fn two_positionals(_flags: &[&str], pos: &[&str]) -> bool {
+    pos.len() == 2
 }
 
 struct Cmd {
@@ -2200,7 +2278,7 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         name: "symbolic-ref",
         bare_ok: false,
-        spec: spec(&["--short", "-q", "--quiet"], &[], &[], true),
+        spec: shaped(spec(&["--short", "-q"], &[], &[], true), symbolic_ref_shape),
         subs: &[],
     },
     Cmd {
@@ -2268,25 +2346,28 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         name: "branch",
         bare_ok: false,
-        spec: spec(&["--no-track"], &[], &[], false),
+        spec: shaped(spec(&["--no-track"], &[], &[], false), branch_shape),
         subs: &[],
     },
     Cmd {
         name: "update-ref",
         bare_ok: false,
-        spec: spec(&["-d"], &[], &[], false),
+        spec: shaped(spec(&["-d"], &[], &[], false), update_ref_shape),
         subs: &[],
     },
     Cmd {
         name: "update-index",
         bare_ok: false,
-        spec: spec(&["--add", "--cacheinfo"], &[], &[], false),
+        spec: shaped(
+            spec(&["--add", "--cacheinfo"], &[], &[], false),
+            update_index_shape,
+        ),
         subs: &[],
     },
     Cmd {
         name: "add",
         bare_ok: false,
-        spec: spec(&["-A"], &[], &[], false),
+        spec: shaped(spec(&["-A"], &[], &[], false), add_shape),
         subs: &[],
     },
     Cmd {
@@ -2298,13 +2379,13 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         name: "commit",
         bare_ok: false,
-        spec: spec(&[], &["-m"], &[], false),
+        spec: shaped(spec(&[], &["-m"], &[], false), commit_shape),
         subs: &[],
     },
     Cmd {
         name: "push",
         bare_ok: false,
-        spec: spec(&["--porcelain"], &[], &[], false),
+        spec: shaped(spec(&["--porcelain"], &[], &[], false), push_shape),
         subs: &[],
     },
     Cmd {
@@ -2312,7 +2393,10 @@ const COMMANDS: &[Cmd] = &[
         bare_ok: false,
         spec: spec(&[], &[], &[], false),
         subs: &[
-            ("add", spec(&[], &["-b"], &[], false)),
+            (
+                "add",
+                shaped(spec(&[], &["-b"], &[], false), worktree_add_shape),
+            ),
             ("list", spec(&["--porcelain", "-z"], &[], &[], true)),
         ],
     },
@@ -2321,8 +2405,11 @@ const COMMANDS: &[Cmd] = &[
         bare_ok: true,
         spec: spec(&[], &[], &[], true),
         subs: &[
-            ("get-url", spec(&[], &[], &[], true)),
-            ("set-url", spec(&[], &[], &[], false)),
+            ("get-url", shaped(spec(&[], &[], &[], true), one_positional)),
+            (
+                "set-url",
+                shaped(spec(&[], &[], &[], false), two_positionals),
+            ),
         ],
     },
 ];
@@ -2372,20 +2459,32 @@ fn validate_args(args: &[&str]) -> Result<bool, GitError> {
     };
     let mut j = 0;
     let mut after_dashes = false;
+    let mut flags: Vec<&str> = Vec::new();
+    let mut pos: Vec<&str> = Vec::new();
     while j < rest.len() {
         let a = rest[j];
         j += 1;
         if after_dashes || !a.starts_with('-') || a == "-" {
+            pos.push(a);
             continue;
         }
         if a == "--" {
             after_dashes = true;
+            flags.push(a);
         } else if spec.flags.contains(&a) || spec.prefixes.iter().any(|p| a.starts_with(p)) {
+            flags.push(a);
         } else if spec.values.contains(&a) {
+            if j >= rest.len() {
+                return Err(GitError::BadArgument); // a value flag without its value
+            }
+            flags.push(a);
             j += 1; // its value is never read as an option
         } else {
             return Err(GitError::BadArgument);
         }
+    }
+    if !(spec.shape)(&flags, &pos) {
+        return Err(GitError::BadArgument);
     }
     Ok(spec.read_only)
 }
@@ -3707,6 +3806,83 @@ mod tests {
         assert!(!url_is_remote("ext::sh -c x"));
         assert!(!url_is_remote("foo::bar"));
         assert!(!url_is_remote("::x"));
+    }
+
+    /// Round 10: a positional argument must never turn a read into a write, so every command
+    /// has an exact shape. `symbolic-ref` with two positionals writes HEAD.
+    #[test]
+    fn positional_shapes_never_turn_a_read_into_a_write() {
+        for ok in [
+            vec!["symbolic-ref", "--short", "HEAD"],
+            vec!["symbolic-ref", "-q", "HEAD"],
+            vec!["symbolic-ref", "-q", "--short", "HEAD"],
+            vec!["remote"],
+            vec!["remote", "get-url", "origin"],
+            vec![
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.invalid/x.git",
+            ],
+            vec!["branch", "b"],
+            vec!["branch", "--no-track", "b", "abc"],
+            vec!["update-ref", "refs/heads/b", "abc"],
+            vec!["update-ref", "-d", "refs/heads/b"],
+            vec!["update-index", "--cacheinfo", "100644,abc,a.txt"],
+            vec!["add", "a.txt"],
+            vec!["add", "--", "a.txt"],
+            vec!["commit", "-m", "x"],
+            vec!["push", "origin", "b"],
+            vec!["worktree", "add", "../wt"],
+        ] {
+            assert!(validate_args(&ok).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            // symbolic-ref: two positionals write HEAD, another name is another symbolic ref
+            vec!["symbolic-ref", "HEAD", "refs/heads/x"],
+            vec!["symbolic-ref", "--short", "HEAD", "refs/heads/x"],
+            vec!["symbolic-ref", "-q", "HEAD", "refs/heads/x"],
+            vec!["symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/x"],
+            vec!["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+            vec!["symbolic-ref", "HEAD"],
+            vec!["symbolic-ref", "--short"],
+            vec!["symbolic-ref", "-q", "--", "HEAD"],
+            vec!["symbolic-ref", "--short", "-q", "HEAD"],
+            vec!["symbolic-ref", "--quiet", "HEAD"],
+            vec!["symbolic-ref"],
+            // remote: a verb needs its exact operands
+            vec!["remote", "get-url"],
+            vec!["remote", "get-url", "a", "b"],
+            vec!["remote", "set-url", "origin"],
+            vec!["remote", "set-url", "origin", "u", "v"],
+            // branch without a name lists, with a dash-name it is an option in disguise
+            vec!["branch"],
+            vec!["branch", "--no-track"],
+            vec!["branch", "--", "-D"],
+            vec!["branch", "a", "b", "c"],
+            // the other writers
+            vec!["update-ref", "refs/heads/b"],
+            vec!["update-ref", "-d"],
+            vec!["update-index", "--add"],
+            vec!["update-index", "--cacheinfo"],
+            vec!["add"],
+            vec!["add", "-A", "a.txt"],
+            vec!["commit"],
+            vec!["commit", "-m"],
+            vec!["commit", "-m", "x", "extra"],
+            vec!["push"],
+            vec!["push", "origin"],
+            vec!["push", "origin", "+main"],
+            vec!["push", "origin", ":main"],
+            vec!["worktree", "add"],
+            vec!["worktree", "add", "a", "b", "c"],
+        ] {
+            assert!(
+                matches!(validate_args(&bad), Err(GitError::BadArgument)),
+                "{bad:?}: {:?}",
+                validate_args(&bad)
+            );
+        }
     }
 
     #[test]

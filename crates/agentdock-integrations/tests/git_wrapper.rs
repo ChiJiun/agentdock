@@ -449,7 +449,7 @@ async fn global_options_in_args_are_rejected() {
 }
 
 #[tokio::test]
-async fn commit_without_message_does_not_open_an_editor() {
+async fn commit_without_message_is_refused_so_no_editor_opens() {
     let env = setup().await;
     std::fs::write(env.cwd.as_path().join("e.txt"), "x\n").unwrap();
     ok(&env, &["add", "-A"]).await;
@@ -457,10 +457,7 @@ async fn commit_without_message_does_not_open_an_editor() {
         .git
         .run(&env.cwd, &["commit"], Duration::from_secs(20))
         .await;
-    match r {
-        Ok(out) => assert_ne!(out.status, 0),
-        other => panic!("{other:?}"),
-    }
+    assert!(matches!(r, Err(GitError::BadArgument)), "{r:?}");
 }
 
 const IDENT: [&str; 6] = [

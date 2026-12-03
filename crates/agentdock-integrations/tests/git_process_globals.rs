@@ -316,7 +316,11 @@ async fn branch_remote_naming_a_helper_is_refused_and_the_helper_does_not_run() 
         set("branch.main.pushremote", "origin");
         set(key, value);
         let r = git
-            .run(&cwd, &["push", "--porcelain"], TIMEOUT_DEFAULT)
+            .run(
+                &cwd,
+                &["push", "--porcelain", "origin", "main"],
+                TIMEOUT_DEFAULT,
+            )
             .await;
         match r {
             Err(GitError::UntrustedRepoConfig(entries)) => {
