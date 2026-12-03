@@ -25,7 +25,27 @@ fn spawn_child(pidfile: &str) {
     std::fs::rename(&tmp, pidfile).expect("rename pidfile");
 }
 
+/// P5-4 fake program: a copy of this helper renamed to `git`, `node`, `bash`, ... that has a file
+/// `<its own file name>.out` next to it prints that file, leaves `<file name>.ran` (proof that it
+/// was run) and exits 0, whatever the arguments.
+fn fake_program() -> Option<ExitCode> {
+    let me = std::env::current_exe().ok()?;
+    let mut out = me.clone().into_os_string();
+    out.push(".out");
+    let text = std::fs::read(&out).ok()?;
+    let mut ran = me.into_os_string();
+    ran.push(".ran");
+    let _ = std::fs::write(ran, b"");
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&text);
+    let _ = stdout.flush();
+    Some(ExitCode::SUCCESS)
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = fake_program() {
+        return code;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
     match arg(0) {

@@ -19,6 +19,7 @@ tauri-build = { version = "2.7.6", features = [] }
 [dependencies]
 agentdock-acp = { path = "../crates/agentdock-acp" }
 agentdock-core = { path = "../crates/agentdock-core" }
+agentdock-integrations = { path = "../crates/agentdock-integrations" }
 agentdock-store = { path = "../crates/agentdock-store" }
 tauri = { version = "2.12.7", features = [] }
 serde = { version = "1.0.229", features = ["derive"] }

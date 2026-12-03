@@ -86,6 +86,7 @@ version = "0.1.0"
 dependencies = [
  "agentdock-acp",
  "agentdock-core",
+ "agentdock-integrations",
  "agentdock-store",
  "serde",
  "serde_json",
