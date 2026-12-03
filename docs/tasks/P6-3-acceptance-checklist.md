@@ -1,6 +1,6 @@
 # P6-3: Acceptance checklist per task (JSON, items start failing, only the user or AgentDock checks flip them)
 
-> **繁中摘要**：一個 PR。每個 task 可以有一份驗收清單（`AcceptanceChecklist` JSON，最多 64 項），由**使用者**在 task 的 `queued`／`preparing`／`running` 期間於 inspector 定義；每一項預設 `failing`，可標註驗證方式（`check`：對應某個 P6-1 check 名稱；`manual`：人工確認）。alpha 只做格式與規則：使用者手動把項目翻成 `passed`（需逐項確認，記錄 `user_confirmed_at`），或翻回 `failing`；agent 沒有任何寫入管道（`claimed` 狀態保留給 V1 的 agent 回報管道）；清單不從 repo 讀（agent 能改 repo）。「依 check 結果自動翻轉」與其他自動驗證留到 V1（契約 P2-8c 已允許，V1 不用再改契約）。本包提供 `unverified()`；P8-3b 在進入 PR（T28）或不開 PR 結案（T29）前呼叫它，若仍有未通過項目，後端要求使用者明確勾選「仍有未通過項目，照樣繼續」才放行，並把確認寫進 T28／T29 事件的 `acceptance_ack`（P2-8c；本包不依賴 P8-3，避免拉長關鍵路徑）。模型等級：一般模型實作＋強模型審查。
+> **繁中摘要**：一個 PR。每個 task 可以有一份驗收清單（`AcceptanceChecklist` JSON，最多 64 項），由**使用者**在 task 的 `queued`／`preparing`／`running` 期間於 inspector 定義；每一項預設 `failing`，可標註驗證方式（`check`：對應某個 P6-1 check 名稱；`manual`：人工確認）。alpha 只做格式與規則：使用者手動把項目翻成 `passed`（需逐項確認，記錄 `user_confirmed_at`），或翻回 `failing`；agent 沒有任何寫入管道（`claimed` 狀態保留給 V1 的 agent 回報管道）；清單不從 repo 讀（agent 能改 repo）。「依 check 結果自動翻轉」與其他自動驗證留到 V1（契約 P2-8c 已允許，V1 不用再改契約）。本包提供 `unverified()`；P8-3b 在進入 PR（T28）或不開 PR 結案（T29）前呼叫它，若仍有未通過項目，後端要求使用者明確勾選「仍有未通過項目，照樣繼續」才放行，後端在寫入 T28／T29 的同一個交易內，比對使用者確認的項目與當下的未通過清單，不符就要求重新確認，相符才把確認寫進 T28／T29 事件的 `acceptance_ack`（P2-8c；本包不依賴 P8-3，避免拉長關鍵路徑）。模型等級：一般模型實作＋強模型審查。
 
 Issues: #10, #47 (definition of done) | Gate (#51): G6 (agents cannot self-report PASS) | Model tier: **S/R**
 
@@ -14,7 +14,7 @@ Goals:
 - Definition input (in the `AcceptanceChecklist` inspector panel; there is no task create form yet): either lines of text (one item per line, `manual`) or pasted JSON of `AcceptanceChecklist` with every item `failing`. `check` verification must name a check of the task's project in `checks.json` (P6-1a) at definition time; a renamed check later shows "check not configured" (the item still needs a manual confirm in alpha).
 - Projection: `tasks.acceptance_json` (latest checklist), so the UI and the T28 guard read it without replaying events.
 - UI `AcceptanceChecklist` in the task inspector: each item with status text (`Not yet verified` / `Agent says done (not verified)` / `Verified by you on <time>`), verification kind, and buttons "Mark verified" (confirm dialog shows the item text) and "Mark not verified"; while the task is `queued`, `preparing` or `running`, a "Define checklist" editor (lines or JSON) that calls `acceptanceDefine`.
-- `unverified(task)` for the T28/T29 guard that P8-3b implements (`review_proceed_to_pr(task, acknowledge_unverified)` refuses with `UnverifiedItems { ids }` unless acknowledged, and records the acknowledged ids as `acceptance_ack` on the T28/T29 event, P2-8c). This packet does not touch P8-3's files.
+- `unverified(task)` and `unverified_in(tx)` (the same, inside a caller's `Store::transact`) for the T28/T29 guard that P8-3b implements: `review_proceed_to_pr(task, acknowledged_ids)` compares the ids the user acknowledged with the current list inside the transaction that writes T28 / T29; a mismatch returns `UnverifiedItems { ids: current }` and the dialog is shown again; a match records the ids as `acceptance_ack` on the T28/T29 event (P2-8c). This packet does not touch P8-3's files.
 
 Non-goals: flipping items from check results (V1; contract row "`orchestrator` with `check_id`" exists but alpha writes none); any agent channel, including parsing agent text for "done" (`claimed` has no writer in alpha); reading a checklist from the repository or worktree; templates per project; a contract condition on T28 (the guard is backend policy on the user's command; T28 is user-only after P2-8c).
 
@@ -26,8 +26,8 @@ Non-goals: flipping items from check results (V1; contract row "`orchestrator` w
 
 ## 3. Files
 
-- New: `crates/agentdock-orchestrator/src/acceptance.rs`, `crates/agentdock-orchestrator/tests/acceptance_flow.rs`, `crates/agentdock-store/migrations/<next>_task_acceptance.sql`, `src-tauri/src/commands/acceptance.rs`, `src/ipc/acceptance.ts`, `src/components/AcceptanceChecklist.tsx`, `src/components/AcceptanceChecklist.test.tsx`.
-- Modified: `crates/agentdock-store/src/projector/apply.rs` (`task.acceptance_recorded` → `tasks.acceptance_json`), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` (`Ready` gets `acceptance: Arc<AcceptanceService>`), `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/i18n/messages.ts`.
+- New: `crates/agentdock-orchestrator/src/acceptance.rs`, `crates/agentdock-orchestrator/tests/acceptance_flow.rs`, `crates/agentdock-store/src/migrations/000N_task_acceptance.sql` (next free number when it merges), `src-tauri/src/commands/acceptance.rs`, `src/ipc/acceptance.ts`, `src/components/AcceptanceChecklist.tsx`, `src/components/AcceptanceChecklist.test.tsx`.
+- Modified: `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 88, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `task.acceptance_recorded` out of the "no projection row" arm P2-8c put it in: → `tasks.acceptance_json`), `crates/agentdock-store/src/projector/mod.rs` (`TaskRow` (line 87), `TASK_COLUMNS` and `task_row` (lines 169–186) gain `acceptance_json`; `Store::task` / `tasks` read it), `crates/agentdock-store/tests/lock_and_migrate.rs` and the `lifecycle.rs` unit-test helper (line 1388) if this is the first migration to land (README "Shared files": they assume the newest version is 1 and build the schema from `MIGRATIONS[0]` only), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` (`Ready` gets `acceptance: Arc<AcceptanceService>`), `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/i18n/messages.ts`.
 
 ## 4. Public types and signatures
 
@@ -54,6 +54,8 @@ impl AcceptanceService {
     pub async fn reset_item(&self, task: &TaskId, item_id: &str) -> Result<(), AcceptanceError>;   // any → failing
     /// For the T28/T29 guard: ids of items that are not `passed` (empty when there is no checklist).
     pub fn unverified(&self, task: &TaskId) -> Result<Vec<String>, AcceptanceError>;
+    /// The same, read through `tx.sql()` inside the caller's `Store::transact` (P8-3b writes T28 / T29 in that transaction).
+    pub fn unverified_in(tx: &agentdock_store::Tx<'_>, task: &TaskId) -> Result<Vec<String>, AcceptanceError>;
 }
 ```
 
@@ -68,9 +70,9 @@ export async function acceptanceReset(taskId: string, itemId: string): Promise<v
 
 1. Write the §6 tests.
 2. `define`: state check (`queued`, `preparing`, `running`), parse, validate (P2-8c rules: ids `^ac_[a-z0-9_]{1,40}$`, unique, 1..=64 items, all `failing`, no evidence), check names against `CheckFile::for_project`, redact descriptions (P2-7), append `task.acceptance_recorded{change: defined}` (actor `user`).
-3. `confirm_item` / `reset_item`: under the task lock (P8-3 §5A rule 6), re-read the projection, compare `shown_status`, build the full next checklist with exactly one item changed, append `item_changed` (actor `user`).
+3. `confirm_item` / `reset_item`: inside one `Store::transact`, re-read `tasks.acceptance_json` through `tx.sql()`, compare `shown_status`, build the full next checklist with exactly one item changed, append `item_changed` (actor `user`). The transaction is the only serialization needed (the store has one writer); this packet does not use P8-3's task locks.
 4. Projector: replace `tasks.acceptance_json` with the event's checklist (the event carries the whole list, so replay is trivial).
-5. `unverified()` reads the projection only (no events). How P8-3b uses it: non-empty and not acknowledged → `Err(TaskError::UnverifiedItems(ids))` before any transition; acknowledged → T28/T29 by `user` carrying `acceptance_ack{unverified_item_ids: ids}` (P2-8c requires it whenever an item is not `passed`, and requires the ids to match).
+5. `unverified()` / `unverified_in()` read the projection only (no events). How P8-3b uses it (P8-3 §5 P8-3b step 5): inside the transaction that writes T28 / T29 it compares the current ids with the user's `acknowledged_ids` as a set; different → `Err(TaskError::UnverifiedItems(current))`, no transition, the dialog is shown again; equal and non-empty → T28/T29 by `user` carrying `acceptance_ack{unverified_item_ids: ids}`; equal and empty → no `acceptance_ack` (P2-8c requires it exactly when an item is not `passed`, with matching ids).
 6. UI: statuses as text; "Mark verified" opens a dialog with the item description (text node) and "I checked this myself"; no bulk "verify all" button; no keyboard shortcut.
 
 ## 6. Tests to write first
@@ -87,6 +89,7 @@ export async function acceptanceReset(taskId: string, itemId: string): Promise<v
 | `stale_confirm_rejected` | `shown_status: failing` while the item is already `passed` → `Stale` |
 | `adapter_cannot_mark_passed` | append `task.acceptance_recorded{item_changed → passed}` with actor `adapter` directly to the store → rejected (P2-8c rule); `AcceptanceService` has no method that takes an agent-originated status |
 | `unverified_lists_non_passed` | items `failing`, `passed`, `claimed` → `["ac_1", "ac_3"]`; no checklist → `[]` |
+| `unverified_in_sees_uncommitted_change` | inside one `Store::transact`, `item_changed` to `passed` then `unverified_in(tx)` → the item is no longer listed |
 | `replay_restores_checklist` | reopen the store → `tasks.acceptance_json` equals the last event's checklist |
 
 `AcceptanceChecklist.test.tsx`: `status_texts`, `confirm_dialog_shows_item_text`, `no_verify_all_button`, `description_rendered_as_text` (`<img onerror>`).
@@ -94,8 +97,8 @@ export async function acceptanceReset(taskId: string, itemId: string): Promise<v
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-orchestrator --test acceptance_flow -- --test-threads=1   # 9 pass
-cargo test -p agentdock-store                                                      # projector + migration
+cargo test -p agentdock-orchestrator --test acceptance_flow -- --test-threads=1   # 10 pass
+cargo test -p agentdock-store                                                      # projector + migration (+ lock_and_migrate)
 npm test                                                                           # 4 new tests
 python -B -I docs/contracts/validate_fixtures.py
 ```

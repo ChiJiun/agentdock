@@ -203,12 +203,24 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 9 | P4-3b, P4-4, P6-2, P7-1b, P4-6b | |
 | 10 | P7-2a, P8-2 (partial), P4-5a | |
 | 11 | P7-2b, P8-3a | P8-3a also needs P3-9 and P2-8b |
-| 12 | P8-3b, P8-4, P9-2, P4-5b | P8-3b also needs P2-8c and P6-3. P4-5b and P8-3b both edit `crates/agentdock-orchestrator/src/tasks/mod.rs`: merge one, rebase the other |
+| 12 | P8-3b, P8-4, P9-2, P4-5b | P8-3b also needs P2-8c and P6-3. P4-5b and P8-3b both edit `crates/agentdock-orchestrator/src/tasks/mod.rs`: merge one, rebase the other; the second to merge also adds the end-to-end test `reviewer_denial_limit_through_hook` (P8-3 §6) |
 | 13 | P9-1 (workflow can land earlier; release after P8) | |
 
 Critical path: P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P7-2b → P8-4 → P9-1. Strong-model capacity should go here first.
 
 The 2026-12-03 additions do not lengthen it: each new packet has at least one wave of slack (P3-9 wave 8 → P8-3a wave 11; P6-3 wave 8 → P8-3b wave 12; P4-5b in wave 12 runs beside P8-4). Two can still become critical if they slip: the P2-8 contract sub-PRs are sequential and gate P8-3a (P2-8b) and P8-3b (P2-8c), and P3-9 gates P8-3a. Schedule them early, with strong-model capacity. The release (P9-1) now also waits for P3-10b, P4-5b, P4-6b, P5-4 and P6-3.
+
+### Shared files
+
+**§3 completeness audit (harness packets, 2026-12-03).** For P2-8, P3-9, P3-10, P4-5, P4-6, P5-4, P6-1, P6-3 and P8-3, every type, enum value, event name, field, fixture count and migration the packet adds or changes was searched with `rg` in `crates/` and `docs/contracts/` (main `bc75159`, plus the P3-5a files of `b500ee4`), including exhaustive `match`es, struct literals, hard-coded counts, actor tables and test assertions. Every hit that must change is listed in the packet's §3 with what changes; P2-8 §3 also lists the hits that need no change. Code that only exists after an unmerged prerequisite (orchestrator, integrations, `src-tauri` commands) cannot be searched yet: the packet that creates it owns those uses. New packets should repeat the audit before implementation, because main moves.
+
+Files more than one packet changes (merge one, rebase the other):
+
+- **Store migrations**: P2-8b (`approvals.request_kind`), P3-10b (session snapshot columns) and P6-3 (`tasks.acceptance_json`), and P8-1b (attention columns; its §3 still names the wrong directory, see "Existing document issues"), each add `crates/agentdock-store/src/migrations/000N_*.sql` and a row in `MIGRATIONS` (`crates/agentdock-store/src/lib.rs` line 88), taking the next free number when they merge. The **first** of them also makes `crates/agentdock-store/tests/lock_and_migrate.rs` version-agnostic (`v1_v2`, lines 114–121; version asserts, lines 214, 217, 226; `supported == 1`, line 293) and makes the `lifecycle.rs` unit-test helper (line 1388) apply every migration instead of `MIGRATIONS[0]`.
+- **`AdapterConfig`** (`crates/agentdock-acp/src/adapters.rs` line 144): P3-10a (`permission_mode`), P4-5a (`question_requests`) and P4-6a (`client_fs`) each add a field, so each updates the four struct literals (`adapters.rs` lines 328 and 527, `adapters/discover.rs` line 187, `tests/adapters_config.rs` line 44).
+- **`crates/agentdock-store/src/projector/apply.rs`**: P2-8 puts the five new event types in the "no projection row" arm; P3-10b and P6-3 move theirs into their own arms.
+- **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b) add scenarios or `scripted` directives; a new scenario needs the `Scenario` enum, `parse`, `dispatch` and the `every_listed_scenario_parses` list.
+- **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12).
 
 ## Issue #51 gate tracking
 
@@ -300,6 +312,7 @@ Found while writing the packets; not fixed here (ADRs and contracts are not edit
 - ADR-0002 lines 52 and 99 pin `agent-client-protocol =5.3.0` pending #504; crates.io has `5.5.1` and `v5.4.0+` contain #504 (checked 2026-11-22; see ADR-0004). The pin is chosen in P3-1.
 - PR #29's 16-state workflow doc differs from ADR-0003's 12 states (ADR-0004 open question 2).
 - `checkpoint-and-replay.md` line 54 says recovery writes "one transaction per entity", while line 65 says the completed list is written "in the recovery transaction" (singular). P2-6 follows line 54.
+- P8-1 §3 (line 35) names `crates/agentdock-store/migrations/000N_attention_columns.sql`; the store's migrations live in `crates/agentdock-store/src/migrations/` (P2-4) and also need a row in `MIGRATIONS`. P8-1 is not edited by the harness PR; fix the path when P8-1b is picked up (the rules of "Shared files" apply to its migration too).
 - `operation.failed{effect: unknown}` is a dead end in the contract: it can be neither reconciled (`validate_fixtures.py` line 1063 accepts only `outcome_unknown`) nor superseded (lines 969–971). Packets therefore never write it: every effect with an unknown result is `outcome_unknown{cause: killed}` (P4-3b `EffectOutcome::Unknown`, P7-2).
 
 ## V1 packets still to write (after alpha)
