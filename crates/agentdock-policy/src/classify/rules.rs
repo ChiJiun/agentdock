@@ -5,7 +5,7 @@
 use base64::Engine as _;
 
 use super::tokenize::Dialect;
-use super::{analyze_text, join, Ctx, Out, PolicyClass, MAX_UNWRAP_DEPTH};
+use super::{analyze_text, join, Ctx, Out, Platform, PolicyClass, MAX_UNWRAP_DEPTH};
 use crate::path_scope::PathIntent;
 use PolicyClass::*;
 
@@ -224,6 +224,7 @@ const XARGS: Opts = Opts {
 };
 const UV_RUN: Opts = Opts {
     value: &[
+        "--from",
         "--with",
         "--with-editable",
         "--with-requirements",
@@ -323,6 +324,20 @@ const YARN_DLX: Opts = Opts {
     value: &["-p", "--package"],
     flags: &["-q", "--quiet"],
 };
+const PIPX_RUN: Opts = Opts {
+    value: &["--spec", "--python", "--pip-args", "--index-url", "--path"],
+    flags: &[
+        "--no-cache",
+        "--pypackages",
+        "--system-site-packages",
+        "--editable",
+        "-e",
+        "-q",
+        "-v",
+        "--quiet",
+        "--verbose",
+    ],
+};
 const BUNX: Opts = Opts {
     value: &["-p", "--package"],
     flags: &["--bun", "--silent", "--no-install", "--verbose"],
@@ -381,9 +396,111 @@ fn unwrap_text(
     (class, why)
 }
 
+/// `NAME=value` with a valid shell variable name.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The class an environment assignment (`NAME=value cmd`, `env NAME=value`, `export`) adds:
+/// variables that make programs run or load other code are `unclassified`; other `GIT_*`,
+/// `GH_*` and `GITHUB_*` variables change what git or gh does and are at least `command`.
+/// Names are compared case-insensitively (Windows environment names are).
+fn assignment_rule(word: &str) -> Option<Rule> {
+    const LOADS_CODE: &[&str] = &[
+        "PATH",
+        "BASH_ENV",
+        "ENV",
+        "IFS",
+        "PS4",
+        "PROMPT_COMMAND",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "CDPATH",
+        "GLOBIGNORE",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PERL5OPT",
+        "PERL5LIB",
+        "PERLLIB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "BROWSER",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_EXEC_PATH",
+        "GIT_TEMPLATE_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE",
+        "GIT_SSH",
+        "GIT_EXTERNAL_DIFF",
+        "GIT_CONFIG",
+    ];
+    if !is_assignment(word) {
+        return None;
+    }
+    let name = word
+        .split('=')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    let runs = LOADS_CODE.contains(&name.as_str())
+        || name.starts_with("LD_")
+        || name.starts_with("DYLD_")
+        || name.starts_with("GIT_CONFIG_")
+        || ["_COMMAND", "PAGER", "EDITOR", "VISUAL", "ASKPASS"]
+            .iter()
+            .any(|s| name.ends_with(s));
+    if runs {
+        Some((Unclassified, "environment variable that runs or loads code"))
+    } else if ["GIT_", "GH_", "GITHUB_"]
+        .iter()
+        .any(|p| name.starts_with(p))
+    {
+        Some((Command, "environment variable that changes git or gh"))
+    } else {
+        None
+    }
+}
+
+/// Wrappers whose options or command syntax are not modelled: what they run is not recovered.
+const OPAQUE_WRAPPERS: &[&str] = &[
+    "watch", "ionice", "flock", "taskset", "script", "ssh", "chroot", "nsenter", "unshare",
+    "runuser", "chrt", "prlimit", "sg",
+];
+
+/// Package managers whose `run` / `exec` style subcommand runs an arbitrary program.
+fn runner_subcommands(name: &str) -> &'static [&'static str] {
+    match name {
+        "uv" => &["run"],
+        "poetry" | "pipx" => &["run"],
+        "npm" => &["exec", "x"],
+        "pnpm" | "yarn" => &["exec", "dlx"],
+        "bun" => &["x", "exec"],
+        _ => &[],
+    }
+}
+
 fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let mut floor: Rule = (ReadOnly, "no command");
+    let rule = strip_inner(argv, ctx, out, &mut floor);
+    max(rule, floor)
+}
+
+fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) -> Rule {
     let mut i = 0;
     let mut via_xargs = false;
+    let cmd = ctx.dialect == Dialect::Cmd;
     loop {
         let Some(first) = argv.get(i) else {
             return (ReadOnly, "no command");
@@ -394,7 +511,23 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 .map(|k| i + 1 + k)
                 .map_err(|()| (Unclassified, what))
         };
-        let next = match program_name(first).as_str() {
+        // `NAME=value cmd`: the assignment applies to `cmd` only, which is what runs.
+        if is_assignment(first) {
+            if let Some(rule) = assignment_rule(first) {
+                *floor = max(*floor, rule);
+            }
+            i += 1;
+            continue;
+        }
+        // cmd: `@` only hides the echo of the command.
+        let name = if cmd {
+            program_name(first.trim_start_matches('@'))
+        } else {
+            program_name(first)
+        };
+        let next = match name.as_str() {
+            "call" if cmd => Ok(i + 1),
+            "if" | "for" if cmd => return (Unclassified, "cmd if or for"),
             "if" | "then" | "else" | "elif" | "do" | "while" | "until" | "!" | "fi" | "done"
             | "esac" | "try" | "finally" | "coproc" | "builtin" => Ok(i + 1),
             "for" | "select" | "case" | "function" | "in" => return (ReadOnly, "shell keyword"),
@@ -403,7 +536,7 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 other => other,
             },
             "doas" => skip(&DOAS, "unknown doas option"),
-            "env" => match env_wrapper(rest, ctx, out) {
+            "env" => match env_wrapper(rest, ctx, out, floor) {
                 EnvResult::Next(k) => Ok(i + 1 + k),
                 EnvResult::Done(rule) => return rule,
             },
@@ -446,29 +579,24 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 via_xargs = true;
                 skip(&XARGS, "unknown xargs option")
             }
-            "uv" if rest.first().is_some_and(|a| a == "run") => {
-                let after = &rest[1..];
-                match after
-                    .iter()
-                    .position(|a| a == "-m" || a == "--module" || a == "--script" || a == "-s")
-                {
-                    Some(_) => return (Command, "uv run module or script"),
-                    None => skip_opts(after, &UV_RUN)
-                        .map(|k| i + 2 + k)
-                        .map_err(|()| (Unclassified, "unknown uv run option")),
+            "uv" if rest.first().is_some_and(|a| a == "run") => uv_run(&rest[1..], i + 2),
+            "uv" if rest.first().is_some_and(|a| a == "tool")
+                && rest.get(1).is_some_and(|a| a == "run") =>
+            {
+                uv_run(&rest[2..], i + 3)
+            }
+            "uvx" => uv_run(rest, i + 1),
+            "npx" => match npx(rest, i + 1, ctx, out) {
+                Ok(n) => Ok(n),
+                Err(rule) => return rule,
+            },
+            "npm" if rest.first().is_some_and(|a| a == "exec" || a == "x") => {
+                match npx(&rest[1..], i + 2, ctx, out) {
+                    Ok(n) => Ok(n),
+                    Err(rule) => return rule,
                 }
             }
-            "npx" => {
-                if let Some(pos) = rest.iter().position(|a| a == "-c" || a == "--call") {
-                    if skip_opts(&rest[..pos], &NPX).is_err() {
-                        return (Unclassified, "unknown npx option");
-                    }
-                    let text = rest.get(pos + 1).map(String::as_str).unwrap_or_default();
-                    return unwrap_text(text, ctx, &[Dialect::Posix, Dialect::Cmd], out, "npx -c");
-                }
-                skip(&NPX, "unknown npx option")
-            }
-            "pnpm" if rest.first().is_some_and(|a| a == "dlx") => {
+            "pnpm" if rest.first().is_some_and(|a| a == "dlx" || a == "exec") => {
                 let after = &rest[1..];
                 if after
                     .first()
@@ -480,17 +608,50 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                         ctx,
                         &[Dialect::Posix, Dialect::Cmd],
                         out,
-                        "pnpm dlx -c",
+                        "pnpm -c",
                     );
                 }
                 skip_opts(after, &PNPM_DLX)
                     .map(|k| i + 2 + k)
-                    .map_err(|()| (Unclassified, "unknown pnpm dlx option"))
+                    .map_err(|()| (Unclassified, "unknown pnpm dlx or exec option"))
             }
-            "yarn" if rest.first().is_some_and(|a| a == "dlx") => skip_opts(&rest[1..], &YARN_DLX)
-                .map(|k| i + 2 + k)
-                .map_err(|()| (Unclassified, "unknown yarn dlx option")),
+            "yarn" if rest.first().is_some_and(|a| a == "dlx" || a == "exec") => {
+                skip_opts(&rest[1..], &YARN_DLX)
+                    .map(|k| i + 2 + k)
+                    .map_err(|()| (Unclassified, "unknown yarn dlx or exec option"))
+            }
             "bunx" => skip(&BUNX, "unknown bunx option"),
+            // `bun exec "<script>"` runs the string with Bun Shell.
+            "bun" if rest.first().is_some_and(|a| a == "exec") => {
+                let text = rest[1..].join(" ");
+                return unwrap_text(&text, ctx, &[Dialect::Posix], out, "bun exec");
+            }
+            "bun" if rest.first().is_some_and(|a| a == "x") => skip_opts(&rest[1..], &BUNX)
+                .map(|k| i + 2 + k)
+                .map_err(|()| (Unclassified, "unknown bun x option")),
+            "poetry" if rest.first().is_some_and(|a| a == "run") => Ok(i + 2),
+            "pipx" if rest.first().is_some_and(|a| a == "run") => skip_opts(&rest[1..], &PIPX_RUN)
+                .map(|k| i + 2 + k)
+                .map_err(|()| (Unclassified, "unknown pipx run option")),
+            "busybox" | "toybox" => {
+                if rest.first().is_some_and(|a| a.starts_with('-')) {
+                    return (Unclassified, "busybox option");
+                }
+                Ok(i + 1)
+            }
+            n if OPAQUE_WRAPPERS.contains(&n) => {
+                return (Unclassified, "wrapper whose command is not recovered")
+            }
+            // `npm --prefix x exec ...`: options before the runner subcommand are not modelled.
+            n if rest
+                .iter()
+                .any(|a| runner_subcommands(n).contains(&a.as_str())) =>
+            {
+                return (
+                    Unclassified,
+                    "package runner with options before its subcommand",
+                )
+            }
             _ => break,
         };
         match next {
@@ -499,7 +660,11 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         }
     }
     let argv = &argv[i..];
-    let name = program_name(&argv[0]);
+    let name = if cmd {
+        program_name(argv[0].trim_start_matches('@'))
+    } else {
+        program_name(&argv[0])
+    };
     let rule = program_rule(&name, argv, ctx, out);
     if via_xargs && !(rule.0 == ReadOnly && XARGS_SAFE.contains(&name.as_str())) {
         return max(
@@ -510,13 +675,46 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     rule
 }
 
+/// `uv run` / `uvx` / `uv tool run` options; `start` is the index of the first option.
+fn uv_run(after: &[String], start: usize) -> Result<usize, Rule> {
+    if after
+        .iter()
+        .any(|a| a == "-m" || a == "--module" || a == "--script" || a == "-s")
+    {
+        return Err((Command, "uv run module or script"));
+    }
+    skip_opts(after, &UV_RUN)
+        .map(|k| start + k)
+        .map_err(|()| (Unclassified, "unknown uv run option"))
+}
+
+/// `npx` / `npm exec` options; `-c` runs a string.
+fn npx(after: &[String], start: usize, ctx: &Ctx, out: &mut Out) -> Result<usize, Rule> {
+    if let Some(pos) = after.iter().position(|a| a == "-c" || a == "--call") {
+        if skip_opts(&after[..pos], &NPX).is_err() {
+            return Err((Unclassified, "unknown npx option"));
+        }
+        let text = after.get(pos + 1).map(String::as_str).unwrap_or_default();
+        return Err(unwrap_text(
+            text,
+            ctx,
+            &[Dialect::Posix, Dialect::Cmd],
+            out,
+            "npx -c",
+        ));
+    }
+    skip_opts(after, &NPX)
+        .map(|k| start + k)
+        .map_err(|()| (Unclassified, "unknown npx option"))
+}
+
 enum EnvResult {
     Next(usize),
     Done(Rule),
 }
 
 /// `env [options] [NAME=VALUE]... command`; `-S string` is split like a shell would.
-fn env_wrapper(rest: &[String], ctx: &mut Ctx, out: &mut Out) -> EnvResult {
+fn env_wrapper(rest: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) -> EnvResult {
     let mut k = 0;
     while let Some(a) = rest.get(k) {
         let split = if a == "-S" || a == "--split-string" {
@@ -557,6 +755,9 @@ fn env_wrapper(rest: &[String], ctx: &mut Ctx, out: &mut Out) -> EnvResult {
             continue;
         }
         if a.contains('=') {
+            if let Some(rule) = assignment_rule(a) {
+                *floor = max(*floor, rule);
+            }
             k += 1;
             continue;
         }
@@ -565,9 +766,91 @@ fn env_wrapper(rest: &[String], ctx: &mut Ctx, out: &mut Out) -> EnvResult {
     EnvResult::Next(k.min(rest.len()))
 }
 
+/// Bash builtins that evaluate array subscripts arithmetically: `a[$(cmd)]` runs `cmd` even
+/// when the text was quoted.
+const SUBSCRIPT_BUILTINS: &[&str] = &[
+    "printf",
+    "read",
+    "unset",
+    "declare",
+    "typeset",
+    "local",
+    "export",
+    "readonly",
+    "test",
+    "[",
+    "[[",
+    "mapfile",
+    "readarray",
+    "wait",
+];
+
+/// An interpreter given code inline (`python -c`, `node -e`, `perl -e`, ...).
+fn inline_code(name: &str, args: &[String]) -> bool {
+    let (letters, longs): (&str, &[&str]) = match name {
+        "node" | "nodejs" | "bun" => ("ep", &["--eval", "--print"]),
+        "deno" => return args.first().is_some_and(|a| a == "eval"),
+        n if n.starts_with("python") || n == "py" || n.starts_with("pypy") => ("c", &[]),
+        "perl" => ("eE", &[]),
+        "ruby" => ("e", &[]),
+        "php" => ("r", &[]),
+        "osascript" | "rscript" => ("e", &["--expr"]),
+        _ => return false,
+    };
+    for a in args {
+        if a == "--" || (name.starts_with("python") && a == "-m") {
+            break;
+        }
+        if longs.iter().any(|l| long_opt(a, l)) {
+            return true;
+        }
+        if cluster(a).is_some_and(|c| c.chars().any(|ch| letters.contains(ch))) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `export` / `declare` / `typeset` / `local` / `readonly` (and cmd `set`): the assignments
+/// apply to the commands that follow.
+fn declare_rule(args: &[String]) -> Rule {
+    args.iter()
+        .filter_map(|a| assignment_rule(a))
+        .fold((ReadOnly, "variable assignment"), max)
+}
+
 fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let args = &argv[1..];
+    if SUBSCRIPT_BUILTINS.contains(&name)
+        && args
+            .iter()
+            .any(|a| a.contains('[') && a.contains(['$', '`']))
+    {
+        return (Unclassified, "array subscript that can run a command");
+    }
+    if inline_code(name, args) {
+        return (Unclassified, "interpreter runs inline code");
+    }
     match name {
+        "[[" if args
+            .iter()
+            .any(|a| matches!(a.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")) =>
+        {
+            (Unclassified, "arithmetic comparison")
+        }
+        "trap" | "let" | "enable" | "awk" | "gawk" | "mawk" | "nawk" | "set-alias"
+        | "new-alias" | "sal" | "nal" | "doskey" => {
+            (Unclassified, "runs or defines code that is not recovered")
+        }
+        "alias" if args.iter().any(|a| a.contains('=')) => {
+            (Unclassified, "runs or defines code that is not recovered")
+        }
+        "hash" if args.iter().any(|a| a.starts_with("-p")) => {
+            (Unclassified, "runs or defines code that is not recovered")
+        }
+        "export" | "declare" | "typeset" | "local" | "readonly" => declare_rule(args),
+        "set" if ctx.dialect == Dialect::Cmd => declare_rule(args),
+        "printenv" => (ReadOnly, "read-only command"),
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => shell_rule(args, ctx, out),
         "cmd" => cmd_rule(args, ctx, out),
         "powershell" | "pwsh" => powershell_rule(args, ctx, out),
@@ -582,7 +865,7 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
         "format" | "format-volume" | "clear-disk" | "diskpart" | "shred" | "truncate" | "dd"
         | "wipefs" => (DestructiveCommand, "destructive disk or file command"),
         n if n.starts_with("mkfs") => (DestructiveCommand, "destructive disk or file command"),
-        "sqlite3" | "psql" | "mysql" | "mariadb" => sql_rule(args, ctx),
+        "sqlite3" | "psql" | "mysql" | "mariadb" => sql_rule(name, args, ctx),
         "find" => find_rule(args, ctx, out),
         "mv" | "move" | "move-item" | "mi" | "ren" | "rename" | "rename-item" | "rni" => {
             copy_move_rule(name, args, ctx, out, PathIntent::Delete)
@@ -954,6 +1237,24 @@ fn has(args: &[String], names: &[&str]) -> bool {
     args.iter().any(|a| names.contains(&a.as_str()))
 }
 
+/// `a` is the long option `full` or an abbreviation of it (`--forc`, `--del=x`). Git and GNU
+/// getopt accept any unambiguous prefix; an ambiguous one is read as `full` (stricter).
+fn long_opt(a: &str, full: &str) -> bool {
+    let name = a.split_once('=').map_or(a, |(n, _)| n);
+    name.len() >= 3 && name.starts_with("--") && full.starts_with(name)
+}
+
+fn has_long(args: &[String], fulls: &[&str]) -> bool {
+    args.iter().any(|a| fulls.iter().any(|f| long_opt(a, f)))
+}
+
+/// A short option letter in any cluster (`-fd` has `f` and `d`).
+fn has_short(args: &[String], letters: &[char]) -> bool {
+    args.iter()
+        .filter_map(|a| cluster(a))
+        .any(|c| c.contains(letters))
+}
+
 fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let mut k = 0;
     while let Some(a) = args.get(k) {
@@ -995,8 +1296,15 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 }
                 k += 1;
             }
+            // `--exec-path=<dir>` picks where git finds its subcommands.
+            s if s.starts_with("--exec-path=") => {
+                return (
+                    Unclassified,
+                    "git --exec-path changes the programs git runs",
+                )
+            }
             s if s.starts_with("--namespace=")
-                || s.starts_with("--exec-path")
+                || s == "--exec-path"
                 || s.starts_with("--list-cmds=") =>
             {
                 k += 1
@@ -1014,23 +1322,34 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             .find(|a| !a.starts_with('-'))
             .map(String::as_str)
     };
+    // Options that make git run another program.
+    if has_long(
+        rest,
+        &["--upload-pack", "--receive-pack", "--exec", "--extcmd"],
+    ) {
+        return (Unclassified, "git option that runs a program");
+    }
     match sub.as_str() {
         "push" => git_push(rest),
         "branch" => git_branch(rest),
+        "clone" if has_short(rest, &['u', 'c']) || has_long(rest, &["--config", "--template"]) => {
+            (Unclassified, "git clone option that runs a program")
+        }
+        "rebase" if has_short(rest, &['x']) => (Unclassified, "git rebase --exec"),
+        "difftool" | "mergetool" if has_short(rest, &['x']) => {
+            (Unclassified, "git difftool --extcmd")
+        }
+        "bisect" if first_pos() == Some("run") => (Unclassified, "git bisect run"),
+        "submodule" if rest.iter().any(|a| a == "foreach") => {
+            (Unclassified, "git submodule foreach")
+        }
+        "grep" if has_short(rest, &['O']) || has_long(rest, &["--open-files-in-pager"]) => {
+            (Unclassified, "git grep runs a pager program")
+        }
         "tag" => {
-            if has(rest, &["--delete"])
-                || rest
-                    .iter()
-                    .filter_map(|a| cluster(a))
-                    .any(|c| c.contains('d'))
-            {
+            if has_long(rest, &["--delete"]) || has_short(rest, &['d']) {
                 (BranchDelete, "git tag -d")
-            } else if has(rest, &["--force"])
-                || rest
-                    .iter()
-                    .filter_map(|a| cluster(a))
-                    .any(|c| c.contains('f'))
-            {
+            } else if has_long(rest, &["--force"]) || has_short(rest, &['f']) {
                 (DestructiveCommand, "git tag --force")
             } else if first_pos().is_none() || has(rest, &["-l", "--list"]) {
                 (ReadOnly, "git tag list")
@@ -1050,39 +1369,36 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             Some("list") => (ReadOnly, "git worktree list"),
             _ => (Command, "git worktree"),
         },
-        "reset" if has(rest, &["--hard"]) => (DestructiveCommand, "git reset --hard"),
+        "reset" if has_long(rest, &["--hard"]) => (DestructiveCommand, "git reset --hard"),
         "clean" => {
-            if has(rest, &["--force"])
-                || rest
-                    .iter()
-                    .filter_map(|a| cluster(a))
-                    .any(|c| c.contains('f'))
-            {
+            if has_long(rest, &["--force"]) || has_short(rest, &['f']) {
                 (DestructiveCommand, "git clean -f")
             } else {
                 (Command, "git clean")
             }
         }
         "checkout" => {
-            if has(rest, &["--", ".", "-f", "--force", "-B"]) {
+            if has(rest, &["--", "."])
+                || has_short(rest, &['f', 'B'])
+                || has_long(rest, &["--force"])
+            {
                 (DestructiveCommand, "git checkout discards changes")
             } else {
                 (Command, "git checkout")
             }
         }
         "switch" => {
-            if has(
-                rest,
-                &["--discard-changes", "-f", "--force", "-C", "--force-create"],
-            ) {
+            if has_short(rest, &['f', 'C'])
+                || has_long(rest, &["--discard-changes", "--force", "--force-create"])
+            {
                 (DestructiveCommand, "git switch discards changes")
             } else {
                 (Command, "git switch")
             }
         }
         "restore" => {
-            let staged = has(rest, &["--staged", "-S"]);
-            let worktree = has(rest, &["--worktree", "-W"]);
+            let staged = has_short(rest, &['S']) || has_long(rest, &["--staged"]);
+            let worktree = has_short(rest, &['W']) || has_long(rest, &["--worktree"]);
             if staged && !worktree {
                 (Command, "git restore --staged")
             } else {
@@ -1113,13 +1429,20 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 (ReadOnly, "git fetch")
             }
         }
-        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "blame" => {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "blame" | "grep"
+        | "describe" | "ls-tree" | "cat-file" | "rev-list" | "merge-base" | "show-ref"
+        | "for-each-ref" | "shortlog" => {
             let mut rule = (ReadOnly, "git read");
             for (j, a) in rest.iter().enumerate() {
-                let target = if a == "--output" {
-                    rest.get(j + 1).map(String::as_str)
+                // `--ou` and longer: `--o` alone is ambiguous with `--oneline` and the like.
+                let name_len = a.split_once('=').map_or(a.len(), |(n, _)| n.len());
+                let target = if !long_opt(a, "--output") || name_len < 4 {
+                    None
                 } else {
-                    a.strip_prefix("--output=")
+                    match a.split_once('=') {
+                        Some((_, v)) => Some(v),
+                        None => rest.get(j + 1).map(String::as_str),
+                    }
                 };
                 if let Some(t) = target {
                     out.path(ctx, t, PathIntent::Write);
@@ -1143,18 +1466,28 @@ fn git_push(args: &[String]) -> Rule {
         if !positional_only && a.starts_with('-') && a.len() > 1 {
             match a.as_str() {
                 "--" => positional_only = true,
-                "--force" | "--mirror" | "--force-if-includes" => {
-                    rule = max(rule, (ForcePush, "git push --force"))
+                "-o" => k += 1,
+                s if s.starts_with("--") => {
+                    let forces = [
+                        "--force",
+                        "--force-with-lease",
+                        "--force-if-includes",
+                        "--mirror",
+                    ];
+                    if forces.iter().any(|f| long_opt(s, f)) {
+                        rule = max(rule, (ForcePush, "git push --force"));
+                    }
+                    if long_opt(s, "--delete") || long_opt(s, "--prune") {
+                        rule = max(rule, (BranchDelete, "git push --delete"));
+                    }
+                    if long_opt(s, "--receive-pack") || long_opt(s, "--exec") {
+                        return (Unclassified, "git push with a custom receive-pack");
+                    }
+                    // `--repo x`, `--push-option x` (abbreviated too) take the next argument.
+                    if !s.contains('=') && (long_opt(s, "--repo") || long_opt(s, "--push-option")) {
+                        k += 1;
+                    }
                 }
-                s if s.starts_with("--force-with-lease") => {
-                    rule = max(rule, (ForcePush, "git push --force"))
-                }
-                "--delete" | "--prune" => rule = max(rule, (BranchDelete, "git push --delete")),
-                "-o" | "--push-option" | "--repo" | "--signed" => k += 1,
-                s if s.starts_with("--receive-pack") || s.starts_with("--exec") => {
-                    return (Unclassified, "git push with a custom receive-pack")
-                }
-                s if s.starts_with("--") => {}
                 s => {
                     for ch in s[1..].chars() {
                         match ch {
@@ -1185,10 +1518,10 @@ fn git_push(args: &[String]) -> Rule {
 fn git_branch(args: &[String]) -> Rule {
     let clusters: Vec<&str> = args.iter().filter_map(|a| cluster(a)).collect();
     let any = |chars: &[char]| clusters.iter().any(|c| c.contains(chars));
-    if has(args, &["--delete"]) || any(&['d', 'D']) {
+    if has_long(args, &["--delete"]) || any(&['d', 'D']) {
         return (BranchDelete, "git branch -d");
     }
-    if has(args, &["--force"]) || any(&['f', 'M', 'C']) {
+    if has_long(args, &["--force"]) || any(&['f', 'M', 'C']) {
         return (DestructiveCommand, "git branch --force");
     }
     let modifies = any(&['m', 'c', 'u', 't'])
@@ -1204,7 +1537,7 @@ fn git_branch(args: &[String]) -> Rule {
                 "--create-reflog",
             ]
             .iter()
-            .any(|f| a.starts_with(f))
+            .any(|f| a.starts_with(f) || long_opt(a, f))
         });
     if modifies {
         return (Command, "git branch change");
@@ -1419,10 +1752,41 @@ fn gh_api(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         if input || queries.is_empty() || queries.iter().any(|q| q.starts_with('@')) {
             return (ExternalWrite, "gh api graphql query not visible");
         }
+        let named = |m: &str| queries.iter().any(|q| q.contains(m));
+        if named("mergePullRequest") || named("enablePullRequestAutoMerge") {
+            return (PrMerge, "gh api graphql merges a pull request");
+        }
+        if named("deleteRepository") {
+            return (DestructiveCommand, "gh api graphql deletes a repository");
+        }
+        if named("deleteRef") {
+            return (BranchDelete, "gh api graphql deletes a ref");
+        }
+        if named("updateRef") || named("updateRefs") {
+            return (ForcePush, "gh api graphql updates a ref");
+        }
         if queries.iter().any(|q| q.contains("mutation")) {
             return (ExternalWrite, "gh api graphql mutation");
         }
         return (ReadOnly, "gh api graphql query");
+    }
+    let writes =
+        method.is_some_and(|m| !m.eq_ignore_ascii_case("GET")) || !fields.is_empty() || input;
+    if writes {
+        let m = method.unwrap_or("POST").to_ascii_uppercase();
+        let ep = endpoint.unwrap_or_default().trim_start_matches('/');
+        let parts: Vec<&str> = ep.split('/').collect();
+        if parts.contains(&"pulls") && parts.last() == Some(&"merge") {
+            return (PrMerge, "gh api merges a pull request");
+        }
+        if ep.contains("git/refs") {
+            if m == "DELETE" {
+                return (BranchDelete, "gh api deletes a ref");
+            }
+            if fields.iter().any(|f| f.eq_ignore_ascii_case("force=true")) {
+                return (ForcePush, "gh api forces a ref update");
+            }
+        }
     }
     if method.is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
         return (ExternalWrite, "gh api non-GET method");
@@ -1435,12 +1799,27 @@ fn gh_api(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 
 // ---- network --------------------------------------------------------------------------------
 
+/// The long option of `names` that `name` names: itself, or the first one it abbreviates
+/// (GNU getopt and curl accept unambiguous prefixes; an ambiguous one picks a listed option).
+fn expand_long<'n>(name: &'n str, names: &[&'static str]) -> &'n str {
+    if names.contains(&name) || name.len() < 2 {
+        return name;
+    }
+    names
+        .iter()
+        .copied()
+        .find(|full| full.starts_with(name))
+        .unwrap_or(name)
+}
+
 /// Walks options; for a single-dash cluster, a letter in `value_chars` takes the rest of the
-/// cluster or the next argument as its value. Calls `f(option, value)` for every option.
+/// cluster or the next argument as its value. Long options are expanded against `long_names`
+/// (abbreviations). Calls `f(option, value)` for every option.
 fn walk_options<'a>(
     args: &'a [String],
     value_chars: &str,
     long_value: &[&str],
+    long_names: &[&'static str],
     mut f: impl FnMut(&str, Option<&'a str>),
 ) {
     let mut k = 0;
@@ -1451,12 +1830,16 @@ fn walk_options<'a>(
                 break;
             }
             match long.split_once('=') {
-                Some((name, value)) => f(name, Some(value)),
-                None if long_value.contains(&long) => {
-                    f(long, args.get(k).map(String::as_str));
-                    k += 1;
+                Some((name, value)) => f(expand_long(name, long_names), Some(value)),
+                None => {
+                    let name = expand_long(long, long_names);
+                    if long_value.contains(&name) {
+                        f(name, args.get(k).map(String::as_str));
+                        k += 1;
+                    } else {
+                        f(name, None);
+                    }
                 }
-                None => f(long, None),
             }
         } else if let Some(c) = cluster(a) {
             for (idx, ch) in c.char_indices() {
@@ -1504,38 +1887,44 @@ fn curl_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         "max-time",
     ];
     let mut rule = (Command, "curl");
-    walk_options(args, VALUE_CHARS, LONG_VALUE, |opt, value| match opt {
-        "X" | "request" => {
-            if value.is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
-                rule = max(rule, (ExternalWrite, "curl non-GET method"));
+    walk_options(
+        args,
+        VALUE_CHARS,
+        LONG_VALUE,
+        LONG_VALUE,
+        |opt, value| match opt {
+            "X" | "request" => {
+                if value.is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
+                    rule = max(rule, (ExternalWrite, "curl non-GET method"));
+                }
             }
-        }
-        "d" | "data" | "data-raw" | "data-binary" | "data-urlencode" | "data-ascii" | "json"
-        | "F" | "form" | "form-string" => {
-            let file = value.and_then(|v| {
-                v.strip_prefix('@')
-                    .or_else(|| v.split_once("=@").map(|(_, f)| f))
-                    .or_else(|| v.split_once("=<").map(|(_, f)| f))
-            });
-            if let Some(file) = file {
-                out.path(ctx, file, PathIntent::Read);
+            "d" | "data" | "data-raw" | "data-binary" | "data-urlencode" | "data-ascii"
+            | "json" | "F" | "form" | "form-string" => {
+                let file = value.and_then(|v| {
+                    v.strip_prefix('@')
+                        .or_else(|| v.split_once("=@").map(|(_, f)| f))
+                        .or_else(|| v.split_once("=<").map(|(_, f)| f))
+                });
+                if let Some(file) = file {
+                    out.path(ctx, file, PathIntent::Read);
+                }
+                rule = max(rule, (ExternalWrite, "curl sends data"));
             }
-            rule = max(rule, (ExternalWrite, "curl sends data"));
-        }
-        "T" | "upload-file" | "K" | "config" => {
-            if let Some(file) = value {
-                out.path(ctx, file, PathIntent::Read);
+            "T" | "upload-file" | "K" | "config" => {
+                if let Some(file) = value {
+                    out.path(ctx, file, PathIntent::Read);
+                }
+                rule = max(rule, (ExternalWrite, "curl uploads or reads a config"));
             }
-            rule = max(rule, (ExternalWrite, "curl uploads or reads a config"));
-        }
-        "Q" | "quote" => rule = max(rule, (ExternalWrite, "curl quote command")),
-        "o" | "output" => {
-            if let Some(file) = value {
-                out.path(ctx, file, PathIntent::Write);
+            "Q" | "quote" => rule = max(rule, (ExternalWrite, "curl quote command")),
+            "o" | "output" => {
+                if let Some(file) = value {
+                    out.path(ctx, file, PathIntent::Write);
+                }
             }
-        }
-        _ => {}
-    });
+            _ => {}
+        },
+    );
     rule
 }
 
@@ -1555,33 +1944,39 @@ fn wget_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         "input-file",
     ];
     let mut rule = (Command, "wget");
-    walk_options(args, VALUE_CHARS, LONG_VALUE, |opt, value| match opt {
-        "post-data" | "body-data" => rule = max(rule, (ExternalWrite, "wget sends data")),
-        "post-file" | "body-file" => {
-            if let Some(file) = value {
-                out.path(ctx, file, PathIntent::Read);
+    walk_options(
+        args,
+        VALUE_CHARS,
+        LONG_VALUE,
+        LONG_VALUE,
+        |opt, value| match opt {
+            "post-data" | "body-data" => rule = max(rule, (ExternalWrite, "wget sends data")),
+            "post-file" | "body-file" => {
+                if let Some(file) = value {
+                    out.path(ctx, file, PathIntent::Read);
+                }
+                rule = max(rule, (ExternalWrite, "wget sends data"));
             }
-            rule = max(rule, (ExternalWrite, "wget sends data"));
-        }
-        "method" => {
-            if value.is_none_or(|m| !m.eq_ignore_ascii_case("GET")) {
-                rule = max(rule, (ExternalWrite, "wget non-GET method"));
+            "method" => {
+                if value.is_none_or(|m| !m.eq_ignore_ascii_case("GET")) {
+                    rule = max(rule, (ExternalWrite, "wget non-GET method"));
+                }
             }
-        }
-        "e" | "execute" => rule = max(rule, (ExternalWrite, "wget --execute")),
-        "O" | "o" | "a" | "P" | "output-document" | "output-file" | "append-output"
-        | "directory-prefix" => {
-            if let Some(file) = value {
-                out.path(ctx, file, PathIntent::Write);
+            "e" | "execute" => rule = max(rule, (ExternalWrite, "wget --execute")),
+            "O" | "o" | "a" | "P" | "output-document" | "output-file" | "append-output"
+            | "directory-prefix" => {
+                if let Some(file) = value {
+                    out.path(ctx, file, PathIntent::Write);
+                }
             }
-        }
-        "i" | "input-file" => {
-            if let Some(file) = value {
-                out.path(ctx, file, PathIntent::Read);
+            "i" | "input-file" => {
+                if let Some(file) = value {
+                    out.path(ctx, file, PathIntent::Read);
+                }
             }
-        }
-        _ => {}
-    });
+            _ => {}
+        },
+    );
     rule
 }
 
@@ -1755,8 +2150,8 @@ fn positionals<'a>(
     (pos, named)
 }
 
-fn cmd_switches_for(name: &str) -> bool {
-    cfg!(windows)
+fn cmd_switches_for(name: &str, ctx: &Ctx) -> bool {
+    ctx.platform == Platform::Windows
         || matches!(
             name,
             "dir"
@@ -1789,14 +2184,16 @@ fn delete_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rul
     let cmd = matches!(name, "del" | "erase" | "rd" | "rmdir");
     let mut destructive = name == "rimraf";
     for a in args {
-        let lower = a.to_ascii_lowercase();
         if posix {
             if let Some(c) = cluster(a) {
                 if c.chars().all(|ch| ch.is_ascii_alphabetic()) && c.contains(['r', 'R', 'f']) {
                     destructive = true;
                 }
             }
-            if ["--recursive", "--force", "--no-preserve-root"].contains(&lower.as_str()) {
+            if ["--recursive", "--force", "--no-preserve-root"]
+                .iter()
+                .any(|f| long_opt(a, f))
+            {
                 destructive = true;
             }
         }
@@ -1815,7 +2212,7 @@ fn delete_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rul
             }
         }
     }
-    let (pos, named) = positionals(name, args, cmd || cfg!(windows));
+    let (pos, named) = positionals(name, args, cmd || ctx.platform == Platform::Windows);
     for p in pos.iter().copied().chain(named.iter().map(|(_, v)| *v)) {
         if has_glob(p) {
             destructive = true;
@@ -1829,6 +2226,34 @@ fn delete_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rul
     }
 }
 
+/// The value of `-t DIR`, `-tDIR`, `-rt DIR` or `--target-directory[=]DIR` (abbreviations too).
+fn target_directory(args: &[String]) -> Option<&str> {
+    let mut k = 0;
+    while let Some(a) = args.get(k) {
+        k += 1;
+        if a == "--" {
+            break;
+        }
+        if long_opt(a, "--target-directory") {
+            return match a.split_once('=') {
+                Some((_, v)) => Some(v),
+                None => args.get(k).map(String::as_str),
+            };
+        }
+        if let Some(c) = cluster(a) {
+            if let Some(idx) = c.find('t') {
+                let rest = &c[idx + 1..];
+                return if rest.is_empty() {
+                    args.get(k).map(String::as_str)
+                } else {
+                    Some(rest)
+                };
+            }
+        }
+    }
+    None
+}
+
 fn copy_move_rule(
     name: &str,
     args: &[String],
@@ -1836,7 +2261,7 @@ fn copy_move_rule(
     out: &mut Out,
     source: PathIntent,
 ) -> Rule {
-    let (pos, named) = positionals(name, args, cmd_switches_for(name));
+    let (pos, named) = positionals(name, args, cmd_switches_for(name, ctx));
     for (n, v) in &named {
         let intent = if "destination".starts_with(n.as_str()) {
             PathIntent::Write
@@ -1845,9 +2270,19 @@ fn copy_move_rule(
         };
         out.path(ctx, v, intent);
     }
+    // GNU `-t DIR` / `--target-directory=DIR`: every positional is a source.
+    let target = if matches!(name, "cp" | "mv") {
+        target_directory(args)
+    } else {
+        None
+    };
+    if let Some(t) = target {
+        out.path(ctx, t, PathIntent::Write);
+    }
+    let pos: Vec<&str> = pos.into_iter().filter(|p| Some(*p) != target).collect();
     let last = pos.len().saturating_sub(1);
     for (j, p) in pos.iter().enumerate() {
-        let intent = if j == last && (pos.len() > 1 || !named.is_empty()) {
+        let intent = if target.is_none() && j == last && (pos.len() > 1 || !named.is_empty()) {
             PathIntent::Write
         } else {
             source
@@ -1858,7 +2293,7 @@ fn copy_move_rule(
 }
 
 fn write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    let (pos, named) = positionals(name, args, cmd_switches_for(name));
+    let (pos, named) = positionals(name, args, cmd_switches_for(name, ctx));
     for (_, v) in &named {
         out.path(ctx, v, PathIntent::Write);
     }
@@ -1897,24 +2332,207 @@ fn write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule
     (WorkspaceEdit, "workspace file edit")
 }
 
+/// `sed`: `-i` writes the input files; the script is read for the `e` command and `s///e` flag
+/// (run a command: `unclassified`), `w` (write a file) and `r` (read a file). A script file or
+/// a script this reader does not understand is `unclassified`.
 fn sed_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    let in_place = args.iter().any(|a| {
-        a.starts_with("-i")
-            || a.starts_with("--in-place")
-            || cluster(a)
-                .is_some_and(|c| c.chars().all(|ch| ch.is_ascii_alphabetic()) && c.contains('i'))
-    });
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut script_file = false;
+    let mut in_place = false;
+    let mut files: Vec<&str> = Vec::new();
+    let mut only_files = false;
+    let mut k = 0;
+    while let Some(a) = args.get(k) {
+        k += 1;
+        if only_files || !a.starts_with('-') || a == "-" {
+            files.push(a);
+            continue;
+        }
+        if a == "--" {
+            only_files = true;
+            continue;
+        }
+        if a.starts_with("--") {
+            let value_taking = ["--expression", "--file", "--line-length"]
+                .iter()
+                .any(|f| long_opt(a, f));
+            let value = match a.split_once('=') {
+                Some((_, v)) => Some(v),
+                None if value_taking => {
+                    k += 1;
+                    args.get(k - 1).map(String::as_str)
+                }
+                None => None,
+            };
+            if long_opt(a, "--expression") {
+                scripts.extend(value);
+            } else if long_opt(a, "--file") {
+                script_file = true;
+            } else if long_opt(a, "--in-place") {
+                in_place = true;
+            }
+            continue;
+        }
+        let c = &a[1..];
+        for (idx, ch) in c.char_indices() {
+            match ch {
+                'e' | 'f' | 'l' => {
+                    let rest = &c[idx + 1..];
+                    let value = if rest.is_empty() {
+                        k += 1;
+                        args.get(k - 1).map(String::as_str)
+                    } else {
+                        Some(rest)
+                    };
+                    match ch {
+                        'e' => scripts.extend(value),
+                        'f' => script_file = true,
+                        _ => {}
+                    }
+                    break;
+                }
+                // `-i[SUFFIX]`
+                'i' => {
+                    in_place = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    if script_file {
+        return (Unclassified, "sed script from a file");
+    }
+    if scripts.is_empty() && !files.is_empty() {
+        scripts.push(files.remove(0));
+    }
+    for script in scripts {
+        let Some((writes, reads)) = sed_script(script) else {
+            return (
+                Unclassified,
+                "sed script runs a command or is not understood",
+            );
+        };
+        for w in &writes {
+            out.path(ctx, w, PathIntent::Write);
+        }
+        for r in &reads {
+            out.path(ctx, r, PathIntent::Read);
+        }
+    }
     if in_place {
-        let explicit_script = args.iter().any(|a| {
-            a == "-e" || a == "-f" || a.starts_with("--expression") || a.starts_with("--file")
-        });
-        let (pos, _) = positionals("sed", args, false);
-        let skip = usize::from(!explicit_script);
-        for p in pos.iter().skip(skip) {
-            out.path(ctx, p, PathIntent::Write);
+        for f in files {
+            out.path(ctx, f, PathIntent::Write);
         }
     }
     (Command, "sed")
+}
+
+/// Reads a sed script: `None` when it runs a command (`e`, `s///e`) or is not understood,
+/// otherwise the files it writes (`w`, `W`, `s///w`) and reads (`r`, `R`). Linear.
+fn sed_script(script: &str) -> Option<(Vec<String>, Vec<String>)> {
+    let c: Vec<char> = script.chars().collect();
+    let mut i = 0;
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
+    let line = |i: &mut usize| -> String {
+        let start = *i;
+        while *i < c.len() && c[*i] != '\n' {
+            *i += 1;
+        }
+        c[start..*i].iter().collect::<String>().trim().to_owned()
+    };
+    // Skips a delimited part (`/re/`), `i` just after the opening delimiter.
+    let part = |i: &mut usize, delim: char| -> Option<()> {
+        while *i < c.len() {
+            match c[*i] {
+                '\\' => *i += 2,
+                ch if ch == delim => {
+                    *i += 1;
+                    return Some(());
+                }
+                _ => *i += 1,
+            }
+        }
+        None
+    };
+    while i < c.len() {
+        match c[i] {
+            ' ' | '\t' | '\n' | ';' | '{' | '}' => {
+                i += 1;
+                continue;
+            }
+            '#' => {
+                line(&mut i);
+                continue;
+            }
+            _ => {}
+        }
+        // Address: `3`, `$`, `/re/I`, `\%re%`, `first~step`, `a,b`, `+N`, `!`.
+        while i < c.len() {
+            match c[i] {
+                '0'..='9' | '$' | ',' | '~' | '+' | ' ' | '\t' | '!' => i += 1,
+                '/' => {
+                    i += 1;
+                    part(&mut i, '/')?;
+                    while i < c.len() && matches!(c[i], 'I' | 'M') {
+                        i += 1;
+                    }
+                }
+                '\\' => {
+                    let delim = *c.get(i + 1)?;
+                    i += 2;
+                    part(&mut i, delim)?;
+                    while i < c.len() && matches!(c[i], 'I' | 'M') {
+                        i += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let Some(&cmd) = c.get(i) else { break };
+        i += 1;
+        match cmd {
+            's' | 'y' => {
+                let delim = *c.get(i)?;
+                if delim == '\n' || delim == '\\' {
+                    return None;
+                }
+                i += 1;
+                part(&mut i, delim)?;
+                part(&mut i, delim)?;
+                if cmd == 's' {
+                    while i < c.len() && !matches!(c[i], ';' | '\n' | '}') {
+                        match c[i] {
+                            'e' => return None,
+                            'w' => {
+                                i += 1;
+                                writes.push(line(&mut i));
+                            }
+                            _ => i += 1,
+                        }
+                    }
+                }
+            }
+            'e' => return None,
+            'w' | 'W' => writes.push(line(&mut i)),
+            'r' | 'R' => reads.push(line(&mut i)),
+            'a' | 'i' | 'c' => {
+                // Text to the end of the line; `\` + newline continues it.
+                while i < c.len() && c[i] != '\n' {
+                    i += if c[i] == '\\' { 2 } else { 1 };
+                }
+            }
+            ':' | 'b' | 't' | 'T' | 'q' | 'Q' | 'l' | 'L' | 'v' => {
+                while i < c.len() && !matches!(c[i], ';' | '\n' | '}') {
+                    i += 1;
+                }
+            }
+            'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'x' | 'z' | '=' | 'F' => {}
+            _ => return None,
+        }
+    }
+    Some((writes, reads))
 }
 
 fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
@@ -1930,7 +2548,7 @@ fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
             k += 1;
         }
     }
-    let (pos, named) = positionals(name, args, cmd_switches_for(name));
+    let (pos, named) = positionals(name, args, cmd_switches_for(name, ctx));
     for p in pos.iter().copied().chain(named.iter().map(|(_, v)| *v)) {
         out.path(ctx, p, PathIntent::Read);
     }
@@ -2007,7 +2625,11 @@ fn grep_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
             files.push(&a[a.len() - f.len()..]);
         }
     }
-    let (pos, named) = positionals(name, args, name == "findstr" || cfg!(windows));
+    let (pos, named) = positionals(
+        name,
+        args,
+        name == "findstr" || ctx.platform == Platform::Windows,
+    );
     for f in files {
         out.path(ctx, f, PathIntent::Read);
     }
@@ -2125,10 +2747,29 @@ fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 
 /// Database clients (contract: DB writes are `destructive_command`): a write keyword in the
 /// arguments, a script file, or SQL from standard input.
-fn sql_rule(args: &[String], ctx: &Ctx) -> Rule {
+fn sql_rule(name: &str, args: &[String], ctx: &Ctx) -> Rule {
     const WRITES: &[&str] = &[
         "DROP", "DELETE", "TRUNCATE", "UPDATE", "INSERT", "ALTER", "REPLACE",
     ];
+    // Client commands that run a program, write or load files, or load code: sqlite3 dot
+    // commands, psql / mysql backslash commands, `COPY ... PROGRAM`.
+    const DOT: &[&str] = &[
+        ".shell", ".system", ".once", ".output", ".import", ".load", ".excel",
+    ];
+    const BACKSLASH: &[&str] = &[
+        "\\!", "\\o", "\\g", "\\copy", "\\w", "\\i", "\\e", "\\setenv", "\\system",
+    ];
+    let runs: &[&str] = if name == "sqlite3" { DOT } else { BACKSLASH };
+    for a in args {
+        let lower = a.to_ascii_lowercase();
+        if runs.iter().any(|r| lower.contains(r))
+            || lower
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|w| w == "program" || w == "system")
+        {
+            return (Unclassified, "database client command that runs a program");
+        }
+    }
     for a in args {
         if a == "-f" || a == "--file" || a.starts_with("--file=") || a.starts_with(".read") {
             return (DestructiveCommand, "SQL script from a file");

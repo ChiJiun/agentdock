@@ -8,21 +8,26 @@
 //!
 //! Three dialects, because the shell that runs a string is not always known:
 //!
-//! * [`Dialect::Posix`]: `'...'`, `"..."` and `\` escapes (bash, sh, zsh).
+//! * [`Dialect::Posix`]: `'...'`, `"..."` and `\` escapes (bash, sh, zsh); `#` at the start of
+//!   a word begins a comment; every `$` expansion, brace expansion (`{a,b}`, `{1..3}`) and
+//!   arithmetic (`((...))`) is opaque.
 //! * [`Dialect::PowerShell`]: `\` is an ordinary character; `` ` `` is PowerShell's escape and
-//!   is treated as opaque; `@name` splatting is opaque; `{ }` script blocks separate commands.
+//!   is treated as opaque; `@name` splatting is opaque; `{ }` script blocks separate commands;
+//!   `( )` subexpressions are opaque; `‘ ’ ‚ ‛` and `“ ” „` quote like `'` and `"`; `– — ―`
+//!   start a parameter like `-`; `#` and `<# #>` are comments; `--%` is opaque.
 //! * [`Dialect::Cmd`]: only `"` quotes, `^` escapes, `%NAME%` is an expansion, `;` and `,`
 //!   separate arguments, `'`, `$` and `` ` `` are ordinary characters.
 //!
 //! Heredoc bodies (`<<MARK` ... `MARK`) are data, not commands, in every dialect. An unquoted
 //! marker still lets the shell run `$(...)` and backticks inside the body, so those make the
-//! command opaque.
+//! command opaque. The end marker must match exactly, carriage returns included, as in bash.
 
 use std::fmt;
 
 /// The shell dialect a string is parsed as.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum Dialect {
+    #[default]
     Posix,
     PowerShell,
     Cmd,
@@ -47,6 +52,11 @@ pub(crate) enum OpaqueReason {
     UnterminatedQuote,
     Redirection,
     HeredocMarker,
+    BraceExpansion,
+    Arithmetic,
+    Subexpression,
+    StopParsing,
+    UnterminatedComment,
 }
 
 impl fmt::Display for OpaqueReason {
@@ -56,6 +66,11 @@ impl fmt::Display for OpaqueReason {
             Self::ProcessSubstitution => "process substitution",
             Self::Backtick => "backtick",
             Self::Expansion => "variable, tilde or splat expansion",
+            Self::BraceExpansion => "brace expansion",
+            Self::Arithmetic => "arithmetic expression",
+            Self::Subexpression => "PowerShell subexpression",
+            Self::StopParsing => "PowerShell stop-parsing token",
+            Self::UnterminatedComment => "unterminated block comment",
             Self::SpecialQuote => "$'...' or $\"...\" quoting",
             Self::UnterminatedQuote => "unterminated quote",
             Self::Redirection => "redirection without a target",
@@ -129,6 +144,9 @@ struct Parser<'a> {
     pending: Pending,
     heredocs: Vec<Heredoc>,
     brace_depth: usize,
+    /// A `{` before this index was already scanned and does not start a brace expansion; any
+    /// later `{` before it would scan the same characters (keeps the scan linear).
+    brace_clear_until: usize,
     /// The next segment reads a pipe.
     piped: bool,
 }
@@ -149,6 +167,7 @@ pub(crate) fn parse(text: &str, dialect: Dialect) -> Result<Vec<ParsedSegment>, 
         pending: Pending::None,
         heredocs: Vec::new(),
         brace_depth: 0,
+        brace_clear_until: 0,
         piped: false,
     };
     p.run()?;
@@ -230,7 +249,90 @@ impl Parser<'_> {
         while let Some(c) = self.peek(0) {
             self.normal(c)?;
         }
-        self.end_segment(false)
+        self.end_segment(false)?;
+        // `--%`: PowerShell passes the rest verbatim and expands cmd-style `%NAME%` in it.
+        if self.dialect == Dialect::PowerShell
+            && self
+                .segments
+                .iter()
+                .any(|s| s.argv.iter().any(|a| a == "--%"))
+        {
+            return Err(OpaqueReason::StopParsing);
+        }
+        Ok(())
+    }
+
+    /// `#` at the start of a word begins a comment (POSIX, PowerShell). A word that starts
+    /// right after a carriage return is not at a word start for bash (`\r` is an ordinary
+    /// character there), so `#` stays literal.
+    fn comment_starts(&self) -> bool {
+        self.dialect != Dialect::Cmd
+            && self.word_is_empty()
+            && !(self.i > 0 && self.chars[self.i - 1] == '\r')
+    }
+
+    /// Skips a comment up to (not including) the newline.
+    fn skip_line_comment(&mut self) {
+        while self.peek(0).is_some_and(|c| c != '\n') {
+            self.i += 1;
+        }
+    }
+
+    /// PowerShell `<# ... #>`.
+    fn skip_block_comment(&mut self) -> Result<(), OpaqueReason> {
+        self.i += 2;
+        loop {
+            match (self.peek(0), self.peek(1)) {
+                (None, _) => return Err(OpaqueReason::UnterminatedComment),
+                (Some('#'), Some('>')) => {
+                    self.i += 2;
+                    return Ok(());
+                }
+                _ => self.i += 1,
+            }
+        }
+    }
+
+    /// POSIX: whether the unquoted `{` at `self.i` starts a brace expansion (`{a,b}`, `{1..3}`).
+    /// Scans to the next unquoted `}` or word end and looks for an unquoted `,` or `..`.
+    fn brace_expands(&mut self) -> bool {
+        if self.i < self.brace_clear_until {
+            return false;
+        }
+        let mut j = self.i + 1;
+        let mut prev = '{';
+        loop {
+            let Some(&c) = self.chars.get(j) else { break };
+            match c {
+                '}' | ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '(' | ')' | '<' | '>' => break,
+                ',' => return true,
+                '.' if prev == '.' => return true,
+                '\\' => j += 1,
+                '\'' => {
+                    j += 1;
+                    while self.chars.get(j).is_some_and(|&q| q != '\'') {
+                        j += 1;
+                    }
+                }
+                '"' => {
+                    j += 1;
+                    while let Some(&q) = self.chars.get(j) {
+                        if q == '"' {
+                            break;
+                        }
+                        if q == '\\' {
+                            j += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                _ => {}
+            }
+            prev = c;
+            j += 1;
+        }
+        self.brace_clear_until = j;
+        false
     }
 
     /// One step in the normal (unquoted) state.
@@ -280,23 +382,49 @@ impl Parser<'_> {
                     self.end_segment(true)?;
                 }
             }
+            // PowerShell `( )` is a subexpression whose value becomes an argument (or the
+            // command, after `&` / `.`): not recoverable.
+            '(' if d == Dialect::PowerShell => return Err(OpaqueReason::Subexpression),
+            // `((...))` is bash arithmetic, which can run commands through array subscripts.
+            '(' if d == Dialect::Posix && self.peek(1) == Some('(') && self.word_is_empty() => {
+                return Err(OpaqueReason::Arithmetic)
+            }
             '(' | ')' => {
                 self.i += 1;
                 self.end_segment(false)?;
             }
-            '{' if d != Dialect::Cmd && self.word_is_empty() => {
-                if self.peek(1) == Some('}') {
+            '#' if self.comment_starts() => self.skip_line_comment(),
+            '<' if d == Dialect::PowerShell && self.peek(1) == Some('#') => {
+                self.skip_block_comment()?
+            }
+            // PowerShell script blocks: the commands inside are classified as their own
+            // segments wherever the brace is.
+            '{' | '}' if d == Dialect::PowerShell => {
+                self.i += 1;
+                self.end_segment(false)?;
+            }
+            '{' if d == Dialect::Posix => {
+                let next = self.peek(1);
+                if self.word_is_empty() && next == Some('}') {
                     // `{}`: the find/xargs placeholder, a word.
                     self.push_char('{');
                     self.push_char('}');
                     self.i += 2;
-                } else {
+                } else if self.word_is_empty()
+                    && next.is_none_or(|c| matches!(c, ' ' | '\t' | '\r' | '\n'))
+                {
+                    // `{ cmd; }` group.
                     self.brace_depth += 1;
                     self.i += 1;
                     self.end_segment(false)?;
+                } else if self.brace_expands() {
+                    return Err(OpaqueReason::BraceExpansion);
+                } else {
+                    self.push_char('{');
+                    self.i += 1;
                 }
             }
-            '}' if d != Dialect::Cmd && self.brace_depth > 0 => {
+            '}' if d == Dialect::Posix && self.brace_depth > 0 && self.word_is_empty() => {
                 self.brace_depth -= 1;
                 self.i += 1;
                 self.end_segment(false)?;
@@ -307,9 +435,22 @@ impl Parser<'_> {
                 self.i += 1;
                 self.single_quoted()?;
             }
+            '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}' if d == Dialect::PowerShell => {
+                self.i += 1;
+                self.single_quoted()?;
+            }
             '"' => {
                 self.i += 1;
                 self.double_quoted()?;
+            }
+            '\u{201c}' | '\u{201d}' | '\u{201e}' if d == Dialect::PowerShell => {
+                self.i += 1;
+                self.double_quoted()?;
+            }
+            '\u{2013}' | '\u{2014}' | '\u{2015}' if d == Dialect::PowerShell => {
+                // PowerShell reads these dashes as `-` (`Remove-Item –Recurse`).
+                self.push_char('-');
+                self.i += 1;
             }
             '\\' if d == Dialect::Posix => {
                 match self.peek(1) {
@@ -440,7 +581,8 @@ impl Parser<'_> {
         let mut quoted = false;
         while let Some(c) = self.peek(0) {
             match c {
-                ' ' | '\t' | '\r' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' => break,
+                // `\r` is part of the marker, as in bash.
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')' => break,
                 '\'' | '"' => {
                     quoted = true;
                     self.i += 1;
@@ -489,11 +631,9 @@ impl Parser<'_> {
                 while end < self.chars.len() && self.chars[end] != '\n' {
                     end += 1;
                 }
+                // No carriage-return stripping: bash compares the line with the marker exactly.
                 let mut line = &self.chars[start..end];
                 self.i = (end + 1).min(self.chars.len());
-                if let [rest @ .., '\r'] = line {
-                    line = rest;
-                }
                 if h.strip_tabs {
                     while let ['\t', rest @ ..] = line {
                         line = rest;
@@ -516,13 +656,33 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// Whether `c` closes a quote of the kind opened (PowerShell accepts typographic quotes).
+    fn closes(&self, c: char, double: bool) -> bool {
+        if self.dialect != Dialect::PowerShell {
+            return c == if double { '"' } else { '\'' };
+        }
+        if double {
+            matches!(c, '"' | '\u{201c}' | '\u{201d}' | '\u{201e}')
+        } else {
+            matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201a}' | '\u{201b}')
+        }
+    }
+
+    /// After the opening quote. PowerShell: a doubled quote is a literal quote.
     fn single_quoted(&mut self) -> Result<(), OpaqueReason> {
         self.in_word = true;
         self.word_quoted = true;
         loop {
             match self.peek(0) {
                 None => return Err(OpaqueReason::UnterminatedQuote),
-                Some('\'') => {
+                Some(c) if self.closes(c, false) => {
+                    if self.dialect == Dialect::PowerShell
+                        && self.peek(1).is_some_and(|n| self.closes(n, false))
+                    {
+                        self.push_char('\'');
+                        self.i += 2;
+                        continue;
+                    }
                     self.i += 1;
                     return Ok(());
                 }
@@ -541,7 +701,14 @@ impl Parser<'_> {
         loop {
             match self.peek(0) {
                 None => return Err(OpaqueReason::UnterminatedQuote),
-                Some('"') => {
+                Some(c) if self.closes(c, true) => {
+                    if d == Dialect::PowerShell
+                        && self.peek(1).is_some_and(|n| self.closes(n, true))
+                    {
+                        self.push_char('"');
+                        self.i += 2;
+                        continue;
+                    }
                     self.i += 1;
                     return Ok(());
                 }
@@ -568,23 +735,33 @@ impl Parser<'_> {
         }
     }
 
-    /// `$` in the POSIX and PowerShell dialects. Expansions whose value is only a number, a
-    /// boolean or null (`$?`, `$$`, `$#`, `$!`, `$-`, `$null`, `$true`, `$false`,
-    /// `$LASTEXITCODE`) cannot inject a flag or a path and stay literal; every other expansion
-    /// makes the command opaque.
+    /// `$` in the POSIX and PowerShell dialects. POSIX: every expansion is opaque (bash expands
+    /// `$null` to an empty string, so `$null-f` is `-f`); only a `$` that starts no expansion is
+    /// literal. PowerShell: `$null`, `$true`, `$false`, `$LASTEXITCODE` and `$?` stay literal
+    /// when they are a whole word (their value cannot be a flag or a path); every other
+    /// expansion makes the command opaque.
     fn dollar(&mut self, in_double: bool) -> Result<(), OpaqueReason> {
+        let ps = self.dialect == Dialect::PowerShell;
         match self.peek(1) {
             Some('(') => Err(OpaqueReason::CommandSubstitution),
             Some('{') => Err(OpaqueReason::Expansion),
             Some('\'' | '"') if !in_double => Err(OpaqueReason::SpecialQuote),
-            Some(c) if c.is_ascii_digit() || c == '@' || c == '*' => Err(OpaqueReason::Expansion),
-            Some(c @ ('?' | '$' | '#' | '!' | '-')) => {
+            Some(c) if c.is_ascii_digit() || matches!(c, '@' | '*' | '$' | '#' | '!' | '-') => {
+                Err(OpaqueReason::Expansion)
+            }
+            Some('?') if !ps || !self.ends_word(self.i + 2, in_double) => {
+                Err(OpaqueReason::Expansion)
+            }
+            Some('?') => {
                 self.push_char('$');
-                self.push_char(c);
+                self.push_char('?');
                 self.i += 2;
                 Ok(())
             }
             Some(c) if is_name_start(c) => {
+                if !ps {
+                    return Err(OpaqueReason::Expansion);
+                }
                 let mut j = self.i + 1;
                 let mut name = String::new();
                 while let Some(&c) = self.chars.get(j) {
@@ -596,7 +773,7 @@ impl Parser<'_> {
                 }
                 let harmless = ["null", "true", "false", "lastexitcode"]
                     .contains(&name.to_ascii_lowercase().as_str())
-                    && self.chars.get(j) != Some(&':');
+                    && self.ends_word(j, in_double);
                 if !harmless {
                     return Err(OpaqueReason::Expansion);
                 }
@@ -612,6 +789,15 @@ impl Parser<'_> {
                 self.i += 1;
                 Ok(())
             }
+        }
+    }
+
+    /// Whether index `j` ends the word (or, inside double quotes, the quoted string).
+    fn ends_word(&self, j: usize, in_double: bool) -> bool {
+        match self.chars.get(j) {
+            None => true,
+            Some(&c) if in_double => self.closes(c, true),
+            Some(&c) => c.is_whitespace() || ";|&)}".contains(c),
         }
     }
 
@@ -669,8 +855,16 @@ mod tests {
     #[test]
     fn classify_tokenize_posix_quotes_and_escapes() {
         assert_eq!(
-            argv("a 'b c' \"d $? e\" f\\ g", Dialect::Posix),
-            vec![vec!["a", "b c", "d $? e", "f g"]]
+            argv("a 'b c' \"d $ e\" f\\ g", Dialect::Posix),
+            vec![vec!["a", "b c", "d $ e", "f g"]]
+        );
+        assert_eq!(
+            parse("echo $?", Dialect::Posix),
+            Err(OpaqueReason::Expansion)
+        );
+        assert_eq!(
+            argv("echo $?", Dialect::PowerShell),
+            vec![vec!["echo", "$?"]]
         );
         assert_eq!(argv("a && b || c; d | e & f\ng", Dialect::Posix).len(), 7);
         assert_eq!(

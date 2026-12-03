@@ -9,11 +9,13 @@
 //!
 //! * The command is split into segments ([`tokenize`]) and the class is the **maximum** over all
 //!   segments, in the order of [`PolicyClass`] (least to most severe).
-//! * A command string is parsed with POSIX quoting (the packet's rule). Each word is also kept
-//!   with its backslashes (how PowerShell and cmd would pass `C:\x\git.exe`), and the stricter
-//!   class of the two forms wins. `powershell -Command` bodies are parsed as PowerShell and
-//!   `cmd /c` bodies as cmd. Known gap: a top-level string that PowerShell runs is still split
-//!   with POSIX rules (`echo \; x` is one command for POSIX, two for PowerShell).
+//! * A command string is parsed with POSIX quoting (the packet's rule). On
+//!   [`Platform::Windows`] it is also parsed as PowerShell (agents there run commands through
+//!   PowerShell) and the stricter class wins; this deviates from the packet's nesting row,
+//!   which becomes `unclassified` on Windows (owner-approved, fail closed). Each POSIX word is
+//!   also kept with its backslashes (how PowerShell and cmd would pass `C:\x\git.exe`), and the
+//!   stricter class of the two forms wins. `powershell -Command` bodies are parsed as
+//!   PowerShell and `cmd /c` bodies as cmd.
 //! * Wrappers are stripped (`sudo`, `env`, `nice`, `time`, `command`, `exec`, `nohup`,
 //!   `timeout`, `xargs`, `uv run`, `npx`, `pnpm dlx`, `bunx`, shell keywords such as `if` and
 //!   `then`) and shells are unwrapped (`bash -c`, `cmd /c`, `powershell -Command` /
@@ -36,12 +38,14 @@
 //!
 //! # Paths
 //!
-//! Path arguments of file commands, redirection targets, `cd` targets, `git -C`, `rawInput.cwd`
-//! and every `locations[].path` are checked with [`WorkspaceScope::check`]. Relative paths
+//! Path arguments of file commands, redirection targets, `cd` targets, `git -C`, `rawInput.cwd`,
+//! `rawInput.file_path` / `path` / `notebook_path` and every `locations[].path` are checked
+//! with [`WorkspaceScope::check`]. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
 //! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. A glob argument checks the directory
-//! before its first wildcard. Writes to protected configuration (`.git/config`, `.git/hooks/`,
-//! `.github/workflows/`, any `policy.json`) are at least [`PolicyClass::ConfigWrite`] (APR-9,
+//! before its first wildcard. Writes to protected configuration (`.git/config`,
+//! `.git/config.worktree`, `.git/hooks/`, `.git/refs/`, `.github/workflows/`, any
+//! `policy.json`) are at least [`PolicyClass::ConfigWrite`] (APR-9,
 //! APR-10). The decisions are returned in [`Classification::paths`]; refusing on a `Deny` is
 //! P4-3's job. A `Delete` decision is P4-1's: see `path_scope` for links, `\\?\` prefixes and
 //! TOCTOU.
@@ -116,6 +120,39 @@ impl PolicyClass {
     }
 }
 
+/// The operating system the command will run on. It decides which shells may run a top-level
+/// command string (Windows: POSIX shells and PowerShell) and which path form is checked.
+/// A parameter rather than `cfg!` so that every platform's rules are tested everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Platform {
+    Unix,
+    Windows,
+}
+
+impl Platform {
+    /// The platform this binary was built for.
+    pub fn host() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Unix
+        }
+    }
+
+    fn top_dialects(self) -> &'static [Dialect] {
+        match self {
+            Self::Unix => &[Dialect::Posix],
+            Self::Windows => &[Dialect::Posix, Dialect::PowerShell],
+        }
+    }
+}
+
+impl Default for Platform {
+    fn default() -> Self {
+        Self::host()
+    }
+}
+
 /// Larger commands are `unclassified` (APR-2; Acpira's cap).
 pub const MAX_INPUT_BYTES: usize = 16 * 1024;
 /// More nested shells than this are `unclassified`.
@@ -150,6 +187,9 @@ pub(crate) struct Ctx {
     /// Words of the current segment whose POSIX form differs from the backslash form:
     /// `(posix, literal)`.
     pub aliases: Vec<(String, String)>,
+    pub platform: Platform,
+    /// The dialect the current segment was parsed in (cmd keywords differ).
+    pub dialect: Dialect,
 }
 
 impl Ctx {
@@ -217,7 +257,7 @@ impl Out {
             self.policy_check(ctx, literal, intent);
         }
         let raw = match alias {
-            Some(literal) if cfg!(windows) => literal,
+            Some(literal) if ctx.platform == Platform::Windows => literal,
             _ => raw,
         };
         if raw.is_empty() || raw == "-" || is_device(raw) {
@@ -278,9 +318,10 @@ fn glob_dir(raw: &str) -> Option<&str> {
     }
 }
 
-/// `.git/config`, `.git/hooks/...`, `.github/workflows/...` and any `policy.json` (P4-3's policy
-/// file lives in app data as `policy.json`). Case-insensitive, either separator, trailing dots
-/// and spaces ignored (Windows strips them).
+/// `.git/config`, `.git/config.worktree`, `.git/hooks/...`, `.git/refs/...`,
+/// `.github/workflows/...` and any `policy.json` (P4-3's policy file lives in app data as
+/// `policy.json`). Case-insensitive, either separator, trailing dots and spaces ignored
+/// (Windows strips them).
 pub(crate) fn is_policy_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     let parts: Vec<&str> = lower
@@ -291,12 +332,12 @@ pub(crate) fn is_policy_file(path: &str) -> bool {
     if parts.last() == Some(&"policy.json") {
         return true;
     }
-    if parts.ends_with(&[".git", "config"]) {
+    if parts.ends_with(&[".git", "config"]) || parts.ends_with(&[".git", "config.worktree"]) {
         return true;
     }
     parts
         .windows(2)
-        .any(|w| w == [".git", "hooks"] || w == [".github", "workflows"])
+        .any(|w| w == [".git", "hooks"] || w == [".git", "refs"] || w == [".github", "workflows"])
 }
 
 /// Classifies `text` in each of `dialects` and merges the results: the class is the maximum,
@@ -314,7 +355,7 @@ pub(crate) fn analyze_text(
         classify_text(text, ctx, dialect, &mut sub);
         results.push((dialect, sub));
     }
-    let preference: &[Dialect] = if cfg!(windows) {
+    let preference: &[Dialect] = if ctx.platform == Platform::Windows {
         &[Dialect::PowerShell, Dialect::Cmd, Dialect::Posix]
     } else {
         &[Dialect::Posix, Dialect::PowerShell, Dialect::Cmd]
@@ -371,6 +412,8 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
             stdin: seg.stdin || ctx.stdin,
             label,
             aliases: Vec::new(),
+            platform: ctx.platform,
+            dialect,
         };
         // POSIX drops a backslash before any character (`C:\x\git.exe` → `C:xgit.exe`), while
         // PowerShell and cmd keep it. Words that differ are remembered so that paths can use the
@@ -428,16 +471,26 @@ fn dedup(reasons: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Classifies a command string. `depth` is the number of shells already unwrapped (0 for a
-/// top-level command). Exposed for tests and for P6/P7 when AgentDock classifies its own
-/// commands. Returns the class and the reasons.
+/// Classifies a command string for the host platform ([`Platform::host`]). `depth` is the
+/// number of shells already unwrapped (0 for a top-level command). Exposed for tests and for
+/// P6/P7 when AgentDock classifies its own commands. Returns the class and the reasons.
 pub fn classify_command(command: &str, depth: u8) -> (PolicyClass, Vec<String>) {
+    classify_command_on(command, depth, Platform::host())
+}
+
+/// [`classify_command`] for an explicit platform.
+pub fn classify_command_on(
+    command: &str,
+    depth: u8,
+    platform: Platform,
+) -> (PolicyClass, Vec<String>) {
     let ctx = Ctx {
         depth,
+        platform,
         ..Ctx::default()
     };
     let mut out = Out::default();
-    analyze_text(command, &ctx, &[Dialect::Posix], &mut out);
+    analyze_text(command, &ctx, platform.top_dialects(), &mut out);
     (out.class, dedup(out.reasons))
 }
 
@@ -487,6 +540,16 @@ pub fn classify_permission(
     scope: &WorkspaceScope,
     base: &ScopedPath,
 ) -> Classification {
+    classify_permission_on(tool_call, scope, base, Platform::host())
+}
+
+/// [`classify_permission`] for an explicit platform.
+pub fn classify_permission_on(
+    tool_call: &Value,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+) -> Classification {
     let tool_call_id = tool_call.get("toolCallId").and_then(Value::as_str);
     // `title` is agent text: it feeds the fingerprint only, never the class.
     let title = tool_call
@@ -498,6 +561,7 @@ pub fn classify_permission(
 
     let top = Ctx {
         label: "tool call".to_owned(),
+        platform,
         ..Ctx::default()
     };
     let mut out = Out::default();
@@ -510,7 +574,10 @@ pub fn classify_permission(
     // paths.
     let mut checks: Vec<(String, PathIntent, bool)> = Vec::new();
     // Working directory of the command, if the agent states one.
-    let mut cmd_ctx = Ctx::default();
+    let mut cmd_ctx = Ctx {
+        platform,
+        ..Ctx::default()
+    };
     if let Some(cwd) = raw_input.and_then(|r| r.get("cwd")).and_then(Value::as_str) {
         checks.push((cwd.to_owned(), PathIntent::Cwd, false));
         cmd_ctx.prefix = Some(cwd.to_owned());
@@ -528,7 +595,7 @@ pub fn classify_permission(
             );
         }
         CommandSource::Text(text) => {
-            analyze_text(text, &cmd_ctx, &[Dialect::Posix], &mut out);
+            analyze_text(text, &cmd_ctx, platform.top_dialects(), &mut out);
         }
         CommandSource::Argv(argv) => {
             let len: usize = argv.iter().map(|a| a.len() + 1).sum();
@@ -588,6 +655,25 @@ pub fn classify_permission(
             }
         }
         Some(_) => out.raise(&top, PolicyClass::Unclassified, "locations malformed"),
+    }
+    // File tools name their target in rawInput too (Claude Code: `file_path`, `notebook_path`,
+    // search `path`); check it like a location.
+    if let Some(raw) = raw_input.and_then(Value::as_object) {
+        for key in ["file_path", "path", "notebook_path"] {
+            match raw.get(key) {
+                None | Some(Value::Null) => {}
+                Some(Value::String(p)) => checks.push((p.clone(), location_intent, true)),
+                Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput path malformed"),
+            }
+        }
+    }
+    let named_paths = checks.iter().filter(|(_, _, loc)| *loc).count();
+    if matches!(kind, Some("edit" | "move" | "delete")) && named_paths == 0 && !has_command {
+        out.raise(
+            &top,
+            PolicyClass::Unclassified,
+            "edit or delete without a path",
+        );
     }
     checks.extend(command_paths.into_iter().map(|(p, i)| (p, i, false)));
     if checks.len() > MAX_CHECKED_PATHS {
