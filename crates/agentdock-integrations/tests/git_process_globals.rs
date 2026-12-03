@@ -206,7 +206,7 @@ async fn lfs_extension_in_repo_config_is_not_executed() {
     };
 
     set_ext("lfs-guarded.marker");
-    for args in [["add", "-A"], ["status", "--short"]] {
+    for args in [["add", "-A"], ["status", "--porcelain"]] {
         let r = git.run(&cwd, &args, TIMEOUT_DEFAULT).await;
         match r {
             Err(GitError::UntrustedRepoConfig(entries)) => assert!(
@@ -315,7 +315,9 @@ async fn branch_remote_naming_a_helper_is_refused_and_the_helper_does_not_run() 
         set("branch.main.remote", "origin");
         set("branch.main.pushremote", "origin");
         set(key, value);
-        let r = git.run(&cwd, &["fetch"], TIMEOUT_DEFAULT).await;
+        let r = git
+            .run(&cwd, &["push", "--porcelain"], TIMEOUT_DEFAULT)
+            .await;
         match r {
             Err(GitError::UntrustedRepoConfig(entries)) => {
                 assert!(
@@ -397,7 +399,9 @@ async fn legacy_remotes_and_branches_files_are_refused_and_the_helper_does_not_r
 
         // Wrapper: refused before any git runs.
         write_helper(&guarded);
-        let r = git.run(&cwd, &["fetch", "origin"], TIMEOUT_DEFAULT).await;
+        let r = git
+            .run(&cwd, &["ls-remote", "--refs", "origin"], TIMEOUT_DEFAULT)
+            .await;
         assert!(
             matches!(&r, Err(GitError::UnsafeRepoLayout(w)) if *w == what),
             "{dir}: {r:?}"

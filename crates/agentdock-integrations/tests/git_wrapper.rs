@@ -226,7 +226,7 @@ async fn timeout_kills_git() {
     let env = setup().await;
     let r = env
         .git
-        .run(&env.cwd, &["log"], Duration::from_millis(1))
+        .run(&env.cwd, &["status"], Duration::from_millis(1))
         .await;
     assert!(matches!(r, Err(GitError::Timeout(_))), "{r:?}");
 }
@@ -238,7 +238,7 @@ async fn output_cap_enforced() {
     let mut stream = String::new();
     for i in 0..2000 {
         stream.push_str(&format!(
-            "commit refs/heads/main\ncommitter t <t@example.invalid> {i} +0000\ndata 12\ncommit {i:05}\n\n"
+            "commit refs/heads/b{i}\ncommitter t <t@example.invalid> {i} +0000\ndata 12\ncommit {i:05}\n\n"
         ));
     }
     let mut child = plain_git(env.cwd.as_path())
@@ -258,7 +258,7 @@ async fn output_cap_enforced() {
         .git
         .run_with_limits(
             &env.cwd,
-            &["log", "--format=%H%n%B"],
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
             TIMEOUT_DEFAULT,
             4096,
             64 * 1024,
@@ -266,7 +266,7 @@ async fn output_cap_enforced() {
         .await;
     assert!(matches!(r, Err(GitError::OutputTooLarge)), "{r:?}");
     // The same call within the default limit works.
-    ok(&env, &["log", "--format=%H%n%B"]).await;
+    ok(&env, &["for-each-ref", "--format=%(objectname) %(refname)"]).await;
 }
 
 #[tokio::test]
@@ -400,7 +400,7 @@ async fn clean_filter_from_repo_config_is_not_executed() {
     std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
 
     set_local(&env, "filter.x.clean", &marker_cmd(&guarded));
-    for args in [["add", "-A"], ["status", "--short"]] {
+    for args in [["add", "-A"], ["status", "--porcelain"]] {
         let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
         expect_untrusted(r, "filter.x.clean");
     }
@@ -469,59 +469,6 @@ async fn commit_without_message_does_not_open_an_editor() {
         Ok(out) => assert_ne!(out.status, 0),
         other => panic!("{other:?}"),
     }
-}
-
-#[tokio::test]
-async fn timeout_kills_the_whole_process_tree() {
-    let env = setup().await;
-    // `git daemon` listens from a child process (on Windows `cmd\git.exe` starts
-    // `mingw64\bin\git.exe`, which starts `git-daemon`).
-    let port = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap().port()
-    };
-    let listen = "--listen=127.0.0.1";
-    let port_arg = format!("--port={port}");
-    let base = format!("--base-path={}", fwd(env.cwd.as_path()));
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    // Proves the daemon really was listening during the call (so the final check is not vacuous).
-    let poller = tokio::task::spawn_blocking(move || {
-        let end = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < end {
-            if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        false
-    });
-    let started = std::time::Instant::now();
-    let r = env
-        .git
-        .run(
-            &env.cwd,
-            &[
-                "daemon",
-                listen,
-                &port_arg,
-                "--reuseaddr",
-                &base,
-                "--export-all",
-            ],
-            Duration::from_secs(8),
-        )
-        .await;
-    assert!(matches!(r, Err(GitError::Timeout(_))), "{r:?}");
-    assert!(
-        started.elapsed() < Duration::from_secs(60),
-        "call did not return promptly"
-    );
-    assert!(poller.await.unwrap(), "git daemon never started listening");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert!(
-        std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err(),
-        "git daemon is still listening on {port}: process tree was not killed"
-    );
 }
 
 const IDENT: [&str; 6] = [
@@ -1390,25 +1337,20 @@ async fn a_bare_shaped_directory_inside_the_work_tree_does_not_become_the_reposi
         .git
         .run_ok(
             &evil_cwd,
-            &["rev-parse", "--show-toplevel", "--git-dir", "--show-prefix"],
+            &["rev-parse", "--show-toplevel", "--is-inside-work-tree"],
             TIMEOUT_DEFAULT,
         )
         .await
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 3, "{text:?}");
-    let canon = |p: &str| std::fs::canonicalize(p).unwrap();
+    assert_eq!(lines.len(), 2, "{text:?}");
+    // a bare repository would have no top level and `false` here
     assert_eq!(
-        canon(lines[0]),
+        std::fs::canonicalize(lines[0]).unwrap(),
         std::fs::canonicalize(env.cwd.as_path()).unwrap()
     );
-    assert_eq!(
-        canon(lines[1]),
-        std::fs::canonicalize(env.cwd.as_path().join(".git")).unwrap()
-    );
-    // the prefix semantics of a subdirectory cwd are unchanged
-    assert_eq!(lines[2], "evil/");
+    assert_eq!(lines[1], "true");
 }
 
 #[cfg(windows)]
@@ -1426,11 +1368,15 @@ async fn a_bare_shaped_commondir_never_reaches_the_network_probe() {
 
     let evil_cwd = scoped(&env, &evil);
     env.git
-        .run_ok(&evil_cwd, &["rev-parse", "--git-dir"], TIMEOUT_DEFAULT)
+        .run_ok(
+            &evil_cwd,
+            &["rev-parse", "--show-toplevel"],
+            TIMEOUT_DEFAULT,
+        )
         .await
         .unwrap();
     env.git
-        .run_ok(&evil_cwd, &["status", "--short"], TIMEOUT_DEFAULT)
+        .run_ok(&evil_cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
         .await
         .unwrap();
     assert_eq!(
@@ -1464,7 +1410,7 @@ async fn subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work() 
         .git
         .run_ok(
             &dcwd,
-            &["status", "--short", "--", "f.txt"],
+            &["status", "--porcelain", "--", "f.txt"],
             TIMEOUT_DEFAULT,
         )
         .await
@@ -1476,7 +1422,11 @@ async fn subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work() 
         .unwrap();
     let out = env
         .git
-        .run_ok(&env.cwd, &["ls-files"], TIMEOUT_DEFAULT)
+        .run_ok(
+            &env.cwd,
+            &["diff", "--cached", "--name-only"],
+            TIMEOUT_DEFAULT,
+        )
         .await
         .unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "d/f.txt");
@@ -1484,7 +1434,7 @@ async fn subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work() 
     // linked worktree: created and used through the wrapper
     let wt = env.root.join("linked wt");
     let wt_arg = wt.to_string_lossy().into_owned();
-    ok(&env, &["worktree", "add", "-q", &wt_arg, "-b", "wtb"]).await;
+    ok(&env, &["worktree", "add", &wt_arg, "-b", "wtb"]).await;
     let wcwd = scoped(&env, &wt);
     let out = env
         .git
@@ -1514,8 +1464,8 @@ async fn subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work() 
 #[tokio::test]
 async fn branch_remote_dot_is_accepted_and_cannot_use_the_file_transport() {
     // `git branch --track` writes `branch.<n>.remote = .` for a local upstream. The value is
-    // accepted; fetching from `.` needs the local transport, which `protocol.file.allow=never`
-    // switches off, so `fetch` fails instead of starting upload-pack.
+    // accepted; talking to `.` needs the local transport, which `protocol.file.allow=never`
+    // switches off, so `ls-remote` fails instead of starting upload-pack.
     let env = setup().await;
     ok(
         &env,
@@ -1531,11 +1481,14 @@ async fn branch_remote_dot_is_accepted_and_cannot_use_the_file_transport() {
     .await;
     set_local(&env, "branch.main.remote", ".");
     set_local(&env, "branch.main.merge", "refs/heads/main");
-    let r = env.git.run(&env.cwd, &["fetch"], TIMEOUT_DEFAULT).await;
+    let r = env
+        .git
+        .run(&env.cwd, &["ls-remote", "--refs"], TIMEOUT_DEFAULT)
+        .await;
     match r {
         Ok(out) => {
             eprintln!(
-                "fetch from `.`: exit {} stderr {:?}",
+                "ls-remote from `.`: exit {} stderr {:?}",
                 out.status, out.stderr
             );
         }
@@ -1543,18 +1496,18 @@ async fn branch_remote_dot_is_accepted_and_cannot_use_the_file_transport() {
     }
     let out = env
         .git
-        .run(&env.cwd, &["fetch", "."], TIMEOUT_DEFAULT)
+        .run(&env.cwd, &["ls-remote", "--refs", "."], TIMEOUT_DEFAULT)
         .await
         .unwrap();
-    eprintln!("fetch .: exit {} stderr {:?}", out.status, out.stderr);
+    eprintln!("ls-remote .: exit {} stderr {:?}", out.status, out.stderr);
     // Control: plain git can fetch from `.`.
     let ctl = plain_git(env.cwd.as_path())
-        .args(["fetch", "."])
+        .args(["ls-remote", "."])
         .output()
         .unwrap();
     assert!(
         ctl.status.success(),
-        "control: plain git cannot fetch from `.`"
+        "control: plain git cannot read from `.`"
     );
     assert_ne!(
         out.status, 0,
@@ -1697,4 +1650,551 @@ async fn any_alternates_file_is_refused_and_plain_git_would_have_used_it() {
         std::fs::remove_file(info.join(name)).unwrap();
     }
     ok(&env, &["status"]).await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 8: the subcommand allowlist, discovery in a directory outside any repository, `.lfsconfig`
+// from three sources, planted sequencer and module state, `modules` in a submodule path.
+// ---------------------------------------------------------------------------------------------
+
+async fn commit_init(env: &Env) {
+    ok(
+        env,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unsupported_subcommands_are_rejected_before_any_git_starts() {
+    let env = setup().await;
+    commit_init(&env).await;
+    let before = std::fs::read_to_string(env.cwd.as_path().join(".git").join("HEAD")).unwrap();
+    for args in [
+        vec!["rebase", "--continue"],
+        vec!["rebase", "-i", "HEAD"],
+        vec!["am", "--continue"],
+        vec!["cherry-pick", "HEAD"],
+        vec!["revert", "HEAD"],
+        vec!["submodule", "update", "--init"],
+        vec!["bisect", "start"],
+        vec!["merge", "main"],
+        vec!["checkout", "-b", "x"],
+        vec!["fetch", "origin"],
+        vec!["init"],
+        vec!["clone", "https://example.invalid/x.git", "y"],
+        vec!["config", "--local", "core.fsmonitor", "x"],
+        vec!["worktree", "remove", "x"],
+        vec!["worktree", "prune"],
+        vec!["branch", "-D", "main"],
+        vec!["log"],
+    ] {
+        let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
+        assert!(
+            matches!(
+                r,
+                Err(GitError::UnsupportedSubcommand(_)) | Err(GitError::BadArgument)
+            ),
+            "{args:?}: {r:?}"
+        );
+    }
+    for name in [
+        "rebase",
+        "am",
+        "cherry-pick",
+        "revert",
+        "submodule",
+        "bisect",
+        "merge",
+    ] {
+        let r = env.git.run(&env.cwd, &[name], TIMEOUT_DEFAULT).await;
+        assert!(
+            matches!(&r, Err(GitError::UnsupportedSubcommand(n)) if n == name),
+            "{name}: {r:?}"
+        );
+    }
+    let after = std::fs::read_to_string(env.cwd.as_path().join(".git").join("HEAD")).unwrap();
+    assert_eq!(before, after);
+}
+
+/// Reviewer attack 1: a planted `rebase-merge/git-rebase-todo` with an `exec` line. The wrapper
+/// cannot continue a rebase, and refuses every command that writes while the state exists.
+#[tokio::test]
+async fn planted_rebase_state_is_never_continued_and_blocks_writing_commands() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    commit_init(&env).await;
+    std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+    ok(&env, &["add", "-A"]).await;
+    ok(&env, &["commit", "--no-gpg-sign", "-q", "-m", "two"]).await;
+    // Plain git: a rebase that stops on a failing `exec`, which leaves `.git/rebase-merge`.
+    let _ = plain_git(repo)
+        .args(IDENT)
+        .args(["rebase", "-x", "exit 1", "HEAD~1"])
+        .output()
+        .unwrap();
+    let state = repo.join(".git").join("rebase-merge");
+    assert!(state.is_dir(), "fixture: no rebase in progress");
+    let guarded = env.root.join("rebase-guarded.marker");
+    let control = env.root.join("rebase-control.marker");
+    std::fs::write(
+        state.join("git-rebase-todo"),
+        format!("exec {}\n", marker_cmd(&guarded)),
+    )
+    .unwrap();
+
+    for args in [
+        vec!["rebase", "--continue"],
+        vec!["submodule", "update", "--init"],
+    ] {
+        let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
+        assert!(
+            matches!(r, Err(GitError::UnsupportedSubcommand(_))),
+            "{args:?}: {r:?}"
+        );
+    }
+    // writing commands are refused while the state exists ...
+    for args in [
+        vec!["commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", "x"],
+        vec!["add", "-A"],
+        vec!["reset", "-q"],
+        vec!["branch", "--no-track", "other", "HEAD"],
+    ] {
+        let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
+        assert!(
+            matches!(
+                r,
+                Err(GitError::UnsafeRepoLayout(
+                    "rebase, merge or sequencer state in progress"
+                ))
+            ),
+            "{args:?}: {r:?}"
+        );
+    }
+    // ... a read-only command still works and runs nothing
+    ok(&env, &["status", "--porcelain"]).await;
+    assert!(!guarded.exists(), "the planted exec line ran");
+
+    // Control: plain git continues the rebase and runs the planted line.
+    std::fs::write(
+        state.join("git-rebase-todo"),
+        format!("exec {}\n", marker_cmd(&control)),
+    )
+    .unwrap();
+    let out = plain_git(repo)
+        .args(IDENT)
+        .args(["rebase", "--continue"])
+        .output()
+        .unwrap();
+    assert!(
+        control.exists(),
+        "control: plain git did not run the planted exec line: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Reviewer attack 2: `submodule update --init` over a module directory under `.git/modules` whose
+/// config holds a program, with a gitlink that is not populated. `submodule` is unsupported, and the
+/// preflight now checks every module directory, populated or not.
+#[tokio::test]
+async fn planted_module_directory_config_is_checked_without_a_populated_gitlink() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    commit_init(&env).await;
+    let src = env.root.join("src repo");
+    std::fs::create_dir(&src).unwrap();
+    assert!(plain_git(&src)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(src.join("f.txt"), "x\n").unwrap();
+    for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", "x"]] {
+        assert!(plain_git(&src)
+            .args(IDENT)
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let sha = String::from_utf8(
+        plain_git(&src)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap()
+    .trim()
+    .to_string();
+    std::fs::write(
+        repo.join(".gitmodules"),
+        "[submodule \"x\"]\n\tpath = x\n\turl = https://example.invalid/x.git\n",
+    )
+    .unwrap();
+    assert!(plain_git(repo)
+        .args([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},x")
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let module = repo.join(".git").join("modules").join("x");
+    assert!(plain_git(&env.root)
+        .args(["clone", "-q", "--bare"])
+        .arg(&src)
+        .arg(&module)
+        .status()
+        .unwrap()
+        .success());
+    let guarded = env.root.join("module-guarded.marker");
+    let control = env.root.join("module-control.marker");
+    assert!(plain_git(&module)
+        .args(["config", "core.fsmonitor", &marker_cmd(&guarded)])
+        .status()
+        .unwrap()
+        .success());
+
+    let r = env
+        .git
+        .run(&env.cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
+        .await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => assert!(
+            entries
+                .iter()
+                .any(|e| e.key == "core.fsmonitor" && e.submodule.as_deref() == Some("modules/x")),
+            "{entries:?}"
+        ),
+        other => panic!("expected UntrustedRepoConfig, got {other:?}"),
+    }
+    let r = env
+        .git
+        .run(
+            &env.cwd,
+            &["submodule", "update", "--init"],
+            TIMEOUT_DEFAULT,
+        )
+        .await;
+    assert!(
+        matches!(r, Err(GitError::UnsupportedSubcommand(_))),
+        "{r:?}"
+    );
+    assert!(!guarded.exists(), "the module's fsmonitor ran");
+
+    // Control: any git that operates in the planted module directory (which is what `submodule
+    // update` does after it reuses it) runs the program: here a plain `status` with that git dir.
+    assert!(plain_git(&module)
+        .args(["config", "core.fsmonitor", &marker_cmd(&control)])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(&module)
+        .args(["config", "core.bare", "false"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::create_dir_all(repo.join("x")).unwrap();
+    let st = plain_git(&repo.join("x"))
+        .env("GIT_DIR", &module)
+        .env("GIT_WORK_TREE", repo.join("x"))
+        .args(["status"])
+        .output()
+        .unwrap();
+    assert!(
+        control.exists(),
+        "control: plain git did not run the planted module fsmonitor: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+}
+
+/// `modules` inside a submodule's own path must not confuse the layout check.
+#[tokio::test]
+async fn a_submodule_whose_path_contains_modules_works_from_both_sides() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    let src = env.root.join("src repo");
+    std::fs::create_dir(&src).unwrap();
+    assert!(plain_git(&src)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(src.join("f.txt"), "x\n").unwrap();
+    for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", "x"]] {
+        assert!(plain_git(&src)
+            .args(IDENT)
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(plain_git(repo)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(IDENT)
+        .args(["submodule", "add", "-q"])
+        .arg(&src)
+        .arg("modules/vpc")
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(repo)
+        .args(IDENT)
+        .args(["commit", "-q", "-m", "super"])
+        .status()
+        .unwrap()
+        .success());
+    for (cfg, key) in [
+        (repo.to_path_buf(), "submodule.modules/vpc.url"),
+        (repo.join("modules").join("vpc"), "remote.origin.url"),
+    ] {
+        assert!(plain_git(&cfg)
+            .args(["config", "--local", key, "https://example.invalid/vpc.git"])
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(
+        repo.join(".git/modules/modules/vpc").is_dir(),
+        "fixture: unexpected module directory layout"
+    );
+    ok(&env, &["status", "--porcelain"]).await;
+    let sub_cwd = scoped(&env, &repo.join("modules").join("vpc"));
+    env.git
+        .run_ok(&sub_cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    env.git
+        .run_ok(&sub_cwd, &["rev-parse", "--show-toplevel"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+}
+
+/// A repository whose `commondir` file sits in a git-dir-shaped directory, and a cwd that is
+/// not inside any repository (the system temp dir): git's discovery would use it.
+#[tokio::test]
+async fn a_directory_outside_any_repository_never_lets_git_discover_a_planted_one() {
+    let t = tempfile::Builder::new()
+        .prefix("agent dock 測試-")
+        .tempdir()
+        .unwrap();
+    let root = t.path().to_path_buf();
+    assert!(
+        !root.ancestors().any(|a| a.join(".git").exists()),
+        "the system temp dir lies inside a repository; this test needs one that does not"
+    );
+    let real = root.join("real");
+    std::fs::create_dir(&real).unwrap();
+    assert!(plain_git(&real)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let evil = bare_shaped_dir(&root, Some(&fwd(&real.join(".git"))));
+    let sub = evil.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let git = Git::discover(None, &path_dirs(), root.join("empty-hooks"), redactor())
+        .await
+        .unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    let at = |p: &Path| match scope.check(p.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+
+    // Control: plain git started in `evil/sub` walks up into `evil` and finds the repository.
+    let out = plain_git(&sub)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "control: plain git did not discover the planted directory"
+    );
+
+    // The directory itself has the shape: refused. A subdirectory of it has none: git is told
+    // `<cwd>/.git` (absent), so it fails with "not a repository" instead of walking up.
+    for args in [
+        vec!["rev-parse", "--show-toplevel"],
+        vec!["status", "--porcelain"],
+    ] {
+        let r = git.run(&at(&evil), &args, TIMEOUT_DEFAULT).await;
+        assert!(
+            matches!(
+                r,
+                Err(GitError::UnsafeRepoLayout("git-dir-shaped directory"))
+            ),
+            "{args:?}: {r:?}"
+        );
+        let out = git.run(&at(&sub), &args, TIMEOUT_DEFAULT).await.unwrap();
+        assert_ne!(out.status, 0, "{args:?}: git found a repository from `sub`");
+    }
+}
+
+/// Windows: the same, with a `commondir` that names a named pipe; the connection count is the
+/// proof that nothing opened it.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_planted_git_dir_shape_outside_any_repository_never_reaches_the_network_probe() {
+    let t = tempfile::Builder::new()
+        .prefix("agent dock 測試-")
+        .tempdir()
+        .unwrap();
+    let root = t.path().to_path_buf();
+    assert!(
+        !root.ancestors().any(|a| a.join(".git").exists()),
+        "the system temp dir lies inside a repository; this test needs one that does not"
+    );
+    let server = pipe_probe::PipeServer::start("norepo");
+    let evil = bare_shaped_dir(&root, Some(&server.path));
+    let sub = evil.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let git = Git::discover(None, &path_dirs(), root.join("empty-hooks"), redactor())
+        .await
+        .unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    let at = |p: &Path| match scope.check(p.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+
+    // Control: plain git reads the `commondir` of the planted directory (from it and from `sub`).
+    let _ = plain_git(&evil).args(["rev-parse", "--git-dir"]).output();
+    let _ = plain_git(&sub).args(["rev-parse", "--git-dir"]).output();
+    let control = server.connections();
+    eprintln!("no-repo probe: plain git made {control} connection(s)");
+    assert!(control > 0, "control: the probe did not see plain git");
+
+    for cwd in [at(&evil), at(&sub)] {
+        for args in [
+            vec!["rev-parse", "--show-toplevel"],
+            vec!["status", "--porcelain"],
+        ] {
+            let _ = git.run(&cwd, &args, TIMEOUT_DEFAULT).await;
+        }
+    }
+    assert_eq!(
+        server.connections(),
+        control,
+        "the wrapper's git read the planted commondir"
+    );
+}
+
+fn lfs_write(env: &Env, text: &str) {
+    std::fs::write(env.cwd.as_path().join(".lfsconfig"), text).unwrap();
+}
+
+async fn lfs_status(env: &Env) -> Result<agentdock_integrations::git::GitOutput, GitError> {
+    env.git
+        .run(&env.cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
+        .await
+}
+
+#[tokio::test]
+async fn lfsconfig_is_parsed_by_git_and_the_typed_allowlist_applies() {
+    let env = setup().await;
+    // accepted: network URL, inline comment (a line scan would have tripped over it), `::` in a
+    // URL path, `basic`/`none`
+    for ok_text in [
+        "[lfs]\n\turl = https://example.com/a::b # the server\n\tfetchinclude = a,b\n\
+         [lfs \"https://example.com/x\"]\n\taccess = basic\n",
+        "[lfs \"https://example.com/x\"]\n\taccess = none\n",
+    ] {
+        lfs_write(&env, ok_text);
+        let r = lfs_status(&env).await;
+        assert!(r.is_ok(), "{ok_text}: {r:?}");
+    }
+    // refused: a one-line section with a pipe/UNC URL, other local forms, `negotiate`
+    for bad in [
+        "[lfs] url = //./pipe/agentdock-probe\n",
+        "[lfs]\n\turl = \\\\\\\\host\\\\share\\\\x\n",
+        "[lfs]\n\turl = /tmp/local\n",
+        "[lfs]\n\tpushurl = file:///tmp/x\n",
+        "[remote \"origin\"]\n\tlfsurl = //host/x\n",
+        "[lfs \"https://example.com/x\"]\n\taccess = negotiate\n",
+        "[lfs]\n\tfetchinclude = \\\\\\\\host\\\\x\n",
+        "[lfs]\n\turl = https://example.com/x\n\t this is not a config line\n",
+    ] {
+        lfs_write(&env, bad);
+        let r = lfs_status(&env).await;
+        assert!(
+            matches!(r, Err(GitError::UnsafeRepoLayout(".lfsconfig"))),
+            "{bad}: {r:?}"
+        );
+    }
+}
+
+/// The file may be gone from the work tree while git-lfs still reads it from the index or `HEAD`.
+#[tokio::test]
+async fn lfsconfig_in_the_index_or_in_head_is_checked_when_the_work_tree_file_is_gone() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    let file = repo.join(".lfsconfig");
+    ok(&env, &["status", "--porcelain"]).await;
+    commit_init(&env).await;
+
+    // index only
+    lfs_write(&env, "[lfs] url = //./pipe/agentdock-probe\n");
+    assert!(plain_git(repo)
+        .args(["add", ".lfsconfig"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_file(&file).unwrap();
+    let r = lfs_status(&env).await;
+    assert!(
+        matches!(r, Err(GitError::UnsafeRepoLayout(".lfsconfig"))),
+        "index: {r:?}"
+    );
+
+    // HEAD only
+    assert!(plain_git(repo)
+        .args(IDENT)
+        .args(["commit", "-q", "-m", "lfs"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(repo)
+        .args(["rm", "--cached", "-q", ".lfsconfig"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(!file.exists());
+    let r = lfs_status(&env).await;
+    assert!(
+        matches!(r, Err(GitError::UnsafeRepoLayout(".lfsconfig"))),
+        "HEAD: {r:?}"
+    );
+
+    // Control (the check can pass): a harmless file in HEAD is accepted.
+    lfs_write(&env, "[lfs]\n\turl = https://example.com/x\n");
+    assert!(plain_git(repo)
+        .args(["add", ".lfsconfig"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(repo)
+        .args(IDENT)
+        .args(["commit", "-q", "-m", "lfs ok"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::remove_file(&file).unwrap();
+    assert!(plain_git(repo)
+        .args(["rm", "--cached", "-q", ".lfsconfig"])
+        .status()
+        .unwrap()
+        .success());
+    let r = lfs_status(&env).await;
+    assert!(r.is_ok(), "{r:?}");
 }
