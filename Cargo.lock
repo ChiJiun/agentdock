@@ -100,6 +100,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentdock-orchestrator"
+version = "0.1.0"
+dependencies = [
+ "agentdock-acp",
+ "agentdock-core",
+ "agentdock-process",
+ "agentdock-store",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "agentdock-process"
 version = "0.1.0"
 dependencies = [
@@ -119,6 +132,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
