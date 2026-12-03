@@ -2898,8 +2898,11 @@ mod tests {
     /// `<t>/main` (regular repo) with a linked worktree `<t>/wt` and a submodule `<t>/main/sub`.
     fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let t = tempfile::Builder::new().prefix("lay").tempdir().unwrap();
-        let main = t.path().join("main");
-        let wt = t.path().join("wt");
+        // canonical form: a CI temp dir can be an 8.3 short name (`RUNNER~1`), which the code
+        // under test resolves to the long one
+        let base = canon(t.path()).unwrap();
+        let main = base.join("main");
+        let wt = base.join("wt");
         let sub = main.join("sub");
         let common = main.join(".git");
         std::fs::create_dir_all(common.join("objects").join("info")).unwrap();
