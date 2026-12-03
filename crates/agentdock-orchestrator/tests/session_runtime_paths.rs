@@ -4,7 +4,8 @@
 //! redaction fallback recorded as `output_limited { redaction_fallback }`), and the regression
 //! tests of the #115 review (redaction rules of launch events, the `TurnCancelled` limit, the
 //! artifact root check, an artifact write failure; round 2: a limit between turns, dropped
-//! `prompt` / `launch` futures). Kept in a separate binary so that the §7 count of
+//! `prompt` / `launch` futures; round 3: `shutdown` racing a `prompt`, output after `shutdown`,
+//! text between turns flushed when idle). Kept in a separate binary so that the §7 count of
 //! `session_runtime_mock` stays 20.
 
 mod common;
@@ -703,5 +704,188 @@ async fn dropped_launch_is_shut_down() {
     assert_eq!(last.payload["outcome"], "cancelled");
     assert_eq!(last.actor.kind, ActorKind::Orchestrator);
     assert_gone(&exe).await;
+    assert_replays(&env.store);
+}
+
+/// #115 round 3 review B1: `shutdown` racing a `prompt`. Over 40 sessions with varied order and
+/// delays, every run is one of: shutdown first (the prompt gets `Err(Closed)` and the agent never
+/// sees it: no S05, or S05 then S09 `cancelled` without any agent text), or prompt first (its
+/// turn ends with S09, then S06). Never S11 / `suspended`, and nothing after `closed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_racing_a_prompt_never_reaches_the_agent_after_closed() {
+    let env = Env::new("shutdown race");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let (mut refused, mut refused_after_s05, mut answered) = (0, 0, 0);
+    for i in 0..40_u64 {
+        let cfg = env.config(mock_agent(), "echo", &[]);
+        let sid = cfg.session_id.clone();
+        let rt = Arc::new(launch(&env, cfg, &handler).await);
+        let delay = Duration::from_micros((i % 10) * 400);
+        let prompt = || {
+            let rt = Arc::clone(&rt);
+            tokio::spawn(async move { rt.prompt("hello there", PromptOrigin::User).await })
+        };
+        let shutdown = || {
+            let rt = Arc::clone(&rt);
+            tokio::spawn(async move { rt.shutdown(SessionOutcome::Succeeded).await })
+        };
+        let (p, s) = if i % 2 == 0 {
+            let p = prompt();
+            if delay.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(delay).await;
+            }
+            (p, shutdown())
+        } else {
+            let s = shutdown();
+            if delay.is_zero() {
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(delay).await;
+            }
+            (prompt(), s)
+        };
+        let shut = tokio::time::timeout(LONG, s).await.unwrap().unwrap();
+        let prompted = tokio::time::timeout(LONG, p).await.unwrap().unwrap();
+        shut.unwrap_or_else(|e| panic!("round {i}: shutdown failed: {e:?}"));
+        // Late writes of the event loop would land after the answers: give them time.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let evs = env.events();
+        let ses = of_session(&evs, &sid);
+        let last = ses.last().expect("events");
+        assert_eq!(
+            transitions(&[*last]),
+            [t("idle", "closed", "session_closed")],
+            "round {i}: the closed transition is the last event: {:?}",
+            ses.iter()
+                .map(|e| e.event_type.as_str())
+                .collect::<Vec<_>>()
+        );
+        let all = transitions(&ses);
+        assert!(
+            all.iter().all(|(_, to, _)| to != "suspended"),
+            "round {i}: {all:?}"
+        );
+        match prompted {
+            Err(OrchestratorError::Closed) => {
+                assert_eq!(delta_text(&ses), "", "round {i}: the agent got the prompt");
+                if all.len() == 2 {
+                    refused += 1;
+                    assert_eq!(
+                        all,
+                        [
+                            t("starting", "idle", "session_ready"),
+                            t("idle", "closed", "session_closed"),
+                        ],
+                        "round {i}"
+                    );
+                } else {
+                    refused_after_s05 += 1;
+                    assert_eq!(
+                        all,
+                        [
+                            t("starting", "idle", "session_ready"),
+                            t("idle", "active", "prompt_submitted"),
+                            t("active", "idle", "turn_ended"),
+                            t("idle", "closed", "session_closed"),
+                        ],
+                        "round {i}"
+                    );
+                    let ended = ses
+                        .iter()
+                        .find(|e| e.payload["trigger"] == "turn_ended")
+                        .unwrap();
+                    assert_eq!(ended.payload["stop_reason"], "cancelled", "round {i}");
+                }
+            }
+            Ok(_) => {
+                answered += 1;
+                assert_eq!(
+                    all,
+                    [
+                        t("starting", "idle", "session_ready"),
+                        t("idle", "active", "prompt_submitted"),
+                        t("active", "idle", "turn_ended"),
+                        t("idle", "closed", "session_closed"),
+                    ],
+                    "round {i}"
+                );
+            }
+            Err(e) => panic!("round {i}: unexpected prompt error {e:?}"),
+        }
+    }
+    eprintln!(
+        "shutdown race: refused {refused}, refused after S05 {refused_after_s05}, answered {answered}"
+    );
+    assert_replays(&env.store);
+}
+
+/// #115 round 3 review, suggestion 1: agent text that is still arriving when `shutdown` times out
+/// on H2 (`cancel_ack` 1 ms) is not written after the session is `closed` (no `message_delta` or
+/// `output_limited` after S18).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_after_shutdown_is_not_written() {
+    let env = Env::new("flood shutdown");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let mut cfg = env.config(mock_agent(), "flood", &[]);
+    cfg.timeouts.cancel_ack = Duration::from_millis(1);
+    cfg.limits.flush_bytes = 512;
+    cfg.limits.flush_interval_ms = 1;
+    let sid = cfg.session_id.clone();
+    let rt = Arc::new(launch(&env, cfg, &handler).await);
+    let turn = tokio::spawn({
+        let rt = Arc::clone(&rt);
+        async move { rt.prompt("flood", PromptOrigin::User).await }
+    });
+    eventually("the first delta is stored", || {
+        has_event(&env, &sid, "session.message_delta")
+    })
+    .await;
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    let _ = tokio::time::timeout(LONG, turn).await.unwrap().unwrap();
+    // Whatever the event loop still had would be written within this time.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let closed = ses
+        .iter()
+        .position(|e| e.payload["to"] == "closed")
+        .expect("closed");
+    let after: Vec<_> = ses[closed + 1..]
+        .iter()
+        .map(|e| e.event_type.as_str())
+        .collect();
+    assert!(after.is_empty(), "events after closed: {after:?}");
+    assert_eq!(env.session_state(&sid), SessionState::Closed);
+    assert_replays(&env.store);
+}
+
+/// #115 round 3 review, suggestion 2: text between turns is written once the agent is quiet for
+/// a while (no `turn_id`), not kept in the governor until the next prompt starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn text_between_turns_is_flushed_when_idle() {
+    let env = Env::new("idle flush");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "early-update", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let deltas: Vec<_> = ses
+        .iter()
+        .copied()
+        .filter(|e| e.event_type.as_str() == "session.message_delta")
+        .collect();
+    assert_eq!(delta_text(&deltas), "early update");
+    assert!(deltas
+        .iter()
+        .all(|e| e.payload.get("turn_id").is_none_or(|v| v.is_null())));
+    assert_eq!(env.session_state(&sid), SessionState::Idle);
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
     assert_replays(&env.store);
 }

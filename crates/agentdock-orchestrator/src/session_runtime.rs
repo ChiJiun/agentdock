@@ -72,6 +72,8 @@ use crate::error::OrchestratorError;
 
 /// Flush timer of the event loop (`governor.tick`).
 const TICK: Duration = Duration::from_millis(50);
+/// Between turns, text quiet for this long is flushed completely (the carried tail included).
+const IDLE_FLUSH_MS: u64 = 500;
 /// Consecutive `session/update`s handled in one blocking call.
 const UPDATE_BATCH: usize = 256;
 
@@ -122,7 +124,9 @@ pub struct SessionConfig {
     pub cwd: PathBuf,
     pub limits: OutputLimits,
     pub on_limit: LimitAction,
-    /// Auth environment values of this adapter; scrubbed from everything stored, never logged.
+    /// Auth environment values of this adapter (8 characters or more), never logged. Scrubbed
+    /// from the stored text and from the string values of stored JSON (`Redactor::redact_json`,
+    /// P2-7); JSON object keys are stored as they are (not redacted).
     pub known_secrets: Vec<String>,
     /// `AcpTimeouts::default()` in the product (30 s, 30 s, 10 s); tests shorten `cancel_ack`.
     pub timeouts: AcpTimeouts,
@@ -206,6 +210,9 @@ struct Ctx {
     task: TaskId,
     session: SessionId,
     adapter: AdapterId,
+    /// `Shared::closing` (the same flag): once it is set, event-loop output is only written while
+    /// a turn is still running (see `write_all`).
+    closing: Arc<AtomicBool>,
 }
 
 /// One envelope for this store; the store assigns `seq` and `recorded_at`.
@@ -276,17 +283,41 @@ impl Ctx {
         clean_with(&self.redactor, text, max_chars, rules)
     }
 
-    /// One transaction with `items` in order; nothing for an empty list.
+    /// One transaction with the event-loop output `items` in order; nothing for an empty list.
+    /// Nothing is written (late agent output must not follow the end of its turn or the final
+    /// state) when the session, read in the same transaction, is `closed` / `failed`, or when
+    /// `shutdown` set `closing` and no turn is running any more (`suspended` after S11, `idle`
+    /// before S06). While `shutdown` waits for a running turn (H2), its text is still written.
+    /// The dropped events are counted in a warning (no agent text in it).
     fn write_all(&self, items: Vec<(ActorKind, EventBody, Rules)>) -> StoreResult<()> {
         if items.is_empty() {
             return Ok(());
         }
-        self.store.transact(|tx| {
+        let count = items.len();
+        let dropped = self.store.transact(|tx| {
+            let state = self.info(tx)?.state;
+            let in_turn = matches!(
+                state,
+                SessionState::Active | SessionState::AwaitingPermission
+            );
+            if matches!(state, SessionState::Closed | SessionState::Failed)
+                || (self.closing.load(Ordering::SeqCst) && !in_turn)
+            {
+                return Ok(true);
+            }
             for (actor, body, rules) in items {
                 self.append(tx, actor, body, &rules)?;
             }
-            Ok(())
-        })
+            Ok(false)
+        })?;
+        if dropped {
+            tracing::warn!(
+                session_id = %self.session.as_str(),
+                events = count,
+                "agent output after the session was closed was not written"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -539,6 +570,10 @@ struct Shared {
     handler: Arc<dyn PermissionHandler>,
     /// Set by `shutdown` before its first final-state write (§5 step 9.3).
     closing: Arc<AtomicBool>,
+    /// Set by `shutdown` before it reads the state: no new turn starts from then on
+    /// (`submit_prompt` checks it inside the S05 transaction, `start_prompt` before sending
+    /// `session/prompt`).
+    stopping: Arc<AtomicBool>,
     /// The turn the event loop is running (set when its prompt starts, cleared when it ends or
     /// the connection closes). A governor cancel is only sent for the turn that requested it.
     current_turn: std::sync::Mutex<Option<TurnId>>,
@@ -582,10 +617,13 @@ impl Shared {
             return Ok(());
         }
         let info = self.info().await?;
-        if !matches!(
-            info.state,
-            SessionState::Active | SessionState::AwaitingPermission
-        ) {
+        // Re-checked after every await: the target turn may have ended and the next one started.
+        if stale()
+            || !matches!(
+                info.state,
+                SessionState::Active | SessionState::AwaitingPermission
+            )
+        {
             return Ok(());
         }
         self.handler.on_turn_cancel(self.ctx.session.clone()).await;
@@ -632,6 +670,8 @@ struct EventLoop {
     turn: Option<TurnId>,
     /// Text was pushed since the last full flush (the timer has something to do).
     dirty: bool,
+    /// `now_ms` of the last text pushed into the governor.
+    last_text_ms: u64,
     /// `session/cancel` was requested for the governor's `TurnCancelled` limit in this turn.
     cancel_sent: bool,
     /// First failed store write of the current turn.
@@ -824,7 +864,10 @@ impl EventLoop {
             if let Some(e) = error {
                 self.note_error(e);
             }
-            self.dirty |= pushed;
+            if pushed {
+                self.dirty = true;
+                self.last_text_ms = now;
+            }
             self.after_governor(cancel);
         }
     }
@@ -889,6 +932,28 @@ impl EventLoop {
         }
         let turn = self.turn.clone();
         let now = self.now_ms();
+        if turn.is_none() && now.saturating_sub(self.last_text_ms) >= IDLE_FLUSH_MS {
+            // Between turns, quiet for a while: flush everything, the carried tail included
+            // (no `turn_id`), instead of keeping it until the next prompt starts. This also
+            // resets the governor's per-turn counters for the text between turns.
+            let flushed = self
+                .with_governor(|g, ctx| {
+                    let outs = reset_for_turn(g, &ctx.redactor);
+                    ctx.write_all(output_items(None, outs, g.dropped_bytes()))
+                        .err()
+                        .map(|e| store_error_kind(&e))
+                })
+                .await;
+            if let Some(Some(kind)) = flushed {
+                tracing::warn!(
+                    session_id = %self.shared.ctx.session.as_str(),
+                    error = kind,
+                    "text received between turns could not be written"
+                );
+            }
+            self.dirty = false;
+            return;
+        }
         let result = self
             .with_governor(move |g, ctx| {
                 let outs = g.tick(now, &ctx.redactor);
@@ -938,6 +1003,30 @@ impl EventLoop {
         reply: oneshot::Sender<Result<StopReason, OrchestratorError>>,
     ) {
         if self.close_handled {
+            let _ = reply.send(Err(OrchestratorError::Closed));
+            return;
+        }
+        if self.shared.stopping.load(Ordering::SeqCst) {
+            // `shutdown` began after this turn's S05 committed: `session/prompt` is never sent.
+            // §5A has no row for a turn that never reached the agent; it is ended like a turn
+            // cancelled at once (S09, `stop_reason: cancelled`), which is what `shutdown`'s H2
+            // waits for before its final state (S06). S09 is read against the state in its
+            // transaction, so nothing is written once the session left `active`.
+            let ctx = self.shared.ctx.clone();
+            let ended = blocking(move || {
+                Ok(write_turn_end(&ctx, &turn, StopReason::Cancelled)
+                    .err()
+                    .map(|e| store_error_kind(&e)))
+            })
+            .await;
+            if !matches!(ended, Ok(None)) {
+                // `shutdown` falls back to H2's timeout path (S11, S18).
+                tracing::warn!(
+                    session_id = %self.shared.ctx.session.as_str(),
+                    error = ended.ok().flatten().unwrap_or("blocking task failed"),
+                    "turn refused by shutdown could not be ended"
+                );
+            }
             let _ = reply.send(Err(OrchestratorError::Closed));
             return;
         }
@@ -1281,7 +1370,14 @@ enum Final {
 }
 
 /// §5A rows H1, H2 (timeout: S11 then S18), H4, H5, H6; one transaction each, state read inside.
-fn write_final(ctx: &Ctx, outcome: SessionOutcome) -> StoreResult<Option<SessionState>> {
+/// `h2_done`: this shutdown already cancelled the turn and waited (H2). Without it an `active`
+/// session (a turn whose S05 committed after shutdown read the state) is returned as unhandled,
+/// so the caller runs H2 first; S11 is written only after that wait timed out.
+fn write_final(
+    ctx: &Ctx,
+    outcome: SessionOutcome,
+    h2_done: bool,
+) -> StoreResult<Option<SessionState>> {
     use SessionState as S;
     use SessionTrigger as T;
     let superseded = outcome == SessionOutcome::Superseded;
@@ -1306,6 +1402,7 @@ fn write_final(ctx: &Ctx, outcome: SessionOutcome) -> StoreResult<Option<Session
                     };
                     (change(S::Disconnected, S::Closed, t), true)
                 }
+                S::Active if !h2_done => return Ok(Final::Unhandled(state)),
                 S::Active => (change(S::Active, S::Suspended, T::TaskInterrupted), false),
                 S::Closed | S::Failed => return Ok(Final::Done),
                 S::AwaitingPermission | S::Starting => return Ok(Final::Unhandled(state)),
@@ -1328,11 +1425,29 @@ fn write_final(ctx: &Ctx, outcome: SessionOutcome) -> StoreResult<Option<Session
 
 /// One live session: an agent process, its ACP connection and the event loop that writes its
 /// events. See the module documentation.
+///
+/// Call [`SessionRuntime::shutdown`] before dropping it. Dropping it without a shutdown stops the
+/// event loop and the agent process (the connection is dropped), but writes nothing: the session
+/// stays in its last stored state (for example `active`) until recovery fixes it. A warning is
+/// logged then. A dropped `prompt` future does not end its turn: the turn runs on, and a
+/// `prompt` issued before it ends gets `NotIdle`.
 pub struct SessionRuntime {
     shared: Arc<Shared>,
     cmds: mpsc::UnboundedSender<LoopCmd>,
     /// One turn at a time.
     turn_lock: AsyncMutex<()>,
+}
+
+impl Drop for SessionRuntime {
+    fn drop(&mut self) {
+        if !self.shared.closing.load(Ordering::SeqCst) {
+            tracing::warn!(
+                session_id = %self.shared.ctx.session.as_str(),
+                connection_closed = *self.shared.loop_done.borrow(),
+                "SessionRuntime dropped without shutdown; the stored session state is left to recovery"
+            );
+        }
+    }
 }
 
 impl std::fmt::Debug for SessionRuntime {
@@ -1500,6 +1615,7 @@ impl SessionRuntime {
             })
             .await?
         };
+        let closing = Arc::new(AtomicBool::new(false));
         let ctx = Ctx {
             store,
             artifacts,
@@ -1508,6 +1624,7 @@ impl SessionRuntime {
             task: cfg.task_id.clone(),
             session: cfg.session_id.clone(),
             adapter: cfg.adapter_id.clone(),
+            closing: Arc::clone(&closing),
         };
 
         // S01, persist_then_act: committed before anything is spawned.
@@ -1676,7 +1793,8 @@ impl SessionRuntime {
             conn,
             acp_session,
             handler,
-            closing: Arc::new(AtomicBool::new(false)),
+            closing,
+            stopping: Arc::new(AtomicBool::new(false)),
             current_turn: std::sync::Mutex::new(None),
             cancel_ack: cfg.timeouts.cancel_ack,
             unexpected,
@@ -1692,6 +1810,7 @@ impl SessionRuntime {
             started: Instant::now(),
             turn: None,
             dirty: false,
+            last_text_ms: 0,
             cancel_sent: false,
             write_error: None,
             prompt: None,
@@ -1712,13 +1831,20 @@ impl SessionRuntime {
     /// so dropping this future never leaves the session `active` without a running turn. A
     /// dropped call's turn still runs to its end (S09 / S15); only its answer is lost. A
     /// `prompt` issued meanwhile gets `NotIdle`.
+    ///
+    /// `Err(Closed)` once `shutdown` began, nothing written. If `shutdown` began after this
+    /// call's S05 committed but before its `session/prompt` was sent, the prompt is not sent: the
+    /// turn ends with S09 (`cancelled`) and this call returns `Err(Closed)`.
     pub async fn prompt(
         &self,
         text: &str,
         origin: PromptOrigin,
     ) -> Result<(TurnId, StopReason), OrchestratorError> {
         let _turn = self.turn_lock.lock().await;
-        if self.shared.closing.load(Ordering::SeqCst) || *self.shared.loop_done.borrow() {
+        if self.shared.stopping.load(Ordering::SeqCst)
+            || self.shared.closing.load(Ordering::SeqCst)
+            || *self.shared.loop_done.borrow()
+        {
             return Err(OrchestratorError::Closed);
         }
         let turn = TurnId::generate();
@@ -1755,17 +1881,24 @@ async fn submit_prompt(
             PromptOrigin::User => (ActorKind::User, WireOrigin::User),
             PromptOrigin::Orchestrator => (ActorKind::Orchestrator, WireOrigin::Orchestrator),
         };
-        let not_idle = {
+        let refused = {
             let ctx = shared.ctx.clone();
+            let stopping = Arc::clone(&shared.stopping);
             let raw = text.clone();
             let turn = turn.clone();
             blocking(move || {
                 let red = ctx.redactor.redact_text(&raw);
                 ctx.store
                     .transact(|tx| {
+                        // Inside the transaction: a `shutdown` that set `stopping` before this
+                        // transaction began reads the state after it (writers are serialized),
+                        // and one that set it later sees this S05 and runs H2 for the turn.
+                        if stopping.load(Ordering::SeqCst) {
+                            return Ok(Some(OrchestratorError::Closed));
+                        }
                         let state = ctx.info(tx)?.state;
                         if state != SessionState::Idle {
-                            return Ok(Some(state));
+                            return Ok(Some(OrchestratorError::NotIdle(state)));
                         }
                         let submitted =
                             EventBody::SessionPromptSubmitted(SessionPromptSubmittedPayload {
@@ -1791,8 +1924,8 @@ async fn submit_prompt(
             })
             .await?
         };
-        if let Some(state) = not_idle {
-            return Err(OrchestratorError::NotIdle(state));
+        if let Some(e) = refused {
+            return Err(e);
         }
         let (reply, answer) = oneshot::channel();
         let cmd = LoopCmd::Prompt { turn, text, reply };
@@ -1818,18 +1951,23 @@ impl SessionRuntime {
     pub async fn shutdown(&self, outcome: SessionOutcome) -> Result<(), OrchestratorError> {
         let shared = &self.shared;
         let _serial = shared.shutdown_lock.lock().await;
+        // Before the state is read: no new turn from here on (`submit_prompt` checks it inside
+        // the S05 transaction, `start_prompt` before sending `session/prompt`). It stays set
+        // after `Err(ApprovalPending)`: the session is being closed.
+        shared.stopping.store(true, Ordering::SeqCst);
         let info = shared.info().await?;
         if info.pending_approval.is_some() {
             return Err(OrchestratorError::ApprovalPending);
         }
         let mut state = info.state;
+        let mut h2_done = false;
         if matches!(
             state,
             SessionState::Active | SessionState::AwaitingPermission
         ) {
             // H2 / H3: cancel, then wait for the turn end, the close, or `cancel_ack`.
-            let _ = shared.conn.cancel(&shared.acp_session).await;
-            self.wait_turn_end().await;
+            self.cancel_and_wait().await;
+            h2_done = true;
             let info = shared.info().await?;
             if info.pending_approval.is_some() {
                 return Err(OrchestratorError::ApprovalPending);
@@ -1850,9 +1988,10 @@ impl SessionRuntime {
         }
         loop {
             let ctx = shared.ctx.clone();
-            let unhandled =
-                blocking(move || write_final(&ctx, outcome).map_err(OrchestratorError::from))
-                    .await?;
+            let unhandled = blocking(move || {
+                write_final(&ctx, outcome, h2_done).map_err(OrchestratorError::from)
+            })
+            .await?;
             match unhandled {
                 Some(SessionState::AwaitingPermission) if !handler_called => {
                     shared.conn.shutdown().await;
@@ -1862,12 +2001,25 @@ impl SessionRuntime {
                         .await;
                     handler_called = true;
                 }
+                // A prompt's S05 committed after the state was read above: H2 for that turn
+                // (its prompt is never sent: `stopping` is set, so the event loop ends it as
+                // cancelled), then the final state again.
+                Some(SessionState::Active) if !h2_done => {
+                    self.cancel_and_wait().await;
+                    h2_done = true;
+                }
                 _ => break,
             }
         }
         // Step 5: after the final state (persist_then_act). Its `Closed` is ignored (`closing`).
         shared.conn.shutdown().await;
         Ok(())
+    }
+
+    /// H2 / H3: `session/cancel`, then wait for the turn end, the close, or `cancel_ack`.
+    async fn cancel_and_wait(&self) {
+        let _ = self.shared.conn.cancel(&self.shared.acp_session).await;
+        self.wait_turn_end().await;
     }
 
     /// Waits until the session left `active` / `awaiting_permission`, the event loop ended (the
@@ -2041,6 +2193,7 @@ mod tests {
             task: TaskId::generate(),
             session: SessionId::generate(),
             adapter: AdapterId::parse("mock-agent").unwrap(),
+            closing: Arc::new(AtomicBool::new(false)),
         };
         (ctx, dir)
     }

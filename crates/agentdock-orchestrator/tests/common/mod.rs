@@ -89,8 +89,15 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    /// On Windows a file still open elsewhere (the store of a session task that is still ending,
+    /// an agent process that is still exiting) cannot be removed: retry for up to about 2 s.
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        for _ in 0..40 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
@@ -204,13 +211,15 @@ pub const ADAPTER: &str = "mock-agent";
 /// A store and an artifact directory in one temporary "app data" directory, plus one task in
 /// `preparing` (T01, T02) that sessions are launched for.
 pub struct Env {
-    pub dir: TempDir,
     pub store: Arc<Store>,
     pub artifacts: Arc<ArtifactStore>,
     pub project: ProjectId,
     pub task: TaskId,
     /// The agent's working directory (stands in for a worktree; never holds artifacts).
     pub workdir: PathBuf,
+    /// Declared last: fields drop in order, so the store is closed before the directory is
+    /// removed (an open SQLite file cannot be deleted on Windows).
+    pub dir: TempDir,
 }
 
 impl Env {
