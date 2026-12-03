@@ -30,7 +30,7 @@ fn every_fixture_event_decodes_to_typed_body_and_reencodes() {
         assert_eq!(payload, env.payload, "{file}:{line_no}");
         typed_types.insert(env.event_type.as_str().to_owned());
     }
-    // The fixtures exercise all 32 known event types, so none of the typed payloads is untested.
+    // The fixtures exercise all 34 known event types, so none of the typed payloads is untested.
     let all: BTreeSet<String> = KnownEventType::ALL
         .iter()
         .map(|k| EventType::Known(*k).as_str().to_owned())
@@ -127,6 +127,17 @@ mod all_optional_fields {
         rt::<SessionOutputLimitedPayload>(
             json!({"limit": "redaction_fallback", "action": "truncated"}),
         );
+        rt::<SessionConfigReportedPayload>(json!({"trigger": "agent_update",
+            "permission_mode": {"status": "reported", "value": "plan",
+                "source": "acp_session_modes"},
+            "model": {"status": "reported", "value": "m", "source": "acp_config_options"},
+            "effort": {"status": "unknown"},
+            "agent_version": {"status": "reported", "value": "1.0", "source": "acp_agent_info"},
+            "requested_permission_mode": "default"}));
+        rt::<SessionClientMethodHandledPayload>(json!({"method": "fs_read_text_file",
+            "decision": "allowed", "path": "src/a.rs", "bytes": 5, "turn_id": id("trn")}));
+        rt::<SessionClientMethodHandledPayload>(json!({"method": "fs_write_text_file",
+            "decision": "denied", "deny_reason": "not_utf8", "path": "[outside workspace]"}));
     }
 
     #[test]

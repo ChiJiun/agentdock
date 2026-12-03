@@ -48,10 +48,11 @@ pub use operation::{
     OperationSucceededPayload,
 };
 pub use session::{
-    SessionArchivedPayload, SessionCapabilitiesDetectedPayload, SessionCreatedPayload,
-    SessionMessageDeltaPayload, SessionOutputLimitedPayload, SessionPlanUpdatedPayload,
-    SessionPromptSubmittedPayload, SessionResultAcknowledgedPayload, SessionStateChangedPayload,
-    SessionSummaryRecordedPayload, SessionToolCallPayload, SessionUnarchivedPayload,
+    SessionArchivedPayload, SessionCapabilitiesDetectedPayload, SessionClientMethodHandledPayload,
+    SessionConfigReportedPayload, SessionCreatedPayload, SessionMessageDeltaPayload,
+    SessionOutputLimitedPayload, SessionPlanUpdatedPayload, SessionPromptSubmittedPayload,
+    SessionResultAcknowledgedPayload, SessionStateChangedPayload, SessionSummaryRecordedPayload,
+    SessionToolCallPayload, SessionUnarchivedPayload,
 };
 pub use system::{RecoveryCompletedPayload, RecoveryStartedPayload, UsageReportedPayload};
 pub use task::{
@@ -139,6 +140,8 @@ event_bodies! {
     SessionResultAcknowledged => SessionResultAcknowledgedPayload,
     SessionArchived => SessionArchivedPayload,
     SessionUnarchived => SessionUnarchivedPayload,
+    SessionConfigReported => SessionConfigReportedPayload,
+    SessionClientMethodHandled => SessionClientMethodHandledPayload,
     ApprovalRequested => ApprovalRequestedPayload,
     ApprovalResolved => ApprovalResolvedPayload,
     OperationRecorded => OperationRecordedPayload,
