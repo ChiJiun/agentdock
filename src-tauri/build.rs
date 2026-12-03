@@ -8,6 +8,8 @@ fn main() {
             "adapters_list",
             "adapters_discover",
             "adapters_save",
+            "startup_status",
+            "attention_list",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }

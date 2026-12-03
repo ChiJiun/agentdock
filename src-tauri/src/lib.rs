@@ -1,25 +1,84 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod bootstrap;
 pub mod commands;
 mod smoke;
+pub mod state;
+
+use std::sync::Arc;
+
+use tauri::{Emitter, Manager};
+
+use crate::bootstrap::{bootstrap, BootstrapInput};
+use crate::commands::startup::STARTUP_EVENT;
+use crate::state::{AppState, StartupStatus};
 
 /// Builds the Tauri app and runs it. On failure prints the error and exits with code 1.
 pub fn run() {
     let result = tauri::Builder::default()
+        .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
             commands::adapters_list,
             commands::adapters_discover,
-            commands::adapters_save
+            commands::adapters_save,
+            commands::startup::startup_status,
+            commands::attention::attention_list
         ])
         .setup(|app| {
             smoke::install(app);
+            start(app.handle());
             Ok(())
         })
         .run(tauri::generate_context!());
     if let Err(err) = result {
         eprintln!("agentdock: failed to run the Tauri application: {err}");
         std::process::exit(1);
+    }
+}
+
+/// Runs `bootstrap` off the UI thread (the window shows "starting" meanwhile), then fills
+/// `AppState` once and emits `startup-status`. Never panics; a failure is reported, not retried.
+fn start(app: &tauri::AppHandle) {
+    let handle = app.clone();
+    let data_dir = app.path().app_data_dir();
+    let home_dirs: Vec<_> = app.path().home_dir().into_iter().collect();
+    tauri::async_runtime::spawn(async move {
+        let result = match data_dir {
+            Err(_) => Err(failed(
+                "startup_io",
+                "the app data directory could not be resolved",
+            )),
+            Ok(data_dir) => tauri::async_runtime::spawn_blocking(move || {
+                // Non-UTF-8 entries cannot be secrets the redactor matches; skip them.
+                let host_env: Vec<(String, String)> = std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+                    .collect();
+                bootstrap(BootstrapInput {
+                    data_dir,
+                    host_env: &host_env,
+                    home_dirs,
+                    now: agentdock_core::time::Timestamp::now(),
+                })
+                .map(Arc::new)
+            })
+            .await
+            .unwrap_or_else(|_| Err(failed("startup_internal", "the startup task stopped"))),
+        };
+        // `try_state` instead of `state`: never panic (AppState is managed in `run`).
+        if let Some(state) = handle.try_state::<AppState>() {
+            state.set(result);
+            let _ = handle.emit(STARTUP_EVENT, state.status());
+        }
+    });
+}
+
+fn failed(code: &str, message: &str) -> StartupStatus {
+    StartupStatus::Failed {
+        code: code.to_string(),
+        message: message.to_string(),
+        backup: None,
+        data_dir: None,
     }
 }

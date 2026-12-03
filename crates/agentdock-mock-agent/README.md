@@ -12,7 +12,7 @@ agentdock-mock-agent [--scenario <name>] [--arg <text>] [--nonce <hex>]
 - `--arg` is read only by `permission-fault` and `scripted`; `--nonce` only by `scripted`. Every other scenario ignores them.
 - Wire format: field names are camelCase (`sessionId`, `stopReason`, `toolCallId`, `sessionUpdate`), enum values are snake_case (`agent_message_chunk`, `allow_once`, `end_turn`). Names were checked against `agent-client-protocol-schema` 1.21.2.
 - Every sleep is bounded (600 s). A write to a closed stdout pipe ends the process with exit code 0.
-- Requests the scenario does not handle are answered with JSON-RPC error `-32601`. Lines that do not parse as JSON are ignored. EOF on stdin ends the process (exit 0), except `stubborn`.
+- Requests the scenario does not handle are answered with JSON-RPC error `-32601` (for example `session/set_mode` outside `modes`, `session/set_config_option` outside `config-options`). Lines that do not parse as JSON are ignored. EOF on stdin ends the process (exit 0), except `stubborn`.
 - The `scripted` edit flow writes `edited-by-mock` to the path named in the prompt. This is a test tool: never point it at real files.
 
 ## Scenarios
@@ -28,7 +28,7 @@ Each row lists only what differs from `echo`.
 | `wrong-version` | `initialize` answers `protocolVersion: 2` | protocol version refusal (ADR-0002 S3) |
 | `exit-early` | `exit(3)` immediately | startup failure |
 | `exit-mid-turn` | on prompt: one text chunk, then `exit(4)` without answering | X-5: pending requests get connection closed |
-| `early-update` | sends a text chunk right after answering `session/new` | P3-5 |
+| `early-update` | sends a text chunk right after answering `session/new`; prompts follow the `scripted` directives (none → `echo`) | P3-5 |
 | `bad-bytes` | on prompt: a line of invalid UTF-8 (`FF FE C3 28 0A`), a line `this is not json`, text `still connected after bad bytes`, `end_turn` | P3-1 / P3-4 |
 | `oversize` | on prompt: 64 MiB of `A` (1 MiB per write) without newline, then sleep | oversized line (ADR-0002 S3) |
 | `unknown-notification` | on prompt: `_vendor/ping` notification, a text update carrying `_meta`, then a normal `echo` reply | ADR-0002 S5 |
@@ -42,6 +42,11 @@ Each row lists only what differs from `echo`.
 | `permission-two` | on prompt: `tool_call` `call_1` and `call_2`, then **immediately** `request_permission` `mock-perm-1` and `mock-perm-2`, then waits for both answers (any order). Text `perm1=<optionId or cancelled> perm2=<optionId or cancelled>`; if either is `cancelled` the result is `cancelled`, else `end_turn`. `session/cancel` first → `cancelled` | P3-4 queue, P4-3 §5A C2, C5 |
 | `permission-fault` | `--arg exit` (default) or `--arg oversize`. On prompt: `tool_call`, `request_permission("mock-perm-1",…)`, then after 300 ms: `exit(5)` without answering, or the `oversize` behavior | P4-3 §5A A2, A4 |
 | `scripted` | prompt-driven (optional `--arg <verdict JSON text>` and `--nonce <16 hex>`); applies the first matching directive below, none → `echo` | P4-3 §5A C3, C4, H3; P8-3 |
+| `modes` | `session/new` also answers `modes: {currentModeId: "ask", availableModes: [ask "Ask", code "Code"]}`. `session/set_mode` with `ask` or `code` → empty result; any other id → error `-32602`. Every prompt: on the **first** prompt only a `current_mode_update` with `currentModeId: "code"`, then text `set-calls: <calls>` and `end_turn` (see below) | P3-10 |
+| `config-options` | `session/new` also answers `configOptions`: `mode` (category `mode`, select, current `ask`, values `ask`, `code`), `model` (category `model`, select, current `mock-model-a`, values in two groups: `mock-model-a`, `mock-model-b`), `effort` (category `thought_level`, select, current `medium`, values `low`, `medium`, `high`), and four options that are not category `mode`, so a client must never set them: `auto` (no category, current `off`, values `off`, `on`), `reasoning` (category `model_config`, current `default`, values `default`, `verbose`), `speed` (category `speed`, current `normal`, values `normal`, `fast`), `legacy-mode` (category `Mode` with a capital M, current `ask`, values `ask`, `code`). `session/set_config_option` with a string value the option offers → `{configOptions}` with that value as current (not remembered for later answers); anything else → error `-32602`. Every prompt: text `set-calls: <calls>`, then `end_turn` | P3-10 |
+| `no-modes` | same as `echo`: `session/new` answers neither `modes` nor `configOptions` | P3-10 |
+
+`<calls>` (scenarios `modes` and `config-options`) lists every `session/set_mode` and `session/set_config_option` request the mock received so far, in order and joined by `; `. It is recorded before the request is answered, in every scenario, so it also includes requests refused with `-32602` and requests the scenario does not handle (`session/set_mode` in `config-options`, `session/set_config_option` in `modes`, both answered `-32601`). Entries: `set_mode <modeId>` or `set_config_option <configId>=<value>`; `none` when there was none. Tests use it to prove that a request was or was not sent, and that nothing touched `model` or `effort`.
 
 ### `scripted` directives
 
@@ -51,8 +56,11 @@ Checked in this order; each directive is a whole line `NAME: value` of the first
 | --- | --- |
 | `REVIEWER-EDIT-PATH: <path>` together with a line `Verdict nonce: <hex>` | reviewer-side edit: behaves as `EDIT-PATH` (prints no verdict) |
 | `Verdict nonce: <hex>` and `--arg` given | one text chunk `<<<AGENTDOCK-VERDICT {n}>>>` + newline + the `--arg` text (forwarded verbatim, never parsed) + newline + `<<<END-AGENTDOCK-VERDICT {n}>>>`, then `end_turn`; `{n}` is `--nonce` when given, else the nonce from the prompt line |
-| `EDIT-PATH: <path>` | `tool_call("call_1","Edit file",…)`, then `request_permission_edit("mock-perm-1","call_1","Edit file",<path>)`. `selected allow-once` → writes `edited-by-mock` to `<path>`, `completed`, text `approved`, `end_turn`; `selected reject-once` → `failed`, text `denied`, `end_turn`; `cancelled` → `cancelled`. Optional line `ON-CANCEL: exit\|oversize\|ignore\|end`: the permission answer is then **ignored** and the mock waits for `session/cancel`; then `exit` → `exit(6)` without answering; `oversize` → the `oversize` behavior; `ignore` → never answers (sleeps at most 600 s); `end` → answers `cancelled` |
+| `EDIT-PATH: <path>` | `tool_call("call_1","Edit file",…)`, then `request_permission_edit("mock-perm-1","call_1","Edit file",<path>)`. `selected allow-once` → writes `edited-by-mock` to `<path>`, `completed`, text `approved`, `end_turn`; `selected reject-once` → `failed`, text `denied`, `end_turn`; `cancelled` → `cancelled`. Optional line `ON-CANCEL: exit\|oversize\|ignore\|end`: the permission answer is then **ignored** and the mock waits for `session/cancel`; then `exit` → `exit(6)` without answering; `oversize` → the `oversize` behavior; `ignore` → never answers (sleeps at most 600 s); `end` (or `ask`) → answers `cancelled` |
+| `TICKS: <n> <ms>` | `n` text chunks `tick <i> `, `<ms>` apart, then `end_turn`; `session/cancel` meanwhile → `cancelled`. With `ON-CANCEL: ask`: on `session/cancel` first `tool_call("call_1",…)` + `request_permission("mock-perm-1",…)`, waits for the answer, then `cancelled` |
 | `SAY: <text>` | text chunk `<text>`, then `end_turn` |
+
+Also for `scripted` and `early-update`, after the directive above: every line `AFTER: <ms> <text>` (in order) sleeps `<ms>` after the prompt was answered, then sends text chunk `<text>` (text between turns). A `session/cancel` received while no prompt runs makes the next prompt send text `STRAY-CANCEL` first (tests use it to prove that no cancel reached the agent before its prompt).
 
 ## Tests
 

@@ -6,6 +6,8 @@
   "permissions": ["core:default", "allow-app-info",
     "allow-adapters-list",
     "allow-adapters-discover",
-    "allow-adapters-save"
+    "allow-adapters-save",
+    "allow-startup-status",
+    "allow-attention-list"
   ]
 }

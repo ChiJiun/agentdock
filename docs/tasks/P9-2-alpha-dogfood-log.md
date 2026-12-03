@@ -42,13 +42,19 @@ New:
 - `docs/dogfood/README.md`
 - `docs/dogfood/log-template.md`
 
-Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (dialog permission for save path), `src/App.tsx` (an "Export dogfood log" item in the settings/menu area), `src/i18n/messages.ts`.
+Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`, and the dialog permission for the save path), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/App.tsx` (an "Export dogfood log" item in the settings/menu area), `src/i18n/messages.ts`.
+
+Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, agentdock-store, serde, tauri
 
 ## 4. Public types and signatures
 
 ```rust
 // crates/agentdock-core/src/metrics.rs
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
+/// From `approval.resolved`: `approved` / `denied` by user → user_approved / user_denied; by policy → policy_decided;
+/// `expired` / `invalidated` → expired_or_invalidated. A `cancelled` with `refusal` (P2-8b) counts as the refusal it is:
+/// `refusal: denied` by user → user_denied, by policy → policy_decided; `refusal: expired` → expired_or_invalidated.
+/// A plain `cancelled` and an `answered` (a question, never a permission) count in none of the four.
 pub struct ApprovalCounts { pub requested: u32, pub user_approved: u32, pub user_denied: u32, pub policy_decided: u32, pub expired_or_invalidated: u32 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -120,17 +126,21 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 | `concurrency_peak` | three intervals with two overlapping → peak 2; touching intervals → no overlap |
 | `gate8_all_true_and_each_false` | constructed sets flip each boolean independently |
 | `csv_quotes_and_neutralizes_formulas` | objective `=HYPERLINK("x")` and a comma → cell starts with `'` and is quoted |
+| `approval_refusal_counts_as_denied` | `approval.resolved{cancelled, refusal: denied}` by user → `user_denied` +1; by policy → `policy_decided` +1; `refusal: expired` → `expired_or_invalidated` +1; a plain `cancelled` and an `answered` → no counter changes |
 | `markdown_escapes_pipes` | objective containing `|` does not break the table |
 
 `crates/agentdock-core/tests/metrics_fixtures.rs`: run `task_metrics` over each contract fixture (`docs/contracts/fixtures/*.jsonl`, grouped by task) → never panics; fixture 01 → `outcome: completed`, `approvals.user_approved >= 1`; fixture 05 → interruption reason `quota_exhausted` counted.
 
 `src-tauri` (`cargo test -p agentdock-desktop dogfood`): export refuses a path inside a registered repository without `confirm_inside_repo`; writes the file otherwise; the file content contains no `ghp_` fake token placed in an objective.
 
+Command registration (CONVENTIONS §0 rule 8): adds `dogfood_summary` and `dogfood_export` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
+
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-core metrics::                     # 13 pass
-cargo test -p agentdock-core --test metrics_fixtures       # passes over all 13 fixtures
+cargo test -p agentdock-desktop --test command_registration       # every_command_is_registered passes with dogfood_summary and dogfood_export
+cargo test -p agentdock-core metrics::                     # 14 pass
+cargo test -p agentdock-core --test metrics_fixtures       # passes over all fixtures (14 once P2-8 lands)
 cargo test -p agentdock-desktop dogfood                    # export tests pass
 npm run typecheck && npm test && npm run build
 ```

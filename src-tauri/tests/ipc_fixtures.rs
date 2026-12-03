@@ -1,4 +1,4 @@
-use agentdock_desktop::commands::{app_info, sample_app_info};
+use agentdock_desktop::commands::{current_app_info, sample_app_info};
 
 #[test]
 fn app_info_serializes_exactly_like_shared_fixture() {
@@ -13,7 +13,8 @@ fn app_info_serializes_exactly_like_shared_fixture() {
 
 #[test]
 fn app_info_reports_real_versions() {
-    let info = app_info();
+    // The `app_info` command returns exactly this once startup is Ready (gate tested in commands.rs).
+    let info = current_app_info();
     assert_eq!(info.schema_version, 1);
     assert_eq!(info.core_version, agentdock_core::crate_version());
     assert!(!info.platform.is_empty());

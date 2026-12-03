@@ -26,6 +26,14 @@ pub mod rule {
         "session.state_changed: to failed requires outcome failed or cancelled";
     pub const PERMISSION_RESOLVED: &str =
         "session.state_changed: awaiting_permission to active requires approval_id";
+    pub const CONFIG_REPORTED: &str =
+        "session.config_reported: a ConfigValue with status reported requires value and source";
+    pub const CONFIG_UNKNOWN: &str =
+        "session.config_reported: a ConfigValue with status unknown carries no value or source";
+    pub const CLIENT_FS_DENIED: &str =
+        "session.client_method_handled: decision denied requires deny_reason and carries no bytes";
+    pub const CLIENT_FS_ALLOWED: &str =
+        "session.client_method_handled: decision allowed carries no deny_reason";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,6 +291,7 @@ pub struct SessionOutputLimitedPayload {
 }
 
 impl PayloadRules for SessionOutputLimitedPayload {
+    /// Schema `SessionOutputLimitedPayload.allOf`: 1 clause.
     fn validate(&self) -> Result<(), &'static str> {
         // `redaction_fallback` drops the rest of one message; it never cancels the turn.
         if self.limit == OutputLimit::RedactionFallback
@@ -318,6 +327,112 @@ pub struct SessionUnarchivedPayload {
 }
 
 impl PayloadRules for SessionUnarchivedPayload {}
+
+string_enum!(ConfigValueStatus { Reported, Unknown });
+string_enum!(ConfigValueSource {
+    AcpSessionModes,
+    AcpConfigOptions,
+    AcpAgentInfo
+});
+string_enum!(ConfigTrigger {
+    SessionReady,
+    AgentUpdate
+});
+
+/// Schema `ConfigValue`: one setting as the agent reported it, or `unknown` (never guessed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigValue {
+    pub status: ConfigValueStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ConfigValueSource>,
+}
+
+impl ConfigValue {
+    /// Schema `ConfigValue.allOf`: 2 clauses.
+    fn validate(&self) -> Result<(), &'static str> {
+        match self.status {
+            ConfigValueStatus::Reported if self.value.is_none() || self.source.is_none() => {
+                Err(rule::CONFIG_REPORTED)
+            }
+            ConfigValueStatus::Unknown if self.value.is_some() || self.source.is_some() => {
+                Err(rule::CONFIG_UNKNOWN)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// What the agent of this session reports it runs with (P2-8a; written by P3-10b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionConfigReportedPayload {
+    pub trigger: ConfigTrigger,
+    pub permission_mode: ConfigValue,
+    pub model: ConfigValue,
+    pub effort: ConfigValue,
+    pub agent_version: ConfigValue,
+    /// The mode AgentDock asked for with `session/set_mode`; absent when it set none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_permission_mode: Option<String>,
+}
+
+impl PayloadRules for SessionConfigReportedPayload {
+    fn validate(&self) -> Result<(), &'static str> {
+        self.permission_mode.validate()?;
+        self.model.validate()?;
+        self.effort.validate()?;
+        self.agent_version.validate()
+    }
+}
+
+string_enum!(ClientFsMethod {
+    FsReadTextFile,
+    FsWriteTextFile
+});
+string_enum!(ClientMethodDecision { Allowed, Denied });
+string_enum!(ClientFsDenyReason {
+    ReadOnlySession,
+    NotAbsolute,
+    OutsideScope,
+    NeedsConfirmation,
+    ProtectedPath,
+    SecretPath,
+    TooLarge,
+    NotUtf8,
+    IoError,
+    ClientFsDisabled
+});
+
+/// One ACP client `fs/*` request AgentDock executed or refused (P2-8a; written by P4-6b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionClientMethodHandledPayload {
+    pub method: ClientFsMethod,
+    pub decision: ClientMethodDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_reason: Option<ClientFsDenyReason>,
+    /// Workspace-relative with `/` inside the scope, otherwise `[outside workspace]`; redacted.
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<TurnId>,
+}
+
+impl PayloadRules for SessionClientMethodHandledPayload {
+    /// Schema `SessionClientMethodHandledPayload.allOf`: 2 clauses.
+    fn validate(&self) -> Result<(), &'static str> {
+        match self.decision {
+            ClientMethodDecision::Denied if self.deny_reason.is_none() || self.bytes.is_some() => {
+                Err(rule::CLIENT_FS_DENIED)
+            }
+            ClientMethodDecision::Allowed if self.deny_reason.is_some() => {
+                Err(rule::CLIENT_FS_ALLOWED)
+            }
+            _ => Ok(()),
+        }
+    }
+}
 
 #[cfg(test)]
 mod output_limit_tests {

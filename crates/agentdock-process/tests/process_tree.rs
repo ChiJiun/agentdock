@@ -95,18 +95,20 @@ fn process_alive(pid: u32) -> bool {
         if state.is_some_and(|s| s.starts_with('Z')) {
             return false;
         }
-        // A reused PID is not ours.
+        // A reused PID is not ours. A process in the middle of exiting has already released its
+        // memory, so its cmdline also reads empty: it counts as gone here before `try_wait` can
+        // see the exit (see `exited_unreaped_within_5s`).
         let cmdline = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
         return String::from_utf8_lossy(&cmdline).contains("agentdock-test-");
     }
     true
 }
 
-/// Polls every 100 ms for up to 5 s.
-async fn gone_within_5s(pid: u32) -> bool {
+/// Polls `done` every 100 ms for up to 5 s.
+async fn within_5s(mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if !process_alive(pid) {
+        if done() {
             return true;
         }
         if Instant::now() >= deadline {
@@ -114,6 +116,34 @@ async fn gone_within_5s(pid: u32) -> bool {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn gone_within_5s(pid: u32) -> bool {
+    within_5s(|| !process_alive(pid)).await
+}
+
+/// Waits up to 5 s until `pid`, a direct child of this test process that nobody has reaped yet,
+/// has exited in a way `try_wait` can already see.
+///
+/// `gone_within_5s` is too early for that on Linux: the kernel releases an exiting process's
+/// memory (its cmdline then reads empty, so `process_alive` says gone) well before it turns the
+/// process into a waitable zombie (`Z`). In between, `try_wait` still returns `None`.
+#[cfg(target_os = "linux")]
+async fn exited_unreaped_within_5s(pid: u32) -> bool {
+    let stat = Path::new("/proc").join(pid.to_string()).join("stat");
+    within_5s(|| {
+        let stat = std::fs::read_to_string(&stat).unwrap_or_default();
+        // Field 3 (state) follows the ")" that closes the command name.
+        stat.rsplit_once(')')
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+    })
+    .await
+}
+
+/// No waitable-exit check without unsafe code here; `rust-windows` has not shown the race.
+#[cfg(not(target_os = "linux"))]
+async fn exited_unreaped_within_5s(pid: u32) -> bool {
+    gone_within_5s(pid).await
 }
 
 /// Last-resort cleanup for a failed assertion, so a failing test does not leave orphans.
@@ -389,7 +419,12 @@ async fn graceful_close_still_reaps_leftover_grandchild() {
 async fn exit_before_shutdown_with_stdin_held_is_exited() {
     let mut agent = AgentProcess::spawn(&tree_cmd(&["--print-cwd"])).unwrap();
     let me = agent.pid().unwrap();
-    assert!(gone_within_5s(me).await, "--print-cwd did not exit");
+    // `shutdown` classifies by what its `try_wait` sees (P3-2 step 6), so wait until the exit is
+    // visible to it, not just until the process looks gone.
+    assert!(
+        exited_unreaped_within_5s(me).await,
+        "--print-cwd did not exit"
+    );
     assert_eq!(
         agent.shutdown(FAST).await,
         ExitKind::Exited { code: Some(0) }

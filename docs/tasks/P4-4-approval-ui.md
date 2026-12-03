@@ -8,14 +8,14 @@ Issues: #8, #9 | Gate (#51): G5 (user confirmation before PR), G7 | Model tier: 
 
 Goal: the frontend shows P4-3's pending approvals and lets the user approve or deny them.
 
-- `ApprovalCard`: shows the operation class, the **full command** (wrapped, never truncated), the effect, the scope (`once`) and the rule (policy rule id or "needs your decision"), and whether only the user may approve. The only buttons are "Approve once" and "Deny" (UX-60).
+- `ApprovalCard`: shows the operation class, the **full command** (wrapped, never truncated), the effect, the scope (`once`) and the rule (policy rule id or "needs your decision"), and whether only the user may approve. The only buttons are "Approve once" and "Deny" (UX-60). Keep the button row a separate element of the card (one place to swap): P4-5a replaces it for ACP requests with one button per agent option (`ApprovalOptions`) and adds the question variant; host-policy approvals keep these two buttons.
 - No keyboard shortcut approves or denies (UX-61); inbox rows cannot approve (F2 Rules). Buttons may be focused with Tab and triggered with Enter/Space (normal button behavior, not a shortcut).
 - When the card scrolls off screen, show a sticky banner; "Show" moves focus to the card **heading**, not the approve button (UX-54).
 - A new approval is announced with `aria-live="assertive"`; only approvals use assertive (UX-52).
-- After a decision, the card collapses to a one-line result: "You denied — the command did not run" / "You approved once" / "Expired — treated as denied" / "Withdrawn because of cancel" / "Invalidated because AgentDock restarted".
+- After a decision, the card collapses to a one-line result: "You denied — the command did not run" / "You approved once" / "Expired — treated as denied" / "Withdrawn because of cancel" / "Invalidated because AgentDock restarted". Choose the line from the resolution, not from `state` alone: `answered` ("You answered — not a permission") is already a schema state when P4-4 starts (P2-8b comes before P4-3a, a prerequisite), so P4-4 has its line too, and P4-5a adds the `refusal` marker on a `cancelled` resolution; `refusal: denied` reads "You denied — the command did not run" (or the policy line when a rule decided) and `refusal: expired` reads "Expired — treated as denied", never "Withdrawn because of cancel". Keep the mapping in one function so P4-5a extends it in one place.
 - Send `operation_fingerprint` with the decision; on backend `FingerprintMismatch` / `NotPending` / `Expired`, show the matching message and reload the list.
 
-Non-goals: policy rule settings screen (after alpha), bypass-mode indicator (#26, UX F8 / §9), inbox and sentinel integration (P8-2), generic event-stream subscription (P8-2; this packet polls).
+Non-goals: per-option buttons and question requests (P4-5a), policy rule settings screen (after alpha), bypass-mode indicator (#26, UX F8 / §9), inbox and sentinel integration (P8-2), generic event-stream subscription (P8-2; this packet polls).
 
 ## 2. Prerequisites and parallel work
 
@@ -32,21 +32,30 @@ New:
 - `src/components/ApprovalCard.test.tsx`
 - `src-tauri/tests/fixtures/ipc/approval_view.json` (IPC fixture shared by Rust and TS, same pattern as P1-2)
 - `src-tauri/tests/approval_view_fixture.rs`
+- `src-tauri/tests/fixtures/ipc/approval_values.json` (`{ "resolve_errors": [..], "policy_hints": [..], "decisions": [..] }`: every value of the three IPC-only value sets of §4; CONVENTIONS §0 rule 10 (a))
+- `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (CONVENTIONS §0 rule 10 (a)): new if no earlier packet created them (README "Shared files"), otherwise modified; P4-4 adds `POLICY_CLASSES`, `APPROVAL_SOURCES`, `APPROVAL_STATES` and their types
 
-Modified: `src/i18n/messages.ts` (add the same keys to both `en` and `zh`; `zh` is typed `Record<MessageKey, string>`, so a missing key fails to compile), `src/App.tsx` (real data only when `isTauri()`; demo mode unchanged), `src/styles.css`.
+Modified: `src-tauri/src/commands/approvals.rs` (created by P4-3a; only if its `ApprovalView.policy_hint` is not already an enum: P4-4 makes it `enum PolicyHint { AskUser, PolicyDenied, PolicyApproved }` with `#[serde(rename_all = "snake_case")]`, no change on the wire, so the §6 Rust test can match it exhaustively), `src/i18n/messages.ts` (add the same keys to both `en` and `zh`; `zh` is typed `Record<MessageKey, string>`, so a missing key fails to compile), `src/App.tsx` (real data only when `isTauri()`; demo mode unchanged), `src/styles.css`.
+
+Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json
 
 ## 4. Public types and signatures
 
 ```ts
 // src/ipc/approvals.ts
-export type PolicyClass =
-  | 'read_only' | 'workspace_edit' | 'command' | 'config_write' | 'git_push' | 'pr_write' | 'external_write'
-  | 'pr_merge' | 'force_push' | 'branch_delete' | 'worktree_remove' | 'destructive_command' | 'unclassified';
+// Value sources (CONVENTIONS §0 rule 10 (a)). Schema enums come from src/ipc/contract.ts, never retyped here:
+//   POLICY_CLASSES ↔ schema `PolicyClass` (line 316 on main `3584f3a`), APPROVAL_SOURCES ↔ `ApprovalSource` (306),
+//   APPROVAL_STATES ↔ `ApprovalState` (302; P2-8b adds `answered`). IPC-only values name their Rust type:
+//   POLICY_HINTS ← `PolicyHint` of `ApprovalView` in `src-tauri/src/commands/approvals.rs` (P4-3a), approval_values.json `policy_hints`;
+//   RESOLVE_ERRORS ← P4-3's `ApprovalError` (§4) mapped in `commands/approvals.rs`, approval_values.json `resolve_errors`;
+//   DECISIONS ← P4-3's `UserDecision`, the `decision` parameter of `approval_resolve` (P4-3 §5 step 8), approval_values.json `decisions`.
+import { type PolicyClass, type ApprovalSource, type ApprovalState } from './contract';
+export type { PolicyClass };   // kept exported here for callers that import it from approvals.ts
 
 export interface ApprovalView {
   approval_id: string;          // apr_ + 26 Crockford chars
   task_id: string;
-  source: 'acp_permission' | 'host_policy';
+  source: ApprovalSource;
   classified_kind?: PolicyClass;     // acp_permission only
   operation_kind: string;            // "tool_call" or an OperationKind
   title: string;                     // already redacted by the backend; render as text, never as HTML
@@ -55,13 +64,18 @@ export interface ApprovalView {
   operation_fingerprint: string;     // 64 lowercase hex
   expires_at?: string;               // RFC 3339
   user_only: boolean;
-  policy_hint: 'ask_user' | 'policy_denied' | 'policy_approved';
+  policy_hint: PolicyHint;
 }
-export type ResolveError = 'not_found' | 'not_pending' | 'expired' | 'wrong_task' | 'fingerprint_mismatch' | 'rejected';
+export const POLICY_HINTS = ['ask_user', 'policy_denied', 'policy_approved'] as const;   // IPC-only: approval_values.json policy_hints
+export type PolicyHint = typeof POLICY_HINTS[number];
+export const RESOLVE_ERRORS = ['not_found', 'not_pending', 'expired', 'wrong_task', 'fingerprint_mismatch', 'rejected'] as const; // IPC-only: resolve_errors
+export type ResolveError = typeof RESOLVE_ERRORS[number];
+export const DECISIONS = ['approve', 'deny'] as const;                                   // IPC-only: approval_values.json decisions
+export type Decision = typeof DECISIONS[number];
 
 export function isApprovalView(v: unknown): v is ApprovalView;
 export async function approvalsPending(taskId: string): Promise<ApprovalView[]>;
-export async function approvalResolve(taskId: string, approvalId: string, decision: 'approve' | 'deny',
+export async function approvalResolve(taskId: string, approvalId: string, decision: Decision,
   fingerprint: string): Promise<{ ok: true } | { ok: false; error: ResolveError }>;
 ```
 
@@ -69,8 +83,8 @@ export async function approvalResolve(taskId: string, approvalId: string, decisi
 // src/components/ApprovalCard.tsx
 export interface ApprovalCardProps {
   approval: ApprovalView;
-  onResolve: (decision: 'approve' | 'deny') => Promise<void>;
-  resolved?: { outcome: 'approved' | 'denied' | 'expired' | 'cancelled' | 'invalidated' };
+  onResolve: (decision: Decision) => Promise<void>;
+  resolved?: { outcome: Exclude<ApprovalState, 'pending'> };
 }
 export function ApprovalCard(props: ApprovalCardProps): JSX.Element;
 
@@ -111,18 +125,20 @@ The Rust side (`src-tauri/src/commands/approvals.rs`, created by P4-3a) must ret
 | `banner_show_focuses_card_heading_not_button` | click "Show" → `document.activeElement` is the card heading, not a button |
 | `assertive_announcement_only_for_new_approval` | second poll with the same result → assertive region unchanged; one new item → updated |
 | `invalid_ipc_item_is_dropped` | `isApprovalView` returns false for an object missing `operation_fingerprint` |
-| `resolved_line_texts` | each of the five `resolved.outcome` values shows the right text (once in `en`, once in `zh`) |
+| `resolved_line_texts` | each value of `APPROVAL_STATES` except `pending` — six once P2-8b is merged (a prerequisite through P4-3a): `approved`, `denied`, `expired`, `cancelled`, `invalidated`, `answered` — shows the right text (once in `en`, once in `zh`); the values come from the contract array, so a new schema state fails until it has a line |
 | `ipc_fixture_matches_type_guard` | reading `src-tauri/tests/fixtures/ipc/approval_view.json` → `isApprovalView` is true |
 
-Rust: `src-tauri/tests/approval_view_fixture.rs` → an `ApprovalView` built in Rust serializes to exactly the fixture.
+Rust: `src-tauri/tests/approval_view_fixture.rs` → an `ApprovalView` built in Rust serializes to exactly the fixture; `approval_values_match_fixture`: the IPC code of every `ApprovalError` variant, the serialized value of every `PolicyHint` variant and the accepted string of every `UserDecision` variant (each list built by an exhaustive `match` in the test, so a new variant fails to compile until it is listed) equal, as sets, `resolve_errors`, `policy_hints` and `decisions` in `approval_values.json`; every `decisions` value parses in `approval_resolve`.
+
+TS (CONVENTIONS §0 rule 10 (a)): `ApprovalCard.test.tsx` `approval_values_match_fixture` (`RESOLVE_ERRORS`, `POLICY_HINTS` and `DECISIONS` each equal the matching `approval_values.json` array as a set); `contract.test.ts`'s table gains `POLICY_CLASSES`, `APPROVAL_SOURCES` and `APPROVAL_STATES` with their schema pointers (`mirrors_equal_schema_enums`, P4-4 writes it if it creates the file). Card test data starts from `approval_view.json` and overrides fields with values taken from the contract arrays (e.g. each of `POLICY_CLASSES`), never with a hand-typed enum string.
 
 ## 7. Acceptance commands and expected results
 
 ```bash
 npm run typecheck                                    # passes
-npm test                                             # 11 new tests pass; existing tests still pass
+npm test                                             # 12 new tests pass (13 if P4-4 creates contract.test.ts); existing tests still pass
 npm run build                                        # passes
-cargo test -p agentdock-desktop --test approval_view_fixture   # 1 pass
+cargo test -p agentdock-desktop --test approval_view_fixture   # 2 pass
 ```
 
 `agentdock-desktop` needs the Tauri Linux system libraries; see CONVENTIONS.md §1 "Linux VM prerequisites" (**ask the owner before installing system packages**).

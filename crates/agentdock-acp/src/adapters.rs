@@ -101,6 +101,22 @@ const FORBIDDEN_NAMES: &[&str] = &[
     "GH_ENTERPRISE_HOST",
 ];
 
+pub const MAX_PERMISSION_MODE_CHARS: usize = 128;
+
+/// Mode ids (compared ASCII-case-insensitively) that make an agent stop asking for permission.
+/// AgentDock never puts an agent into one of them itself (ADR-0002 APR-11). Only the ids P3-6
+/// §11 verified are listed; other adapters' bypass ids are not verified, so this list is not
+/// complete (P3-10 §11).
+pub const FORBIDDEN_PERMISSION_MODES: &[&str] = &["bypassPermissions", "agent-full-access"];
+
+/// True when `mode` is one of [`FORBIDDEN_PERMISSION_MODES`] (ASCII case-insensitive). Used by
+/// adapter validation and by the facade's `set_mode` / `set_mode_config_option`.
+pub(crate) fn is_forbidden_permission_mode(mode: &str) -> bool {
+    FORBIDDEN_PERMISSION_MODES
+        .iter()
+        .any(|forbidden| forbidden.eq_ignore_ascii_case(mode))
+}
+
 /// `NODE_OPTIONS`, `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, ... ; loader variables; every `GIT_*`;
 /// every `XDG_*` (`XDG_CONFIG_HOME` lets git, gh and other tools read different settings);
 /// exported shell functions.
@@ -156,6 +172,11 @@ pub struct AdapterConfig {
     /// Non-secret pairs, validated against a denylist.
     #[serde(default)]
     pub extra_env: Vec<(String, String)>,
+    /// P3-10: the session mode id AgentDock asks the agent for after `session/new` (unset: none
+    /// is requested). 1..=128 characters, no control characters, and not one of
+    /// [`FORBIDDEN_PERMISSION_MODES`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +242,9 @@ pub enum AdapterError {
     BadArg,
     #[error("environment variable {0} is not allowed in extra_env")]
     ForbiddenEnv(String),
+    /// `permission_mode` names a mode in which the agent stops asking for permission.
+    #[error("this permission mode is not allowed: AgentDock never starts an agent in a mode that skips permission requests")]
+    ForbiddenMode,
     /// Carries a short reason (an error kind or "invalid JSON"); never a path or file content.
     #[error("could not read adapter file: {0}")]
     Io(String),
@@ -274,6 +298,16 @@ impl AdapterConfig {
                     .any(|(other, _)| other.eq_ignore_ascii_case(name))
             {
                 return Err(AdapterError::BadArg);
+            }
+        }
+        if let Some(mode) = &self.permission_mode {
+            let chars = mode.chars().count();
+            if chars == 0 || chars > MAX_PERMISSION_MODE_CHARS || mode.chars().any(char::is_control)
+            {
+                return Err(AdapterError::BadArg);
+            }
+            if is_forbidden_permission_mode(mode) {
+                return Err(AdapterError::ForbiddenMode);
             }
         }
         Ok(())
@@ -332,6 +366,7 @@ pub fn builtin_mock(program: PathBuf) -> AdapterConfig {
         args: Vec::new(),
         auth_env_names: Vec::new(),
         extra_env: Vec::new(),
+        permission_mode: None,
     }
 }
 
@@ -536,6 +571,7 @@ mod tests {
                 .into_iter()
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
+            permission_mode: None,
         }
     }
 

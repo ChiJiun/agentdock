@@ -30,7 +30,7 @@ pub fn all_fixture_lines() -> Vec<(String, usize, String)> {
     }
     assert!(
         out.len() > 500,
-        "expected the 13 fixtures (+ predelete) to have >500 lines"
+        "expected the 14 fixtures (+ predelete) to have >500 lines"
     );
     out
 }

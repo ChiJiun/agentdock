@@ -197,6 +197,7 @@ const F10: &str = "10-prepare-pause-abandon.jsonl";
 const F11: &str = "11-push-denied-abandon-supersede.jsonl";
 const F12: &str = "12-session-edge-cases.jsonl";
 const F13: &str = "13-crash-archived-sessions.jsonl";
+const F14: &str = "14-harness-additions.jsonl";
 
 // ---------------------------------------------------------------------------------------------
 // Ported validate_fixtures.py mutations. Seqs are the validator's (its first error for the
@@ -2155,6 +2156,71 @@ fn turn_cancelled_limit_while_idle() {
             );
             e["session_id"] = ev[2]["session_id"].clone();
             ev.insert(21, e);
+        },
+    );
+}
+
+/// Inserts a `session.output_limited` event with `limit: redaction_fallback` into F01 at seq 22.
+fn insert_redaction_fallback(ev: &mut Ev, action: &str) {
+    let mut e = new_event(
+        ev,
+        20,
+        "session.output_limited",
+        adapter(),
+        json!({"turn_id": ev[6]["payload"]["turn_id"], "limit": "redaction_fallback",
+            "action": action}),
+        1,
+    );
+    e["session_id"] = ev[2]["session_id"].clone();
+    ev.insert(21, e);
+}
+
+#[test]
+fn redaction_fallback_with_turn_cancelled() {
+    check(
+        F01,
+        22,
+        "redaction_fallback output limits must use action truncated",
+        |ev| insert_redaction_fallback(ev, "turn_cancelled"),
+    );
+}
+
+#[test]
+fn redaction_fallback_with_truncated_is_accepted() {
+    let mut ev = load(F01);
+    insert_redaction_fallback(&mut ev, "truncated");
+    assert_eq!(first_rejection(&mut ev), None);
+}
+
+// P2-8a (fixture 14): seq 10 is the coding agent's `session.config_reported{agent_update}`,
+// seq 20 creates the reviewer, seq 26 is its refused write, seq 29 closes it.
+
+#[test]
+fn config_reported_after_close() {
+    check(
+        F14,
+        30,
+        "session.config_reported needs a live session (session is closed)",
+        |ev| {
+            let mut e = clone_ev(&ev[9], 1, Some(&ev[28]["recorded_at"]));
+            e["session_id"] = ev[19]["session_id"].clone();
+            ev.insert(29, e);
+        },
+    );
+}
+
+#[test]
+fn client_fs_write_allowed_on_reviewer() {
+    check(
+        F14,
+        26,
+        "a fs_write_text_file of a review session must be denied with deny_reason \
+         read_only_session",
+        |ev| {
+            let p = &mut ev[25]["payload"];
+            p["decision"] = json!("allowed");
+            p["bytes"] = json!(1);
+            remove(p, "deny_reason");
         },
     );
 }

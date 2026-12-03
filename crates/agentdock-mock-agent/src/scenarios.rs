@@ -3,7 +3,7 @@
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::wire;
 use crate::{send, sleep_bounded, write_raw, Ctx, Msg};
@@ -38,6 +38,9 @@ pub enum Scenario {
     PermissionTwo,
     PermissionFault,
     Scripted,
+    Modes,
+    ConfigOptions,
+    NoModes,
 }
 
 impl Scenario {
@@ -64,6 +67,9 @@ impl Scenario {
             "permission-two" => Self::PermissionTwo,
             "permission-fault" => Self::PermissionFault,
             "scripted" => Self::Scripted,
+            "modes" => Self::Modes,
+            "config-options" => Self::ConfigOptions,
+            "no-modes" => Self::NoModes,
             _ => return None,
         })
     }
@@ -72,11 +78,21 @@ impl Scenario {
 /// Handles one message from the main loop. Requests (`id` + `method`) are always answered
 /// unless the scenario says otherwise; notifications and stray responses are ignored.
 pub fn dispatch(ctx: &Ctx, msg: &Value) {
+    if is_cancel(msg) && matches!(ctx.scenario, Scenario::Scripted | Scenario::EarlyUpdate) {
+        // No prompt is running (a running prompt reads its own messages).
+        ctx.stray_cancel.set(true);
+        return;
+    }
     let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id"))
     else {
         return;
     };
     let params = msg.get("params");
+    // Recorded in every scenario before anything is answered, so `set-calls` also lists the
+    // set requests a scenario refuses with -32601.
+    if let Some(call) = describe_set_call(method, params) {
+        record_set_call(call);
+    }
     match method {
         "initialize" => match ctx.scenario {
             Scenario::HangInit => {}
@@ -93,9 +109,16 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 // Right after the response: the client may not have stored the session id yet.
                 send(&wire::text_chunk("early update"));
             }
+            Scenario::Modes => send(&wire::result(id, modes_session_result())),
+            Scenario::ConfigOptions => send(&wire::result(id, config_session_result(None))),
+            // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
             _ => send(&wire::result(id, wire::new_session_result())),
         },
         "session/prompt" => run_prompt(ctx, id, &prompt_text(params)),
+        "session/set_mode" if ctx.scenario == Scenario::Modes => set_mode(id, params),
+        "session/set_config_option" if ctx.scenario == Scenario::ConfigOptions => {
+            set_config_option(id, params);
+        }
         _ => send(&wire::error(id, -32601, "Method not found")),
     }
 }
@@ -158,16 +181,190 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         }
         Scenario::PermissionTwo => permission_two(ctx, id),
         Scenario::PermissionFault => permission_fault(ctx),
-        Scenario::Scripted => scripted(ctx, id, text),
+        // `early-update` prompts follow the `scripted` directives (no directive → `echo`).
+        Scenario::Scripted | Scenario::EarlyUpdate => scripted(ctx, id, text),
+        Scenario::Modes => {
+            if !FIRST_PROMPT_SEEN.replace(true) {
+                send(&mode_update("code"));
+            }
+            report_set_calls(id);
+        }
+        Scenario::ConfigOptions => report_set_calls(id),
         // The remaining scenarios fail earlier (initialize/session/new) or never read stdin.
         Scenario::Echo
         | Scenario::HangInit
         | Scenario::WrongVersion
         | Scenario::ExitEarly
-        | Scenario::EarlyUpdate
         | Scenario::SleepForever
-        | Scenario::AuthRequired => echo(id, text),
+        | Scenario::AuthRequired
+        | Scenario::NoModes => echo(id, text),
     }
+}
+
+// ---- modes / config-options (P3-10) ------------------------------------------------------
+
+thread_local! {
+    /// Every `session/set_mode` / `session/set_config_option` request received, in order, as
+    /// `set_mode <modeId>` / `set_config_option <configId>=<value>` (also the refused ones).
+    static SET_CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `modes`: the first prompt has run (it sends the mode change once).
+    static FIRST_PROMPT_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const MODE_IDS: [(&str, &str); 2] = [("ask", "Ask"), ("code", "Code")];
+
+fn modes_session_result() -> Value {
+    let modes: Vec<Value> = MODE_IDS
+        .iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect();
+    json!({"sessionId": wire::SESSION_ID,
+           "modes": {"currentModeId": "ask", "availableModes": modes}})
+}
+
+/// `configOptions` with categories `mode`, `model` (grouped values) and `thought_level`, plus
+/// four options a client must never set because they are not category `mode`: no category,
+/// `model_config`, `speed` and `Mode` (different letter case).
+/// `changed` replaces one option's `currentValue` (the `session/set_config_option` answer).
+fn config_options(changed: Option<(&str, &str)>) -> Value {
+    let current = |config_id: &str, default: &str| -> String {
+        match changed {
+            Some((id, value)) if id == config_id => value.to_owned(),
+            _ => default.to_owned(),
+        }
+    };
+    json!([
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+         "currentValue": current("mode", "ask"),
+         "options": [{"value": "ask", "name": "Ask"}, {"value": "code", "name": "Code"}]},
+        {"id": "model", "name": "Model", "category": "model", "type": "select",
+         "currentValue": current("model", "mock-model-a"),
+         "options": [
+            {"group": "fast", "name": "Fast", "options": [{"value": "mock-model-a", "name": "A"}]},
+            {"group": "smart", "name": "Smart", "options": [{"value": "mock-model-b", "name": "B"}]}]},
+        {"id": "effort", "name": "Thought level", "category": "thought_level", "type": "select",
+         "currentValue": current("effort", "medium"),
+         "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"},
+                     {"value": "high", "name": "High"}]},
+        {"id": "auto", "name": "Auto approve", "type": "select",
+         "currentValue": current("auto", "off"),
+         "options": [{"value": "off", "name": "Off"}, {"value": "on", "name": "On"}]},
+        {"id": "reasoning", "name": "Reasoning", "category": "model_config", "type": "select",
+         "currentValue": current("reasoning", "default"),
+         "options": [{"value": "default", "name": "Default"}, {"value": "verbose", "name": "Verbose"}]},
+        {"id": "speed", "name": "Speed", "category": "speed", "type": "select",
+         "currentValue": current("speed", "normal"),
+         "options": [{"value": "normal", "name": "Normal"}, {"value": "fast", "name": "Fast"}]},
+        {"id": "legacy-mode", "name": "Legacy mode", "category": "Mode", "type": "select",
+         "currentValue": current("legacy-mode", "ask"),
+         "options": [{"value": "ask", "name": "Ask"}, {"value": "code", "name": "Code"}]}
+    ])
+}
+
+fn config_session_result(changed: Option<(&str, &str)>) -> Value {
+    json!({"sessionId": wire::SESSION_ID, "configOptions": config_options(changed)})
+}
+
+fn mode_update(mode_id: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":wire::SESSION_ID,
+        "update":{"sessionUpdate":"current_mode_update","currentModeId":mode_id}}})
+}
+
+fn param_str<'a>(params: Option<&'a Value>, name: &str) -> &'a str {
+    params
+        .and_then(|p| p.get(name))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn record_set_call(call: String) {
+    SET_CALLS.with(|calls| calls.borrow_mut().push(call));
+}
+
+/// `value` of a `session/set_config_option` request as `set-calls` shows it (a string as is,
+/// anything else as JSON).
+fn shown_value(params: Option<&Value>) -> String {
+    match params.and_then(|p| p.get("value")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// The `set-calls` entry of a `session/set_mode` / `session/set_config_option` request;
+/// `None` for every other method.
+fn describe_set_call(method: &str, params: Option<&Value>) -> Option<String> {
+    match method {
+        "session/set_mode" => Some(format!("set_mode {}", param_str(params, "modeId"))),
+        "session/set_config_option" => Some(format!(
+            "set_config_option {}={}",
+            param_str(params, "configId"),
+            shown_value(params)
+        )),
+        _ => None,
+    }
+}
+
+/// Accepts an offered mode id (empty result); anything else is `-32602`. Recorded by
+/// `dispatch`.
+fn set_mode(id: &Value, params: Option<&Value>) {
+    let mode_id = param_str(params, "modeId");
+    if MODE_IDS.iter().any(|(offered, _)| *offered == mode_id) {
+        send(&wire::result(id, json!({})));
+    } else {
+        send(&wire::error(id, -32602, "Invalid params"));
+    }
+}
+
+/// Accepts a value the option offers and answers the full `configOptions` with it applied
+/// (not remembered for later answers); anything else is `-32602`. Recorded by `dispatch`.
+fn set_config_option(id: &Value, params: Option<&Value>) {
+    let config_id = param_str(params, "configId");
+    let value = params.and_then(|p| p.get("value"));
+    let shown = shown_value(params);
+    let offered = config_options(None).as_array().is_some_and(|options| {
+        options
+            .iter()
+            .find(|o| o["id"] == config_id)
+            .is_some_and(|o| config_values(o).contains(&shown))
+    });
+    if offered && matches!(value, Some(Value::String(_))) {
+        send(&wire::result(
+            id,
+            json!({"configOptions": config_options(Some((config_id, &shown)))}),
+        ));
+    } else {
+        send(&wire::error(id, -32602, "Invalid params"));
+    }
+}
+
+/// The select values of one option, flattened from groups.
+fn config_values(option: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in option["options"].as_array().into_iter().flatten() {
+        match entry["options"].as_array() {
+            Some(group) => out.extend(
+                group
+                    .iter()
+                    .filter_map(|o| o["value"].as_str().map(str::to_owned)),
+            ),
+            None => out.extend(entry["value"].as_str().map(str::to_owned)),
+        }
+    }
+    out
+}
+
+/// Final message of a `modes` / `config-options` turn: `set-calls: <calls joined by "; ">`
+/// or `set-calls: none`, then `end_turn`.
+fn report_set_calls(id: &Value) {
+    let calls = SET_CALLS.with(|calls| calls.borrow().join("; "));
+    let calls = if calls.is_empty() {
+        "none".to_owned()
+    } else {
+        calls
+    };
+    send(&wire::text_chunk(&format!("set-calls: {calls}")));
+    end_turn(id);
 }
 
 fn end_turn(id: &Value) {
@@ -429,6 +626,9 @@ enum OnCancel {
     Oversize,
     Ignore,
     End,
+    /// `TICKS` only: on `session/cancel`, request a permission, wait for its answer, then
+    /// answer the prompt `cancelled` (an edit flow treats it like `end`).
+    Ask,
 }
 
 impl OnCancel {
@@ -438,12 +638,60 @@ impl OnCancel {
             "oversize" => Some(Self::Oversize),
             "ignore" => Some(Self::Ignore),
             "end" => Some(Self::End),
+            "ask" => Some(Self::Ask),
             _ => None,
         }
     }
 }
 
+/// Every `AFTER: <ms> <text>` line, in order (a line without a valid `<ms>` is skipped).
+fn after_lines(text: &str) -> Vec<(u64, String)> {
+    text.lines()
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("AFTER:"))
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            let (ms, said) = rest.split_once(' ').unwrap_or((rest, ""));
+            ms.parse().ok().map(|ms| (ms, said.to_owned()))
+        })
+        .collect()
+}
+
+/// `TICKS: <n> <ms>`: `n` chunks `tick <i> `, `<ms>` apart, then `end_turn`. `session/cancel`
+/// meanwhile → `cancelled` (with `ON-CANCEL: ask`: a permission request first).
+fn ticks(ctx: &Ctx, id: &Value, value: &str, on_cancel: Option<OnCancel>) {
+    let mut parts = value.split_whitespace().map(str::parse::<u64>);
+    let (Some(Ok(n)), Some(Ok(ms))) = (parts.next(), parts.next()) else {
+        end_turn(id);
+        return;
+    };
+    for i in 0..n {
+        send(&wire::text_chunk(&format!("tick {i} ")));
+        if wait_or_cancel(ctx, Duration::from_millis(ms)) {
+            if matches!(on_cancel, Some(OnCancel::Ask)) {
+                send(&wire::tool_call("call_1", "Run tests", "cargo test"));
+                send(&wire::request_permission(PERM_1, "call_1", "Run tests"));
+                let _ = wait_answers(ctx, &[PERM_1]);
+            }
+            cancelled(id);
+            return;
+        }
+    }
+    end_turn(id);
+}
+
 fn scripted(ctx: &Ctx, id: &Value, text: &str) {
+    if ctx.stray_cancel.replace(false) {
+        send(&wire::text_chunk("STRAY-CANCEL"));
+    }
+    scripted_turn(ctx, id, text);
+    // After the turn's answer: text between turns.
+    for (ms, said) in after_lines(text) {
+        std::thread::sleep(Duration::from_millis(ms).min(crate::MAX_SLEEP));
+        send(&wire::text_chunk(&said));
+    }
+}
+
+fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
     let prompt_nonce = directive(text, "Verdict nonce");
     let on_cancel = directive(text, "ON-CANCEL").and_then(OnCancel::parse);
     if let (Some(path), Some(_)) = (directive(text, "REVIEWER-EDIT-PATH"), prompt_nonce) {
@@ -457,6 +705,8 @@ fn scripted(ctx: &Ctx, id: &Value, text: &str) {
         end_turn(id);
     } else if let Some(path) = directive(text, "EDIT-PATH") {
         scripted_edit(ctx, id, path, on_cancel);
+    } else if let Some(value) = directive(text, "TICKS") {
+        ticks(ctx, id, value, on_cancel);
     } else if let Some(say) = directive(text, "SAY") {
         send(&wire::text_chunk(say));
         end_turn(id);
@@ -487,7 +737,7 @@ fn scripted_edit(ctx: &Ctx, id: &Value, path: &str, on_cancel: Option<OnCancel>)
                 sleep_bounded();
                 exit(0);
             }
-            OnCancel::End => cancelled(id),
+            OnCancel::End | OnCancel::Ask => cancelled(id),
         }
         return;
     }
@@ -536,6 +786,52 @@ mod tests {
         assert_eq!(Answer::from_response(&error), Answer::Cancelled);
     }
 
+    fn ctx(scenario: Scenario) -> Ctx {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        Ctx {
+            scenario,
+            arg: None,
+            nonce: None,
+            stray_cancel: std::cell::Cell::new(false),
+            rx,
+        }
+    }
+
+    fn recorded() -> Vec<String> {
+        SET_CALLS.with(|calls| calls.borrow().clone())
+    }
+
+    /// Both set methods are recorded in every scenario, also the one that answers them
+    /// `-32601`: P3-10b proves "no `session/set_mode` was sent" with `set-calls`.
+    /// (`dispatch` writes its answers to the real stdout; only the record is checked here.)
+    #[test]
+    fn set_calls_record_both_methods_in_every_scenario() {
+        SET_CALLS.with(|calls| calls.borrow_mut().clear());
+        let set_mode = json!({"jsonrpc": "2.0", "id": 1, "method": "session/set_mode",
+            "params": {"sessionId": SESSION_ID, "modeId": "code"}});
+        let set_option = |config_id: &str, value: &str| {
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+                "params": {"sessionId": SESSION_ID, "configId": config_id, "value": value}})
+        };
+        // Not handled by these scenarios (answered -32601), still recorded.
+        dispatch(&ctx(Scenario::ConfigOptions), &set_mode);
+        dispatch(&ctx(Scenario::Modes), &set_option("model", "mock-model-b"));
+        dispatch(&ctx(Scenario::NoModes), &set_mode);
+        // Handled ones, accepted and refused.
+        dispatch(&ctx(Scenario::Modes), &set_mode);
+        dispatch(&ctx(Scenario::ConfigOptions), &set_option("mode", "yolo"));
+        assert_eq!(
+            recorded(),
+            [
+                "set_mode code",
+                "set_config_option model=mock-model-b",
+                "set_mode code",
+                "set_mode code",
+                "set_config_option mode=yolo",
+            ]
+        );
+    }
+
     #[test]
     fn every_listed_scenario_parses() {
         for name in [
@@ -560,6 +856,9 @@ mod tests {
             "permission-two",
             "permission-fault",
             "scripted",
+            "modes",
+            "config-options",
+            "no-modes",
         ] {
             assert!(Scenario::parse(name).is_some(), "{name}");
         }
