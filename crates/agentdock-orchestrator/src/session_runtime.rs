@@ -55,9 +55,7 @@ use agentdock_core::payload::{
     SessionOutputLimitedPayload, SessionPlanUpdatedPayload, SessionPromptSubmittedPayload,
     SessionStateChangedPayload, SessionToolCallPayload, UsageReportedPayload,
 };
-use agentdock_core::redact::{
-    bound_text, RedactionRule, Redactor, MAX_TEXT_CHARS, REDACTION_POLICY_VERSION,
-};
+use agentdock_core::redact::{RedactionRule, Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
     Actor, ActorKind, AdapterId, EventBody, EventEnvelope, LaunchMethod, ProjectId, Redaction,
     SessionId, SessionOutcome, SessionRole, SessionState, SessionTrigger, TaskId, Timestamp,
@@ -69,19 +67,13 @@ use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
 use crate::acp_map::{self, Mapped};
+use crate::bound::{self, bound_within};
 use crate::error::OrchestratorError;
 
 /// Flush timer of the event loop (`governor.tick`).
 const TICK: Duration = Duration::from_millis(50);
 /// Consecutive `session/update`s handled in one blocking call.
 const UPDATE_BATCH: usize = 256;
-/// Bounds (characters) of stored agent strings; schema limits are 256 (`tool_call_id`), 4096
-/// (`locations[]`) and 512 (`external_session_id`); the truncation marker adds at most ~30.
-const MAX_ID_CHARS: usize = 200;
-const MAX_LOCATION_CHARS: usize = 4000;
-const MAX_EXTERNAL_ID_CHARS: usize = 480;
-const MAX_ERROR_CHARS: usize = 2000;
-const MAX_SHORT_CHARS: usize = 64;
 
 pub type BoxFut<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -277,15 +269,11 @@ impl Ctx {
             .ok_or_else(|| agentdock_store::Error::Rejected("session not found".to_owned()))
     }
 
-    /// Redacts and bounds one agent string; the rules that fired go to `rules`.
+    /// Redacts and bounds one agent string to `max_chars` (the schema `maxLength` of its field,
+    /// see [`crate::bound`]; the truncation marker counts); the rules that fired go to `rules`,
+    /// which the caller must put into the `redaction.applied_rules` of the event it writes.
     fn clean(&self, text: &str, max_chars: usize, rules: &mut Rules) -> String {
-        let red = self.redactor.redact_text(text);
-        rules.extend(red.applied);
-        let (bounded, cut) = bound_text(&red.value, max_chars);
-        if cut {
-            rules.insert(RedactionRule::Truncated);
-        }
-        bounded
+        clean_with(&self.redactor, text, max_chars, rules)
     }
 
     /// One transaction with `items` in order; nothing for an empty list.
@@ -300,6 +288,17 @@ impl Ctx {
             Ok(())
         })
     }
+}
+
+/// [`Ctx::clean`] without a `Ctx`.
+fn clean_with(redactor: &Redactor, text: &str, max_chars: usize, rules: &mut Rules) -> String {
+    let red = redactor.redact_text(text);
+    rules.extend(red.applied);
+    let (bounded, cut) = bound_within(&red.value, max_chars);
+    if cut {
+        rules.insert(RedactionRule::Truncated);
+    }
+    bounded
 }
 
 fn change(
@@ -403,26 +402,39 @@ fn output_items(
         .collect()
 }
 
-/// A non-text update → its event. Raw tool I/O is redacted and stored only as an artifact.
+/// A non-text update → its event. Raw tool I/O is redacted and stored only as an artifact. If
+/// the artifact cannot be written, the tool call is still recorded (without `raw_io`, so the
+/// state of the tool call is never lost) and the artifact error is returned next to it.
 fn other_item(
     ctx: &Ctx,
     turn: Option<&TurnId>,
     mapped: Mapped,
-) -> StoreResult<Option<(ActorKind, EventBody, Rules)>> {
+) -> (Option<(ActorKind, EventBody, Rules)>, Option<String>) {
     let mut rules = Rules::new();
+    let mut error = None;
     let body = match mapped {
         Mapped::ToolCall(t) => {
-            let raw_io = raw_io_artifact(ctx, t.raw_input, t.raw_output, &mut rules)?;
+            let mut io_rules = Rules::new();
+            let raw_io = match raw_io_artifact(ctx, t.raw_input, t.raw_output, &mut io_rules) {
+                Ok(r) => {
+                    rules.extend(io_rules);
+                    r
+                }
+                Err(e) => {
+                    error = Some(format!("raw I/O artifact: {e}"));
+                    None
+                }
+            };
             EventBody::SessionToolCall(SessionToolCallPayload {
                 turn_id: turn.cloned(),
-                tool_call_id: ctx.clean(&t.tool_call_id, MAX_ID_CHARS, &mut rules),
-                title: t.title.map(|s| ctx.clean(&s, MAX_TEXT_CHARS, &mut rules)),
+                tool_call_id: ctx.clean(&t.tool_call_id, bound::TOOL_CALL_ID, &mut rules),
+                title: t.title.map(|s| ctx.clean(&s, bound::TEXT, &mut rules)),
                 kind: t.kind,
                 status: t.status,
                 locations: t.locations.map(|paths| {
                     paths
                         .iter()
-                        .map(|p| ctx.clean(p, MAX_LOCATION_CHARS, &mut rules))
+                        .map(|p| ctx.clean(p, bound::LOCATION, &mut rules))
                         .collect()
                 }),
                 approval_id: None,
@@ -433,7 +445,7 @@ fn other_item(
             entries: entries
                 .into_iter()
                 .map(|e| PlanEntry {
-                    content: ctx.clean(&e.content, MAX_TEXT_CHARS, &mut rules),
+                    content: ctx.clean(&e.content, bound::TEXT, &mut rules),
                     priority: e.priority,
                     status: e.status,
                 })
@@ -458,15 +470,15 @@ fn other_item(
                 }),
                 cost: u.cost.map(|(amount, currency)| Cost {
                     amount,
-                    unit: ctx.clean(&currency, MAX_SHORT_CHARS, &mut rules),
+                    unit: ctx.clean(&currency, bound::COST_UNIT, &mut rules),
                     basis: CostBasis::Reported,
                 }),
                 estimator: None,
             },
         }),
-        Mapped::Text { .. } | Mapped::Ignored => return Ok(None),
+        Mapped::Text { .. } | Mapped::Ignored => return (None, None),
     };
-    Ok(Some((ActorKind::Adapter, body, rules)))
+    (Some((ActorKind::Adapter, body, rules)), error)
 }
 
 /// `{"rawInput": .., "rawOutput": ..}` (only the present keys, `_meta` already gone), redacted,
@@ -535,13 +547,16 @@ impl Shared {
         self.handler.on_turn_cancel(self.ctx.session.clone()).await;
         match self.conn.cancel(&self.acp_session).await {
             Ok(()) | Err(AcpError::Closed) => Ok(()),
-            Err(e) => Err(OrchestratorError::Agent(self.redacted(&e.to_string()))),
+            Err(e) => Err(OrchestratorError::Agent(
+                self.redacted(&e.to_string(), &mut Rules::new()),
+            )),
         }
     }
 
-    fn redacted(&self, text: &str) -> String {
-        let mut rules = Rules::new();
-        self.ctx.clean(text, MAX_ERROR_CHARS, &mut rules)
+    /// Redacted and bounded error text; the rules that fired go to `rules` (put them into the
+    /// event that stores the text; for text that is only returned, they can be dropped).
+    fn redacted(&self, text: &str, rules: &mut Rules) -> String {
+        self.ctx.clean(text, bound::ERROR_MESSAGE, rules)
     }
 }
 
@@ -744,12 +759,10 @@ impl EventLoop {
                             // Text first, so the order of the agent's updates is kept.
                             let outs = g.before_other_event(now, &ctx.redactor);
                             pending.extend(output_items(turn.as_ref(), outs, g.dropped_bytes()));
-                            match other_item(ctx, turn.as_ref(), other) {
-                                Ok(Some(item)) => pending.push(item),
-                                Ok(None) => {}
-                                Err(e) => {
-                                    first_error.get_or_insert(e.to_string());
-                                }
+                            let (item, error) = other_item(ctx, turn.as_ref(), other);
+                            pending.extend(item);
+                            if let Some(e) = error {
+                                first_error.get_or_insert(e);
                             }
                         }
                     }
@@ -809,11 +822,16 @@ impl EventLoop {
                 // Never awaited here: the user may take minutes to decide.
                 tokio::spawn(async move { handler.on_permission(ctx).await });
             }
-            // Outside a turn nothing can be approved; nothing was recorded either.
+            // Outside a turn nothing can be approved; nothing is recorded (§5A row C5).
             None => {
-                let _ = shared
+                let answered = shared
                     .conn
                     .respond_permission(ticket, PermissionDecision::Cancelled);
+                tracing::warn!(
+                    session_id = %shared.ctx.session.as_str(),
+                    answered = answered.is_ok(),
+                    "permission request outside a turn answered cancelled, nothing recorded (P4-3 §5A row C5)"
+                );
             }
         }
     }
@@ -913,23 +931,18 @@ impl EventLoop {
                 // The agent answered `session/prompt` with an error: the turn has no stop reason
                 // and the session cannot go on. Treated as a protocol error (§5A row A3 /
                 // `acp-capabilities.md` line 97), then the process is stopped.
-                let message = self.shared.redacted(&e.to_string());
+                // `on_closed` stops the process after writing.
+                let mut rules = Rules::new();
+                let message = self.shared.redacted(&e.to_string(), &mut rules);
                 let reason = CloseReason::ProtocolError(
                     "agent answered session/prompt with an error".into(),
                 );
-                self.on_closed(
-                    reason,
-                    Some(Failure {
-                        code: "prompt_failed".into(),
-                        message: Some(message.clone()),
-                    }),
-                )
-                .await;
+                let failure = Failure {
+                    code: "prompt_failed".into(),
+                    message: Some(message.clone()),
+                };
+                self.on_closed(reason, Some((failure, rules))).await;
                 let _ = reply.send(Err(OrchestratorError::Agent(message)));
-                let conn = Arc::clone(&self.shared.conn);
-                tokio::spawn(async move {
-                    conn.shutdown().await;
-                });
                 false
             }
         }
@@ -954,44 +967,55 @@ impl EventLoop {
                 "turn ended without a turn".into(),
             ));
         };
+        let t = turn.clone();
         let result = self
             .with_governor(move |g, ctx| {
                 let outs = g.end_turn(&ctx.redactor);
-                let flushed = ctx.write_all(output_items(Some(&turn), outs, g.dropped_bytes()));
-                let wrote = ctx.store.transact(|tx| {
-                    let from = match ctx.info(tx)?.state {
-                        s @ (SessionState::Active | SessionState::AwaitingPermission) => s,
-                        other => return Ok(Err(other)),
-                    };
-                    let mut p = change(from, SessionState::Idle, SessionTrigger::TurnEnded);
-                    p.turn_id = Some(turn.clone());
-                    p.stop_reason = Some(acp_map::stop_reason(stop));
-                    ctx.append(tx, ActorKind::Adapter, state_body(p), &no_rules())?;
-                    Ok(Ok(()))
-                });
+                let flushed = ctx.write_all(output_items(Some(&t), outs, g.dropped_bytes()));
+                let wrote = write_turn_end(ctx, &t, stop);
                 (flushed.err().map(|e| e.to_string()), wrote)
             })
             .await;
         self.dirty = false;
         self.cancel_sent = false;
-        let write_error = self.write_error.take();
-        match result {
-            None => Err(OrchestratorError::Internal("turn end failed".into())),
-            Some((flush_error, wrote)) => match wrote {
-                Ok(Ok(())) => match write_error.or(flush_error) {
-                    Some(e) => Err(OrchestratorError::WriteFailed(e)),
-                    None => Ok(stop),
-                },
-                // The session left the turn meanwhile (closed by a concurrent writer).
-                Ok(Err(_state)) => Err(OrchestratorError::Closed),
-                Err(e) => Err(OrchestratorError::WriteFailed(e.to_string())),
+        let mut write_error = self.write_error.take();
+        let wrote = match result {
+            Some((flush_error, Ok(wrote))) => {
+                if let Some(e) = flush_error {
+                    write_error.get_or_insert(e);
+                }
+                Ok(wrote)
+            }
+            // The governor task failed (its buffered text is lost) or the S09 / S15 write
+            // failed: write the turn end again without the governor, re-reading the state
+            // (rule 7), so the session never stays `active` with no turn running.
+            other => {
+                let first = match other {
+                    Some((_, Err(e))) => e.to_string(),
+                    _ => "governor task failed".to_owned(),
+                };
+                write_error.get_or_insert(first);
+                let ctx = self.shared.ctx.clone();
+                blocking(move || write_turn_end(&ctx, &turn, stop).map_err(OrchestratorError::from))
+                    .await
+            }
+        };
+        match wrote {
+            Ok(Ok(())) => match write_error {
+                Some(e) => Err(OrchestratorError::WriteFailed(e)),
+                None => Ok(stop),
             },
+            // The session left the turn meanwhile (closed by a concurrent writer).
+            Ok(Err(_state)) => Err(OrchestratorError::Closed),
+            Err(e) => Err(OrchestratorError::WriteFailed(e.to_string())),
         }
     }
 
     /// `Closed{reason}` with `closing` unset: §5A rows A1, A3 here, A2/A4/C3/C4 through the
     /// handler; then `unexpected_close`. `error` overrides the stored failure (prompt error).
-    async fn on_closed(&mut self, reason: CloseReason, error: Option<Failure>) {
+    /// After a protocol error (`ProtocolError`, `LineTooLong`, prompt error) the process is
+    /// stopped: the agent may still be running behind a connection nobody reads any more.
+    async fn on_closed(&mut self, reason: CloseReason, error: Option<(Failure, Rules)>) {
         if self.close_handled || self.shared.closing.load(Ordering::SeqCst) {
             self.close_handled = true;
             self.answer_prompt_closed();
@@ -1000,39 +1024,55 @@ impl EventLoop {
         self.close_handled = true;
         let turn = self.turn.take();
         let closing = Arc::clone(&self.shared.closing);
-        let failure = error.unwrap_or_else(|| close_failure(&reason, &self.shared));
-        let r = reason.clone();
+        let (failure, rules) = error.unwrap_or_else(|| close_failure(&reason, &self.shared));
+        let (f, rs, r) = (failure.clone(), rules.clone(), reason.clone());
         let action = self
             .with_governor(move |g, ctx| {
                 let outs = g.end_turn(&ctx.redactor);
                 let _ = ctx.write_all(output_items(turn.as_ref(), outs, g.dropped_bytes()));
-                close_write(ctx, &closing, &r, &failure, true)
+                close_write(ctx, &closing, &r, &f, &rs, true)
             })
             .await;
+        // The governor task or the store write failed: re-read the state and try once more.
+        let action = match action {
+            Some(Ok(a)) => Some(a),
+            _ => close_write_blocking(&self.shared, &reason, &failure, &rules, true)
+                .await
+                .ok(),
+        };
         let reported = match action {
-            Some(Ok(Some(CloseAction::Write(_)))) => true,
-            Some(Ok(Some(CloseAction::CallHandler))) => {
+            Some(Some(CloseAction::Write(_))) => true,
+            Some(Some(CloseAction::CallHandler)) => {
                 let shared = Arc::clone(&self.shared);
                 shared
                     .handler
                     .on_session_closed(shared.ctx.session.clone(), reason.clone())
                     .await;
                 // The user's S14 may have committed first (rule 7): re-read, write S12 / S13.
-                let closing = Arc::clone(&shared.closing);
-                let failure = close_failure(&reason, &shared);
-                let r = reason.clone();
-                let ctx = shared.ctx.clone();
-                let _ = blocking(move || {
-                    close_write(&ctx, &closing, &r, &failure, false)
-                        .map_err(OrchestratorError::from)
-                })
-                .await;
+                if close_write_blocking(&shared, &reason, &failure, &rules, false)
+                    .await
+                    .is_err()
+                {
+                    let _ = close_write_blocking(&shared, &reason, &failure, &rules, false).await;
+                }
                 true
             }
-            _ => false,
+            // `closing` was set meanwhile, or the state needs no close write.
+            Some(Some(CloseAction::Nothing) | None) => false,
+            // Still failing: the stored state may be stale, the owner must hear of the close.
+            None => true,
         };
         if reported && !self.shared.closing.load(Ordering::SeqCst) {
-            self.shared.unexpected.send_replace(Some(reason));
+            self.shared.unexpected.send_replace(Some(reason.clone()));
+        }
+        if matches!(
+            reason,
+            CloseReason::ProtocolError(_) | CloseReason::LineTooLong
+        ) {
+            let conn = Arc::clone(&self.shared.conn);
+            tokio::spawn(async move {
+                conn.shutdown().await;
+            });
         }
         self.answer_prompt_closed();
     }
@@ -1046,16 +1086,17 @@ impl EventLoop {
 }
 
 /// The stored failure of a close (no agent data: the facade's `ProtocolError` text holds the SDK
-/// code and message only; it is redacted anyway).
-fn close_failure(reason: &CloseReason, shared: &Shared) -> Failure {
-    match reason {
+/// code and message only; it is redacted anyway) and the redaction rules of its message.
+fn close_failure(reason: &CloseReason, shared: &Shared) -> (Failure, Rules) {
+    let mut rules = Rules::new();
+    let failure = match reason {
         CloseReason::LineTooLong => Failure {
             code: "line_too_long".into(),
             message: None,
         },
         CloseReason::ProtocolError(text) => Failure {
             code: "protocol_error".into(),
-            message: Some(shared.redacted(text)),
+            message: Some(shared.redacted(text, &mut rules)),
         },
         CloseReason::ProcessExited { code } => Failure {
             code: "process_exited".into(),
@@ -1065,16 +1106,19 @@ fn close_failure(reason: &CloseReason, shared: &Shared) -> Failure {
             code: "shut_down".into(),
             message: None,
         },
-    }
+    };
+    (failure, rules)
 }
 
 /// One transaction: reads the state, writes the A1 / A3 transition if the table says so.
 /// `first`: the first look (may answer `CallHandler`); otherwise only a `Write` is applied.
+/// `rules` are the redaction rules of `failure.message`, stored with it (S13 / S22 / S24 only).
 fn close_write(
     ctx: &Ctx,
     closing: &AtomicBool,
     reason: &CloseReason,
     failure: &Failure,
+    rules: &Rules,
     first: bool,
 ) -> StoreResult<Option<CloseAction>> {
     ctx.store.transact(|tx| {
@@ -1086,16 +1130,55 @@ fn close_write(
             CloseAction::Write(id) => {
                 let (from, to, trigger) = id.edge();
                 let mut p = change(from, to, trigger);
+                let mut applied = Rules::new();
                 if to == SessionState::Failed {
                     p.outcome = Some(SessionOutcome::Failed);
                     p.error = Some(failure.clone());
+                    applied.clone_from(rules);
                 }
-                ctx.append(tx, ActorKind::Adapter, state_body(p), &no_rules())?;
+                ctx.append(tx, ActorKind::Adapter, state_body(p), &applied)?;
                 Ok(Some(action))
             }
             CloseAction::CallHandler if first => Ok(Some(action)),
             _ => Ok(None),
         }
+    })
+}
+
+/// [`close_write`] on a blocking thread, without the governor.
+async fn close_write_blocking(
+    shared: &Shared,
+    reason: &CloseReason,
+    failure: &Failure,
+    rules: &Rules,
+    first: bool,
+) -> Result<Option<CloseAction>, OrchestratorError> {
+    let ctx = shared.ctx.clone();
+    let closing = Arc::clone(&shared.closing);
+    let (r, f, rs) = (reason.clone(), failure.clone(), rules.clone());
+    blocking(move || {
+        close_write(&ctx, &closing, &r, &f, &rs, first).map_err(OrchestratorError::from)
+    })
+    .await
+}
+
+/// S09 / S15 `→ idle (turn_ended)`, the state read inside the transaction (rule 7).
+/// `Ok(Err(state))`: the session left the turn meanwhile; nothing written.
+fn write_turn_end(
+    ctx: &Ctx,
+    turn: &TurnId,
+    stop: StopReason,
+) -> StoreResult<Result<(), SessionState>> {
+    ctx.store.transact(|tx| {
+        let from = match ctx.info(tx)?.state {
+            s @ (SessionState::Active | SessionState::AwaitingPermission) => s,
+            other => return Ok(Err(other)),
+        };
+        let mut p = change(from, SessionState::Idle, SessionTrigger::TurnEnded);
+        p.turn_id = Some(turn.clone());
+        p.stop_reason = Some(acp_map::stop_reason(stop));
+        ctx.append(tx, ActorKind::Adapter, state_body(p), &no_rules())?;
+        Ok(Ok(()))
     })
 }
 
@@ -1189,12 +1272,17 @@ fn launch_code(e: &AcpError) -> &'static str {
 }
 
 /// S03 `starting → failed (launch_failed)`, actor orchestrator (§5A rows A5, H7). Written only
-/// if the session is still `starting` (read in the same transaction).
+/// if the session is still `starting` (read in the same transaction). `error` carries the
+/// redaction rules of its message.
 fn write_launch_failed(
     ctx: &Ctx,
     outcome: SessionOutcome,
-    error: Option<Failure>,
+    error: Option<(Failure, Rules)>,
 ) -> StoreResult<()> {
+    let (error, rules) = match error {
+        Some((f, r)) => (Some(f), r),
+        None => (None, Rules::new()),
+    };
     ctx.store.transact(|tx| {
         if ctx.info(tx)?.state != SessionState::Starting {
             return Ok(());
@@ -1206,8 +1294,53 @@ fn write_launch_failed(
         );
         p.outcome = Some(outcome);
         p.error = error;
-        ctx.append(tx, ActorKind::Orchestrator, state_body(p), &no_rules())
+        ctx.append(tx, ActorKind::Orchestrator, state_body(p), &rules)
     })
+}
+
+/// The `CapabilitySnapshot` of `info` with every agent string redacted and bounded to its schema
+/// limit, and the redaction rules that fired (stored with `session.capabilities_detected`).
+fn clean_snapshot(
+    redactor: &Redactor,
+    info: &agentdock_acp::InitializeInfo,
+) -> (agentdock_core::payload::common::CapabilitySnapshot, Rules) {
+    let rules = std::cell::RefCell::new(Rules::new());
+    let snapshot = acp_map::snapshot(info, Timestamp::now(), |s, max| {
+        clean_with(redactor, s, max, &mut rules.borrow_mut())
+    });
+    (snapshot, rules.into_inner())
+}
+
+/// Refuses an artifact directory inside the agent's working directory: the agent could read the
+/// raw tool I/O there and it could be committed (`events.md` line 113, P3-5 "never inside a user
+/// repo"). Only the working directory is known here, not the repository root.
+/// Both paths are canonicalized when they exist (the artifact root may not exist yet: then its
+/// nearest existing ancestor is used).
+fn check_artifact_root(root: &std::path::Path, cwd: &std::path::Path) -> Result<(), String> {
+    fn canonical(p: &std::path::Path) -> PathBuf {
+        let mut missing = Vec::new();
+        let mut cur = p;
+        loop {
+            if let Ok(c) = std::fs::canonicalize(cur) {
+                return missing
+                    .iter()
+                    .rev()
+                    .fold(c, |acc: PathBuf, part| acc.join(part));
+            }
+            match (cur.parent(), cur.file_name()) {
+                (Some(parent), Some(name)) => {
+                    missing.push(name.to_owned());
+                    cur = parent;
+                }
+                _ => return p.to_path_buf(),
+            }
+        }
+    }
+    let (root, cwd) = (canonical(root), canonical(cwd));
+    if root.starts_with(&cwd) {
+        return Err("the artifact directory is inside the agent working directory".to_owned());
+    }
+    Ok(())
 }
 
 impl SessionRuntime {
@@ -1225,6 +1358,13 @@ impl SessionRuntime {
     ) -> Result<Self, OrchestratorError> {
         if *abort.borrow() {
             return Err(OrchestratorError::Aborted);
+        }
+        {
+            let (root, cwd) = (artifacts.root().to_path_buf(), cfg.cwd.clone());
+            blocking(move || {
+                check_artifact_root(&root, &cwd).map_err(OrchestratorError::InvalidConfig)
+            })
+            .await?;
         }
         let task_id = cfg.task_id.clone();
         let project = {
@@ -1267,7 +1407,7 @@ impl SessionRuntime {
             .await?;
         }
 
-        let fail = |outcome: SessionOutcome, error: Option<Failure>| {
+        let fail = |outcome: SessionOutcome, error: Option<(Failure, Rules)>| {
             let ctx = ctx.clone();
             async move {
                 blocking(move || {
@@ -1276,12 +1416,14 @@ impl SessionRuntime {
                 .await
             }
         };
+        // The failure and the redaction rules of its message (stored with S03).
         let failure = |code: &str, message: &str| {
             let mut rules = Rules::new();
-            Failure {
+            let f = Failure {
                 code: code.to_owned(),
-                message: Some(ctx.clean(message, MAX_ERROR_CHARS, &mut rules)),
-            }
+                message: Some(ctx.clean(message, bound::ERROR_MESSAGE, &mut rules)),
+            };
+            (f, rules)
         };
 
         // Spawn + initialize. Dropping the `start` future on abort ends the process tree
@@ -1298,7 +1440,7 @@ impl SessionRuntime {
             }
             Some(Err(e)) => {
                 let f = failure(launch_code(&e), &e.to_string());
-                let message = f.message.clone().unwrap_or_default();
+                let message = f.0.message.clone().unwrap_or_default();
                 fail(SessionOutcome::Failed, Some(f)).await?;
                 return Err(OrchestratorError::LaunchFailed(message));
             }
@@ -1307,7 +1449,7 @@ impl SessionRuntime {
         let conn = Arc::new(conn);
 
         // Stops the process, then S03.
-        let give_up = |outcome: SessionOutcome, error: Option<Failure>| {
+        let give_up = |outcome: SessionOutcome, error: Option<(Failure, Rules)>| {
             let conn = Arc::clone(&conn);
             async move {
                 conn.shutdown().await;
@@ -1316,13 +1458,7 @@ impl SessionRuntime {
         };
 
         // session.capabilities_detected (adapter).
-        let snapshot = {
-            let ctx = ctx.clone();
-            acp_map::snapshot(&info, Timestamp::now(), move |s| {
-                let mut rules = Rules::new();
-                ctx.clean(s, MAX_SHORT_CHARS * 4, &mut rules)
-            })
-        };
+        let (snapshot, snapshot_rules) = clean_snapshot(&ctx.redactor, &info);
         let written = {
             let ctx = ctx.clone();
             let body = EventBody::SessionCapabilitiesDetected(SessionCapabilitiesDetectedPayload {
@@ -1330,7 +1466,7 @@ impl SessionRuntime {
             });
             blocking(move || {
                 ctx.store
-                    .transact(|tx| ctx.append(tx, ActorKind::Adapter, body, &no_rules()))
+                    .transact(|tx| ctx.append(tx, ActorKind::Adapter, body, &snapshot_rules))
                     .map_err(OrchestratorError::from)
             })
             .await
@@ -1354,7 +1490,7 @@ impl SessionRuntime {
             }
             Some(Err(e)) => {
                 let f = failure(launch_code(&e), &e.to_string());
-                let message = f.message.clone().unwrap_or_default();
+                let message = f.0.message.clone().unwrap_or_default();
                 give_up(SessionOutcome::Failed, Some(f)).await?;
                 return Err(OrchestratorError::LaunchFailed(message));
             }
@@ -1369,8 +1505,10 @@ impl SessionRuntime {
         let ready = {
             let ctx = ctx.clone();
             let mut rules = Rules::new();
-            let external = (acp_session.0.chars().count() <= MAX_EXTERNAL_ID_CHARS)
-                .then(|| ctx.clean(&acp_session.0, MAX_EXTERNAL_ID_CHARS, &mut rules));
+            // An id over the schema limit is not stored at all: a cut id would name another
+            // session.
+            let external = (acp_session.0.chars().count() <= bound::EXTERNAL_SESSION_ID)
+                .then(|| ctx.clean(&acp_session.0, bound::EXTERNAL_SESSION_ID, &mut rules));
             blocking(move || {
                 ctx.store
                     .transact(|tx| {
@@ -1720,5 +1858,126 @@ mod tests {
             Id::S24.edge(),
             (S::Suspended, S::Failed, SessionTrigger::ProtocolError)
         );
+    }
+
+    /// A store, an artifact directory and a `Ctx` in a fresh temporary directory.
+    fn temp_ctx(tag: &str, secrets: &[&str]) -> (Ctx, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agentdock-orch-unit-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(agentdock_store::OpenOptions {
+            path: dir.join("store.db"),
+            authority: agentdock_core::AuthorityId::local(),
+        })
+        .unwrap();
+        let artifacts = ArtifactStore::open(&dir.join("artifacts")).unwrap();
+        let secrets: Vec<String> = secrets.iter().map(|s| (*s).to_owned()).collect();
+        let ctx = Ctx {
+            store: Arc::new(store),
+            artifacts: Arc::new(artifacts),
+            redactor: Arc::new(Redactor::new(&secrets, &[])),
+            project: ProjectId::generate(),
+            task: TaskId::generate(),
+            session: SessionId::generate(),
+            adapter: AdapterId::parse("mock-agent").unwrap(),
+        };
+        (ctx, dir)
+    }
+
+    fn chars(s: &str) -> usize {
+        s.chars().count()
+    }
+
+    /// #115 review B1: `Cost.unit` (maxLength 32), `tool_call_id` (256) and `locations[]`
+    /// (4096) stay within the schema, the truncation marker included.
+    #[test]
+    fn other_item_bounds_agent_strings_to_the_schema() {
+        let (ctx, dir) = temp_ctx("bounds", &[]);
+        let usage = acp_map::map_update(&serde_json::json!({
+            "sessionUpdate": "usage_update", "used": 1, "size": 2,
+            "cost": {"amount": 0.5, "currency": "C".repeat(40)}
+        }));
+        let (item, error) = other_item(&ctx, None, usage);
+        assert!(error.is_none());
+        let (_, body, rules) = item.unwrap();
+        let EventBody::UsageReported(p) = &body else {
+            panic!("usage event")
+        };
+        let unit = &p.usage.cost.as_ref().unwrap().unit;
+        assert!(chars(unit) <= bound::COST_UNIT, "{unit}");
+        assert!(unit.contains("…[truncated"), "{unit}");
+        assert!(rules.contains(&RedactionRule::Truncated));
+
+        let tool = acp_map::map_update(&serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "i".repeat(300), "title": "t",
+            "kind": "edit", "status": "pending",
+            "locations": [{"path": "p".repeat(5000)}]
+        }));
+        let (item, error) = other_item(&ctx, None, tool);
+        assert!(error.is_none());
+        let (_, body, _) = item.unwrap();
+        let EventBody::SessionToolCall(p) = &body else {
+            panic!("tool call event")
+        };
+        assert!(chars(&p.tool_call_id) <= bound::TOOL_CALL_ID);
+        let locations = p.locations.as_ref().unwrap();
+        assert!(chars(&locations[0]) <= bound::LOCATION);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// #115 review B1 + B2: every `CapabilitySnapshot` agent string stays within its own schema
+    /// limit, and the rules that fired are returned for `redaction.applied_rules`.
+    #[test]
+    fn snapshot_strings_are_bounded_and_report_their_rules() {
+        let redactor = Redactor::new(&["mock-login".to_owned()], &[]);
+        let info = agentdock_acp::InitializeInfo {
+            protocol_version: 1,
+            agent_capabilities: serde_json::json!({}),
+            auth_methods: vec![
+                serde_json::json!({"id": "mock-login", "name": "Mock login"}),
+                serde_json::json!({"id": "a".repeat(200)}),
+            ],
+            agent_info: Some(serde_json::json!({
+                "name": "n".repeat(300), "title": "t".repeat(300), "version": "v".repeat(200)
+            })),
+            client_advertised: serde_json::json!({}),
+        };
+        let (snap, rules) = clean_snapshot(&redactor, &info);
+        let agent = snap.agent_info.as_ref().unwrap();
+        assert!(chars(&agent.name) <= bound::AGENT_NAME);
+        assert!(chars(agent.title.as_deref().unwrap()) <= bound::AGENT_TITLE);
+        assert!(chars(&agent.version) <= bound::AGENT_VERSION);
+        let ids = snap.auth_method_ids.as_ref().unwrap();
+        assert!(
+            ids.iter().all(|id| chars(id) <= bound::AUTH_METHOD_ID),
+            "{ids:?}"
+        );
+        assert!(!ids.iter().any(|id| id.contains("mock-login")), "{ids:?}");
+        assert!(rules.contains(&RedactionRule::KnownSecret), "{rules:?}");
+        assert!(rules.contains(&RedactionRule::Truncated), "{rules:?}");
+        use agentdock_core::PayloadRules;
+        assert_eq!(snap.validate(), Ok(()));
+    }
+
+    /// #115 review, suggestion 5.
+    #[test]
+    fn artifact_root_inside_the_working_directory_is_refused() {
+        let base = std::env::temp_dir().join(format!("agentdock-orch-root-{}", std::process::id()));
+        let cwd = base.join("work tree");
+        std::fs::create_dir_all(&cwd).unwrap();
+        assert!(check_artifact_root(&cwd.join("artifacts"), &cwd).is_err());
+        assert!(check_artifact_root(&cwd.join("x").join("..").join("artifacts"), &cwd).is_err());
+        assert!(check_artifact_root(&cwd, &cwd).is_err());
+        assert!(check_artifact_root(&base.join("app data").join("artifacts"), &cwd).is_ok());
+        // A sibling whose name starts with the working directory's name is not inside it.
+        assert!(check_artifact_root(&base.join("work tree 2"), &cwd).is_ok());
+        let _ = std::fs::remove_dir_all(base);
     }
 }

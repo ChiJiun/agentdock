@@ -12,6 +12,9 @@ pub enum OrchestratorError {
     WriteFailed(String),
     #[error("task not found")]
     TaskNotFound,
+    /// The `SessionConfig` / store combination is refused before anything is written.
+    #[error("invalid session config: {0}")]
+    InvalidConfig(String),
     #[error("session not found")]
     SessionNotFound,
     /// Redacted reason; `session.state_changed starting → failed (launch_failed)` is written.

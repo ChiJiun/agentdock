@@ -1,8 +1,10 @@
 //! P3-5b, beyond the §6 table: the §5A paths of `SessionRuntime` that the 20 tests of
 //! `session_runtime_mock.rs` do not reach (S08, S11 → S18, S15, the shutdown-timeout hand-over of
 //! an `awaiting_permission` session, an error answer to `session/prompt`, and the P3-5a
-//! redaction fallback recorded as `output_limited { redaction_fallback }`). Kept in a separate
-//! binary so that the §7 count of `session_runtime_mock` stays 20.
+//! redaction fallback recorded as `output_limited { redaction_fallback }`), and the regression
+//! tests of the #115 review (redaction rules of launch events, the `TurnCancelled` limit, the
+//! artifact root check, an artifact write failure). Kept in a separate binary so that the §7
+//! count of `session_runtime_mock` stays 20.
 
 mod common;
 
@@ -109,7 +111,11 @@ async fn prompt_error_is_a_protocol_error() {
     let env = Env::new("prompt error");
     let handler = FakeHandler::new(Mode::Recording, &env.store);
     let exe = unique_mock_copy(&env.dir, "prompterr");
-    let cfg = env.config(exe.clone(), "prompt-error", &[]);
+    let mut cfg = env.config(exe.clone(), "prompt-error", &[]);
+    // The facade's text of the agent's error is "agent returned error -32603: boom"; known
+    // secrets need 8 characters, so the secret is the tail (#115 review B2: S13 stores the rules
+    // that fired on its error message).
+    cfg.known_secrets = vec!["-32603: boom".into()];
     let sid = cfg.session_id.clone();
     let rt = launch(&env, cfg, &handler).await;
 
@@ -131,6 +137,18 @@ async fn prompt_error_is_a_protocol_error() {
     assert_eq!(last.actor.kind, ActorKind::Adapter);
     assert_eq!(last.payload["outcome"], "failed");
     assert_eq!(last.payload["error"]["code"], "prompt_failed");
+    assert!(
+        !last.payload.to_string().contains("boom"),
+        "{}",
+        last.payload
+    );
+    assert!(
+        last.redaction
+            .applied_rules
+            .contains(&"known_secret".to_owned()),
+        "{:?}",
+        last.redaction.applied_rules
+    );
     assert_gone(&exe).await;
     // The `Closed` of the stop that follows is not written or reported again.
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -367,6 +385,171 @@ async fn redaction_fallback_is_recorded_as_output_limited() {
         transitions(&[last_transition(&ses)]),
         [t("active", "idle", "turn_ended")]
     );
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// #115 review B2: the rules that fired while scrubbing the snapshot and the S03 error are the
+/// `redaction.applied_rules` of those events. `auth-required`: `initialize` offers the auth method
+/// `mock-login`, then `session/new` fails with "Authentication required".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launch_events_store_their_redaction_rules() {
+    let env = Env::new("auth rules");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let mut cfg = env.config(mock_agent(), "auth-required", &[]);
+    cfg.known_secrets = vec!["mock-login".into(), "Authentication".into()];
+    let sid = cfg.session_id.clone();
+    let (_abort_tx, abort) = watch::channel(false);
+    let err = SessionRuntime::launch(
+        Arc::clone(&env.store),
+        Arc::clone(&env.artifacts),
+        cfg,
+        Arc::clone(&handler) as Arc<dyn agentdock_orchestrator::PermissionHandler>,
+        abort,
+    )
+    .await
+    .expect_err("session/new fails");
+    assert!(matches!(err, OrchestratorError::LaunchFailed(_)), "{err:?}");
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let known = "known_secret".to_owned();
+    let caps = ses
+        .iter()
+        .find(|e| e.event_type.as_str() == "session.capabilities_detected")
+        .expect("capabilities_detected");
+    assert!(
+        caps.redaction.applied_rules.contains(&known),
+        "{:?}",
+        caps.redaction.applied_rules
+    );
+    let s03 = last_transition(&ses);
+    assert_eq!(
+        transitions(&[s03]),
+        [t("starting", "failed", "launch_failed")]
+    );
+    assert!(
+        s03.redaction.applied_rules.contains(&known),
+        "{:?}",
+        s03.redaction.applied_rules
+    );
+    for e in &ses {
+        let json = serde_json::to_string(&e.payload).unwrap();
+        assert!(!json.contains("mock-login"), "seq {} leaks", e.seq);
+        assert!(!json.contains("Authentication"), "seq {} leaks", e.seq);
+    }
+    assert_replays(&env.store);
+}
+
+/// #115 review suggestion 4: the governor's `TurnCancelled` limit → `output_limited {
+/// max_turn_bytes, turn_cancelled }`, the turn is cancelled through the handler exactly once,
+/// and the agent's `cancelled` ends the turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_byte_limit_cancels_the_turn_once() {
+    let env = Env::new("turn cancelled");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    // `slow` sends 50 × "chunk N " 200 ms apart and answers `session/cancel` with `cancelled`.
+    let mut cfg = env.config(mock_agent(), "slow", &[]);
+    cfg.limits.max_turn_bytes = 40;
+    cfg.on_limit = agentdock_core::output::LimitAction::TurnCancelled;
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let (_, stop) = tokio::time::timeout(LONG, rt.prompt("go", PromptOrigin::User))
+        .await
+        .expect("turn ends")
+        .unwrap();
+    assert_eq!(stop, StopReason::Cancelled);
+    assert_eq!(handler.count(|c| matches!(c, Call::TurnCancel)), 1);
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let limited: Vec<_> = ses
+        .iter()
+        .filter(|e| e.event_type.as_str() == "session.output_limited")
+        .collect();
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert_eq!(limited[0].payload["limit"], "max_turn_bytes");
+    assert_eq!(limited[0].payload["action"], "turn_cancelled");
+    assert_eq!(limited[0].actor.kind, ActorKind::Orchestrator);
+    let last = last_transition(&ses);
+    assert_eq!(transitions(&[last]), [t("active", "idle", "turn_ended")]);
+    assert_eq!(last.payload["stop_reason"], "cancelled");
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// #115 review suggestion 5: an artifact directory inside the agent's working directory is
+/// refused before anything is written or spawned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn artifact_root_inside_the_workdir_is_refused() {
+    let env = Env::new("artifact root");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let inside = agentdock_store::ArtifactStore::open(&env.workdir.join("artifacts")).unwrap();
+    let cfg = env.config(mock_agent(), "echo", &[]);
+    let sid = cfg.session_id.clone();
+    let before = env.events().len();
+    let (_abort_tx, abort) = watch::channel(false);
+    let err = SessionRuntime::launch(
+        Arc::clone(&env.store),
+        Arc::new(inside),
+        cfg,
+        Arc::clone(&handler) as Arc<dyn agentdock_orchestrator::PermissionHandler>,
+        abort,
+    )
+    .await
+    .expect_err("refused");
+    assert!(
+        matches!(err, OrchestratorError::InvalidConfig(_)),
+        "{err:?}"
+    );
+    let evs = env.events();
+    assert_eq!(evs.len(), before);
+    assert!(of_session(&evs, &sid).is_empty());
+}
+
+/// #115 review suggestion 6: the raw I/O artifact cannot be written → the tool call is still
+/// recorded (without `raw_io`), the turn ends, and the prompt reports the write failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn artifact_failure_keeps_the_tool_call() {
+    let env = Env::new("artifact failure");
+    let handler = FakeHandler::new(Mode::Allow, &env.store);
+    let cfg = env.config(mock_agent(), "permission", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+    // `put` creates `sha256/<xx>/` under the root: a file named `sha256` makes it fail.
+    let blocker = env.artifacts.root().join("sha256");
+    assert!(!blocker.exists());
+    std::fs::write(&blocker, b"not a directory").unwrap();
+
+    let err = rt
+        .prompt("run the tests", PromptOrigin::User)
+        .await
+        .expect_err("the artifact write failed");
+    assert!(matches!(err, OrchestratorError::WriteFailed(_)), "{err:?}");
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let calls: Vec<_> = ses
+        .iter()
+        .filter(|e| e.event_type.as_str() == "session.tool_call")
+        .collect();
+    assert_eq!(calls.len(), 2, "tool_call and tool_call_update");
+    assert_eq!(calls[0].payload["tool_call_id"], "call_1");
+    assert!(calls.iter().all(|c| c.payload.get("raw_io").is_none()));
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(
+            !json.contains("cargo test"),
+            "rawInput inline in seq {}",
+            e.seq
+        );
+    }
+    assert_eq!(
+        transitions(&[last_transition(&ses)]),
+        [t("active", "idle", "turn_ended")]
+    );
+    assert_eq!(env.session_state(&sid), SessionState::Idle);
     rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
     assert_replays(&env.store);
 }

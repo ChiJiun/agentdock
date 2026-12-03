@@ -18,6 +18,8 @@ use agentdock_core::payload::session::{
 use agentdock_core::Timestamp;
 use serde_json::{Map, Number, Value};
 
+use crate::bound;
+
 /// One `session/update` after mapping.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Mapped {
@@ -197,11 +199,12 @@ pub(crate) fn strip_meta(value: &mut Value) {
 }
 
 /// The `CapabilitySnapshot` of one `initialize` (P2-2 `derive_features`; `_meta` stripped).
-/// `clean` scrubs agent-provided strings (name, title, version, auth method ids).
+/// `clean(text, max_chars)` scrubs agent-provided strings (name, title, version, auth method ids)
+/// and bounds each to its schema `maxLength` ([`crate::bound`]).
 pub(crate) fn snapshot(
     info: &InitializeInfo,
     detected_at: Timestamp,
-    clean: impl Fn(&str) -> String,
+    clean: impl Fn(&str, usize) -> String,
 ) -> CapabilitySnapshot {
     let mut caps = info.agent_capabilities.clone();
     strip_meta(&mut caps);
@@ -214,15 +217,22 @@ pub(crate) fn snapshot(
         let name = a.get("name").and_then(Value::as_str)?;
         let version = a.get("version").and_then(Value::as_str)?;
         Some(AgentInfo {
-            name: clean(name),
-            title: a.get("title").and_then(Value::as_str).map(&clean),
-            version: clean(version),
+            name: clean(name, bound::AGENT_NAME),
+            title: a
+                .get("title")
+                .and_then(Value::as_str)
+                .map(|t| clean(t, bound::AGENT_TITLE)),
+            version: clean(version, bound::AGENT_VERSION),
         })
     });
     let auth_method_ids = info
         .auth_methods
         .iter()
-        .filter_map(|m| m.get("id").and_then(Value::as_str).map(&clean))
+        .filter_map(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .map(|id| clean(id, bound::AUTH_METHOD_ID))
+        })
         .collect();
     let adv = &info.client_advertised;
     let flag = |v: Option<&Value>| v.and_then(Value::as_bool).unwrap_or(false);
@@ -429,7 +439,7 @@ mod tests {
             client_advertised: json!({"fs": {"readTextFile": false, "writeTextFile": false},
                                       "terminal": false}),
         };
-        let snap = snapshot(&info, Timestamp::now(), str::to_owned);
+        let snap = snapshot(&info, Timestamp::now(), |s, _| s.to_owned());
         assert!(!Value::Object(snap.acp_agent_capabilities.clone())
             .to_string()
             .contains("_meta"));

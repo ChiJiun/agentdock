@@ -10,6 +10,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod acp_map;
+mod bound;
 mod error;
 pub mod session_runtime;
 
