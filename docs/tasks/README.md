@@ -35,6 +35,7 @@ Tier: **S** = standard model is enough; **S/R** = standard model implements, str
 | [P3-5](P3-5-session-runtime.md) | Session runtime (a: output governance, b: runtime) | #6, #7 | G2, G3 | a: S; b: St |
 | [P3-6](P3-6-adapter-registry-real-agents.md) | Adapter config, Claude/Codex, opt-in E2E | #6, #42 | G2 | S (E2E by a human) |
 | [P3-7](P3-7-desktop-app-state.md) | Desktop app state, recovery before commands | #14, #15 | G1, G3, G8 | S/R |
+| [P3-8](P3-8-grok-gemini-adapters.md) | Grok Build and Gemini CLI adapters (registry entries, discovery, opt-in E2E) | #6, #42 | G2 (extension) | S (E2E by a human) |
 | [P4-1](P4-1-workspace-path-scope.md) | Workspace path scope | #8 | G7 | St |
 | [P4-2](P4-2-operation-classification.md) | Operation classification | #8 | G7 | St |
 | [P4-3](P4-3-approval-engine.md) | Approval engine (a: ACP permissions, b: `execute_guarded`) | #8, #10 | G5, G7, G8 | St |
@@ -85,6 +86,7 @@ graph LR
   P3_4 --> P3_5b
   P2_5 --> P3_5b
   P3_4 --> P3_6[P3-6]
+  P3_6 --> P3_8[P3-8]
   P1_2 --> P3_7[P3-7]
   P2_6 --> P3_7
   P3_5b --> P3_7
@@ -142,7 +144,7 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 2 | P1-2, P1-3, P2-1, P3-1, P3-2, P3-3, P4-1 | seven independent tracks |
 | 3 | P2-2, P2-3, P2-7, P3-4 (after P3-1..3), P4-2 | |
 | 4 | P2-4, P3-5a, P3-6, P5-1 | P5-1 needs P2-7 |
-| 5 | P2-5, P5-2, P6-1a, P7-3 | P2-5 is the bottleneck for the store side |
+| 5 | P2-5, P5-2, P6-1a, P7-3, P3-8 | P2-5 is the bottleneck for the store side; P3-8 needs only P3-6 and runs in parallel with P3-5, P3-7 and P4-* |
 | 6 | P2-6, P3-5b, P5-3 | |
 | 7 | P3-7 | joins store, recovery and runtime in the desktop app |
 | 8 | P4-3a, P6-1b, P7-1a, P8-1 | |

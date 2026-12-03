@@ -1,6 +1,6 @@
 # Real agent E2E (owner steps)
 
-These tests start the real Claude Code and Codex ACP adapters and need accounts, network and a logged-in machine, so only the owner runs them. A model must never claim they passed. They are `#[ignore]`d, and when the configuration is missing they **fail** (a skipped test looks like a passed one, ADR-0002 X-4).
+These tests start the real Claude Code, Codex, Gemini CLI and Grok Build ACP adapters and need accounts, network and a logged-in machine, so only the owner runs them. A model must never claim they passed. They are `#[ignore]`d, and when the configuration is missing they **fail** (a skipped test looks like a passed one, ADR-0002 X-4).
 
 Tests live in `crates/agentdock-acp/tests/real_agent_e2e.rs` (the packet names `agentdock-orchestrator`, which does not exist yet; see the file header).
 
@@ -13,11 +13,27 @@ npm install -g @agentclientprotocol/claude-agent-acp   # needs Node >= 22
 npm install -g @agentclientprotocol/codex-acp
 ```
 
+Gemini CLI and Grok Build (P3-8) are started through their own official CLI in ACP mode; AgentDock never calls their model APIs. Facts checked 2026-12-03 (sources and caveats: `docs/compatibility/acp-agents.md`):
+
+```bash
+# Gemini CLI: npm package, needs Node >= 20. Started as `node <...>/@google/gemini-cli/bundle/gemini.js --acp`.
+npm install -g @google/gemini-cli
+# Grok Build (macOS/Linux): standalone binary. Started as `grok agent stdio`.
+curl -fsSL https://x.ai/cli/unified/install.sh | bash
+```
+
+```powershell
+# Grok Build on Windows (PowerShell; the docs say "use PowerShell or WSL"; WSL cannot be launched by AgentDock on Windows).
+irm https://x.ai/cli/unified/install.ps1 | iex
+```
+
+Read those install scripts yourself first; they are the vendor's, not AgentDock's. Find the real binary afterwards with `Get-Command grok` (PowerShell) or `command -v grok`; the adapter needs the absolute path to the real `grok.exe` / `grok`, never a `.cmd` shim.
+
 Use these package names. `@zed-industries/codex-acp` is a different repository. For Claude you can instead download the standalone release binary of claude-agent-acp (no Node.js needed) and use the `executable` launch method.
 
 ## 2. Log in
 
-Log in with each agent's own tool in a terminal (Claude Code login; Codex login or `CODEX_API_KEY` / `OPENAI_API_KEY`; `ANTHROPIC_API_KEY` for Claude). AgentDock does not touch credentials. Keep both agents in their normal permission mode: if an agent runs in bypass or full-access mode the permission test fails on purpose (ADR-0002 APR-11).
+Log in with each agent's own tool in a terminal (Claude Code login; Codex login or `CODEX_API_KEY` / `OPENAI_API_KEY`; `ANTHROPIC_API_KEY` for Claude; Gemini CLI: run `gemini` once and sign in, or set `GEMINI_API_KEY`; Grok Build: `grok login` (`grok login --device-auth` on a remote machine) or set `XAI_API_KEY`). Gemini CLI no longer serves free and Google AI Pro/Ultra accounts (replaced by Antigravity CLI on 2026-06-18, per Google's notice in the Gemini CLI README), so a personal free login may not work; an API key or an organization Code Assist license is the supported route. AgentDock does not touch credentials. Keep both agents in their normal permission mode: if an agent runs in bypass or full-access mode the permission test fails on purpose (ADR-0002 APR-11).
 
 ## 3. Create the adapters file for the test
 
@@ -51,6 +67,31 @@ Either use the app's discovery (it only suggests; you confirm and it writes `ada
 }
 ```
 
+Gemini CLI (Windows paths; adjust versions) and Grok Build entries, to add to the same `adapters` array. `args` are the ACP switches and must be exactly as shown:
+
+```json
+{
+  "id": "gemini",
+  "label": "Gemini CLI (@google/gemini-cli)",
+  "launch": {
+    "type": "node_script",
+    "node": "C:\\Program Files\\nodejs\\node.exe",
+    "script": "C:\\Users\\you\\AppData\\Roaming\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js"
+  },
+  "args": ["--acp"],
+  "auth_env_names": ["GEMINI_API_KEY"]
+},
+{
+  "id": "grok",
+  "label": "Grok Build (grok)",
+  "launch": { "type": "executable", "program": "C:\\Users\\you\\.grok\\bin\\grok.exe" },
+  "args": ["agent", "stdio"],
+  "auth_env_names": ["XAI_API_KEY"]
+}
+```
+
+`C:\Users\you\.grok\bin\grok.exe` is only where a third-party guide says the Windows installer puts the binary; use the path `Get-Command grok` prints. On Linux use the absolute path of `grok` and of `@google/gemini-cli/bundle/gemini.js` below your npm global `lib/node_modules`. If you use Gemini with Vertex AI or an organization license, add `GOOGLE_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI` and `GOOGLE_CLOUD_PROJECT` to that adapter's `auth_env_names` yourself (names only).
+
 Do not put API keys in this file: `auth_env_names` lists names only, and the values are copied from your environment at launch. The file is validated like the app does (no `.cmd` shims, no relative paths, script inside `node_modules`, no forbidden `extra_env`).
 
 ## 4. Run
@@ -72,7 +113,9 @@ cargo test -p agentdock-acp --test real_agent_e2e -- --ignored --test-threads=1
 
 `git` must be on `PATH` (each test makes a temporary repository). Run a single agent with a name filter, for example `-- --ignored claude_`.
 
-Expected: 8 tests pass (`claude_` and `codex_` times `prompt_roundtrip`, `cancel_midturn`, `permission_forwarded`, `shutdown_reaps_tree`). With the variables unset the same command fails with a message saying what is missing.
+Expected: 16 tests pass when all four agents are configured (`claude_`, `codex_`, `gemini_` and `grok_` times `prompt_roundtrip`, `cancel_midturn`, `permission_forwarded`, `shutdown_reaps_tree`). With the variables unset the same command fails with a message saying what is missing. An agent that is not in your adapters file, or is not installed or logged in, **fails** its tests with an explanation (it is never silently skipped, ADR-0002 X-4): run only the agents you set up, for example `-- --ignored gemini_` or `-- --ignored grok_`. CI never runs any of them.
+
+Gemini and Grok specifics: the first run can be slow (cold Node start, token refresh). If `session/new` fails with an authentication message, record it in the matrix instead of working around it: AgentDock's ACP facade does not call `authenticate` yet (P3-4), and Grok's own example client does.
 
 | Test | What it proves | If it fails |
 | --- | --- | --- |
