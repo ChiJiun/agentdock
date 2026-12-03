@@ -26,11 +26,19 @@
 //! per-turn byte limit (which stops all text anyway). No structure is parsed: dropping too much is
 //! the point.
 //!
-//! On entering that state only the redacted text up to the end of the **last marker** of the window
-//! is sent; the redacted tail after it is dropped and counted (with no marker at all, the whole
-//! window is dropped). A short secret before the long match is complete inside the window, so it
-//! is masked; one after it belongs to the dropped part. A secret that contains spaces and is not
-//! recognized yet (for example a multi-line key) in front of the last marker is not covered.
+//! On entering that state only the redacted text up to and including the **last whitespace** of
+//! the redacted window is sent; the last (partial) word and everything after it is dropped and
+//! counted (no whitespace at all: the whole window is dropped). Safety argument: a secret that
+//! is complete inside the window and contains no whitespace is masked as a whole by the redactor
+//! (even when an inner part is matched by an earlier rule, the outer rule still sees the marker
+//! it left as part of the same word), so it ends before the cut or lies entirely after it, and
+//! the dropped word is never sent. A secret that contains whitespace and is not recognized yet
+//! (for example a multi-line key whose END has not arrived) is not covered by this argument.
+//! `applied` lists only the rules whose marker is in the kept text, plus `Truncated`.
+//!
+//! `Suppressed` is not produced when a text limit (`Limited`) is already in effect for the turn:
+//! the limit event is the signal then. Each limit kind fires at most once per turn;
+//! `max_turn_events` keeps counting after a text limit.
 //!
 //! Each time a channel enters the state, [`GovernorOutput::Suppressed`] is produced once, after
 //! the delta that carries `Truncated`; P3-5b should write it as "the rest of this message is
@@ -239,6 +247,7 @@ pub struct OutputGovernor {
     turn_events: u32,
     dropped_bytes: u64,
     stopped: bool,
+    fired: [bool; 3],
     cancel: bool,
     /// `end_turn` ran; `dropped_bytes` is cleared when the next turn starts.
     ended: bool,
@@ -258,6 +267,7 @@ impl OutputGovernor {
             turn_events: 0,
             dropped_bytes: 0,
             stopped: false,
+            fired: [false; 3],
             cancel: false,
             ended: false,
         }
@@ -341,11 +351,9 @@ impl OutputGovernor {
         self.flush_all(redactor, &mut out);
         self.current = None;
         self.message_bytes = 0;
-        if !self.stopped {
-            self.turn_events = self.turn_events.saturating_add(1);
-            if self.turn_events > self.limits.max_turn_events {
-                self.fire(LimitKind::MaxTurnEvents, &mut out);
-            }
+        self.turn_events = self.turn_events.saturating_add(1);
+        if self.turn_events > self.limits.max_turn_events {
+            self.fire(LimitKind::MaxTurnEvents, &mut out);
         }
         out
     }
@@ -372,6 +380,7 @@ impl OutputGovernor {
         self.message_bytes = 0;
         self.turn_events = 0;
         self.stopped = false;
+        self.fired = [false; 3];
         self.cancel = false;
         self.ended = true;
         out
@@ -467,13 +476,18 @@ impl OutputGovernor {
                 });
             }
         }
-        if suppressed {
+        if suppressed && !self.stopped {
             out.push(GovernorOutput::Suppressed { channel });
         }
     }
 
     fn fire(&mut self, limit: LimitKind, out: &mut Vec<GovernorOutput>) {
         self.stopped = true;
+        let slot = &mut self.fired[limit as usize];
+        if *slot {
+            return;
+        }
+        *slot = true;
         if self.on_limit == LimitAction::TurnCancelled {
             self.cancel = true;
         }
@@ -596,18 +610,29 @@ impl ChannelBuf {
         } else if cut == 0 && window.chars().count() > MAX_CARRY_CHARS {
             // No safe cut and the carry cannot grow any more: emit the redacted window and fail
             // closed, dropping the rest of the interrupted match.
-            // Only the text up to the end of the last marker is sent: what follows it may be the
-            // front half of a short secret that no rule recognizes yet. With no marker at all,
-            // the whole window is dropped.
+            // Only the text up to and including the last whitespace of the redacted window is
+            // sent. Whatever follows is the (possibly partial) last word: it may be the front
+            // half of a short secret whose rule has not matched yet, or an outer secret whose
+            // inner part was masked first. No whitespace at all: everything is dropped.
             let r = redactor.redact_text(&window);
-            let keep = last_marker_end(&r.value);
-            let mut applied = r.applied;
+            let full_len = r.value.len();
+            let keep = r
+                .value
+                .char_indices()
+                .rev()
+                .find(|(_, c)| c.is_whitespace())
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            let mut text = r.value;
+            text.truncate(keep);
+            let mut applied: std::collections::BTreeSet<RedactionRule> = r
+                .applied
+                .into_iter()
+                .filter(|rule| text.contains(&format!("[REDACTED:{}]", rule.as_str())))
+                .collect();
             applied.insert(RedactionRule::Truncated);
             self.dropping = true;
             self.suppressed = true;
-            let lost = (r.value.len() - keep) as u64;
-            let mut text = r.value;
-            text.truncate(keep);
+            let lost = (full_len - keep) as u64;
             self.emit(parts, text, applied);
             return dropped + lost;
         } else {
@@ -708,14 +733,6 @@ fn ends_with_marker(redacted: &str) -> bool {
 }
 
 /// True when the last `-----BEGIN ... PRIVATE KEY-----` of `text` has no END after it.
-/// Index just after the last `[REDACTED:...]` marker of `redacted`; 0 when there is none.
-fn last_marker_end(redacted: &str) -> usize {
-    redacted
-        .rfind(MARKER_PREFIX)
-        .and_then(|m| redacted[m..].find(']').map(|e| m + e + 1))
-        .unwrap_or(0)
-}
-
 fn has_open_private_key(text: &str) -> bool {
     let mut pos = 0;
     while let Some(begin) = KEY_BEGIN.find_at(text, pos) {

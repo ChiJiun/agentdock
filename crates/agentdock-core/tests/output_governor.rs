@@ -1359,3 +1359,152 @@ fn perf_scales_linearly() {
         );
     }
 }
+
+// ---- round 6: nested secrets in the fallback, per-kind Limited, Suppressed vs Limited ----
+
+const INNER_KNOWN: &str = "KNOWNINNERSECRET01";
+
+fn known_red() -> Redactor {
+    Redactor::new(&[INNER_KNOWN.to_string()], &[])
+}
+
+#[test]
+fn r6_outer_secret_with_inner_known_secret_never_leaks_from_the_fallback() {
+    let mut rng = Rng(0x6A09_E667_F3BC_C908);
+    let outers = [
+        ("Bearer ab", "cdefghijkl"),
+        ("Bearer abcdefghijkl", "mnopqrstu"),
+        ("Bearer x-", "-yzyzyzyzyz"),
+    ];
+    for case in 0..40 {
+        let (pre, post) = outers[rng.below(outers.len() as u64) as usize];
+        let outer = format!("{pre}{INNER_KNOWN}{post}");
+        // Precondition: the plain redactor masks the whole outer secret in one piece.
+        assert_no_window(
+            &known_red().redact_text(&outer).value,
+            &outer,
+            &format!("oracle {outer}"),
+        );
+        let n = 8000 + rng.below(1500) as usize;
+        let input = format!(
+            "lead Bearer T{} {outer} tail\n{}",
+            "T".repeat(n),
+            "w ".repeat(500)
+        );
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = vec![];
+        match rng.below(3) {
+            0 => out.extend(g.push_chunk(Channel::AgentMessage, &input, 0, &known_red())),
+            1 => {
+                let at = input.find(pre).unwrap() + rng.below(outer.len() as u64) as usize;
+                let (a, b) = input.split_at(at);
+                out.extend(g.push_chunk(Channel::AgentMessage, a, 0, &known_red()));
+                out.extend(g.tick(200, &known_red()));
+                out.extend(g.push_chunk(Channel::AgentMessage, b, 300, &known_red()));
+            }
+            _ => {
+                let mut t = 0;
+                for (c, now) in chunked(&input, 16 + rng.below(48) as usize, 20) {
+                    t = now;
+                    out.extend(g.push_chunk(Channel::AgentMessage, &c, now, &known_red()));
+                }
+                out.extend(g.tick(t + 200, &known_red()));
+            }
+        }
+        out.extend(g.end_turn(&known_red()));
+        assert_no_window(&texts(&out), &outer, &format!("r6 case {case} {outer}"));
+    }
+}
+
+#[test]
+fn r6_literal_redacted_prefix_in_input_does_not_confuse_the_cut() {
+    let outer = format!("Bearer ab{INNER_KNOWN}cdefghijkl");
+    let input = format!(
+        "lead [REDACTED: Bearer T{} {outer} tail\n",
+        "T".repeat(9000)
+    );
+    for chunks in [vec![(input.clone(), 0u64)], chunked(&input, 32, 20)] {
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = vec![];
+        for (c, now) in &chunks {
+            out.extend(g.push_chunk(Channel::AgentMessage, c, *now, &known_red()));
+        }
+        out.extend(g.end_turn(&known_red()));
+        assert_no_window(&texts(&out), &outer, "r6 literal prefix");
+    }
+}
+
+#[test]
+fn r6_fallback_applied_lists_only_markers_present_in_the_kept_text() {
+    let input = format!("a Bearer T{} sk-tail0123456789abcdef x\n", "T".repeat(9000));
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
+    out.extend(g.end_turn(&red()));
+    for o in &out {
+        if let GovernorOutput::Delta { text, applied, .. } = o {
+            for rule in applied {
+                if *rule != RedactionRule::Truncated {
+                    assert!(
+                        text.contains(&format!("[REDACTED:{}]", rule.as_str())),
+                        "{rule:?} listed without its marker in {text:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn r6_events_keep_counting_after_a_text_limit_and_each_kind_fires_once() {
+    let mut g = gov(
+        OutputLimits {
+            max_message_bytes: 100,
+            max_turn_events: 10,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    let mut out = g.push_chunk(Channel::AgentMessage, &"x".repeat(200), 0, &red());
+    for _ in 0..1000 {
+        out.extend(g.before_other_event(0, &red()));
+    }
+    out.extend(g.push_chunk(Channel::AgentMessage, &"y".repeat(200), 1, &red()));
+    out.extend(g.end_turn(&red()));
+    let kinds: Vec<LimitKind> = out
+        .iter()
+        .filter_map(|o| match o {
+            GovernorOutput::Limited { limit, .. } => Some(*limit),
+            _ => None,
+        })
+        .collect();
+    let count = |k: LimitKind| kinds.iter().filter(|x| **x == k).count();
+    assert_eq!(count(LimitKind::MaxMessageBytes), 1, "{kinds:?}");
+    assert_eq!(count(LimitKind::MaxTurnEvents), 1, "{kinds:?}");
+}
+
+#[test]
+fn r6_no_suppressed_when_a_limit_already_stopped_the_text() {
+    let mut g = gov(
+        OutputLimits {
+            max_turn_events: 0,
+            ..Default::default()
+        },
+        LimitAction::Truncated,
+    );
+    let mut out = g.before_other_event(0, &red());
+    let long = format!("Cookie: {}", value_of(9000));
+    out.extend(g.push_chunk(Channel::AgentMessage, &long, 1, &red()));
+    out.extend(g.end_turn(&red()));
+    assert!(out.iter().any(|o| matches!(
+        o,
+        GovernorOutput::Limited {
+            limit: LimitKind::MaxTurnEvents,
+            ..
+        }
+    )));
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, GovernorOutput::Suppressed { .. })),
+        "{out:?}"
+    );
+}
