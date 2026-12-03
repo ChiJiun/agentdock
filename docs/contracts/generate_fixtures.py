@@ -1128,6 +1128,66 @@ def f13():
               att("needs_review", "interruption_needs_decision", b)])
 
 
+def reported(value, source):
+    return {"status": "reported", "value": value, "source": source}
+
+
+UNKNOWN = {"status": "unknown"}
+
+
+def f14():
+    fx = Fx(14, "harness-additions", "Contract additions for the alpha harness (P2-8). P2-8a: each session records "
+            "its launch snapshot (session.config_reported{session_ready}) right before its S02, the coding agent "
+            "reports a mode change (agent_update), and AgentDock records the ACP fs requests it handled: one read "
+            "allowed and one write refused in the coding session, and the reviewer's write refused as "
+            "read_only_session.")
+    t = fx.task("Harness additions: config snapshot and client fs records")
+    fx.tr(t, "preparing", "scheduled")
+    p = fx.session(t)
+    # P3-10b writes the snapshot and S02 in one transaction; the validator checks the next event.
+    fx.emit("session.config_reported", adapter("claude-code"), {
+        "trigger": "session_ready", "permission_mode": reported("default", "acp_session_modes"),
+        "model": reported("claude-sonnet", "acp_config_options"), "effort": UNKNOWN,
+        "agent_version": reported("0.1.0", "acp_agent_info"), "requested_permission_mode": "default"},
+        task=t, session=p)
+    fx.ready(p)
+    fx.tr(t, "running", "session_ready")
+    turn = fx.prompt(p, "Implement the objective.")
+    fx.emit("session.config_reported", adapter("claude-code"), {
+        "trigger": "agent_update", "permission_mode": reported("acceptEdits", "acp_session_modes"),
+        "model": reported("claude-sonnet", "acp_config_options"), "effort": UNKNOWN,
+        "agent_version": reported("0.1.0", "acp_agent_info"), "requested_permission_mode": "default"},
+        task=t, session=p)
+    fx.emit("session.client_method_handled", ORCH, {"method": "fs_read_text_file", "decision": "allowed",
+                                                    "path": "src/lib.rs", "bytes": 1824, "turn_id": turn},
+            task=t, session=p)
+    fx.emit("session.client_method_handled", ORCH, {"method": "fs_write_text_file", "decision": "denied",
+                                                    "deny_reason": "protected_path", "path": ".git/config",
+                                                    "turn_id": turn}, task=t, session=p)
+    fx.say(p, turn, "Implemented the change; the write to .git/config was refused.")
+    fx.end_turn(p, turn)
+    fx.tr(t, "verifying", "implementation_done")
+    fx.checkpoint(t, dirty=True)
+    fx.check(t, "cargo test")
+    fx.tr(t, "review", "checks_passed")
+    r = fx.session(t, role="review", adapter_id="codex", parent=p)
+    fx.emit("session.config_reported", adapter("codex"), {
+        "trigger": "session_ready", "permission_mode": reported("read-only", "acp_session_modes"),
+        "model": UNKNOWN, "effort": UNKNOWN, "agent_version": UNKNOWN}, task=t, session=r)
+    fx.ready(r)
+    rt = fx.prompt(r, "Review the diff independently.", origin="orchestrator")
+    # A reviewer never writes through AgentDock (P4-6b): refused before any other check.
+    fx.emit("session.client_method_handled", ORCH, {"method": "fs_write_text_file", "decision": "denied",
+                                                    "deny_reason": "read_only_session", "path": "src/lib.rs",
+                                                    "turn_id": rt}, task=t, session=r)
+    fx.say(r, rt, "No blocking findings.")
+    fx.end_turn(r, rt)
+    fx.close(r, "succeeded")
+    fx.write({t: "review"}, {p: "idle", r: "closed"},
+             [att("needs_reply", "phase_decision_pending", t),
+              att("needs_review", "child_result_unviewed", t, r)])
+
+
 def samples():
     fx = Fx(99, "samples", "")
     prj, tsk, ses, child = fx.project, fx.id("tsk"), fx.id("ses"), fx.id("ses")
@@ -1190,6 +1250,6 @@ def samples():
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for fn in (f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12, f13, samples):
+    for fn in (f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12, f13, f14, samples):
         fn()
     print(f"wrote fixtures to {OUT}")

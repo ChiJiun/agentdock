@@ -234,7 +234,7 @@ pub(super) fn apply(
             Ok(())
         }
         // The turn an output limit cancelled: its `turn_ended{cancelled}` needs a reply
-        // (validate_fixtures.py lines 745-750; attention `output_limited`).
+        // (validate_fixtures.py `output_limited`; attention `output_limited`).
         EventBody::SessionOutputLimited(p) => {
             if p.action == OutputLimitAction::TurnCancelled {
                 update_one(
@@ -246,11 +246,14 @@ pub(super) fn apply(
             }
             Ok(())
         }
-        // Transcript, usage and recovery bookkeeping events have no projection row.
+        // Transcript, usage and recovery bookkeeping events have no projection row. P2-8a's two
+        // session events have none yet either (P3-10b gives `session.config_reported` its own).
         EventBody::SessionMessageDelta(_)
         | EventBody::SessionToolCall(_)
         | EventBody::SessionPlanUpdated(_)
         | EventBody::SessionSummaryRecorded(_)
+        | EventBody::SessionConfigReported(_)
+        | EventBody::SessionClientMethodHandled(_)
         | EventBody::UsageReported(_)
         | EventBody::SystemRecoveryStarted(_)
         | EventBody::SystemRecoveryCompleted(_) => Ok(()),
@@ -417,7 +420,7 @@ fn task_state_changed(
             opt_json(p.failure.as_ref())?,
             from == TaskState::Failed,
             // Every state change, an approval detour included (attention "viewed" is relative
-            // to the current state; validate_fixtures.py line 508).
+            // to the current state; validate_fixtures.py `task_state_changed`).
             ids.seq,
         ],
     )?;
@@ -502,7 +505,7 @@ fn session_state_changed(
         SessionTrigger::PermissionRequested => p.approval_id.as_ref().map(|a| a.as_str()),
         _ => None,
     };
-    // last_stop (validate_fixtures.py lines 718-722): a finished turn records its stop reason, or
+    // last_stop (validate_fixtures.py `session_state_changed`): a finished turn records its stop reason, or
     // `output_limited` when an output limit cancelled exactly this turn (`IS`: NULL = NULL, like
     // the validator's `None == None`); a working or asking session has none.
     let turn_ended = p.trigger == SessionTrigger::TurnEnded;

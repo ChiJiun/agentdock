@@ -1,6 +1,7 @@
 -- AgentDock store schema v2 (P8-1b): the facts attention items are derived from
--- (docs/contracts/attention.md; validate_fixtures.py lines 417, 508, 635, 662-664, 718-724, 750,
--- 761). Attention items themselves are never stored. `sessions.outcome` and `sessions.closed_seq`
+-- (docs/contracts/attention.md; validate_fixtures.py `Replay.task_created`, `task_state_changed`,
+-- `task_ack`, `session_created`, `session_state_changed`, `output_limited`, `session_ack`).
+-- Attention items themselves are never stored. `sessions.outcome` and `sessions.closed_seq`
 -- already exist (v1) and keep their meaning (set when the session goes closed/failed).
 --
 --   tasks.entered_seq         seq of the event that put the task in its current state

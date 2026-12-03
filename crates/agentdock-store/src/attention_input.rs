@@ -14,7 +14,7 @@ use crate::error::busy_or;
 use crate::projector::wire;
 use crate::{Result, Store};
 
-/// `sessions.last_stop` value for [`LastStop::OutputLimited`] (validate_fixtures.py line 720).
+/// `sessions.last_stop` value for [`LastStop::OutputLimited`] (validate_fixtures.py `session_state_changed`).
 const OUTPUT_LIMITED: &str = "output_limited";
 
 fn bad<E: std::error::Error + Send + Sync + 'static>(col: usize, e: E) -> rusqlite::Error {

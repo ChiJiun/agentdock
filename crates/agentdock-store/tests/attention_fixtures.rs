@@ -1,7 +1,7 @@
 //! P8-1b: attention items derived from the projections (`Store::attention_input`) match every
-//! contract fixture's `expected.json["attention"]` (validate_fixtures.py `Replay.attention`, lines
-//! 1240-1306, compared as sets like lines 1387-1390), survive a restart, and are backfilled for a
-//! database created before the attention columns existed.
+//! contract fixture's `expected.json["attention"]` (validate_fixtures.py `Replay.attention`,
+//! compared as sets like its `derived != expected` check), survive a restart, and are backfilled
+//! for a database created before the attention columns existed.
 
 mod common;
 
@@ -57,9 +57,9 @@ fn replay(store: &Store, name: &str, events: &[EventEnvelope]) {
 }
 
 #[test]
-fn all_13_fixtures_match_expected_attention() {
+fn all_14_fixtures_match_expected_attention() {
     let fixtures = common::load_fixtures();
-    assert_eq!(fixtures.len(), 13);
+    assert_eq!(fixtures.len(), 14);
     for fx in fixtures {
         let name = &fx.name;
         let dir = common::temp_dir();
@@ -268,7 +268,7 @@ fn adapter_bookkeeping_does_not_resurrect_viewed_turn() {
     assert!(!unviewed(&store), "still viewed after a restart");
 }
 
-/// `last_stop` is cleared when the session goes `active` (validate_fixtures.py line 722), checked
+/// `last_stop` is cleared when the session goes `active` (validate_fixtures.py `session_state_changed`), checked
 /// on the projector alone (not through the backfill comparison): a finished `end_turn`, then a new
 /// turn that is cut off by the agent process exiting, a resume and a reattach back to `idle`. The
 /// reattached session has no finished turn, so the task is background, not "agent turn ended".
