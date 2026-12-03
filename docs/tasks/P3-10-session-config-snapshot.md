@@ -4,7 +4,7 @@
 
 Issues: #6, #7, #26 | Gate (#51): G2 (real agents), G3 (event log) | Model tier: **a: S; b: S/R**
 
-Line numbers refer to main `bc75159` unless stated otherwise.
+Line numbers refer to main `3584f3a` unless a line names another commit (README "Status" line). Lines first checked at `bc75159` lie in files that did not change between `bc75159` and `3584f3a`, so they are the same at `3584f3a`.
 
 ## 1. Goal and non-goals
 
@@ -37,8 +37,8 @@ P3-10a:
 
 P3-10b:
 
-- New: `crates/agentdock-orchestrator/src/config_snapshot.rs` (pure mapping), `crates/agentdock-store/src/migrations/000N_session_config.sql` (next free number when it merges), `src-tauri/src/commands/session_config.rs`, `src/ipc/sessionConfig.ts`, `src/components/SessionConfigBadge.tsx`, `src/components/SessionConfigBadge.test.tsx`.
-- Modified (fixed files): `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 93 on main `3584f3a`, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `session.config_reported` out of the "no projection row" arm P2-8a put it in, into its own arm), `crates/agentdock-store/src/projector/mod.rs` (the read model: `SessionRow` (line 100), `session_row` (line 188) and the column list of `sessions_of` (line 274) gain the snapshot columns; `read.rs` only reads events), `crates/agentdock-acp/tests/real_agent_e2e.rs` (on main; P3-6 / P3-8 put it there, not in the orchestrator: one `#[ignore]` test per agent), the registration of `session_config` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod session_config;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-session-config`), `src-tauri/tests/command_registration.rs` (`COMMANDS` gains `session_config`), `src/i18n/messages.ts`.
+- New: `crates/agentdock-orchestrator/src/config_snapshot.rs` (pure mapping), `crates/agentdock-store/src/migrations/000N_session_config.sql` (next free number when it merges), `src-tauri/src/commands/session_config.rs`, `src/ipc/sessionConfig.ts`, `src/components/SessionConfigBadge.tsx`, `src/components/SessionConfigBadge.test.tsx`, `src-tauri/tests/fixtures/ipc/session_config_view.json` (`{ "view": <a SessionConfigView with one `reported` and three `unknown` values and `mode_drifted: true`>, "error_codes": [<every IPC code `session_config` returns>] }`; Rust test `session_config_view_matches_fixture` in `commands/session_config.rs`, TS test in `SessionConfigBadge.test.tsx`; P4-6b extends `view` with its fields; CONVENTIONS §0 rule 10 (a)).
+- Modified (fixed files): `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 93 on main `3584f3a`, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `session.config_reported` out of the "no projection row" arm P2-8a put it in, into its own arm), `crates/agentdock-store/src/projector/mod.rs` (the read model: `SessionRow` (line 100), `session_row` (line 188) and the column list of `sessions_of` (line 274) gain the snapshot columns; `read.rs` only reads events), `crates/agentdock-acp/tests/real_agent_e2e.rs` (on main; P3-6 / P3-8 put it there, not in the orchestrator: one `#[ignore]` test per agent), the registration of `session_config` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod session_config;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-session-config`), `src-tauri/tests/command_registration.rs` (`COMMANDS` gains `session_config`), `src/i18n/messages.ts`, `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (P3-10b; new if no earlier packet created them, README "Shared files": `CONFIG_VALUE_STATUSES` ↔ `/$defs/ConfigValue/properties/status` and `CONFIG_VALUE_SOURCES` ↔ `/$defs/ConfigValue/properties/source`, both added by P2-8a, P2-8 §4 lines 103–106; CONVENTIONS §0 rule 10 (a)).
 - Ripple: `SessionRow` gains columns → `rg -n "SessionRow \{|FROM sessions" crates src-tauri`: every literal and column list (known: `projector/mod.rs` 100, 189, 275).
 - Ripple: `SessionConfig.permission_mode: Option<String>` (P3-5b's type, `session_runtime.rs` 118 on main since `3584f3a`) → `rg -n "SessionConfig \{" crates src-tauri`: every literal adds it (README "Shared files", P3-5b item).
 - Ripple: the migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388).
@@ -51,7 +51,7 @@ P3-10b:
 pub struct ModeView { pub id: String, pub name: String }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigOptionView {
-    pub id: String, pub category: Option<String>,   // "mode" | "model" | "thought_level" | other | None
+    pub id: String, pub category: Option<String>,   // not IPC: ACP wire values ("mode" | "model" | "thought_level" | other | None)
     pub current_value: Option<String>,               // select options only; boolean options → None
     pub values: Vec<String>,                         // select values, flattened from groups
 }
@@ -86,6 +86,19 @@ pub fn snapshot_at_ready(init: &agentdock_acp::InitializeInfo, info: &agentdock_
 pub fn apply_update(prev: &SessionConfigReportedPayload, update: &serde_json::Value) -> Option<SessionConfigReportedPayload>;
 ```
 
+```ts
+// src/ipc/sessionConfig.ts (P3-10b) — enum values from src/ipc/contract.ts (CONVENTIONS §0 rule 10 (a)), never retyped here
+import { type ConfigValueStatus, type ConfigValueSource } from './contract';
+export type ConfigValue = { status: Extract<ConfigValueStatus, 'reported'>; value: string; source: ConfigValueSource }
+                        | { status: Extract<ConfigValueStatus, 'unknown'> };          // = P2-8a `ConfigValue` (P2-8 §4 lines 103–106)
+export interface SessionConfigView { permission_mode: ConfigValue; model: ConfigValue; effort: ConfigValue; agent_version: ConfigValue;
+  requested_permission_mode?: string; mode_drifted: boolean; permission_requests_received: number; edits_without_permission: boolean; }
+// IPC-only: authority = the error → code mapping of `session_config` (step 6); mirrored by session_config_view.json `error_codes`
+export const SESSION_CONFIG_ERROR_CODES = [/* exactly the fixture's error_codes */] as const;
+export function isSessionConfigView(v: unknown): v is SessionConfigView;
+export async function sessionConfig(sessionId: string): Promise<SessionConfigView>;
+```
+
 Value mapping (`ConfigValue` of P2-8a):
 
 | Field | Source, in order | Otherwise |
@@ -115,7 +128,7 @@ Never derived from adapter id, executable name, package version on disk, environ
 3. One transaction: `session.config_reported{trigger: session_ready, requested_permission_mode}` (actor adapter) then `S02` (P3-5 unchanged otherwise). After a successful `set_mode(m)` the snapshot records `permission_mode = reported m (acp_session_modes)`; after a successful `set_mode_config_option(mode_id, m)` it records `permission_mode = reported m (acp_config_options)` (the source names the mechanism that set the value, never `acp_session_modes` for a config option); the agent's own later `current_mode_update` / `config_option_update` wins over it. Known limitation (kept for alpha): the value recorded after a successful set is the one AgentDock asked for and the agent accepted without error, not one the agent reported back, because the `session/set_mode` response carries no mode and an agent is not required to send `current_mode_update` afterwards (waiting for one could leave the snapshot without a mode). An agent that accepts the request but runs in another mode shows its real mode only through a later update, and `mode_drifted` (step 6) shows the difference to `requested_permission_mode` then.
 4. Event loop: `current_mode_update` / `config_option_update` → `config_snapshot::apply_update` → `Some` → write `session.config_reported{trigger: agent_update}` (flush text first, like any non-text event). `available_commands_update`, `session_info_update`, `notice` stay ignored.
 5. Store: migration adds `sessions.config_snapshot_json` (latest payload) and `sessions.permission_requests_received` (incremented by the projector on `approval.requested{source: acp_permission}` of the session). `Store::session_config(session_id)`.
-6. Tauri `session_config(session_id) -> SessionConfigView { permission_mode, model, effort, agent_version (each value or "unknown"), requested_permission_mode?, mode_drifted: bool, permission_requests_received, edits_without_permission: bool }`. `mode_drifted` = requested is set and the latest reported mode differs. `edits_without_permission` = the session has at least one `session.tool_call` with kind `edit`/`delete`/`move` and `permission_requests_received == 0`.
+6. Tauri `session_config(session_id) -> SessionConfigView { permission_mode, model, effort, agent_version (each the P2-8a `ConfigValue` of the latest snapshot, serialized unchanged: `{ status: "reported", value, source }` or `{ status: "unknown" }`; the TS type is in §4), requested_permission_mode?, mode_drifted: bool, permission_requests_received, edits_without_permission: bool }`. `mode_drifted` = requested is set and the latest reported mode differs. `edits_without_permission` = the session has at least one `session.tool_call` with kind `edit`/`delete`/`move` and `permission_requests_received == 0`.
 7. `SessionConfigBadge`: one line "Mode · Model · Effort · Agent version" with `unknown` shown as "Unknown" / 「未知」; when `requested_permission_mode` is absent, "Mode not set by AgentDock"; when `mode_drifted`, "The agent changed its mode"; when `edits_without_permission`, "This session edited files without ever asking for permission. The agent may be running in its own auto or bypass mode; AgentDock cannot see or enforce that." (en + zh-TW, text nodes only).
 
 **Accepting rules for this packet's writes** (CONVENTIONS §0 rule 10 (b)): `session.config_reported` — P2-8 §5 line 168: `trigger: session_ready` only while the session is `starting` and immediately followed, in the same transaction, by that session's `S02 starting → idle` (the validator checks the next event; the store checks `starting`); `trigger: agent_update` only while the session is `idle`, `active` or `awaiting_permission`; the payload shape is P2-8 §4. Nothing else must follow it.
@@ -149,7 +162,7 @@ P3-10b (`session_runtime_mock.rs`; `config_snapshot` unit tests):
 
 P3-10b — `config_snapshot` unit tests in `crates/agentdock-orchestrator/src/config_snapshot.rs` (`#[cfg(test)] mod tests`, 3 tests): `modes_win_over_config_option_mode` (both present → `source: acp_session_modes`), `config_option_mode_used_without_modes` (→ `acp_config_options`), `apply_update_ignores_identical_values` (same mode again → `None`).
 
-`SessionConfigBadge.test.tsx`: `unknown_values_say_unknown`, `mode_not_set_notice`, `drift_and_bypass_warnings_are_text`.
+`SessionConfigBadge.test.tsx` (data from `session_config_view.json`'s `view`, fields overridden with values from `CONFIG_VALUE_STATUSES` / `CONFIG_VALUE_SOURCES`): `unknown_values_say_unknown`, `mode_not_set_notice`, `drift_and_bypass_warnings_are_text`, `ipc_fixture_matches_types` (the fixture `view` satisfies the `SessionConfigView` type guard; the error codes `src/ipc/sessionConfig.ts` exports equal the fixture's `error_codes` as a set). `contract.test.ts` gains the `CONFIG_VALUE_STATUSES` and `CONFIG_VALUE_SOURCES` rows.
 
 Command registration (CONVENTIONS §0 rule 8): P3-10b adds `session_config` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
 
@@ -161,7 +174,8 @@ cargo test -p agentdock-acp --test client_mock -- --test-threads=1        # P3-1
 cargo test -p agentdock-acp --test adapters_config                        # P3-10a: + 1
 cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threads=1   # P3-10b: previous count + 9
 cargo test -p agentdock-orchestrator --lib config_snapshot::             # P3-10b: the 3 unit tests above (the 9 runtime tests run in the session_runtime_mock line)
-npm test                                                                  # 3 new tests
+npm test                                                                  # 4 new tests (plus mirrors_equal_schema_enums if P3-10b creates contract.test.ts)
+cargo test -p agentdock-desktop session_config_view_matches_fixture       # P3-10b: 1 pass
 npm run typecheck                                                         # the IPC code `adapter_forbidden_mode` is typed (CONVENTIONS §0 rule 6)
 python -B -I docs/contracts/validate_fixtures.py
 cargo clippy --workspace --all-targets -- -D warnings                     # every test target of every workspace member compiles (§3 ripple hits)

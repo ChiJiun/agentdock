@@ -4,7 +4,7 @@
 
 Issues: #6, #10 | Gate (#51): G1 (Windows usability) | Model tier: **S**
 
-Line numbers refer to main `bc75159` unless stated otherwise.
+Line numbers refer to main `3584f3a` unless a line names another commit (README "Status" line). Lines first checked at `bc75159` lie in files that did not change between `bc75159` and `3584f3a`, so they are the same at `3584f3a`.
 
 ## 1. Goal and non-goals
 
@@ -36,7 +36,7 @@ Non-goals: installing, upgrading or repairing anything (no `winget`, no `npm -g`
 
 ## 3. Files
 
-- New: `crates/agentdock-integrations/src/env_check.rs`, `crates/agentdock-integrations/tests/env_check.rs`, `src-tauri/src/commands/environment.rs`, `src/ipc/environment.ts`, `src/components/EnvironmentPanel.tsx`, `src/components/EnvironmentPanel.test.tsx`, `src/components/EnvironmentWarning.tsx` (the one-line launch warning), `docs/dev/windows-environment.md`.
+- New: `crates/agentdock-integrations/src/env_check.rs`, `crates/agentdock-integrations/tests/env_check.rs`, `src-tauri/src/commands/environment.rs`, `src/ipc/environment.ts`, `src/components/EnvironmentPanel.tsx`, `src/components/EnvironmentPanel.test.tsx`, `src/components/EnvironmentWarning.tsx` (the one-line launch warning), `src-tauri/tests/fixtures/ipc/env_report.json` (`{ "report": <an EnvReport with one blocking and one advisory probe>, "probes": [..], "statuses": [..], "severities": [..], "reasons": [..] }`: the IPC fixture for the IPC-only enums `Probe`, `ProbeStatus`, `Severity` and the `REASONS` keys, CONVENTIONS §0 rule 10 (a); same pattern as P1-2's `app_info.json`), `docs/dev/windows-environment.md`.
 - Modified: `crates/agentdock-integrations/src/lib.rs` (created by P5-1, a prerequisite), the registration of `environment_report` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod environment;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-environment-report`), `src-tauri/tests/command_registration.rs` (`COMMANDS` gains `environment_report`), `src/App.tsx` (renders `EnvironmentWarning` in the composer dock next to `compose-footnote`, App.tsx line 285; there is no separate task launch form yet), `src/i18n/messages.ts`.
 - Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit): this packet adds no field or variant to a type that exists on main. The new command is registered where the existing ones are: `rg -n "generate_handler|commands::" src-tauri` (known at `bc75159`: `src-tauri/src/lib.rs` 10–14; P3-7 may have moved it).
 
@@ -46,24 +46,26 @@ Non-goals: installing, upgrading or repairing anything (no `winget`, no `npm -g`
 // crates/agentdock-integrations/src/env_check.rs
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Probe { Git, GitBash, ClaudeGitBashPath, Pwsh, WindowsPowershell, Node, Wsl }
+pub enum Probe { Git, GitBash, ClaudeGitBashPath, Pwsh, WindowsPowershell, Node, Wsl }   // IPC-only: env_report.json `probes`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ProbeStatus { Found, Missing, Unusable }
+pub enum ProbeStatus { Found, Missing, Unusable }   // IPC-only: env_report.json `statuses`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Severity { Blocking, Advisory, Info }
+pub enum Severity { Blocking, Advisory, Info }   // IPC-only: env_report.json `severities`
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ProbeResult {
     pub probe: Probe, pub status: ProbeStatus, pub severity: Severity,
     pub path: Option<String>,            // shown to the user; home directory replaced by "~"
     pub version: Option<String>,         // parsed, e.g. "2.45.0"
     pub distribution: Option<String>,    // "git_for_windows" when the version string says so
-    pub reason: Option<&'static str>,    // fixed English key, localized in the UI
+    pub reason: Option<&'static str>,    // one of REASONS (fixed English key, localized in the UI)
     pub used_by: Vec<String>,            // adapter ids / "agentdock"
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct EnvReport { pub os: &'static str, pub probes: Vec<ProbeResult>, pub platform_skipped_checks: Vec<String> }
+pub struct EnvReport { pub os: &'static str /* std::env::consts::OS, shown as text: not a closed value set */, pub probes: Vec<ProbeResult>, pub platform_skipped_checks: Vec<String> }
+/// Every `reason` key `run` can produce (IPC-only: env_report.json `reasons`); `run` takes reasons only from here.
+pub const REASONS: &[&str] = &[/* fixed while writing step 3, e.g. "not_found_on_path", "version_below_minimum" */];
 /// Only what the probes need, so `agentdock-integrations` does not depend on `agentdock-acp`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterUse { pub id: String, pub node_script: bool, pub launch_path: String }
@@ -80,7 +82,15 @@ pub async fn run(inputs: EnvInputs<'_>) -> EnvReport;
 ```
 
 ```ts
-// src/ipc/environment.ts
+// src/ipc/environment.ts — IPC-only value lists, each checked against src-tauri/tests/fixtures/ipc/env_report.json (§6)
+export const PROBES = ['git', 'git_bash', 'claude_git_bash_path', 'pwsh', 'windows_powershell', 'node', 'wsl'] as const; // probes
+export const PROBE_STATUSES = ['found', 'missing', 'unusable'] as const;   // statuses
+export const SEVERITIES = ['blocking', 'advisory', 'info'] as const;        // severities
+export const ENV_REASONS = [/* exactly REASONS */] as const;                // reasons; messages.ts is typed Record<EnvReason, string>
+export type EnvReason = typeof ENV_REASONS[number];
+export interface ProbeResult { probe: typeof PROBES[number]; status: typeof PROBE_STATUSES[number]; severity: typeof SEVERITIES[number];
+  path: string | null; version: string | null; distribution: string | null; reason: EnvReason | null; used_by: string[]; }
+export interface EnvReport { os: string; probes: ProbeResult[]; platform_skipped_checks: string[]; }
 export async function environmentReport(): Promise<EnvReport>;   // Tauri command `environment_report`, read-only
 ```
 
@@ -111,7 +121,7 @@ export async function environmentReport(): Promise<EnvReport>;   // Tauri comman
 | `platform_skipped_checks_listed` | all | a check with `platforms: ["linux"]` on Windows (or `["windows"]` on Linux) → listed |
 | `never_runs_shells` | all | fake `bash`/`pwsh`/`wsl` that create a marker file when run → markers absent |
 
-`EnvironmentPanel.test.tsx`: `blocking_shown_first`, `install_links_are_plain_links_no_auto_open`, `zh_tw_labels`; `EnvironmentWarning` is covered by `warning_only_for_blocking_or_adapter_advisory` in the same file.
+`EnvironmentPanel.test.tsx`: `blocking_shown_first`, `install_links_are_plain_links_no_auto_open`, `zh_tw_labels`; `EnvironmentWarning` is covered by `warning_only_for_blocking_or_adapter_advisory` in the same file; `ipc_fixture_matches_types` (`PROBES`, `PROBE_STATUSES`, `SEVERITIES` and `ENV_REASONS` each equal the matching fixture array as a set; the fixture `report` renders). Panel test data starts from the fixture's `report` and overrides fields with values from those arrays. Rust unit tests in `src-tauri/src/commands/environment.rs`: `env_report_matches_fixture` (an `EnvReport` built in the test serializes to exactly `report`) and `env_values_match_fixture` (lists built by an exhaustive `match` over `Probe`, `ProbeStatus` and `Severity`, and `REASONS`, equal the fixture arrays as sets).
 
 Command registration (CONVENTIONS §0 rule 8): adds `environment_report` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
 
@@ -120,7 +130,8 @@ Command registration (CONVENTIONS §0 rule 8): adds `environment_report` to `COM
 ```bash
 cargo test -p agentdock-desktop --test command_registration       # every_command_is_registered passes with environment_report
 cargo test -p agentdock-integrations --test env_check     # Linux: 6 pass; Windows: 10 pass
-npm test                                                  # 4 new tests
+npm test                                                  # 5 new tests
+cargo test -p agentdock-desktop env_                      # env_report_matches_fixture and env_values_match_fixture pass
 ```
 
 Windows-only (CI `rust-windows`): the four Windows-only tests pass on `windows-latest`. Manual (owner, Windows): open the panel on a machine with Git for Windows and one without `pwsh`; screenshot in the PR.

@@ -95,13 +95,15 @@ pub struct CheckDef {
     /// Where this check can run (e.g. a verifier that needs Linux). None = every platform.
     /// 1..=3 unique values. On another platform the check is not run and writes no events (P5-4 lists it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub platforms: Option<Vec<Platform>>,
+    pub platforms: Option<Vec<CheckPlatform>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Platform { Linux, Windows, Macos }
-impl Platform { pub fn current() -> Platform; }
+/// Named `CheckPlatform`, not `Platform`: P4-2's `agentdock_policy::classify::Platform` (#112 `classify.rs` line 286) is a
+/// different enum, and both are imported in orchestrator code. Not IPC: `checks.json` file format only.
+pub enum CheckPlatform { Linux, Windows, Macos }
+impl CheckPlatform { pub fn current() -> CheckPlatform; }
 
 /// Rejected in extra_env (ASCII case-insensitive). Anything that changes Git/GitHub targets,
 /// carries credentials, or overrides the executable search path.
@@ -125,7 +127,7 @@ impl CheckFile {
     /// Missing file → Ok(empty). Invalid file → Err (never partially loaded).
     pub fn load(path: &std::path::Path) -> Result<CheckFile, CheckConfigError>;
     pub fn for_project(&self, project_id: &str) -> &[CheckDef];
-    /// The project's checks that run on `Platform::current()`; the others are reported by P5-4, never run.
+    /// The project's checks that run on `CheckPlatform::current()`; the others are reported by P5-4, never run.
     pub fn runnable_for_project(&self, project_id: &str) -> Vec<&CheckDef>;
 }
 impl CheckDef {

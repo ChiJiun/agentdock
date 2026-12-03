@@ -15,7 +15,7 @@ Goals:
 - User decision API: accepts only decisions for approvals that are still pending, unexpired, of the same task, with a matching fingerprint; the actor is always `user`.
 - Policy rule file (user-level, app data directory): may auto-approve only classes that do not require the user; any class may be denied by policy. `git_push` can be auto-approved only by a rule the user created (current proposal for ADR-0003 open question 7).
 - **Classes that always require the user** (`requires_user`, §4): P4-2's `user_only()` set (`pr_merge`, `force_push`, `branch_delete`, `worktree_remove`, `destructive_command`, `unclassified`; schema `PolicyClass` description) **plus `config_write`**, which P4-3 adds on its own (it does not change P4-2 or the schema: being stricter than the schema's list is allowed, the contract only says which classes policy must never approve). In particular `config_write`, `destructive_command` and `unclassified` can never be auto-approved: a policy file with an `Allow` rule for any `requires_user` class is rejected at load (`PolicyFileError::AllowForUserOnlyClass`), and `decide` never returns `Approve` for one even if such a rule reaches it. `ApprovalView.user_only` is `requires_user(class)`.
-- **Any `Ask` path means the user decides** (P4-1 §11 "Treating `Ask` as `Allow`"): when P4-2's `Classified.paths` holds a `ScopeDecision::Ask(_)` for any path (`ShortName83`, `NonExistentParentChain`), and no path is `Deny`, `decide` returns `AskUser` whatever the rules say; only a `Deny` (built-in path deny or a user `Deny` rule) may still settle it without the user. P4-3 never looks only at `Deny`.
+- **Any `Ask` path means the user decides** (P4-1 §11 "Treating `Ask` as `Allow`"): when P4-2's `Classification.paths` (`crates/agentdock-policy/src/classify.rs` lines 336 / 343 at #112 head `a433957`) holds a `ScopeDecision::Ask(_)` for any path (`ShortName83`, `NonExistentParentChain`), and no path is `Deny`, `decide` returns `AskUser` whatever the rules say; only a `Deny` (built-in path deny or a user `Deny` rule) may still settle it without the user. P4-3 never looks only at `Deny`.
 - Adversarial tests: forged, expired, replayed, cross-task, policy approving merge, cancel, restart.
 - **§5A is the single state table** for turn cancel, host shutdown, agent exit, protocol error, queued permissions and killed operations. P3-4, P3-5 and P8-3 implement their rows and define no ordering of their own.
 
@@ -55,7 +55,7 @@ pub struct PolicyRule {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RuleDecision { Allow, Deny }
+pub enum RuleDecision { Allow, Deny } // not IPC: `<app data>/policy.json` format only (§5 step 2); no schema enum
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PolicyFile { pub version: u32, pub rules: Vec<PolicyRule> } // version 1; <= 64 rules
 
@@ -64,7 +64,7 @@ pub enum PolicyDecision { Approve { rule_id: String }, Deny { rule_id: String },
 
 /// The classes no policy may approve: `class.user_only()` (P4-2) or `class == PolicyClass::ConfigWrite`.
 pub fn requires_user(class: crate::classify::PolicyClass) -> bool;
-/// What the path checks of P4-2's `Classified.paths` said, reduced for `decide` (host-policy operations pass both false).
+/// What the path checks of P4-2's `Classification.paths` said, reduced for `decide` (host-policy operations pass both false).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PathVerdict { pub any_deny: bool, pub any_ask: bool }
 /// Pure. Order: built-in deny (`paths.any_deny` → `Deny{builtin.path_scope}`) → user Deny rules →
@@ -188,7 +188,7 @@ impl ApprovalService {
 3. `on_permission(ctx)`:
    1. From projections, get the session's state, its task and the task's state, and the session cwd's `ScopedPath`.
    2. **Session guard** (§5A row C5): the session must be `active`. In any other state (`awaiting_permission` after a cancelled turn, `idle`, `suspended`, ...) write nothing, answer the ticket `cancelled` (`respond_permission(ticket, Cancelled)`; the facade also drops its queue) and log a `tracing` warning. S10 is legal only from `active`.
-   3. `classify_permission(ctx.tool_call, scope, base)`; `PathVerdict { any_deny: any path is Deny(_), any_ask: any path is Ask(_) }` from **every** entry of `Classified.paths` (match `ScopeDecision` exhaustively, no wildcard arm, so a new variant fails to compile instead of passing as `Allow`).
+   3. `classify_permission(ctx.tool_call, scope, base)`; `PathVerdict { any_deny: any path is Deny(_), any_ask: any path is Ask(_) }` from **every** entry of `Classification.paths` (match `ScopeDecision` exhaustively, no wildcard arm, so a new variant fails to compile instead of passing as `Allow`).
    4. Blocking or not, by task state (`checkpoint-and-replay.md` line 96):
       - `running` → **blocking**: `return_state: running`.
       - `verifying` / `review` → **non-blocking**: no `return_state`, no task transition (e.g. the reviewer session).

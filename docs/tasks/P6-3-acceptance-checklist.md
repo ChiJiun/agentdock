@@ -4,7 +4,7 @@
 
 Issues: #10, #47 (definition of done) | Gate (#51): G6 (agents cannot self-report PASS) | Model tier: **S/R**
 
-Line numbers refer to main `bc75159` unless stated otherwise.
+Line numbers refer to main `3584f3a` unless a line names another commit (README "Status" line). Lines first checked at `bc75159` lie in files that did not change between `bc75159` and `3584f3a`, so they are the same at `3584f3a`.
 
 ## 1. Goal and non-goals
 
@@ -26,8 +26,8 @@ Non-goals: flipping items from check results (V1; contract row "`orchestrator` w
 
 ## 3. Files
 
-- New: `crates/agentdock-orchestrator/src/acceptance.rs`, `crates/agentdock-orchestrator/tests/acceptance_flow.rs`, `crates/agentdock-store/src/migrations/000N_task_acceptance.sql` (next free number when it merges), `src-tauri/src/commands/acceptance.rs`, `src/ipc/acceptance.ts`, `src/components/AcceptanceChecklist.tsx`, `src/components/AcceptanceChecklist.test.tsx`.
-- Modified: `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 93 on main `3584f3a`, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `task.acceptance_recorded` out of the "no projection row" arm P2-8c put it in: → `tasks.acceptance_json`), `crates/agentdock-store/src/projector/mod.rs` (`TaskRow` (line 87), `TASK_COLUMNS` and `task_row` (lines 169–186) gain `acceptance_json`; `Store::task` / `tasks` read it), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` (created by P3-7, a prerequisite; `Ready` gets `acceptance: Arc<AcceptanceService>`), the registration of the commands `acceptance_define`, `acceptance_confirm` and `acceptance_reset` in `commands/acceptance.rs` (the three `src/ipc/acceptance.ts` wrappers of §4; CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod acceptance;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-acceptance-define`, `allow-acceptance-confirm`, `allow-acceptance-reset`), `src-tauri/tests/command_registration.rs`; `src/i18n/messages.ts`.
+- New: `crates/agentdock-orchestrator/src/acceptance.rs`, `crates/agentdock-orchestrator/tests/acceptance_flow.rs`, `crates/agentdock-store/src/migrations/000N_task_acceptance.sql` (next free number when it merges), `src-tauri/src/commands/acceptance.rs`, `src/ipc/acceptance.ts`, `src/components/AcceptanceChecklist.tsx`, `src/components/AcceptanceChecklist.test.tsx`, `src-tauri/tests/fixtures/ipc/acceptance_view.json` (`{ "checklist": <an AcceptanceChecklist with one item of each status and both verification kinds>, "error_codes": [<every AcceptanceError IPC code>] }`; Rust tests `acceptance_view_matches_fixture` and `acceptance_error_codes_match_fixture` in `commands/acceptance.rs`, the TS test in `AcceptanceChecklist.test.tsx`; CONVENTIONS §0 rule 10 (a)).
+- Modified: `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 93 on main `3584f3a`, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `task.acceptance_recorded` out of the "no projection row" arm P2-8c put it in: → `tasks.acceptance_json`), `crates/agentdock-store/src/projector/mod.rs` (`TaskRow` (line 87), `TASK_COLUMNS` and `task_row` (lines 169–186) gain `acceptance_json`; `Store::task` / `tasks` read it), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` (created by P3-7, a prerequisite; `Ready` gets `acceptance: Arc<AcceptanceService>`), the registration of the commands `acceptance_define`, `acceptance_confirm` and `acceptance_reset` in `commands/acceptance.rs` (the three `src/ipc/acceptance.ts` wrappers of §4; CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod acceptance;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-acceptance-define`, `allow-acceptance-confirm`, `allow-acceptance-reset`), `src-tauri/tests/command_registration.rs`; `src/i18n/messages.ts`; `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (CONVENTIONS §0 rule 10 (a); new if no earlier packet created them, README "Shared files": `ACCEPTANCE_STATUSES` ↔ `/$defs/AcceptanceItem/properties/status` and `VERIFICATION_KINDS` ↔ the `kind` consts of `AcceptanceItem.verification`, both added by P2-8c, P2-8 §4 lines 149–153).
 - Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit; line numbers known at `bc75159`, orientation only):
   - `TaskRow.acceptance_json` → `rg -n "TaskRow \{|TASK_COLUMNS|FROM tasks" crates src-tauri`: every struct literal and column list (known: `projector/mod.rs` 87, 169, 175, 254, 265; `tests/recovery_kill.rs` 74 only names the type).
   - The migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
@@ -63,9 +63,17 @@ impl AcceptanceService {
 ```
 
 ```ts
-// src/ipc/acceptance.ts
+// src/ipc/acceptance.ts — the shape of P2-8c's `AcceptanceChecklist` (P2-8 §4 lines 149–153); enum values come from
+// src/ipc/contract.ts (`ACCEPTANCE_STATUSES`, `VERIFICATION_KINDS`), never retyped here
+import { type AcceptanceStatus, type VerificationKind } from './contract';
+export interface ChecklistItem { item_id: string; description: string;
+  verification: { kind: Extract<VerificationKind, 'check'>; check_name: string } | { kind: Extract<VerificationKind, 'manual'> };
+  status: AcceptanceStatus; evidence?: { check_id: string } | { user_confirmed_at: string }; }
+export interface Checklist { version: 1; items: ChecklistItem[]; }
+// IPC-only: authority = the AcceptanceError → code mapping in commands/acceptance.rs; mirrored by acceptance_view.json `error_codes`
+export const ACCEPTANCE_ERROR_CODES = [/* exactly the fixture's error_codes */] as const;
 export async function acceptanceDefine(taskId: string, input: { lines: string } | { json: string }): Promise<Checklist>;
-export async function acceptanceConfirm(taskId: string, itemId: string, shownStatus: ItemStatus): Promise<void>;
+export async function acceptanceConfirm(taskId: string, itemId: string, shownStatus: AcceptanceStatus): Promise<void>;
 export async function acceptanceReset(taskId: string, itemId: string): Promise<void>;
 ```
 
@@ -97,7 +105,7 @@ export async function acceptanceReset(taskId: string, itemId: string): Promise<v
 | `unverified_in_sees_uncommitted_change` | inside one `Store::transact`, `item_changed` to `passed` then `unverified_in(tx)` → the item is no longer listed |
 | `replay_restores_checklist` | reopen the store → `tasks.acceptance_json` equals the last event's checklist |
 
-`AcceptanceChecklist.test.tsx`: `status_texts`, `confirm_dialog_shows_item_text`, `no_verify_all_button`, `description_rendered_as_text` (`<img onerror>`).
+`AcceptanceChecklist.test.tsx`: `status_texts`, `confirm_dialog_shows_item_text`, `no_verify_all_button`, `description_rendered_as_text` (`<img onerror>`), `ipc_fixture_matches_types` (the fixture `checklist` renders one row per item; `ACCEPTANCE_ERROR_CODES` equals the fixture's `error_codes` as a set). `status_texts` takes its statuses from `ACCEPTANCE_STATUSES`, so a new schema status fails until it has a text. `contract.test.ts` gains the `ACCEPTANCE_STATUSES` and `VERIFICATION_KINDS` rows.
 
 Command registration (CONVENTIONS §0 rule 8): adds `acceptance_define`, `acceptance_confirm` and `acceptance_reset` to `COMMANDS` in `src-tauri/tests/command_registration.rs`.
 
@@ -107,7 +115,8 @@ Command registration (CONVENTIONS §0 rule 8): adds `acceptance_define`, `accept
 cargo test -p agentdock-desktop --test command_registration       # every_command_is_registered passes with acceptance_define, acceptance_confirm and acceptance_reset
 cargo test -p agentdock-orchestrator --test acceptance_flow -- --test-threads=1   # 10 pass
 cargo test -p agentdock-store                                                      # projector + migration (+ lock_and_migrate)
-npm test                                                                           # 4 new tests
+npm test                                                                           # 5 new tests (plus mirrors_equal_schema_enums if P6-3 creates contract.test.ts)
+cargo test -p agentdock-desktop acceptance_                                         # acceptance_view_matches_fixture and acceptance_error_codes_match_fixture pass
 npm run typecheck                                                                  # the IPC code `unverified_items` is typed (CONVENTIONS §0 rule 6)
 python -B -I docs/contracts/validate_fixtures.py
 cargo clippy --workspace --all-targets -- -D warnings                              # every test target of every workspace member compiles (§3 ripple hits)

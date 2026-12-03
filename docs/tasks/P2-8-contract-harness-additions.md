@@ -4,7 +4,7 @@
 
 Issues: #7, #8, #10 | Gate (#51): G3 (event log), G7 (host policy) | Model tier: **St** (strong model implements and reviews)
 
-Line numbers refer to main `bc75159` unless stated otherwise.
+Line numbers refer to main `3584f3a` unless a line names another commit (README "Status" line). Lines first checked at `bc75159` lie in files that did not change between `bc75159` and `3584f3a`, so they are the same at `3584f3a`.
 
 **This is a contract packet.** CONVENTIONS §0 rule 4 ("do not edit ADRs or contracts") does not apply to it: like PR #108 it edits `docs/contracts/` and the "Enforcement boundary" section that ADR-0003 mirrors (the validator requires both copies to be identical). It must not change anything else in ADR-0003.
 
@@ -35,7 +35,7 @@ Non-goals: any behaviour (launching, approving, executing fs requests, pausing, 
 
 ## 3. Files
 
-**This section is search-driven, not a complete list** (CONVENTIONS §0 rule 6). Every change that ripples into existing code (a new field, enum value, event type, hard-coded count or migration) is given with a search command. Before implementing each sub-PR, and again before opening it, re-run each command on the current main over `crates`, `src-tauri` and every other workspace member (plus `docs/contracts` / `docs/decisions` where the command names them) and update **every** hit, whether listed below or not. The line numbers are the hits known at `bc75159` (plus the P3-5a files of `b500ee4`), for orientation only. `cargo clippy --workspace --all-targets -- -D warnings` (§7) finds missed struct literals and exhaustive `match`es; hard-coded counts, string assertions and rules that silently reject a new value are found only by the searches.
+**This section is search-driven, not a complete list** (CONVENTIONS §0 rule 6). Every change that ripples into existing code (a new field, enum value, event type, hard-coded count or migration) is given with a search command. Before implementing each sub-PR, and again before opening it, re-run each command on the current main over `crates`, `src-tauri` and every other workspace member (plus `docs/contracts` / `docs/decisions` where the command names them) and update **every** hit, whether listed below or not. The line numbers are the hits known when the packet was written, at main `3584f3a` (see the line-number note at the top), for orientation only. `cargo clippy --workspace --all-targets -- -D warnings` (§7) finds missed struct literals and exhaustive `match`es; hard-coded counts, string assertions and rules that silently reject a new value are found only by the searches.
 
 Contracts and docs (fixed files):
 
@@ -159,7 +159,7 @@ TaskAcceptanceRecordedPayload (actor: user | orchestrator | adapter) = {
 TaskStateChangedPayload += acceptance_ack?: { unverified_item_ids: string[1..64] }   // T28 / T29 only
 ```
 
-Rust (`agentdock-core`): one struct per payload with the `if/then` rules as `PayloadRules::validate` arms (same style as `SessionOutputLimitedPayload`), enum variants added in `enums.rs`, `EventBody` variants `SessionConfigReported`, `SessionClientMethodHandled`, `SessionDenialLimitReached`, `SessionReviewVerdictRecorded`, `TaskAcceptanceRecorded`.
+Rust (`agentdock-core`): one struct per payload with the `if/then` rules as `PayloadRules::validate` arms (same style as `SessionOutputLimitedPayload`), enum variants added in `enums.rs`; inline payload enums become named Rust enums in the payload module, as `OperationFailedPayload.effect` is `FailureEffect` (`crates/agentdock-core/src/payload/operation.rs` 235 on main `3584f3a`) — for `session.client_method_handled` (P2-8a) they are `ClientFsMethod`, `ClientMethodDecision` and `ClientFsDenyReason` in `payload/session.rs` (public as `agentdock_core::payload::session::*`; serde `snake_case`, checked by `payload_enums_match_schema`), which P4-6 uses directly instead of declaring copies; `EventBody` variants `SessionConfigReported`, `SessionClientMethodHandled`, `SessionDenialLimitReached`, `SessionReviewVerdictRecorded`, `TaskAcceptanceRecorded`.
 
 ## 5. Implementation steps
 
