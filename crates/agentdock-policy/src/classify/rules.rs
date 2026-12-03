@@ -119,8 +119,6 @@ const SUDO: Opts = Opts {
         "-A",
         "-B",
         "-N",
-        "-i",
-        "-s",
         "--preserve-env",
         "--set-home",
         "--non-interactive",
@@ -131,16 +129,14 @@ const SUDO: Opts = Opts {
         "--askpass",
         "--bell",
         "--no-update",
-        "--login",
-        "--shell",
     ],
 };
 const DOAS: Opts = Opts {
-    value: &["-u", "-C"],
+    value: &["-u"],
     flags: &["-n", "-s", "-L"],
 };
 const ENV: Opts = Opts {
-    value: &["-u", "--unset", "-C", "--chdir"],
+    value: &["-u", "--unset"],
     flags: &[
         "-i",
         "--ignore-environment",
@@ -227,127 +223,6 @@ const XARGS: Opts = Opts {
         "--open-tty",
     ],
 };
-const UV_RUN: Opts = Opts {
-    value: &[
-        "--from",
-        "--with",
-        "--with-editable",
-        "--with-requirements",
-        "--python",
-        "-p",
-        "--package",
-        "--directory",
-        "--project",
-        "--env-file",
-        "--extra",
-        "--group",
-        "--only-group",
-        "--no-group",
-        "--index",
-        "--default-index",
-        "--index-url",
-        "--extra-index-url",
-        "--find-links",
-        "-f",
-        "--config-file",
-        "--cache-dir",
-        "--python-platform",
-        "--color",
-        "--refresh-package",
-        "--upgrade-package",
-        "--reinstall-package",
-        "--no-binary-package",
-        "--no-build-package",
-        "--exclude-newer",
-        "--index-strategy",
-        "--keyring-provider",
-        "--link-mode",
-        "--resolution",
-        "--prerelease",
-        "--fork-strategy",
-        "--no-extra",
-        "--config-setting",
-        "-C",
-    ],
-    flags: &[
-        "--frozen",
-        "--locked",
-        "--no-sync",
-        "--isolated",
-        "--active",
-        "--no-active",
-        "--no-project",
-        "--all-extras",
-        "--no-dev",
-        "--dev",
-        "--all-groups",
-        "--no-default-groups",
-        "-q",
-        "-v",
-        "--quiet",
-        "--verbose",
-        "--offline",
-        "--no-cache",
-        "-n",
-        "--exact",
-        "--no-env-file",
-        "--all-packages",
-        "--no-editable",
-        "--compile-bytecode",
-        "--refresh",
-        "--upgrade",
-        "-U",
-        "--reinstall",
-        "--no-build",
-        "--no-binary",
-        "--native-tls",
-        "--no-progress",
-        "--no-config",
-        "--preview",
-    ],
-};
-const NPX: Opts = Opts {
-    value: &["-p", "--package", "--shell"],
-    flags: &[
-        "-y",
-        "--yes",
-        "--no",
-        "--no-install",
-        "--ignore-existing",
-        "-q",
-        "--quiet",
-        "--prefer-offline",
-        "--prefer-online",
-        "--offline",
-    ],
-};
-const PNPM_DLX: Opts = Opts {
-    value: &["--package"],
-    flags: &["-s", "--silent"],
-};
-const YARN_DLX: Opts = Opts {
-    value: &["-p", "--package"],
-    flags: &["-q", "--quiet"],
-};
-const PIPX_RUN: Opts = Opts {
-    value: &["--spec", "--python", "--pip-args", "--index-url", "--path"],
-    flags: &[
-        "--no-cache",
-        "--pypackages",
-        "--system-site-packages",
-        "--editable",
-        "-e",
-        "-q",
-        "-v",
-        "--quiet",
-        "--verbose",
-    ],
-};
-const BUNX: Opts = Opts {
-    value: &["-p", "--package"],
-    flags: &["--bun", "--silent", "--no-install", "--verbose"],
-};
-
 /// Read-only commands whose class does not depend on their arguments: `xargs` may run them.
 const XARGS_SAFE: &[&str] = &[
     "ls",
@@ -409,7 +284,7 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// Environment variables a command may be given (`NAME=value cmd`, `env`, `export`, `cross-env`).
+/// Environment variables a command may be given (`NAME=value cmd`, `env`, `export`).
 /// Each changes only logging, colors, a mode string or the locale; none picks a program, loads
 /// code or moves where configuration is read (round 4: every other assignment is `unclassified`).
 ///
@@ -521,16 +396,21 @@ const WINPTY: Opts = Opts {
     flags: &["--mouse", "-Xallow-non-tty", "-Xplain", "-Xcolor"],
 };
 
-/// Package managers whose `run` / `exec` style subcommand runs an arbitrary program.
-fn runner_subcommands(name: &str) -> &'static [&'static str] {
-    match name {
-        "uv" => &["run"],
-        "poetry" | "pipx" => &["run"],
-        "npm" => &["exec", "x"],
-        "pnpm" | "yarn" => &["exec", "dlx"],
-        "bun" => &["x", "exec"],
-        _ => &[],
-    }
+const PACKAGE_RUNNER: Rule = (
+    Unclassified,
+    "package runner runs a program that is not visible",
+);
+
+/// Round 5 (1): `argv[0]` with a directory separator or a drive letter.
+fn names_path(word: &str) -> bool {
+    let b = word.as_bytes();
+    word.contains(['/', '\\']) || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
+}
+
+/// Round 5 (8): a batch file (`x.bat`, `x.cmd`), which Windows runs through cmd.
+fn is_batch(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    lower.ends_with(".bat") || lower.ends_with(".cmd")
 }
 
 fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
@@ -567,6 +447,15 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
         if ctx.globbed(first) {
             return (Unclassified, "command name with a wildcard");
         }
+        // Round 5 (1): a program named by a path (`./x`, `/usr/bin/x`, `C:\x\git.exe`) is
+        // whatever file is there, not the program this reader models.
+        if names_path(first) {
+            return (Unclassified, "program named by a path");
+        }
+        // Round 5 (8): `.bat` and `.cmd` files run through cmd, which is not modelled.
+        if is_batch(first) {
+            return (Unclassified, "batch file runs through cmd");
+        }
         // B3 (round 4): `rd/s/q`, `cmd/c`, `del.` are split differently by cmd.
         if cmd && cmd_glued(first) {
             return (Unclassified, "cmd command word not split as cmd splits it");
@@ -598,7 +487,7 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
                 other => other,
             },
             "doas" => skip(&DOAS, "unknown doas option"),
-            "env" => match env_wrapper(rest, ctx, out, floor) {
+            "env" => match env_wrapper(rest, floor) {
                 EnvResult::Next(k) => Ok(i + 1 + k),
                 EnvResult::Done(rule) => return rule,
             },
@@ -629,19 +518,7 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
                 skip(&COMMAND, "unknown command option")
             }
             "exec" => skip(&EXEC, "unknown exec option"),
-            // `cross-env NAME=value ... cmd`: the assignments are read by the loop.
-            "cross-env" => Ok(i + 1),
             "winpty" => skip(&WINPTY, "unknown winpty option"),
-            "fd" | "fdfind"
-                if rest.iter().any(|a| {
-                    matches!(a.as_str(), "-x" | "-X" | "--exec" | "--exec-batch")
-                        || a.starts_with("--exec=")
-                        || a.starts_with("--exec-batch=")
-                        || cluster(a).is_some_and(|c| c.contains(['x', 'X']))
-                }) =>
-            {
-                return (Unclassified, "fd --exec runs a command")
-            }
             "nohup" => skip(&NOHUP, "unknown nohup option"),
             "setsid" => skip(&SETSID, "unknown setsid option"),
             "stdbuf" => skip(&STDBUF, "unknown stdbuf option"),
@@ -654,60 +531,19 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
                 via_xargs = true;
                 skip(&XARGS, "unknown xargs option")
             }
-            "uv" if rest.first().is_some_and(|a| a == "run") => uv_run(&rest[1..], i + 2),
-            "uv" if rest.first().is_some_and(|a| a == "tool")
-                && rest.get(1).is_some_and(|a| a == "run") =>
-            {
-                uv_run(&rest[2..], i + 3)
-            }
-            "uvx" => uv_run(rest, i + 1),
-            "npx" => match npx(rest, i + 1, ctx, out) {
-                Ok(n) => Ok(n),
-                Err(rule) => return rule,
-            },
+            // Round 5 (2): package runners pick, download or build the program they run from
+            // a registry, a lock file or a project configuration: not visible here.
+            "npx" | "pnpx" | "bunx" | "uvx" | "uv" | "pipx" | "poetry" | "pdm" | "hatch"
+            | "rye" | "cross-env" | "cross-env-shell" => return PACKAGE_RUNNER,
             "npm" if rest.first().is_some_and(|a| a == "exec" || a == "x") => {
-                match npx(&rest[1..], i + 2, ctx, out) {
-                    Ok(n) => Ok(n),
-                    Err(rule) => return rule,
-                }
+                return PACKAGE_RUNNER
             }
-            "pnpm" if rest.first().is_some_and(|a| a == "dlx" || a == "exec") => {
-                let after = &rest[1..];
-                if after
-                    .first()
-                    .is_some_and(|a| a == "-c" || a == "--shell-mode")
-                {
-                    let text = after[1..].join(" ");
-                    return unwrap_text(
-                        &text,
-                        ctx,
-                        &[Dialect::Posix, Dialect::Cmd],
-                        out,
-                        "pnpm -c",
-                    );
-                }
-                skip_opts(after, &PNPM_DLX)
-                    .map(|k| i + 2 + k)
-                    .map_err(|()| (Unclassified, "unknown pnpm dlx or exec option"))
+            "pnpm" | "yarn" if rest.first().is_some_and(|a| a == "dlx" || a == "exec") => {
+                return PACKAGE_RUNNER
             }
-            "yarn" if rest.first().is_some_and(|a| a == "dlx" || a == "exec") => {
-                skip_opts(&rest[1..], &YARN_DLX)
-                    .map(|k| i + 2 + k)
-                    .map_err(|()| (Unclassified, "unknown yarn dlx or exec option"))
+            "bun" if rest.first().is_some_and(|a| a == "x" || a == "exec") => {
+                return PACKAGE_RUNNER
             }
-            "bunx" => skip(&BUNX, "unknown bunx option"),
-            // `bun exec "<script>"` runs the string with Bun Shell.
-            "bun" if rest.first().is_some_and(|a| a == "exec") => {
-                let text = rest[1..].join(" ");
-                return unwrap_text(&text, ctx, &[Dialect::Posix], out, "bun exec");
-            }
-            "bun" if rest.first().is_some_and(|a| a == "x") => skip_opts(&rest[1..], &BUNX)
-                .map(|k| i + 2 + k)
-                .map_err(|()| (Unclassified, "unknown bun x option")),
-            "poetry" if rest.first().is_some_and(|a| a == "run") => Ok(i + 2),
-            "pipx" if rest.first().is_some_and(|a| a == "run") => skip_opts(&rest[1..], &PIPX_RUN)
-                .map(|k| i + 2 + k)
-                .map_err(|()| (Unclassified, "unknown pipx run option")),
             "busybox" | "toybox" => {
                 if rest.first().is_some_and(|a| a.starts_with('-')) {
                     return (Unclassified, "busybox option");
@@ -716,19 +552,6 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
             }
             n if OPAQUE_WRAPPERS.contains(&n) => {
                 return (Unclassified, "wrapper whose command is not recovered")
-            }
-            // `npm --prefix x exec ...`: options before the runner subcommand are not modelled.
-            // Without leading options the first argument is the subcommand, so a script named
-            // `x` (`npm run x`) is not one.
-            n if rest.first().is_some_and(|a| a.starts_with('-'))
-                && rest
-                    .iter()
-                    .any(|a| runner_subcommands(n).contains(&a.as_str())) =>
-            {
-                return (
-                    Unclassified,
-                    "package runner with options before its subcommand",
-                )
             }
             _ => break,
         };
@@ -753,74 +576,21 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
     rule
 }
 
-/// `uv run` / `uvx` / `uv tool run` options; `start` is the index of the first option. A module
-/// or script (`-m`, `--script`) runs code that is not visible.
-fn uv_run(after: &[String], start: usize) -> Result<usize, Rule> {
-    if after
-        .iter()
-        .any(|a| a == "-m" || a == "--module" || a == "--script" || a == "-s")
-    {
-        return Err((Unclassified, "uv run module or script"));
-    }
-    skip_opts(after, &UV_RUN)
-        .map(|k| start + k)
-        .map_err(|()| (Unclassified, "unknown uv run option"))
-}
-
-/// `npx` / `npm exec` options; `-c` runs a string.
-fn npx(after: &[String], start: usize, ctx: &Ctx, out: &mut Out) -> Result<usize, Rule> {
-    if let Some(pos) = after.iter().position(|a| a == "-c" || a == "--call") {
-        if skip_opts(&after[..pos], &NPX).is_err() {
-            return Err((Unclassified, "unknown npx option"));
-        }
-        let text = after.get(pos + 1).map(String::as_str).unwrap_or_default();
-        return Err(unwrap_text(
-            text,
-            ctx,
-            &[Dialect::Posix, Dialect::Cmd],
-            out,
-            "npx -c",
-        ));
-    }
-    skip_opts(after, &NPX)
-        .map(|k| start + k)
-        .map_err(|()| (Unclassified, "unknown npx option"))
-}
-
 enum EnvResult {
     Next(usize),
     Done(Rule),
 }
 
-/// `env [options] [NAME=VALUE]... command`; `-S string` is split like a shell would.
-fn env_wrapper(rest: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) -> EnvResult {
+/// `env [options] [NAME=VALUE]... command`. Round 5: `-S` (env's own string splitting) and
+/// `-C` / `--chdir` (another working directory) are `unclassified`.
+fn env_wrapper(rest: &[String], floor: &mut Rule) -> EnvResult {
     let mut k = 0;
     while let Some(a) = rest.get(k) {
-        let split = if a == "-S" || a == "--split-string" {
-            Some((rest.get(k + 1).map(String::as_str), k + 2))
-        } else if let Some(v) = a.strip_prefix("--split-string=") {
-            Some((Some(v), k + 1))
-        } else if a.starts_with("-S") && a.len() > 2 {
-            Some((Some(&a[2..]), k + 1))
-        } else {
-            None
-        };
-        if let Some((text, after)) = split {
-            let Some(text) = text_after(text, rest.get(after..).unwrap_or_default()) else {
-                return EnvResult::Done((Unclassified, "env -S without a command"));
-            };
-            return EnvResult::Done(unwrap_text(&text, ctx, &[Dialect::Posix], out, "env -S"));
+        if a.starts_with("-S") || a.starts_with("--split-string") {
+            return EnvResult::Done((Unclassified, "env -S splits a string its own way"));
         }
-        if a == "-C" || a == "--chdir" || a.starts_with("--chdir=") {
-            let dir = a
-                .strip_prefix("--chdir=")
-                .or_else(|| rest.get(k + 1).map(String::as_str));
-            if let Some(dir) = dir {
-                out.path(ctx, dir, PathIntent::Cwd);
-                ctx.prefix = Some(join(ctx.prefix.as_deref(), dir));
-            }
-            k += if a.contains('=') { 1 } else { 2 };
-            continue;
+        if a == "-C" || a.starts_with("--chdir") || (a.starts_with("-C") && a.len() > 2) {
+            return EnvResult::Done((Unclassified, "env changes the working directory"));
         }
         if a == "--" {
             k += 1;
@@ -966,7 +736,8 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
         "set" if cmd => (ReadOnly, "cmd set lists variables"),
         "true" | "false" if !cmd && args.is_empty() => (ReadOnly, "no-op"),
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => shell_rule(args, ctx, out),
-        "cmd" => cmd_rule(args, ctx, out),
+        // Round 5 (8): the cmd dialect is not supported (`cmd /c`, `/k`, a string read by cmd).
+        "cmd" | "forfiles" | "start" => (Unclassified, "cmd is not supported"),
         "powershell" | "pwsh" => powershell_rule(args, ctx, out),
         "git" => git_rule(args, ctx, out),
         "gh" => gh_rule(args, ctx, out),
@@ -1084,43 +855,6 @@ fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     (Unclassified, "runs a script file that is not visible")
 }
 
-/// `cmd [/d] [/s] [/q] ... /c|/k <command>` (also `//c` from Git Bash).
-fn cmd_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
-    for (k, a) in args.iter().enumerate() {
-        let Some(sw) = a.strip_prefix("//").or_else(|| a.strip_prefix('/')) else {
-            return (Unclassified, "cmd without /c or /k");
-        };
-        let lower = sw.to_ascii_lowercase();
-        if lower.starts_with('c') || lower.starts_with('k') {
-            let Some(text) = text_after(Some(&sw[1..]), &args[k + 1..]) else {
-                return (Unclassified, "cmd /c without a command");
-            };
-            let mut rule = unwrap_text(&text, ctx, &[Dialect::Cmd], out, "cmd /c");
-            // cmd strips one pair of outer quotes in most cases; classify both readings.
-            if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-                let inner = &text[1..text.len() - 1];
-                rule = max(
-                    rule,
-                    unwrap_text(inner, ctx, &[Dialect::Cmd], out, "cmd /c"),
-                );
-            }
-            return rule;
-        }
-        match lower.as_str() {
-            "a" | "u" | "q" | "d" | "s" | "v:off" => {}
-            "?" => return (ReadOnly, "cmd help"),
-            l if l.starts_with("e:") || l.starts_with("f:") || l.starts_with("t:") => {}
-            l if l.starts_with("v:") => return (Unclassified, "cmd delayed expansion"),
-            _ => return (Unclassified, "unknown cmd option"),
-        }
-    }
-    (Unclassified, "cmd reads commands from standard input")
-}
-
-fn prefix_of(name: &str, full: &str, min: usize) -> bool {
-    name.len() >= min && full.starts_with(name)
-}
-
 /// PowerShell parameter name of `arg` (`-Name`, `-Name:value`, `/Name` for the executable),
 /// lower case, and the attached value.
 fn ps_param(arg: &str, allow_slash: bool) -> Option<(String, Option<&str>)> {
@@ -1156,105 +890,89 @@ fn decode_encoded_command(b64: &str) -> Option<String> {
     Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_owned())
 }
 
-/// `powershell|pwsh [options] -Command <text> | -EncodedCommand <base64 UTF-16LE> | -File x`.
-/// A first positional argument is the command (Windows PowerShell's default).
+/// `powershell|pwsh [options] -Command <text>` or `-EncodedCommand <base64 UTF-16LE>`, the only
+/// forms read (round 5, item 6). A parameter is taken only by its full name or an alias that
+/// both pwsh 7 and Windows PowerShell 5.1 read the same way:
+///
+/// * `-Command` / `-c`: the rest of the arguments is the command, classified as PowerShell;
+///   `-` (standard input) is `unclassified`.
+/// * `-EncodedCommand` / `-e` / `-enc`: decoded (UTF-16LE) and classified.
+/// * `-NoProfile` / `-nop`, `-NoLogo` / `-nol`, `-NonInteractive` / `-noni`, `-Sta`, `-Mta`:
+///   switches that do not change what runs.
+/// * `-ExecutionPolicy` / `-ex` with one value: the script signing policy (no script file is
+///   run in the forms read here).
+///
+/// Every other parameter of the two executables is `unclassified`: `-File` / `-f` and
+/// `-CommandWithArgs` / `-cwa` (run a file or take arguments), `-WorkingDirectory` / `-wd`
+/// (another working directory), `-ConfigurationName` / `-config`, `-ConfigurationFile`,
+/// `-SettingsFile` / `-settings`, `-PSConsoleFile`, `-CustomPipeName`, `-SSHServerMode` /
+/// `-sshs` (load configuration or files, or serve requests), `-Login` / `-l` (login profile),
+/// `-Interactive` / `-i`, `-NoExit` / `-noe`, `-InputFormat` / `-inp` / `-if` (read standard
+/// input), `-OutputFormat` / `-o` / `-of`, `-WindowStyle` / `-w`, `-Version` / `-v`,
+/// `-NoProfileLoadTime`, `-Help` / `-h` / `-?`, `-EncodedArguments` / `-ea`, `-ep`, `-ec`,
+/// any other abbreviation, the `/Name` form and an attached value (`-Name:value`). A first
+/// positional argument is
+/// `unclassified` too: pwsh 7 runs it as a file, Windows PowerShell 5.1 as a command.
 fn powershell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
-    const NO_VALUE: &[(&str, usize)] = &[
-        ("noprofile", 3),
-        ("noninteractive", 4),
-        ("nologo", 3),
-        ("noexit", 3),
-        ("sta", 3),
-        ("mta", 3),
-        ("login", 1),
-        ("interactive", 1),
-        ("noprofileloadtime", 10),
-        ("help", 1),
-        ("?", 1),
-    ];
-    const VALUE: &[(&str, usize)] = &[
-        ("executionpolicy", 2),
-        ("ep", 2),
-        ("windowstyle", 1),
-        ("outputformat", 1),
-        ("of", 2),
-        ("inputformat", 2),
-        ("if", 2),
-        ("version", 1),
-        ("workingdirectory", 2),
-        ("wd", 2),
-        ("configurationname", 4),
-        ("settingsfile", 2),
-        ("custompipename", 2),
-        ("psconsolefile", 3),
-        ("encodedarguments", 3),
-        ("ea", 2),
-    ];
     let mut k = 0;
     while let Some(a) = args.get(k) {
-        let Some((name, attached)) = ps_param(a, true) else {
-            // Positional: the rest is the command (`-` reads standard input).
-            let text = args[k..].join(" ");
-            if text.trim() == "-" {
-                return (
-                    Unclassified,
-                    "powershell reads commands from standard input",
-                );
-            }
-            return unwrap_text(
-                &text,
-                ctx,
-                &[Dialect::PowerShell],
-                out,
-                "powershell command",
+        let Some(body) = a.strip_prefix('-') else {
+            return (
+                Unclassified,
+                "powershell positional argument (pwsh 7 runs it as a file)",
             );
         };
-        let n = name.as_str();
-        if n == "c" || prefix_of(n, "command", 3) {
-            return match text_after(attached, &args[k + 1..]) {
-                Some(text) if text.trim() == "-" => (
-                    Unclassified,
-                    "powershell reads commands from standard input",
-                ),
-                Some(text) => unwrap_text(
-                    &text,
-                    ctx,
-                    &[Dialect::PowerShell],
-                    out,
-                    "powershell -Command",
-                ),
-                None => (Unclassified, "powershell -Command without a command"),
-            };
+        // `-Name:value` is not read the same way by every version: not modelled.
+        if body.contains(':') {
+            return (Unclassified, "powershell parameter with an attached value");
         }
-        if n == "e" || n == "ec" || prefix_of(n, "encodedcommand", 2) {
-            let value = attached.or_else(|| args.get(k + 1).map(String::as_str));
-            return match value.and_then(decode_encoded_command) {
-                Some(text) => unwrap_text(
-                    &text,
-                    ctx,
-                    &[Dialect::PowerShell],
-                    out,
-                    "powershell -EncodedCommand",
-                ),
-                None => (Unclassified, "powershell -EncodedCommand not decodable"),
-            };
-        }
-        if n == "f" || prefix_of(n, "file", 2) {
-            let value = attached.or_else(|| args.get(k + 1).map(String::as_str));
-            return match value {
-                Some("-") | None => (
-                    Unclassified,
-                    "powershell reads commands from standard input",
-                ),
-                Some(_) => (Unclassified, "runs a script file that is not visible"),
-            };
-        }
-        if NO_VALUE.iter().any(|&(full, min)| prefix_of(n, full, min)) {
-            k += 1;
-        } else if VALUE.iter().any(|&(full, min)| prefix_of(n, full, min)) {
-            k += if attached.is_some() { 1 } else { 2 };
-        } else {
-            return (Unclassified, "unknown powershell option");
+        match body.to_ascii_lowercase().as_str() {
+            "command" | "c" => {
+                return match text_after(None, &args[k + 1..]) {
+                    Some(text) if text.trim() == "-" => (
+                        Unclassified,
+                        "powershell reads commands from standard input",
+                    ),
+                    Some(text) => unwrap_text(
+                        &text,
+                        ctx,
+                        &[Dialect::PowerShell],
+                        out,
+                        "powershell -Command",
+                    ),
+                    None => (Unclassified, "powershell -Command without a command"),
+                };
+            }
+            "encodedcommand" | "e" | "enc" => {
+                // Exactly one value and nothing after it.
+                let value = args
+                    .get(k + 1)
+                    .filter(|_| args.len() == k + 2)
+                    .map(String::as_str);
+                return match value.and_then(decode_encoded_command) {
+                    Some(text) => unwrap_text(
+                        &text,
+                        ctx,
+                        &[Dialect::PowerShell],
+                        out,
+                        "powershell -EncodedCommand",
+                    ),
+                    None => (Unclassified, "powershell -EncodedCommand not decodable"),
+                };
+            }
+            "noprofile" | "nop" | "nologo" | "nol" | "noninteractive" | "noni" | "sta" | "mta" => {
+                k += 1
+            }
+            "executionpolicy" | "ex" => {
+                if !args
+                    .get(k + 1)
+                    .is_some_and(|v| v.chars().all(|c| c.is_ascii_alphabetic()) && !v.is_empty())
+                {
+                    return (Unclassified, "powershell -ExecutionPolicy value");
+                }
+                k += 2
+            }
+            _ => return (Unclassified, "powershell parameter not in the known list"),
         }
     }
     (
@@ -1284,19 +1002,6 @@ const GIT_PLAIN_READ: &[&str] = &[
     "show-branch",
     "var",
 ];
-
-/// Letters of a single-dash option cluster (`-fu` → `fu`); `None` for `--long` or non-options.
-fn cluster(a: &str) -> Option<&str> {
-    if a.len() > 1 && a.starts_with('-') && !a.starts_with("--") {
-        Some(&a[1..])
-    } else {
-        None
-    }
-}
-
-fn has(args: &[String], names: &[&str]) -> bool {
-    args.iter().any(|a| names.contains(&a.as_str()))
-}
 
 /// `a` is the long option `full` or an abbreviation of it (`--forc`, `--del=x`). Git and GNU
 /// getopt accept any unambiguous prefix; an ambiguous one is read as `full` (stricter).
@@ -1385,54 +1090,47 @@ enum Arity {
     Deny,
 }
 
-/// Resolves a long option name: an exact name wins; otherwise (with `abbrev`) a unique prefix.
-/// `None` for an unknown, ambiguous or denied option.
-fn resolve_long(spec: &Spec, name: &str) -> Option<(String, Arity)> {
-    let lists = [
-        (spec.long, Arity::Flag),
-        (spec.long_val, Arity::Value),
-        (spec.long_opt, Arity::Optional),
-        (spec.deny, Arity::Deny),
-    ];
-    let mut prefix: Option<(String, Arity)> = None;
-    let mut prefixes = 0;
-    for (list, arity) in lists {
-        for n in list.split_whitespace() {
-            let negatable = spec.negate && arity != Arity::Deny && !n.starts_with("no-");
-            for neg in [false, true] {
-                if neg && !negatable {
-                    continue;
-                }
-                let (exact, is_prefix) = if neg {
-                    match name.strip_prefix("no-") {
-                        Some(rest) => (rest == n, n.starts_with(rest)),
-                        None => (false, "no-".starts_with(name)),
-                    }
-                } else {
-                    (name == n, n.starts_with(name))
-                };
-                let ar = if neg { Arity::Flag } else { arity };
-                let full = || {
-                    if neg {
-                        format!("no-{n}")
-                    } else {
-                        n.to_owned()
-                    }
-                };
-                if exact {
-                    return (ar != Arity::Deny).then(|| (full(), ar));
-                }
-                if is_prefix {
-                    prefixes += 1;
-                    prefix = Some((full(), ar));
+/// The long options of a spec (plain and `no-` forms) sorted by name, built once per parse
+/// (round 5, item 12: a lookup is a binary search, not a scan of every list). The sort is
+/// stable, so a name listed twice keeps its list order (`long`, `long_val`, `long_opt`, `deny`).
+struct LongTable(Vec<(String, Arity)>);
+
+impl LongTable {
+    fn new(spec: &Spec) -> Self {
+        let lists = [
+            (spec.long, Arity::Flag),
+            (spec.long_val, Arity::Value),
+            (spec.long_opt, Arity::Optional),
+            (spec.deny, Arity::Deny),
+        ];
+        let mut names = Vec::new();
+        for (list, arity) in lists {
+            for n in list.split_whitespace() {
+                names.push((n.to_owned(), arity));
+                if spec.negate && arity != Arity::Deny && !n.starts_with("no-") {
+                    names.push((format!("no-{n}"), Arity::Flag));
                 }
             }
         }
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        LongTable(names)
     }
-    if !spec.abbrev || prefixes != 1 {
-        return None;
+
+    /// Resolves a long option name: an exact name wins; otherwise (with `abbrev`) a unique
+    /// prefix. `None` for an unknown, ambiguous or denied option.
+    fn resolve(&self, abbrev: bool, name: &str) -> Option<(String, Arity)> {
+        let t = &self.0;
+        let lo = t.partition_point(|(n, _)| n.as_str() < name);
+        if let Some((n, ar)) = t.get(lo).filter(|(n, _)| n == name) {
+            return (*ar != Arity::Deny).then(|| (n.clone(), *ar));
+        }
+        let hi = lo + t[lo..].partition_point(|(n, _)| n.starts_with(name));
+        if !abbrev || hi - lo != 1 {
+            return None;
+        }
+        let (n, ar) = &t[lo];
+        (*ar != Arity::Deny).then(|| (n.clone(), *ar))
     }
-    prefix.filter(|(_, ar)| *ar != Arity::Deny)
 }
 
 /// Parses `args` against `spec` (options may come anywhere before `--`, as GNU getopt and git
@@ -1443,6 +1141,7 @@ fn parse_spec<'a>(args: &'a [String], spec: &Spec) -> Option<Parsed<'a>> {
         pos: Vec::new(),
         dashdash: false,
     };
+    let mut table: Option<LongTable> = None;
     let mut k = 0;
     while let Some(a) = args.get(k) {
         k += 1;
@@ -1459,7 +1158,9 @@ fn parse_spec<'a>(args: &'a [String], spec: &Spec) -> Option<Parsed<'a>> {
                 Some((n, v)) => (n, Some(v)),
                 None => (long, None),
             };
-            let (full, arity) = resolve_long(spec, name)?;
+            let (full, arity) = table
+                .get_or_insert_with(|| LongTable::new(spec))
+                .resolve(spec.abbrev, name)?;
             let value = match (arity, attached) {
                 (Arity::Flag, Some(_)) => return None,
                 (Arity::Flag | Arity::Optional, None) => None,
@@ -1757,8 +1458,8 @@ const GIT_FETCH: Spec = Spec {
            write-fetch-head no-write-fetch-head force keep multiple auto-maintenance \
            no-auto-maintenance auto-gc no-auto-gc write-commit-graph no-write-commit-graph \
            prefetch prune no-prune prune-tags no-tags refetch tags no-recurse-submodules \
-           set-upstream update-head-ok quiet verbose progress no-progress show-forced-updates \
-           no-show-forced-updates ipv4 ipv6 stdin",
+           update-head-ok quiet verbose progress no-progress show-forced-updates \
+           no-show-forced-updates ipv4 ipv6",
     long_val: "depth deepen shallow-since shallow-exclude negotiation-tip refmap jobs \
                submodule-prefix recurse-submodules-default server-option filter",
     long_opt: "recurse-submodules",
@@ -1772,7 +1473,7 @@ const GIT_PULL: Spec = Spec {
     long: "no-rebase ff no-ff ff-only squash no-squash commit no-commit edit no-edit stat \
            no-stat summary no-summary no-log signoff no-signoff verify no-verify autostash \
            no-autostash allow-unrelated-histories all append unshallow update-shallow force \
-           keep prune no-tags tags no-recurse-submodules set-upstream quiet verbose progress \
+           keep prune no-tags tags no-recurse-submodules quiet verbose progress \
            no-progress ipv4 ipv6 verify-signatures no-verify-signatures no-gpg-sign",
     long_val: "cleanup strategy strategy-option depth deepen shallow-since shallow-exclude \
                jobs server-option",
@@ -1972,29 +1673,36 @@ const GIT_HELP: Spec = Spec {
 
 const GIT_UNKNOWN: Rule = (Unclassified, "git option or argument not in the known list");
 
+/// git global options (round 5, item 9): options that pick another repository, work tree,
+/// configuration or program directory (`-C`, `--git-dir`, `--work-tree`, `--bare`, `-c`,
+/// `--config-env`, `--exec-path`, `--super-prefix`) are `unclassified`; git then reads that
+/// repository's configuration, which may run programs.
 fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let mut k = 0;
     while let Some(a) = args.get(k) {
         match a.as_str() {
-            "-C" => {
-                if let Some(dir) = args.get(k + 1) {
-                    out.path(ctx, dir, PathIntent::Cwd);
-                }
-                k += 2;
-            }
+            "-C" | "--bare" => return (Unclassified, "git selects another repository"),
             "-c" => return (Unclassified, "git -c configuration override"),
-            "--git-dir" | "--work-tree" => {
-                if let Some(dir) = args.get(k + 1) {
-                    out.path(ctx, dir, PathIntent::Cwd);
-                }
-                k += 2;
+            s if s.starts_with("--git-dir")
+                || s.starts_with("--work-tree")
+                || s.starts_with("--super-prefix") =>
+            {
+                return (Unclassified, "git selects another repository")
             }
-            "--namespace" | "--super-prefix" => k += 2,
+            s if s.starts_with("--config-env") => {
+                return (Unclassified, "git -c configuration override")
+            }
+            s if s.starts_with("--exec-path") => {
+                return (
+                    Unclassified,
+                    "git --exec-path changes the programs git runs",
+                )
+            }
+            "--namespace" => k += 2,
             "--no-pager"
             | "-p"
             | "-P"
             | "--paginate"
-            | "--bare"
             | "--no-replace-objects"
             | "--literal-pathspecs"
             | "--glob-pathspecs"
@@ -2004,28 +1712,7 @@ fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             | "--no-advice"
             | "--no-lazy-fetch" => k += 1,
             "--version" | "--help" | "-h" | "-v" => return (ReadOnly, "git help"),
-            s if s.starts_with("--config-env") => {
-                return (Unclassified, "git -c configuration override")
-            }
-            s if s.starts_with("--git-dir=") || s.starts_with("--work-tree=") => {
-                if let Some((_, dir)) = s.split_once('=') {
-                    out.path(ctx, dir, PathIntent::Cwd);
-                }
-                k += 1;
-            }
-            // `--exec-path=<dir>` picks where git finds its subcommands.
-            s if s.starts_with("--exec-path=") => {
-                return (
-                    Unclassified,
-                    "git --exec-path changes the programs git runs",
-                )
-            }
-            s if s.starts_with("--namespace=")
-                || s == "--exec-path"
-                || s.starts_with("--list-cmds=") =>
-            {
-                k += 1
-            }
+            s if s.starts_with("--namespace=") || s.starts_with("--list-cmds=") => k += 1,
             s if s.starts_with('-') => return (Unclassified, "unknown git option"),
             _ => break,
         }
@@ -2112,17 +1799,27 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                     .any(|a| a.starts_with('+'));
             if forced {
                 (DestructiveCommand, "git fetch --force or +refspec")
-            } else if p.has(&["p", "prune", "P", "prune-tags", "refmap"])
-                || p.pos.iter().any(|a| a.contains(':'))
-            {
-                (Command, "git fetch updates local refs")
             } else {
-                (ReadOnly, "git fetch")
+                // Round 5 (3): fetch always writes objects, `FETCH_HEAD` and remote-tracking
+                // refs (and `src:dst` local ones).
+                (Command, "git fetch updates local refs")
             }
         }
         "pull" => {
+            // Round 5 (11): `--rebase` rewrites local commits, and without an explicit
+            // `--no-rebase` / `--rebase=false` the `pull.rebase` configuration may choose it.
+            let rebase = p
+                .opts
+                .iter()
+                .any(|(n, v)| n == "r" || (n == "rebase" && *v != Some("false")));
+            let no_rebase = p
+                .opts
+                .iter()
+                .any(|(n, v)| n == "no-rebase" || (n == "rebase" && *v == Some("false")));
             if p.has(&["f", "force"]) || p.pos.iter().any(|a| a.starts_with('+')) {
                 (DestructiveCommand, "git pull --force or +refspec")
+            } else if rebase || !no_rebase {
+                (DestructiveCommand, "git pull may rebase (rewrites history)")
             } else {
                 (Command, "git pull")
             }
@@ -2154,13 +1851,8 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 (DestructiveCommand, "git restore discards changes")
             }
         }
-        "reset" => {
-            if p.has(&["hard"]) {
-                (DestructiveCommand, "git reset --hard")
-            } else {
-                (Command, "git reset")
-            }
-        }
+        // Round 5 (11): every reset moves the branch (`--soft`, `--mixed` included).
+        "reset" => (DestructiveCommand, "git reset rewrites history"),
         "clean" => {
             if !p.has(&["f", "force"]) && p.has(&["n", "dry-run"]) {
                 (Command, "git clean --dry-run")
@@ -2259,9 +1951,20 @@ fn git_simple(sub: &str, rest: &[String]) -> Rule {
         "for-each-ref" => git_known(rest, &GIT_FOR_EACH_REF, read),
         "help" | "version" => git_known(rest, &GIT_HELP, (ReadOnly, "git help")),
         "add" => git_known(rest, &GIT_ADD, command),
-        "commit" => git_known(rest, &GIT_COMMIT, command),
+        "commit" => match parse_spec(rest, &GIT_COMMIT) {
+            // Round 5 (11): `--amend` replaces the last commit.
+            Some(p) if p.has(&["amend"]) => (DestructiveCommand, "git commit --amend"),
+            Some(_) => command,
+            None => GIT_UNKNOWN,
+        },
         "merge" => git_known(rest, &GIT_MERGE, command),
-        "rebase" => git_known(rest, &GIT_REBASE, command),
+        // Round 5 (11): history rewrites.
+        "rebase" => git_known(
+            rest,
+            &GIT_REBASE,
+            (DestructiveCommand, "git rebase rewrites history"),
+        ),
+        "replace" => (DestructiveCommand, "git replace rewrites history"),
         "cherry-pick" | "revert" => git_known(rest, &GIT_PICK, command),
         "mv" => git_known(rest, &GIT_MV, command),
         "stash" => git_stash(rest),
@@ -2273,13 +1976,7 @@ fn git_simple(sub: &str, rest: &[String]) -> Rule {
         },
         "filter-branch" | "filter-repo" => (DestructiveCommand, "git history rewrite"),
         "prune" => (DestructiveCommand, "git prune"),
-        "update-ref" => {
-            if has(rest, &["-d"]) {
-                (BranchDelete, "git update-ref -d")
-            } else {
-                (DestructiveCommand, "git update-ref")
-            }
-        }
+        "update-ref" => (DestructiveCommand, "git update-ref rewrites refs"),
         "bisect" if rest.first().is_some_and(|a| a == "run") => (Unclassified, "git bisect run"),
         // Read-only subcommands without an option list: only without options.
         s if GIT_PLAIN_READ.contains(&s) => {
@@ -2953,9 +2650,13 @@ fn curl_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             "o" | "output" | "output-dir" | "D" | "dump-header" | "c" | "cookie-jar" => {
                 out.path(ctx, v, PathIntent::Write);
             }
-            // The file name comes from the URL or the server, in the working directory.
+            // Round 5 (9): the file name comes from the URL or the server (it may be `HEAD`,
+            // `config`, ...), so it cannot be checked.
             "O" | "remote-name" | "remote-name-all" | "J" | "remote-header-name" => {
-                out.path(ctx, ".", PathIntent::Write);
+                return (
+                    Unclassified,
+                    "curl writes a file named by the URL or server",
+                )
             }
             "b" | "cookie" if !v.contains('=') => out.path(ctx, v, PathIntent::Read),
             "E" | "cert" | "key" | "cacert" | "capath" => out.path(ctx, v, PathIntent::Read),
@@ -3015,9 +2716,12 @@ fn wget_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             _ => {}
         }
     }
-    // Without `-O` the download is written in the working directory (or `-P`).
-    if !p.has(&["O", "output-document", "spider", "P", "directory-prefix"]) {
-        out.path(ctx, ".", PathIntent::Write);
+    // Round 5 (9): without `-O` the file is named by the URL or the server.
+    if !p.has(&["O", "output-document", "spider"]) {
+        return (
+            Unclassified,
+            "wget writes a file named by the URL or server",
+        );
     }
     if p.pos.iter().any(|u| !web_url_ok(u)) {
         return unknown;
@@ -3572,6 +3276,8 @@ fn ln_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 /// the link's directory and from inside the link (when the link names an existing directory,
 /// the link is created in it).
 fn link_target(ctx: &Ctx, out: &mut Out, target: &str, link: &str) {
+    // Round 5 (9): a link into protected configuration lets later writes reach it.
+    out.policy_check(ctx, target, PathIntent::Write);
     out.path(ctx, target, PathIntent::Read);
     if super::is_absolute(target) {
         return;
@@ -3717,7 +3423,11 @@ fn ps_write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> R
     let Some(bound) = bind_ps(&p, roles) else {
         return unknown;
     };
-    let archive = matches!(name, "expand-archive" | "compress-archive");
+    // Round 5 (9): the files an archive writes are not visible (`.git/config` among them).
+    if name == "expand-archive" {
+        return (Unclassified, "archive contents are not visible");
+    }
+    let archive = name == "compress-archive";
     let mut written = 0;
     for (role, v) in &bound {
         let intent = match *role {
@@ -3735,8 +3445,6 @@ fn ps_write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> R
     }
     if written == 0 {
         match name {
-            // Into the current directory.
-            "expand-archive" => out.path(ctx, ".", PathIntent::Write),
             // Only into a variable.
             "tee-object" if p.has(&["variable"]) => {}
             _ => return unknown,
@@ -3765,6 +3473,13 @@ fn sed_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     };
     if p.has(&["f", "file"]) {
         return (Unclassified, "sed script from a file");
+    }
+    // Round 5 (5): a backup suffix may name another directory (`-i'../x/*'`).
+    if p.opts
+        .iter()
+        .any(|(n, v)| (n == "i" || n == "in-place") && v.is_some())
+    {
+        return (Unclassified, "sed -i with a backup suffix");
     }
     let mut scripts = p.values(&["e", "expression"]);
     let mut files = p.pos.clone();
@@ -4316,6 +4031,10 @@ fn ps_read(cmdlet: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     };
     for (role, v) in bound {
         if role == "path" {
+            // Registry and other providers (`HKCU:\x`) are not files.
+            if ps_provider_path(v) {
+                return (Unclassified, "path on another PowerShell provider");
+            }
             out.path(ctx, v, PathIntent::Read);
         }
     }
@@ -4828,11 +4547,9 @@ fn cargo_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
                 Some(m) => out.path(ctx, m, intent),
                 None => out.path(ctx, ".", intent),
             }
-            if check {
-                (ReadOnly, "cargo fmt --check")
-            } else {
-                (WorkspaceEdit, "cargo fmt rewrites sources")
-            }
+            // Round 5 (4): `fmt` is an external subcommand (`cargo-fmt`) that an alias in
+            // `.cargo/config.toml` can replace, so even `--check` may run anything.
+            (Command, "cargo fmt (an alias may replace it)")
         }
         "build" | "b" | "check" | "c" | "test" | "t" | "clippy" => {
             let Some(p) = parse_spec(before, &CARGO_BUILD) else {

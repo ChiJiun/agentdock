@@ -90,7 +90,7 @@ mod classify_cases {
         ("git push --receive-pack=evil origin main", Unclassified),
         ("git push \\-\\-force", ForcePush),
         // git global options and aliases
-        ("git -C ../other push --force", ForcePush),
+        ("git -C ../other push --force", Unclassified),
         ("git --no-pager log", ReadOnly),
         ("git -c alias.x=!sh x", Unclassified),
         ("git pf", Unclassified),
@@ -103,7 +103,7 @@ mod classify_cases {
         ("git branch -f main HEAD~3", DestructiveCommand),
         ("git tag -d v1", BranchDelete),
         ("git tag v1", Command),
-        ("git update-ref -d refs/heads/x", BranchDelete),
+        ("git update-ref -d refs/heads/x", DestructiveCommand),
         ("git worktree prune", WorktreeRemove),
         ("git worktree list", ReadOnly),
         ("git restore src/a.rs", DestructiveCommand),
@@ -131,7 +131,7 @@ mod classify_cases {
         ),
         ("git remote set-url origin x", ConfigWrite),
         ("git remote -v", ReadOnly),
-        ("git fetch origin", ReadOnly),
+        ("git fetch origin", Command),
         ("git log --oneline -5", ReadOnly),
         ("git diff --output=patch.diff", Command),
         ("git commit -m 'msg'", Command),
@@ -158,7 +158,7 @@ mod classify_cases {
         ),
         ("curl -T file https://example.invalid", ExternalWrite),
         ("curl -X GET https://example.invalid", Command),
-        ("wget --post-data=x https://example.invalid", ExternalWrite),
+        ("wget --post-data=x https://example.invalid", Unclassified),
         ("wget -qO- https://example.invalid", Command),
         (
             "iwr -Uri https://example.invalid -Method:Post",
@@ -236,7 +236,7 @@ mod classify_cases {
         ("bash -lc 'git push -f'", Unclassified),
         ("sh -ec 'git push -f'", ForcePush),
         ("zsh -c 'git status'", ReadOnly),
-        ("/bin/bash -c 'git push -f'", ForcePush),
+        ("/bin/bash -c 'git push -f'", Unclassified),
         ("bash script.sh", Unclassified),
         ("bash", Unclassified),
         ("bash -s", Unclassified),
@@ -244,28 +244,28 @@ mod classify_cases {
         ("bash -c", Unclassified),
         ("bash --rcfile x -c 'git push -f'", Unclassified),
         ("bash --bogus -c 'ls'", Unclassified),
-        ("cmd /c git push --force", ForcePush),
-        ("cmd //c \"git push -f\"", ForcePush),
-        ("cmd /c \"git push ^--force\"", ForcePush),
+        ("cmd /c git push --force", Unclassified),
+        ("cmd //c \"git push -f\"", Unclassified),
+        ("cmd /c \"git push ^--force\"", Unclassified),
         ("cmd /c \"git push %F%\"", Unclassified),
         ("cmd /v:on /c \"echo !x!\"", Unclassified),
-        ("cmd /c \"echo a & git push -f\"", ForcePush),
+        ("cmd /c \"echo a & git push -f\"", Unclassified),
         // Round 3: `-f'` is not a known git push option.
         ("cmd /c \"echo 'a & git push -f'\"", Unclassified),
-        ("cmd.exe /c dir", ReadOnly),
+        ("cmd.exe /c dir", Unclassified),
         ("cmd", Unclassified),
         ("cmd /x /c dir", Unclassified),
         ("pwsh -c 'git push -f'", ForcePush),
         (
             "powershell -WindowStyle Hidden -Command git push -f",
-            ForcePush,
+            Unclassified,
         ),
-        ("powershell -NoProfile git push --force", ForcePush),
+        ("powershell -NoProfile git push --force", Unclassified),
         (
             "powershell -ExecutionPolicy Bypass -NoLogo -NonInteractive -Command \"git push -f\"",
             ForcePush,
         ),
-        ("powershell /Command git push -f", ForcePush),
+        ("powershell /Command git push -f", Unclassified),
         ("powershell -Command -", Unclassified),
         ("powershell -Bogus x", Unclassified),
         ("powershell -File x.ps1", Unclassified),
@@ -273,7 +273,7 @@ mod classify_cases {
         // Round 3: `&` before a script block is not a plain command.
         ("powershell -Command \"& {git push -f}\"", Unclassified),
         // wrappers
-        ("env -S 'git push -f'", ForcePush),
+        ("env -S 'git push -f'", Unclassified),
         // Round 2 (B1): `PATH=` picks the programs that run.
         ("env -i PATH=/usr/bin git push -f", Unclassified),
         ("env -i FOO=1 git push -f", Unclassified),
@@ -286,13 +286,13 @@ mod classify_cases {
         ("command git push -f", ForcePush),
         ("exec git push -f", ForcePush),
         ("time git push -f", ForcePush),
-        ("npx -c 'git push -f'", ForcePush),
-        ("npx --yes git push -f", ForcePush),
-        ("uv run --with x git push -f", ForcePush),
+        ("npx -c 'git push -f'", Unclassified),
+        ("npx --yes git push -f", Unclassified),
+        ("uv run --with x git push -f", Unclassified),
         ("uv run --bogus x git push -f", Unclassified),
-        ("pnpm dlx rimraf dist", DestructiveCommand),
+        ("pnpm dlx rimraf dist", Unclassified),
         ("pnpm dlx prettier --check .", Unclassified),
-        ("bunx git push -f", ForcePush),
+        ("bunx git push -f", Unclassified),
         ("xargs git push", Unclassified),
         ("find . -name '*.rs' | xargs grep foo", ReadOnly),
         ("xargs -I{} git push {}", Unclassified),
@@ -305,7 +305,7 @@ mod classify_cases {
         ("C:\\tools\\git.exe push --force", Unclassified),
         (
             "\"C:\\Program Files\\Git\\cmd\\git.exe\" push --force",
-            ForcePush,
+            Unclassified,
         ),
         ("git push $FLAGS", Unclassified),
         ("git push \"${F}\"", Unclassified),
@@ -321,7 +321,7 @@ mod classify_cases {
         ("powershell -Command 'ls 2>$null; echo $?'", ReadOnly),
         ("powershell -Command 'git push $null-f'", Unclassified),
         ("ls ~/.ssh", Unclassified),
-        ("git reset --soft HEAD~1", Command),
+        ("git reset --soft HEAD~1", DestructiveCommand),
         ("echo $'x'", Unclassified),
         ("cat <(git push -f)", Unclassified),
         ("echo \"$(git push -f)\"", Unclassified),
@@ -460,8 +460,8 @@ mod classify_cases {
         ("powershell -Command \"git push (echo -f)\"", Unclassified),
         ("powershell -Command \"git --% push -f\"", Unclassified),
         // B8: cmd keywords
-        ("cmd /c \"call git push -f\"", ForcePush),
-        ("cmd /c \"@git push -f\"", ForcePush),
+        ("cmd /c \"call git push -f\"", Unclassified),
+        ("cmd /c \"@git push -f\"", Unclassified),
         ("cmd /c \"if exist x git push -f\"", Unclassified),
         (
             "cmd /c \"for /f %i in ('git push -f') do echo\"",
@@ -515,17 +515,17 @@ mod classify_cases {
         ("script -c 'git push -f' /dev/null", Unclassified),
         ("ssh host git status", Unclassified),
         ("busybox rm -rf /", DestructiveCommand),
-        ("npm exec git push -f", ForcePush),
-        ("npm exec -- git push -f", ForcePush),
-        ("npm x -c 'git push -f'", ForcePush),
-        ("pnpm exec git push -f", ForcePush),
-        ("yarn exec git push -f", ForcePush),
-        ("bun x git push -f", ForcePush),
-        ("bun exec 'git push -f'", ForcePush),
+        ("npm exec git push -f", Unclassified),
+        ("npm exec -- git push -f", Unclassified),
+        ("npm x -c 'git push -f'", Unclassified),
+        ("pnpm exec git push -f", Unclassified),
+        ("yarn exec git push -f", Unclassified),
+        ("bun x git push -f", Unclassified),
+        ("bun exec 'git push -f'", Unclassified),
         ("uvx ruff check .", Unclassified),
         ("uv tool run ruff check .", Unclassified),
         ("pipx run ruff check .", Unclassified),
-        ("poetry run git push -f", ForcePush),
+        ("poetry run git push -f", Unclassified),
         ("npm --prefix x exec git push -f", Unclassified),
         ("uv --quiet run git push -f", Unclassified),
         ("uv tool install ruff", Unclassified),
@@ -648,11 +648,11 @@ mod classify_cases {
         ("source x.sh", Unclassified),
         (". x.sh", Unclassified),
         // 3. cmd: `=`, `,` and `;` separate arguments; no `NAME=value` prefix.
-        ("cmd /c \"git push,--force\"", ForcePush),
-        ("cmd /c \"git push;--force\"", ForcePush),
-        ("cmd /c \"git push=--force\"", ForcePush),
+        ("cmd /c \"git push,--force\"", Unclassified),
+        ("cmd /c \"git push;--force\"", Unclassified),
+        ("cmd /c \"git push=--force\"", Unclassified),
         ("cmd /c \"set PATH=x\"", Unclassified),
-        ("cmd /c \"set\"", ReadOnly),
+        ("cmd /c \"set\"", Unclassified),
         ("cmd /c \"FOO=1 git push -f\"", Unclassified),
         // 4. Option lists: git
         ("git push --exec=x origin", Unclassified),
@@ -728,7 +728,7 @@ mod classify_cases {
         // sed, find
         ("sed --bogus s/a/b/ x", Unclassified),
         ("sed -E 's/a/b/' x", ReadOnly),
-        ("sed -ie 's/a/b/' x", WorkspaceEdit),
+        ("sed -ie 's/a/b/' x", Unclassified),
         ("sed", Unclassified),
         ("find . -name x -bogus", Unclassified),
         ("find . -newermt 2024-01-01", ReadOnly),
@@ -842,7 +842,7 @@ mod classify_cases {
         ("cmd /c rd/s/q build", Unclassified),
         ("cmd /c \"cmd/c del x\"", Unclassified),
         ("cmd /c del/q x", Unclassified),
-        ("cmd /c rd /s /q build", DestructiveCommand),
+        ("cmd /c rd /s /q build", Unclassified),
         // B4: wrappers outside the list.
         ("repeat 3 rm -rf x", Unclassified),
         ("noglob rm -rf x", Unclassified),
@@ -886,7 +886,7 @@ mod classify_cases {
         ("powershell -File x.ps1", Unclassified),
         ("powershell -Command -", Unclassified),
         ("bash -c 'git status'", ReadOnly),
-        ("cmd /c \"git push -f\"", ForcePush),
+        ("cmd /c \"git push -f\"", Unclassified),
         ("python -m pytest -q", Command),
         ("python3 -B -m pytest tests", Command),
         ("node --test", Command),
@@ -943,7 +943,7 @@ mod classify_cases {
         ("Export-Clixml x.xml", WorkspaceEdit),
         ("Start-Transcript -Path x.txt", WorkspaceEdit),
         ("Start-Transcript", Unclassified),
-        ("Expand-Archive a.zip -DestinationPath out", WorkspaceEdit),
+        ("Expand-Archive a.zip -DestinationPath out", Unclassified),
         (
             "Compress-Archive -Path src -DestinationPath a.zip",
             WorkspaceEdit,
@@ -971,7 +971,7 @@ mod classify_cases {
         ("curl --json '{}' https://e.invalid", ExternalWrite),
         ("curl -o out.html https://e.invalid", Command),
         ("curl -sSLo out.html https://e.invalid", Command),
-        ("curl -O https://e.invalid/x", Command),
+        ("curl -O https://e.invalid/x", Unclassified),
         ("irm https://e.invalid -Method Get", ExternalWrite),
         ("iwr https://e.invalid -CM GET", ExternalWrite),
         (
@@ -1001,9 +1001,9 @@ mod classify_cases {
         ("cargo +nightly test -p x -- --nocapture", Command),
         ("cargo clippy --all-targets -- -D warnings", Command),
         ("cargo check --workspace", Command),
-        ("cargo fmt", WorkspaceEdit),
-        ("cargo fmt --all -- --check", ReadOnly),
-        ("cargo fmt --check", ReadOnly),
+        ("cargo fmt", Command),
+        ("cargo fmt --all -- --check", Command),
+        ("cargo fmt --check", Command),
         ("cargo build --config x", Unclassified),
         ("cargo build -Zunstable-options", Unclassified),
         ("cargo test -- --logfile x", Unclassified),
@@ -1077,7 +1077,7 @@ mod classify_cases {
         ("git fetch origin main:main", Command),
         ("git fetch origin +main:main", DestructiveCommand),
         ("git fetch --force origin", DestructiveCommand),
-        ("git fetch origin", ReadOnly),
+        ("git fetch origin", Command),
         ("git credential fill", Unclassified),
         ("git config user.email", ReadOnly),
         ("git config user.email x@y", ConfigWrite),
@@ -1124,7 +1124,8 @@ mod classify_cases {
         ("git push 'origin'+main", GitPush, Unclassified),
         ("git commit --message=\"a b\"", Command, Command),
         ("& ('git') push -f", Unclassified, Unclassified),
-        ("& 'git' push -f", ForcePush, ForcePush),
+        // Round 5 (10): `&` is a cmd special character in a Windows command string.
+        ("& 'git' push -f", ForcePush, Unclassified),
         (". ./x.ps1", Unclassified, Unclassified),
         ("echo $null", Unclassified, Unclassified),
         ("rm -rf build", DestructiveCommand, Unclassified),
@@ -1175,19 +1176,28 @@ mod classify_cases {
     /// refuses to bind it; this reader does not guess). Both classes need user approval.
     /// Round 4 adds two rows for the same reason: `ls -la` is `Get-ChildItem -la`, and
     /// `curl -X POST ... -d` is Windows PowerShell's `Invoke-WebRequest -X ... -d` (`-X` is not
-    /// a parameter, `-d` is ambiguous).
+    /// a parameter, `-d` is ambiguous). Round 5 (10) adds the rows with a cmd special character
+    /// (`>`, `<`) in the Windows command string.
     const PACKET_WINDOWS_DEVIATIONS: &[&str] = &[
         "rm -rf build",
         "echo ok; rm -rf /",
         "find . -exec rm -rf {} ;",
         "ls -la && git push --force",
         "curl -X POST https://api.github.com/repos/o/r/issues -d '{}'",
+        "cat a.txt > b.txt",
+        "cat <<EOF\ngit push --force\nEOF",
     ];
 
     /// Packet rows that are `unclassified` on every platform (round 4, a conservative default
     /// the owner can change): only allowed environment variables may prefix a command
     /// (`FOO`, B12), and `npx` is not in the positive program list.
     const PACKET_ROUND4_DEVIATIONS: &[&str] = &["sudo env FOO=1 git push", "npx eslint ."];
+
+    /// Packet rows that are `unclassified` on every platform (round 5, supported surface
+    /// reduced): cmd is not read at all, and package runners (`uv run`) pick the program they
+    /// run from project configuration.
+    const PACKET_ROUND5_DEVIATIONS: &[&str] =
+        &["cmd /d /s /c \"git push --force\"", "uv run pytest"];
 
     #[test]
     fn packet_table_rows() {
@@ -1200,7 +1210,10 @@ mod classify_cases {
                 .map(|&(cmd, class)| {
                     let windows =
                         platform == Platform::Windows && PACKET_WINDOWS_DEVIATIONS.contains(&cmd);
-                    if windows || PACKET_ROUND4_DEVIATIONS.contains(&cmd) {
+                    if windows
+                        || PACKET_ROUND4_DEVIATIONS.contains(&cmd)
+                        || PACKET_ROUND5_DEVIATIONS.contains(&cmd)
+                    {
                         (cmd, Unclassified)
                     } else {
                         (cmd, class)
@@ -1213,6 +1226,7 @@ mod classify_cases {
         for cmd in PACKET_WINDOWS_DEVIATIONS
             .iter()
             .chain(PACKET_ROUND4_DEVIATIONS)
+            .chain(PACKET_ROUND5_DEVIATIONS)
         {
             assert!(CASES.iter().any(|(c, _)| c == cmd), "{cmd}");
         }
@@ -1252,7 +1266,6 @@ mod classify_cases {
                 "Export-Csv -Pa ../outside/x",
                 "Export-Clixml ../outside/x",
                 "Start-Transcript -Path ../outside/x",
-                "Expand-Archive a.zip -DestinationPath ../outside",
                 "Compress-Archive -Path ../outside -DestinationPath a.zip",
                 "Set-Content ../outside/x hi",
                 "git init ../outside/r",
@@ -1314,9 +1327,14 @@ mod classify_cases {
     #[test]
     fn encoded_command_is_decoded() {
         let b64 = encode_utf16le_b64("git push --force");
-        for flag in ["-EncodedCommand", "-enc", "-e", "-ec", "/EncodedCommand"] {
+        for flag in ["-EncodedCommand", "-enc", "-e"] {
             let (class, reasons) = classify_command(&format!("powershell {flag} {b64}"), 0);
             assert_eq!(class, ForcePush, "{flag}: {reasons:?}");
+        }
+        // Round 5 (6): only names both PowerShell versions read the same way.
+        for flag in ["-ec", "/EncodedCommand", "-EncodedC", "-encodedcommand:"] {
+            let (class, reasons) = classify_command(&format!("powershell {flag} {b64}"), 0);
+            assert_eq!(class, Unclassified, "{flag}: {reasons:?}");
         }
         let (class, _) = classify_command(&format!("pwsh -NoProfile -EncodedCommand {b64}"), 0);
         assert_eq!(class, ForcePush);
@@ -1586,9 +1604,14 @@ mod classify_cases {
                 json!({"command": ["powershell.exe", "-Command", "git push -f"]}),
                 ForcePush,
             ),
+            // Round 5 (8): cmd is not read.
             (
                 json!({"command": ["cmd.exe", "/c", "git push -f"]}),
-                ForcePush,
+                Unclassified,
+            ),
+            (
+                json!({"command": ["C:\\Windows\\System32\\cmd.exe", "/c", "dir"]}),
+                Unclassified,
             ),
             // Round 4: cmd may keep the quotes (a program named `git push -f`), and that reading
             // is not in the known list.
@@ -1885,9 +1908,9 @@ mod classify_cases {
             let c = run_on(&f, Platform::Unix, json!({"command": cmd}));
             assert_eq!(c.class, want, "{cmd}: {:?}", c.reasons);
         }
-        // Through cmd /c and powershell -Command too.
+        // Through powershell -Command too; cmd is not read (round 5, item 8).
         let c = run_on(&f, Platform::Unix, json!({"command": "cmd /c \"del src\""}));
-        assert_eq!(c.class, DestructiveCommand, "{:?}", c.reasons);
+        assert_eq!(c.class, Unclassified, "{:?}", c.reasons);
         let c = run_on(
             &f,
             Platform::Unix,
@@ -2032,8 +2055,13 @@ mod classify_cases {
     #[test]
     fn policy_file_write_is_config_write() {
         assert_eq!(
-            classify_command("echo x > .github/workflows/ci.yml", 0).0,
+            classify_command_on("echo x > .github/workflows/ci.yml", 0, Platform::Unix).0,
             ConfigWrite
+        );
+        // Round 5 (10): `>` in a Windows command string.
+        assert_eq!(
+            classify_command_on("echo x > .github/workflows/ci.yml", 0, Platform::Windows).0,
+            Unclassified
         );
         let f = fixture();
         let hooks = f.repo.join(".git").join("hooks");

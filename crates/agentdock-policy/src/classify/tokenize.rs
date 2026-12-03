@@ -18,7 +18,9 @@
 //!   word characters (`'a'b`, `a"b"`) are opaque; `&` / `.` before a plain command word is
 //!   dropped, before anything else it is opaque.
 //! * [`Dialect::Cmd`]: only `"` quotes, `^` escapes, `%NAME%` is an expansion, `;`, `,` and `=`
-//!   separate arguments, `'`, `$` and `` ` `` are ordinary characters.
+//!   separate arguments, `'`, `$` and `` ` `` are ordinary characters. Round 5: classification
+//!   no longer reads cmd (anything handed to cmd is `unclassified`); this dialect is kept for
+//!   the tokenizer only and is not reached from `classify_command`.
 //!
 //! Each word records whether it has an unquoted `*`, `?` or `[` (a glob the shell may expand),
 //! and whether one comes before any other character (the expansion can then start with `-`).
@@ -73,6 +75,15 @@ pub(crate) enum OpaqueReason {
     AdjacentQuotes,
     CallOperator,
     Hashtable,
+    /// Round 5 (7): a PowerShell comma (array or comma operator) outside quotes.
+    ArrayOperator,
+    /// Round 5: a POSIX `(` glued to a word (`!(x)`, `@(x)`, `a=(x)`): an extended glob or an
+    /// array assignment.
+    ExtendedGlob,
+    /// Round 5 (7): a PowerShell argument that Windows PowerShell 5.1 and pwsh 7 pass to a
+    /// native program differently (an embedded `"`, an empty string, or a space with a
+    /// trailing `\`).
+    NativeArgument,
 }
 
 impl fmt::Display for OpaqueReason {
@@ -96,6 +107,9 @@ impl fmt::Display for OpaqueReason {
             Self::AdjacentQuotes => "PowerShell quote adjacent to other characters",
             Self::CallOperator => "PowerShell call operator without a simple target",
             Self::Hashtable => "PowerShell hashtable literal",
+            Self::ArrayOperator => "PowerShell array or comma operator",
+            Self::ExtendedGlob => "extended glob or array assignment",
+            Self::NativeArgument => "PowerShell argument passed differently by 5.1 and 7",
         })
     }
 }
@@ -201,7 +215,25 @@ pub(crate) fn parse(text: &str, dialect: Dialect) -> Result<Vec<ParsedSegment>, 
         piped: false,
     };
     p.run()?;
+    if dialect == Dialect::PowerShell {
+        native_arguments(&p.segments)?;
+    }
     Ok(p.segments)
+}
+
+/// Round 5 (7): Windows PowerShell 5.1 builds a native program's command line without escaping
+/// embedded quotes and drops empty arguments; pwsh 7 escapes them (`PSNativeCommandArgumentPassing`).
+/// A word with a `"`, an empty word, or a word with whitespace that ends in `\` (the closing quote
+/// it gets is then escaped) is split differently by the two: opaque. Cmdlets are not told apart
+/// from native programs here, so this applies to every word.
+fn native_arguments(segments: &[ParsedSegment]) -> Result<(), OpaqueReason> {
+    let differs = |w: &String| {
+        w.is_empty() || w.contains('"') || (w.contains(char::is_whitespace) && w.ends_with('\\'))
+    };
+    if segments.iter().any(|s| s.argv.iter().any(differs)) {
+        return Err(OpaqueReason::NativeArgument);
+    }
+    Ok(())
 }
 
 /// The character gate, before tokenizing. Control characters (other than `\t` and `\n`) make
@@ -414,6 +446,8 @@ impl Parser<'_> {
                 self.finish_word();
                 self.i += 1;
             }
+            // Round 5 (7): `a,b` is an array, `, x` a one-element array: not modelled.
+            ',' if d == Dialect::PowerShell => return Err(OpaqueReason::ArrayOperator),
             // PowerShell call / dot-source operator at the start of a command: the next word
             // is the command.
             '&' if d == Dialect::PowerShell
@@ -473,6 +507,10 @@ impl Parser<'_> {
             // `((...))` is bash arithmetic, which can run commands through array subscripts.
             '(' if d == Dialect::Posix && self.peek(1) == Some('(') && self.word_is_empty() => {
                 return Err(OpaqueReason::Arithmetic)
+            }
+            // Round 5: `!(x)`, `@(x)`, `+(x)`, `?(x)`, `*(x)` (extglob), `a=(x)` (array).
+            '(' if d == Dialect::Posix && !self.word_is_empty() => {
+                return Err(OpaqueReason::ExtendedGlob)
             }
             '(' | ')' => {
                 self.i += 1;
@@ -896,6 +934,8 @@ impl Parser<'_> {
         match self.peek(1) {
             Some('(') => Err(OpaqueReason::CommandSubstitution),
             Some('{') => Err(OpaqueReason::Expansion),
+            // Round 5: bash's old `$[...]` arithmetic.
+            Some('[') if !ps => Err(OpaqueReason::Arithmetic),
             Some('\'' | '"') if !in_double => Err(OpaqueReason::SpecialQuote),
             Some(c) if c.is_ascii_digit() || matches!(c, '@' | '*' | '$' | '#' | '!' | '-') => {
                 Err(OpaqueReason::Expansion)

@@ -7,6 +7,30 @@
 //!
 //! # How a command is classified
 //!
+//! **Round 5 principle (supported surface reduced).** A command gets `read_only`, `command` or
+//! `workspace_edit` only when the program name lookup, the argument splitting, the working
+//! directory and the program that runs are all certain from the text. Anything static analysis
+//! cannot settle is [`PolicyClass::Unclassified`], for a user to approve; usability regressions
+//! are accepted for that. In particular:
+//!
+//! * `command` means **arbitrary program execution** (a build script, a test, a Git hook, a
+//!   cargo alias can run anything). `config_write` writes configuration that later runs
+//!   programs; P4-3 must not give either an allow rule that turns it into silent execution
+//!   (`config_write` gets no allow rules at all).
+//! * A program named by a path (`./x`, `/usr/bin/git`, `C:\x\git.exe`), a batch file, a
+//!   package runner (`npx`, `npm exec`, `pnpm dlx`, `yarn dlx`, `bunx`, `uvx`, `uv run`,
+//!   `poetry run`, `pipx run`, `cross-env`, ...) and anything handed to cmd (`cmd /c`, `/k`) is
+//!   `unclassified`: the cmd dialect is no longer read.
+//! * On Windows a top-level command string with a cmd special character (`& | < > ^ %`) or an
+//!   unpaired `"` is `unclassified` (it is not known which agents hand the string to cmd).
+//! * git options that pick another repository or configuration (`-C`, `--git-dir`,
+//!   `--work-tree`, `--bare`, `-c`, `--config-env`, `--exec-path`) are `unclassified`; history
+//!   rewrites (`rebase`, `reset`, `commit --amend`, `pull --rebase`, `replace`, `update-ref`,
+//!   `filter-branch`) are `destructive_command` (owner-changeable conservative default).
+//! * PowerShell syntax that is not fully modelled (commas, arrays, subexpressions, arguments
+//!   that Windows PowerShell 5.1 and pwsh 7 pass to a native program differently) and every
+//!   `powershell` / `pwsh` parameter outside a short list are `unclassified`.
+//!
 //! * The command is split into segments ([`tokenize`]) and the class is the **maximum** over all
 //!   segments, in the order of [`PolicyClass`] (least to most severe).
 //! * A command string is parsed with POSIX quoting (the packet's rule). On
@@ -15,11 +39,11 @@
 //!   which becomes `unclassified` on Windows (owner-approved, fail closed). Each POSIX word is
 //!   also kept with its backslashes (how PowerShell and cmd would pass `C:\x\git.exe`), and the
 //!   stricter class of the two forms wins. `powershell -Command` bodies are parsed as
-//!   PowerShell and `cmd /c` bodies as cmd.
+//!   PowerShell.
 //! * Wrappers are stripped (`sudo`, `env`, `nice`, `time`, `command`, `exec`, `nohup`,
-//!   `timeout`, `xargs`, `uv run`, `npx`, `pnpm dlx`, `bunx`, shell keywords such as `if` and
-//!   `then`) and shells are unwrapped (`bash -c`, `cmd /c`, `powershell -Command` /
-//!   `-EncodedCommand`, `env -S`, `npx -c`, `find -exec`), at most [`MAX_UNWRAP_DEPTH`] levels.
+//!   `timeout`, `xargs`, shell keywords such as `if` and `then`) and shells are unwrapped
+//!   (`bash -c`, `powershell -Command` / `-EncodedCommand`, `find -exec`), at most
+//!   [`MAX_UNWRAP_DEPTH`] levels.
 //! * Anything that cannot be recovered (substitutions, expansions, unterminated quotes, input
 //!   over [`MAX_INPUT_BYTES`], deeper nesting, unknown options of a wrapper or shell, a command
 //!   that reads commands from standard input) is [`PolicyClass::Unclassified`], which only a user
@@ -69,10 +93,10 @@
 //! the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
 //! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. A glob argument checks the directory
-//! before its first wildcard. Writes to protected configuration (`.git/config`,
-//! `.git/config.worktree`, `.git/hooks/`, `.git/refs/`, `.github/workflows/`, any
-//! `policy.json`) are at least [`PolicyClass::ConfigWrite`] (APR-9,
-//! APR-10). The decisions are returned in [`Classification::paths`]; refusing on a `Deny` is
+//! before its first wildcard. Writes to protected configuration (anything under or named
+//! `.git`, any file named `config`, `HEAD` or `commondir` (a directory with `objects` and `refs`
+//! is a repository git may be pointed at), `.github/workflows/`, any `policy.json`, and link
+//! targets among them) are at least [`PolicyClass::ConfigWrite`] (APR-9, APR-10). The decisions are returned in [`Classification::paths`]; refusing on a `Deny` is
 //! P4-3's job. A `Delete` decision is P4-1's: see `path_scope` for links, `\\?\` prefixes and
 //! TOCTOU.
 
@@ -381,26 +405,48 @@ fn glob_dir(raw: &str) -> Option<&str> {
     }
 }
 
-/// `.git/config`, `.git/config.worktree`, `.git/hooks/...`, `.git/refs/...`,
+/// Protected configuration (round 5, item 9): anything under `.git` or named `.git` (a `.git`
+/// file points at another repository; `GIT~1` is its Windows short name), any file named
+/// `config`, `HEAD` or `commondir` (with `objects` and `refs` beside them a directory is a
+/// repository `--git-dir` or discovery can use; whether they exist is not known here),
 /// `.github/workflows/...` and any `policy.json` (P4-3's policy file lives in app data as
-/// `policy.json`). Case-insensitive, either separator, trailing dots and spaces ignored
-/// (Windows strips them).
+/// `policy.json`). Case-insensitive, either separator, trailing dots and spaces and an NTFS
+/// stream suffix (`config::$DATA`) ignored (Windows strips or resolves them).
 pub(crate) fn is_policy_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     let parts: Vec<&str> = lower
         .split(['/', '\\'])
+        .map(|c| c.split(':').next().unwrap_or(c))
         .map(|c| c.trim_end_matches(['.', ' ']))
         .filter(|c| !c.is_empty())
         .collect();
-    if parts.last() == Some(&"policy.json") {
+    if parts.iter().any(|c| *c == ".git" || c.starts_with("git~")) {
         return true;
     }
-    if parts.ends_with(&[".git", "config"]) || parts.ends_with(&[".git", "config.worktree"]) {
+    if matches!(
+        parts.last(),
+        Some(&("policy.json" | "config" | "head" | "commondir"))
+    ) {
         return true;
     }
-    parts
-        .windows(2)
-        .any(|w| w == [".git", "hooks"] || w == [".git", "refs"] || w == [".github", "workflows"])
+    parts.windows(2).any(|w| w == [".github", "workflows"])
+}
+
+/// Round 5 (10): on Windows a command string may be handed to cmd (which agents do so is not
+/// verified), where `& | < > ^ %` and an unpaired `"` change what runs. Such a string is
+/// `unclassified`; its paths are still checked.
+fn windows_cmd_text(text: &str, ctx: &Ctx, out: &mut Out) {
+    if ctx.platform != Platform::Windows {
+        return;
+    }
+    let special = text.contains(['&', '|', '<', '>', '^', '%']);
+    if special || !text.matches('"').count().is_multiple_of(2) {
+        out.raise(
+            ctx,
+            PolicyClass::Unclassified,
+            "Windows command string with cmd special characters",
+        );
+    }
 }
 
 /// Classifies `text` in each of `dialects` and merges the results: the class is the maximum,
@@ -567,6 +613,7 @@ pub fn classify_command_on(
     };
     let mut out = Out::default();
     analyze_text(command, &ctx, platform.top_dialects(), &mut out);
+    windows_cmd_text(command, &ctx, &mut out);
     if !out.dir_checks.is_empty() {
         // Without a workspace scope the file system is not consulted.
         out.raise(
@@ -720,6 +767,7 @@ pub fn classify_permission_on(
             }
             CommandSource::Text(text) => {
                 analyze_text(text, &cmd_ctx, platform.top_dialects(), &mut out);
+                windows_cmd_text(text, &cmd_ctx, &mut out);
             }
             CommandSource::Argv(argv) => {
                 let len: usize = argv.iter().map(|a| a.len() + 1).sum();
@@ -730,6 +778,10 @@ pub fn classify_permission_on(
                         label: "argv".to_owned(),
                         ..cmd_ctx.clone()
                     };
+                    // A Windows program found as a `.cmd` shim reads its arguments through cmd.
+                    for a in &argv {
+                        windows_cmd_text(a, &actx, &mut out);
+                    }
                     rules::classify_argv(&argv, &mut actx, &mut out);
                 }
             }
