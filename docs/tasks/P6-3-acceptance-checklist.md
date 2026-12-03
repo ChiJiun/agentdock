@@ -32,9 +32,9 @@ Non-goals: flipping items from check results (V1; contract row "`orchestrator` w
   - `TaskRow.acceptance_json` → `rg -n "TaskRow \{|TASK_COLUMNS|FROM tasks" crates src-tauri`: every struct literal and column list (known: `projector/mod.rs` 87, 169, 175, 254, 265; `tests/recovery_kill.rs` 74 only names the type).
   - The migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
 
-Modified (manifests, the `+` entries below, §9): `src-tauri/Cargo.toml`.
+Modified (manifests, the `+` entries below, §9): `crates/agentdock-orchestrator/Cargo.toml`, `src-tauri/Cargo.toml`.
 
-Crate deps used: agentdock-orchestrator: agentdock-core, agentdock-store, thiserror; agentdock-store: agentdock-core, rusqlite, serde_json; src-tauri: +agentdock-orchestrator, serde, tauri
+Crate deps used: agentdock-orchestrator: agentdock-core, +agentdock-integrations, agentdock-store, thiserror; agentdock-store: agentdock-core, rusqlite, serde_json; src-tauri: +agentdock-orchestrator, serde, tauri
 
 ## 4. Public types and signatures
 
@@ -138,7 +138,7 @@ Windows-only: none beyond the CONVENTIONS §8 baseline on `windows-latest`.
 
 None.
 
-Crate dependencies added (`+` in §3 `Crate deps used`): `src-tauri` gains `agentdock-orchestrator` (path) for `Ready.acceptance` (each only if no earlier packet added it, README "Shared files").
+Crate dependencies added (`+` in §3 `Crate deps used`): `agentdock-orchestrator` gains `agentdock-integrations` (path) for `CheckFile::for_project` (P6-1a) in `define`; `src-tauri` gains `agentdock-orchestrator` (path) for `Ready.acceptance` (each only if no earlier packet added it, README "Shared files"). P6-1b also adds `agentdock-integrations` to the orchestrator and is in the same wave (8): either may merge first. P6-3 needs only P6-1a's `CheckFile` (wave 5, a §2 prerequisite), not anything of P6-1b, so it compiles on a main with or without P6-1b; the packet that merges second finds the entry in the manifest and keeps one (a conflict on that line is resolved by keeping a single entry).
 
 ## 10. Model tier
 

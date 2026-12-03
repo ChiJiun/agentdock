@@ -52,7 +52,7 @@ Modified: `crates/agentdock-integrations/src/git.rs` (or `git/mod.rs`), `crates/
 
 Modified (manifests, the `+` entries below, §9): `crates/agentdock-orchestrator/Cargo.toml`.
 
-Crate deps used: agentdock-integrations: agentdock-policy, thiserror, tokio, dev:tempfile; agentdock-orchestrator: +agentdock-integrations, agentdock-policy, agentdock-store, thiserror, tokio; src-tauri: agentdock-orchestrator, tauri
+Crate deps used: agentdock-integrations: agentdock-policy, thiserror, tokio, dev:tempfile; agentdock-orchestrator: +agentdock-integrations, agentdock-policy, agentdock-store, +tempfile, thiserror, tokio; src-tauri: agentdock-orchestrator, tauri
 
 ## 4. Public types and signatures
 
@@ -254,7 +254,7 @@ All line numbers refer to main `c9e33cf`.
 
 | crate | Version | Status |
 | --- | --- | --- |
-| `tempfile` | 3.x (MIT OR Apache-2.0) | already a dev-dependency; promoted to a normal dependency here — **needs audit** (license check only) |
+| `tempfile` | `3.27.0` (MIT OR Apache-2.0), the version in main `Cargo.lock` | P7-2b adds it to `[dependencies]` of `crates/agentdock-orchestrator/Cargo.toml` (on main `8fef41f` the orchestrator has no `tempfile` at all) for the PR body file of §5 (`tempfile::NamedTempFile`); CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; only if no earlier packet added it (P4-6b adds the same entry, README "Shared files") |
 
 Crate dependencies added (`+` in §3 `Crate deps used`): `agentdock-orchestrator` gains `agentdock-integrations` (path) for `PublishService` (each only if no earlier packet added it, README "Shared files").
 

@@ -85,22 +85,20 @@ pub fn is_secret_read(rel: &str) -> bool;       // .env, .env.* except .env.exam
 /// excluded, whatever its id or effects (a user rule cannot use the `builtin.` prefix, P3-9 `load_rules`).
 pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // true when any of:
                                                 // (1) `is_policy_file(rel)` — the one list of protected configuration, owned by
-                                                // P4-2: `crates/agentdock-policy/src/classify.rs` `is_policy_file` (line 502 at
-                                                // #112 head `1b7e94f`), which P4-6b makes `pub` and re-exports from `lib.rs`;
+                                                // P4-2: `crates/agentdock-policy/src/classify.rs` `is_policy_file` (line 534 at
+                                                // #112 head `cdaa2b4`), which P4-6b makes `pub` and re-exports from `lib.rs`;
                                                 // never copied or re-listed here, so a shell write P4-2 refuses and an ACP
-                                                // `fs/write_text_file` P4-6 refuses use the same paths. At `1b7e94f` it covers
-                                                // `.git` at any depth (`sub/.git`, `vendor/x/.git/hooks/y`; gitlink files of
-                                                // worktrees and nested repositories alike), `.github` and anything under it,
-                                                // a file named `policy.json` (P4-3's policy file), `config`, `HEAD` or
-                                                // `commondir`, `.claude/settings*.json`, `.mcp.json`, `.vscode/{tasks,settings}.json`,
-                                                // `.envrc`, `.cargo/config.toml`, `.npmrc`, `rust-toolchain(.toml)`; compared
-                                                // case-insensitively on every platform, trailing dots, spaces and `:stream`
-                                                // suffixes ignored;
+                                                // `fs/write_text_file` P4-6 refuses use the same paths. What it covers is what
+                                                // #112's `classify.rs` says when P4-6b is implemented (read it there; the list
+                                                // grows between #112 rounds and is not restated here); for orientation only:
+                                                // `.git` at any depth, `.github/**`, `.mcp.json`, `.envrc`; the known false
+                                                // refusals (`config`, `HEAD`, …) are in §11 and pinned by `protected_writes`;
                                                 // (2) a path under the agent config directories `.claude/**`, `.gemini/**`,
                                                 // `.codex/**` and `.grok/**` (first component, same comparison; whole trees,
-                                                // not only the files the P3-9 rules hash: skills, plugins, commands and agents
-                                                // there change what an agent runs), or `.gitmodules` (submodule URLs). `.gitmodules`
-                                                // is a P4-6-only protection: this packet does not change #112; if the two lists
+                                                // not only the files the P3-9 rules hash: skills, plugins, workflows, commands
+                                                // and agents there change what an agent runs; P3-9's `.grok/plugins`,
+                                                // `.grok/workflows` and `.grok/agents` rules are inside `.grok/**`), or
+                                                // `.gitmodules` (submodule URLs). `.gitmodules` is a P4-6-only protection: this packet does not change #112; if the two lists
                                                 // are unified later, it moves into P4-2's `is_policy_file`, not into a second list;
                                                 // (3) an agent_config entry (dir → prefix)
 

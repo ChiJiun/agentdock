@@ -439,7 +439,7 @@ The normal paths above (who writes which event, in which order, with which actor
 
 ## 9. Dependencies
 
-`rand` (0.8.x/0.9.x, MIT OR Apache-2.0) for the nonce, **needs audit** unless already in the tree (`getrandom` directly is an acceptable alternative; then `Crate deps used` names it instead of `rand`). <!-- lint: not a dependency -->
+`rand` (`0.10.4`, MIT OR Apache-2.0, the version in main `Cargo.lock`; CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; use the 0.10 API) for the nonce (`getrandom` directly, also in `Cargo.lock`, is an acceptable alternative; then `Crate deps used` names it instead of `rand`). <!-- lint: not a dependency -->
 
 `serde`: `agentdock-orchestrator` has no `serde` on main `8fef41f`; P3-9 (a prerequisite of P8-3a, wave 8) adds it for its trust file, so `verdict.rs` (P8-3b) can derive `serde::Deserialize` for the verdict block without touching the manifest. `agentdock-integrations` (P6-1b) and `agentdock-policy` (P3-9 / P4-3a) reach the orchestrator the same way (README "Shared files"). Crate dependencies added (`+` in §3 `Crate deps used`): `rand` (above).
 

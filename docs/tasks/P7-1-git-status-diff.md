@@ -229,7 +229,7 @@ All line numbers refer to main `c9e33cf`.
 
 ## 9. Dependencies
 
-No new crate in the workspace. P7-1a adds `serde` (`features = ["derive"]`, the version `agentdock-core` uses on main `8fef41f`: `1.0.229`) to `crates/agentdock-integrations/Cargo.toml`, which on main has no `serde`; the §4 types derive `serde::Serialize`.
+No new crate in the workspace. P7-1a adds `serde` (`features = ["derive"]`, the version `agentdock-core` uses on main `8fef41f`: `1.0.229`) to `crates/agentdock-integrations/Cargo.toml`, which on main has no `serde`, if no earlier packet has added it (P6-1a adds the same entry, README "Shared files"); the §4 types derive `serde::Serialize`.
 
 Crate dependencies added (`+` in §3 `Crate deps used`): `src-tauri` gains `agentdock-integrations` (path) for the `changes_*` commands (each only if no earlier packet added it, README "Shared files").
 

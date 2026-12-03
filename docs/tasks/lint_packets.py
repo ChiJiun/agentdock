@@ -7,9 +7,11 @@ Run from anywhere inside the repository:
 
 `--base` is the commit whose tree counts as "main" (default: `origin/main` when it exists,
 otherwise `HEAD`). Standard library only (Python 3.11+, `tomllib`). Prints one line per violation,
-`<file>:<line>: [<check>] <message>`, and exits 1 when there is any; exits 0 otherwise. Input it
-cannot parse (a packet file name, a README graph node, a missing graph or wave table) is reported
-as `lint_packets: error: ...` with exit 1, never a traceback.
+`<file>:<line>: [<check>] <message>`, and exits 1 when there is any; exits 0 otherwise. Warnings
+(`<file>:<line>: [deps] warning: <message>`) are printed and counted but never change the exit
+code. Input it cannot parse (a packet file name, a §2 prerequisite line without `:`, a README graph
+node, a missing graph or wave table, a malformed `Crate deps used` line) is reported as
+`lint_packets: error: ...` with exit 1, never a traceback.
 
 Checks:
   rule9   a path that §3 lists as modified (or as a ripple hit) and that is not in the base tree
@@ -18,13 +20,16 @@ Checks:
   rule10a a Rust `pub enum|struct|type|trait <Name>` or TS `export type|enum|interface|const <Name>`
           is defined in at most one packet; a line that itself says it is a re-export, a reuse, an
           extension or a mirror of another packet's type is not a definition.
-  deps    the §3 line `Crate deps used: <crate>: dep, +dep, dev:dep; <crate>: ...` declares, for every
-          crate whose files §3 creates or modifies, each dependency the packet uses there. Every
-          declared dependency is in that crate's Cargo.toml on the base (normal and dev sections
-          compared separately), or added here (`+`: §9 names it and §3 lists the Cargo.toml), or
-          added (`+`) by a transitive §2 prerequisite (frozen prerequisites: `KNOWN_DEPS`). The
-          reverse scan reports every `agentdock_*::` path and every known crate name (`name::`,
-          `` `name` ``) in the packet that the declaration does not list.
+  deps    the §3 line `Crate deps used: <crate>: dep, +dep, dev:dep; <crate>: ...` is a planning
+          reference (CONVENTIONS §0 rule 2 lets the implementer add a workspace path crate or a
+          crate already in Cargo.lock). Violations: a third-party crate marked `+` that §9 does
+          not name, or that is not in the base Cargo.lock and has no §9 line naming it with its
+          audit. Warnings only: a crate §3 changes that the line does not list; a declared
+          dependency that is neither in that crate's Cargo.toml on the base (normal and dev
+          compared separately), nor added here (`+`, with §3 listing the Cargo.toml), nor added
+          by a transitive §2 prerequisite (`KNOWN_DEPS` for frozen ones); and the reverse scan
+          (`agentdock_*::` paths and known crate names, `name::` or `` `name` ``, that the line
+          does not list).
   graph   the README mermaid graph has no cycle, every edge goes to a later wave, and the incoming
           edges of each node equal the prerequisites in that packet's §2.
   links   every relative Markdown link and anchor in docs/tasks resolves.
@@ -73,10 +78,10 @@ DEFINITION_ALLOW = {
 # deps: dependencies that a frozen packet adds in its implementation PR (its packet text has no
 # `Crate deps used` line). Key: (crate, dependency, kind) -> (packet, evidence).
 KNOWN_DEPS = {
-    ("agentdock-policy", "agentdock-core", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
-    ("agentdock-policy", "base64", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
-    ("agentdock-policy", "serde", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
-    ("agentdock-policy", "serde_json", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
+    ("agentdock-policy", "agentdock-core", "normal"): ("P4-2", "#112 head cdaa2b4, crates/agentdock-policy/Cargo.toml"),
+    ("agentdock-policy", "base64", "normal"): ("P4-2", "#112 head cdaa2b4, crates/agentdock-policy/Cargo.toml"),
+    ("agentdock-policy", "serde", "normal"): ("P4-2", "#112 head cdaa2b4, crates/agentdock-policy/Cargo.toml"),
+    ("agentdock-policy", "serde_json", "normal"): ("P4-2", "#112 head cdaa2b4, crates/agentdock-policy/Cargo.toml"),
 }
 
 # deps reverse scan: external crate names always looked for, besides every dependency name in the
@@ -145,6 +150,17 @@ class Base:
             out["dev"] |= {norm(k) for k in t.get("dev-dependencies", {})}
             out["build"] |= {norm(k) for k in t.get("build-dependencies", {})}
         return out
+
+    def lock_names(self) -> set[str]:
+        """Normalized package names in the base tree's Cargo.lock (empty when there is none)."""
+        text = self.read("Cargo.lock")
+        if text is None:
+            return set()
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise LintError(f"Cargo.lock on {self.ref} does not parse: {e}") from None
+        return {norm(p["name"]) for p in data.get("package", []) if "name" in p}
 
 
 class Packet:
@@ -268,6 +284,8 @@ def prerequisites(p: Packet) -> set[str]:
     ids = set()
     for line in s2.split("\n"):
         if re.match(r"^\s*-\s*(?:%s\s*(?:prerequisites)?\s*:|Prerequisites)" % PKT_ID, line, re.I):
+            if ":" not in line:
+                raise LintError(f"{p.name}: §2 line {line.strip()!r} has no `:` before the packet list")
             body = line.split(":", 1)[1]
             ids.update(expand_ids(strip_parens(body)))
     return ids
@@ -443,8 +461,10 @@ def declared_adds(p: Packet, crate: str, dep: str, kind: str) -> bool:
     return deps.get((dep, kind)) is True or (kind == "dev" and deps.get((dep, "normal")) is True)
 
 
-def check_deps(packets, by_id, base, out):
+def check_deps(packets, by_id, base, out, warn):
+    """`out` gets the violations (rule 2 (b) audit gate), `warn` the planning-reference gaps."""
     names = known_crates(base)
+    lock = base.lock_names()
     ext = "|".join(sorted((re.escape(n.replace("-", "_")) for n in names), key=len, reverse=True))
     use_re = re.compile(r"(?<![\w:-])(agentdock_\w+|%s)::" % ext)  # not `std::time::`, `crate::x::`
     tick_re = re.compile(r"`(%s)`" % "|".join(sorted((re.escape(n) for n in names | {n.replace("-", "_") for n in names}),
@@ -458,19 +478,19 @@ def check_deps(packets, by_id, base, out):
         sec3 = p.sec("3")[1]
         if decl is None:
             if touched:
-                out.append((p, p.line_of(p.sections.get("3", (0, 0))[0]), "deps",
-                            f"§3 has no `Crate deps used:` line but changes {', '.join(sorted(touched))}"))
+                warn.append((p, p.line_of(p.sections.get("3", (0, 0))[0]), "deps",
+                             f"§3 has no `Crate deps used:` line but changes {', '.join(sorted(touched))}"))
             decl = {}
             ln = p.line_of(p.sections.get("3", (0, 0))[0])
         for c in sorted(touched):
             if c not in decl:
-                out.append((p, ln, "deps", f"`Crate deps used` does not list `{c}`, whose files §3 changes"))
+                warn.append((p, ln, "deps", f"`Crate deps used` does not list `{c}`, whose files §3 changes"))
         closure = prerequisite_closure(p, by_id)
         # forward: every declared dependency is justified
         for c, deps in decl.items():
             have = base.cargo_deps(crate_dir(c))
             if have is None:
-                out.append((p, ln, "deps", f"`{c}` is not a crate on {base.ref}"))
+                warn.append((p, ln, "deps", f"`{c}` is not a crate on {base.ref}"))
                 continue
             for (dep, kind), added in sorted(deps.items()):
                 label = f"{'dev:' if kind == 'dev' else ''}{dep}"
@@ -478,9 +498,16 @@ def check_deps(packets, by_id, base, out):
                     continue
                 if added:
                     if f"{crate_dir(c)}/Cargo.toml" not in sec3:
-                        out.append((p, ln, "deps", f"`{c}: +{label}`: §3 does not list `{crate_dir(c)}/Cargo.toml`"))
-                    if not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(dep).replace("\\-", "[-_]"), sec9):
+                        warn.append((p, ln, "deps", f"`{c}: +{label}`: §3 does not list `{crate_dir(c)}/Cargo.toml`"))
+                    if dep.startswith("agentdock-"):
+                        continue  # workspace path crate: rule 2 (a)
+                    name_re = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(dep).replace("\\-", "[-_]"))
+                    if not name_re.search(sec9):
                         out.append((p, ln, "deps", f"`{c}: +{label}`: §9 does not name `{dep}`"))
+                    elif dep not in lock and not any(name_re.search(l) and re.search(r"audit", l, re.I)
+                                                     for l in sec9.split("\n")):
+                        out.append((p, ln, "deps", f"`{c}: +{label}`: `{dep}` is not in Cargo.lock on {base.ref}, "
+                                                   f"so §9 names it with its dependency audit (CONVENTIONS §0 rule 2)"))
                     continue
                 on_main = dep in have[kind] or (kind == "dev" and dep in have["normal"])
                 if on_main:
@@ -491,7 +518,7 @@ def check_deps(packets, by_id, base, out):
                 if by_pre or (known and known[0] in closure):
                     continue
                 where = " (it is only a dev-dependency there)" if kind == "normal" and dep in have["dev"] else ""
-                out.append((p, ln, "deps", f"`{c}: {label}` is not in {crate_dir(c)}/Cargo.toml on {base.ref}{where}, "
+                warn.append((p, ln, "deps", f"`{c}: {label}` is not in {crate_dir(c)}/Cargo.toml on {base.ref}{where}, "
                                            f"not added here (`+{label}`, §9 + §3 Cargo.toml) and not added by a §2 prerequisite"))
         # reverse: every use is declared
         all_declared = {dep for deps in decl.values() for dep, _ in deps} | set(decl)
@@ -514,13 +541,13 @@ def check_deps(packets, by_id, base, out):
                 if target:
                     deps = decl.get(target)
                     if deps is None:
-                        out.append((p, i + 1, "deps", f"`{dep}` used in `{target}` code, which `Crate deps used` does not list"))
+                        warn.append((p, i + 1, "deps", f"`{dep}` used in `{target}` code, which `Crate deps used` does not list"))
                     elif dep != target and not any(d == dep and (k == "normal" or "/tests/" in current or "/benches/" in current)
                                                    for d, k in deps):
-                        out.append((p, i + 1, "deps", f"`{dep}` used in `{current}` but `Crate deps used` has no "
+                        warn.append((p, i + 1, "deps", f"`{dep}` used in `{current}` but `Crate deps used` has no "
                                                       f"`{target}: {dep}`" + (" (only dev:)" if (dep, "dev") in deps else "")))
                 elif dep not in all_declared:
-                    out.append((p, i + 1, "deps", f"`{dep}` is named here but `Crate deps used` does not list it "
+                    warn.append((p, i + 1, "deps", f"`{dep}` is named here but `Crate deps used` does not list it "
                                                   f"(mark a line that says it is not used with `{NO_DEP_MARK}`)"))
 
 
@@ -703,19 +730,22 @@ def run(args) -> int:
     packets = [Packet(f) for f in sorted(HERE.glob("P*-*.md"))]
     by_id = {p.id: p for p in packets}
     out: list = []
+    warn: list = []
     check_rule9(packets, by_id, base, out)
     check_rule10a(packets, out)
-    check_deps(packets, by_id, base, out)
+    check_deps(packets, by_id, base, out, warn)
     check_graph(packets, by_id, out)
     check_links(out)
     for p, ln, rule, msg in out:
         print(f"{p.path.relative_to(ROOT).as_posix()}:{ln}: [{rule}] {msg}")
+    for p, ln, rule, msg in warn:
+        print(f"{p.path.relative_to(ROOT).as_posix()}:{ln}: [{rule}] warning: {msg}")
     counts: dict[str, int] = {}
     for _, _, rule, _ in out:
         counts[rule] = counts.get(rule, 0) + 1
     summary = ", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none"
     print(f"lint_packets: base {base.ref}; {len(packets)} packets ({len(FROZEN)} frozen); "
-          f"{len(out)} violation(s): {summary}; allow-listed definitions: {', '.join(sorted(DEFINITION_ALLOW)) or 'none'}")
+          f"{len(out)} violation(s): {summary}; {len(warn)} warning(s); allow-listed definitions: {', '.join(sorted(DEFINITION_ALLOW)) or 'none'}")
     return 1 if out else 0
 
 

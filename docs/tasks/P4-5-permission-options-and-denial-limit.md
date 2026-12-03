@@ -27,7 +27,7 @@ Non-goals: a "remember this answer" option; persistent `allow_always` rules (sti
 
 ## 2. Prerequisites and parallel work
 
-- P4-5a: P4-3a (`ApprovalService`), P4-4 (`ApprovalCard`), P4-2 (`PolicyClass`; it also makes `agentdock-policy` depend on `agentdock-core`, `serde` and `serde_json` — #112 head `1b7e94f`, `crates/agentdock-policy/Cargo.toml` — which §4 uses), P2-8b (schema: `request_kind`, option `name`, `answered`; the core types `RequestKind`, `Refusal`, `DenialTrip`, `DenialLimits`, P2-8 §4 "Rust names").
+- P4-5a: P4-3a (`ApprovalService`), P4-4 (`ApprovalCard`), P4-2 (`PolicyClass`; it also makes `agentdock-policy` depend on `agentdock-core`, `serde` and `serde_json` — #112 head `cdaa2b4`, `crates/agentdock-policy/Cargo.toml` — which §4 uses), P2-8b (schema: `request_kind`, option `name`, `answered`; the core types `RequestKind`, `Refusal`, `DenialTrip`, `DenialLimits`, P2-8 §4 "Rust names").
 - P4-5b: P4-5a, P8-3a (`phase_exit` with `PhaseExit::SafetyPause`; `TaskService` implements the hook), P2-8b (`denial_limit_reached`, `session.denial_limit_reached`, `safety_stop`).
 - Parallel: P3-9, P3-10, P4-6, P5-4, P6-3, P4-3b. **P4-5b and P8-3b both edit `crates/agentdock-orchestrator/src/tasks/mod.rs`** (wave 12): the second to merge rebases. P4-5b does not need P8-3b: the reviewer branch only cancels the turn, and P8-3b tests its own half (`denial_limit_cancel_records_unparseable_verdict`).
 
@@ -252,7 +252,7 @@ Windows-only (CI `rust-windows`): both orchestrator suites pass on `windows-late
 
 ## 9. Dependencies
 
-No new crate. `agentdock-policy` uses `agentdock-core`, `serde` and `serde_json`, which P4-2 (a prerequisite) adds (#112 head `1b7e94f`, `crates/agentdock-policy/Cargo.toml`); it does not use `tracing`: the one warning (an unparseable projection value) is logged by the caller in `agentdock-orchestrator`, which already depends on `tracing` on main.
+No new crate. `agentdock-policy` uses `agentdock-core`, `serde` and `serde_json`, which P4-2 (a prerequisite) adds (#112 head `cdaa2b4`, `crates/agentdock-policy/Cargo.toml`); it does not use `tracing`: the one warning (an unparseable projection value) is logged by the caller in `agentdock-orchestrator`, which already depends on `tracing` on main.
 
 ## 10. Model tier
 

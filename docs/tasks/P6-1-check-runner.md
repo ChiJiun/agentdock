@@ -104,7 +104,7 @@ pub struct CheckDef {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-/// Named `CheckPlatform`, not `Platform`: P4-2's `agentdock_policy::classify::Platform` (#112 head `1b7e94f`, `classify.rs` line 266) is a
+/// Named `CheckPlatform`, not `Platform`: P4-2's `agentdock_policy::classify::Platform` (#112 head `cdaa2b4`, `classify.rs` line 286) is a
 /// different enum, and both are imported in orchestrator code. Not IPC: `checks.json` file format only.
 pub enum CheckPlatform { Linux, Windows, Macos }
 impl CheckPlatform { pub fn current() -> CheckPlatform; }
@@ -351,7 +351,7 @@ All line numbers refer to main `c9e33cf`.
 
 | crate | Version | Status |
 | --- | --- | --- |
-| `tokio-util` | 0.7.x (MIT) | needs audit (official tokio crate; skip if P3-5 already added it) |
+| `tokio-util` | `0.7.20` (MIT), the version in main `Cargo.lock` (`8fef41f`; a transitive dependency there) | CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; each manifest gains it only if no earlier packet added it (README "Shared files"; P6-2 adds it to `src-tauri`) |
 | `libc` (dev, `cfg(unix)`) | reuse P3-2's | — |
 
 Everything else reused: `agentdock-process`, `agentdock-policy`, `serde`, `serde_json`, `thiserror`, `tokio`.
