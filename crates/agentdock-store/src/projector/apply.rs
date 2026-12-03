@@ -241,6 +241,7 @@ pub(super) fn apply(
         | EventBody::SessionOutputLimited(_)
         | EventBody::SessionConfigReported(_)
         | EventBody::SessionClientMethodHandled(_)
+        | EventBody::SessionDenialLimitReached(_)
         | EventBody::UsageReported(_)
         | EventBody::SystemRecoveryStarted(_)
         | EventBody::SystemRecoveryCompleted(_) => Ok(()),
@@ -515,8 +516,9 @@ fn approval_requested(tx: &Transaction<'_>, ids: &Ids<'_>, p: &ApprovalRequested
     tx.execute(
         "INSERT INTO approvals (approval_id, task_id, session_id, source, state, operation_kind, \
          classified_kind, operation_fingerprint, operation_id, title, scope, return_state, \
-         acp_json, requested_at, expires_at, requested_seq) \
-         VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+         acp_json, requested_at, expires_at, requested_seq, request_kind) \
+         VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+         ?16)",
         params![
             p.approval_id.as_str(),
             ids.task()?,
@@ -533,6 +535,7 @@ fn approval_requested(tx: &Transaction<'_>, ids: &Ids<'_>, p: &ApprovalRequested
             ids.at,
             p.expires_at.map(|t| t.to_rfc3339_millis()),
             ids.seq,
+            opt_name(p.request_kind.as_ref())?,
         ],
     )?;
     Ok(())
@@ -547,7 +550,8 @@ fn approval_resolved(
     update_one(
         tx,
         "UPDATE approvals SET state = ?2, scope = COALESCE(?3, scope), selected_option_id = ?4, \
-         decided_at = ?5, decided_by_json = ?6 WHERE approval_id = ?1 AND task_id = ?7",
+         decided_at = ?5, decided_by_json = ?6, refusal = ?8 \
+         WHERE approval_id = ?1 AND task_id = ?7",
         params![
             p.approval_id.as_str(),
             name(&p.state)?,
@@ -556,6 +560,7 @@ fn approval_resolved(
             ids.at,
             json(&ev.actor)?,
             ids.task()?,
+            opt_name(p.refusal.as_ref())?,
         ],
         "approval",
     )

@@ -90,10 +90,17 @@ pub struct Migration {
 }
 
 /// The schema of this build, oldest first; versions are `1..=n` without gaps.
-pub static MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("migrations/0001_init.sql"),
-}];
+pub static MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("migrations/0001_init.sql"),
+    },
+    // P2-8b: approvals.request_kind and approvals.refusal (NULL for earlier rows).
+    Migration {
+        version: 2,
+        sql: include_str!("migrations/0002_approval_request_kind.sql"),
+    },
+];
 
 /// Fields drop in declaration order: the connection is closed before the file lock is released.
 ///

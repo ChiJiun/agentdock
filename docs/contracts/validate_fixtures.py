@@ -251,6 +251,9 @@ UNINTERRUPTIBLE_KINDS = {"pr_merge"}
 SUPERSEDABLE = {"reconciled_not_applied", "reconciled_undeterminable", "abandoned"}
 DONE_OP = {"succeeded", "reconciled_applied"}
 ATTENTION_STOPS = {"refusal", "max_tokens", "max_turn_requests"}
+# P2-8 §5: the safety-stop interruption reasons, written by the orchestrator only, and the states each is entered from.
+SAFETY_STOP_SOURCES = {"denial_limit_reached": ("running", "awaiting_approval"),
+                       "workspace_trust_required": ("preparing", "running", "review")}
 # UX terminal states (docs/ux/states-and-indicators.md section 2): results the user can view/acknowledge.
 ACK_TASK_STATES = {"completed", "cancelled", "failed", "interrupted"}
 BULK_TASK_STATES = {"completed", "cancelled"}
@@ -339,6 +342,7 @@ class Replay:
         self.must_unarchive = set()
         self.deleted_id_claims = []  # (recovery_completed event, key, ids claimed to belong to a deleted task)
         self.ready_snapshot = None  # a session.config_reported{session_ready} waiting for its session's S02
+        self.denial_limited = set()  # sessions with a session.denial_limit_reached
 
     def err(self, ev, msg):
         self.errors.append(f"{self.name} seq={ev.get('seq')} {ev.get('type')}: {msg}")
@@ -472,6 +476,17 @@ class Replay:
             intr = p["interruption"]
             if actor == "recovery" and intr["reason"] != "host_crashed":
                 self.err(ev, "recovery may only interrupt with reason host_crashed")
+            sources = SAFETY_STOP_SOURCES.get(intr["reason"])
+            if sources:  # P2-8 §5: the safety stops (P4-5b, P8-3a)
+                if actor != "orchestrator":
+                    self.err(ev, f"interruption reason {intr['reason']} is written only by the orchestrator")
+                if frm not in sources:
+                    self.err(ev, f"interruption reason {intr['reason']} is entered only from "
+                                 f"{', '.join(sources[:-1])} or {sources[-1]} (task is {frm})")
+                if intr["reason"] == "denial_limit_reached" and not any(
+                        self.sessions[sid]["task_id"] == tid for sid in self.denial_limited):
+                    self.err(ev, "interruption reason denial_limit_reached needs an earlier "
+                                 "session.denial_limit_reached of one of the task's sessions")
             if intr["auto_resume_armed"]:
                 flag = {"quota_exhausted": "on_quota_reset", "rate_limited": "on_rate_limit"}.get(intr["reason"])
                 if flag is None:
@@ -781,6 +796,19 @@ class Replay:
         elif not reviewer_write and p.get("deny_reason") == "read_only_session":
             self.err(ev, "deny_reason read_only_session is only for a fs_write_text_file of a review session")
 
+    def denial_limit_reached(self, ev, p):
+        """P2-8 §5: the approval circuit breaker tripped for this session (P4-5b)."""
+        sid = ev["session_id"]
+        s = self.sessions[sid]
+        if ev["actor"]["kind"] != "orchestrator":
+            self.err(ev, "session.denial_limit_reached is written by the orchestrator")
+        if s["state"] not in ("idle", "active", "awaiting_permission"):
+            self.err(ev, f"session.denial_limit_reached needs a session that is idle, active or awaiting_permission "
+                         f"(session is {s['state']})")
+        if sid in self.denial_limited:
+            self.err(ev, "at most one session.denial_limit_reached per session")
+        self.denial_limited.add(sid)
+
     def session_ack(self, ev, p):
         s = self.sessions[ev["session_id"]]
         if s["state"] not in ("closed", "failed"):
@@ -908,11 +936,18 @@ class Replay:
                 self.err(ev, f"only non-blocking cleanup approvals ({', '.join(sorted(CLEANUP_KINDS))}) exist for a {st} task")
         else:
             self.err(ev, f"approvals cannot be requested while the task is {st}")
+        options = p.get("acp", {}).get("options", [])
+        if p.get("request_kind") == "question":  # P2-8 §5 (the P4-5a rule); the schema allows it only for ACP
+            if p.get("classified_kind") not in ("read_only", "unclassified"):
+                self.err(ev, "request_kind question is only for classified_kind read_only or unclassified (a "
+                             "question names no command or path)")
+            if len(options) < 2 or any(o["kind"] != "allow_once" for o in options):
+                self.err(ev, "request_kind question needs at least two options, all allow_once")
         self.approvals[aid] = {"task_id": tid, "session_id": ev.get("session_id"), "state": "pending",
                                "source": p["source"], "fingerprint": p["operation_fingerprint"], "kind": kind,
                                "classified": p.get("classified_kind"), "return_state": rs,
-                               "expires_at": p.get("expires_at"),
-                               "options": {o["option_id"]: o["kind"] for o in p.get("acp", {}).get("options", [])}}
+                               "expires_at": p.get("expires_at"), "request_kind": p.get("request_kind", "permission"),
+                               "options": {o["option_id"]: o["kind"] for o in options}}
 
     def routed(self, ev, entity, what):
         """The envelope's task_id (and session_id, for an approval) must be the ones of the entity the payload names."""
@@ -932,17 +967,26 @@ class Replay:
                         and aid not in self.consumed_approvals)
         if a["state"] != "pending" and not unused_grant:
             return self.err(ev, f"approval already {a['state']}")
-        allowed = {"approved": {"user", "policy"}, "denied": {"user", "policy"}, "expired": {"policy", "orchestrator"},
-                   "cancelled": {"user", "orchestrator"}, "invalidated": {"recovery", "orchestrator"}}[state]
+        # P2-8 §5: a refusal marker takes the actors of the state it stands for, not those of `cancelled`.
+        refusal = p.get("refusal") if state == "cancelled" else None
+        if refusal:
+            label, allowed = f"cancelled with refusal {refusal}", {"denied": {"user", "policy"},
+                                                                    "expired": {"policy", "orchestrator"}}[refusal]
+        else:
+            label, allowed = state, {"approved": {"user", "policy"}, "denied": {"user", "policy"},
+                                     "expired": {"policy", "orchestrator"}, "cancelled": {"user", "orchestrator"},
+                                     "invalidated": {"recovery", "orchestrator"}, "answered": {"user"}}[state]
         if actor not in allowed:
-            self.err(ev, f"{state} cannot be decided by {actor}")
+            self.err(ev, f"{label} cannot be decided by {actor}")
         if state == "approved" and actor != "user":
             if a["source"] == "host_policy" and a["kind"] in HUMAN_ONLY_KINDS:
                 self.err(ev, f"approval for {a['kind']} can only be granted by the user")
             elif a["source"] == "acp_permission" and a["classified"] in HUMAN_ONLY_CLASSES:
                 self.err(ev, f"approval classified {a['classified']} can only be granted by the user")
-        if actor == "policy" and state in ("approved", "denied") and not p.get("policy_rule_id"):
+        if actor == "policy" and (state in ("approved", "denied") or refusal == "denied") and not p.get("policy_rule_id"):
             self.err(ev, "policy decisions must name policy_rule_id")
+        if state == "answered" and a["request_kind"] != "question":
+            self.err(ev, "answered resolves only a question (request_kind question)")
         if state == "invalidated" and actor == "orchestrator" and not unused_grant:
             s = self.sessions.get(a["session_id"]) if a["session_id"] else None
             if s is None or s["state"] in LIVE_SESSION:
@@ -957,9 +1001,13 @@ class Replay:
                 self.err(ev, "ACP permission resolution must record what was answered to the agent")
             elif state == "cancelled" and out["outcome"] != "cancelled":
                 self.err(ev, "cancelled approvals answer the agent with outcome 'cancelled'")
-            elif state in ("approved", "denied", "expired"):
+            elif refusal and (a["request_kind"] == "question"
+                              or any(k.startswith("reject_") for k in a["options"].values())):
+                self.err(ev, "refusal is only for a permission request that offers no reject_* option (with one, "
+                             "select it as denied or expired)")
+            elif state in ("approved", "answered", "denied", "expired"):
                 kind = a["options"].get(out.get("option_id"))
-                want = "allow_" if state == "approved" else "reject_"
+                want = "allow_" if state in ("approved", "answered") else "reject_"
                 if out["outcome"] != "selected" or not kind or not kind.startswith(want):
                     self.err(ev, f"{state} must select an {want}* option")
         elif out is not None:
@@ -1246,6 +1294,7 @@ class Replay:
             "session.output_limited": self.output_limited,
             "session.config_reported": self.config_reported,
             "session.client_method_handled": self.client_method_handled,
+            "session.denial_limit_reached": self.denial_limit_reached,
             "session.result_acknowledged": self.session_ack, "session.archived": self.session_archived,
             "session.unarchived": self.session_unarchived, "session.summary_recorded": self.summary,
             "approval.requested": self.approval_requested, "approval.resolved": self.approval_resolved,
@@ -1315,6 +1364,8 @@ class Replay:
                     items.add(("background", "paused", tid, None, None))
                 elif intr.get("auto_resume_armed"):
                     items.add(("background", "waiting_for_reset", tid, None, None))
+                elif intr.get("reason") in SAFETY_STOP_SOURCES:  # not cleared by viewing (P2-8 §5)
+                    items.add(("needs_reply", "safety_stop", tid, None, None))
                 elif unviewed:
                     items.add(("needs_review", "interruption_needs_decision", tid, None, None))
             elif st == "failed" and unviewed:
@@ -2539,6 +2590,136 @@ def _m_client_fs_write_allowed_on_reviewer(ev):
     return ev
 
 
+# -- P2-8b: permission questions, refusals without a reject_* option, safety stops (fixture 14) --------------------
+_POLICY = {"kind": "policy", "id": "policy.default"}
+_DENIAL = {"trip": "consecutive", "consecutive": 3, "total": 3, "limits": {"consecutive": 3, "total": 20}}
+
+
+def _f14_question(ev):
+    return _find(ev, "approval.requested", lambda e: e["payload"].get("request_kind") == "question")
+
+
+def _f14_refusal(ev, refusal, actor):
+    return _find(ev, "approval.resolved", lambda e: e["payload"].get("refusal") == refusal
+                 and e["actor"]["kind"] == actor)
+
+
+def _f14_safety_stop(ev, reason):
+    return _find(ev, "task.state_changed", lambda e: e["payload"].get("interruption", {}).get("reason") == reason)
+
+
+def _f14_after_review(ev, *extra):
+    """Inserts events right after the reviewer of the first task closed (that task is then in review)."""
+    j = _find(ev, "session.state_changed", lambda e: e["payload"]["to"] == "closed")
+    ev[j + 1:j + 1] = [_new_event(ev, j, etype, actor, payload, n) for n, (etype, actor, payload) in enumerate(extra, 1)]
+    return j
+
+
+def _m_answered_permission_request(ev):
+    ev[_f14_question(ev)]["payload"]["request_kind"] = "permission"
+    return ev
+
+
+def _m_policy_answers_question(ev):
+    ev[_find(ev, "approval.resolved", lambda e: e["payload"]["state"] == "answered")]["actor"] = _POLICY
+    return ev
+
+
+def _m_question_with_command_class(ev):
+    ev[_f14_question(ev)]["payload"]["classified_kind"] = "git_push"
+    return ev
+
+
+def _m_question_with_reject_option(ev):
+    ev[_f14_question(ev)]["payload"]["acp"]["options"].append({"option_id": "no", "kind": "reject_once"})
+    return ev
+
+
+def _m_answered_without_selected_outcome(ev):
+    ev[_find(ev, "approval.resolved", lambda e: e["payload"]["state"] == "answered")]["payload"]["acp_outcome"] = {
+        "outcome": "cancelled"}
+    return ev
+
+
+def _m_question_on_host_policy_approval(ev):  # fixture 01: its first host-policy approval
+    ev[_find(ev, "approval.requested", lambda e: e["payload"]["source"] == "host_policy")]["payload"]["request_kind"] = \
+        "question"
+    return ev
+
+
+def _m_refusal_with_reject_offered(ev):
+    aid = ev[_f14_refusal(ev, "denied", "user")]["payload"]["approval_id"]
+    i = _find(ev, "approval.requested", lambda e: e["payload"]["approval_id"] == aid)
+    ev[i]["payload"]["acp"]["options"].append({"option_id": "reject", "kind": "reject_once"})
+    return ev
+
+
+def _m_expired_refusal_by_user(ev):
+    ev[_f14_refusal(ev, "expired", "policy")]["actor"] = _USER
+    return ev
+
+
+def _m_refusal_on_denied_state(ev):
+    ev[_f14_refusal(ev, "denied", "user")]["payload"]["state"] = "denied"
+    return ev
+
+
+def _m_policy_refusal_without_rule_id(ev):
+    del ev[_f14_refusal(ev, "denied", "policy")]["payload"]["policy_rule_id"]
+    return ev
+
+
+def _m_denial_limit_by_user(ev):
+    ev[_f14_safety_stop(ev, "denial_limit_reached")]["actor"] = _USER
+    return ev
+
+
+def _m_trust_required_by_user(ev):
+    ev[_f14_safety_stop(ev, "workspace_trust_required")]["actor"] = _USER
+    return ev
+
+
+def _m_safety_stop_auto_resume_armed(ev):
+    ev[_f14_safety_stop(ev, "denial_limit_reached")]["payload"]["interruption"]["auto_resume_armed"] = True
+    return ev
+
+
+def _m_trust_required_from_pr(ev):
+    # The first task (in review) goes to pr, then is stopped for workspace trust there.
+    _f14_after_review(ev, ("task.state_changed", _USER, {"from": "review", "to": "pr", "trigger": "review_passed"}),
+                      ("task.state_changed", _ORCH, {"from": "pr", "to": "interrupted", "trigger": "interruption",
+                                                     "interruption": {"reason": "workspace_trust_required",
+                                                                      "phase": "pr", "auto_resume_armed": False}}))
+    return _renumber(ev)
+
+
+def _m_denial_limit_from_review(ev):
+    # The first task's coding session trips the breaker while the task is in review (T30).
+    j = _f14_after_review(ev, ("session.denial_limit_reached", _ORCH, dict(_DENIAL)),
+                          ("task.state_changed", _ORCH, {"from": "review", "to": "interrupted",
+                                                         "trigger": "interruption",
+                                                         "interruption": {"reason": "denial_limit_reached",
+                                                                          "phase": "review",
+                                                                          "auto_resume_armed": False}}))
+    ev[j + 1]["session_id"] = _f14_session(ev, "primary")
+    return _renumber(ev)
+
+
+def _m_denial_limit_interrupt_without_event(ev):
+    return _drop(ev, lambda e: e["type"] == "session.denial_limit_reached")
+
+
+def _m_second_denial_limit_event(ev):
+    i = _find(ev, "session.denial_limit_reached")
+    ev.insert(i + 1, _clone(ev[i], 1))
+    return _renumber(ev)
+
+
+def _m_denial_event_by_adapter(ev):
+    ev[_find(ev, "session.denial_limit_reached")]["actor"] = {"kind": "adapter", "id": "claude-code"}
+    return ev
+
+
 MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_gap, "cursor not gap-free"),
     ("01-happy-path-pr.jsonl", _m_illegal_transition, "illegal task transition"),
@@ -2666,6 +2847,41 @@ MUTATIONS = [
     ("14-harness-additions.jsonl", _m_client_fs_denied_with_bytes, "$.payload: must not match {\"required\": [\"bytes\"]}"),
     ("14-harness-additions.jsonl", _m_client_fs_write_allowed_on_reviewer,
      "a fs_write_text_file of a review session must be denied with deny_reason read_only_session"),
+    # P2-8b: permission questions, refusals without a reject_* option, safety stops
+    ("14-harness-additions.jsonl", _m_answered_permission_request,
+     "answered resolves only a question (request_kind question)"),
+    ("14-harness-additions.jsonl", _m_policy_answers_question, "answered cannot be decided by policy"),
+    ("14-harness-additions.jsonl", _m_question_with_command_class,
+     "request_kind question is only for classified_kind read_only or unclassified"),
+    ("14-harness-additions.jsonl", _m_denial_limit_by_user,
+     "interruption reason denial_limit_reached is written only by the orchestrator"),
+    ("14-harness-additions.jsonl", _m_trust_required_from_pr,
+     "interruption reason workspace_trust_required is entered only from preparing, running or review (task is pr)"),
+    ("14-harness-additions.jsonl", _m_answered_without_selected_outcome,
+     "$.payload.acp_outcome.outcome: expected const 'selected', got 'cancelled'"),
+    ("01-happy-path-pr.jsonl", _m_question_on_host_policy_approval,
+     "$.payload.source: expected const 'acp_permission', got 'host_policy'"),
+    ("14-harness-additions.jsonl", _m_question_with_reject_option,
+     "request_kind question needs at least two options, all allow_once"),
+    ("14-harness-additions.jsonl", _m_refusal_with_reject_offered,
+     "refusal is only for a permission request that offers no reject_* option"),
+    ("14-harness-additions.jsonl", _m_expired_refusal_by_user,
+     "cancelled with refusal expired cannot be decided by user"),
+    ("14-harness-additions.jsonl", _m_refusal_on_denied_state, "$.payload.state: expected const 'cancelled', got 'denied'"),
+    ("14-harness-additions.jsonl", _m_policy_refusal_without_rule_id, "policy decisions must name policy_rule_id"),
+    ("14-harness-additions.jsonl", _m_trust_required_by_user,
+     "interruption reason workspace_trust_required is written only by the orchestrator"),
+    ("14-harness-additions.jsonl", _m_safety_stop_auto_resume_armed,
+     "$.payload.interruption.reason: 'denial_limit_reached' not in ['quota_exhausted', 'rate_limited']"),
+    ("14-harness-additions.jsonl", _m_denial_limit_from_review,
+     "interruption reason denial_limit_reached is entered only from running or awaiting_approval (task is review)"),
+    ("14-harness-additions.jsonl", _m_denial_limit_interrupt_without_event,
+     "interruption reason denial_limit_reached needs an earlier session.denial_limit_reached of one of the task's "
+     "sessions"),
+    ("14-harness-additions.jsonl", _m_second_denial_limit_event,
+     "at most one session.denial_limit_reached per session"),
+    ("14-harness-additions.jsonl", _m_denial_event_by_adapter,
+     "session.denial_limit_reached is written by the orchestrator"),
 ]
 
 

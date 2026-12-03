@@ -86,7 +86,7 @@ After a crash recovery resumes nothing. An interruption written by recovery (`re
 
 There is no `repeatable` operation: repeatable work (tests, lint, build) is a `Check`, re-run as part of the workflow, not "replayed". A force push is classified `destructive_command`, never `git_push`.
 
-"User only" means `approval.resolved{state: approved}` must have actor `user`; policy may still deny or let such an approval expire. Every policy decision (`approved`/`denied` by actor `policy`) names its `policy_rule_id`.
+"User only" means `approval.resolved{state: approved}` must have actor `user`; policy may still deny or let such an approval expire. Every policy decision (`approved`/`denied` by actor `policy`, and a `cancelled` resolution with `refusal: denied` by actor `policy`) names its `policy_rule_id`. An `answered` approval (a question the user answered, `request_kind: question`) never authorizes an operation and never counts as `approved` for Rule 3 or for any host-policy grant.
 
 The same holds for ACP permission requests: their `operation_kind` is always `tool_call`, and the backend's `classified_kind` (`PolicyClass`, computed in Rust from the unwrapped command, path or URL, never from agent text) decides. Classes `pr_merge`, `force_push`, `branch_delete`, `worktree_remove`, `destructive_command` and `unclassified` (command not recoverable, APR-7) are user-only.
 
