@@ -44,7 +44,7 @@ New:
 - `src/components/ChecksPanel.tsx`
 - `src/components/ChecksPanel.test.tsx`
 
-Modified: `src-tauri/src/commands/mod.rs` (register), `src-tauri/src/lib.rs` (`invoke_handler`), `src-tauri/build.rs` (add four commands to the AppManifest, as in P4-3a), `src-tauri/capabilities/default.json`, `src/App.tsx` (Inspector checks tab), `src/i18n/messages.ts` (both `en` and `zh`), `src/styles.css`.
+Modified: `src-tauri/src/commands.rs` (module root on main: register the module), `src-tauri/src/lib.rs` (`invoke_handler`), `src-tauri/build.rs` (add four commands to the AppManifest, as in P4-3a), `src-tauri/capabilities/default.json`, `src/App.tsx` (Inspector checks tab), `src/i18n/messages.ts` (both `en` and `zh`), `src/styles.css`.
 
 ## 4. Public types and signatures
 

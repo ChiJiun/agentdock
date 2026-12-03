@@ -27,7 +27,7 @@ New:
 - `crates/agentdock-integrations/src/worktree/probe.rs`
 - `crates/agentdock-integrations/tests/worktree_probe.rs`
 
-Modified: `crates/agentdock-integrations/src/worktree.rs` (exports).
+Modified: `crates/agentdock-integrations/src/worktree.rs` (created by P5-2, a prerequisite; exports).
 
 ## 4. Public types and signatures
 

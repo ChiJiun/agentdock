@@ -60,7 +60,7 @@ pub enum EntryKind { File, Dir } // not IPC: rules file format only
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TrustRule {
     pub id: String,            // ^[a-z0-9_.-]{1,64}$ ; "builtin." prefix only in the built-in file
-    pub agent: String,         // not IPC: rules file format; "claude" | "codex" | "gemini" | free text for user rules, <= 40 chars
+    pub agent: String,         // not IPC: rules file format; "claude" | "codex" | "gemini" | "grok" | free text for user rules, <= 40 chars
     pub path: String,          // relative, '/' separators, no "..", no leading '/', <= 200 chars
     pub kind: EntryKind,
     pub effects: Vec<TrustEffect>,
@@ -188,6 +188,7 @@ Built-in rules v1 (every row cites its source; anything not checked is left out 
 | `builtin.claude.commands_dir` | claude | `.claude/commands` | Dir | agent_settings | settings page (project commands live there) |
 | `builtin.codex.dir` | codex | `.codex` | Dir | hooks, agent_settings | https://developers.openai.com/codex/config-advanced (project `.codex/` layers incl. `config.toml`, hooks, rules) |
 | `builtin.gemini.settings` | gemini | `.gemini/settings.json` | File | hooks, mcp_servers, agent_settings | https://geminicli.com/docs/cli/trusted-folders/ |
+| `builtin.grok.config` | grok | `.grok/config.toml` | File | mcp_servers, permissions, agent_settings | https://docs.grok.com/build/settings.md (checked 2026-12-04: the project config is `.grok/config.toml` in the repository and is "limited to MCP servers, plugins, and permission rules"; plugins → `agent_settings`) |
 | `builtin.instructions.agents_md`, `builtin.instructions.claude_md`, `builtin.instructions.gemini_md` (three rules; ids are unique, they share the prefix `builtin.instructions.`) | any | `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` respectively, `roots: ["main_checkout"]` | File | instructions | architecture.md "Security model": repo instructions are untrusted until the user approves them |
 
 ## 5. Implementation steps
@@ -277,7 +278,8 @@ St. A bypass here runs repository-controlled hooks with the user's credentials b
 - Treating "nothing detected" as trusted: rules lag behind agent releases; first use always asks.
 - Claiming protection the gate does not give: it does not stop the agent from reading these files itself once launched (that is the point of confirming first), and it does not cover agents the user runs outside AgentDock. The dialog says so.
 - `.claude/skills/` and `.claude/plugins/` are not hashed (owner decision, to avoid `TooManyEntries`): a skill that ships a script can change without a new trust prompt. Instruction files changed only in the worktree do not re-ask either.
-- Not covered by v1 rules (not verified on 2026-12-03, add as user rules or in a follow-up): Grok Build project config, Kimi (`~/.kimi-code/` is user-level), `.vscode/` or other editor settings, `.github/workflows` (P4-2 already treats them as `config_write`).
+- Grok Build: `.grok/config.toml` is covered (`builtin.grok.config`, §4 table). Its settings page (https://docs.grok.com/build/settings.md, checked 2026-12-04) does not say whether Grok Build itself asks before it loads a project config, so its own trust behaviour is **unknown**; AgentDock asks either way. Other files under `.grok/` (for example plugin directories) are not named on that page and are not built-in rules.
+- Not covered by v1 rules (not verified on 2026-12-03, add as user rules or in a follow-up): Kimi (`~/.kimi-code/` is user-level), `.vscode/` or other editor settings, `.github/workflows` (P4-2 already treats them as `config_write`).
 
 ## 12. Reviewer checklist
 

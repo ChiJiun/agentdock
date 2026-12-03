@@ -60,10 +60,13 @@ P8-3b new:
 - `src-tauri/src/commands/review.rs` (`review_findings`, `review_proceed_to_pr`, `review_accept_without_pr`, `review_send_back`, `review_rerun`)
 - `src/components/FindingsPanel.tsx`, `src/components/FindingsPanel.test.tsx` (Inspector "Findings" content, UX-64 Blocking/Suggestion tags)
 - `src/ipc/review.ts` (`FindingsView`, `ReviewerStatus`, the review commands; step 6)
+- `src-tauri/tests/fixtures/ipc/findings_view.json` (`{ "view": <a FindingsView with one blocking finding and reviewer: null>, "error_codes": ["reviewer_running", "unverified_items"] }`, with `findings_view_matches_fixture` and `review_error_codes_match_fixture` in `commands/review.rs` (exhaustive `match` over the review commands' errors) and the TS test in `FindingsPanel.test.tsx`; CONVENTIONS §0 rule 10 (a))
 
 Ripple (search-driven, CONVENTIONS §0 rule 6): this packet creates `TaskService`, `PhaseExit` and `TaskError` and adds no field or variant to a type that exists on main at `bc75159`; re-run `rg -n "PhaseExit::|TaskError::" crates src-tauri` before opening each sub-PR (P4-5b and P8-4 use them, and the `src-tauri` commands map every `TaskError` variant to an IPC error code). The P2-8 types it uses (`AcceptanceAck`, the new `InterruptionReason` values) are searched by P2-8.
 
-Modified: `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-mock-agent/src/scenarios.rs` and `README.md` (P8-3b, only when it merges after P4-5b: `REVIEWER-EDIT-REPEAT`, §6 "Through the real hook"; only when it merges after P4-5a: `REVIEWER-ASK-QUESTION`, §6 `reviewer_never_gets_questions`), `src-tauri/src/state.rs` (created by P3-7; `Ready` gets `tasks: Arc<TaskService>`), the registration of the §3 commands (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod tasks;` in P8-3a, `pub mod review;` in P8-3b), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-…` per command), `src-tauri/tests/command_registration.rs` (`COMMANDS`), `src/App.tsx` (P8-3a: renders `TaskActions` and `InterruptedTaskNotice` for the selected task, step 10), `src/i18n/messages.ts`, `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (P8-3a: `INTERRUPTION_REASONS`, `TASK_STATES`, `RESUME_PHASES` and `ATTENTION_REASONS` mirrors of schema `InterruptionReason` (line 115 on main `3584f3a`, plus P2-8b's two values), `TaskState` (line 76), `ResumePhase` (line 80; `TaskView.interruption.phase` uses it, never `TaskState`) and `AttentionReason` (line 657, plus P2-8b's `safety_stop`); P8-3b: `REVIEW_VERDICTS` mirror of P2-8c's `session.review_verdict_recorded` `verdict` enum (P2-8 §4 line 140); new if no earlier packet created them, README "Shared files"), `src-tauri/tests/fixtures/ipc/findings_view.json` (P8-3b, new: `{ "view": <a FindingsView with one blocking finding and reviewer: null>, "error_codes": ["reviewer_running", "unverified_items"] }`, with `findings_view_matches_fixture` and `review_error_codes_match_fixture` in `commands/review.rs` (exhaustive `match` over the review commands' errors) and the TS test in `FindingsPanel.test.tsx`; CONVENTIONS §0 rule 10 (a)). P8-3a also uses, without changing them, P3-9's `src/components/WorkspaceTrustDialog.tsx`, `src/ipc/trust.ts` and `src-tauri/tests/fixtures/ipc/trust_view.json` (test data of `trusted_status_offers_resume`) (P3-9 is a prerequisite, CONVENTIONS §0 rule 9).
+Modified: `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-orchestrator/Cargo.toml` (P8-3b: adds `serde` with `derive` for `Finding` / `Verdict` in `verdict.rs` — not a dependency of this crate on main `8fef41f` — and the nonce crate; §9), `crates/agentdock-mock-agent/src/scenarios.rs` and `README.md` (P8-3b, only when it merges after P4-5b: `REVIEWER-EDIT-REPEAT`, §6 "Through the real hook"; only when it merges after P4-5a: `REVIEWER-ASK-QUESTION`, §6 `reviewer_never_gets_questions`), `src-tauri/src/state.rs` (created by P3-7; `Ready` gets `tasks: Arc<TaskService>`), the registration of the §3 commands (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod tasks;` in P8-3a, `pub mod review;` in P8-3b), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-…` per command), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS`), `src/App.tsx` (P8-3a: renders `TaskActions` and `InterruptedTaskNotice` for the selected task, step 10), `src/i18n/messages.ts`, `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (P8-3a: `INTERRUPTION_REASONS`, `TASK_STATES`, `RESUME_PHASES` and `ATTENTION_REASONS` mirrors of schema `InterruptionReason` (line 115 on main `3584f3a`, plus P2-8b's two values), `TaskState` (line 76), `ResumePhase` (line 80; `TaskView.interruption.phase` uses it, never `TaskState`) and `AttentionReason` (line 657, plus P2-8b's `safety_stop`); P8-3b: `REVIEW_VERDICTS` mirror of P2-8c's `session.review_verdict_recorded` `verdict` enum (P2-8 §4 line 140); new if no earlier packet created them, README "Shared files").
+
+Uses (not modified; created by P3-9, a prerequisite, CONVENTIONS §0 rule 9): P8-3a's `src/components/WorkspaceTrustDialog.tsx`, `src/ipc/trust.ts` and `src-tauri/tests/fixtures/ipc/trust_view.json` (test data of `trusted_status_offers_resume`).
 
 ## 4. Public types and signatures
 
@@ -157,8 +160,8 @@ impl TaskService {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Round { pub phase: TaskState /* Verifying | Review */, pub failing: std::collections::BTreeSet<String> /* check names or finding categories */ }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopReason { MaxRounds, SameFailureTwice }
-pub fn stop_reason(history: &[Round], max_rounds: u8) -> Option<StopReason>;
+pub enum RepairStopReason { MaxRounds, SameFailureTwice }   // not ACP's `agentdock_acp::StopReason` (P3-4)
+pub fn stop_reason(history: &[Round], max_rounds: u8) -> Option<RepairStopReason>;
 ```
 
 ```rust
@@ -168,8 +171,9 @@ pub struct TaskView {
     pub task_id: TaskId, pub project_id: ProjectId, pub title: String,
     pub state: TaskState,                                   // schema `TaskState` (line 76)
     pub interruption: Option<InterruptionView>,             // Some exactly when state == interrupted
-    pub attention_reason: Option<String>,                   // a schema `AttentionReason` value (line 657, plus P2-8b's `safety_stop`),
-                                                            // the task's attention item as step 10 already returns it; None = no item
+    pub attention_reason: Option<agentdock_core::attention::AttentionReason>, // the one Rust definition (`attention.rs` line 33 on main
+                                                            // `8fef41f`; P2-8b adds `SafetyStop`) of schema `AttentionReason` (line 657); the task's
+                                                            // attention item as step 10 already returns it; None = no item. TS: `ATTENTION_REASONS`
 }
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct InterruptionView { pub reason: InterruptionReason /* schema line 115 */, pub phase: ResumePhase /* schema `Interruption.phase` is `ResumePhase` (lines 80 and 144) */ }
@@ -199,19 +203,19 @@ export function TaskActions(props: { task: TaskView; onChanged: () => void }): J
 ```rust
 // crates/agentdock-orchestrator/src/tasks/verdict.rs
 pub const VERDICT_MAX_BYTES: usize = 64 * 1024;
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum VerdictKind { Mergeable, Blocking }   // not IPC: the agent's verdict-block JSON (§1); maps 1:1 onto P2-8c's `verdict`
-                                               // (`unparseable` comes from VerdictError); the UI reads REVIEW_VERDICTS (contract.ts)
+// The verdict and its error are P2-8c's core enums (P2-8 §4 "Rust names"), not redefined here: `parse_verdict` returns
+// `ReviewVerdict::Mergeable` / `Blocking`, never `Unparseable` (an agent block whose `verdict` is "unparseable"
+// deserializes but is `Err(BadJson)`), and a `ReviewVerdictError` other than `DenialLimit` (that one is written by
+// step 2 (d)); the UI reads REVIEW_VERDICTS (contract.ts).
+use agentdock_core::payload::session::{ReviewVerdict, ReviewVerdictError};
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Finding { pub title: String /* <= 300 */, pub category: String /* ^[a-z_]{1,40}$ */,
     #[serde(default)] pub file: Option<String>, #[serde(default)] pub line: Option<u32>, #[serde(default)] pub detail: String /* <= 4000 */ }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Verdict { pub verdict: VerdictKind, pub blocking: Vec<Finding> /* <= 50 */, pub suggestions: Vec<Finding> /* <= 50 */ }
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum VerdictError { NoBlock, MultipleBlocks, WrongNonce, BadJson, Inconsistent /* mergeable with blocking items, or blocking with none */, TooLarge, TurnNotEnded }
+pub struct Verdict { pub verdict: ReviewVerdict, pub blocking: Vec<Finding> /* <= 50 */, pub suggestions: Vec<Finding> /* <= 50 */ }
+// ReviewVerdictError::Inconsistent = mergeable with blocking items, or blocking with none.
 /// Block lines: `<<<AGENTDOCK-VERDICT {nonce}>>>` … `<<<END-AGENTDOCK-VERDICT {nonce}>>>` (nonce = 16 lowercase hex, per round).
-pub fn parse_verdict(agent_text: &str, nonce: &str, stop: agentdock_acp::StopReason) -> Result<Verdict, VerdictError>;
+pub fn parse_verdict(agent_text: &str, nonce: &str, stop: agentdock_acp::StopReason) -> Result<Verdict, ReviewVerdictError>;
 ```
 
 ## 5. Implementation steps
@@ -257,6 +261,7 @@ pub fn parse_verdict(agent_text: &str, nonce: &str, stop: agentdock_acp::StopRea
     | `interrupted{quota_exhausted, rate_limited, auth_required, process_crashed, remote_unreachable, integration_unavailable}` | no alpha packet writes them; they can appear only from a future packet | Notice with a generic "Interrupted: <reason>" text (one message key per `INTERRUPTION_REASONS` value, so a new value fails `npm run typecheck`) | "Resume task" / "Cancel task" | T44 / T46 |
     | `review`, reviewer stuck after its shutdown failed (`ReviewerRunning{close_failed: true}`) | P8-3b step 5 | `FindingsPanel` text "The reviewer session is still open …", review buttons disabled; Actions "Pause", "Cancel task" | "Pause" → `task_pause`; "Cancel task" → `task_cancel` | T30 → `interrupted{user_paused}` (row above) / T32 → `cancelled` |
     | `running` / `review` with a session left `awaiting_permission` after a refusal (P4-5 §5 step 3d, agent ignored `session/cancel`) | P4-5a | the session shown as waiting for permission, no pending card; Actions "Pause", "Cancel task" | "Pause" → `task_pause`; "Cancel task" → `task_cancel` | §5A row H3 closes the session; T14 / T30 → `interrupted{user_paused}`, or T16 / T32 → `cancelled` |
+    | `running` / `awaiting_approval` after the denial-limit pause failed (P4-5 §5 P4-5b step 4 failure path; `tick()` retries) | P4-5b | the session **not** closed (no pause happened): `idle`, or `awaiting_permission` as in the row above, or with its pending card if one was pending; Actions "Pause", "Cancel task" | "Pause" → `task_pause`; "Cancel task" → `task_cancel`; a pending card's buttons → `approval_select_option` | §5A row H3 closes the session; T14 / T20 → `interrupted{user_paused}` (the retry then writes nothing, step 8.0), or T16 / T21 → `cancelled` |
     | `verifying`, no check runnable / only `errored` checks (BLOCKED) | P8-3a (§1 "Verify") | attention `phase_decision_pending`, the skipped checks listed; Actions "Pause", "Cancel task" | "Pause" → `task_pause`; "Cancel task" → `task_cancel` ; or P6-2's "Run checks again" → `checks_run` (P6-2 §4) | T24 → `interrupted{user_paused}` / T26 → `cancelled` |
 
     `InterruptedTaskNotice.test.tsx` covers the interrupted rows (step 11 rows are its test cases); `TaskActions.test.tsx` covers "Pause" / "Cancel task" per state.
@@ -308,10 +313,10 @@ pub fn parse_verdict(agent_text: &str, nonce: &str, stop: agentdock_acp::StopRea
 | `wrong_nonce_rejected` | block with another nonce (e.g. copied from a file the agent read) → `WrongNonce` |
 | `turn_not_ended` | stop reason `max_tokens`, `refusal` or `cancelled` → `TurnNotEnded` |
 | `inconsistent_verdict` | mergeable with a blocking finding; blocking with none → `Inconsistent` |
-| `oversized_and_bad_json` | 65 KiB block → `TooLarge`; invalid JSON → `BadJson` |
+| `oversized_and_bad_json` | 65 KiB block → `TooLarge`; invalid JSON → `BadJson`; a block with `"verdict": "unparseable"` (valid for the core enum, never from an agent) → `BadJson` |
 | `bad_category_rejected` | category `"../x"` → `BadJson` |
 
-Each row is one `#[test]`: `stop::` has 4 and `verdict::` has 8 (`oversized_and_bad_json` is one test with two assertions), 12 in total.
+Each row is one `#[test]`: `stop::` has 4 and `verdict::` has 8 (`oversized_and_bad_json` is one test with three assertions), 12 in total.
 
 `crates/agentdock-orchestrator/tests/task_flow.rs` (mock agent from P3-3 through a test adapter whose command is `--scenario scripted`, so one adapter serves every role: without directives it behaves as `echo`, and a test puts directives such as `EDIT-PATH:` / `SAY:` into the task objective, which the first prompt contains; checks via `agentdock-test-check` from P6-1). Unless a test says otherwise, its project is trusted first: `TrustGate::confirm` with the shown digest of the test repo, whose detected list is empty (P3-9: a repo without `.claude/`, `.codex/`, `.gemini/` scans to an empty list with no problem, `no_config_first_use_still_asks`):
 
@@ -433,6 +438,8 @@ The normal paths above (who writes which event, in which order, with which actor
 ## 9. Dependencies
 
 `rand` (0.8.x/0.9.x, MIT OR Apache-2.0) for the nonce, **needs audit** unless already in the tree (`getrandom` directly is an acceptable alternative).
+
+`serde` (`features = ["derive"]`, the version `agentdock-core` uses on main `8fef41f`: `1.0.229`): P8-3b adds it to `crates/agentdock-orchestrator/Cargo.toml`, which on main has `serde_json` but no `serde`; `verdict.rs` derives `serde::Deserialize` for the verdict block. P8-4 (`agentdock-orchestrator` too) relies on it through its P8-3 prerequisite.
 
 ## 10. Model tier
 

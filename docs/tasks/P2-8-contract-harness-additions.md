@@ -28,7 +28,9 @@ Non-goals: any behaviour (launching, approving, executing fs requests, pausing, 
 
 ## 2. Prerequisites and parallel work
 
-- Prerequisites: P2-2, P2-3, P2-5 (core payloads, transition guard and projector are merged; this packet extends them).
+- P2-8a: P2-2, P2-3, P2-5 (core payloads, transition guard and projector are merged; this packet extends them).
+- P2-8b: P2-8a (it builds on P2-8a's schema, validator and fixture 14, see "Order").
+- P2-8c: P2-8b (its verdict rule reads P2-8b's `session.denial_limit_reached`).
 - Parallel: everything that does not edit `crates/agentdock-core/src/payload/*`, `docs/contracts/*`, `crates/agentdock-store/src/projector/*`. P3-5a merged as `b500ee4` (PR #102) after `bc75159`: it only adds `crates/agentdock-core/src/output.rs` and `tests/output_governor.rs`, and the §3 searches had no hit in either when this packet was written. P2-8b's migration and those of P3-10b and P6-3 take the next free number when they merge (README "Shared files").
 - Order: **sequential**, P2-8a → P2-8b → P2-8c. Each one rebases on the previous (they all touch the schema, the validator, fixture 14 and the `README.md`/ADR-0003 mutation tables; P2-8c's verdict rule also reads P2-8b's `session.denial_limit_reached`).
 - Dependants: P3-10 (a), P4-5 (b), P4-6 (a), P6-3 (c), P8-3a (b: the trust-gate pause), P8-3b (c). P3-9 writes no events; P8-3a records its refusals.
@@ -160,6 +162,37 @@ TaskStateChangedPayload += acceptance_ack?: { unverified_item_ids: string[1..64]
 ```
 
 Rust (`agentdock-core`): one struct per payload with the `if/then` rules as `PayloadRules::validate` arms (same style as `SessionOutputLimitedPayload`), enum variants added in `enums.rs`; inline payload enums become named Rust enums in the payload module, as `OperationFailedPayload.effect` is `FailureEffect` (`crates/agentdock-core/src/payload/operation.rs` 235 on main `3584f3a`) — for `session.client_method_handled` (P2-8a) they are `ClientFsMethod`, `ClientMethodDecision` and `ClientFsDenyReason` in `payload/session.rs` (public as `agentdock_core::payload::session::*`; serde `snake_case`, checked by `payload_enums_match_schema`), which P4-6 uses directly instead of declaring copies; `EventBody` variants `SessionConfigReported`, `SessionClientMethodHandled`, `SessionDenialLimitReached`, `SessionReviewVerdictRecorded`, `TaskAcceptanceRecorded`.
+
+**Rust names** (CONVENTIONS §0 rule 10 (a): each new schema value set has exactly one Rust definition, here in `agentdock-core`; later packets `use` / `pub use` these and never declare their own copy — P4-5 `RequestKind` / `DenialLimits` / `TripReason`, P4-6 `FsDenyReason`, P6-3 `AcceptanceStatus` / `Verification`, P8-3 `parse_verdict`). Derives and serde attributes follow the existing payload types (`string_enum!` for plain string enums, `snake_case`); the variants are the schema values above.
+
+```rust
+// crates/agentdock-core/src/payload/session.rs
+pub struct ConfigValue { pub status: ConfigValueStatus, pub value: Option<String>, pub source: Option<ConfigValueSource> } // P2-8a
+pub enum ConfigValueStatus { Reported, Unknown }                                                     // P2-8a
+pub enum ConfigValueSource { AcpSessionModes, AcpConfigOptions, AcpAgentInfo }                       // P2-8a
+pub enum ConfigTrigger { SessionReady, AgentUpdate }                                                 // P2-8a
+pub enum ClientFsMethod { FsReadTextFile, FsWriteTextFile }                                          // P2-8a
+pub enum ClientMethodDecision { Allowed, Denied }                                                    // P2-8a
+pub enum ClientFsDenyReason { ReadOnlySession, NotAbsolute, OutsideScope, NeedsConfirmation, ProtectedPath,
+                              SecretPath, TooLarge, NotUtf8, IoError, ClientFsDisabled }             // P2-8a
+pub enum DenialTrip { Consecutive, Total }                                                           // P2-8b
+pub struct DenialLimits { pub consecutive: u32, pub total: u32 }                                     // P2-8b, the `limits` object
+pub enum ReviewVerdict { Mergeable, Blocking, Unparseable }                                          // P2-8c
+pub enum ReviewVerdictError { NoBlock, MultipleBlocks, WrongNonce, BadJson, Inconsistent, TooLarge,
+                              TurnNotEnded, DenialLimit }                                            // P2-8c
+// crates/agentdock-core/src/payload/approval.rs
+pub enum RequestKind { Permission, Question }                                                        // P2-8b
+pub enum Refusal { Denied, Expired }                                                                 // P2-8b
+// crates/agentdock-core/src/payload/task.rs
+pub struct AcceptanceChecklist { pub version: u8, pub items: Vec<AcceptanceItem> }                   // P2-8c
+pub struct AcceptanceItem { pub item_id: String, pub description: String, pub verification: Verification,
+                            pub status: AcceptanceStatus, pub evidence: Option<AcceptanceEvidence> } // P2-8c
+pub enum AcceptanceStatus { Failing, Claimed, Passed }                                               // P2-8c
+pub enum Verification { Check { check_name: String }, Manual }                                       // P2-8c, tagged by `kind`
+pub enum AcceptanceEvidence { Check { check_id: CheckId }, UserConfirmed { user_confirmed_at: Timestamp } } // P2-8c, untagged
+pub enum AcceptanceChange { Defined, ItemChanged }                                                   // P2-8c
+pub struct AcceptanceAck { pub unverified_item_ids: Vec<String> }                                    // P2-8c
+```
 
 ## 5. Implementation steps
 

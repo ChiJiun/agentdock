@@ -25,7 +25,7 @@ Non-goals: ACP `terminal/*` (V1); routing `Ask` to an approval card (alpha refus
 ## 2. Prerequisites and parallel work
 
 - P4-6a: P3-4, P3-3, P3-6 (adapter templates for the spike), P3-5b (merged at `3584f3a`: its `on_event` match and `ClientOptions` call get the arm and the field, §3).
-- P4-6b: P4-6a, P4-1, P3-5b (`SessionRuntime` routes the event), P2-8a (`session.client_method_handled`), P3-9 (trust rules give the agent-config paths, §5 step 3), P3-10b (the `session_config` command and `SessionConfigView` that P4-6b extends, §5 step 6).
+- P4-6b: P4-6a, P4-1, P4-2 (`classify.rs` `is_policy_file`, the protected-configuration list `is_protected_write` reuses, §4), P3-5b (`SessionRuntime` routes the event), P2-8a (`session.client_method_handled`), P3-9 (trust rules give the agent-config paths, §5 step 3), P3-10b (the `session_config` command and `SessionConfigView` that P4-6b extends, §5 step 6).
 - Parallel: P3-10a, P4-5, P5-4, P6-3.
 
 ## 3. Files
@@ -35,7 +35,7 @@ P4-6a:
 - New: `crates/agentdock-acp/src/client/fs_requests.rs` (ticket queue, like `permissions.rs`), `crates/agentdock-acp/tests/client_fs.rs`.
 - Modified (fixed files): `crates/agentdock-acp/src/client.rs` (capabilities from config, handler registration, `respond_fs`), `crates/agentdock-acp/src/client/events.rs` (`AcpEvent::FsRequested`), `crates/agentdock-acp/src/lib.rs` (re-export the fs ticket and response types, lines 20–25), `crates/agentdock-acp/src/adapters.rs` (`AdapterConfig` (line 144) gains `#[serde(default)] client_fs: bool`), `crates/agentdock-acp/tests/adapters_config.rs` (default and round trip), `crates/agentdock-mock-agent/README.md`, adapter templates of P3-6 (comment with the spike result; the value stays `false` unless the spike shows the adapter uses ACP fs for its file tools). `crates/agentdock-acp/tests/client_mock.rs` lines 89–91 stay valid (the default still advertises `false`).
 - Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit; line numbers known at `bc75159`, orientation only):
-  - `AdapterConfig.client_fs` → `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal adds `client_fs: false` (known: `crates/agentdock-acp/src/adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 157).
+  - `AdapterConfig.client_fs` → `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal adds `client_fs: false` (known: `crates/agentdock-acp/src/adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 220 and 242 on main `8fef41f`).
   - `AcpEvent::FsRequested` → `rg -n "match ev|match event|AcpEvent::" crates src-tauri`: every exhaustive `match` over `AcpEvent` gets an arm. Known on main: `crates/agentdock-acp/tests/real_agent_e2e.rs` 150–174 (no `_` arm: answer `denied`; it is never sent while `client_fs` is `false`). Known on main since P3-5b merged (`3584f3a`): `crates/agentdock-orchestrator/src/session_runtime.rs` `on_event` (line 826): P4-6a adds the arm (README "Shared files"); until P4-6b routes it, the arm answers the request `-32603` and logs it, it never executes it.
   - mock scenario `fs-client` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: `Scenario` enum (`scenarios.rs` 19), `parse` (44), `dispatch`, `every_listed_scenario_parses` (598 on main `3584f3a`).
   - `AcpConnection::start` gains `opts: ClientOptions` (§4) → `rg -n "AcpConnection::start\(" crates src-tauri`: every call adds it. Known on main: `crates/agentdock-acp/tests/client_mock.rs` 32, 100, 124, 142 and `tests/real_agent_e2e.rs` 111 (`ClientOptions::default()`). Known on main since P3-5b merged (`3584f3a`): `session_runtime.rs` 1773 (`ClientOptions { client_fs: cfg.client_fs }`), together with `SessionConfig.client_fs: bool` (line 118; `rg -n "SessionConfig \{" crates src-tauri`, known `tests/common/mod.rs` 299): P4-6a adds them (README "Shared files").
@@ -43,7 +43,7 @@ P4-6a:
 P4-6b:
 
 - New: `crates/agentdock-policy/src/fs_guard.rs`, `crates/agentdock-policy/tests/fs_guard_cases.rs`, `crates/agentdock-orchestrator/src/client_fs.rs`, `crates/agentdock-orchestrator/tests/client_fs_flow.rs`, `src/components/FsCoverageNote.tsx`, `src/components/FsCoverageNote.test.tsx`, `src/components/FsAccessList.tsx`, `src/components/FsAccessList.test.tsx`.
-- Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-store/src/read.rs` (on main: `Store::client_method_records`, §4), `src-tauri/src/commands/session_config.rs` and `src/ipc/sessionConfig.ts` (both created by P3-10b: `SessionConfigView` gains `client_fs` and `fs_requests`, §4), `src-tauri/tests/fixtures/ipc/session_config_view.json` (created by P3-10b: its `view` gains `client_fs: true` and one allowed and one denied `fs_requests` entry, so P3-10b's `session_config_view_matches_fixture` and `ipc_fixture_matches_types` cover the new fields; CONVENTIONS §0 rule 10 (a)), `src/components/SessionConfigBadge.tsx` (created by P3-10b: renders `FsCoverageNote` and `FsAccessList` below the badge), `src/i18n/messages.ts`, `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (CONVENTIONS §0 rule 10 (a): new if no earlier packet created them — README "Shared files" — otherwise extended with the three `FS_*` arrays). No new Tauri command, so no registration change (CONVENTIONS §0 rule 8).
+- Modified: `crates/agentdock-policy/src/lib.rs` (re-exports `is_policy_file`), `crates/agentdock-policy/src/classify.rs` (created by P4-2; `is_policy_file` becomes `pub`, no behaviour change, §4), `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-orchestrator/Cargo.toml` (adds `tempfile = "3.27.0"` under `[dependencies]` for the atomic write; §9), `crates/agentdock-store/src/read.rs` (on main: `Store::client_method_records`, §4), `src-tauri/src/commands/session_config.rs` and `src/ipc/sessionConfig.ts` (both created by P3-10b: `SessionConfigView` gains `client_fs` and `fs_requests`, §4), `src-tauri/tests/fixtures/ipc/session_config_view.json` (created by P3-10b: its `view` gains `client_fs: true` and one allowed and one denied `fs_requests` entry, so P3-10b's `session_config_view_matches_fixture` and `ipc_fixture_matches_types` cover the new fields; CONVENTIONS §0 rule 10 (a)), `src/components/SessionConfigBadge.tsx` (created by P3-10b: renders `FsCoverageNote` and `FsAccessList` below the badge), `src/i18n/messages.ts`, `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (CONVENTIONS §0 rule 10 (a): new if no earlier packet created them — README "Shared files" — otherwise extended with the three `FS_*` arrays). No new Tauri command, so no registration change (CONVENTIONS §0 rule 8).
 
 ## 4. Public types and signatures
 
@@ -81,19 +81,29 @@ pub fn is_secret_read(rel: &str) -> bool;       // .env, .env.* except .env.exam
 /// `agent_config` = rel paths of every effective P3-9 TrustRule (file or dir), excluding the rules whose id starts with
 /// `builtin.instructions.` (a prefix match on the built-in id; the three ids are listed in P3-9 §4). A user rule is never
 /// excluded, whatever its id or effects (a user rule cannot use the `builtin.` prefix, P3-9 `load_rules`).
-pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // any path whose components include `.git`
-                                                // (at any depth: `.git`, `.git/**`, `sub/.git`, `vendor/x/.git/hooks/y`; the gitlink
-                                                // file of a worktree and nested repositories alike; component compared
-                                                // case-insensitively on Windows), .github/workflows/**, .gitmodules,
-                                                // every path under the agent config directories `.claude/**`, `.gemini/**`,
+pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // true when any of:
+                                                // (1) `is_policy_file(rel)` — the one list of protected configuration, owned by
+                                                // P4-2: `crates/agentdock-policy/src/classify.rs` `is_policy_file` (line 497 at
+                                                // #112 head `a433957`), which P4-6b makes `pub` and re-exports from `lib.rs`;
+                                                // never copied or re-listed here, so a shell write P4-2 refuses and an ACP
+                                                // `fs/write_text_file` P4-6 refuses use the same paths. At `a433957` it covers
+                                                // `.git` at any depth (`sub/.git`, `vendor/x/.git/hooks/y`; gitlink files of
+                                                // worktrees and nested repositories alike), `.github` and anything under it,
+                                                // a file named `policy.json` (P4-3's policy file), `config`, `HEAD` or
+                                                // `commondir`, `.claude/settings*.json`, `.mcp.json`, `.vscode/{tasks,settings}.json`,
+                                                // `.envrc`, `.cargo/config.toml`, `.npmrc`, `rust-toolchain(.toml)`; compared
+                                                // case-insensitively on every platform, trailing dots, spaces and `:stream`
+                                                // suffixes ignored;
+                                                // (2) a path under the agent config directories `.claude/**`, `.gemini/**`,
                                                 // `.codex/**` and `.grok/**` (first component, same comparison; whole trees,
                                                 // not only the files the P3-9 rules hash: skills, plugins, commands and agents
-                                                // there change what an agent runs), P4-3's policy file name, and every
-                                                // agent_config entry (dir → prefix)
+                                                // there change what an agent runs), or `.gitmodules` (submodule URLs; an
+                                                // fs-only extra that this packet does not add to P4-2's list);
+                                                // (3) an agent_config entry (dir → prefix)
 
 // crates/agentdock-orchestrator/src/client_fs.rs
 pub struct ClientFsService { /* Arc<Store>, Redactor, trust rules snapshot */ }
-/// Not a new enum: P2-8a's `ClientFsDenyReason` (agentdock-core payload module; P2-8 §5 "Rust"), the Rust form of
+/// Not a new enum: P2-8a's `ClientFsDenyReason` (`agentdock-core` `payload/session.rs`; P2-8 §4 "Rust names"), the Rust form of
 /// schema `SessionClientMethodHandledPayload.properties.deny_reason` (P2-8 §4 lines 117–118). P4-6 adds no variant;
 /// a new reason is a contract change in a P2-8-style packet first.
 pub use agentdock_core::payload::session::ClientFsDenyReason as FsDenyReason;
@@ -192,7 +202,7 @@ P4-6a — `crates/agentdock-acp/tests/client_fs.rs` (mock agent):
 | `oversized_write_rejected_by_facade` | content 4 MiB + 1 → `-32602`, no event |
 | `close_drains_fs_queue` | shutdown with an unanswered request → agent sees `-32603`; `respond_fs` afterwards → `Err(UnknownTicket)` |
 
-P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git` (the gitlink file), `.git/hooks/pre-commit`, `sub/.git` (a nested gitlink), `vendor/lib/.git/hooks/post-checkout` (a nested repository), `.github/workflows/ci.yml`, `.claude/settings.json`, `.claude/skills/x/SKILL.md`, `.claude/commands/y.md`, `.gemini/settings.json`, `.gemini/extensions/z/gemini-extension.json`, `.codex/config.toml`, `.grok/settings.json`, `.mcp.json`, and `.GIT/hooks/x`, `Sub/.Git/config` and `.Claude/agents/a.md` under `cfg(windows)` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`, `.gitignore`, `.gitattributes`, `my.git/notes.txt`, `docs/.github-notes.md`, `docs/.claude-notes.md`, `src/.gemini.ts`: a component that only starts or ends with `.git` / `.claude` / `.gemini` is not that directory).
+P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git` (the gitlink file), `.git/hooks/pre-commit`, `sub/.git` (a nested gitlink), `vendor/lib/.git/hooks/post-checkout` (a nested repository), `.github/workflows/ci.yml`, `.claude/settings.json`, `.claude/skills/x/SKILL.md`, `.claude/commands/y.md`, `.gemini/settings.json`, `.gemini/extensions/z/gemini-extension.json`, `.codex/config.toml`, `.grok/config.toml`, `.mcp.json`, `.gitmodules`, `src/.GitHub/x.yml`, `.vscode/tasks.json`, and `.GIT/hooks/x`, `Sub/.Git/config` and `.Claude/agents/a.md` under `cfg(windows)` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`, `.gitignore`, `.gitattributes`, `my.git/notes.txt`, `docs/.github-notes.md`, `docs/.claude-notes.md`, `src/.gemini.ts`: a component that only starts or ends with `.git` / `.claude` / `.gemini` is not that directory).
 
 P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree, mock `fs-client`):
 

@@ -37,7 +37,7 @@ New:
 - `src-tauri/src/commands/ci.rs` (`task_accept_ci`, `task_ci_send_back`, `task_pr_status`, `task_fail_pr`)
 - `src/components/PrPhasePanel.tsx`, `src/components/PrPhasePanel.test.tsx`
 
-Modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (start/stop the watcher on entering/leaving `ci`), `crates/agentdock-orchestrator/src/checks.rs` (shared `append_check_started/finished` helpers accepting `origin` and actor), `src-tauri/src/commands/mod.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/App.tsx`, `src/i18n/messages.ts`.
+Modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (created by P8-3a, a prerequisite; start/stop the watcher on entering/leaving `ci`), `crates/agentdock-orchestrator/src/checks.rs` (created by P6-1b; shared `append_check_started/finished` helpers accepting `origin` and actor), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/App.tsx`, `src/i18n/messages.ts`.
 
 ## 4. Public types and signatures
 

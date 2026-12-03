@@ -11,6 +11,7 @@ Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line nu
 3. Implement test-first; run every §7 command yourself. Windows-only items are satisfied only by a passing `windows-latest` job that actually ran the named test.
 4. Reviewers (Codex / Claude Code) use the packet's §12 checklist plus CONVENTIONS §6 invariants.
 5. If a packet contradicts an ADR or contract, the ADR/contract wins; write the contradiction in the PR.
+6. After editing any packet or this README, run `python -B -I docs/tasks/lint_packets.py`; it must report 0 violations (CONVENTIONS §0 rule 11). It is not in CI yet.
 
 ## Packet index
 
@@ -126,7 +127,6 @@ graph LR
   P5_1 --> P6_1a
   P6_1a --> P6_1b[P6-1b]
   P5_3 --> P6_1b
-  P3_7 --> P6_1b
   P6_1b --> P6_2[P6-2]
   P5_3 --> P7_1a[P7-1a]
   P3_7 --> P7_1a
@@ -186,9 +186,54 @@ graph LR
   P2_8b --> P8_3
   P2_8c --> P8_3
   P6_3 --> P8_3
+  P2_2 --> P2_8a
+  P2_3 --> P2_8a
+  P3_3 --> P3_10a
+  P2_5 --> P3_10b
+  P2_5 --> P4_3a
+  P2_6 --> P4_3a
+  P3_5b --> P4_3a
+  P1_2 --> P4_4
+  P4_2 --> P4_5a
+  P2_8b --> P4_5b
+  P3_3 --> P4_6a
+  P3_4 --> P4_6a
+  P4_1 --> P4_6b
+  P4_2 --> P4_6b
+  P4_1 --> P5_3
+  P3_6 --> P5_4
+  P4_1 --> P6_1a
+  P2_4 --> P6_1b
+  P2_6 --> P6_1b
+  P2_7 --> P6_1b
+  P3_5b --> P6_1b
+  P1_2 --> P6_2
+  P2_5 --> P6_2
+  P3_7 --> P6_2
+  P5_1 --> P7_1a
+  P1_2 --> P7_1b
+  P2_5 --> P7_2a
+  P5_1 --> P7_2a
+  P5_3 --> P7_2a
+  P2_3 --> P8_3
+  P2_5 --> P8_3
+  P2_6 --> P8_3
+  P3_5b --> P8_3
+  P3_7 --> P8_3
+  P5_2 --> P8_3
+  P5_3 --> P8_3
+  P7_1a --> P8_3
+  P6_1b --> P8_4
+  P6_2 --> P8_4
+  P7_2a --> P8_4
+  P7_3 --> P8_4
+  P1_2 --> P9_1
+  P2_2 --> P9_2
+  P2_4 --> P9_2
+  P3_7 --> P9_2
 ```
 
-The graph shows the main edges; each packet's §2 is authoritative (some list extra prerequisites such as P2-2 payload types). `P8_3` stands for both sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3b; P4-5b needs P8-3a.
+The graph has exactly one edge per prerequisite in each packet's §2 (`docs/tasks/lint_packets.py` check `graph`, CONVENTIONS §0 rule 11): when a §2 changes, the graph changes in the same PR. `P8_3` stands for both sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3b; P4-5b needs P8-3a.
 
 ## Parallelization
 
@@ -224,8 +269,8 @@ The 2026-12-03 additions do not lengthen it: each new packet has at least one wa
 Files more than one packet changes (merge one, rebase the other; re-run the searches after the rebase):
 
 - **Store migrations**: P2-8b (`approvals.request_kind` and `approvals.refusal`, one migration), P3-10b (session snapshot columns) and P6-3 (`tasks.acceptance_json`), and P8-1b (attention columns; its §3 still names the wrong directory, see "Existing document issues"), each add `crates/agentdock-store/src/migrations/000N_*.sql` and a row in `MIGRATIONS` (`crates/agentdock-store/src/lib.rs` line 93 on main `3584f3a`), taking the next free number when they merge. The **first** of them also makes the tests that assume the newest version is 1 version-agnostic: `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121 `v1_v2`, 212 `pre-v2`, 214, 217, 226, 254, 270 version asserts, 293 `supported == 1`; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
-- **`AdapterConfig`** (`crates/agentdock-acp/src/adapters.rs` line 144): P3-10a (`permission_mode`), P4-5a (`question_requests`) and P4-6a (`client_fs`) each add a field. `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal gets the new field (known: `adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 157).
-- **`AdapterError`** (`adapters.rs` line 205): P3-10a adds `ForbiddenMode`. `rg -n "AdapterError::" crates src-tauri`: every exhaustive `match` gets an arm (known: `src-tauri/src/commands.rs` 59–70, `adapter_error`, which maps each variant to a stable IPC error code).
+- **`AdapterConfig`** (`crates/agentdock-acp/src/adapters.rs` line 144): P3-10a (`permission_mode`), P4-5a (`question_requests`) and P4-6a (`client_fs`) each add a field. `rg -n "AdapterConfig \{" crates src-tauri`: every struct literal gets the new field (known: `adapters.rs` 328 and 527, `adapters/discover.rs` 187, `tests/adapters_config.rs` 44, `src-tauri/src/commands.rs` 220 and 242 on main `8fef41f`).
+- **`AdapterError`** (`adapters.rs` line 205): P3-10a adds `ForbiddenMode`. `rg -n "AdapterError::" crates src-tauri`: every exhaustive `match` gets an arm (known: `src-tauri/src/commands.rs` 75–87 on main `8fef41f`, `adapter_error`, which maps each variant to a stable IPC error code).
 - **`crates/agentdock-store/src/projector/apply.rs`**: P2-8 puts the five new event types in the "no projection row" arm; P3-10b and P6-3 move theirs into their own arms (`rg -n "EventBody::" crates/agentdock-store/src/projector/apply.rs`).
 - **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-3a (`ASK-QUESTION`), P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b, and the second of P4-5a / P8-3b for `REVIEWER-ASK-QUESTION`) add scenarios or `scripted` directives. `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: a new scenario needs the `Scenario` enum, `parse`, `dispatch`, `main.rs` when it exits early, and the `every_listed_scenario_parses` list.
 - **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12).
