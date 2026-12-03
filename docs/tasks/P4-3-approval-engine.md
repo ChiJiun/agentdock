@@ -98,10 +98,13 @@ impl ApprovalService {
     /// queue. No pending approval → Ok(()) and nothing written.
     pub async fn cancel_for_session(&self, session_id: &SessionId) -> Result<(), ApprovalError>;
     /// Phase-exit step 2 (§5A row H0; P8-3 calls it after abort_started_operations_for_task and before the task transition): every pending approval of the task →
-    /// cancelled (actor user) and the agent answered `cancelled` (facade drops the queue); host-policy operations of
+    /// cancelled (actor `by`) and the agent answered `cancelled` (facade drops the queue); host-policy operations of
     /// those approvals → abandoned, approved-but-unused host-policy grants → invalidated (actor orchestrator).
+    /// `by` is `CancelActor::User` when the phase exit's task transition (H0 step 3) is written by the user (cancel, pause
+    /// from a user command), otherwise `CancelActor::Orchestrator` (`SafetyPause`, an orchestrator `Fail`). A separate
+    /// two-value enum because the contract allows only those two actors for `cancelled`.
     /// Writes NO task transition and NO session event; the caller writes T21 / T20 / other phase exit next.
-    pub async fn cancel_open_for_task(&self, task_id: &TaskId) -> Result<Vec<ApprovalId>, ApprovalError>;
+    pub async fn cancel_open_for_task(&self, task_id: &TaskId, by: CancelActor) -> Result<Vec<ApprovalId>, ApprovalError>;
 }
 impl agentdock_orchestrator::session_runtime::PermissionHandler for ApprovalService {
     /* on_permission(ctx), on_turn_cancel(session_id) = cancel_for_session,
@@ -130,6 +133,9 @@ pub enum EffectOutcome {
     /// Killed, timed out, or no answer: written as operation.outcome_unknown{cause: killed}; reconcile later.
     Unknown { error: String },
 }
+/// Who cancels the open approvals in a phase exit (`cancel_open_for_task`): the contract allows only these two for `cancelled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelActor { User, Orchestrator }
 #[derive(Debug, thiserror::Error)]
 pub enum GuardError {
     #[error("approval denied")] Denied, #[error("approval expired")] Expired, #[error("approval cancelled")] Cancelled,
@@ -185,7 +191,7 @@ impl ApprovalService {
    | ACP: turn cancel, task cancel or pause, agent exit, protocol error | **§5A rows C2–C4, H0, A2, A4** (single definition; not repeated here) | per §5A |
    | host_policy approved by user or policy | `approval.resolved{approved, policy_rule_id?}` (user\|policy) → T-back (same actor). **Never S14** (no session) | — |
    | host_policy denied (user\|policy) / expired (**policy**) | `approval.resolved{denied\|expired}` → `operation.abandoned{approval_denied\|approval_expired}` (orchestrator) → T-back (same actor as the resolution) — fixture 11 events 21–23 and 65–67 | — |
-   | host_policy, task cancel / pause (`cancel_open_for_task`) | `approval.resolved{cancelled}` (user) → `operation.abandoned{approval_cancelled}` (orchestrator); the caller (P8-3) then writes T21 / T20 (§5A row O2) | — |
+   | host_policy, task cancel / pause / safety pause (`cancel_open_for_task`) | `approval.resolved{cancelled}` (`by`: user, or orchestrator for a safety pause) → `operation.abandoned{approval_cancelled}` (orchestrator); the caller (P8-3) then writes T21 / T20 (§5A row O2) | — |
    | host_policy grant approved but not yet started, task leaves the phase | `approval.resolved{invalidated}` (orchestrator) → `operation.abandoned{reason: approval_invalidated}` (orchestrator) | — |
 
    Option choice for `acp_outcome`: `approved` → first `allow_once`; if only `allow_always` exists use it but record `scope: once` (`acp-capabilities.md` line 102); no allow-type option → treat as `denied`. `denied` / `expired` → first `reject_once`, else `reject_always`; if the agent offered no reject option, write the decision as `cancelled` with `acp_outcome: cancelled` instead (the validator requires `expired`/`denied` to select a `reject_*` option). **Such a request must still be refusable and its refusals must still count**: P4-5a (after P2-8b) adds AgentDock's own Reject button for it and writes this fallback with `refusal: denied` (user or policy) / `refusal: expired` (policy), with no `S14`, and P4-5b counts those as denials (P4-5 §5 step 3c). P4-3a writes the plain fallback; it does not add the field before P2-8b defines it. Restart (pending at crash) is handled by P2-6 recovery, not here.
@@ -239,7 +245,7 @@ Order inside `cancel()` (P3-5): `handler.on_turn_cancel` (row C2 steps 1–2) fi
 **H0, order of a phase exit** (`T`, for every `PhaseExit` variant of P8-3 §4: cancel, pause, safety pause, fail, accept without PR, complete and abandon; fixture 03 is the cancel case). Each step finishes before the next starts:
 
 1. `A.abort_started_operations_for_task(task)` (row O1) first: a started `pr_merge` makes it return `Err(Uninterruptible)` before anything has been written, and `T` stops. Then cancel running checks (P6-1 cancellation token; wait for them to end).
-2. `A.cancel_open_for_task(task)`: pending ACP approvals → `approval.resolved{cancelled, acp_outcome: cancelled}` (A, user), the live tickets answered `cancelled` through `K` (queues dropped); pending host-policy approvals → `cancelled` and their operations `abandoned`; unused grants `invalidated` (§5 step 4 rows; row O2).
+2. `A.cancel_open_for_task(task, by)`: pending ACP approvals → `approval.resolved{cancelled, acp_outcome: cancelled}` (A, `by`: `user` when step 3's task transition is written by the user, `orchestrator` for `SafetyPause` and other orchestrator-written exits; a safety pause is never recorded as the user's decision), the live tickets answered `cancelled` through `K` (queues dropped); pending host-policy approvals → `cancelled` and their operations `abandoned`; unused grants `invalidated` (§5 step 4 rows; row O2).
 3. `T` writes the task transition, chosen by the `PhaseExit` variant and the task's current state:
    - `Cancel`: T03 / T11 / T16 / T21 / T26 / T32 / T37 / T43, actor user; of an `interrupted` task: T46, actor user.
    - `Pause`: T09 / T14 / T20 / T24 / T30 / T35 / T41 `interrupted{user_paused}`, actor user (T09: orchestrator, P8-3 §1).
@@ -331,6 +337,7 @@ The rows above fix the normal path (events, order, actor, `outcome`) and must ma
 | `cancel_turn_then_agent_exits_does_not_stick` | scenario `scripted`, prompt `EDIT-PATH: <file>` + `ON-CANCEL: exit`; `cancel()` | after `approval.resolved{cancelled}` + `T17`, the mock exits (code 6): `S16` (adapter) is written, the session projection is `disconnected` (not `awaiting_permission`), no further `approval.*` event, `unexpected_close()` is `Some(ProcessExited)` (§5A row C3) |
 | `cancel_turn_then_protocol_error_fails_session` | same with `ON-CANCEL: oversize` | `S23` (orchestrator) with `outcome: failed`; no further `approval.*` event; `unexpected_close()` is `Some(LineTooLong)` or `Some(ProtocolError(_))` (§5A row C4) |
 | `permission_when_session_not_active_is_refused_unrecorded` | scenario `permission`; while the first request is pending (session `awaiting_permission`), the test calls `on_permission` again with a synthetic context for the same session | no `approval.requested`, no S10, no T12; the call returns after trying to answer `cancelled` (the synthetic ticket yields `UnknownTicket`, logged) (§5A row C5) |
+| `safety_pause_cancels_approvals_as_orchestrator` | scenario `permission`, request pending; `cancel_open_for_task(task, CancelActor::Orchestrator)`, then the test writes `T20 interrupted{denial_limit_reached}` (orchestrator) | `approval.resolved{cancelled, acp_outcome: cancelled}` with actor `orchestrator` (not `user`); the mock gets `cancelled`; the projector accepts every event |
 | `task_cancel_during_approval_has_fixture_03_partial_order` | `cancel_open_for_task`, then the test writes `T21` (user), then calls `SessionRuntime::shutdown(Cancelled)`; repeat the whole scenario 10 times | each run has exactly one `approval.resolved{cancelled}`, one `T21`, one `S15`, one `S06` (outcome `cancelled`); `approval.resolved` precedes `T21` and `S15`; `S15` and `T21` appear in either order; `S15` precedes `S06`; `T21` precedes `S06`; the projector accepts every event; no `disconnected` |
 | `shutdown_when_agent_never_ends_turn` | scenario `scripted`, `EDIT-PATH` + `ON-CANCEL: ignore`; `SessionConfig.timeouts.cancel_ack = 1 s`; `cancel_open_for_task`, then `shutdown(Cancelled)` | `approval.resolved{cancelled}`; after the timeout the process is stopped, then `S16 awaiting_permission→disconnected (process_exited)` (adapter, written by `on_session_closed(ShutDown)`), then `S21 disconnected→closed (trigger abandoned, outcome: cancelled)` (orchestrator); no `S15`; no `unexpected_close`; session `closed`; no process left (§5A row H3) |
 | `restart_invalidates_pending` | simulate restart while waiting: drop everything, `Store::open` + `recover` | approval `invalidated`; a new `ApprovalService`'s `resolve_by_user` → `NotPending`; **no** `approved` anywhere |
@@ -364,7 +371,7 @@ The rows above fix the normal path (events, order, actor, `outcome`) and must ma
 
 ```bash
 cargo test -p agentdock-policy rules                                                     # 6 pass
-cargo test -p agentdock-orchestrator --test approvals_adversarial -- --test-threads=1    # P4-3a: 22 pass
+cargo test -p agentdock-orchestrator --test approvals_adversarial -- --test-threads=1    # P4-3a: 23 pass
 cargo test -p agentdock-orchestrator --test guarded_operations -- --test-threads=1       # P4-3b: 15 pass
 ```
 

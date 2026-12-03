@@ -49,6 +49,10 @@ Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs
 ```rust
 // crates/agentdock-core/src/metrics.rs
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
+/// From `approval.resolved`: `approved` / `denied` by user → user_approved / user_denied; by policy → policy_decided;
+/// `expired` / `invalidated` → expired_or_invalidated. A `cancelled` with `refusal` (P2-8b) counts as the refusal it is:
+/// `refusal: denied` by user → user_denied, by policy → policy_decided; `refusal: expired` → expired_or_invalidated.
+/// A plain `cancelled` and an `answered` (a question, never a permission) count in none of the four.
 pub struct ApprovalCounts { pub requested: u32, pub user_approved: u32, pub user_denied: u32, pub policy_decided: u32, pub expired_or_invalidated: u32 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -120,6 +124,7 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 | `concurrency_peak` | three intervals with two overlapping → peak 2; touching intervals → no overlap |
 | `gate8_all_true_and_each_false` | constructed sets flip each boolean independently |
 | `csv_quotes_and_neutralizes_formulas` | objective `=HYPERLINK("x")` and a comma → cell starts with `'` and is quoted |
+| `approval_refusal_counts_as_denied` | `approval.resolved{cancelled, refusal: denied}` by user → `user_denied` +1; by policy → `policy_decided` +1; `refusal: expired` → `expired_or_invalidated` +1; a plain `cancelled` and an `answered` → no counter changes |
 | `markdown_escapes_pipes` | objective containing `|` does not break the table |
 
 `crates/agentdock-core/tests/metrics_fixtures.rs`: run `task_metrics` over each contract fixture (`docs/contracts/fixtures/*.jsonl`, grouped by task) → never panics; fixture 01 → `outcome: completed`, `approvals.user_approved >= 1`; fixture 05 → interruption reason `quota_exhausted` counted.
@@ -129,7 +134,7 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-core metrics::                     # 13 pass
+cargo test -p agentdock-core metrics::                     # 14 pass
 cargo test -p agentdock-core --test metrics_fixtures       # passes over all fixtures (14 once P2-8 lands)
 cargo test -p agentdock-desktop dogfood                    # export tests pass
 npm run typecheck && npm test && npm run build

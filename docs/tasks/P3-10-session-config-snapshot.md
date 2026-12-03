@@ -112,7 +112,7 @@ Never derived from adapter id, executable name, package version on disk, environ
 
 1. Write the §6 P3-10b tests.
 2. `SessionRuntime::launch`, between `new_session` and S02 (P3-5 §5 step 4.5): call `new_session_info`; if `cfg.permission_mode` (copied from the adapter) is `Some(m)`: `m` in `available_modes` → `set_mode`; else a `configOptions` mode entry offering `m` → `set_mode_config_option`; else → S03 `launch_failed` with `Failure{code: "permission_mode_unavailable", message: "<adapter> does not offer mode <m>"}` (§5A row A5, outcome `failed`). A `set_mode` error → the same S03 with code `permission_mode_rejected`.
-3. One transaction: `session.config_reported{trigger: session_ready, requested_permission_mode}` (actor adapter) then `S02` (P3-5 unchanged otherwise). After a successful `set_mode(m)` the snapshot records `permission_mode = reported m (acp_session_modes)`; the agent's own later `current_mode_update` wins over it.
+3. One transaction: `session.config_reported{trigger: session_ready, requested_permission_mode}` (actor adapter) then `S02` (P3-5 unchanged otherwise). After a successful `set_mode(m)` the snapshot records `permission_mode = reported m (acp_session_modes)`; after a successful `set_mode_config_option(mode_id, m)` it records `permission_mode = reported m (acp_config_options)` (the source names the mechanism that set the value, never `acp_session_modes` for a config option); the agent's own later `current_mode_update` / `config_option_update` wins over it.
 4. Event loop: `current_mode_update` / `config_option_update` → `config_snapshot::apply_update` → `Some` → write `session.config_reported{trigger: agent_update}` (flush text first, like any non-text event). `available_commands_update`, `session_info_update`, `notice` stay ignored.
 5. Store: migration adds `sessions.config_snapshot_json` (latest payload) and `sessions.permission_requests_received` (incremented by the projector on `approval.requested{source: acp_permission}` of the session). `Store::session_config(session_id)`.
 6. Tauri `session_config(session_id) -> SessionConfigView { permission_mode, model, effort, agent_version (each value or "unknown"), requested_permission_mode?, mode_drifted: bool, permission_requests_received, edits_without_permission: bool }`. `mode_drifted` = requested is set and the latest reported mode differs. `edits_without_permission` = the session has at least one `session.tool_call` with kind `edit`/`delete`/`move` and `permission_requests_received == 0`.
@@ -137,7 +137,8 @@ P3-10b (`session_runtime_mock.rs`; `config_snapshot` unit tests):
 | --- | --- |
 | `snapshot_written_with_s02_in_one_tx` | scenario `modes`, no requested mode → `session.config_reported{session_ready, permission_mode: reported "ask"}` at seq n, S02 at n+1; no `requested_permission_mode` |
 | `requested_mode_is_set_before_ready` | adapter `permission_mode: "code"` → mock saw `session/set_mode{code}` before S02; snapshot `requested_permission_mode: "code"`, `permission_mode: "code"` |
-| `unoffered_mode_fails_launch` | `permission_mode: "plan"` with scenario `modes` → S03 `launch_failed`, `failure.code == "permission_mode_unavailable"`; no S02 |
+| `requested_mode_via_config_option_reports_its_source` | scenario `config-options` (no `modes`; its `mode` entry offers the requested value), adapter `permission_mode` set to that value → mock saw `session/set_config_option` for the `mode` id before S02, no `session/set_mode`; snapshot `requested_permission_mode` = the value, `permission_mode` = reported value with `source: acp_config_options` |
+| `unoffered_mode_fails_launch` | `permission_mode: "plan"` with scenario `modes` → S03 `launch_failed`, `error.code == "permission_mode_unavailable"`; no S02 |
 | `unknown_values_recorded_as_unknown` | scenario `no-modes` and an `initialize` without `agentInfo` → all four `status: unknown`, no `value` keys |
 | `never_sets_model_or_effort` | scenario `config-options` → mock's recorded `set_config_option` calls contain no `model` / `thought_level` id |
 | `agent_mode_change_recorded_once` | `modes` scenario sends `current_mode_update{code}` → one `trigger: agent_update` event; a repeated identical update writes nothing |
@@ -153,8 +154,8 @@ P3-10b — `config_snapshot` unit tests in `crates/agentdock-orchestrator/src/co
 ```bash
 cargo test -p agentdock-acp --test client_mock -- --test-threads=1        # P3-10a: previous count + 5
 cargo test -p agentdock-acp --test adapters_config                        # P3-10a: + 1
-cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threads=1   # P3-10b: previous count + 8
-cargo test -p agentdock-orchestrator --lib config_snapshot::             # P3-10b: the 3 unit tests above (the 8 runtime tests run in the session_runtime_mock line)
+cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threads=1   # P3-10b: previous count + 9
+cargo test -p agentdock-orchestrator --lib config_snapshot::             # P3-10b: the 3 unit tests above (the 9 runtime tests run in the session_runtime_mock line)
 npm test                                                                  # 3 new tests
 npm run typecheck                                                         # the IPC code `adapter_forbidden_mode` is typed (CONVENTIONS §0 rule 6)
 python -B -I docs/contracts/validate_fixtures.py
