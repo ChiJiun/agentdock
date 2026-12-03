@@ -1,0 +1,28 @@
+[package]
+name = "agentdock-integrations"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agentdock-core = { path = "../agentdock-core" }
+agentdock-policy = { path = "../agentdock-policy" }
+agentdock-process = { path = "../agentdock-process" }
+thiserror = "2.0.21"
+# `macros` for `try_join!` in the capped reader (P5-1 section 9 lists process, io-util, time).
+tokio = { version = "1.54.1", features = ["process", "io-util", "rt", "time", "macros"] }
+
+[dev-dependencies]
+# Same version agentdock-policy already uses; temp repos for the integration tests.
+tempfile = "3.27.0"
+
+[[bin]]
+name = "agentdock-test-marker"
+path = "src/bin/agentdock-test-marker.rs"
+test = false
+doc = false
