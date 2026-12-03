@@ -474,6 +474,7 @@ fn gemini_and_grok_credential_variables_are_names_only() {
         "GOOGLE_CLOUD_PROJECT",
         "GOOGLE_GENAI_USE_VERTEXAI",
         "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GEMINI_BASE_URL",
         "GEMINI_CLI_HOME",
         "GROK_HOME",
     ] {
@@ -483,6 +484,21 @@ fn gemini_and_grok_credential_variables_are_names_only() {
             config.validate(),
             Err(AdapterError::ForbiddenEnv(name.into())),
             "{name}"
+        );
+    }
+    // `GOOGLE_GEMINI_BASE_URL` redirects Gemini traffic (and credentials) to another host, so it is
+    // refused as an auth name too, like `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`.
+    for name in [
+        "GOOGLE_GEMINI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL",
+    ] {
+        let mut config = exe_adapter("gemini", program.clone());
+        config.auth_env_names = vec![name.to_string()];
+        assert_eq!(
+            config.validate(),
+            Err(AdapterError::ForbiddenEnv(name.into())),
+            "auth_env_names: {name}"
         );
     }
     // A Google API key value is refused even under an innocent name.
