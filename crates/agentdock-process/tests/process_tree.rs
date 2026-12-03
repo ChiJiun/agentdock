@@ -513,7 +513,8 @@ async fn tmp_stress_exit_before_shutdown() {
         })
         .collect();
 
-    let runs = 200;
+    // Linux is fast (≈40 ms per run) and is where the race shows; Windows `tasklist` is slow.
+    let runs = if cfg!(target_os = "linux") { 2000 } else { 200 };
     let mut old_bad = 0;
     let mut new_bad = 0;
     let mut timeouts = 0;
