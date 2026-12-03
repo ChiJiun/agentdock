@@ -9,7 +9,7 @@
 use base64::Engine as _;
 
 use super::tokenize::Dialect;
-use super::{analyze_text, join, Ctx, Out, Platform, PolicyClass, MAX_UNWRAP_DEPTH};
+use super::{analyze_text, join, Ctx, Out, PolicyClass, MAX_UNWRAP_DEPTH};
 use crate::path_scope::PathIntent;
 use PolicyClass::*;
 
@@ -196,69 +196,6 @@ const TIMEOUT: Opts = Opts {
     value: &["-s", "--signal", "-k", "--kill-after"],
     flags: &["--foreground", "--preserve-status", "-v", "--verbose"],
 };
-const XARGS: Opts = Opts {
-    value: &[
-        "-I",
-        "-L",
-        "-n",
-        "-P",
-        "-s",
-        "-E",
-        "-d",
-        "-a",
-        "--arg-file",
-        "--delimiter",
-        "--max-args",
-        "--max-procs",
-        "--max-chars",
-        "--eof",
-        "--max-lines",
-        "--replace",
-        "--process-slot-var",
-    ],
-    flags: &[
-        "-0",
-        "-r",
-        "-t",
-        "-p",
-        "-x",
-        "-o",
-        "-i",
-        "-l",
-        "-e",
-        "--null",
-        "--no-run-if-empty",
-        "--verbose",
-        "--interactive",
-        "--exit",
-        "--open-tty",
-    ],
-};
-/// Read-only commands whose class does not depend on their arguments: `xargs` may run them.
-const XARGS_SAFE: &[&str] = &[
-    "ls",
-    "dir",
-    "cat",
-    "type",
-    "head",
-    "tail",
-    "wc",
-    "grep",
-    "egrep",
-    "fgrep",
-    "findstr",
-    "echo",
-    "pwd",
-    "which",
-    "where",
-    "get-content",
-    "gc",
-    "get-childitem",
-    "gci",
-    "select-string",
-    "sls",
-];
-
 /// The command after `-c` / `-S` style options, joined with the arguments after it.
 fn text_after(attached: Option<&str>, rest: &[String]) -> Option<String> {
     let mut parts: Vec<&str> = Vec::new();
@@ -432,8 +369,6 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 
 fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) -> Rule {
     let mut i = 0;
-    let mut checked = 0;
-    let mut via_xargs = false;
     let cmd = ctx.dialect == Dialect::Cmd;
     loop {
         let Some(first) = argv.get(i) else {
@@ -454,10 +389,6 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
             i += 1;
             continue;
         }
-        // B1 (round 4): a command word with an unquoted wildcard names whatever file matches.
-        if ctx.globbed(first) {
-            return (Unclassified, "command name with a wildcard");
-        }
         // Round 5 (1): a program named by a path (`./x`, `/usr/bin/x`, `C:\x\git.exe`) is
         // whatever file is there, not the program this reader models.
         if names_path(first) {
@@ -473,16 +404,6 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
         if cmd && cmd_glued(first) {
             return (Unclassified, "cmd command word not split as cmd splits it");
         }
-        // Wrapper arguments with an unquoted wildcard can expand into more words and shift
-        // which word is the command (`sudo -u * cmd`).
-        // (Each word is looked at once: `checked` words were seen in earlier rounds.)
-        if argv[checked..i]
-            .iter()
-            .any(|a| ctx.globbed(a) && !is_assignment(a))
-        {
-            return (Unclassified, "wrapper argument with a wildcard");
-        }
-        checked = i;
         // cmd: `@` only hides the echo of the command.
         let name = if cmd {
             program_name(first.trim_start_matches('@'))
@@ -540,10 +461,8 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
                 Ok(n) => Ok((n + 1).min(argv.len())),
                 err => err,
             },
-            "xargs" => {
-                via_xargs = true;
-                skip(&XARGS, "unknown xargs option")
-            }
+            // Round 8 (N1): the arguments come from standard input at run time.
+            "xargs" => return (Unclassified, "xargs adds arguments read at run time"),
             // Round 5 (2): package runners pick, download or build the program they run from
             // a registry, a lock file or a project configuration: not visible here.
             "npx" | "pnpx" | "bunx" | "uvx" | "uv" | "pipx" | "poetry" | "pdm" | "hatch"
@@ -579,14 +498,7 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
     } else {
         program_name(&argv[0])
     };
-    let rule = program_rule(&name, argv, ctx, out);
-    if via_xargs && !(rule.0 == ReadOnly && XARGS_SAFE.contains(&name.as_str())) {
-        return max(
-            rule,
-            (Unclassified, "xargs adds arguments read at run time"),
-        );
-    }
-    rule
+    program_rule(&name, argv, ctx, out)
 }
 
 enum EnvResult {
@@ -708,28 +620,6 @@ fn cmd_glued(word: &str) -> bool {
     lead.len() < w.len() && CMD_BUILTINS.contains(&lead.as_str())
 }
 
-/// B2 (round 4): a shell expands an unquoted glob before the program sees it, so a word that
-/// starts with a glob character can become an option (`*` matching a file named `-rf` or
-/// `--output=x`). Such a word before the end of options (`--`, unless it may be an option's
-/// value) is `unclassified`. POSIX shells expand globs; PowerShell does so for native programs
-/// on Unix only.
-fn glob_may_be_option(args: &[String], ctx: &Ctx) -> bool {
-    let expands = ctx.dialect == Dialect::Posix
-        || (ctx.dialect == Dialect::PowerShell && ctx.platform == Platform::Unix);
-    if !expands {
-        return false;
-    }
-    for (k, a) in args.iter().enumerate() {
-        if a == "--" && (k == 0 || !args[k - 1].starts_with('-')) {
-            return false;
-        }
-        if ctx.glob_first(a) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Round 7: programs whose `read_only` result is kept (each with its own option list; paths
 /// go to P4-1 as reads). `env`, `printenv`, `set` and `Get-ChildItem env:` print tokens and
 /// are not here; git keeps its own table ([`git_rule`]). Shells and `powershell` pass their
@@ -778,6 +668,9 @@ const FIND_ACTIONS: &[&str] = &[
 /// [`READ_TABLE`] and [`COMMAND_TABLE`] (git, shells and `powershell` check their own);
 /// `workspace_edit` never comes from a shell command. Classes from `config_write` up are kept.
 fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    if let Some(why) = follows_links(name, &argv[1..]) {
+        return (Unclassified, why);
+    }
     let rule = program_rule_inner(name, argv, ctx, out);
     let passes = matches!(
         name,
@@ -798,6 +691,21 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
     }
 }
 
+/// Round 8 (N8): a recursive read that follows symbolic links (`grep -R`,
+/// `--dereference-recursive`, `rg --follow` / `-L`, `find -L` / `-follow`) can leave the
+/// workspace through a link that P4-1 never sees.
+fn follows_links(name: &str, args: &[String]) -> Option<&'static str> {
+    let short = |a: &str, c: char| a.starts_with('-') && !a.starts_with("--") && a[1..].contains(c);
+    let hit = match name {
+        // GNU getopt accepts any unique prefix: `--der` is the shortest.
+        "grep" | "egrep" | "fgrep" => args.iter().any(|a| short(a, 'R') || a.starts_with("--der")),
+        "rg" => args.iter().any(|a| short(a, 'L') || a == "--follow"),
+        "find" => args.iter().any(|a| a == "-L" || a == "-follow"),
+        _ => false,
+    };
+    hit.then_some("recursive read follows symbolic links")
+}
+
 fn program_rule_inner(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let args = &argv[1..];
     if ctx.dialect == Dialect::PowerShell && argv.iter().any(|a| names_command_drive(a)) {
@@ -805,9 +713,6 @@ fn program_rule_inner(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out)
             Unclassified,
             "PowerShell alias, function or environment drive",
         );
-    }
-    if name != "echo" && glob_may_be_option(args, ctx) {
-        return (Unclassified, "unquoted wildcard may expand to an option");
     }
     let cmd = ctx.dialect == Dialect::Cmd;
     match name {
@@ -1385,7 +1290,7 @@ const GIT_LOG: Spec = Spec {
                diff-algorithm anchored inter-hunk-context output output-indicator-new \
                output-indicator-old output-indicator-context exclude glob decorate-refs \
                decorate-refs-exclude color-moved-ws ws-error-highlight since-as-filter skip-to \
-               rotate-to diff-merges exclude-hidden grep-reflog",
+               rotate-to diff-merges exclude-hidden grep-reflog orderfile",
     long_opt: "stat dirstat decorate pretty branches tags remotes ancestry-path no-walk \
                expand-tabs notes show-notes color color-words color-moved word-diff relative \
                find-renames find-copies break-rewrites unified submodule ignore-submodules \
@@ -1868,6 +1773,7 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let read = (ReadOnly, "git read");
     let Some(p) = (match sub {
         "log" | "show" | "diff" | "rev-list" | "whatchanged" => parse_spec(rest, &GIT_LOG),
+        "status" => parse_spec(rest, &GIT_STATUS),
         "push" => parse_spec(rest, &GIT_PUSH),
         "branch" => parse_spec(rest, &GIT_BRANCH),
         "tag" => parse_spec(rest, &GIT_TAG),
@@ -1896,9 +1802,40 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let first = p.pos.first().copied();
     match sub {
         "log" | "show" | "diff" | "rev-list" | "whatchanged" => {
+            // Round 8 (N4): signature placeholders run gpg; a pretty name that is not built in
+            // comes from configuration.
+            if p.values(&["format", "pretty"])
+                .iter()
+                .any(|f| !git_pretty_ok(f))
+            {
+                return (
+                    Unclassified,
+                    "git format with a signature placeholder or a configured name",
+                );
+            }
+            // Round 8 (B4): without `--`, two positionals may be two paths that git compares
+            // with an implied `--no-index` (outside the repository).
+            if sub == "diff" && !p.dashdash && p.pos.len() >= 2 {
+                return (
+                    Unclassified,
+                    "git diff with two positionals may compare paths outside the repository",
+                );
+            }
+            // Round 8 (B4): positionals (a revision cannot be told from a path) and file
+            // options go to P4-1.
+            for a in p.pos.iter().copied().chain(p.values(&["O", "orderfile"])) {
+                out.path(ctx, a, PathIntent::Read);
+            }
             if let Some(file) = p.value(&["output"]) {
                 out.path(ctx, file, PathIntent::Write);
                 return (Command, "git --output writes a file");
+            }
+            read
+        }
+        "status" => {
+            // Round 8 (B4): pathspecs go to P4-1.
+            for a in &p.pos {
+                out.path(ctx, a, PathIntent::Read);
             }
             read
         }
@@ -2060,7 +1997,6 @@ fn git_simple(sub: &str, rest: &[String]) -> Rule {
     let read = (ReadOnly, "git read");
     let command = (Command, "git command");
     match sub {
-        "status" => git_known(rest, &GIT_STATUS, read),
         "shortlog" => git_known(rest, &GIT_SHORTLOG, read),
         "blame" | "annotate" => git_known(rest, &GIT_BLAME, read),
         "rev-parse" => git_known(rest, &GIT_REV_PARSE, read),
@@ -2132,6 +2068,38 @@ fn git_stash(rest: &[String]) -> Rule {
     }
 }
 
+/// Round 8 (N4): a `--format` / `--pretty` value without signature placeholders (`%G`, which
+/// run gpg) that is a format string or a built-in name (any other name is read from
+/// configuration).
+fn git_pretty_ok(v: &str) -> bool {
+    if v.contains("%G") {
+        return false;
+    }
+    v.contains('%')
+        || v.starts_with("format:")
+        || v.starts_with("tformat:")
+        || matches!(
+            v,
+            "oneline"
+                | "short"
+                | "medium"
+                | "full"
+                | "fuller"
+                | "reference"
+                | "email"
+                | "raw"
+                | "mboxrd"
+        )
+}
+
+/// Round 8 (N10): a plain remote name (not a URL, a path or `user@host:path`).
+fn plain_remote(r: &str) -> bool {
+    !r.is_empty()
+        && !r.starts_with(['-', '.'])
+        && r.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
 /// Characters of a push repository or refspec argument this reader understands (round 6: no
 /// `*` refspec wildcard).
 fn plain_refspec(a: &str) -> bool {
@@ -2157,6 +2125,18 @@ fn git_fetch(rest: &[String]) -> Rule {
 }
 
 fn git_push(p: &Parsed) -> Rule {
+    // Round 8 (N10): the repository is a plain remote name (`--repo` and the first positional).
+    if p.dashdash {
+        return (Unclassified, "git push with --");
+    }
+    if !p
+        .values(&["repo"])
+        .into_iter()
+        .chain(p.pos.first().copied())
+        .all(plain_remote)
+    {
+        return (Unclassified, "git push to a URL or a path");
+    }
     let mut rule = (GitPush, "git push");
     if p.has(&[
         "f",
@@ -2334,6 +2314,41 @@ fn gh_opts<'a>(
     )
 }
 
+/// Round 8 (B6): gh usages that read or upload local files (`--body-file`, `--input`,
+/// `--notes-file`, `--template`, `--recover`, `-F`, `-T`, `@file` values, release assets,
+/// `ssh-key|gpg-key add`) and the `gist`, `codespace` and `attestation` groups are
+/// `unclassified`. (pflag has no abbreviations.)
+fn gh_reads_local_files(args: &[String]) -> Option<&'static str> {
+    let group = args.first().map(String::as_str)?;
+    let cmd = args.get(1).map(String::as_str);
+    if matches!(group, "gist" | "codespace" | "cs" | "attestation") {
+        return Some("gh gist, codespace and attestation are not in the exact table");
+    }
+    if matches!(
+        (group, cmd),
+        ("ssh-key" | "gpg-key", Some("add")) | ("release", Some("upload"))
+    ) {
+        return Some("gh uploads a local file");
+    }
+    for a in args {
+        if let Some(long) = a.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or(long);
+            if matches!(
+                name,
+                "body-file" | "input" | "notes-file" | "template" | "recover"
+            ) {
+                return Some("gh reads a local file");
+            }
+        } else if a.starts_with('-') && a[1..].contains(['F', 'T']) {
+            return Some("gh reads a local file");
+        }
+        if a.starts_with('@') || a.contains("=@") {
+            return Some("gh value read from a local file");
+        }
+    }
+    None
+}
+
 fn gh_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let Some(group) = args.first().map(String::as_str) else {
         return (ReadOnly, "gh help");
@@ -2344,6 +2359,9 @@ fn gh_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         } else {
             GH_UNKNOWN
         };
+    }
+    if let Some(why) = gh_reads_local_files(args) {
+        return (Unclassified, why);
     }
     let read = (ReadOnly, "gh read");
     match group {
@@ -2526,11 +2544,9 @@ fn gh_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         ("run" | "release", "download") => {
             (Unclassified, "gh download writes files named by the server")
         }
-        ("release", "upload") => {
-            for file in p.pos.iter().skip(1) {
-                out.path(ctx, file, PathIntent::Read);
-            }
-            (ExternalWrite, "gh release upload")
+        // Round 8 (B6): assets after the tag are local files.
+        ("release", "create") if p.pos.len() > 1 => {
+            (Unclassified, "gh release create uploads local files")
         }
         ("auth", "status") if p.has(&["t", "show-token"]) => {
             (Unclassified, "gh auth status --show-token")

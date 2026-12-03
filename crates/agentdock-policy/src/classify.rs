@@ -17,7 +17,12 @@
 //!   alias can run anything). `command` may have allow rules, but the UI must say that it
 //!   equals running workspace code; auto-approving `workspace_edit` and `command` together
 //!   equals arbitrary program execution (an owner decision, round 7). `config_write` writes
-//!   configuration that later runs programs and gets no allow rules at all.
+//!   configuration that later runs programs. This classifier does not decide who may approve
+//!   it: P4-3 (#113) is to make `config_write` user-only (no allow rules), and nothing here
+//!   prevents an allow rule before that. Round 8: an ACP edit, delete or move of protected
+//!   configuration is `unclassified`, so `config_write` comes only from shell commands (`git
+//!   config` and `git remote` changes, `gh auth|config|alias|extension`, `cd` into protected
+//!   configuration).
 //! * A program named by a path (`./x`, `/usr/bin/git`, `C:\x\git.exe`), a batch file, a
 //!   package runner (`npx`, `npm exec`, `pnpm dlx`, `yarn dlx`, `bunx`, `uvx`, `uv run`,
 //!   `poetry run`, `pipx run`, `cross-env`, ...) and anything handed to cmd (`cmd /c`, `/k`) is
@@ -91,6 +96,44 @@
 //!   auto-approves a git command, and on P5 passing `core.fsmonitor=false` and
 //!   `safe.bareRepository=explicit` to git.
 //!
+//! **Round 8 principle (character allowlist).** This supersedes the earlier rounds where they
+//! differ:
+//!
+//! * A command string reaches the exact tables only when the whole string is words of ASCII
+//!   letters, digits and `. _ / - = : @ + , %`, separated by single spaces ([`tokenize`]).
+//!   Anything else (`$`, backticks, `< > | ; &`, quotes, `\`, brackets and braces,
+//!   `* ? ~ ! #`, `^`, newlines, tabs, non-ASCII) is `unclassified`. Pipelines, `&&` chains,
+//!   redirections, heredocs, quoting and globs are therefore all `unclassified`; nothing
+//!   interprets them. Each element of the argv form (`rawInput.command` as an array) passes
+//!   the same allowlist (no spaces, not empty).
+//! * Every path that P4-1 does not `Allow` (an `Ask` as well as a `Deny`), from a command, a
+//!   location or a `rawInput` field, makes the call `unclassified`, for every kind. P4-3 (#113)
+//!   also treats `Ask` as needing approval.
+//! * `workspace_edit` comes only from `kind` edit, delete or move with `locations`. `changes`
+//!   or another write field (`content`, `new_string`, `edits`, `new_source`, `new_path`, a move
+//!   destination or source) under any other kind is `unclassified`. Edit and delete `rawInput`
+//!   fields are a list (`EDIT_FIELDS`); `new_path` is checked by P4-1 as a write.
+//! * An ACP edit, delete or move of protected configuration ([`is_policy_file`]: `.git`,
+//!   `.github`, and from round 8 `.claude/settings.json`, `.claude/settings.local.json`,
+//!   `.mcp.json`, `.vscode/tasks.json`, `.vscode/settings.json`, `.envrc`,
+//!   `.cargo/config.toml`, `.cargo/config`, `.npmrc`, `rust-toolchain.toml`, `rust-toolchain`)
+//!   is `unclassified`, as a shell write already was.
+//! * `xargs`, `grep -R`, `rg --follow` / `-L`, `find -L` / `-follow`, `git log|show|diff
+//!   --format|--pretty` with `%G` (signature checks run gpg) or a pretty name that is not
+//!   built in (it comes from configuration), `git diff` with two positionals and no `--` (git
+//!   may compare them with an implied `--no-index`), a `git push` remote that is not a plain
+//!   remote name (a URL or a path), and every `gh` usage that reads a local file
+//!   (`--body-file`, `--input`, `--notes-file`, `--template`, `--recover`, `-F`, `-T`, `@file`
+//!   values, release assets, `ssh-key|gpg-key add`) or is `gist`, `codespace` or
+//!   `attestation` are `unclassified`. The positionals of `git status|diff|log|show`
+//!   (revisions included, since they cannot be told from paths) and their file options (`-O`,
+//!   `--orderfile`) go to P4-1 as reads.
+//! * A relative `PATH` entry, or an empty one on a host other than Windows (both mean the
+//!   working directory), is `unclassified` when a program is looked up.
+//! * The bullets below that describe quoting, escapes, redirections, heredocs, globs, several
+//!   segments per command line or the backslash form of a word describe earlier rounds; such
+//!   input is now `unclassified` before any of it is read.
+//!
 //! * The command is split into segments ([`tokenize`]) and the class is the **maximum** over all
 //!   segments, in the order of [`PolicyClass`] (least to most severe).
 //! * A command string is parsed with POSIX quoting (the packet's rule). On
@@ -141,23 +184,29 @@
 //! shell aliases and functions, Git aliases that shadow nothing (an unknown Git subcommand is
 //! `unclassified` for that reason), repository configuration that changes what a command does
 //! (for example a configured `+` push refspec or diff drivers), what workspace code does when a
-//! listed tool runs it (`npm test`, `make`, `cargo build` scripts are `command`), or the
-//! arguments `xargs` reads at run time. When an agent runs in its own bypass mode it asks nothing, and nothing is classified.
+//! listed tool runs it (`npm test`, `make`, `cargo build` scripts are `command`). (Round 8:
+//! `xargs`, whose arguments are read at run time, is `unclassified`.) When an agent runs in
+//! its own bypass mode it asks nothing, and nothing is classified.
 //!
 //! # Paths
 //!
-//! Path arguments of file commands, redirection targets, `cd` targets, `git -C`, `rawInput.cwd`
+//! Path arguments of file commands (round 8: including the positionals and `-O` /
+//! `--orderfile` of `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
+//! `git -C`, `rawInput.cwd`
 //! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
 //! `move_path`) of `rawInput.changes`, and every `locations[].path` are checked
 //! with [`WorkspaceScope::check`]. A malformed field is `unclassified`. On Windows the paths are
 //! the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
-//! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. A glob argument checks the directory
-//! before its first wildcard. Writes to protected configuration (anything under or named
+//! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. (Round 8: a command line is one
+//! command, and redirections and globs are outside the allowlist.) Every path P4-1 does not
+//! `Allow` makes the call `unclassified` (round 8). Writes to protected configuration
+//! (anything under or named
 //! `.git`, any file named `config`, `HEAD` or `commondir` (a directory with `objects` and `refs`
 //! is a repository git may be pointed at), `.github/workflows/`, any `policy.json`, and link
-//! targets among them) are at least [`PolicyClass::ConfigWrite`] (APR-9, APR-10). The decisions are returned in [`Classification::paths`]; refusing on a `Deny` is
-//! P4-3's job. A `Delete` decision is P4-1's: see `path_scope` for links, `\\?\` prefixes and
+//! targets among them) are at least [`PolicyClass::ConfigWrite`] (APR-9, APR-10); round 8:
+//! from an ACP tool or with a path P4-1 resolves, `unclassified`. The decisions are returned
+//! in [`Classification::paths`]; refusing on a `Deny` is P4-3's job. A `Delete` decision is P4-1's: see `path_scope` for links, `\\?\` prefixes and
 //! TOCTOU.
 
 use std::collections::HashSet;
@@ -306,34 +355,17 @@ pub(crate) struct Ctx {
     /// The command reads a pipe, a redirection or a heredoc.
     pub stdin: bool,
     pub label: String,
-    /// Words of the current segment whose POSIX form differs from the backslash form:
-    /// `(posix, literal)`.
-    pub aliases: Vec<(String, String)>,
     pub platform: Platform,
     /// The dialect the current segment was parsed in (cmd keywords differ).
     pub dialect: Dialect,
-    /// Words of the current segment with an unquoted glob character: `(word, the glob comes
-    /// first)` (the shell may expand them into other words, options included).
-    pub globs: Vec<(String, bool)>,
     /// The command runs from `find -exec` / `-execdir` / `-ok` / `-okdir` (once per file found).
     pub find_exec: bool,
 }
 
 impl Ctx {
-    /// `word` has an unquoted glob character in this segment.
-    pub(crate) fn globbed(&self, word: &str) -> bool {
-        self.globs.iter().any(|(w, _)| w == word)
-    }
-
-    /// `word` starts with an unquoted glob character, so its expansion may start with `-`.
-    pub(crate) fn glob_first(&self, word: &str) -> bool {
-        self.globs.iter().any(|(w, first)| *first && w == word)
-    }
-
     fn child(&self) -> Self {
         Self {
             depth: self.depth.saturating_add(1),
-            aliases: Vec::new(),
             ..self.clone()
         }
     }
@@ -399,49 +431,22 @@ impl Out {
 
     /// Records a delete target whose class depends on whether it is a directory.
     pub(crate) fn dir_check(&mut self, ctx: &Ctx, raw: &str, nonempty_only: bool) {
-        let raw = match ctx.aliases.iter().find(|(posix, _)| posix == raw) {
-            Some((_, literal)) if ctx.platform == Platform::Windows => literal.as_str(),
-            _ => raw,
-        };
         self.dir_checks
             .push((join(ctx.prefix.as_deref(), raw), nonempty_only));
     }
 
-    /// Records a path argument. Device names are skipped; a glob checks its directory; writes to
-    /// protected configuration raise the class to at least `config_write`.
+    /// Records a path argument. Device names are skipped; writes to protected configuration
+    /// raise the class to at least `config_write`. (Round 8: a command word has no wildcard.)
     pub(crate) fn path(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
         // `find -exec ... {}`: the files found, checked through find's start points.
         if ctx.find_exec && raw == "{}" {
             return;
         }
-        let alias = ctx
-            .aliases
-            .iter()
-            .find(|(posix, _)| posix == raw)
-            .map(|(_, literal)| literal.as_str());
-        if let Some(literal) = alias {
-            self.policy_check(ctx, literal, intent);
-        }
-        let raw = match alias {
-            Some(literal) if ctx.platform == Platform::Windows => literal,
-            _ => raw,
-        };
         if raw.is_empty() || raw == "-" || is_device(raw) {
             return;
         }
         self.policy_check(ctx, raw, intent);
-        let full = join(ctx.prefix.as_deref(), raw);
-        match glob_dir(raw) {
-            Some(dir) => {
-                // The wildcard acts on entries of `dir`, not on `dir` itself.
-                let intent = match intent {
-                    PathIntent::Delete => PathIntent::Write,
-                    other => other,
-                };
-                self.paths.push((join(ctx.prefix.as_deref(), dir), intent));
-            }
-            None => self.paths.push((full, intent)),
-        }
+        self.paths.push((join(ctx.prefix.as_deref(), raw), intent));
     }
 }
 
@@ -474,16 +479,6 @@ pub(crate) fn join(prefix: Option<&str>, raw: &str) -> String {
     }
 }
 
-/// For a glob argument, the directory part before the first wildcard (`"."` when none).
-fn glob_dir(raw: &str) -> Option<&str> {
-    let first = raw.find(['*', '?', '['])?;
-    match raw[..first].rfind(['/', '\\']) {
-        Some(0) => Some(&raw[..1]),
-        Some(sep) => Some(&raw[..sep]),
-        None => Some("."),
-    }
-}
-
 /// Protected configuration (round 5, item 9; round 7 adds `.github` and anything in it):
 /// anything under `.git` or named `.git` (a `.git`
 /// file points at another repository; `GIT~1` is its Windows short name), any file named
@@ -492,6 +487,13 @@ fn glob_dir(raw: &str) -> Option<&str> {
 /// `.github` and anything under it, and any `policy.json` (P4-3's policy file lives in app data as
 /// `policy.json`). Case-insensitive, either separator, trailing dots and spaces and an NTFS
 /// stream suffix (`config::$DATA`) ignored (Windows strips or resolves them).
+///
+/// Round 8 (N5): also agent and tool configuration that runs programs or changes what a later
+/// command runs: `.claude/settings.json`, `.claude/settings.local.json`, `.mcp.json`,
+/// `.vscode/tasks.json`, `.vscode/settings.json`, `.envrc`, `.cargo/config.toml` (and
+/// `.cargo/config`, already a `config`), `.npmrc`, `rust-toolchain.toml`, `rust-toolchain`,
+/// and the directories `.claude`, `.vscode` and `.cargo` themselves (a moved directory brings
+/// its files).
 pub(crate) fn is_policy_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     let parts: Vec<&str> = lower
@@ -509,6 +511,32 @@ pub(crate) fn is_policy_file(path: &str) -> bool {
     ) {
         return true;
     }
+    if matches!(
+        parts.last(),
+        Some(
+            &(".mcp.json"
+                | ".envrc"
+                | ".npmrc"
+                | "rust-toolchain.toml"
+                | "rust-toolchain"
+                | ".claude"
+                | ".vscode"
+                | ".cargo")
+        )
+    ) {
+        return true;
+    }
+    let protected_pair = |dir: &str, file: &str| {
+        matches!(
+            (dir, file),
+            (".claude", "settings.json" | "settings.local.json")
+                | (".vscode", "tasks.json" | "settings.json")
+                | (".cargo", "config.toml")
+        )
+    };
+    if parts.windows(2).any(|w| protected_pair(w[0], w[1])) {
+        return true;
+    }
     // Round 7 (B6): `.github` itself too (`mv workflows .github`).
     parts.contains(&".github")
 }
@@ -517,16 +545,6 @@ pub(crate) fn is_policy_file(path: &str) -> bool {
 /// then `mkdir workflows`).
 pub(crate) fn is_protected_dir(path: &str) -> bool {
     is_policy_file(path)
-}
-
-/// Round 6 (B1): the segment has a word the shell or a cmdlet may expand as a wildcard.
-fn segment_has_wildcard(seg: &tokenize::ParsedSegment, dialect: Dialect) -> bool {
-    let wild = |w: &String| w.contains(['*', '?', '[']);
-    seg.redirects.iter().any(|r| wild(&r.target))
-        || match dialect {
-            Dialect::PowerShell => seg.argv.iter().any(wild),
-            _ => seg.globs.iter().any(|(any, _)| *any),
-        }
 }
 
 /// Round 5 (10): on Windows a command string may be handed to cmd (which agents do so is not
@@ -606,10 +624,7 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
         out.raise(ctx, PolicyClass::Unclassified, "empty command");
         return PolicyClass::Unclassified;
     }
-    let words: usize = segments
-        .iter()
-        .map(|s| s.argv.len() + s.redirects.len())
-        .sum();
+    let words: usize = segments.iter().map(|s| s.argv.len()).sum();
     if words > MAX_WORDS {
         out.raise(ctx, PolicyClass::Unclassified, "too many words");
         return PolicyClass::Unclassified;
@@ -628,77 +643,21 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
         } else {
             format!("{} > segment {}", ctx.label, n + 1)
         };
+        // Round 8: the words are plain (no quotes, escapes, redirections or globs).
         let mut sctx = Ctx {
             depth: ctx.depth,
             prefix: prefix.clone(),
-            stdin: seg.stdin || ctx.stdin,
+            stdin: ctx.stdin,
             label,
-            aliases: Vec::new(),
             platform: ctx.platform,
             dialect,
-            globs: seg
-                .argv
-                .iter()
-                .zip(&seg.globs)
-                .filter(|(_, (any, _))| *any)
-                .map(|(w, (_, first))| (w.clone(), *first))
-                .collect(),
             find_exec: ctx.find_exec,
         };
-        // POSIX drops a backslash before any character (`C:\x\git.exe` → `C:xgit.exe`), while
-        // PowerShell and cmd keep it. Words that differ are remembered so that paths can use the
-        // backslash form on Windows and protected-file checks look at both forms.
-        sctx.aliases = seg
-            .argv
-            .iter()
-            .zip(&seg.literal)
-            .chain(seg.redirects.iter().map(|r| (&r.target, &r.literal)))
-            .filter(|(p, l)| p != l)
-            .map(|(p, l)| (p.clone(), l.clone()))
-            .collect();
-        let before = sctx.clone();
-        let mut class = if seg.argv.is_empty() {
+        let class = if seg.argv.is_empty() {
             PolicyClass::ReadOnly
         } else {
             rules::classify_argv(&seg.argv, &mut sctx, out)
         };
-        // A program named with backslashes (`C:\tools\git.exe push --force`): classify the
-        // backslash form of `argv[0]` too and keep the stricter class.
-        if let (Some(p0), Some(l0)) = (seg.argv.first(), seg.literal.first()) {
-            if p0 != l0 {
-                let mut argv = seg.argv.clone();
-                argv[0] = l0.clone();
-                let mut other = Out::default();
-                let mut octx = before;
-                class = class.max(rules::classify_argv(&argv, &mut octx, &mut other));
-                out.class = out.class.max(other.class);
-                out.reasons.extend(other.reasons);
-                out.dir_checks.extend(other.dir_checks);
-                out.program_checks.extend(other.program_checks);
-            }
-        }
-        for r in &seg.redirects {
-            let intent = if r.write {
-                PathIntent::Write
-            } else {
-                PathIntent::Read
-            };
-            // Round 7: a shell command that writes a file is not a low class.
-            if r.write && class < PolicyClass::DestructiveCommand && !is_device(&r.target) {
-                class = PolicyClass::Unclassified;
-                out.raise(&sctx, class, "write redirection");
-            }
-            out.path(&sctx, &r.target, intent);
-        }
-        // Round 6 (B1): a wildcard in a command that changes something may expand to a
-        // protected file (`cp x .gi[t]/confi[g]`).
-        if class > PolicyClass::ReadOnly
-            && class < PolicyClass::Unclassified
-            && segment_has_wildcard(seg, dialect)
-        {
-            class = PolicyClass::Unclassified;
-            out.raise(&sctx, class, "wildcard in a command that is not read-only");
-        }
         prefix = sctx.prefix;
         max = max.max(class);
     }
@@ -780,6 +739,27 @@ fn check_programs(
     let checks = std::mem::take(&mut out.program_checks);
     if checks.is_empty() {
         return;
+    }
+    // Round 8 (N2): a relative `PATH` entry is looked up from the working directory, and so is
+    // an empty one outside Windows (POSIX `execvp`). The variable is this host's, so the empty
+    // entry rule follows the host. (Windows looks in the working directory first anyway; that
+    // is checked below.)
+    if let Some(v) = path_var {
+        let unsafe_entry = std::env::split_paths(v).any(|d| {
+            let d = d.to_string_lossy();
+            if d.is_empty() {
+                !cfg!(windows)
+            } else {
+                !is_absolute(&d)
+            }
+        });
+        if unsafe_entry {
+            out.raise(
+                top,
+                PolicyClass::Unclassified,
+                "PATH has a relative or empty entry (the working directory)",
+            );
+        }
     }
     let exts = pathext();
     let path_dirs: Vec<std::path::PathBuf> = path_var
@@ -902,6 +882,46 @@ const COMMAND_FIELDS: &[&str] = &[
 const MOVE_DESTINATIONS: &[&str] = &["destination", "newPath", "new_path", "target"];
 const MOVE_SOURCES: &[&str] = &["source", "oldPath", "old_path"];
 const MOVE_OTHER: &[&str] = &["path", "file_path"];
+
+/// Round 8 (N6): `rawInput` fields of an ACP edit or delete tool (Claude Code `Edit`,
+/// `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI `replace`, `write_file`; Codex `changes`).
+/// Any other field is `unclassified`; `new_path` is a written path.
+const EDIT_FIELDS: &[&str] = &[
+    "file_path",
+    "path",
+    "notebook_path",
+    "new_path",
+    "paths",
+    "old_string",
+    "new_string",
+    "replace_all",
+    "expected_replacements",
+    "content",
+    "edits",
+    "changes",
+    "cell_id",
+    "new_source",
+    "cell_type",
+    "edit_mode",
+];
+
+/// Round 8 (B3): `rawInput` fields that write. Under a kind other than edit, delete or move
+/// they are `unclassified`.
+const WRITE_FIELDS: &[&str] = &[
+    "changes",
+    "content",
+    "new_string",
+    "edits",
+    "new_source",
+    "new_path",
+    "move_path",
+    "destination",
+    "newPath",
+    "target",
+    "source",
+    "oldPath",
+    "old_path",
+];
 
 /// Where the command of a `toolCall` is.
 enum CommandSource<'a> {
@@ -1070,11 +1090,24 @@ fn classify_permission_with_path(
                         label: "argv".to_owned(),
                         ..cmd_ctx.clone()
                     };
-                    // A Windows program found as a `.cmd` shim reads its arguments through cmd.
-                    for a in &argv {
-                        windows_cmd_text(a, &actx, &mut out);
+                    // Round 8: every element passes the command-string allowlist.
+                    if argv
+                        .iter()
+                        .any(|a| tokenize::check_argv_word(a, Dialect::Posix).is_err())
+                    {
+                        out.raise(
+                            &actx,
+                            PolicyClass::Unclassified,
+                            "argv element outside the character allowlist",
+                        );
+                    } else {
+                        // A Windows program found as a `.cmd` shim reads its arguments through
+                        // cmd.
+                        for a in &argv {
+                            windows_cmd_text(a, &actx, &mut out);
+                        }
+                        rules::classify_argv(&argv, &mut actx, &mut out);
                     }
-                    rules::classify_argv(&argv, &mut actx, &mut out);
                 }
             }
         }
@@ -1153,6 +1186,30 @@ fn classify_permission_with_path(
     // File tools name their target in rawInput too (Claude Code: `file_path`, `notebook_path`,
     // search `path`); check it like a location.
     if let Some(raw) = raw_input.and_then(Value::as_object) {
+        let edit_kind = matches!(kind, Some("edit" | "delete" | "move"));
+        // Round 8 (B3): write fields only under edit, delete and move.
+        if !edit_kind && raw.keys().any(|k| WRITE_FIELDS.contains(&k.as_str())) {
+            out.raise(
+                &top,
+                PolicyClass::Unclassified,
+                "write field outside edit, delete or move",
+            );
+        }
+        // Round 8 (N6): edit and delete fields are a list; `new_path` is written.
+        if matches!(kind, Some("edit" | "delete")) {
+            if raw.keys().any(|k| !EDIT_FIELDS.contains(&k.as_str())) {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "edit rawInput field not in the known list",
+                );
+            }
+            match raw.get("new_path") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(p)) => checks.push((p.clone(), PathIntent::Write, true)),
+                Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput path malformed"),
+            }
+        }
         for key in ["file_path", "path", "notebook_path"] {
             match raw.get(key) {
                 None | Some(Value::Null) => {}
@@ -1204,7 +1261,7 @@ fn classify_permission_with_path(
         match raw.get("changes") {
             None | Some(Value::Null) => {}
             Some(Value::Object(changes)) => {
-                if !changes.is_empty() {
+                if !changes.is_empty() && edit_kind {
                     out.raise(&top, PolicyClass::WorkspaceEdit, "patch");
                 }
                 for (p, change) in changes {
@@ -1290,48 +1347,31 @@ fn classify_permission_with_path(
             ScopeDecision::Allow(p) => Some(p.as_path().to_owned()),
             _ => None,
         };
-        if is_location {
-            if matches!(intent, PathIntent::Write | PathIntent::Delete) && is_policy_file(&raw) {
-                out.raise(
-                    &top,
-                    PolicyClass::ConfigWrite,
-                    "writes protected configuration",
-                );
-            }
-            match (kind, &allowed) {
-                (Some("read" | "search"), None) => {
-                    out.raise(&top, PolicyClass::Unclassified, "read location not allowed");
-                }
-                (Some("delete"), None) => {
-                    out.raise(
-                        &top,
-                        PolicyClass::DestructiveCommand,
-                        "delete location not allowed",
-                    );
-                }
-                (Some("delete"), Some(p)) if std::fs::metadata(p).is_ok_and(|m| m.is_dir()) => {
-                    out.raise(&top, PolicyClass::DestructiveCommand, "deletes a directory");
-                }
-                _ => {}
-            }
-        }
-        // Round 7: `workspace_edit` only when P4-1 allows every path of the edit or move.
-        if allowed.is_none() && matches!(kind, Some("edit" | "move")) {
+        // Round 8 (B5): any path P4-1 does not allow (`Ask` as well as `Deny`), for every kind.
+        if allowed.is_none() {
             out.raise(
                 &top,
                 PolicyClass::Unclassified,
-                "edit or move path not allowed",
+                "path not allowed by the workspace scope",
             );
         }
-        if let Some(p) = &allowed {
-            if matches!(intent, PathIntent::Write | PathIntent::Delete)
-                && is_policy_file(&p.to_string_lossy())
-            {
-                out.raise(
-                    &top,
-                    PolicyClass::ConfigWrite,
-                    "writes protected configuration",
-                );
+        let writes = matches!(intent, PathIntent::Write | PathIntent::Delete);
+        // Round 8 (B7): protected configuration written by an ACP tool (or a resolved path that
+        // is one) is `unclassified`, as a shell write is.
+        let protected = is_policy_file(&raw)
+            || allowed
+                .as_ref()
+                .is_some_and(|p| is_policy_file(&p.to_string_lossy()));
+        if writes && (is_location || allowed.is_some()) && protected {
+            out.raise(
+                &top,
+                PolicyClass::Unclassified,
+                "writes protected configuration",
+            );
+        }
+        if let (true, Some("delete"), Some(p)) = (is_location, kind, &allowed) {
+            if std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
+                out.raise(&top, PolicyClass::DestructiveCommand, "deletes a directory");
             }
         }
         paths.push((raw, decision));
@@ -1400,6 +1440,49 @@ mod round7_path_tests {
                 PolicyClass::Command,
                 "{platform:?}"
             );
+        }
+    }
+
+    /// Round 8 (N2): a relative `PATH` entry (and an empty one outside Windows) is the working
+    /// directory: `unclassified`.
+    #[test]
+    fn round8_n2_relative_or_empty_path_entries_are_unclassified() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let repo = root.join("repo");
+        let outside = root.join("outside");
+        for d in [&repo, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let scope = WorkspaceScope::new(std::slice::from_ref(&repo)).unwrap();
+        let ScopeDecision::Allow(base) = scope.check(repo.to_str().unwrap(), None, PathIntent::Cwd)
+        else {
+            panic!("repo root not allowed");
+        };
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let abs = outside.to_str().unwrap().to_owned();
+        for platform in [Platform::Unix, Platform::Windows] {
+            let run = |path: &str| {
+                let call = json!({"toolCallId": "c", "kind": "execute",
+                                  "rawInput": {"command": "ls"}});
+                let path = std::ffi::OsString::from(path);
+                classify_permission_with_path(&call, &scope, &base, platform, Some(&path)).class
+            };
+            assert_eq!(run(&abs), PolicyClass::ReadOnly, "{platform:?}");
+            for rel in ["bin", ".", "node_modules/.bin", "x/../y"] {
+                assert_eq!(
+                    run(&format!("{abs}{sep}{rel}")),
+                    PolicyClass::Unclassified,
+                    "{platform:?} {rel}"
+                );
+            }
+            let empty = if cfg!(windows) {
+                PolicyClass::ReadOnly
+            } else {
+                PolicyClass::Unclassified
+            };
+            assert_eq!(run(&format!("{abs}{sep}")), empty, "{platform:?}");
+            assert_eq!(run(&format!("{sep}{abs}")), empty, "{platform:?}");
         }
     }
 }

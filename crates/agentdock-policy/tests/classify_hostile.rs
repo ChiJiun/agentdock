@@ -14,15 +14,16 @@ mod classify_hostile {
         classify_command_on(cmd, 0, platform).0
     }
 
-    /// Round 7: the time limit for one classification. The bound that matters is the release
-    /// build (1 s). A debug build is several times slower and CI runners are shared and loaded
-    /// (round 6 saw a 1 s debug budget fail once under load), so debug gets 3 s: every input
-    /// here is linear, and a quadratic one still takes far longer than 3 s.
+    /// The time limit for one classification. Round 8 (N3): time is checked in release builds
+    /// only (2 s, with room for a loaded runner); a debug build is several times slower and
+    /// its timing under load is not stable, so it runs the same inputs (bounded, fail closed)
+    /// without a time limit. Every input here is linear; a quadratic one takes far longer
+    /// than 2 s in release.
     fn budget() -> Duration {
         if cfg!(debug_assertions) {
-            Duration::from_secs(3)
+            Duration::MAX
         } else {
-            Duration::from_secs(1)
+            Duration::from_secs(2)
         }
     }
 
@@ -42,13 +43,17 @@ mod classify_hostile {
 
     #[test]
     fn under_cap_merge_is_found() {
-        let cmd = format!(
+        // Round 8: `;` is outside the allowlist, so the joined form is `unclassified`; a long
+        // single command under the cap is still read.
+        let joined = format!(
             "echo {}; gh pr merge 6 --squash --auto",
             "git ".repeat(3_000)
         );
-        assert!(cmd.len() <= MAX_INPUT_BYTES);
+        let wrapped = format!("{}gh pr merge 6 --squash --auto", "sudo ".repeat(3_000));
+        assert!(joined.len() <= MAX_INPUT_BYTES && wrapped.len() <= MAX_INPUT_BYTES);
         for p in PLATFORMS {
-            assert_eq!(on(p, &cmd), PolicyClass::PrMerge, "{p:?}");
+            assert_eq!(on(p, &joined), PolicyClass::Unclassified, "{p:?}");
+            assert_eq!(on(p, &wrapped), PolicyClass::PrMerge, "{p:?}");
         }
     }
 
@@ -82,8 +87,9 @@ mod classify_hostile {
 
     #[test]
     fn exactly_at_cap_is_classified_and_one_byte_over_is_not() {
-        let head = "echo ";
-        let tail = "; git push -f";
+        // Round 8: one command (no `;`); the refspec fills the input.
+        let head = "git push -f origin ";
+        let tail = "";
         let fill = MAX_INPUT_BYTES - head.len() - tail.len();
         let at_cap = format!("{head}{}{tail}", "a".repeat(fill));
         assert_eq!(at_cap.len(), MAX_INPUT_BYTES);
@@ -184,8 +190,8 @@ mod classify_hostile {
     #[test]
     fn too_many_words_fail_closed() {
         // Round 4: over 4096 words (under the byte cap) is `unclassified`, within budget.
-        let over = "echo ".to_owned() + &"x ".repeat(5_000);
-        let under = "echo ".to_owned() + &"x ".repeat(4_000);
+        let over = "echo".to_owned() + &" x".repeat(5_000);
+        let under = "echo".to_owned() + &" x".repeat(4_000);
         assert!(over.len() <= MAX_INPUT_BYTES);
         for p in PLATFORMS {
             let t = Instant::now();
@@ -211,7 +217,8 @@ mod classify_hostile {
     // check). `expect` collects every mismatch before failing.
 
     use PolicyClass::{
-        Command, ConfigWrite, DestructiveCommand, ForcePush, ReadOnly, Unclassified,
+        BranchDelete, Command, ConfigWrite, DestructiveCommand, ExternalWrite, ForcePush, GitPush,
+        PrMerge, PrWrite, ReadOnly, Unclassified,
     };
 
     /// Each `(command, Unix, Windows)` row must classify exactly so.
@@ -467,7 +474,7 @@ mod classify_hostile {
         // At the top level: POSIX reads a comma as text, PowerShell does not (Windows).
         expect(&[
             ("ls a,b", ReadOnly, Unclassified),
-            ("git log --format=a,b", ReadOnly, Unclassified),
+            ("git log --format=a,b", Unclassified, Unclassified),
             // Round 7: `git commit` is not in the exact table.
             ("git commit -m 'say \"hi\"'", Unclassified, Unclassified),
             ("git commit -m ''", Unclassified, Unclassified),
@@ -544,7 +551,6 @@ mod classify_hostile {
             "touch evil/HEAD",
             "cp a.txt evil/config",
             "touch evil/commondir",
-            "touch GIT~1/config",
             "touch .GIT/CONFIG",
             "touch .git./config",
             "ln -s .git/config link",
@@ -562,6 +568,9 @@ mod classify_hostile {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // Round 8: `~` is outside the allowlist (the `GIT~1` short name is still protected for
+        // ACP paths).
+        both(&["touch GIT~1/config"], Unclassified);
         // Archives and server-named downloads write names that are not visible.
         both(
             &[
@@ -599,11 +608,11 @@ mod classify_hostile {
     fn round5_item10_windows_cmd_characters_are_unclassified() {
         expect(&[
             ("git status & calc", Unclassified, Unclassified),
-            ("git status | grep x", ReadOnly, Unclassified),
-            ("git status && git log", ReadOnly, Unclassified),
+            ("git status | grep x", Unclassified, Unclassified),
+            ("git status && git log", Unclassified, Unclassified),
             // Round 7: a shell command that writes a file is `unclassified`.
             ("git log > out.txt", Unclassified, Unclassified),
-            ("cat < a.txt", ReadOnly, Unclassified),
+            ("cat < a.txt", Unclassified, Unclassified),
             ("git log --format=%H", ReadOnly, Unclassified),
             ("git status ^& calc", Unclassified, Unclassified),
             ("git commit -m \"a\" \"", Unclassified, Unclassified),
@@ -624,8 +633,8 @@ mod classify_hostile {
                 "git commit --amend --no-edit",
                 "git commit --am -m x",
                 "git reset",
-                "git reset --soft HEAD~1",
-                "git reset --mixed HEAD~1",
+                "git reset --soft main",
+                "git reset --mixed main",
                 "git reset HEAD a.txt",
                 "git reset --hard",
                 "git filter-branch --tree-filter true HEAD",
@@ -656,7 +665,7 @@ mod classify_hostile {
     #[test]
     fn round5_item12_long_option_lookup_is_fast() {
         // The reviewer's input: 2300 abbreviated long options (16 KiB, under 4096 words).
-        let cmd = format!("git log {}", "--onel ".repeat(2_300));
+        let cmd = format!("git log {}", "--onel ".repeat(2_300).trim_end());
         assert!(cmd.len() <= MAX_INPUT_BYTES);
         for p in PLATFORMS {
             let t = Instant::now();
@@ -735,10 +744,10 @@ mod classify_hostile {
             ],
             Unclassified,
         );
-        // Reading with a wildcard is still `read_only`.
+        // Round 8: reading with a wildcard is `unclassified` too (`*` is outside the allowlist).
         both(
             &["ls src/*.rs", "cat src/*.rs", "git log -- '*.rs'"],
-            ReadOnly,
+            Unclassified,
         );
     }
 
@@ -746,15 +755,10 @@ mod classify_hostile {
     fn round6_b2_sed_only_exact_shapes() {
         // An unquoted comma is a PowerShell array (round 5): quoted, the range reads on both.
         expect(&[("sed -n 1,20p x", ReadOnly, Unclassified)]);
+        // Round 8: quotes and `$` are outside the allowlist.
+        both(&["sed -n '1,20p' x", "sed -n '3,$p' x"], Unclassified);
         both(
-            &[
-                "sed -n 5p x",
-                "sed -n '1,20p' x",
-                "sed -n '3,$p' x",
-                "sed 10q x",
-                "sed -n 1p",
-                "sed -n 1p a b",
-            ],
+            &["sed -n 5p x", "sed 10q x", "sed -n 1p", "sed -n 1p a b"],
             ReadOnly,
         );
         both(
@@ -901,7 +905,7 @@ mod classify_hostile {
             &[
                 "git checkout main",
                 "git checkout -b feat origin/main",
-                "git checkout --detach HEAD~1",
+                "git checkout --detach main",
                 "git checkout -t origin/x",
             ],
             DestructiveCommand,
@@ -920,7 +924,6 @@ mod classify_hostile {
             "cd .github",
             "cd .github/workflows",
             "cd evil/HEAD",
-            "cd .git; ls",
             "Set-Location .git",
         ] {
             for p in PLATFORMS {
@@ -935,7 +938,9 @@ mod classify_hostile {
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
-        both(&["cd src", "cd src; ls"], ReadOnly);
+        both(&["cd src"], ReadOnly);
+        // Round 8: `;` is outside the allowlist.
+        both(&["cd src; ls", "cd .git; ls"], Unclassified);
     }
 
     // ---- round 7: shell commands never edit; tiny exact tables -----------------------------
@@ -959,7 +964,9 @@ mod classify_hostile {
             Unclassified,
         );
         // `=` inside a word or quoted is text.
-        both(&["echo a=b", "echo '=x'", "rg -e=x foo"], ReadOnly);
+        both(&["echo a=b", "rg -e=x foo"], ReadOnly);
+        // Round 8: quotes are outside the allowlist.
+        both(&["echo '=x'"], Unclassified);
     }
 
     #[test]
@@ -1246,5 +1253,252 @@ mod classify_hostile {
         // History rewrites, ref deletions and pushes keep their class.
         both(&["git reset --hard", "git rebase main"], DestructiveCommand);
         both(&["git push --force"], ForcePush);
+    }
+
+    // ---- round 8: character allowlist ------------------------------------------------------
+
+    #[test]
+    fn round8_b1_heredoc_expansions_are_unclassified() {
+        // The reviewer's forms (reconstructed from the review summary): bash expands `${x@P}`
+        // (prompt expansion, which runs `$(...)` in the value) and `$[...]` inside an unquoted
+        // heredoc body.
+        both(
+            &[
+                "cat <<EOF\n${x@P}\nEOF",
+                "cat <<EOF\n$[1+1]\nEOF",
+                "cat <<EOF\n$[$(touch pwned)]\nEOF",
+                "cat <<'EOF'\n${x@P}\nEOF",
+                "git status <<EOF\nx\nEOF",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round8_b2_descriptor_redirections_are_unclassified() {
+        both(
+            &[
+                "echo x >&2x",
+                "git log >&2x",
+                "ls >&2",
+                "ls 2>&1",
+                "cat a.txt >&-",
+                "cat a.txt <&0",
+            ],
+            Unclassified,
+        );
+    }
+
+    /// The characters a command string may use (round 8): ASCII letters and digits,
+    /// `. _ / - = : @ + , %` and single spaces between words.
+    const SAFE_PUNCTUATION: &str = "._/-=:@+,%";
+
+    #[test]
+    fn round8_characters_outside_the_allowlist_are_unclassified() {
+        let mut rows = Vec::new();
+        for c in [
+            '$', '`', '<', '>', '|', ';', '&', '\'', '"', '\\', '(', ')', '{', '}', '[', ']', '*',
+            '?', '~', '!', '#', '\n', '\t', '\r', '^', '\u{0}', '\u{a0}', '\u{e9}', '\u{6e2c}',
+            '\u{2013}', '\u{201c}',
+        ] {
+            assert!(!SAFE_PUNCTUATION.contains(c));
+            rows.push(format!("ls a{c}b"));
+            rows.push(format!("git status {c}"));
+            rows.push(format!("{c}ls"));
+        }
+        for spacing in ["ls  src", " ls", "ls ", "", " "] {
+            rows.push(spacing.to_owned());
+        }
+        let refs: Vec<&str> = rows.iter().map(String::as_str).collect();
+        both(&refs, Unclassified);
+    }
+
+    #[test]
+    fn round8_allowlisted_characters_keep_the_exact_tables() {
+        expect(&[
+            ("ls src/a.rs", ReadOnly, ReadOnly),
+            ("cat a_b-c.txt", ReadOnly, ReadOnly),
+            ("echo user@host", ReadOnly, ReadOnly),
+            ("git log --since=2.weeks", ReadOnly, ReadOnly),
+            ("cargo +stable test", Command, Command),
+            ("cargo test -p agentdock-policy", Command, Command),
+            // `%` is a cmd special character and `,` a PowerShell array on Windows.
+            ("git log --format=%H", ReadOnly, Unclassified),
+            ("ls a,b", ReadOnly, Unclassified),
+            // `@` starts a PowerShell splat.
+            ("echo @x", ReadOnly, Unclassified),
+            ("git push --force", ForcePush, ForcePush),
+            ("git push origin main", GitPush, GitPush),
+        ]);
+    }
+
+    #[test]
+    fn round8_destructive_detection_is_not_weakened() {
+        // Without characters outside the allowlist the class is as before ...
+        expect(&[
+            ("rm -rf build", DestructiveCommand, Unclassified),
+            ("git reset --hard", DestructiveCommand, DestructiveCommand),
+            ("git push -f", ForcePush, ForcePush),
+            ("git branch -D x", BranchDelete, BranchDelete),
+            ("gh pr merge 6 --squash", PrMerge, PrMerge),
+            (
+                "Remove-Item -Recurse build",
+                DestructiveCommand,
+                DestructiveCommand,
+            ),
+        ]);
+        // ... and with them it is `unclassified`, the strictest class (never lower).
+        both(
+            &[
+                "echo ok; rm -rf /",
+                "find . -exec rm -rf {} ;",
+                "ls | xargs rm -rf",
+                "true && git push --force",
+                "cat <<EOF\ngit push --force\nEOF",
+                "bash -c 'git push -f'",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round8_compound_commands_are_unclassified() {
+        both(
+            &[
+                "cd src && cargo test",
+                "cargo test | tail",
+                "cargo test > out.txt",
+                "cargo test; ls",
+                "(cd src && ls)",
+                "git status && git log",
+            ],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round8_n1_xargs_is_unclassified() {
+        both(
+            &["xargs ls", "xargs -n1 ls", "xargs rm", "xargs"],
+            Unclassified,
+        );
+    }
+
+    #[test]
+    fn round8_n4_git_signature_formats_are_unclassified() {
+        both(
+            &[
+                "git log --format=%G",
+                "git log --format=%GS",
+                "git log --pretty=format:%GK",
+                "git show --format=%GG HEAD",
+                "git log --pretty=tformat:%Gs",
+            ],
+            Unclassified,
+        );
+        expect(&[("git log --format=%H", ReadOnly, Unclassified)]);
+    }
+
+    #[test]
+    fn round8_n8_symlink_following_reads_are_unclassified() {
+        both(
+            &[
+                "grep -R foo src",
+                "grep -rR foo src",
+                "grep -nR foo src",
+                "grep --dereference-recursive foo src",
+                "rg --follow foo",
+                "rg -L foo",
+                "rg -iL foo",
+                "find -L src",
+                "find src -follow",
+            ],
+            Unclassified,
+        );
+        both(
+            &["rg foo", "grep -n foo a.txt", "find src -name x"],
+            ReadOnly,
+        );
+    }
+
+    #[test]
+    fn round8_n10_git_push_remote_is_a_name() {
+        both(
+            &[
+                "git push https://e.invalid/r.git main",
+                "git push ../other main",
+                "git push /tmp/r main",
+                "git push git@host:r.git main",
+                "git push file:/x main",
+                "git push -- origin main",
+                "git push C:/r main",
+            ],
+            Unclassified,
+        );
+        both(
+            &[
+                "git push origin main",
+                "git push up-stream feat",
+                "git push",
+            ],
+            GitPush,
+        );
+    }
+
+    #[test]
+    fn round8_b4_git_diff_with_two_paths_is_unclassified() {
+        both(&["git diff a b", "git diff a.txt ../b.txt"], Unclassified);
+        both(
+            &[
+                "git diff -- a b",
+                "git diff HEAD",
+                "git diff",
+                "git diff --stat",
+            ],
+            ReadOnly,
+        );
+    }
+
+    #[test]
+    fn round8_b6_gh_with_local_files_is_unclassified() {
+        both(
+            &[
+                "gh pr create --title x --body-file b.md",
+                "gh pr create --body-file=b.md --title x",
+                "gh pr create -F b.md -t x",
+                "gh pr create -dF b.md -t x",
+                "gh pr create -t x -b y -T tpl.md",
+                "gh issue create -t x -F b.md",
+                "gh issue comment 6 --body-file b.md",
+                "gh pr review 6 --approve -F b.md",
+                "gh api repos/o/r/issues --input body.json",
+                "gh api repos/o/r/issues -F body=@b.md",
+                "gh api repos/o/r/issues -f body=@b.md",
+                "gh release create v1 a.zip",
+                "gh release create v1 --notes-file n.md",
+                "gh release upload v1 a.zip",
+                "gh gist create a.txt",
+                "gh gist edit 1",
+                "gh gist list",
+                "gh gist view 1",
+                "gh codespace list",
+                "gh cs ssh",
+                "gh attestation verify a.tgz",
+                "gh ssh-key add k.pub",
+                "gh gpg-key add k.asc",
+                "gh workflow run ci -F x=@f",
+            ],
+            Unclassified,
+        );
+        expect(&[
+            ("gh pr merge 6 --squash", PrMerge, PrMerge),
+            ("gh pr create --title x --body y", PrWrite, PrWrite),
+            ("gh pr comment 6 --body x", PrWrite, PrWrite),
+            (
+                "gh api -X POST repos/o/r/issues -f title=x",
+                ExternalWrite,
+                ExternalWrite,
+            ),
+        ]);
     }
 }
