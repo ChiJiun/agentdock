@@ -538,8 +538,12 @@ fn delete_acts_on_the_link_not_its_target() {
     if !link_created(symlink_dir(&f.outside, &out, what), what) {
         return;
     }
-    // Removing the link itself stays inside; deleting through it does not.
-    assert_eq!(allowed(check(&f, &out, PathIntent::Delete)).as_path(), out);
+    // Review round 4, B1: the link's target is outside, and `del /s /q <repo>\out` follows the
+    // link, so even the link itself is denied. Deleting through it is denied too.
+    assert_eq!(
+        check(&f, &out, PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots)
+    );
     assert_eq!(
         check(&f, &out.join("secret.txt"), PathIntent::Delete),
         ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots)
@@ -555,6 +559,8 @@ fn delete_junction_acts_on_the_junction() {
     junction::create(f.repo.join("src"), &j).unwrap();
     // `resolve_delete` relies on std reporting a junction as a (name-surrogate) symlink.
     assert!(fs::symlink_metadata(&j).unwrap().file_type().is_symlink());
+    // The target `repo\src` is inside the root and not a root, so the junction itself may go;
+    // the returned path is the junction, not its target.
     assert_eq!(allowed(check(&f, &j, PathIntent::Delete)).as_path(), j);
     assert_eq!(
         allowed(check(&f, &j, PathIntent::Write)).as_path(),
@@ -661,8 +667,11 @@ fn delete_with_trailing_separator_follows_the_link() {
     {
         return;
     }
-    // Without a trailing separator only the link itself is removed.
-    assert_eq!(allowed(check(&f, &out, PathIntent::Delete)).as_path(), out);
+    // Review round 4, B1: without a trailing separator the target is still checked.
+    assert_eq!(
+        check(&f, &out, PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots)
+    );
     for suffix in ["/", "/."] {
         let input = format!("{}{suffix}", text(&out));
         assert_eq!(
@@ -740,11 +749,143 @@ fn delete_junction_with_trailing_separator_follows_it() {
         scope.check(&format!(r"{}\", text(&j)), None, PathIntent::Delete),
         ScopeDecision::Deny(DenyReason::DeleteRoot)
     );
-    // Without the separator only the junction itself goes.
+    // Review round 4, B1: without the separator the target (a root) is still checked.
     assert_eq!(
-        allowed(scope.check(text(&j), None, PathIntent::Delete)).as_path(),
-        j
+        scope.check(text(&j), None, PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::DeleteRoot)
     );
+}
+
+/// Review round 4, B1: `del /s /q <link>` follows a symlink or junction and deletes the files in
+/// its target, so a Delete of a link is allowed only when the target is inside the roots and is
+/// neither a root nor an ancestor of one. The returned path is still the link itself.
+fn assert_delete_link_targets(f: &Fixture, link: &dyn Fn(&Path, &Path, &str) -> bool) {
+    let what = "assert_delete_link_targets";
+    let out = f.repo.join("out");
+    let me = f.repo.join("self");
+    let up = f.repo.join("up");
+    let inner = f.repo.join("inner");
+    let gone = f.base.join("gone");
+    let dangling = f.repo.join("dangling");
+    fs::create_dir_all(&gone).unwrap();
+    if !link(&f.outside, &out, what)
+        || !link(&f.repo, &me, what)
+        || !link(&f.base, &up, what)
+        || !link(&f.repo.join("src"), &inner, what)
+        || !link(&gone, &dangling, what)
+    {
+        return;
+    }
+    fs::remove_dir(&gone).unwrap();
+    let deny = |input: &str, base: Option<&ScopedPath>, reason: DenyReason| {
+        assert_eq!(
+            f.scope.check(input, base, PathIntent::Delete),
+            ScopeDecision::Deny(reason),
+            "{input:?}"
+        );
+    };
+    deny(text(&out), None, DenyReason::ResolvesOutsideRoots);
+    deny(text(&me), None, DenyReason::DeleteRoot);
+    deny(text(&up), None, DenyReason::DeleteRoot);
+    // Relative to the session cwd.
+    let cwd = allowed(check(f, &f.repo, PathIntent::Cwd));
+    deny("self", Some(&cwd), DenyReason::DeleteRoot);
+    deny("out", Some(&cwd), DenyReason::ResolvesOutsideRoots);
+    // A dangling link: where `del` would act is unknown, so fail closed.
+    deny(text(&dangling), None, DenyReason::ResolvesOutsideRoots);
+    // `out/../out`: Windows collapses it to `out`; Unix walks `..` physically (to `<tmp>/out`,
+    // which does not exist). Either way not an Allow.
+    let input = format!(
+        "{}{}..{}out",
+        text(&out),
+        std::path::MAIN_SEPARATOR,
+        std::path::MAIN_SEPARATOR
+    );
+    let d = f.scope.check(&input, None, PathIntent::Delete);
+    assert!(matches!(d, ScopeDecision::Deny(_)), "{input:?}: {d:?}");
+    // A link to a non-root directory inside the roots: the link itself is returned.
+    assert_eq!(
+        allowed(check(f, &inner, PathIntent::Delete)).as_path(),
+        inner
+    );
+
+    // Nested roots [outer, outer/j, outer/sub]: `j` is a root (through its target `real`) and
+    // `lnk` points at the root `sub`.
+    let outer = f.base.join("outer");
+    let real = f.base.join("real");
+    let sub = outer.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&real).unwrap();
+    let j = outer.join("j");
+    let lnk = outer.join("lnk");
+    if !link(&real, &j, what) || !link(&sub, &lnk, what) {
+        return;
+    }
+    let scope = WorkspaceScope::new(&[outer.clone(), j.clone(), sub.clone()]).unwrap();
+    for target in [&j, &lnk] {
+        assert_eq!(
+            scope.check(text(target), None, PathIntent::Delete),
+            ScopeDecision::Deny(DenyReason::DeleteRoot),
+            "{target:?}"
+        );
+    }
+}
+
+#[test]
+fn delete_link_target_must_be_in_scope() {
+    let f = fixture();
+    assert_delete_link_targets(&f, &|target, link, what| {
+        link_created(symlink_dir(target, link, what), what)
+    });
+    // A file symlink to a file outside the roots.
+    let what = "delete_link_target_must_be_in_scope (file)";
+    let s = f.repo.join("s.txt");
+    if !link_created(symlink_file(&f.outside.join("secret.txt"), &s), what) {
+        return;
+    }
+    assert_eq!(
+        check(&f, &s, PathIntent::Delete),
+        ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots)
+    );
+}
+
+/// Review round 4, B1, with real junctions (no privilege needed) and other spellings.
+#[cfg(windows)]
+#[test]
+fn delete_junction_target_must_be_in_scope() {
+    let f = fixture();
+    assert_delete_link_targets(&f, &|target, link, _| {
+        junction::create(target, link).unwrap();
+        assert!(fs::symlink_metadata(link).unwrap().file_type().is_symlink());
+        true
+    });
+    let deny = |input: &Path, scope: &WorkspaceScope, reason: DenyReason| {
+        assert_eq!(
+            scope.check(text(input), None, PathIntent::Delete),
+            ScopeDecision::Deny(reason),
+            "{input:?}"
+        );
+    };
+    deny(&f.repo.join("SELF"), &f.scope, DenyReason::DeleteRoot);
+    deny(
+        &f.repo.join("OUT"),
+        &f.scope,
+        DenyReason::ResolvesOutsideRoots,
+    );
+    deny(&f.repo.join("Up"), &f.scope, DenyReason::DeleteRoot);
+    let input = f.repo.join("out").join("..").join("out");
+    deny(&input, &f.scope, DenyReason::ResolvesOutsideRoots);
+    let outer = f.base.join("outer");
+    let scope = WorkspaceScope::new(&[outer.clone(), outer.join("j"), outer.join("sub")]).unwrap();
+    for name in ["j", "J", "lnk", "LNK"] {
+        deny(&outer.join(name), &scope, DenyReason::DeleteRoot);
+    }
+    // The returned path keeps the link's name as typed (the link itself is not canonicalized).
+    let p = allowed(
+        f.scope
+            .check(text(&f.repo.join("INNER")), None, PathIntent::Delete),
+    );
+    assert_eq!(p.as_path(), f.repo.join("INNER"));
 }
 
 /// Review round 3, suggestion 1: deleting an ancestor of a root deletes the root too.

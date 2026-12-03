@@ -9,17 +9,37 @@
 //! 2. Relative inputs are joined to `base` (the session cwd, itself a [`ScopedPath`]).
 //! 3. The deepest existing ancestor is resolved with `dunce::canonicalize` (symlinks and
 //!    junctions; no `\\?\` prefix where avoidable); missing components are appended again.
-//!    With [`PathIntent::Delete`], a last component that is a symlink or junction is not
-//!    followed (only its parent is resolved), so a link is judged, and deleted, as the link
-//!    itself, never as its target; any other last component is resolved fully, so `REPO` or
-//!    `SUBROO~1` naming a root is still [`DenyReason::DeleteRoot`]. When the raw input ends with
-//!    a separator, `.` or `..` (`link\`, `link/.`), delete tools act on the link's target, so the
-//!    link is followed then.
-//! 5. [`PathIntent::Delete`] on a root or on an ancestor of a root (which would delete the root
-//!    with it, e.g. the directory above a nested root) is [`DenyReason::DeleteRoot`].
+//!    With [`PathIntent::Delete`], see "Delete" below for a last component that is a link.
 //! 4. Containment is decided component by component against the canonical roots, by **exact**
 //!    UTF-16 (Windows) or byte (Unix) equality; only the drive letter ignores case. Never by
 //!    string `starts_with`.
+//! 5. [`PathIntent::Delete`] on a root or on an ancestor of a root (which would delete the root
+//!    with it, e.g. the directory above a nested root) is [`DenyReason::DeleteRoot`].
+//!
+//! # Delete
+//!
+//! Delete tools disagree on links. `rd /s /q <link>`, `Remove-Item <link>`, `rm -rf <link>` and
+//! `std::fs::remove_dir` remove the link only; `del /s /q <link>` on Windows follows a symlink or
+//! junction and deletes the files in its target; any tool given `<link>\`, `<link>/.` or
+//! `<link>/..` acts on the target. The caller's tool is not known here, so a Delete is allowed
+//! only when it is safe for all of them:
+//!
+//! * When the last component is a symlink or junction and the raw input does not end with a
+//!   separator, `.` or `..`, the returned [`ScopedPath`] is the link itself (its parent is
+//!   resolved, its name is kept as typed), so a caller that removes links without following them
+//!   never removes the target. The link must be inside the roots, and its **target** is resolved
+//!   fully and must be inside the roots and must not be a root or an ancestor of one: a target
+//!   that is (an ancestor of) a root gives [`DenyReason::DeleteRoot`] (so `del /s /q
+//!   <root>\self` cannot empty the root), any other target outside the roots gives
+//!   [`DenyReason::ResolvesOutsideRoots`] (so `del /s /q <root>\out` cannot delete outside
+//!   files). A dangling link, a link loop or an unreadable target fails closed with
+//!   [`DenyReason::ResolvesOutsideRoots`] (or [`DenyReason::OutsideRoots`] when the input did not
+//!   look inside a root), not with an ask: `del` would act on whatever the target becomes later,
+//!   which cannot be checked now, so a user approval would approve an unknown path.
+//! * When the input ends with a separator, `.` or `..`, the link is followed and the target is
+//!   the path to delete, as for any other intent.
+//! * Anything else is resolved fully, so `REPO` or `SUBROO~1` naming a root is still
+//!   [`DenyReason::DeleteRoot`].
 //!
 //! # Case on Windows (ADR-0002 WT-9)
 //!
@@ -38,7 +58,8 @@
 //! * Use [`ScopedPath::as_path`], never the raw input. The decision is about the resolved path.
 //! * [`ScopeDecision::Ask`] needs a user approval (P4-3). Never treat it as `Allow`.
 //! * For [`PathIntent::Delete`] the returned path may be a symlink or junction: remove it with an
-//!   operation that does not follow links (`remove_file` / `remove_dir` on the link itself).
+//!   operation that does not follow links (`remove_file` / `remove_dir` on the link itself). Its
+//!   target was checked too (see "Delete"), but only at check time.
 //! * A relative input cannot use `..` to climb above `base`, even if the result would still be
 //!   inside a root (`../Cargo.toml` from `<root>/src` is [`DenyReason::ParentEscapesRoot`]). Pass
 //!   an absolute path instead (relevant for the check runner, P6).
@@ -95,7 +116,9 @@ pub enum PathIntent {
 
 /// A path that passed the scope check: absolute, canonical for its existing part (no `\\?\`
 /// prefix unless the path is too long for the plain form, real casing) and inside one of the
-/// roots. Only constructible by this module.
+/// roots. Only constructible by this module. Exceptions: missing components, and the last
+/// component of a [`PathIntent::Delete`] of a symlink or junction (the link itself is not
+/// canonicalized), are kept as typed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedPath {
     path: PathBuf,
@@ -250,14 +273,16 @@ impl WorkspaceScope {
         };
 
         // 3. Resolve the deepest existing ancestor; re-append the missing components. A delete
-        //    of a link acts on the link itself, not its target.
+        //    of a link returns the link itself, and its target is resolved separately (step 5).
         //    A trailing separator, `.` or `..` makes delete tools act through the link, so then
         //    the link is followed like for any other intent.
-        let (resolved, missing) = if intent == PathIntent::Delete && !lex.ends_with_non_name {
-            resolve_delete(&os_path, &outside)?
-        } else {
-            resolve(&os_path, &outside)?
-        };
+        let (resolved, missing, link_target) =
+            if intent == PathIntent::Delete && !lex.ends_with_non_name {
+                resolve_delete(&os_path, &outside)?
+            } else {
+                let (resolved, missing) = resolve(&os_path, &outside)?;
+                (resolved, missing, None)
+            };
 
         // 4. Exact component-wise containment; the most specific root wins.
         let keys = path_keys(&resolved, Match::Exact);
@@ -272,9 +297,20 @@ impl WorkspaceScope {
 
         // 5. Never delete a root, nor an ancestor of one (that deletes the root with it), e.g. the
         //    directory above a nested root. Exact component comparison; checked before any ask
-        //    (8.3 or missing chain).
-        if intent == PathIntent::Delete && self.root_keys.iter().any(|root| within(root, &keys)) {
-            return Err(DenyReason::DeleteRoot);
+        //    (8.3 or missing chain). For a link, its target must pass too, because some delete
+        //    tools (`del /s /q <link>`) follow the link and delete the files in its target: the
+        //    target must not be a root or an ancestor of one, and must be inside the roots.
+        if intent == PathIntent::Delete {
+            let target_keys = link_target.as_deref().map(|t| path_keys(t, Match::Exact));
+            let hits_root = |k: &Keys| self.root_keys.iter().any(|root| within(root, k));
+            if hits_root(&keys) || target_keys.as_ref().is_some_and(hits_root) {
+                return Err(DenyReason::DeleteRoot);
+            }
+            if let Some(target_keys) = &target_keys {
+                if !self.root_keys.iter().any(|root| within(target_keys, root)) {
+                    return Err(DenyReason::ResolvesOutsideRoots);
+                }
+            }
         }
         if lex.short_name {
             return Ok(ScopeDecision::Ask(AskReason::ShortName83));
@@ -340,27 +376,36 @@ fn resolve(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize), DenyRe
     Ok((resolved, count))
 }
 
+/// Resolved delete target: the path to delete, the number of missing components, and for a link
+/// the fully resolved link target.
+type DeleteTarget = (PathBuf, usize, Option<PathBuf>);
+
 /// Delete target. A symlink or junction (`FileType::is_symlink`, which on Windows covers every
-/// name-surrogate reparse point) is judged as the link itself: only its parent is resolved and
-/// the name is appended as typed, so deleting the link never means deleting its target. Anything
-/// else is resolved fully like [`resolve`], so a differently cased or 8.3 spelling of a root
-/// still resolves to that root and hits [`DenyReason::DeleteRoot`].
-fn resolve_delete(path: &Path, outside: &DenyReason) -> Result<(PathBuf, usize), DenyReason> {
+/// name-surrogate reparse point) is returned as the link itself: only its parent is resolved and
+/// the name is appended as typed (not in real casing), so the path to delete is never the
+/// target. The target is resolved fully as well and returned for the caller to check; a dangling
+/// target, a link loop or an unreadable target fails closed (`outside`). Anything else is
+/// resolved fully like [`resolve`], so a differently cased or 8.3 spelling of a root still
+/// resolves to that root and hits [`DenyReason::DeleteRoot`].
+fn resolve_delete(path: &Path, outside: &DenyReason) -> Result<DeleteTarget, DenyReason> {
+    let full = |path: &Path| resolve(path, outside).map(|(p, missing)| (p, missing, None));
     let (parent, name) = match (path.parent(), path.components().next_back()) {
         (Some(parent), Some(Component::Normal(name))) => (parent, name),
         // Unix `x/..` as the target: deleting it would delete `x`'s parent.
         (_, Some(Component::ParentDir)) => return Err(DenyReason::ParentEscapesRoot),
         // A drive or filesystem root: resolve it as is (never inside a root unless it is one).
-        _ => return resolve(path, outside),
+        _ => return full(path),
     };
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
+            // The link exists, so this follows it to the target (or fails).
+            let (target, _) = resolve(path, outside)?;
             let (mut resolved, missing) = resolve(parent, outside)?;
             resolved.push(name);
-            Ok((resolved, missing))
+            Ok((resolved, missing, Some(target)))
         }
-        Ok(_) => resolve(path, outside),
-        Err(err) if err.kind() == ErrorKind::NotFound => resolve(path, outside),
+        Ok(_) => full(path),
+        Err(err) if err.kind() == ErrorKind::NotFound => full(path),
         Err(_) => Err(outside.clone()),
     }
 }
