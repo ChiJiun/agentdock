@@ -188,4 +188,76 @@ mod tests {
         drop((store, state));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// UX rule 2 through the command: a non-`needs_reply` item of an archived session is not
+    /// listed (the command filters archived entities), while the same facts unfiltered contain
+    /// it. Events: contract fixture 08 up to seq 29 (the review child `..003` closed with an
+    /// unviewed result), then the user archives that child.
+    #[test]
+    fn archived_session_items_are_hidden_except_needs_reply() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../docs/contracts/fixtures/08-review-loop-pause-children.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut lines: Vec<serde_json::Value> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let archived_child = "ses_01JDQ008000000000000000003";
+        let other_child = "ses_01JDQ008000000000000000002";
+        // Seq 31 is `session.archived{by: auto}` of ..003; here the user archives it instead,
+        // before opening its result.
+        let mut archive = lines[30].clone();
+        assert_eq!(archive["type"], "session.archived");
+        archive["actor"] = serde_json::json!({"kind": "user", "id": "local-user"});
+        archive["payload"] = serde_json::json!({"by": "user"});
+        lines.truncate(29);
+        lines.push(archive);
+
+        let dir = temp_dir("archived");
+        let state = ready_state(&dir);
+        let store = Arc::clone(&state.ready().unwrap().store);
+        for mut v in lines {
+            // The store assigns seq / recorded_at (Tx::append).
+            v["seq"] = 0.into();
+            let envelope: EventEnvelope = serde_json::from_value(v).unwrap();
+            store
+                .transact(|tx| tx.append(NewEvent { envelope }))
+                .unwrap();
+        }
+
+        let unfiltered = derive_attention(&store.attention_input().unwrap(), false);
+        assert!(
+            unfiltered
+                .iter()
+                .any(|i| i.session_id.as_ref().map(|s| s.as_str()) == Some(archived_child)),
+            "the archived child has an item before filtering: {unfiltered:?}"
+        );
+        let view = block_on(attention_list_in(&state)).unwrap();
+        assert!(
+            !view
+                .items
+                .iter()
+                .any(|i| i.session_id.as_ref().map(|s| s.as_str()) == Some(archived_child)),
+            "archived session's review item is hidden: {:?}",
+            view.items
+        );
+        let reasons: Vec<_> = view.items.iter().map(|i| i.reason).collect();
+        assert!(
+            view.items.iter().any(|i| {
+                i.reason == AttentionReason::ChildResultUnviewed
+                    && i.session_id.as_ref().map(|s| s.as_str()) == Some(other_child)
+            }),
+            "the unarchived child stays listed: {reasons:?}"
+        );
+        assert!(
+            view.items
+                .iter()
+                .any(|i| i.kind == AttentionKind::NeedsReply),
+            "needs_reply is never hidden: {reasons:?}"
+        );
+        assert_eq!(view.counts, counts(&view.items));
+        drop((store, state));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

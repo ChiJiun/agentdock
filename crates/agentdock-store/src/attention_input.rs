@@ -124,7 +124,9 @@ fn read(tx: &Transaction<'_>) -> rusqlite::Result<AttentionInput> {
         },
     )?;
     // The sort key of an `outcome_unknown` operation is the event that made it so; the other
-    // states are not listed, so their recording seq is enough.
+    // states are not listed, so their recording seq is enough. The subquery does not filter on
+    // `authority_id`: the store holds a single authority (`Tx::append` rejects any other,
+    // src/append.rs), so `seq` values are comparable; a multi-authority store must bound it.
     let operations = collect(
         tx,
         "SELECT o.operation_id, o.task_id, o.state, COALESCE((SELECT MAX(e.seq) FROM events e \

@@ -8,7 +8,8 @@ mod common;
 use std::collections::HashSet;
 use std::path::Path;
 
-use agentdock_core::attention::{derive_attention, AttentionItem};
+use agentdock_core::attention::{derive_attention, AttentionItem, AttentionReason, LastStop};
+use agentdock_core::payload::common::AcpStopReason;
 use agentdock_core::{EventEnvelope, TaskId};
 use agentdock_store::{NoopProjector, Store, MIGRATIONS};
 use rusqlite::Connection;
@@ -265,4 +266,102 @@ fn adapter_bookkeeping_does_not_resurrect_viewed_turn() {
     drop(store);
     let store = Store::open(common::opts(&dir)).unwrap();
     assert!(!unviewed(&store), "still viewed after a restart");
+}
+
+/// `last_stop` is cleared when the session goes `active` (validate_fixtures.py line 722), checked
+/// on the projector alone (not through the backfill comparison): a finished `end_turn`, then a new
+/// turn that is cut off by the agent process exiting, a resume and a reattach back to `idle`. The
+/// reattached session has no finished turn, so the task is background, not "agent turn ended".
+#[test]
+fn active_turn_clears_last_stop_across_reattach() {
+    let fx = common::load_fixtures()
+        .into_iter()
+        .find(|f| f.name.starts_with("04-"))
+        .unwrap();
+    let session = "ses_01JDQ004000000000000000001";
+    let turn = "trn_01JDQ004000000000000000901";
+    // A finished first turn inserted after seq 6 (task running, primary idle): prompt, active,
+    // turn_ended{end_turn}, using fixture events 7, 8 and 21 as templates.
+    let synthetic = |template: &EventEnvelope, n: u32, extra: serde_json::Value| {
+        let mut v = serde_json::to_value(template).unwrap();
+        let at = format!("2026-11-17T05:00:06.{}00Z", n - 900);
+        v["id"] = format!("evt_01JDQ004000000000000000{n:0>3}").into();
+        v["occurred_at"] = at.clone().into();
+        v["recorded_at"] = at.into();
+        for (k, val) in extra.as_object().unwrap() {
+            v["payload"][k] = val.clone();
+        }
+        v["payload"]["turn_id"] = turn.into();
+        v
+    };
+    let mut stream: Vec<serde_json::Value> = Vec::new();
+    for env in &fx.events[..6] {
+        stream.push(serde_json::to_value(env).unwrap());
+    }
+    stream.push(synthetic(&fx.events[6], 901, serde_json::json!({})));
+    stream.push(synthetic(&fx.events[7], 902, serde_json::json!({})));
+    stream.push(synthetic(
+        &fx.events[20],
+        903,
+        serde_json::json!({"from": "active", "to": "idle", "trigger": "turn_ended",
+                           "stop_reason": "end_turn"}),
+    ));
+    // Fixture seqs 7..18: second turn, process exit mid-turn, interruption, resume, reattach.
+    for env in &fx.events[6..18] {
+        stream.push(serde_json::to_value(env).unwrap());
+    }
+    let events: Vec<EventEnvelope> = stream
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut v)| {
+            v["seq"] = (i + 1).into();
+            serde_json::from_value(v).unwrap()
+        })
+        .collect();
+
+    let last_stop = |store: &Store| {
+        let input = store.attention_input().unwrap();
+        let s = input
+            .sessions
+            .iter()
+            .find(|s| s.id.as_str() == session)
+            .unwrap();
+        s.last_stop
+    };
+    let turn_ended = |store: &Store| {
+        derive_attention(&store.attention_input().unwrap(), true)
+            .iter()
+            .any(|i| i.reason == AttentionReason::AgentTurnEnded)
+    };
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    replay(&store, "04+turn", &events[..9]);
+    assert_eq!(
+        last_stop(&store),
+        Some(LastStop::Reason(AcpStopReason::EndTurn))
+    );
+    assert!(
+        turn_ended(&store),
+        "the finished first turn waits for a reply"
+    );
+    replay(&store, "04+turn", &events[9..11]);
+    assert_eq!(events[10].event_type.as_str(), "session.state_changed");
+    assert_eq!(
+        last_stop(&store),
+        None,
+        "cleared when the session went active"
+    );
+    replay(&store, "04+turn", &events[11..]);
+    assert_eq!(last_stop(&store), None, "reattached idle: no finished turn");
+    assert!(
+        !turn_ended(&store),
+        "no stale 'agent turn ended' after reattach"
+    );
+    let items = derived(&store, None);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.reason == AttentionReason::WorkflowStep),
+        "{items:?}"
+    );
 }

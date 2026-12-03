@@ -20,6 +20,10 @@ ALTER TABLE sessions ADD COLUMN ack_seq INTEGER NOT NULL DEFAULT 0;
 -- Backfill rows projected by a v1 build, from the events they were projected from (the same rules
 -- as the projector, `src/projector/apply.rs`; the test `migration_backfills_columns` compares both
 -- for every contract fixture). On a new database these statements touch no row.
+-- Precondition: one authority per database. The subqueries compare `seq` without filtering on
+-- `authority_id`, which is only meaningful because the store writes a single authority
+-- (`Tx::append` rejects any other `authority_id`, src/append.rs). A multi-authority store must
+-- bound every subquery by `authority_id` first.
 
 UPDATE tasks SET
   entered_seq = COALESCE((SELECT MAX(e.seq) FROM events e
