@@ -2252,7 +2252,10 @@ mod classify_cases {
                 c.reasons
             );
         }
-        // Reading a protected file is not a write.
+        // Reading a protected file is not a write. (Round 13: the file exists; a read whose
+        // path cannot be inspected is `unclassified`.)
+        fs::create_dir_all(&hooks).unwrap();
+        fs::write(hooks.join("pre-commit"), "x").unwrap();
         let c = classify(
             &f,
             json!({"toolCallId": "c", "kind": "read",
@@ -2769,9 +2772,16 @@ mod classify_cases {
                 let c = run_on(&f, platform, json!({ "command": cmd }));
                 assert_eq!(c.class, Unclassified, "{platform:?} {cmd}: {:?}", c.reasons);
             }
+            // Round 13: devices are devices in the POSIX dialect only; on Windows the string is
+            // also read as PowerShell, where `cat` is `Get-Content` of `/dev/null` on the current drive.
+            let want = if platform == Platform::Unix {
+                ReadOnly
+            } else {
+                Unclassified
+            };
             for cmd in ["cat /dev/null", "cat /dev/fd/0"] {
                 let c = run_on(&f, platform, json!({ "command": cmd }));
-                assert_eq!(c.class, ReadOnly, "{platform:?} {cmd}: {:?}", c.reasons);
+                assert_eq!(c.class, want, "{platform:?} {cmd}: {:?}", c.reasons);
             }
         }
     }
@@ -3697,5 +3707,143 @@ mod classify_cases {
             );
             assert_eq!(c.class, *want, "{raw}: {:?}", c.reasons);
         }
+    }
+
+    // ---- round 13 -----------------------------------------------------------------------
+
+    /// Round 13 (B1): a path word is either sent to P4-1 or makes the call `unclassified`; it
+    /// is skipped only under a rule of `classify::NOT_PATH_RULES` (program, dialect, platform
+    /// and position). Links named `-`, `nul`, `NUL` and `nul:` lead outside the workspace (on a
+    /// Windows host only `-` can be created; the others are reserved names there).
+    #[test]
+    fn round13_b1_special_names_are_paths_unless_a_rule_says_otherwise() {
+        let f = fixture();
+        let src = f.repo.join("src");
+        let names: &[&str] = if cfg!(windows) {
+            &["-"]
+        } else {
+            &["-", "nul", "NUL", "nul:"]
+        };
+        for name in names {
+            dir_link(&f.outside, &f.repo.join(name));
+            dir_link(&f.outside, &src.join(name));
+        }
+        let run = |cmd: &str, cwd: Option<&str>, platform: Platform| {
+            let mut raw = json!({ "command": cmd });
+            if let Some(d) = cwd {
+                raw["cwd"] = json!(d);
+            }
+            classify_with(
+                &f,
+                &json!({"toolCallId": "c", "kind": "execute", "rawInput": raw}),
+                platform,
+            )
+        };
+        let mut failures = Vec::new();
+        let mut check = |cmd: &str, cwd: Option<&str>, platform: Platform, want_low: bool| {
+            let c = run(cmd, cwd, platform);
+            let low = c.class == ReadOnly;
+            if low != want_low {
+                failures.push(format!(
+                    "{platform:?} {cmd:?} cwd {cwd:?}: {:?} {:?} {:?}",
+                    c.class, c.reasons, c.paths
+                ));
+            }
+        };
+        use Platform::{Unix, Windows};
+        // `-` is a file name for these programs (and every PowerShell cmdlet).
+        for cmd in [
+            "ls -",
+            "Get-ChildItem -",
+            "gci -",
+            "Get-ChildItem -Path -",
+            "Get-Content -",
+            "Select-String x -",
+            "grep -f - x",
+            "rg --ignore-file - x",
+        ] {
+            check(cmd, None, Unix, false);
+            check(cmd, None, Windows, false);
+        }
+        // `cat -` is standard input in POSIX `cat`, but PowerShell's `cat` is `Get-Content`.
+        check("cat -", None, Windows, false);
+        // Only Unix hosts can make links named `nul`, `NUL` and `nul:`.
+        if !cfg!(windows) {
+            for cmd in [
+                "cat nul",
+                "ls nul",
+                "head -n 5 NUL",
+                "cat nul:",
+                "grep -r x nul",
+            ] {
+                check(cmd, None, Unix, false);
+            }
+            check("cat nul", Some("src"), Unix, false);
+        }
+        // PowerShell resolves `/dev/...` on the current drive (`C:\dev\...`).
+        for cmd in ["Get-Content /dev/stdin", "Get-ChildItem /dev/fd/0"] {
+            check(cmd, None, Windows, false);
+        }
+        // What a rule does cover stays low: POSIX standard input, POSIX devices, Windows NUL
+        // in PowerShell.
+        for cmd in [
+            "cat -",
+            "head -n 3 -",
+            "tail -n 3 -",
+            "wc -l -",
+            "grep x -",
+            "rg x -",
+            "cat /dev/null",
+            "cat /dev/stdin",
+        ] {
+            check(cmd, None, Unix, true);
+        }
+        // `nul` is a device in PowerShell on Windows, but a Windows command string is also read
+        // in the POSIX dialect (Git Bash), where it is a path: P4-1 refuses it (a reserved name
+        // on a Windows host; the link on a Unix host).
+        check("Get-Content nul", None, Windows, false);
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Round 13 (M3d, M3f): fetch `prompt` must be a string, and the URL's authority is a
+    /// host (not empty, no user information, no spaces).
+    #[test]
+    fn round13_fetch_prompt_type_and_url_authority() {
+        let f = fixture();
+        for raw in [
+            json!({"url": "https://a.example", "prompt": {"x": 1}}),
+            json!({"url": "https://a.example", "prompt": 5}),
+            json!({"url": "https:///etc/passwd"}),
+            json!({"url": "https://@x"}),
+            json!({"url": "https://user@x.example/"}),
+            json!({"url": "https://a b"}),
+            json!({"url": "https://a.example/x y"}),
+            json!({"url": "https://a\\b"}),
+        ] {
+            let c = classify(
+                &f,
+                json!({"toolCallId": "c", "kind": "fetch", "rawInput": raw.clone()}),
+            );
+            assert_eq!(c.class, Unclassified, "{raw}: {:?}", c.reasons);
+        }
+        let c = classify(
+            &f,
+            json!({"toolCallId": "c", "kind": "fetch",
+                   "rawInput": {"url": "https://a.example/x?q=1#f", "prompt": null}}),
+        );
+        assert_eq!(c.class, Command, "{:?}", c.reasons);
+    }
+
+    /// Round 13 (suggestion): a read or search location whose metadata cannot be read is
+    /// `unclassified` (it is neither scanned nor known to be a file).
+    #[test]
+    fn round13_unreadable_scan_start_is_unclassified() {
+        let f = fixture();
+        let c = classify(
+            &f,
+            json!({"toolCallId": "c", "kind": "search",
+                   "rawInput": {"pattern": "x", "path": "missing"}}),
+        );
+        assert_eq!(c.class, Unclassified, "{:?}", c.reasons);
     }
 }

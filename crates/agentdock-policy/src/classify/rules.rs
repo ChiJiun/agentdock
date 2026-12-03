@@ -740,6 +740,8 @@ const FIND_ACTIONS: &[&str] = &[
 /// [`READ_TABLE`] and [`COMMAND_TABLE`] (git, shells and `powershell` check their own);
 /// `workspace_edit` never comes from a shell command. Classes from `config_write` up are kept.
 fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    // Round 13: the program for `NOT_PATH_RULES`.
+    ctx.program = name.to_owned();
     let rule = program_rule_inner(name, argv, ctx, out);
     let passes = matches!(
         name,
@@ -4366,14 +4368,12 @@ fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
                 return unknown;
             };
             let explicit = p.has(&["e", "f", "regexp", "file"]);
-            for f in p
-                .pos
-                .iter()
-                .skip(usize::from(!explicit))
-                .copied()
-                .chain(p.values(&["f", "file", "exclude-from"]))
-            {
+            for f in p.pos.iter().skip(usize::from(!explicit)) {
                 out.path(ctx, f, PathIntent::Read);
+            }
+            // Round 13: option values are not operands (`-` is not standard input there).
+            for f in p.values(&["f", "file", "exclude-from"]) {
+                out.option_path(ctx, f, PathIntent::Read);
             }
             read
         }
@@ -4382,14 +4382,12 @@ fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule 
                 return unknown;
             };
             let no_pattern = p.has(&["e", "f", "regexp", "file", "files", "type-list"]);
-            for f in p
-                .pos
-                .iter()
-                .skip(usize::from(!no_pattern))
-                .copied()
-                .chain(p.values(&["f", "file", "ignore-file"]))
-            {
+            for f in p.pos.iter().skip(usize::from(!no_pattern)) {
                 out.path(ctx, f, PathIntent::Read);
+            }
+            // Round 13: option values are not operands (`-` is not standard input there).
+            for f in p.values(&["f", "file", "ignore-file"]) {
+                out.option_path(ctx, f, PathIntent::Read);
             }
             read
         }
@@ -5436,10 +5434,10 @@ fn node_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     {
         return unknown;
     }
+    // Round 13: no literal skips (`stdout` and `stderr` go to P4-1 like any path; `node` is
+    // never a low class anyway).
     for dest in p.values(&["test-reporter-destination"]) {
-        if !matches!(dest, "stdout" | "stderr") {
-            out.path(ctx, dest, PathIntent::Write);
-        }
+        out.option_path(ctx, dest, PathIntent::Write);
     }
     for f in &p.pos {
         out.path(ctx, f, PathIntent::Read);

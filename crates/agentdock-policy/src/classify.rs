@@ -154,7 +154,8 @@
 //!   `zsh`, options of `env` and `time`, `powershell` without `-NoProfile`, `git -p`) keep
 //!   classes from `config_write` up; anything lower becomes `unclassified`.
 //! * Device paths are exact (`/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`,
-//!   `/dev/fd/N`); any other `/dev` path is `unclassified`.
+//!   `/dev/fd/N`); any other `/dev` path is `unclassified`. (Round 13: in the POSIX dialect
+//!   only; see [`NOT_PATH_RULES`].)
 //! * `kind` read, search and think accept a short list of `rawInput` fields; read and search
 //!   need a checked path or a location; `switch_mode` is `unclassified`.
 //!
@@ -192,6 +193,13 @@
 //!     an `Ask` or `Deny` from P4-1 makes the call `unclassified`. Round 12: a PowerShell value
 //!     after `-Name:` and a space is such a path, an empty path word is `unclassified`, and on
 //!     Unix a word like `c:x` with a working directory is `unclassified` (it is relative there).
+//!     Round 13: a path word has exactly two outcomes, P4-1 or `unclassified`. It is skipped
+//!     only under a rule of [`NOT_PATH_RULES`], which names the program, dialect, platform,
+//!     position and intent (POSIX standard input `-` of `cat`, `head`, `tail`, `wc`, `grep`,
+//!     `rg`, `sed` operands; POSIX devices `/dev/null|stdin|stdout|stderr|fd/N` in the POSIX
+//!     dialect; `nul` / `nul:` in PowerShell and cmd on Windows). [`classify_word`] is the one
+//!     decision; `ls -`, `Get-Content -`, `cat nul` (POSIX) and `Get-Content /dev/stdin`
+//!     (PowerShell) go to P4-1.
 //!   * G3: the character allowlist, the value types and the audited option table apply at
 //!     every entry point; what cannot be parsed is `unclassified`. Round 12: `kind: fetch` has
 //!     a `rawInput` field list too (`url`, `prompt`; one `http` or `https` URL).
@@ -238,8 +246,10 @@
 //!     directories or 250 ms, then it stops without refusing: B there too); the repository
 //!     config is an allowlist (`ALLOWED_REPO_KEYS`, preflight `git config --list
 //!     --show-origin --show-scope`, `include.path` refused, `--no-includes`); every call gets
-//!     `safe_config` and `--no-pager`. `resolve_layout` is private on `main`: P4-3 needs P5-1
-//!     to expose a layout check, or must run git through `Git::run` (which applies it).
+//!     `safe_config` and `--no-pager`. `resolve_layout` is private on `main`, and the agent
+//!     runs git itself (not through `Git::run`): P5-1 has to expose the layout check, and P4-3
+//!     has to run it on the command's working directory before it auto-approves (round 13
+//!     correction).
 //!     Other tools (examples): cargo (`.cargo/config.toml` in parent directories,
 //!     `CARGO_HOME`), npm (`.npmrc`, a parent `package.json` workspace), pytest (rootdir,
 //!     `pytest.ini` / `pyproject.toml` / `conftest.py` above), go (`go.work` above, `GOFLAGS`),
@@ -247,8 +257,11 @@
 //!     the environment for the tools it starts; P4-3 decides whether to auto-approve them.
 //!   * **B-c: an agent adapter's own tools.** How the adapter's read, search, glob or fetch
 //!     tool resolves a path, follows links, expands a glob, reads ignore files or follows
-//!     redirects is the adapter's code. Closes it: OS-level isolation (later); P4-3 shows the
-//!     raw input.
+//!     redirects is the adapter's code. A fetch URL is checked for its form only (round 13:
+//!     `http(s)://`, a host without user information, no spaces); which host it reaches
+//!     (`localhost`, `[::1]`, a private address: server-side request forgery) is not, so P4-3
+//!     should not auto-approve `kind: fetch`. Closes it: OS-level isolation (later); P4-3 shows
+//!     the raw input.
 //!   * **B-d: `command` runs workspace code** (build scripts, tests, hooks, npm scripts, a
 //!     `Makefile`), which can read anywhere the process can; see "Limits" below. Closes it:
 //!     OS-level isolation (later), and the owner decision on auto-approving `command`.
@@ -440,6 +453,9 @@ pub(crate) struct Ctx {
     pub dialect: Dialect,
     /// The command runs from `find -exec` / `-execdir` / `-ok` / `-okdir` (once per file found).
     pub find_exec: bool,
+    /// Round 13: the program whose rule is running ([`rules::program_name`]), for
+    /// [`NOT_PATH_RULES`].
+    pub program: String,
 }
 
 impl Ctx {
@@ -510,10 +526,10 @@ impl Out {
     /// Round 6 (B5): records a program name to look for in the working directory (Windows) and,
     /// round 7, in the `PATH` directories inside the workspace (every platform).
     pub(crate) fn program_check(&mut self, ctx: &Ctx, name: &str) {
-        if self.drive_like_on_unix(ctx, name) {
-            return;
+        match word_error(ctx, name) {
+            Some(reason) => self.raise(ctx, PolicyClass::Unclassified, reason),
+            None => self.program_checks.push(join(ctx.prefix.as_deref(), name)),
         }
-        self.program_checks.push(join(ctx.prefix.as_deref(), name));
     }
 
     /// Round 10 (B2): records the working directory of a `read_only` git command.
@@ -524,89 +540,181 @@ impl Out {
 
     /// Records a delete target whose class depends on whether it is a directory.
     pub(crate) fn dir_check(&mut self, ctx: &Ctx, raw: &str, nonempty_only: bool) {
-        if self.drive_like_on_unix(ctx, raw) {
-            return;
+        match word_error(ctx, raw) {
+            Some(reason) => self.raise(ctx, PolicyClass::Unclassified, reason),
+            None => self
+                .dir_checks
+                .push((join(ctx.prefix.as_deref(), raw), nonempty_only)),
         }
-        self.dir_checks
-            .push((join(ctx.prefix.as_deref(), raw), nonempty_only));
     }
 
-    /// Records a path argument. Device names are skipped; writes to protected configuration
-    /// raise the class to at least `config_write`. (Round 8: a command word has no wildcard.)
+    /// Records a path operand (a positional argument). Writes to protected configuration raise
+    /// the class to at least `config_write`. (Round 8: a command word has no wildcard.) Round
+    /// 13: what the word is comes from [`classify_word`] only.
     pub(crate) fn path(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
-        // `find -exec ... {}`: the files found, checked through find's start points.
-        if ctx.find_exec && raw == "{}" {
-            return;
-        }
-        if raw == "-" {
-            return;
-        }
-        // Round 12 (B1): an empty path word is not skipped.
-        if raw.is_empty() {
-            self.raise(ctx, PolicyClass::Unclassified, "empty path");
-            return;
-        }
-        if self.drive_like_on_unix(ctx, raw) {
-            return;
-        }
-        match device(raw) {
-            Some(true) => return,
-            Some(false) => {
-                self.raise(
-                    ctx,
-                    PolicyClass::Unclassified,
-                    "device path not in the exact list",
-                );
-                return;
+        self.path_at(ctx, raw, intent, Site::Operand);
+    }
+
+    /// Round 13: records a path given as an option's value (`grep -f`, `rg --ignore-file`).
+    pub(crate) fn option_path(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
+        self.path_at(ctx, raw, intent, Site::OptionValue);
+    }
+
+    /// Round 13: the one place a path word is recorded. It goes to P4-1 (recorded), makes the
+    /// call `unclassified`, or is skipped under a rule of [`NOT_PATH_RULES`]; nothing else.
+    fn path_at(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent, site: Site) {
+        match classify_word(ctx, raw, intent, site) {
+            Word::NotAPath(_) => {}
+            Word::Unclassified(reason) => self.raise(ctx, PolicyClass::Unclassified, reason),
+            Word::Path => {
+                self.policy_check(ctx, raw, intent);
+                self.paths.push((join(ctx.prefix.as_deref(), raw), intent));
             }
-            None => {}
         }
-        self.policy_check(ctx, raw, intent);
-        self.paths.push((join(ctx.prefix.as_deref(), raw), intent));
     }
 }
 
-impl Out {
-    /// Round 12 (B2): on Unix a word like `c:x` is relative (the working directory applies),
-    /// while [`join`] reads it as a drive. With a working directory it is `unclassified`.
-    fn drive_like_on_unix(&mut self, ctx: &Ctx, raw: &str) -> bool {
-        let b = raw.as_bytes();
-        let drive_like = b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
-        if drive_like && ctx.platform != Platform::Windows && ctx.prefix.is_some() {
-            self.raise(
-                ctx,
-                PolicyClass::Unclassified,
-                "a word like c:x on Unix with a working directory",
-            );
-            return true;
-        }
-        false
+/// Round 13: where a path word stands in its command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Site {
+    /// A positional argument.
+    Operand,
+    /// The value of an option.
+    OptionValue,
+}
+
+/// Round 13: what a path word is, from [`classify_word`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Word {
+    /// It goes to P4-1.
+    Path,
+    /// Not a path, under the named rule of [`NOT_PATH_RULES`].
+    NotAPath(&'static str),
+    /// The call is `unclassified` for this reason.
+    Unclassified(&'static str),
+}
+
+/// Round 13: a word that is not a path in one program, dialect, platform and position.
+#[derive(Debug)]
+pub(crate) struct NotPathRule {
+    pub name: &'static str,
+    /// `None`: any program.
+    pub programs: Option<&'static [&'static str]>,
+    pub dialects: &'static [Dialect],
+    pub platforms: &'static [Platform],
+    pub sites: &'static [Site],
+    pub intents: &'static [PathIntent],
+    pub matches: fn(&str) -> bool,
+}
+
+impl NotPathRule {
+    fn applies(&self, ctx: &Ctx, raw: &str, intent: PathIntent, site: Site) -> bool {
+        (self.matches)(raw)
+            && self
+                .programs
+                .is_none_or(|p| p.contains(&ctx.program.as_str()))
+            && self.dialects.contains(&ctx.dialect)
+            && self.platforms.contains(&ctx.platform)
+            && self.sites.contains(&site)
+            && self.intents.contains(&intent)
     }
 }
 
-/// Round 9 (B1): `Some(true)` for a device that skips P4-1, compared exactly (no prefix):
-/// `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/<digits>` and Windows
-/// `NUL` (`nul:`, PowerShell `$null`). `Some(false)` for any other path under `/dev`
-/// (`/dev/fd/../x`, `/dev/tty`, `/dev/sda`, any letter case): `unclassified`. `None` for a path
-/// that P4-1 checks.
-fn device(raw: &str) -> Option<bool> {
-    if matches!(
-        raw,
+fn is_dash(w: &str) -> bool {
+    w == "-"
+}
+
+/// `/dev/null`, `/dev/stdin`, `/dev/stdout`, `/dev/stderr`, `/dev/fd/<digits>`, exactly.
+fn is_posix_device(w: &str) -> bool {
+    matches!(
+        w,
         "/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr"
-    ) {
-        return Some(true);
-    }
-    if raw
+    ) || w
         .strip_prefix("/dev/fd/")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `nul` or `nul:`, any case.
+fn is_windows_nul(w: &str) -> bool {
+    w.eq_ignore_ascii_case("nul") || w.eq_ignore_ascii_case("nul:")
+}
+
+const BOTH_PLATFORMS: &[Platform] = &[Platform::Unix, Platform::Windows];
+
+/// Round 13 (B1): the **only** words a path argument may be without going to P4-1 or making
+/// the call `unclassified`. Each rule names its programs, dialects, platforms, positions and
+/// intents; outside them the word is a path. A test lists every rule and checks its scope.
+pub(crate) const NOT_PATH_RULES: &[NotPathRule] = &[
+    // POSIX `cat`, `head`, `tail`, `wc`, `grep`, `rg` and `sed` read standard input for an
+    // operand `-` (`ls -`, `grep -f -`, PowerShell's `cat` alias and every cmdlet read a file
+    // named `-`).
+    NotPathRule {
+        name: "POSIX standard input",
+        programs: Some(&["cat", "head", "tail", "wc", "grep", "rg", "sed"]),
+        dialects: &[Dialect::Posix],
+        platforms: BOTH_PLATFORMS,
+        sites: &[Site::Operand],
+        intents: &[PathIntent::Read],
+        matches: is_dash,
+    },
+    // POSIX shells (and Git Bash) open these devices; PowerShell resolves `/dev/...` on the
+    // current drive. Other `/dev` paths are `unclassified` in the POSIX dialect.
+    NotPathRule {
+        name: "POSIX device",
+        programs: None,
+        dialects: &[Dialect::Posix],
+        platforms: BOTH_PLATFORMS,
+        sites: &[Site::Operand, Site::OptionValue],
+        intents: &[PathIntent::Read, PathIntent::Write],
+        matches: is_posix_device,
+    },
+    // Windows maps `NUL` to the null device for cmd and PowerShell; POSIX shells (Git Bash
+    // included) and Unix do not.
+    NotPathRule {
+        name: "Windows NUL",
+        programs: None,
+        dialects: &[Dialect::PowerShell, Dialect::Cmd],
+        platforms: &[Platform::Windows],
+        sites: &[Site::Operand, Site::OptionValue],
+        intents: &[PathIntent::Read, PathIntent::Write],
+        matches: is_windows_nul,
+    },
+];
+
+/// Round 13: why a word cannot be a path at all (the call is then `unclassified`): an empty
+/// word (round 12, B1), or on Unix with a working directory a word like `c:x` (round 12, B2:
+/// relative there, while [`join`] reads it as a drive).
+fn word_error(ctx: &Ctx, raw: &str) -> Option<&'static str> {
+    let b = raw.as_bytes();
+    let drive_like = b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
+    if raw.is_empty() {
+        Some("empty path")
+    } else if drive_like && ctx.platform != Platform::Windows && ctx.prefix.is_some() {
+        Some("a word like c:x on Unix with a working directory")
+    } else {
+        None
+    }
+}
+
+/// Round 13 (B1): the single decision on a path word: [`word_error`], then
+/// [`NOT_PATH_RULES`], then (POSIX dialect) any other `/dev` path is `unclassified`
+/// (`/dev/fd/../x`, `/dev/tty`, any case); everything else goes to P4-1.
+pub(crate) fn classify_word(ctx: &Ctx, raw: &str, intent: PathIntent, site: Site) -> Word {
+    if let Some(reason) = word_error(ctx, raw) {
+        return Word::Unclassified(reason);
+    }
+    if let Some(rule) = NOT_PATH_RULES
+        .iter()
+        .find(|r| r.applies(ctx, raw, intent, site))
     {
-        return Some(true);
+        return Word::NotAPath(rule.name);
     }
     let lower = raw.to_ascii_lowercase();
-    if matches!(lower.as_str(), "nul" | "nul:" | "$null") {
-        return Some(true);
+    let dev = lower == "/dev" || lower.starts_with("/dev/") || lower.starts_with("/dev\\");
+    if ctx.dialect == Dialect::Posix && dev {
+        return Word::Unclassified("device path not in the exact list");
     }
-    (lower == "/dev" || lower.starts_with("/dev/") || lower.starts_with("/dev\\")).then_some(false)
+    Word::Path
 }
 
 pub(crate) fn is_absolute(raw: &str) -> bool {
@@ -816,6 +924,7 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
             platform: ctx.platform,
             dialect,
             find_exec: ctx.find_exec,
+            program: String::new(),
         };
         let class = if seg.argv.is_empty() {
             PolicyClass::ReadOnly
@@ -1106,7 +1215,8 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 /// depend on the order `read_dir` returns entries in.
 #[derive(Debug)]
 struct LinkScan {
-    start: std::time::Instant,
+    /// Set by the first scan (round 13: the budget covers scanning only).
+    start: Option<std::time::Instant>,
     max_dirs: usize,
     max_time: std::time::Duration,
     /// Directories walked so far in this call.
@@ -1121,7 +1231,7 @@ impl LinkScan {
 
     fn bounded(max_dirs: usize, max_time: std::time::Duration) -> Self {
         Self {
-            start: std::time::Instant::now(),
+            start: None,
             max_dirs,
             max_time,
             dirs: 0,
@@ -1143,6 +1253,7 @@ impl LinkScan {
     fn walk(&mut self, top: &Path) -> Result<(), &'static str> {
         const OVER: &str = "the link scan below read or search directories is over its bound";
         const UNREADABLE: &str = "a directory below a read or search path cannot be scanned";
+        let start = *self.start.get_or_insert_with(std::time::Instant::now);
         let mut queue = std::collections::VecDeque::from([top.to_path_buf()]);
         while let Some(dir) = queue.pop_front() {
             if self.dirs >= self.max_dirs {
@@ -1150,7 +1261,7 @@ impl LinkScan {
             }
             self.dirs += 1;
             for entry in std::fs::read_dir(&dir).map_err(|_| UNREADABLE)? {
-                if self.start.elapsed() > self.max_time {
+                if start.elapsed() >= self.max_time {
                     return Err(OVER);
                 }
                 let path = entry.map_err(|_| UNREADABLE)?.path();
@@ -1548,14 +1659,30 @@ fn fetch_input_known(raw: Option<&Value>) -> bool {
     urls == 1
 }
 
-/// Round 12 (B3): `http://` or `https://` (any case) followed by a host character.
+/// Round 12 (B3): `http://` or `https://` (any case) followed by a host. Round 13: no
+/// whitespace, control character or `\\` anywhere, and the authority (up to `/`, `?` or `#`)
+/// is not empty, has no user information (`@`) and starts with a letter, a digit or `[`. Which
+/// host it is (`localhost`, `[::1]`, a private address) is not checked: B-c.
 fn is_http_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
-    lower
+    if url
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return false;
+    }
+    let Some(rest) = lower
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
-        .and_then(|rest| rest.chars().next())
-        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[')
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !authority.contains('@')
+        && authority
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[')
 }
 
 /// Where the command of a `toolCall` is.
@@ -1629,6 +1756,19 @@ pub fn classify_permission_with_path(
     base: &ScopedPath,
     platform: Platform,
     path_var: Option<&std::ffi::OsStr>,
+) -> Classification {
+    classify_permission_scanned(tool_call, scope, base, platform, path_var, LinkScan::new())
+}
+
+/// Round 13 (M4f): [`classify_permission_with_path`] with the call's link scanner, so that a
+/// test can check that one budget covers every directory of the call.
+fn classify_permission_scanned(
+    tool_call: &Value,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+    path_var: Option<&std::ffi::OsStr>,
+    mut link_scan: LinkScan,
 ) -> Classification {
     let tool_call_id = tool_call.get("toolCallId").and_then(Value::as_str);
     // `title` is agent text: it feeds the fingerprint only, never the class.
@@ -2069,7 +2209,6 @@ pub fn classify_permission_with_path(
 
     let mut paths = Vec::with_capacity(checks.len());
     let mut scanned: HashSet<PathBuf> = HashSet::new();
-    let mut link_scan = LinkScan::new();
     for (raw, intent, is_location) in checks {
         // Round 10 (B1, B5): a tool may expand `~` or `{a,b}` in a path it is given.
         if is_location && (raw.starts_with('~') || raw.contains(['{', '}'])) {
@@ -2108,11 +2247,22 @@ pub fn classify_permission_with_path(
         }
         // Round 11 (B2): a read or search of a directory (a location, a path field, or the
         // directory of a glob) walks it; a link below it may lead out of the workspace.
+        // Round 13: a start whose metadata cannot be read is `unclassified`.
         if let (true, Some("read" | "search"), Some(p)) = (is_location, kind, &allowed) {
-            if std::fs::metadata(p).is_ok_and(|m| m.is_dir()) && scanned.insert(p.clone()) {
-                if let Err(reason) = link_scan.scan(p) {
-                    out.raise(&top, PolicyClass::Unclassified, reason);
+            match std::fs::metadata(p) {
+                Ok(m) if m.is_dir() => {
+                    if scanned.insert(p.clone()) {
+                        if let Err(reason) = link_scan.scan(p) {
+                            out.raise(&top, PolicyClass::Unclassified, reason);
+                        }
+                    }
                 }
+                Ok(_) => {}
+                Err(_) => out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "a read or search path cannot be inspected",
+                ),
             }
         }
         if let (true, Some("delete"), Some(p)) = (is_location, kind, &allowed) {
@@ -2223,17 +2373,18 @@ mod round12_path_tests {
         }
     }
 
-    /// Round 12 (B1): an empty path word is `unclassified` (it is not skipped); `-` (standard
-    /// input) still is.
+    /// Round 12 (B1): an empty path word is `unclassified` (it is not skipped).
     #[test]
     fn empty_path_is_unclassified() {
         let mut out = Out::default();
         out.path(&ctx(Platform::Windows, None), "", PathIntent::Read);
         assert_eq!(out.class, PolicyClass::Unclassified);
+        // Round 13: `-` is skipped only under a rule (POSIX standard input of a listed
+        // program); here there is no program, so it goes to P4-1.
         let mut out = Out::default();
         out.path(&ctx(Platform::Windows, None), "-", PathIntent::Read);
         assert_eq!(out.class, PolicyClass::ReadOnly);
-        assert!(out.paths.is_empty());
+        assert_eq!(out.paths, vec![("-".to_owned(), PathIntent::Read)]);
     }
 
     /// Round 12 (B2): on Unix with a working directory, a word starting with a letter and `:`
@@ -2370,5 +2521,211 @@ mod round7_path_tests {
             assert_eq!(run(&format!("{abs}{sep}")), empty, "{platform:?}");
             assert_eq!(run(&format!("{sep}{abs}")), empty, "{platform:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod round13_word_tests {
+    use super::*;
+    use serde_json::json;
+
+    const PROGRAMS: &[&str] = &[
+        "cat",
+        "head",
+        "tail",
+        "wc",
+        "grep",
+        "rg",
+        "sed",
+        "ls",
+        "diff",
+        "find",
+        "git",
+        "get-content",
+        "get-childitem",
+        "select-string",
+        "",
+    ];
+    const DIALECTS: &[Dialect] = &[Dialect::Posix, Dialect::PowerShell, Dialect::Cmd];
+    const SITES: &[Site] = &[Site::Operand, Site::OptionValue];
+    const INTENTS: &[PathIntent] = &[PathIntent::Read, PathIntent::Write, PathIntent::Delete];
+
+    /// The rules are exactly these, with exactly these scopes.
+    #[test]
+    fn not_path_rules_are_exactly_these() {
+        let names: Vec<&str> = NOT_PATH_RULES.iter().map(|r| r.name).collect();
+        assert_eq!(
+            names,
+            ["POSIX standard input", "POSIX device", "Windows NUL"]
+        );
+        let [stdin, dev, nul] = NOT_PATH_RULES else {
+            panic!("three rules");
+        };
+        assert_eq!(
+            stdin.programs,
+            Some(&["cat", "head", "tail", "wc", "grep", "rg", "sed"][..])
+        );
+        assert_eq!(stdin.dialects, [Dialect::Posix]);
+        assert_eq!(stdin.platforms, [Platform::Unix, Platform::Windows]);
+        assert_eq!(stdin.sites, [Site::Operand]);
+        assert_eq!(stdin.intents, [PathIntent::Read]);
+        assert_eq!(dev.programs, None);
+        assert_eq!(dev.dialects, [Dialect::Posix]);
+        assert_eq!(dev.platforms, [Platform::Unix, Platform::Windows]);
+        assert_eq!(dev.intents, [PathIntent::Read, PathIntent::Write]);
+        assert_eq!(nul.programs, None);
+        assert_eq!(nul.dialects, [Dialect::PowerShell, Dialect::Cmd]);
+        assert_eq!(nul.platforms, [Platform::Windows]);
+        assert_eq!(nul.intents, [PathIntent::Read, PathIntent::Write]);
+    }
+
+    /// Every word, program, dialect, platform, position and intent: the result follows the
+    /// rules' scopes, written out here independently of the table.
+    #[test]
+    fn classify_word_follows_the_rule_scopes() {
+        let devices = [
+            "/dev/null",
+            "/dev/stdin",
+            "/dev/stdout",
+            "/dev/stderr",
+            "/dev/fd/0",
+            "/dev/fd/12",
+        ];
+        let words = [
+            "-",
+            "nul",
+            "NUL",
+            "Nul:",
+            "nul:",
+            "/dev/null",
+            "/dev/stdin",
+            "/dev/stdout",
+            "/dev/stderr",
+            "/dev/fd/0",
+            "/dev/fd/12",
+            "/dev/fd/../x",
+            "/dev/tty",
+            "/DEV/null",
+            "/dev",
+            "",
+            ".",
+            "{}",
+            "stdout",
+            "stderr",
+            "$null",
+            "nul.txt",
+            "a.rs",
+            "--",
+        ];
+        let stdin_programs = ["cat", "head", "tail", "wc", "grep", "rg", "sed"];
+        let mut failures = Vec::new();
+        for &program in PROGRAMS {
+            for &dialect in DIALECTS {
+                for platform in [Platform::Unix, Platform::Windows] {
+                    for &site in SITES {
+                        for &intent in INTENTS {
+                            let ctx = Ctx {
+                                platform,
+                                dialect,
+                                program: program.to_owned(),
+                                ..Ctx::default()
+                            };
+                            for w in words {
+                                let posix = dialect == Dialect::Posix;
+                                let rw = matches!(intent, PathIntent::Read | PathIntent::Write);
+                                let lower = w.to_ascii_lowercase();
+                                let want = if w.is_empty() {
+                                    Word::Unclassified("empty path")
+                                } else if w == "-"
+                                    && posix
+                                    && stdin_programs.contains(&program)
+                                    && site == Site::Operand
+                                    && intent == PathIntent::Read
+                                {
+                                    Word::NotAPath("POSIX standard input")
+                                } else if devices.contains(&w) && posix && rw {
+                                    Word::NotAPath("POSIX device")
+                                } else if (lower == "nul" || lower == "nul:")
+                                    && !posix
+                                    && platform == Platform::Windows
+                                    && rw
+                                {
+                                    Word::NotAPath("Windows NUL")
+                                } else if posix && (lower == "/dev" || lower.starts_with("/dev/")) {
+                                    Word::Unclassified("device path not in the exact list")
+                                } else {
+                                    Word::Path
+                                };
+                                let got = classify_word(&ctx, w, intent, site);
+                                if got != want {
+                                    failures.push(format!(
+                                        "{program:?} {dialect:?} {platform:?} {site:?} {intent:?} {w:?}: want {want:?}, got {got:?}"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Lint: path words are recorded in one place, which has no early exit; no rule file
+    /// records a path itself or skips one through a device list.
+    #[test]
+    fn path_recording_has_one_exit() {
+        let classify = include_str!("classify.rs");
+        let classify = &classify[..classify.find("#[cfg(test)]").unwrap()];
+        let rules = include_str!("classify/rules.rs");
+        let rules = &rules[..rules.find("#[cfg(test)]").unwrap_or(rules.len())];
+        let start = classify.find("    fn path_at(").expect("path_at");
+        let body = &classify[start..start + classify[start..].find("\n    }\n").unwrap()];
+        assert!(!body.contains("return"), "path_at has an early exit");
+        assert_eq!(
+            body.matches("Word::").count(),
+            3,
+            "path_at handles three outcomes"
+        );
+        assert_eq!(classify.matches("self.paths.push(").count(), 1);
+        assert_eq!(classify.matches("classify_word(").count(), 2);
+        assert!(!classify.contains("fn device("));
+        assert!(!rules.contains(".paths.push("));
+        assert!(!rules.contains("classify_word("));
+        assert!(!rules.contains("\"stdout\" | \"stderr\""));
+    }
+
+    /// Round 13 (M4f): one budget covers every directory a `classify_permission` call scans.
+    #[test]
+    fn link_budget_is_shared_by_the_call() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = dunce::canonicalize(tmp.path()).unwrap();
+        for d in ["a", "b"] {
+            std::fs::create_dir_all(ws.join(d).join("x")).unwrap();
+            std::fs::create_dir_all(ws.join(d).join("y")).unwrap();
+        }
+        let scope = WorkspaceScope::new(std::slice::from_ref(&ws)).unwrap();
+        let ScopeDecision::Allow(base) = scope.check(ws.to_str().unwrap(), None, PathIntent::Cwd)
+        else {
+            panic!("workspace root not allowed");
+        };
+        let long = std::time::Duration::from_secs(60);
+        let run = |paths: serde_json::Value, max_dirs: usize| {
+            let call = json!({"toolCallId": "c", "kind": "read", "rawInput": {"paths": paths}});
+            classify_permission_scanned(
+                &call,
+                &scope,
+                &base,
+                Platform::host(),
+                None,
+                LinkScan::bounded(max_dirs, long),
+            )
+            .class
+        };
+        // 3 directories each.
+        assert_eq!(run(json!(["a"]), 5), PolicyClass::ReadOnly);
+        assert_eq!(run(json!(["b"]), 5), PolicyClass::ReadOnly);
+        assert_eq!(run(json!(["a", "b"]), 6), PolicyClass::ReadOnly);
+        assert_eq!(run(json!(["a", "b"]), 5), PolicyClass::Unclassified);
     }
 }
