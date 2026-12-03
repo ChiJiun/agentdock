@@ -3,8 +3,9 @@
 //! an `awaiting_permission` session, an error answer to `session/prompt`, and the P3-5a
 //! redaction fallback recorded as `output_limited { redaction_fallback }`), and the regression
 //! tests of the #115 review (redaction rules of launch events, the `TurnCancelled` limit, the
-//! artifact root check, an artifact write failure). Kept in a separate binary so that the §7
-//! count of `session_runtime_mock` stays 20.
+//! artifact root check, an artifact write failure; round 2: a limit between turns, dropped
+//! `prompt` / `launch` futures). Kept in a separate binary so that the §7 count of
+//! `session_runtime_mock` stays 20.
 
 mod common;
 
@@ -551,5 +552,156 @@ async fn artifact_failure_keeps_the_tool_call() {
     );
     assert_eq!(env.session_state(&sid), SessionState::Idle);
     rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// Polls `f` every 20 ms until it is true; panics after `LONG`.
+async fn eventually(what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + LONG;
+    while !f() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn has_event(env: &Env, sid: &agentdock_core::SessionId, event_type: &str) -> bool {
+    let evs = env.events();
+    let found = of_session(&evs, sid)
+        .iter()
+        .any(|e| e.event_type.as_str() == event_type);
+    found
+}
+
+/// #115 round 2 review, suggestion 2: agent text between turns (`early-update` sends a chunk
+/// right after `session/new`) hits the `TurnCancelled` turn-byte limit → stored as
+/// `output_limited { truncated }` without a turn, nothing is cancelled, and the next turn starts
+/// with a clean governor (its text is stored, no limit carries over).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn limit_between_turns_does_not_stop_the_next_turn() {
+    let env = Env::new("between turns");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let mut cfg = env.config(mock_agent(), "early-update", &[]);
+    // "early update" is 12 bytes; the next turn's echo of "hi" is 2.
+    cfg.limits.max_turn_bytes = 8;
+    cfg.on_limit = agentdock_core::output::LimitAction::TurnCancelled;
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+    eventually("the early update reaches the store", || {
+        has_event(&env, &sid, "session.output_limited")
+    })
+    .await;
+
+    let (turn, stop) = rt.prompt("hi", PromptOrigin::User).await.unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+    assert_eq!(handler.count(|c| matches!(c, Call::TurnCancel)), 0);
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let limited: Vec<_> = ses
+        .iter()
+        .filter(|e| e.event_type.as_str() == "session.output_limited")
+        .collect();
+    assert_eq!(limited.len(), 1, "{limited:?}");
+    assert!(limited[0]
+        .payload
+        .get("turn_id")
+        .is_none_or(|v| v.is_null()));
+    assert_eq!(limited[0].payload["limit"], "max_turn_bytes");
+    assert_eq!(limited[0].payload["action"], "truncated");
+    let turn_id = serde_json::to_value(&turn).unwrap();
+    let in_turn: Vec<_> = ses
+        .iter()
+        .copied()
+        .filter(|e| e.payload["turn_id"] == turn_id)
+        .collect();
+    assert_eq!(delta_text(&in_turn), "hi");
+    let last = last_transition(&ses);
+    assert_eq!(transitions(&[last]), [t("active", "idle", "turn_ended")]);
+    assert_eq!(last.payload["stop_reason"], "end_turn");
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// #115 round 2 review, suggestion 1: a `prompt` future dropped right after it started does not
+/// leave the session `active`: its turn still runs to S09, and the next prompt works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_prompt_still_ends_its_turn() {
+    let env = Env::new("dropped prompt");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "echo", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let early = tokio::time::timeout(
+        Duration::from_millis(1),
+        rt.prompt("dropped", PromptOrigin::User),
+    )
+    .await;
+    assert!(early.is_err(), "a turn cannot finish within 1 ms");
+    eventually("the dropped prompt's turn ends", || {
+        let evs = env.events();
+        let ses = of_session(&evs, &sid);
+        let submitted = ses
+            .iter()
+            .filter(|e| e.event_type.as_str() == "session.prompt_submitted")
+            .count();
+        let ended = ses
+            .iter()
+            .filter(|e| e.payload["trigger"] == "turn_ended")
+            .count();
+        submitted == 1 && ended == 1
+    })
+    .await;
+    assert_eq!(env.session_state(&sid), SessionState::Idle);
+
+    let (_, stop) = rt.prompt("again", PromptOrigin::User).await.unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// #115 round 2 review, suggestion 1: a `launch` future dropped right after it started does not
+/// leave the session `starting`: the launch finishes in its own task, sees that nobody waits for
+/// it, and shuts the session down (S06, outcome `cancelled`) and the process with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_launch_is_shut_down() {
+    let env = Env::new("dropped launch");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let exe = unique_mock_copy(&env.dir, "droplaunch");
+    let cfg = env.config(exe.clone(), "echo", &[]);
+    let sid = cfg.session_id.clone();
+    let (_abort_tx, abort) = watch::channel(false);
+    let early = tokio::time::timeout(
+        Duration::from_millis(1),
+        SessionRuntime::launch(
+            Arc::clone(&env.store),
+            Arc::clone(&env.artifacts),
+            cfg,
+            Arc::clone(&handler) as Arc<dyn agentdock_orchestrator::PermissionHandler>,
+            abort,
+        ),
+    )
+    .await;
+    assert!(early.is_err(), "a launch cannot finish within 1 ms");
+    eventually("the dropped launch is closed", || {
+        env.store
+            .session_info(&sid)
+            .unwrap()
+            .is_some_and(|i| i.state == SessionState::Closed)
+    })
+    .await;
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    assert_eq!(
+        transitions(&ses),
+        [
+            t("starting", "idle", "session_ready"),
+            t("idle", "closed", "session_closed"),
+        ]
+    );
+    let last = last_transition(&ses);
+    assert_eq!(last.payload["outcome"], "cancelled");
+    assert_eq!(last.actor.kind, ActorKind::Orchestrator);
+    assert_gone(&exe).await;
     assert_replays(&env.store);
 }

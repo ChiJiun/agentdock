@@ -328,6 +328,18 @@ fn no_rules() -> Rules {
     Rules::new()
 }
 
+/// The kind of a store error, for logs (store messages can quote refused payload details).
+fn store_error_kind(e: &agentdock_store::Error) -> &'static str {
+    use agentdock_store::Error as E;
+    match e {
+        E::Rejected(_) => "rejected",
+        E::Busy => "busy",
+        E::Sqlite(_) => "sqlite",
+        E::Io(_) => "io",
+        _ => "other",
+    }
+}
+
 /// Runs blocking store / file work off the async workers.
 async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, OrchestratorError> + Send + 'static,
@@ -390,16 +402,29 @@ fn output_items(
                 action,
                 dropped_bytes,
             } => {
+                // Outside a turn there is nothing to cancel: the governor only stops storing
+                // text until the next turn starts, which is a truncation.
+                let action = match (turn, action) {
+                    (None, LimitAction::TurnCancelled) => OutputLimitAction::Truncated,
+                    (_, a) => acp_map::limit_action(a),
+                };
                 let body = EventBody::SessionOutputLimited(SessionOutputLimitedPayload {
                     turn_id: turn.cloned(),
                     limit: acp_map::limit(limit),
-                    action: acp_map::limit_action(action),
+                    action,
                     dropped_bytes: Some(dropped_bytes),
                 });
                 Some((ActorKind::Orchestrator, body, no_rules()))
             }
         })
         .collect()
+}
+
+/// Starts a new turn on `g`: flushes the text received between turns and clears every per-turn
+/// state (limits fired, stopped, cancel requested), so a limit that fired between turns does
+/// not stop or cancel the new turn. The outputs carry no turn.
+fn reset_for_turn(g: &mut OutputGovernor, redactor: &Redactor) -> Vec<GovernorOutput> {
+    g.end_turn(redactor)
 }
 
 /// A non-text update → its event. Raw tool I/O is redacted and stored only as an artifact. If
@@ -514,6 +539,9 @@ struct Shared {
     handler: Arc<dyn PermissionHandler>,
     /// Set by `shutdown` before its first final-state write (§5 step 9.3).
     closing: Arc<AtomicBool>,
+    /// The turn the event loop is running (set when its prompt starts, cleared when it ends or
+    /// the connection closes). A governor cancel is only sent for the turn that requested it.
+    current_turn: std::sync::Mutex<Option<TurnId>>,
     cancel_ack: Duration,
     unexpected: watch::Sender<Option<CloseReason>>,
     /// True once the event loop ended.
@@ -532,9 +560,25 @@ impl Shared {
         .await
     }
 
-    /// §5A rows C1 / C2 (steps 2–3 here): handler first, then `session/cancel`.
-    async fn cancel_turn(&self) -> Result<(), OrchestratorError> {
-        if self.closing.load(Ordering::SeqCst) {
+    fn current_turn(&self) -> Option<TurnId> {
+        self.current_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set_current_turn(&self, turn: Option<TurnId>) {
+        *self
+            .current_turn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = turn;
+    }
+
+    /// §5A rows C1 / C2 (steps 2–3 here): handler first, then `session/cancel`. `target`: only
+    /// if that turn is still the running one (a governor cancel must not hit a later turn).
+    async fn cancel_turn(&self, target: Option<&TurnId>) -> Result<(), OrchestratorError> {
+        let stale = || target.is_some_and(|t| self.current_turn().as_ref() != Some(t));
+        if self.closing.load(Ordering::SeqCst) || stale() {
             return Ok(());
         }
         let info = self.info().await?;
@@ -545,6 +589,9 @@ impl Shared {
             return Ok(());
         }
         self.handler.on_turn_cancel(self.ctx.session.clone()).await;
+        if stale() {
+            return Ok(());
+        }
         match self.conn.cancel(&self.acp_session).await {
             Ok(()) | Err(AcpError::Closed) => Ok(()),
             Err(e) => Err(OrchestratorError::Agent(
@@ -686,7 +733,7 @@ impl EventLoop {
                 // the connection is gone.
                 Next::Event(None) => break,
                 Next::Cmd(Some(LoopCmd::Prompt { turn, text, reply })) => {
-                    self.start_prompt(turn, text, reply)
+                    self.start_prompt(turn, text, reply).await
                 }
                 // The runtime object was dropped: stop; dropping the connection ends the
                 // process tree (like a host exit; recovery fixes the stored state).
@@ -861,17 +908,30 @@ impl EventLoop {
 
     /// The governor's `TurnCancelled` limit fired: cancel the turn exactly once, through the
     /// same path as a user cancel (handler first, then `session/cancel`), without waiting here.
+    /// Outside a turn there is nothing to cancel (the limit was stored as `truncated`); the
+    /// cancel names its turn and does nothing once another turn runs.
     fn after_governor(&mut self, cancel_requested: bool) {
+        let Some(turn) = self.turn.clone() else {
+            return;
+        };
         if cancel_requested && !self.cancel_sent {
             self.cancel_sent = true;
             let shared = Arc::clone(&self.shared);
             tokio::spawn(async move {
-                let _ = shared.cancel_turn().await;
+                let _ = shared.cancel_turn(Some(&turn)).await;
             });
         }
     }
 
-    fn start_prompt(
+    fn set_turn(&mut self, turn: Option<TurnId>) {
+        self.shared.set_current_turn(turn.clone());
+        self.turn = turn;
+    }
+
+    /// A new turn: text received between turns is flushed (no `turn_id`) and the governor's
+    /// per-turn state (limits fired, stopped, cancel requested) is reset first, so nothing of
+    /// the time between turns carries over into this turn.
+    async fn start_prompt(
         &mut self,
         turn: TurnId,
         text: String,
@@ -881,7 +941,23 @@ impl EventLoop {
             let _ = reply.send(Err(OrchestratorError::Closed));
             return;
         }
-        self.turn = Some(turn);
+        let flushed = self
+            .with_governor(|g, ctx| {
+                let outs = reset_for_turn(g, &ctx.redactor);
+                ctx.write_all(output_items(None, outs, g.dropped_bytes()))
+                    .err()
+                    .map(|e| store_error_kind(&e))
+            })
+            .await;
+        if let Some(Some(kind)) = flushed {
+            tracing::warn!(
+                session_id = %self.shared.ctx.session.as_str(),
+                error = kind,
+                "text received between turns could not be written"
+            );
+        }
+        self.dirty = false;
+        self.set_turn(Some(turn));
         self.cancel_sent = false;
         self.write_error = None;
         let conn = Arc::clone(&self.shared.conn);
@@ -962,11 +1038,12 @@ impl EventLoop {
     /// End of turn: flush everything (own transaction), then S09 / S15 chosen inside the
     /// transaction that writes it.
     async fn end_turn(&mut self, stop: StopReason) -> Result<StopReason, OrchestratorError> {
-        let Some(turn) = self.turn.take() else {
+        let Some(turn) = self.turn.clone() else {
             return Err(OrchestratorError::Internal(
                 "turn ended without a turn".into(),
             ));
         };
+        self.set_turn(None);
         let t = turn.clone();
         let result = self
             .with_governor(move |g, ctx| {
@@ -1022,20 +1099,33 @@ impl EventLoop {
             return;
         }
         self.close_handled = true;
-        let turn = self.turn.take();
+        let turn = self.turn.clone();
+        self.set_turn(None);
         let closing = Arc::clone(&self.shared.closing);
         let (failure, rules) = error.unwrap_or_else(|| close_failure(&reason, &self.shared));
         let (f, rs, r) = (failure.clone(), rules.clone(), reason.clone());
         let action = self
             .with_governor(move |g, ctx| {
                 let outs = g.end_turn(&ctx.redactor);
-                let _ = ctx.write_all(output_items(turn.as_ref(), outs, g.dropped_bytes()));
-                close_write(ctx, &closing, &r, &f, &rs, true)
+                let flushed = ctx.write_all(output_items(turn.as_ref(), outs, g.dropped_bytes()));
+                (
+                    flushed.err().map(|e| store_error_kind(&e)),
+                    close_write(ctx, &closing, &r, &f, &rs, true),
+                )
             })
             .await;
+        // The flushed text is lost; nobody waits for this turn any more, so only a warning
+        // (no agent text in it).
+        if let Some((Some(kind), _)) = &action {
+            tracing::warn!(
+                session_id = %self.shared.ctx.session.as_str(),
+                error = kind,
+                "text of the closed turn could not be written"
+            );
+        }
         // The governor task or the store write failed: re-read the state and try once more.
         let action = match action {
-            Some(Ok(a)) => Some(a),
+            Some((_, Ok(a))) => Some(a),
             _ => close_write_blocking(&self.shared, &reason, &failure, &rules, true)
                 .await
                 .ok(),
@@ -1081,7 +1171,7 @@ impl EventLoop {
         if let Some(p) = self.prompt.take() {
             let _ = p.reply.send(Err(OrchestratorError::Closed));
         }
-        self.turn = None;
+        self.set_turn(None);
     }
 }
 
@@ -1298,16 +1388,26 @@ fn write_launch_failed(
     })
 }
 
-/// The `CapabilitySnapshot` of `info` with every agent string redacted and bounded to its schema
-/// limit, and the redaction rules that fired (stored with `session.capabilities_detected`).
+/// The `CapabilitySnapshot` of `info` with every agent string redacted (`agent_info`,
+/// `auth_method_ids` also bounded to their schema limits; every string value of
+/// `acp_agent_capabilities` through `redact_json`), and the redaction rules that fired (stored
+/// with `session.capabilities_detected`). `events.md`: values matching secret patterns are never
+/// stored.
 fn clean_snapshot(
     redactor: &Redactor,
     info: &agentdock_acp::InitializeInfo,
 ) -> (agentdock_core::payload::common::CapabilitySnapshot, Rules) {
     let rules = std::cell::RefCell::new(Rules::new());
-    let snapshot = acp_map::snapshot(info, Timestamp::now(), |s, max| {
-        clean_with(redactor, s, max, &mut rules.borrow_mut())
-    });
+    let snapshot = acp_map::snapshot(
+        info,
+        Timestamp::now(),
+        |s, max| clean_with(redactor, s, max, &mut rules.borrow_mut()),
+        |caps| {
+            let red = redactor.redact_json(caps);
+            rules.borrow_mut().extend(red.applied);
+            red.value
+        },
+    );
     (snapshot, rules.into_inner())
 }
 
@@ -1349,7 +1449,30 @@ impl SessionRuntime {
     /// S01 writes S03 `starting → failed (launch_failed)` with outcome `failed` (row A5). When
     /// `abort` turns true during the launch (row H7) the process is stopped and S03 is written
     /// with outcome `cancelled`; before S01 nothing is written. Returns `Err(Aborted)` then.
+    ///
+    /// Cancel-safe: the launch runs in its own task, so dropping this future never leaves the
+    /// session `starting`. If the caller is gone when the launch finishes, a launched session is
+    /// shut down with outcome `cancelled` (S06) and a failed one already has its S03. To stop a
+    /// launch early, use `abort`.
     pub async fn launch(
+        store: Arc<Store>,
+        artifacts: Arc<ArtifactStore>,
+        cfg: SessionConfig,
+        handler: Arc<dyn PermissionHandler>,
+        abort: watch::Receiver<bool>,
+    ) -> Result<Self, OrchestratorError> {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let launched = Self::launch_inner(store, artifacts, cfg, handler, abort).await;
+            if let Err(Ok(rt)) = tx.send(launched) {
+                let _ = rt.shutdown(SessionOutcome::Cancelled).await;
+            }
+        });
+        rx.await
+            .map_err(|_| OrchestratorError::Internal("launch task failed".into()))?
+    }
+
+    async fn launch_inner(
         store: Arc<Store>,
         artifacts: Arc<ArtifactStore>,
         cfg: SessionConfig,
@@ -1505,10 +1628,13 @@ impl SessionRuntime {
         let ready = {
             let ctx = ctx.clone();
             let mut rules = Rules::new();
-            // An id over the schema limit is not stored at all: a cut id would name another
-            // session.
-            let external = (acp_session.0.chars().count() <= bound::EXTERNAL_SESSION_ID)
-                .then(|| ctx.clean(&acp_session.0, bound::EXTERNAL_SESSION_ID, &mut rules));
+            // An id over the schema limit after redaction is not stored at all: a cut id would
+            // name another session.
+            let red = ctx.redactor.redact_text(&acp_session.0);
+            let external = (red.value.chars().count() <= bound::EXTERNAL_SESSION_ID).then(|| {
+                rules.extend(red.applied);
+                red.value
+            });
             blocking(move || {
                 ctx.store
                     .transact(|tx| {
@@ -1551,6 +1677,7 @@ impl SessionRuntime {
             acp_session,
             handler,
             closing: Arc::new(AtomicBool::new(false)),
+            current_turn: std::sync::Mutex::new(None),
             cancel_ack: cfg.timeouts.cancel_ack,
             unexpected,
             loop_done,
@@ -1580,6 +1707,11 @@ impl SessionRuntime {
 
     /// S05 `idle → active` + `session.prompt_submitted` (one transaction, persist_then_act), then
     /// the ACP prompt. Resolves after S09 / S15 (`turn_ended`) is committed.
+    ///
+    /// Cancel-safe: S05 and the hand-over of the prompt to the event loop run in their own task,
+    /// so dropping this future never leaves the session `active` without a running turn. A
+    /// dropped call's turn still runs to its end (S09 / S15); only its answer is lost. A
+    /// `prompt` issued meanwhile gets `NotIdle`.
     pub async fn prompt(
         &self,
         text: &str,
@@ -1590,13 +1722,42 @@ impl SessionRuntime {
             return Err(OrchestratorError::Closed);
         }
         let turn = TurnId::generate();
+        let submitted = tokio::spawn(submit_prompt(
+            Arc::clone(&self.shared),
+            self.cmds.clone(),
+            turn.clone(),
+            text.to_owned(),
+            origin,
+        ));
+        let answer = submitted
+            .await
+            .map_err(|e| OrchestratorError::Internal(format!("prompt task failed: {e}")))??;
+        match answer.await {
+            Ok(Ok(stop)) => Ok((turn, stop)),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(OrchestratorError::Closed),
+        }
+    }
+}
+
+/// The part of [`SessionRuntime::prompt`] that must not be interrupted: S05 +
+/// `prompt_submitted`, then the prompt command to the event loop. Returns the receiver of the
+/// turn's answer.
+async fn submit_prompt(
+    shared: Arc<Shared>,
+    cmds: mpsc::UnboundedSender<LoopCmd>,
+    turn: TurnId,
+    text: String,
+    origin: PromptOrigin,
+) -> Result<oneshot::Receiver<Result<StopReason, OrchestratorError>>, OrchestratorError> {
+    {
         let (actor, wire) = match origin {
             PromptOrigin::User => (ActorKind::User, WireOrigin::User),
             PromptOrigin::Orchestrator => (ActorKind::Orchestrator, WireOrigin::Orchestrator),
         };
         let not_idle = {
-            let ctx = self.shared.ctx.clone();
-            let raw = text.to_owned();
+            let ctx = shared.ctx.clone();
+            let raw = text.clone();
             let turn = turn.clone();
             blocking(move || {
                 let red = ctx.redactor.redact_text(&raw);
@@ -1634,26 +1795,20 @@ impl SessionRuntime {
             return Err(OrchestratorError::NotIdle(state));
         }
         let (reply, answer) = oneshot::channel();
-        let cmd = LoopCmd::Prompt {
-            turn: turn.clone(),
-            text: text.to_owned(),
-            reply,
-        };
-        if self.cmds.send(cmd).is_err() {
+        let cmd = LoopCmd::Prompt { turn, text, reply };
+        if cmds.send(cmd).is_err() {
             return Err(OrchestratorError::Closed);
         }
-        match answer.await {
-            Ok(Ok(stop)) => Ok((turn, stop)),
-            Ok(Err(e)) => Err(e),
-            Err(_) => Err(OrchestratorError::Closed),
-        }
+        Ok(answer)
     }
+}
 
+impl SessionRuntime {
     /// User cancel of the current turn: `handler.on_turn_cancel` first (persist), then
     /// `session/cancel` (§5A rows C1, C2). Not `active` / `awaiting_permission` → `Ok`, nothing
     /// sent. The turn then ends through `prompt` (S09 or S15, `stop_reason: cancelled`).
     pub async fn cancel(&self) -> Result<(), OrchestratorError> {
-        self.shared.cancel_turn().await
+        self.shared.cancel_turn(None).await
     }
 
     /// Host-initiated close (§5A rows H1–H6). `outcome` is carried by the closing transition.
@@ -1964,6 +2119,83 @@ mod tests {
         assert!(rules.contains(&RedactionRule::Truncated), "{rules:?}");
         use agentdock_core::PayloadRules;
         assert_eq!(snap.validate(), Ok(()));
+    }
+
+    /// #115 round 2 review B1: string values of `acp_agent_capabilities` are redacted too, and
+    /// their rules are reported.
+    #[test]
+    fn capability_values_are_redacted() {
+        let secret = "super-secret-key-123";
+        let token = format!("ghp_{}", "0".repeat(36));
+        let redactor = Redactor::new(&[secret.to_owned()], &[]);
+        let info = agentdock_acp::InitializeInfo {
+            protocol_version: 1,
+            agent_capabilities: serde_json::json!({
+                "loadSession": true,
+                "sessionCapabilities": {"close": {}},
+                "vendorExt": {"token": token, "k": secret}
+            }),
+            auth_methods: vec![],
+            agent_info: None,
+            client_advertised: serde_json::json!({}),
+        };
+        let (snap, rules) = clean_snapshot(&redactor, &info);
+        let caps = Value::Object(snap.acp_agent_capabilities.clone()).to_string();
+        assert!(!caps.contains(&token), "{caps}");
+        assert!(!caps.contains(secret), "{caps}");
+        assert!(!caps.contains("ghp_"), "{caps}");
+        assert!(rules.contains(&RedactionRule::GithubToken), "{rules:?}");
+        assert!(rules.contains(&RedactionRule::KnownSecret), "{rules:?}");
+        // The features are unchanged and still match the stored capabilities.
+        assert!(snap.features.load_session && snap.features.close_session);
+        use agentdock_core::PayloadRules;
+        assert_eq!(snap.validate(), Ok(()));
+    }
+
+    /// #115 round 2 review, suggestion 2: a `TurnCancelled` limit that fires between turns is
+    /// stored as `truncated` (no turn to cancel), and the next turn starts from a clean
+    /// governor (not stopped, no cancel requested).
+    #[test]
+    fn limit_between_turns_does_not_reach_the_next_turn() {
+        use agentdock_core::output::Channel;
+        let redactor = Redactor::new(&[], &[]);
+        let limits = OutputLimits {
+            max_turn_bytes: 8,
+            ..OutputLimits::default()
+        };
+        let mut g = OutputGovernor::new(limits, LimitAction::TurnCancelled);
+        let outs = g.push_chunk(Channel::AgentMessage, "early update", 0, &redactor);
+        assert!(g.cancel_requested());
+        let items = output_items(None, outs, g.dropped_bytes());
+        let limited: Vec<_> = items
+            .iter()
+            .filter_map(|(_, body, _)| match body {
+                EventBody::SessionOutputLimited(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limited.len(), 1);
+        assert_eq!(limited[0].turn_id, None);
+        assert_eq!(limited[0].limit, OutputLimit::MaxTurnBytes);
+        assert_eq!(limited[0].action, OutputLimitAction::Truncated);
+
+        let _ = reset_for_turn(&mut g, &redactor);
+        assert!(!g.cancel_requested());
+        let turn = TurnId::generate();
+        let mut outs = g.push_chunk(Channel::AgentMessage, "hi", 10, &redactor);
+        outs.extend(g.end_turn(&redactor));
+        let items = output_items(Some(&turn), outs, g.dropped_bytes());
+        assert!(
+            items.iter().any(|(_, body, _)| matches!(
+                body,
+                EventBody::SessionMessageDelta(p)
+                    if p.content.text.as_deref() == Some("hi") && p.turn_id == Some(turn.clone())
+            )),
+            "the new turn's text is stored"
+        );
+        assert!(!items
+            .iter()
+            .any(|(_, body, _)| matches!(body, EventBody::SessionOutputLimited(_))));
     }
 
     /// #115 review, suggestion 5.

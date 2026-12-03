@@ -115,6 +115,16 @@ mod tests {
     }
 
     /// The limits above are the schema's `maxLength`s.
+    ///
+    /// Coverage: every agent-provided string this crate writes, by event —
+    /// `session.tool_call` (`tool_call_id`, `title`, `locations[]`), `session.plan_updated`
+    /// (`entries[].content`), `usage.reported` (`cost.unit`), `session.capabilities_detected`
+    /// (`agent_info.{name,title,version}`, `auth_method_ids[]`), `session.state_changed` /
+    /// `session.created` (`external_session_id`), every `Failure.message` and the prompt text
+    /// (`RedactedText`). Not listed: `session.message_delta` text (bounded by the P3-5a
+    /// governor), `Usage.provider` / `model` (never written here: `None`),
+    /// `acp_agent_capabilities` (an object without `maxLength`; its strings are redacted),
+    /// `Failure.code` (fixed codes of this crate, not agent data).
     #[test]
     fn limits_match_the_schema() {
         let path = concat!(

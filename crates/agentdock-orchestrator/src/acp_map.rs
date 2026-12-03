@@ -200,11 +200,15 @@ pub(crate) fn strip_meta(value: &mut Value) {
 
 /// The `CapabilitySnapshot` of one `initialize` (P2-2 `derive_features`; `_meta` stripped).
 /// `clean(text, max_chars)` scrubs agent-provided strings (name, title, version, auth method ids)
-/// and bounds each to its schema `maxLength` ([`crate::bound`]).
+/// and bounds each to its schema `maxLength` ([`crate::bound`]). `redact_caps` scrubs every string
+/// value of `agentCapabilities` (after `features` is derived: the features only read booleans and
+/// whether `sessionCapabilities.*`, `auth.logout` are objects, which redaction never changes for
+/// those keys).
 pub(crate) fn snapshot(
     info: &InitializeInfo,
     detected_at: Timestamp,
     clean: impl Fn(&str, usize) -> String,
+    redact_caps: impl FnOnce(&Value) -> Value,
 ) -> CapabilitySnapshot {
     let mut caps = info.agent_capabilities.clone();
     strip_meta(&mut caps);
@@ -212,7 +216,12 @@ pub(crate) fn snapshot(
         Value::Object(map) => map,
         _ => Map::new(),
     };
-    let features = derive_features(&Value::Object(caps.clone()));
+    let caps = Value::Object(caps);
+    let features = derive_features(&caps);
+    let caps = match redact_caps(&caps) {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
     let agent_info = info.agent_info.as_ref().and_then(|a| {
         let name = a.get("name").and_then(Value::as_str)?;
         let version = a.get("version").and_then(Value::as_str)?;
@@ -439,7 +448,7 @@ mod tests {
             client_advertised: json!({"fs": {"readTextFile": false, "writeTextFile": false},
                                       "terminal": false}),
         };
-        let snap = snapshot(&info, Timestamp::now(), |s, _| s.to_owned());
+        let snap = snapshot(&info, Timestamp::now(), |s, _| s.to_owned(), Value::clone);
         assert!(!Value::Object(snap.acp_agent_capabilities.clone())
             .to_string()
             .contains("_meta"));
