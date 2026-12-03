@@ -110,3 +110,118 @@ async fn inherited_git_dir_is_ignored() {
         "toplevel {top:?} is not the cwd repo"
     );
 }
+
+/// Restores `PATH` when dropped (also when the test panics).
+struct PathRestore(Option<std::ffi::OsString>);
+
+impl Drop for PathRestore {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+    }
+}
+
+/// git-lfs reads `lfs.extension.<name>.clean|smudge` from the repository config and runs it, also
+/// when its filter is installed globally (trusted). Needs git-lfs; skipped without it. git-lfs
+/// splits the command itself and does not understand quoting, so the helper is found through
+/// `PATH` (the test prepends its directory; `PATH` is process-global, hence this binary) and
+/// writes its marker file relative to the directory the extension runs in.
+#[tokio::test]
+async fn lfs_extension_in_repo_config_is_not_executed() {
+    let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let has_lfs = Command::new(git_exe())
+        .args(["lfs", "version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_lfs {
+        eprintln!("SKIPPED: git-lfs is not installed on this machine");
+        return;
+    }
+    let tmp = temp_dir();
+    let root = tmp.path().to_path_buf();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    assert!(plain_git(&repo)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    let cwd = match scope.check(repo.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+    let git = Git::discover(None, &path_dirs(), root.join("empty-hooks"), redactor())
+        .await
+        .unwrap();
+
+    let marker_dir = Path::new(env!("CARGO_BIN_EXE_agentdock-test-marker"))
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let _restore = PathRestore(std::env::var_os("PATH"));
+    let mut dirs = vec![marker_dir];
+    dirs.extend(path_dirs());
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+
+    // The control needs the lfs filter itself; install it into this repository only.
+    assert!(plain_git(&repo)
+        .args(["lfs", "install", "--local", "--skip-repo"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("a.bin"), "payload\n").unwrap();
+
+    let set_ext = |marker_name: &str| {
+        let cmd = format!("agentdock-test-marker {marker_name}");
+        for (k, v) in [
+            ("lfs.extension.x.clean", cmd.as_str()),
+            ("lfs.extension.x.smudge", cmd.as_str()),
+            ("lfs.extension.x.priority", "0"),
+        ] {
+            assert!(plain_git(&repo)
+                .args(["config", "--local", k, v])
+                .status()
+                .unwrap()
+                .success());
+        }
+    };
+    let seen = |name: &str| {
+        // the extension runs in the work tree root, or in a temp dir of git-lfs
+        repo.join(name).exists() || root.join(name).exists() || std::path::Path::new(name).exists()
+    };
+
+    set_ext("lfs-guarded.marker");
+    for args in [["add", "-A"], ["status", "--short"]] {
+        let r = git.run(&cwd, &args, TIMEOUT_DEFAULT).await;
+        match r {
+            Err(GitError::UntrustedRepoConfig(entries)) => assert!(
+                entries.iter().any(|e| e.key == "lfs.extension.x.clean"),
+                "{entries:?}"
+            ),
+            other => panic!("expected UntrustedRepoConfig, got {other:?}"),
+        }
+    }
+    assert!(
+        !seen("lfs-guarded.marker"),
+        "lfs extension ran through the wrapper"
+    );
+
+    // Control: the same repository, plain git `add` runs the extension.
+    set_ext("lfs-control.marker");
+    let out = plain_git(&repo).args(["add", "-A"]).output().unwrap();
+    assert!(
+        seen("lfs-control.marker"),
+        "control: plain git did not run the lfs extension: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let _ = std::fs::remove_file("lfs-control.marker");
+}

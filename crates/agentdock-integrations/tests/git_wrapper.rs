@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentdock_core::redact::Redactor;
-use agentdock_integrations::git::{Git, GitError, TIMEOUT_DEFAULT};
+use agentdock_integrations::git::{Git, GitError, UntrustedReason, TIMEOUT_DEFAULT};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 
 const MARKER_BIN: &str = env!("CARGO_BIN_EXE_agentdock-test-marker");
@@ -654,4 +654,121 @@ async fn local_pager_settings_are_neutralized_not_refused() {
     // either. The point is that the settings are not refused and nothing runs.
     ok(&env, &["log"]).await;
     assert!(!m.exists());
+}
+
+fn scoped(env: &Env, dir: &Path) -> ScopedPath {
+    let scope = WorkspaceScope::new(std::slice::from_ref(&env.root)).unwrap();
+    match scope.check(dir.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    }
+}
+
+/// `git submodule add` writes `core.worktree` into `.git/modules/<name>/config`; such a regular
+/// submodule must work, from the superproject and from inside the submodule.
+#[tokio::test]
+async fn real_submodule_works_and_a_foreign_core_worktree_is_refused() {
+    let env = setup().await;
+    let repo = env.cwd.as_path();
+    let src = env.root.join("src repo");
+    std::fs::create_dir(&src).unwrap();
+    assert!(plain_git(&src)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(src.join("f.txt"), "x\n").unwrap();
+    for args in [vec!["add", "-A"], vec!["commit", "-q", "-m", "x"]] {
+        assert!(plain_git(&src)
+            .args(IDENT)
+            .args(&args)
+            .status()
+            .unwrap()
+            .success());
+    }
+    assert!(plain_git(repo)
+        .args(["-c", "protocol.file.allow=always"])
+        .args(IDENT)
+        .args(["submodule", "add", "-q"])
+        .arg(&src)
+        .arg("sub")
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(repo)
+        .args(IDENT)
+        .args(["commit", "-q", "-m", "super"])
+        .status()
+        .unwrap()
+        .success());
+    let modules_cfg = std::fs::read_to_string(repo.join(".git/modules/sub/config")).unwrap();
+    assert!(
+        modules_cfg.to_ascii_lowercase().contains("worktree"),
+        "git did not write core.worktree: {modules_cfg}"
+    );
+
+    ok(&env, &["status"]).await;
+    let sub_cwd = scoped(&env, &repo.join("sub"));
+    env.git
+        .run_ok(&sub_cwd, &["status"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+
+    // The agent points the submodule's work tree somewhere else.
+    assert!(plain_git(&repo.join("sub"))
+        .args(["config", "--local", "core.worktree", &fwd(&env.root)])
+        .status()
+        .unwrap()
+        .success());
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => assert!(
+            entries
+                .iter()
+                .any(|e| e.key.eq_ignore_ascii_case("core.worktree")
+                    && e.submodule.as_deref() == Some("sub")
+                    && e.reason == UntrustedReason::WorktreeMismatch),
+            "{entries:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn common_harmless_repo_settings_are_accepted() {
+    let env = setup().await;
+    for (k, v) in [
+        ("remote.origin.url", "https://example.invalid/x.git"),
+        ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ("branch.main.remote", "origin"),
+        ("branch.main.merge", "refs/heads/main"),
+        ("core.hooksPath", ".husky/_"),
+        ("lfs.repositoryformatversion", "0"),
+        ("color.ui", "auto"),
+        ("push.autoSetupRemote", "true"),
+    ] {
+        set_local(&env, k, v);
+    }
+    ok(&env, &["status"]).await;
+}
+
+#[tokio::test]
+async fn unknown_alias_and_lfs_extension_keys_are_refused() {
+    let env = setup().await;
+    set_local(&env, "alias.x", "!echo hi");
+    set_local(&env, "totally.unknown", "1");
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => {
+            let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+            assert!(
+                keys.contains(&"alias.x") && keys.contains(&"totally.unknown"),
+                "{keys:?}"
+            );
+            assert!(entries
+                .iter()
+                .all(|e| e.reason == UntrustedReason::NotAllowed));
+        }
+        other => panic!("{other:?}"),
+    }
 }

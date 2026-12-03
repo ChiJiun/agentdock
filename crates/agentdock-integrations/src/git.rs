@@ -17,23 +17,28 @@
 //!   config file): `core.fsmonitor` off, `core.hooksPath` at an empty directory, no `ext::`
 //!   transport, no signature checks in `log`, no submodule recursion. `core.sshCommand` is
 //!   deliberately not overridden. Every call also gets `--no-pager` and `GIT_PAGER=cat`.
-//! * **Trust boundary for configuration**: the user's global and system git config is trusted
-//!   (identity, credential helper, git-lfs filters installed with `git lfs install`). The
-//!   repository's own config (scope `local`, `worktree`, anything included from it, `.gitmodules`)
-//!   is **not**: the agent can edit it. Before every command, a preflight
+//! * **Trust boundary for configuration (allowlist)**: the user's global and system git config
+//!   is trusted (identity, credential helper, git-lfs filters installed with `git lfs install`).
+//!   The repository's own config (scope `local`, `worktree`, anything included from it) is
+//!   **not**: the agent can edit it. Before every command a preflight
 //!   (`git config --list --show-origin --show-scope`, with the same safe config, timeout and
-//!   caps) lists the untrusted entries, and the command is refused with
-//!   [`GitError::UntrustedRepoConfig`] when a key in [`BLOCKED_REPO_KEYS`] is present: those keys
-//!   make git run a program or change the work tree. Consequence: filters installed with
-//!   `git lfs install --local` are refused; install git-lfs globally.
-//!   `core.hooksPath`, `core.fsmonitor` and the pager keys are **not** on the list because
-//!   `safe_config` / `--no-pager` already neutralize them (husky writes `core.hooksPath` into
-//!   the local config; refusing it would reject most JS repositories).
+//!   caps) lists the entries of the untrusted scopes, and the command is refused with
+//!   [`GitError::UntrustedRepoConfig`] (key and file, never the value) unless **every** key is on
+//!   [`ALLOWED_REPO_KEYS`]. An allowlist instead of a blocklist because three review rounds each
+//!   found another key that makes git run a program (filters, `gpg.program`, nested repos,
+//!   `lfs.extension.*.clean` read by a globally installed git-lfs, ...). The price: an unusual
+//!   but harmless key in a user's repository is refused too; the message says which key and file.
+//!   [`BLOCKED_REPO_KEYS`] only labels a refusal "can run a program". Consequence: filters
+//!   installed with `git lfs install --local` are refused; install git-lfs globally.
+//!   `core.hooksPath`, `core.fsmonitor` and the pager keys are allowed because `safe_config` /
+//!   `--no-pager` neutralize them (husky writes `core.hooksPath` into the local config).
+//!   `core.worktree` is allowed only when it resolves to the repository's own work tree (git
+//!   writes it into `.git/modules/<name>/config` for every submodule).
 //! * **Nested repositories and submodules**: a populated gitlink (index mode 160000, found with
 //!   `git ls-files --stage`, recursively, at most 32 in total and depth 4, otherwise
-//!   [`GitError::SubmoduleLimit`]) has its own `.git/config`, which `git status` consults
-//!   (clean filters run there). The preflight applies the same check to each of them; their
-//!   `local` / `worktree` scopes are untrusted, and a hit is reported with the submodule path.
+//!   [`GitError::SubmoduleLimit`]) has its own config, which `git status` consults (clean filters
+//!   run there). The preflight applies the same allowlist to each of them and reports a hit with
+//!   the submodule path.
 //! * The whole process tree is supervised (Windows Job Object, Unix process group). A timeout or
 //!   an exceeded output cap kills the tree, not only the launcher (`Git\cmd\git.exe` starts
 //!   `mingw64\bin\git.exe`, which starts `sh`, editors, `git-daemon`, ...). Dropping the future
@@ -47,10 +52,18 @@
 //!
 //! # Residual risk (defense in depth, not a proof)
 //!
-//! * [`BLOCKED_REPO_KEYS`] may be incomplete: git has many config keys that name programs, and
-//!   new ones appear in new versions. Keys not on the list (for example `http.*`, `url.*`,
-//!   `submodule.*.update`, `alias.*`) are not checked; the `.gitattributes` / `.gitmodules` files
-//!   themselves are not inspected.
+//! * [`ALLOWED_REPO_KEYS`] is an allowlist, but an allowed key can still be wrong if git adds
+//!   behavior to it; `.gitattributes` / `.gitmodules` themselves are not inspected. A global
+//!   filter (git-lfs) reads its own repo-level keys: those are refused (`lfs.*`), but another
+//!   global tool with repo-level keys would need the same treatment.
+//! * `extensions.partialclone` is allowed; `GIT_NO_LAZY_FETCH=1` is set, which only exists in git
+//!   2.44+ (older git can fetch missing objects on demand from the configured promisor remote).
+//! * Allowed `remote.<n>.url` / `branch.*` keys choose where fetch/push go; the network boundary
+//!   belongs to P7-2.
+//! * A timeout or cap kills the whole tree and can leave `.git/index.lock` behind; the caller
+//!   deals with it. On Unix the final `start_kill` after a normal exit signals the whole process
+//!   group, which can include a daemon git started (for example a credential cache); P7-2 must
+//!   handle that before it relies on one.
 //! * The preflight and the real command are separate git runs; a config edited in between is not
 //!   covered (the agent runs concurrently with AgentDock). In that window keys that `safe_config`
 //!   does not override (`filter.*.clean`, `gpg.program`, `diff.*.textconv`, ...) can still run.
@@ -122,6 +135,9 @@ pub fn safe_config(empty_hooks_dir: &Path) -> Vec<String> {
         "credential.interactive=never".to_string(),
         // `log` would run `gpg.program` on a forged `gpgsig` header.
         "log.showSignature=false".to_string(),
+        // `commit` / `fetch` would start `gc --auto` / `maintenance run --auto` (and their hooks).
+        "gc.auto=0".to_string(),
+        "maintenance.auto=false".to_string(),
         // A submodule's own config (filters, ...) must not be pulled in by recursion.
         "submodule.recurse=false".to_string(),
         "fetch.recurseSubmodules=false".to_string(),
@@ -143,31 +159,35 @@ enum Sub {
     Any,
 }
 
-/// Repo-level config keys that make git run a program or move the work tree
-/// `(section, subsection, variable)`, all compared case-insensitively; variable `*` is any.
-///
-/// **Defense in depth: this list may be incomplete.** See the module documentation.
+/// Repo-level config keys known to make git (or a program git starts) run a program or move the
+/// work tree `(section, subsection, variable)`, all compared case-insensitively; variable `*` is
+/// any. **This list no longer decides anything**: what is let through is decided by
+/// [`ALLOWED_REPO_KEYS`] alone. It only classifies a refusal ("runs a program" instead of "not on
+/// the allowlist") for the error message.
 const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
     // Content filters (`.gitattributes`): status, add, diff, checkout, worktree add.
     ("filter", Sub::Some, "clean"),
     ("filter", Sub::Some, "smudge"),
     ("filter", Sub::Some, "process"),
+    // git-lfs reads these from the repo config even when its filter itself is installed globally.
+    ("lfs", Sub::Some, "clean"),
+    ("lfs", Sub::Some, "smudge"),
+    ("lfs", Sub::Some, "path"),
+    ("lfs", Sub::Some, "args"),
+    ("lfs", Sub::None, "standalonetransferagent"),
     // Signing programs (commit.gpgsign, log.showSignature, tag -s ...).
     ("gpg", Sub::Any, "program"),
     ("gpg", Sub::Some, "defaultkeycommand"),
-    // Editors and hooks. Not listed on purpose: `core.hooksPath` and `core.fsmonitor` (overridden
-    // by `safe_config`; command-line config wins), `core.pager` / `pager.*` (every call gets
-    // `--no-pager` and `GIT_PAGER=cat`; git never pages into a pipe anyway). Tools such as husky
-    // write `core.hooksPath` into the local config, so blocking it would refuse most JS repos.
+    // Editors and hooks.
     ("core", Sub::None, "editor"),
     ("sequence", Sub::None, "editor"),
     ("hook", Sub::Any, "*"),
     ("trailer", Sub::Some, "cmd"),
     ("trailer", Sub::Some, "command"),
     ("interactive", Sub::None, "difffilter"),
-    // Not known to be triggerable by the commands AgentDock runs; blocked to be safe.
+    // `commit` can trigger `gc --auto`, which runs this hook (also neutralized by `gc.auto=0`).
     ("gc", Sub::None, "recentobjectshook"),
-    // Moves the work tree outside the scope-checked directory.
+    // Moves the work tree (allowed only for a submodule's own worktree path, see below).
     ("core", Sub::None, "worktree"),
     ("core", Sub::None, "alternaterefscommand"),
     // Diff / merge drivers and tools.
@@ -191,77 +211,313 @@ const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
     ("includeif", Sub::Some, "path"),
 ];
 
+/// The **only** repo-level (untrusted scope) keys AgentDock lets through
+/// `(section, subsection, variables)`, compared case-insensitively (subsection: any); variable
+/// `*` is any. A key is here only when neither git nor a program git starts for the commands
+/// AgentDock runs executes a command because of it, and it does not change the trust or network
+/// boundary. When unsure, a key is **not** here: it makes the call fail with
+/// [`GitError::UntrustedRepoConfig`] (which names the key and the file), so an unusual but
+/// harmless setting in a user's repository can be refused by mistake. Deliberately absent:
+/// `alias.*` (`!cmd`), `filter.*`, `lfs.*` except `repositoryformatversion`, `http.*`,
+/// `credential.*`, `url.*`, `submodule.<n>.update`, `core.editor`, `core.sshCommand`, `gui.*`,
+/// `guitool.*`, `include*`, every `*.program`, `*.command`, `*.cmd`, `*.path` of a tool.
+///
+/// Notes on entries that look risky:
+/// * `core.hooksPath`, `core.fsmonitor`, `core.pager` are neutralized by `safe_config` /
+///   `--no-pager` (command-line config wins), so they may stay; husky writes `core.hooksPath`.
+/// * `extensions.partialclone`, `remote.<n>.promisor`: a partial clone can fetch missing objects
+///   on demand. `GIT_NO_LAZY_FETCH=1` is set on every call (git 2.44+; older git has no such
+///   switch, a documented residual risk), and the remote URL stays the user's repo remote.
+/// * `remote.<n>.url|pushurl` and `branch.<n>.remote` choose where fetch/push go; that boundary is
+///   P7-2's (push), nothing here runs a command for them (`ext::` is off, `protocol.*` fixed).
+/// * `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `user.signingkey`: the signing program stays
+///   the user's global `gpg.program` or git's default (`gpg.*.program` is refused here).
+const ALLOWED_REPO_KEYS: &[(&str, Sub, &[&str])] = &[
+    (
+        "core",
+        Sub::None,
+        &[
+            "repositoryformatversion",
+            "filemode",
+            "bare",
+            "logallrefupdates",
+            "ignorecase",
+            "symlinks",
+            "precomposeunicode",
+            "autocrlf",
+            "eol",
+            "safecrlf",
+            "longpaths",
+            "quotepath",
+            "checkstat",
+            "trustctime",
+            "untrackedcache",
+            "hidedotfiles",
+            "sharedrepository",
+            "protecthfs",
+            "protectntfs",
+            "sparsecheckout",
+            "sparsecheckoutcone",
+            // Neutralized by `safe_config` / `--no-pager`.
+            "fsmonitor",
+            "hookspath",
+            "pager",
+            // `core.worktree` is special-cased (equal to the repository's own work tree only).
+        ],
+    ),
+    (
+        "extensions",
+        Sub::None,
+        &[
+            "objectformat",
+            "worktreeconfig",
+            "partialclone",
+            "refstorage",
+            "preciousobjects",
+            "noop",
+            "relativeworktrees",
+        ],
+    ),
+    ("index", Sub::None, &["sparse"]),
+    // `pager.<cmd>`: neutralized by `--no-pager` / `GIT_PAGER=cat`.
+    ("pager", Sub::None, &["*"]),
+    (
+        "remote",
+        Sub::Some,
+        &[
+            "url",
+            "pushurl",
+            "fetch",
+            "push",
+            "tagopt",
+            "prune",
+            "pruneTags",
+            "promisor",
+            "partialclonefilter",
+            // Written by the GitHub CLI.
+            "gh-resolved",
+        ],
+    ),
+    (
+        "branch",
+        Sub::Some,
+        &[
+            "remote",
+            "merge",
+            "rebase",
+            "pushremote",
+            "description",
+            // Written by VS Code / the GitHub CLI.
+            "vscode-merge-base",
+            "gh-merge-base",
+        ],
+    ),
+    ("user", Sub::None, &["name", "email", "signingkey"]),
+    ("commit", Sub::None, &["gpgsign"]),
+    ("tag", Sub::None, &["gpgsign"]),
+    ("gpg", Sub::None, &["format"]),
+    ("init", Sub::None, &["defaultbranch"]),
+    ("pull", Sub::None, &["rebase", "ff"]),
+    (
+        "push",
+        Sub::None,
+        &["default", "autosetupremote", "followtags"],
+    ),
+    ("fetch", Sub::None, &["prune", "pruneTags"]),
+    ("lfs", Sub::None, &["repositoryformatversion"]),
+    ("submodule", Sub::Some, &["url", "active", "branch"]),
+    ("submodule", Sub::None, &["active", "recurse"]),
+    ("diff", Sub::None, &["algorithm", "renames"]),
+    ("merge", Sub::None, &["ff", "conflictstyle"]),
+    ("status", Sub::None, &["showuntrackedfiles"]),
+    ("rebase", Sub::None, &["autostash"]),
+    ("color", Sub::Any, &["*"]),
+    ("advice", Sub::None, &["*"]),
+    ("i18n", Sub::None, &["commitencoding", "logoutputencoding"]),
+];
+
 /// Scopes whose entries are trusted: the user's own configuration (and our `-c` pairs). Every
-/// other scope (`local`, `worktree`, `submodule`, `unknown`, ...) is repository-controlled.
+/// other scope (`local`, `worktree`, ...) is repository-controlled. (`.gitmodules` is not a
+/// source of `git config --list`.)
 const TRUSTED_SCOPES: &[&str] = &["system", "global", "command"];
 
-fn is_blocked_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
-    let Some((section, rest)) = key.split_once('.') else {
-        return false;
-    };
+/// `(section, subsection, variable)` of a key, section and variable lower-cased (git ignores
+/// their case), subsection as is.
+fn split_key(key: &str) -> Option<(String, Option<String>, String)> {
+    let (section, rest) = key.split_once('.')?;
     let (sub, var) = match rest.rsplit_once('.') {
-        Some((sub, var)) => (Some(sub), var),
+        Some((sub, var)) => (Some(sub.to_string()), var),
         None => (None, rest),
     };
-    BLOCKED_REPO_KEYS.iter().any(|(s, kind, v)| {
+    Some((section.to_ascii_lowercase(), sub, var.to_ascii_lowercase()))
+}
+
+fn sub_matches(kind: &Sub, sub: &Option<String>) -> bool {
+    match kind {
+        Sub::None => sub.is_none(),
+        Sub::Some => sub.is_some(),
+        Sub::Any => true,
+    }
+}
+
+fn is_blocked_key(key: &str) -> bool {
+    let Some((section, sub, var)) = split_key(key) else {
+        return false;
+    };
+    BLOCKED_REPO_KEYS
+        .iter()
+        .any(|(s, kind, v)| *s == section && (*v == "*" || *v == var) && sub_matches(kind, &sub))
+}
+
+fn is_allowed_key(key: &str) -> bool {
+    let Some((section, sub, var)) = split_key(key) else {
+        return false;
+    };
+    ALLOWED_REPO_KEYS.iter().any(|(s, kind, vars)| {
         *s == section
-            && (*v == "*" || *v == var)
-            && match kind {
-                Sub::None => sub.is_none(),
-                Sub::Some => sub.is_some(),
-                Sub::Any => true,
-            }
+            && sub_matches(kind, &sub)
+            && vars
+                .iter()
+                .any(|v| *v == "*" || v.eq_ignore_ascii_case(&var))
     })
 }
 
-/// One repository-level setting that made git run be refused. The value is never kept.
+/// Why a repository-level key was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UntrustedReason {
+    /// Known to make git or a helper run a program.
+    RunsProgram,
+    /// `core.worktree` that is not the repository's own work tree.
+    WorktreeMismatch,
+    /// Not on [`ALLOWED_REPO_KEYS`] (not known to be dangerous, but not known to be safe).
+    NotAllowed,
+}
+
+impl UntrustedReason {
+    fn text(self) -> &'static str {
+        match self {
+            Self::RunsProgram => "can run a program",
+            Self::WorktreeMismatch => "moves the work tree",
+            Self::NotAllowed => "not on the allowlist",
+        }
+    }
+}
+
+/// One repository-level setting that was refused. The value is never kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UntrustedConfig {
     /// Path of the submodule / nested repository (relative to the repository AgentDock was
-    /// asked to use) whose own config holds the key; `None` for the repository itself.
+    /// asked to use, redacted) whose own config holds the key; `None` for the repository itself.
     pub submodule: Option<String>,
     pub key: String,
     /// `file:<path>` as printed by `git config --show-origin` (redacted).
     pub origin: String,
+    pub reason: UntrustedReason,
 }
 
 fn describe_untrusted(entries: &[UntrustedConfig]) -> String {
     entries
         .iter()
         .map(|e| match &e.submodule {
-            Some(sub) => format!("{} ({}) in submodule {sub}", e.key, e.origin),
-            None => format!("{} ({})", e.key, e.origin),
+            Some(sub) => format!(
+                "{} ({}) in submodule {sub}: {}",
+                e.key,
+                e.origin,
+                e.reason.text()
+            ),
+            None => format!("{} ({}): {}", e.key, e.origin, e.reason.text()),
         })
         .collect::<Vec<_>>()
-        .join(", ")
+        .join("; ")
+}
+
+/// `core.worktree` is fine only when it names the repository's own work tree: `value` (relative
+/// to the directory of the config file that holds it, i.e. the git dir) must resolve to
+/// `expected`.
+fn worktree_matches(
+    origin: &str,
+    value: Option<&str>,
+    expected: Option<&Path>,
+    base: &Path,
+) -> bool {
+    let (Some(origin_file), Some(value), Some(expected)) =
+        (origin.strip_prefix("file:"), value, expected)
+    else {
+        return false;
+    };
+    // `git config --show-origin` prints a path relative to where it ran (`.git/config`).
+    let origin_path = base.join(origin_file);
+    let Some(git_dir) = origin_path.parent() else {
+        return false;
+    };
+    let value = Path::new(value);
+    let target = if value.is_absolute() {
+        value.to_path_buf()
+    } else {
+        git_dir.join(value)
+    };
+    match (
+        std::fs::canonicalize(target),
+        std::fs::canonicalize(expected),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// The directory of the repository's own work tree for a directory AgentDock is about to use:
+/// the nearest ancestor with a `.git` (directory or file), found like git does but without
+/// consulting any config.
+fn own_worktree(dir: &Path) -> Option<PathBuf> {
+    dir.ancestors()
+        .find(|a| a.join(".git").exists())
+        .map(Path::to_path_buf)
 }
 
 /// Parses `git config --list --show-origin --show-scope -z` (`scope NUL origin NUL key [LF value]
-/// NUL`, repeated) and returns the blocked keys in untrusted scopes.
+/// NUL`, repeated) and returns every key of an untrusted scope that is not on the allowlist.
+/// `expected_worktree` is the one value `core.worktree` may have; `base` is the directory the
+/// listing ran in (relative origins are relative to it).
 fn untrusted_entries(
     stdout: &[u8],
     redactor: &Redactor,
     submodule: Option<&str>,
+    expected_worktree: Option<&Path>,
+    base: &Path,
 ) -> Vec<UntrustedConfig> {
     let text = String::from_utf8_lossy(stdout);
     let fields: Vec<&str> = text.split('\0').collect();
+    let label = submodule.map(|l| redactor.redact_text(l).value);
     let mut out: Vec<UntrustedConfig> = Vec::new();
     for chunk in fields.chunks(3) {
         let [scope, origin, kv] = chunk else { continue };
         if TRUSTED_SCOPES.contains(scope) {
             continue;
         }
-        let key = kv.split_once('\n').map_or(*kv, |(k, _)| k);
-        if is_blocked_key(key) {
-            let entry = UntrustedConfig {
-                submodule: submodule.map(str::to_string),
-                key: key.to_string(),
-                origin: redactor.redact_text(origin).value,
-            };
-            if !out.contains(&entry) {
-                out.push(entry);
+        let (key, value) = match kv.split_once('\n') {
+            Some((k, v)) => (k, Some(v)),
+            None => (*kv, None),
+        };
+        let reason = if key.eq_ignore_ascii_case("core.worktree") {
+            if worktree_matches(origin, value, expected_worktree, base) {
+                continue;
             }
+            UntrustedReason::WorktreeMismatch
+        } else if is_allowed_key(key) {
+            continue;
+        } else if is_blocked_key(key) {
+            UntrustedReason::RunsProgram
+        } else {
+            UntrustedReason::NotAllowed
+        };
+        let entry = UntrustedConfig {
+            submodule: label.clone(),
+            key: key.to_string(),
+            origin: redactor.redact_text(origin).value,
+            reason,
+        };
+        if !out.contains(&entry) {
+            out.push(entry);
         }
     }
     out
@@ -290,11 +546,13 @@ pub enum GitError {
     Failed { status: i32, stderr: String },
     #[error("invalid git argument")]
     BadArgument,
-    /// The repository's own config names a program git would run (or moves the work tree).
-    /// Nothing was executed. The user has to remove the settings.
+    /// The repository's own config has a key that is not on the allowlist (or a `core.worktree`
+    /// that is not the repository's own work tree). Nothing was executed. The user has to remove
+    /// the settings or move them to the global config.
     #[error(
-        "repository git config contains settings that can run programs or move the work tree: {}; \
-         remove them or move them to your global git config (settings in the global config are \
+        "repository git config contains settings AgentDock does not allow: {}. Only a short \
+         allowlist of repository-level settings is accepted, so a harmless but unusual key can \
+         be refused too: remove it, or move it to your global git config (the global config is \
          trusted). git-lfs: use `git lfs install` (global), not `git lfs install --local`",
         describe_untrusted(.0)
     )]
@@ -482,7 +740,14 @@ impl Git {
                 stderr: sanitize_stderr(&self.redactor, &captured.stderr),
             });
         }
-        for entry in untrusted_entries(&captured.stdout, &self.redactor, label) {
+        let expected = own_worktree(dir);
+        for entry in untrusted_entries(
+            &captured.stdout,
+            &self.redactor,
+            label,
+            expected.as_deref(),
+            dir,
+        ) {
             if !hits.contains(&entry) {
                 hits.push(entry);
             }
@@ -691,6 +956,8 @@ fn base_command(exe: &Path) -> Command {
     cmd.env("GIT_SEQUENCE_EDITOR", OsString::from("false"));
     // Never a pager (git does not page into a pipe anyway; `--no-pager` is also passed).
     cmd.env("GIT_PAGER", OsString::from("cat"));
+    // No on-demand fetch of missing objects of a partial clone (git 2.44+).
+    cmd.env("GIT_NO_LAZY_FETCH", OsString::from("1"));
     cmd.env("PAGER", OsString::from("cat"));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -994,31 +1261,90 @@ mod tests {
             "mergetool.x.path",
             "gc.recentObjectsHook",
             "difftool.x.cmd",
+            "lfs.extension.x.clean",
+            "lfs.extension.x.smudge",
+            "lfs.customtransfer.x.path",
+            "lfs.standalonetransferagent",
         ] {
             assert!(is_blocked_key(key), "{key}");
         }
     }
 
     #[test]
-    fn harmless_keys_are_not_blocked() {
+    fn allowlist_accepts_common_safe_keys_case_insensitively() {
         for key in [
-            "user.name",
+            "core.repositoryformatversion",
+            "core.fileMode",
+            "core.AutoCRLF",
+            "core.bare",
             "core.hooksPath",
             "core.fsmonitor",
             "core.pager",
-            "pager.log",
-            "submodule.recurse",
-            "core.autocrlf",
-            "filter.lfs.required",
-            "gpg.format",
-            "commit.gpgsign",
+            "extensions.worktreeConfig",
+            "extensions.partialClone",
             "remote.origin.url",
-            "diff.algorithm",
-            "merge.ff",
-            "core.bare",
-            "noperiod",
+            "remote.my.fork.pushurl",
+            "remote.origin.pruneTags",
+            "branch.main.remote",
+            "branch.feature.x.merge",
+            "branch.main.vscode-merge-base",
+            "user.name",
+            "user.email",
+            "commit.gpgsign",
+            "init.defaultBranch",
+            "push.autoSetupRemote",
+            "lfs.repositoryformatversion",
+            "submodule.sub.url",
+            "submodule.sub.active",
+            "color.ui",
+            "color.diff.new",
+            "advice.detachedHead",
         ] {
-            assert!(!is_blocked_key(key), "{key}");
+            assert!(is_allowed_key(key), "{key}");
+        }
+    }
+
+    #[test]
+    fn allowlist_rejects_everything_else() {
+        for key in [
+            // known dangerous
+            "filter.lfs.clean",
+            "filter.lfs.required",
+            "lfs.extension.x.clean",
+            "lfs.extension.x.priority",
+            "lfs.customtransfer.x.path",
+            "lfs.standalonetransferagent",
+            "lfs.url",
+            "gpg.program",
+            "gpg.ssh.program",
+            "core.editor",
+            "core.sshCommand",
+            "core.worktree",
+            "hook.x.command",
+            "include.path",
+            "alias.st",
+            "alias.x",
+            "submodule.sub.update",
+            "submodule.sub.ignore",
+            "credential.helper",
+            "http.proxy",
+            "url.x.insteadof",
+            "gui.editor",
+            "guitool.x.cmd",
+            "diff.external",
+            "remote.origin.uploadpack",
+            "remote.origin.proxy",
+            // unknown or malformed
+            "totally.unknown",
+            "noperiod",
+            "core.",
+            ".bare",
+            // right variable, wrong shape of the key
+            "core.sub.bare",
+            "remote.url",
+            "user.sub.name",
+        ] {
+            assert!(!is_allowed_key(key), "{key}");
         }
     }
 
@@ -1034,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn only_repository_scopes_are_untrusted() {
+    fn only_repository_scopes_are_checked_and_only_allowlisted_keys_pass() {
         let r = Redactor::new(&[], &[]);
         let bytes = listing(&[
             (
@@ -1058,15 +1384,102 @@ mod tests {
                 "file:/r/.git/config.worktree",
                 "core.editor\nvim",
             ),
-            ("submodule", "file:/r/.gitmodules", "hook.y.command\nz"),
+            (
+                "local",
+                "file:/r/.git/modules/sub/config",
+                "hook.y.command\nz",
+            ),
             ("local", "file:/r/.git/config", "user.name\nt"),
             ("local", "file:/r/.git/config", "core.bare"),
+            (
+                "local",
+                "file:/r/.git/config",
+                "remote.origin.url\nhttps://h/x",
+            ),
+            ("local", "file:/r/.git/config", "some.unknown\nv"),
+            ("local", "file:/r/.git/config", "alias.x\n!sh -c y"),
         ]);
-        let hits = untrusted_entries(&bytes, &r, None);
-        let keys: Vec<&str> = hits.iter().map(|h| h.key.as_str()).collect();
-        assert_eq!(keys, ["filter.x.clean", "core.editor", "hook.y.command"]);
+        let hits = untrusted_entries(&bytes, &r, None, None, Path::new("/"));
+        let got: Vec<(&str, UntrustedReason)> =
+            hits.iter().map(|h| (h.key.as_str(), h.reason)).collect();
+        assert_eq!(
+            got,
+            [
+                ("filter.x.clean", UntrustedReason::RunsProgram),
+                ("core.editor", UntrustedReason::RunsProgram),
+                ("hook.y.command", UntrustedReason::RunsProgram),
+                ("some.unknown", UntrustedReason::NotAllowed),
+                ("alias.x", UntrustedReason::NotAllowed),
+            ]
+        );
         // values never appear in the entries
         assert!(hits.iter().all(|h| !h.origin.contains("prog")));
+        let msg = GitError::UntrustedRepoConfig(hits).to_string();
+        assert!(
+            msg.contains("some.unknown") && msg.contains("allowlist"),
+            "{msg}"
+        );
+        assert!(!msg.contains("!sh"), "{msg}");
+    }
+
+    #[test]
+    fn submodule_label_is_redacted() {
+        let r = Redactor::new(&[], &[]);
+        let token = format!("ghp_{}", "0".repeat(36));
+        let bytes = listing(&[("local", "file:/r/config", "hook.y.command\nz")]);
+        let hits = untrusted_entries(
+            &bytes,
+            &r,
+            Some(&format!("mods/{token}")),
+            None,
+            Path::new("/"),
+        );
+        assert_eq!(hits.len(), 1);
+        assert!(
+            !hits[0]
+                .submodule
+                .clone()
+                .unwrap_or_default()
+                .contains("ghp_0"),
+            "{hits:?}"
+        );
+    }
+
+    #[test]
+    fn core_worktree_must_resolve_to_the_expected_directory() {
+        let r = Redactor::new(&[], &[]);
+        let tmp = std::env::temp_dir().join(format!("agentdock-wt-test-{}", std::process::id()));
+        let work = tmp.join("super").join("sub");
+        let gitdir = tmp.join("super").join(".git").join("modules").join("sub");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&gitdir).unwrap();
+        let origin = format!("file:{}", gitdir.join("config").display());
+        let rel = "../../../sub"; // what git writes: relative to the git dir
+        let entries = |value: &str| {
+            let kv = format!("core.worktree\n{value}");
+            listing(&[("local", origin.as_str(), kv.as_str())])
+        };
+        assert!(untrusted_entries(&entries(rel), &r, None, Some(&work), &tmp).is_empty());
+        let abs = work.display().to_string();
+        assert!(untrusted_entries(&entries(&abs), &r, None, Some(&work), &tmp).is_empty());
+        // elsewhere, the parent, or no expected directory: refused
+        let other = tmp.join("super").display().to_string();
+        for (value, expected) in [
+            (other.as_str(), Some(&work)),
+            ("../../..", Some(&work)),
+            (rel, None),
+        ] {
+            let hits = untrusted_entries(
+                &entries(value),
+                &r,
+                None,
+                expected.map(|p| p.as_path()),
+                &tmp,
+            );
+            assert_eq!(hits.len(), 1, "{value}");
+            assert_eq!(hits[0].reason, UntrustedReason::WorktreeMismatch);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]
