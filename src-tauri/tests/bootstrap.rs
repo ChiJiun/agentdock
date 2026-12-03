@@ -263,6 +263,12 @@ fn corrupt_db_reports_backup_and_keeps_original() {
 
     let (code, backup) = failed(start(&dir));
     assert_eq!(code, "database_corrupt");
+    match start(&dir) {
+        Err(StartupStatus::Failed { data_dir, .. }) => {
+            assert_eq!(data_dir, Some(dir.display().to_string()), "folder reported");
+        }
+        other => panic!("{:?}", other.err()),
+    }
     let backup = backup.expect("backup path reported");
     assert!(Path::new(&backup).exists());
     assert_eq!(
@@ -290,6 +296,31 @@ fn too_new_schema_reported() {
         bytes,
         "original kept unchanged"
     );
+}
+
+#[test]
+fn unusable_data_dir_reports_startup_io_with_the_folder() {
+    let tmp = TempDir::new("io");
+    let dir = tmp.data_dir();
+    // A file where the app data directory should be: create_dir_all fails, nothing is removed.
+    std::fs::write(&dir, b"not a directory").unwrap();
+    match start(&dir) {
+        Err(StartupStatus::Failed {
+            code,
+            message,
+            data_dir,
+            ..
+        }) => {
+            assert_eq!(code, "startup_io");
+            assert!(
+                !message.contains(&*dir.to_string_lossy()),
+                "kind only: {message}"
+            );
+            assert_eq!(data_dir, Some(dir.display().to_string()));
+        }
+        other => panic!("expected startup_io, got {:?}", other.err()),
+    }
+    assert_eq!(std::fs::read(&dir).unwrap(), b"not a directory");
 }
 
 #[test]

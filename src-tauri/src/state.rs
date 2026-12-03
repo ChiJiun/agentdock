@@ -48,10 +48,17 @@ pub enum StartupStatus {
         message: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backup: Option<String>,
+        /// The app data directory, so the user knows which folder is affected (unknown when the
+        /// path itself could not be resolved).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_dir: Option<String>,
     },
 }
 
-/// Number of entities recovery changed (the lists of `system.recovery_completed`).
+/// Number of entities recovery changed: the lists of `system.recovery_completed`.
+/// `sessions_unarchived` is not counted: those are archived sessions of a task that recovery left
+/// waiting for the user, which recovery unarchives (`session.unarchived{by: system}`) so they are
+/// visible again; that is a visibility change, not one of the recovery results.
 pub fn recovered_items(report: &RecoveryReport) -> usize {
     report.tasks_interrupted.len()
         + report.sessions_disconnected.len()
@@ -67,7 +74,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Every command except `startup_status` starts with `let r = state.ready()?;`.
+    /// Every command except `startup_status` (including `app_info`) checks this first, through the
+    /// command bodies in `crate::commands` (`*_in`), and does nothing else when it fails.
     pub fn ready(&self) -> Result<Arc<Ready>, IpcError> {
         match self.inner.get() {
             None => Err(IpcError {
@@ -108,6 +116,7 @@ mod tests {
             code: code.to_string(),
             message: "m".to_string(),
             backup: None,
+            data_dir: None,
         }
     }
 
@@ -145,7 +154,7 @@ mod tests {
             operations_marked_unknown: vec![OperationId::generate()],
             operations_abandoned: vec![OperationId::generate(), OperationId::generate()],
             checks_marked_unknown: vec![CheckId::generate()],
-            // Also listed in `sessions_disconnected`; never counted twice.
+            // Archived sessions of a waiting task that recovery unarchived: not a recovery result.
             sessions_unarchived: vec![session, SessionId::generate()],
         };
         assert_eq!(recovered_items(&report), 8);

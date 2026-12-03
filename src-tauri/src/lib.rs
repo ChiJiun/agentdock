@@ -78,5 +78,6 @@ fn failed(code: &str, message: &str) -> StartupStatus {
         code: code.to_string(),
         message: message.to_string(),
         backup: None,
+        data_dir: None,
     }
 }

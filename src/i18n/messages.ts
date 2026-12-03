@@ -143,9 +143,10 @@ const en = {
   'startup.failed.database_too_new': 'The database was written by a newer AgentDock version. Use that version or a newer one.',
   'startup.failed.migration_failed': 'Upgrading the database failed. The database was restored from the backup.',
   'startup.failed.recovery_failed': 'Recovering the state of your last session failed. The workspace stays disabled so that no stale state is shown.',
-  'startup.failed.startup_io': 'The app data folder could not be prepared.',
+  'startup.failed.startup_io': 'The app data folder (shown below) could not be created or opened. Check that it exists, is a folder and is writable.',
   'startup.failed.other': 'An unexpected startup error occurred.',
   'startup.backup': 'Backup: {path}',
+  'startup.dataDir': 'App data folder: {path}',
   'startup.code': 'Error code: {code} ({message})',
 } as const;
 
@@ -293,9 +294,10 @@ const zh: Record<MessageKey, string> = {
   'startup.failed.database_too_new': '資料庫是由較新版本的 AgentDock 寫入的。請改用該版本或更新的版本。',
   'startup.failed.migration_failed': '資料庫升級失敗，已從備份還原。',
   'startup.failed.recovery_failed': '恢復上次工作階段的狀態失敗。為避免顯示過時的狀態，工作區維持停用。',
-  'startup.failed.startup_io': '無法準備 App 資料資料夾。',
+  'startup.failed.startup_io': '無法建立或開啟 App 資料資料夾（路徑如下）。請確認它存在、是資料夾，而且可以寫入。',
   'startup.failed.other': '啟動時發生未預期的錯誤。',
   'startup.backup': '備份：{path}',
+  'startup.dataDir': 'App 資料資料夾：{path}',
   'startup.code': '錯誤代碼：{code}（{message}）',
 };
 

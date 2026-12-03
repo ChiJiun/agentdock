@@ -31,6 +31,7 @@ export function StartupBanner({ status, children }: { status: StartupStatus; chi
     banner = <div className="preview-banner" role="alert" data-startup-banner><CircleAlert size={15}/><span>
       <strong>{tr('startup.failedTitle')}</strong> {tr(key)}
       {status.backup !== undefined && <><br/>{tr('startup.backup', { path: status.backup })}</>}
+      {status.data_dir !== undefined && <><br/>{tr('startup.dataDir', { path: status.data_dir })}</>}
       <br/><small>{tr('startup.code', { code: status.code, message: status.message })}</small>
     </span></div>;
   }

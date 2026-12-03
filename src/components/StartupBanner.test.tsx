@@ -1,10 +1,14 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({ listen: tauri.listen }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { StartupBanner } from './StartupBanner';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { isStartupStatus, mergeStartupStatus, type StartupStatus } from '../ipc/startup';
+import { isStartupStatus, mergeStartupStatus, watchStartupStatus, type StartupStatus } from '../ipc/startup';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -64,6 +68,12 @@ describe('StartupBanner', () => {
     expect(page.textContent).toContain('integrity check');
   });
 
+  it('failed_shows_the_data_folder', () => {
+    const page = render({ state: 'failed', code: 'startup_io', message: 'io: permission denied', data_dir: 'C:\\Users\\x\\AppData\\Roaming\\dev.agentdock.desktop' });
+    expect(page.textContent).toContain('App data folder: C:\\Users\\x\\AppData\\Roaming\\dev.agentdock.desktop');
+    expect(page.textContent).toContain('could not be created or opened');
+  });
+
   it('failed_makes_workspace_inert', () => {
     const page = render({ state: 'failed', code: 'already_running', message: 'm' });
     expect(workspace(page).hasAttribute('inert')).toBe(true);
@@ -79,6 +89,8 @@ describe('StartupBanner', () => {
     expect(isStartupStatus({ state: 'ready' })).toBe(false);
     expect(isStartupStatus({ state: 'failed', code: 'x' })).toBe(false);
     expect(isStartupStatus({ state: 'failed', code: 'x', message: 'y', backup: null })).toBe(false);
+    expect(isStartupStatus({ state: 'failed', code: 'x', message: 'y', data_dir: 'd' })).toBe(true);
+    expect(isStartupStatus({ state: 'failed', code: 'x', message: 'y', data_dir: 3 })).toBe(false);
     expect(isStartupStatus(null)).toBe(false);
   });
 
@@ -86,5 +98,46 @@ describe('StartupBanner', () => {
     const ready: StartupStatus = { state: 'ready', recovered_items: 1 };
     expect(mergeStartupStatus(ready, { state: 'starting' })).toEqual(ready);
     expect(mergeStartupStatus({ state: 'starting' }, ready)).toEqual(ready);
+  });
+});
+
+describe('watchStartupStatus', () => {
+  const internals = window as unknown as Record<string, unknown>;
+  afterEach(() => {
+    vi.useRealTimers();
+    delete internals.__TAURI_INTERNALS__;
+  });
+  function setup() {
+    vi.useFakeTimers();
+    internals.__TAURI_INTERNALS__ = {};
+    tauri.listen.mockResolvedValue(() => undefined);
+  }
+
+  it('polls startup_status every 2 s while starting and stops at the final state (event lost)', async () => {
+    setup();
+    tauri.invoke
+      .mockResolvedValueOnce({ state: 'starting' })
+      .mockResolvedValueOnce({ state: 'starting' })
+      .mockResolvedValueOnce({ state: 'ready', recovered_items: 0 });
+    const seen: StartupStatus[] = [];
+    const stop = await watchStartupStatus(s => seen.push(s));
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(tauri.invoke).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(tauri.invoke).toHaveBeenCalledTimes(3);
+    expect(seen.at(-1)).toEqual({ state: 'ready', recovered_items: 0 });
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(tauri.invoke).toHaveBeenCalledTimes(3);
+    stop();
+  });
+
+  it('stops polling after unsubscribe', async () => {
+    setup();
+    tauri.invoke.mockResolvedValue({ state: 'starting' });
+    const stop = await watchStartupStatus(() => undefined);
+    stop();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
   });
 });

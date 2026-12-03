@@ -6,7 +6,7 @@ import { isTauri } from './commands';
 export type StartupStatus =
   | { state: 'starting' }
   | { state: 'ready'; recovered_items: number }
-  | { state: 'failed'; code: string; message: string; backup?: string };
+  | { state: 'failed'; code: string; message: string; backup?: string; data_dir?: string };
 
 /** Event the Rust bootstrap emits once startup finished (ready or failed). */
 export const STARTUP_EVENT = 'startup-status';
@@ -21,7 +21,8 @@ export function isStartupStatus(v: unknown): v is StartupStatus {
       return typeof o.recovered_items === 'number' && Number.isInteger(o.recovered_items) && o.recovered_items >= 0;
     case 'failed':
       return typeof o.code === 'string' && typeof o.message === 'string' &&
-        (o.backup === undefined || typeof o.backup === 'string');
+        (o.backup === undefined || typeof o.backup === 'string') &&
+        (o.data_dir === undefined || typeof o.data_dir === 'string');
     default:
       return false;
   }
@@ -46,18 +47,41 @@ export function mergeStartupStatus(previous: StartupStatus, next: StartupStatus)
   return previous.state !== 'starting' && next.state === 'starting' ? previous : next;
 }
 
+/** How often `startup_status` is asked again while startup is still running. */
+export const STARTUP_POLL_MS = 2000;
+
 /**
- * Listens for the startup event first, then asks once, so the final state is seen whichever comes
- * first. Returns the unsubscribe function.
+ * Listens for the startup event first, then asks once, and keeps asking every
+ * {@link STARTUP_POLL_MS} while the answer is `starting` (the event may have been sent before the
+ * listener existed, or its emit may have failed). Stops at the first final state. Returns the
+ * unsubscribe function.
  */
 export async function watchStartupStatus(onStatus: (status: StartupStatus) => void): Promise<() => void> {
+  let done = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const deliver = (status: StartupStatus) => {
+    if (done) return;
+    onStatus(status);
+    if (status.state !== 'starting') {
+      done = true;
+      if (timer !== undefined) clearInterval(timer);
+    }
+  };
   const unlisten = await listen<unknown>(STARTUP_EVENT, event => {
-    if (isStartupStatus(event.payload)) onStatus(event.payload);
+    if (isStartupStatus(event.payload)) deliver(event.payload);
   });
-  try {
-    onStatus(await startupStatus());
-  } catch {
-    // The event still delivers the final state; keep showing `starting` until then.
-  }
-  return unlisten;
+  const poll = async () => {
+    try {
+      deliver(await startupStatus());
+    } catch {
+      // Keep showing `starting`; the next poll or the event delivers the final state.
+    }
+  };
+  await poll();
+  if (!done) timer = setInterval(() => void poll(), STARTUP_POLL_MS);
+  return () => {
+    done = true;
+    if (timer !== undefined) clearInterval(timer);
+    unlisten();
+  };
 }

@@ -35,7 +35,26 @@ pub struct BootstrapInput<'a> {
 }
 
 /// Blocking (SQLite); call from `spawn_blocking`. Never deletes or rewrites user data on failure.
+/// Every failure names the app data directory (`data_dir`) so the user knows which folder it is.
 pub fn bootstrap(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
+    let shown = input.data_dir.display().to_string();
+    start(input).map_err(|status| match status {
+        StartupStatus::Failed {
+            code,
+            message,
+            backup,
+            ..
+        } => StartupStatus::Failed {
+            code,
+            message,
+            backup,
+            data_dir: Some(shown),
+        },
+        other => other,
+    })
+}
+
+fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
     let data_dir = input.data_dir;
     for dir in [
         data_dir.clone(),
@@ -59,6 +78,7 @@ pub fn bootstrap(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
             code: "recovery_failed".to_string(),
             message: format!("recovery failed: {}", error_kind(&e)),
             backup: None,
+            data_dir: None,
         })?;
 
     let redactor = Redactor::new(&known_secrets(input.host_env), &input.home_dirs);
@@ -102,6 +122,7 @@ fn open_artifacts(root: &Path) -> Result<ArtifactStore, StartupStatus> {
         code: "startup_io".to_string(),
         message: error_kind(&e),
         backup: None,
+        data_dir: None,
     })
 }
 
@@ -110,6 +131,7 @@ fn io_failure(e: &std::io::Error) -> StartupStatus {
         code: "startup_io".to_string(),
         message: format!("io: {}", e.kind()),
         backup: None,
+        data_dir: None,
     }
 }
 
@@ -119,6 +141,7 @@ fn open_failure(e: StoreError) -> StartupStatus {
         code: code.to_string(),
         message: error_kind(&e),
         backup: backup.map(|p| p.display().to_string()),
+        data_dir: None,
     };
     match &e {
         StoreError::AlreadyOpen => failed("already_running", None),
@@ -155,6 +178,7 @@ mod tests {
                 code,
                 message,
                 backup,
+                ..
             } => (code, message, backup),
             other => panic!("{other:?}"),
         }
