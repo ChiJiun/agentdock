@@ -72,6 +72,11 @@ impl Scenario {
 /// Handles one message from the main loop. Requests (`id` + `method`) are always answered
 /// unless the scenario says otherwise; notifications and stray responses are ignored.
 pub fn dispatch(ctx: &Ctx, msg: &Value) {
+    if is_cancel(msg) && matches!(ctx.scenario, Scenario::Scripted | Scenario::EarlyUpdate) {
+        // No prompt is running (a running prompt reads its own messages).
+        ctx.stray_cancel.set(true);
+        return;
+    }
     let (Some(method), Some(id)) = (msg.get("method").and_then(Value::as_str), msg.get("id"))
     else {
         return;
@@ -158,13 +163,13 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         }
         Scenario::PermissionTwo => permission_two(ctx, id),
         Scenario::PermissionFault => permission_fault(ctx),
-        Scenario::Scripted => scripted(ctx, id, text),
+        // `early-update` prompts follow the `scripted` directives (no directive → `echo`).
+        Scenario::Scripted | Scenario::EarlyUpdate => scripted(ctx, id, text),
         // The remaining scenarios fail earlier (initialize/session/new) or never read stdin.
         Scenario::Echo
         | Scenario::HangInit
         | Scenario::WrongVersion
         | Scenario::ExitEarly
-        | Scenario::EarlyUpdate
         | Scenario::SleepForever
         | Scenario::AuthRequired => echo(id, text),
     }
@@ -429,6 +434,9 @@ enum OnCancel {
     Oversize,
     Ignore,
     End,
+    /// `TICKS` only: on `session/cancel`, request a permission, wait for its answer, then
+    /// answer the prompt `cancelled` (an edit flow treats it like `end`).
+    Ask,
 }
 
 impl OnCancel {
@@ -438,12 +446,60 @@ impl OnCancel {
             "oversize" => Some(Self::Oversize),
             "ignore" => Some(Self::Ignore),
             "end" => Some(Self::End),
+            "ask" => Some(Self::Ask),
             _ => None,
         }
     }
 }
 
+/// Every `AFTER: <ms> <text>` line, in order (a line without a valid `<ms>` is skipped).
+fn after_lines(text: &str) -> Vec<(u64, String)> {
+    text.lines()
+        .filter_map(|line| line.trim_end_matches('\r').strip_prefix("AFTER:"))
+        .filter_map(|rest| {
+            let rest = rest.trim_start();
+            let (ms, said) = rest.split_once(' ').unwrap_or((rest, ""));
+            ms.parse().ok().map(|ms| (ms, said.to_owned()))
+        })
+        .collect()
+}
+
+/// `TICKS: <n> <ms>`: `n` chunks `tick <i> `, `<ms>` apart, then `end_turn`. `session/cancel`
+/// meanwhile → `cancelled` (with `ON-CANCEL: ask`: a permission request first).
+fn ticks(ctx: &Ctx, id: &Value, value: &str, on_cancel: Option<OnCancel>) {
+    let mut parts = value.split_whitespace().map(str::parse::<u64>);
+    let (Some(Ok(n)), Some(Ok(ms))) = (parts.next(), parts.next()) else {
+        end_turn(id);
+        return;
+    };
+    for i in 0..n {
+        send(&wire::text_chunk(&format!("tick {i} ")));
+        if wait_or_cancel(ctx, Duration::from_millis(ms)) {
+            if matches!(on_cancel, Some(OnCancel::Ask)) {
+                send(&wire::tool_call("call_1", "Run tests", "cargo test"));
+                send(&wire::request_permission(PERM_1, "call_1", "Run tests"));
+                let _ = wait_answers(ctx, &[PERM_1]);
+            }
+            cancelled(id);
+            return;
+        }
+    }
+    end_turn(id);
+}
+
 fn scripted(ctx: &Ctx, id: &Value, text: &str) {
+    if ctx.stray_cancel.replace(false) {
+        send(&wire::text_chunk("STRAY-CANCEL"));
+    }
+    scripted_turn(ctx, id, text);
+    // After the turn's answer: text between turns.
+    for (ms, said) in after_lines(text) {
+        std::thread::sleep(Duration::from_millis(ms).min(crate::MAX_SLEEP));
+        send(&wire::text_chunk(&said));
+    }
+}
+
+fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
     let prompt_nonce = directive(text, "Verdict nonce");
     let on_cancel = directive(text, "ON-CANCEL").and_then(OnCancel::parse);
     if let (Some(path), Some(_)) = (directive(text, "REVIEWER-EDIT-PATH"), prompt_nonce) {
@@ -457,6 +513,8 @@ fn scripted(ctx: &Ctx, id: &Value, text: &str) {
         end_turn(id);
     } else if let Some(path) = directive(text, "EDIT-PATH") {
         scripted_edit(ctx, id, path, on_cancel);
+    } else if let Some(value) = directive(text, "TICKS") {
+        ticks(ctx, id, value, on_cancel);
     } else if let Some(say) = directive(text, "SAY") {
         send(&wire::text_chunk(say));
         end_turn(id);
@@ -487,7 +545,7 @@ fn scripted_edit(ctx: &Ctx, id: &Value, path: &str, on_cancel: Option<OnCancel>)
                 sleep_bounded();
                 exit(0);
             }
-            OnCancel::End => cancelled(id),
+            OnCancel::End | OnCancel::Ask => cancelled(id),
         }
         return;
     }
