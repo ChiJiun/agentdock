@@ -69,6 +69,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 - Clear distinction between view restoration, actual agent session reattach, task resume.
 - Per-task usage metrics when exposed by adapters/providers.
 - Opt-in OS notifications for approvals / completion.
+- Task profile per-session tool toggles through ACP only: MCP subset, system prompt `append`, config options (mode/model/thinking level) and extra read-only folders, each shown as available or unavailable from the agent's advertised capabilities. Knowledge sources (an Obsidian vault folder, graphify output or a user-chosen MCP server) are read-only roots; no own index. Agent-owned skills, memory files and subagents are shown read-only, never switched behind the agent. Per-agent behaviour needs a spike first. See [ADR-0006](decisions/0006-session-tool-toggles-and-knowledge-sources.md).
 - Event-driven Session Sentinel summary store: classify actionable tasks, deduplicate repeated status events, concise next actions, stable evidence links, and revalidate decisions before execution. UI polling must not trigger model calls.
 
 ### V1.x — cost-aware autonomous orchestration
