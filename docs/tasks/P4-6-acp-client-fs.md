@@ -45,6 +45,8 @@ P4-6b:
 - New: `crates/agentdock-policy/src/fs_guard.rs`, `crates/agentdock-policy/tests/fs_guard_cases.rs`, `crates/agentdock-orchestrator/src/client_fs.rs`, `crates/agentdock-orchestrator/tests/client_fs_flow.rs`, `src/components/FsCoverageNote.tsx`, `src/components/FsCoverageNote.test.tsx`, `src/components/FsAccessList.tsx`, `src/components/FsAccessList.test.tsx`.
 - Modified: `crates/agentdock-policy/src/lib.rs` (re-exports `is_policy_file`), `crates/agentdock-policy/src/classify.rs` (created by P4-2; `is_policy_file` becomes `pub`, no behaviour change, §4), `crates/agentdock-orchestrator/src/session_runtime.rs` (route `FsRequested` to `ClientFsService` in a spawned task; never in the event loop), `crates/agentdock-orchestrator/src/lib.rs`, `crates/agentdock-orchestrator/Cargo.toml` (adds `tempfile = "3.27.0"` under `[dependencies]` for the atomic write; §9), `crates/agentdock-store/src/read.rs` (on main: `Store::client_method_records`, §4), `src-tauri/src/commands/session_config.rs` and `src/ipc/sessionConfig.ts` (both created by P3-10b: `SessionConfigView` gains `client_fs` and `fs_requests`, §4), `src-tauri/tests/fixtures/ipc/session_config_view.json` (created by P3-10b: its `view` gains `client_fs: true` and one allowed and one denied `fs_requests` entry, so P3-10b's `session_config_view_matches_fixture` and `ipc_fixture_matches_types` cover the new fields; CONVENTIONS §0 rule 10 (a)), `src/components/SessionConfigBadge.tsx` (created by P3-10b: renders `FsCoverageNote` and `FsAccessList` below the badge), `src/i18n/messages.ts`, `src/ipc/contract.ts` and `src/ipc/contract.test.ts` (CONVENTIONS §0 rule 10 (a): new if no earlier packet created them — README "Shared files" — otherwise extended with the three `FS_*` arrays). No new Tauri command, so no registration change (CONVENTIONS §0 rule 8).
 
+Crate deps used: agentdock-acp: agent-client-protocol, serde, serde_json, tokio; agentdock-mock-agent: serde_json; agentdock-orchestrator: agentdock-acp, agentdock-core, agentdock-policy, agentdock-store, +tempfile, tokio, tracing; agentdock-policy: agentdock-core, dunce; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, serde
+
 ## 4. Public types and signatures
 
 ```rust
@@ -83,10 +85,10 @@ pub fn is_secret_read(rel: &str) -> bool;       // .env, .env.* except .env.exam
 /// excluded, whatever its id or effects (a user rule cannot use the `builtin.` prefix, P3-9 `load_rules`).
 pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // true when any of:
                                                 // (1) `is_policy_file(rel)` — the one list of protected configuration, owned by
-                                                // P4-2: `crates/agentdock-policy/src/classify.rs` `is_policy_file` (line 497 at
-                                                // #112 head `a433957`), which P4-6b makes `pub` and re-exports from `lib.rs`;
+                                                // P4-2: `crates/agentdock-policy/src/classify.rs` `is_policy_file` (line 502 at
+                                                // #112 head `1b7e94f`), which P4-6b makes `pub` and re-exports from `lib.rs`;
                                                 // never copied or re-listed here, so a shell write P4-2 refuses and an ACP
-                                                // `fs/write_text_file` P4-6 refuses use the same paths. At `a433957` it covers
+                                                // `fs/write_text_file` P4-6 refuses use the same paths. At `1b7e94f` it covers
                                                 // `.git` at any depth (`sub/.git`, `vendor/x/.git/hooks/y`; gitlink files of
                                                 // worktrees and nested repositories alike), `.github` and anything under it,
                                                 // a file named `policy.json` (P4-3's policy file), `config`, `HEAD` or
@@ -97,8 +99,9 @@ pub fn is_protected_write(rel: &str, agent_config: &[String]) -> bool;   // true
                                                 // (2) a path under the agent config directories `.claude/**`, `.gemini/**`,
                                                 // `.codex/**` and `.grok/**` (first component, same comparison; whole trees,
                                                 // not only the files the P3-9 rules hash: skills, plugins, commands and agents
-                                                // there change what an agent runs), or `.gitmodules` (submodule URLs; an
-                                                // fs-only extra that this packet does not add to P4-2's list);
+                                                // there change what an agent runs), or `.gitmodules` (submodule URLs). `.gitmodules`
+                                                // is a P4-6-only protection: this packet does not change #112; if the two lists
+                                                // are unified later, it moves into P4-2's `is_policy_file`, not into a second list;
                                                 // (3) an agent_config entry (dir → prefix)
 
 // crates/agentdock-orchestrator/src/client_fs.rs
@@ -202,7 +205,7 @@ P4-6a — `crates/agentdock-acp/tests/client_fs.rs` (mock agent):
 | `oversized_write_rejected_by_facade` | content 4 MiB + 1 → `-32602`, no event |
 | `close_drains_fs_queue` | shutdown with an unanswered request → agent sees `-32603`; `respond_fs` afterwards → `Err(UnknownTicket)` |
 
-P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git` (the gitlink file), `.git/hooks/pre-commit`, `sub/.git` (a nested gitlink), `vendor/lib/.git/hooks/post-checkout` (a nested repository), `.github/workflows/ci.yml`, `.claude/settings.json`, `.claude/skills/x/SKILL.md`, `.claude/commands/y.md`, `.gemini/settings.json`, `.gemini/extensions/z/gemini-extension.json`, `.codex/config.toml`, `.grok/config.toml`, `.mcp.json`, `.gitmodules`, `src/.GitHub/x.yml`, `.vscode/tasks.json`, and `.GIT/hooks/x`, `Sub/.Git/config` and `.Claude/agents/a.md` under `cfg(windows)` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`, `.gitignore`, `.gitattributes`, `my.git/notes.txt`, `docs/.github-notes.md`, `docs/.claude-notes.md`, `src/.gemini.ts`: a component that only starts or ends with `.git` / `.claude` / `.gemini` is not that directory).
+P4-6b — `crates/agentdock-policy/tests/fs_guard_cases.rs`, **4 `#[test]` functions** (table-driven inside): `secret_reads` (`.env`, `config/.env.local`, `keys/id_rsa.pub`, `.git/config`, `.docker/config.json`, `.kube/config`, and `.SSH/known_hosts` under `cfg(windows)` → secret), `example_env_not_secret` (`.env.example`, `.env.sample`), `protected_writes` (`.git` (the gitlink file), `.git/hooks/pre-commit`, `sub/.git` (a nested gitlink), `vendor/lib/.git/hooks/post-checkout` (a nested repository), `.github/workflows/ci.yml`, `.claude/settings.json`, `.claude/skills/x/SKILL.md`, `.claude/commands/y.md`, `.gemini/settings.json`, `.gemini/extensions/z/gemini-extension.json`, `.codex/config.toml`, `.grok/config.toml`, `.mcp.json`, `.gitmodules`, `src/config` and `docs/HEAD` (the known false refusals of §11), `src/.GitHub/x.yml`, `.vscode/tasks.json`, and `.GIT/hooks/x`, `Sub/.Git/config` and `.Claude/agents/a.md` under `cfg(windows)` → protected), `ordinary_paths_not_protected` (`src/main.rs`, `AGENTS.md`, `.gitignore`, `.gitattributes`, `my.git/notes.txt`, `docs/.github-notes.md`, `docs/.claude-notes.md`, `src/.gemini.ts`: a component that only starts or ends with `.git` / `.claude` / `.gemini` is not that directory).
 
 P4-6b — `crates/agentdock-orchestrator/tests/client_fs_flow.rs` (temp worktree, mock `fs-client`):
 
@@ -260,6 +263,7 @@ St: path handling on Windows and the "persist then answer" order decide whether 
 - Claiming "AgentDock controls all file access": it controls only what the agent sends through ACP fs. The UI note and the PR description must say so.
 - Turning `client_fs` on for an adapter the spike did not confirm.
 - Treating `Ask` as allowed because "the user is watching".
+- **Known false refusals (fail closed, by design)**: `is_policy_file` refuses a write to any file whose last component is `config`, `HEAD` or `commondir` (a bare repository's files) or `policy.json`, wherever it is: `src/config`, `docs/HEAD` and `tools/policy.json` are refused `protected_path` although they are ordinary files. This is accepted for alpha (a refused write is reported to the agent and recorded; the user can make the change themselves) and fixed by `protected_writes` (§6) so that a later narrowing of P4-2's list is a visible, reviewed change, made in `classify.rs` for both shell and ACP writes.
 - Checking the reviewer rule after the path checks, or only in the reviewer's `PermissionHandler`: `fs/*` never reaches that handler, so the role check in step 2.1 is the only thing that keeps a reviewer from writing through AgentDock.
 - Treating a projector rejection after a turn cancel as a broken store: it is an expected race (step 4); stopping the session's fs handling there breaks the next turn.
 - **Paths that leave no record** (the contract text P2-8a writes into `acp-capabilities.md` lists the same seven; change both together). Every other request that reaches `ClientFsService::handle`, allowed or refused, gets exactly one `session.client_method_handled`:

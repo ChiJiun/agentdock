@@ -45,6 +45,10 @@ P7-1b new: `src/ipc/changes.ts`, `src/components/ChangesPanel.tsx`, `src/compone
 
 P7-1b modified: `src/App.tsx` (Inspector changes tab uses real data when `isTauri()`), `src/i18n/messages.ts`, `src/styles.css`.
 
+Modified (manifests, the `+` entries below, §9): `src-tauri/Cargo.toml`.
+
+Crate deps used: agentdock-integrations: agentdock-policy, +serde, thiserror, tokio; src-tauri: +agentdock-integrations, serde, tauri
+
 ## 4. Public types and signatures
 
 ```rust
@@ -226,6 +230,8 @@ All line numbers refer to main `c9e33cf`.
 ## 9. Dependencies
 
 No new crate in the workspace. P7-1a adds `serde` (`features = ["derive"]`, the version `agentdock-core` uses on main `8fef41f`: `1.0.229`) to `crates/agentdock-integrations/Cargo.toml`, which on main has no `serde`; the §4 types derive `serde::Serialize`.
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `src-tauri` gains `agentdock-integrations` (path) for the `changes_*` commands (each only if no earlier packet added it, README "Shared files").
 
 ## 10. Model tier
 

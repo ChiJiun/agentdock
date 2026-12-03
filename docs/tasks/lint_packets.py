@@ -6,18 +6,25 @@ Run from anywhere inside the repository:
     python -B -I docs/tasks/lint_packets.py [--base REF]
 
 `--base` is the commit whose tree counts as "main" (default: `origin/main` when it exists,
-otherwise `HEAD`). Standard library only. Prints one line per violation,
-`<file>:<line>: [<check>] <message>`, and exits 1 when there is any; exits 0 otherwise.
+otherwise `HEAD`). Standard library only (Python 3.11+, `tomllib`). Prints one line per violation,
+`<file>:<line>: [<check>] <message>`, and exits 1 when there is any; exits 0 otherwise. Input it
+cannot parse (a packet file name, a README graph node, a missing graph or wave table) is reported
+as `lint_packets: error: ...` with exit 1, never a traceback.
 
 Checks:
   rule9   a path that §3 lists as modified (or as a ripple hit) and that is not in the base tree
-          names the packet that creates it ("created by Pn-n"), and that packet's §3 lists it as new.
+          names the packet that creates it ("created by Pn-n"); that packet's §3 lists it as new
+          and it is a (transitive) §2 prerequisite of this packet.
   rule10a a Rust `pub enum|struct|type|trait <Name>` or TS `export type|enum|interface|const <Name>`
-          is defined in at most one packet; a line marked as a re-export, a reuse or an extension
-          of another packet's type is not a definition.
-  deps    a crate path (`tracing::`, `serde::`, ...) used for a crate's code is a dependency of that
-          crate on the base tree, or is added by this packet (§9 names it, §3 lists the Cargo.toml),
-          or by a prerequisite named in §2.
+          is defined in at most one packet; a line that itself says it is a re-export, a reuse, an
+          extension or a mirror of another packet's type is not a definition.
+  deps    the §3 line `Crate deps used: <crate>: dep, +dep, dev:dep; <crate>: ...` declares, for every
+          crate whose files §3 creates or modifies, each dependency the packet uses there. Every
+          declared dependency is in that crate's Cargo.toml on the base (normal and dev sections
+          compared separately), or added here (`+`: §9 names it and §3 lists the Cargo.toml), or
+          added (`+`) by a transitive §2 prerequisite (frozen prerequisites: `KNOWN_DEPS`). The
+          reverse scan reports every `agentdock_*::` path and every known crate name (`name::`,
+          `` `name` ``) in the packet that the declaration does not list.
   graph   the README mermaid graph has no cycle, every edge goes to a later wave, and the incoming
           edges of each node equal the prerequisites in that packet's §2.
   links   every relative Markdown link and anchor in docs/tasks resolves.
@@ -29,10 +36,16 @@ import pathlib
 import re
 import subprocess
 import sys
+import tomllib
 import unicodedata
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
+
+
+class LintError(Exception):
+    """Input the script cannot interpret; reported without a traceback."""
+
 
 # Packets that are merged on main or owned by an open implementation PR. They record what was
 # (or is being) built and are not edited by planning PRs, so they are not checked as subjects;
@@ -57,18 +70,22 @@ DEFINITION_ALLOW = {
     "IpcError": "one per command module, never imported across modules",
 }
 
-# deps: crates checked. Values are the Cargo.toml dependency names.
-CRATES = {
-    "tracing": "tracing", "serde": "serde", "serde_json": "serde_json", "tempfile": "tempfile",
-    "thiserror": "thiserror", "tokio": "tokio", "anyhow": "anyhow",
+# deps: dependencies that a frozen packet adds in its implementation PR (its packet text has no
+# `Crate deps used` line). Key: (crate, dependency, kind) -> (packet, evidence).
+KNOWN_DEPS = {
+    ("agentdock-policy", "agentdock-core", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
+    ("agentdock-policy", "base64", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
+    ("agentdock-policy", "serde", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
+    ("agentdock-policy", "serde_json", "normal"): ("P4-2", "#112 head 1b7e94f, crates/agentdock-policy/Cargo.toml"),
 }
 
-# deps: dependencies that a frozen packet adds in its implementation PR although its packet text does not
-# list them with the Cargo.toml (so the text check cannot see them). Key: (crate dir, dependency) -> (packet, evidence).
-KNOWN_DEPS = {
-    ("crates/agentdock-policy", "serde"): ("P4-2", "#112 head a433957, crates/agentdock-policy/Cargo.toml"),
-    ("crates/agentdock-policy", "serde_json"): ("P4-2", "#112 head a433957, crates/agentdock-policy/Cargo.toml"),
-}
+# deps reverse scan: external crate names always looked for, besides every dependency name in the
+# base tree's Cargo.toml files (`known_crates`).
+EXTRA_CRATES = {"tracing", "serde", "serde_json", "tempfile", "thiserror", "tokio", "uuid", "chrono",
+                "sha2", "rand", "regex", "getrandom", "tokio-util"}
+# A prose line that names a crate only to say it is not used carries this marker.
+NO_DEP_MARK = "<!-- lint: not a dependency -->"
+DECL_RE = re.compile(r"^\s*(?:[-*]\s*)?Crate deps used:\s*(.*)$")
 
 PKT_ID = r"P\d-\d+[a-z]?"
 PATH_ROOTS = ("crates/", "src-tauri/", "src/", "docs/", ".github/", "scripts/")
@@ -77,8 +94,11 @@ PATH_ROOTS = ("crates/", "src-tauri/", "src/", "docs/", ".github/", "scripts/")
 # ---------------------------------------------------------------- helpers
 
 def git(*args: str) -> str:
-    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True,
-                          text=True, encoding="utf-8").stdout
+    try:
+        return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True,
+                              text=True, encoding="utf-8").stdout
+    except (subprocess.CalledProcessError, OSError) as e:
+        raise LintError(f"git {' '.join(args)} failed: {e}") from None
 
 
 def base_ref(arg: str | None) -> str:
@@ -87,8 +107,12 @@ def base_ref(arg: str | None) -> str:
     try:
         git("rev-parse", "--verify", "--quiet", "origin/main")
         return "origin/main"
-    except subprocess.CalledProcessError:
+    except LintError:
         return "HEAD"
+
+
+def norm(name: str) -> str:
+    return name.replace("_", "-")
 
 
 class Base:
@@ -105,12 +129,32 @@ class Base:
             self._cache[path] = git("show", f"{self.ref}:{path}") if path in self.files else None
         return self._cache[path]
 
+    def cargo_deps(self, crate_dir: str) -> dict[str, set[str]] | None:
+        """{"normal": {...}, "dev": {...}, "build": {...}} with normalized names, target tables included."""
+        text = self.read(f"{crate_dir}/Cargo.toml")
+        if text is None:
+            return None
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise LintError(f"{crate_dir}/Cargo.toml on {self.ref} does not parse: {e}") from None
+        out = {"normal": set(), "dev": set(), "build": set()}
+        tables = [data] + list(data.get("target", {}).values())
+        for t in tables:
+            out["normal"] |= {norm(k) for k in t.get("dependencies", {})}
+            out["dev"] |= {norm(k) for k in t.get("dev-dependencies", {})}
+            out["build"] |= {norm(k) for k in t.get("build-dependencies", {})}
+        return out
+
 
 class Packet:
     def __init__(self, path: pathlib.Path):
         self.path = path
         self.name = path.name
-        self.id = re.match(r"(P\d-\d+)", path.name).group(1)
+        m = re.match(r"(P\d-\d+)-[a-z0-9-]+\.md$", path.name)
+        if not m:
+            raise LintError(f"{path.name}: packet file names must look like `P<phase>-<n>-<slug>.md`")
+        self.id = m.group(1)
         self.text = path.read_text(encoding="utf-8")
         self.lines = self.text.split("\n")
         self.sections: dict[str, tuple[int, int]] = {}
@@ -132,8 +176,11 @@ class Packet:
     def line_of(self, offset: int) -> int:
         return self.text.count("\n", 0, offset) + 1
 
-    def rel(self) -> str:
-        return self.path.relative_to(ROOT).as_posix()
+
+class Doc:
+    """A non-packet Markdown file, for reporting."""
+    def __init__(self, path: pathlib.Path):
+        self.path, self.name = path, path.name
 
 
 def strip_parens(s: str) -> str:
@@ -159,7 +206,11 @@ def expand_ids(s: str) -> list[str]:
     return ids
 
 
-# ---------------------------------------------------------------- §3 parsing
+def base_id(pid: str) -> str:
+    return re.match(r"P\d-\d+", pid).group(0)
+
+
+# ---------------------------------------------------------------- §2 / §3 parsing
 
 PATH_RE = re.compile(r"`([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-\[\]]+)+(?:\.[A-Za-z0-9]{1,6})?/?)`")
 MARKER_RE = re.compile(r"^(?:[-*]\s*)?(?:\*\*)?(?:P\d-\d+[a-z]?\s+)?(new|modified|ripple|uses)\b", re.I | re.M)
@@ -194,10 +245,13 @@ def section3_paths(p: Packet):
         yield kind, t.group(1), start + t.start(), window
 
 
+SHARED_RE = r"new if no earlier packet|created by the first|the first of them"
+
+
 def new_paths(p: Packet) -> set[str]:
     out = set()
     for kind, path, _, window in section3_paths(p):
-        if kind == "new" or re.search(r"new if no earlier packet|created by the first", window):
+        if kind == "new" or re.search(SHARED_RE, window):
             out.add(path)
     return out
 
@@ -209,12 +263,37 @@ def crate_relative(path: str, base: Base) -> bool:
     return any(f.startswith("crates/") and f.endswith("/" + path) for f in base.files)
 
 
-# ---------------------------------------------------------------- checks
+def prerequisites(p: Packet) -> set[str]:
+    _, s2 = p.sec("2")
+    ids = set()
+    for line in s2.split("\n"):
+        if re.match(r"^\s*-\s*(?:%s\s*(?:prerequisites)?\s*:|Prerequisites)" % PKT_ID, line, re.I):
+            body = line.split(":", 1)[1]
+            ids.update(expand_ids(strip_parens(body)))
+    return ids
+
+
+def prerequisite_closure(p: Packet, by_id) -> set[str]:
+    """Packet ids (without sub-letter) reachable through §2 prerequisites."""
+    seen: set[str] = set()
+    todo = [base_id(q) for q in prerequisites(p)]
+    while todo:
+        q = todo.pop()
+        if q in seen or q == p.id:
+            continue
+        seen.add(q)
+        if q in by_id:
+            todo += [base_id(x) for x in prerequisites(by_id[q])]
+    return seen
+
+
+# ---------------------------------------------------------------- rule9
 
 def check_rule9(packets, by_id, base, out):
     for p in packets:
         if p.frozen:
             continue
+        closure = None
         for kind, path, off, window in section3_paths(p):
             if kind not in ("modified", "ripple"):
                 continue
@@ -222,28 +301,34 @@ def check_rule9(packets, by_id, base, out):
                 continue
             if re.search(r"[<>*]|000N", path) or base.has(path) or crate_relative(path, base):
                 continue
-            if re.search(r"new if no earlier packet|created by the first|the first of them", window):
+            if re.search(SHARED_RE, window):
                 continue
             m = re.search(r"created by ((?:%s)(?:\s*(?:,|or|and)\s*%s)*)" % (PKT_ID, PKT_ID), window)
             if not m:
                 out.append((p, p.line_of(off), "rule9",
                             f"`{path}` is not on {base.ref} and names no creator (\"created by Pn-n\")"))
                 continue
-            ok = False
+            closure = closure if closure is not None else prerequisite_closure(p, by_id)
+            ok, why = False, []
             for cid in expand_ids(m.group(1)):
-                creator = by_id.get(re.match(r"P\d-\d+", cid).group(0))
-                if creator and path in new_paths(creator):
+                creator = by_id.get(base_id(cid))
+                if not creator or path not in new_paths(creator):
+                    why.append(f"{cid} does not list it as new in its §3")
+                elif base_id(cid) not in closure:
+                    why.append(f"{cid} is not a (transitive) §2 prerequisite of {p.id}")
+                else:
                     ok = True
             if not ok:
-                out.append((p, p.line_of(off), "rule9",
-                            f"`{path}`: {m.group(1)} does not list it as new in its §3"))
+                out.append((p, p.line_of(off), "rule9", f"`{path}`: " + "; ".join(why)))
 
+
+# ---------------------------------------------------------------- rule10a
 
 DEF_RUST = re.compile(r"^\s*pub(?:\(crate\))?\s+(enum|struct|type|trait)\s+([A-Z][A-Za-z0-9_]*)")
 DEF_TS = re.compile(r"^\s*export\s+(type|enum|interface|const)\s+([A-Za-z_][A-Za-z0-9_]*)")
-# A line (or the 3 lines above it) that says the type belongs to another packet is not a definition:
-# a re-export or reuse, an extension of another packet's struct, or a TS mirror of another packet's Rust type
-# (rule 10 (a) checks mirrors with an IPC fixture or contract.test.ts).
+# The definition line itself must say that the type belongs to another packet for it not to count:
+# a re-export or reuse, an extension of another packet's struct, or a TS mirror of another packet's
+# Rust type (rule 10 (a) checks mirrors with an IPC fixture or contract.test.ts).
 NOT_A_DEF = re.compile(r"re-?export|reuse[sd]?\b|\bextends? P\d|adds? (?:a |two |the |its )?fields? to P\d|"
                        r"defined (?:by|in) P\d|owned by P\d|unchanged from P\d|mirror(?:s|ed)? (?:of )?P\d", re.I)
 
@@ -267,10 +352,7 @@ def check_rule10a(packets, out):
     for p in packets:
         for i, line, _ in fences(p):
             m = DEF_RUST.match(line) or DEF_TS.match(line)
-            if not m:
-                continue
-            context = "\n".join(p.lines[max(0, i - 3):i + 1])
-            if NOT_A_DEF.search(context):
+            if not m or NOT_A_DEF.search(line):
                 continue
             defs.setdefault(m.group(2), []).append((p, i + 1))
     for name, where in sorted(defs.items()):
@@ -285,8 +367,11 @@ def check_rule10a(packets, out):
                 out.append((p, ln, "rule10a", f"`{name}` is defined in {len(owners)} packets ({listing})"))
 
 
+# ---------------------------------------------------------------- deps
+
 def crate_of(path: str) -> str | None:
-    m = re.match(r"(crates/[^/]+)/", path)
+    """Crate key of a repository path: `agentdock-x` for crates/agentdock-x/..., `src-tauri`."""
+    m = re.match(r"crates/([^/]+)/", path)
     if m:
         return m.group(1)
     if path.startswith("src-tauri/"):
@@ -294,114 +379,174 @@ def crate_of(path: str) -> str | None:
     return None
 
 
-def cargo_has(base: Base, crate_dir: str, dep: str) -> bool | None:
-    toml = base.read(f"{crate_dir}/Cargo.toml")
-    if toml is None:
-        return None
-    return re.search(r"(?m)^\s*%s\s*(=|\.)" % re.escape(dep), toml) is not None
+def crate_dir(crate: str) -> str:
+    return "src-tauri" if crate == "src-tauri" else f"crates/{crate}"
 
 
-def adds_dep(p: Packet, crate_dir: str, dep: str) -> bool:
-    _, s3 = p.sec("3")
-    _, s9 = p.sec("9")
-    toml = f"{crate_dir}/Cargo.toml"
-    if toml not in s3:
+def parse_decl(p: Packet):
+    """Return (line_no, {crate: {(dep, kind): added}}) or (None, None) when there is no line."""
+    start, sec = p.sec("3")
+    found = None
+    for k, line in enumerate(sec.split("\n")):
+        m = DECL_RE.match(line)
+        if m:
+            if found is not None:
+                raise LintError(f"{p.name}: more than one `Crate deps used:` line in §3")
+            found = (p.line_of(start) + k, m.group(1))
+    if found is None:
+        return None, None
+    ln, body = found
+    decl: dict[str, dict[tuple[str, str], bool]] = {}
+    for part in [x for x in body.split(";") if x.strip()]:
+        crate, sep, items = part.partition(":")
+        if not sep:
+            raise LintError(f"{p.name}:{ln}: `Crate deps used` part {part.strip()!r} has no `<crate>:`")
+        deps = decl.setdefault(crate.strip(), {})
+        for item in [x.strip() for x in items.split(",") if x.strip()]:
+            if item == "none":
+                continue
+            m = re.fullmatch(r"(\+)?(dev:)?([A-Za-z0-9_-]+)", item)
+            if not m:
+                raise LintError(f"{p.name}:{ln}: `Crate deps used` item {item!r} is not `[+][dev:]name`")
+            deps[(norm(m.group(3)), "dev" if m.group(2) else "normal")] = bool(m.group(1))
+    return ln, decl
+
+
+def touched_crates(p: Packet) -> dict[str, int]:
+    """Crates whose files §3 creates or modifies (not "uses"), with the first line naming them."""
+    res: dict[str, int] = {}
+    for kind, path, off, _ in section3_paths(p):
+        c = crate_of(path)
+        if c and kind in ("new", "modified", "ripple", None):
+            res.setdefault(c, p.line_of(off))
+    return res
+
+
+def known_crates(base: Base) -> set[str]:
+    names = set(EXTRA_CRATES)
+    for f in base.files:
+        if f.endswith("Cargo.toml") and f != "Cargo.toml":
+            d = base.cargo_deps(f[:-len("/Cargo.toml")])
+            if d:
+                for s in d.values():
+                    names |= s
+    return {n for n in names if not n.startswith("agentdock-")}
+
+
+def declared_adds(p: Packet, crate: str, dep: str, kind: str) -> bool:
+    if p.frozen:
         return False
-    for kind, path, _, window in section3_paths(p):
-        if path == toml and re.search(r"\b%s\b" % re.escape(dep), window):
-            return True
-    return re.search(r"\b%s\b" % re.escape(dep), s9) is not None
-
-
-def prerequisites(p: Packet) -> set[str]:
-    _, s2 = p.sec("2")
-    ids = set()
-    for line in s2.split("\n"):
-        if re.match(r"^\s*-\s*(?:%s\s*(?:prerequisites)?\s*:|Prerequisites)" % PKT_ID, line, re.I):
-            body = line.split(":", 1)[1]
-            ids.update(expand_ids(strip_parens(body)))
-    return ids
-
-
-def prerequisite_closure(p: Packet, by_id) -> set[str]:
-    """Packet ids (without sub-letter) reachable through §2 prerequisites; a prerequisite's
-    prerequisites are merged before this packet starts."""
-    seen: set[str] = set()
-    todo = [re.match(r"P\d-\d+", q).group(0) for q in prerequisites(p)]
-    while todo:
-        q = todo.pop()
-        if q in seen or q == p.id:
-            continue
-        seen.add(q)
-        if q in by_id:
-            todo += [re.match(r"P\d-\d+", x).group(0) for x in prerequisites(by_id[q])]
-    return seen
+    _, decl = parse_decl(p)
+    if not decl:
+        return False
+    deps = decl.get(crate, {})
+    return deps.get((dep, kind)) is True or (kind == "dev" and deps.get((dep, "normal")) is True)
 
 
 def check_deps(packets, by_id, base, out):
-    tok = re.compile(r"\b(%s)(?:::|\b)" % "|".join(CRATES))
+    names = known_crates(base)
+    ext = "|".join(sorted((re.escape(n.replace("-", "_")) for n in names), key=len, reverse=True))
+    use_re = re.compile(r"(?<![\w:-])(agentdock_\w+|%s)::" % ext)  # not `std::time::`, `crate::x::`
+    tick_re = re.compile(r"`(%s)`" % "|".join(sorted((re.escape(n) for n in names | {n.replace("-", "_") for n in names}),
+                                                        key=len, reverse=True)))
     for p in packets:
         if p.frozen:
             continue
-        current = None
-        in_fence = False
+        ln, decl = parse_decl(p)
+        touched = touched_crates(p)
+        sec9 = p.sec("9")[1]
+        sec3 = p.sec("3")[1]
+        if decl is None:
+            if touched:
+                out.append((p, p.line_of(p.sections.get("3", (0, 0))[0]), "deps",
+                            f"§3 has no `Crate deps used:` line but changes {', '.join(sorted(touched))}"))
+            decl = {}
+            ln = p.line_of(p.sections.get("3", (0, 0))[0])
+        for c in sorted(touched):
+            if c not in decl:
+                out.append((p, ln, "deps", f"`Crate deps used` does not list `{c}`, whose files §3 changes"))
+        closure = prerequisite_closure(p, by_id)
+        # forward: every declared dependency is justified
+        for c, deps in decl.items():
+            have = base.cargo_deps(crate_dir(c))
+            if have is None:
+                out.append((p, ln, "deps", f"`{c}` is not a crate on {base.ref}"))
+                continue
+            for (dep, kind), added in sorted(deps.items()):
+                label = f"{'dev:' if kind == 'dev' else ''}{dep}"
+                if dep == c:
+                    continue
+                if added:
+                    if f"{crate_dir(c)}/Cargo.toml" not in sec3:
+                        out.append((p, ln, "deps", f"`{c}: +{label}`: §3 does not list `{crate_dir(c)}/Cargo.toml`"))
+                    if not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(dep).replace("\\-", "[-_]"), sec9):
+                        out.append((p, ln, "deps", f"`{c}: +{label}`: §9 does not name `{dep}`"))
+                    continue
+                on_main = dep in have[kind] or (kind == "dev" and dep in have["normal"])
+                if on_main:
+                    continue
+                by_pre = [q for q in sorted(closure) if q in by_id and declared_adds(by_id[q], c, dep, kind)]
+                known_deps = {(norm(a), norm(b), k): v for (a, b, k), v in KNOWN_DEPS.items()}
+                known = known_deps.get((c, dep, kind)) or (known_deps.get((c, dep, "normal")) if kind == "dev" else None)
+                if by_pre or (known and known[0] in closure):
+                    continue
+                where = " (it is only a dev-dependency there)" if kind == "normal" and dep in have["dev"] else ""
+                out.append((p, ln, "deps", f"`{c}: {label}` is not in {crate_dir(c)}/Cargo.toml on {base.ref}{where}, "
+                                           f"not added here (`+{label}`, §9 + §3 Cargo.toml) and not added by a §2 prerequisite"))
+        # reverse: every use is declared
+        all_declared = {dep for deps in decl.values() for dep, _ in deps} | set(decl)
+        current, in_fence, decl_line = None, False, ln
         for i, line in enumerate(p.lines):
             if line.strip().startswith("```"):
-                in_fence = not in_fence
-                current = None
+                in_fence, current = not in_fence, None
                 continue
-            pm = re.search(r"(?://|#)\s*=*\s*((?:crates/[^/\s]+|src-tauri)/[^\s(]+)", line) if in_fence else None
-            if pm:
-                current = pm.group(1)
-            found = [m for m in tok.finditer(line)
-                     if line[m.end(1):m.end(1) + 2] == "::" or m.group(1) == "tempfile"]
-            hits: dict[tuple[str, str], None] = {}
-            for m in found:
-                if in_fence:
-                    target = current
-                else:  # prose: the nearest crate path written before the crate name on the same line
-                    paths = [t for t in re.finditer(r"`([^`]+)`", line[:m.start()]) if crate_of(t.group(1))]
-                    target = paths[-1].group(1) if paths else None
-                crate_dir = crate_of(target) if target else None
-                if crate_dir:
-                    hits[(crate_dir, m.group(1))] = None
-            for crate_dir, name in hits:
-                dep = CRATES[name]
-                have = cargo_has(base, crate_dir, dep)
-                if have is None or have:
-                    continue
-                if adds_dep(p, crate_dir, dep):
-                    continue
-                pre = prerequisite_closure(p, by_id)
-                if any(adds_dep(by_id[q], crate_dir, dep) for q in pre if q in by_id):
-                    continue
-                known = KNOWN_DEPS.get((crate_dir, dep))
-                if known and known[0] in pre:
-                    continue
-                out.append((p, i + 1, "deps",
-                            f"`{name}::` used in {crate_dir}, which has no `{dep}` on {base.ref}; "
-                            f"§9 + §3 `{crate_dir}/Cargo.toml` or a §2 prerequisite must add it"))
+            if i + 1 == decl_line or (not in_fence and NO_DEP_MARK in line):
+                continue
+            if in_fence:
+                pm = re.search(r"(?://|#)\s*=*\s*((?:crates/[^/\s]+|src-tauri)/[^\s(]+)", line)
+                if pm:
+                    current = pm.group(1)
+            uses = {norm(m.group(1)) for m in use_re.finditer(line)}
+            if not in_fence:
+                uses |= {norm(m.group(1)) for m in tick_re.finditer(line)}
+            for dep in sorted(uses):
+                target = crate_of(current) if in_fence and current else None
+                if target:
+                    deps = decl.get(target)
+                    if deps is None:
+                        out.append((p, i + 1, "deps", f"`{dep}` used in `{target}` code, which `Crate deps used` does not list"))
+                    elif dep != target and not any(d == dep and (k == "normal" or "/tests/" in current or "/benches/" in current)
+                                                   for d, k in deps):
+                        out.append((p, i + 1, "deps", f"`{dep}` used in `{current}` but `Crate deps used` has no "
+                                                      f"`{target}: {dep}`" + (" (only dev:)" if (dep, "dev") in deps else "")))
+                elif dep not in all_declared:
+                    out.append((p, i + 1, "deps", f"`{dep}` is named here but `Crate deps used` does not list it "
+                                                  f"(mark a line that says it is not used with `{NO_DEP_MARK}`)"))
 
+
+# ---------------------------------------------------------------- graph
 
 def check_graph(packets, by_id, out):
     readme = HERE / "README.md"
     text = readme.read_text(encoding="utf-8")
-    lines = text.split("\n")
+    rp = Doc(readme)
     m = re.search(r"```mermaid\n(.*?)```", text, re.S)
+    if not m:
+        raise LintError("README.md has no ```mermaid dependency graph")
     first = text[:m.start()].count("\n") + 2
     edges = []
     for k, line in enumerate(m.group(1).split("\n")):
         e = re.match(r"\s*(\w+)(?:\[[^\]]*\])?\s*-->\s*(\w+)(?:\[[^\]]*\])?\s*$", line)
         if e:
+            for n in (e.group(1), e.group(2)):
+                if not re.fullmatch(r"P\d_\d+[a-z]?", n):
+                    raise LintError(f"README.md:{first + k}: graph node `{n}` is not `P<phase>_<n>[sub]`")
             edges.append((e.group(1), e.group(2), first + k))
     nodes = {n for a, b, _ in edges for n in (a, b)}
 
-    class R:  # README pseudo-packet for reporting
-        pass
-    rp = Packet.__new__(Packet)
-    rp.path, rp.name = readme, readme.name
-
     # waves
+    if "| Wave | Packets | Notes |" not in text:
+        raise LintError("README.md has no `| Wave | Packets | Notes |` table")
     wave: dict[str, float] = {}
     sec = text.split("| Wave | Packets | Notes |", 1)[1].split("\n\n", 1)[0]
     for line in sec.split("\n"):
@@ -412,7 +557,7 @@ def check_graph(packets, by_id, out):
                 wave.setdefault(pk.replace("-", "_"), num)
     for n in nodes:
         if n not in wave:
-            subs = [v for k, v in wave.items() if k.startswith(n)]
+            subs = [v for k, v in wave.items() if re.fullmatch(re.escape(n) + "[a-z]", k)]
             if subs:
                 wave[n] = min(subs)
             else:
@@ -441,25 +586,26 @@ def check_graph(packets, by_id, out):
     incoming: dict[str, set[str]] = {n: set() for n in nodes}
     for a, b, _ in edges:
         incoming[b].add(a)
+
+    def matches(a: str, b: str) -> bool:  # a from one side, b from the other
+        return a == b or (re.fullmatch(r"P\d-\d+", a) is not None and b.startswith(a) and
+                          re.fullmatch(r"[a-z]", b[len(a):]) is not None)
     for n in sorted(nodes):
         pid = re.match(r"P\d_\d+", n).group(0).replace("_", "-")
         p = by_id.get(pid)
         if p is None or p.frozen:
             continue
+        if "2" not in p.sections:
+            raise LintError(f"{p.name}: no `## 2.` section")
         sub = n[len(pid):]  # '' or 'a'/'b'
         prereq = sub_prerequisites(p, sub)
+        sec_line = p.line_of(p.sections["2"][0])
         if prereq is None:
-            out.append((p, p.line_of(p.sections.get("2", (0, 0))[0]), "graph",
-                        f"§2 gives no prerequisites for {n.replace('_', '-')}"))
+            out.append((p, sec_line, "graph", f"§2 gives no prerequisites for {n.replace('_', '-')}"))
             continue
         graph_in = {x.replace("_", "-") for x in incoming[n]}
-
-        def matches(a: str, b: str) -> bool:  # a from one side, b from the other
-            return a == b or (re.fullmatch(r"P\d-\d+", a) is not None and b.startswith(a) and
-                              re.fullmatch(r"[a-z]", b[len(a):]) is not None)
         missing_in_graph = sorted(x for x in prereq if not any(matches(x, g) or matches(g, x) for g in graph_in))
         missing_in_s2 = sorted(g for g in graph_in if not any(matches(x, g) or matches(g, x) for x in prereq))
-        sec_line = p.line_of(p.sections["2"][0])
         for x in missing_in_graph:
             out.append((p, sec_line, "graph", f"§2 lists {x} for {n.replace('_', '-')}, README graph has no edge {x.replace('-', '_')} --> {n}"))
         for g in missing_in_s2:
@@ -496,6 +642,8 @@ def first_sentence(s: str) -> str:
     return s2[:m.start()] if m else s2
 
 
+# ---------------------------------------------------------------- links
+
 def slug(heading: str) -> str:
     h = heading.strip().lower()
     h = re.sub(r"<[^>]+>", "", h)
@@ -517,7 +665,7 @@ def anchors(path: pathlib.Path) -> set[str]:
             continue
         m = re.match(r"^#{1,6}\s+(.*?)\s*#*\s*$", line) if not in_fence else None
         if m:
-            base_slug = slug(re.sub(r"[`*_]", "", m.group(1)) if False else m.group(1).replace("`", ""))
+            base_slug = slug(m.group(1).replace("`", ""))
             n = seen.get(base_slug, 0)
             res.add(base_slug if n == 0 else f"{base_slug}-{n}")
             seen[base_slug] = n + 1
@@ -527,8 +675,7 @@ def anchors(path: pathlib.Path) -> set[str]:
 def check_links(out):
     for f in sorted(HERE.glob("*.md")):
         text = f.read_text(encoding="utf-8")
-        rp = Packet.__new__(Packet)
-        rp.path, rp.name = f, f.name
+        rp = Doc(f)
         in_fence = False
         for ln, line in enumerate(text.split("\n"), 1):
             if line.strip().startswith("```"):
@@ -549,14 +696,13 @@ def check_links(out):
                     out.append((rp, ln, "links", f"anchor `#{anchor}` not found in {dest.name}"))
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--base")
-    args = ap.parse_args()
+# ---------------------------------------------------------------- main
+
+def run(args) -> int:
     base = Base(base_ref(args.base))
     packets = [Packet(f) for f in sorted(HERE.glob("P*-*.md"))]
     by_id = {p.id: p for p in packets}
-    out: list[tuple[Packet, int, str, str]] = []
+    out: list = []
     check_rule9(packets, by_id, base, out)
     check_rule10a(packets, out)
     check_deps(packets, by_id, base, out)
@@ -571,6 +717,17 @@ def main() -> int:
     print(f"lint_packets: base {base.ref}; {len(packets)} packets ({len(FROZEN)} frozen); "
           f"{len(out)} violation(s): {summary}; allow-listed definitions: {', '.join(sorted(DEFINITION_ALLOW)) or 'none'}")
     return 1 if out else 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base")
+    args = ap.parse_args()
+    try:
+        return run(args)
+    except LintError as e:
+        print(f"lint_packets: error: {e}")
+        return 1
 
 
 if __name__ == "__main__":

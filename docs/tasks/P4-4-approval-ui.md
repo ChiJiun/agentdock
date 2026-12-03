@@ -37,6 +37,8 @@ New:
 
 Modified: `src-tauri/src/commands/approvals.rs` (created by P4-3a; only if its `ApprovalView.policy_hint` is not already an enum: P4-4 makes it `enum PolicyHint { AskUser, PolicyDenied, PolicyApproved }` with `#[serde(rename_all = "snake_case")]`, no change on the wire, so the §6 Rust test can match it exhaustively), `src/i18n/messages.ts` (add the same keys to both `en` and `zh`; `zh` is typed `Record<MessageKey, string>`, so a missing key fails to compile), `src/App.tsx` (real data only when `isTauri()`; demo mode unchanged), `src/styles.css`.
 
+Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json
+
 ## 4. Public types and signatures
 
 ```ts

@@ -39,6 +39,8 @@ New:
 
 Modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (created by P8-3a, a prerequisite; start/stop the watcher on entering/leaving `ci`), `crates/agentdock-orchestrator/src/checks.rs` (created by P6-1b; shared `append_check_started/finished` helpers accepting `origin` and actor), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/App.tsx`, `src/i18n/messages.ts`.
 
+Crate deps used: agentdock-orchestrator: agentdock-core, agentdock-integrations, agentdock-store, serde, thiserror, tokio; src-tauri: agentdock-orchestrator, serde, tauri
+
 ## 4. Public types and signatures
 
 ```rust

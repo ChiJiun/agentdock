@@ -37,6 +37,8 @@ New:
 
 Modified: `src-tauri/tauri.conf.json` (`bundle.targets: ["nsis"]`, NSIS `installMode: "currentUser"`, WebView2 `downloadBootstrapper`), `package.json` (`"test:scripts": "node --test scripts/"`).
 
+Crate deps used: src-tauri: none
+
 ## 4. Configuration (replaces "types and signatures")
 
 ```yaml

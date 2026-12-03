@@ -43,6 +43,8 @@ P3-10b:
 - Ripple: `SessionConfig.permission_mode: Option<String>` (P3-5b's type, `session_runtime.rs` 118 on main since `3584f3a`) → `rg -n "SessionConfig \{" crates src-tauri`: every literal adds it (README "Shared files", P3-5b item).
 - Ripple: the migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388).
 
+Crate deps used: agentdock-acp: agent-client-protocol, serde, serde_json; agentdock-mock-agent: serde_json; agentdock-orchestrator: agentdock-acp, agentdock-core, serde_json; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, agentdock-store, serde, tauri
+
 ## 4. Public types and signatures
 
 ```rust
@@ -73,8 +75,8 @@ impl AcpConnection {
     pub async fn set_mode_config_option(&self, session: &AcpSessionId, config_id: &str, value: &str) -> Result<(), AcpError>;
 }
 
-// crates/agentdock-acp/src/adapters.rs — extends P3-6's struct (on main, line 144): one field added, not a new type
-pub struct AdapterConfig { /* existing fields */
+// crates/agentdock-acp/src/adapters.rs (on main, line 144)
+pub struct AdapterConfig { /* existing fields */   // extends P3-6's struct: one field added, not a new type
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,   // 1..=128 chars; see validation below
 }
@@ -89,8 +91,8 @@ pub fn apply_update(prev: &SessionConfigReportedPayload, update: &serde_json::Va
 ```ts
 // src/ipc/sessionConfig.ts (P3-10b) — enum values from src/ipc/contract.ts (CONVENTIONS §0 rule 10 (a)), never retyped here
 import { type ConfigValueStatus, type ConfigValueSource } from './contract';
-// TS mirror of P2-8a's Rust `ConfigValue` (one Rust definition, P2-8 §4 "Rust names"); checked by session_config_view.json
-export type ConfigValue = { status: Extract<ConfigValueStatus, 'reported'>; value: string; source: ConfigValueSource }
+// checked by session_config_view.json (CONVENTIONS §0 rule 10 (a)); the one Rust definition is P2-8 §4 "Rust names"
+export type ConfigValue = { status: Extract<ConfigValueStatus, 'reported'>; value: string; source: ConfigValueSource } // mirror of P2-8a's Rust `ConfigValue`
                         | { status: Extract<ConfigValueStatus, 'unknown'> };          // = P2-8a `ConfigValue` (P2-8 §4 lines 103–106)
 export interface SessionConfigView { permission_mode: ConfigValue; model: ConfigValue; effort: ConfigValue; agent_version: ConfigValue;
   requested_permission_mode?: string; mode_drifted: boolean; permission_requests_received: number; edits_without_permission: boolean; }

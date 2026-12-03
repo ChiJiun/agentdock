@@ -29,6 +29,10 @@ New:
 
 Modified: `crates/agentdock-integrations/src/worktree.rs` (created by P5-2, a prerequisite; exports).
 
+Modified (manifests, the `+` entries below, §9): `crates/agentdock-integrations/Cargo.toml`.
+
+Crate deps used: agentdock-integrations: agentdock-policy, +dunce, thiserror, tokio
+
 ## 4. Public types and signatures
 
 ```rust
@@ -109,6 +113,8 @@ Windows-only (CI `rust-windows`): the junction variants of `folder_replaced_by_l
 ## 9. Dependencies
 
 No new crates.
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `agentdock-integrations` gains `dunce = "1.0.5"` (already in `Cargo.lock` through `agentdock-policy`, P4-1) for `dunce::canonicalize` in the probe, if P5-2 has not added it (P5-2 §5 step 2 uses it in the same crate).
 
 ## 10. Model tier
 

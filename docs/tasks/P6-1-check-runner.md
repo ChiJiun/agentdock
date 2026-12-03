@@ -61,6 +61,10 @@ P6-1b new:
 
 P6-1b modified: `crates/agentdock-orchestrator/src/lib.rs`.
 
+Modified (manifests, the `+` entries below, §9): `crates/agentdock-orchestrator/Cargo.toml`.
+
+Crate deps used: agentdock-integrations: agentdock-core, agentdock-policy, agentdock-process, +serde, +serde_json, thiserror, tokio, +tokio-util; agentdock-orchestrator: agentdock-core, +agentdock-integrations, agentdock-store, thiserror, tokio, +tokio-util
+
 ## 4. Public types and signatures
 
 ```rust
@@ -100,7 +104,7 @@ pub struct CheckDef {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
-/// Named `CheckPlatform`, not `Platform`: P4-2's `agentdock_policy::classify::Platform` (#112 `classify.rs` line 286) is a
+/// Named `CheckPlatform`, not `Platform`: P4-2's `agentdock_policy::classify::Platform` (#112 head `1b7e94f`, `classify.rs` line 266) is a
 /// different enum, and both are imported in orchestrator code. Not IPC: `checks.json` file format only.
 pub enum CheckPlatform { Linux, Windows, Macos }
 impl CheckPlatform { pub fn current() -> CheckPlatform; }
@@ -351,6 +355,8 @@ All line numbers refer to main `c9e33cf`.
 | `libc` (dev, `cfg(unix)`) | reuse P3-2's | — |
 
 Everything else reused: `agentdock-process`, `agentdock-policy`, `serde`, `serde_json`, `thiserror`, `tokio`.
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `agentdock-integrations` gains `serde` (`features = ["derive"]`, `1.0.229` as in `agentdock-core`) and `serde_json` (`1.0.154`) for `CheckFile` / `CheckDef` (each only if no earlier packet added it, README "Shared files": P5-4 and P7-1 rely on it) and `tokio-util` (above); `agentdock-orchestrator` gains `agentdock-integrations` (path) for `CheckService` and `tokio-util` (the same version) for its `CancellationToken` (each only if no earlier packet added it, README "Shared files").
 
 ## 10. Model tier
 

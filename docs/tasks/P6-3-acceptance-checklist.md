@@ -32,6 +32,10 @@ Non-goals: flipping items from check results (V1; contract row "`orchestrator` w
   - `TaskRow.acceptance_json` → `rg -n "TaskRow \{|TASK_COLUMNS|FROM tasks" crates src-tauri`: every struct literal and column list (known: `projector/mod.rs` 87, 169, 175, 254, 265; `tests/recovery_kill.rs` 74 only names the type).
   - The migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388, the unit-test helper that builds the schema from `MIGRATIONS[0]` only).
 
+Modified (manifests, the `+` entries below, §9): `src-tauri/Cargo.toml`.
+
+Crate deps used: agentdock-orchestrator: agentdock-core, agentdock-store, thiserror; agentdock-store: agentdock-core, rusqlite, serde_json; src-tauri: +agentdock-orchestrator, serde, tauri
+
 ## 4. Public types and signatures
 
 ```rust
@@ -133,6 +137,8 @@ Windows-only: none beyond the CONVENTIONS §8 baseline on `windows-latest`.
 ## 9. Dependencies
 
 None.
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `src-tauri` gains `agentdock-orchestrator` (path) for `Ready.acceptance` (each only if no earlier packet added it, README "Shared files").
 
 ## 10. Model tier
 

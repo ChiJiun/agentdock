@@ -40,6 +40,10 @@ Non-goals: installing, upgrading or repairing anything (no `winget`, no `npm -g`
 - Modified: `crates/agentdock-integrations/src/lib.rs` (created by P5-1, a prerequisite), the registration of `environment_report` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod environment;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-environment-report`), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains `environment_report`), `src/App.tsx` (renders `EnvironmentWarning` in the composer dock next to `compose-footnote`, App.tsx line 288 on main `8fef41f`; there is no separate task launch form yet), `src/i18n/messages.ts`.
 - Ripple (search-driven, CONVENTIONS §0 rule 6: re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; update every hit): this packet adds no field or variant to a type that exists on main. The new command is registered where the existing ones are: `rg -n "generate_handler|commands::" src-tauri` (known on main `8fef41f`: `src-tauri/src/lib.rs` 21–27).
 
+Modified (manifests, the `+` entries below, §9): `src-tauri/Cargo.toml`.
+
+Crate deps used: agentdock-integrations: agentdock-core, serde, thiserror, tokio; src-tauri: +agentdock-integrations, serde, tauri
+
 ## 4. Public types and signatures
 
 ```rust
@@ -145,6 +149,8 @@ Windows-only (CI `rust-windows`): the four Windows-only tests pass on `windows-l
 ## 9. Dependencies
 
 None.
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `src-tauri` gains `agentdock-integrations` (path) for `environment_report` (each only if no earlier packet added it, README "Shared files"). `agentdock-integrations`' `serde` comes from P6-1a, a prerequisite.
 
 ## 10. Model tier
 

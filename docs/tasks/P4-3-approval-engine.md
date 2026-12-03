@@ -15,7 +15,7 @@ Goals:
 - User decision API: accepts only decisions for approvals that are still pending, unexpired, of the same task, with a matching fingerprint; the actor is always `user`.
 - Policy rule file (user-level, app data directory): may auto-approve only classes that do not require the user; any class may be denied by policy. `git_push` can be auto-approved only by a rule the user created (current proposal for ADR-0003 open question 7).
 - **Classes that always require the user** (`requires_user`, §4): P4-2's `user_only()` set (`pr_merge`, `force_push`, `branch_delete`, `worktree_remove`, `destructive_command`, `unclassified`; schema `PolicyClass` description) **plus `config_write`**, which P4-3 adds on its own (it does not change P4-2 or the schema: being stricter than the schema's list is allowed, the contract only says which classes policy must never approve). In particular `config_write`, `destructive_command` and `unclassified` can never be auto-approved: a policy file with an `Allow` rule for any `requires_user` class is rejected at load (`PolicyFileError::AllowForUserOnlyClass`), and `decide` never returns `Approve` for one even if such a rule reaches it. `ApprovalView.user_only` is `requires_user(class)`.
-- **Any `Ask` path means the user decides** (P4-1 §11 "Treating `Ask` as `Allow`"): when P4-2's `Classification.paths` (`crates/agentdock-policy/src/classify.rs` lines 336 / 343 at #112 head `a433957`) holds a `ScopeDecision::Ask(_)` for any path (`ShortName83`, `NonExistentParentChain`), and no path is `Deny`, `decide` returns `AskUser` whatever the rules say; only a `Deny` (built-in path deny or a user `Deny` rule) may still settle it without the user. P4-3 never looks only at `Deny`.
+- **Any `Ask` path means the user decides** (P4-1 §11 "Treating `Ask` as `Allow`"): when P4-2's `Classification.paths` (`crates/agentdock-policy/src/classify.rs` lines 316 / 323 at #112 head `1b7e94f`) holds a `ScopeDecision::Ask(_)` for any path (`ShortName83`, `NonExistentParentChain`), and no path is `Deny`, `decide` returns `AskUser` whatever the rules say; only a `Deny` (built-in path deny or a user `Deny` rule) may still settle it without the user. P4-3 never looks only at `Deny`.
 - Adversarial tests: forged, expired, replayed, cross-task, policy approving merge, cancel, restart.
 - **§5A is the single state table** for turn cancel, host shutdown, agent exit, protocol error, queued permissions and killed operations. P3-4, P3-5 and P8-3 implement their rows and define no ordering of their own.
 
@@ -39,6 +39,10 @@ New:
 - `src-tauri/src/commands/approvals.rs` (`approval_resolve`, `approvals_pending`)
 
 Modified: `crates/agentdock-policy/src/lib.rs`, `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/state.rs` and `bootstrap.rs` (add `approvals: Arc<ApprovalService>` to `Ready`, start the expiry loop), `src-tauri/build.rs` (AppManifest), `src-tauri/capabilities/default.json` (`allow-approvals-pending`, `allow-approval-resolve`), `src-tauri/src/commands.rs` (module root, `pub mod approvals;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both; CONVENTIONS §0 rule 8), `crates/agentdock-mock-agent/src/scenarios.rs` (directive parsing next to `EDIT-PATH`, line 514 on main `3584f3a`) and `crates/agentdock-mock-agent/README.md` (`scripted` directive `ASK-QUESTION: <title>`: `tool_call` with kind `other`, no `rawInput`, no `locations`, then `request_permission` with three `allow_once` options `opt-a` / `opt-b` / `opt-c` named `Option A` / `Option B` / `Option C` and **no** `reject_*` option; text `answer=<optionId or cancelled>`, `end_turn`; honours `ON-CANCEL` like `EDIT-PATH`, so `ON-CANCEL: ignore` keeps the turn open after a `session/cancel`). P4-3a needs it for the "no reject option" refusal of §5 step 4; P4-5a reuses it for questions. `state.rs` / `bootstrap.rs` are created by P3-7.
+
+Modified (manifests, the `+` entries below, §9): `crates/agentdock-orchestrator/Cargo.toml`, `src-tauri/Cargo.toml`.
+
+Crate deps used: agentdock-policy: agentdock-core, serde, serde_json; agentdock-orchestrator: agentdock-acp, agentdock-core, +agentdock-policy, agentdock-store, serde_json, thiserror, tokio, tracing; src-tauri: +agentdock-orchestrator, agentdock-core, serde, tauri; agentdock-mock-agent: serde_json
 
 ## 4. Public types and signatures
 
@@ -418,6 +422,8 @@ All line numbers refer to main `c9e33cf`.
 ## 9. Dependencies
 
 No new crates (existing serde, tokio, thiserror).
+
+Crate dependencies added (`+` in §3 `Crate deps used`): `agentdock-orchestrator` gains `agentdock-policy` (path) for `ApprovalService`; `src-tauri` gains `agentdock-orchestrator` (path) for `Ready.approvals` (each only if no earlier packet added it, README "Shared files"). `agentdock-policy`'s `agentdock-core`, `serde` and `serde_json` come from P4-2 (#112 head `1b7e94f`).
 
 ## 10. Model tier
 
