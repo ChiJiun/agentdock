@@ -1,22 +1,54 @@
 //! Git CLI wrapper (P5-1, issue #9). Every `git` command AgentDock itself runs goes through
 //! [`Git`].
 //!
+//! # Guarantee levels (round 9)
+//!
+//! * **G (guaranteed)**: while the wrapper runs a supported subcommand it does not execute a
+//!   program the agent chose (hooks, filters, fsmonitor, `core.sshCommand`, a repository-level
+//!   credential helper, git-lfs, ...) and does not write outside the repository. git-lfs is
+//!   switched off completely (see below), so `.lfsconfig` is never read.
+//! * **B (best effort)**: a path or setting the agent planted that makes git connect to a UNC
+//!   path (an NTLM authentication attempt) is blocked on every route known to us (layout files,
+//!   typed config values, alternates, legacy remotes, nested `.git` of untracked directories),
+//!   but this list is not claimed to be complete. Known residual risk: a `.git` (a gitfile, or a
+//!   `commondir`) deeper than the bounded scan of the untracked directories (see
+//!   `scan_nested_git`), which `status` and `add -A` read while they list untracked files.
+//!   Inference, not verified: the agent runtime itself also runs git in the workspace (Claude
+//!   Code collects `git status`, for example), so such a connection cannot be prevented by
+//!   AgentDock alone; the real control is at the OS level (Windows "Restrict NTLM: Outgoing NTLM
+//!   traffic" policy). Whether to enable it is the owner's decision; AgentDock never changes
+//!   system settings.
+//!
 //! # Supported surface (round 8)
 //!
 //! The wrapper runs **only the subcommands P5 to P7 use**, each with an allowlist of flags
-//! (`COMMANDS`): `rev-parse`, `status`, `diff`, `show-ref`, `for-each-ref`, `cat-file`,
-//! `check-ref-format`, `ls-remote`, `branch --no-track`, `update-ref -d`, `update-index --add
-//! --cacheinfo`, `add -A`, `reset -q`, `commit -m`, `push --porcelain`, `worktree add|list`,
-//! `remote get-url|set-url`. Everything else, `rebase`, `am`, `cherry-pick`, `revert`, `merge`,
-//! `bisect`, `submodule`, `checkout`, `fetch`, `clone`, `init`, `config`, `worktree remove|prune`,
-//! `branch -D`, ... is [`GitError::UnsupportedSubcommand`] before any process starts (a flag that
-//! is not listed for its subcommand is [`GitError::BadArgument`]). **Every guarantee below covers
-//! these subcommands only.** Why: the earlier rounds kept finding another state of the repository
-//! (sequencer files, module directories, `.lfsconfig`) that makes some git subcommand run a
-//! program or open a network path; the sequencer and submodule machinery is where most of them
-//! lived, and P5 to P7 need none of it. A writing subcommand is also refused while a rebase,
-//! merge, cherry-pick, revert or bisect is in progress (state files in the git dir), because those
-//! files can hold programs; read-only subcommands still run.
+//! (`COMMANDS`): `rev-parse`, `symbolic-ref`, `status`, `diff`, `show-ref`, `for-each-ref`,
+//! `cat-file`, `check-ref-format`, `ls-remote`, `branch --no-track`, `update-ref -d`,
+//! `update-index --add --cacheinfo`, `add -A`, `reset -q`, `commit -m`, `push --porcelain`,
+//! `worktree add|list`, `remote [get-url|set-url]`. Everything else, `rebase`, `am`,
+//! `cherry-pick`, `revert`, `merge`, `bisect`, `submodule`, `checkout`, `fetch`, `clone`, `init`,
+//! `config`, `worktree remove|prune`, `branch -D`, ... is [`GitError::UnsupportedSubcommand`]
+//! before any process starts (a flag that is not listed for its subcommand is
+//! [`GitError::BadArgument`]). **Every guarantee below covers these subcommands only.** Why: the
+//! earlier rounds kept finding another state of the repository (sequencer files, module
+//! directories, `.lfsconfig`) that makes some git subcommand run a program or open a network
+//! path; the sequencer and submodule machinery is where most of them lived, and P5 to P7 need
+//! none of it. A writing subcommand is also refused while a rebase, merge, cherry-pick, revert or
+//! bisect is in progress (state files in the git dir), because those files can hold programs;
+//! read-only subcommands still run. The flags are the ones the task packets use (round 9
+//! removed the ones that only tests used: `commit --no-gpg-sign|--allow-empty|-q`, bare
+//! `status --porcelain`, `rev-parse --is-inside-work-tree`, ...; tests commit with plain git).
+//!
+//! # git-lfs is off (round 9)
+//!
+//! Every command gets `-c filter.lfs.process= -c filter.lfs.smudge= -c filter.lfs.clean=
+//! -c filter.lfs.required=false` and `GIT_LFS_SKIP_SMUDGE=1`, so a globally installed LFS filter
+//! never starts git-lfs: no LFS server is contacted and no `.lfsconfig` URL (a `negotiate`/NTLM
+//! server, a UNC path) is ever used. Why not keep screening `.lfsconfig`: with git-lfs off it is
+//! never read, and the screen cost three more git processes per call (the round-8 check was
+//! removed; its tests too). Accepted costs: a task worktree of an LFS repository holds pointer
+//! files, not the content; a push does not upload LFS objects (`pre-push` was already disabled by
+//! `core.hooksPath`); `git lfs ...` itself is not a supported command.
 //!
 //! # What is guaranteed
 //!
@@ -49,10 +81,8 @@
 //!   Always refused, in every repository and submodule: `objects/info/alternates` and
 //!   `http-alternates` (reference clones), any file in `<common>/remotes` or `<common>/branches`
 //!   (legacy remote definitions git still reads, which can name `<helper>::x`), a UNC value in
-//!   any layout file, and a `.lfsconfig` (work tree file, index entry and `HEAD` entry, each
-//!   parsed by `git config --list -z`) whose typed keys fail the allowlist (URL keys must be remote
-//!   URLs, `lfs.<url>.access` must be `basic` or `none`, no UNC value, no `lfs.extension.*`).
-//!   A directory outside any repository is not given to git's discovery either: git is told
+//!   any layout file, and (B) a nested `.git` of an untracked directory that fails the same
+//!   shape rules (`scan_nested_git`, bounded). A directory outside any repository is not given to git's discovery either: git is told
 //!   `GIT_DIR=<cwd>/.git`, and a cwd that itself has a `HEAD`, `commondir` or `gitdir` is refused.
 //!   A submodule's gitdir must sit below `<modules>/` of the enclosing repository's gitdir or
 //!   common dir (a `modules` component in the submodule's own path is fine). Known costs: reference clones, legacy remotes, `--separate-git-dir`
@@ -92,9 +122,9 @@
 //!   an exceeded output cap kills the tree, not only the launcher (`Git\cmd\git.exe` starts
 //!   `mingw64\bin\git.exe`, which starts `sh`, editors, `git-daemon`, ...). Dropping the future
 //!   (caller cancelled) kills the tree too.
-//! * Time: the preflight (all its git runs together) gets `min(timeout, 30 s)`, the command gets
-//!   `timeout`; one call can take up to the caller's timeout plus 30 s. Cost: at least two git
-//!   processes per call (config listing and gitlink listing), more with submodules.
+//! * Time: the preflight (all its git runs together) gets `min(timeout, 30 s)` (plus 2 s per
+//!   populated submodule), the command gets `timeout`. Cost: two git processes per call (config
+//!   listing and gitlink listing), more with submodules.
 //! * stdout and stderr are drained concurrently with caps; stderr is lossy-decoded, redacted
 //!   (P2-7), whitespace-collapsed and cut to 240 characters before it reaches [`GitOutput`] or
 //!   [`GitError`].
@@ -103,24 +133,24 @@
 //!
 //! Defended: an agent that can **write files inside the workspace, including `.git`**, but has
 //! **not been approved to run commands**, and AgentDock then runs one of the **supported
-//! subcommands** (above) on that repository: the files those subcommands read (config, layout
-//! files, `.lfsconfig`, module directories, alternates, legacy remotes, hooks, `.gitattributes`
-//! through config) must not make git start a program of the agent's choosing or reach a network
-//! share. Not defended: any other subcommand (rejected, not made safe); an agent that has been
-//! approved to run arbitrary commands (it can do anything the user can; this wrapper is not a
-//! sandbox against it); the user's own global/system git config (trusted); the git binary itself;
-//! and the residual risks listed below.
+//! subcommands** (above) on that repository. G: no agent-chosen program starts. B: no UNC
+//! connection through the routes listed under "Guarantee levels". Not defended: any other
+//! subcommand (rejected, not made safe); an agent that has been approved to run arbitrary
+//! commands (it can do anything the user can; this wrapper is not a sandbox against it); the
+//! user's own global/system git config (trusted); the git binary itself; the agent runtime's own
+//! git calls (inference); and the residual risks below.
 //!
-//! Follow-up for P4 (policy): a write by the agent into a repository's git dir (`.git/**`, a
-//! gitfile, `.lfsconfig`) should be denied by the policy layer or classified as high risk; this
-//! wrapper only makes the *use* of such files safe.
+//! Follow-up for P4 (policy): a write by the agent into **any path that has a segment named
+//! `.git`** (a git dir, a gitfile, a nested one anywhere in the tree) should be denied by the
+//! policy layer or classified as high risk; this wrapper only makes the *use* of such files safe.
 //!
 //! # Residual risk (defense in depth, not a proof)
 //!
 //! * [`ALLOWED_REPO_KEYS`] is an allowlist, but an allowed key can still be wrong if git adds
-//!   behavior to it; `.gitattributes` / `.gitmodules` themselves are not inspected. A global
-//!   filter (git-lfs) reads its own repo-level keys: those are refused (`lfs.*`), but another
-//!   global tool with repo-level keys would need the same treatment.
+//!   behavior to it; `.gitattributes` / `.gitmodules` themselves are not inspected. git-lfs is
+//!   switched off; another globally installed filter or tool with repo-level keys would need the
+//!   same treatment (a filter other than `lfs` named in `.gitattributes` needs a `filter.<n>.*`
+//!   key, which the repository cannot supply).
 //! * `extensions.partialclone` is allowed; `GIT_NO_LAZY_FETCH=1` is set, which only exists in git
 //!   2.44+ (older git can fetch missing objects on demand from the configured promisor remote).
 //! * Allowed `remote.<n>.url` / `branch.*` keys choose where fetch/push go; the network boundary
@@ -144,15 +174,27 @@
 //!   round-6 window (git reading a UNC `core.worktree` or a bare-shaped `commondir` during the
 //!   preflight) is closed; measured with a local named pipe: plain git opens it, the wrapper's git
 //!   does not. What is left: git still reads the files of the **validated** repository (config
-//!   values are checked after the listing, git-lfs applies its own key whitelist to `.lfsconfig`
-//!   and only the keys above are typed here), and a file can change between the check and the use
+//!   values are checked after the listing), and a file can change between the check and the use
 //!   (TOCTOU, above). Owner sign-off.
+//! * Outside any repository (no `.git` up the tree) the cwd is also checked once, before git
+//!   starts; a `<cwd>/.git` that appears afterwards is used by git (TOCTOU, B).
 //! * Known false refusals (accepted costs): a `HEAD`, `commondir` or `gitdir` entry in a directory
 //!   outside any repository; a rebase, merge or bisect left in progress blocks writing commands;
 //!   a leftover module directory with a refused key blocks every command; repositories on UNC,
-//!   WSL or network drives (a UNC path is never accepted); a gitlink path with `:` in it.
-//! * Not typed: `lfs.locksverify` (git-lfs may then use the `negotiate` mechanism of the HTTP
-//!   stack on older Git for Windows, NTLM over https); the owner decides (PR description).
+//!   WSL or network drives (a UNC path is never accepted); a gitlink path with `:` in it; a
+//!   repository whose **local** config has signing settings, `core.sshCommand`, `credential.*`,
+//!   `http.proxy` or `index.version` (they belong in the global config); a nested repository with
+//!   a `.git` file that is not a plain git dir or a valid gitfile (`--separate-git-dir`); more
+//!   than 256 entries in `.git/worktrees`, `.git/modules` (or one of its directories), which
+//!   fails closed instead of skipping the rest.
+//! * The walk of the untracked directories (`scan_nested_git`) stops at 3000 directories or
+//!   250 ms (whichever comes first) and then says nothing: refusing a large repository (a big
+//!   `node_modules`) would be the other choice; the cost is a `.git` deeper than that going
+//!   unchecked (B).
+//! * Time: the preflight gets `min(timeout, 30 s)` plus 2 s for every populated submodule, so
+//!   many submodules do not run into the budget of one. Per call: config listing + gitlink listing
+//!   for the repository (and each populated submodule), one config read per leftover module
+//!   directory, the command.
 //! * Signing settings (`commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `user.signingkey`) are not
 //!   accepted from the repository at all; they are trusted from the global / system config only.
 //! * Every allowed key declares a value type (bool, int, enum, simple name, remote URL, ...); a
@@ -251,6 +293,14 @@ pub fn safe_config(empty_hooks_dir: &Path) -> Vec<String> {
         // A submodule's own config (filters, ...) must not be pulled in by recursion.
         "submodule.recurse=false".to_string(),
         "fetch.recurseSubmodules=false".to_string(),
+        // git-lfs never starts: its filter is switched off for every command (a globally
+        // installed `git lfs install` filter included). The `.lfsconfig` of the repository is read
+        // by git-lfs only, so it is never read either; a repository with LFS pointers gets the
+        // pointer files and nothing contacts an LFS server (G, not best effort).
+        "filter.lfs.process=".to_string(),
+        "filter.lfs.smudge=".to_string(),
+        "filter.lfs.clean=".to_string(),
+        "filter.lfs.required=false".to_string(),
     ] {
         out.push("-c".to_string());
         out.push(pair);
@@ -1136,7 +1186,7 @@ struct Layout {
 /// possible without trusting the config) and a gitdir "somewhere that has a `.git` in its path".
 /// Repo-level refusals: any `objects/info/alternates` or `http-alternates`, any file in
 /// `<common>/remotes` or `<common>/branches` (legacy remote definitions git still reads), a UNC
-/// value anywhere, and a `.lfsconfig` that names a network or non-remote location.
+/// value anywhere. (`.lfsconfig` is not read: git-lfs is switched off.)
 fn resolve_layout(dir: &Path, depth: usize) -> Result<Option<Layout>, GitError> {
     let Some(w0) = own_worktree(dir) else {
         return Ok(None);
@@ -1245,57 +1295,36 @@ fn resolve_layout(dir: &Path, depth: usize) -> Result<Option<Layout>, GitError> 
     }))
 }
 
-/// git-lfs reads `.lfsconfig` from the work tree, and (bare or with the file missing) from the
-/// index and from `HEAD`. The caller feeds each of the three through `git config --list -z
-/// --no-includes`, so git's own parser (comments, quoting, one-line sections) decides what a key
-/// and a value are; this function then applies the typed allowlist to the listing:
-/// * the URL class (`url`, `pushurl`, `lfsurl`, `lfspushurl`, in any section) must be a remote
-///   URL ([`url_is_remote`]);
-/// * `lfs.<url>.access` is `basic` or `none` (anything else, such as `negotiate`, makes the HTTP
-///   stack authenticate with the Windows account: NTLM/Kerberos);
-/// * no value starts like a UNC path;
-/// * `lfs.extension.*`, `lfs.customtransfer.*` and `lfs.standalonetransferagent` (programs) are
-///   refused.
-///
-/// Other keys are left alone (git-lfs applies its own whitelist to this file).
-fn lfs_config_ok(stdout: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(stdout);
-    for entry in text.split('\0').filter(|e| !e.is_empty()) {
-        let (key, value) = match entry.split_once('\n') {
-            Some((k, v)) => (k, Some(v)),
-            None => (entry, None),
-        };
-        let key = key.to_ascii_lowercase();
-        if key.starts_with("lfs.extension.")
-            || key.starts_with("lfs.customtransfer.")
-            || key == "lfs.standalonetransferagent"
-        {
-            return false;
-        }
-        if value.is_some_and(is_unc_like) {
-            return false;
-        }
-        let var = key.rsplit('.').next().unwrap_or("");
-        if matches!(var, "url" | "pushurl" | "lfsurl" | "lfspushurl") {
-            if !value.is_some_and(url_is_remote) {
-                return false;
-            }
-        } else if var == "access" && key.starts_with("lfs.") {
-            let ok = value.is_some_and(|v| {
-                let v = v.trim().to_ascii_lowercase();
-                v == "basic" || v == "none"
-            });
-            if !ok {
-                return false;
-            }
-        }
+/// Directory entries read per directory by the walks of the preflight; more than this fails
+/// closed ([`GitError::SubmoduleLimit`]) instead of silently skipping the rest.
+const MAX_DIR_ENTRIES: usize = 256;
+
+/// At most [`MAX_DIR_ENTRIES`] entries of a directory; `Err` when there are more. A directory
+/// that cannot be read is empty (it does not exist, or git could not read it either).
+fn bounded_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, GitError> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(Vec::new());
+    };
+    let entries: Vec<_> = rd.flatten().take(MAX_DIR_ENTRIES + 1).collect();
+    if entries.len() > MAX_DIR_ENTRIES {
+        return Err(GitError::SubmoduleLimit);
     }
-    true
+    Ok(entries)
+}
+
+/// The directories below which module git dirs live: `<common>/modules` and, for a linked
+/// worktree, `<gitdir>/modules`.
+fn module_roots(l: &Layout) -> Vec<PathBuf> {
+    let mut roots = vec![l.common.join("modules")];
+    if !same_path(&l.gitdir, &l.common) {
+        roots.push(l.gitdir.join("modules"));
+    }
+    roots
 }
 
 /// Files to watch for the change detection: configs that exist or may appear, plus the layout
-/// files (gitfile, commondir, alternates, remotes, branches, `.lfsconfig`).
-fn layout_watch(l: &Layout) -> Vec<PathBuf> {
+/// files (gitfile, commondir, alternates, remotes, branches).
+fn layout_watch(l: &Layout) -> Result<Vec<PathBuf>, GitError> {
     let mut watch: Vec<PathBuf> = Vec::new();
     let mut add = |p: PathBuf| {
         if !watch.contains(&p) {
@@ -1313,22 +1342,16 @@ fn layout_watch(l: &Layout) -> Vec<PathBuf> {
     }
     add(l.common.join("remotes"));
     add(l.common.join("branches"));
-    add(l.worktree.join(".lfsconfig"));
     let dot_git = l.worktree.join(".git");
     if dot_git.is_file() {
         add(dot_git);
     }
-    if let Ok(rd) = std::fs::read_dir(l.common.join("worktrees")) {
-        for e in rd.flatten().take(256) {
-            add(e.path().join("config.worktree"));
-        }
+    for e in bounded_entries(&l.common.join("worktrees"))? {
+        add(e.path().join("config.worktree"));
     }
-    let mut pending = vec![(l.common.join("modules"), 0usize)];
+    let mut pending: Vec<(PathBuf, usize)> = module_roots(l).into_iter().map(|r| (r, 0)).collect();
     while let Some((d, depth)) = pending.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else {
-            continue;
-        };
-        for e in rd.flatten().take(256) {
+        for e in bounded_entries(&d)? {
             let p = e.path();
             if p.is_dir() {
                 for name in ["config", "config.worktree"] {
@@ -1343,7 +1366,7 @@ fn layout_watch(l: &Layout) -> Vec<PathBuf> {
             }
         }
     }
-    watch
+    Ok(watch)
 }
 
 /// What the preflight hands to the command: the state of the watched files from before the git
@@ -1360,6 +1383,45 @@ fn own_worktree(dir: &Path) -> Option<PathBuf> {
     dir.ancestors()
         .find(|a| a.join(".git").exists())
         .map(Path::to_path_buf)
+}
+
+/// Best effort (B, not a guarantee): git lists untracked directories for `status` and `add -A`,
+/// and for a directory that has a `.git` it reads that file. A nested `.git` (a gitfile or a
+/// `commondir` naming a network path) in an untracked directory is therefore validated here with
+/// the same rules as the repository itself ([`resolve_layout`]). The walk is breadth-first and
+/// bounded (directories and time); symlinks and junctions are not followed, and it stops quietly
+/// at the bound (a huge `node_modules` is not a reason to refuse), so a `.git` deeper than the
+/// bound is a known residual risk.
+fn scan_nested_git(top: &Path) -> Result<(), GitError> {
+    const MAX_DIRS: usize = 3000;
+    const MAX_TIME: Duration = Duration::from_millis(250);
+    let start = Instant::now();
+    let mut queue: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+    queue.push_back(top.to_path_buf());
+    let mut visited = 0usize;
+    while let Some(dir) = queue.pop_front() {
+        if visited >= MAX_DIRS || start.elapsed() > MAX_TIME {
+            break;
+        }
+        visited += 1;
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let entries: Vec<std::fs::DirEntry> = rd.flatten().collect();
+        let has_git = entries.iter().any(|e| e.file_name() == ".git");
+        if has_git && dir != top {
+            // a nested repository: git does not look inside it either
+            resolve_layout(&dir, 0)?;
+            continue;
+        }
+        for e in entries {
+            let Ok(ft) = e.file_type() else { continue };
+            if e.file_name() != ".git" && ft.is_dir() && !ft.is_symlink() {
+                queue.push_back(e.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// State files of an operation that is in progress (`rebase`, `am`, `merge`, `cherry-pick`,
@@ -1401,7 +1463,9 @@ fn untrusted_entries(
     untrusted_entries_with(stdout, redactor, submodule, expected_worktree, base, false)
 }
 
-/// [`untrusted_entries`]; `within` is passed on to [`worktree_matches_with`].
+/// [`untrusted_entries`]; `within` is the module-directory mode: every entry counts (no trusted
+/// scope) and `core.worktree` may name any directory below the expected one
+/// ([`worktree_matches_with`]).
 fn untrusted_entries_with(
     stdout: &[u8],
     redactor: &Redactor,
@@ -1416,7 +1480,9 @@ fn untrusted_entries_with(
     let mut out: Vec<UntrustedConfig> = Vec::new();
     for chunk in fields.chunks(3) {
         let [scope, origin, kv] = chunk else { continue };
-        if TRUSTED_SCOPES.contains(scope) {
+        // `within` is the module-directory mode: the file was read with `-f` (so its scope says
+        // `command`), and every entry in it is repository-controlled.
+        if !within && TRUSTED_SCOPES.contains(scope) {
             continue;
         }
         let (key, value) = match kv.split_once('\n') {
@@ -1688,10 +1754,12 @@ impl Git {
     /// here gets the explicit `GIT_DIR` / `GIT_WORK_TREE` of the directory it is about. `budget`
     /// is the time for the whole preflight.
     async fn preflight(&self, cwd: &Path, budget: Duration) -> Result<Prepared, GitError> {
-        let deadline = Instant::now() + budget;
+        let mut deadline = Instant::now() + budget;
         let mut watch: Vec<(PathBuf, FileState)> = Vec::new();
         let mut top: Option<Layout> = None;
         let mut checked = 0usize;
+        // git dirs already checked (a populated submodule is not checked again as a module dir)
+        let mut checked_gitdirs: Vec<PathBuf> = Vec::new();
         // (directory, label for messages, depth)
         let mut stack: Vec<(PathBuf, Option<String>, usize)> = vec![(cwd.to_path_buf(), None, 0)];
         while let Some((dir, label, depth)) = stack.pop() {
@@ -1699,7 +1767,7 @@ impl Git {
             // process is started for the directory.
             let layout = resolve_layout(&dir, 0)?;
             if let Some(l) = &layout {
-                for f in layout_watch(l) {
+                for f in layout_watch(l)? {
                     if !watch.iter().any(|(p, _)| *p == f) {
                         let state = snapshot_one(&f);
                         watch.push((f, state));
@@ -1708,6 +1776,9 @@ impl Git {
             }
             if depth == 0 {
                 top = layout.clone();
+                if let Some(l) = &layout {
+                    scan_nested_git(&l.worktree)?;
+                }
             }
             let Some(l) = layout.as_ref() else {
                 // Not inside any repository: there is no repository config to check, and
@@ -1729,7 +1800,7 @@ impl Git {
                 // repository whose config is already refused.
                 return Err(GitError::UntrustedRepoConfig(hits));
             }
-            self.check_lfs(&dir, l, deadline, budget).await?;
+            checked_gitdirs.push(l.gitdir.clone());
             // From the work tree root, so the index paths are root-relative (`..` never appears).
             let (populated, unpopulated) = self
                 .populated_gitlinks(&l.worktree, Some(l), deadline, budget, depth)
@@ -1747,6 +1818,9 @@ impl Git {
                     return Err(GitError::SubmoduleLimit);
                 }
                 checked += 1;
+                // Every repository of the walk gets its own share of time, so many submodules do
+                // not run into the budget of a single one.
+                deadline += PER_REPOSITORY_TIME.min(budget);
                 let shown = match &label {
                     Some(parent) => format!("{parent}/{rel}"),
                     None => rel.clone(),
@@ -1756,7 +1830,8 @@ impl Git {
         }
         // Last, so a populated submodule is reported under its own path first.
         if let Some(l) = &top {
-            self.check_module_dirs(l, deadline, budget).await?;
+            self.check_module_dirs(l, &checked_gitdirs, deadline, budget)
+                .await?;
         }
         Ok(Prepared { watch, layout: top })
     }
@@ -1809,67 +1884,6 @@ impl Git {
         Ok(())
     }
 
-    /// Applies [`lfs_config_ok`] to the three places git-lfs reads `.lfsconfig` from: the work
-    /// tree file, the index and `HEAD`. A file that exists but git cannot parse is refused.
-    async fn check_lfs(
-        &self,
-        dir: &Path,
-        l: &Layout,
-        deadline: Instant,
-        budget: Duration,
-    ) -> Result<(), GitError> {
-        let bad = || GitError::UnsafeRepoLayout(".lfsconfig");
-        let file = l.worktree.join(".lfsconfig");
-        if let Ok(meta) = std::fs::symlink_metadata(&file) {
-            if meta.is_dir() {
-                return Err(bad());
-            }
-            let f = file.to_string_lossy().into_owned();
-            let out = self
-                .exec_until(
-                    dir,
-                    &["config", "-f", &f, "--list", "-z", "--no-includes"],
-                    deadline,
-                    budget,
-                    StdoutMode::Keep,
-                    Some(l),
-                )
-                .await?;
-            if out.status != 0 || !lfs_config_ok(&out.stdout) {
-                return Err(bad());
-            }
-        }
-        for spec in [":.lfsconfig", "HEAD:.lfsconfig"] {
-            let probe = self
-                .exec_until(
-                    dir,
-                    &["cat-file", "-e", spec],
-                    deadline,
-                    budget,
-                    StdoutMode::Keep,
-                    Some(l),
-                )
-                .await?;
-            if probe.status != 0 {
-                continue; // no such blob
-            }
-            let out = self
-                .exec_until(
-                    dir,
-                    &["config", "--blob", spec, "--list", "-z", "--no-includes"],
-                    deadline,
-                    budget,
-                    StdoutMode::Keep,
-                    Some(l),
-                )
-                .await?;
-            if out.status != 0 || !lfs_config_ok(&out.stdout) {
-                return Err(bad());
-            }
-        }
-        Ok(())
-    }
-
     /// Checks the config of **every** module directory below `<common>/modules` (nested ones
     /// included), not only the ones of populated gitlinks: a leftover or planted module git dir
     /// is read by `git submodule update` and by a checkout that creates the gitlink directory.
@@ -1877,22 +1891,24 @@ impl Git {
     async fn check_module_dirs(
         &self,
         top: &Layout,
+        already: &[PathBuf],
         deadline: Instant,
         budget: Duration,
     ) -> Result<(), GitError> {
         let mut found: Vec<PathBuf> = Vec::new();
-        let mut pending = vec![(top.common.join("modules"), 0usize)];
+        let mut pending: Vec<(PathBuf, usize)> =
+            module_roots(top).into_iter().map(|r| (r, 0)).collect();
         while let Some((d, level)) = pending.pop() {
-            let Ok(rd) = std::fs::read_dir(&d) else {
-                continue;
-            };
-            for e in rd.flatten().take(256) {
+            for e in bounded_entries(&d)? {
                 let p = e.path();
                 if !p.is_dir() {
                     continue;
                 }
                 if exists_at_all(&p.join("config")) {
-                    found.push(p.clone());
+                    // a populated submodule was checked through its gitlink already
+                    if !already.iter().any(|a| same_path(a, &p)) {
+                        found.push(p.clone());
+                    }
                     if found.len() > MAX_SUBMODULES {
                         return Err(GitError::SubmoduleLimit);
                     }
@@ -1911,11 +1927,17 @@ impl Git {
                 gitdir: m.clone(),
                 common: m.clone(),
             };
+            // `-f`: a module directory without `HEAD`, `objects` or `refs` is not a repository for
+            // git yet (so `config --list` would not read it), but it can become one before the
+            // command runs; its config is checked as a file either way.
+            let cfg = m.join("config").to_string_lossy().into_owned();
             let out = self
                 .exec_until(
                     &m,
                     &[
                         "config",
+                        "-f",
+                        &cfg,
                         "--list",
                         "--no-includes",
                         "--show-origin",
@@ -1931,10 +1953,11 @@ impl Git {
             if out.status != 0 {
                 return Err(GitError::UnsafeRepoLayout("module directory"));
             }
-            let label = m
-                .strip_prefix(top.common.join("modules"))
+            let label = module_roots(top)
+                .iter()
+                .find_map(|root| m.strip_prefix(root).ok())
                 .map(|r| format!("modules/{}", r.to_string_lossy().replace('\\', "/")))
-                .unwrap_or_else(|_| "modules".to_string());
+                .unwrap_or_else(|| "modules".to_string());
             let hits = untrusted_entries_with(
                 &out.stdout,
                 &self.redactor,
@@ -2096,6 +2119,8 @@ impl Git {
 /// Limits of the submodule walk in the preflight; beyond them the call is refused.
 const MAX_SUBMODULE_DEPTH: usize = 4;
 const MAX_SUBMODULES: usize = 32;
+/// Time added to the preflight budget for each populated submodule found.
+const PER_REPOSITORY_TIME: Duration = Duration::from_secs(2);
 
 /// A gitlink path from the index: relative, no `..` component, no `:` (drive letter, alternate
 /// data stream), not UNC. Anything else would make `<work tree>/<path>` leave the work tree.
@@ -2146,6 +2171,8 @@ const fn spec(
 
 struct Cmd {
     name: &'static str,
+    /// For commands with verbs: the command alone (no verb, no flags) is allowed too.
+    bare_ok: bool,
     spec: Spec,
     /// For commands with a second-level verb (`worktree add`): the first argument after the
     /// command must be one of these; `spec` is then unused.
@@ -2161,17 +2188,9 @@ struct Cmd {
 const COMMANDS: &[Cmd] = &[
     Cmd {
         name: "rev-parse",
+        bare_ok: false,
         spec: spec(
-            &[
-                "--show-toplevel",
-                "--verify",
-                "--quiet",
-                "-q",
-                "--abbrev-ref",
-                "--short",
-                "--is-inside-work-tree",
-                "--symbolic-full-name",
-            ],
+            &["--show-toplevel", "--verify", "--quiet", "--abbrev-ref"],
             &[],
             &[],
             true,
@@ -2179,17 +2198,16 @@ const COMMANDS: &[Cmd] = &[
         subs: &[],
     },
     Cmd {
+        name: "symbolic-ref",
+        bare_ok: false,
+        spec: spec(&["--short", "-q", "--quiet"], &[], &[], true),
+        subs: &[],
+    },
+    Cmd {
         name: "status",
+        bare_ok: false,
         spec: spec(
-            &[
-                "--porcelain",
-                "-z",
-                "--branch",
-                "-b",
-                "--no-renames",
-                "-uall",
-                "-uno",
-            ],
+            &["-z", "--branch"],
             &[],
             &["--porcelain=", "--untracked-files=", "--ignored="],
             true,
@@ -2198,6 +2216,7 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         name: "diff",
+        bare_ok: false,
         spec: spec(
             &[
                 "--name-status",
@@ -2209,7 +2228,6 @@ const COMMANDS: &[Cmd] = &[
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
-                "--no-renames",
             ],
             &[],
             &[],
@@ -2219,80 +2237,89 @@ const COMMANDS: &[Cmd] = &[
     },
     Cmd {
         name: "show-ref",
-        spec: spec(&["--verify", "--quiet", "-q"], &[], &[], true),
+        bare_ok: false,
+        spec: spec(&["--verify", "--quiet"], &[], &[], true),
         subs: &[],
     },
     Cmd {
         name: "for-each-ref",
-        spec: spec(&[], &[], &["--format=", "--sort=", "--count="], true),
+        bare_ok: false,
+        spec: spec(&[], &[], &["--format="], true),
         subs: &[],
     },
     Cmd {
         name: "cat-file",
-        spec: spec(&["-e", "-t", "-s", "-p"], &[], &[], true),
+        bare_ok: false,
+        spec: spec(&["-e"], &[], &[], true),
         subs: &[],
     },
     Cmd {
         name: "check-ref-format",
-        spec: spec(&["--branch", "--allow-onelevel"], &[], &[], true),
+        bare_ok: false,
+        spec: spec(&["--branch"], &[], &[], true),
         subs: &[],
     },
     Cmd {
         name: "ls-remote",
+        bare_ok: false,
         spec: spec(&["--refs"], &[], &[], true),
         subs: &[],
     },
     Cmd {
         name: "branch",
-        spec: spec(&["--no-track", "--show-current", "--list"], &[], &[], false),
+        bare_ok: false,
+        spec: spec(&["--no-track"], &[], &[], false),
         subs: &[],
     },
     Cmd {
         name: "update-ref",
+        bare_ok: false,
         spec: spec(&["-d"], &[], &[], false),
         subs: &[],
     },
     Cmd {
         name: "update-index",
+        bare_ok: false,
         spec: spec(&["--add", "--cacheinfo"], &[], &[], false),
         subs: &[],
     },
     Cmd {
         name: "add",
-        spec: spec(&["-A", "--all"], &[], &[], false),
+        bare_ok: false,
+        spec: spec(&["-A"], &[], &[], false),
         subs: &[],
     },
     Cmd {
         name: "reset",
-        spec: spec(&["-q", "--quiet"], &[], &[], false),
+        bare_ok: false,
+        spec: spec(&["-q"], &[], &[], false),
         subs: &[],
     },
     Cmd {
         name: "commit",
-        spec: spec(
-            &["--no-gpg-sign", "-q", "--quiet", "--allow-empty"],
-            &["-m"],
-            &[],
-            false,
-        ),
+        bare_ok: false,
+        spec: spec(&[], &["-m"], &[], false),
         subs: &[],
     },
     Cmd {
         name: "push",
+        bare_ok: false,
         spec: spec(&["--porcelain"], &[], &[], false),
         subs: &[],
     },
     Cmd {
         name: "worktree",
+        bare_ok: false,
         spec: spec(&[], &[], &[], false),
         subs: &[
-            ("add", spec(&["--detach"], &["-b"], &[], false)),
+            ("add", spec(&[], &["-b"], &[], false)),
             ("list", spec(&["--porcelain", "-z"], &[], &[], true)),
         ],
     },
     Cmd {
         name: "remote",
-        spec: spec(&[], &[], &[], false),
+        bare_ok: true,
+        spec: spec(&[], &[], &[], true),
         subs: &[
             ("get-url", spec(&[], &[], &[], true)),
             ("set-url", spec(&[], &[], &[], false)),
@@ -2327,6 +2354,9 @@ fn validate_args(args: &[&str]) -> Result<bool, GitError> {
         return Err(GitError::UnsupportedSubcommand(shown_name(name)));
     };
     let mut rest = &args[i + 1..];
+    if cmd.bare_ok && rest.is_empty() {
+        return Ok(cmd.spec.read_only);
+    }
     let spec = if cmd.subs.is_empty() {
         &cmd.spec
     } else {
@@ -2438,6 +2468,8 @@ fn base_command(exe: &Path) -> Command {
     // No on-demand fetch of missing objects of a partial clone (git 2.44+).
     cmd.env("GIT_NO_LAZY_FETCH", OsString::from("1"));
     cmd.env("PAGER", OsString::from("cat"));
+    // Second layer for git-lfs (a hook or a `git-lfs` started some other way must not download).
+    cmd.env("GIT_LFS_SKIP_SMUDGE", OsString::from("1"));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3667,51 +3699,6 @@ mod tests {
         );
     }
 
-    fn lfs_listing(entries: &[&str]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for e in entries {
-            out.extend_from_slice(e.replace('=', "\n").as_bytes());
-            out.push(0);
-        }
-        out
-    }
-
-    #[test]
-    fn lfs_config_listing_gets_the_typed_allowlist() {
-        for ok in [
-            vec!["lfs.url=https://example.com/x.git/info/lfs"],
-            vec!["lfs.pushurl=ssh://git@example.com/x"],
-            vec!["remote.origin.lfsurl=git@example.com:x/y"],
-            vec!["lfs.fetchinclude=a,b"],
-            vec!["lfs.https://example.com/x.access=basic"],
-            vec!["lfs.https://example.com/x.access=NONE"],
-            vec!["lfs.url=https://example.com/a::b"],
-            vec![],
-        ] {
-            assert!(lfs_config_ok(&lfs_listing(&ok)), "{ok:?}");
-        }
-        for bad in [
-            vec!["lfs.url=//./pipe/x"],
-            vec!["lfs.url=\\\\host\\share\\x"],
-            vec!["lfs.url=//host/x"],
-            vec!["lfs.url=/tmp/local"],
-            vec!["lfs.pushurl=file:///tmp/x"],
-            vec!["remote.origin.lfsurl=/tmp/x"],
-            vec!["remote.origin.lfspushurl=ext::sh -c x"],
-            vec!["lfs.fetchinclude=\\\\host\\x"],
-            vec!["lfs.https://example.com/x.access=negotiate"],
-            vec!["lfs.https://example.com/x.access=ntlm"],
-            vec!["lfs.https://example.com/x.access"],
-            vec!["lfs.url"],
-            vec!["lfs.extension.x.clean=prog"],
-            vec!["lfs.customtransfer.x.path=prog"],
-            vec!["lfs.standalonetransferagent=x"],
-            vec!["LFS.URL=//./pipe/x"],
-        ] {
-            assert!(!lfs_config_ok(&lfs_listing(&bad)), "{bad:?}");
-        }
-    }
-
     #[test]
     fn helper_form_follows_gits_own_rule() {
         assert!(url_is_remote("https://host/a::b"));
@@ -3732,8 +3719,17 @@ mod tests {
                 "--branch",
                 "--untracked-files=all",
             ],
+            vec![
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--ignored=traditional",
+                "--untracked-files=no",
+            ],
             vec!["--no-optional-locks", "status", "--porcelain=v2", "-z"],
             vec!["diff", "--name-status", "-z", "-M", "HEAD"],
+            vec!["diff", "--numstat", "-z", "-M", "HEAD"],
+            vec!["diff", "--cached", "--name-only", "-z"],
             vec![
                 "diff",
                 "-M",
@@ -3745,6 +3741,10 @@ mod tests {
                 ":(literal)-x",
             ],
             vec!["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+            vec!["rev-parse", "--show-toplevel"],
+            vec!["rev-parse", "--abbrev-ref", "b@{u}"],
+            vec!["symbolic-ref", "--short", "HEAD"],
+            vec!["symbolic-ref", "-q", "HEAD"],
             vec!["for-each-ref", "--format=%(refname)", "refs/heads"],
             vec!["worktree", "add", "-b", "agentdock/task-x", "../wt"],
             vec!["worktree", "add", "../wt", "branch"],
@@ -3757,6 +3757,7 @@ mod tests {
             vec!["commit", "-m", "--not-an-option"],
             vec!["push", "--porcelain", "origin", "abc:refs/heads/b"],
             vec!["ls-remote", "--refs", "origin", "refs/heads/b"],
+            vec!["remote"],
             vec!["remote", "get-url", "origin"],
             vec!["cat-file", "-e", "abc^{commit}"],
             vec!["check-ref-format", "--branch", "x"],
@@ -3807,7 +3808,7 @@ mod tests {
             vec!["worktree", "prune"],
             vec!["worktree"],
             vec!["remote", "add", "x", "y"],
-            vec!["remote"],
+            vec!["remote", "-v"],
             vec!["rebase", "--continue"],
             vec!["submodule", "update", "--init"],
         ] {
@@ -3820,6 +3821,7 @@ mod tests {
             vec!["diff", "--ext-diff"],
             vec!["diff", "--output=x"],
             vec!["diff", "--no-index"],
+            vec!["diff", "--no-renames"],
             vec!["push", "--force"],
             vec!["push", "-f"],
             vec!["push", "--receive-pack=x"],
@@ -3828,19 +3830,34 @@ mod tests {
             vec!["commit", "--amend"],
             vec!["commit", "-F", "x"],
             vec!["commit", "-C", "HEAD"],
+            vec!["commit", "--no-gpg-sign", "-m", "x"],
+            vec!["commit", "--allow-empty", "-m", "x"],
+            vec!["commit", "-q", "-m", "x"],
             vec!["branch", "-D", "b"],
             vec!["branch", "--delete", "b"],
+            vec!["branch", "--show-current"],
+            vec!["status", "--porcelain"],
             vec!["status", "--ignore-submodules"],
             vec!["status", "--recurse-submodules"],
+            vec!["status", "-uall"],
             vec!["reset", "--hard"],
+            vec!["reset", "--quiet"],
             vec!["add", "--chmod=+x"],
+            vec!["add", "--all"],
             vec!["worktree", "add", "--lock", "x"],
+            vec!["worktree", "add", "--detach", "x"],
             vec!["for-each-ref", "--shell"],
+            vec!["for-each-ref", "--sort=x"],
             vec!["cat-file", "--filters", "x"],
             vec!["cat-file", "--textconv", "x"],
+            vec!["cat-file", "-p", "x"],
             vec!["ls-remote", "--upload-pack=x", "origin"],
             vec!["ls-remote", "--exec=x"],
             vec!["rev-parse", "--git-dir"],
+            vec!["rev-parse", "--is-inside-work-tree"],
+            vec!["rev-parse", "-q", "HEAD"],
+            vec!["show-ref", "-q", "x"],
+            vec!["symbolic-ref", "-d", "HEAD"],
         ] {
             assert!(
                 matches!(validate_args(&bad), Err(GitError::BadArgument)),
@@ -3848,8 +3865,10 @@ mod tests {
             );
         }
         // read-only commands may run while a sequencer operation is in progress
-        assert!(validate_args(&["status", "--porcelain"]).unwrap());
+        assert!(validate_args(&["status", "--porcelain=v2"]).unwrap());
         assert!(validate_args(&["worktree", "list"]).unwrap());
+        assert!(validate_args(&["remote"]).unwrap());
+        assert!(validate_args(&["symbolic-ref", "--short", "HEAD"]).unwrap());
         assert!(!validate_args(&["commit", "-m", "x"]).unwrap());
         assert!(!validate_args(&["worktree", "add", "x"]).unwrap());
         // the shown name is cut and has no control characters
@@ -3859,6 +3878,19 @@ mod tests {
             panic!()
         };
         assert!(n.chars().count() <= 32 && !n.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn git_lfs_is_switched_off_for_every_command() {
+        let pairs = safe_config(Path::new("/x/hooks"));
+        for want in [
+            "filter.lfs.process=",
+            "filter.lfs.smudge=",
+            "filter.lfs.clean=",
+            "filter.lfs.required=false",
+        ] {
+            assert!(pairs.iter().any(|p| p == want), "{want}");
+        }
     }
 
     #[test]
@@ -3926,8 +3958,14 @@ mod tests {
     fn command_lines() -> Vec<String> {
         let mut out = Vec::new();
         for c in COMMANDS {
-            if c.subs.is_empty() {
-                out.push(format!("- subcommand `{}`: {}", c.name, flag_list(&c.spec)));
+            if c.subs.is_empty() || c.bare_ok {
+                let shown = if c.bare_ok {
+                    format!("{} (no verb)", c.name)
+                } else {
+                    c.name.to_string()
+                };
+                let spec = &c.spec;
+                out.push(format!("- subcommand `{shown}`: {}", flag_list(spec)));
             }
             for (n, sp) in c.subs {
                 out.push(format!("- subcommand `{} {n}`: {}", c.name, flag_list(sp)));

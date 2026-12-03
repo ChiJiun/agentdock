@@ -206,7 +206,7 @@ async fn lfs_extension_in_repo_config_is_not_executed() {
     };
 
     set_ext("lfs-guarded.marker");
-    for args in [["add", "-A"], ["status", "--porcelain"]] {
+    for args in [["add", "-A"], ["status", "--porcelain=v2"]] {
         let r = git.run(&cwd, &args, TIMEOUT_DEFAULT).await;
         match r {
             Err(GitError::UntrustedRepoConfig(entries)) => assert!(
@@ -409,4 +409,246 @@ async fn legacy_remotes_and_branches_files_are_refused_and_the_helper_does_not_r
         assert!(!guarded.exists(), "{dir}: the helper ran");
         std::fs::remove_file(&file).unwrap();
     }
+}
+
+/// Restores environment variables when dropped (also when the test panics).
+struct EnvRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl EnvRestore {
+    fn set(vars: &[(&'static str, &Path)]) -> Self {
+        let saved = vars
+            .iter()
+            .map(|(k, _)| (*k, std::env::var_os(k)))
+            .collect();
+        for (k, v) in vars {
+            std::env::set_var(k, v);
+        }
+        EnvRestore(saved)
+    }
+}
+
+impl Drop for EnvRestore {
+    fn drop(&mut self) {
+        for (k, v) in self.0.drain(..) {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
+/// A local server that answers every request with `401` + `WWW-Authenticate: Negotiate` and counts
+/// the connections it accepts: what an LFS server that makes the HTTP stack authenticate with the
+/// Windows account looks like from the outside.
+struct NegotiateServer {
+    url: String,
+    connections: Arc<std::sync::atomic::AtomicUsize>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl NegotiateServer {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, st) = (connections.clone(), stop.clone());
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                if st.load(Ordering::SeqCst) {
+                    break;
+                }
+                let Ok(mut conn) = conn else { continue };
+                c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = conn.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let _ = conn.read(&mut buf);
+                let _ = conn.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Negotiate\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        });
+        NegotiateServer {
+            url: format!("http://127.0.0.1:{port}/lfs"),
+            connections,
+            stop,
+        }
+    }
+
+    fn count(&self) -> usize {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        self.connections.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for NegotiateServer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(
+            self.url
+                .trim_start_matches("http://")
+                .trim_end_matches("/lfs"),
+        );
+    }
+}
+
+/// git-lfs is switched off for every command: with a globally installed lfs filter, an LFS
+/// pointer in the repository and a `.lfsconfig` naming a server, `worktree add`, `status`,
+/// `add -A` and `commit` through the wrapper make **no request** (plain git's checkout does).
+/// Needs git-lfs; without it the test prints why and returns (on CI a missing git-lfs fails it).
+#[tokio::test]
+async fn git_lfs_is_never_started_and_never_contacts_the_server() {
+    let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let has_lfs = Command::new(git_exe())
+        .args(["lfs", "version"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if !has_lfs {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "git-lfs is missing on CI: this test must run there"
+        );
+        eprintln!("SKIPPED (local only): git-lfs is not installed on this machine");
+        return;
+    }
+    let tmp = temp_dir();
+    let root = tmp.path().to_path_buf();
+    // A private HOME so `git lfs install` writes a *global* filter configuration there and the
+    // machine's own configuration is not touched.
+    let home = root.join("home");
+    std::fs::create_dir(&home).unwrap();
+    let _env = EnvRestore::set(&[("HOME", &home), ("USERPROFILE", &home)]);
+    assert!(Command::new(git_exe())
+        .args(["lfs", "install", "--skip-repo"])
+        .status()
+        .unwrap()
+        .success());
+
+    let server = NegotiateServer::start();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    assert!(plain_git(&repo)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    for kv in [
+        ("user.name", "t"),
+        ("user.email", "t@example.invalid"),
+        ("core.autocrlf", "false"),
+    ] {
+        assert!(plain_git(&repo)
+            .args(["config", "--local", kv.0, kv.1])
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(
+        repo.join(".gitattributes"),
+        "*.bin filter=lfs diff=lfs merge=lfs -text\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join(".lfsconfig"),
+        format!("[lfs]\n\turl = {}\n", server.url),
+    )
+    .unwrap();
+    // An LFS pointer whose object exists nowhere: any smudge has to ask a server.
+    std::fs::write(
+        repo.join("a.bin"),
+        format!(
+            "version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5\n",
+            "ab".repeat(32)
+        ),
+    )
+    .unwrap();
+    // Committed with the lfs filter off (the pointer is stored as it is).
+    let off = [
+        "-c",
+        "filter.lfs.process=",
+        "-c",
+        "filter.lfs.smudge=",
+        "-c",
+        "filter.lfs.clean=",
+        "-c",
+        "filter.lfs.required=false",
+    ];
+    assert!(plain_git(&repo)
+        .args(off)
+        .args(["add", "-A"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(&repo)
+        .args(off)
+        .args(["commit", "-q", "-m", "pointer"])
+        .status()
+        .unwrap()
+        .success());
+    assert_eq!(server.count(), 0, "fixture: the server was contacted");
+
+    // Control: a plain checkout of the pointer asks the server.
+    let ctl = root.join("ctl");
+    let _ = plain_git(&repo)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .args([
+            "-c",
+            "credential.helper=",
+            "-c",
+            "lfs.transfer.maxretries=0",
+        ])
+        .args(["worktree", "add", "-q"])
+        .arg(&ctl)
+        .args(["-b", "ctl"])
+        .output()
+        .unwrap();
+    let control = server.count();
+    eprintln!("lfs probe: plain git made {control} request(s)");
+    assert!(
+        control > 0,
+        "control: plain git did not contact the lfs server"
+    );
+
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    let at = |p: &Path| match scope.check(p.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+    let git = Git::discover(None, &path_dirs(), root.join("empty-hooks"), redactor())
+        .await
+        .unwrap();
+    let cwd = at(&repo);
+    let wt = root.join("wt");
+    let wt_arg = wt.to_string_lossy().into_owned();
+    git.run_ok(
+        &cwd,
+        &["worktree", "add", &wt_arg, "-b", "wtb"],
+        TIMEOUT_DEFAULT,
+    )
+    .await
+    .unwrap();
+    git.run_ok(&cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    std::fs::write(repo.join("a.bin"), "changed\n").unwrap();
+    std::fs::write(repo.join("b.bin"), "new\n").unwrap();
+    git.run_ok(&cwd, &["add", "-A"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    git.run_ok(&cwd, &["commit", "-m", "changed"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    // the task worktree holds the pointer file, not the content
+    let pointer = std::fs::read_to_string(wt.join("a.bin")).unwrap();
+    assert!(pointer.starts_with("version https://git-lfs.github.com/spec/v1"));
+    assert_eq!(
+        server.count(),
+        control,
+        "the wrapper's git contacted the lfs server"
+    );
 }

@@ -103,6 +103,17 @@ async fn setup() -> Env {
     env
 }
 
+/// A fixture commit with plain git (the wrapper's `commit` only takes `-m`: no `--allow-empty`,
+/// `-q` or `--no-gpg-sign`, which P5 to P7 never use).
+fn plain_commit(env: &Env, message: &str) {
+    assert!(plain_git(env.cwd.as_path())
+        .args(IDENT)
+        .args(["commit", "--allow-empty", "-q", "-m", message])
+        .status()
+        .unwrap()
+        .success());
+}
+
 async fn ok(env: &Env, args: &[&str]) {
     env.git
         .run_ok(&env.cwd, args, TIMEOUT_DEFAULT)
@@ -119,18 +130,7 @@ async fn discover_finds_git_and_checks_version() {
 #[tokio::test]
 async fn fsmonitor_in_repo_config_is_not_executed() {
     let env = setup().await;
-    ok(
-        &env,
-        &[
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "init",
-        ],
-    )
-    .await;
+    plain_commit(&env, "init");
     let guarded = env.root.join("fsmonitor-guarded.marker");
     let control = env.root.join("fsmonitor-control.marker");
     let cmd = |m: &Path| format!("\"{}\" \"{}\"", fwd(Path::new(MARKER_BIN)), fwd(m));
@@ -187,11 +187,9 @@ async fn repo_hooks_are_not_executed() {
     };
 
     write_hook(&guarded);
-    ok(
-        &env,
-        &["commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", "x"],
-    )
-    .await;
+    std::fs::write(env.cwd.as_path().join("h.txt"), "x\n").unwrap();
+    ok(&env, &["add", "-A"]).await;
+    ok(&env, &["commit", "-m", "x"]).await;
     assert!(!guarded.exists(), "pre-commit ran through the wrapper");
 
     // Control: the same commit without the safety config runs the hook.
@@ -400,7 +398,7 @@ async fn clean_filter_from_repo_config_is_not_executed() {
     std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
 
     set_local(&env, "filter.x.clean", &marker_cmd(&guarded));
-    for args in [["add", "-A"], ["status", "--porcelain"]] {
+    for args in [["add", "-A"], ["status", "--porcelain=v2"]] {
         let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
         expect_untrusted(r, "filter.x.clean");
     }
@@ -426,11 +424,7 @@ async fn config_hooks_are_refused_on_new_git() {
     set_local(&env, "hook.x.event", "pre-commit");
     let r = env
         .git
-        .run(
-            &env.cwd,
-            &["commit", "--allow-empty", "-q", "-m", "x"],
-            TIMEOUT_DEFAULT,
-        )
+        .run(&env.cwd, &["commit", "-m", "x"], TIMEOUT_DEFAULT)
         .await;
     expect_untrusted(r, "hook.x.command");
     assert!(!m.exists(), "config hook ran through the wrapper");
@@ -457,13 +451,11 @@ async fn global_options_in_args_are_rejected() {
 #[tokio::test]
 async fn commit_without_message_does_not_open_an_editor() {
     let env = setup().await;
+    std::fs::write(env.cwd.as_path().join("e.txt"), "x\n").unwrap();
+    ok(&env, &["add", "-A"]).await;
     let r = env
         .git
-        .run(
-            &env.cwd,
-            &["commit", "--allow-empty"],
-            Duration::from_secs(20),
-        )
+        .run(&env.cwd, &["commit"], Duration::from_secs(20))
         .await;
     match r {
         Ok(out) => assert_ne!(out.status, 0),
@@ -607,11 +599,7 @@ async fn local_hooks_path_and_pager_are_refused_and_nothing_runs() {
     write_hook(&guarded);
     let r = env
         .git
-        .run(
-            &env.cwd,
-            &["commit", "--allow-empty", "-q", "-m", "x"],
-            TIMEOUT_DEFAULT,
-        )
+        .run(&env.cwd, &["commit", "-m", "x"], TIMEOUT_DEFAULT)
         .await;
     match r {
         Err(GitError::UntrustedRepoConfig(entries)) => {
@@ -901,7 +889,7 @@ async fn config_changed_while_git_runs_is_reported_when_it_became_unsafe() {
         .git
         .run_with_hook(
             &env.cwd,
-            &["status", "--porcelain"],
+            &["status", "--porcelain=v2"],
             TIMEOUT_DEFAULT,
             1 << 20,
             1 << 16,
@@ -937,7 +925,7 @@ async fn harmless_config_change_while_git_runs_is_not_an_error() {
         .git
         .run_with_hook(
             &env.cwd,
-            &["status", "--porcelain"],
+            &["status", "--porcelain=v2"],
             TIMEOUT_DEFAULT,
             1 << 20,
             1 << 16,
@@ -988,7 +976,7 @@ async fn a_config_file_that_appears_while_git_runs_is_detected() {
         .git
         .run_with_hook(
             &env.cwd,
-            &["status", "--porcelain"],
+            &["status", "--porcelain=v2"],
             TIMEOUT_DEFAULT,
             1 << 20,
             1 << 16,
@@ -1305,18 +1293,7 @@ fn bare_shaped_dir(parent: &Path, commondir: Option<&str>) -> PathBuf {
 #[tokio::test]
 async fn a_bare_shaped_directory_inside_the_work_tree_does_not_become_the_repository() {
     let env = setup().await;
-    ok(
-        &env,
-        &[
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "init",
-        ],
-    )
-    .await;
+    plain_commit(&env, "init");
     let evil = bare_shaped_dir(env.cwd.as_path(), None);
 
     // Control: plain git discovers the bare-shaped directory (git >= 2.38 default
@@ -1337,20 +1314,19 @@ async fn a_bare_shaped_directory_inside_the_work_tree_does_not_become_the_reposi
         .git
         .run_ok(
             &evil_cwd,
-            &["rev-parse", "--show-toplevel", "--is-inside-work-tree"],
+            &["rev-parse", "--show-toplevel"],
             TIMEOUT_DEFAULT,
         )
         .await
         .unwrap();
     let text = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines.len(), 2, "{text:?}");
+    assert_eq!(lines.len(), 1, "{text:?}");
     // a bare repository would have no top level and `false` here
     assert_eq!(
         std::fs::canonicalize(lines[0]).unwrap(),
         std::fs::canonicalize(env.cwd.as_path()).unwrap()
     );
-    assert_eq!(lines[1], "true");
 }
 
 #[cfg(windows)]
@@ -1376,7 +1352,7 @@ async fn a_bare_shaped_commondir_never_reaches_the_network_probe() {
         .await
         .unwrap();
     env.git
-        .run_ok(&evil_cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
+        .run_ok(&evil_cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
         .await
         .unwrap();
     assert_eq!(
@@ -1389,18 +1365,7 @@ async fn a_bare_shaped_commondir_never_reaches_the_network_probe() {
 #[tokio::test]
 async fn subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work() {
     let env = setup().await;
-    ok(
-        &env,
-        &[
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "init",
-        ],
-    )
-    .await;
+    plain_commit(&env, "init");
     let d = env.cwd.as_path().join("d");
     std::fs::create_dir(&d).unwrap();
     std::fs::write(d.join("f.txt"), "x\n").unwrap();
@@ -1410,7 +1375,7 @@ async fn subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work() 
         .git
         .run_ok(
             &dcwd,
-            &["status", "--porcelain", "--", "f.txt"],
+            &["status", "--porcelain=v2", "--", "f.txt"],
             TIMEOUT_DEFAULT,
         )
         .await
@@ -1467,18 +1432,7 @@ async fn branch_remote_dot_is_accepted_and_cannot_use_the_file_transport() {
     // accepted; talking to `.` needs the local transport, which `protocol.file.allow=never`
     // switches off, so `ls-remote` fails instead of starting upload-pack.
     let env = setup().await;
-    ok(
-        &env,
-        &[
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "init",
-        ],
-    )
-    .await;
+    plain_commit(&env, "init");
     set_local(&env, "branch.main.remote", ".");
     set_local(&env, "branch.main.merge", "refs/heads/main");
     let r = env
@@ -1533,7 +1487,7 @@ async fn layout_files_that_appear_while_git_runs_are_detected() {
         .git
         .run_with_hook(
             &env.cwd,
-            &["status", "--porcelain"],
+            &["status", "--porcelain=v2"],
             TIMEOUT_DEFAULT,
             1 << 20,
             1 << 16,
@@ -1592,7 +1546,7 @@ async fn a_submodule_repository_that_appears_while_git_runs_is_detected() {
         .git
         .run_with_hook(
             &env.cwd,
-            &["status", "--porcelain"],
+            &["status", "--porcelain=v2"],
             TIMEOUT_DEFAULT,
             1 << 20,
             1 << 16,
@@ -1615,18 +1569,7 @@ async fn any_alternates_file_is_refused_and_plain_git_would_have_used_it() {
     // Documented cost: reference clones are refused. Control: plain git is fine with the same
     // alternates (it points at an existing object directory).
     let env = setup().await;
-    ok(
-        &env,
-        &[
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "init",
-        ],
-    )
-    .await;
+    plain_commit(&env, "init");
     let info = env.cwd.as_path().join(".git").join("objects").join("info");
     std::fs::create_dir_all(&info).unwrap();
     for name in ["alternates", "http-alternates"] {
@@ -1668,18 +1611,7 @@ fn long_path(p: &Path) -> PathBuf {
 }
 
 async fn commit_init(env: &Env) {
-    ok(
-        env,
-        &[
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "-q",
-            "-m",
-            "init",
-        ],
-    )
-    .await;
+    plain_commit(env, "init");
 }
 
 #[tokio::test]
@@ -1743,7 +1675,7 @@ async fn planted_rebase_state_is_never_continued_and_blocks_writing_commands() {
     commit_init(&env).await;
     std::fs::write(repo.join("b.txt"), "b\n").unwrap();
     ok(&env, &["add", "-A"]).await;
-    ok(&env, &["commit", "--no-gpg-sign", "-q", "-m", "two"]).await;
+    ok(&env, &["commit", "-m", "two"]).await;
     // Plain git: a rebase that stops on a failing `exec`, which leaves `.git/rebase-merge`.
     let _ = plain_git(repo)
         .args(IDENT)
@@ -1772,7 +1704,7 @@ async fn planted_rebase_state_is_never_continued_and_blocks_writing_commands() {
     }
     // writing commands are refused while the state exists ...
     for args in [
-        vec!["commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", "x"],
+        vec!["commit", "-m", "x"],
         vec!["add", "-A"],
         vec!["reset", "-q"],
         vec!["branch", "--no-track", "other", "HEAD"],
@@ -1789,7 +1721,7 @@ async fn planted_rebase_state_is_never_continued_and_blocks_writing_commands() {
         );
     }
     // ... a read-only command still works and runs nothing
-    ok(&env, &["status", "--porcelain"]).await;
+    ok(&env, &["status", "--porcelain=v2"]).await;
     assert!(!guarded.exists(), "the planted exec line ran");
 
     // Control: plain git continues the rebase and runs the planted line.
@@ -1877,7 +1809,7 @@ async fn planted_module_directory_config_is_checked_without_a_populated_gitlink(
 
     let r = env
         .git
-        .run(&env.cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
+        .run(&env.cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
         .await;
     match r {
         Err(GitError::UntrustedRepoConfig(entries)) => assert!(
@@ -1978,10 +1910,10 @@ async fn a_submodule_whose_path_contains_modules_works_from_both_sides() {
         repo.join(".git/modules/modules/vpc").is_dir(),
         "fixture: unexpected module directory layout"
     );
-    ok(&env, &["status", "--porcelain"]).await;
+    ok(&env, &["status", "--porcelain=v2"]).await;
     let sub_cwd = scoped(&env, &repo.join("modules").join("vpc"));
     env.git
-        .run_ok(&sub_cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
+        .run_ok(&sub_cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
         .await
         .unwrap();
     env.git
@@ -2036,7 +1968,7 @@ async fn a_directory_outside_any_repository_never_lets_git_discover_a_planted_on
     // `<cwd>/.git` (absent), so it fails with "not a repository" instead of walking up.
     for args in [
         vec!["rev-parse", "--show-toplevel"],
-        vec!["status", "--porcelain"],
+        vec!["status", "--porcelain=v2"],
     ] {
         let r = git.run(&at(&evil), &args, TIMEOUT_DEFAULT).await;
         assert!(
@@ -2088,7 +2020,7 @@ async fn a_planted_git_dir_shape_outside_any_repository_never_reaches_the_networ
     for cwd in [at(&evil), at(&sub)] {
         for args in [
             vec!["rev-parse", "--show-toplevel"],
-            vec!["status", "--porcelain"],
+            vec!["status", "--porcelain=v2"],
         ] {
             let _ = git.run(&cwd, &args, TIMEOUT_DEFAULT).await;
         }
@@ -2100,111 +2032,159 @@ async fn a_planted_git_dir_shape_outside_any_repository_never_reaches_the_networ
     );
 }
 
-fn lfs_write(env: &Env, text: &str) {
-    std::fs::write(env.cwd.as_path().join(".lfsconfig"), text).unwrap();
-}
-
-async fn lfs_status(env: &Env) -> Result<agentdock_integrations::git::GitOutput, GitError> {
-    env.git
-        .run(&env.cwd, &["status", "--porcelain"], TIMEOUT_DEFAULT)
-        .await
-}
+// ---------------------------------------------------------------------------------------------
+// Round 9: nested `.git` in untracked directories (best effort), the P7 read commands, fail-closed
+// directory walks, module directories of a linked worktree.
+// ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn lfsconfig_is_parsed_by_git_and_the_typed_allowlist_applies() {
+async fn p7_read_commands_work() {
     let env = setup().await;
-    // accepted: network URL, inline comment (a line scan would have tripped over it), `::` in a
-    // URL path, `basic`/`none`
-    for ok_text in [
-        "[lfs]\n\turl = https://example.com/a::b # the server\n\tfetchinclude = a,b\n\
-         [lfs \"https://example.com/x\"]\n\taccess = basic\n",
-        "[lfs \"https://example.com/x\"]\n\taccess = none\n",
-    ] {
-        lfs_write(&env, ok_text);
-        let r = lfs_status(&env).await;
-        assert!(r.is_ok(), "{ok_text}: {r:?}");
-    }
-    // refused: a one-line section with a pipe/UNC URL, other local forms, `negotiate`
-    for bad in [
-        "[lfs] url = //./pipe/agentdock-probe\n",
-        "[lfs]\n\turl = \\\\\\\\host\\\\share\\\\x\n",
-        "[lfs]\n\turl = /tmp/local\n",
-        "[lfs]\n\tpushurl = file:///tmp/x\n",
-        "[remote \"origin\"]\n\tlfsurl = //host/x\n",
-        "[lfs \"https://example.com/x\"]\n\taccess = negotiate\n",
-        "[lfs]\n\tfetchinclude = \\\\\\\\host\\\\x\n",
-        "[lfs]\n\turl = https://example.com/x\n\t this is not a config line\n",
-    ] {
-        lfs_write(&env, bad);
-        let r = lfs_status(&env).await;
+    commit_init(&env).await;
+    let out = env
+        .git
+        .run_ok(&env.cwd, &["remote"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert!(out.stdout.is_empty(), "no remote yet");
+    assert!(plain_git(env.cwd.as_path())
+        .args(["remote", "add", "origin", "https://example.invalid/x.git"])
+        .status()
+        .unwrap()
+        .success());
+    let out = env
+        .git
+        .run_ok(&env.cwd, &["remote"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "origin");
+    let out = env
+        .git
+        .run_ok(
+            &env.cwd,
+            &["symbolic-ref", "--short", "HEAD"],
+            TIMEOUT_DEFAULT,
+        )
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "main");
+    let out = env
+        .git
+        .run_ok(&env.cwd, &["symbolic-ref", "-q", "HEAD"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "refs/heads/main"
+    );
+    // detached: `symbolic-ref -q` exits 1 quietly
+    assert!(plain_git(env.cwd.as_path())
+        .args(["checkout", "-q", "--detach"])
+        .status()
+        .unwrap()
+        .success());
+    let out = env
+        .git
+        .run(&env.cwd, &["symbolic-ref", "-q", "HEAD"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(out.status, 1);
+}
+
+/// A nested `.git` in an untracked directory is validated like the repository itself.
+#[tokio::test]
+async fn a_nested_git_file_or_commondir_in_an_untracked_directory_is_refused() {
+    let env = setup().await;
+    commit_init(&env).await;
+    let repo = env.cwd.as_path();
+    let v = repo.join("u").join("v");
+    std::fs::create_dir_all(&v).unwrap();
+
+    // a gitfile naming a network path
+    std::fs::write(v.join(".git"), "gitdir: //host.invalid/share/x\n").unwrap();
+    for args in [vec!["status", "--porcelain=v2"], vec!["add", "-A"]] {
+        let r = env.git.run(&env.cwd, &args, TIMEOUT_DEFAULT).await;
         assert!(
-            matches!(r, Err(GitError::UnsafeRepoLayout(".lfsconfig"))),
-            "{bad}: {r:?}"
+            matches!(r, Err(GitError::UnsafeRepoLayout(_))),
+            "{args:?}: {r:?}"
         );
     }
+    // a `.git` directory with a `commondir`
+    std::fs::remove_file(v.join(".git")).unwrap();
+    let _ = bare_shaped_dir(&v, Some("//host.invalid/share/x"));
+    std::fs::rename(v.join("evil"), v.join(".git")).unwrap();
+    let r = env
+        .git
+        .run(&env.cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(
+        matches!(r, Err(GitError::UnsafeRepoLayout("commondir"))),
+        "{r:?}"
+    );
+    // a real nested repository (what developers have) is accepted
+    std::fs::remove_dir_all(v.join(".git")).unwrap();
+    assert!(plain_git(&v)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    ok(&env, &["status", "--porcelain=v2"]).await;
 }
 
-/// The file may be gone from the work tree while git-lfs still reads it from the index or `HEAD`.
+// No named-pipe probe for the nested gitfile: git appends `/objects` to the path in the gitfile,
+// so a pipe name never receives the connection a UNC host would (plain git made 0 connections in
+// the experiment). The refusal above is therefore checked by the layout result only.
+
 #[tokio::test]
-async fn lfsconfig_in_the_index_or_in_head_is_checked_when_the_work_tree_file_is_gone() {
+async fn directory_walks_fail_closed_beyond_their_bound() {
     let env = setup().await;
-    let repo = env.cwd.as_path();
-    let file = repo.join(".lfsconfig");
-    ok(&env, &["status", "--porcelain"]).await;
     commit_init(&env).await;
+    let modules = env.cwd.as_path().join(".git").join("modules");
+    for i in 0..257 {
+        std::fs::create_dir_all(modules.join(format!("m{i}"))).unwrap();
+    }
+    let r = env
+        .git
+        .run(&env.cwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(matches!(r, Err(GitError::SubmoduleLimit)), "{r:?}");
+    std::fs::remove_dir_all(&modules).unwrap();
+    ok(&env, &["status", "--porcelain=v2"]).await;
+}
 
-    // index only
-    lfs_write(&env, "[lfs] url = //./pipe/agentdock-probe\n");
-    assert!(plain_git(repo)
-        .args(["add", ".lfsconfig"])
-        .status()
+/// A linked worktree keeps its module directories in `<gitdir>/worktrees/<id>/modules`.
+#[tokio::test]
+async fn module_directories_of_a_linked_worktree_are_checked() {
+    let env = setup().await;
+    commit_init(&env).await;
+    let wt = env.root.join("linked wt");
+    let wt_arg = wt.to_string_lossy().into_owned();
+    ok(&env, &["worktree", "add", &wt_arg, "-b", "wtb"]).await;
+    let id_dir = std::fs::read_dir(env.cwd.as_path().join(".git").join("worktrees"))
         .unwrap()
-        .success());
-    std::fs::remove_file(&file).unwrap();
-    let r = lfs_status(&env).await;
-    assert!(
-        matches!(r, Err(GitError::UnsafeRepoLayout(".lfsconfig"))),
-        "index: {r:?}"
-    );
-
-    // HEAD only
-    assert!(plain_git(repo)
-        .args(IDENT)
-        .args(["commit", "-q", "-m", "lfs"])
-        .status()
+        .next()
         .unwrap()
-        .success());
-    assert!(plain_git(repo)
-        .args(["rm", "--cached", "-q", ".lfsconfig"])
-        .status()
         .unwrap()
-        .success());
-    assert!(!file.exists());
-    let r = lfs_status(&env).await;
-    assert!(
-        matches!(r, Err(GitError::UnsafeRepoLayout(".lfsconfig"))),
-        "HEAD: {r:?}"
-    );
-
-    // Control (the check can pass): a harmless file in HEAD is accepted.
-    lfs_write(&env, "[lfs]\n\turl = https://example.com/x\n");
-    assert!(plain_git(repo)
-        .args(["add", ".lfsconfig"])
-        .status()
-        .unwrap()
-        .success());
-    assert!(plain_git(repo)
-        .args(IDENT)
-        .args(["commit", "-q", "-m", "lfs ok"])
-        .status()
-        .unwrap()
-        .success());
-    std::fs::remove_file(&file).unwrap();
-    assert!(plain_git(repo)
-        .args(["rm", "--cached", "-q", ".lfsconfig"])
-        .status()
-        .unwrap()
-        .success());
-    let r = lfs_status(&env).await;
-    assert!(r.is_ok(), "{r:?}");
+        .path();
+    let module = id_dir.join("modules").join("x");
+    std::fs::create_dir_all(&module).unwrap();
+    let guarded = env.root.join("wt-module.marker");
+    std::fs::write(
+        module.join("config"),
+        format!("[core]\n\tfsmonitor = {}\n", marker_cmd(&guarded)),
+    )
+    .unwrap();
+    let wcwd = scoped(&env, &wt);
+    let r = env
+        .git
+        .run(&wcwd, &["status", "--porcelain=v2"], TIMEOUT_DEFAULT)
+        .await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => assert!(
+            entries.iter().any(|e| e.key == "core.fsmonitor"),
+            "{entries:?}"
+        ),
+        other => panic!("expected UntrustedRepoConfig, got {other:?}"),
+    }
+    assert!(!guarded.exists());
 }
