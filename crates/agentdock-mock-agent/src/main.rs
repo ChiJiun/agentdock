@@ -9,6 +9,7 @@
 mod scenarios;
 mod wire;
 
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
 use std::process::exit;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -33,6 +34,9 @@ pub struct Ctx {
     pub arg: Option<String>,
     /// `--nonce`, read only by `scripted`.
     pub nonce: Option<String>,
+    /// `scripted` / `early-update`: a `session/cancel` arrived while no prompt was running; the
+    /// next prompt reports it first (text chunk `STRAY-CANCEL`).
+    pub stray_cancel: Cell<bool>,
     rx: Receiver<Msg>,
 }
 
@@ -151,6 +155,7 @@ fn main() {
         scenario: cfg.scenario,
         arg: cfg.arg,
         nonce: cfg.nonce,
+        stray_cancel: Cell::new(false),
         rx: spawn_reader(),
     };
     while let Msg::Json(msg) = ctx.recv() {

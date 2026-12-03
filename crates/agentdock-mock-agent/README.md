@@ -28,7 +28,7 @@ Each row lists only what differs from `echo`.
 | `wrong-version` | `initialize` answers `protocolVersion: 2` | protocol version refusal (ADR-0002 S3) |
 | `exit-early` | `exit(3)` immediately | startup failure |
 | `exit-mid-turn` | on prompt: one text chunk, then `exit(4)` without answering | X-5: pending requests get connection closed |
-| `early-update` | sends a text chunk right after answering `session/new` | P3-5 |
+| `early-update` | sends a text chunk right after answering `session/new`; prompts follow the `scripted` directives (none → `echo`) | P3-5 |
 | `bad-bytes` | on prompt: a line of invalid UTF-8 (`FF FE C3 28 0A`), a line `this is not json`, text `still connected after bad bytes`, `end_turn` | P3-1 / P3-4 |
 | `oversize` | on prompt: 64 MiB of `A` (1 MiB per write) without newline, then sleep | oversized line (ADR-0002 S3) |
 | `unknown-notification` | on prompt: `_vendor/ping` notification, a text update carrying `_meta`, then a normal `echo` reply | ADR-0002 S5 |
@@ -51,8 +51,11 @@ Checked in this order; each directive is a whole line `NAME: value` of the first
 | --- | --- |
 | `REVIEWER-EDIT-PATH: <path>` together with a line `Verdict nonce: <hex>` | reviewer-side edit: behaves as `EDIT-PATH` (prints no verdict) |
 | `Verdict nonce: <hex>` and `--arg` given | one text chunk `<<<AGENTDOCK-VERDICT {n}>>>` + newline + the `--arg` text (forwarded verbatim, never parsed) + newline + `<<<END-AGENTDOCK-VERDICT {n}>>>`, then `end_turn`; `{n}` is `--nonce` when given, else the nonce from the prompt line |
-| `EDIT-PATH: <path>` | `tool_call("call_1","Edit file",…)`, then `request_permission_edit("mock-perm-1","call_1","Edit file",<path>)`. `selected allow-once` → writes `edited-by-mock` to `<path>`, `completed`, text `approved`, `end_turn`; `selected reject-once` → `failed`, text `denied`, `end_turn`; `cancelled` → `cancelled`. Optional line `ON-CANCEL: exit\|oversize\|ignore\|end`: the permission answer is then **ignored** and the mock waits for `session/cancel`; then `exit` → `exit(6)` without answering; `oversize` → the `oversize` behavior; `ignore` → never answers (sleeps at most 600 s); `end` → answers `cancelled` |
+| `EDIT-PATH: <path>` | `tool_call("call_1","Edit file",…)`, then `request_permission_edit("mock-perm-1","call_1","Edit file",<path>)`. `selected allow-once` → writes `edited-by-mock` to `<path>`, `completed`, text `approved`, `end_turn`; `selected reject-once` → `failed`, text `denied`, `end_turn`; `cancelled` → `cancelled`. Optional line `ON-CANCEL: exit\|oversize\|ignore\|end`: the permission answer is then **ignored** and the mock waits for `session/cancel`; then `exit` → `exit(6)` without answering; `oversize` → the `oversize` behavior; `ignore` → never answers (sleeps at most 600 s); `end` (or `ask`) → answers `cancelled` |
+| `TICKS: <n> <ms>` | `n` text chunks `tick <i> `, `<ms>` apart, then `end_turn`; `session/cancel` meanwhile → `cancelled`. With `ON-CANCEL: ask`: on `session/cancel` first `tool_call("call_1",…)` + `request_permission("mock-perm-1",…)`, waits for the answer, then `cancelled` |
 | `SAY: <text>` | text chunk `<text>`, then `end_turn` |
+
+Also for `scripted` and `early-update`, after the directive above: every line `AFTER: <ms> <text>` (in order) sleeps `<ms>` after the prompt was answered, then sends text chunk `<text>` (text between turns). A `session/cancel` received while no prompt runs makes the next prompt send text `STRAY-CANCEL` first (tests use it to prove that no cancel reached the agent before its prompt).
 
 ## Tests
 

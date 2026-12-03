@@ -800,3 +800,63 @@ fn hang_init_never_answers_initialize() {
     assert!(c.read_line(Duration::from_secs(1)).is_none());
     assert!(c.child.try_wait().unwrap().is_none());
 }
+
+// ---- scripted TICKS / AFTER / stray cancel (#115 round 5, used by the P3-5b runtime tests) ----
+
+#[test]
+fn scripted_ticks_report_a_stray_cancel_and_end_cancelled() {
+    let mut c = start("scripted");
+    c.handshake();
+    // A cancel while no prompt runs: the next prompt reports it first.
+    send(&mut c, cancel());
+    send(&mut c, prompt(3, "TICKS: 50 100"));
+    let first = c.read_until(|v| chunk_text(v).is_some_and(|t| t.starts_with("tick")));
+    assert_eq!(chunk_texts(&first), ["STRAY-CANCEL", "tick 0 "]);
+    send(&mut c, cancel());
+    let rest = c.read_until(|v| is_response_to(v, 3));
+    assert_eq!(stop_reason(rest.last().unwrap()), "cancelled");
+}
+
+#[test]
+fn scripted_ticks_without_cancel_end_turn() {
+    let mut c = start("scripted");
+    open_turn(&mut c, "TICKS: 3 10");
+    let msgs = c.read_until(|v| is_response_to(v, 3));
+    assert_eq!(chunk_texts(&msgs), ["tick 0 ", "tick 1 ", "tick 2 "]);
+    assert_eq!(stop_reason(msgs.last().unwrap()), "end_turn");
+}
+
+#[test]
+fn scripted_ticks_on_cancel_ask_requests_a_permission_first() {
+    let mut c = start("scripted");
+    open_turn(&mut c, "TICKS: 50 100\nON-CANCEL: ask");
+    c.read_until(|v| chunk_text(v).is_some());
+    send(&mut c, cancel());
+    let msgs = c.read_until(is_permission_request);
+    assert!(msgs.iter().any(|m| update_kind(m, "tool_call").is_some()));
+    send(&mut c, permission_reply("mock-perm-1", CANCELLED));
+    let rest = c.read_until(|v| is_response_to(v, 3));
+    assert_eq!(stop_reason(rest.last().unwrap()), "cancelled");
+}
+
+#[test]
+fn scripted_after_lines_follow_the_answer() {
+    let mut c = start("scripted");
+    open_turn(&mut c, "SAY: ok\nAFTER: 50 later one\nAFTER: 0 later two");
+    let msgs = c.read_until(|v| is_response_to(v, 3));
+    assert_eq!(chunk_texts(&msgs), ["ok"]);
+    let one = c.read_json();
+    let two = c.read_json();
+    assert_eq!(chunk_text(&one), Some("later one"));
+    assert_eq!(chunk_text(&two), Some("later two"));
+}
+
+#[test]
+fn early_update_prompts_follow_the_scripted_directives() {
+    let mut c = start("early-update");
+    c.handshake();
+    assert_eq!(chunk_text(&c.read_json()), Some("early update"));
+    send(&mut c, prompt(3, "SAY: hi"));
+    let msgs = c.read_until(|v| is_response_to(v, 3));
+    assert_eq!(chunk_texts(&msgs), ["hi"]);
+}
