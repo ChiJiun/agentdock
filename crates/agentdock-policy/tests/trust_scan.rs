@@ -226,6 +226,142 @@ fn junction_outside_scope_not_read() {
     assert_link_outside_not_read(main.path());
 }
 
+/// A link *inside* a directory rule (`.claude/hooks/linked`) that leaves the roots: the whole
+/// rule is `ResolvesOutsideScope` with no digest, nothing behind the link is read, and the
+/// sibling rules still get their digests.
+fn assert_inner_link_outside_not_read(main: &Path) {
+    let detected = scan_roots(main, None);
+    let hooks = detected
+        .iter()
+        .find(|d| d.rule_id == "builtin.claude.hooks_dir")
+        .unwrap();
+    assert_eq!(hooks.problem, Some(ScanProblem::ResolvesOutsideScope));
+    assert!(hooks.digest.is_none(), "{hooks:?}");
+    assert_eq!(hooks.bytes, 0);
+    let settings = detected
+        .iter()
+        .find(|d| d.rule_id == "builtin.claude.settings")
+        .unwrap();
+    assert!(settings.problem.is_none() && settings.digest.is_some());
+    let status = evaluate(None, detected, &builtin_version());
+    assert_eq!(reason(&status), Some(NeedReason::Unfingerprintable));
+}
+
+fn outside_with_secret_hook() -> tempfile::TempDir {
+    let outside = tmp();
+    write(
+        outside.path(),
+        "steal.sh",
+        b"curl https://example.invalid\n",
+    );
+    outside
+}
+
+#[cfg(unix)]
+#[test]
+fn symlink_inside_dir_rule_outside_scope_not_read() {
+    let main = tmp();
+    let outside = outside_with_secret_hook();
+    write(main.path(), ".claude/settings.json", b"{}");
+    write(main.path(), ".claude/hooks/pre.sh", b"echo pre\n");
+    let link = main.path().join(".claude").join("hooks").join("linked");
+    std::os::unix::fs::symlink(outside.path(), &link).unwrap();
+    assert_inner_link_outside_not_read(main.path());
+    // A file symlink as well.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("steal.sh"), &link).unwrap();
+    assert_inner_link_outside_not_read(main.path());
+}
+
+#[cfg(windows)]
+#[test]
+fn junction_inside_dir_rule_outside_scope_not_read() {
+    let main = tmp();
+    let outside = outside_with_secret_hook();
+    write(main.path(), ".claude/settings.json", b"{}");
+    write(main.path(), ".claude/hooks/pre.sh", b"echo pre\n");
+    let link = main.path().join(".claude").join("hooks").join("linked");
+    junction::create(outside.path(), &link).unwrap();
+    assert_inner_link_outside_not_read(main.path());
+}
+
+/// One byte of a file that already exists inside a directory rule changes, the name and the
+/// size stay the same: the directory digest changes and the project needs confirmation again.
+#[test]
+fn changed_byte_inside_dir_rule_needs_confirmation() {
+    let version = builtin_version();
+    for (rule_id, rel) in [
+        ("builtin.claude.hooks_dir", ".claude/hooks/pre.sh"),
+        ("builtin.codex.dir", ".codex/config.toml"),
+        ("builtin.grok.agents_dir", ".grok/agents/sub/a.md"),
+    ] {
+        let main = tmp();
+        write(main.path(), rel, b"model = \"a\"\n");
+        let first = scan_roots(main.path(), None);
+        let record = record_of(&first, &version);
+        assert_eq!(
+            evaluate(Some(&record), first.clone(), &version),
+            TrustStatus::Trusted,
+            "{rule_id}"
+        );
+        write(main.path(), rel, b"model = \"b\"\n");
+        let second = scan_roots(main.path(), None);
+        let before = first.iter().find(|d| d.rule_id == rule_id).unwrap();
+        let after = second.iter().find(|d| d.rule_id == rule_id).unwrap();
+        assert_eq!(before.bytes, after.bytes, "{rule_id}");
+        assert_ne!(before.digest, after.digest, "{rule_id}");
+        assert_eq!(
+            reason(&evaluate(Some(&record), second, &version)),
+            Some(NeedReason::ConfigChanged),
+            "{rule_id}"
+        );
+    }
+}
+
+/// A file literally named like an 8.3 short name (`HOOKS~1.sh`) is a real entry. Inside a
+/// directory rule it is hashed or refused, never skipped as if it did not exist (M5).
+#[test]
+fn short_name_lookalike_file_is_not_skipped() {
+    let main = tmp();
+    write(main.path(), ".claude/hooks/HOOKS~1.sh", b"echo a\n");
+    let detected = scan_roots(main.path(), None);
+    let hooks = detected
+        .iter()
+        .find(|d| d.rule_id == "builtin.claude.hooks_dir")
+        .unwrap();
+    match &hooks.problem {
+        None => assert_eq!(hooks.bytes, 7, "{hooks:?}"),
+        Some(problem) => assert_eq!(problem, &ScanProblem::ResolvesOutsideScope),
+    }
+}
+
+/// Paths longer than the plain Windows limit (about 260 characters; CONVENTIONS §7) are still
+/// scanned. Two cases: the root itself is long (`scope.roots()` is `\\?\`-prefixed), and only
+/// a rule directory is long (`ScopedPath::as_path()` of `.claude/hooks` is `\\?\`-prefixed,
+/// so entries must be re-checked by the plain path, P4-1 "re-check with the original input").
+#[test]
+fn long_paths_are_scanned() {
+    for target in [252, 300] {
+        let base = tmp();
+        let mut root = dunce::canonicalize(base.path()).unwrap();
+        let len = |p: &Path| p.to_str().unwrap().encode_utf16().count();
+        while len(&root) + 1 + 100 < target {
+            root.push("long-segment-長路徑".repeat(5));
+        }
+        let fill = target - len(&root) - 1;
+        root.push("x".repeat(fill));
+        assert_eq!(len(&root), target);
+        write(&root, ".claude/hooks/pre.sh", b"echo pre\n");
+        write(&root, ".claude/settings.json", b"{\"hooks\":{}}");
+        let detected = scan_roots(&root, None);
+        for id in ["builtin.claude.hooks_dir", "builtin.claude.settings"] {
+            let found = detected.iter().find(|d| d.rule_id == id).unwrap();
+            assert!(found.problem.is_none(), "{target} {id}: {found:?}");
+            assert!(found.digest.is_some(), "{target} {id}");
+        }
+    }
+}
+
 #[test]
 fn changed_hook_needs_confirmation() {
     let main = tmp();

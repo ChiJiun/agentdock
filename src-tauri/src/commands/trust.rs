@@ -84,39 +84,39 @@ struct Location {
 }
 
 /// Reads `projects.local_path` and the task's `worktree_path` from the projections (the task must
-/// belong to the project). A read-only query inside a store transaction (`Tx::sql`).
+/// belong to the project). The task comes from [`Store::task`]. The store has no read API for
+/// `projects` yet, so that one query runs inside [`Store::transact`] (`BEGIN IMMEDIATE`, holds the
+/// write lock for one indexed `SELECT`; nothing is appended).
 fn locate(store: &Store, project_id: &str, task_id: Option<&str>) -> Result<Location, IpcError> {
     let project = ProjectId::parse(project_id).map_err(|_| not_found("project"))?;
     let task = task_id
         .map(TaskId::parse)
         .transpose()
         .map_err(|_| not_found("task"))?;
-    let (root, owner, worktree) = store
+    let unreadable = |_| IpcError {
+        code: "internal".to_string(),
+        message: "the project could not be read".to_string(),
+    };
+    let root: Option<String> = store
         .transact(|tx| {
-            let root: Option<String> = tx.sql().query_row(
+            Ok(tx.sql().query_row(
                 "SELECT (SELECT local_path FROM projects WHERE project_id = ?1)",
                 [project.as_str()],
                 |row| row.get(0),
-            )?;
-            let (owner, worktree): (Option<String>, Option<String>) = match &task {
-                Some(task) => tx.sql().query_row(
-                    "SELECT (SELECT project_id FROM tasks WHERE task_id = ?1), \
-                     (SELECT worktree_path FROM tasks WHERE task_id = ?1)",
-                    [task.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )?,
-                None => (None, None),
-            };
-            Ok((root, owner, worktree))
+            )?)
         })
-        .map_err(|_| IpcError {
-            code: "internal".to_string(),
-            message: "the project could not be read".to_string(),
-        })?;
+        .map_err(unreadable)?;
     let project_root = PathBuf::from(root.ok_or_else(|| not_found("project"))?);
-    if task.is_some() && owner.as_deref() != Some(project.as_str()) {
-        return Err(not_found("task"));
-    }
+    let worktree = match &task {
+        Some(task) => {
+            let row = store.task(task).map_err(unreadable)?;
+            match row {
+                Some(row) if row.project_id == project => row.worktree_path,
+                _ => return Err(not_found("task")),
+            }
+        }
+        None => None,
+    };
     Ok(Location {
         project_root,
         worktree: worktree.map(PathBuf::from),

@@ -433,6 +433,37 @@ mod tests {
         assert!(!f.data.path().join("workspace-trust.json").exists());
     }
 
+    /// Packet §5 step 4: an entry with a problem cannot be confirmed, even with the digest the
+    /// dialog showed; nothing is written and an earlier record stays as it was (M9).
+    #[test]
+    fn confirm_with_problem_is_refused_and_writes_nothing() {
+        let f = fixture();
+        let trust_file = f.data.path().join("workspace-trust.json");
+        f.main.write(".mcp.json", "{ not json");
+        let (reason, shown) = needs(f.gate.status(f.main.path(), None).unwrap());
+        assert_eq!(reason, NeedReason::Unfingerprintable);
+        assert_eq!(
+            required_reason(f.gate.confirm(f.main.path(), None, &shown)),
+            NeedReason::Unfingerprintable
+        );
+        assert!(!trust_file.exists());
+
+        f.main.write(".mcp.json", "{}");
+        confirm_now(&f, None);
+        let before = std::fs::read(&trust_file).unwrap();
+        f.main.write(".mcp.json", "{ not json");
+        let (_, shown) = needs(f.gate.status(f.main.path(), None).unwrap());
+        assert_eq!(
+            required_reason(f.gate.confirm(f.main.path(), None, &shown)),
+            NeedReason::Unfingerprintable
+        );
+        assert_eq!(std::fs::read(&trust_file).unwrap(), before);
+        assert_eq!(
+            required_reason(f.gate.check_before_launch(f.main.path(), f.main.path())),
+            NeedReason::Unfingerprintable
+        );
+    }
+
     #[test]
     fn check_before_launch_rescans_every_time() {
         let f = fixture();

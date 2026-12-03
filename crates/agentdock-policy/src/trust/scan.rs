@@ -123,9 +123,11 @@ impl Found {
 }
 
 /// `None` = not present. The path is built from the **canonical** root one component at a time
-/// (an 8.3 spelling of the root as the caller gave it would make every check `ShortName83`).
+/// (an 8.3 spelling of the root as the caller gave it would make every check `ShortName83`),
+/// without its `\\?\` prefix: P4-1 denies that prefix as a device path, so every check of a long
+/// path is made with the plain spelling, never with `ScopedPath::as_path()`.
 fn scan_rule(scope: &WorkspaceScope, root: &Path, rule: &TrustRule) -> Option<Found> {
-    let mut path = root.to_path_buf();
+    let mut path = plain(root);
     for component in rule.path.split('/') {
         path.push(component);
     }
@@ -165,7 +167,7 @@ fn scan_rule(scope: &WorkspaceScope, root: &Path, rule: &TrustRule) -> Option<Fo
         },
         EntryKind::Dir if meta.is_dir() => {
             let mut files = Vec::new();
-            match walk(scope, &scoped, "", 1, &mut files) {
+            match walk(scope, &path, &scoped, "", 1, &mut files) {
                 Ok(()) => dir_found(files),
                 Err(problem) => Found::problem(problem),
             }
@@ -219,10 +221,28 @@ fn read_checked(
     }
 }
 
+/// `\\?\C:\x` → `C:\x` (Windows only; any other form, including `\\?\UNC\`, is kept and then
+/// refused by the scope check).
+fn plain(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+            let drive = rest.as_bytes();
+            if drive.first().is_some_and(u8::is_ascii_alphabetic) && drive.get(1..3) == Some(b":\\")
+            {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
 /// Collects `(relative path, sha256)` of every file below `dir`; entries are checked one by one
-/// (a link inside the directory that leaves the scope is `ResolvesOutsideScope`).
+/// (a link inside the directory that leaves the scope is `ResolvesOutsideScope`). `dir_path` is
+/// the plain path `dir` was checked with; children are checked as `dir_path/name`.
 fn walk(
     scope: &WorkspaceScope,
+    dir_path: &Path,
     dir: &ScopedPath,
     prefix: &str,
     depth: usize,
@@ -234,7 +254,7 @@ fn walk(
         let name = entry.file_name();
         let name = name.to_str().ok_or(ScanProblem::ResolvesOutsideScope)?;
         let rel = format!("{prefix}{name}");
-        let path: PathBuf = dir.as_path().join(name);
+        let path: PathBuf = dir_path.join(name);
         let scoped = match check(scope, &path) {
             Checked::Allowed(scoped) => scoped,
             Checked::Missing => continue,
@@ -249,7 +269,7 @@ fn walk(
             if depth >= MAX_DIR_DEPTH {
                 return Err(ScanProblem::TooManyEntries);
             }
-            walk(scope, &scoped, &format!("{rel}/"), depth + 1, files)?;
+            walk(scope, &path, &scoped, &format!("{rel}/"), depth + 1, files)?;
         } else if meta.is_file() {
             if files.len() >= MAX_DIR_FILES {
                 return Err(ScanProblem::TooManyEntries);
@@ -284,8 +304,8 @@ fn dir_found(mut files: Vec<(String, Sha256Hex, u64)>) -> Found {
 }
 
 /// `(names, unreadable)`. JSON: the keys of a top-level object. TOML: top-level `[table]` names
-/// and `key =` lines before the first table, by a line scan (no TOML crate). A JSON file that
-/// does not parse, or a TOML file that is not UTF-8 or has a `[` header without its `]`, is
+/// and `key =` lines before the first table, by [`toml_keys`] (no TOML crate). A JSON file that
+/// does not parse, or a TOML file that is not UTF-8 or that `toml_keys` does not understand, is
 /// unreadable. Other files have no key names.
 fn top_level_keys(rel_path: &str, bytes: &[u8]) -> (Vec<String>, bool) {
     let lower = rel_path.to_ascii_lowercase();
@@ -314,61 +334,257 @@ fn top_level_keys(rel_path: &str, bytes: &[u8]) -> (Vec<String>, bool) {
     }
 }
 
-/// `None` when a header line has no closing bracket. Lines inside multi-line strings are
-/// skipped, and only well-formed key names (bare or fully quoted) are kept, so a value that
-/// happens to contain `=` is never taken for a key.
+/// Nested arrays / inline tables deeper than this are unreadable (bounds the recursion).
+const MAX_TOML_NESTING: usize = 32;
+
+/// The first segment of every top-level `[table]` / `[[array]]` header and of every `key =`
+/// before the first header. A small TOML tokenizer, not a line scan: strings (all four kinds),
+/// comments, arrays and inline tables (also across lines) are skipped as values, so nothing
+/// inside a value can be taken for a key or a header. `None` (unreadable) for anything it does
+/// not understand: unclosed strings or brackets, text after a value or a quoted key, nesting
+/// deeper than [`MAX_TOML_NESTING`].
 fn toml_keys(text: &str) -> Option<BTreeSet<String>> {
     let mut names = BTreeSet::new();
+    let mut toml = Toml { rest: text };
     let mut in_table = false;
-    let mut in_string = false;
-    for line in text.lines() {
-        let quotes = line.matches("\"\"\"").count() + line.matches("'''").count();
-        if in_string {
-            in_string = quotes % 2 == 0;
-            continue;
+    loop {
+        toml.skip_blank(true);
+        if toml.rest.is_empty() {
+            return Some(names);
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix('[') {
-            let (inner, close) = match rest.strip_prefix('[') {
-                Some(inner) => (inner, "]]"),
-                None => (rest, "]"),
-            };
-            let end = inner.find(close)?;
-            if let Some(name) = key_name(inner.get(..end)?) {
-                names.insert(name);
+        if toml.eat("[") {
+            let array = toml.eat("[");
+            toml.skip_blank(false);
+            names.insert(toml.key()?);
+            toml.skip_blank(false);
+            if !toml.eat(if array { "]]" } else { "]" }) {
+                return None;
             }
             in_table = true;
-        } else if !in_table {
-            if let Some(eq) = trimmed.find('=') {
-                if let Some(name) = key_name(trimmed.get(..eq)?) {
-                    names.insert(name);
-                }
+        } else {
+            let name = toml.key()?;
+            toml.skip_blank(false);
+            if !toml.eat("=") {
+                return None;
+            }
+            toml.skip_blank(false);
+            toml.value(0)?;
+            if !in_table {
+                names.insert(name);
             }
         }
-        in_string = quotes % 2 == 1;
+        toml.end_of_line()?;
     }
-    Some(names)
 }
 
-/// The first segment of a dotted key, if it is a bare key or a fully quoted one.
-fn key_name(key: &str) -> Option<String> {
-    let key = key.trim();
-    let first = if let Some(rest) = key.strip_prefix('"') {
-        rest.get(..rest.find('"')?)?
-    } else if let Some(rest) = key.strip_prefix('\'') {
-        rest.get(..rest.find('\'')?)?
-    } else {
-        let first = key.split('.').next()?.trim();
-        let bare = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-        if !key.chars().all(|c| bare(c) || c == '.' || c == ' ') {
+/// The unread rest of a TOML document. Every cut is at an ASCII character, so slicing by the
+/// byte offsets used here stays on `char` boundaries.
+struct Toml<'a> {
+    rest: &'a str,
+}
+
+impl Toml<'_> {
+    fn eat(&mut self, token: &str) -> bool {
+        match self.rest.strip_prefix(token) {
+            Some(rest) => {
+                self.rest = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn advance(&mut self, bytes: usize) -> Option<()> {
+        self.rest = self.rest.get(bytes..)?;
+        Some(())
+    }
+
+    /// Spaces and tabs; with `newlines`, also line breaks and `#` comments.
+    fn skip_blank(&mut self, newlines: bool) {
+        loop {
+            let before = self.rest.len();
+            self.rest = self.rest.trim_start_matches([' ', '\t']);
+            if newlines {
+                self.rest = self.rest.trim_start_matches(['\r', '\n']);
+                if self.rest.starts_with('#') {
+                    let end = self.rest.find('\n').unwrap_or(self.rest.len());
+                    self.rest = self.rest.get(end..).unwrap_or_default();
+                }
+            }
+            if self.rest.len() == before {
+                return;
+            }
+        }
+    }
+
+    /// Only blanks and a comment may follow a statement on its line.
+    fn end_of_line(&mut self) -> Option<()> {
+        self.skip_blank(false);
+        if self.rest.starts_with('#') {
+            let end = self.rest.find('\n').unwrap_or(self.rest.len());
+            self.advance(end)?;
+        }
+        let ends = self.rest.is_empty() || self.eat("\n") || self.eat("\r\n");
+        ends.then_some(())
+    }
+
+    /// A dotted key; returns its first segment (a quoted segment verbatim, without its quotes).
+    fn key(&mut self) -> Option<String> {
+        let first = self.key_segment()?;
+        loop {
+            let saved = self.rest;
+            self.skip_blank(false);
+            if !self.eat(".") {
+                self.rest = saved;
+                return Some(first);
+            }
+            self.skip_blank(false);
+            self.key_segment()?;
+        }
+    }
+
+    fn key_segment(&mut self) -> Option<String> {
+        let segment = if self.rest.starts_with(['"', '\'']) {
+            let before = self.rest;
+            self.single_line_string()?;
+            let len = before.len() - self.rest.len();
+            before.get(1..len - 1)?
+        } else {
+            let bare = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+            let len = self
+                .rest
+                .find(|c: char| !bare(c))
+                .unwrap_or(self.rest.len());
+            if len == 0 {
+                return None;
+            }
+            let segment = self.rest.get(..len)?;
+            self.advance(len)?;
+            segment
+        };
+        Some(segment.to_string())
+    }
+
+    /// `"..."` (with escapes) or `'...'`, on one line.
+    fn single_line_string(&mut self) -> Option<()> {
+        let quote = self.rest.chars().next()?;
+        self.advance(1)?;
+        let mut escaped = false;
+        for (i, c) in self.rest.char_indices() {
+            match c {
+                '\n' | '\r' => return None,
+                '\\' if quote == '"' && !escaped => escaped = true,
+                c if c == quote && !escaped => return self.advance(i + 1),
+                _ => escaped = false,
+            }
+        }
+        None
+    }
+
+    /// `"""..."""` (with escapes) or `'''...'''`; up to two extra quotes may end the content.
+    fn multi_line_string(&mut self, delimiter: &str) -> Option<()> {
+        self.advance(3)?;
+        let mut i = 0;
+        loop {
+            let tail = self.rest.get(i..)?;
+            if delimiter == "\"\"\"" && tail.starts_with('\\') {
+                i += 1 + tail.get(1..)?.chars().next()?.len_utf8();
+            } else if tail.starts_with(delimiter) {
+                let extra = tail
+                    .get(3..)?
+                    .chars()
+                    .take(2)
+                    .take_while(|c| delimiter.starts_with(*c));
+                return self.advance(i + 3 + extra.count());
+            } else {
+                i += tail.chars().next()?.len_utf8();
+            }
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Option<()> {
+        if depth > MAX_TOML_NESTING {
             return None;
         }
-        first
-    };
-    (!first.is_empty()).then(|| first.to_string())
+        if self.rest.starts_with("\"\"\"") {
+            self.multi_line_string("\"\"\"")
+        } else if self.rest.starts_with("'''") {
+            self.multi_line_string("'''")
+        } else if self.rest.starts_with(['"', '\'']) {
+            self.single_line_string()
+        } else if self.eat("[") {
+            self.array(depth)
+        } else if self.eat("{") {
+            self.inline_table(depth)
+        } else {
+            self.scalar()
+        }
+    }
+
+    fn array(&mut self, depth: usize) -> Option<()> {
+        loop {
+            self.skip_blank(true);
+            if self.eat("]") {
+                return Some(());
+            }
+            self.value(depth + 1)?;
+            self.skip_blank(true);
+            if self.eat("]") {
+                return Some(());
+            }
+            if !self.eat(",") {
+                return None;
+            }
+        }
+    }
+
+    /// Newlines are accepted inside (TOML 1.1); a value never leaves the braces either way.
+    fn inline_table(&mut self, depth: usize) -> Option<()> {
+        loop {
+            self.skip_blank(true);
+            if self.eat("}") {
+                return Some(());
+            }
+            self.key()?;
+            self.skip_blank(false);
+            if !self.eat("=") {
+                return None;
+            }
+            self.skip_blank(false);
+            self.value(depth + 1)?;
+            self.skip_blank(true);
+            if self.eat("}") {
+                return Some(());
+            }
+            if !self.eat(",") {
+                return None;
+            }
+        }
+    }
+
+    /// Number, boolean or date-time: `[A-Za-z0-9_+-.:]`, plus one space between a date and a
+    /// time (`1979-05-27 07:32:00`).
+    fn scalar(&mut self) -> Option<()> {
+        let part = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | ':');
+        let mut len = self
+            .rest
+            .find(|c: char| !part(c))
+            .unwrap_or(self.rest.len());
+        if len == 0 {
+            return None;
+        }
+        let date = |s: &str| s.len() == 10 && s.as_bytes().get(4) == Some(&b'-');
+        let time_follows = self
+            .rest
+            .get(len..)?
+            .strip_prefix(' ')
+            .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_digit()));
+        if date(self.rest.get(..len)?) && time_follows {
+            let tail = self.rest.get(len + 1..)?;
+            len += 1 + tail.find(|c: char| !part(c)).unwrap_or(tail.len());
+        }
+        self.advance(len)
+    }
 }
 
 #[cfg(test)]
@@ -393,6 +609,78 @@ mod tests {
     fn toml_values_never_become_keys() {
         let text = "env = [\n  \"TOKEN=ghp_000\",\n]\nscript = \"\"\"\nsecret = 1\n[fake]\n\"\"\"\nafter = 2\n";
         assert_eq!(keys(text), ["after", "env", "script"]);
+    }
+
+    /// Round 1 review B1: lines starting with `[` inside a multi-line array, and quoted
+    /// strings followed by more text, must never become key names.
+    #[test]
+    fn toml_multiline_array_values_never_become_keys() {
+        let nested = "allow = [\n  [\"ghp_SECRETVALUE1\", \"x\"],\n]\nafter = 1\n";
+        assert_eq!(keys(nested), ["after", "allow"]);
+        let flags = "args = [\n  \"ghp_SECRETVALUE3\", \"--flag=1\",\n]\nafter = 1\n";
+        assert_eq!(keys(flags), ["after", "args"]);
+        let deeper = "a = [\n  [\n    [\"ghp_SECRETVALUE4\"],\n  ],\n  # [fake]\n]\nb = 2\n";
+        assert_eq!(keys(deeper), ["a", "b"]);
+    }
+
+    #[test]
+    fn toml_multiline_inline_table_values_never_become_keys() {
+        let text = "env = {\n  TOKEN = \"ghp_SECRETVALUE5\",\n  \"X\" = \"y\"\n}\nafter = 1\n";
+        assert_eq!(keys(text), ["after", "env"]);
+        let nested =
+            "srv = { args = [\n \"ghp_SECRETVALUE6=1\",\n], env = { A = \"[b]\" } }\nz = 0\n";
+        assert_eq!(keys(nested), ["srv", "z"]);
+    }
+
+    #[test]
+    fn toml_strings_with_brackets_and_equals_are_values() {
+        let text = "a = \"[fake] = 1\"\nb = 'x = [y]'\nc = \"esc \\\" [q] = 2\"\nd = [\"]\", '[', \"=\"]\n[t]\nk = 1\n";
+        assert_eq!(keys(text), ["a", "b", "c", "d", "t"]);
+        let comment = "a = 1 # [fake] = ghp_SECRETVALUE7\n# b = 2\n";
+        assert_eq!(keys(comment), ["a"]);
+    }
+
+    #[test]
+    fn toml_triple_quoted_strings_are_values() {
+        let basic =
+            "s = \"\"\"\n[fake]\nghp_SECRETVALUE8 = 1\n\\\"\"\"\nstill = 1\n\"\"\"\nafter = 1\n";
+        assert_eq!(keys(basic), ["after", "s"]);
+        let literal = "s = '''\n[fake]\nx = '' \n'''\nafter = 1\n";
+        assert_eq!(keys(literal), ["after", "s"]);
+        let in_array = "s = [\"\"\"\n] [fake]\n\"\"\", '''\n]'''\n]\nafter = 1\n";
+        assert_eq!(keys(in_array), ["after", "s"]);
+        let quotes_at_end = "s = \"\"\"a\"\"\"\"\"\nafter = 1\n";
+        assert_eq!(keys(quotes_at_end), ["after", "s"]);
+    }
+
+    #[test]
+    fn toml_quoted_keys_must_end_at_the_quote() {
+        assert_eq!(keys("\"a.b\" = 1\n'c' . d = 2\n"), ["a.b", "c"]);
+        assert_eq!(keys("[\"t\" . x]\n"), ["t"]);
+        for bad in [
+            "[ [\"ghp_SECRETVALUE9\"] ]\n",
+            "\"ghp_SECRETVALUE10\", \"x\" = 1\n",
+            "\"a\"b = 1\n",
+            "[\"ghp_SECRETVALUE11\", \"x\"]\n",
+            "[\"a\"b]\n",
+            "a = 1 2\n",
+            "a = [1\n",
+            "a = \"open\n",
+            "a = \"\"\"never closed\n",
+            "a = { b = 1\n",
+            "= 1\n",
+            "a\n",
+        ] {
+            assert!(toml_keys(bad).is_none(), "{bad:?}");
+        }
+        let deep = format!("a = {}{}\n", "[".repeat(1000), "]".repeat(1000));
+        assert!(toml_keys(&deep).is_none());
+    }
+
+    #[test]
+    fn toml_crlf_and_dates() {
+        let text = "a = 1979-05-27 07:32:00Z\r\nb = true\r\n[t]\r\n";
+        assert_eq!(keys(text), ["a", "b", "t"]);
     }
 
     #[test]
