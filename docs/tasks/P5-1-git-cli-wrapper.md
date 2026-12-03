@@ -12,7 +12,7 @@ Goal: create the `agentdock-integrations` crate and the `Git` type; every Git co
 - Minimum Git 2.36 (needed for `git worktree list --porcelain -z`; PR #28 `worktrees.mjs` lines 7–8); clear error if older.
 - Environment: `env_clear()` + allowlist (P3-2's `ENV_ALLOWLIST`, plus `ProgramData`, `XDG_CONFIG_HOME`) + `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`. Inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` etc. are **never passed** (PR #28 lines 38–44).
 - Every call prepends fixed safety settings (`-c` pairs, §4 `safe_config`): disable `core.fsmonitor`, point `core.hooksPath` at AgentDock's own empty directory, forbid dangerous transports such as `ext::`. Reason: the agent can edit the repo's `.git/config` and hooks; AgentDock's `git status` / `git commit` must never run programs the agent planted.
-- Trust boundary for git configuration (**owner-approved deviation from the original packet**, PR #111 review rounds 1-4): the user's global and system config is **trusted** (identity, credential helper, git-lfs filters from `git lfs install`); the repository's own config (scope `local`, `worktree`, anything included from it) is **not**, because the agent can edit it. Before every call a **preflight** (`git config --list --no-includes --show-origin --show-scope -z`, itself run with `safe_config`, a timeout and the output caps) lists the entries of the untrusted scopes, and the call is refused with `GitError::UntrustedRepoConfig` (key, origin file and a reason, never values) unless **every** key is on the **allowlist** (§4). Why an allowlist: a blocklist was tried for three rounds and each review found another key that makes git run a program (filters, `gpg.program`, nested repositories, `lfs.extension.*.clean` read by a globally installed git-lfs). The price is that an unusual but harmless key in a user's repository is refused too; the error names the key and the file. Consequence: git-lfs installed with `git lfs install --local` is refused; install it globally. The same check runs for every **populated gitlink** (index mode 160000, found with `git ls-files --stage -z -- :/`, recursively; at most 32 in total and depth 4, otherwise `GitError::SubmoduleLimit`, fail closed): a nested repository or submodule has its own config, and `git status` runs its clean filters. Hits are reported with the submodule path. `core.hooksPath`, `core.fsmonitor`, `core.pager` and `pager.*` are allowed because the `-c` pairs and `--no-pager` / `GIT_PAGER=cat` neutralize them (husky writes `core.hooksPath` into the local config). `core.worktree` is allowed only when it resolves to the repository's own work tree (git writes it into `.git/modules/<name>/config` for every submodule; UNC values are refused before any filesystem access). Round 5: `remote.<n>.url|pushurl` and `submodule.<n>.url` are accepted only as `https://`, `ssh://`, `git://` or scp-style (a local remote runs the other repository's hooks), `core.protectNTFS|protectHFS` only as `true`, keys in messages are redacted (userinfo in URL subsections masked), and a repository config that changes while git runs is reported as `GitError::ConfigChangedDuringRun` (detection only). Round 6: before any git process starts for a directory, Rust reads the `.git` gitfile (`gitdir:`), `<gitdir>/commondir` and `<common>/objects/info/alternates` and refuses UNC values and absolute paths outside the work tree, the git dir and enclosing repositories (`GitError::UnsafeRepoLayout`, path not printed; both separators and Windows case handled). A hit in the preflight ends it (no further git). The snapshot for `ConfigChangedDuringRun` is taken before each directory's git starts and covers files that do not exist yet (`config.worktree`, linked-worktree and submodule configs); a program that ran in the window can restore the file, so silence proves nothing. **Residual risk (owner sign-off):** the `git config --list` of the preflight itself, during repository discovery, may read a UNC `core.worktree` or include (measured on Windows: 1 connection to a local named pipe); the git CLI has no switch to prevent that.
+- Trust boundary for git configuration (**owner-approved deviation from the original packet**, PR #111 review rounds 1-7): the user's global and system config is **trusted** (identity, credential helper, git-lfs filters from `git lfs install`); the repository's own files are **not**, because the agent can write them. Threat model: an agent that can write files in the workspace (including `.git`) but has **not** been approved to run commands; an agent approved to run arbitrary commands is outside this wrapper's protection. **Repository selection (round 7):** git does not discover the repository. Rust finds the work tree, resolves and validates the git dir and common dir, then starts every git with `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES` (work tree parent) and `-c safe.bareRepository=explicit`; the process cwd stays the caller's directory so relative pathspecs behave as before. Accepted shapes (after `canonicalize`): a regular `.git` directory; a linked worktree (gitfile to `<common>/worktrees/<id>`, `commondir` to `<common>`, `gitdir` back link to this work tree); a submodule (gitfile to `<enclosing gitdir>/modules/<path>`). Everything else, including `--separate-git-dir` and bare repositories, is refused with `GitError::UnsafeRepoLayout` (path never printed). Always refused: `objects/info/alternates` and `http-alternates` (reference clones), any file in `<common>/remotes` or `<common>/branches` (legacy remote files), UNC values in layout files, and a `.lfsconfig` with a UNC value or a non-remote `url`/`pushurl`. **Config preflight:** before every call `git config --list --no-includes --show-origin --show-scope -z` (with `safe_config`, a timeout and the output caps) lists the untrusted-scope entries, and the call is refused with `GitError::UntrustedRepoConfig` (key, origin file and a reason, never values; keys are redacted, URL subsections are masked as a whole) unless **every** key is on the **allowlist** (§4) **and its value has the declared type**. Why: a blocklist failed for three rounds, and an allowlist of keys alone failed for two more because a value can be a name, path or URL (`rvhelper::x`, `\\host\share`). The price: unusual but harmless settings are refused too (the error names key and file): `git lfs install --local`, `core.hooksPath` (husky), `core.pager`, signing settings (global/system only), `http://` remotes, reference clones, legacy remotes, `--separate-git-dir`. The same checks run for every populated gitlink (index mode 160000, at most 32 in total and depth 4, otherwise `GitError::SubmoduleLimit`); a hit ends the preflight at once. `core.worktree` is accepted only when it resolves to the repository's own work tree. **Change detection (not prevention):** the config and layout files (and `.git` of still-empty gitlink directories) are snapshotted before the git of their directory starts and compared after the run; a change that introduces something refused is `GitError::ConfigChangedDuringRun`. A program that ran in the window can restore the files, so silence proves nothing; owner sign-off. **Residual risk:** git-lfs reads `.lfsconfig` itself (only screened for UNC and non-remote URLs); files of the validated repository can change between check and use. Follow-up for P4: writes by the agent into a git dir, gitfile or `.lfsconfig` should be denied or high risk in the policy layer.
 - Environment also sets `GIT_EDITOR=false`, `GIT_SEQUENCE_EDITOR=false`, `GIT_PAGER=cat` and `PAGER=cat`; every call also gets `--no-pager`. `args` may only start with the harmless global flags of §4 (`SAFE_GLOBAL_FLAGS`); `-c`, `--git-dir`, `--exec-path` and the like are `BadArgument`.
 - Timeouts: 30 s default, 120 s for checkout-like operations (PR #28 lines 13–15). Output caps: 1 MB stdout / 64 KiB stderr; exceeding either kills the **whole process tree** (Windows Job Object, Unix process group, like `agentdock-process`) and returns an error. `Git/cmd/git.exe` is only a launcher: killing it alone leaves `mingw64/bin/git.exe`, `sh`, editors and `git-daemon` running.
 - Error messages carry only the first 240 characters of stderr (after P2-7 redaction), never URL credentials from the command line.
@@ -97,6 +97,7 @@ For the output-cap test, expose a crate-private `run_with_limits(&self, cwd, arg
 | `core.fsmonitor` | `false` | repo config can name any program to run during `git status` |
 | `core.hooksPath` | `<app data>/git-empty-hooks` (`hooks_dir`, forward slashes) | the agent can write `.git/hooks/*`; AgentDock's commits must not run them (the trade-off of disabling hooks is listed in the README for discussion) |
 | `protocol.ext.allow` | `never` | the `ext::` transport runs arbitrary commands |
+| `safe.bareRepository` | `explicit` | second layer behind the explicit `GIT_DIR` (round 7); a bare-shaped directory is never taken for a repository |
 | `protocol.file.allow` | `never` | a local-path remote would run the other repository's hooks on `push` (round 5) |
 | `core.askPass` | empty string | no password dialog |
 | `credential.interactive` | `never` | GCM does not prompt |
@@ -109,7 +110,96 @@ For the output-cap test, expose a crate-private `run_with_limits(&self, cwd, arg
 
 Global flags allowed before the subcommand (`SAFE_GLOBAL_FLAGS`): `--no-optional-locks`, `--no-pager`, `--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs`, `--icase-pathspecs`, `--no-replace-objects`, `--no-lazy-fetch`.
 
-Repo-level keys **allowed** in untrusted scopes (`ALLOWED_REPO_KEYS`; since round 6 every key declares the **type of its value**: bool, int, enum, simple name `[A-Za-z0-9][A-Za-z0-9._-]*`, ref/refspec, free text without control characters, color, single character, or a remote URL accepted by `url_is_remote`; a value of another type is refused like an unknown key). Section and variable compared case-insensitively, subsection any; everything else is refused. Allowed: `core.*` booleans/enums/ints (`filemode`, `bare`, `autocrlf`, `eol`, `safecrlf`, `longpaths`, `quotepath`, `fsmonitor` as a bool, `fscache`, `preloadindex`, `commentChar` as one character, `protectNTFS|protectHFS` only `true`, ...), `core.worktree` (own work tree only); `extensions.*`; `index.sparse`; `pager.<cmd>` as a bool; `remote.<n>.url|pushurl` (URL), `fetch|push` (refspec), `tagopt|prune|pruneTags|promisor|partialclonefilter|gh-resolved`; `branch.<n>.remote|pushremote` (simple name **or** remote URL), `merge|rebase|description|vscode-merge-base|gh-merge-base|github-pr-owner-number`; `user.name|email`; `init.defaultBranch`; `pull.*`; `push.*`; `fetch.prune|pruneTags|writeCommitGraph`; `lfs.repositoryformatversion`, `lfs.<url>.access`; `gui.wmstate`; `maintenance.strategy|auto`; `gc.auto`; `http.postBuffer`; `rerere.enabled`; `feature.manyFiles`; `submodule.*`; `diff.*`; `merge.*`; `status.showUntrackedFiles`; `rebase.autostash`; `color.*`; `advice.*`; `i18n.*`. Remote URLs: `https://`, `ssh://`, `git://`, `git+ssh://`, `ssh+git://` and scp form only (user, host and numeric port checked part by part, IPv6 brackets accepted); `http://`, local paths, `file://`, `<helper>::...` and UNC are refused. **Not accepted from the repository** (their value is an arbitrary path, command or URL, or they are trust settings): `alias.*`, `filter.*`, `lfs.*` (except the two above), `credential.*`, `url.*`, `http.*` (except `postBuffer`), `core.editor`, `core.sshCommand`, `core.hooksPath` and `core.pager` (round 6: husky and similar tools write `core.hooksPath`, so such repositories are now refused with the key named), `include*`, every tool `*.program|command|cmd|path`, and the signing settings `user.signingkey`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format` (trusted from the global/system config only). Any value that starts like a UNC path (`\\`, `//`, `/\`, `\/`, including `\\?\UNC\` and `\\.\pipe\`) is refused whatever the key (`UncPath`). `BLOCKED_REPO_KEYS` only labels a refusal as "can run a program". `extensions.partialclone` is allowed (simple name only); `GIT_NO_LAZY_FETCH=1` is set (git 2.44+, a residual risk on older git). Trusted scopes: `system`, `global`, `command`; every other scope is untrusted (`.gitmodules` is not a source of `git config --list`).
+Repo-level keys **allowed** in untrusted scopes (`ALLOWED_REPO_KEYS`), each with the type its value must have (section and variable case-insensitive, subsection `<n>` any; the unit test `the_task_doc_lists_every_allowed_variable` fails if this list and the code diverge). Value types: `Bool`, `Int`, `Enum`, `Name` (`[A-Za-z0-9][A-Za-z0-9._-]*`), `Ref` (ref/refspec characters, no leading `/` or `-`, no `//` or `::`), `Text` (no control characters, not UNC-like), `Color`, `Char` (one character or `auto`), `Url` (`https`, `ssh`, `git`, `git+ssh`, `ssh+git` in lower case, or scp form; user, host and numeric port checked part by part; `http://`, local paths, `file://`, `<helper>::...` and UNC refused). `[<n>.]` marks the only wildcard families (`color.*`, `advice.*`, `pager.<cmd>`), whose values still have a fixed type. `core.worktree` is special-cased (own work tree only). Every value that starts like a UNC path is refused whatever the key. Not accepted from the repository: `alias.*`, `filter.*`, `lfs.*` except the two listed, `credential.*`, `url.*`, `http.*` except `postBuffer`, `core.editor`, `core.sshCommand`, `core.hooksPath`, `core.pager`, `include*`, every tool `*.program|command|cmd|path`, and `user.signingkey`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`. `BLOCKED_REPO_KEYS` only labels a refusal.
+
+- `core.repositoryformatversion`: Int
+- `core.filemode`: Bool
+- `core.bare`: Bool
+- `core.logallrefupdates`: any of [Bool, enum ["always"]]
+- `core.ignorecase`: Bool
+- `core.symlinks`: Bool
+- `core.precomposeunicode`: Bool
+- `core.autocrlf`: any of [Bool, enum ["input"]]
+- `core.eol`: enum ["lf", "crlf", "native"]
+- `core.safecrlf`: any of [Bool, enum ["warn"]]
+- `core.longpaths`: Bool
+- `core.quotepath`: Bool
+- `core.checkstat`: enum ["default", "minimal"]
+- `core.trustctime`: Bool
+- `core.untrackedcache`: any of [Bool, enum ["keep"]]
+- `core.hidedotfiles`: any of [Bool, enum ["dotgitonly"]]
+- `core.sharedrepository`: enum ["false", "no", "off", "umask", "0", "true", "yes", "on", "1", "group"]
+- `core.sparsecheckout`: Bool
+- `core.sparsecheckoutcone`: Bool
+- `core.fsmonitor`: Bool
+- `core.fscache`: Bool
+- `core.preloadindex`: Bool
+- `core.commentchar`: Char
+- `core.protectntfs`: enum ["true"]
+- `core.protecthfs`: enum ["true"]
+- `extensions.objectformat`: enum ["sha1", "sha256"]
+- `extensions.worktreeconfig`: Bool
+- `extensions.partialclone`: Name
+- `extensions.refstorage`: enum ["files", "reftable"]
+- `extensions.preciousobjects`: Bool
+- `extensions.noop`: Name
+- `extensions.relativeworktrees`: Bool
+- `index.sparse`: Bool
+- `pager.*`: Bool
+- `remote.<n>.url`: Url
+- `remote.<n>.pushurl`: Url
+- `remote.<n>.fetch`: Ref
+- `remote.<n>.push`: Ref
+- `remote.<n>.tagopt`: enum ["--tags", "--no-tags"]
+- `remote.<n>.prune`: Bool
+- `remote.<n>.prunetags`: Bool
+- `remote.<n>.mirror`: Bool
+- `remote.<n>.promisor`: Bool
+- `remote.<n>.partialclonefilter`: Ref
+- `remote.<n>.gh-resolved`: Ref
+- `branch.<n>.remote`: any of [Name, Url, enum ["."]]
+- `branch.<n>.merge`: Ref
+- `branch.<n>.rebase`: any of [Bool, enum ["merges", "interactive", "i", "m"]]
+- `branch.<n>.pushremote`: any of [Name, Url]
+- `branch.<n>.description`: Text
+- `branch.<n>.vscode-merge-base`: Ref
+- `branch.<n>.gh-merge-base`: Ref
+- `branch.<n>.github-pr-owner-number`: Ref
+- `user.name`: Text
+- `user.email`: Text
+- `init.defaultbranch`: Ref
+- `pull.rebase`: any of [Bool, enum ["merges", "interactive", "i", "m"]]
+- `pull.ff`: any of [Bool, enum ["only"]]
+- `push.default`: enum ["nothing", "current", "upstream", "tracking", "simple", "matching"]
+- `push.autosetupremote`: any of [Bool, enum ["simple", "current"]]
+- `push.followtags`: Bool
+- `fetch.prune`: Bool
+- `fetch.prunetags`: Bool
+- `fetch.writecommitgraph`: Bool
+- `lfs.repositoryformatversion`: Int
+- `lfs.<n>.access`: enum ["basic", "none"]
+- `gui.wmstate`: enum ["normal", "zoomed", "iconic"]
+- `maintenance.strategy`: Name
+- `maintenance.auto`: Bool
+- `gc.auto`: Int
+- `http.postbuffer`: Int
+- `rerere.enabled`: Bool
+- `feature.manyfiles`: Bool
+- `submodule.<n>.url`: Url
+- `submodule.<n>.active`: Bool
+- `submodule.<n>.branch`: Ref
+- `submodule.active`: any of [Bool, enum ["."]]
+- `submodule.recurse`: Bool
+- `diff.algorithm`: enum ["default", "myers", "minimal", "patience", "histogram"]
+- `diff.renames`: any of [Bool, enum ["copies", "copy"]]
+- `merge.ff`: any of [Bool, enum ["only"]]
+- `merge.conflictstyle`: enum ["merge", "diff3", "zdiff3"]
+- `status.showuntrackedfiles`: enum ["no", "normal", "all"]
+- `rebase.autostash`: Bool
+- `color.[<n>.]*`: any of [Bool, enum ["always", "auto", "never"], Color]
+- `advice.*`: Bool
+- `i18n.commitencoding`: Name
+- `i18n.logoutputencoding`: Name
 
 Residual risks (also in the `git.rs` module documentation): an allowed key can still become dangerous when git changes its behavior; the preflight and the command are separate git runs, so a config edited in between can still run keys that `safe_config` does not override (`filter.*.clean`, ...); a global config that `include`s a file inside a workspace is trusted as `global`; on Unix a descendant that leaves the process group (`setsid`) is not killed, and the final `start_kill` after a normal exit signals the whole group (it can hit a credential-cache daemon git started; P7-2 must handle this); a timeout kills the whole tree and can leave `.git/index.lock` (the caller deals with it); allowed `remote.<n>.url` / `branch.*` keys choose where fetch/push go (P7-2's boundary); `.gitattributes` / `.gitmodules` are not inspected. Time and cost: the preflight gets `min(timeout, 30 s)` in total, so one call can take up to the caller's timeout plus 30 s; every call starts at least two extra git processes (config listing, gitlink listing), more with submodules.
 
@@ -164,7 +254,7 @@ Unit tests (`git.rs`):
 | `nul_in_argument_rejected` | `BadArgument` |
 | `repo_level_program_settings_are_refused_before_running` | many blocklisted keys set in the repo config → `UntrustedRepoConfig` listing all of them, no value in the message |
 | `clean_filter_from_repo_config_is_not_executed` | `filter.x.clean` + `.gitattributes` → `add -A` / `status` refused, marker absent. **Control:** plain git `add -A` creates the marker |
-| `config_hooks_are_refused_on_new_git` | git ≥ 2.54: `hook.x.command` + `hook.x.event=pre-commit` → `commit` refused, marker absent (prints SKIPPED on older git) |
+| `config_hooks_are_refused_on_new_git` | git ≥ 2.54: `hook.x.command` + `hook.x.event=pre-commit` → `commit` refused, marker absent (the refusal does not depend on the git version; no skip) |
 | `global_options_in_args_are_rejected` | `-c core.fsmonitor=...`, `--exec-path`, `--git-dir`, `--work-tree` → `BadArgument`; `--no-optional-locks` works |
 | `nested_repo_filter_is_refused_and_not_executed` | nested repo `sub` registered as gitlink, `filter.x.clean` in `sub`'s own config + same-size modified file → `status` (also from a subdirectory) refused with the submodule path, marker absent. **Control:** plain git `status` creates the marker |
 | `local_hooks_path_and_pager_are_refused_and_nothing_runs` | local `core.hooksPath` / `core.pager` / `pager.log` (path or command values) → refused, hook does not run. **Control:** plain git runs the hook |
@@ -172,9 +262,23 @@ Unit tests (`git.rs`):
 | `common_harmless_repo_settings_are_accepted` | `remote.*`, `branch.*`, `color.ui`, ... with values of the right type → accepted |
 | `unknown_alias_and_lfs_extension_keys_are_refused` | `alias.x`, an unknown key → refused as "not on the allowlist" |
 | `lfs_extension_in_repo_config_is_not_executed` (in `git_process_globals.rs`) | git-lfs installed locally + `lfs.extension.x.clean` → wrapper refuses, marker absent. **Control:** plain git `add` runs it. Skipped (prints why) without git-lfs |
-| `local_pager_settings_are_neutralized_not_refused` | local `core.pager` / `pager.log` → `log` works, nothing runs (no control: git never pages into a pipe) |
 | `commit_without_message_does_not_open_an_editor` | `commit --allow-empty` returns (non-zero), no hang |
 | `timeout_kills_the_whole_process_tree` | `git daemon` (spawns a grandchild) with a timeout → `Timeout`, the call returns, the listening port is closed afterwards |
+
+Round 7 tests (all with a control run where the behavior can be shown with plain git; Windows-only ones count connections to a local named pipe):
+
+| Test | What it proves |
+|---|---|
+| `a_bare_shaped_directory_inside_the_work_tree_does_not_become_the_repository` | plain git takes `<repo>/evil` (HEAD, objects, refs) for a bare repository; the wrapper resolves the real repository, same prefix semantics |
+| `a_bare_shaped_commondir_never_reaches_the_network_probe` (Windows) | `evil/commondir` names a pipe: plain git opens it (control > 0), the wrapper does not |
+| `core_worktree_unc_is_refused_and_git_never_opens_it` (Windows) | `core.worktree` = pipe: plain git opens it, the wrapper's git does not (round 6: 1 connection) |
+| `legacy_remotes_and_branches_files_are_refused_and_the_helper_does_not_run` (globals binary) | `.git/remotes/origin`, `.git/branches/origin` naming `rvhelper::x`: plain `fetch origin` starts the helper, the wrapper refuses first |
+| `any_alternates_file_is_refused_and_plain_git_would_have_used_it` | alternates / http-alternates refused; plain git is fine with them |
+| `unc_style_values_never_reach_the_network_probe` (Windows) | signing key, alternates, gitfile, commondir naming a pipe: refused, 0 connections |
+| `subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work` | prefix, pathspec, `worktree add`, linked worktree and `worktree list` through the explicit layout |
+| `branch_remote_dot_is_accepted_and_cannot_use_the_file_transport` | `branch.<n>.remote = .` accepted; fetch fails with "transport 'file' not allowed" (plain git can fetch from `.`) |
+| `layout_files_that_appear_while_git_runs_are_detected`, `a_submodule_repository_that_appears_while_git_runs_is_detected` | change detection covers layout files and gitlink directories that were empty at preflight |
+| unit: `accepted_layouts_are_resolved_to_explicit_directories`, `other_gitfile_shapes_are_refused`, `repo_level_layout_refusals`, `lfsconfig_with_network_or_local_locations_is_refused`, `values_must_have_the_declared_type`, `url_forms_are_checked_part_by_part`, `userinfo_is_masked_in_keys_of_any_section` | shapes, refusals, value types, case-sensitive schemes, `sharedRepository`, `lfs access`, key masking |
 
 Tests that change process-global state (`inherited_git_dir_is_ignored`, `discover_skips_relative_path_dirs`) live in their own test binary `tests/git_process_globals.rs` (extra file, owner-approved) and serialize with a mutex.
 
@@ -182,7 +286,7 @@ Tests that change process-global state (`inherited_git_dir_is_ignored`, `discove
 
 ```bash
 git --version                                   # must be >= 2.36
-cargo test -p agentdock-integrations            # 30 unit + 32 integration tests pass (28 in git_wrapper, 2 of them Windows-only; 4 in git_process_globals)
+cargo test -p agentdock-integrations            # 33 unit (+1 ignored generator) + 40 integration tests pass (35 in git_wrapper, 3 of them Windows-only; 5 in git_process_globals)
 ```
 
 If the VM's Git is older than 2.36, stop and ask the owner before installing anything (`sudo apt-get install git` needs approval).

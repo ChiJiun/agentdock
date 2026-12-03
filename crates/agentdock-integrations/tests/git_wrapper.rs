@@ -1306,17 +1306,23 @@ async fn unc_style_values_never_reach_the_network_probe() {
     );
 }
 
-/// Windows only. The documented residual risk, measured: a repository-level `core.worktree`
-/// naming the pipe is refused (`UncPath`), but the preflight's own `git config --list` runs
-/// first and git opens the path while it discovers the repository. The count is printed (and
-/// not required to be 0): that window cannot be closed with the git CLI and is signed off by the
-/// owner (module docs, "Residual risk").
+/// Windows only. A repository-level `core.worktree` naming the pipe. Round 6 measured 1
+/// connection made by the preflight's own `git config --list` (git discovery chdir'd there).
+/// Since round 7 the wrapper sets `GIT_DIR` / `GIT_WORK_TREE` itself, git does not look at
+/// `core.worktree`, and the count is 0. Control: plain git on the same repository.
 #[cfg(windows)]
 #[tokio::test]
-async fn core_worktree_unc_is_refused_but_git_discovery_may_touch_it() {
+async fn core_worktree_unc_is_refused_and_git_never_opens_it() {
     let env = setup().await;
     let server = pipe_probe::PipeServer::start("worktree");
     set_local(&env, "core.worktree", &server.path);
+
+    // Control: plain git discovery does open it.
+    let _ = plain_git(env.cwd.as_path()).args(["status"]).output();
+    let control = server.connections();
+    eprintln!("core.worktree probe: plain git made {control} connection(s)");
+    assert!(control > 0, "control: the probe did not see plain git");
+
     let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
     match r {
         Err(GitError::UntrustedRepoConfig(entries)) => assert!(
@@ -1328,8 +1334,367 @@ async fn core_worktree_unc_is_refused_but_git_discovery_may_touch_it() {
         ),
         other => panic!("{other:?}"),
     }
-    eprintln!(
-        "core.worktree probe: {} connection(s) from the preflight's own git (residual risk)",
-        server.connections()
+    assert_eq!(
+        server.connections(),
+        control,
+        "the wrapper's git opened the pipe"
     );
+}
+
+/// `<repo>/evil` has the shape of a bare repository (`HEAD`, `objects`, `refs`). git's own
+/// discovery, started from inside it, takes it for the repository and then reads its
+/// `commondir`; with the repository chosen by the wrapper it never does.
+fn bare_shaped_dir(parent: &Path, commondir: Option<&str>) -> PathBuf {
+    let evil = parent.join("evil");
+    std::fs::create_dir_all(evil.join("objects")).unwrap();
+    std::fs::create_dir_all(evil.join("refs")).unwrap();
+    std::fs::write(evil.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    if let Some(c) = commondir {
+        std::fs::write(evil.join("commondir"), c).unwrap();
+    }
+    evil
+}
+
+#[tokio::test]
+async fn a_bare_shaped_directory_inside_the_work_tree_does_not_become_the_repository() {
+    let env = setup().await;
+    ok(
+        &env,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )
+    .await;
+    let evil = bare_shaped_dir(env.cwd.as_path(), None);
+
+    // Control: plain git discovers the bare-shaped directory (git >= 2.38 default
+    // `safe.bareRepository=all`).
+    let out = plain_git(&evil)
+        .args(["rev-parse", "--is-bare-repository"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "true",
+        "control: plain git did not take the directory for a repository"
+    );
+
+    // Wrapper: same cwd, but the repository is the one Rust resolved.
+    let evil_cwd = scoped(&env, &evil);
+    let out = env
+        .git
+        .run_ok(
+            &evil_cwd,
+            &["rev-parse", "--show-toplevel", "--git-dir", "--show-prefix"],
+            TIMEOUT_DEFAULT,
+        )
+        .await
+        .unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text:?}");
+    let canon = |p: &str| std::fs::canonicalize(p).unwrap();
+    assert_eq!(
+        canon(lines[0]),
+        std::fs::canonicalize(env.cwd.as_path()).unwrap()
+    );
+    assert_eq!(
+        canon(lines[1]),
+        std::fs::canonicalize(env.cwd.as_path().join(".git")).unwrap()
+    );
+    // the prefix semantics of a subdirectory cwd are unchanged
+    assert_eq!(lines[2], "evil/");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_bare_shaped_commondir_never_reaches_the_network_probe() {
+    let env = setup().await;
+    let server = pipe_probe::PipeServer::start("commondir");
+    let evil = bare_shaped_dir(env.cwd.as_path(), Some(&server.path));
+
+    // Control: plain git started inside the directory reads its `commondir`.
+    let _ = plain_git(&evil).args(["rev-parse", "--git-dir"]).output();
+    let control = server.connections();
+    eprintln!("commondir probe: plain git made {control} connection(s)");
+    assert!(control > 0, "control: the probe did not see plain git");
+
+    let evil_cwd = scoped(&env, &evil);
+    env.git
+        .run_ok(&evil_cwd, &["rev-parse", "--git-dir"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    env.git
+        .run_ok(&evil_cwd, &["status", "--short"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.connections(),
+        control,
+        "the wrapper's git read the bare-shaped commondir"
+    );
+}
+
+#[tokio::test]
+async fn subdirectory_cwd_workspace_semantics_and_linked_worktrees_still_work() {
+    let env = setup().await;
+    ok(
+        &env,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )
+    .await;
+    let d = env.cwd.as_path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(d.join("f.txt"), "x\n").unwrap();
+    let dcwd = scoped(&env, &d);
+    // relative pathspecs and prefix, exactly as with discovery
+    let out = env
+        .git
+        .run_ok(
+            &dcwd,
+            &["status", "--short", "--", "f.txt"],
+            TIMEOUT_DEFAULT,
+        )
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("f.txt"));
+    env.git
+        .run_ok(&dcwd, &["add", "f.txt"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    let out = env
+        .git
+        .run_ok(&env.cwd, &["ls-files"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "d/f.txt");
+
+    // linked worktree: created and used through the wrapper
+    let wt = env.root.join("linked wt");
+    let wt_arg = wt.to_string_lossy().into_owned();
+    ok(&env, &["worktree", "add", "-q", &wt_arg, "-b", "wtb"]).await;
+    let wcwd = scoped(&env, &wt);
+    let out = env
+        .git
+        .run_ok(&wcwd, &["rev-parse", "--show-toplevel"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::canonicalize(String::from_utf8_lossy(&out.stdout).trim()).unwrap(),
+        std::fs::canonicalize(&wt).unwrap()
+    );
+    let out = env
+        .git
+        .run_ok(
+            &env.cwd,
+            &["worktree", "list", "--porcelain", "-z"],
+            TIMEOUT_DEFAULT,
+        )
+        .await
+        .unwrap();
+    let list = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        list.contains("linked wt") || list.contains("linked%20wt"),
+        "{list:?}"
+    );
+}
+
+#[tokio::test]
+async fn branch_remote_dot_is_accepted_and_cannot_use_the_file_transport() {
+    // `git branch --track` writes `branch.<n>.remote = .` for a local upstream. The value is
+    // accepted; fetching from `.` needs the local transport, which `protocol.file.allow=never`
+    // switches off, so `fetch` fails instead of starting upload-pack.
+    let env = setup().await;
+    ok(
+        &env,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )
+    .await;
+    set_local(&env, "branch.main.remote", ".");
+    set_local(&env, "branch.main.merge", "refs/heads/main");
+    let r = env.git.run(&env.cwd, &["fetch"], TIMEOUT_DEFAULT).await;
+    match r {
+        Ok(out) => {
+            eprintln!(
+                "fetch from `.`: exit {} stderr {:?}",
+                out.status, out.stderr
+            );
+        }
+        Err(e) => panic!("`.` must not be refused: {e}"),
+    }
+    let out = env
+        .git
+        .run(&env.cwd, &["fetch", "."], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    eprintln!("fetch .: exit {} stderr {:?}", out.status, out.stderr);
+    // Control: plain git can fetch from `.`.
+    let ctl = plain_git(env.cwd.as_path())
+        .args(["fetch", "."])
+        .output()
+        .unwrap();
+    assert!(
+        ctl.status.success(),
+        "control: plain git cannot fetch from `.`"
+    );
+    assert_ne!(
+        out.status, 0,
+        "the file transport was allowed for `.` (see stderr above)"
+    );
+}
+
+#[tokio::test]
+async fn layout_files_that_appear_while_git_runs_are_detected() {
+    // legacy `remotes/` file appearing between preflight and the end of the run
+    let env = setup().await;
+    let remotes = env
+        .cwd
+        .as_path()
+        .join(".git")
+        .join("remotes")
+        .join("origin");
+    let mut hook = || {
+        std::fs::create_dir_all(remotes.parent().unwrap()).unwrap();
+        std::fs::write(&remotes, "URL: rvhelper::x\n").unwrap();
+    };
+    let r = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["status", "--porcelain"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
+        .await;
+    assert!(
+        matches!(r, Err(GitError::ConfigChangedDuringRun(_))),
+        "{r:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_submodule_repository_that_appears_while_git_runs_is_detected() {
+    // The gitlink directory is empty at preflight; during the run it gets a repository whose
+    // config holds a clean filter.
+    let env = setup().await;
+    assert!(plain_git(env.cwd.as_path())
+        .args(IDENT)
+        .args(["commit", "--allow-empty", "-q", "-m", "init"])
+        .status()
+        .unwrap()
+        .success());
+    let head = plain_git(env.cwd.as_path())
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    let sha = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    assert!(plain_git(env.cwd.as_path())
+        .args([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sha},sub")
+        ])
+        .status()
+        .unwrap()
+        .success());
+    let sub = env.cwd.as_path().join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let m = env.root.join("appearing-sub.marker");
+    let cmd = marker_cmd(&m);
+    let mut hook = || {
+        assert!(plain_git(&sub)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(plain_git(&sub)
+            .args(["config", "--local", "filter.x.clean", &cmd])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let r = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["status", "--porcelain"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
+        .await;
+    match r {
+        Err(GitError::ConfigChangedDuringRun(entries)) => assert!(
+            entries
+                .iter()
+                .any(|e| e.key == "filter.x.clean" && e.submodule.as_deref() == Some("sub")),
+            "{entries:?}"
+        ),
+        other => panic!("expected ConfigChangedDuringRun, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn any_alternates_file_is_refused_and_plain_git_would_have_used_it() {
+    // Documented cost: reference clones are refused. Control: plain git is fine with the same
+    // alternates (it points at an existing object directory).
+    let env = setup().await;
+    ok(
+        &env,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )
+    .await;
+    let info = env.cwd.as_path().join(".git").join("objects").join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    for name in ["alternates", "http-alternates"] {
+        std::fs::write(info.join(name), "../pack\n").unwrap();
+        let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+        assert!(
+            matches!(
+                r,
+                Err(GitError::UnsafeRepoLayout("objects/info/alternates"))
+            ),
+            "{name}: {r:?}"
+        );
+        if name == "alternates" {
+            assert!(plain_git(env.cwd.as_path())
+                .args(["status"])
+                .output()
+                .unwrap()
+                .status
+                .success());
+        }
+        std::fs::remove_file(info.join(name)).unwrap();
+    }
+    ok(&env, &["status"]).await;
 }

@@ -330,3 +330,79 @@ async fn branch_remote_naming_a_helper_is_refused_and_the_helper_does_not_run() 
         assert!(!guarded.exists(), "{key}={value}: the helper ran");
     }
 }
+
+/// Legacy remote definitions: git still reads `.git/remotes/<name>` (`URL: ...`) and
+/// `.git/branches/<name>` (a bare URL) when a remote of that name is not in the config. Both can
+/// name `rvhelper::x`. Not config keys, so only the layout check can stop them.
+#[tokio::test]
+async fn legacy_remotes_and_branches_files_are_refused_and_the_helper_does_not_run() {
+    let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = temp_dir();
+    let root = tmp.path().to_path_buf();
+    let repo = root.join("repo");
+    let bin = root.join("bin");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    let marker_bin = env!("CARGO_BIN_EXE_agentdock-test-marker").replace('\\', "/");
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let guarded = root.join("legacy-guarded.marker");
+    let control = root.join("legacy-control.marker");
+    let helper = bin.join("git-remote-rvhelper");
+    let write_helper = |m: &Path| {
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\n\"{marker_bin}\" \"{}\"\nexit 1\n", fwd(m)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    assert!(plain_git(&repo)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    let cwd = match scope.check(repo.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+    let git = Git::discover(None, &path_dirs(), root.join("empty-hooks"), redactor())
+        .await
+        .unwrap();
+    let _restore = PathRestore(std::env::var_os("PATH"));
+    let mut dirs = vec![bin.clone()];
+    dirs.extend(path_dirs());
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+
+    for (dir, content, what) in [
+        ("remotes", "URL: rvhelper::x\n", "remotes"),
+        ("branches", "rvhelper::x\n", "branches"),
+    ] {
+        let file = repo.join(".git").join(dir).join("origin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, content).unwrap();
+
+        // Control: plain git `fetch origin` starts the helper.
+        let _ = std::fs::remove_file(&control);
+        write_helper(&control);
+        let _ = plain_git(&repo).args(["fetch", "origin"]).output().unwrap();
+        assert!(
+            control.exists(),
+            "control: plain git did not start git-remote-rvhelper for .git/{dir}/origin"
+        );
+
+        // Wrapper: refused before any git runs.
+        write_helper(&guarded);
+        let r = git.run(&cwd, &["fetch", "origin"], TIMEOUT_DEFAULT).await;
+        assert!(
+            matches!(&r, Err(GitError::UnsafeRepoLayout(w)) if *w == what),
+            "{dir}: {r:?}"
+        );
+        assert!(!guarded.exists(), "{dir}: the helper ran");
+        std::fs::remove_file(&file).unwrap();
+    }
+}

@@ -12,7 +12,29 @@
 //! * The child starts from an empty environment: [`agentdock_process::env::ENV_ALLOWLIST`] plus
 //!   `XDG_CONFIG_HOME`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_EDITOR=false` and
 //!   `GIT_SEQUENCE_EDITOR=false`. Inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and every
-//!   other `GIT_*` name are never passed.
+//!   other `GIT_*` name are never passed; the only repository variables are the ones AgentDock
+//!   sets itself (see "Repository selection").
+//! * **Repository selection (no git discovery)**: before any git process is started for a
+//!   directory, Rust finds the work tree (nearest ancestor with a `.git`), resolves the git dir and
+//!   common dir, validates the shape (positive list below) and then starts git with `GIT_DIR`,
+//!   `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES` (the work tree's parent) and
+//!   `-c safe.bareRepository=explicit`. git therefore never walks up from the cwd, never takes a
+//!   bare-shaped directory inside the work tree for the repository, never reads a `commondir`
+//!   or a `core.worktree` of its own accord. The process cwd stays the caller's directory, so
+//!   git computes the same prefix for relative pathspecs as with discovery (tested). Accepted
+//!   shapes, compared after `canonicalize` (junctions and symlinks resolved; a network path is
+//!   never accepted): a regular repository (`<wt>/.git` is a real directory without
+//!   `commondir`), a linked worktree (gitfile naming `<common>/worktrees/<id>` whose `commondir`
+//!   names `<common>` and whose `gitdir` file points back at this `<wt>/.git`), a submodule
+//!   (gitfile naming `<enclosing gitdir>/modules/<path>` of the nearest enclosing repository,
+//!   which itself resolves). `--separate-git-dir` repositories, bare repositories and every other
+//!   gitfile target are refused ([`GitError::UnsafeRepoLayout`]; the path is not printed).
+//!   Always refused, in every repository and submodule: `objects/info/alternates` and
+//!   `http-alternates` (reference clones), any file in `<common>/remotes` or `<common>/branches`
+//!   (legacy remote definitions git still reads, which can name `<helper>::x`), a UNC value in
+//!   any layout file, and a `<wt>/.lfsconfig` that has a UNC value or a `url` / `pushurl` that is
+//!   not a remote URL. Known costs: reference clones, legacy remotes, `--separate-git-dir`
+//!   repositories and bare repositories are not supported.
 //! * Every call is prefixed with [`safe_config`] (`-c` pairs; command-line config beats every
 //!   config file): `core.fsmonitor` off, `core.hooksPath` at an empty directory, no `ext::`
 //!   transport, no signature checks in `log`, no submodule recursion. `core.sshCommand` is
@@ -30,10 +52,12 @@
 //!   but harmless key in a user's repository is refused too; the message says which key and file.
 //!   [`BLOCKED_REPO_KEYS`] only labels a refusal "can run a program". Consequence: filters
 //!   installed with `git lfs install --local` are refused; install git-lfs globally.
-//!   `core.hooksPath`, `core.fsmonitor` and the pager keys are allowed because `safe_config` /
-//!   `--no-pager` neutralize them (husky writes `core.hooksPath` into the local config).
-//!   `core.worktree` is allowed only when it resolves to the repository's own work tree (git
-//!   writes it into `.git/modules/<name>/config` for every submodule).
+//!   `core.fsmonitor` and `pager.<cmd>` are accepted only as booleans (`safe_config` / `--no-pager`
+//!   neutralize them anyway); `core.hooksPath` and `core.pager` are not accepted from the
+//!   repository (arbitrary path or command; husky writes `core.hooksPath`, so such a repository is
+//!   refused with the key named). `core.worktree` is allowed only when it resolves to the
+//!   repository's own work tree (git writes it into `.git/modules/<name>/config` for every
+//!   submodule); `GIT_WORK_TREE` is set explicitly, so git does not follow it anyway.
 //! * **Nested repositories and submodules**: a populated gitlink (index mode 160000, found with
 //!   `git ls-files --stage`, recursively, at most 32 in total and depth 4, otherwise
 //!   [`GitError::SubmoduleLimit`]) has its own config, which `git status` consults (clean filters
@@ -49,6 +73,20 @@
 //! * stdout and stderr are drained concurrently with caps; stderr is lossy-decoded, redacted
 //!   (P2-7), whitespace-collapsed and cut to 240 characters before it reaches [`GitOutput`] or
 //!   [`GitError`].
+//!
+//! # Threat model
+//!
+//! Defended: an agent that can **write files inside the workspace, including `.git`**, but has
+//! **not been approved to run commands**, and AgentDock then runs git on that repository: the
+//! files git would read (config, layout files, `.gitattributes`-driven filters through config,
+//! alternates, legacy remotes, hooks) must not make git start a program of the agent's choosing
+//! or reach a network share. Not defended: an agent that has been approved to run arbitrary
+//! commands (it can do anything the user can; this wrapper is not a sandbox against it), the
+//! user's own global/system git config (trusted), and the git binary itself.
+//!
+//! Follow-up for P4 (policy): a write by the agent into a repository's git dir (`.git/**`, a
+//! gitfile, `.lfsconfig`) should be denied by the policy layer or classified as high risk; this
+//! wrapper only makes the *use* of such files safe.
 //!
 //! # Residual risk (defense in depth, not a proof)
 //!
@@ -75,19 +113,27 @@
 //!   submodule configs). A program that ran in the window can restore the file afterwards, so
 //!   silence proves nothing. It needs an agent that writes the config in a tight loop around the
 //!   call; alpha agents run with the user's own privileges anyway. The owner signs this off.
-//! * Repository discovery by git itself (the `git config --list` of the preflight) may read a
-//!   UNC `core.worktree` or include before the values can be checked, which would leak NTLM
-//!   credentials on Windows. Rust checks the `.git` gitfile, `commondir` and `alternates` first
-//!   and refuses UNC / foreign absolute paths without starting git; the remaining window (config
-//!   values read during discovery) cannot be closed with the git CLI. Owner sign-off.
+//! * Repository discovery is no longer done by git (see "Repository selection"), so the
+//!   round-6 window (git reading a UNC `core.worktree` or a bare-shaped `commondir` during the
+//!   preflight) is closed; measured with a local named pipe: plain git opens it, the wrapper's git
+//!   does not. What is left: git still reads the files of the **validated** repository (config
+//!   values are checked after the listing, `.lfsconfig` is read by git-lfs itself and only
+//!   screened for UNC / non-remote URLs, git-lfs applies its own key whitelist to it), and a file
+//!   can change between the check and the use (TOCTOU, above). Owner sign-off.
 //! * Signing settings (`commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `user.signingkey`) are not
 //!   accepted from the repository at all; they are trusted from the global / system config only.
 //! * Every allowed key declares a value type (bool, int, enum, simple name, remote URL, ...); a
 //!   value of another type is refused. `core.hooksPath` and `core.pager` are not accepted (their
 //!   value is an arbitrary path or command): a repository that sets them, such as one using
 //!   husky, is refused with the key named.
-//! * `http://` remotes are refused on purpose (cleartext); so are reference clones whose
-//!   `objects/info/alternates` point outside the repository.
+//! * `http://` remotes are refused on purpose (cleartext); remote URL schemes are matched
+//!   case-sensitively in lower case. All reference clones (`alternates`) are refused.
+//! * `branch.<n>.remote = .` (written by `git branch --track` for a local upstream) is accepted;
+//!   fetching or pulling from it fails with "transport 'file' not allowed" because the local
+//!   transport is off (tested), so `git pull` from a local branch does not work through the
+//!   wrapper.
+//! * `core.sharedRepository` accepts only `false`/`umask`/`true`/`group` (and `0`/`1`), never
+//!   `all`/`world`/`everybody` or an octal mode; `lfs.<url>.access` only `basic`/`none`.
 //! * Known false refusal: a linked worktree of a submodule (its `core.worktree` points outside
 //!   the directory AgentDock was given) is refused.
 //! * A repo-level `include.path` is refused (not on the allowlist) and includes are not followed
@@ -156,6 +202,9 @@ pub fn safe_config(empty_hooks_dir: &Path) -> Vec<String> {
         // A local-path remote makes `push` / `fetch` run the *other* repository's hooks (git drops
         // the command-line config for the local transport). No local transport at all.
         "protocol.file.allow=never".to_string(),
+        // Second layer behind the explicit `GIT_DIR`: a bare-shaped directory is never taken for
+        // a repository by discovery (git 2.38+; older git ignores the unknown key).
+        "safe.bareRepository=explicit".to_string(),
         // No password dialog, no GCM prompt.
         "core.askPass=".to_string(),
         "credential.interactive=never".to_string(),
@@ -244,7 +293,7 @@ const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
 /// reviews of rounds 4 and 5 kept finding ways to make git start a program (`rvhelper::x` as a
 /// `branch.<n>.remote`) or to touch a network share (`\\host\share`). Keys whose value may be any
 /// path or command are therefore not on the list at all.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum V {
     /// `true`/`false`/`yes`/`no`/`on`/`off`/digits, or no value at all (= true).
     Bool,
@@ -418,12 +467,12 @@ const ALLOWED_REPO_KEYS: &[AllowedSection] = &[
             ("trustctime", BOOL),
             ("untrackedcache", V::Any(&[V::Bool, V::Enum(&["keep"])])),
             ("hidedotfiles", V::Any(&[V::Bool, V::Enum(&["dotgitonly"])])),
+            // Conservative values only: not `all`/`world`/`everybody`/`2` and no octal mode (which
+            // could give other users write access).
             (
                 "sharedrepository",
-                V::Any(&[
-                    V::Bool,
-                    V::Int,
-                    V::Enum(&["group", "all", "world", "everybody"]),
+                V::Enum(&[
+                    "false", "no", "off", "umask", "0", "true", "yes", "on", "1", "group",
                 ]),
             ),
             ("sparsecheckout", BOOL),
@@ -464,6 +513,7 @@ const ALLOWED_REPO_KEYS: &[AllowedSection] = &[
             ("tagopt", V::Enum(&["--tags", "--no-tags"])),
             ("prune", BOOL),
             ("prunetags", BOOL),
+            ("mirror", BOOL),
             ("promisor", BOOL),
             ("partialclonefilter", V::Ref),
             // Written by the GitHub CLI.
@@ -474,7 +524,9 @@ const ALLOWED_REPO_KEYS: &[AllowedSection] = &[
         "branch",
         Sub::Some,
         &[
-            ("remote", V::Any(&[V::Name, V::Url])),
+            // `.` (the current repository) is what `git branch --track` writes for a local
+            // upstream; with `protocol.file.allow=never` fetching from it fails (tested).
+            ("remote", V::Any(&[V::Name, V::Url, V::Enum(&["."])])),
             ("merge", V::Ref),
             ("rebase", BOOL_OR_REBASE),
             ("pushremote", V::Any(&[V::Name, V::Url])),
@@ -522,7 +574,7 @@ const ALLOWED_REPO_KEYS: &[AllowedSection] = &[
         ],
     ),
     ("lfs", Sub::None, &[("repositoryformatversion", V::Int)]),
-    ("lfs", Sub::Some, &[("access", V::Name)]),
+    ("lfs", Sub::Some, &[("access", V::Enum(&["basic", "none"]))]),
     (
         "gui",
         Sub::None,
@@ -768,7 +820,8 @@ fn authority_ok(auth: &str) -> bool {
 }
 
 /// A remote URL AgentDock lets through: `https://`, `ssh://`, `git://`, `git+ssh://`,
-/// `ssh+git://` or scp-style (`[user@]host:path`, `[::1]:path`). Local paths, `file://`,
+/// `ssh+git://` (lower case only, git compares schemes case-sensitively in places and a mixed-case
+/// scheme is never what a tool writes) or scp-style (`[user@]host:path`, `[::1]:path`). Local paths, `file://`,
 /// `<helper>::...`, UNC, Windows drive paths and `http://` are not accepted (a local remote would
 /// run the other repository's hooks on `push`; plain `http://` sends the content and any
 /// credentials in the clear and is almost always a misconfiguration worth a human look).
@@ -785,7 +838,7 @@ fn url_is_remote(url: &str) -> bool {
         let n = scheme.len() + 3;
         if url.len() > n
             && url.is_char_boundary(n)
-            && url[..n - 3].eq_ignore_ascii_case(scheme)
+            && &url[..n - 3] == scheme
             && &url[n - 3..n] == "://"
         {
             let authority = url[n..].split('/').next().unwrap_or("");
@@ -832,9 +885,23 @@ fn mask_userinfo(key: &str) -> String {
     key.to_string()
 }
 
-/// A key for messages: userinfo masked (any section), then P2-7 redaction.
+/// A key for messages: userinfo masked (any section); a subsection that contains `://` is
+/// replaced as a whole (`http.<masked>.extraheader`), and so is a remote name that is not a simple
+/// name; then P2-7 redaction.
 fn display_key(key: &str, redactor: &Redactor) -> String {
-    redactor.redact_text(&mask_userinfo(key)).value
+    let masked = mask_userinfo(key);
+    let shown = match masked
+        .split_once('.')
+        .and_then(|(section, rest)| rest.rsplit_once('.').map(|(sub, var)| (section, sub, var)))
+    {
+        Some((section, sub, var))
+            if sub.contains("://") || (section.eq_ignore_ascii_case("remote") && !is_name(sub)) =>
+        {
+            format!("{section}.<masked>.{var}")
+        }
+        _ => masked,
+    };
+    redactor.redact_text(&shown).value
 }
 
 /// `core.worktree` is fine only when it names the repository's own work tree: `value` (relative
@@ -888,9 +955,23 @@ fn snapshot_one(f: &Path) -> FileState {
     let meta = std::fs::metadata(f).ok();
     let len = meta.as_ref().map(|m| m.len());
     let modified = meta.as_ref().and_then(|m| m.modified().ok());
-    let content = match len {
-        Some(l) if l <= MAX_CONTENT => std::fs::read(f).ok(),
-        _ => None,
+    let content = if meta.as_ref().is_some_and(|m| m.is_dir()) {
+        // a directory (`remotes`, `branches`): its entry names
+        let mut names: Vec<String> = std::fs::read_dir(f)
+            .map(|rd| {
+                rd.flatten()
+                    .take(1024)
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        Some(names.join("\n").into_bytes())
+    } else {
+        match len {
+            Some(l) if l <= MAX_CONTENT => std::fs::read(f).ok(),
+            _ => None,
+        }
     };
     FileState {
         len,
@@ -929,17 +1010,8 @@ fn is_abs_str(s: &str) -> bool {
     t.starts_with('/') || t.as_bytes().get(1) == Some(&b':')
 }
 
-/// Components of `value`, resolved against `base` when it is relative.
-fn resolve_comps(base: &str, value: &str) -> Vec<String> {
-    if is_abs_str(value) {
-        comps(value)
-    } else {
-        comps(&format!("{base}/{value}"))
-    }
-}
-
-fn within(path: &[String], root: &[String]) -> bool {
-    path.len() >= root.len() && path[..root.len()] == *root
+fn same_path(a: &Path, b: &Path) -> bool {
+    comps(&a.to_string_lossy()) == comps(&b.to_string_lossy())
 }
 
 /// Reads at most 64 KiB of a small repository file; `None` when it does not exist.
@@ -951,105 +1023,225 @@ fn read_small(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// The layout files git reads **during repository discovery**, checked by Rust before any git
-/// process is started for `dir`: the `.git` gitfile (`gitdir:`), `<gitdir>/commondir` and
-/// `<common>/objects/info/alternates`. A value that is UNC-like, or an absolute path outside the
-/// work tree, its git dir and the work trees of enclosing repositories, is refused (a gitdir or
-/// commondir may also have the shape of a linked worktree / submodule layout, `.../.git/...`).
-/// Alternates are held to the strict rule: a reference clone that borrows objects from another
-/// directory is refused too. Returns the config files that exist or may appear for this
-/// repository (change detection); empty when `dir` is not inside a repository.
-fn precheck_layout(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
-    let Some(w) = own_worktree(dir) else {
-        return Ok(Vec::new());
-    };
-    let wstr = w.to_string_lossy().into_owned();
-    let mut roots: Vec<Vec<String>> = vec![comps(&wstr)];
-    for a in w.ancestors().skip(1) {
-        if a.join(".git").is_dir() {
-            roots.push(comps(&a.to_string_lossy()));
-        }
+fn first_line(path: &Path) -> Option<String> {
+    let text = read_small(path)?;
+    Some(text.lines().next().unwrap_or("").trim().to_string())
+}
+
+/// A canonical path in plain form: `\\?\C:\x` becomes `C:\x`; a network path (`\\?\UNC\...`,
+/// `\\host\share`, which a mapped drive or junction can resolve to) is `None`.
+fn plain_path(p: PathBuf) -> Option<PathBuf> {
+    let s = p.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        return if rest.as_bytes().get(1) == Some(&b':') {
+            Some(PathBuf::from(rest))
+        } else {
+            None
+        };
     }
-    let shape_ok = |c: &[String]| c.iter().any(|x| x == ".git");
-    let dot_git = w.join(".git");
-    let gitdir: PathBuf = if dot_git.is_dir() {
-        dot_git
+    if s.starts_with("\\\\") {
+        None
     } else {
-        let text = read_small(&dot_git).ok_or(GitError::UnsafeRepoLayout(".git file"))?;
+        Some(p)
+    }
+}
+
+/// `canonicalize` (junctions and symlinks resolved) without ever returning a network path.
+fn canon(p: &Path) -> Option<PathBuf> {
+    plain_path(std::fs::canonicalize(p).ok()?)
+}
+
+fn exists_at_all(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok()
+}
+
+/// The repository AgentDock resolved **itself**, without git's discovery: every git it starts is
+/// told `GIT_DIR`, `GIT_COMMON_DIR` and `GIT_WORK_TREE` explicitly (plus a ceiling and
+/// `safe.bareRepository=explicit`), so git never walks up from the cwd and never reads a
+/// `commondir`, `alternates` or legacy remote file from a place the agent made up.
+#[derive(Debug, Clone)]
+struct Layout {
+    worktree: PathBuf,
+    gitdir: PathBuf,
+    common: PathBuf,
+}
+
+/// Resolves and validates the layout of the repository `dir` belongs to, **before any git
+/// process is started for it**. Accepted shapes (positive list), compared after `canonicalize`:
+/// * a regular repository: `<wt>/.git` is a real directory (not a link) without `commondir`;
+/// * a linked worktree: `<wt>/.git` is a gitfile naming `<common>/worktrees/<id>`, whose
+///   `commondir` names `<common>` and whose `gitdir` file points back at this `<wt>/.git`;
+/// * a submodule: a gitfile naming `<enclosing gitdir>/modules/<path>` (no `commondir`), where the
+///   enclosing gitdir belongs to the nearest enclosing repository that itself resolves.
+///
+/// Everything else is refused, including `--separate-git-dir` repositories (no back check is
+/// possible without trusting the config) and a gitdir "somewhere that has a `.git` in its path".
+/// Repo-level refusals: any `objects/info/alternates` or `http-alternates`, any file in
+/// `<common>/remotes` or `<common>/branches` (legacy remote definitions git still reads), a UNC
+/// value anywhere, and a `.lfsconfig` that names a network or non-remote location.
+fn resolve_layout(dir: &Path, depth: usize) -> Result<Option<Layout>, GitError> {
+    let Some(w0) = own_worktree(dir) else {
+        return Ok(None);
+    };
+    let bad = GitError::UnsafeRepoLayout;
+    let w = canon(&w0).ok_or(bad(".git"))?;
+    let dot_git = w.join(".git");
+    let (gitdir, common) = if dot_git.is_dir() {
+        let g = canon(&dot_git).ok_or(bad(".git"))?;
+        if !same_path(&g, &dot_git) {
+            return Err(bad(".git"));
+        }
+        if exists_at_all(&g.join("commondir")) {
+            return Err(bad("commondir"));
+        }
+        (g.clone(), g)
+    } else {
+        let text = read_small(&dot_git).ok_or(bad(".git file"))?;
         let value = text
             .lines()
             .next()
             .and_then(|l| l.strip_prefix("gitdir:"))
             .map(str::trim)
             .filter(|v| !v.is_empty())
-            .ok_or(GitError::UnsafeRepoLayout(".git file"))?;
+            .ok_or(bad(".git file"))?;
         if is_unc_like(value) {
-            return Err(GitError::UnsafeRepoLayout(".git file"));
+            return Err(bad(".git file"));
         }
-        let rc = resolve_comps(&wstr, value);
-        if !(roots.iter().any(|r| within(&rc, r)) || shape_ok(&rc)) {
-            return Err(GitError::UnsafeRepoLayout(".git file"));
-        }
-        if is_abs_str(value) {
+        let target = if is_abs_str(value) {
             PathBuf::from(value)
         } else {
             w.join(value)
+        };
+        let g = canon(&target).ok_or(bad(".git file"))?;
+        if !g.is_dir() {
+            return Err(bad(".git file"));
+        }
+        if let Some(cd) = first_line(&g.join("commondir")) {
+            // linked worktree
+            if cd.is_empty() || is_unc_like(&cd) {
+                return Err(bad("commondir"));
+            }
+            let c = canon(&g.join(&cd)).ok_or(bad("commondir"))?;
+            let parent = g.parent().ok_or(bad("commondir"))?;
+            let shape = parent.file_name().is_some_and(|n| n == "worktrees")
+                && parent.parent().is_some_and(|p| same_path(p, &c));
+            if !shape {
+                return Err(bad("commondir"));
+            }
+            let back = first_line(&g.join("gitdir")).ok_or(bad("gitdir link"))?;
+            if back.is_empty() || is_unc_like(&back) {
+                return Err(bad("gitdir link"));
+            }
+            let b = canon(&g.join(&back)).ok_or(bad("gitdir link"))?;
+            if !same_path(&b, &dot_git) {
+                return Err(bad("gitdir link"));
+            }
+            (g, c)
+        } else {
+            // submodule: nearest `modules` ancestor of the gitdir must sit in the gitdir (or
+            // common dir) of the nearest enclosing repository.
+            let modules = g
+                .ancestors()
+                .skip(1)
+                .find(|a| a.file_name().is_some_and(|n| n == "modules"));
+            let owner = modules.and_then(Path::parent);
+            let mut accepted = false;
+            if let (Some(owner), true) = (owner, depth < 6) {
+                if let Some(enc) = w
+                    .ancestors()
+                    .skip(1)
+                    .find(|a| exists_at_all(&a.join(".git")))
+                {
+                    if let Some(l) = resolve_layout(enc, depth + 1)? {
+                        accepted = same_path(&l.gitdir, owner) || same_path(&l.common, owner);
+                    }
+                }
+            }
+            if !accepted {
+                return Err(bad(".git file"));
+            }
+            (g.clone(), g)
         }
     };
-    let gstr = gitdir.to_string_lossy().into_owned();
-    roots.push(comps(&gstr));
-    let mut common = gitdir.clone();
-    if let Some(text) = read_small(&gitdir.join("commondir")) {
-        let value = text.lines().next().map(str::trim).unwrap_or("");
-        if value.is_empty() || is_unc_like(value) {
-            return Err(GitError::UnsafeRepoLayout("commondir"));
+    for name in ["alternates", "http-alternates"] {
+        if exists_at_all(&common.join("objects").join("info").join(name)) {
+            return Err(bad("objects/info/alternates"));
         }
-        let rc = resolve_comps(&gstr, value);
-        if !(roots.iter().any(|r| within(&rc, r)) || shape_ok(&rc)) {
-            return Err(GitError::UnsafeRepoLayout("commondir"));
-        }
-        common = if is_abs_str(value) {
-            PathBuf::from(value)
-        } else {
-            gitdir.join(value)
+    }
+    for (name, what) in [("remotes", "remotes"), ("branches", "branches")] {
+        let p = common.join(name);
+        let used = match std::fs::symlink_metadata(&p) {
+            Err(_) => false,
+            Ok(m) if m.is_dir() => std::fs::read_dir(&p).map_or(true, |mut r| r.next().is_some()),
+            Ok(_) => true,
         };
-    }
-    let cstr = common.to_string_lossy().into_owned();
-    roots.push(comps(&cstr));
-    let objects = common.join("objects");
-    if let Some(text) = read_small(&objects.join("info").join("alternates")) {
-        let ostr = objects.to_string_lossy().into_owned();
-        for line in text.lines() {
-            let v = line.trim();
-            if v.is_empty() || v.starts_with('#') {
-                continue;
-            }
-            let v = v.trim_matches('"');
-            if is_unc_like(v) {
-                return Err(GitError::UnsafeRepoLayout("objects/info/alternates"));
-            }
-            let rc = resolve_comps(&ostr, v);
-            if !roots.iter().any(|r| within(&rc, r)) {
-                return Err(GitError::UnsafeRepoLayout("objects/info/alternates"));
-            }
+        if used {
+            return Err(bad(what));
         }
     }
-    // Config files that exist, or that git would read if they appeared.
+    check_lfsconfig(&w)?;
+    Ok(Some(Layout {
+        worktree: w,
+        gitdir,
+        common,
+    }))
+}
+
+/// git-lfs reads `<work tree>/.lfsconfig` itself (the preflight cannot see it). A UNC value, or a
+/// `url` / `pushurl` that is not a remote URL, is refused; other keys are left alone (documented
+/// residual risk: git-lfs applies its own whitelist of keys to that file).
+fn check_lfsconfig(w: &Path) -> Result<(), GitError> {
+    let Some(text) = read_small(&w.join(".lfsconfig")) else {
+        return Ok(());
+    };
+    for line in text.lines() {
+        let l = line.trim();
+        if l.starts_with(['#', ';', '[']) {
+            continue;
+        }
+        let Some((k, v)) = l.split_once('=') else {
+            continue;
+        };
+        let v = v.trim().trim_matches('"');
+        let is_url_key = k.trim().to_ascii_lowercase().ends_with("url");
+        if is_unc_like(v) || (is_url_key && !url_is_remote(v)) {
+            return Err(GitError::UnsafeRepoLayout(".lfsconfig"));
+        }
+    }
+    Ok(())
+}
+
+/// Files to watch for the change detection: configs that exist or may appear, plus the layout
+/// files (gitfile, commondir, alternates, remotes, branches, `.lfsconfig`).
+fn layout_watch(l: &Layout) -> Vec<PathBuf> {
     let mut watch: Vec<PathBuf> = Vec::new();
-    for base in [&gitdir, &common] {
+    let mut add = |p: PathBuf| {
+        if !watch.contains(&p) {
+            watch.push(p);
+        }
+    };
+    for base in [&l.gitdir, &l.common] {
         for name in ["config", "config.worktree"] {
-            let f = base.join(name);
-            if !watch.contains(&f) {
-                watch.push(f);
-            }
+            add(base.join(name));
         }
     }
-    if let Ok(rd) = std::fs::read_dir(common.join("worktrees")) {
+    add(l.gitdir.join("commondir"));
+    for name in ["alternates", "http-alternates"] {
+        add(l.common.join("objects").join("info").join(name));
+    }
+    add(l.common.join("remotes"));
+    add(l.common.join("branches"));
+    add(l.worktree.join(".lfsconfig"));
+    let dot_git = l.worktree.join(".git");
+    if dot_git.is_file() {
+        add(dot_git);
+    }
+    if let Ok(rd) = std::fs::read_dir(l.common.join("worktrees")) {
         for e in rd.flatten().take(256) {
-            watch.push(e.path().join("config.worktree"));
+            add(e.path().join("config.worktree"));
         }
     }
-    let mut pending = vec![(common.join("modules"), 0usize)];
+    let mut pending = vec![(l.common.join("modules"), 0usize)];
     while let Some((d, depth)) = pending.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
@@ -1058,7 +1250,10 @@ fn precheck_layout(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
             let p = e.path();
             if p.is_dir() {
                 for name in ["config", "config.worktree"] {
-                    watch.push(p.join(name));
+                    add(p.join(name));
+                }
+                for name in ["alternates", "http-alternates"] {
+                    add(p.join("objects").join("info").join(name));
                 }
                 if depth < 4 {
                     pending.push((p.join("modules"), depth + 1));
@@ -1066,7 +1261,14 @@ fn precheck_layout(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
             }
         }
     }
-    Ok(watch)
+    watch
+}
+
+/// What the preflight hands to the command: the state of the watched files from before the git
+/// process of their directory started, and the resolved layout of the repository itself.
+struct Prepared {
+    watch: Vec<(PathBuf, FileState)>,
+    layout: Option<Layout>,
 }
 
 /// The directory of the repository's own work tree for a directory AgentDock is about to use:
@@ -1186,8 +1388,8 @@ pub enum GitError {
     /// network (UNC) path or an absolute path outside the repository. Refused by Rust before any
     /// git process was started for that directory; the path is not printed.
     #[error(
-        "repository file `{0}` points at a network path or outside the repository; refused \
-         without running git"
+        "repository `{0}` has a shape AgentDock does not accept (network path, unexpected \
+         location, alternates, legacy remotes/branches); refused without running git"
     )]
     UnsafeRepoLayout(&'static str),
     /// More submodules, deeper nesting or an unusual path than the preflight can check; refused
@@ -1314,17 +1516,25 @@ impl Git {
     ) -> Result<GitOutput, GitError> {
         validate_args(args)?;
         let budget = timeout.min(TIMEOUT_DEFAULT);
-        let before = self.preflight(cwd.as_path(), budget).await?;
+        let prepared = self.preflight(cwd.as_path(), budget).await?;
         after_preflight();
         let captured = self
-            .exec(cwd.as_path(), args, timeout, max_stdout, max_stderr)
+            .exec(
+                cwd.as_path(),
+                args,
+                timeout,
+                max_stdout,
+                max_stderr,
+                prepared.layout.as_ref(),
+            )
             .await?;
         // Detection only (a pre-check cannot be made atomic with the command): if a repository
-        // config file changed (or appeared) while git ran, check the new content against the
-        // allowlist again. Benign changes (git itself writing `branch.<n>.*`) pass. A program
-        // that ran in the window can restore the file afterwards, so this proves nothing when it
-        // stays silent (documented residual risk, signed off by the owner).
-        let changed = before
+        // config or layout file changed (or appeared) while git ran, check the new content again.
+        // Benign changes (git itself writing `branch.<n>.*`) pass. A program that ran in the
+        // window can restore the file afterwards, so silence proves nothing (documented residual
+        // risk, signed off by the owner).
+        let changed = prepared
+            .watch
             .iter()
             .any(|(path, state)| snapshot_one(path) != *state);
         if changed {
@@ -1344,41 +1554,60 @@ impl Git {
         })
     }
 
-    /// Lists the repository-level config of the repository and of every populated submodule /
-    /// nested repository (index entries of mode 160000, recursively) and refuses when one names
-    /// a program to run. `budget` is the time for the whole preflight.
-    /// Returns the repository config files to watch with their state **from before the git
-    /// process for that directory was started** (existing ones and ones that may appear).
-    async fn preflight(
-        &self,
-        cwd: &Path,
-        budget: Duration,
-    ) -> Result<Vec<(PathBuf, FileState)>, GitError> {
+    /// Resolves the repository layout in Rust (no git), lists the repository-level config of the
+    /// repository and of every populated submodule / nested repository (index entries of mode
+    /// 160000, recursively) and refuses when one holds a key that is not allowed. Every git run
+    /// here gets the explicit `GIT_DIR` / `GIT_WORK_TREE` of the directory it is about. `budget`
+    /// is the time for the whole preflight.
+    async fn preflight(&self, cwd: &Path, budget: Duration) -> Result<Prepared, GitError> {
         let deadline = Instant::now() + budget;
-        let mut snaps: Vec<(PathBuf, FileState)> = Vec::new();
+        let mut watch: Vec<(PathBuf, FileState)> = Vec::new();
+        let mut top: Option<Layout> = None;
         let mut checked = 0usize;
         // (directory, label for messages, depth)
         let mut stack: Vec<(PathBuf, Option<String>, usize)> = vec![(cwd.to_path_buf(), None, 0)];
         while let Some((dir, label, depth)) = stack.pop() {
-            // Rust reads the layout files first: no git process for this directory before that.
-            for f in precheck_layout(&dir)? {
-                if !snaps.iter().any(|(p, _)| *p == f) {
-                    let state = snapshot_one(&f);
-                    snaps.push((f, state));
+            // Rust decides which repository this is, and refuses odd layouts, before any git
+            // process is started for the directory.
+            let layout = resolve_layout(&dir, 0)?;
+            if let Some(l) = &layout {
+                for f in layout_watch(l) {
+                    if !watch.iter().any(|(p, _)| *p == f) {
+                        let state = snapshot_one(&f);
+                        watch.push((f, state));
+                    }
                 }
             }
+            if depth == 0 {
+                top = layout.clone();
+            }
             let mut hits: Vec<UntrustedConfig> = Vec::new();
-            self.check_config(&dir, label.as_deref(), deadline, budget, &mut hits)
-                .await?;
+            self.check_config(
+                &dir,
+                label.as_deref(),
+                deadline,
+                budget,
+                &mut hits,
+                layout.as_ref(),
+            )
+            .await?;
             if !hits.is_empty() {
                 // A hit ends the preflight: no further git (`ls-files`, submodule walk) runs in a
                 // repository whose config is already refused.
                 return Err(GitError::UntrustedRepoConfig(hits));
             }
-            for rel in self
-                .populated_gitlinks(&dir, deadline, budget, depth)
-                .await?
-            {
+            let (populated, unpopulated) = self
+                .populated_gitlinks(&dir, layout.as_ref(), deadline, budget, depth)
+                .await?;
+            // A gitlink directory that is empty now may get a repository while git runs.
+            for rel in unpopulated {
+                let f = dir.join(rel).join(".git");
+                if !watch.iter().any(|(p, _)| *p == f) {
+                    let state = snapshot_one(&f);
+                    watch.push((f, state));
+                }
+            }
+            for rel in populated {
                 if depth + 1 > MAX_SUBMODULE_DEPTH || checked >= MAX_SUBMODULES {
                     return Err(GitError::SubmoduleLimit);
                 }
@@ -1390,7 +1619,7 @@ impl Git {
                 stack.push((dir.join(&rel), Some(shown), depth + 1));
             }
         }
-        Ok(snaps)
+        Ok(Prepared { watch, layout: top })
     }
 
     async fn check_config(
@@ -1400,6 +1629,7 @@ impl Git {
         deadline: Instant,
         budget: Duration,
         hits: &mut Vec<UntrustedConfig>,
+        layout: Option<&Layout>,
     ) -> Result<(), GitError> {
         let captured = self
             .exec_until(
@@ -1407,11 +1637,7 @@ impl Git {
                 &[
                     "config",
                     "--list",
-                    // Includes are not followed. Honest limit: git itself, while it discovers the
-                    // repository for this very command, may still read an include or a
-                    // `core.worktree` that names a UNC path; no git CLI switch prevents that.
-                    // The layout files are checked by Rust before (`precheck_layout`), the
-                    // values after (`UncPath`); this window is the owner-signed residual risk.
+                    // Includes are not followed (a repo-level `include.path` is refused anyway).
                     "--no-includes",
                     "--show-origin",
                     "--show-scope",
@@ -1420,6 +1646,7 @@ impl Git {
                 deadline,
                 budget,
                 StdoutMode::Keep,
+                layout,
             )
             .await?;
         if captured.status != 0 {
@@ -1428,7 +1655,7 @@ impl Git {
                 stderr: sanitize_stderr(&self.redactor, &captured.stderr),
             });
         }
-        let expected = own_worktree(dir);
+        let expected = layout.map(|l| l.worktree.clone());
         for entry in untrusted_entries(
             &captured.stdout,
             &self.redactor,
@@ -1443,15 +1670,17 @@ impl Git {
         Ok(())
     }
 
-    /// Paths (relative to `dir`) of the gitlinks in the index whose directory holds a repository.
-    /// Outside a repository (`depth == 0`, `ls-files` fails) there are none.
+    /// Paths (relative to `dir`) of the gitlinks in the index: those whose directory holds a
+    /// repository, and those that are still empty. Outside a repository (`depth == 0`,
+    /// `ls-files` fails) there are none.
     async fn populated_gitlinks(
         &self,
         dir: &Path,
+        layout: Option<&Layout>,
         deadline: Instant,
         budget: Duration,
         depth: usize,
-    ) -> Result<Vec<String>, GitError> {
+    ) -> Result<(Vec<String>, Vec<String>), GitError> {
         // `:/` = the whole repository; paths are printed relative to `dir`.
         let captured = self
             .exec_until(
@@ -1460,18 +1689,20 @@ impl Git {
                 deadline,
                 budget,
                 StdoutMode::Gitlinks,
+                layout,
             )
             .await?;
         if captured.status != 0 {
             if depth == 0 {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
             return Err(GitError::Failed {
                 status: captured.status,
                 stderr: sanitize_stderr(&self.redactor, &captured.stderr),
             });
         }
-        let mut out = Vec::new();
+        let mut populated = Vec::new();
+        let mut unpopulated = Vec::new();
         for entry in captured.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
             // `160000 <sha> <stage>\t<path>`
             let Some(tab) = entry.iter().position(|b| *b == b'\t') else {
@@ -1479,12 +1710,13 @@ impl Git {
             };
             let path = std::str::from_utf8(entry.get(tab + 1..).unwrap_or_default())
                 .map_err(|_| GitError::SubmoduleLimit)?;
-            // Only populated ones: an empty directory has no config of its own.
-            if dir.join(path).join(".git").exists() {
-                out.push(path.to_string());
+            if exists_at_all(&dir.join(path).join(".git")) {
+                populated.push(path.to_string());
+            } else {
+                unpopulated.push(path.to_string());
             }
         }
-        Ok(out)
+        Ok((populated, unpopulated))
     }
 
     /// [`Git::exec`] with a shared deadline.
@@ -1495,12 +1727,13 @@ impl Git {
         deadline: Instant,
         budget: Duration,
         mode: StdoutMode,
+        layout: Option<&Layout>,
     ) -> Result<Captured, GitError> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(GitError::Timeout(budget));
         }
-        self.exec_mode(cwd, args, remaining, MAX_STDOUT, MAX_STDERR, mode)
+        self.exec_mode(cwd, args, remaining, MAX_STDOUT, MAX_STDERR, mode, layout)
             .await
             .map_err(|e| match e {
                 GitError::Timeout(_) => GitError::Timeout(budget),
@@ -1515,12 +1748,27 @@ impl Git {
         timeout: Duration,
         max_stdout: usize,
         max_stderr: usize,
+        layout: Option<&Layout>,
     ) -> Result<Captured, GitError> {
-        self.exec_mode(cwd, args, timeout, max_stdout, max_stderr, StdoutMode::Keep)
-            .await
+        self.exec_mode(
+            cwd,
+            args,
+            timeout,
+            max_stdout,
+            max_stderr,
+            StdoutMode::Keep,
+            layout,
+        )
+        .await
     }
 
-    /// The only place that starts a git command: safe config, `--no-pager`, `-C`, the arguments.
+    /// The only place that starts a git command: safe config, `--no-pager`, `-C`, the arguments,
+    /// and the repository chosen by Rust: `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE` and
+    /// `GIT_CEILING_DIRECTORIES` (the work tree's parent) when a layout was resolved; without a
+    /// repository (`git init`) the ceiling is the cwd's parent, so only the cwd itself is looked
+    /// at. The process cwd stays the caller's directory, so git computes the same prefix for
+    /// relative pathspecs as with discovery.
+    #[allow(clippy::too_many_arguments)]
     async fn exec_mode(
         &self,
         cwd: &Path,
@@ -1529,8 +1777,24 @@ impl Git {
         max_stdout: usize,
         max_stderr: usize,
         mode: StdoutMode,
+        layout: Option<&Layout>,
     ) -> Result<Captured, GitError> {
         let mut cmd = base_command(&self.exe);
+        match layout {
+            Some(l) => {
+                cmd.env("GIT_DIR", &l.gitdir);
+                cmd.env("GIT_COMMON_DIR", &l.common);
+                cmd.env("GIT_WORK_TREE", &l.worktree);
+                if let Some(parent) = l.worktree.parent() {
+                    cmd.env("GIT_CEILING_DIRECTORIES", parent);
+                }
+            }
+            None => {
+                if let Some(parent) = cwd.parent() {
+                    cmd.env("GIT_CEILING_DIRECTORIES", parent);
+                }
+            }
+        }
         cmd.args(safe_config(&self.hooks_dir));
         cmd.arg("--no-pager");
         cmd.arg("-C").arg(cwd);
@@ -2232,7 +2496,6 @@ mod tests {
     fn remote_urls_are_limited_to_network_forms() {
         for ok in [
             "https://github.com/a/b.git",
-            "HTTPS://example.com/x",
             "ssh://git@host/x",
             "git://host/x",
             "git@github.com:a/b.git",
@@ -2404,6 +2667,12 @@ mod tests {
         // accepted
         for ok in [
             "branch.main.remote\norigin",
+            "branch.main.remote\n.",
+            "remote.origin.mirror\nfalse",
+            "core.sharedRepository\ngroup",
+            "core.sharedRepository\numask",
+            "core.sharedRepository\nfalse",
+            "lfs.https://example.com/a.git/info/lfs.access\nbasic",
             "branch.main.remote\nmy-fork.2",
             "branch.main.remote\nhttps://example.com/x.git",
             "branch.main.pushremote\ngit@github.com:a/b.git",
@@ -2451,7 +2720,19 @@ mod tests {
                 UntrustedReason::UnsafeUrl,
             ),
             ("branch.main.remote\n../bare", UntrustedReason::UnsafeUrl),
-            ("branch.main.remote\n.", UntrustedReason::UnsafeUrl),
+            ("branch.main.remote\n..", UntrustedReason::UnsafeUrl),
+            ("core.sharedRepository\nworld", UntrustedReason::UnsafeValue),
+            ("core.sharedRepository\nall", UntrustedReason::UnsafeValue),
+            (
+                "core.sharedRepository\neverybody",
+                UntrustedReason::UnsafeValue,
+            ),
+            ("core.sharedRepository\n0666", UntrustedReason::UnsafeValue),
+            ("core.sharedRepository\n2", UntrustedReason::UnsafeValue),
+            (
+                "lfs.https://example.com/a.git/info/lfs.access\nnegotiate",
+                UntrustedReason::UnsafeValue,
+            ),
             (
                 "branch.main.remote\nfile:///tmp/x",
                 UntrustedReason::UnsafeUrl,
@@ -2550,14 +2831,23 @@ mod tests {
             ] {
                 assert!(!shown.contains(secret), "{secret} in {shown} (from {key})");
             }
-            assert!(shown.contains("***"), "{shown}");
+            assert!(
+                shown.contains("***") || shown.contains("<masked>"),
+                "{shown}"
+            );
         }
         // without userinfo nothing changes
         assert_eq!(display_key("remote.origin.url", &r), "remote.origin.url");
+        // a URL subsection is masked as a whole, and so is an odd remote name
         assert_eq!(
-            display_key("http.https://host/.extraheader", &r),
-            "http.https://host/.extraheader"
+            display_key("http.https://host/.extraHeader", &r),
+            "http.<masked>.extraHeader"
         );
+        assert_eq!(
+            display_key("remote.we ird$name.url", &r),
+            "remote.<masked>.url"
+        );
+        assert_eq!(display_key("remote.origin.url", &r), "remote.origin.url");
     }
 
     #[test]
@@ -2575,6 +2865,9 @@ mod tests {
         }
         for bad in [
             "http://host/x",
+            "HTTPS://example.com/x",
+            "SSH://host/x",
+            "Git://host/x",
             "ssh://host:abc/x",
             "ssh://host:/x",
             "ssh://-oProxyCommand=x@host/x",
@@ -2590,108 +2883,226 @@ mod tests {
         }
     }
 
-    fn tmp_repo() -> (tempfile::TempDir, PathBuf) {
-        let t = tempfile::Builder::new().prefix("pc").tempdir().unwrap();
-        let w = t.path().join("w");
-        std::fs::create_dir_all(w.join(".git").join("objects").join("info")).unwrap();
-        (t, w)
-    }
-
-    fn layout_err(r: Result<Vec<PathBuf>, GitError>) -> &'static str {
+    fn layout_err<T: std::fmt::Debug>(r: Result<T, GitError>) -> &'static str {
         match r {
             Err(GitError::UnsafeRepoLayout(what)) => what,
             other => panic!("expected UnsafeRepoLayout, got {other:?}"),
         }
     }
 
-    #[test]
-    fn layout_files_with_unc_or_foreign_paths_are_refused_before_git() {
-        // plain repository: fine, and the watch list covers files that do not exist yet
-        let (_t, w) = tmp_repo();
-        let watch = precheck_layout(&w).unwrap();
-        assert!(
-            watch.contains(&w.join(".git").join("config.worktree")),
-            "{watch:?}"
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    /// `<t>/main` (regular repo) with a linked worktree `<t>/wt` and a submodule `<t>/main/sub`.
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let t = tempfile::Builder::new().prefix("lay").tempdir().unwrap();
+        let main = t.path().join("main");
+        let wt = t.path().join("wt");
+        let sub = main.join("sub");
+        let common = main.join(".git");
+        std::fs::create_dir_all(common.join("objects").join("info")).unwrap();
+        // linked worktree
+        let id = common.join("worktrees").join("wt1");
+        std::fs::create_dir_all(&id).unwrap();
+        write(&id.join("commondir"), "../..\n");
+        write(
+            &id.join("gitdir"),
+            &format!("{}\n", wt.join(".git").display()),
         );
-        assert!(!w.join(".git").join("config.worktree").exists());
-
-        let alt = w
-            .join(".git")
-            .join("objects")
-            .join("info")
-            .join("alternates");
-        for (value, ok) in [
-            ("\\\\host\\share\\objects", false),
-            ("//host/share/objects", false),
-            ("\\\\.\\pipe\\x\\objects", false),
-            ("/\\host/x", false),
-            ("/somewhere/else/objects", false),
-            ("C:\\somewhere\\else\\objects", false),
-            ("../../../other/objects", false),
-            ("../pack", true),
-        ] {
-            std::fs::write(&alt, format!("{value}\n")).unwrap();
-            let r = precheck_layout(&w);
-            if ok {
-                assert!(r.is_ok(), "{value}: {r:?}");
-            } else {
-                assert_eq!(layout_err(r), "objects/info/alternates", "{value}");
-            }
-        }
-        std::fs::remove_file(&alt).unwrap();
-
-        // commondir
-        let cd = w.join(".git").join("commondir");
-        for value in ["\\\\host\\share\\.git", "//host/share/.git", "/\\h/x"] {
-            std::fs::write(&cd, value).unwrap();
-            assert_eq!(layout_err(precheck_layout(&w)), "commondir", "{value}");
-        }
-        std::fs::write(&cd, "/plain/elsewhere").unwrap();
-        assert_eq!(layout_err(precheck_layout(&w)), "commondir");
-        std::fs::write(&cd, ".").unwrap();
-        assert!(precheck_layout(&w).is_ok());
+        write(&wt.join(".git"), &format!("gitdir: {}\n", id.display()));
+        // submodule
+        let mods = common.join("modules").join("sub");
+        std::fs::create_dir_all(&mods).unwrap();
+        write(&sub.join(".git"), "gitdir: ../.git/modules/sub\n");
+        (t, main, wt, sub)
     }
 
     #[test]
-    fn gitfile_values_are_checked_with_both_separators_and_case() {
-        let t = tempfile::Builder::new().prefix("gf").tempdir().unwrap();
-        let w = t.path().join("w");
-        std::fs::create_dir_all(&w).unwrap();
-        let store = t.path().join("w").join("store");
-        std::fs::create_dir_all(&store).unwrap();
-        let gf = w.join(".git");
-        for bad in [
+    fn accepted_layouts_are_resolved_to_explicit_directories() {
+        let (_t, main, wt, sub) = fixture();
+        let l = resolve_layout(&main, 0).unwrap().unwrap();
+        assert!(same_path(&l.gitdir, &main.join(".git")) && same_path(&l.common, &l.gitdir));
+        assert!(same_path(&l.worktree, &main));
+        // a subdirectory resolves to the same repository
+        std::fs::create_dir_all(main.join("d").join("e")).unwrap();
+        let l2 = resolve_layout(&main.join("d").join("e"), 0)
+            .unwrap()
+            .unwrap();
+        assert!(same_path(&l2.worktree, &main));
+
+        let lw = resolve_layout(&wt, 0).unwrap().unwrap();
+        assert!(same_path(&lw.common, &main.join(".git")), "{lw:?}");
+        assert!(same_path(
+            &lw.gitdir,
+            &main.join(".git").join("worktrees").join("wt1")
+        ));
+        assert!(same_path(&lw.worktree, &wt));
+
+        let ls = resolve_layout(&sub, 0).unwrap().unwrap();
+        assert!(same_path(
+            &ls.gitdir,
+            &main.join(".git").join("modules").join("sub")
+        ));
+        assert!(same_path(&ls.worktree, &sub));
+
+        // no repository at all
+        let none = tempfile::Builder::new().prefix("none").tempdir().unwrap();
+        assert!(resolve_layout(none.path(), 0).unwrap().is_none());
+
+        if cfg!(windows) {
+            // the gitfile spelled in another case and with forward slashes
+            let id = main.join(".git").join("worktrees").join("wt1");
+            let spelled = id.to_string_lossy().to_uppercase().replace('\\', "/");
+            write(&wt.join(".git"), &format!("gitdir: {spelled}\n"));
+            assert!(resolve_layout(&wt, 0).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn other_gitfile_shapes_are_refused() {
+        let (t, main, wt, sub) = fixture();
+        let id = main.join(".git").join("worktrees").join("wt1");
+
+        // wrong back link
+        write(
+            &id.join("gitdir"),
+            &format!("{}\n", t.path().join("x").join(".git").display()),
+        );
+        assert_eq!(layout_err(resolve_layout(&wt, 0)), "gitdir link");
+        write(
+            &id.join("gitdir"),
+            &format!("{}\n", wt.join(".git").display()),
+        );
+        assert!(resolve_layout(&wt, 0).is_ok());
+        // commondir pointing elsewhere / UNC
+        write(&id.join("commondir"), "../../..\n");
+        assert_eq!(layout_err(resolve_layout(&wt, 0)), "commondir");
+        for unc in [
+            "\\\\host\\share\\.git",
+            "//host/share/.git",
+            "/\\h/x",
+            "\\/h/x",
+        ] {
+            write(&id.join("commondir"), unc);
+            assert_eq!(layout_err(resolve_layout(&wt, 0)), "commondir", "{unc}");
+        }
+        write(&id.join("commondir"), "../..\n");
+        for unc in [
             "\\\\host\\share\\x",
             "//host/share/x",
-            "/\\host/x",
+            "/\\h/x",
             "\\\\.\\pipe\\x",
-            "\\\\?\\UNC\\host\\share\\x",
-            "/definitely/not/here",
-            "../../outside",
         ] {
-            std::fs::write(&gf, format!("gitdir: {bad}\n")).unwrap();
-            assert_eq!(layout_err(precheck_layout(&w)), ".git file", "{bad}");
+            write(&id.join("gitdir"), unc);
+            assert_eq!(layout_err(resolve_layout(&wt, 0)), "gitdir link", "{unc}");
         }
-        std::fs::write(&gf, "no prefix\n").unwrap();
-        assert_eq!(layout_err(precheck_layout(&w)), ".git file");
-        // inside the work tree: relative, absolute, other separator, other case (Windows)
-        std::fs::write(&gf, "gitdir: store\n").unwrap();
-        assert!(precheck_layout(&w).is_ok());
-        let abs = store.to_string_lossy().into_owned();
-        std::fs::write(&gf, format!("gitdir: {abs}\n")).unwrap();
-        assert!(precheck_layout(&w).is_ok());
-        let flipped = abs.replace('\\', "/");
-        std::fs::write(&gf, format!("gitdir: {flipped}\n")).unwrap();
-        assert!(precheck_layout(&w).is_ok());
-        if cfg!(windows) {
-            std::fs::write(&gf, format!("gitdir: {}\n", abs.to_uppercase())).unwrap();
-            assert!(precheck_layout(&w).is_ok(), "case-insensitive on Windows");
+        write(
+            &id.join("gitdir"),
+            &format!("{}\n", wt.join(".git").display()),
+        );
+
+        // a gitdir anywhere else, even with `.git` in its path (round 6 accepted that), a
+        // `--separate-git-dir` style directory, UNC spellings, a missing prefix
+        let elsewhere = t.path().join("evil").join(".git").join("x");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let sep = t.path().join("separate");
+        std::fs::create_dir_all(&sep).unwrap();
+        let gf = wt.join(".git");
+        for value in [
+            elsewhere.display().to_string(),
+            sep.display().to_string(),
+            "/definitely/not/here".to_string(),
+            "\\\\host\\share\\x".to_string(),
+            "//host/share/x".to_string(),
+            "/\\host/x".to_string(),
+            "\\/host/x".to_string(),
+            "\\\\?\\UNC\\host\\share\\x".to_string(),
+            "\\\\.\\pipe\\x".to_string(),
+        ] {
+            write(&gf, &format!("gitdir: {value}\n"));
+            assert_eq!(layout_err(resolve_layout(&wt, 0)), ".git file", "{value}");
         }
-        // a linked-worktree / submodule shaped location elsewhere is fine
-        std::fs::write(&gf, "gitdir: /main/.git/worktrees/x\n").unwrap();
-        assert!(precheck_layout(&w).is_ok());
-        std::fs::write(&gf, "gitdir: ../.git/modules/sub\n").unwrap();
-        assert!(precheck_layout(&w).is_ok());
+        write(&gf, "no prefix\n");
+        assert_eq!(layout_err(resolve_layout(&wt, 0)), ".git file");
+
+        // a submodule gitfile that names a modules dir of no enclosing repository
+        let other = t
+            .path()
+            .join("other")
+            .join(".git")
+            .join("modules")
+            .join("x");
+        std::fs::create_dir_all(&other).unwrap();
+        write(&sub.join(".git"), &format!("gitdir: {}\n", other.display()));
+        assert_eq!(layout_err(resolve_layout(&sub, 0)), ".git file");
+    }
+
+    #[test]
+    fn repo_level_layout_refusals() {
+        let (_t, main, _wt, sub) = fixture();
+        let git = main.join(".git");
+        let info = git.join("objects").join("info");
+        // any alternates / http-alternates, also in a submodule, whatever they contain
+        for name in ["alternates", "http-alternates"] {
+            for content in ["../pack\n", "", "\\\\host\\share\\objects\n"] {
+                write(&info.join(name), content);
+                assert_eq!(
+                    layout_err(resolve_layout(&main, 0)),
+                    "objects/info/alternates",
+                    "{name}"
+                );
+                std::fs::remove_file(info.join(name)).unwrap();
+            }
+        }
+        let sub_info = git.join("modules").join("sub").join("objects").join("info");
+        write(&sub_info.join("alternates"), "/elsewhere\n");
+        assert_eq!(
+            layout_err(resolve_layout(&sub, 0)),
+            "objects/info/alternates"
+        );
+        std::fs::remove_file(sub_info.join("alternates")).unwrap();
+        assert!(resolve_layout(&sub, 0).is_ok());
+
+        // legacy remotes / branches: an empty directory is fine, any entry is not
+        std::fs::create_dir_all(git.join("remotes")).unwrap();
+        assert!(resolve_layout(&main, 0).is_ok());
+        write(&git.join("remotes").join("origin"), "URL: rvhelper::x\n");
+        assert_eq!(layout_err(resolve_layout(&main, 0)), "remotes");
+        std::fs::remove_file(git.join("remotes").join("origin")).unwrap();
+        write(&git.join("branches").join("b"), "rvhelper::x\n");
+        assert_eq!(layout_err(resolve_layout(&main, 0)), "branches");
+        std::fs::remove_file(git.join("branches").join("b")).unwrap();
+
+        // a regular repository has no commondir
+        write(&git.join("commondir"), ".\n");
+        assert_eq!(layout_err(resolve_layout(&main, 0)), "commondir");
+        std::fs::remove_file(git.join("commondir")).unwrap();
+        assert!(resolve_layout(&main, 0).is_ok());
+    }
+
+    #[test]
+    fn lfsconfig_with_network_or_local_locations_is_refused() {
+        let (_t, main, _wt, _sub) = fixture();
+        let f = main.join(".lfsconfig");
+        for ok in [
+            "[lfs]\n\turl = https://example.com/x.git/info/lfs\n",
+            "[lfs]\n\tfetchinclude = a,b\n",
+        ] {
+            write(&f, ok);
+            assert!(resolve_layout(&main, 0).is_ok(), "{ok}");
+        }
+        for bad in [
+            "[lfs]\n\turl = \\\\host\\share\\x\n",
+            "[lfs]\n\turl = //host/x\n",
+            "[lfs]\n\turl = /tmp/local\n",
+            "[lfs]\n\tpushurl = file:///tmp/x\n",
+            "[lfs]\n\tfetchinclude = \\\\host\\x\n",
+        ] {
+            write(&f, bad);
+            assert_eq!(layout_err(resolve_layout(&main, 0)), ".lfsconfig", "{bad}");
+        }
     }
 
     #[test]
@@ -2700,5 +3111,50 @@ mod tests {
         assert_eq!(comps("//?/C:/x/y"), comps("C:\\x\\y"));
         assert_eq!(comps("./a//b/"), vec!["a".to_string(), "b".to_string()]);
         assert!(is_abs_str("C:\\x") && is_abs_str("/x") && !is_abs_str("x/y"));
+    }
+
+    /// Every variable the code allows, as `key: type` (subsection written `<n>`).
+    fn allowed_lines() -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (section, sub, vars) in ALLOWED_REPO_KEYS {
+            for (var, ty) in *vars {
+                let key = match sub {
+                    Sub::None => format!("{section}.{var}"),
+                    Sub::Some => format!("{section}.<n>.{var}"),
+                    Sub::Any => format!("{section}.[<n>.]{var}"),
+                };
+                out.push((key, format!("{ty:?}")));
+            }
+        }
+        out
+    }
+
+    /// Prints the list for section 4 of the task document:
+    /// `cargo test -p agentdock-integrations --lib print_allowed_keys -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn print_allowed_keys_for_the_task_doc() {
+        for (key, ty) in allowed_lines() {
+            println!("ALLOWED {key} {ty}");
+        }
+    }
+
+    #[test]
+    fn the_task_doc_lists_every_allowed_variable() {
+        let doc = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("..")
+                .join("docs")
+                .join("tasks")
+                .join("P5-1-git-cli-wrapper.md"),
+        )
+        .unwrap();
+        for (key, _) in allowed_lines() {
+            assert!(
+                doc.contains(&format!("`{key}`")),
+                "{key} is missing from the task doc"
+            );
+        }
     }
 }
