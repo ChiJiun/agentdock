@@ -134,6 +134,29 @@ mod classify_hostile {
     }
 
     #[test]
+    fn round3_constructs_stay_fast() {
+        // Character gate, option lists (long-option prefix matching), PowerShell parameters.
+        assert_fast(&[
+            "\r\n".repeat(8_000),
+            "a\r".repeat(8_000),
+            "\u{a0}".repeat(5_000),
+            format!("echo '{}'", "\u{6e2c}".repeat(5_000)),
+            format!("git log {}", "--n ".repeat(4_000)),
+            format!("git log {}", "--no-a ".repeat(2_000)),
+            format!("git push {}", "-o x ".repeat(3_000)),
+            format!("gh pr list {}", "--label x ".repeat(1_500)),
+            format!("find . {}", "-name x ".repeat(2_000)),
+            format!("Remove-Item {}", "-Re ".repeat(4_000)),
+            format!(
+                "powershell -Command \"Remove-Item {}\"",
+                "-Fo ".repeat(3_000)
+            ),
+            format!("powershell -Command \"{}\"", "& x;".repeat(3_000)),
+            format!("cmd /c \"{}\"", "a=,;".repeat(3_000)),
+        ]);
+    }
+
+    #[test]
     fn wrappers_before_a_force_push_are_all_stripped() {
         let cmd = "sudo ".repeat(3_000) + "git push -f";
         let assigned = "A=1 ".repeat(3_000) + "git push -f";

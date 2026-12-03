@@ -24,6 +24,20 @@
 //!   over [`MAX_INPUT_BYTES`], deeper nesting, unknown options of a wrapper or shell, a command
 //!   that reads commands from standard input) is [`PolicyClass::Unclassified`], which only a user
 //!   may approve. Nothing here ever turns a failure into `read_only` (APR-2, APR-7).
+//! * Only a fully recognized command gets a low class (round 3). Before tokenizing, control
+//!   characters, lone carriage returns, mixed line endings and non-ASCII outside quotes are
+//!   `unclassified`; so is syntax a dialect does not model (PowerShell here-strings, a quote
+//!   followed by more text, `&` / `.` before anything but a plain command, provider drives such
+//!   as `alias:`; POSIX `read`, `printf -v`, `declare -n`, descriptor paths or standard input
+//!   as a script). git, gh, rm / rmdir / del / rd / `Remove-Item`, cp / mv / copy / move /
+//!   `Copy-Item` / `Move-Item`, sed and find are checked against positive option lists: an
+//!   option outside the list, an ambiguous abbreviation or an argument form not understood is
+//!   `unclassified`. Unlisted wrappers that run another command (`gsudo`, `strace`,
+//!   `parallel`, `fd -x`, ...) are `unclassified`.
+//! * `del` on a directory and `Remove-Item` on a non-empty directory are destructive; that
+//!   needs the file system, so [`classify_command`] makes them `unclassified` and
+//!   [`classify_permission`] checks the target (a target that cannot be resolved is
+//!   `unclassified`).
 //! * The parser is one linear pass with an explicit state; no regex, no recursion on input
 //!   content (APR-3). Recursion happens only per unwrap level and is bounded by the depth limit.
 //!
@@ -38,9 +52,11 @@
 //!
 //! # Paths
 //!
-//! Path arguments of file commands, redirection targets, `cd` targets, `git -C`, `rawInput.cwd`,
-//! `rawInput.file_path` / `path` / `notebook_path` and every `locations[].path` are checked
-//! with [`WorkspaceScope::check`]. Relative paths
+//! Path arguments of file commands, redirection targets, `cd` targets, `git -C`, `rawInput.cwd`
+//! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
+//! `move_path`) of `rawInput.changes`, and every `locations[].path` are checked
+//! with [`WorkspaceScope::check`]. A malformed field is `unclassified`. On Windows the paths are
+//! the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
 //! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. A glob argument checks the directory
 //! before its first wildcard. Writes to protected configuration (`.git/config`,
@@ -208,6 +224,10 @@ pub(crate) struct Out {
     pub class: PolicyClass,
     pub reasons: Vec<String>,
     pub paths: Vec<(String, PathIntent)>,
+    /// Delete targets whose class depends on the file system: `(path, nonempty_only)`. A
+    /// directory (a non-empty one when `nonempty_only`) is `destructive_command`; a file adds
+    /// nothing; anything that cannot be determined is `unclassified`.
+    pub dir_checks: Vec<(String, bool)>,
 }
 
 impl Default for Out {
@@ -216,6 +236,7 @@ impl Default for Out {
             class: PolicyClass::ReadOnly,
             reasons: Vec::new(),
             paths: Vec::new(),
+            dir_checks: Vec::new(),
         }
     }
 }
@@ -247,6 +268,16 @@ impl Out {
 
     /// Records a path argument. Device names are skipped; a glob checks its directory; writes to
     /// protected configuration raise the class to at least `config_write`.
+    /// Records a delete target whose class depends on whether it is a directory.
+    pub(crate) fn dir_check(&mut self, ctx: &Ctx, raw: &str, nonempty_only: bool) {
+        let raw = match ctx.aliases.iter().find(|(posix, _)| posix == raw) {
+            Some((_, literal)) if ctx.platform == Platform::Windows => literal.as_str(),
+            _ => raw,
+        };
+        self.dir_checks
+            .push((join(ctx.prefix.as_deref(), raw), nonempty_only));
+    }
+
     pub(crate) fn path(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
         let alias = ctx
             .aliases
@@ -341,36 +372,32 @@ pub(crate) fn is_policy_file(path: &str) -> bool {
 }
 
 /// Classifies `text` in each of `dialects` and merges the results: the class is the maximum,
-/// reasons are combined, and paths come from the dialect native to this platform (PowerShell on
-/// Windows, POSIX elsewhere) when it produced any. Returns the class of `text`.
+/// reasons are combined, and paths and directory checks are the union of every dialect's
+/// (duplicates dropped). Returns the class of `text`.
 pub(crate) fn analyze_text(
     text: &str,
     ctx: &Ctx,
     dialects: &[Dialect],
     out: &mut Out,
 ) -> PolicyClass {
-    let mut results: Vec<(Dialect, Out)> = Vec::with_capacity(dialects.len());
+    let mut class = PolicyClass::ReadOnly;
+    let mut seen_paths = HashSet::new();
+    let mut seen_dirs = HashSet::new();
     for &dialect in dialects {
         let mut sub = Out::default();
         classify_text(text, ctx, dialect, &mut sub);
-        results.push((dialect, sub));
-    }
-    let preference: &[Dialect] = if ctx.platform == Platform::Windows {
-        &[Dialect::PowerShell, Dialect::Cmd, Dialect::Posix]
-    } else {
-        &[Dialect::Posix, Dialect::PowerShell, Dialect::Cmd]
-    };
-    let chosen = preference
-        .iter()
-        .filter_map(|d| results.iter().position(|(rd, _)| rd == d))
-        .find(|&i| !results[i].1.paths.is_empty());
-    let mut class = PolicyClass::ReadOnly;
-    for (i, (_, sub)) in results.into_iter().enumerate() {
         class = class.max(sub.class);
         out.class = out.class.max(sub.class);
         out.reasons.extend(sub.reasons);
-        if Some(i) == chosen {
-            out.paths.extend(sub.paths);
+        for (p, intent) in sub.paths {
+            if seen_paths.insert(format!("{intent:?}\0{p}")) {
+                out.paths.push((p, intent));
+            }
+        }
+        for (p, nonempty_only) in sub.dir_checks {
+            if seen_dirs.insert(format!("{nonempty_only}\0{p}")) {
+                out.dir_checks.push((p, nonempty_only));
+            }
         }
     }
     class
@@ -443,6 +470,7 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
                 class = class.max(rules::classify_argv(&argv, &mut octx, &mut other));
                 out.class = out.class.max(other.class);
                 out.reasons.extend(other.reasons);
+                out.dir_checks.extend(other.dir_checks);
             }
         }
         for r in &seg.redirects {
@@ -491,7 +519,43 @@ pub fn classify_command_on(
     };
     let mut out = Out::default();
     analyze_text(command, &ctx, platform.top_dialects(), &mut out);
+    if !out.dir_checks.is_empty() {
+        // Without a workspace scope the file system is not consulted.
+        out.raise(
+            &ctx,
+            PolicyClass::Unclassified,
+            "delete target needs a directory check",
+        );
+    }
     (out.class, dedup(out.reasons))
+}
+
+/// Resolves the delete targets of [`Out::dir_checks`] with P4-1 and the file system.
+fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPath) {
+    for (raw, nonempty_only) in std::mem::take(&mut out.dir_checks) {
+        let ScopeDecision::Allow(p) = scope.check(&raw, Some(base), PathIntent::Delete) else {
+            out.raise(top, PolicyClass::Unclassified, "delete target not resolved");
+            continue;
+        };
+        // Follows links: `del` on a link to a directory deletes the files in the directory.
+        match std::fs::metadata(p.as_path()) {
+            Ok(m) if m.is_dir() => {
+                let destructive = !nonempty_only
+                    || match std::fs::read_dir(p.as_path()) {
+                        Ok(mut entries) => entries.next().is_some(),
+                        Err(_) => {
+                            out.raise(top, PolicyClass::Unclassified, "delete target not readable");
+                            false
+                        }
+                    };
+                if destructive {
+                    out.raise(top, PolicyClass::DestructiveCommand, "deletes a directory");
+                }
+            }
+            Ok(_) => {}
+            Err(_) => out.raise(top, PolicyClass::Unclassified, "delete target not found"),
+        }
+    }
 }
 
 /// Where the command of a `toolCall` is.
@@ -578,9 +642,19 @@ pub fn classify_permission_on(
         platform,
         ..Ctx::default()
     };
-    if let Some(cwd) = raw_input.and_then(|r| r.get("cwd")).and_then(Value::as_str) {
-        checks.push((cwd.to_owned(), PathIntent::Cwd, false));
-        cmd_ctx.prefix = Some(cwd.to_owned());
+    // `cwd` (Claude Code and others), `workdir` (Codex). Both are checked; the first one
+    // present is where relative command paths start.
+    for key in ["cwd", "workdir"] {
+        match raw_input.and_then(|r| r.get(key)) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(dir)) => {
+                checks.push((dir.clone(), PathIntent::Cwd, false));
+                if cmd_ctx.prefix.is_none() {
+                    cmd_ctx.prefix = Some(dir.clone());
+                }
+            }
+            Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput cwd malformed"),
+        }
     }
 
     let source = command_source(raw_input);
@@ -607,6 +681,7 @@ pub fn classify_permission_on(
             }
         }
     }
+    check_dirs(&mut out, &top, scope, base);
 
     // The kind is agent-provided too: it can raise the class, never lower the command's.
     let kind = tool_call.get("kind").and_then(Value::as_str);
@@ -665,6 +740,69 @@ pub fn classify_permission_on(
                 Some(Value::String(p)) => checks.push((p.clone(), location_intent, true)),
                 Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput path malformed"),
             }
+        }
+        // A list of paths (`paths`).
+        match raw.get("paths") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(items)) => {
+                for item in items {
+                    match item.as_str() {
+                        Some(p) => checks.push((p.to_owned(), location_intent, true)),
+                        None => {
+                            out.raise(&top, PolicyClass::Unclassified, "rawInput paths malformed")
+                        }
+                    }
+                }
+            }
+            Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput paths malformed"),
+        }
+        // Codex patches: `changes` maps each path to its change (`add`, `update` with an
+        // optional `move_path`, or `delete`), tagged by `type` or as the single key.
+        match raw.get("changes") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(changes)) => {
+                if !changes.is_empty() {
+                    out.raise(&top, PolicyClass::WorkspaceEdit, "patch");
+                }
+                for (p, change) in changes {
+                    let Some(change) = change.as_object() else {
+                        out.raise(
+                            &top,
+                            PolicyClass::Unclassified,
+                            "rawInput changes malformed",
+                        );
+                        continue;
+                    };
+                    let delete = change.get("type").and_then(Value::as_str) == Some("delete")
+                        || change.contains_key("delete");
+                    let intent = if delete {
+                        PathIntent::Delete
+                    } else {
+                        PathIntent::Write
+                    };
+                    checks.push((p.clone(), intent, true));
+                    let nested = change.get("update").and_then(Value::as_object);
+                    let moved = change
+                        .get("move_path")
+                        .or_else(|| nested.and_then(|u| u.get("move_path")));
+                    match moved {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(to)) => {
+                            checks.push((to.clone(), PathIntent::Write, true))
+                        }
+                        Some(_) => out.raise(
+                            &top,
+                            PolicyClass::Unclassified,
+                            "rawInput changes malformed",
+                        ),
+                    }
+                }
+            }
+            Some(_) => out.raise(
+                &top,
+                PolicyClass::Unclassified,
+                "rawInput changes malformed",
+            ),
         }
     }
     let named_paths = checks.iter().filter(|(_, _, loc)| *loc).count();
