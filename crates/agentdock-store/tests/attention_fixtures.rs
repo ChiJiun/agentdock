@@ -268,10 +268,11 @@ fn adapter_bookkeeping_does_not_resurrect_viewed_turn() {
     assert!(!unviewed(&store), "still viewed after a restart");
 }
 
-/// `last_stop` is cleared when the session goes `active` (validate_fixtures.py `session_state_changed`), checked
-/// on the projector alone (not through the backfill comparison): a finished `end_turn`, then a new
-/// turn that is cut off by the agent process exiting, a resume and a reattach back to `idle`. The
-/// reattached session has no finished turn, so the task is background, not "agent turn ended".
+/// `last_stop` is cleared when the session goes `active` (validate_fixtures.py
+/// `session_state_changed`), checked on the projector alone (not through the backfill comparison):
+/// a finished `end_turn`, then a new turn that is cut off by the agent process exiting, a resume
+/// and a reattach back to `idle`. The reattached session has no finished turn, so the task is
+/// background, not "agent turn ended".
 #[test]
 fn active_turn_clears_last_stop_across_reattach() {
     let fx = common::load_fixtures()

@@ -505,9 +505,9 @@ fn session_state_changed(
         SessionTrigger::PermissionRequested => p.approval_id.as_ref().map(|a| a.as_str()),
         _ => None,
     };
-    // last_stop (validate_fixtures.py `session_state_changed`): a finished turn records its stop reason, or
-    // `output_limited` when an output limit cancelled exactly this turn (`IS`: NULL = NULL, like
-    // the validator's `None == None`); a working or asking session has none.
+    // last_stop (validate_fixtures.py `session_state_changed`): a finished turn records its stop
+    // reason, or `output_limited` when an output limit cancelled exactly this turn (`IS`:
+    // NULL = NULL, like the validator's `None == None`); a working or asking session has none.
     let turn_ended = p.trigger == SessionTrigger::TurnEnded;
     let working = matches!(
         p.to,
