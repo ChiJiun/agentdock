@@ -1,6 +1,7 @@
 //! P3-5b, beyond the §6 table: the §5A paths of `SessionRuntime` that the 20 tests of
 //! `session_runtime_mock.rs` do not reach (S08, S11 → S18, S15, the shutdown-timeout hand-over of
-//! an `awaiting_permission` session, and an error answer to `session/prompt`). Kept in a separate
+//! an `awaiting_permission` session, an error answer to `session/prompt`, and the P3-5a
+//! redaction fallback recorded as `output_limited { redaction_fallback }`). Kept in a separate
 //! binary so that the §7 count of `session_runtime_mock` stays 20.
 
 mod common;
@@ -302,5 +303,70 @@ async fn shutdown_awaiting_timeout_hands_close_to_handler() {
     assert_gone(&exe).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(rt.unexpected_close().borrow().is_none());
+    assert_replays(&env.store);
+}
+
+/// A long `Cookie` header value with no safe cut point (like `value_of` in
+/// `agentdock-core/tests/output_governor.rs`).
+fn cookie_value(len: usize) -> String {
+    let mut v = String::new();
+    let mut i = 0;
+    while v.len() < len {
+        v.push_str(&format!("c{i}=v{i}; "));
+        i += 1;
+    }
+    v.truncate(len);
+    v
+}
+
+/// P3-5a fail-closed fallback (`GovernorOutput::Suppressed`) → `session.output_limited {
+/// limit: redaction_fallback, action: truncated }` (orchestrator), with the turn-wide
+/// cumulative `dropped_bytes`; nothing of the value reaches the store; the turn ends normally.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn redaction_fallback_is_recorded_as_output_limited() {
+    let env = Env::new("fallback");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "scripted", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let value = cookie_value(9000);
+    let (_, stop) = rt
+        .prompt(&format!("SAY: Cookie: {value}"), PromptOrigin::User)
+        .await
+        .unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let limited: Vec<_> = ses
+        .iter()
+        .filter(|e| e.event_type.as_str() == "session.output_limited")
+        .collect();
+    assert_eq!(limited.len(), 1, "one Suppressed, one event");
+    let p = &limited[0].payload;
+    assert_eq!(p["limit"], "redaction_fallback");
+    assert_eq!(p["action"], "truncated");
+    assert!(p["dropped_bytes"].as_u64().unwrap() > 0, "{p}");
+    assert_eq!(limited[0].actor.kind, ActorKind::Orchestrator);
+    // After the delta that carries the truncation, never before it.
+    let first_delta = ses
+        .iter()
+        .filter(|e| e.event_type.as_str() == "session.message_delta")
+        .map(|e| e.seq)
+        .min()
+        .expect("a delta");
+    assert!(limited[0].seq > first_delta);
+    assert!(applied_rules(&ses).contains("truncated"));
+    // No part of the cookie value is stored anywhere.
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains("c100=v100"), "seq {} leaks the value", e.seq);
+    }
+    assert_eq!(
+        transitions(&[last_transition(&ses)]),
+        [t("active", "idle", "turn_ended")]
+    );
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
     assert_replays(&env.store);
 }
