@@ -11,6 +11,8 @@ import { ProgressRail } from './components/ProgressRail';
 import { MonitorInbox } from './components/MonitorInbox';
 import { SessionSwitcher } from './components/SessionSwitcher';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
+import { StartupGate } from './components/StartupBanner';
+import { isTauri } from './ipc/commands';
 import { LanguageProvider, useT } from './i18n/context';
 import { t, type MessageKey } from './i18n/messages';
 import { loadLanguageSettings, saveLanguageSettings, resolveLocale, resolveUiLocale, languageSnapshot, type LanguageSettings } from './i18n/language';
@@ -268,7 +270,8 @@ export default function App() {
     setNotice(tr('demo.stored'));
   }
 
-  return <LanguageProvider locale={uiLocale}><div className="app-shell">
+  const desktop = isTauri();
+  const shell = <div className="app-shell" style={desktop ? { height: 'auto', flex: 1 } : undefined}>
     <SessionSidebar projects={projects} sessions={filteredSessions} activeProjectId={activeProjectId} activeSessionId={active?.id ?? ''} onProject={chooseProject} onSession={setActiveSessionId} onNew={createSession} collapsed={sidebarCollapsed} locale={uiLocale} onCollapse={() => setSidebarCollapsed(v => !v)}/>
     <main className="main">
       <header className="topbar">
@@ -290,5 +293,6 @@ export default function App() {
     {switcherOpen && <SessionSwitcher sessions={sessions.map(session => ({ ...session, title: displayDemoText(session.title, uiLocale) }))} projects={projects} onSelect={session => { setActiveProjectId(session.projectId); setActiveSessionId(session.id); setSwitcherOpen(false); }} onClose={() => setSwitcherOpen(false)}/>}
     {notice && <div className="toast" role="status"><CircleCheck size={16}/>{notice}<button onClick={() => setNotice('')} aria-label={tr('toast.dismiss')}><X size={14}/></button></div>}
     <div className="visually-hidden" aria-live="polite">{active?.status ? tr(`status.${active.status}`) : tr('main.noSessions')}</div>
-  </div></LanguageProvider>;
+  </div>;
+  return <LanguageProvider locale={uiLocale}>{desktop ? <StartupGate>{shell}</StartupGate> : shell}</LanguageProvider>;
 }
