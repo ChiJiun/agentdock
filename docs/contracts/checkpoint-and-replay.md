@@ -114,7 +114,7 @@ The same holds for ACP permission requests: their `operation_kind` is always `to
 
 ## Interruptions, summaries and auto-resume
 
-- Every `interrupted` state carries an `Interruption { reason, phase, detail?, retry_hint?, auto_resume_armed, summary_id?, open_operation_ids? }`. `phase` bounds `T44`: `resume_phase` must be at or before it (`running < verifying < review < pr < ci`), so a resume can never skip verification, review or PR creation. `reason: session_unavailable` is used when reattach was rejected (`S03 attach_rejected`).
+- Every `interrupted` state carries an `Interruption { reason, phase, detail?, retry_hint?, auto_resume_armed, summary_id?, open_operation_ids? }`. `phase` bounds `T44`: `resume_phase` must be at or before it (`running < verifying < review < pr < ci`), so a resume can never skip verification, review or PR creation. `reason: session_unavailable` is used when reattach was rejected (`S03 attach_rejected`). [ADR-0006](../decisions/0006-session-tool-toggles-and-knowledge-sources.md) (Proposed) adds the reason `session_settings_changed` for a reattach AgentDock does not send because the session's recorded `systemPrompt` snapshot can no longer be resent unchanged; it is not in the schema yet.
 - `retry_hint.source`:
   - `provider_reported` — the agent/provider said when the limit resets (e.g. a rate-limit header or an error message with a reset time). `not_before` is that time.
   - `user_configured` — the user told AgentDock when to try again (e.g. "my plan resets at 15:00").
