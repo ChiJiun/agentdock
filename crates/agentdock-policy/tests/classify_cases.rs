@@ -1572,8 +1572,10 @@ mod classify_cases {
         let repo = root.join("repo");
         let outside = root.join("outside");
         fs::create_dir_all(repo.join("src")).unwrap();
-        // Round 10 (B2): the workspace root is a repository (`read_only` git needs it).
+        // Round 10 (B2): the workspace root is a repository (`read_only` git needs it);
+        // round 11: a `.git` directory needs `HEAD`.
         fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(repo.join("src").join("a.rs"), "inside").unwrap();
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("secret.txt"), "secret").unwrap();
@@ -3173,8 +3175,9 @@ mod classify_cases {
             let c = run(platform, json!({"command": "git push"}));
             assert_eq!(c.class, GitPush, "{platform:?}: {:?}", c.reasons);
         }
-        // A `.git` directory at the workspace root.
+        // A `.git` directory at the workspace root (round 11: with `HEAD`).
         fs::create_dir_all(ws.join(".git")).unwrap();
+        fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         for platform in [Platform::Unix, Platform::Windows] {
             for raw in &reads {
                 let c = run(platform, raw.clone());
@@ -3186,7 +3189,7 @@ mod classify_cases {
             }
         }
         // A gitfile at the workspace root (a linked worktree).
-        fs::remove_dir(ws.join(".git")).unwrap();
+        fs::remove_dir_all(ws.join(".git")).unwrap();
         fs::write(ws.join(".git"), "gitdir: ../.git/worktrees/ws\n").unwrap();
         for platform in [Platform::Unix, Platform::Windows] {
             for raw in &reads {
@@ -3198,5 +3201,204 @@ mod classify_cases {
                 );
             }
         }
+    }
+
+    // ---- round 11 -----------------------------------------------------------------------
+
+    /// A directory link: a symlink on Unix, an NTFS junction on Windows (no privilege needed,
+    /// so this never skips; CI runs both).
+    #[cfg(unix)]
+    fn dir_link(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+    #[cfg(windows)]
+    fn dir_link(target: &Path, link: &Path) {
+        junction::create(target, link).unwrap();
+    }
+
+    /// A file symlink. On Windows it needs the symlink privilege; without it the test fails
+    /// unless `AGENTDOCK_ALLOW_SYMLINK_SKIP=1` (the P4-1 convention). Returns whether it was
+    /// made.
+    fn file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        match made {
+            Ok(()) => true,
+            Err(e) if std::env::var("AGENTDOCK_ALLOW_SYMLINK_SKIP").as_deref() == Ok("1") => {
+                eprintln!("SKIPPED (file symlink): {e} (AGENTDOCK_ALLOW_SYMLINK_SKIP=1)");
+                false
+            }
+            Err(e) => panic!(
+                "cannot create a file symlink ({e}); set AGENTDOCK_ALLOW_SYMLINK_SKIP=1 to skip"
+            ),
+        }
+    }
+
+    /// Round 11 (packet deviation): guarantee levels. The packet treats `read_only` as "reads
+    /// only inside the workspace". From round 11 that is graded (module docs of
+    /// `agentdock_policy::classify`, "Round 11: guarantee levels"):
+    ///
+    /// * G (guaranteed, tested): G1 the six user-only classes are never classified lower; G2
+    ///   every path or path prefix written out goes to P4-1, and `Ask` / `Deny` is
+    ///   `unclassified`; G3 the character allowlist, value types and audited options apply at
+    ///   every entry point; G4 G2 and G3 hold under each shell dialect's real argument
+    ///   splitting (PowerShell included).
+    /// * B (best effort, known limits): "`read_only` and `command` do not read outside the
+    ///   workspace". Links below a scanned directory beyond the scan bound or made after it,
+    ///   and links a tool follows inside its own walk: OS isolation (later). Configuration found
+    ///   by walking up, git configuration, gitfiles and bare repositories: P5 sets the
+    ///   environment and P4-3 does not auto-approve. An agent adapter's own tools: OS isolation.
+    ///
+    /// The behaviour that deviates from the packet's §7 ("read or search whose locations P4-1
+    /// allows is `read_only`"): a read or search field or location that is a directory or a
+    /// glob is scanned below its directory (breadth-first, at most 3000 directories or 250 ms);
+    /// a symlink, junction or other reparse point there, or a scan over its bound, makes the
+    /// call `unclassified`. `(kind, rawInput, location is the src directory)`; `src` holds a
+    /// link in these tests.
+    const PACKET_ROUND11_DEVIATIONS: &[(&str, &str, bool)] = &[
+        ("search", r#"{"pattern": "x", "path": "src"}"#, false),
+        ("search", r#"{"pattern": "x", "path": "."}"#, false),
+        (
+            "search",
+            r#"{"pattern": "src/*/secret.txt", "path": "."}"#,
+            false,
+        ),
+        (
+            "search",
+            r#"{"pattern": "x", "path": "src", "glob": "*.txt"}"#,
+            false,
+        ),
+        ("search", r#"{"pattern": "x", "glob": "*.txt"}"#, true),
+        ("search", r#"{"pattern": "**/*.txt"}"#, true),
+        ("read", r#"{"paths": ["src/*"]}"#, false),
+        ("read", r#"{"paths": ["src"]}"#, false),
+        ("read", "{}", true),
+    ];
+
+    /// Round 11 (B2): links below a directory or glob of a read or search tool.
+    #[test]
+    fn round11_b2_links_below_read_or_search_directories_are_unclassified() {
+        let f = fixture();
+        let src = f.repo.join("src");
+        let deep = src.join("d1").join("d2");
+        fs::create_dir_all(&deep).unwrap();
+        let clean = f.repo.join("clean");
+        fs::create_dir_all(clean.join("sub")).unwrap();
+        fs::write(clean.join("sub").join("b.rs"), "b").unwrap();
+        let run = |kind: &str, raw: &str, loc: Option<&Path>| {
+            let raw: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let mut v = json!({"toolCallId": "c", "kind": kind, "rawInput": raw});
+            if let Some(l) = loc {
+                v["locations"] = json!([{ "path": l.to_str().unwrap() }]);
+            }
+            classify(&f, v)
+        };
+        // Without a link, the directory reads stay `read_only`.
+        for (kind, raw, loc) in PACKET_ROUND11_DEVIATIONS {
+            let c = run(kind, raw, loc.then_some(src.as_path()));
+            assert_eq!(c.class, ReadOnly, "no link: {kind} {raw}: {:?}", c.reasons);
+        }
+        // A directory link (junction on Windows) two levels below `src`.
+        dir_link(&f.outside, &deep.join("lnk"));
+        for (kind, raw, loc) in PACKET_ROUND11_DEVIATIONS {
+            let c = run(kind, raw, loc.then_some(src.as_path()));
+            assert_eq!(
+                c.class, Unclassified,
+                "dir link: {kind} {raw}: {:?}",
+                c.reasons
+            );
+        }
+        // A file read and a directory without links are not affected.
+        for (kind, raw, loc) in [
+            ("read", r#"{"file_path": "src/a.rs"}"#, None),
+            ("search", r#"{"pattern": "x", "path": "clean"}"#, None),
+            (
+                "search",
+                r#"{"pattern": "*/*.rs", "path": "clean"}"#,
+                Some(clean.as_path()),
+            ),
+            ("read", r#"{"paths": ["clean/*"]}"#, None),
+        ] {
+            let c = run(kind, raw, loc);
+            assert_eq!(c.class, ReadOnly, "{kind} {raw}: {:?}", c.reasons);
+        }
+        // A file symlink below a clean directory.
+        if file_link(
+            &f.outside.join("secret.txt"),
+            &clean.join("sub").join("s.txt"),
+        ) {
+            for raw in [
+                r#"{"pattern": "x", "path": "clean"}"#,
+                r#"{"pattern": "**/*.txt", "path": "clean"}"#,
+            ] {
+                let c = run("search", raw, None);
+                assert_eq!(c.class, Unclassified, "file link: {raw}: {:?}", c.reasons);
+            }
+        }
+    }
+
+    /// Round 11 (extra): the workspace root's `.git` must be a repository (a directory with
+    /// `HEAD`, or a gitfile); between the working directory and the root there may be no `.git`
+    /// and no bare repository (`HEAD` and `objects/` in one directory).
+    #[test]
+    fn round11_git_root_markers_and_levels_below_it() {
+        let tmp = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let sub = ws.join("sub");
+        fs::create_dir_all(sub.join("deeper")).unwrap();
+        let scope = WorkspaceScope::new(std::slice::from_ref(&ws)).unwrap();
+        let ScopeDecision::Allow(base) = scope.check(ws.to_str().unwrap(), None, PathIntent::Cwd)
+        else {
+            panic!("workspace root not allowed");
+        };
+        let path_var = std::env::join_paths([&root]).unwrap();
+        let run = |raw: serde_json::Value| {
+            let call = json!({"toolCallId": "c", "kind": "execute", "rawInput": raw});
+            classify_permission_with_path(&call, &scope, &base, Platform::host(), Some(&path_var))
+                .class
+        };
+        let at_root = json!({"command": "git status"});
+        let in_sub = json!({"command": "git status", "cwd": "sub/deeper"});
+        // An empty `.git` directory is not a repository: git walks on past it.
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        assert_eq!(run(at_root.clone()), Unclassified, "empty .git");
+        // With `HEAD` it is.
+        fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        assert_eq!(run(at_root.clone()), ReadOnly, ".git with HEAD");
+        assert_eq!(
+            run(in_sub.clone()),
+            ReadOnly,
+            ".git with HEAD, cwd sub/deeper"
+        );
+        // A `.git` between the working directory and the root.
+        fs::create_dir_all(sub.join(".git")).unwrap();
+        assert_eq!(run(in_sub.clone()), Unclassified, "nested .git");
+        assert_eq!(
+            run(at_root.clone()),
+            ReadOnly,
+            "nested .git, cwd at the root"
+        );
+        fs::remove_dir(sub.join(".git")).unwrap();
+        // A bare repository between them.
+        fs::write(sub.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::create_dir_all(sub.join("objects")).unwrap();
+        assert_eq!(
+            run(in_sub.clone()),
+            Unclassified,
+            "bare repository below the root"
+        );
+        // `HEAD` alone is not a bare repository.
+        fs::remove_dir(sub.join("objects")).unwrap();
+        assert_eq!(run(in_sub.clone()), ReadOnly, "HEAD file only");
+        // A gitfile at the root.
+        fs::remove_dir_all(ws.join(".git")).unwrap();
+        fs::write(ws.join(".git"), "gitdir: ../.git/worktrees/ws\n").unwrap();
+        assert_eq!(run(at_root), ReadOnly, "gitfile");
     }
 }

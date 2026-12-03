@@ -1974,4 +1974,68 @@ mod classify_hostile {
             ("echo ok", ReadOnly, ReadOnly),
         ]);
     }
+
+    // ---- round 11 -----------------------------------------------------------------------
+
+    /// Round 11 (B1, G4): PowerShell splits a word that starts with one `-` at its first `.`:
+    /// `-ex./../o/s.txt` reaches the program as `-ex` and `./../o/s.txt` (measured with pwsh
+    /// 7.7 and Windows PowerShell 5.1, for native programs and cmdlets alike), so
+    /// `grep -ex./../outside/secret.txt` reads outside the workspace. On Windows (read as
+    /// PowerShell) such a word is `unclassified`, also after `--`.
+    #[test]
+    fn round11_b1_powershell_splits_a_dash_word_at_its_first_dot() {
+        let split = [
+            "grep -ex./../outside/secret.txt",
+            "grep -e pat -- -x./../outside/secret.txt",
+            "rg -- -x./../outside/secret.txt",
+            "rg -ex./../outside/secret.txt",
+            "cat -A./../outside/secret.txt",
+            "head -n1./../outside/secret.txt",
+            "grep -ex=./../outside/secret.txt",
+            "grep -e/../../outside/secret.txt",
+            "ls -x:-y./../outside",
+            "git log -Sx./../outside",
+            "Get-Content -Path./../outside/secret.txt",
+            "Get-Content -LiteralPath./../outside/secret.txt",
+            "Select-String -Pattern x -Path./../outside/secret.txt",
+            "Get-ChildItem -Filter./../x",
+        ];
+        let mut failures = Vec::new();
+        for cmd in split {
+            let (got, reasons) = classify_command_on(cmd, 0, Platform::Windows);
+            if got != Unclassified {
+                failures.push(format!("Windows {cmd:?}: got {got:?} {reasons:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+        // Words that PowerShell does not split keep their class: `--` options, a `-` followed
+        // by a digit, words without a `.`.
+        expect(&[
+            ("git log --since=2.weeks", ReadOnly, ReadOnly),
+            ("head -5 src/a.rs", ReadOnly, ReadOnly),
+            ("grep -e pat src/a.rs", ReadOnly, ReadOnly),
+            ("rg --glob=a.rs pat", ReadOnly, ReadOnly),
+        ]);
+    }
+
+    /// Round 11 (extra): every segment after `::` in a pytest node id is an identifier; a test
+    /// that fails when that check is removed.
+    #[test]
+    fn round11_pytest_node_id_segments_are_identifiers() {
+        both(
+            &[
+                "pytest src/a.py::a=b",
+                "pytest src/a.py::x/y",
+                "pytest src/a.py::",
+                "pytest src/a.py::.x",
+                "pytest src/a.py::a..b",
+                "pytest src/a.py::TestX::a=b",
+            ],
+            Unclassified,
+        );
+        expect(&[
+            ("pytest src/a.py::TestX::test_y", Command, Command),
+            ("pytest src/a.py::test_y", Command, Command),
+        ]);
+    }
 }

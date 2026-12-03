@@ -19,7 +19,11 @@
 //!
 //! * every dialect except cmd: a word starting with `=` (zsh runs `=cmd` as the path of `cmd`);
 //! * [`Dialect::PowerShell`]: a word starting with `@` (splatting), any word with `,` (array
-//!   or comma operator) and the word `--%` (stop parsing);
+//!   or comma operator), the word `--%` (stop parsing), and (round 11, G4) a word that starts
+//!   with one `-` and holds a `.`: PowerShell ends a parameter token at its first `.`, so
+//!   `-ex./../o/s.txt` reaches the program as `-ex` and `./../o/s.txt` (measured with pwsh 7.7
+//!   and Windows PowerShell 5.1, for native programs and cmdlets, also after `--`; `--x.y`,
+//!   `-5.x` and `-.x` stay whole, and are refused anyway except `--x.y`);
 //! * [`Dialect::Cmd`]: `%` (variable expansion), and `,` and `=`, which separate arguments.
 //!
 //! The scan is one pass over the characters: linear time, constant stack.
@@ -64,6 +68,8 @@ pub(crate) enum OpaqueReason {
     ArrayOperator,
     /// PowerShell `--%`.
     StopParsing,
+    /// Round 11: a PowerShell word that starts with one `-` and holds a `.` (split in two).
+    ParameterSplit,
     /// Round 7: a word starting with `=` (zsh runs `=cmd` as the path of `cmd`).
     EqualsExpansion,
 }
@@ -76,6 +82,7 @@ impl fmt::Display for OpaqueReason {
             Self::Expansion => "splat or variable expansion",
             Self::ArrayOperator => "comma or cmd argument separator",
             Self::StopParsing => "PowerShell stop-parsing token",
+            Self::ParameterSplit => "PowerShell would split a -name.value word at the dot",
             Self::EqualsExpansion => "word starting with = (zsh path expansion)",
         })
     }
@@ -139,6 +146,9 @@ fn check_word(word: &str, dialect: Dialect) -> Result<(), OpaqueReason> {
             }
             if word == "--%" {
                 return Err(OpaqueReason::StopParsing);
+            }
+            if word.starts_with('-') && !word.starts_with("--") && word.contains('.') {
+                return Err(OpaqueReason::ParameterSplit);
             }
         }
         Dialect::Cmd => {
@@ -222,6 +232,21 @@ mod tests {
         assert_eq!(argv("echo a@x", ps), vec!["echo", "a@x"]);
         assert_eq!(parse("ls a,b", ps), Err(OpaqueReason::ArrayOperator));
         assert_eq!(parse("git --% x", ps), Err(OpaqueReason::StopParsing));
+        for split in [
+            "grep -ex./../o",
+            "rg -- -x./../o",
+            "ls -x:-y.z",
+            "cat -e/../o",
+            "x -5.1",
+        ] {
+            assert_eq!(
+                parse(split, ps),
+                Err(OpaqueReason::ParameterSplit),
+                "{split}"
+            );
+            assert!(parse(split, Dialect::Posix).is_ok(), "{split}");
+        }
+        assert!(parse("git log --since=2.weeks -5", ps).is_ok());
         assert_eq!(
             parse("echo %PATH%", Dialect::Cmd),
             Err(OpaqueReason::Expansion)

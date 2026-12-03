@@ -178,6 +178,44 @@
 //! * `kind` fetch is `command` (the packet's mapping); P4-3 should not auto-approve it (the
 //!   URL is not checked here).
 //!
+//! **Round 11: guarantee levels.** Rounds 8 to 10 were each sent back for a new way in which a
+//! `read_only` command could still read outside the workspace (a shell splitting quirk, a glob
+//! inside a tool, a link). A classifier of command text cannot promise that; only OS-level
+//! isolation can (as for P5-1, #111). The promises are therefore in two levels:
+//!
+//! * **G (guaranteed; tested; a bypass is a blocking bug):**
+//!   * G1: a dangerous command of the six user-only classes ([`PolicyClass::user_only`]) is
+//!     never classified lower.
+//!   * G2: every path and path prefix written out in a command or in `rawInput` goes to P4-1;
+//!     an `Ask` or `Deny` from P4-1 makes the call `unclassified`.
+//!   * G3: the character allowlist, the value types and the audited option table apply at
+//!     every entry point; what cannot be parsed is `unclassified`.
+//!   * G4: G2 and G3 hold under the argument splitting each shell dialect really does
+//!     (PowerShell's quirks included: a word that starts with one `-` and holds a `.` is split
+//!     by PowerShell and is `unclassified`, see [`tokenize`]).
+//! * **B (best effort, with known limits): a `read_only` or `command` call does not read
+//!   outside the workspace.** Known limits, and who closes them:
+//!   * links below a directory or glob of a read or search tool beyond the bounded scan
+//!     (3000 directories or 250 ms, then `unclassified`), and links made after the scan:
+//!     OS isolation (later);
+//!   * links below directories that a shell command walks (`grep -r`, `rg`, `find`, `ls -R`
+//!     do not follow them without the removed options; the tool's own defaults are trusted):
+//!     OS isolation (later);
+//!   * configuration a tool finds by walking up (pytest rootdir and `conftest.py`, `go.work`,
+//!     `.cargo/config.toml`, a parent `package.json` or `.npmrc`, `Directory.Build.*`, `.rgignore`)
+//!     and git configuration: P5 sets the environment (`GIT_CEILING_DIRECTORIES`,
+//!     `safe.bareRepository=explicit`, `core.fsmonitor=false`, `GOWORK=off`,
+//!     `GOTOOLCHAIN=local`, `CARGO_HOME`, npm config paths), P4-3 does not auto-approve the
+//!     tool when the workspace root lacks its own configuration;
+//!   * a gitfile pointing outside the workspace, bare repositories and `.git` above the
+//!     workspace that this module does not see from [`classify_command`]: P4-3 auto-approves
+//!     only [`classify_permission`] results, P5 sets `safe.bareRepository=explicit`;
+//!   * what an agent adapter's own read and search tools do with a path (following links,
+//!     expanding a glob differently): OS isolation (later), P4-3 shows the raw input.
+//!
+//! Whether "`read_only` never reads outside the workspace" must become a G is an owner
+//! decision; it needs OS-level isolation, not this classifier.
+//!
 //! # Limits (APR-11: defense in depth, not a guarantee)
 //!
 //! Classification is a heuristic over the text an agent shows before it acts. It cannot see
@@ -210,6 +248,7 @@
 //! TOCTOU.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use agentdock_core::ids::Sha256Hex;
 use serde::Serialize;
@@ -727,6 +766,11 @@ fn dedup(reasons: Vec<String>) -> Vec<String> {
 /// Classifies a command string for the host platform ([`Platform::host`]). `depth` is the
 /// number of shells already unwrapped (0 for a top-level command). Exposed for tests and for
 /// P6/P7 when AgentDock classifies its own commands. Returns the class and the reasons.
+///
+/// It has no workspace scope and no file system: it does not check paths with P4-1, the
+/// workspace root's `.git` (round 10, B2), bare repositories or `.git` below it, programs in the
+/// working directory, or links below directories (round 11). P4-3 auto-approves only the
+/// results of [`classify_permission`], never of this function.
 pub fn classify_command(command: &str, depth: u8) -> (PolicyClass, Vec<String>) {
     classify_command_on(command, depth, Platform::host())
 }
@@ -881,30 +925,123 @@ fn check_programs(
 }
 
 /// Round 10 (B2): git finds its repository by walking up from the working directory, past the
-/// workspace when no `.git` stops it. A `read_only` git command is kept only when a workspace
-/// root that holds its working directory has `.git` itself (a directory or a gitfile; a link is
-/// not accepted). P5-1 (`agentdock-integrations` `git.rs`) instead selects the repository itself
-/// and sets `GIT_CEILING_DIRECTORIES`; an agent's git is not started that way, so the classifier
-/// checks the layout. Known limit: a gitfile (a linked worktree or a submodule) points at a git
-/// directory that may lie outside the workspace.
+/// workspace when no `.git` stops it. A `read_only` git command is kept only when the most
+/// specific workspace root that holds its working directory has `.git` itself. P5-1
+/// (`agentdock-integrations` `git.rs`) instead selects the repository itself and sets
+/// `GIT_CEILING_DIRECTORIES`; an agent's git is not started that way, so the classifier checks
+/// the layout. Round 11: the root's `.git` must be a repository marker (a directory with `HEAD`,
+/// or a gitfile; a link is not accepted), and no directory from the working directory up to the
+/// root (the root excluded) may hold a `.git` or look like a bare repository (`HEAD` and
+/// `objects/`), which git would take first. Known limit: a gitfile (a linked worktree or a
+/// submodule) points at a git directory that may lie outside the workspace.
 fn check_git_roots(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPath) {
     for raw in std::mem::take(&mut out.git_checks) {
-        let ok = match scope.check(&raw, Some(base), PathIntent::Cwd) {
-            ScopeDecision::Allow(dir) => scope.roots().iter().any(|root| {
-                dir.as_path().starts_with(root)
-                    && std::fs::symlink_metadata(root.join(".git"))
-                        .is_ok_and(|m| m.is_dir() || m.is_file())
-            }),
-            _ => false,
+        let reason = match scope.check(&raw, Some(base), PathIntent::Cwd) {
+            ScopeDecision::Allow(dir) => git_layout(dir.as_path(), scope.roots()),
+            _ => Some("git: working directory not allowed"),
         };
-        if !ok {
-            out.raise(
-                top,
-                PolicyClass::Unclassified,
-                "git: no .git at the workspace root (git would search above the workspace)",
-            );
+        if let Some(reason) = reason {
+            out.raise(top, PolicyClass::Unclassified, reason);
         }
     }
+}
+
+/// Round 11: why git in `dir` might not use the repository at the workspace root, if it might.
+fn git_layout(dir: &Path, roots: &[PathBuf]) -> Option<&'static str> {
+    let Some(root) = roots
+        .iter()
+        .filter(|r| dir.starts_with(r))
+        .max_by_key(|r| r.as_os_str().len())
+    else {
+        return Some("git: working directory outside the workspace roots");
+    };
+    let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    let marker = match std::fs::symlink_metadata(root.join(".git")) {
+        Ok(m) if m.is_file() => true,
+        Ok(m) if m.is_dir() => {
+            std::fs::symlink_metadata(root.join(".git").join("HEAD")).is_ok_and(|h| h.is_file())
+        }
+        _ => false,
+    };
+    if !marker {
+        return Some(
+            "git: no repository (.git with HEAD, or a gitfile) at the workspace root (git would search above the workspace)",
+        );
+    }
+    let mut level = dir;
+    while level != root.as_path() {
+        let bare = exists(&level.join("HEAD"))
+            && std::fs::symlink_metadata(level.join("objects")).is_ok_and(|m| m.is_dir());
+        if exists(&level.join(".git")) || bare {
+            return Some("git: a .git or a bare repository below the workspace root");
+        }
+        match level.parent() {
+            Some(parent) => level = parent,
+            None => break,
+        }
+    }
+    None
+}
+
+/// Round 11 (B2): bounds of the link scan below a read or search directory (those of #111's
+/// nested `.git` scan).
+const LINK_SCAN_MAX_DIRS: usize = 3000;
+const LINK_SCAN_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A symlink or, on Windows, any reparse point (junction, mount point, cloud placeholder), as
+/// in `agentdock-integrations` `git.rs`.
+#[cfg(windows)]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Round 11 (B2): a read or search tool given a directory or a glob may follow a link below it
+/// out of the workspace. Breadth-first below `top`: any link is `Err`, and so is a walk over
+/// [`LINK_SCAN_MAX_DIRS`] directories or [`LINK_SCAN_MAX_TIME`], or a directory that cannot be
+/// read. The result does not depend on the order `read_dir` returns entries in.
+fn scan_links(top: &Path) -> Result<(), &'static str> {
+    scan_links_bounded(top, LINK_SCAN_MAX_DIRS, LINK_SCAN_MAX_TIME)
+}
+
+fn scan_links_bounded(
+    top: &Path,
+    max_dirs: usize,
+    max_time: std::time::Duration,
+) -> Result<(), &'static str> {
+    const OVER: &str = "the link scan below a read or search directory is over its bound";
+    const UNREADABLE: &str = "a directory below a read or search path cannot be scanned";
+    let start = std::time::Instant::now();
+    let mut queue = std::collections::VecDeque::from([top.to_path_buf()]);
+    let mut visited = 0usize;
+    while let Some(dir) = queue.pop_front() {
+        if visited >= max_dirs {
+            return Err(OVER);
+        }
+        visited += 1;
+        for entry in std::fs::read_dir(&dir).map_err(|_| UNREADABLE)? {
+            if start.elapsed() > max_time {
+                return Err(OVER);
+            }
+            let path = entry.map_err(|_| UNREADABLE)?.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|_| UNREADABLE)?;
+            if is_link(&meta) {
+                return Err(
+                    "a symbolic link, junction or reparse point below a read or search path",
+                );
+            }
+            if meta.is_dir() {
+                queue.push_back(path);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Resolves the delete targets of [`Out::dir_checks`] with P4-1 and the file system.
@@ -1195,7 +1332,12 @@ fn read_like_fields(
             for g in globs {
                 match glob_prefix(g, false) {
                     None => bad_glob(out),
-                    Some("") => {}
+                    // Round 11 (B2): the glob walks its root (or the working directory).
+                    Some("") => checks.push((
+                        root.clone().unwrap_or_else(|| ".".to_owned()),
+                        PathIntent::Read,
+                        true,
+                    )),
                     Some(prefix) => {
                         checks.push((join(root.as_deref(), prefix), PathIntent::Read, true))
                     }
@@ -1755,6 +1897,7 @@ pub fn classify_permission_with_path(
     check_git_roots(&mut out, &top, scope, base);
 
     let mut paths = Vec::with_capacity(checks.len());
+    let mut scanned: HashSet<PathBuf> = HashSet::new();
     for (raw, intent, is_location) in checks {
         // Round 10 (B1, B5): a tool may expand `~` or `{a,b}` in a path it is given.
         if is_location && (raw.starts_with('~') || raw.contains(['{', '}'])) {
@@ -1791,6 +1934,15 @@ pub fn classify_permission_with_path(
                 "writes protected configuration",
             );
         }
+        // Round 11 (B2): a read or search of a directory (a location, a path field, or the
+        // directory of a glob) walks it; a link below it may lead out of the workspace.
+        if let (true, Some("read" | "search"), Some(p)) = (is_location, kind, &allowed) {
+            if std::fs::metadata(p).is_ok_and(|m| m.is_dir()) && scanned.insert(p.clone()) {
+                if let Err(reason) = scan_links(p) {
+                    out.raise(&top, PolicyClass::Unclassified, reason);
+                }
+            }
+        }
         if let (true, Some("delete"), Some(p)) = (is_location, kind, &allowed) {
             if std::fs::metadata(p).is_ok_and(|m| m.is_dir()) {
                 out.raise(&top, PolicyClass::DestructiveCommand, "deletes a directory");
@@ -1804,6 +1956,28 @@ pub fn classify_permission_with_path(
         reasons: dedup(out.reasons),
         paths,
         fingerprint,
+    }
+}
+
+#[cfg(test)]
+mod round11_scan_tests {
+    use super::*;
+
+    /// The scan stops at its bound (`Err`), whatever the order of the entries.
+    #[test]
+    fn link_scan_over_its_bound_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(tmp.path()).unwrap();
+        for i in 0..6 {
+            std::fs::create_dir_all(top.join(format!("d{i}")).join("e")).unwrap();
+        }
+        let long = std::time::Duration::from_secs(60);
+        // 1 + 6 + 6 directories.
+        assert!(scan_links_bounded(&top, 13, long).is_ok());
+        assert!(scan_links_bounded(&top, 12, long).is_err());
+        assert!(scan_links_bounded(&top, 1, long).is_err());
+        assert!(scan_links_bounded(&top, 13, std::time::Duration::ZERO).is_err());
+        assert!(scan_links(&top).is_ok());
     }
 }
 
