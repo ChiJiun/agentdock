@@ -57,9 +57,9 @@ mod classify_hostile {
         // The quote state cycles every six characters ('…' then "…"), so 8_000 characters end
         // inside a single-quoted string: unterminated, fail closed.
         assert_eq!(on(Platform::Unix, &cmd), PolicyClass::Unclassified);
-        // One more quote closes it: a (strange) program name, never read_only.
+        // One more quote closes it: a (strange) program name, not in the known list (round 4).
         let closed = format!("{cmd}'");
-        assert_eq!(on(Platform::Unix, &closed), PolicyClass::Command);
+        assert_eq!(on(Platform::Unix, &closed), PolicyClass::Unclassified);
         let singles = "'".repeat(8_001);
         assert_eq!(on(Platform::Unix, &singles), PolicyClass::Unclassified);
         // The PowerShell reading only adds strictness.
@@ -159,10 +159,27 @@ mod classify_hostile {
     #[test]
     fn wrappers_before_a_force_push_are_all_stripped() {
         let cmd = "sudo ".repeat(3_000) + "git push -f";
-        let assigned = "A=1 ".repeat(3_000) + "git push -f";
+        // Round 4 (B12): only listed variables may prefix a command.
+        let assigned = "CI=1 ".repeat(3_000) + "git push -f";
+        let unlisted = "A=1 ".repeat(3_000) + "git push -f";
         for p in PLATFORMS {
             assert_eq!(on(p, &cmd), PolicyClass::ForcePush, "{p:?}");
             assert_eq!(on(p, &assigned), PolicyClass::ForcePush, "{p:?}");
+            assert_eq!(on(p, &unlisted), PolicyClass::Unclassified, "{p:?}");
+        }
+    }
+
+    #[test]
+    fn too_many_words_fail_closed() {
+        // Round 4: over 4096 words (under the byte cap) is `unclassified`, within budget.
+        let over = "echo ".to_owned() + &"x ".repeat(5_000);
+        let under = "echo ".to_owned() + &"x ".repeat(4_000);
+        assert!(over.len() <= MAX_INPUT_BYTES);
+        for p in PLATFORMS {
+            let t = Instant::now();
+            assert_eq!(on(p, &over), PolicyClass::Unclassified, "{p:?}");
+            assert!(t.elapsed() < Duration::from_secs(1));
+            assert_eq!(on(p, &under), PolicyClass::ReadOnly, "{p:?}");
         }
     }
 

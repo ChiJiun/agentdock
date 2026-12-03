@@ -2,7 +2,9 @@
 //! class; an option a wrapper or shell does not know makes the command `unclassified`, because
 //! the command it would run cannot be located. Programs whose options decide a severe class
 //! (git, gh, delete, copy / move, sed, find) are parsed against positive option lists
-//! ([`Spec`], [`parse_ps`]); anything outside a list is `unclassified` (round 3).
+//! ([`Spec`], [`parse_ps`]); anything outside a list is `unclassified` (round 3). Round 4:
+//! every program is a positive list ([`program_rule`]); a program, subcommand or option that
+//! is not listed is `unclassified`.
 
 use base64::Engine as _;
 
@@ -90,7 +92,6 @@ const SUDO: Opts = Opts {
         "-p",
         "-C",
         "-h",
-        "-D",
         "-r",
         "-t",
         "-T",
@@ -100,7 +101,8 @@ const SUDO: Opts = Opts {
         "--prompt",
         "--close-from",
         "--host",
-        "--chdir",
+        // `-D` / `--chdir` move the working directory without the paths following it: not
+        // listed (round 4).
         "--role",
         "--type",
         "--command-timeout",
@@ -149,8 +151,9 @@ const ENV: Opts = Opts {
         "-",
     ],
 };
+// `-o FILE` / `--output FILE` write a file that is not checked: not listed (round 4).
 const TIME: Opts = Opts {
-    value: &["-f", "--format", "-o", "--output"],
+    value: &["-f", "--format"],
     flags: &[
         "-p",
         "-v",
@@ -406,87 +409,50 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
-/// An environment variable that makes programs run or load other code, or moves where they
-/// read their configuration (`HOME`, `XDG_CONFIG_*`, `GIT_CONFIG_*`). Case-insensitive (Windows
-/// environment names are).
-fn sensitive_name(name: &str) -> bool {
-    let name = name.to_ascii_uppercase();
-    LOADS_CODE.contains(&name.as_str())
-        || ["LD_", "DYLD_", "GIT_CONFIG_", "NPM_CONFIG_"]
-            .iter()
-            .any(|p| name.starts_with(p))
-        || [
-            "_COMMAND", "PAGER", "EDITOR", "VISUAL", "ASKPASS", "_RUNNER", "_WRAPPER",
-        ]
-        .iter()
-        .any(|s| name.ends_with(s))
+/// Environment variables a command may be given (`NAME=value cmd`, `env`, `export`, `cross-env`).
+/// Each changes only logging, colors, a mode string or the locale; none picks a program, loads
+/// code or moves where configuration is read (round 4: every other assignment is `unclassified`).
+///
+/// * `RUST_LOG`, `RUST_BACKTRACE`, `RUST_LIB_BACKTRACE`: Rust logging and backtraces.
+/// * `CARGO_TERM_COLOR`, `FORCE_COLOR`, `NO_COLOR`: output colors.
+/// * `CI`: non-interactive mode of test runners.
+/// * `NODE_ENV`: a mode string read by JavaScript code (it loads nothing by itself).
+/// * `PYTHONUNBUFFERED`, `PYTHONDONTWRITEBYTECODE`: output buffering, no `.pyc` files.
+/// * `TZ`, `LANG`, `LC_ALL`: time zone and locale.
+const ALLOWED_ENV: &[&str] = &[
+    "RUST_LOG",
+    "RUST_BACKTRACE",
+    "RUST_LIB_BACKTRACE",
+    "CARGO_TERM_COLOR",
+    "FORCE_COLOR",
+    "NO_COLOR",
+    "CI",
+    "NODE_ENV",
+    "PYTHONUNBUFFERED",
+    "PYTHONDONTWRITEBYTECODE",
+    "TZ",
+    "LANG",
+    "LC_ALL",
+];
+
+/// Case-insensitive (Windows environment names are).
+fn allowed_env(name: &str) -> bool {
+    ALLOWED_ENV.iter().any(|a| a.eq_ignore_ascii_case(name))
 }
 
-/// The class an environment assignment (`NAME=value cmd`, `env NAME=value`, `export`) adds:
-/// sensitive variables ([`sensitive_name`]) are `unclassified`; other `GIT_*`, `GH_*` and
-/// `GITHUB_*` variables change what git or gh does and are at least `command`.
+/// The class an environment assignment adds: `None` for an allowed variable, `unclassified`
+/// for any other (it may change what the command runs or loads).
 fn assignment_rule(word: &str) -> Option<Rule> {
     if !is_assignment(word) {
         return None;
     }
     let name = word.split('=').next().unwrap_or_default();
-    if sensitive_name(name) {
-        Some((Unclassified, "environment variable that runs or loads code"))
-    } else if ["GIT_", "GH_", "GITHUB_"]
-        .iter()
-        .any(|p| name.to_ascii_uppercase().starts_with(p))
-    {
-        Some((Command, "environment variable that changes git or gh"))
-    } else {
+    if allowed_env(name) {
         None
+    } else {
+        Some((Unclassified, "environment variable not in the allowed list"))
     }
 }
-
-const LOADS_CODE: &[&str] = &[
-    "PATH",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "PS4",
-    "PROMPT_COMMAND",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "CDPATH",
-    "GLOBIGNORE",
-    "NODE_OPTIONS",
-    "NODE_PATH",
-    "PYTHONSTARTUP",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PERL5OPT",
-    "PERL5LIB",
-    "PERLLIB",
-    "RUBYOPT",
-    "RUBYLIB",
-    "JAVA_TOOL_OPTIONS",
-    "_JAVA_OPTIONS",
-    "JDK_JAVA_OPTIONS",
-    "BROWSER",
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_SSH",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_CONFIG",
-    "LESSOPEN",
-    "LESSCLOSE",
-    "HOME",
-    "XDG_CONFIG_HOME",
-    "XDG_CONFIG_DIRS",
-    "ZDOTDIR",
-    "INPUTRC",
-    "SHELL",
-];
 
 /// Wrappers whose options or command syntax are not modelled: what they run is not recovered.
 const OPAQUE_WRAPPERS: &[&str] = &[
@@ -575,6 +541,7 @@ fn strip_and_classify(argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 
 fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) -> Rule {
     let mut i = 0;
+    let mut checked = 0;
     let mut via_xargs = false;
     let cmd = ctx.dialect == Dialect::Cmd;
     loop {
@@ -596,6 +563,24 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
             i += 1;
             continue;
         }
+        // B1 (round 4): a command word with an unquoted wildcard names whatever file matches.
+        if ctx.globbed(first) {
+            return (Unclassified, "command name with a wildcard");
+        }
+        // B3 (round 4): `rd/s/q`, `cmd/c`, `del.` are split differently by cmd.
+        if cmd && cmd_glued(first) {
+            return (Unclassified, "cmd command word not split as cmd splits it");
+        }
+        // Wrapper arguments with an unquoted wildcard can expand into more words and shift
+        // which word is the command (`sudo -u * cmd`).
+        // (Each word is looked at once: `checked` words were seen in earlier rounds.)
+        if argv[checked..i]
+            .iter()
+            .any(|a| ctx.globbed(a) && !is_assignment(a))
+        {
+            return (Unclassified, "wrapper argument with a wildcard");
+        }
+        checked = i;
         // cmd: `@` only hides the echo of the command.
         let name = if cmd {
             program_name(first.trim_start_matches('@'))
@@ -733,9 +718,12 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
                 return (Unclassified, "wrapper whose command is not recovered")
             }
             // `npm --prefix x exec ...`: options before the runner subcommand are not modelled.
-            n if rest
-                .iter()
-                .any(|a| runner_subcommands(n).contains(&a.as_str())) =>
+            // Without leading options the first argument is the subcommand, so a script named
+            // `x` (`npm run x`) is not one.
+            n if rest.first().is_some_and(|a| a.starts_with('-'))
+                && rest
+                    .iter()
+                    .any(|a| runner_subcommands(n).contains(&a.as_str())) =>
             {
                 return (
                     Unclassified,
@@ -765,13 +753,14 @@ fn strip_inner(argv: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
     rule
 }
 
-/// `uv run` / `uvx` / `uv tool run` options; `start` is the index of the first option.
+/// `uv run` / `uvx` / `uv tool run` options; `start` is the index of the first option. A module
+/// or script (`-m`, `--script`) runs code that is not visible.
 fn uv_run(after: &[String], start: usize) -> Result<usize, Rule> {
     if after
         .iter()
         .any(|a| a == "-m" || a == "--module" || a == "--script" || a == "-s")
     {
-        return Err((Command, "uv run module or script"));
+        return Err((Unclassified, "uv run module or script"));
     }
     skip_opts(after, &UV_RUN)
         .map(|k| start + k)
@@ -856,71 +845,30 @@ fn env_wrapper(rest: &[String], ctx: &mut Ctx, out: &mut Out, floor: &mut Rule) 
     EnvResult::Next(k.min(rest.len()))
 }
 
-/// Bash builtins that evaluate array subscripts arithmetically: `a[$(cmd)]` runs `cmd` even
-/// when the text was quoted.
-const SUBSCRIPT_BUILTINS: &[&str] = &[
-    "printf",
-    "read",
-    "unset",
-    "declare",
-    "typeset",
-    "local",
-    "export",
-    "readonly",
-    "test",
-    "[",
-    "[[",
-    "mapfile",
-    "readarray",
-    "wait",
-];
-
-/// An interpreter given code inline (`python -c`, `node -e`, `perl -e`, ...).
-fn inline_code(name: &str, args: &[String]) -> bool {
-    let (letters, longs): (&str, &[&str]) = match name {
-        "node" | "nodejs" | "bun" => ("ep", &["--eval", "--print"]),
-        "deno" => return args.first().is_some_and(|a| a == "eval"),
-        n if n.starts_with("python") || n == "py" || n.starts_with("pypy") => ("c", &[]),
-        "perl" => ("eE", &[]),
-        "ruby" => ("e", &[]),
-        "php" => ("r", &[]),
-        "osascript" | "rscript" => ("e", &["--expr"]),
-        _ => return false,
-    };
-    for a in args {
-        if a == "--" || (name.starts_with("python") && a == "-m") {
-            break;
-        }
-        if longs.iter().any(|l| long_opt(a, l)) {
-            return true;
-        }
-        if cluster(a).is_some_and(|c| c.chars().any(|ch| letters.contains(ch))) {
-            return true;
-        }
-    }
-    false
-}
-
-/// `export` / `declare` / `typeset` / `local` / `readonly` (and cmd `set`): the assignments
-/// apply to the commands that follow.
-/// A sensitive name without a value (`export PATH`) exports what an earlier, unseen assignment
-/// set; `-n` makes a name reference, whose assignments write another variable.
+/// `export` / `declare` / `typeset` / `local` / `readonly`: the assignments apply to the
+/// commands that follow, so they follow [`ALLOWED_ENV`]; a bare name exports what an earlier,
+/// unseen assignment set. Only the attribute options `-x`, `-r`, `-g` and `-p` (print) are
+/// known (`-n` makes a name reference, `-i` evaluates arithmetic, `-f` exports functions).
 fn declare_rule(args: &[String]) -> Rule {
-    if args
-        .iter()
-        .any(|a| cluster(a).is_some_and(|c| c.contains('n')))
-    {
-        return (Unclassified, "name reference");
+    let unknown = (Unclassified, "variable declaration not understood");
+    for a in args {
+        if let Some(flags) = a.strip_prefix('-').or_else(|| a.strip_prefix('+')) {
+            if flags.is_empty() || !flags.chars().all(|c| "xrgp".contains(c)) {
+                return unknown;
+            }
+        } else if is_assignment(a) {
+            if let Some(rule) = assignment_rule(a) {
+                return rule;
+            }
+        } else if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if !allowed_env(a) {
+                return (Unclassified, "environment variable not in the allowed list");
+            }
+        } else {
+            return unknown;
+        }
     }
-    let bare_sensitive = args
-        .iter()
-        .any(|a| !a.starts_with('-') && !a.contains('=') && sensitive_name(a));
-    if bare_sensitive {
-        return (Unclassified, "environment variable that runs or loads code");
-    }
-    args.iter()
-        .filter_map(|a| assignment_rule(a))
-        .fold((ReadOnly, "variable assignment"), max)
+    (ReadOnly, "variable assignment")
 }
 
 /// PowerShell provider drives that define commands or environment (`alias:`, `function:`,
@@ -935,15 +883,13 @@ fn names_command_drive(a: &str) -> bool {
             .any(|d| lower.contains(d))
 }
 
-/// `source` / `.` (POSIX): runs a file in the current shell. Standard input or a descriptor
-/// path as the file is not recovered.
-fn source_rule(args: &[String], ctx: &Ctx) -> Rule {
-    match args.first() {
-        None => (Unclassified, "source without a file"),
-        Some(_) if ctx.stdin => (Unclassified, "source reads standard input"),
-        Some(f) if is_descriptor_path(f) => (Unclassified, "source reads standard input"),
-        Some(_) => (Command, "runs a script file"),
-    }
+/// A PowerShell path on a provider other than the file system (`HKCU:\x`, `Cert:\`,
+/// `Registry::HKEY_...`): a drive name longer than one letter, or a provider-qualified path.
+fn ps_provider_path(a: &str) -> bool {
+    a.contains("::")
+        || a.split_once(':').is_some_and(|(drive, _)| {
+            drive.len() > 1 && drive.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
 }
 
 /// `/dev/stdin`, `/dev/fd/N`, `/proc/self/fd/N` and the like.
@@ -951,67 +897,84 @@ fn is_descriptor_path(a: &str) -> bool {
     a.starts_with("/dev/") || a.starts_with("/proc/")
 }
 
+/// cmd builtins. cmd ends a builtin name at characters other than a space (`rd/s/q x`, `del.`,
+/// `cd..`), which this reader does not split.
+const CMD_BUILTINS: &[&str] = &[
+    "assoc", "break", "call", "cd", "chdir", "cls", "color", "copy", "date", "del", "dir", "echo",
+    "endlocal", "erase", "exit", "for", "ftype", "goto", "if", "md", "mkdir", "mklink", "move",
+    "path", "pause", "popd", "prompt", "pushd", "rd", "rem", "ren", "rename", "rmdir", "set",
+    "setlocal", "shift", "start", "time", "title", "type", "ver", "verify", "vol",
+];
+
+/// A cmd command word with `/` (`rd/s/q`, `cmd/c`), or a builtin name glued to more
+/// characters (`del.`, `rd\x`): not split the way cmd splits it.
+fn cmd_glued(word: &str) -> bool {
+    let w = word.trim_start_matches('@');
+    if w.contains('/') {
+        return true;
+    }
+    let lead: String = w
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    lead.len() < w.len() && CMD_BUILTINS.contains(&lead.as_str())
+}
+
+/// B2 (round 4): a shell expands an unquoted glob before the program sees it, so a word that
+/// starts with a glob character can become an option (`*` matching a file named `-rf` or
+/// `--output=x`). Such a word before the end of options (`--`, unless it may be an option's
+/// value) is `unclassified`. POSIX shells expand globs; PowerShell does so for native programs
+/// on Unix only.
+fn glob_may_be_option(args: &[String], ctx: &Ctx) -> bool {
+    let expands = ctx.dialect == Dialect::Posix
+        || (ctx.dialect == Dialect::PowerShell && ctx.platform == Platform::Unix);
+    if !expands {
+        return false;
+    }
+    for (k, a) in args.iter().enumerate() {
+        if a == "--" && (k == 0 || !args[k - 1].starts_with('-')) {
+            return false;
+        }
+        if ctx.glob_first(a) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Round 4: only programs in this positive list, with options and subcommands that pass their
+/// own positive lists, get `read_only`, `workspace_edit` or `command`; any other program is
+/// `unclassified` (stricter than the packet's "any other argv[0] → Command").
 fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     let args = &argv[1..];
-    if SUBSCRIPT_BUILTINS.contains(&name)
-        && args
-            .iter()
-            .any(|a| a.contains('[') && a.contains(['$', '`']))
-    {
-        return (Unclassified, "array subscript that can run a command");
-    }
-    if inline_code(name, args) {
-        return (Unclassified, "interpreter runs inline code");
-    }
     if ctx.dialect == Dialect::PowerShell && argv.iter().any(|a| names_command_drive(a)) {
         return (
             Unclassified,
             "PowerShell alias, function or environment drive",
         );
     }
-    let posix = ctx.dialect == Dialect::Posix;
+    if name != "echo" && glob_may_be_option(args, ctx) {
+        return (Unclassified, "unquoted wildcard may expand to an option");
+    }
+    let ps = ctx.dialect == Dialect::PowerShell;
+    let cmd = ctx.dialect == Dialect::Cmd;
     match name {
-        "read" | "mapfile" | "readarray" if posix => {
-            (Unclassified, "builtin that assigns variables from input")
-        }
-        "printf"
-            if args
-                .iter()
-                .any(|a| cluster(a).is_some_and(|c| c.contains('v'))) =>
-        {
-            (Unclassified, "printf -v assigns a variable")
-        }
-        "source" | "." if posix => source_rule(args, ctx),
-        "[[" if args
-            .iter()
-            .any(|a| matches!(a.as_str(), "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge")) =>
-        {
-            (Unclassified, "arithmetic comparison")
-        }
-        "trap" | "let" | "enable" | "awk" | "gawk" | "mawk" | "nawk" | "set-alias"
-        | "new-alias" | "sal" | "nal" | "doskey" => {
-            (Unclassified, "runs or defines code that is not recovered")
-        }
-        "alias" if args.iter().any(|a| a.contains('=')) => {
-            (Unclassified, "runs or defines code that is not recovered")
-        }
-        "hash" if args.iter().any(|a| a.starts_with("-p")) => {
-            (Unclassified, "runs or defines code that is not recovered")
-        }
-        "export" | "declare" | "typeset" | "local" | "readonly" => declare_rule(args),
+        "export" | "declare" | "typeset" | "local" | "readonly" if !cmd => declare_rule(args),
         // cmd `set` changes variables that later `%NAME%` and program lookups use.
-        "set" if ctx.dialect == Dialect::Cmd && !args.is_empty() => {
-            (Unclassified, "cmd set changes the environment")
-        }
-        "set" if ctx.dialect == Dialect::Cmd => (ReadOnly, "cmd set lists variables"),
-        "printenv" => (ReadOnly, "read-only command"),
+        "set" if cmd && !args.is_empty() => (Unclassified, "cmd set changes the environment"),
+        "set" if cmd => (ReadOnly, "cmd set lists variables"),
+        "true" | "false" if !cmd && args.is_empty() => (ReadOnly, "no-op"),
         "bash" | "sh" | "zsh" | "dash" | "ksh" | "fish" => shell_rule(args, ctx, out),
         "cmd" => cmd_rule(args, ctx, out),
         "powershell" | "pwsh" => powershell_rule(args, ctx, out),
         "git" => git_rule(args, ctx, out),
         "gh" => gh_rule(args, ctx, out),
-        "curl" => max(curl_rule(args, ctx, out), ps_web_rule(args, ctx, out)),
-        "wget" => max(wget_rule(args, ctx, out), ps_web_rule(args, ctx, out)),
+        // Windows PowerShell aliases `curl` and `wget` to `Invoke-WebRequest`.
+        "curl" if ps => max(curl_rule(args, ctx, out), ps_web_rule(args, ctx, out)),
+        "wget" if ps => max(wget_rule(args, ctx, out), ps_web_rule(args, ctx, out)),
+        "curl" => curl_rule(args, ctx, out),
+        "wget" => wget_rule(args, ctx, out),
         "invoke-restmethod" | "irm" | "invoke-webrequest" | "iwr" => ps_web_rule(args, ctx, out),
         "rm" | "unlink" | "rmdir" | "rd" | "del" | "erase" | "remove-item" | "ri" | "rimraf" => {
             delete_rule(name, args, ctx, out)
@@ -1019,7 +982,7 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
         "format" | "format-volume" | "clear-disk" | "diskpart" | "shred" | "truncate" | "dd"
         | "wipefs" => (DestructiveCommand, "destructive disk or file command"),
         n if n.starts_with("mkfs") => (DestructiveCommand, "destructive disk or file command"),
-        "sqlite3" | "psql" | "mysql" | "mariadb" => sql_rule(name, args, ctx),
+        "sqlite3" | "psql" | "mysql" | "mariadb" | "sqlcmd" => sql_rule(name, args, ctx),
         "find" => find_rule(args, ctx, out),
         "mv" | "move" | "move-item" | "mi" | "ren" | "rename" | "rename-item" | "rni" => {
             copy_move_rule(name, args, ctx, out, PathIntent::Delete)
@@ -1027,33 +990,31 @@ fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Ru
         "cp" | "copy" | "copy-item" | "cpi" => {
             copy_move_rule(name, args, ctx, out, PathIntent::Read)
         }
-        "touch" | "mkdir" | "md" | "new-item" | "ni" | "tee" | "out-file" | "set-content"
-        | "add-content" | "ac" | "chmod" | "chown" | "ln" => write_rule(name, args, ctx, out),
+        "touch" | "mkdir" | "md" | "tee" | "chmod" | "ln" => write_tool_rule(name, args, ctx, out),
+        "new-item" | "ni" => new_item_rule(args, ctx, out),
+        n if PS_WRITERS.contains(&n) => ps_write_rule(n, args, ctx, out),
         "sed" => sed_rule(args, ctx, out),
-        "ls" | "dir" | "cat" | "type" | "head" | "tail" | "less" | "more" | "wc"
-        | "get-childitem" | "gci" | "get-content" | "gc" | "tree" => {
-            read_rule(name, args, ctx, out)
-        }
-        "grep" | "egrep" | "fgrep" | "rg" | "findstr" | "select-string" | "sls" => {
-            grep_rule(name, args, ctx, out)
-        }
-        "echo" | "pwd" | "which" | "where" => (ReadOnly, "read-only command"),
+        n if READERS.contains(&n) => read_rule(n, args, ctx, out),
         "cd" | "chdir" | "pushd" | "popd" | "set-location" | "sl" => cd_rule(name, args, ctx, out),
-        "eval" | "iex" | "invoke-expression" | "invoke-command" | "icm" | "start-process"
-        | "saps" | "start" | "runas" | "start-job" | "sajb" | "start-threadjob" | "wsl" | "su" => {
-            (Unclassified, "starts a command that is not recovered")
-        }
-        _ => (Command, "other command"),
+        "cargo" => cargo_rule(args, ctx, out),
+        "npm" | "pnpm" | "yarn" | "bun" => js_runner_rule(name, args, ctx, out),
+        "pytest" | "py.test" => pytest_rule(args, ctx, out),
+        n if is_python(n) => python_rule(args, ctx, out),
+        "node" => node_rule(args, ctx, out),
+        "go" => go_rule(args, ctx, out),
+        "make" => make_rule(args, ctx, out),
+        "dotnet" => dotnet_rule(args, ctx, out),
+        _ => (Unclassified, "program not in the known list"),
     }
 }
 
 // ---- shells ---------------------------------------------------------------------------------
 
-/// `bash|sh|zsh|dash|ksh|fish [options] -c <string>`; without `-c` a script file runs
-/// (`command`) or commands are read from standard input (`unclassified`).
+/// `bash|sh|zsh|dash|ksh|fish [options] -c <string>`: the string is classified. A script file,
+/// standard input, or startup files (`-i`, `-l`, `--login`, `--rcfile`) run code that is not
+/// visible (`unclassified`, round 4).
 fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     const LONG_FLAGS: &[&str] = &[
-        "--login",
         "--norc",
         "--noprofile",
         "--posix",
@@ -1064,9 +1025,7 @@ fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
         "--protected",
         "--no-config",
         "--private",
-        "--interactive",
     ];
-    const LONG_VALUE: &[&str] = &["--rcfile", "--init-file"];
     let mut k = 0;
     let mut cmd_mode = false;
     let mut stdin = false;
@@ -1086,10 +1045,8 @@ fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
         if a.starts_with("--") {
             if LONG_FLAGS.contains(&a.as_str()) {
                 k += 1;
-            } else if LONG_VALUE.contains(&a.as_str()) {
-                k += 2;
             } else {
-                return (Unclassified, "unknown shell option");
+                return (Unclassified, "unknown shell option or startup file");
             }
             continue;
         }
@@ -1099,6 +1056,7 @@ fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
                 match ch {
                     'c' => cmd_mode = true,
                     's' => stdin = true,
+                    'i' | 'l' => return (Unclassified, "shell reads startup files"),
                     'o' | 'O' => extra += 1,
                     c if c.is_ascii_alphabetic() => {}
                     _ => return (Unclassified, "unknown shell option"),
@@ -1123,7 +1081,7 @@ fn shell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     if ctx.stdin {
         return (Unclassified, "shell script given standard input");
     }
-    (Command, "runs a script file")
+    (Unclassified, "runs a script file that is not visible")
 }
 
 /// `cmd [/d] [/s] [/q] ... /c|/k <command>` (also `//c` from Git Bash).
@@ -1235,8 +1193,14 @@ fn powershell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
     let mut k = 0;
     while let Some(a) = args.get(k) {
         let Some((name, attached)) = ps_param(a, true) else {
-            // Positional: the rest is the command.
+            // Positional: the rest is the command (`-` reads standard input).
             let text = args[k..].join(" ");
+            if text.trim() == "-" {
+                return (
+                    Unclassified,
+                    "powershell reads commands from standard input",
+                );
+            }
             return unwrap_text(
                 &text,
                 ctx,
@@ -1282,7 +1246,7 @@ fn powershell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
                     Unclassified,
                     "powershell reads commands from standard input",
                 ),
-                Some(_) => (Command, "runs a script file"),
+                Some(_) => (Unclassified, "runs a script file that is not visible"),
             };
         }
         if NO_VALUE.iter().any(|&(full, min)| prefix_of(n, full, min)) {
@@ -1301,86 +1265,24 @@ fn powershell_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
 
 // ---- git ------------------------------------------------------------------------------------
 
-const GIT_KNOWN: &[&str] = &[
-    "add",
-    "am",
-    "annotate",
-    "apply",
-    "archive",
-    "bisect",
-    "bundle",
-    "cat-file",
+/// Read-only subcommands recognized without options (round 4: other subcommands without an
+/// option list are `unclassified`).
+const GIT_PLAIN_READ: &[&str] = &[
     "check-attr",
     "check-ignore",
     "check-mailmap",
     "check-ref-format",
     "cherry",
-    "cherry-pick",
-    "citool",
-    "clone",
-    "column",
-    "commit",
-    "commit-graph",
-    "commit-tree",
     "count-objects",
-    "credential",
-    "describe",
     "diff-files",
     "diff-index",
     "diff-tree",
-    "difftool",
-    "fast-export",
-    "fast-import",
-    "for-each-ref",
-    "format-patch",
-    "fsck",
-    "gc",
-    "grep",
-    "gui",
-    "hash-object",
-    "help",
-    "init",
-    "instaweb",
-    "lfs",
     "ls-remote",
-    "ls-tree",
-    "maintenance",
-    "merge",
-    "merge-base",
-    "merge-file",
     "merge-tree",
-    "mergetool",
-    "mktag",
-    "mktree",
-    "mv",
     "name-rev",
-    "notes",
-    "pull",
     "range-diff",
-    "read-tree",
-    "rebase",
-    "repack",
-    "replace",
-    "request-pull",
-    "rerere",
-    "rev-list",
-    "revert",
-    "rm",
-    "shortlog",
     "show-branch",
-    "show-ref",
-    "sparse-checkout",
-    "submodule",
-    "symbolic-ref",
-    "unpack-objects",
-    "update-index",
     "var",
-    "verify-commit",
-    "verify-pack",
-    "verify-tag",
-    "version",
-    "whatchanged",
-    "write-tree",
 ];
 
 /// Letters of a single-dash option cluster (`-fu` → `fu`); `None` for `--long` or non-options.
@@ -2169,6 +2071,8 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         "rm" => parse_spec(rest, &GIT_RM),
         "submodule" => parse_spec(rest, &GIT_SUBMODULE),
         "worktree" => parse_spec(rest, &GIT_WORKTREE),
+        "init" => parse_spec(rest, &GIT_INIT),
+        "pull" => parse_spec(rest, &GIT_PULL),
         _ => {
             return git_simple(sub, rest);
         }
@@ -2197,22 +2101,41 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 (Command, "git tag create")
             }
         }
+        // A forced update (`--force`, `+src:dst`, `--update-head-ok`) can drop local commits
+        // from a branch; `src:dst` and pruning change local refs.
         "fetch" => {
-            let forced = p.has(&[
-                "f",
-                "force",
-                "u",
-                "update-head-ok",
-                "p",
-                "prune",
-                "P",
-                "prune-tags",
-            ]) || p.pos.iter().any(|a| a.starts_with('+'));
+            let forced = p.has(&["f", "force", "u", "update-head-ok"])
+                || p.pos
+                    .iter()
+                    .copied()
+                    .chain(p.values(&["refmap"]))
+                    .any(|a| a.starts_with('+'));
             if forced {
-                (Command, "git fetch --force or --prune")
+                (DestructiveCommand, "git fetch --force or +refspec")
+            } else if p.has(&["p", "prune", "P", "prune-tags", "refmap"])
+                || p.pos.iter().any(|a| a.contains(':'))
+            {
+                (Command, "git fetch updates local refs")
             } else {
                 (ReadOnly, "git fetch")
             }
+        }
+        "pull" => {
+            if p.has(&["f", "force"]) || p.pos.iter().any(|a| a.starts_with('+')) {
+                (DestructiveCommand, "git pull --force or +refspec")
+            } else {
+                (Command, "git pull")
+            }
+        }
+        // B9 (round 4): the new repository and a separate git directory are written.
+        "init" => {
+            if p.pos.len() > 1 {
+                return GIT_UNKNOWN;
+            }
+            for dir in p.pos.iter().copied().chain(p.values(&["separate-git-dir"])) {
+                out.path(ctx, dir, PathIntent::Write);
+            }
+            (Command, "git init")
         }
         "checkout" => git_checkout(&p),
         "switch" => {
@@ -2245,7 +2168,7 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                 (DestructiveCommand, "git clean")
             }
         }
-        "config" => git_config(&p),
+        "config" => git_config(&p, ctx, out),
         "remote" => match first {
             None | Some("show" | "get-url") => (ReadOnly, "git remote read"),
             Some("prune" | "update") => (Command, "git remote prune"),
@@ -2264,6 +2187,12 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             }
             if let Some(dir) = p.pos.get(1) {
                 out.path(ctx, dir, PathIntent::Write);
+            }
+            for dir in p.values(&["separate-git-dir"]) {
+                out.path(ctx, dir, PathIntent::Write);
+            }
+            for dir in p.values(&["reference", "reference-if-able"]) {
+                out.path(ctx, dir, PathIntent::Read);
             }
             (Command, "git clone")
         }
@@ -2287,7 +2216,24 @@ fn git_sub(sub: &str, rest: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         "worktree" => match first {
             Some("remove" | "prune") => (WorktreeRemove, "git worktree remove"),
             Some("list") | None => (ReadOnly, "git worktree list"),
-            Some("add" | "lock" | "unlock" | "move" | "repair") => (Command, "git worktree"),
+            // B9 (round 4): `add <path> [<commit-ish>]` and `move <worktree> <new-path>` write
+            // the new path.
+            Some("add") => match p.pos.get(1) {
+                Some(path) if p.pos.len() <= 3 => {
+                    out.path(ctx, path, PathIntent::Write);
+                    (Command, "git worktree add")
+                }
+                _ => GIT_UNKNOWN,
+            },
+            Some("move") => match (p.pos.get(1), p.pos.get(2)) {
+                (Some(from), Some(to)) if p.pos.len() == 3 => {
+                    out.path(ctx, from, PathIntent::Write);
+                    out.path(ctx, to, PathIntent::Write);
+                    (Command, "git worktree move")
+                }
+                _ => GIT_UNKNOWN,
+            },
+            Some("lock" | "unlock" | "repair") => (Command, "git worktree"),
             Some(_) => GIT_UNKNOWN,
         },
         _ => GIT_UNKNOWN,
@@ -2312,13 +2258,11 @@ fn git_simple(sub: &str, rest: &[String]) -> Rule {
         "show-ref" => git_known(rest, &GIT_SHOW_REF, read),
         "for-each-ref" => git_known(rest, &GIT_FOR_EACH_REF, read),
         "help" | "version" => git_known(rest, &GIT_HELP, (ReadOnly, "git help")),
-        "pull" => git_known(rest, &GIT_PULL, command),
         "add" => git_known(rest, &GIT_ADD, command),
         "commit" => git_known(rest, &GIT_COMMIT, command),
         "merge" => git_known(rest, &GIT_MERGE, command),
         "rebase" => git_known(rest, &GIT_REBASE, command),
         "cherry-pick" | "revert" => git_known(rest, &GIT_PICK, command),
-        "init" => git_known(rest, &GIT_INIT, command),
         "mv" => git_known(rest, &GIT_MV, command),
         "stash" => git_stash(rest),
         "reflog" => match rest.first().map(String::as_str) {
@@ -2337,15 +2281,20 @@ fn git_simple(sub: &str, rest: &[String]) -> Rule {
             }
         }
         "bisect" if rest.first().is_some_and(|a| a == "run") => (Unclassified, "git bisect run"),
-        // Other known subcommands: only without options (their options are not listed).
-        s if GIT_KNOWN.contains(&s) => {
+        // Read-only subcommands without an option list: only without options.
+        s if GIT_PLAIN_READ.contains(&s) => {
             if rest.iter().any(|a| a.starts_with('-')) {
                 GIT_UNKNOWN
             } else {
-                command
+                read
             }
         }
-        _ => (Unclassified, "unknown git subcommand (may be an alias)"),
+        // Round 4: any other subcommand (an alias, `apply`, `am`, `bundle`, `credential`,
+        // `difftool`, `gc`, `notes`, `remote-ext`, ...) is not in the positive list.
+        _ => (
+            Unclassified,
+            "git subcommand not in the known list (may be an alias or run a program)",
+        ),
     }
 }
 
@@ -2476,7 +2425,7 @@ fn git_checkout(p: &Parsed) -> Rule {
     }
 }
 
-fn git_config(p: &Parsed) -> Rule {
+fn git_config(p: &Parsed, ctx: &Ctx, out: &mut Out) -> Rule {
     let first = p.pos.first().copied();
     let writes = p.has(&[
         "unset",
@@ -2500,7 +2449,17 @@ fn git_config(p: &Parsed) -> Rule {
         "get-colorbool",
         "list",
         "l",
-    ]) || matches!(first, Some("get" | "list"));
+    ]) || matches!(first, Some("get" | "list"))
+        // `git config <key>`: one name with a dot and no value reads it.
+        || (p.pos.len() == 1 && first.is_some_and(|k| k.contains('.')));
+    let intent = if !writes && reads {
+        PathIntent::Read
+    } else {
+        PathIntent::Write
+    };
+    for file in p.values(&["f", "file"]) {
+        out.path(ctx, file, intent);
+    }
     if !writes && reads {
         (ReadOnly, "git config read")
     } else {
@@ -2781,17 +2740,49 @@ fn gh_coarse(group: &str, cmd: Option<&str>, after: &[String]) -> Rule {
     }
 }
 
-/// The REST path of a `gh api` endpoint: no scheme and host, query, fragment or surrounding
-/// slashes; lower case.
+/// The REST path of a `gh api` endpoint as the server reads it: no scheme and host, query or
+/// fragment; percent-escapes decoded; empty and `.` segments dropped, `..` applied; lower case.
 fn api_path(endpoint: &str) -> String {
-    let mut e = endpoint;
+    let lower = endpoint.to_ascii_lowercase();
+    let mut e = lower.as_str();
     for scheme in ["https://", "http://"] {
         if let Some(rest) = e.strip_prefix(scheme) {
             e = rest.split_once('/').map_or("", |(_, path)| path);
         }
     }
     let e = e.split(['?', '#']).next().unwrap_or_default();
-    e.trim_matches('/').to_ascii_lowercase()
+    let decoded = percent_decode(e).to_ascii_lowercase();
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
+}
+
+/// Decodes `%XX` escapes once (invalid escapes are kept as typed).
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let hex = |c: Option<&u8>| c.and_then(|c| (*c as char).to_digit(16));
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            if let (Some(h), Some(l)) = (hex(b.get(i + 1)), hex(b.get(i + 2))) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `gh api` (APR-8): a method other than GET, any field or `--input` writes (gh defaults to POST
@@ -2885,253 +2876,256 @@ fn gh_api(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 
 // ---- network --------------------------------------------------------------------------------
 
-/// The long option of `names` that `name` names: itself, or the first one it abbreviates
-/// (GNU getopt and curl accept unambiguous prefixes; an ambiguous one picks a listed option).
-fn expand_long<'n>(name: &'n str, names: &[&'static str]) -> &'n str {
-    if names.contains(&name) || name.len() < 2 {
-        return name;
+/// A URL this reader understands: `http://` or `https://`, or no scheme (`host[:port]/path`,
+/// which curl and wget read as HTTP). `file://`, `ftp://`, `dict://`, ... are not modelled.
+fn web_url_ok(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if let Some((scheme, _)) = lower.split_once("://") {
+        return matches!(scheme, "http" | "https");
     }
-    names
-        .iter()
-        .copied()
-        .find(|full| full.starts_with(name))
-        .unwrap_or(name)
+    match lower.split_once(':') {
+        None => true,
+        // `host:port/...`
+        Some((host, rest)) => !host.contains('/') && rest.starts_with(|c: char| c.is_ascii_digit()),
+    }
 }
 
-/// Walks options; for a single-dash cluster, a letter in `value_chars` takes the rest of the
-/// cluster or the next argument as its value. Long options are expanded against `long_names`
-/// (abbreviations). Calls `f(option, value)` for every option.
-fn walk_options<'a>(
-    args: &'a [String],
-    value_chars: &str,
-    long_value: &[&str],
-    long_names: &[&'static str],
-    mut f: impl FnMut(&str, Option<&'a str>),
-) {
-    let mut k = 0;
-    while let Some(a) = args.get(k) {
-        k += 1;
-        if let Some(long) = a.strip_prefix("--") {
-            if long.is_empty() {
-                break;
-            }
-            match long.split_once('=') {
-                Some((name, value)) => f(expand_long(name, long_names), Some(value)),
-                None => {
-                    let name = expand_long(long, long_names);
-                    if long_value.contains(&name) {
-                        f(name, args.get(k).map(String::as_str));
-                        k += 1;
-                    } else {
-                        f(name, None);
-                    }
-                }
-            }
-        } else if let Some(c) = cluster(a) {
-            for (idx, ch) in c.char_indices() {
-                if value_chars.contains(ch) {
-                    let rest = &c[idx + ch.len_utf8()..];
-                    let value = if rest.is_empty() {
-                        k += 1;
-                        args.get(k - 1).map(String::as_str)
-                    } else {
-                        Some(rest)
-                    };
-                    f(&c[idx..idx + ch.len_utf8()], value);
-                    break;
-                }
-                f(&c[idx..idx + ch.len_utf8()], None);
-            }
-        }
-    }
+/// The file a curl data or form value reads (`@file`, `name=@file`, `name=<file`, and for
+/// `--data-urlencode` also `name@file`).
+fn data_file<'v>(opt: &str, value: &'v str) -> Option<&'v str> {
+    value
+        .strip_prefix('@')
+        .or_else(|| value.split_once("=@").map(|(_, f)| f))
+        .or_else(|| value.split_once("=<").map(|(_, f)| f))
+        .or_else(|| {
+            (opt == "data-urlencode")
+                .then(|| value.split_once('@').map(|(_, f)| f))
+                .flatten()
+        })
 }
+
+/// curl options (B10, round 4). `--config`, `--expand-*`, `--variable`, `--write-out`,
+/// `--quote`, `--stderr`, `--trace*`, `--libcurl`, `--next` and every other option are not
+/// listed (`unclassified`).
+const CURL: Spec = Spec {
+    short: "sSLfiIvkgN46#jOJGR0Zq",
+    short_val: "XdFTHAemuxbcrzoDCYyUE",
+    long: "silent show-error location fail fail-with-body include head verbose insecure globoff \
+           no-buffer ipv4 ipv6 progress-bar junk-session-cookies remote-name remote-name-all \
+           remote-header-name get remote-time http1.0 http1.1 http2 http2-prior-knowledge \
+           compressed create-dirs no-progress-meter parallel retry-all-errors \
+           retry-connrefused help version",
+    long_val: "request data data-raw data-binary data-ascii data-urlencode json form form-string \
+               upload-file header user-agent referer max-time connect-timeout retry retry-delay \
+               retry-max-time user proxy cookie cookie-jar range time-cond output output-dir \
+               dump-header continue-at speed-limit speed-time proxy-user cert key cacert capath \
+               max-filesize limit-rate resolve connect-to url max-redirs oauth2-bearer",
+    abbrev: false,
+    ..SPEC
+};
 
 fn curl_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    const VALUE_CHARS: &str = "AbcCdDeEFhHKmoPQrtTuUwxXyYz";
-    const LONG_VALUE: &[&str] = &[
-        "request",
-        "data",
-        "data-raw",
-        "data-binary",
-        "data-urlencode",
-        "data-ascii",
-        "json",
-        "form",
-        "form-string",
-        "upload-file",
-        "config",
-        "quote",
-        "output",
-        "header",
-        "user",
-        "user-agent",
-        "url",
-        "referer",
-        "cookie",
-        "cookie-jar",
-        "proxy",
-        "max-time",
-    ];
+    let unknown = (Unclassified, "curl option or URL not in the known list");
+    let Some(p) = parse_spec(args, &CURL) else {
+        return unknown;
+    };
     let mut rule = (Command, "curl");
-    walk_options(
-        args,
-        VALUE_CHARS,
-        LONG_VALUE,
-        LONG_VALUE,
-        |opt, value| match opt {
+    for (name, value) in &p.opts {
+        let v = value.unwrap_or_default();
+        match name.as_str() {
             "X" | "request" => {
-                if value.is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
+                if !matches!(v.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
                     rule = max(rule, (ExternalWrite, "curl non-GET method"));
                 }
             }
-            "d" | "data" | "data-raw" | "data-binary" | "data-urlencode" | "data-ascii"
-            | "json" | "F" | "form" | "form-string" => {
-                let file = value.and_then(|v| {
-                    v.strip_prefix('@')
-                        .or_else(|| v.split_once("=@").map(|(_, f)| f))
-                        .or_else(|| v.split_once("=<").map(|(_, f)| f))
-                });
-                if let Some(file) = file {
+            "d" | "data" | "data-binary" | "data-ascii" | "data-urlencode" | "json" | "F"
+            | "form" => {
+                if let Some(file) = data_file(name, v) {
                     out.path(ctx, file, PathIntent::Read);
                 }
                 rule = max(rule, (ExternalWrite, "curl sends data"));
             }
-            "T" | "upload-file" | "K" | "config" => {
-                if let Some(file) = value {
-                    out.path(ctx, file, PathIntent::Read);
-                }
-                rule = max(rule, (ExternalWrite, "curl uploads or reads a config"));
+            "data-raw" | "form-string" => rule = max(rule, (ExternalWrite, "curl sends data")),
+            "T" | "upload-file" => {
+                out.path(ctx, v, PathIntent::Read);
+                rule = max(rule, (ExternalWrite, "curl uploads a file"));
             }
-            "Q" | "quote" => rule = max(rule, (ExternalWrite, "curl quote command")),
-            "o" | "output" => {
-                if let Some(file) = value {
-                    out.path(ctx, file, PathIntent::Write);
-                }
+            "o" | "output" | "output-dir" | "D" | "dump-header" | "c" | "cookie-jar" => {
+                out.path(ctx, v, PathIntent::Write);
             }
+            // The file name comes from the URL or the server, in the working directory.
+            "O" | "remote-name" | "remote-name-all" | "J" | "remote-header-name" => {
+                out.path(ctx, ".", PathIntent::Write);
+            }
+            "b" | "cookie" if !v.contains('=') => out.path(ctx, v, PathIntent::Read),
+            "E" | "cert" | "key" | "cacert" | "capath" => out.path(ctx, v, PathIntent::Read),
+            "url" if !web_url_ok(v) => return unknown,
             _ => {}
-        },
-    );
+        }
+    }
+    if p.pos.iter().any(|u| !web_url_ok(u)) {
+        return unknown;
+    }
     rule
 }
 
+/// wget options (B10, round 4). `-e` / `--execute` (wgetrc commands), `--config`, recursive
+/// download and every other option are not listed.
+const WGET: Spec = Spec {
+    short: "qvcNS",
+    short_val: "OoaPtTUi",
+    // `-nv`, `-nc`, `-nd`, `-nH`, `-np`.
+    short_opt: "n",
+    long: "quiet verbose no-verbose continue timestamping server-response spider \
+           no-check-certificate no-clobber no-directories no-host-directories no-parent \
+           content-disposition https-only show-progress no-cookies inet4-only inet6-only help \
+           version",
+    long_val: "output-document output-file append-output directory-prefix tries timeout \
+               user-agent header input-file post-data post-file body-data body-file method \
+               max-redirect wait user password http-user http-password referer load-cookies \
+               save-cookies ca-certificate",
+    abbrev: false,
+    ..SPEC
+};
+
 fn wget_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    const VALUE_CHARS: &str = "OoaPeiBtTwQUlARDIXY";
-    const LONG_VALUE: &[&str] = &[
-        "post-data",
-        "post-file",
-        "body-data",
-        "body-file",
-        "method",
-        "execute",
-        "output-document",
-        "output-file",
-        "append-output",
-        "directory-prefix",
-        "input-file",
-    ];
+    let unknown = (Unclassified, "wget option or URL not in the known list");
+    let Some(p) = parse_spec(args, &WGET) else {
+        return unknown;
+    };
     let mut rule = (Command, "wget");
-    walk_options(
-        args,
-        VALUE_CHARS,
-        LONG_VALUE,
-        LONG_VALUE,
-        |opt, value| match opt {
+    for (name, value) in &p.opts {
+        let v = value.unwrap_or_default();
+        match name.as_str() {
             "post-data" | "body-data" => rule = max(rule, (ExternalWrite, "wget sends data")),
             "post-file" | "body-file" => {
-                if let Some(file) = value {
-                    out.path(ctx, file, PathIntent::Read);
-                }
+                out.path(ctx, v, PathIntent::Read);
                 rule = max(rule, (ExternalWrite, "wget sends data"));
             }
             "method" => {
-                if value.is_none_or(|m| !m.eq_ignore_ascii_case("GET")) {
+                if !matches!(v.to_ascii_uppercase().as_str(), "GET" | "HEAD") {
                     rule = max(rule, (ExternalWrite, "wget non-GET method"));
                 }
             }
-            "e" | "execute" => rule = max(rule, (ExternalWrite, "wget --execute")),
-            "O" | "o" | "a" | "P" | "output-document" | "output-file" | "append-output"
-            | "directory-prefix" => {
-                if let Some(file) = value {
-                    out.path(ctx, file, PathIntent::Write);
-                }
-            }
-            "i" | "input-file" => {
-                if let Some(file) = value {
-                    out.path(ctx, file, PathIntent::Read);
-                }
+            "O" | "output-document" | "o" | "output-file" | "a" | "append-output" | "P"
+            | "directory-prefix" | "save-cookies" => out.path(ctx, v, PathIntent::Write),
+            "i" | "input-file" | "load-cookies" | "ca-certificate" => {
+                out.path(ctx, v, PathIntent::Read)
             }
             _ => {}
-        },
-    );
+        }
+    }
+    // Without `-O` the download is written in the working directory (or `-P`).
+    if !p.has(&["O", "output-document", "spider", "P", "directory-prefix"]) {
+        out.path(ctx, ".", PathIntent::Write);
+    }
+    if p.pos.iter().any(|u| !web_url_ok(u)) {
+        return unknown;
+    }
     rule
 }
 
-/// `Invoke-RestMethod` / `Invoke-WebRequest` (and Windows PowerShell's `curl`/`wget` aliases).
+/// `Invoke-RestMethod` / `Invoke-WebRequest` (and Windows PowerShell's `curl` / `wget`
+/// aliases), B10 round 4: parameters from a positive list. Any `-Method` / `-CustomMethod`
+/// (`-CM`) is `external_write` (an enum value such as `3` also names a method), as are `-Body`,
+/// `-Form` and `-InFile`; `-OutFile` is a written path.
 fn ps_web_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    const SWITCHES: &[&str] = &[
-        "usebasicparsing",
-        "usedefaultcredentials",
-        "disablekeepalive",
-        "skipcertificatecheck",
-        "passthru",
-        "resume",
-        "allowunencryptedauthentication",
-        "skipheadervalidation",
-        "skiphttperrorcheck",
-        "preservehttpmethodonredirect",
-        "preserveauthorizationonredirect",
-        "nobuffer",
-        "allowinsecureredirect",
-        "followrellink",
-    ];
+    const SWITCHES: &str = "usebasicparsing usedefaultcredentials proxyusedefaultcredentials \
+         disablekeepalive \
+         skipcertificatecheck passthru resume allowunencryptedauthentication skipheadervalidation \
+         skiphttperrorcheck preservehttpmethodonredirect preserveauthorizationonredirect nobuffer \
+         allowinsecureredirect followrellink";
+    const VALUES: &str = "uri method custommethod cm body form infile outfile contenttype \
+         headers useragent timeoutsec connectiontimeoutseconds operationtimeoutseconds \
+         maximumredirection maximumretrycount retryintervalsec websession sessionvariable sv \
+         authentication credential token proxy proxycredential certificate certificatethumbprint \
+         transferencoding sslprotocol httpversion maximumfollowrellink responseheadersvariable \
+         rhv statuscodevariable scv";
+    let unknown = (
+        Unclassified,
+        "web request parameter or URI not in the known list",
+    );
+    let Some(p) = parse_ps(args, SWITCHES, VALUES) else {
+        return unknown;
+    };
+    let Some(bound) = bind_ps(&p, &["uri"]) else {
+        return unknown;
+    };
     let mut rule = (Command, "web request");
-    let mut k = 0;
-    while let Some(a) = args.get(k) {
-        k += 1;
-        let Some((n, attached)) = ps_param(a, false) else {
-            continue;
-        };
-        let n = n.as_str();
-        if SWITCHES.iter().any(|s| prefix_of(n, s, n.len().max(3))) {
-            continue;
-        }
-        let value = match attached {
-            Some(v) => Some(v),
-            None => {
-                k += 1;
-                args.get(k - 1).map(String::as_str)
+    for (name, v) in &bound {
+        match *name {
+            "uri" if !web_url_ok(v) => return unknown,
+            "method" | "custommethod" | "cm" => {
+                rule = max(rule, (ExternalWrite, "web request with a method"))
             }
-        };
-        if prefix_of(n, "method", 2) || prefix_of(n, "custommethod", 2) {
-            if value.is_some_and(|m| !m.eq_ignore_ascii_case("GET")) {
-                rule = max(rule, (ExternalWrite, "web request non-GET method"));
+            "body" | "form" => rule = max(rule, (ExternalWrite, "web request sends a body")),
+            "infile" => {
+                out.path(ctx, v, PathIntent::Read);
+                rule = max(rule, (ExternalWrite, "web request sends a file"));
             }
-        } else if prefix_of(n, "body", 1) || prefix_of(n, "form", 3) {
-            rule = max(rule, (ExternalWrite, "web request sends a body"));
-        } else if prefix_of(n, "infile", 2) {
-            if let Some(file) = value {
-                out.path(ctx, file, PathIntent::Read);
-            }
-            rule = max(rule, (ExternalWrite, "web request sends a file"));
-        } else if prefix_of(n, "outfile", 2) {
-            if let Some(file) = value {
-                out.path(ctx, file, PathIntent::Write);
-            }
+            "outfile" => out.path(ctx, v, PathIntent::Write),
+            _ => {}
         }
     }
     rule
 }
 
-// ---- files ----------------------------------------------------------------------------------
-
-/// PowerShell cmdlets and aliases whose `-Param value` pairs must be skipped.
-fn is_ps_style(name: &str) -> bool {
-    name.contains('-')
-        || matches!(
-            name,
-            "gci" | "gc" | "ri" | "ni" | "cpi" | "mi" | "rni" | "sls" | "ac" | "sl"
-        )
+/// Binds the parsed parameters of a cmdlet: named values as given, and positional arguments to
+/// `roles` (in order) that were not named. The path parameters `path`, `literalpath`, `pspath`,
+/// `lp` and `filepath` are one role, reported as `path`. `None` when more positional arguments
+/// remain than roles (`roles` ending in `"*"` takes any number).
+fn bind_ps<'a>(p: &Parsed<'a>, roles: &[&'static str]) -> Option<Vec<(&'static str, &'a str)>> {
+    const PATH: &[&str] = &["path", "literalpath", "pspath", "lp", "filepath"];
+    let canonical = |n: &str| -> Option<&'static str> {
+        if PATH.contains(&n) {
+            return Some("path");
+        }
+        roles
+            .iter()
+            .copied()
+            .chain([
+                "method",
+                "custommethod",
+                "cm",
+                "body",
+                "form",
+                "infile",
+                "outfile",
+                "destinationpath",
+                "outputdirectory",
+                "name",
+                "value",
+                "target",
+                "itemtype",
+                "type",
+                "variable",
+            ])
+            .find(|r| *r == n)
+    };
+    let mut bound: Vec<(&'static str, &'a str)> = Vec::new();
+    for (n, v) in &p.opts {
+        if let (Some(role), Some(v)) = (canonical(n), v) {
+            bound.push((role, v));
+        }
+    }
+    let rest_role = roles.last() == Some(&"*");
+    let free: Vec<&'static str> = roles
+        .iter()
+        .copied()
+        .filter(|r| *r != "*" && !bound.iter().any(|(b, _)| b == r))
+        .collect();
+    let mut free = free.into_iter();
+    for v in &p.pos {
+        match free.next() {
+            Some(role) => bound.push((role, v)),
+            None if rest_role => bound.push(("*", v)),
+            None => return None,
+        }
+    }
+    Some(bound)
 }
+
+// ---- files ----------------------------------------------------------------------------------
 
 /// Letters of a cmd switch argument (`/s` → `s`, `/s/q` → `sq`, `/a:-d` → `a`).
 fn cmd_switch_letters(a: &str) -> Option<String> {
@@ -3149,112 +3143,6 @@ fn cmd_switch_letters(a: &str) -> Option<String> {
         letters.push(first.to_ascii_lowercase());
     }
     Some(letters)
-}
-
-const PS_PATH_PARAMS: &[&str] = &["path", "literalpath", "pspath", "filepath", "destination"];
-const PS_SWITCHES: &[&str] = &[
-    "recurse",
-    "force",
-    "file",
-    "directory",
-    "hidden",
-    "readonly",
-    "system",
-    "name",
-    "followsymlink",
-    "raw",
-    "wait",
-    "asbytestream",
-    "nonewline",
-    "append",
-    "noclobber",
-    "passthru",
-    "whatif",
-    "confirm",
-    "casesensitive",
-    "simplematch",
-    "list",
-    "quiet",
-    "notmatch",
-    "allmatches",
-    "verbose",
-    "debug",
-];
-
-/// Positional arguments and named path parameters (`(param, value)`), skipping options.
-/// `cmd_switches`: `/x` arguments are switches, not paths.
-fn positionals<'a>(
-    name: &str,
-    args: &'a [String],
-    cmd_switches: bool,
-) -> (Vec<&'a str>, Vec<(String, &'a str)>) {
-    let ps = is_ps_style(name);
-    let mut pos = Vec::new();
-    let mut named = Vec::new();
-    let mut only_pos = false;
-    let mut k = 0;
-    while let Some(a) = args.get(k) {
-        k += 1;
-        if only_pos {
-            pos.push(a.as_str());
-            continue;
-        }
-        if a == "--" {
-            only_pos = true;
-            continue;
-        }
-        if ps {
-            if let Some((n, attached)) = ps_param(a, false) {
-                let value = match attached {
-                    Some(v) => Some(v),
-                    None if PS_SWITCHES.iter().any(|s| s.starts_with(n.as_str()))
-                        && !PS_PATH_PARAMS.iter().any(|p| p.starts_with(n.as_str())) =>
-                    {
-                        continue
-                    }
-                    None => {
-                        k += 1;
-                        args.get(k - 1).map(String::as_str)
-                    }
-                };
-                if PS_PATH_PARAMS.iter().any(|p| p.starts_with(n.as_str())) {
-                    if let Some(v) = value {
-                        named.push((n, v));
-                    }
-                }
-                continue;
-            }
-        }
-        if a.len() > 1 && a.starts_with('-') {
-            continue;
-        }
-        if cmd_switches && cmd_switch_letters(a).is_some() {
-            continue;
-        }
-        pos.push(a.as_str());
-    }
-    (pos, named)
-}
-
-fn cmd_switches_for(name: &str, ctx: &Ctx) -> bool {
-    ctx.platform == Platform::Windows
-        || matches!(
-            name,
-            "dir"
-                | "type"
-                | "more"
-                | "tree"
-                | "findstr"
-                | "del"
-                | "erase"
-                | "rd"
-                | "rmdir"
-                | "copy"
-                | "move"
-                | "ren"
-                | "rename"
-                | "md"
-        )
 }
 
 fn has_glob(a: &str) -> bool {
@@ -3312,6 +3200,18 @@ const REMOVE_ITEM_VALUES: &str = "path literalpath pspath lp filter include excl
      stream";
 
 fn delete_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let rule = delete_once(name, args, ctx, out);
+    // B6 (round 4): from `find -exec`, a delete runs once for every file found.
+    if ctx.find_exec {
+        return max(
+            rule,
+            (DestructiveCommand, "find -exec deletes every file found"),
+        );
+    }
+    rule
+}
+
+fn delete_once(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     if name == "rimraf" {
         for a in args.iter().filter(|a| !a.starts_with('-')) {
             out.path(ctx, a, PathIntent::Delete);
@@ -3522,44 +3422,327 @@ fn copy_move_reading(
     (WorkspaceEdit, "copy or move files")
 }
 
-fn write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    let (pos, named) = positionals(name, args, cmd_switches_for(name, ctx));
-    for (_, v) in &named {
-        out.path(ctx, v, PathIntent::Write);
-    }
+const TOUCH: Spec = Spec {
+    short: "acmfh",
+    short_val: "drt",
+    long: "no-create no-dereference help version",
+    long_val: "date reference time",
+    abbrev: false,
+    ..SPEC
+};
+const MKDIR: Spec = Spec {
+    short: "pvZ",
+    short_val: "m",
+    long: "parents verbose help version",
+    long_val: "mode",
+    long_opt: "context",
+    abbrev: false,
+    ..SPEC
+};
+const TEE: Spec = Spec {
+    short: "aip",
+    long: "append ignore-interrupts help version",
+    long_opt: "output-error",
+    abbrev: false,
+    ..SPEC
+};
+const CHMOD: Spec = Spec {
+    short: "cfvR",
+    long: "changes silent quiet verbose no-preserve-root preserve-root recursive help version",
+    long_val: "reference",
+    abbrev: false,
+    ..SPEC
+};
+/// `ln`: `-d` / `-F` (hard links to directories) and `-t` are not listed.
+const LN: Spec = Spec {
+    short: "bfinLPrsTv",
+    short_val: "S",
+    long: "force interactive logical no-dereference physical relative symbolic \
+           no-target-directory verbose help version",
+    long_val: "suffix",
+    long_opt: "backup",
+    abbrev: false,
+    ..SPEC
+};
+
+/// `touch`, `mkdir` / `md`, `tee`, `chmod` and `ln` (GNU options; PowerShell's `mkdir` / `md`
+/// and `tee` are `New-Item -ItemType Directory` and `Tee-Object`, cmd's `md` / `mkdir` take
+/// directory names). Every written path goes to P4-1.
+fn write_tool_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let unknown = (Unclassified, "file command option not in the known list");
+    let edit = (WorkspaceEdit, "workspace file edit");
+    let ps = ctx.dialect == Dialect::PowerShell;
+    let cmd = ctx.dialect == Dialect::Cmd;
     match name {
-        // The second positional is the value, not a path.
-        "set-content" | "add-content" | "ac" | "out-file" => {
-            if named.is_empty() {
-                if let Some(p) = pos.first() {
-                    out.path(ctx, p, PathIntent::Write);
+        "mkdir" | "md" if ps => {
+            let Some(p) = parse_ps(args, "force", "path name value credential") else {
+                return unknown;
+            };
+            let Some(bound) = bind_ps(&p, &["path"]) else {
+                return unknown;
+            };
+            let paths: Vec<&str> = bound
+                .iter()
+                .filter(|(r, _)| *r == "path")
+                .map(|(_, v)| *v)
+                .collect();
+            if paths.is_empty() || paths.iter().any(|d| ps_provider_path(d)) {
+                return unknown;
+            }
+            let name = p.value(&["name"]);
+            for dir in paths {
+                match name {
+                    Some(n) => out.path(ctx, &format!("{dir}/{n}"), PathIntent::Write),
+                    None => out.path(ctx, dir, PathIntent::Write),
                 }
             }
+            edit
         }
-        "chmod" | "chown" => {
-            for p in pos.iter().skip(1) {
-                out.path(ctx, p, PathIntent::Write);
+        "mkdir" | "md" if cmd => {
+            if args.is_empty() || args.iter().any(|a| a.starts_with('/')) {
+                return unknown;
             }
-        }
-        // `ln target link`: the target is checked too (a hard link to an outside file).
-        "ln" => {
-            let last = pos.len().saturating_sub(1);
-            for (j, p) in pos.iter().enumerate() {
-                let intent = if j == last {
-                    PathIntent::Write
-                } else {
-                    PathIntent::Read
-                };
-                out.path(ctx, p, intent);
+            for dir in args {
+                out.path(ctx, dir, PathIntent::Write);
             }
+            edit
         }
-        _ => {
-            for p in &pos {
-                out.path(ctx, p, PathIntent::Write);
+        "md" => unknown,
+        "tee" if ps => ps_write_rule("tee-object", args, ctx, out),
+        "mkdir" | "tee" | "touch" => {
+            let spec = match name {
+                "mkdir" => &MKDIR,
+                "tee" => &TEE,
+                _ => &TOUCH,
+            };
+            let Some(p) = parse_spec(args, spec) else {
+                return unknown;
+            };
+            if p.pos.is_empty() && name != "tee" {
+                return unknown;
             }
+            for f in p.values(&["r", "reference"]) {
+                out.path(ctx, f, PathIntent::Read);
+            }
+            for f in &p.pos {
+                out.path(ctx, f, PathIntent::Write);
+            }
+            edit
         }
+        "chmod" => {
+            let Some(p) = parse_spec(args, &CHMOD) else {
+                return unknown;
+            };
+            let files = if p.has(&["reference"]) {
+                &p.pos[..]
+            } else {
+                p.pos.get(1..).unwrap_or_default()
+            };
+            if files.is_empty() {
+                return unknown;
+            }
+            for f in p.values(&["reference"]) {
+                out.path(ctx, f, PathIntent::Read);
+            }
+            for f in files {
+                out.path(ctx, f, PathIntent::Write);
+            }
+            edit
+        }
+        _ => ln_rule(args, ctx, out),
+    }
+}
+
+/// `ln [options] TARGET LINK` (only this form). The link is written; the target is checked as
+/// a read, both from the working directory and from the link's directory (where a relative
+/// symbolic link target is resolved), so a link cannot point outside the workspace unseen.
+fn ln_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let Some(p) = parse_spec(args, &LN) else {
+        return (Unclassified, "ln option not in the known list");
+    };
+    let [target, link] = p.pos[..] else {
+        return (Unclassified, "ln form not modelled");
+    };
+    out.path(ctx, link, PathIntent::Write);
+    link_target(ctx, out, target, link);
+    (WorkspaceEdit, "creates a link")
+}
+
+/// Checks a link target (B8): as given (from the working directory) and, when relative, from
+/// the link's directory and from inside the link (when the link names an existing directory,
+/// the link is created in it).
+fn link_target(ctx: &Ctx, out: &mut Out, target: &str, link: &str) {
+    out.path(ctx, target, PathIntent::Read);
+    if super::is_absolute(target) {
+        return;
+    }
+    if let Some((dir, _)) = link.rsplit_once(['/', '\\']) {
+        out.path(ctx, &format!("{dir}/{target}"), PathIntent::Read);
+    }
+    out.path(ctx, &format!("{link}/{target}"), PathIntent::Read);
+}
+
+/// `New-Item` / `ni` (B8, round 4). `-ItemType` (alias `-Type`) may be abbreviated the way the
+/// FileSystem provider accepts it; `SymbolicLink`, `Junction` and `HardLink` check `-Value`
+/// (alias `-Target`) like `ln`. Other providers (`HKCU:\`, ...) and an unknown item type are
+/// `unclassified`.
+fn new_item_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let unknown = (
+        Unclassified,
+        "New-Item parameter or item type not in the known list",
+    );
+    let Some(p) = parse_ps(
+        args,
+        "force",
+        "path name itemtype type value target credential",
+    ) else {
+        return unknown;
+    };
+    let Some(bound) = bind_ps(&p, &["path"]) else {
+        return unknown;
+    };
+    let dirs: Vec<&str> = bound
+        .iter()
+        .filter(|(r, _)| *r == "path")
+        .map(|(_, v)| *v)
+        .collect();
+    let name = p.value(&["name"]);
+    let items: Vec<String> = match (dirs.is_empty(), name) {
+        (true, Some(n)) => vec![n.to_owned()],
+        (true, None) => return unknown,
+        (false, Some(n)) => dirs.iter().map(|d| format!("{d}/{n}")).collect(),
+        (false, None) => dirs.iter().map(|d| (*d).to_owned()).collect(),
+    };
+    if items.iter().any(|i| ps_provider_path(i)) {
+        return unknown;
+    }
+    let kind = p
+        .value(&["itemtype", "type"])
+        .unwrap_or("file")
+        .to_ascii_lowercase();
+    let starts = |full: &str| !kind.is_empty() && full.starts_with(kind.as_str());
+    let link = if starts("file") || starts("directory") {
+        false
+    } else if starts("symboliclink") || starts("junction") || starts("hardlink") {
+        true
+    } else {
+        return unknown;
+    };
+    for item in &items {
+        out.path(ctx, item, PathIntent::Write);
+    }
+    if link {
+        let Some(target) = p.value(&["value", "target"]) else {
+            return unknown;
+        };
+        for item in &items {
+            link_target(ctx, out, target, item);
+        }
+        return (WorkspaceEdit, "creates a link");
     }
     (WorkspaceEdit, "workspace file edit")
+}
+
+/// PowerShell cmdlets that write files (B9, round 4). `sc` is not here: it is `Set-Content` in
+/// Windows PowerShell but `sc.exe` (service control) elsewhere.
+const PS_WRITERS: &[&str] = &[
+    "set-content",
+    "add-content",
+    "ac",
+    "out-file",
+    "tee-object",
+    "export-csv",
+    "epcsv",
+    "export-clixml",
+    "start-transcript",
+    "expand-archive",
+    "compress-archive",
+];
+
+/// The file-writing cmdlets of [`PS_WRITERS`]: parameters from a positive list (by exact name
+/// or unique prefix, aliases included), the output path (named or positional) is a written
+/// path, an archive's source a read one. No output path, or a path on another provider, is
+/// `unclassified`.
+fn ps_write_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let unknown = (
+        Unclassified,
+        "cmdlet parameter or output not in the known list",
+    );
+    let (switches, values, roles): (&str, &str, &[&'static str]) = match name {
+        "set-content" | "add-content" | "ac" => (
+            "passthru force nonewline asbytestream",
+            "path literalpath pspath lp value encoding filter include exclude credential stream",
+            &["path", "value"],
+        ),
+        "out-file" => (
+            "append force noclobber nonewline",
+            "filepath path literalpath pspath lp encoding width inputobject",
+            &["path", "encoding"],
+        ),
+        "tee-object" => (
+            "append",
+            "filepath literalpath pspath lp inputobject variable encoding",
+            &["path"],
+        ),
+        "export-csv" | "epcsv" => (
+            "append force noclobber notypeinformation includetypeinformation useculture \
+             noheader nti ito",
+            "path literalpath pspath lp delimiter encoding inputobject quotefields usequotes",
+            &["path"],
+        ),
+        "export-clixml" => (
+            "force noclobber",
+            "path literalpath pspath lp depth encoding inputobject",
+            &["path"],
+        ),
+        "start-transcript" => (
+            "append force noclobber includeinvocationheader useminimalheader",
+            "path literalpath pspath lp outputdirectory",
+            &["path"],
+        ),
+        "expand-archive" => (
+            "force passthru",
+            "path literalpath pspath lp destinationpath",
+            &["path", "destinationpath"],
+        ),
+        _ => (
+            "update force passthru",
+            "path literalpath pspath lp destinationpath compressionlevel",
+            &["path", "destinationpath"],
+        ),
+    };
+    let Some(p) = parse_ps(args, switches, values) else {
+        return unknown;
+    };
+    let Some(bound) = bind_ps(&p, roles) else {
+        return unknown;
+    };
+    let archive = matches!(name, "expand-archive" | "compress-archive");
+    let mut written = 0;
+    for (role, v) in &bound {
+        let intent = match *role {
+            "path" if archive => PathIntent::Read,
+            "path" | "destinationpath" | "outputdirectory" => PathIntent::Write,
+            _ => continue,
+        };
+        if ps_provider_path(v) {
+            return unknown;
+        }
+        if intent == PathIntent::Write {
+            written += 1;
+        }
+        out.path(ctx, v, intent);
+    }
+    if written == 0 {
+        match name {
+            // Into the current directory.
+            "expand-archive" => out.path(ctx, ".", PathIntent::Write),
+            // Only into a variable.
+            "tee-object" if p.has(&["variable"]) => {}
+            _ => return unknown,
+        }
+    }
+    (WorkspaceEdit, "writes a file")
 }
 
 const SED: Spec = Spec {
@@ -3591,6 +3774,7 @@ fn sed_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         }
         scripts.push(files.remove(0));
     }
+    let mut writes_file = false;
     for script in scripts {
         let Some((writes, reads)) = sed_script(script) else {
             return (
@@ -3599,18 +3783,30 @@ fn sed_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
             );
         };
         for w in &writes {
+            writes_file = true;
             out.path(ctx, w, PathIntent::Write);
         }
         for r in &reads {
             out.path(ctx, r, PathIntent::Read);
         }
     }
-    if p.has(&["i", "in-place"]) {
-        for f in files {
-            out.path(ctx, f, PathIntent::Write);
-        }
+    // Round 4: without `-i` and `w` sed only prints (`read_only`).
+    let in_place = p.has(&["i", "in-place"]);
+    let intent = if in_place {
+        PathIntent::Write
+    } else {
+        PathIntent::Read
+    };
+    for f in files {
+        out.path(ctx, f, intent);
     }
-    (Command, "sed")
+    if in_place {
+        (WorkspaceEdit, "sed -i edits files")
+    } else if writes_file {
+        (Command, "sed writes a file")
+    } else {
+        (ReadOnly, "sed prints")
+    }
 }
 
 /// Reads a sed script: `None` when it runs a command (`e`, `s///e`) or is not understood,
@@ -3720,140 +3916,574 @@ fn sed_script(script: &str) -> Option<(Vec<String>, Vec<String>)> {
     Some((writes, reads))
 }
 
-fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    if name == "tree" {
-        let mut k = 0;
-        while let Some(a) = args.get(k) {
-            if a == "-o" {
-                if let Some(file) = args.get(k + 1) {
-                    out.path(ctx, file, PathIntent::Write);
-                }
-                return (Command, "tree -o writes a file");
-            }
-            k += 1;
-        }
-    }
-    let (pos, named) = positionals(name, args, cmd_switches_for(name, ctx));
-    for p in pos.iter().copied().chain(named.iter().map(|(_, v)| *v)) {
-        out.path(ctx, p, PathIntent::Read);
+/// Read-only programs and cmdlets (round 4 positive list; each with its own option list).
+const READERS: &[&str] = &[
+    "ls",
+    "dir",
+    "cat",
+    "type",
+    "echo",
+    "pwd",
+    "head",
+    "tail",
+    "wc",
+    "cut",
+    "uniq",
+    "sort",
+    "diff",
+    "grep",
+    "egrep",
+    "fgrep",
+    "rg",
+    "jq",
+    "findstr",
+    "get-childitem",
+    "gci",
+    "get-content",
+    "gc",
+    "select-string",
+    "sls",
+    "test-path",
+    "get-item",
+    "gi",
+    "get-location",
+    "gl",
+    "write-output",
+];
+
+const LS: Spec = Spec {
+    short: "aAbBcCdDfFgGhHiklLmnNopqQrRsStuUvxXZ1",
+    short_val: "ITw",
+    long: "all almost-all author escape ignore-backups directory dired file-type full-time \
+           group-directories-first no-group human-readable si dereference-command-line \
+           dereference-command-line-symlink-to-dir dereference inode kibibytes literal \
+           numeric-uid-gid hide-control-chars show-control-chars quote-name recursive reverse \
+           size context zero help version",
+    long_val: "block-size format hide ignore indicator-style quoting-style sort time \
+               time-style tabsize width",
+    long_opt: "color classify hyperlink",
+    abbrev: false,
+    ..SPEC
+};
+const CAT: Spec = Spec {
+    short: "AbeEnstTuv",
+    long: "show-all number-nonblank show-ends number squeeze-blank show-tabs show-nonprinting \
+           help version",
+    abbrev: false,
+    ..SPEC
+};
+const HEAD: Spec = Spec {
+    short: "qvz",
+    short_val: "nc",
+    long: "quiet silent verbose zero-terminated help version",
+    long_val: "bytes lines",
+    numeric: true,
+    abbrev: false,
+    ..SPEC
+};
+const TAIL: Spec = Spec {
+    short: "fFqvz",
+    short_val: "ncs",
+    long: "retry quiet silent verbose zero-terminated help version",
+    long_val: "bytes lines pid sleep-interval max-unchanged-stats",
+    long_opt: "follow",
+    numeric: true,
+    abbrev: false,
+    ..SPEC
+};
+const WC: Spec = Spec {
+    short: "cmlLw",
+    long: "bytes chars lines words max-line-length help version",
+    long_val: "files0-from",
+    long_opt: "total",
+    abbrev: false,
+    ..SPEC
+};
+const CUT: Spec = Spec {
+    short: "snz",
+    short_val: "bcdf",
+    long: "complement only-delimited zero-terminated help version",
+    long_val: "bytes characters delimiter fields output-delimiter",
+    abbrev: false,
+    ..SPEC
+};
+/// `uniq [INPUT [OUTPUT]]`: the second operand is written.
+const UNIQ: Spec = Spec {
+    short: "cdDiuz",
+    short_val: "fsw",
+    long: "count repeated ignore-case unique zero-terminated help version",
+    long_val: "skip-fields skip-chars check-chars",
+    long_opt: "all-repeated group",
+    abbrev: false,
+    ..SPEC
+};
+/// `sort`: `-o` and `-T` write; `--compress-program` (runs a program) is not listed.
+const SORT: Spec = Spec {
+    short: "bdfgiMhnRrVcCmsuz",
+    short_val: "kotST",
+    long: "ignore-leading-blanks dictionary-order ignore-case general-numeric-sort \
+           ignore-nonprinting month-sort human-numeric-sort numeric-sort random-sort reverse \
+           version-sort merge stable unique zero-terminated debug help version",
+    long_val: "sort key output field-separator buffer-size temporary-directory parallel \
+               batch-size files0-from random-source",
+    long_opt: "check",
+    abbrev: false,
+    ..SPEC
+};
+/// `diff`: `--paginate` (runs `pr`) and `--output` are not listed.
+const DIFF: Spec = Spec {
+    short: "aBbcdEefHiNnpPqrstTuvwyZ",
+    short_val: "CDFILSUWxX",
+    long: "normal brief report-identical-files ed rcs side-by-side left-column \
+           suppress-common-lines show-c-function expand-tabs initial-tab suppress-blank-empty \
+           ignore-case ignore-file-name-case no-ignore-file-name-case ignore-tab-expansion \
+           ignore-trailing-space ignore-space-change ignore-all-space ignore-blank-lines text \
+           strip-trailing-cr recursive no-dereference new-file unidirectional-new-file minimal \
+           speed-large-files help version",
+    long_val: "ignore-matching-lines label show-function-line width tabsize exclude \
+               exclude-from starting-file from-file to-file horizon-lines line-format \
+               old-line-format new-line-format unchanged-line-format old-group-format \
+               new-group-format changed-group-format unchanged-group-format ifdef palette",
+    long_opt: "unified context color",
+    abbrev: false,
+    ..SPEC
+};
+const GREP: Spec = Spec {
+    short: "EFGPiywxzsvVcLlHhnobqrRaIUTZ",
+    short_val: "efmABCdD",
+    long: "extended-regexp fixed-strings basic-regexp perl-regexp ignore-case no-ignore-case \
+           word-regexp line-regexp null-data no-messages invert-match version help count \
+           files-with-matches files-without-match only-matching quiet silent byte-offset \
+           with-filename no-filename line-number initial-tab null text recursive \
+           dereference-recursive line-buffered binary",
+    long_val: "regexp file max-count label context after-context before-context binary-files \
+               devices directories include exclude exclude-from exclude-dir",
+    long_opt: "color colour",
+    numeric: true,
+    abbrev: false,
+    ..SPEC
+};
+/// ripgrep: `--pre`, `--pre-glob`, `-z` / `--search-zip` and `--hostname-bin` run programs and
+/// are not listed.
+const RG: Spec = Spec {
+    short: "iSsFwxvclLnNHIoqUuaP.0hVbp",
+    short_val: "eEfgtTmABCjMr",
+    long: "ignore-case smart-case case-sensitive fixed-strings word-regexp line-regexp \
+           invert-match count count-matches files files-with-matches files-without-match \
+           line-number no-line-number with-filename no-filename only-matching quiet multiline \
+           multiline-dotall hidden no-hidden no-ignore no-ignore-vcs no-ignore-dot \
+           no-ignore-parent no-ignore-global no-ignore-files no-ignore-exclude follow \
+           no-follow pcre2 json vimgrep heading no-heading column no-column trim stats \
+           sort-files no-messages null null-data text unrestricted byte-offset pretty crlf \
+           passthru max-columns-preview type-list no-config help version",
+    long_val: "regexp file glob iglob type type-not max-count after-context before-context \
+               context threads max-columns max-depth max-filesize replace sort sortr encoding \
+               color colors type-add type-clear engine context-separator \
+               field-match-separator field-context-separator path-separator ignore-file",
+    abbrev: false,
+    ..SPEC
+};
+/// bash's `type` builtin (it prints how a name would run).
+const TYPE: Spec = Spec {
+    short: "afptP",
+    abbrev: false,
+    ..SPEC
+};
+
+/// Parses `args` with `spec`; positionals (after the first `skip`) and the values of the
+/// `reads` options are read paths.
+fn gnu_read(
+    spec: &Spec,
+    args: &[String],
+    skip: usize,
+    reads: &[&str],
+    ctx: &Ctx,
+    out: &mut Out,
+) -> Rule {
+    let Some(p) = parse_spec(args, spec) else {
+        return (Unclassified, "option not in the known list");
+    };
+    for f in p.pos.iter().skip(skip).copied().chain(p.values(reads)) {
+        out.path(ctx, f, PathIntent::Read);
     }
     (ReadOnly, "read-only command")
 }
 
-fn grep_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    if name == "rg" && args.iter().any(|a| a == "--pre" || a.starts_with("--pre=")) {
-        return (Unclassified, "rg --pre runs a command");
+fn read_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let unknown = (Unclassified, "option not in the known list");
+    let read = (ReadOnly, "read-only command");
+    let ps = ctx.dialect == Dialect::PowerShell;
+    let cmd = ctx.dialect == Dialect::Cmd;
+    match name {
+        // PowerShell aliases.
+        "ls" | "dir" | "gci" if ps => ps_read("get-childitem", args, ctx, out),
+        "cat" | "type" | "gc" if ps => ps_read("get-content", args, ctx, out),
+        "echo" if ps => ps_read("write-output", args, ctx, out),
+        "pwd" if ps => ps_read("get-location", args, ctx, out),
+        // `Sort-Object` / `Compare-Object` in PowerShell, `sort.exe /o` in cmd: not listed.
+        "sort" | "diff" if ps => (Unclassified, "PowerShell alias not in the known list"),
+        "sort" if cmd => (Unclassified, "sort.exe not in the known list"),
+        "dir" if cmd => {
+            for a in args {
+                if a.starts_with('/') {
+                    if !cmd_dir_switch(a) {
+                        return unknown;
+                    }
+                } else {
+                    out.path(ctx, a, PathIntent::Read);
+                }
+            }
+            read
+        }
+        "type" if cmd => {
+            if args.is_empty() || args.iter().any(|a| a.starts_with('/')) {
+                return unknown;
+            }
+            for a in args {
+                out.path(ctx, a, PathIntent::Read);
+            }
+            read
+        }
+        "echo" => read,
+        "pwd" => {
+            if args.iter().all(|a| a == "-L" || a == "-P") {
+                read
+            } else {
+                unknown
+            }
+        }
+        "type" => match parse_spec(args, &TYPE) {
+            Some(_) => read,
+            None => unknown,
+        },
+        "ls" | "dir" => gnu_read(&LS, args, 0, &[], ctx, out),
+        "cat" => gnu_read(&CAT, args, 0, &[], ctx, out),
+        "head" => gnu_read(&HEAD, args, 0, &[], ctx, out),
+        "tail" => gnu_read(&TAIL, args, 0, &[], ctx, out),
+        "wc" => gnu_read(&WC, args, 0, &["files0-from"], ctx, out),
+        "cut" => gnu_read(&CUT, args, 0, &[], ctx, out),
+        "diff" => gnu_read(
+            &DIFF,
+            args,
+            0,
+            &["X", "exclude-from", "from-file", "to-file"],
+            ctx,
+            out,
+        ),
+        "uniq" => {
+            let Some(p) = parse_spec(args, &UNIQ) else {
+                return unknown;
+            };
+            match p.pos[..] {
+                [] => read,
+                [input] => {
+                    out.path(ctx, input, PathIntent::Read);
+                    read
+                }
+                [input, output] => {
+                    out.path(ctx, input, PathIntent::Read);
+                    out.path(ctx, output, PathIntent::Write);
+                    (Command, "uniq writes its output file")
+                }
+                _ => unknown,
+            }
+        }
+        "sort" => {
+            let Some(p) = parse_spec(args, &SORT) else {
+                return unknown;
+            };
+            for f in p
+                .pos
+                .iter()
+                .copied()
+                .chain(p.values(&["files0-from", "random-source"]))
+            {
+                out.path(ctx, f, PathIntent::Read);
+            }
+            let writes = p.values(&["o", "output", "T", "temporary-directory"]);
+            for f in &writes {
+                out.path(ctx, f, PathIntent::Write);
+            }
+            if writes.is_empty() {
+                read
+            } else {
+                (Command, "sort writes a file")
+            }
+        }
+        "grep" | "egrep" | "fgrep" => {
+            let Some(p) = parse_spec(args, &GREP) else {
+                return unknown;
+            };
+            let explicit = p.has(&["e", "f", "regexp", "file"]);
+            for f in p
+                .pos
+                .iter()
+                .skip(usize::from(!explicit))
+                .copied()
+                .chain(p.values(&["f", "file", "exclude-from"]))
+            {
+                out.path(ctx, f, PathIntent::Read);
+            }
+            read
+        }
+        "rg" => {
+            let Some(p) = parse_spec(args, &RG) else {
+                return unknown;
+            };
+            let no_pattern = p.has(&["e", "f", "regexp", "file", "files", "type-list"]);
+            for f in p
+                .pos
+                .iter()
+                .skip(usize::from(!no_pattern))
+                .copied()
+                .chain(p.values(&["f", "file", "ignore-file"]))
+            {
+                out.path(ctx, f, PathIntent::Read);
+            }
+            read
+        }
+        "jq" => jq_rule(args, ctx, out),
+        "findstr" => findstr_rule(args, ctx, out),
+        "gci" | "get-childitem" => ps_read("get-childitem", args, ctx, out),
+        "gc" | "get-content" => ps_read("get-content", args, ctx, out),
+        "sls" | "select-string" => ps_read("select-string", args, ctx, out),
+        "gi" | "get-item" => ps_read("get-item", args, ctx, out),
+        "gl" | "get-location" => ps_read("get-location", args, ctx, out),
+        "test-path" => ps_read("test-path", args, ctx, out),
+        _ => ps_read("write-output", args, ctx, out),
     }
-    const VALUE: &[&str] = &[
-        "-e",
-        "--regexp",
-        "-f",
-        "--file",
-        "-m",
-        "--max-count",
-        "-A",
-        "-B",
-        "-C",
-        "--context",
-        "-g",
-        "--glob",
-        "-t",
-        "--type",
-        "-T",
-        "--type-not",
-        "--include",
-        "--exclude",
-        "--exclude-dir",
-        "-d",
-        "-D",
-        "--color",
-        "--colour",
-        "-j",
-        "--threads",
-        "-M",
-        "--max-columns",
-        "--max-depth",
-        "--sort",
-        "--sortr",
-        "-E",
-        "--encoding",
-    ];
-    let mut explicit_pattern = false;
+}
+
+/// A cmd `dir` switch (`/s`, `/b`, `/a:-d`, `/o-d`, `/tw`, `/-c`, combined as `/s/b`).
+fn cmd_dir_switch(a: &str) -> bool {
+    let Some(body) = a.strip_prefix('/') else {
+        return false;
+    };
+    body.split('/').all(|part| {
+        let part = part.strip_prefix('-').unwrap_or(part);
+        let mut chars = part.chars();
+        match chars.next().map(|c| c.to_ascii_lowercase()) {
+            Some('a' | 'o' | 't') => chars.all(|c| c.is_ascii_alphabetic() || c == ':' || c == '-'),
+            Some('b' | 'c' | 'd' | 'l' | 'n' | 'p' | 'q' | 'r' | 's' | 'w' | 'x' | '4') => {
+                chars.as_str().is_empty()
+            }
+            _ => false,
+        }
+    })
+}
+
+/// Read-only cmdlets: parameters from a positive list, path parameters (named or positional)
+/// are read paths.
+fn ps_read(cmdlet: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let unknown = (Unclassified, "cmdlet parameter not in the known list");
+    let (switches, values, roles): (&str, &str, &[&'static str]) = match cmdlet {
+        "get-childitem" => (
+            "recurse force name directory file hidden readonly system followsymlink ad af ah as",
+            "path literalpath pspath lp filter include exclude depth attributes",
+            &["path", "filter"],
+        ),
+        "get-content" => (
+            "raw asbytestream wait force",
+            "path literalpath pspath lp totalcount head first tail last readcount delimiter \
+             encoding filter include exclude stream credential",
+            &["path"],
+        ),
+        "select-string" => (
+            "simplematch casesensitive quiet list notmatch allmatches raw noemphasis",
+            "pattern path literalpath pspath lp include exclude context encoding culture \
+             inputobject",
+            &["pattern", "path"],
+        ),
+        "test-path" => (
+            "isvalid",
+            "path literalpath pspath lp filter include exclude pathtype olderthan newerthan \
+             credential",
+            &["path"],
+        ),
+        "get-item" => (
+            "force",
+            "path literalpath pspath lp filter include exclude stream credential",
+            &["path"],
+        ),
+        "get-location" => ("stack", "psprovider psdrive stackname", &[]),
+        _ => ("noenumerate", "inputobject", &["*"]),
+    };
+    let Some(p) = parse_ps(args, switches, values) else {
+        return unknown;
+    };
+    let Some(bound) = bind_ps(&p, roles) else {
+        return unknown;
+    };
+    for (role, v) in bound {
+        if role == "path" {
+            out.path(ctx, v, PathIntent::Read);
+        }
+    }
+    (ReadOnly, "read-only cmdlet")
+}
+
+/// `findstr` switches (`/b /e /l /r /s /i /x /v /n /m /o /p /offline /a:attr /c:string
+/// /g:file /f:file /d:dirs`); the first operand is the pattern unless `/c:` or `/g:` gave it.
+fn findstr_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let mut explicit = false;
     let mut files: Vec<&str> = Vec::new();
-    let mut k = 0;
-    while let Some(a) = args.get(k) {
-        k += 1;
-        let lower = a.to_ascii_lowercase();
-        if VALUE.contains(&a.as_str()) {
-            let value = args.get(k).map(String::as_str);
-            k += 1;
-            if matches!(a.as_str(), "-e" | "--regexp" | "-f" | "--file") {
-                explicit_pattern = true;
-            }
-            if matches!(a.as_str(), "-f" | "--file") {
-                files.extend(value);
-            }
+    let mut reads: Vec<&str> = Vec::new();
+    for a in args {
+        let Some(body) = a.strip_prefix('/') else {
+            files.push(a);
             continue;
-        }
-        if lower.starts_with("--regexp=")
-            || lower.starts_with("--file=")
-            || lower == "-pattern"
-            || lower.starts_with("/c:")
-            || lower.starts_with("/g:")
-        {
-            explicit_pattern = true;
-        }
-        if let Some(f) = lower
-            .strip_prefix("/g:")
-            .or_else(|| lower.strip_prefix("/f:"))
-        {
-            files.push(&a[a.len() - f.len()..]);
+        };
+        let lower = body.to_ascii_lowercase();
+        let value = body.get(2..).unwrap_or_default();
+        if lower.starts_with("c:") {
+            explicit = true;
+        } else if lower.starts_with("g:") {
+            explicit = true;
+            reads.push(value);
+        } else if lower.starts_with("f:") {
+            reads.push(value);
+        } else if lower.starts_with("d:") {
+            reads.extend(value.split(';').filter(|d| !d.is_empty()));
+        } else if lower.starts_with("a:") || lower == "off" || lower == "offline" {
+        } else if lower.is_empty() || !lower.chars().all(|c| "belrsixvnmop".contains(c)) {
+            return (Unclassified, "findstr switch not in the known list");
         }
     }
-    let (pos, named) = positionals(
-        name,
-        args,
-        name == "findstr" || ctx.platform == Platform::Windows,
-    );
-    for f in files {
+    if !explicit && !files.is_empty() {
+        files.remove(0);
+    }
+    for f in files.into_iter().chain(reads) {
         out.path(ctx, f, PathIntent::Read);
-    }
-    // Values of `-e`/`-f` style options are in `pos` too: skip them by content.
-    let mut skip_values: Vec<&str> = Vec::new();
-    let mut j = 0;
-    while let Some(a) = args.get(j) {
-        j += 1;
-        if VALUE.contains(&a.as_str()) {
-            skip_values.extend(args.get(j).map(String::as_str));
-            j += 1;
-        }
-    }
-    let mut pos: Vec<&str> = pos
-        .into_iter()
-        .filter(|p| !skip_values.contains(p))
-        .collect();
-    if !explicit_pattern && !pos.is_empty() {
-        pos.remove(0);
-    }
-    for p in pos.iter().copied().chain(named.iter().map(|(_, v)| *v)) {
-        out.path(ctx, p, PathIntent::Read);
     }
     (ReadOnly, "search")
 }
 
+/// `jq`: it reads files and writes nothing. `--arg` / `--argjson` take two values,
+/// `--slurpfile` / `--rawfile` read the second; after `--args` / `--jsonargs` operands are
+/// values, not files.
+fn jq_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    const FLAGS: &[&str] = &[
+        "--null-input",
+        "--raw-output",
+        "--join-output",
+        "--ascii-output",
+        "--compact-output",
+        "--slurp",
+        "--sort-keys",
+        "--color-output",
+        "--monochrome-output",
+        "--exit-status",
+        "--raw-input",
+        "--tab",
+        "--seq",
+        "--stream",
+        "--stream-errors",
+        "--raw-output0",
+        "--help",
+        "--version",
+    ];
+    let unknown = (Unclassified, "jq option not in the known list");
+    let mut filter = false;
+    let mut values = false;
+    let mut only_operands = false;
+    let mut reads: Vec<&str> = Vec::new();
+    let mut k = 0;
+    while let Some(a) = args.get(k) {
+        k += 1;
+        let operand = only_operands || a == "-" || !a.starts_with('-');
+        if operand {
+            if !filter {
+                filter = true;
+            } else if !values {
+                reads.push(a);
+            }
+            continue;
+        }
+        match a.as_str() {
+            "--" => only_operands = true,
+            "--args" | "--jsonargs" => values = true,
+            "--arg" | "--argjson" => k += 2,
+            "--slurpfile" | "--rawfile" => {
+                let Some(file) = args.get(k + 1) else {
+                    return unknown;
+                };
+                reads.push(file);
+                k += 2;
+            }
+            "--indent" => k += 1,
+            "-f" | "--from-file" | "-L" | "--library-path" => {
+                let Some(file) = args.get(k) else {
+                    return unknown;
+                };
+                if matches!(a.as_str(), "-f" | "--from-file") {
+                    filter = true;
+                }
+                reads.push(file);
+                k += 1;
+            }
+            s if FLAGS.contains(&s) => {}
+            s if !s.starts_with("--") && s[1..].chars().all(|c| "nrjacsSCMeRh".contains(c)) => {}
+            _ => return unknown,
+        }
+    }
+    if k > args.len() {
+        return unknown;
+    }
+    for f in reads {
+        out.path(ctx, f, PathIntent::Read);
+    }
+    (ReadOnly, "jq")
+}
+
+/// `cd` / `chdir` / `pushd` / `Set-Location` (APR-4: later relative paths start there). An
+/// unknown target (`cd`, `cd -`, `popd`, `~`, `pushd +1`, another provider) is `unclassified`.
 fn cd_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    let unknown = (Unclassified, "cd to an unknown directory");
     if name == "popd" {
         return (Unclassified, "popd to an unknown directory");
     }
-    let filtered: Vec<String> = args
-        .iter()
-        .filter(|a| !a.eq_ignore_ascii_case("/d"))
-        .cloned()
-        .collect();
-    let (pos, named) = positionals(name, &filtered, false);
-    let target = named.first().map(|(_, v)| *v).or(pos.first().copied());
+    let target: Option<&str> =
+        if ctx.dialect == Dialect::PowerShell || matches!(name, "set-location" | "sl") {
+            let Some(p) = parse_ps(args, "passthru", "path literalpath pspath lp stackname") else {
+                return unknown;
+            };
+            if p.has(&["stackname"]) {
+                return unknown;
+            }
+            let Some(bound) = bind_ps(&p, &["path"]) else {
+                return unknown;
+            };
+            let target = bound.iter().find(|(r, _)| *r == "path").map(|(_, v)| *v);
+            if target.is_some_and(ps_provider_path) {
+                return unknown;
+            }
+            target
+        } else if ctx.dialect == Dialect::Cmd {
+            let pos: Vec<&str> = args
+                .iter()
+                .filter(|a| !a.eq_ignore_ascii_case("/d"))
+                .map(String::as_str)
+                .collect();
+            if pos.len() != 1 || pos[0].starts_with('/') {
+                return unknown;
+            }
+            Some(pos[0])
+        } else {
+            let mut pos: Vec<&str> = Vec::new();
+            for a in args {
+                match a.as_str() {
+                    "-L" | "-P" | "-e" | "-@" => {}
+                    s if s.starts_with('-') || s.starts_with('+') => return unknown,
+                    s => pos.push(s),
+                }
+            }
+            if pos.len() != 1 {
+                return unknown;
+            }
+            Some(pos[0])
+        };
     match target {
-        None | Some("-") => (Unclassified, "cd to an unknown directory"),
+        None | Some("-") => unknown,
         Some(dir) => {
             out.path(ctx, dir, PathIntent::Cwd);
             ctx.prefix = Some(join(ctx.prefix.as_deref(), dir));
@@ -3972,6 +4602,7 @@ fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     }
     let mut rule = (ReadOnly, "find");
     let mut delete = false;
+    let mut inner_writes = false;
     while let Some(a) = args.get(k) {
         k += 1;
         match a.as_str() {
@@ -3991,10 +4622,26 @@ fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
                     rule = max(rule, (Unclassified, "find -exec without a command"));
                     continue;
                 }
+                // `{}` is replaced by each file found below a start point; inside a longer word
+                // (`../{}`, `{}.bak`) it can name a path elsewhere.
+                if inner.iter().any(|w| w != "{}" && w.contains("{}")) {
+                    rule = max(rule, (Unclassified, "find -exec with {} inside a word"));
+                    continue;
+                }
                 let mut ictx = ctx.child();
                 ictx.stdin = false;
+                ictx.find_exec = true;
+                let before = (out.paths.len(), out.dir_checks.len());
                 let class = classify_argv(inner, &mut ictx, out);
                 rule = max(rule, (class, "find -exec"));
+                inner_writes |= class > ReadOnly;
+                // B6 (round 4): `-execdir` / `-okdir` run in each found file's directory, so a
+                // relative path in the command is relative to a directory not known here.
+                if matches!(a.as_str(), "-execdir" | "-okdir")
+                    && (out.paths.len(), out.dir_checks.len()) != before
+                {
+                    rule = max(rule, (Unclassified, "find -execdir with a path"));
+                }
             }
             "-fprint" | "-fprint0" | "-fls" | "-fprintf" => {
                 if let Some(file) = args.get(k) {
@@ -4016,8 +4663,9 @@ fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
         }
     }
     // `-delete` removes entries below a start point (find never deletes `.` itself), so the
-    // start point is checked for containment like a glob directory, not as a delete target.
-    let intent = if delete {
+    // start point is checked for containment like a glob directory, not as a delete target;
+    // the same for a `-exec` command that changes the files found.
+    let intent = if delete || inner_writes {
         PathIntent::Write
     } else {
         PathIntent::Read
@@ -4031,7 +4679,9 @@ fn find_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
 // ---- databases ------------------------------------------------------------------------------
 
 /// Database clients (contract: DB writes are `destructive_command`): a write keyword in the
-/// arguments, a script file, or SQL from standard input.
+/// arguments, a script file, or SQL from standard input. B11 (round 4): anything else is
+/// `unclassified` (client options, `ATTACH`, `\connect`, server-side functions and
+/// procedures can write without a keyword seen here).
 fn sql_rule(name: &str, args: &[String], ctx: &Ctx) -> Rule {
     const WRITES: &[&str] = &[
         "DROP", "DELETE", "TRUNCATE", "UPDATE", "INSERT", "ALTER", "REPLACE",
@@ -4069,5 +4719,486 @@ fn sql_rule(name: &str, args: &[String], ctx: &Ctx) -> Rule {
     if ctx.stdin {
         return (DestructiveCommand, "SQL from standard input");
     }
-    (Command, "database client")
+    (Unclassified, "database client")
+}
+
+// ---- build and test tools (round 4 positive list) -------------------------------------------
+//
+// These run code from the workspace (build scripts, test files, package scripts, makefiles) by
+// design: `command`. Options that load code or programs from elsewhere (`--config`, `-Z`,
+// `-toolexec`, `-exec`, `-p` plugins, custom reporters and loggers, `-f` makefiles) are not
+// listed, so they are `unclassified`.
+
+/// `args` split at the first `--`.
+fn split_dashdash(args: &[String]) -> (&[String], Option<&[String]>) {
+    match args.iter().position(|a| a == "--") {
+        Some(k) => (&args[..k], Some(&args[k + 1..])),
+        None => (args, None),
+    }
+}
+
+/// A script, target or toolchain name: letters, digits and `:._-`, not starting with `-`.
+fn plain_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '.' | '_' | '-'))
+}
+
+const CARGO_BUILD: Spec = Spec {
+    short: "qvr",
+    short_val: "pjF",
+    long: "quiet verbose release workspace all exclude-all all-features no-default-features \
+           all-targets lib bins tests examples benches locked frozen offline keep-going no-run \
+           no-fail-fast doc no-deps",
+    long_val: "package jobs features exclude target target-dir manifest-path profile bin example \
+               test bench color message-format",
+    long_opt: "timings",
+    abbrev: false,
+    ..SPEC
+};
+/// libtest options after `cargo test --` (`--logfile` writes a file: not listed).
+const TEST_HARNESS: Spec = Spec {
+    short: "q",
+    long: "nocapture show-output ignored include-ignored exact quiet list",
+    long_val: "test-threads skip color format",
+    abbrev: false,
+    ..SPEC
+};
+/// Lint levels after `cargo clippy --`.
+const CLIPPY_LINTS: Spec = Spec {
+    short_val: "DWAF",
+    long_val: "deny warn allow forbid cap-lints",
+    abbrev: false,
+    ..SPEC
+};
+const CARGO_FMT: Spec = Spec {
+    short: "qv",
+    short_val: "p",
+    long: "all check quiet verbose",
+    long_val: "package manifest-path message-format",
+    abbrev: false,
+    ..SPEC
+};
+/// rustfmt options after `cargo fmt --`.
+const RUSTFMT: Spec = Spec {
+    long: "check",
+    long_val: "edition",
+    abbrev: false,
+    ..SPEC
+};
+
+/// `cargo [+toolchain] build|check|test|clippy|fmt` (round 4): `fmt` rewrites the sources
+/// (`workspace_edit`; `--check` only reads), the others build and run workspace code
+/// (`command`).
+fn cargo_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let unknown = (
+        Unclassified,
+        "cargo subcommand or option not in the known list",
+    );
+    let mut rest = args;
+    if let Some(tc) = rest.first().and_then(|a| a.strip_prefix('+')) {
+        if !plain_name(tc) {
+            return unknown;
+        }
+        rest = &rest[1..];
+    }
+    let Some((sub, rest)) = rest.split_first() else {
+        return unknown;
+    };
+    let (before, after) = split_dashdash(rest);
+    match sub.as_str() {
+        "fmt" => {
+            let Some(p) = parse_spec(before, &CARGO_FMT) else {
+                return unknown;
+            };
+            let Some(q) = parse_spec(after.unwrap_or_default(), &RUSTFMT) else {
+                return unknown;
+            };
+            if !p.pos.is_empty() || !q.pos.is_empty() {
+                return unknown;
+            }
+            let check = p.has(&["check"]) || q.has(&["check"]);
+            let intent = if check {
+                PathIntent::Read
+            } else {
+                PathIntent::Write
+            };
+            match p.value(&["manifest-path"]) {
+                Some(m) => out.path(ctx, m, intent),
+                None => out.path(ctx, ".", intent),
+            }
+            if check {
+                (ReadOnly, "cargo fmt --check")
+            } else {
+                (WorkspaceEdit, "cargo fmt rewrites sources")
+            }
+        }
+        "build" | "b" | "check" | "c" | "test" | "t" | "clippy" => {
+            let Some(p) = parse_spec(before, &CARGO_BUILD) else {
+                return unknown;
+            };
+            let test = matches!(sub.as_str(), "test" | "t");
+            if p.pos.len() > usize::from(test) {
+                return unknown;
+            }
+            let after = after.unwrap_or_default();
+            let tail = match sub.as_str() {
+                "test" | "t" => parse_spec(after, &TEST_HARNESS).map(|_| ()),
+                "clippy" => parse_spec(after, &CLIPPY_LINTS)
+                    .filter(|q| q.pos.is_empty())
+                    .map(|_| ()),
+                _ => after.is_empty().then_some(()),
+            };
+            if tail.is_none() {
+                return unknown;
+            }
+            for dir in p.values(&["target-dir"]) {
+                out.path(ctx, dir, PathIntent::Write);
+            }
+            for f in p.values(&["manifest-path"]) {
+                out.path(ctx, f, PathIntent::Read);
+            }
+            // `--target <spec>.json` is a target description file.
+            for t in p.values(&["target"]) {
+                if t.ends_with(".json") {
+                    out.path(ctx, t, PathIntent::Read);
+                }
+            }
+            (Command, "cargo build or test")
+        }
+        _ => unknown,
+    }
+}
+
+const NPM_RUN: Spec = Spec {
+    short: "s",
+    short_val: "w",
+    long: "silent if-present workspaces include-workspace-root",
+    long_val: "workspace",
+    abbrev: false,
+    ..SPEC
+};
+const PNPM_RUN: Spec = Spec {
+    short: "rs",
+    short_val: "CF",
+    long: "recursive silent if-present parallel",
+    long_val: "dir filter",
+    abbrev: false,
+    ..SPEC
+};
+const YARN_RUN: Spec = Spec {
+    long: "silent",
+    abbrev: false,
+    ..SPEC
+};
+const BUN_RUN: Spec = Spec {
+    long: "silent bun",
+    abbrev: false,
+    ..SPEC
+};
+/// `bun test` (`--preload` and coverage output are not listed).
+const BUN_TEST: Spec = Spec {
+    short_val: "t",
+    long: "bail only todo",
+    long_val: "timeout test-name-pattern rerun-each",
+    abbrev: false,
+    ..SPEC
+};
+
+/// `npm|pnpm|yarn|bun test` and `... run <script>` (round 4): the script comes from the
+/// workspace's `package.json` (`command`). The script name is a name, never a subcommand;
+/// extra arguments (handed to the script's program) are not modelled.
+fn js_runner_rule(name: &str, args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let unknown = (
+        Unclassified,
+        "package runner command or option not in the known list",
+    );
+    let Some((sub, rest)) = args.split_first() else {
+        return unknown;
+    };
+    let test = match (name, sub.as_str()) {
+        ("npm", "test" | "t" | "tst") | ("pnpm" | "yarn", "test") => true,
+        ("npm", "run" | "run-script" | "rum" | "urn") | ("pnpm" | "yarn" | "bun", "run") => false,
+        ("bun", "test") => {
+            let Some(p) = parse_spec(rest, &BUN_TEST) else {
+                return unknown;
+            };
+            for f in &p.pos {
+                out.path(ctx, f, PathIntent::Read);
+            }
+            return (Command, "bun test");
+        }
+        _ => return unknown,
+    };
+    let spec = match name {
+        "npm" => &NPM_RUN,
+        "pnpm" => &PNPM_RUN,
+        "yarn" => &YARN_RUN,
+        _ => &BUN_RUN,
+    };
+    let Some(p) = parse_spec(rest, spec) else {
+        return unknown;
+    };
+    if p.dashdash {
+        return unknown;
+    }
+    match (test, &p.pos[..]) {
+        (true, []) => {}
+        // bun runs a file when the name has a dot (`bun run x.ts`).
+        (false, [script]) if plain_name(script) && !(name == "bun" && script.contains('.')) => {}
+        _ => return unknown,
+    }
+    for dir in p.values(&["C", "dir"]) {
+        out.path(ctx, dir, PathIntent::Cwd);
+    }
+    (Command, "package script")
+}
+
+/// pytest options (`-p` plugins, `-c` / `-o` configuration, `-W` warning filters that import
+/// modules, `--rootdir`, `--basetemp` and report files are not listed).
+const PYTEST: Spec = Spec {
+    short: "qvxsl",
+    short_val: "kmnr",
+    long: "verbose quiet exitfirst showlocals lf last-failed ff failed-first nf new-first sw \
+           stepwise collect-only co strict-markers disable-warnings cache-clear no-header \
+           no-summary",
+    long_val: "maxfail tb durations deselect ignore capture",
+    abbrev: false,
+    ..SPEC
+};
+
+fn pytest_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let Some(p) = parse_spec(args, &PYTEST) else {
+        return (Unclassified, "pytest option not in the known list");
+    };
+    for f in p.pos.iter().copied().chain(p.values(&["ignore"])) {
+        let file = f.split("::").next().unwrap_or_default();
+        out.path(ctx, file, PathIntent::Read);
+    }
+    (Command, "pytest")
+}
+
+/// `python`, `python3`, `python3.N`, `py`.
+fn is_python(name: &str) -> bool {
+    matches!(name, "python" | "python3" | "py")
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A Python interpreter only as `python [-B] [-u] -m pytest ...` (round 4: code from `-c`,
+/// standard input, a script or any other module is `unclassified`).
+fn python_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let mut k = 0;
+    while args
+        .get(k)
+        .is_some_and(|a| matches!(a.as_str(), "-B" | "-u"))
+    {
+        k += 1;
+    }
+    match (
+        args.get(k).map(String::as_str),
+        args.get(k + 1).map(String::as_str),
+    ) {
+        (Some("-m"), Some("pytest")) => pytest_rule(&args[k + 2..], ctx, out),
+        _ => (Unclassified, "interpreter runs code that is not modelled"),
+    }
+}
+
+/// `node --test` options; the reporter must be a built-in one (a module name loads code).
+const NODE_TEST: Spec = Spec {
+    long: "test test-only experimental-test-coverage",
+    long_val: "test-name-pattern test-skip-pattern test-reporter test-reporter-destination \
+               test-concurrency test-timeout test-shard",
+    abbrev: false,
+    ..SPEC
+};
+
+/// `node --test [files]` only (round 4).
+fn node_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let unknown = (Unclassified, "node runs code that is not modelled");
+    let Some(p) = parse_spec(args, &NODE_TEST) else {
+        return unknown;
+    };
+    if !p.has(&["test"]) || p.dashdash {
+        return unknown;
+    }
+    let builtin = ["spec", "tap", "dot", "junit", "lcov"];
+    if p.values(&["test-reporter"])
+        .iter()
+        .any(|r| !builtin.contains(r))
+    {
+        return unknown;
+    }
+    for dest in p.values(&["test-reporter-destination"]) {
+        if !matches!(dest, "stdout" | "stderr") {
+            out.path(ctx, dest, PathIntent::Write);
+        }
+    }
+    for f in &p.pos {
+        out.path(ctx, f, PathIntent::Read);
+    }
+    (Command, "node --test")
+}
+
+/// `go build|test|vet` (round 4). Flags take one or two dashes and `=value` or a separate
+/// value. `-toolexec`, `-exec`, `-vettool`, `-ldflags`, `-gcflags`, `-asmflags`, `-overlay`,
+/// `-pgo` and `-args` run or load other programs or files: not listed.
+fn go_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    const BOOL: &[&str] = &[
+        "v", "race", "short", "failfast", "x", "n", "a", "trimpath", "cover", "json", "benchmem",
+        "c", "msan", "asan",
+    ];
+    const VALUE: &[&str] = &[
+        "run",
+        "skip",
+        "count",
+        "timeout",
+        "bench",
+        "benchtime",
+        "cpu",
+        "parallel",
+        "tags",
+        "coverprofile",
+        "o",
+        "p",
+        "mod",
+        "covermode",
+        "coverpkg",
+        "shuffle",
+    ];
+    let unknown = (Unclassified, "go subcommand or flag not in the known list");
+    let Some((sub, rest)) = args.split_first() else {
+        return unknown;
+    };
+    if !matches!(sub.as_str(), "build" | "test" | "vet") {
+        return unknown;
+    }
+    let mut k = 0;
+    let mut writes: Vec<&str> = Vec::new();
+    let mut pos: Vec<&str> = Vec::new();
+    while let Some(a) = rest.get(k) {
+        k += 1;
+        let Some(flag) = a.strip_prefix("--").or_else(|| a.strip_prefix('-')) else {
+            pos.push(a);
+            continue;
+        };
+        let (name, attached) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (flag, None),
+        };
+        let value = if BOOL.contains(&name) {
+            if attached.is_some_and(|v| !matches!(v, "true" | "false")) {
+                return unknown;
+            }
+            None
+        } else if VALUE.contains(&name) {
+            match attached {
+                Some(v) => Some(v),
+                None => {
+                    k += 1;
+                    match rest.get(k - 1) {
+                        Some(v) => Some(v.as_str()),
+                        None => return unknown,
+                    }
+                }
+            }
+        } else {
+            return unknown;
+        };
+        if matches!(name, "o" | "coverprofile") {
+            writes.extend(value);
+        }
+    }
+    for f in writes {
+        out.path(ctx, f, PathIntent::Write);
+    }
+    // Package patterns: relative and absolute ones (and `.go` files) are directories here.
+    for pkg in pos {
+        let fs = pkg.starts_with('.') || super::is_absolute(pkg) || pkg.contains('\\');
+        if fs || pkg.ends_with(".go") {
+            let dir = pkg.strip_suffix("...").unwrap_or(pkg);
+            let dir = if dir.is_empty() { "." } else { dir };
+            out.path(ctx, dir, PathIntent::Read);
+        }
+    }
+    (Command, "go build or test")
+}
+
+/// GNU make without `-f`, `--eval`, `-I`, `-e` or variable assignments; `-C` changes the
+/// directory.
+const MAKE: Spec = Spec {
+    short: "knsBiq",
+    short_val: "C",
+    short_opt: "j",
+    long: "keep-going dry-run just-print silent quiet always-make ignore-errors question",
+    long_val: "directory",
+    long_opt: "jobs",
+    abbrev: false,
+    ..SPEC
+};
+
+fn make_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let unknown = (
+        Unclassified,
+        "make option or argument not in the known list",
+    );
+    let Some(p) = parse_spec(args, &MAKE) else {
+        return unknown;
+    };
+    if p.dashdash || !p.pos.iter().all(|t| plain_name(t)) {
+        return unknown;
+    }
+    let dirs = p.values(&["C", "directory"]);
+    if dirs.len() > 1 {
+        return unknown;
+    }
+    for dir in dirs {
+        out.path(ctx, dir, PathIntent::Cwd);
+    }
+    (Command, "make")
+}
+
+/// `dotnet build|test` (round 4). MSBuild switches (`-p:`, `/p:`), `--logger` (loads an
+/// assembly), `--settings` and other options are not listed.
+const DOTNET: Spec = Spec {
+    long: "no-restore no-build nologo no-incremental no-dependencies",
+    short_val: "cfvoar",
+    long_val: "configuration framework verbosity output arch runtime filter",
+    abbrev: false,
+    ..SPEC
+};
+
+fn dotnet_rule(args: &[String], ctx: &Ctx, out: &mut Out) -> Rule {
+    let unknown = (
+        Unclassified,
+        "dotnet command or option not in the known list",
+    );
+    let Some((sub, rest)) = args.split_first() else {
+        return unknown;
+    };
+    if !matches!(sub.as_str(), "build" | "test") {
+        return unknown;
+    }
+    let Some(p) = parse_spec(rest, &DOTNET) else {
+        return unknown;
+    };
+    if p.dashdash || p.pos.iter().any(|a| a.starts_with('/')) || p.pos.len() > 1 {
+        return unknown;
+    }
+    if sub == "build" && p.has(&["filter"]) {
+        return unknown;
+    }
+    let outputs = p.values(&["o", "output"]);
+    if outputs.iter().any(|o| o.starts_with(':')) {
+        return unknown;
+    }
+    for dir in outputs {
+        out.path(ctx, dir, PathIntent::Write);
+    }
+    for f in &p.pos {
+        out.path(ctx, f, PathIntent::Read);
+    }
+    (Command, "dotnet build or test")
 }

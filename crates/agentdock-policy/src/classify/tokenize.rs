@@ -20,6 +20,9 @@
 //! * [`Dialect::Cmd`]: only `"` quotes, `^` escapes, `%NAME%` is an expansion, `;`, `,` and `=`
 //!   separate arguments, `'`, `$` and `` ` `` are ordinary characters.
 //!
+//! Each word records whether it has an unquoted `*`, `?` or `[` (a glob the shell may expand),
+//! and whether one comes before any other character (the expansion can then start with `-`).
+//!
 //! Before tokenizing, a character gate makes the command opaque on any control character other
 //! than tab and newline, and on carriage returns unless every line ends with `\r\n` (then they
 //! are normalized away). Non-ASCII is accepted only inside quotes and heredoc bodies.
@@ -117,6 +120,8 @@ pub(crate) struct ParsedSegment {
     pub literal: Vec<String>,
     pub redirects: Vec<Redirect>,
     pub stdin: bool,
+    /// Per word of `argv`: (has an unquoted glob character, the first character is one).
+    pub globs: Vec<(bool, bool)>,
 }
 
 /// POSIX-ish quoting (`'...'`, `"..."`, backslash), plus detection of `$( )`, backticks, `<( )`
@@ -159,6 +164,10 @@ struct Parser<'a> {
     lit: String,
     in_word: bool,
     word_quoted: bool,
+    /// The current word has an unquoted `*`, `?` or `[`; `word_glob_first`: before any other
+    /// character.
+    word_glob: bool,
+    word_glob_first: bool,
     pending: Pending,
     heredocs: Vec<Heredoc>,
     brace_depth: usize,
@@ -183,6 +192,8 @@ pub(crate) fn parse(text: &str, dialect: Dialect) -> Result<Vec<ParsedSegment>, 
         lit: String::new(),
         in_word: false,
         word_quoted: false,
+        word_glob: false,
+        word_glob_first: false,
         pending: Pending::None,
         heredocs: Vec::new(),
         brace_depth: 0,
@@ -259,6 +270,7 @@ impl Parser<'_> {
             Pending::None => {
                 self.seg.argv.push(word);
                 self.seg.literal.push(literal);
+                self.seg.globs.push((self.word_glob, self.word_glob_first));
             }
             Pending::Write | Pending::Read => self.seg.redirects.push(Redirect {
                 target: word,
@@ -270,6 +282,8 @@ impl Parser<'_> {
         self.pending = Pending::None;
         self.in_word = false;
         self.word_quoted = false;
+        self.word_glob = false;
+        self.word_glob_first = false;
     }
 
     /// Ends the current segment; `piped` says whether the next one reads this one's output.
@@ -542,6 +556,11 @@ impl Parser<'_> {
             '@' if d == Dialect::PowerShell && self.word_is_empty() => self.at_sign()?,
             other if !other.is_ascii() => return Err(OpaqueReason::Character),
             other => {
+                if matches!(other, '*' | '?' | '[') {
+                    // `""*` still expands to any name: only literal text before it counts.
+                    self.word_glob_first |= self.word.is_empty();
+                    self.word_glob = true;
+                }
                 self.push_char(other);
                 self.i += 1;
             }
@@ -627,6 +646,8 @@ impl Parser<'_> {
             self.word.clear();
             self.lit.clear();
             self.in_word = false;
+            self.word_glob = false;
+            self.word_glob_first = false;
         } else {
             self.finish_word();
         }

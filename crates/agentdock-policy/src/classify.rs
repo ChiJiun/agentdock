@@ -34,6 +34,16 @@
 //!   option outside the list, an ambiguous abbreviation or an argument form not understood is
 //!   `unclassified`. Unlisted wrappers that run another command (`gsudo`, `strace`,
 //!   `parallel`, `fd -x`, ...) are `unclassified`.
+//! * Round 4 (stricter than the packet's "any other argv[0] → command", a conservative default
+//!   the owner can change): **every** program is a positive list. Only listed programs whose
+//!   subcommands and options pass their own lists get `read_only`, `workspace_edit` or
+//!   `command`: read-only tools (`ls`, `cat`, `grep`, `rg`, `sed -n`, `jq`, `Get-Content`, ...),
+//!   file writers whose output paths are all checked, and build / test tools (`cargo`,
+//!   `npm|pnpm|yarn|bun test|run`, `pytest`, `python -m pytest`, `node --test`,
+//!   `go build|test|vet`, `make`, `dotnet build|test`). Any other program, a command word with
+//!   an unquoted wildcard, an unquoted glob that may expand to an option, an environment
+//!   assignment outside a short list, a database client without a visible write, or more than
+//!   `MAX_WORDS` words is `unclassified`.
 //! * `del` on a directory and `Remove-Item` on a non-empty directory are destructive; that
 //!   needs the file system, so [`classify_command`] makes them `unclassified` and
 //!   [`classify_permission`] checks the target (a target that cannot be resolved is
@@ -46,9 +56,9 @@
 //! Classification is a heuristic over the text an agent shows before it acts. It cannot see
 //! shell aliases and functions, Git aliases that shadow nothing (an unknown Git subcommand is
 //! `unclassified` for that reason), repository configuration that changes what a command does
-//! (for example a configured `+` push refspec or diff drivers), what scripts and programs do
-//! (`python x.py`, `npm test`, `make` are `command`), or the arguments `xargs` reads at run
-//! time. When an agent runs in its own bypass mode it asks nothing, and nothing is classified.
+//! (for example a configured `+` push refspec or diff drivers), what workspace code does when a
+//! listed tool runs it (`npm test`, `make`, `cargo build` scripts are `command`), or the
+//! arguments `xargs` reads at run time. When an agent runs in its own bypass mode it asks nothing, and nothing is classified.
 //!
 //! # Paths
 //!
@@ -175,6 +185,9 @@ pub const MAX_INPUT_BYTES: usize = 16 * 1024;
 pub const MAX_UNWRAP_DEPTH: u8 = 4;
 /// At most this many paths are checked per tool call; more is `unclassified`.
 pub const MAX_CHECKED_PATHS: usize = 256;
+/// More words than this in one command string are `unclassified` (keeps the rules, which look
+/// at every word, within the time budget in debug builds).
+const MAX_WORDS: usize = 4096;
 
 /// The result of [`classify_permission`].
 #[derive(Debug, Clone, PartialEq)]
@@ -206,9 +219,24 @@ pub(crate) struct Ctx {
     pub platform: Platform,
     /// The dialect the current segment was parsed in (cmd keywords differ).
     pub dialect: Dialect,
+    /// Words of the current segment with an unquoted glob character: `(word, the glob comes
+    /// first)` (the shell may expand them into other words, options included).
+    pub globs: Vec<(String, bool)>,
+    /// The command runs from `find -exec` / `-execdir` / `-ok` / `-okdir` (once per file found).
+    pub find_exec: bool,
 }
 
 impl Ctx {
+    /// `word` has an unquoted glob character in this segment.
+    pub(crate) fn globbed(&self, word: &str) -> bool {
+        self.globs.iter().any(|(w, _)| w == word)
+    }
+
+    /// `word` starts with an unquoted glob character, so its expansion may start with `-`.
+    pub(crate) fn glob_first(&self, word: &str) -> bool {
+        self.globs.iter().any(|(w, first)| *first && w == word)
+    }
+
     fn child(&self) -> Self {
         Self {
             depth: self.depth.saturating_add(1),
@@ -279,6 +307,10 @@ impl Out {
     }
 
     pub(crate) fn path(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
+        // `find -exec ... {}`: the files found, checked through find's start points.
+        if ctx.find_exec && raw == "{}" {
+            return;
+        }
         let alias = ctx
             .aliases
             .iter()
@@ -425,6 +457,14 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
         out.raise(ctx, PolicyClass::Unclassified, "empty command");
         return PolicyClass::Unclassified;
     }
+    let words: usize = segments
+        .iter()
+        .map(|s| s.argv.len() + s.redirects.len())
+        .sum();
+    if words > MAX_WORDS {
+        out.raise(ctx, PolicyClass::Unclassified, "too many words");
+        return PolicyClass::Unclassified;
+    }
     let mut prefix = ctx.prefix.clone();
     let mut max = PolicyClass::ReadOnly;
     for (n, seg) in segments.iter().enumerate() {
@@ -441,6 +481,14 @@ fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> Poli
             aliases: Vec::new(),
             platform: ctx.platform,
             dialect,
+            globs: seg
+                .argv
+                .iter()
+                .zip(&seg.globs)
+                .filter(|(_, (any, _))| *any)
+                .map(|(w, (_, first))| (w.clone(), *first))
+                .collect(),
+            find_exec: ctx.find_exec,
         };
         // POSIX drops a backslash before any character (`C:\x\git.exe` → `C:xgit.exe`), while
         // PowerShell and cmd keep it. Words that differ are remembered so that paths can use the
@@ -560,18 +608,20 @@ fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPat
 
 /// Where the command of a `toolCall` is.
 enum CommandSource<'a> {
-    None,
     Text(&'a str),
     Argv(Vec<String>),
     Invalid,
 }
 
-fn command_source(raw: Option<&Value>) -> CommandSource<'_> {
+/// Every command field of `rawInput` (`command`, `cmd`, `commandLine`). An agent that sends
+/// more than one may run any of them, so each is classified and the strictest class wins.
+fn command_sources(raw: Option<&Value>) -> Vec<CommandSource<'_>> {
     let Some(raw) = raw.and_then(Value::as_object) else {
-        return CommandSource::None;
+        return Vec::new();
     };
+    let mut sources = Vec::new();
     if let Some(command) = raw.get("command") {
-        return match command {
+        sources.push(match command {
             Value::String(s) => CommandSource::Text(s),
             Value::Array(items) => {
                 let argv: Option<Vec<String>> = items
@@ -584,17 +634,17 @@ fn command_source(raw: Option<&Value>) -> CommandSource<'_> {
                 }
             }
             _ => CommandSource::Invalid,
-        };
+        });
     }
     for key in ["cmd", "commandLine"] {
         if let Some(command) = raw.get(key) {
-            return match command.as_str() {
+            sources.push(match command.as_str() {
                 Some(s) => CommandSource::Text(s),
                 None => CommandSource::Invalid,
-            };
+            });
         }
     }
-    CommandSource::None
+    sources
 }
 
 /// Classifies an ACP `toolCall` (untrusted JSON: `toolCallId`, `title`, `kind`, `rawInput`,
@@ -657,27 +707,31 @@ pub fn classify_permission_on(
         }
     }
 
-    let source = command_source(raw_input);
-    let has_command = !matches!(source, CommandSource::None);
-    match source {
-        CommandSource::None => {}
-        CommandSource::Invalid => {
-            out.raise(
-                &top,
-                PolicyClass::Unclassified,
-                "rawInput command malformed",
-            );
-        }
-        CommandSource::Text(text) => {
-            analyze_text(text, &cmd_ctx, platform.top_dialects(), &mut out);
-        }
-        CommandSource::Argv(argv) => {
-            let len: usize = argv.iter().map(|a| a.len() + 1).sum();
-            if len > MAX_INPUT_BYTES {
-                out.raise(&top, PolicyClass::Unclassified, "input over 16 KiB");
-            } else {
-                cmd_ctx.label = "argv".to_owned();
-                rules::classify_argv(&argv, &mut cmd_ctx, &mut out);
+    let sources = command_sources(raw_input);
+    let has_command = !sources.is_empty();
+    for source in sources {
+        match source {
+            CommandSource::Invalid => {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "rawInput command malformed",
+                );
+            }
+            CommandSource::Text(text) => {
+                analyze_text(text, &cmd_ctx, platform.top_dialects(), &mut out);
+            }
+            CommandSource::Argv(argv) => {
+                let len: usize = argv.iter().map(|a| a.len() + 1).sum();
+                if len > MAX_INPUT_BYTES {
+                    out.raise(&top, PolicyClass::Unclassified, "input over 16 KiB");
+                } else {
+                    let mut actx = Ctx {
+                        label: "argv".to_owned(),
+                        ..cmd_ctx.clone()
+                    };
+                    rules::classify_argv(&argv, &mut actx, &mut out);
+                }
             }
         }
     }
