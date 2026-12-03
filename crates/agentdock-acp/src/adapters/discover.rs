@@ -641,6 +641,31 @@ mod tests {
         assert_eq!(command.args, ["agent", "stdio"]);
     }
 
+    /// P3-9 §11: `--trust` turns Grok's own project-hook trust check off, so the suggested
+    /// template never carries it, in any position.
+    #[test]
+    fn grok_template_has_no_trust_flag() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("vendor/{}", grok_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("empty")],
+            agent_bin_dirs: vec![tmp.0.join("vendor")],
+        };
+        let found = discover(&env);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let c = &found[0].suggested;
+        assert_eq!(c.id, "grok");
+        let command = c.to_command(tmp.0.clone());
+        for arg in c.args.iter().chain(command.args.iter()) {
+            assert!(
+                arg != "--trust" && !arg.starts_with("--trust="),
+                "{arg:?} in {:?}",
+                c.args
+            );
+        }
+    }
+
     #[test]
     fn grok_on_path_and_in_the_vendor_dir_is_listed_once_per_file() {
         let tmp = Tmp::new();

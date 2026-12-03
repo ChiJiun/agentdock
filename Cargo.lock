@@ -132,8 +132,11 @@ dependencies = [
 name = "agentdock-policy"
 version = "0.1.0"
 dependencies = [
+ "agentdock-core",
  "dunce",
  "junction",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

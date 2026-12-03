@@ -36,7 +36,7 @@ pub fn canonical_json(value: &Value) -> Result<String, CanonicalError> {
 
 /// Lowercase hex sha256 of [`canonical_json`] (UTF-8 bytes).
 pub fn canonical_sha256(value: &Value) -> Result<Sha256Hex, CanonicalError> {
-    Ok(sha256_of(canonical_json(value)?.as_bytes()))
+    Ok(sha256_bytes(canonical_json(value)?.as_bytes()))
 }
 
 /// `canonical_sha256({"kind": kind, "identity": target minus "description"})`.
@@ -66,10 +66,11 @@ pub fn acp_permission_fingerprint(tool_call_id: &str, title: &str) -> Sha256Hex 
     text.push_str(r#","tool_call_id":"#);
     write_string(&mut text, tool_call_id);
     text.push_str("}}");
-    sha256_of(text.as_bytes())
+    sha256_bytes(text.as_bytes())
 }
 
-fn sha256_of(bytes: &[u8]) -> Sha256Hex {
+/// Lowercase hex sha256 of raw bytes (file digests, P3-9).
+pub fn sha256_bytes(bytes: &[u8]) -> Sha256Hex {
     Sha256Hex::from_digest(Sha256::digest(bytes).as_slice())
 }
 
