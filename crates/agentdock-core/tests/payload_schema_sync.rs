@@ -190,6 +190,7 @@ fn allof_clause_counts_match_the_transcription() {
         ("TaskStateChangedPayload", 7),
         ("SessionStateChangedPayload", 7),
         ("SessionCreatedPayload", 1),
+        ("SessionOutputLimitedPayload", 1),
         ("ApprovalRequestedPayload", 1),
         ("Interruption", 1),
         ("RetryHint", 1),

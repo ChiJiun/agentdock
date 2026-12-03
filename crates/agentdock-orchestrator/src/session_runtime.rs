@@ -47,7 +47,9 @@ use agentdock_core::payload::common::{
     ArtifactRef, ContextWindow, Cost, CostBasis, Failure, TextOrRef, Usage, UsageReporter,
     UsageScope, UsageSource,
 };
-use agentdock_core::payload::session::{PlanEntry, PromptOrigin as WireOrigin};
+use agentdock_core::payload::session::{
+    OutputLimit, OutputLimitAction, PlanEntry, PromptOrigin as WireOrigin,
+};
 use agentdock_core::payload::{
     SessionCapabilitiesDetectedPayload, SessionCreatedPayload, SessionMessageDeltaPayload,
     SessionOutputLimitedPayload, SessionPlanUpdatedPayload, SessionPromptSubmittedPayload,
@@ -339,12 +341,22 @@ async fn blocking<T: Send + 'static>(
 /// Governor outputs → `session.message_delta` (adapter) / `session.output_limited`
 /// (orchestrator, fixture 12).
 ///
-/// The `match` below is exhaustive on purpose (no `_` arm): a new `GovernorOutput` variant
-/// (P3-5a round 5 announces one for "the rest of this message is suppressed, no safe cut
-/// point") must fail to compile here and be mapped to a stored, traceable event, not dropped.
+/// `GovernorOutput::Suppressed` (cross-chunk redaction found no safe cut point; the rest of that
+/// message on that channel is dropped, fail closed) → `session.output_limited { limit:
+/// redaction_fallback, action: truncated }`, so the UI can show that the remainder of the message
+/// is hidden. `Suppressed` carries no byte count, and the bytes of that message are not known yet
+/// when it is emitted (they are dropped afterwards), so `dropped_bytes` is `turn_dropped_bytes`:
+/// the governor's **turn-wide cumulative** `dropped_bytes()` snapshot taken right after the call
+/// that produced `outs`. It is not the size of the hidden remainder. The preceding `Delta`
+/// (`[REDACTED:truncated]` when the whole window was dropped, unmarked text when a prefix was
+/// kept) is stored as is.
+///
+/// The `match` is exhaustive on purpose (no `_` arm): a new `GovernorOutput` variant must fail to
+/// compile here and be mapped to a stored, traceable event, not dropped.
 fn output_items(
     turn: Option<&TurnId>,
     outs: Vec<GovernorOutput>,
+    turn_dropped_bytes: u64,
 ) -> Vec<(ActorKind, EventBody, Rules)> {
     outs.into_iter()
         .filter_map(|out| match out {
@@ -365,6 +377,15 @@ fn output_items(
                 });
                 (ActorKind::Adapter, body, applied)
             }),
+            GovernorOutput::Suppressed { channel: _ } => {
+                let body = EventBody::SessionOutputLimited(SessionOutputLimitedPayload {
+                    turn_id: turn.cloned(),
+                    limit: OutputLimit::RedactionFallback,
+                    action: OutputLimitAction::Truncated,
+                    dropped_bytes: Some(turn_dropped_bytes),
+                });
+                Some((ActorKind::Orchestrator, body, no_rules()))
+            }
             GovernorOutput::Limited {
                 limit,
                 action,
@@ -716,13 +737,13 @@ impl EventLoop {
                         Mapped::Text { channel, text } => {
                             pushed = true;
                             let outs = g.push_chunk(channel, &text, now, &ctx.redactor);
-                            pending.extend(output_items(turn.as_ref(), outs));
+                            pending.extend(output_items(turn.as_ref(), outs, g.dropped_bytes()));
                         }
                         Mapped::Ignored => {}
                         other => {
                             // Text first, so the order of the agent's updates is kept.
                             let outs = g.before_other_event(now, &ctx.redactor);
-                            pending.extend(output_items(turn.as_ref(), outs));
+                            pending.extend(output_items(turn.as_ref(), outs, g.dropped_bytes()));
                             match other_item(ctx, turn.as_ref(), other) {
                                 Ok(Some(item)) => pending.push(item),
                                 Ok(None) => {}
@@ -759,7 +780,9 @@ impl EventLoop {
         let result = self
             .with_governor(move |g, ctx| {
                 let outs = g.before_other_event(now, &ctx.redactor);
-                let error = ctx.write_all(output_items(turn.as_ref(), outs)).err();
+                let error = ctx
+                    .write_all(output_items(turn.as_ref(), outs, g.dropped_bytes()))
+                    .err();
                 (error.map(|e| e.to_string()), g.cancel_requested())
             })
             .await;
@@ -804,7 +827,9 @@ impl EventLoop {
         let result = self
             .with_governor(move |g, ctx| {
                 let outs = g.tick(now, &ctx.redactor);
-                let error = ctx.write_all(output_items(turn.as_ref(), outs)).err();
+                let error = ctx
+                    .write_all(output_items(turn.as_ref(), outs, g.dropped_bytes()))
+                    .err();
                 (error.map(|e| e.to_string()), g.cancel_requested())
             })
             .await;
@@ -932,7 +957,7 @@ impl EventLoop {
         let result = self
             .with_governor(move |g, ctx| {
                 let outs = g.end_turn(&ctx.redactor);
-                let flushed = ctx.write_all(output_items(Some(&turn), outs));
+                let flushed = ctx.write_all(output_items(Some(&turn), outs, g.dropped_bytes()));
                 let wrote = ctx.store.transact(|tx| {
                     let from = match ctx.info(tx)?.state {
                         s @ (SessionState::Active | SessionState::AwaitingPermission) => s,
@@ -980,7 +1005,7 @@ impl EventLoop {
         let action = self
             .with_governor(move |g, ctx| {
                 let outs = g.end_turn(&ctx.redactor);
-                let _ = ctx.write_all(output_items(turn.as_ref(), outs));
+                let _ = ctx.write_all(output_items(turn.as_ref(), outs, g.dropped_bytes()));
                 close_write(ctx, &closing, &r, &failure, true)
             })
             .await;

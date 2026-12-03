@@ -2409,6 +2409,13 @@ def _m_r5_archive_idle_child(ev):  # a child that is still live (idle) cannot be
     return _renumber(ev)
 
 
+def _m_redaction_fallback_cancels_turn(ev):
+    # redaction_fallback drops the rest of one message and never cancels the turn: only action truncated is legal.
+    i = _find(ev, "session.output_limited")
+    ev[i]["payload"]["limit"] = "redaction_fallback"
+    return ev
+
+
 MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_gap, "cursor not gap-free"),
     ("01-happy-path-pr.jsonl", _m_illegal_transition, "illegal task transition"),
@@ -2486,6 +2493,8 @@ MUTATIONS = [
     ("10-prepare-pause-abandon.jsonl", _m_r4_retry_skips_to_pr, "preparing -> pr requires the task's recorded resume_phase to be pr"),
     ("07-crash-pending-approval-load.jsonl", _m_r4_replay_without_current_load_capability, "acp_replay requires that the current process"),
     ("07-crash-pending-approval-load.jsonl", _m_r4_replay_of_other_event_type, "not in ['session.message_delta', 'session.tool_call', 'session.plan_updated']"),
+    ("12-session-edge-cases.jsonl", _m_redaction_fallback_cancels_turn,
+     "$.payload.action: expected const 'truncated', got 'turn_cancelled'"),
     ("12-session-edge-cases.jsonl", _m_r4_auto_archive_failed_state_child, "a failed session is never auto-archived (state failed, outcome cancelled)"),
     ("12-session-edge-cases.jsonl", _m_r4_failed_session_claims_success, "'succeeded' not in ['failed', 'cancelled']"),
     ("12-session-edge-cases.jsonl", _m_r4_bulk_mark_failed_state_session, "never applies to a failed session with outcome cancelled"),

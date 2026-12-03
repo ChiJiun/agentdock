@@ -269,6 +269,7 @@ fn discover_finds_npm_global_installs() {
     let env = DiscoverEnv {
         npm_global_roots: vec![root.clone()],
         path_dirs: vec![dir.path().join("bin")],
+        agent_bin_dirs: vec![],
     };
 
     let found = discover(&env);
@@ -318,6 +319,7 @@ fn discover_skips_relative_path_entries() {
     let env = DiscoverEnv {
         npm_global_roots: vec![root],
         path_dirs: vec![PathBuf::from(&name), PathBuf::from("."), PathBuf::new()],
+        agent_bin_dirs: vec![PathBuf::from(&name)],
     };
     let found = discover(&env);
     assert!(found.is_empty(), "{found:?}");
@@ -377,4 +379,235 @@ fn save_then_load_roundtrip() {
     };
     save_adapter_file(&target, &single).expect("overwrite");
     assert_eq!(load_adapter_file(&target).expect("reload"), single);
+}
+
+// ---- P3-8: Gemini CLI and Grok Build ------------------------------------------------------
+
+fn gemini_script_in(dir: &Path) -> PathBuf {
+    touch(
+        &dir.join("node_modules")
+            .join("@google")
+            .join("gemini-cli")
+            .join("bundle")
+            .join("gemini.js"),
+    )
+}
+
+#[test]
+fn gemini_node_script_with_acp_flag_validates_and_builds_the_command() {
+    let dir = TempDir::new("adapter-gemini");
+    let node = node_in(dir.path());
+    let script = gemini_script_in(dir.path());
+    let mut config = adapter(
+        "gemini",
+        Launch::NodeScript {
+            node: node.clone(),
+            script: script.clone(),
+        },
+    );
+    config.args = vec!["--acp".into()];
+    config.auth_env_names = vec!["GEMINI_API_KEY".into()];
+    assert_eq!(config.validate(), Ok(()));
+
+    let command = config.to_command(dir.path().join("work tree"));
+    assert_eq!(command.program, node);
+    assert_eq!(command.args, [script.to_string_lossy(), "--acp".into()]);
+    assert_eq!(command.auth_env_names, ["GEMINI_API_KEY"]);
+    assert!(command.extra_env.is_empty());
+}
+
+#[test]
+fn grok_executable_with_agent_stdio_validates_and_builds_the_command() {
+    let dir = TempDir::new("adapter-grok");
+    let program = touch(
+        &dir.path()
+            .join(if cfg!(windows) { "grok.exe" } else { "grok" }),
+    );
+    let mut config = exe_adapter("grok", program.clone());
+    config.args = vec!["agent".into(), "stdio".into()];
+    config.auth_env_names = vec!["XAI_API_KEY".into()];
+    assert_eq!(config.validate(), Ok(()));
+
+    let command = config.to_command(dir.path().join("work tree"));
+    assert_eq!(command.program, program);
+    assert_eq!(command.args, ["agent", "stdio"]);
+    assert_eq!(command.auth_env_names, ["XAI_API_KEY"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn grok_and_gemini_npm_cmd_shims_rejected() {
+    let dir = TempDir::new("adapter-grok-shim");
+    for name in ["grok.CMD", "gemini.cmd", "grok.ps1"] {
+        let shim = touch(&dir.path().join(name));
+        assert_eq!(
+            exe_adapter("grok", shim).validate(),
+            Err(AdapterError::Shim { field: "program" }),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn gemini_and_grok_credential_variables_are_names_only() {
+    let dir = TempDir::new("adapter-gemini-auth");
+    let program = exe_in(dir.path());
+    // Credential names are accepted as auth names (values come from the host environment)...
+    for names in [
+        vec!["GEMINI_API_KEY"],
+        vec!["XAI_API_KEY"],
+        vec![
+            "GOOGLE_API_KEY",
+            "GOOGLE_GENAI_USE_VERTEXAI",
+            "GOOGLE_CLOUD_PROJECT",
+        ],
+    ] {
+        let mut config = exe_adapter("gemini", program.clone());
+        config.auth_env_names = names.iter().map(|n| (*n).to_string()).collect();
+        assert_eq!(config.validate(), Ok(()), "{names:?}");
+    }
+    // ...but never as `extra_env` pairs, which are stored in the plain-text file.
+    for name in [
+        "GEMINI_API_KEY",
+        "XAI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_CLOUD_PROJECT",
+        "GOOGLE_GENAI_USE_VERTEXAI",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_GEMINI_BASE_URL",
+        "GEMINI_CLI_HOME",
+        "GROK_HOME",
+    ] {
+        let mut config = exe_adapter("gemini", program.clone());
+        config.extra_env = vec![(name.into(), "x".into())];
+        assert_eq!(
+            config.validate(),
+            Err(AdapterError::ForbiddenEnv(name.into())),
+            "{name}"
+        );
+    }
+    // `GOOGLE_GEMINI_BASE_URL` redirects Gemini traffic (and credentials) to another host, so it is
+    // refused as an auth name too, like `ANTHROPIC_BASE_URL` and `OPENAI_BASE_URL`.
+    for name in [
+        "GOOGLE_GEMINI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "OPENAI_BASE_URL",
+    ] {
+        let mut config = exe_adapter("gemini", program.clone());
+        config.auth_env_names = vec![name.to_string()];
+        assert_eq!(
+            config.validate(),
+            Err(AdapterError::ForbiddenEnv(name.into())),
+            "auth_env_names: {name}"
+        );
+    }
+    // A Google API key value is refused even under an innocent name.
+    let mut config = exe_adapter("gemini", program);
+    config.extra_env = vec![("NO_COLOR".into(), "AIzaFAKE".into())];
+    assert_eq!(
+        config.validate(),
+        Err(AdapterError::ForbiddenEnv("NO_COLOR".into()))
+    );
+}
+
+fn discover_env(dir: &Path, npm_root: Option<&Path>) -> DiscoverEnv {
+    DiscoverEnv {
+        npm_global_roots: npm_root.map(Path::to_path_buf).into_iter().collect(),
+        path_dirs: vec![dir.join("bin")],
+        agent_bin_dirs: vec![dir.join("vendor")],
+    }
+}
+
+#[test]
+fn discover_finds_gemini_and_grok_with_their_acp_arguments() {
+    let dir = TempDir::new("adapter-discover-gemini-grok");
+    let node = node_in(dir.path());
+    let script = gemini_script_in(dir.path());
+    let root = dir.path().join("node_modules");
+    std::fs::write(
+        root.join("@google").join("gemini-cli").join("package.json"),
+        r#"{"name":"@google/gemini-cli","version":"0.72.0","bin":{"gemini":"bundle/gemini.js"}}"#,
+    )
+    .expect("package.json");
+    let grok =
+        touch(
+            &dir.path()
+                .join("vendor")
+                .join(if cfg!(windows) { "grok.exe" } else { "grok" }),
+        );
+
+    let found = discover(&discover_env(dir.path(), Some(&root)));
+    let ids: Vec<_> = found.iter().map(|c| c.suggested.id.as_str()).collect();
+    assert_eq!(ids, ["gemini", "grok"], "{found:?}");
+
+    let gemini = &found[0].suggested;
+    assert_eq!(
+        gemini.launch,
+        Launch::NodeScript {
+            node: dunce::canonicalize(node).expect("node"),
+            script: dunce::canonicalize(script).expect("script"),
+        }
+    );
+    assert_eq!(gemini.args, ["--acp"]);
+    assert_eq!(gemini.auth_env_names, ["GEMINI_API_KEY"]);
+
+    let grok_candidate = &found[1].suggested;
+    assert_eq!(
+        grok_candidate.launch,
+        Launch::Executable {
+            program: dunce::canonicalize(grok).expect("grok"),
+        }
+    );
+    assert_eq!(grok_candidate.args, ["agent", "stdio"]);
+    assert_eq!(grok_candidate.auth_env_names, ["XAI_API_KEY"]);
+    for c in &found {
+        assert_eq!(c.suggested.validate(), Ok(()));
+        assert!(c.suggested.extra_env.is_empty(), "no env value is invented");
+    }
+    // Suggestions only: nothing is written next to the fake installs.
+    assert!(!dir.path().join("adapters.json").exists());
+}
+
+#[test]
+fn discover_suggests_nothing_when_the_agents_are_not_installed() {
+    let dir = TempDir::new("adapter-discover-none");
+    node_in(dir.path());
+    let root = dir.path().join("node_modules");
+    std::fs::create_dir_all(&root).expect("mkdir");
+    assert!(discover(&discover_env(dir.path(), Some(&root))).is_empty());
+}
+
+#[test]
+fn gemini_and_grok_candidates_survive_a_save_load_roundtrip() {
+    let dir = TempDir::new("adapter-gemini-grok-roundtrip");
+    node_in(dir.path());
+    let script = gemini_script_in(dir.path());
+    let mut gemini = adapter(
+        "gemini",
+        Launch::NodeScript {
+            node: node_in(dir.path()),
+            script,
+        },
+    );
+    gemini.args = vec!["--acp".into()];
+    gemini.auth_env_names = vec!["GEMINI_API_KEY".into()];
+    let mut grok = exe_adapter(
+        "grok",
+        touch(
+            &dir.path()
+                .join(if cfg!(windows) { "grok.exe" } else { "grok" }),
+        ),
+    );
+    grok.args = vec!["agent".into(), "stdio".into()];
+    grok.auth_env_names = vec!["XAI_API_KEY".into()];
+    let file = AdapterFile {
+        version: 1,
+        adapters: vec![gemini, grok],
+    };
+    let target = dir.path().join("應用 資料").join("adapters.json");
+    save_adapter_file(&target, &file).expect("save");
+    let text = std::fs::read_to_string(&target).expect("read");
+    // Only names are stored, never a value.
+    assert!(text.contains("GEMINI_API_KEY") && text.contains("XAI_API_KEY"));
+    assert_eq!(load_adapter_file(&target).expect("load"), file);
 }

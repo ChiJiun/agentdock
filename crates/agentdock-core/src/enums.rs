@@ -591,13 +591,16 @@ mod tests {
             "UsageReporter",
             "SummarySource",
             "SummaryPurpose",
-            "AttentionKind",
-            "AttentionReason",
             "AcknowledgementMethod",
         ]
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+        // `AttentionKind` and `AttentionReason` are defined in `attention.rs`; its test
+        // `enums_match_the_json_schema` compares them with the schema.
+        for name in ["AttentionKind", "AttentionReason"] {
+            checked.insert(name.to_owned());
+        }
         let uncovered: BTreeSet<String> = schema
             .keys()
             .filter(|k| !checked.contains(*k))
