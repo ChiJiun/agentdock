@@ -64,9 +64,20 @@
 //!   deals with it. On Unix the final `start_kill` after a normal exit signals the whole process
 //!   group, which can include a daemon git started (for example a credential cache); P7-2 must
 //!   handle that before it relies on one.
-//! * The preflight and the real command are separate git runs; a config edited in between is not
-//!   covered (the agent runs concurrently with AgentDock). In that window keys that `safe_config`
-//!   does not override (`filter.*.clean`, `gpg.program`, `diff.*.textconv`, ...) can still run.
+//! * The preflight and the real command are separate git runs (TOCTOU). A config edited in
+//!   between is **not prevented**: keys that `safe_config` does not override (`filter.*.clean`,
+//!   `gpg.program`, `diff.*.textconv`, ...) can run in that window. The wrapper snapshots the
+//!   repository config files at preflight and compares them after the run; a change that
+//!   introduces a refused key is reported as [`GitError::ConfigChangedDuringRun`]. That is
+//!   detection after the fact only, and it cannot be closed with the git CLI (no way to hand git
+//!   a verified config). It needs an agent that writes the config in a tight loop around the
+//!   call; alpha agents run with the user's own privileges anyway. The owner signs this off.
+//! * `commit.gpgsign`, `gpg.format` and `user.signingkey` stay allowed, so a repository can make
+//!   a commit ask for a pinentry window or sign with the user's key.
+//! * Known false refusal: a linked worktree of a submodule (its `core.worktree` points outside
+//!   the directory AgentDock was given) is refused.
+//! * A repo-level `include.path` is refused (not on the allowlist) and includes are not followed
+//!   by the preflight (`--no-includes`); the global config's includes are trusted.
 //! * Trust in the user's global config is by scope, not by file location: if it `include`s a file
 //!   inside a workspace the agent can write, that file is trusted as `global`.
 //! * Unix: a descendant that leaves the process group (`setsid`) is not reached by the kill.
@@ -128,8 +139,9 @@ pub fn safe_config(empty_hooks_dir: &Path) -> Vec<String> {
         format!("core.hooksPath={hooks}"),
         // `ext::` runs arbitrary commands.
         "protocol.ext.allow=never".to_string(),
-        // Default since Git 2.38.1; stated explicitly.
-        "protocol.file.allow=user".to_string(),
+        // A local-path remote makes `push` / `fetch` run the *other* repository's hooks (git drops
+        // the command-line config for the local transport). No local transport at all.
+        "protocol.file.allow=never".to_string(),
         // No password dialog, no GCM prompt.
         "core.askPass=".to_string(),
         "credential.interactive=never".to_string(),
@@ -228,8 +240,17 @@ const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
 /// * `extensions.partialclone`, `remote.<n>.promisor`: a partial clone can fetch missing objects
 ///   on demand. `GIT_NO_LAZY_FETCH=1` is set on every call (git 2.44+; older git has no such
 ///   switch, a documented residual risk), and the remote URL stays the user's repo remote.
-/// * `remote.<n>.url|pushurl` and `branch.<n>.remote` choose where fetch/push go; that boundary is
-///   P7-2's (push), nothing here runs a command for them (`ext::` is off, `protocol.*` fixed).
+/// * `remote.<n>.url|pushurl` and `submodule.<n>.url` choose where fetch/push go. A **local**
+///   path is dangerous: git's local transport starts `receive-pack` / `upload-pack` in the other
+///   repository, which runs *that* repository's hooks (the command-line config is not passed on).
+///   Two layers: `protocol.file.allow=never` in `safe_config`, and the preflight accepts only
+///   `https://`, `ssh://`, `git://` and scp-style values ([`url_is_remote`]); `url.*` (rewrites)
+///   is not on this list, so an untrusted rewrite is refused. `branch.<n>.remote` can also name a
+///   path; the transport switch covers that. Which remote a push goes to is otherwise P7-2's.
+/// * `core.protectNTFS|protectHFS` are accepted only with the value `true` (special-cased).
+/// * Tool-written keys that run nothing: `lfs.<url>.access` (git-lfs auth mode),
+///   `gui.wmstate` (git-gui window state), `branch.<n>.github-pr-owner-number` (GitHub tooling),
+///   `maintenance.strategy` (a named task bundle; the run itself is off via `maintenance.auto`).
 /// * `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `user.signingkey`: the signing program stays
 ///   the user's global `gpg.program` or git's default (`gpg.*.program` is refused here).
 const ALLOWED_REPO_KEYS: &[(&str, Sub, &[&str])] = &[
@@ -254,8 +275,6 @@ const ALLOWED_REPO_KEYS: &[(&str, Sub, &[&str])] = &[
             "untrackedcache",
             "hidedotfiles",
             "sharedrepository",
-            "protecthfs",
-            "protectntfs",
             "sparsecheckout",
             "sparsecheckoutcone",
             // Neutralized by `safe_config` / `--no-pager`.
@@ -310,6 +329,7 @@ const ALLOWED_REPO_KEYS: &[(&str, Sub, &[&str])] = &[
             // Written by VS Code / the GitHub CLI.
             "vscode-merge-base",
             "gh-merge-base",
+            "github-pr-owner-number",
         ],
     ),
     ("user", Sub::None, &["name", "email", "signingkey"]),
@@ -325,6 +345,9 @@ const ALLOWED_REPO_KEYS: &[(&str, Sub, &[&str])] = &[
     ),
     ("fetch", Sub::None, &["prune", "pruneTags"]),
     ("lfs", Sub::None, &["repositoryformatversion"]),
+    ("lfs", Sub::Some, &["access"]),
+    ("gui", Sub::None, &["wmstate"]),
+    ("maintenance", Sub::None, &["strategy"]),
     ("submodule", Sub::Some, &["url", "active", "branch"]),
     ("submodule", Sub::None, &["active", "recurse"]),
     ("diff", Sub::None, &["algorithm", "renames"]),
@@ -369,6 +392,21 @@ fn is_blocked_key(key: &str) -> bool {
         .any(|(s, kind, v)| *s == section && (*v == "*" || *v == var) && sub_matches(kind, &sub))
 }
 
+/// `remote.<n>.url|pushurl`, `submodule.<n>.url`: keys whose value is a location to talk to.
+fn is_url_key(key: &str) -> bool {
+    let Some((section, sub, var)) = split_key(key) else {
+        return false;
+    };
+    sub.is_some()
+        && ((section == "remote" && (var == "url" || var == "pushurl"))
+            || (section == "submodule" && var == "url"))
+}
+
+/// Keys that are accepted only with the value `true`.
+fn is_fixed_true_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("core.protectntfs") || key.eq_ignore_ascii_case("core.protecthfs")
+}
+
 fn is_allowed_key(key: &str) -> bool {
     let Some((section, sub, var)) = split_key(key) else {
         return false;
@@ -389,6 +427,10 @@ pub enum UntrustedReason {
     RunsProgram,
     /// `core.worktree` that is not the repository's own work tree.
     WorktreeMismatch,
+    /// A remote / submodule URL that is not `https://`, `ssh://`, `git://` or scp-style.
+    UnsafeUrl,
+    /// A key that must have a fixed value (`core.protectNTFS=true`) has another one.
+    UnsafeValue,
     /// Not on [`ALLOWED_REPO_KEYS`] (not known to be dangerous, but not known to be safe).
     NotAllowed,
 }
@@ -398,6 +440,8 @@ impl UntrustedReason {
         match self {
             Self::RunsProgram => "can run a program",
             Self::WorktreeMismatch => "moves the work tree",
+            Self::UnsafeUrl => "points at a local or unsupported location",
+            Self::UnsafeValue => "has a value that weakens a safety check",
             Self::NotAllowed => "not on the allowlist",
         }
     }
@@ -431,6 +475,89 @@ fn describe_untrusted(entries: &[UntrustedConfig]) -> String {
         .join("; ")
 }
 
+/// `true` for a value that cannot reach another machine's share or a local program: UNC paths
+/// (`\\\\host\\share`, `//host/x`, verbatim `\\\\?\\UNC`). Checked **before** touching the
+/// filesystem, because resolving such a path makes Windows contact the host (NTLM leak).
+fn is_unc_like(value: &str) -> bool {
+    value.starts_with("\\\\") || value.starts_with("//")
+}
+
+/// A remote URL AgentDock lets through: `https://`, `ssh://`, `git://` or scp-style
+/// (`[user@]host:path`). Local paths, `file://`, `<helper>::...`, UNC and Windows drive paths are
+/// not accepted (a local remote would run the other repository's hooks on `push`).
+fn url_is_remote(url: &str) -> bool {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if url.starts_with('-') || url.contains("::") || url.contains('\\') || is_unc_like(url) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    for scheme in ["https://", "ssh://", "git://"] {
+        if let Some(rest) = lower.strip_prefix(scheme) {
+            // a host that starts with `-` would be read as an option by ssh
+            let authority = rest.split('/').next().unwrap_or("");
+            let host = authority.rsplit('@').next().unwrap_or("");
+            return !host.is_empty() && !host.starts_with('-');
+        }
+    }
+    // scp-style: the part before the first ':' has no '/', is not a single drive letter, and
+    // the part after is not `//` (an unknown scheme).
+    let Some((host_part, path)) = url.split_once(':') else {
+        return false;
+    };
+    let host = host_part.rsplit('@').next().unwrap_or("");
+    !host_part.contains('/')
+        && host.chars().count() > 1
+        && !host.starts_with('-')
+        && !path.starts_with("//")
+        && !path.is_empty()
+}
+
+/// Section names whose subsection is (or may contain) a URL with credentials.
+const URL_SECTIONS: &[&str] = &["url", "http", "credential", "remote", "lfs", "submodule"];
+
+/// Masks `user:pass@` / `token@` in URLs (and scp-style `user@host`) inside a subsection.
+fn mask_userinfo(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail.find('/').unwrap_or(tail.len());
+        let (authority, remainder) = tail.split_at(end);
+        match authority.rfind('@') {
+            Some(at) => {
+                out.push_str("***@");
+                out.push_str(authority.get(at + 1..).unwrap_or(""));
+            }
+            None => out.push_str(authority),
+        }
+        rest = remainder;
+    }
+    out.push_str(rest);
+    if !s.contains("://") {
+        if let Some(at) = out.rfind('@') {
+            return format!("***@{}", out.get(at + 1..).unwrap_or(""));
+        }
+    }
+    out
+}
+
+/// A key for messages: userinfo in a URL subsection masked, then P2-7 redaction.
+fn display_key(key: &str, redactor: &Redactor) -> String {
+    let shown = match key.split_once('.') {
+        Some((section, rest)) if URL_SECTIONS.contains(&section.to_ascii_lowercase().as_str()) => {
+            match rest.rsplit_once('.') {
+                Some((sub, var)) => format!("{section}.{}.{var}", mask_userinfo(sub)),
+                None => key.to_string(),
+            }
+        }
+        _ => key.to_string(),
+    };
+    redactor.redact_text(&shown).value
+}
+
 /// `core.worktree` is fine only when it names the repository's own work tree: `value` (relative
 /// to the directory of the config file that holds it, i.e. the git dir) must resolve to
 /// `expected`.
@@ -450,6 +577,9 @@ fn worktree_matches(
     let Some(git_dir) = origin_path.parent() else {
         return false;
     };
+    if is_unc_like(value) {
+        return false;
+    }
     let value = Path::new(value);
     let target = if value.is_absolute() {
         value.to_path_buf()
@@ -463,6 +593,60 @@ fn worktree_matches(
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// The repository-level config files named in a listing (origins of untrusted scopes), plus
+/// `<dir>/.git/config`, as paths usable from the current directory.
+fn config_files(stdout: &[u8], base: &Path) -> Vec<PathBuf> {
+    let text = String::from_utf8_lossy(stdout);
+    let fields: Vec<&str> = text.split('\0').collect();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for chunk in fields.chunks(3) {
+        let [scope, origin, _] = chunk else { continue };
+        if TRUSTED_SCOPES.contains(scope) {
+            continue;
+        }
+        if let Some(path) = origin.strip_prefix("file:") {
+            let path = base.join(path);
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    let default = base.join(".git").join("config");
+    if default.is_file() && !out.contains(&default) {
+        out.push(default);
+    }
+    out
+}
+
+/// State of one config file: size, mtime and (up to 1 MiB) the content.
+#[derive(Debug, PartialEq, Eq)]
+struct FileState {
+    len: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+    content: Option<Vec<u8>>,
+}
+
+fn snapshot_files(files: &[PathBuf]) -> Vec<FileState> {
+    const MAX_CONTENT: u64 = 1 << 20;
+    files
+        .iter()
+        .map(|f| {
+            let meta = std::fs::metadata(f).ok();
+            let len = meta.as_ref().map(|m| m.len());
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            let content = match len {
+                Some(l) if l <= MAX_CONTENT => std::fs::read(f).ok(),
+                _ => None,
+            };
+            FileState {
+                len,
+                modified,
+                content,
+            }
+        })
+        .collect()
 }
 
 /// The directory of the repository's own work tree for a directory AgentDock is about to use:
@@ -504,7 +688,16 @@ fn untrusted_entries(
             }
             UntrustedReason::WorktreeMismatch
         } else if is_allowed_key(key) {
-            continue;
+            if is_url_key(key) && !value.is_some_and(url_is_remote) {
+                UntrustedReason::UnsafeUrl
+            } else {
+                continue;
+            }
+        } else if is_fixed_true_key(key) {
+            if value.is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+                continue;
+            }
+            UntrustedReason::UnsafeValue
         } else if is_blocked_key(key) {
             UntrustedReason::RunsProgram
         } else {
@@ -512,7 +705,7 @@ fn untrusted_entries(
         };
         let entry = UntrustedConfig {
             submodule: label.clone(),
-            key: key.to_string(),
+            key: display_key(key, redactor),
             origin: redactor.redact_text(origin).value,
             reason,
         };
@@ -557,6 +750,16 @@ pub enum GitError {
         describe_untrusted(.0)
     )]
     UntrustedRepoConfig(Vec<UntrustedConfig>),
+    /// The repository's config files changed while git ran, and the new content has keys that are
+    /// not allowed (`entries` is empty when the re-check itself failed). Detection only: git may
+    /// already have used them.
+    #[error(
+        "repository git config changed while git was running and now contains settings AgentDock \
+         does not allow ({}); the command may already have used them (detected after the fact, \
+         not prevented)",
+        describe_untrusted(.0)
+    )]
+    ConfigChangedDuringRun(Vec<UntrustedConfig>),
     /// More submodules, deeper nesting or an unusual path than the preflight can check; refused
     /// (fail closed) because an unchecked submodule could hold a filter in its own config.
     #[error(
@@ -663,12 +866,43 @@ impl Git {
         max_stdout: usize,
         max_stderr: usize,
     ) -> Result<GitOutput, GitError> {
+        self.run_with_hook(cwd, args, timeout, max_stdout, max_stderr, &mut || {})
+            .await
+    }
+
+    /// [`Git::run_with_limits`] with a callback that runs between the preflight and the command
+    /// (tests use it to change the config inside that window).
+    #[doc(hidden)]
+    pub async fn run_with_hook(
+        &self,
+        cwd: &ScopedPath,
+        args: &[&str],
+        timeout: Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+        after_preflight: &mut dyn FnMut(),
+    ) -> Result<GitOutput, GitError> {
         validate_args(args)?;
-        self.preflight(cwd.as_path(), timeout.min(TIMEOUT_DEFAULT))
-            .await?;
+        let budget = timeout.min(TIMEOUT_DEFAULT);
+        let files = self.preflight(cwd.as_path(), budget).await?;
+        let before = snapshot_files(&files);
+        after_preflight();
         let captured = self
             .exec(cwd.as_path(), args, timeout, max_stdout, max_stderr)
             .await?;
+        // Detection only (a pre-check cannot be made atomic with the command): if a repository
+        // config file changed while git ran, check the new content against the allowlist again.
+        // Benign changes (git itself writing `branch.<n>.*`) pass.
+        if snapshot_files(&files) != before {
+            let entries = match self.preflight(cwd.as_path(), budget).await {
+                Ok(_) => None,
+                Err(GitError::UntrustedRepoConfig(entries)) => Some(entries),
+                Err(_) => Some(Vec::new()),
+            };
+            if let Some(entries) = entries {
+                return Err(GitError::ConfigChangedDuringRun(entries));
+            }
+        }
         Ok(GitOutput {
             status: captured.status,
             stdout: captured.stdout,
@@ -679,15 +913,24 @@ impl Git {
     /// Lists the repository-level config of the repository and of every populated submodule /
     /// nested repository (index entries of mode 160000, recursively) and refuses when one names
     /// a program to run. `budget` is the time for the whole preflight.
-    async fn preflight(&self, cwd: &Path, budget: Duration) -> Result<(), GitError> {
+    /// Returns the repository config files that were consulted (for the change detection).
+    async fn preflight(&self, cwd: &Path, budget: Duration) -> Result<Vec<PathBuf>, GitError> {
         let deadline = Instant::now() + budget;
         let mut hits: Vec<UntrustedConfig> = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
         let mut checked = 0usize;
         // (directory, label for messages, depth)
         let mut stack: Vec<(PathBuf, Option<String>, usize)> = vec![(cwd.to_path_buf(), None, 0)];
         while let Some((dir, label, depth)) = stack.pop() {
-            self.check_config(&dir, label.as_deref(), deadline, budget, &mut hits)
-                .await?;
+            self.check_config(
+                &dir,
+                label.as_deref(),
+                deadline,
+                budget,
+                &mut hits,
+                &mut files,
+            )
+            .await?;
             for rel in self
                 .populated_gitlinks(&dir, deadline, budget, depth)
                 .await?
@@ -704,7 +947,7 @@ impl Git {
             }
         }
         if hits.is_empty() {
-            Ok(())
+            Ok(files)
         } else {
             Err(GitError::UntrustedRepoConfig(hits))
         }
@@ -717,6 +960,7 @@ impl Git {
         deadline: Instant,
         budget: Duration,
         hits: &mut Vec<UntrustedConfig>,
+        files: &mut Vec<PathBuf>,
     ) -> Result<(), GitError> {
         let captured = self
             .exec_until(
@@ -724,7 +968,10 @@ impl Git {
                 &[
                     "config",
                     "--list",
-                    "--includes",
+                    // Includes are not followed: a repo-level `include.path` is refused anyway
+                    // (it is not on the allowlist), and following it would open whatever path
+                    // the agent names (a UNC path leaks NTLM credentials on Windows).
+                    "--no-includes",
                     "--show-origin",
                     "--show-scope",
                     "-z",
@@ -739,6 +986,11 @@ impl Git {
                 status: captured.status,
                 stderr: sanitize_stderr(&self.redactor, &captured.stderr),
             });
+        }
+        for file in config_files(&captured.stdout, dir) {
+            if !files.contains(&file) {
+                files.push(file);
+            }
         }
         let expected = own_worktree(dir);
         for entry in untrusted_entries(
@@ -1533,5 +1785,158 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn remote_urls_are_limited_to_network_forms() {
+        for ok in [
+            "https://github.com/a/b.git",
+            "HTTPS://example.com/x",
+            "ssh://git@host/x",
+            "git://host/x",
+            "git@github.com:a/b.git",
+            "host:path/x",
+        ] {
+            assert!(url_is_remote(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "/tmp/bare.git",
+            "../bare.git",
+            "C:/bare.git",
+            "C:\\bare.git",
+            "file:///tmp/x",
+            "ext::sh -c x",
+            "fd::3",
+            "\\\\host\\share\\x",
+            "//host/share/x",
+            "-oProxyCommand=x",
+            "ssh://-oProxyCommand=x/x",
+            "https://",
+            "https://host/a b",
+            "unknown://host/x",
+        ] {
+            assert!(!url_is_remote(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn local_remote_url_is_refused_without_printing_the_value() {
+        let r = Redactor::new(&[], &[]);
+        for (kv, value) in [
+            ("remote.origin.url", "/secret/path-xyz/bare.git"),
+            ("remote.origin.pushurl", "file:///secret/path-xyz/bare.git"),
+            ("submodule.m.url", "../secret-path-xyz"),
+        ] {
+            let (key, v) = (kv, value);
+            let bytes = listing(&[("local", "file:/r/config", &format!("{key}\n{v}"))]);
+            let hits = untrusted_entries(&bytes, &r, None, None, Path::new("/"));
+            assert_eq!(hits.len(), 1, "{kv}");
+            assert_eq!(hits[0].reason, UntrustedReason::UnsafeUrl);
+            assert!(!format!("{hits:?}").contains("secret"), "{hits:?}");
+        }
+        let ok = listing(&[(
+            "local",
+            "file:/r/config",
+            "remote.origin.url\nhttps://github.com/a/b.git",
+        )]);
+        assert!(untrusted_entries(&ok, &r, None, None, Path::new("/")).is_empty());
+        // `url.*` rewrites are not on the allowlist: refused.
+        let rewrite = listing(&[(
+            "local",
+            "file:/r/config",
+            "url./tmp/x/.insteadof\nhttps://github.com/",
+        )]);
+        assert_eq!(
+            untrusted_entries(&rewrite, &r, None, None, Path::new("/")).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn keys_are_redacted_in_errors_and_debug() {
+        let r = Redactor::new(&[], &[]);
+        let token = format!("ghp_{}", "a1".repeat(18));
+        let keys = [
+            format!("url.https://{token}@github.com/.insteadOf"),
+            "http.https://alice:hunter2pw@host/.extraheader".to_string(),
+            "credential.https://bob:s3cretpw@host.helper".to_string(),
+            "remote.https://carol:p4sswd@host.pushurl".to_string(),
+            "lfs.https://dave:t0kenpw@host/.locksverify".to_string(),
+        ];
+        for key in &keys {
+            let bytes = listing(&[("local", "file:/r/config", &format!("{key}\nv"))]);
+            let hits = untrusted_entries(&bytes, &r, None, None, Path::new("/"));
+            assert_eq!(hits.len(), 1, "{key}");
+            let both = format!("{hits:?} {}", GitError::UntrustedRepoConfig(hits.clone()));
+            for secret in [
+                &token[..],
+                "hunter2pw",
+                "s3cretpw",
+                "p4sswd",
+                "t0kenpw",
+                "alice:",
+            ] {
+                assert!(!both.contains(secret), "{secret} in {both}");
+            }
+        }
+    }
+
+    #[test]
+    fn unc_values_are_rejected_before_the_filesystem_is_touched() {
+        assert!(is_unc_like("\\\\host\\share"));
+        assert!(is_unc_like("//host/share"));
+        assert!(!is_unc_like("/tmp/x"));
+        assert!(!is_unc_like("C:\\x"));
+        let start = std::time::Instant::now();
+        for v in ["\\\\10.255.255.1\\share\\x", "//10.255.255.1/share/x"] {
+            assert!(!worktree_matches(
+                "file:/r/config",
+                Some(v),
+                Some(Path::new("/r")),
+                Path::new("/")
+            ));
+        }
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn protect_keys_only_accept_true_and_new_tool_keys_pass() {
+        let r = Redactor::new(&[], &[]);
+        let one = |kv: &str| {
+            untrusted_entries(
+                &listing(&[("local", "file:/r/config", kv)]),
+                &r,
+                None,
+                None,
+                Path::new("/"),
+            )
+        };
+        for ok in [
+            "core.protectNTFS\ntrue",
+            "core.protectHFS\nTrue",
+            "lfs.https://example.com/a.git/info/lfs.access\nbasic",
+            "gui.wmstate\nzoomed",
+            "branch.main.github-pr-owner-number\na#b#1",
+            "maintenance.strategy\nincremental",
+        ] {
+            assert!(one(ok).is_empty(), "{ok}");
+        }
+        for bad in [
+            "core.protectNTFS\nfalse",
+            "core.protectHFS\n0",
+            "core.protectNTFS",
+        ] {
+            let hits = one(bad);
+            assert_eq!(hits.len(), 1, "{bad}");
+            assert_eq!(hits[0].reason, UntrustedReason::UnsafeValue);
+        }
+    }
+
+    #[test]
+    fn safe_config_disables_local_and_ext_transports() {
+        let c = safe_config(Path::new("/h"));
+        assert!(c.iter().any(|x| x == "protocol.file.allow=never"), "{c:?}");
+        assert!(c.iter().any(|x| x == "protocol.ext.allow=never"), "{c:?}");
     }
 }

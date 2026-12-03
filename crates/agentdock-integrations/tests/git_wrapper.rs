@@ -707,6 +707,18 @@ async fn real_submodule_works_and_a_foreign_core_worktree_is_refused() {
         .status()
         .unwrap()
         .success());
+    // A real submodule has a network URL; the local source path used for the fixture would
+    // (rightly) be refused by the preflight now.
+    for (cfg, key) in [
+        (repo.to_path_buf(), "submodule.sub.url"),
+        (repo.join("sub"), "remote.origin.url"),
+    ] {
+        assert!(plain_git(&cfg)
+            .args(["config", "--local", key, "https://example.invalid/sub.git"])
+            .status()
+            .unwrap()
+            .success());
+    }
     let modules_cfg = std::fs::read_to_string(repo.join(".git/modules/sub/config")).unwrap();
     assert!(
         modules_cfg.to_ascii_lowercase().contains("worktree"),
@@ -777,4 +789,178 @@ async fn unknown_alias_and_lfs_extension_keys_are_refused() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// A bare repository whose `pre-receive` hook writes `marker`, and a first commit in `env`.
+fn bare_remote_with_hook(env: &Env, marker: &Path) -> PathBuf {
+    let bare = env.root.join("bare.git");
+    assert!(Command::new(git_exe())
+        .args(["init", "-q", "--bare", "-b", "main"])
+        .arg(&bare)
+        .env_remove("GIT_DIR")
+        .status()
+        .unwrap()
+        .success());
+    let hook = bare.join("hooks").join("pre-receive");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n\"{}\" \"{}\"\n",
+            fwd(Path::new(MARKER_BIN)),
+            fwd(marker)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    assert!(plain_git(env.cwd.as_path())
+        .args(["commit", "--allow-empty", "-q", "-m", "first"])
+        .status()
+        .unwrap()
+        .success());
+    bare
+}
+
+#[tokio::test]
+async fn push_to_a_local_remote_is_refused_and_its_hook_does_not_run() {
+    let env = setup().await;
+    let marker = env.root.join("pre-receive.marker");
+    let bare = bare_remote_with_hook(&env, &marker);
+    let bare_path = fwd(&bare);
+
+    // Control: plain git pushing to the local path runs the other repository's hook.
+    let control_marker = env.root.join("pre-receive-control.marker");
+    std::fs::write(
+        bare.join("hooks").join("pre-receive"),
+        format!(
+            "#!/bin/sh\n\"{}\" \"{}\"\n",
+            fwd(Path::new(MARKER_BIN)),
+            fwd(&control_marker)
+        ),
+    )
+    .unwrap();
+    assert!(plain_git(env.cwd.as_path())
+        .args(["push", &bare_path, "main"])
+        .output()
+        .unwrap()
+        .status
+        .success());
+    assert!(control_marker.exists(), "control: plain push ran no hook");
+    std::fs::write(
+        bare.join("hooks").join("pre-receive"),
+        format!(
+            "#!/bin/sh\n\"{}\" \"{}\"\n",
+            fwd(Path::new(MARKER_BIN)),
+            fwd(&marker)
+        ),
+    )
+    .unwrap();
+
+    // Layer 1: a local remote in the repository config is refused by the preflight.
+    for key in ["remote.origin.url", "remote.origin.pushurl"] {
+        set_local(&env, "remote.origin.url", "https://example.invalid/x.git");
+        set_local(&env, key, &bare_path);
+        let r = env
+            .git
+            .run(&env.cwd, &["push", "origin", "main"], TIMEOUT_DEFAULT)
+            .await;
+        match r {
+            Err(GitError::UntrustedRepoConfig(entries)) => {
+                assert!(
+                    entries
+                        .iter()
+                        .any(|e| e.key == key && e.reason == UntrustedReason::UnsafeUrl),
+                    "{entries:?}"
+                );
+                assert!(!GitError::UntrustedRepoConfig(entries)
+                    .to_string()
+                    .contains("bare.git"));
+            }
+            other => panic!("expected UnsafeUrl for {key}, got {other:?}"),
+        }
+        assert!(!marker.exists(), "{key}: the remote's hook ran");
+        assert!(plain_git(env.cwd.as_path())
+            .args(["config", "--local", "--unset-all", key])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // Layer 2: a local path given as an argument (the preflight cannot see it) is stopped by
+    // `protocol.file.allow=never`.
+    let out = env
+        .git
+        .run(&env.cwd, &["push", &bare_path, "main"], TIMEOUT_DEFAULT)
+        .await
+        .unwrap();
+    assert!(out.status != 0, "local transport was allowed");
+    assert!(!marker.exists(), "the remote's hook ran via argument path");
+}
+
+#[tokio::test]
+async fn config_changed_while_git_runs_is_reported_when_it_became_unsafe() {
+    let env = setup().await;
+    let m = env.root.join("toctou.marker");
+    let cwd = env.cwd.as_path().to_path_buf();
+    let cmd = marker_cmd(&m);
+    let mut hook = || {
+        assert!(plain_git(&cwd)
+            .args(["config", "--local", "filter.x.clean", &cmd])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let r = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["status", "--porcelain"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
+        .await;
+    match r {
+        Err(GitError::ConfigChangedDuringRun(entries)) => {
+            assert!(
+                entries.iter().any(|e| e.key == "filter.x.clean"),
+                "{entries:?}"
+            );
+            assert!(GitError::ConfigChangedDuringRun(entries)
+                .to_string()
+                .contains("changed while git was running"));
+        }
+        other => panic!("expected ConfigChangedDuringRun, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn harmless_config_change_while_git_runs_is_not_an_error() {
+    let env = setup().await;
+    let cwd = env.cwd.as_path().to_path_buf();
+    let mut hook = || {
+        assert!(plain_git(&cwd)
+            .args(["config", "--local", "branch.main.remote", "origin"])
+            .status()
+            .unwrap()
+            .success());
+    };
+    let out = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["status", "--porcelain"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.status, 0);
 }
