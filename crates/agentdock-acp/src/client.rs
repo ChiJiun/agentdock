@@ -292,15 +292,15 @@ impl AcpConnection {
     }
 
     /// `session/set_mode`. `mode_id` must be one of the session's `available_modes` from its
-    /// last [`NewSessionInfo`]; otherwise `Err(OptionNotOffered)` and nothing is sent. Waits for
-    /// the agent's answer at most `AcpTimeouts::new_session`.
+    /// [`NewSessionInfo`] and not one of `adapters::FORBIDDEN_PERMISSION_MODES`; otherwise
+    /// `Err(OptionNotOffered)` and nothing is sent. Waits for the agent's answer at most
+    /// `AcpTimeouts::new_session`.
+    ///
+    /// The offer is the one recorded by [`new_session_info`](Self::new_session_info) when the
+    /// session was opened. It is **not** updated by later `current_mode_update` /
+    /// `config_option_update` notifications or by `session/set_config_option` answers.
     pub async fn set_mode(&self, session: &AcpSessionId, mode_id: &str) -> Result<(), AcpError> {
-        let offered = lock(&self.sessions)
-            .get(session)
-            .is_some_and(|info| info.available_modes.iter().any(|m| m.id == mode_id));
-        if !offered {
-            return Err(AcpError::OptionNotOffered(mode_id.to_owned()));
-        }
+        check_set_mode(lock(&self.sessions).get(session), mode_id)?;
         self.ensure_open()?;
         let request = self
             .cx
@@ -316,30 +316,22 @@ impl AcpConnection {
         }
     }
 
-    /// `session/set_config_option` for a `select` option whose category is `mode`, with a value
-    /// that option offers (both from the session's last [`NewSessionInfo`]). Any other option
-    /// (`model`, `thought_level`, no category, ...) or value → `Err(OptionNotOffered)` and
-    /// nothing is sent: AgentDock never changes the agent's model or effort (P3-10 §1). Waits
-    /// for the agent's answer at most `AcpTimeouts::new_session`.
+    /// `session/set_config_option` for a `select` option whose category is exactly `mode`, with
+    /// a value that option offers (from the session's [`NewSessionInfo`]) and that is not one of
+    /// `adapters::FORBIDDEN_PERMISSION_MODES`. Any other option (`model`, `thought_level`,
+    /// `model_config`, no category, any other spelling, ...) or value → `Err(OptionNotOffered)`
+    /// and nothing is sent: AgentDock never changes the agent's model or effort (P3-10 §1).
+    /// Waits for the agent's answer at most `AcpTimeouts::new_session`.
+    ///
+    /// Like [`set_mode`](Self::set_mode), the offer is the one recorded when the session was
+    /// opened; later notifications and answers do not update it.
     pub async fn set_mode_config_option(
         &self,
         session: &AcpSessionId,
         config_id: &str,
         value: &str,
     ) -> Result<(), AcpError> {
-        // `Some(true)`: a `mode` option offering `value`; `Some(false)`: a `mode` option that
-        // does not offer it; `None`: no such option, or not a `mode` option.
-        let offered = lock(&self.sessions).get(session).and_then(|info| {
-            info.config_options
-                .iter()
-                .find(|o| o.id == config_id && o.category.as_deref() == Some("mode"))
-                .map(|o| o.values.iter().any(|v| v == value))
-        });
-        match offered {
-            Some(true) => {}
-            Some(false) => return Err(AcpError::OptionNotOffered(value.to_owned())),
-            None => return Err(AcpError::OptionNotOffered(config_id.to_owned())),
-        }
+        check_set_mode_config_option(lock(&self.sessions).get(session), config_id, value)?;
         self.ensure_open()?;
         let request = SetSessionConfigOptionRequest::new(
             session.0.clone(),
@@ -518,6 +510,43 @@ impl Lifecycle {
         *outcome = Some(kind.clone());
         kind
     }
+}
+
+/// What [`AcpConnection::set_mode`] may send: `mode_id` is offered by `info` (the session's
+/// recorded offer; `None` = a session this connection did not open) and is not a forbidden
+/// bypass id.
+fn check_set_mode(info: Option<&NewSessionInfo>, mode_id: &str) -> Result<(), AcpError> {
+    let offered = !crate::adapters::is_forbidden_permission_mode(mode_id)
+        && info.is_some_and(|info| info.available_modes.iter().any(|m| m.id == mode_id));
+    if offered {
+        Ok(())
+    } else {
+        Err(AcpError::OptionNotOffered(mode_id.to_owned()))
+    }
+}
+
+/// What [`AcpConnection::set_mode_config_option`] may send. An allow-list: only an option whose
+/// category is exactly the wire string `mode`. `OptionNotOffered` names `config_id` when there is
+/// no such `mode` option, else `value`.
+fn check_set_mode_config_option(
+    info: Option<&NewSessionInfo>,
+    config_id: &str,
+    value: &str,
+) -> Result<(), AcpError> {
+    let option = info.and_then(|info| {
+        info.config_options
+            .iter()
+            .find(|o| o.id == config_id && o.category.as_deref() == Some("mode"))
+    });
+    let Some(option) = option else {
+        return Err(AcpError::OptionNotOffered(config_id.to_owned()));
+    };
+    if crate::adapters::is_forbidden_permission_mode(value)
+        || !option.values.iter().any(|v| v == value)
+    {
+        return Err(AcpError::OptionNotOffered(value.to_owned()));
+    }
+    Ok(())
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -831,5 +860,106 @@ impl PermissionResponder for SdkResponder {
         };
         // Fails only when the connection is gone; there is nobody left to answer then.
         let _ = self.0.respond(RequestPermissionResponse::new(outcome));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn option(id: &str, category: Option<&str>, values: &[&str]) -> ConfigOptionView {
+        ConfigOptionView {
+            id: id.into(),
+            category: category.map(str::to_owned),
+            current_value: values.first().map(|v| (*v).to_owned()),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
+
+    fn info(modes: &[&str], config_options: Vec<ConfigOptionView>) -> NewSessionInfo {
+        NewSessionInfo {
+            id: AcpSessionId("s".into()),
+            current_mode: modes.first().map(|m| (*m).to_owned()),
+            available_modes: modes
+                .iter()
+                .map(|m| ModeView {
+                    id: (*m).to_owned(),
+                    name: (*m).to_owned(),
+                })
+                .collect(),
+            config_options,
+        }
+    }
+
+    fn not_offered(result: Result<(), AcpError>) -> String {
+        match result {
+            Err(AcpError::OptionNotOffered(named)) => named,
+            other => panic!("expected OptionNotOffered, got {other:?}"),
+        }
+    }
+
+    /// Only category `mode` (exact wire string) is settable: an allow-list, not a deny-list of
+    /// `model` / `thought_level`.
+    #[test]
+    fn only_mode_category_options_are_settable() {
+        let mut options = vec![option("m", Some("mode"), &["code"])];
+        let others = [
+            None,
+            Some("model"),
+            Some("model_config"),
+            Some("thought_level"),
+            Some("speed"),
+            Some("Mode"),
+            Some("MODE"),
+            Some(" mode"),
+            Some("_mode"),
+        ];
+        for (i, category) in others.iter().enumerate() {
+            options.push(option(&format!("o{i}"), *category, &["code"]));
+        }
+        let info = info(&[], options);
+        assert!(check_set_mode_config_option(Some(&info), "m", "code").is_ok());
+        for (i, category) in others.iter().enumerate() {
+            let id = format!("o{i}");
+            assert_eq!(
+                not_offered(check_set_mode_config_option(Some(&info), &id, "code")),
+                id,
+                "{category:?}"
+            );
+        }
+        assert_eq!(
+            not_offered(check_set_mode_config_option(Some(&info), "m", "ask")),
+            "ask"
+        );
+        assert_eq!(
+            not_offered(check_set_mode_config_option(None, "m", "code")),
+            "m"
+        );
+    }
+
+    /// The bypass ids are refused by both methods even when the agent offers them.
+    #[test]
+    fn forbidden_modes_are_refused_even_when_offered() {
+        let info = info(
+            &["default", "bypassPermissions", "AGENT-FULL-ACCESS"],
+            vec![option(
+                "m",
+                Some("mode"),
+                &["default", "Agent-Full-Access", "bypasspermissions"],
+            )],
+        );
+        assert!(check_set_mode(Some(&info), "default").is_ok());
+        assert!(check_set_mode_config_option(Some(&info), "m", "default").is_ok());
+        for id in ["bypassPermissions", "AGENT-FULL-ACCESS"] {
+            assert_eq!(not_offered(check_set_mode(Some(&info), id)), id);
+        }
+        for value in ["Agent-Full-Access", "bypasspermissions"] {
+            assert_eq!(
+                not_offered(check_set_mode_config_option(Some(&info), "m", value)),
+                value
+            );
+        }
+        assert_eq!(not_offered(check_set_mode(None, "default")), "default");
     }
 }

@@ -109,6 +109,14 @@ pub const MAX_PERMISSION_MODE_CHARS: usize = 128;
 /// complete (P3-10 §11).
 pub const FORBIDDEN_PERMISSION_MODES: &[&str] = &["bypassPermissions", "agent-full-access"];
 
+/// True when `mode` is one of [`FORBIDDEN_PERMISSION_MODES`] (ASCII case-insensitive). Used by
+/// adapter validation and by the facade's `set_mode` / `set_mode_config_option`.
+pub(crate) fn is_forbidden_permission_mode(mode: &str) -> bool {
+    FORBIDDEN_PERMISSION_MODES
+        .iter()
+        .any(|forbidden| forbidden.eq_ignore_ascii_case(mode))
+}
+
 /// `NODE_OPTIONS`, `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, ... ; loader variables; every `GIT_*`;
 /// every `XDG_*` (`XDG_CONFIG_HOME` lets git, gh and other tools read different settings);
 /// exported shell functions.
@@ -298,10 +306,7 @@ impl AdapterConfig {
             {
                 return Err(AdapterError::BadArg);
             }
-            if FORBIDDEN_PERMISSION_MODES
-                .iter()
-                .any(|forbidden| forbidden.eq_ignore_ascii_case(mode))
-            {
+            if is_forbidden_permission_mode(mode) {
                 return Err(AdapterError::ForbiddenMode);
             }
         }

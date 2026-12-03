@@ -555,6 +555,32 @@ async fn new_session_info_reads_config_options() {
                 current_value: Some("medium".into()),
                 values: vec!["low".into(), "medium".into(), "high".into()],
             },
+            // The four below exist so tests can prove that only category `mode` is settable.
+            ConfigOptionView {
+                id: "auto".into(),
+                category: None,
+                current_value: Some("off".into()),
+                values: vec!["off".into(), "on".into()],
+            },
+            ConfigOptionView {
+                id: "reasoning".into(),
+                category: Some("model_config".into()),
+                current_value: Some("default".into()),
+                values: vec!["default".into(), "verbose".into()],
+            },
+            ConfigOptionView {
+                id: "speed".into(),
+                // Not a stable category in the pinned SDK: kept as the wire string.
+                category: Some("speed".into()),
+                current_value: Some("normal".into()),
+                values: vec!["normal".into(), "fast".into()],
+            },
+            ConfigOptionView {
+                id: "legacy-mode".into(),
+                category: Some("Mode".into()),
+                current_value: Some("ask".into()),
+                values: vec!["ask".into(), "code".into()],
+            },
         ]
     );
     h.finish().await;
@@ -601,9 +627,14 @@ async fn set_mode_config_option_refuses_model_category() {
     let (mut h, _) = start_info("config-options").await;
     // (config id, value, what `OptionNotOffered` names)
     for (config_id, value, named) in [
-        // Offered values of options that are not `mode` options.
+        // Offered values of options that are not `mode` options: an allow-list, so a missing
+        // category, `model_config`, `speed` and a differently cased `Mode` are refused too.
         ("model", "mock-model-b", "model"),
         ("effort", "high", "effort"),
+        ("auto", "on", "auto"),
+        ("reasoning", "verbose", "reasoning"),
+        ("speed", "fast", "speed"),
+        ("legacy-mode", "code", "legacy-mode"),
         // A `mode` option, but a value it does not offer.
         ("mode", "yolo", "yolo"),
         ("missing", "code", "missing"),

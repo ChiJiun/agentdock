@@ -88,6 +88,11 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
         return;
     };
     let params = msg.get("params");
+    // Recorded in every scenario before anything is answered, so `set-calls` also lists the
+    // set requests a scenario refuses with -32601.
+    if let Some(call) = describe_set_call(method, params) {
+        record_set_call(call);
+    }
     match method {
         "initialize" => match ctx.scenario {
             Scenario::HangInit => {}
@@ -217,7 +222,9 @@ fn modes_session_result() -> Value {
            "modes": {"currentModeId": "ask", "availableModes": modes}})
 }
 
-/// `configOptions` with categories `mode`, `model` (grouped values) and `thought_level`.
+/// `configOptions` with categories `mode`, `model` (grouped values) and `thought_level`, plus
+/// four options a client must never set because they are not category `mode`: no category,
+/// `model_config`, `speed` and `Mode` (different letter case).
 /// `changed` replaces one option's `currentValue` (the `session/set_config_option` answer).
 fn config_options(changed: Option<(&str, &str)>) -> Value {
     let current = |config_id: &str, default: &str| -> String {
@@ -238,7 +245,19 @@ fn config_options(changed: Option<(&str, &str)>) -> Value {
         {"id": "effort", "name": "Thought level", "category": "thought_level", "type": "select",
          "currentValue": current("effort", "medium"),
          "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"},
-                     {"value": "high", "name": "High"}]}
+                     {"value": "high", "name": "High"}]},
+        {"id": "auto", "name": "Auto approve", "type": "select",
+         "currentValue": current("auto", "off"),
+         "options": [{"value": "off", "name": "Off"}, {"value": "on", "name": "On"}]},
+        {"id": "reasoning", "name": "Reasoning", "category": "model_config", "type": "select",
+         "currentValue": current("reasoning", "default"),
+         "options": [{"value": "default", "name": "Default"}, {"value": "verbose", "name": "Verbose"}]},
+        {"id": "speed", "name": "Speed", "category": "speed", "type": "select",
+         "currentValue": current("speed", "normal"),
+         "options": [{"value": "normal", "name": "Normal"}, {"value": "fast", "name": "Fast"}]},
+        {"id": "legacy-mode", "name": "Legacy mode", "category": "Mode", "type": "select",
+         "currentValue": current("legacy-mode", "ask"),
+         "options": [{"value": "ask", "name": "Ask"}, {"value": "code", "name": "Code"}]}
     ])
 }
 
@@ -262,10 +281,34 @@ fn record_set_call(call: String) {
     SET_CALLS.with(|calls| calls.borrow_mut().push(call));
 }
 
-/// Accepts an offered mode id (empty result); anything else is `-32602`.
+/// `value` of a `session/set_config_option` request as `set-calls` shows it (a string as is,
+/// anything else as JSON).
+fn shown_value(params: Option<&Value>) -> String {
+    match params.and_then(|p| p.get("value")) {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    }
+}
+
+/// The `set-calls` entry of a `session/set_mode` / `session/set_config_option` request;
+/// `None` for every other method.
+fn describe_set_call(method: &str, params: Option<&Value>) -> Option<String> {
+    match method {
+        "session/set_mode" => Some(format!("set_mode {}", param_str(params, "modeId"))),
+        "session/set_config_option" => Some(format!(
+            "set_config_option {}={}",
+            param_str(params, "configId"),
+            shown_value(params)
+        )),
+        _ => None,
+    }
+}
+
+/// Accepts an offered mode id (empty result); anything else is `-32602`. Recorded by
+/// `dispatch`.
 fn set_mode(id: &Value, params: Option<&Value>) {
     let mode_id = param_str(params, "modeId");
-    record_set_call(format!("set_mode {mode_id}"));
     if MODE_IDS.iter().any(|(offered, _)| *offered == mode_id) {
         send(&wire::result(id, json!({})));
     } else {
@@ -274,16 +317,11 @@ fn set_mode(id: &Value, params: Option<&Value>) {
 }
 
 /// Accepts a value the option offers and answers the full `configOptions` with it applied
-/// (not remembered for later answers); anything else is `-32602`.
+/// (not remembered for later answers); anything else is `-32602`. Recorded by `dispatch`.
 fn set_config_option(id: &Value, params: Option<&Value>) {
     let config_id = param_str(params, "configId");
     let value = params.and_then(|p| p.get("value"));
-    let shown = match value {
-        Some(Value::String(s)) => s.clone(),
-        Some(other) => other.to_string(),
-        None => String::new(),
-    };
-    record_set_call(format!("set_config_option {config_id}={shown}"));
+    let shown = shown_value(params);
     let offered = config_options(None).as_array().is_some_and(|options| {
         options
             .iter()
@@ -746,6 +784,52 @@ mod tests {
         );
         assert_eq!(Answer::from_response(&cancelled), Answer::Cancelled);
         assert_eq!(Answer::from_response(&error), Answer::Cancelled);
+    }
+
+    fn ctx(scenario: Scenario) -> Ctx {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        Ctx {
+            scenario,
+            arg: None,
+            nonce: None,
+            stray_cancel: std::cell::Cell::new(false),
+            rx,
+        }
+    }
+
+    fn recorded() -> Vec<String> {
+        SET_CALLS.with(|calls| calls.borrow().clone())
+    }
+
+    /// Both set methods are recorded in every scenario, also the one that answers them
+    /// `-32601`: P3-10b proves "no `session/set_mode` was sent" with `set-calls`.
+    /// (`dispatch` writes its answers to the real stdout; only the record is checked here.)
+    #[test]
+    fn set_calls_record_both_methods_in_every_scenario() {
+        SET_CALLS.with(|calls| calls.borrow_mut().clear());
+        let set_mode = json!({"jsonrpc": "2.0", "id": 1, "method": "session/set_mode",
+            "params": {"sessionId": SESSION_ID, "modeId": "code"}});
+        let set_option = |config_id: &str, value: &str| {
+            json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+                "params": {"sessionId": SESSION_ID, "configId": config_id, "value": value}})
+        };
+        // Not handled by these scenarios (answered -32601), still recorded.
+        dispatch(&ctx(Scenario::ConfigOptions), &set_mode);
+        dispatch(&ctx(Scenario::Modes), &set_option("model", "mock-model-b"));
+        dispatch(&ctx(Scenario::NoModes), &set_mode);
+        // Handled ones, accepted and refused.
+        dispatch(&ctx(Scenario::Modes), &set_mode);
+        dispatch(&ctx(Scenario::ConfigOptions), &set_option("mode", "yolo"));
+        assert_eq!(
+            recorded(),
+            [
+                "set_mode code",
+                "set_config_option model=mock-model-b",
+                "set_mode code",
+                "set_mode code",
+                "set_config_option mode=yolo",
+            ]
+        );
     }
 
     #[test]
