@@ -1213,18 +1213,25 @@ struct Layout {
 /// value anywhere. (`.lfsconfig` is not read: git-lfs is switched off.)
 /// A link (symlink, junction or any other reparse point) directly inside a git dir could send a
 /// write (`objects`, `refs`, `hooks`, `modules`, ...) outside the repository.
+/// A symlink or, on Windows, any reparse point (junction, mount point, cloud placeholder).
+#[cfg(windows)]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_type().is_symlink() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
+#[cfg(not(windows))]
+fn is_link(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
 fn reject_links_in(gitdir: &Path) -> Result<(), GitError> {
     for e in bounded_entries(gitdir)? {
         let Ok(meta) = std::fs::symlink_metadata(e.path()) else {
             continue;
         };
-        let mut link = meta.file_type().is_symlink();
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            link |= meta.file_attributes() & 0x400 != 0; // FILE_ATTRIBUTE_REPARSE_POINT
-        }
-        if link {
+        if is_link(&meta) {
             return Err(GitError::UnsafeRepoLayout("link inside the git dir"));
         }
     }
