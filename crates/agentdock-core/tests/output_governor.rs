@@ -998,6 +998,153 @@ fn r4_dropping_state_is_visible_and_ends_at_every_boundary() {
     }
 }
 
+// ----- Round 5: a short secret behind a long match (front half at the end of the window) -----
+
+fn has_suppressed(out: &[GovernorOutput]) -> bool {
+    out.iter()
+        .any(|o| matches!(o, GovernorOutput::Suppressed { .. }))
+}
+
+fn long_tokens() -> Vec<(&'static str, String)> {
+    vec![
+        ("bearer", format!("Bearer {}", "T".repeat(5000))),
+        ("ghp", format!("Bearer ghp_{}", "0".repeat(5000))),
+        ("sk", format!("Bearer sk-{}", "z".repeat(5000))),
+    ]
+}
+
+/// (name, secret, length of the front half that no rule recognizes yet)
+fn short_secrets() -> Vec<(&'static str, String, usize)> {
+    let pat = format!("{}_{}", ["git", "hub_pat"].concat(), "A1b2C3d4E5".repeat(4));
+    let akia = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    vec![
+        ("ant", format!("sk-ant-{}", "Q".repeat(40)), 19),
+        ("pat", pat, 11 + 21),
+        ("akia", akia, 4 + 15),
+    ]
+}
+
+fn assert_hidden(out: &[GovernorOutput], dropped: u64, secret: &str, what: &str) {
+    assert_ne!(
+        red().redact_text(secret).value,
+        secret,
+        "{what}: a real secret"
+    );
+    assert_no_window(&texts(out), secret, what);
+    assert!(dropped > 0, "{what}: dropped_bytes");
+    assert!(has_suppressed(out), "{what}: Suppressed");
+}
+
+#[test]
+fn r5_short_secret_after_a_long_token_with_tick_flush() {
+    for (tname, long) in long_tokens() {
+        for (sname, secret, k) in short_secrets() {
+            let (a, b) = secret.split_at(k);
+            let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+            let mut out = g.push_chunk(
+                Channel::AgentMessage,
+                &format!("lead {long} {a}"),
+                0,
+                &red(),
+            );
+            out.extend(g.tick(200, &red()));
+            out.extend(g.push_chunk(Channel::AgentMessage, &format!("{b} tail\n"), 300, &red()));
+            out.extend(g.end_turn(&red()));
+            let what = format!("{tname}/{sname}/tick");
+            assert_hidden(&out, g.dropped_bytes(), &secret, &what);
+        }
+    }
+}
+
+#[test]
+fn r5_short_secret_after_a_long_token_at_the_segment_boundary() {
+    for (sname, secret, k) in short_secrets() {
+        let (a, b) = secret.split_at(k);
+        // The first segment (8192 characters) ends right after the front half.
+        let fill = 8192 - "lead Bearer ".len() - 1 - k;
+        let input = format!(
+            "lead Bearer {} {a}{b} tail\n{}",
+            "T".repeat(fill),
+            "w ".repeat(5000)
+        );
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
+        out.extend(g.end_turn(&red()));
+        let what = format!("{sname}/segment");
+        assert_hidden(&out, g.dropped_bytes(), &secret, &what);
+    }
+}
+
+#[test]
+fn r5_short_secret_after_a_long_token_when_streamed() {
+    for (sname, secret, k) in short_secrets() {
+        let (a, b) = secret.split_at(k);
+        let mut chunks = chunked(&format!("lead Bearer {}", "T".repeat(3990)), 10, 20);
+        let t = chunks.len() as u64 * 20;
+        chunks.push((format!("{} {a}", "T".repeat(4100)), t));
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = vec![];
+        for (c, now) in &chunks {
+            out.extend(g.push_chunk(Channel::AgentMessage, c, *now, &red()));
+        }
+        out.extend(g.tick(t + 200, &red()));
+        out.extend(g.push_chunk(Channel::AgentMessage, b, t + 300, &red()));
+        out.extend(g.end_turn(&red()));
+        let what = format!("{sname}/streamed");
+        assert_hidden(&out, g.dropped_bytes(), &secret, &what);
+    }
+}
+
+#[test]
+fn fuzz_long_token_then_short_secret_aligned_with_the_flush() {
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let secrets = short_secrets();
+    let longs = ["Bearer T", "Bearer ghp_0", "Bearer sk-z", "Cookie: c"];
+    for case in 0..150 {
+        let (sname, secret, _) = &secrets[rng.below(secrets.len() as u64) as usize];
+        let k = 1 + rng.below(secret.len() as u64 - 1) as usize;
+        let (a, b) = secret.split_at(k);
+        let long = longs[rng.below(longs.len() as u64) as usize];
+        let (head, unit) = long.split_at(long.len() - 1);
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = vec![];
+        match rng.below(3) {
+            0 => {
+                // single chunk, the first segment ends inside the secret
+                let fill = 8192 - "lead ".len() - head.len() - 1 - k;
+                let input = format!(
+                    "lead {head}{} {a}{b} tail\n{}",
+                    unit.repeat(fill),
+                    "w ".repeat(2000)
+                );
+                out.extend(g.push_chunk(Channel::AgentMessage, &input, 0, &red()));
+            }
+            1 => {
+                let n = 5000 + rng.below(4000) as usize;
+                let first = format!("lead {head}{} {a}", unit.repeat(n));
+                out.extend(g.push_chunk(Channel::AgentMessage, &first, 0, &red()));
+                out.extend(g.tick(200, &red()));
+                let rest = format!("{b} tail\n");
+                out.extend(g.push_chunk(Channel::AgentMessage, &rest, 300, &red()));
+            }
+            _ => {
+                let n = 5000 + rng.below(4000) as usize;
+                let first = format!("lead {head}{} {a}", unit.repeat(n));
+                let mut t = 0;
+                for (c, now) in chunked(&first, 10 + rng.below(40) as usize, 20) {
+                    t = now;
+                    out.extend(g.push_chunk(Channel::AgentMessage, &c, now, &red()));
+                }
+                out.extend(g.tick(t + 200, &red()));
+                out.extend(g.push_chunk(Channel::AgentMessage, b, t + 300, &red()));
+            }
+        }
+        out.extend(g.end_turn(&red()));
+        let what = format!("fuzz5 case {case} {sname}");
+        assert_no_window(&texts(&out), secret, &what);
+    }
+}
+
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {

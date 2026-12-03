@@ -26,6 +26,17 @@
 //! per-turn byte limit (which stops all text anyway). No structure is parsed: dropping too much is
 //! the point.
 //!
+//! On entering that state only the redacted text up to the end of the **last marker** of the window
+//! is sent; the redacted tail after it is dropped and counted (with no marker at all, the whole
+//! window is dropped). A short secret before the long match is complete inside the window, so it
+//! is masked; one after it belongs to the dropped part. A secret that contains spaces and is not
+//! recognized yet (for example a multi-line key) in front of the last marker is not covered.
+//!
+//! Each time a channel enters the state, [`GovernorOutput::Suppressed`] is produced once, after
+//! the delta that carries `Truncated`; P3-5b should write it as "the rest of this message is
+//! hidden". It also covers a state that begins and ends inside one flush (`before_other_event`,
+//! channel change, `end_turn`), where [`OutputGovernor::is_dropping`] can no longer see it.
+//!
 //! [`OutputGovernor::is_dropping`] tells the caller that a channel is in that state: it turns true
 //! in the call that emitted the `Truncated` delta and false again in the call that ends the
 //! message. P3-5b should check it after every `push_chunk` and `tick` and record or show it (for
@@ -50,6 +61,9 @@
 //! - When a limit fires, the text before the cut is redacted first and the last `carry_chars`
 //!   characters (which could be the start of a secret) are discarded and counted as dropped.
 //! - `carry_chars` larger than 4096 is clamped to 4096 by [`OutputGovernor::new`].
+//! - With a carry between `carry_chars` and 4 x `carry_chars` and every chunk already due for a
+//!   flush, each byte costs a constant factor more (about 20 to 33 microseconds per byte), which
+//!   cannot exhaust resources in practice.
 //! - `now_ms` that goes backwards is treated as "no time has passed" (age saturates at 0).
 //! - A flush can cost tens of redaction passes over up to ~12,000 characters when a long match
 //!   keeps cuts unsafe (about 11 s per 8 MiB of unclosed structured value before the fail-closed
@@ -163,6 +177,10 @@ pub enum GovernorOutput {
         coalesced_chunks: u32,
         applied: BTreeSet<RedactionRule>,
     },
+    /// The rest of the current message on `channel` is hidden (fail closed, see the module
+    /// documentation). Written once each time the dropping state is entered, after the `Delta`
+    /// that carries `Truncated`. It does not count toward `max_turn_events`.
+    Suppressed { channel: Channel },
     /// Written once per turn, when the first limit fires. `dropped_bytes` is a snapshot; see the
     /// module documentation.
     Limited {
@@ -184,6 +202,8 @@ struct ChannelBuf {
     /// Fail-closed state after a fallback: everything up to the next message boundary is
     /// dropped.
     dropping: bool,
+    /// The dropping state was entered since the last `Suppressed` output.
+    suppressed: bool,
     /// `carry.chars().count()`, kept in step with `carry`.
     carry_chars: usize,
 }
@@ -424,7 +444,7 @@ impl OutputGovernor {
         redactor: &Redactor,
         out: &mut Vec<GovernorOutput>,
     ) {
-        let (parts, discarded) = flush_buf(
+        let (parts, discarded, suppressed) = flush_buf(
             &mut self.bufs[channel.index()],
             mode,
             self.limits.carry_chars,
@@ -446,6 +466,9 @@ impl OutputGovernor {
                     applied: part.applied,
                 });
             }
+        }
+        if suppressed {
+            out.push(GovernorOutput::Suppressed { channel });
         }
     }
 
@@ -469,14 +492,14 @@ fn flush_buf(
     mode: Mode,
     carry_chars: usize,
     redactor: &Redactor,
-) -> (Vec<Part>, u64) {
+) -> (Vec<Part>, u64, bool) {
     let mut parts = Vec::new();
     let mut discarded = 0u64;
     if buf.pending.is_empty() && (mode == Mode::Partial || buf.carry.is_empty()) {
         if mode == Mode::Final {
             buf.dropping = false;
         }
-        return (parts, discarded);
+        return (parts, discarded, false);
     }
     let raw = std::mem::take(&mut buf.pending);
     let mut off = 0;
@@ -499,7 +522,7 @@ fn flush_buf(
         // Another event or channel, or the end of the turn: the interrupted line is over.
         buf.dropping = false;
     }
-    (parts, discarded)
+    (parts, discarded, std::mem::take(&mut buf.suppressed))
 }
 
 impl ChannelBuf {
@@ -573,12 +596,20 @@ impl ChannelBuf {
         } else if cut == 0 && window.chars().count() > MAX_CARRY_CHARS {
             // No safe cut and the carry cannot grow any more: emit the redacted window and fail
             // closed, dropping the rest of the interrupted match.
+            // Only the text up to the end of the last marker is sent: what follows it may be the
+            // front half of a short secret that no rule recognizes yet. With no marker at all,
+            // the whole window is dropped.
             let r = redactor.redact_text(&window);
+            let keep = last_marker_end(&r.value);
             let mut applied = r.applied;
             applied.insert(RedactionRule::Truncated);
             self.dropping = true;
-            self.emit(parts, r.value, applied);
-            return dropped;
+            self.suppressed = true;
+            let lost = (r.value.len() - keep) as u64;
+            let mut text = r.value;
+            text.truncate(keep);
+            self.emit(parts, text, applied);
+            return dropped + lost;
         } else {
             self.carry = tail.to_owned();
             self.carry_chars = tail.chars().count();
@@ -677,6 +708,14 @@ fn ends_with_marker(redacted: &str) -> bool {
 }
 
 /// True when the last `-----BEGIN ... PRIVATE KEY-----` of `text` has no END after it.
+/// Index just after the last `[REDACTED:...]` marker of `redacted`; 0 when there is none.
+fn last_marker_end(redacted: &str) -> usize {
+    redacted
+        .rfind(MARKER_PREFIX)
+        .and_then(|m| redacted[m..].find(']').map(|e| m + e + 1))
+        .unwrap_or(0)
+}
+
 fn has_open_private_key(text: &str) -> bool {
     let mut pos = 0;
     while let Some(begin) = KEY_BEGIN.find_at(text, pos) {
