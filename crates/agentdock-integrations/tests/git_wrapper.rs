@@ -1657,6 +1657,16 @@ async fn any_alternates_file_is_refused_and_plain_git_would_have_used_it() {
 // from three sources, planted sequencer and module state, `modules` in a submodule path.
 // ---------------------------------------------------------------------------------------------
 
+/// The temp dir without 8.3 short names (CI) and without a verbatim prefix (the scope refuses both).
+fn long_path(p: &Path) -> PathBuf {
+    let c = std::fs::canonicalize(p).unwrap();
+    let t = c.to_string_lossy();
+    match t.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest.to_string()),
+        None => c,
+    }
+}
+
 async fn commit_init(env: &Env) {
     ok(
         env,
@@ -1988,7 +1998,7 @@ async fn a_directory_outside_any_repository_never_lets_git_discover_a_planted_on
         .prefix("agent dock 測試-")
         .tempdir()
         .unwrap();
-    let root = t.path().to_path_buf();
+    let root = long_path(t.path());
     assert!(
         !root.ancestors().any(|a| a.join(".git").exists()),
         "the system temp dir lies inside a repository; this test needs one that does not"
@@ -2050,7 +2060,7 @@ async fn a_planted_git_dir_shape_outside_any_repository_never_reaches_the_networ
         .prefix("agent dock 測試-")
         .tempdir()
         .unwrap();
-    let root = t.path().to_path_buf();
+    let root = long_path(t.path());
     assert!(
         !root.ancestors().any(|a| a.join(".git").exists()),
         "the system temp dir lies inside a repository; this test needs one that does not"
