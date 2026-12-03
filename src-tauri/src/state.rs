@@ -135,6 +135,24 @@ mod tests {
     }
 
     #[test]
+    fn recovered_items_sums_the_completed_lists_only() {
+        use agentdock_core::{ApprovalId, CheckId, OperationId, SessionId, TaskId};
+        let session = SessionId::generate();
+        let report = RecoveryReport {
+            tasks_interrupted: vec![TaskId::generate()],
+            sessions_disconnected: vec![session.clone(), SessionId::generate()],
+            approvals_invalidated: vec![ApprovalId::generate()],
+            operations_marked_unknown: vec![OperationId::generate()],
+            operations_abandoned: vec![OperationId::generate(), OperationId::generate()],
+            checks_marked_unknown: vec![CheckId::generate()],
+            // Also listed in `sessions_disconnected`; never counted twice.
+            sessions_unarchived: vec![session, SessionId::generate()],
+        };
+        assert_eq!(recovered_items(&report), 8);
+        assert_eq!(recovered_items(&RecoveryReport::default()), 0);
+    }
+
+    #[test]
     fn status_serializes_without_null_backup() {
         let json = serde_json::to_value(failed("x")).unwrap();
         assert_eq!(json["state"], "failed");

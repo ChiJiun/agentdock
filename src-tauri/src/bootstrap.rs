@@ -114,9 +114,10 @@ fn io_failure(e: &std::io::Error) -> StartupStatus {
 }
 
 fn open_failure(e: StoreError) -> StartupStatus {
+    // `message` is the error kind only; a backup path is reported once, in `backup`.
     let failed = |code: &str, backup: Option<&Path>| StartupStatus::Failed {
         code: code.to_string(),
-        message: e.to_string(),
+        message: error_kind(&e),
         backup: backup.map(|p| p.display().to_string()),
     };
     match &e {
@@ -124,11 +125,7 @@ fn open_failure(e: StoreError) -> StartupStatus {
         StoreError::Corrupt { backup } => failed("database_corrupt", Some(backup)),
         StoreError::TooNew { .. } => failed("database_too_new", None),
         StoreError::Migration { backup, .. } => failed("migration_failed", Some(backup)),
-        _ => StartupStatus::Failed {
-            code: "startup_io".to_string(),
-            message: error_kind(&e),
-            backup: None,
-        },
+        _ => failed("startup_io", None),
     }
 }
 
@@ -144,5 +141,60 @@ fn error_kind(e: &StoreError) -> String {
         StoreError::Corrupt { .. } => "corrupt database".to_string(),
         StoreError::TooNew { .. } => "schema too new".to_string(),
         StoreError::Migration { .. } => "migration failed".to_string(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn parts(s: StartupStatus) -> (String, String, Option<String>) {
+        match s {
+            StartupStatus::Failed {
+                code,
+                message,
+                backup,
+            } => (code, message, backup),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn open_errors_map_to_codes_and_backups() {
+        let backup = PathBuf::from("備份 dir").join("agentdock.sqlite3.pre-v2");
+        let shown = backup.display().to_string();
+
+        let (code, message, b) = parts(open_failure(StoreError::Migration {
+            version: 2,
+            backup: backup.clone(),
+        }));
+        assert_eq!(code, "migration_failed");
+        assert_eq!(b.as_deref(), Some(shown.as_str()));
+        assert!(
+            !message.contains(&shown),
+            "path only in `backup`: {message}"
+        );
+
+        let (code, message, b) = parts(open_failure(StoreError::Corrupt {
+            backup: backup.clone(),
+        }));
+        assert_eq!(code, "database_corrupt");
+        assert_eq!(b.as_deref(), Some(shown.as_str()));
+        assert!(
+            !message.contains(&shown),
+            "path only in `backup`: {message}"
+        );
+
+        let (code, _, b) = parts(open_failure(StoreError::AlreadyOpen));
+        assert_eq!((code.as_str(), b), ("already_running", None));
+        let (code, _, _) = parts(open_failure(StoreError::TooNew {
+            found: 9,
+            supported: 1,
+        }));
+        assert_eq!(code, "database_too_new");
+        let (code, message, _) = parts(open_failure(StoreError::Rejected("secret".into())));
+        assert_eq!(code, "startup_io");
+        assert!(!message.contains("secret"));
     }
 }

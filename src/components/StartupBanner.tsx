@@ -25,7 +25,7 @@ export function StartupBanner({ status, children }: { status: StartupStatus; chi
   if (status.state === 'starting') {
     banner = <div className="preview-banner" role="status" data-startup-banner><Clock3 size={15}/><span>{tr('startup.checking')}</span></div>;
   } else if (status.state === 'ready' && status.recovered_items > 0) {
-    banner = <div className="preview-banner" role="status" data-startup-banner><CircleAlert size={15}/><span>{tr('startup.recovered', { count: status.recovered_items })}</span></div>;
+    banner = <div className="preview-banner" role="status" data-startup-banner><CircleAlert size={15}/><span>{tr(status.recovered_items === 1 ? 'startup.recoveredOne' : 'startup.recovered', { count: status.recovered_items })}</span></div>;
   } else if (status.state === 'failed') {
     const key = Object.prototype.hasOwnProperty.call(failureKeys, status.code) ? failureKeys[status.code]! : 'startup.failed.other';
     banner = <div className="preview-banner" role="alert" data-startup-banner><CircleAlert size={15}/><span>

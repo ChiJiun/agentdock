@@ -48,6 +48,10 @@ describe('StartupBanner', () => {
     expect(page.querySelector('[role="status"]')?.textContent).toContain('3');
     expect(page.textContent).toContain('did not close normally');
     act(() => root?.unmount());
+    const one = render({ state: 'ready', recovered_items: 1 });
+    expect(one.textContent).toContain('1 item was marked');
+    expect(one.textContent).not.toContain('1 items');
+    act(() => root?.unmount());
     const clean = render({ state: 'ready', recovered_items: 0 });
     expect(clean.querySelector('[data-startup-banner]')).toBeNull();
     expect(workspace(clean).hasAttribute('inert')).toBe(false);
