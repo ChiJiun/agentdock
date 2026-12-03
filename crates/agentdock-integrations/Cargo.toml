@@ -23,6 +23,10 @@ tokio = { version = "1.54.1", features = ["process", "io-util", "rt", "time", "m
 # Must equal the `windows` version process-wrap 10.0.1 uses (CreationFlags takes its type).
 windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Test-only local named pipe used as an observable stand-in for a UNC share (round 6).
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }
+
 [dev-dependencies]
 # Same version agentdock-policy already uses; temp repos for the integration tests.
 tempfile = "3.27.0"

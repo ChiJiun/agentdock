@@ -92,7 +92,6 @@ async fn setup() -> Env {
     for kv in [
         ("user.name", "t"),
         ("user.email", "t@example.invalid"),
-        ("commit.gpgsign", "false"),
         ("core.autocrlf", "false"),
     ] {
         assert!(plain_git(env.cwd.as_path())
@@ -120,14 +119,34 @@ async fn discover_finds_git_and_checks_version() {
 #[tokio::test]
 async fn fsmonitor_in_repo_config_is_not_executed() {
     let env = setup().await;
-    ok(&env, &["commit", "--allow-empty", "-q", "-m", "init"]).await;
+    ok(
+        &env,
+        &[
+            "commit",
+            "--no-gpg-sign",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+    )
+    .await;
     let guarded = env.root.join("fsmonitor-guarded.marker");
     let control = env.root.join("fsmonitor-control.marker");
     let cmd = |m: &Path| format!("\"{}\" \"{}\"", fwd(Path::new(MARKER_BIN)), fwd(m));
 
-    // `core.fsmonitor` is not refused: `safe_config` overrides it on the command line.
-    set_local(&env, "core.fsmonitor", &cmd(&guarded));
+    // A boolean `core.fsmonitor` is accepted (and `safe_config` overrides it anyway); a hook
+    // command as its value is refused since round 6 (value type), and nothing runs.
+    set_local(&env, "core.fsmonitor", "false");
     ok(&env, &["status"]).await;
+    set_local(&env, "core.fsmonitor", &cmd(&guarded));
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    assert!(
+        matches!(&r, Err(GitError::UntrustedRepoConfig(e))
+            if e.iter().any(|x| x.key.eq_ignore_ascii_case("core.fsmonitor")
+                && x.reason == UntrustedReason::UnsafeValue)),
+        "{r:?}"
+    );
     assert!(!guarded.exists(), "fsmonitor ran through the wrapper");
 
     // Control: plain git with the same repo config does run it, so the test can fail.
@@ -168,7 +187,11 @@ async fn repo_hooks_are_not_executed() {
     };
 
     write_hook(&guarded);
-    ok(&env, &["commit", "--allow-empty", "-q", "-m", "x"]).await;
+    ok(
+        &env,
+        &["commit", "--no-gpg-sign", "--allow-empty", "-q", "-m", "x"],
+    )
+    .await;
     assert!(!guarded.exists(), "pre-commit ran through the wrapper");
 
     // Control: the same commit without the safety config runs the hook.
@@ -394,14 +417,10 @@ async fn clean_filter_from_repo_config_is_not_executed() {
 
 #[tokio::test]
 async fn config_hooks_are_refused_on_new_git() {
+    // The key is refused whatever the git version (the listing works everywhere); on git < 2.54
+    // `hook.<name>.command` does nothing, so the marker check is then trivially true. No skip:
+    // a skipped test is invisible in CI output.
     let env = setup().await;
-    if env.git.version() < (2, 54, 0) {
-        eprintln!(
-            "SKIPPED: git {:?} has no hook.<name>.command",
-            env.git.version()
-        );
-        return;
-    }
     let m = env.root.join("confighook.marker");
     set_local(&env, "hook.x.command", &marker_cmd(&m));
     set_local(&env, "hook.x.event", "pre-commit");
@@ -616,7 +635,7 @@ async fn nested_repo_filter_is_refused_and_not_executed() {
 }
 
 #[tokio::test]
-async fn local_hooks_path_is_neutralized_not_refused() {
+async fn local_hooks_path_and_pager_are_refused_and_nothing_runs() {
     let env = setup().await;
     let guarded = env.root.join("hookspath-guarded.marker");
     let control = env.root.join("hookspath-control.marker");
@@ -632,12 +651,42 @@ async fn local_hooks_path_is_neutralized_not_refused() {
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     };
+    // Their value is an arbitrary path / command, so since round 6 the keys are refused (the
+    // `-c core.hooksPath` override of `safe_config` stays as the second layer for other scopes).
     set_local(&env, "core.hooksPath", &fwd(&hooks));
+    set_local(&env, "core.pager", &marker_cmd(&guarded));
+    set_local(&env, "pager.log", &marker_cmd(&guarded));
 
     write_hook(&guarded);
-    ok(&env, &["commit", "--allow-empty", "-q", "-m", "x"]).await;
+    let r = env
+        .git
+        .run(
+            &env.cwd,
+            &["commit", "--allow-empty", "-q", "-m", "x"],
+            TIMEOUT_DEFAULT,
+        )
+        .await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => {
+            let keys: Vec<&str> = entries.iter().map(|e| e.key.as_str()).collect();
+            assert!(
+                keys.iter()
+                    .any(|k| k.eq_ignore_ascii_case("core.hooksPath"))
+                    && keys.iter().any(|k| k.eq_ignore_ascii_case("core.pager")),
+                "{keys:?}"
+            );
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.key == "pager.log" && e.reason == UntrustedReason::UnsafeValue),
+                "{entries:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
     assert!(!guarded.exists(), "hook from a local core.hooksPath ran");
 
+    // Control: plain git runs the hook from core.hooksPath.
     write_hook(&control);
     assert!(plain_git(env.cwd.as_path())
         .args(IDENT)
@@ -647,19 +696,6 @@ async fn local_hooks_path_is_neutralized_not_refused() {
         .status
         .success());
     assert!(control.exists(), "control: plain git did not run the hook");
-}
-
-#[tokio::test]
-async fn local_pager_settings_are_neutralized_not_refused() {
-    let env = setup().await;
-    let m = env.root.join("pager.marker");
-    ok(&env, &["commit", "--allow-empty", "-q", "-m", "x"]).await;
-    set_local(&env, "core.pager", &marker_cmd(&m));
-    set_local(&env, "pager.log", &marker_cmd(&m));
-    // No control: git never starts a pager when stdout is a pipe, so plain git would not run it
-    // either. The point is that the settings are not refused and nothing runs.
-    ok(&env, &["log"]).await;
-    assert!(!m.exists());
 }
 
 fn scoped(env: &Env, dir: &Path) -> ScopedPath {
@@ -760,7 +796,6 @@ async fn common_harmless_repo_settings_are_accepted() {
         ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
         ("branch.main.remote", "origin"),
         ("branch.main.merge", "refs/heads/main"),
-        ("core.hooksPath", ".husky/_"),
         ("lfs.repositoryformatversion", "0"),
         ("color.ui", "auto"),
         ("push.autoSetupRemote", "true"),
@@ -818,6 +853,7 @@ fn bare_remote_with_hook(env: &Env, marker: &Path) -> PathBuf {
         std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     assert!(plain_git(env.cwd.as_path())
+        .args(IDENT)
         .args(["commit", "--allow-empty", "-q", "-m", "first"])
         .status()
         .unwrap()
@@ -963,4 +999,337 @@ async fn harmless_config_change_while_git_runs_is_not_an_error() {
         .await
         .unwrap();
     assert_eq!(out.status, 0);
+}
+
+#[tokio::test]
+async fn a_hit_in_the_repository_ends_the_preflight_before_any_other_git() {
+    // The superproject itself has a refused key and so does the nested repository: only the
+    // superproject's key is reported, because no `ls-files` / submodule walk runs after a hit.
+    let env = setup().await;
+    let m = env.root.join("nested-first.marker");
+    nested_repo_with_filter(&env, &m);
+    set_local(&env, "filter.top.clean", &marker_cmd(&m));
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => {
+            assert!(
+                entries.iter().any(|e| e.key == "filter.top.clean"),
+                "{entries:?}"
+            );
+            assert!(
+                entries.iter().all(|e| e.submodule.is_none()),
+                "the submodule was walked after a hit: {entries:?}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!m.exists());
+}
+
+#[tokio::test]
+async fn a_config_file_that_appears_while_git_runs_is_detected() {
+    // `config.worktree` does not exist at preflight; git reads it once
+    // `extensions.worktreeConfig` is on. It appearing with a refused key is a change.
+    let env = setup().await;
+    set_local(&env, "extensions.worktreeConfig", "true");
+    let m = env.root.join("appearing.marker");
+    let file = env.cwd.as_path().join(".git").join("config.worktree");
+    assert!(!file.exists());
+    let body = format!("[filter \"x\"]\n\tclean = {}\n", marker_cmd(&m));
+    let mut hook = || std::fs::write(&file, &body).unwrap();
+    let r = env
+        .git
+        .run_with_hook(
+            &env.cwd,
+            &["status", "--porcelain"],
+            TIMEOUT_DEFAULT,
+            1 << 20,
+            1 << 16,
+            &mut hook,
+        )
+        .await;
+    match r {
+        Err(GitError::ConfigChangedDuringRun(entries)) => assert!(
+            entries.iter().any(|e| e.key == "filter.x.clean"),
+            "{entries:?}"
+        ),
+        other => panic!("expected ConfigChangedDuringRun, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn unc_alternates_commondir_and_gitfile_are_refused_without_running_git() {
+    // Layout files named by UNC paths: Rust refuses them before git starts. On Windows the next
+    // test counts connections to a local named pipe; this one is platform neutral and checks the
+    // error and that nothing was executed (a clean filter in the same repository stays idle).
+    let env = setup().await;
+    let m = env.root.join("layout.marker");
+    let objects_info = env.cwd.as_path().join(".git").join("objects").join("info");
+    std::fs::create_dir_all(&objects_info).unwrap();
+    let alt = objects_info.join("alternates");
+    for (file, content, what) in [
+        (
+            alt.clone(),
+            "\\\\host\\share\\objects\n",
+            "objects/info/alternates",
+        ),
+        (
+            alt.clone(),
+            "//host/share/objects\n",
+            "objects/info/alternates",
+        ),
+        (
+            env.cwd.as_path().join(".git").join("commondir"),
+            "\\\\host\\share\\.git\n",
+            "commondir",
+        ),
+    ] {
+        std::fs::write(&file, content).unwrap();
+        let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+        match r {
+            Err(GitError::UnsafeRepoLayout(w)) => assert_eq!(w, what),
+            other => panic!("{what}: {other:?}"),
+        }
+        let msg = GitError::UnsafeRepoLayout(what).to_string();
+        assert!(!msg.contains("host"), "{msg}");
+        std::fs::remove_file(&file).unwrap();
+    }
+    assert!(!m.exists());
+
+    // A directory whose `.git` file points at a UNC path.
+    let gf = env.root.join("gitfile dir");
+    std::fs::create_dir(&gf).unwrap();
+    std::fs::write(gf.join(".git"), "gitdir: \\\\host\\share\\x\n").unwrap();
+    let r = env
+        .git
+        .run(&scoped(&env, &gf), &["status"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(
+        matches!(r, Err(GitError::UnsafeRepoLayout(".git file"))),
+        "{r:?}"
+    );
+}
+
+#[cfg(windows)]
+// Test-only FFI to create a named pipe; the workspace denies `unsafe_code` for shipped code.
+#[allow(unsafe_code)]
+mod pipe_probe {
+    //! A local named pipe as a stand-in for a network share: opening `\\.\pipe\<name>` is
+    //! observable (the server counts connections), where a real UNC host would only leak
+    //! credentials silently.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{ERROR_PIPE_CONNECTED, HANDLE};
+    use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    struct SendHandle(HANDLE);
+    // SAFETY: a pipe handle may be used from any thread; only the server thread touches it.
+    unsafe impl Send for SendHandle {}
+
+    pub struct PipeServer {
+        pub path: String,
+        connections: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl PipeServer {
+        pub fn start(tag: &str) -> PipeServer {
+            let path = format!("\\\\.\\pipe\\agentdock-{tag}-{}", std::process::id());
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `wide` is NUL-terminated and outlives the call.
+            let handle = unsafe {
+                CreateNamedPipeW(
+                    PCWSTR(wide.as_ptr()),
+                    PIPE_ACCESS_DUPLEX,
+                    PIPE_TYPE_BYTE | PIPE_WAIT,
+                    1,
+                    4096,
+                    4096,
+                    0,
+                    None,
+                )
+            };
+            assert!(!handle.is_invalid(), "CreateNamedPipeW failed");
+            let connections = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let (c, st, h) = (connections.clone(), stop.clone(), SendHandle(handle));
+            let thread = std::thread::spawn(move || {
+                let h = h;
+                loop {
+                    // SAFETY: valid pipe handle owned by this thread.
+                    let connected = match unsafe { ConnectNamedPipe(h.0, None) } {
+                        Ok(()) => true,
+                        Err(e) => e.code() == ERROR_PIPE_CONNECTED.to_hresult(),
+                    };
+                    if st.load(Ordering::SeqCst) || !connected {
+                        break;
+                    }
+                    c.fetch_add(1, Ordering::SeqCst);
+                    // SAFETY: as above.
+                    let _ = unsafe { DisconnectNamedPipe(h.0) };
+                }
+                // SAFETY: the handle is closed exactly once, here.
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(h.0) };
+            });
+            PipeServer {
+                path,
+                connections,
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        /// Connections seen so far (waits briefly so the server thread has caught up).
+        pub fn connections(&self) -> usize {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.connections.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for PipeServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Unblock `ConnectNamedPipe` with one connection that is not counted.
+            let _ = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path);
+            if let Some(t) = self.thread.take() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+/// Windows only. `user.signingkey`, `objects/info/alternates`, a `.git` gitfile and `commondir`
+/// all name the pipe; none of them may make AgentDock (or the git it starts) open it.
+///
+/// What is counted: the connections to the pipe during the wrapped calls only. The refusals
+/// above happen in Rust (layout files) or after `git config --list` has run (config values);
+/// that preflight listing is the only git that starts in the config-value cases, and
+/// `git config --list --no-includes` does not open the key's value (measured: 0 connections).
+/// Control, measured on git 2.45.0.windows.1 and printed with `--nocapture`: plain git on the
+/// gitfile and on the alternates file also makes 0 connections (it stops before opening them),
+/// so these two cases prove the Rust refusal, not that git would have leaked. That the probe
+/// can see an open at all is shown by `core_worktree_unc_is_refused_but_git_discovery_may_touch_it`
+/// (1 connection, made by the preflight's own `git config --list` during discovery).
+#[cfg(windows)]
+#[tokio::test]
+async fn unc_style_values_never_reach_the_network_probe() {
+    let env = setup().await;
+    let server = pipe_probe::PipeServer::start("probe");
+    let pipe = server.path.clone();
+
+    // 1. repo-level config value (signing key)
+    set_local(&env, "user.signingkey", &pipe);
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => {
+            assert!(
+                entries
+                    .iter()
+                    .any(|e| e.key == "user.signingkey" && e.reason == UntrustedReason::UncPath),
+                "{entries:?}"
+            );
+            assert!(!format!("{entries:?}").contains("agentdock-probe"));
+        }
+        other => panic!("{other:?}"),
+    }
+    {
+        let key = "user.signingkey";
+        assert!(plain_git(env.cwd.as_path())
+            .args(["config", "--local", "--unset-all", key])
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    // 2. alternates naming the pipe itself
+    let info = env.cwd.as_path().join(".git").join("objects").join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("alternates"), format!("{pipe}\n")).unwrap();
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    assert!(
+        matches!(
+            r,
+            Err(GitError::UnsafeRepoLayout("objects/info/alternates"))
+        ),
+        "{r:?}"
+    );
+
+    // 3. a gitfile naming the pipe, and a commondir naming it
+    let gf = env.root.join("pipe gitfile");
+    std::fs::create_dir(&gf).unwrap();
+    std::fs::write(gf.join(".git"), format!("gitdir: {pipe}\n")).unwrap();
+    let r = env
+        .git
+        .run(&scoped(&env, &gf), &["status"], TIMEOUT_DEFAULT)
+        .await;
+    assert!(
+        matches!(r, Err(GitError::UnsafeRepoLayout(".git file"))),
+        "{r:?}"
+    );
+    std::fs::remove_file(info.join("alternates")).unwrap();
+    std::fs::write(
+        env.cwd.as_path().join(".git").join("commondir"),
+        format!("{pipe}\n"),
+    )
+    .unwrap();
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    assert!(
+        matches!(r, Err(GitError::UnsafeRepoLayout("commondir"))),
+        "{r:?}"
+    );
+    std::fs::remove_file(env.cwd.as_path().join(".git").join("commondir")).unwrap();
+
+    assert_eq!(
+        server.connections(),
+        0,
+        "AgentDock or the git it started opened the pipe"
+    );
+
+    // Control (not asserted): plain git on the gitfile and on alternates.
+    let _ = plain_git(&gf).args(["status"]).output();
+    let after_gitfile = server.connections();
+    std::fs::write(info.join("alternates"), format!("{pipe}\n")).unwrap();
+    let _ = plain_git(env.cwd.as_path()).args(["status"]).output();
+    let after_alternates = server.connections();
+    eprintln!(
+        "pipe probe control: plain git gitfile -> {after_gitfile} connection(s), then alternates -> {after_alternates} in total"
+    );
+}
+
+/// Windows only. The documented residual risk, measured: a repository-level `core.worktree`
+/// naming the pipe is refused (`UncPath`), but the preflight's own `git config --list` runs
+/// first and git opens the path while it discovers the repository. The count is printed (and
+/// not required to be 0): that window cannot be closed with the git CLI and is signed off by the
+/// owner (module docs, "Residual risk").
+#[cfg(windows)]
+#[tokio::test]
+async fn core_worktree_unc_is_refused_but_git_discovery_may_touch_it() {
+    let env = setup().await;
+    let server = pipe_probe::PipeServer::start("worktree");
+    set_local(&env, "core.worktree", &server.path);
+    let r = env.git.run(&env.cwd, &["status"], TIMEOUT_DEFAULT).await;
+    match r {
+        Err(GitError::UntrustedRepoConfig(entries)) => assert!(
+            entries
+                .iter()
+                .any(|e| e.key.eq_ignore_ascii_case("core.worktree")
+                    && e.reason == UntrustedReason::UncPath),
+            "{entries:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+    eprintln!(
+        "core.worktree probe: {} connection(s) from the preflight's own git (residual risk)",
+        server.connections()
+    );
 }

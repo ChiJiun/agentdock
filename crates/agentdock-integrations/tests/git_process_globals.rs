@@ -137,7 +137,13 @@ async fn lfs_extension_in_repo_config_is_not_executed() {
         .map(|o| o.status.success())
         .unwrap_or(false);
     if !has_lfs {
-        eprintln!("SKIPPED: git-lfs is not installed on this machine");
+        // A skipped test is invisible in CI output, so on CI (the `CI` variable is set) a missing
+        // git-lfs fails the test. Both runners ship git-lfs.
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "git-lfs is missing on CI: this test must run there"
+        );
+        eprintln!("SKIPPED (local only): git-lfs is not installed on this machine");
         return;
     }
     let tmp = temp_dir();
@@ -224,4 +230,103 @@ async fn lfs_extension_in_repo_config_is_not_executed() {
         String::from_utf8_lossy(&out.stderr)
     );
     let _ = std::fs::remove_file("lfs-control.marker");
+}
+
+/// `branch.<n>.remote` / `pushremote` may be any string git then treats as a remote name or URL:
+/// `rvhelper::x` and `rvhelper://host/x` make `git fetch` start `git-remote-rvhelper` from `PATH`.
+/// The fake helper is a script that creates a marker (it is found through `PATH`, which is
+/// process-global, hence this binary).
+#[tokio::test]
+async fn branch_remote_naming_a_helper_is_refused_and_the_helper_does_not_run() {
+    let _guard = GLOBAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = temp_dir();
+    let root = tmp.path().to_path_buf();
+    let repo = root.join("repo");
+    let bin = root.join("bin");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&bin).unwrap();
+    let marker_bin = env!("CARGO_BIN_EXE_agentdock-test-marker").replace('\\', "/");
+    let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let guarded = root.join("helper-guarded.marker");
+    let control = root.join("helper-control.marker");
+    let helper = bin.join("git-remote-rvhelper");
+    let write_helper = |m: &Path| {
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\n\"{marker_bin}\" \"{}\"\nexit 1\n", fwd(m)),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    };
+    assert!(plain_git(&repo)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(plain_git(&repo)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(["commit", "--allow-empty", "-q", "-m", "x"])
+        .status()
+        .unwrap()
+        .success());
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    let cwd = match scope.check(repo.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+    let git = Git::discover(None, &path_dirs(), root.join("empty-hooks"), redactor())
+        .await
+        .unwrap();
+    let _restore = PathRestore(std::env::var_os("PATH"));
+    let mut dirs = vec![bin.clone()];
+    dirs.extend(path_dirs());
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+
+    let set = |k: &str, v: &str| {
+        assert!(plain_git(&repo)
+            .args(["config", "--local", k, v])
+            .status()
+            .unwrap()
+            .success());
+    };
+
+    // Control: plain git `fetch` runs the helper for `rvhelper::x` as the branch's remote.
+    write_helper(&control);
+    set("branch.main.remote", "rvhelper::x");
+    set("branch.main.merge", "refs/heads/main");
+    let _ = plain_git(&repo).args(["fetch"]).output().unwrap();
+    assert!(
+        control.exists(),
+        "control: plain git did not start git-remote-rvhelper"
+    );
+
+    // Wrapped: refused before anything runs, for both spellings and for pushremote.
+    write_helper(&guarded);
+    for (key, value) in [
+        ("branch.main.remote", "rvhelper::x"),
+        ("branch.main.remote", "rvhelper://host/x"),
+        ("branch.main.pushremote", "rvhelper::x"),
+        ("branch.main.remote", "/some/local/bare.git"),
+    ] {
+        set("branch.main.remote", "origin");
+        set("branch.main.pushremote", "origin");
+        set(key, value);
+        let r = git.run(&cwd, &["fetch"], TIMEOUT_DEFAULT).await;
+        match r {
+            Err(GitError::UntrustedRepoConfig(entries)) => {
+                assert!(
+                    entries.iter().any(|e| e.key == key
+                        && e.reason == agentdock_integrations::git::UntrustedReason::UnsafeUrl),
+                    "{key}={value}: {entries:?}"
+                );
+                assert!(!format!("{entries:?}").contains("rvhelper"));
+            }
+            other => panic!("{key}={value}: expected UntrustedRepoConfig, got {other:?}"),
+        }
+        assert!(!guarded.exists(), "{key}={value}: the helper ran");
+    }
 }

@@ -70,10 +70,24 @@
 //!   repository config files at preflight and compares them after the run; a change that
 //!   introduces a refused key is reported as [`GitError::ConfigChangedDuringRun`]. That is
 //!   detection after the fact only, and it cannot be closed with the git CLI (no way to hand git
-//!   a verified config). It needs an agent that writes the config in a tight loop around the
+//!   a verified config). The snapshot is taken before the git process of each directory starts
+//!   and also covers files that do not exist yet (`config.worktree`, linked-worktree and
+//!   submodule configs). A program that ran in the window can restore the file afterwards, so
+//!   silence proves nothing. It needs an agent that writes the config in a tight loop around the
 //!   call; alpha agents run with the user's own privileges anyway. The owner signs this off.
-//! * `commit.gpgsign`, `gpg.format` and `user.signingkey` stay allowed, so a repository can make
-//!   a commit ask for a pinentry window or sign with the user's key.
+//! * Repository discovery by git itself (the `git config --list` of the preflight) may read a
+//!   UNC `core.worktree` or include before the values can be checked, which would leak NTLM
+//!   credentials on Windows. Rust checks the `.git` gitfile, `commondir` and `alternates` first
+//!   and refuses UNC / foreign absolute paths without starting git; the remaining window (config
+//!   values read during discovery) cannot be closed with the git CLI. Owner sign-off.
+//! * Signing settings (`commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `user.signingkey`) are not
+//!   accepted from the repository at all; they are trusted from the global / system config only.
+//! * Every allowed key declares a value type (bool, int, enum, simple name, remote URL, ...); a
+//!   value of another type is refused. `core.hooksPath` and `core.pager` are not accepted (their
+//!   value is an arbitrary path or command): a repository that sets them, such as one using
+//!   husky, is refused with the key named.
+//! * `http://` remotes are refused on purpose (cleartext); so are reference clones whose
+//!   `objects/info/alternates` point outside the repository.
 //! * Known false refusal: a linked worktree of a submodule (its `core.worktree` points outside
 //!   the directory AgentDock was given) is refused.
 //! * A repo-level `include.path` is refused (not on the allowlist) and includes are not followed
@@ -192,6 +206,8 @@ const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
     ("gpg", Sub::Some, "defaultkeycommand"),
     // Editors and hooks.
     ("core", Sub::None, "editor"),
+    ("core", Sub::None, "hookspath"),
+    ("core", Sub::None, "pager"),
     ("sequence", Sub::None, "editor"),
     ("hook", Sub::Any, "*"),
     ("trailer", Sub::Some, "cmd"),
@@ -223,64 +239,201 @@ const BLOCKED_REPO_KEYS: &[(&str, Sub, &str)] = &[
     ("includeif", Sub::Some, "path"),
 ];
 
+/// The type a repo-level config value must have. A key is allowed only together with the type
+/// of its value: a value that can be an arbitrary **name, path, URL or command** is where the
+/// reviews of rounds 4 and 5 kept finding ways to make git start a program (`rvhelper::x` as a
+/// `branch.<n>.remote`) or to touch a network share (`\\host\share`). Keys whose value may be any
+/// path or command are therefore not on the list at all.
+#[derive(Clone, Copy)]
+enum V {
+    /// `true`/`false`/`yes`/`no`/`on`/`off`/digits, or no value at all (= true).
+    Bool,
+    /// `[+-]digits[kKmMgG]`.
+    Int,
+    /// One of the listed words (case-insensitive).
+    Enum(&'static [&'static str]),
+    /// A simple name: `[A-Za-z0-9][A-Za-z0-9._-]*`, no `:`, `/`, `\`.
+    Name,
+    /// A ref or refspec: `[A-Za-z0-9/._+@*:^!=#-]`, not starting with `/` or `-`, no `//`, `::`.
+    Ref,
+    /// Free text without control characters (user name, e-mail, description), not UNC-like.
+    Text,
+    /// A color / attribute list (`green bold`).
+    Color,
+    /// A single character or `auto` (`core.commentChar`).
+    Char,
+    /// A remote URL accepted by [`url_is_remote`].
+    Url,
+    /// Any of the listed types.
+    Any(&'static [V]),
+}
+
+impl V {
+    fn mentions_url(self) -> bool {
+        match self {
+            V::Url => true,
+            V::Any(vs) => vs.iter().any(|v| v.mentions_url()),
+            _ => false,
+        }
+    }
+}
+
+const BOOL: V = V::Bool;
+const BOOL_OR_REBASE: V = V::Any(&[V::Bool, V::Enum(&["merges", "interactive", "i", "m"])]);
+
+fn is_int(s: &str) -> bool {
+    let t = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let t = t.strip_suffix(['k', 'K', 'm', 'M', 'g', 'G']).unwrap_or(t);
+    !t.is_empty() && t.len() <= 20 && t.chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn is_ref(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 512
+        && !s.starts_with(['/', '-'])
+        && !s.contains("//")
+        && !s.contains("::")
+        && s.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(
+                    c,
+                    '/' | '.' | '_' | '+' | '@' | '*' | ':' | '^' | '!' | '=' | '#' | '-'
+                )
+        })
+}
+
+fn is_text(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().count() <= 256
+        && !s.chars().any(|c| c.is_control())
+        && !is_unc_like(s)
+}
+
+fn is_color(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '#' | '-' | '_' | ','))
+}
+
+fn value_ok(v: V, val: Option<&str>) -> bool {
+    match v {
+        V::Any(vs) => vs.iter().any(|x| value_ok(*x, val)),
+        V::Bool => match val {
+            None => true,
+            Some(s) => {
+                matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "" | "true" | "false" | "yes" | "no" | "on" | "off"
+                ) || (!s.is_empty() && s.len() <= 9 && s.chars().all(|c| c.is_ascii_digit()))
+            }
+        },
+        _ => {
+            let Some(s) = val else { return false };
+            match v {
+                V::Int => is_int(s),
+                V::Enum(list) => list.iter().any(|e| e.eq_ignore_ascii_case(s)),
+                V::Name => is_name(s),
+                V::Ref => is_ref(s),
+                V::Text => is_text(s),
+                V::Color => is_color(s),
+                V::Char => {
+                    s == "auto"
+                        || (s.chars().count() == 1
+                            && !s.chars().any(|c| c.is_control() || c.is_whitespace()))
+                }
+                V::Url => url_is_remote(s),
+                V::Bool | V::Any(_) => false,
+            }
+        }
+    }
+}
+
+/// `(section, subsection kind, [(variable, value type)])`.
+type AllowedSection = (&'static str, Sub, &'static [(&'static str, V)]);
+
 /// The **only** repo-level (untrusted scope) keys AgentDock lets through
-/// `(section, subsection, variables)`, compared case-insensitively (subsection: any); variable
-/// `*` is any. A key is here only when neither git nor a program git starts for the commands
-/// AgentDock runs executes a command because of it, and it does not change the trust or network
-/// boundary. When unsure, a key is **not** here: it makes the call fail with
-/// [`GitError::UntrustedRepoConfig`] (which names the key and the file), so an unusual but
-/// harmless setting in a user's repository can be refused by mistake. Deliberately absent:
-/// `alias.*` (`!cmd`), `filter.*`, `lfs.*` except `repositoryformatversion`, `http.*`,
-/// `credential.*`, `url.*`, `submodule.<n>.update`, `core.editor`, `core.sshCommand`, `gui.*`,
-/// `guitool.*`, `include*`, every `*.program`, `*.command`, `*.cmd`, `*.path` of a tool.
+/// `(section, subsection, [(variable, value type)])`, compared case-insensitively (variable names
+/// in lower case; subsection: any); variable `*` is any. A key is here only when neither git nor
+/// a program git starts for the commands AgentDock runs executes a command because of it, it does
+/// not change the trust or network boundary, **and its value has one of the types of [`V`]**. A
+/// value of another type is refused like an unknown key. When unsure, a key is **not** here: it
+/// makes the call fail with [`GitError::UntrustedRepoConfig`] (which names the key and the file),
+/// so an unusual but harmless setting can be refused by mistake. Deliberately absent (their value
+/// can be an arbitrary path, command or URL): `alias.*`, `filter.*`, `lfs.*` except the two below,
+/// `credential.*`, `url.*`, `submodule.<n>.update`, `core.editor`, `core.sshCommand`,
+/// `core.hooksPath`, `core.pager`, `guitool.*`, `include*`, every `*.program`, `*.command`,
+/// `*.cmd`, `*.path` of a tool, and `http.*` except `http.postBuffer`.
 ///
 /// Notes on entries that look risky:
-/// * `core.hooksPath`, `core.fsmonitor`, `core.pager` are neutralized by `safe_config` /
-///   `--no-pager` (command-line config wins), so they may stay; husky writes `core.hooksPath`.
+/// * `core.fsmonitor` (bool only; a hook path is refused), `pager.<cmd>` (bool only): also
+///   neutralized by `safe_config` / `--no-pager`. `core.hooksPath` is **not** accepted any more
+///   (husky and similar tools write it): the value is an arbitrary path; the hooks directory is
+///   forced by `safe_config`, but the key itself is refused. Move it to the global config.
 /// * `extensions.partialclone`, `remote.<n>.promisor`: a partial clone can fetch missing objects
 ///   on demand. `GIT_NO_LAZY_FETCH=1` is set on every call (git 2.44+; older git has no such
-///   switch, a documented residual risk), and the remote URL stays the user's repo remote.
-/// * `remote.<n>.url|pushurl` and `submodule.<n>.url` choose where fetch/push go. A **local**
+///   switch, a documented residual risk). The remote it names must be a simple name.
+/// * `remote.<n>.url|pushurl`, `submodule.<n>.url`: a URL ([`url_is_remote`]) only. A **local**
 ///   path is dangerous: git's local transport starts `receive-pack` / `upload-pack` in the other
-///   repository, which runs *that* repository's hooks (the command-line config is not passed on).
-///   Two layers: `protocol.file.allow=never` in `safe_config`, and the preflight accepts only
-///   `https://`, `ssh://`, `git://` and scp-style values ([`url_is_remote`]); `url.*` (rewrites)
-///   is not on this list, so an untrusted rewrite is refused. `branch.<n>.remote` can also name a
-///   path; the transport switch covers that. Which remote a push goes to is otherwise P7-2's.
-/// * `core.protectNTFS|protectHFS` are accepted only with the value `true` (special-cased).
+///   repository, which runs *that* repository's hooks. `branch.<n>.remote|pushremote` are a simple
+///   name or such a URL: `rvhelper::x` / `rvhelper://x` make git start `git-remote-rvhelper` from
+///   `PATH`. `protocol.file.allow=never` in `safe_config` is a second layer for the local
+///   transport only (it does not stop `<helper>::` URLs; the value check does). `url.*` rewrites
+///   are not on this list, so an untrusted rewrite is refused.
+/// * `core.protectNTFS|protectHFS` are accepted only with the value `true`.
 /// * Tool-written keys that run nothing: `lfs.<url>.access` (git-lfs auth mode),
 ///   `gui.wmstate` (git-gui window state), `branch.<n>.github-pr-owner-number` (GitHub tooling),
-///   `maintenance.strategy` (a named task bundle; the run itself is off via `maintenance.auto`).
-/// * `commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `user.signingkey`: the signing program stays
-///   the user's global `gpg.program` or git's default (`gpg.*.program` is refused here).
-const ALLOWED_REPO_KEYS: &[(&str, Sub, &[&str])] = &[
+///   `maintenance.strategy`, `maintenance.auto`, `gc.auto` (the runs themselves are off through
+///   `maintenance.auto=false` / `gc.auto=0` in `safe_config`; these keys only have to be
+///   accepted).
+/// * Signing (`commit.gpgsign`, `tag.gpgsign`, `gpg.format`, `user.signingkey`) is **not**
+///   accepted from the repository: the key may name a UNC path and the setting makes git start a
+///   signing program with the user's key. It is trusted only from the global / system config.
+const ALLOWED_REPO_KEYS: &[AllowedSection] = &[
     (
         "core",
         Sub::None,
         &[
-            "repositoryformatversion",
-            "filemode",
-            "bare",
-            "logallrefupdates",
-            "ignorecase",
-            "symlinks",
-            "precomposeunicode",
-            "autocrlf",
-            "eol",
-            "safecrlf",
-            "longpaths",
-            "quotepath",
-            "checkstat",
-            "trustctime",
-            "untrackedcache",
-            "hidedotfiles",
-            "sharedrepository",
-            "sparsecheckout",
-            "sparsecheckoutcone",
-            // Neutralized by `safe_config` / `--no-pager`.
-            "fsmonitor",
-            "hookspath",
-            "pager",
+            ("repositoryformatversion", V::Int),
+            ("filemode", BOOL),
+            ("bare", BOOL),
+            ("logallrefupdates", V::Any(&[V::Bool, V::Enum(&["always"])])),
+            ("ignorecase", BOOL),
+            ("symlinks", BOOL),
+            ("precomposeunicode", BOOL),
+            ("autocrlf", V::Any(&[V::Bool, V::Enum(&["input"])])),
+            ("eol", V::Enum(&["lf", "crlf", "native"])),
+            ("safecrlf", V::Any(&[V::Bool, V::Enum(&["warn"])])),
+            ("longpaths", BOOL),
+            ("quotepath", BOOL),
+            ("checkstat", V::Enum(&["default", "minimal"])),
+            ("trustctime", BOOL),
+            ("untrackedcache", V::Any(&[V::Bool, V::Enum(&["keep"])])),
+            ("hidedotfiles", V::Any(&[V::Bool, V::Enum(&["dotgitonly"])])),
+            (
+                "sharedrepository",
+                V::Any(&[
+                    V::Bool,
+                    V::Int,
+                    V::Enum(&["group", "all", "world", "everybody"]),
+                ]),
+            ),
+            ("sparsecheckout", BOOL),
+            ("sparsecheckoutcone", BOOL),
+            ("fsmonitor", BOOL),
+            ("fscache", BOOL),
+            ("preloadindex", BOOL),
+            ("commentchar", V::Char),
+            ("protectntfs", V::Enum(&["true"])),
+            ("protecthfs", V::Enum(&["true"])),
             // `core.worktree` is special-cased (equal to the repository's own work tree only).
         ],
     ),
@@ -288,75 +441,154 @@ const ALLOWED_REPO_KEYS: &[(&str, Sub, &[&str])] = &[
         "extensions",
         Sub::None,
         &[
-            "objectformat",
-            "worktreeconfig",
-            "partialclone",
-            "refstorage",
-            "preciousobjects",
-            "noop",
-            "relativeworktrees",
+            ("objectformat", V::Enum(&["sha1", "sha256"])),
+            ("worktreeconfig", BOOL),
+            ("partialclone", V::Name),
+            ("refstorage", V::Enum(&["files", "reftable"])),
+            ("preciousobjects", BOOL),
+            ("noop", V::Name),
+            ("relativeworktrees", BOOL),
         ],
     ),
-    ("index", Sub::None, &["sparse"]),
-    // `pager.<cmd>`: neutralized by `--no-pager` / `GIT_PAGER=cat`.
-    ("pager", Sub::None, &["*"]),
+    ("index", Sub::None, &[("sparse", BOOL)]),
+    // `pager.<cmd>`: a bool (a command is refused); also neutralized by `--no-pager`.
+    ("pager", Sub::None, &[("*", BOOL)]),
     (
         "remote",
         Sub::Some,
         &[
-            "url",
-            "pushurl",
-            "fetch",
-            "push",
-            "tagopt",
-            "prune",
-            "pruneTags",
-            "promisor",
-            "partialclonefilter",
+            ("url", V::Url),
+            ("pushurl", V::Url),
+            ("fetch", V::Ref),
+            ("push", V::Ref),
+            ("tagopt", V::Enum(&["--tags", "--no-tags"])),
+            ("prune", BOOL),
+            ("prunetags", BOOL),
+            ("promisor", BOOL),
+            ("partialclonefilter", V::Ref),
             // Written by the GitHub CLI.
-            "gh-resolved",
+            ("gh-resolved", V::Ref),
         ],
     ),
     (
         "branch",
         Sub::Some,
         &[
-            "remote",
-            "merge",
-            "rebase",
-            "pushremote",
-            "description",
+            ("remote", V::Any(&[V::Name, V::Url])),
+            ("merge", V::Ref),
+            ("rebase", BOOL_OR_REBASE),
+            ("pushremote", V::Any(&[V::Name, V::Url])),
+            ("description", V::Text),
             // Written by VS Code / the GitHub CLI.
-            "vscode-merge-base",
-            "gh-merge-base",
-            "github-pr-owner-number",
+            ("vscode-merge-base", V::Ref),
+            ("gh-merge-base", V::Ref),
+            ("github-pr-owner-number", V::Ref),
         ],
     ),
-    ("user", Sub::None, &["name", "email", "signingkey"]),
-    ("commit", Sub::None, &["gpgsign"]),
-    ("tag", Sub::None, &["gpgsign"]),
-    ("gpg", Sub::None, &["format"]),
-    ("init", Sub::None, &["defaultbranch"]),
-    ("pull", Sub::None, &["rebase", "ff"]),
+    ("user", Sub::None, &[("name", V::Text), ("email", V::Text)]),
+    ("init", Sub::None, &[("defaultbranch", V::Ref)]),
+    (
+        "pull",
+        Sub::None,
+        &[
+            ("rebase", BOOL_OR_REBASE),
+            ("ff", V::Any(&[V::Bool, V::Enum(&["only"])])),
+        ],
+    ),
     (
         "push",
         Sub::None,
-        &["default", "autosetupremote", "followtags"],
+        &[
+            (
+                "default",
+                V::Enum(&[
+                    "nothing", "current", "upstream", "tracking", "simple", "matching",
+                ]),
+            ),
+            (
+                "autosetupremote",
+                V::Any(&[V::Bool, V::Enum(&["simple", "current"])]),
+            ),
+            ("followtags", BOOL),
+        ],
     ),
-    ("fetch", Sub::None, &["prune", "pruneTags"]),
-    ("lfs", Sub::None, &["repositoryformatversion"]),
-    ("lfs", Sub::Some, &["access"]),
-    ("gui", Sub::None, &["wmstate"]),
-    ("maintenance", Sub::None, &["strategy"]),
-    ("submodule", Sub::Some, &["url", "active", "branch"]),
-    ("submodule", Sub::None, &["active", "recurse"]),
-    ("diff", Sub::None, &["algorithm", "renames"]),
-    ("merge", Sub::None, &["ff", "conflictstyle"]),
-    ("status", Sub::None, &["showuntrackedfiles"]),
-    ("rebase", Sub::None, &["autostash"]),
-    ("color", Sub::Any, &["*"]),
-    ("advice", Sub::None, &["*"]),
-    ("i18n", Sub::None, &["commitencoding", "logoutputencoding"]),
+    (
+        "fetch",
+        Sub::None,
+        &[
+            ("prune", BOOL),
+            ("prunetags", BOOL),
+            ("writecommitgraph", BOOL),
+        ],
+    ),
+    ("lfs", Sub::None, &[("repositoryformatversion", V::Int)]),
+    ("lfs", Sub::Some, &[("access", V::Name)]),
+    (
+        "gui",
+        Sub::None,
+        &[("wmstate", V::Enum(&["normal", "zoomed", "iconic"]))],
+    ),
+    (
+        "maintenance",
+        Sub::None,
+        &[("strategy", V::Name), ("auto", BOOL)],
+    ),
+    ("gc", Sub::None, &[("auto", V::Int)]),
+    ("http", Sub::None, &[("postbuffer", V::Int)]),
+    ("rerere", Sub::None, &[("enabled", BOOL)]),
+    ("feature", Sub::None, &[("manyfiles", BOOL)]),
+    (
+        "submodule",
+        Sub::Some,
+        &[("url", V::Url), ("active", BOOL), ("branch", V::Ref)],
+    ),
+    (
+        "submodule",
+        Sub::None,
+        &[
+            ("active", V::Any(&[V::Bool, V::Enum(&["."])])),
+            ("recurse", BOOL),
+        ],
+    ),
+    (
+        "diff",
+        Sub::None,
+        &[
+            (
+                "algorithm",
+                V::Enum(&["default", "myers", "minimal", "patience", "histogram"]),
+            ),
+            ("renames", V::Any(&[V::Bool, V::Enum(&["copies", "copy"])])),
+        ],
+    ),
+    (
+        "merge",
+        Sub::None,
+        &[
+            ("ff", V::Any(&[V::Bool, V::Enum(&["only"])])),
+            ("conflictstyle", V::Enum(&["merge", "diff3", "zdiff3"])),
+        ],
+    ),
+    (
+        "status",
+        Sub::None,
+        &[("showuntrackedfiles", V::Enum(&["no", "normal", "all"]))],
+    ),
+    ("rebase", Sub::None, &[("autostash", BOOL)]),
+    (
+        "color",
+        Sub::Any,
+        &[(
+            "*",
+            V::Any(&[V::Bool, V::Enum(&["always", "auto", "never"]), V::Color]),
+        )],
+    ),
+    ("advice", Sub::None, &[("*", BOOL)]),
+    (
+        "i18n",
+        Sub::None,
+        &[("commitencoding", V::Name), ("logoutputencoding", V::Name)],
+    ),
 ];
 
 /// Scopes whose entries are trusted: the user's own configuration (and our `-c` pairs). Every
@@ -392,32 +624,34 @@ fn is_blocked_key(key: &str) -> bool {
         .any(|(s, kind, v)| *s == section && (*v == "*" || *v == var) && sub_matches(kind, &sub))
 }
 
-/// `remote.<n>.url|pushurl`, `submodule.<n>.url`: keys whose value is a location to talk to.
-fn is_url_key(key: &str) -> bool {
-    let Some((section, sub, var)) = split_key(key) else {
-        return false;
-    };
-    sub.is_some()
-        && ((section == "remote" && (var == "url" || var == "pushurl"))
-            || (section == "submodule" && var == "url"))
-}
-
-/// Keys that are accepted only with the value `true`.
-fn is_fixed_true_key(key: &str) -> bool {
-    key.eq_ignore_ascii_case("core.protectntfs") || key.eq_ignore_ascii_case("core.protecthfs")
-}
-
-fn is_allowed_key(key: &str) -> bool {
-    let Some((section, sub, var)) = split_key(key) else {
-        return false;
-    };
-    ALLOWED_REPO_KEYS.iter().any(|(s, kind, vars)| {
-        *s == section
-            && sub_matches(kind, &sub)
-            && vars
-                .iter()
-                .any(|v| *v == "*" || v.eq_ignore_ascii_case(&var))
+/// The value type of an allowed key, `None` when the key is not on [`ALLOWED_REPO_KEYS`].
+fn find_allowed(key: &str) -> Option<V> {
+    let (section, sub, var) = split_key(key)?;
+    ALLOWED_REPO_KEYS.iter().find_map(|(s, kind, vars)| {
+        if *s != section || !sub_matches(kind, &sub) {
+            return None;
+        }
+        vars.iter()
+            .find(|(v, _)| *v == "*" || v.eq_ignore_ascii_case(&var))
+            .map(|(_, t)| *t)
     })
+}
+
+#[cfg(test)]
+fn is_allowed_key(key: &str) -> bool {
+    find_allowed(key).is_some()
+}
+
+/// Signing settings: accepted from the global / system config only.
+fn is_global_only_key(key: &str) -> bool {
+    [
+        "user.signingkey",
+        "commit.gpgsign",
+        "tag.gpgsign",
+        "gpg.format",
+    ]
+    .iter()
+    .any(|k| key.eq_ignore_ascii_case(k))
 }
 
 /// Why a repository-level key was refused.
@@ -427,10 +661,14 @@ pub enum UntrustedReason {
     RunsProgram,
     /// `core.worktree` that is not the repository's own work tree.
     WorktreeMismatch,
-    /// A remote / submodule URL that is not `https://`, `ssh://`, `git://` or scp-style.
+    /// A remote / branch-remote / submodule value that is not a simple name or a remote URL.
     UnsafeUrl,
-    /// A key that must have a fixed value (`core.protectNTFS=true`) has another one.
+    /// A key that is allowed, but the value is not of the type declared for it.
     UnsafeValue,
+    /// A value that is a UNC / network path (`\\host\share`, `//host/x`, `\\.\pipe\x`).
+    UncPath,
+    /// A setting that is trusted from the global / system config only (signing).
+    GlobalOnly,
     /// Not on [`ALLOWED_REPO_KEYS`] (not known to be dangerous, but not known to be safe).
     NotAllowed,
 }
@@ -440,8 +678,10 @@ impl UntrustedReason {
         match self {
             Self::RunsProgram => "can run a program",
             Self::WorktreeMismatch => "moves the work tree",
-            Self::UnsafeUrl => "points at a local or unsupported location",
-            Self::UnsafeValue => "has a value that weakens a safety check",
+            Self::UnsafeUrl => "points at a local, helper or unsupported location",
+            Self::UnsafeValue => "has a value of a type AgentDock does not allow for this key",
+            Self::UncPath => "has a network (UNC) path as its value",
+            Self::GlobalOnly => "is only accepted from the global or system git config",
             Self::NotAllowed => "not on the allowlist",
         }
     }
@@ -475,87 +715,126 @@ fn describe_untrusted(entries: &[UntrustedConfig]) -> String {
         .join("; ")
 }
 
-/// `true` for a value that cannot reach another machine's share or a local program: UNC paths
-/// (`\\\\host\\share`, `//host/x`, verbatim `\\\\?\\UNC`). Checked **before** touching the
-/// filesystem, because resolving such a path makes Windows contact the host (NTLM leak).
+/// `true` for a value that starts like a UNC path: two leading separators in any mix (`\\host`,
+/// `//host`, `/\host`, `\/host`), which includes `\\?\UNC\...` and `\\.\pipe\...`. Windows would
+/// contact the host when such a path is opened (NTLM credentials leak).
 fn is_unc_like(value: &str) -> bool {
-    value.starts_with("\\\\") || value.starts_with("//")
+    let mut it = value.chars();
+    matches!((it.next(), it.next()), (Some('/' | '\\'), Some('/' | '\\')))
 }
 
-/// A remote URL AgentDock lets through: `https://`, `ssh://`, `git://` or scp-style
-/// (`[user@]host:path`). Local paths, `file://`, `<helper>::...`, UNC and Windows drive paths are
-/// not accepted (a local remote would run the other repository's hooks on `push`).
+/// `[user@]host[:port]`; `host` may be a bracketed IPv6 literal. A user or host starting with `-`
+/// would be read as an option by `ssh`; the port must be numeric.
+fn authority_ok(auth: &str) -> bool {
+    let (user, hostport) = match auth.rfind('@') {
+        Some(i) => (&auth[..i], &auth[i + 1..]),
+        None => ("", auth),
+    };
+    if user.starts_with('-') {
+        return false;
+    }
+    let (host, port, bracketed) = if let Some(rest) = hostport.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let after = &rest[end + 1..];
+        let port = match after {
+            "" => None,
+            _ => match after.strip_prefix(':') {
+                Some(p) => Some(p),
+                None => return false,
+            },
+        };
+        (&rest[..end], port, true)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p), false),
+            None => (hostport, None, false),
+        }
+    };
+    if host.is_empty() || host.starts_with('-') {
+        return false;
+    }
+    let host_chars_ok = if bracketed {
+        host.chars()
+            .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+    } else {
+        host.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    };
+    host_chars_ok
+        && port
+            .is_none_or(|p| !p.is_empty() && p.len() <= 5 && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// A remote URL AgentDock lets through: `https://`, `ssh://`, `git://`, `git+ssh://`,
+/// `ssh+git://` or scp-style (`[user@]host:path`, `[::1]:path`). Local paths, `file://`,
+/// `<helper>::...`, UNC, Windows drive paths and `http://` are not accepted (a local remote would
+/// run the other repository's hooks on `push`; plain `http://` sends the content and any
+/// credentials in the clear and is almost always a misconfiguration worth a human look).
 fn url_is_remote(url: &str) -> bool {
     if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
-    if url.starts_with('-') || url.contains("::") || url.contains('\\') || is_unc_like(url) {
+    // `<helper>::<address>`: a `::` that is not inside an IPv6 literal.
+    let helper_form = url.find("::").is_some_and(|i| !url[..i].contains('['));
+    if url.starts_with('-') || helper_form || url.contains('\\') || is_unc_like(url) {
         return false;
     }
-    let lower = url.to_ascii_lowercase();
-    for scheme in ["https://", "ssh://", "git://"] {
-        if let Some(rest) = lower.strip_prefix(scheme) {
-            // a host that starts with `-` would be read as an option by ssh
-            let authority = rest.split('/').next().unwrap_or("");
-            let host = authority.rsplit('@').next().unwrap_or("");
-            return !host.is_empty() && !host.starts_with('-');
+    for scheme in ["https", "ssh", "git", "git+ssh", "ssh+git"] {
+        let n = scheme.len() + 3;
+        if url.len() > n
+            && url.is_char_boundary(n)
+            && url[..n - 3].eq_ignore_ascii_case(scheme)
+            && &url[n - 3..n] == "://"
+        {
+            let authority = url[n..].split('/').next().unwrap_or("");
+            return authority_ok(authority);
         }
     }
-    // scp-style: the part before the first ':' has no '/', is not a single drive letter, and
-    // the part after is not `//` (an unknown scheme).
-    let Some((host_part, path)) = url.split_once(':') else {
-        return false;
+    // scp-style: `host:path`; the path is not `//...` (an unknown scheme) and the host is not a
+    // single drive letter.
+    let (host_part, path) = if url.contains('[') {
+        match url.find("]:") {
+            Some(i) => (&url[..=i], &url[i + 2..]),
+            None => return false,
+        }
+    } else {
+        match url.split_once(':') {
+            Some(x) => x,
+            None => return false,
+        }
     };
     let host = host_part.rsplit('@').next().unwrap_or("");
     !host_part.contains('/')
         && host.chars().count() > 1
-        && !host.starts_with('-')
         && !path.starts_with("//")
         && !path.is_empty()
+        && authority_ok(host_part)
 }
 
-/// Section names whose subsection is (or may contain) a URL with credentials.
-const URL_SECTIONS: &[&str] = &["url", "http", "credential", "remote", "lfs", "submodule"];
-
-/// Masks `user:pass@` / `token@` in URLs (and scp-style `user@host`) inside a subsection.
-fn mask_userinfo(s: &str) -> String {
-    let mut out = String::new();
-    let mut rest = s;
-    while let Some(i) = rest.find("://") {
-        let (head, tail) = rest.split_at(i + 3);
-        out.push_str(head);
-        let end = tail.find('/').unwrap_or(tail.len());
-        let (authority, remainder) = tail.split_at(end);
-        match authority.rfind('@') {
-            Some(at) => {
-                out.push_str("***@");
-                out.push_str(authority.get(at + 1..).unwrap_or(""));
-            }
-            None => out.push_str(authority),
+/// Masks userinfo in a key, in any section: everything between `://` and the **last** `@` after
+/// it (a password may contain `/`; masking too much is the safe direction), and, for a key
+/// without `://`, everything between the first `.` and the last `@` (`user@host` forms).
+fn mask_userinfo(key: &str) -> String {
+    if let Some(i) = key.find("://") {
+        let start = i + 3;
+        if let Some(at) = key[start..].rfind('@') {
+            return format!("{}***{}", &key[..start], &key[start + at..]);
         }
-        rest = remainder;
+        return key.to_string();
     }
-    out.push_str(rest);
-    if !s.contains("://") {
-        if let Some(at) = out.rfind('@') {
-            return format!("***@{}", out.get(at + 1..).unwrap_or(""));
+    if let (Some(dot), Some(at)) = (key.find('.'), key.rfind('@')) {
+        if dot < at {
+            return format!("{}***{}", &key[..=dot], &key[at..]);
         }
     }
-    out
+    key.to_string()
 }
 
-/// A key for messages: userinfo in a URL subsection masked, then P2-7 redaction.
+/// A key for messages: userinfo masked (any section), then P2-7 redaction.
 fn display_key(key: &str, redactor: &Redactor) -> String {
-    let shown = match key.split_once('.') {
-        Some((section, rest)) if URL_SECTIONS.contains(&section.to_ascii_lowercase().as_str()) => {
-            match rest.rsplit_once('.') {
-                Some((sub, var)) => format!("{section}.{}.{var}", mask_userinfo(sub)),
-                None => key.to_string(),
-            }
-        }
-        _ => key.to_string(),
-    };
-    redactor.redact_text(&shown).value
+    redactor.redact_text(&mask_userinfo(key)).value
 }
 
 /// `core.worktree` is fine only when it names the repository's own work tree: `value` (relative
@@ -595,32 +874,8 @@ fn worktree_matches(
     }
 }
 
-/// The repository-level config files named in a listing (origins of untrusted scopes), plus
-/// `<dir>/.git/config`, as paths usable from the current directory.
-fn config_files(stdout: &[u8], base: &Path) -> Vec<PathBuf> {
-    let text = String::from_utf8_lossy(stdout);
-    let fields: Vec<&str> = text.split('\0').collect();
-    let mut out: Vec<PathBuf> = Vec::new();
-    for chunk in fields.chunks(3) {
-        let [scope, origin, _] = chunk else { continue };
-        if TRUSTED_SCOPES.contains(scope) {
-            continue;
-        }
-        if let Some(path) = origin.strip_prefix("file:") {
-            let path = base.join(path);
-            if !out.contains(&path) {
-                out.push(path);
-            }
-        }
-    }
-    let default = base.join(".git").join("config");
-    if default.is_file() && !out.contains(&default) {
-        out.push(default);
-    }
-    out
-}
-
-/// State of one config file: size, mtime and (up to 1 MiB) the content.
+/// State of one config file: existence, size, mtime and (up to 1 MiB) the content. A file that
+/// does not exist is a state too (`len == None`): it appearing later is a change.
 #[derive(Debug, PartialEq, Eq)]
 struct FileState {
     len: Option<u64>,
@@ -628,25 +883,190 @@ struct FileState {
     content: Option<Vec<u8>>,
 }
 
-fn snapshot_files(files: &[PathBuf]) -> Vec<FileState> {
+fn snapshot_one(f: &Path) -> FileState {
     const MAX_CONTENT: u64 = 1 << 20;
-    files
-        .iter()
-        .map(|f| {
-            let meta = std::fs::metadata(f).ok();
-            let len = meta.as_ref().map(|m| m.len());
-            let modified = meta.as_ref().and_then(|m| m.modified().ok());
-            let content = match len {
-                Some(l) if l <= MAX_CONTENT => std::fs::read(f).ok(),
-                _ => None,
-            };
-            FileState {
-                len,
-                modified,
-                content,
+    let meta = std::fs::metadata(f).ok();
+    let len = meta.as_ref().map(|m| m.len());
+    let modified = meta.as_ref().and_then(|m| m.modified().ok());
+    let content = match len {
+        Some(l) if l <= MAX_CONTENT => std::fs::read(f).ok(),
+        _ => None,
+    };
+    FileState {
+        len,
+        modified,
+        content,
+    }
+}
+
+/// Path components compared lexically: both separators, `.`/`..` resolved, a `\\?\` prefix in
+/// front of a drive dropped, lower-cased on Windows (case-insensitive file system).
+fn comps(s: &str) -> Vec<String> {
+    let t = s.replace('\\', "/");
+    let t = match t.strip_prefix("//?/") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        _ => t,
+    };
+    let mut out: Vec<String> = Vec::new();
+    for part in t.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                out.pop();
             }
-        })
-        .collect()
+            p => out.push(if cfg!(windows) {
+                p.to_lowercase()
+            } else {
+                p.to_string()
+            }),
+        }
+    }
+    out
+}
+
+fn is_abs_str(s: &str) -> bool {
+    let t = s.replace('\\', "/");
+    t.starts_with('/') || t.as_bytes().get(1) == Some(&b':')
+}
+
+/// Components of `value`, resolved against `base` when it is relative.
+fn resolve_comps(base: &str, value: &str) -> Vec<String> {
+    if is_abs_str(value) {
+        comps(value)
+    } else {
+        comps(&format!("{base}/{value}"))
+    }
+}
+
+fn within(path: &[String], root: &[String]) -> bool {
+    path.len() >= root.len() && path[..root.len()] == *root
+}
+
+/// Reads at most 64 KiB of a small repository file; `None` when it does not exist.
+fn read_small(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The layout files git reads **during repository discovery**, checked by Rust before any git
+/// process is started for `dir`: the `.git` gitfile (`gitdir:`), `<gitdir>/commondir` and
+/// `<common>/objects/info/alternates`. A value that is UNC-like, or an absolute path outside the
+/// work tree, its git dir and the work trees of enclosing repositories, is refused (a gitdir or
+/// commondir may also have the shape of a linked worktree / submodule layout, `.../.git/...`).
+/// Alternates are held to the strict rule: a reference clone that borrows objects from another
+/// directory is refused too. Returns the config files that exist or may appear for this
+/// repository (change detection); empty when `dir` is not inside a repository.
+fn precheck_layout(dir: &Path) -> Result<Vec<PathBuf>, GitError> {
+    let Some(w) = own_worktree(dir) else {
+        return Ok(Vec::new());
+    };
+    let wstr = w.to_string_lossy().into_owned();
+    let mut roots: Vec<Vec<String>> = vec![comps(&wstr)];
+    for a in w.ancestors().skip(1) {
+        if a.join(".git").is_dir() {
+            roots.push(comps(&a.to_string_lossy()));
+        }
+    }
+    let shape_ok = |c: &[String]| c.iter().any(|x| x == ".git");
+    let dot_git = w.join(".git");
+    let gitdir: PathBuf = if dot_git.is_dir() {
+        dot_git
+    } else {
+        let text = read_small(&dot_git).ok_or(GitError::UnsafeRepoLayout(".git file"))?;
+        let value = text
+            .lines()
+            .next()
+            .and_then(|l| l.strip_prefix("gitdir:"))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .ok_or(GitError::UnsafeRepoLayout(".git file"))?;
+        if is_unc_like(value) {
+            return Err(GitError::UnsafeRepoLayout(".git file"));
+        }
+        let rc = resolve_comps(&wstr, value);
+        if !(roots.iter().any(|r| within(&rc, r)) || shape_ok(&rc)) {
+            return Err(GitError::UnsafeRepoLayout(".git file"));
+        }
+        if is_abs_str(value) {
+            PathBuf::from(value)
+        } else {
+            w.join(value)
+        }
+    };
+    let gstr = gitdir.to_string_lossy().into_owned();
+    roots.push(comps(&gstr));
+    let mut common = gitdir.clone();
+    if let Some(text) = read_small(&gitdir.join("commondir")) {
+        let value = text.lines().next().map(str::trim).unwrap_or("");
+        if value.is_empty() || is_unc_like(value) {
+            return Err(GitError::UnsafeRepoLayout("commondir"));
+        }
+        let rc = resolve_comps(&gstr, value);
+        if !(roots.iter().any(|r| within(&rc, r)) || shape_ok(&rc)) {
+            return Err(GitError::UnsafeRepoLayout("commondir"));
+        }
+        common = if is_abs_str(value) {
+            PathBuf::from(value)
+        } else {
+            gitdir.join(value)
+        };
+    }
+    let cstr = common.to_string_lossy().into_owned();
+    roots.push(comps(&cstr));
+    let objects = common.join("objects");
+    if let Some(text) = read_small(&objects.join("info").join("alternates")) {
+        let ostr = objects.to_string_lossy().into_owned();
+        for line in text.lines() {
+            let v = line.trim();
+            if v.is_empty() || v.starts_with('#') {
+                continue;
+            }
+            let v = v.trim_matches('"');
+            if is_unc_like(v) {
+                return Err(GitError::UnsafeRepoLayout("objects/info/alternates"));
+            }
+            let rc = resolve_comps(&ostr, v);
+            if !roots.iter().any(|r| within(&rc, r)) {
+                return Err(GitError::UnsafeRepoLayout("objects/info/alternates"));
+            }
+        }
+    }
+    // Config files that exist, or that git would read if they appeared.
+    let mut watch: Vec<PathBuf> = Vec::new();
+    for base in [&gitdir, &common] {
+        for name in ["config", "config.worktree"] {
+            let f = base.join(name);
+            if !watch.contains(&f) {
+                watch.push(f);
+            }
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(common.join("worktrees")) {
+        for e in rd.flatten().take(256) {
+            watch.push(e.path().join("config.worktree"));
+        }
+    }
+    let mut pending = vec![(common.join("modules"), 0usize)];
+    while let Some((d, depth)) = pending.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten().take(256) {
+            let p = e.path();
+            if p.is_dir() {
+                for name in ["config", "config.worktree"] {
+                    watch.push(p.join(name));
+                }
+                if depth < 4 {
+                    pending.push((p.join("modules"), depth + 1));
+                }
+            }
+        }
+    }
+    Ok(watch)
 }
 
 /// The directory of the repository's own work tree for a directory AgentDock is about to use:
@@ -682,22 +1102,24 @@ fn untrusted_entries(
             Some((k, v)) => (k, Some(v)),
             None => (*kv, None),
         };
-        let reason = if key.eq_ignore_ascii_case("core.worktree") {
+        let reason = if value.is_some_and(is_unc_like) {
+            UntrustedReason::UncPath
+        } else if key.eq_ignore_ascii_case("core.worktree") {
             if worktree_matches(origin, value, expected_worktree, base) {
                 continue;
             }
             UntrustedReason::WorktreeMismatch
-        } else if is_allowed_key(key) {
-            if is_url_key(key) && !value.is_some_and(url_is_remote) {
+        } else if let Some(ty) = find_allowed(key) {
+            if value_ok(ty, value) {
+                continue;
+            }
+            if ty.mentions_url() {
                 UntrustedReason::UnsafeUrl
             } else {
-                continue;
+                UntrustedReason::UnsafeValue
             }
-        } else if is_fixed_true_key(key) {
-            if value.is_some_and(|v| v.eq_ignore_ascii_case("true")) {
-                continue;
-            }
-            UntrustedReason::UnsafeValue
+        } else if is_global_only_key(key) {
+            UntrustedReason::GlobalOnly
         } else if is_blocked_key(key) {
             UntrustedReason::RunsProgram
         } else {
@@ -760,6 +1182,14 @@ pub enum GitError {
         describe_untrusted(.0)
     )]
     ConfigChangedDuringRun(Vec<UntrustedConfig>),
+    /// A repository layout file (`.git` gitfile, `commondir`, `objects/info/alternates`) names a
+    /// network (UNC) path or an absolute path outside the repository. Refused by Rust before any
+    /// git process was started for that directory; the path is not printed.
+    #[error(
+        "repository file `{0}` points at a network path or outside the repository; refused \
+         without running git"
+    )]
+    UnsafeRepoLayout(&'static str),
     /// More submodules, deeper nesting or an unusual path than the preflight can check; refused
     /// (fail closed) because an unchecked submodule could hold a filter in its own config.
     #[error(
@@ -884,16 +1314,20 @@ impl Git {
     ) -> Result<GitOutput, GitError> {
         validate_args(args)?;
         let budget = timeout.min(TIMEOUT_DEFAULT);
-        let files = self.preflight(cwd.as_path(), budget).await?;
-        let before = snapshot_files(&files);
+        let before = self.preflight(cwd.as_path(), budget).await?;
         after_preflight();
         let captured = self
             .exec(cwd.as_path(), args, timeout, max_stdout, max_stderr)
             .await?;
         // Detection only (a pre-check cannot be made atomic with the command): if a repository
-        // config file changed while git ran, check the new content against the allowlist again.
-        // Benign changes (git itself writing `branch.<n>.*`) pass.
-        if snapshot_files(&files) != before {
+        // config file changed (or appeared) while git ran, check the new content against the
+        // allowlist again. Benign changes (git itself writing `branch.<n>.*`) pass. A program
+        // that ran in the window can restore the file afterwards, so this proves nothing when it
+        // stays silent (documented residual risk, signed off by the owner).
+        let changed = before
+            .iter()
+            .any(|(path, state)| snapshot_one(path) != *state);
+        if changed {
             let entries = match self.preflight(cwd.as_path(), budget).await {
                 Ok(_) => None,
                 Err(GitError::UntrustedRepoConfig(entries)) => Some(entries),
@@ -913,24 +1347,34 @@ impl Git {
     /// Lists the repository-level config of the repository and of every populated submodule /
     /// nested repository (index entries of mode 160000, recursively) and refuses when one names
     /// a program to run. `budget` is the time for the whole preflight.
-    /// Returns the repository config files that were consulted (for the change detection).
-    async fn preflight(&self, cwd: &Path, budget: Duration) -> Result<Vec<PathBuf>, GitError> {
+    /// Returns the repository config files to watch with their state **from before the git
+    /// process for that directory was started** (existing ones and ones that may appear).
+    async fn preflight(
+        &self,
+        cwd: &Path,
+        budget: Duration,
+    ) -> Result<Vec<(PathBuf, FileState)>, GitError> {
         let deadline = Instant::now() + budget;
-        let mut hits: Vec<UntrustedConfig> = Vec::new();
-        let mut files: Vec<PathBuf> = Vec::new();
+        let mut snaps: Vec<(PathBuf, FileState)> = Vec::new();
         let mut checked = 0usize;
         // (directory, label for messages, depth)
         let mut stack: Vec<(PathBuf, Option<String>, usize)> = vec![(cwd.to_path_buf(), None, 0)];
         while let Some((dir, label, depth)) = stack.pop() {
-            self.check_config(
-                &dir,
-                label.as_deref(),
-                deadline,
-                budget,
-                &mut hits,
-                &mut files,
-            )
-            .await?;
+            // Rust reads the layout files first: no git process for this directory before that.
+            for f in precheck_layout(&dir)? {
+                if !snaps.iter().any(|(p, _)| *p == f) {
+                    let state = snapshot_one(&f);
+                    snaps.push((f, state));
+                }
+            }
+            let mut hits: Vec<UntrustedConfig> = Vec::new();
+            self.check_config(&dir, label.as_deref(), deadline, budget, &mut hits)
+                .await?;
+            if !hits.is_empty() {
+                // A hit ends the preflight: no further git (`ls-files`, submodule walk) runs in a
+                // repository whose config is already refused.
+                return Err(GitError::UntrustedRepoConfig(hits));
+            }
             for rel in self
                 .populated_gitlinks(&dir, deadline, budget, depth)
                 .await?
@@ -946,11 +1390,7 @@ impl Git {
                 stack.push((dir.join(&rel), Some(shown), depth + 1));
             }
         }
-        if hits.is_empty() {
-            Ok(files)
-        } else {
-            Err(GitError::UntrustedRepoConfig(hits))
-        }
+        Ok(snaps)
     }
 
     async fn check_config(
@@ -960,7 +1400,6 @@ impl Git {
         deadline: Instant,
         budget: Duration,
         hits: &mut Vec<UntrustedConfig>,
-        files: &mut Vec<PathBuf>,
     ) -> Result<(), GitError> {
         let captured = self
             .exec_until(
@@ -968,9 +1407,11 @@ impl Git {
                 &[
                     "config",
                     "--list",
-                    // Includes are not followed: a repo-level `include.path` is refused anyway
-                    // (it is not on the allowlist), and following it would open whatever path
-                    // the agent names (a UNC path leaks NTLM credentials on Windows).
+                    // Includes are not followed. Honest limit: git itself, while it discovers the
+                    // repository for this very command, may still read an include or a
+                    // `core.worktree` that names a UNC path; no git CLI switch prevents that.
+                    // The layout files are checked by Rust before (`precheck_layout`), the
+                    // values after (`UncPath`); this window is the owner-signed residual risk.
                     "--no-includes",
                     "--show-origin",
                     "--show-scope",
@@ -986,11 +1427,6 @@ impl Git {
                 status: captured.status,
                 stderr: sanitize_stderr(&self.redactor, &captured.stderr),
             });
-        }
-        for file in config_files(&captured.stdout, dir) {
-            if !files.contains(&file) {
-                files.push(file);
-            }
         }
         let expected = own_worktree(dir);
         for entry in untrusted_entries(
@@ -1486,6 +1922,8 @@ mod tests {
             "filter.x.process",
             "gpg.program",
             "gpg.ssh.program",
+            "core.hooksPath",
+            "core.pager",
             "gpg.openpgp.program",
             "gpg.ssh.defaultKeyCommand",
             "core.editor",
@@ -1529,9 +1967,7 @@ mod tests {
             "core.fileMode",
             "core.AutoCRLF",
             "core.bare",
-            "core.hooksPath",
             "core.fsmonitor",
-            "core.pager",
             "extensions.worktreeConfig",
             "extensions.partialClone",
             "remote.origin.url",
@@ -1542,7 +1978,6 @@ mod tests {
             "branch.main.vscode-merge-base",
             "user.name",
             "user.email",
-            "commit.gpgsign",
             "init.defaultBranch",
             "push.autoSetupRemote",
             "lfs.repositoryformatversion",
@@ -1569,6 +2004,12 @@ mod tests {
             "lfs.url",
             "gpg.program",
             "gpg.ssh.program",
+            "core.hooksPath",
+            "core.pager",
+            "commit.gpgsign",
+            "tag.gpgsign",
+            "gpg.format",
+            "user.signingkey",
             "core.editor",
             "core.sshCommand",
             "core.worktree",
@@ -1883,13 +2324,20 @@ mod tests {
     }
 
     #[test]
-    fn unc_values_are_rejected_before_the_filesystem_is_touched() {
+    fn unc_core_worktree_value_is_refused_by_the_value_check() {
+        // Unit level only: `worktree_matches` returns before `canonicalize`, so this code never
+        // asks Windows to resolve the share. It says nothing about what git itself reads while
+        // it discovers the repository (see the module docs, residual risk).
         assert!(is_unc_like("\\\\host\\share"));
         assert!(is_unc_like("//host/share"));
         assert!(!is_unc_like("/tmp/x"));
         assert!(!is_unc_like("C:\\x"));
         let start = std::time::Instant::now();
-        for v in ["\\\\10.255.255.1\\share\\x", "//10.255.255.1/share/x"] {
+        for v in [
+            "\\\\10.255.255.1\\share\\x",
+            "//10.255.255.1/share/x",
+            "/\\10.255.255.1/x",
+        ] {
             assert!(!worktree_matches(
                 "file:/r/config",
                 Some(v),
@@ -1938,5 +2386,319 @@ mod tests {
         let c = safe_config(Path::new("/h"));
         assert!(c.iter().any(|x| x == "protocol.file.allow=never"), "{c:?}");
         assert!(c.iter().any(|x| x == "protocol.ext.allow=never"), "{c:?}");
+    }
+
+    fn one(kv: &str) -> Vec<UntrustedConfig> {
+        let r = Redactor::new(&[], &[]);
+        untrusted_entries(
+            &listing(&[("local", "file:/r/config", kv)]),
+            &r,
+            None,
+            None,
+            Path::new("/"),
+        )
+    }
+
+    #[test]
+    fn values_must_have_the_declared_type() {
+        // accepted
+        for ok in [
+            "branch.main.remote\norigin",
+            "branch.main.remote\nmy-fork.2",
+            "branch.main.remote\nhttps://example.com/x.git",
+            "branch.main.pushremote\ngit@github.com:a/b.git",
+            "core.autocrlf\ninput",
+            "core.filemode\nfalse",
+            "core.filemode",
+            "core.repositoryformatversion\n0",
+            "http.postBuffer\n524288000",
+            "http.postBuffer\n500m",
+            "core.commentChar\n;",
+            "core.commentChar\nauto",
+            "core.fscache\ntrue",
+            "core.preloadindex\ntrue",
+            "rerere.enabled\ntrue",
+            "fetch.writeCommitGraph\ntrue",
+            "feature.manyFiles\ntrue",
+            "maintenance.auto\nfalse",
+            "gc.auto\n0",
+            "user.name\nÄrger Müller",
+            "remote.origin.fetch\n+refs/heads/*:refs/remotes/origin/*",
+            "extensions.partialClone\norigin",
+            "color.diff.new\ngreen bold",
+            "submodule.active\n.",
+            "pager.log\nfalse",
+            "core.fsmonitor\nfalse",
+        ] {
+            assert!(one(ok).is_empty(), "{ok}: {:?}", one(ok));
+        }
+        // refused: a name that is really a helper, a path or a URL of another kind
+        for (bad, reason) in [
+            (
+                "branch.main.remote\nrvhelper::x",
+                UntrustedReason::UnsafeUrl,
+            ),
+            (
+                "branch.main.remote\nrvhelper://host/x",
+                UntrustedReason::UnsafeUrl,
+            ),
+            (
+                "branch.main.pushremote\nrvhelper::x",
+                UntrustedReason::UnsafeUrl,
+            ),
+            (
+                "branch.main.remote\n/tmp/bare.git",
+                UntrustedReason::UnsafeUrl,
+            ),
+            ("branch.main.remote\n../bare", UntrustedReason::UnsafeUrl),
+            ("branch.main.remote\n.", UntrustedReason::UnsafeUrl),
+            (
+                "branch.main.remote\nfile:///tmp/x",
+                UntrustedReason::UnsafeUrl,
+            ),
+            ("branch.main.remote", UntrustedReason::UnsafeUrl),
+            ("core.autocrlf\nmaybe", UntrustedReason::UnsafeValue),
+            ("core.filemode\nmaybe", UntrustedReason::UnsafeValue),
+            ("http.postBuffer\nbig", UntrustedReason::UnsafeValue),
+            ("core.commentChar\nab", UntrustedReason::UnsafeValue),
+            (
+                "core.fsmonitor\n/usr/bin/evil",
+                UntrustedReason::UnsafeValue,
+            ),
+            ("pager.log\nless -F", UntrustedReason::UnsafeValue),
+            ("remote.origin.fetch\n//host/x", UntrustedReason::UncPath),
+            (
+                "extensions.partialClone\nrvhelper::x",
+                UntrustedReason::UnsafeValue,
+            ),
+            ("branch.main.merge\n-x", UntrustedReason::UnsafeValue),
+            ("color.ui\nsh -c x;", UntrustedReason::UnsafeValue),
+        ] {
+            let hits = one(bad);
+            assert_eq!(hits.len(), 1, "{bad}");
+            assert_eq!(hits[0].reason, reason, "{bad}");
+            assert!(!format!("{hits:?}").contains("rvhelper"), "{hits:?}");
+        }
+    }
+
+    #[test]
+    fn signing_settings_are_global_only() {
+        for kv in [
+            "user.signingkey\nABCDEF",
+            "commit.gpgsign\ntrue",
+            "tag.gpgsign\nfalse",
+            "gpg.format\nssh",
+        ] {
+            let hits = one(kv);
+            assert_eq!(hits.len(), 1, "{kv}");
+            assert_eq!(hits[0].reason, UntrustedReason::GlobalOnly, "{kv}");
+        }
+        // hooksPath / pager: path or command values
+        for kv in ["core.hooksPath\n.husky/_", "core.pager\nless"] {
+            assert_eq!(one(kv)[0].reason, UntrustedReason::RunsProgram, "{kv}");
+        }
+    }
+
+    #[test]
+    fn every_unc_spelling_is_refused_whatever_the_key() {
+        for v in [
+            "\\\\host\\share\\x",
+            "//host/share/x",
+            "/\\host/share",
+            "\\/host/share",
+            "\\\\?\\UNC\\host\\share",
+            "\\\\.\\pipe\\agentdock",
+            "//./pipe/agentdock",
+        ] {
+            assert!(is_unc_like(v), "{v}");
+            for key in ["user.signingkey", "user.name", "core.worktree", "alias.x"] {
+                let hits = one(&format!("{key}\n{v}"));
+                assert_eq!(hits.len(), 1, "{key} {v}");
+                assert_eq!(hits[0].reason, UntrustedReason::UncPath, "{key} {v}");
+            }
+        }
+        for v in ["/tmp/x", "C:\\x", "C:/x", "a//b", "\\x"] {
+            assert!(!is_unc_like(v), "{v}");
+        }
+    }
+
+    #[test]
+    fn userinfo_is_masked_in_keys_of_any_section() {
+        let r = Redactor::new(&[], &[]);
+        let token = format!("ghp_{}", "b2".repeat(18));
+        for key in [
+            format!("url.https://{token}@github.com/.insteadOf"),
+            "url.https://alice:pa/ss/word@host/.insteadOf".to_string(),
+            "includeIf.hasconfig:remote.*.url:https://bob:s3cr3t@host/**.path".to_string(),
+            "foo.https://carol:p4ss@host/bar.baz".to_string(),
+            "alias.dave:t0k3n@host".to_string(),
+            "odd.git@host:path.x".to_string(),
+        ] {
+            let shown = display_key(&key, &r);
+            for secret in [
+                &token[..],
+                "alice",
+                "pa/ss",
+                "word@",
+                "bob",
+                "s3cr3t",
+                "carol",
+                "p4ss",
+                "dave",
+                "t0k3n",
+                "git@",
+            ] {
+                assert!(!shown.contains(secret), "{secret} in {shown} (from {key})");
+            }
+            assert!(shown.contains("***"), "{shown}");
+        }
+        // without userinfo nothing changes
+        assert_eq!(display_key("remote.origin.url", &r), "remote.origin.url");
+        assert_eq!(
+            display_key("http.https://host/.extraheader", &r),
+            "http.https://host/.extraheader"
+        );
+    }
+
+    #[test]
+    fn url_forms_are_checked_part_by_part() {
+        for ok in [
+            "ssh://[::1]/x",
+            "ssh://git@[2001:db8::1]:2222/x",
+            "git+ssh://host/x",
+            "ssh+git://host/x",
+            "https://user@host:8443/x",
+            "[::1]:path",
+            "git@[::1]:path",
+        ] {
+            assert!(url_is_remote(ok), "{ok}");
+        }
+        for bad in [
+            "http://host/x",
+            "ssh://host:abc/x",
+            "ssh://host:/x",
+            "ssh://-oProxyCommand=x@host/x",
+            "ssh://user@-host/x",
+            "-oProxyCommand=x@host:path",
+            "-host:path",
+            "ssh://[::1/x",
+            "ssh://ho$t/x",
+            "ssh://host:99999999/x",
+            "ftp://host/x",
+        ] {
+            assert!(!url_is_remote(bad), "{bad}");
+        }
+    }
+
+    fn tmp_repo() -> (tempfile::TempDir, PathBuf) {
+        let t = tempfile::Builder::new().prefix("pc").tempdir().unwrap();
+        let w = t.path().join("w");
+        std::fs::create_dir_all(w.join(".git").join("objects").join("info")).unwrap();
+        (t, w)
+    }
+
+    fn layout_err(r: Result<Vec<PathBuf>, GitError>) -> &'static str {
+        match r {
+            Err(GitError::UnsafeRepoLayout(what)) => what,
+            other => panic!("expected UnsafeRepoLayout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn layout_files_with_unc_or_foreign_paths_are_refused_before_git() {
+        // plain repository: fine, and the watch list covers files that do not exist yet
+        let (_t, w) = tmp_repo();
+        let watch = precheck_layout(&w).unwrap();
+        assert!(
+            watch.contains(&w.join(".git").join("config.worktree")),
+            "{watch:?}"
+        );
+        assert!(!w.join(".git").join("config.worktree").exists());
+
+        let alt = w
+            .join(".git")
+            .join("objects")
+            .join("info")
+            .join("alternates");
+        for (value, ok) in [
+            ("\\\\host\\share\\objects", false),
+            ("//host/share/objects", false),
+            ("\\\\.\\pipe\\x\\objects", false),
+            ("/\\host/x", false),
+            ("/somewhere/else/objects", false),
+            ("C:\\somewhere\\else\\objects", false),
+            ("../../../other/objects", false),
+            ("../pack", true),
+        ] {
+            std::fs::write(&alt, format!("{value}\n")).unwrap();
+            let r = precheck_layout(&w);
+            if ok {
+                assert!(r.is_ok(), "{value}: {r:?}");
+            } else {
+                assert_eq!(layout_err(r), "objects/info/alternates", "{value}");
+            }
+        }
+        std::fs::remove_file(&alt).unwrap();
+
+        // commondir
+        let cd = w.join(".git").join("commondir");
+        for value in ["\\\\host\\share\\.git", "//host/share/.git", "/\\h/x"] {
+            std::fs::write(&cd, value).unwrap();
+            assert_eq!(layout_err(precheck_layout(&w)), "commondir", "{value}");
+        }
+        std::fs::write(&cd, "/plain/elsewhere").unwrap();
+        assert_eq!(layout_err(precheck_layout(&w)), "commondir");
+        std::fs::write(&cd, ".").unwrap();
+        assert!(precheck_layout(&w).is_ok());
+    }
+
+    #[test]
+    fn gitfile_values_are_checked_with_both_separators_and_case() {
+        let t = tempfile::Builder::new().prefix("gf").tempdir().unwrap();
+        let w = t.path().join("w");
+        std::fs::create_dir_all(&w).unwrap();
+        let store = t.path().join("w").join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        let gf = w.join(".git");
+        for bad in [
+            "\\\\host\\share\\x",
+            "//host/share/x",
+            "/\\host/x",
+            "\\\\.\\pipe\\x",
+            "\\\\?\\UNC\\host\\share\\x",
+            "/definitely/not/here",
+            "../../outside",
+        ] {
+            std::fs::write(&gf, format!("gitdir: {bad}\n")).unwrap();
+            assert_eq!(layout_err(precheck_layout(&w)), ".git file", "{bad}");
+        }
+        std::fs::write(&gf, "no prefix\n").unwrap();
+        assert_eq!(layout_err(precheck_layout(&w)), ".git file");
+        // inside the work tree: relative, absolute, other separator, other case (Windows)
+        std::fs::write(&gf, "gitdir: store\n").unwrap();
+        assert!(precheck_layout(&w).is_ok());
+        let abs = store.to_string_lossy().into_owned();
+        std::fs::write(&gf, format!("gitdir: {abs}\n")).unwrap();
+        assert!(precheck_layout(&w).is_ok());
+        let flipped = abs.replace('\\', "/");
+        std::fs::write(&gf, format!("gitdir: {flipped}\n")).unwrap();
+        assert!(precheck_layout(&w).is_ok());
+        if cfg!(windows) {
+            std::fs::write(&gf, format!("gitdir: {}\n", abs.to_uppercase())).unwrap();
+            assert!(precheck_layout(&w).is_ok(), "case-insensitive on Windows");
+        }
+        // a linked-worktree / submodule shaped location elsewhere is fine
+        std::fs::write(&gf, "gitdir: /main/.git/worktrees/x\n").unwrap();
+        assert!(precheck_layout(&w).is_ok());
+        std::fs::write(&gf, "gitdir: ../.git/modules/sub\n").unwrap();
+        assert!(precheck_layout(&w).is_ok());
+    }
+
+    #[test]
+    fn lexical_components_handle_prefixes_and_dots() {
+        assert_eq!(comps("a/b/../c"), comps("a\\c"));
+        assert_eq!(comps("//?/C:/x/y"), comps("C:\\x\\y"));
+        assert_eq!(comps("./a//b/"), vec!["a".to_string(), "b".to_string()]);
+        assert!(is_abs_str("C:\\x") && is_abs_str("/x") && !is_abs_str("x/y"));
     }
 }
