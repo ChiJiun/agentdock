@@ -2038,4 +2038,29 @@ mod classify_hostile {
             ("pytest src/a.py::test_y", Command, Command),
         ]);
     }
+
+    // ---- round 12 -----------------------------------------------------------------------
+
+    /// Round 12 (B1): after `-Name:` and a space PowerShell binds the next word to `-Name`.
+    /// Without a next word, or after a switch, the word is `unclassified`; with one it is the
+    /// value (a path goes to P4-1, which `classify_command` does not consult).
+    #[test]
+    fn round12_b1_powershell_empty_attached_value() {
+        expect(&[
+            ("Get-ChildItem -Path:", Unclassified, Unclassified),
+            ("gci -LiteralPath:", Unclassified, Unclassified),
+            ("Get-Content -Path:", Unclassified, Unclassified),
+            ("Get-ChildItem -Force: src", Unclassified, Unclassified),
+            ("Get-ChildItem src -Force:", Unclassified, Unclassified),
+            ("Get-ChildItem -Filter: *.rs", Unclassified, Unclassified),
+            ("Get-ChildItem -Path: src", ReadOnly, ReadOnly),
+            ("Get-ChildItem -Filter: x src", ReadOnly, ReadOnly),
+            ("Get-Content -TotalCount: 3 a.rs", ReadOnly, ReadOnly),
+            (
+                "Get-Content -TotalCount: x a.rs",
+                Unclassified,
+                Unclassified,
+            ),
+        ]);
+    }
 }

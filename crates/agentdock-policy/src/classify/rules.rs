@@ -1174,7 +1174,9 @@ enum Val {
 impl Val {
     fn accepts(self, v: &str) -> bool {
         match self {
-            Val::Path | Val::Pattern => true,
+            // Round 12 (B1): a path is never empty.
+            Val::Path => !v.is_empty(),
+            Val::Pattern => true,
             Val::Int => is_int(v),
             Val::Enum(names) => names.iter().any(|n| n.eq_ignore_ascii_case(v)),
             Val::Ident => is_ident(v),
@@ -1503,10 +1505,13 @@ fn parse_ps_with<'a>(
             None if prefixes == 1 && prefixes_allowed => prefix?,
             None => return None,
         };
+        // Round 12 (B1): after `-Name:` and a space PowerShell binds the next word to
+        // `-Name` (a switch included): a value parameter takes it; a switch is `unclassified`.
         let value = match (takes, attached) {
-            (_, Some(v)) => Some(v),
-            (false, None) => None,
-            (true, None) => {
+            (false, Some("")) => return None,
+            (_, Some(v)) if !v.is_empty() => Some(v),
+            (false, _) => None,
+            (true, _) => {
                 k += 1;
                 let v = args.get(k - 1)?;
                 if v.contains(',') {
@@ -6326,7 +6331,8 @@ mod audit {
         let repo = root.join("repo");
         let outside = root.join("outside");
         std::fs::create_dir_all(repo.join("src")).unwrap();
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(repo.join(".git").join("refs")).unwrap();
         std::fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(repo.join("src").join("a.rs"), "fn main() {}").unwrap();
         std::fs::create_dir_all(&outside).unwrap();

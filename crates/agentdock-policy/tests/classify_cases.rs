@@ -1573,8 +1573,9 @@ mod classify_cases {
         let outside = root.join("outside");
         fs::create_dir_all(repo.join("src")).unwrap();
         // Round 10 (B2): the workspace root is a repository (`read_only` git needs it);
-        // round 11: a `.git` directory needs `HEAD`.
-        fs::create_dir_all(repo.join(".git")).unwrap();
+        // round 11: a `.git` directory needs `HEAD`; round 12: `objects/` and `refs/` too.
+        fs::create_dir_all(repo.join(".git").join("objects")).unwrap();
+        fs::create_dir_all(repo.join(".git").join("refs")).unwrap();
         fs::write(repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         fs::write(repo.join("src").join("a.rs"), "inside").unwrap();
         fs::create_dir_all(&outside).unwrap();
@@ -1766,8 +1767,11 @@ mod classify_cases {
             );
             // Round 7: an edit tool with a command (and without locations) is not an edit.
             // Round 9 (B6): a command field is not in the read, search and think lists, and a
-            // mode switch is `unclassified`.
-            let want = if matches!(kind, "edit" | "read" | "search" | "think" | "switch_mode") {
+            // mode switch is `unclassified`. Round 12 (B3): nor in the fetch list.
+            let want = if matches!(
+                kind,
+                "edit" | "read" | "search" | "think" | "switch_mode" | "fetch"
+            ) {
                 Unclassified
             } else {
                 ForcePush
@@ -1793,7 +1797,8 @@ mod classify_cases {
         assert_eq!(k("edit"), WorkspaceEdit);
         assert_eq!(k("move"), WorkspaceEdit);
         assert_eq!(k("delete"), WorkspaceEdit);
-        assert_eq!(k("fetch"), Command);
+        // Round 12 (B3): a fetch needs `rawInput.url` (http or https).
+        assert_eq!(k("fetch"), Unclassified);
         assert_eq!(k("think"), ReadOnly);
         // Round 9 (B6): a mode switch is `unclassified`.
         assert_eq!(k("switch_mode"), Unclassified);
@@ -3175,8 +3180,10 @@ mod classify_cases {
             let c = run(platform, json!({"command": "git push"}));
             assert_eq!(c.class, GitPush, "{platform:?}: {:?}", c.reasons);
         }
-        // A `.git` directory at the workspace root (round 11: with `HEAD`).
-        fs::create_dir_all(ws.join(".git")).unwrap();
+        // A `.git` directory at the workspace root (round 11: with `HEAD`; round 12: and
+        // `objects/` and `refs/`).
+        fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
         fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         for platform in [Platform::Unix, Platform::Windows] {
             for raw in &reads {
@@ -3368,13 +3375,21 @@ mod classify_cases {
         // An empty `.git` directory is not a repository: git walks on past it.
         fs::create_dir_all(ws.join(".git")).unwrap();
         assert_eq!(run(at_root.clone()), Unclassified, "empty .git");
-        // With `HEAD` it is.
+        // Round 12 (B-b wording): `HEAD` alone is not enough either (git also needs
+        // `objects/` and `refs/`); with them it is a repository.
         fs::write(ws.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        assert_eq!(run(at_root.clone()), ReadOnly, ".git with HEAD");
+        assert_eq!(run(at_root.clone()), Unclassified, ".git with HEAD only");
+        fs::create_dir_all(ws.join(".git").join("objects")).unwrap();
+        fs::create_dir_all(ws.join(".git").join("refs")).unwrap();
+        assert_eq!(
+            run(at_root.clone()),
+            ReadOnly,
+            ".git with HEAD, objects/, refs/"
+        );
         assert_eq!(
             run(in_sub.clone()),
             ReadOnly,
-            ".git with HEAD, cwd sub/deeper"
+            ".git with HEAD, objects/, refs/, cwd sub/deeper"
         );
         // A `.git` between the working directory and the root.
         fs::create_dir_all(sub.join(".git")).unwrap();
@@ -3400,5 +3415,287 @@ mod classify_cases {
         fs::remove_dir_all(ws.join(".git")).unwrap();
         fs::write(ws.join(".git"), "gitdir: ../.git/worktrees/ws\n").unwrap();
         assert_eq!(run(at_root), ReadOnly, "gitfile");
+    }
+
+    // ---- round 12 -----------------------------------------------------------------------
+
+    /// Round 12 (B1): PowerShell binds the word after `-Name:` (colon, then a space) to
+    /// `-Name`. That word is the value and goes to P4-1; a junction to outside is
+    /// `unclassified`. An empty value at the end, or after a switch, is `unclassified`.
+    #[test]
+    fn round12_b1_powershell_colon_then_space_binds_the_next_word() {
+        let f = fixture();
+        fs::create_dir_all(f.repo.join("sub")).unwrap();
+        dir_link(&f.outside, &f.repo.join("lnk"));
+        let run = |cmd: &str| {
+            classify_with(
+                &f,
+                &json!({"toolCallId": "c", "kind": "execute", "rawInput": {"command": cmd}}),
+                Platform::Windows,
+            )
+        };
+        for cmd in [
+            "Get-ChildItem -Path: sub",
+            "gci -LiteralPath: sub",
+            "Get-ChildItem -LiteralPath: sub -Force",
+        ] {
+            let c = run(cmd);
+            assert_eq!(c.class, ReadOnly, "{cmd}: {:?}", c.reasons);
+            assert!(
+                c.paths.iter().any(|(p, _)| p == "sub"),
+                "{cmd}: sub not checked: {:?}",
+                c.paths
+            );
+        }
+        for cmd in [
+            "Get-ChildItem -Path: lnk",
+            "gci -LiteralPath: lnk",
+            "Get-Content -Path: lnk/secret.txt",
+        ] {
+            let c = run(cmd);
+            assert_eq!(c.class, Unclassified, "{cmd}: {:?}", c.reasons);
+            assert!(
+                c.paths
+                    .iter()
+                    .any(|(p, d)| p.starts_with("lnk") && denied(d)),
+                "{cmd}: lnk not denied: {:?}",
+                c.paths
+            );
+        }
+        for cmd in [
+            "Get-ChildItem -Path:",
+            "gci -LiteralPath:",
+            "Get-ChildItem -Force: sub",
+            "Get-ChildItem sub -Force:",
+        ] {
+            let c = run(cmd);
+            assert_eq!(c.class, Unclassified, "{cmd}: {:?}", c.reasons);
+        }
+    }
+
+    /// Round 12 (B2): on Unix a word like `c:x` is a relative path, which the working directory
+    /// (`rawInput.cwd`, or `cd`) applies to; on Windows it names a drive. On Unix with a working
+    /// directory such a word is `unclassified`.
+    #[test]
+    fn round12_b2_drive_like_words_on_unix_with_a_working_directory() {
+        let f = fixture();
+        let run = |cmd: &str, cwd: Option<&str>, platform: Platform| {
+            let mut raw = json!({"command": cmd});
+            if let Some(d) = cwd {
+                raw["cwd"] = json!(d);
+            }
+            classify_with(
+                &f,
+                &json!({"toolCallId": "c", "kind": "execute", "rawInput": raw}),
+                platform,
+            )
+        };
+        for cmd in [
+            "cat c:x",
+            "cat C:/x",
+            "ls src c:",
+            "head -n 3 z:a.rs",
+            "wc -l a:b",
+        ] {
+            let c = run(cmd, Some("src"), Platform::Unix);
+            assert_eq!(c.class, Unclassified, "{cmd}: {:?}", c.reasons);
+        }
+        // Other words keep their class; on Windows `c:x` names a drive (P4-1 decides).
+        let c = run("cat a.rs", Some("src"), Platform::Unix);
+        assert_eq!(c.class, ReadOnly, "{:?}", c.reasons);
+        let c = run("cat src/a.rs", None, Platform::Unix);
+        assert_eq!(c.class, ReadOnly, "{:?}", c.reasons);
+    }
+
+    /// Round 12 (B3): `kind: fetch` accepts `url` and `prompt` only (field names compared in
+    /// lower case); there must be exactly one `url`, a string starting with `http://` or
+    /// `https://` (scheme in any case) followed by a host. Anything else is `unclassified`.
+    #[test]
+    fn round12_b3_fetch_accepts_only_url_and_prompt() {
+        let f = fixture();
+        let run = |raw: Option<serde_json::Value>| {
+            let mut v = json!({"toolCallId": "c", "kind": "fetch"});
+            if let Some(r) = raw {
+                v["rawInput"] = r;
+            }
+            classify(&f, v)
+        };
+        for raw in [
+            json!({"url": "https://example.com/a"}),
+            json!({"url": "http://example.com", "prompt": "summarize"}),
+            json!({"URL": "https://example.com"}),
+            json!({"Url": "HTTPS://example.com/x?y=1", "Prompt": "x"}),
+        ] {
+            let c = run(Some(raw.clone()));
+            assert_eq!(c.class, Command, "{raw}: {:?}", c.reasons);
+        }
+        for raw in [
+            None,
+            Some(json!(null)),
+            Some(json!("https://example.com")),
+            Some(json!({})),
+            Some(json!({"prompt": "read https://example.com"})),
+            Some(json!({"url": "file:///etc/passwd"})),
+            Some(json!({"url": "FILE:///C:/Windows/win.ini"})),
+            Some(json!({"url": "ftp://example.com"})),
+            Some(json!({"url": "example.com"})),
+            Some(json!({"url": "https:"})),
+            Some(json!({"url": "https://"})),
+            Some(json!({"url": 5})),
+            Some(json!({"url": null})),
+            Some(json!({"url": "https://example.com", "headers": {}})),
+            Some(json!({"url": "https://example.com", "command": "ls"})),
+            Some(json!({"url": "https://example.com", "URL": "file:///etc/passwd"})),
+            Some(json!({"url": "https://a.example", "Url": "https://b.example"})),
+            Some(json!({"query": "x"})),
+        ] {
+            let c = run(raw.clone());
+            assert_eq!(c.class, Unclassified, "{raw:?}: {:?}", c.reasons);
+        }
+    }
+
+    /// Round 12 (extra, B-b wording): the workspace root's `.git` directory counts as a
+    /// repository only when `HEAD` holds `ref: refs/...` or an object id and `objects/` and
+    /// `refs/` are directories. This check is best effort (B-b); P4-3 is to call P5-1's layout
+    /// check before it auto-approves a git `read_only`.
+    #[test]
+    fn round12_git_root_needs_head_content_objects_and_refs() {
+        let tmp = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        let root = dunce::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join(".git")).unwrap();
+        let scope = WorkspaceScope::new(std::slice::from_ref(&ws)).unwrap();
+        let ScopeDecision::Allow(base) = scope.check(ws.to_str().unwrap(), None, PathIntent::Cwd)
+        else {
+            panic!("workspace root not allowed");
+        };
+        let path_var = std::env::join_paths([&root]).unwrap();
+        let run = || {
+            let call = json!({"toolCallId": "c", "kind": "execute",
+                              "rawInput": {"command": "git status"}});
+            classify_permission_with_path(&call, &scope, &base, Platform::host(), Some(&path_var))
+                .class
+        };
+        let git = ws.join(".git");
+        let head = git.join("HEAD");
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        assert_eq!(run(), Unclassified, "HEAD only");
+        fs::create_dir_all(git.join("objects")).unwrap();
+        assert_eq!(run(), Unclassified, "HEAD and objects/");
+        fs::write(git.join("refs"), "x").unwrap();
+        assert_eq!(run(), Unclassified, "refs is a file");
+        fs::remove_file(git.join("refs")).unwrap();
+        fs::create_dir_all(git.join("refs")).unwrap();
+        assert_eq!(run(), ReadOnly, "HEAD, objects/ and refs/");
+        for (content, want) in [
+            ("ref: refs/heads/main\n", ReadOnly),
+            ("ref: refs/heads/feature/x", ReadOnly),
+            ("0123456789abcdef0123456789abcdef01234567\n", ReadOnly),
+            (
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+                ReadOnly,
+            ),
+            ("", Unclassified),
+            ("garbage\n", Unclassified),
+            ("ref: heads/main\n", Unclassified),
+            ("ref: ../../outside\n", Unclassified),
+            ("0123456789abcdef\n", Unclassified),
+            ("0123456789abcdef0123456789abcdef0123456g\n", Unclassified),
+        ] {
+            fs::write(&head, content).unwrap();
+            assert_eq!(run(), want, "HEAD {content:?}");
+        }
+        fs::write(&head, "ref: refs/heads/main\n").unwrap();
+        fs::remove_dir(git.join("objects")).unwrap();
+        assert_eq!(run(), Unclassified, "no objects/");
+    }
+
+    /// Round 12 (M9): a glob field with no directory prefix and no path field walks the working
+    /// directory. Alone (no path field, no location) the call has nothing named to check and is
+    /// `unclassified`; with a file location the working directory is still scanned.
+    #[test]
+    fn round12_m9_glob_without_a_path_walks_the_working_directory() {
+        let f = fixture();
+        let file = f.repo.join("src").join("a.rs");
+        let run = |raw: serde_json::Value, loc: Option<&Path>| {
+            let mut v = json!({"toolCallId": "c", "kind": "search", "rawInput": raw});
+            if let Some(l) = loc {
+                v["locations"] = json!([{ "path": l.to_str().unwrap() }]);
+            }
+            classify(&f, v)
+        };
+        let globs = [
+            json!({"pattern": "**/*.txt"}),
+            json!({"pattern": "x", "glob": "*.txt"}),
+            json!({"pattern": "x", "include": ["*.rs", "*.txt"]}),
+        ];
+        for raw in &globs {
+            let c = run(raw.clone(), None);
+            assert_eq!(c.class, Unclassified, "alone: {raw}: {:?}", c.reasons);
+            let c = run(raw.clone(), Some(&file));
+            assert_eq!(c.class, ReadOnly, "file location: {raw}: {:?}", c.reasons);
+        }
+        // A link below the working directory (not below the location's directory's scan,
+        // which a file location does not have).
+        let deep = f.repo.join("docs").join("d1");
+        fs::create_dir_all(&deep).unwrap();
+        dir_link(&f.outside, &deep.join("lnk"));
+        for raw in &globs {
+            let c = run(raw.clone(), Some(&file));
+            assert_eq!(c.class, Unclassified, "link: {raw}: {:?}", c.reasons);
+        }
+    }
+
+    /// Round 12 (packet deviation): the B level of the guarantee levels is now in categories
+    /// (module docs of `agentdock_policy::classify`, "Round 11: guarantee levels (round 12: B by
+    /// category)"). G1 to G4 are unchanged and blocking. B is "a `read_only` or `command` call
+    /// does not read outside the workspace", best effort, in four categories, each with examples
+    /// and an owner, and no category's examples are guaranteed complete:
+    ///
+    /// * B-a: links below a directory or glob that detection does not see (hard links, Unix bind
+    ///   and FUSE mounts; detected: Unix symlinks and every Windows reparse point). OS isolation.
+    /// * B-b: a tool reading outside through its own configuration or metadata (git discovery,
+    ///   `alternates`, `commondir`, gitfiles, includes, bare repositories; cargo, npm, pytest,
+    ///   go and dotnet configuration in parent directories). git: P4-3 calls P5-1's layout check
+    ///   before it auto-approves a git `read_only`; the classifier's `.git` check is best effort.
+    /// * B-c: an agent adapter's own tools. OS isolation; P4-3 shows the raw input.
+    /// * B-d: `command` runs workspace code (see "Limits").
+    ///
+    /// A read outside the workspace that falls in one of these categories is non-blocking.
+    ///
+    /// The behaviour that deviates from the packet's §7 (`fetch` → `Command`): `kind: fetch` is
+    /// `command` only when its `rawInput` is `url` (exactly one, `http://` or `https://`) and
+    /// `prompt`; otherwise `unclassified`. `(rawInput, class)`.
+    const PACKET_ROUND12_DEVIATIONS: &[(&str, PolicyClass)] = &[
+        (r#"{"url": "https://example.com", "prompt": "x"}"#, Command),
+        ("null", Unclassified),
+        ("{}", Unclassified),
+        (r#"{"prompt": "fetch https://example.com"}"#, Unclassified),
+        (r#"{"query": "rust"}"#, Unclassified),
+        (r#"{"url": "file:///etc/passwd"}"#, Unclassified),
+        (
+            r#"{"url": "https://example.com", "headers": {"a": "b"}}"#,
+            Unclassified,
+        ),
+        (
+            r#"{"url": "https://example.com", "method": "POST"}"#,
+            Unclassified,
+        ),
+    ];
+
+    #[test]
+    fn round12_packet_deviations_fetch_field_list() {
+        let f = fixture();
+        for (raw, want) in PACKET_ROUND12_DEVIATIONS {
+            let raw: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let c = classify(
+                &f,
+                json!({"toolCallId": "c", "kind": "fetch", "rawInput": raw}),
+            );
+            assert_eq!(c.class, *want, "{raw}: {:?}", c.reasons);
+        }
     }
 }

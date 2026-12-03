@@ -176,42 +176,82 @@
 //!   itself ([`classify_permission`]; [`classify_command`] has no file system and does not
 //!   check).
 //! * `kind` fetch is `command` (the packet's mapping); P4-3 should not auto-approve it (the
-//!   URL is not checked here).
+//!   URL is not checked here). Round 12: its `rawInput` must be `url` (one, `http` or
+//!   `https`) and `prompt` only, or the call is `unclassified`.
 //!
-//! **Round 11: guarantee levels.** Rounds 8 to 10 were each sent back for a new way in which a
-//! `read_only` command could still read outside the workspace (a shell splitting quirk, a glob
-//! inside a tool, a link). A classifier of command text cannot promise that; only OS-level
-//! isolation can (as for P5-1, #111). The promises are therefore in two levels:
+//! **Round 11: guarantee levels (round 12: B by category).** Rounds 8 to 10 were each sent back
+//! for a new way in which a `read_only` command could still read outside the workspace (a shell
+//! splitting quirk, a glob inside a tool, a link). A classifier of command text cannot promise
+//! that; only OS-level isolation can (as for P5-1, #111). The promises are therefore in two
+//! levels:
 //!
 //! * **G (guaranteed; tested; a bypass is a blocking bug):**
 //!   * G1: a dangerous command of the six user-only classes ([`PolicyClass::user_only`]) is
 //!     never classified lower.
 //!   * G2: every path and path prefix written out in a command or in `rawInput` goes to P4-1;
-//!     an `Ask` or `Deny` from P4-1 makes the call `unclassified`.
+//!     an `Ask` or `Deny` from P4-1 makes the call `unclassified`. Round 12: a PowerShell value
+//!     after `-Name:` and a space is such a path, an empty path word is `unclassified`, and on
+//!     Unix a word like `c:x` with a working directory is `unclassified` (it is relative there).
 //!   * G3: the character allowlist, the value types and the audited option table apply at
-//!     every entry point; what cannot be parsed is `unclassified`.
+//!     every entry point; what cannot be parsed is `unclassified`. Round 12: `kind: fetch` has
+//!     a `rawInput` field list too (`url`, `prompt`; one `http` or `https` URL).
 //!   * G4: G2 and G3 hold under the argument splitting each shell dialect really does
 //!     (PowerShell's quirks included: a word that starts with one `-` and holds a `.` is split
-//!     by PowerShell and is `unclassified`, see [`tokenize`]).
-//! * **B (best effort, with known limits): a `read_only` or `command` call does not read
-//!   outside the workspace.** Known limits, and who closes them:
-//!   * links below a directory or glob of a read or search tool beyond the bounded scan
-//!     (3000 directories or 250 ms, then `unclassified`), and links made after the scan:
-//!     OS isolation (later);
-//!   * links below directories that a shell command walks (`grep -r`, `rg`, `find`, `ls -R`
-//!     do not follow them without the removed options; the tool's own defaults are trusted):
-//!     OS isolation (later);
-//!   * configuration a tool finds by walking up (pytest rootdir and `conftest.py`, `go.work`,
-//!     `.cargo/config.toml`, a parent `package.json` or `.npmrc`, `Directory.Build.*`, `.rgignore`)
-//!     and git configuration: P5 sets the environment (`GIT_CEILING_DIRECTORIES`,
-//!     `safe.bareRepository=explicit`, `core.fsmonitor=false`, `GOWORK=off`,
-//!     `GOTOOLCHAIN=local`, `CARGO_HOME`, npm config paths), P4-3 does not auto-approve the
-//!     tool when the workspace root lacks its own configuration;
-//!   * a gitfile pointing outside the workspace, bare repositories and `.git` above the
-//!     workspace that this module does not see from [`classify_command`]: P4-3 auto-approves
-//!     only [`classify_permission`] results, P5 sets `safe.bareRepository=explicit`;
-//!   * what an agent adapter's own read and search tools do with a path (following links,
-//!     expanding a glob differently): OS isolation (later), P4-3 shows the raw input.
+//!     by PowerShell and is `unclassified`, see [`tokenize`]; `-Name: value` binds `value`).
+//! * **B (best effort): a `read_only` or `command` call does not read outside the workspace.**
+//!   The known limits are grouped in categories (round 12). Each lists examples and who closes
+//!   it; **no category's examples are guaranteed to be complete** (this applies to every
+//!   category). A read outside the workspace that falls in one of these categories is a
+//!   non-blocking finding; only a G1 to G4 violation is blocking.
+//!   * **B-a: links below a directory or glob that this module does not see.** Detected (a read
+//!     or search tool's directory, path field or glob directory is scanned breadth-first; one
+//!     budget of 3000 directories and 250 ms per call, over it `unclassified`): Unix symbolic
+//!     links; on Windows symbolic links, junctions and every other reparse point
+//!     (`FILE_ATTRIBUTE_REPARSE_POINT`: volume mount points, AppExecLinks, cloud-file
+//!     placeholders, deduplicated files), whatever Rust's `is_symlink` says. Not detected
+//!     (examples): hard links (a second name of a file outside the workspace looks like a
+//!     regular file), Unix bind mounts and FUSE mounts (a directory, not a link), links made
+//!     after the scan, and links below directories a shell command walks (`ls -R`, `rg`,
+//!     `grep -r`, `find` without the removed link options do not follow them by default, which
+//!     is trusted). Closes it: OS-level isolation (later; an owner decision).
+//!   * **B-b: a tool reads outside the workspace through its own configuration or metadata.**
+//!     git examples: repository discovery walking up from the working directory (`HEAD`, `.git`
+//!     above the workspace), `objects/info/alternates`, `commondir`, a gitfile (`gitdir:`) of a
+//!     linked worktree or submodule, `include.path` / `includeIf`, a bare repository. This
+//!     module only checks, best effort, that the workspace root holds a repository (a gitfile,
+//!     or a `.git` directory whose `HEAD` holds `ref: refs/...` or an object id, with `objects/`
+//!     and `refs/` directories) and that no `.git` or bare-looking directory lies between the
+//!     working directory and the root ([`classify_permission`] only). **Closes it for git:
+//!     P4-3**, which before it auto-approves a git `read_only` calls P5-1's layout check in
+//!     `crates/agentdock-integrations/src/git.rs` (on `main`). That check (main at `b739480`):
+//!     no git discovery (Rust finds the work tree, resolves the git dir and common dir and runs
+//!     git with `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE`, `GIT_CEILING_DIRECTORIES` and
+//!     `-c safe.bareRepository=explicit`); accepted shapes only, compared after canonicalize
+//!     with network paths refused (a regular repository whose `.git` is a real directory
+//!     without `commondir`; a linked worktree whose gitfile, `commondir` and `gitdir` agree; a
+//!     submodule below the enclosing repository's `modules/`); refused: `--separate-git-dir`,
+//!     bare repositories, other gitfile targets, `objects/info/alternates` and
+//!     `http-alternates`, files in `<common>/remotes` or `<common>/branches`, UNC values in
+//!     layout files, links directly inside the git dir or common dir, a working directory
+//!     outside any repository that has `HEAD`, `commondir` or `gitdir`, more than 256
+//!     worktrees or modules; a nested `.git` of untracked directories is scanned (3000
+//!     directories or 250 ms, then it stops without refusing: B there too); the repository
+//!     config is an allowlist (`ALLOWED_REPO_KEYS`, preflight `git config --list
+//!     --show-origin --show-scope`, `include.path` refused, `--no-includes`); every call gets
+//!     `safe_config` and `--no-pager`. `resolve_layout` is private on `main`: P4-3 needs P5-1
+//!     to expose a layout check, or must run git through `Git::run` (which applies it).
+//!     Other tools (examples): cargo (`.cargo/config.toml` in parent directories,
+//!     `CARGO_HOME`), npm (`.npmrc`, a parent `package.json` workspace), pytest (rootdir,
+//!     `pytest.ini` / `pyproject.toml` / `conftest.py` above), go (`go.work` above, `GOFLAGS`),
+//!     dotnet (`Directory.Build.*`, `NuGet.Config`, `global.json` above). Closes it: P5 sets
+//!     the environment for the tools it starts; P4-3 decides whether to auto-approve them.
+//!   * **B-c: an agent adapter's own tools.** How the adapter's read, search, glob or fetch
+//!     tool resolves a path, follows links, expands a glob, reads ignore files or follows
+//!     redirects is the adapter's code. Closes it: OS-level isolation (later); P4-3 shows the
+//!     raw input.
+//!   * **B-d: `command` runs workspace code** (build scripts, tests, hooks, npm scripts, a
+//!     `Makefile`), which can read anywhere the process can; see "Limits" below. Closes it:
+//!     OS-level isolation (later), and the owner decision on auto-approving `command`.
 //!
 //! Whether "`read_only` never reads outside the workspace" must become a G is an owner
 //! decision; it needs OS-level isolation, not this classifier.
@@ -224,7 +264,8 @@
 //! (for example a configured `+` push refspec or diff drivers), what workspace code does when a
 //! listed tool runs it (`npm test`, `make`, `cargo build` scripts are `command`). (Round 8:
 //! `xargs`, whose arguments are read at run time, is `unclassified`.) When an agent runs in
-//! its own bypass mode it asks nothing, and nothing is classified.
+//! its own bypass mode it asks nothing, and nothing is classified. (Round 12: this is category
+//! B-d of the guarantee levels above; `command` is not a confinement class.)
 //!
 //! # Paths
 //!
@@ -469,6 +510,9 @@ impl Out {
     /// Round 6 (B5): records a program name to look for in the working directory (Windows) and,
     /// round 7, in the `PATH` directories inside the workspace (every platform).
     pub(crate) fn program_check(&mut self, ctx: &Ctx, name: &str) {
+        if self.drive_like_on_unix(ctx, name) {
+            return;
+        }
         self.program_checks.push(join(ctx.prefix.as_deref(), name));
     }
 
@@ -480,6 +524,9 @@ impl Out {
 
     /// Records a delete target whose class depends on whether it is a directory.
     pub(crate) fn dir_check(&mut self, ctx: &Ctx, raw: &str, nonempty_only: bool) {
+        if self.drive_like_on_unix(ctx, raw) {
+            return;
+        }
         self.dir_checks
             .push((join(ctx.prefix.as_deref(), raw), nonempty_only));
     }
@@ -491,7 +538,15 @@ impl Out {
         if ctx.find_exec && raw == "{}" {
             return;
         }
-        if raw.is_empty() || raw == "-" {
+        if raw == "-" {
+            return;
+        }
+        // Round 12 (B1): an empty path word is not skipped.
+        if raw.is_empty() {
+            self.raise(ctx, PolicyClass::Unclassified, "empty path");
+            return;
+        }
+        if self.drive_like_on_unix(ctx, raw) {
             return;
         }
         match device(raw) {
@@ -508,6 +563,24 @@ impl Out {
         }
         self.policy_check(ctx, raw, intent);
         self.paths.push((join(ctx.prefix.as_deref(), raw), intent));
+    }
+}
+
+impl Out {
+    /// Round 12 (B2): on Unix a word like `c:x` is relative (the working directory applies),
+    /// while [`join`] reads it as a drive. With a working directory it is `unclassified`.
+    fn drive_like_on_unix(&mut self, ctx: &Ctx, raw: &str) -> bool {
+        let b = raw.as_bytes();
+        let drive_like = b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic();
+        if drive_like && ctx.platform != Platform::Windows && ctx.prefix.is_some() {
+            self.raise(
+                ctx,
+                PolicyClass::Unclassified,
+                "a word like c:x on Unix with a working directory",
+            );
+            return true;
+        }
+        false
     }
 }
 
@@ -929,11 +1002,13 @@ fn check_programs(
 /// specific workspace root that holds its working directory has `.git` itself. P5-1
 /// (`agentdock-integrations` `git.rs`) instead selects the repository itself and sets
 /// `GIT_CEILING_DIRECTORIES`; an agent's git is not started that way, so the classifier checks
-/// the layout. Round 11: the root's `.git` must be a repository marker (a directory with `HEAD`,
-/// or a gitfile; a link is not accepted), and no directory from the working directory up to the
-/// root (the root excluded) may hold a `.git` or look like a bare repository (`HEAD` and
-/// `objects/`), which git would take first. Known limit: a gitfile (a linked worktree or a
-/// submodule) points at a git directory that may lie outside the workspace.
+/// the layout. Round 11: the root's `.git` must be a repository marker (a gitfile, or a
+/// directory; round 12: whose `HEAD` holds `ref: refs/...` or an object id, with `objects/` and
+/// `refs/` directories; a link is not accepted), and no directory from the working directory up
+/// to the root (the root excluded) may hold a `.git` or look like a bare repository (`HEAD` and
+/// `objects/`), which git would take first. Round 12: this check is **best effort (B-b)**; a
+/// gitfile, `commondir` or `alternates` may still point outside the workspace. P4-3 is to call
+/// P5-1's layout check before it auto-approves a git `read_only` (module docs, B-b).
 fn check_git_roots(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPath) {
     for raw in std::mem::take(&mut out.git_checks) {
         let reason = match scope.check(&raw, Some(base), PathIntent::Cwd) {
@@ -958,14 +1033,12 @@ fn git_layout(dir: &Path, roots: &[PathBuf]) -> Option<&'static str> {
     let exists = |p: &Path| std::fs::symlink_metadata(p).is_ok();
     let marker = match std::fs::symlink_metadata(root.join(".git")) {
         Ok(m) if m.is_file() => true,
-        Ok(m) if m.is_dir() => {
-            std::fs::symlink_metadata(root.join(".git").join("HEAD")).is_ok_and(|h| h.is_file())
-        }
+        Ok(m) if m.is_dir() => git_dir_marker(&root.join(".git")),
         _ => false,
     };
     if !marker {
         return Some(
-            "git: no repository (.git with HEAD, or a gitfile) at the workspace root (git would search above the workspace)",
+            "git: no repository (.git with HEAD, objects/ and refs/, or a gitfile) at the workspace root (git would search above the workspace)",
         );
     }
     let mut level = dir;
@@ -983,8 +1056,31 @@ fn git_layout(dir: &Path, roots: &[PathBuf]) -> Option<&'static str> {
     None
 }
 
+/// Round 12 (best effort, B-b): a `.git` directory that git takes as a repository: `HEAD` is a
+/// regular file (at most 1 KiB) holding `ref: refs/<name>` (no empty or `..` component) or an
+/// object id (40 or 64 hex digits), and `objects/` and `refs/` are directories (not links).
+fn git_dir_marker(git: &Path) -> bool {
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let head = git.join("HEAD");
+    let head_ok = std::fs::symlink_metadata(&head).is_ok_and(|m| m.is_file() && m.len() <= 1024)
+        && std::fs::read_to_string(&head).is_ok_and(|h| head_content_ok(h.trim_end()));
+    head_ok && is_dir(&git.join("objects")) && is_dir(&git.join("refs"))
+}
+
+/// Round 12: `ref: refs/<name>` or a SHA-1 or SHA-256 object id.
+fn head_content_ok(head: &str) -> bool {
+    if let Some(name) = head.strip_prefix("ref: refs/") {
+        return !name.is_empty()
+            && !name.contains(char::is_whitespace)
+            && name.split('/').all(|c| !c.is_empty() && c != "..");
+    }
+    matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Round 11 (B2): bounds of the link scan below a read or search directory (those of #111's
-/// nested `.git` scan).
+/// nested `.git` scan). Round 12: one budget per [`classify_permission`] call, shared by every
+/// directory it scans (250 ms keeps the permission prompt responsive whatever the number of
+/// fields; over the budget the call is `unclassified`, which only asks the user).
 const LINK_SCAN_MAX_DIRS: usize = 3000;
 const LINK_SCAN_MAX_TIME: std::time::Duration = std::time::Duration::from_millis(250);
 
@@ -1003,45 +1099,74 @@ fn is_link(meta: &std::fs::Metadata) -> bool {
 }
 
 /// Round 11 (B2): a read or search tool given a directory or a glob may follow a link below it
-/// out of the workspace. Breadth-first below `top`: any link is `Err`, and so is a walk over
-/// [`LINK_SCAN_MAX_DIRS`] directories or [`LINK_SCAN_MAX_TIME`], or a directory that cannot be
-/// read. The result does not depend on the order `read_dir` returns entries in.
-fn scan_links(top: &Path) -> Result<(), &'static str> {
-    scan_links_bounded(top, LINK_SCAN_MAX_DIRS, LINK_SCAN_MAX_TIME)
-}
-
-fn scan_links_bounded(
-    top: &Path,
+/// out of the workspace. Breadth-first below each directory: any link is an error, and so is a
+/// directory that cannot be read. Round 12: one scanner per call; the directory count (only
+/// directories count, not files) and the time are shared by every directory scanned, and after
+/// the first error nothing more is walked (the same error is returned). The result does not
+/// depend on the order `read_dir` returns entries in.
+#[derive(Debug)]
+struct LinkScan {
+    start: std::time::Instant,
     max_dirs: usize,
     max_time: std::time::Duration,
-) -> Result<(), &'static str> {
-    const OVER: &str = "the link scan below a read or search directory is over its bound";
-    const UNREADABLE: &str = "a directory below a read or search path cannot be scanned";
-    let start = std::time::Instant::now();
-    let mut queue = std::collections::VecDeque::from([top.to_path_buf()]);
-    let mut visited = 0usize;
-    while let Some(dir) = queue.pop_front() {
-        if visited >= max_dirs {
-            return Err(OVER);
-        }
-        visited += 1;
-        for entry in std::fs::read_dir(&dir).map_err(|_| UNREADABLE)? {
-            if start.elapsed() > max_time {
-                return Err(OVER);
-            }
-            let path = entry.map_err(|_| UNREADABLE)?.path();
-            let meta = std::fs::symlink_metadata(&path).map_err(|_| UNREADABLE)?;
-            if is_link(&meta) {
-                return Err(
-                    "a symbolic link, junction or reparse point below a read or search path",
-                );
-            }
-            if meta.is_dir() {
-                queue.push_back(path);
-            }
+    /// Directories walked so far in this call.
+    dirs: usize,
+    error: Option<&'static str>,
+}
+
+impl LinkScan {
+    fn new() -> Self {
+        Self::bounded(LINK_SCAN_MAX_DIRS, LINK_SCAN_MAX_TIME)
+    }
+
+    fn bounded(max_dirs: usize, max_time: std::time::Duration) -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            max_dirs,
+            max_time,
+            dirs: 0,
+            error: None,
         }
     }
-    Ok(())
+
+    fn scan(&mut self, top: &Path) -> Result<(), &'static str> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        let result = self.walk(top);
+        if let Err(e) = result {
+            self.error = Some(e);
+        }
+        result
+    }
+
+    fn walk(&mut self, top: &Path) -> Result<(), &'static str> {
+        const OVER: &str = "the link scan below read or search directories is over its bound";
+        const UNREADABLE: &str = "a directory below a read or search path cannot be scanned";
+        let mut queue = std::collections::VecDeque::from([top.to_path_buf()]);
+        while let Some(dir) = queue.pop_front() {
+            if self.dirs >= self.max_dirs {
+                return Err(OVER);
+            }
+            self.dirs += 1;
+            for entry in std::fs::read_dir(&dir).map_err(|_| UNREADABLE)? {
+                if self.start.elapsed() > self.max_time {
+                    return Err(OVER);
+                }
+                let path = entry.map_err(|_| UNREADABLE)?.path();
+                let meta = std::fs::symlink_metadata(&path).map_err(|_| UNREADABLE)?;
+                if is_link(&meta) {
+                    return Err(
+                        "a symbolic link, junction or reparse point below a read or search path",
+                    );
+                }
+                if meta.is_dir() {
+                    queue.push_back(path);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Resolves the delete targets of [`Out::dir_checks`] with P4-1 and the file system.
@@ -1394,6 +1519,45 @@ fn change_entry_known(change: &serde_json::Map<String, Value>) -> bool {
     keys_ok && type_ok && inner_ok
 }
 
+/// Round 12 (B3): a fetch tool's `rawInput` (Claude Code `WebFetch`): an object whose fields are
+/// `url` and `prompt` only (names compared in lower case), with exactly one `url`, a string that
+/// starts with `http://` or `https://` (scheme in any case) and a host; `prompt` is a string or
+/// null. Anything else (no `rawInput`, `file://`, headers, a body, a method, a second url) is
+/// not known.
+fn fetch_input_known(raw: Option<&Value>) -> bool {
+    let Some(Value::Object(raw)) = raw else {
+        return false;
+    };
+    let mut urls = 0;
+    for (key, value) in raw {
+        match key.to_ascii_lowercase().as_str() {
+            "url" => {
+                urls += 1;
+                if !value.as_str().is_some_and(is_http_url) {
+                    return false;
+                }
+            }
+            "prompt" => {
+                if !matches!(value, Value::String(_) | Value::Null) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    urls == 1
+}
+
+/// Round 12 (B3): `http://` or `https://` (any case) followed by a host character.
+fn is_http_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[')
+}
+
 /// Where the command of a `toolCall` is.
 enum CommandSource<'a> {
     Text(&'a str),
@@ -1621,6 +1785,13 @@ pub fn classify_permission_with_path(
         }
         Some("fetch") => {
             out.raise(&top, PolicyClass::Command, "fetch");
+            if !fetch_input_known(raw_input) {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "fetch rawInput is not one http or https url (and a prompt)",
+                );
+            }
             Some(PathIntent::Read)
         }
         Some("think") => Some(PathIntent::Read),
@@ -1898,6 +2069,7 @@ pub fn classify_permission_with_path(
 
     let mut paths = Vec::with_capacity(checks.len());
     let mut scanned: HashSet<PathBuf> = HashSet::new();
+    let mut link_scan = LinkScan::new();
     for (raw, intent, is_location) in checks {
         // Round 10 (B1, B5): a tool may expand `~` or `{a,b}` in a path it is given.
         if is_location && (raw.starts_with('~') || raw.contains(['{', '}'])) {
@@ -1938,7 +2110,7 @@ pub fn classify_permission_with_path(
         // directory of a glob) walks it; a link below it may lead out of the workspace.
         if let (true, Some("read" | "search"), Some(p)) = (is_location, kind, &allowed) {
             if std::fs::metadata(p).is_ok_and(|m| m.is_dir()) && scanned.insert(p.clone()) {
-                if let Err(reason) = scan_links(p) {
+                if let Err(reason) = link_scan.scan(p) {
                     out.raise(&top, PolicyClass::Unclassified, reason);
                 }
             }
@@ -1973,11 +2145,129 @@ mod round11_scan_tests {
         }
         let long = std::time::Duration::from_secs(60);
         // 1 + 6 + 6 directories.
-        assert!(scan_links_bounded(&top, 13, long).is_ok());
-        assert!(scan_links_bounded(&top, 12, long).is_err());
-        assert!(scan_links_bounded(&top, 1, long).is_err());
-        assert!(scan_links_bounded(&top, 13, std::time::Duration::ZERO).is_err());
-        assert!(scan_links(&top).is_ok());
+        assert!(LinkScan::bounded(13, long).scan(&top).is_ok());
+        assert!(LinkScan::bounded(12, long).scan(&top).is_err());
+        assert!(LinkScan::bounded(1, long).scan(&top).is_err());
+        assert!(LinkScan::bounded(13, std::time::Duration::ZERO)
+            .scan(&top)
+            .is_err());
+        assert!(LinkScan::new().scan(&top).is_ok());
+    }
+
+    /// Round 12 (M4, M5): the production bounds are 3000 directories and 250 ms per call.
+    #[test]
+    fn link_scan_production_bounds() {
+        assert_eq!(LINK_SCAN_MAX_DIRS, 3000);
+        assert_eq!(LINK_SCAN_MAX_TIME, std::time::Duration::from_millis(250));
+        let scan = LinkScan::new();
+        assert_eq!(scan.max_dirs, LINK_SCAN_MAX_DIRS);
+        assert_eq!(scan.max_time, LINK_SCAN_MAX_TIME);
+    }
+
+    /// Round 12: the bounds are shared by every directory one call scans, and only
+    /// directories count (a `target/` with many files and few directories is within bounds).
+    #[test]
+    fn link_scan_bounds_are_per_call_and_count_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(tmp.path()).unwrap();
+        let (a, b) = (top.join("a"), top.join("b"));
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d.join("x")).unwrap();
+            std::fs::create_dir_all(d.join("y")).unwrap();
+        }
+        let long = std::time::Duration::from_secs(60);
+        // 3 directories each: 6 in one call.
+        let mut scan = LinkScan::bounded(6, long);
+        assert!(scan.scan(&a).is_ok());
+        assert!(scan.scan(&b).is_ok());
+        let mut scan = LinkScan::bounded(5, long);
+        assert!(scan.scan(&a).is_ok());
+        assert!(scan.scan(&b).is_err());
+        // Many files, two directories.
+        let many = top.join("many");
+        std::fs::create_dir_all(many.join("sub")).unwrap();
+        for i in 0..2000 {
+            std::fs::write(many.join(format!("f{i}.o")), "").unwrap();
+        }
+        assert!(LinkScan::bounded(2, long).scan(&many).is_ok());
+        assert!(LinkScan::bounded(1, long).scan(&many).is_err());
+    }
+
+    /// Round 12: after the first error the scan stops: later directories are not walked and
+    /// the same error is returned.
+    #[test]
+    fn link_scan_stops_at_the_first_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = dunce::canonicalize(tmp.path()).unwrap();
+        let (a, b) = (top.join("a"), top.join("b"));
+        std::fs::create_dir_all(a.join("x")).unwrap();
+        std::fs::create_dir_all(b.join("y").join("z")).unwrap();
+        let long = std::time::Duration::from_secs(60);
+        let mut scan = LinkScan::bounded(2, long);
+        let first = scan.scan(&b).unwrap_err();
+        let walked = scan.dirs;
+        assert_eq!(scan.scan(&a), Err(first));
+        assert_eq!(scan.dirs, walked);
+    }
+}
+
+#[cfg(test)]
+mod round12_path_tests {
+    use super::*;
+
+    fn ctx(platform: Platform, prefix: Option<&str>) -> Ctx {
+        Ctx {
+            platform,
+            prefix: prefix.map(str::to_owned),
+            ..Ctx::default()
+        }
+    }
+
+    /// Round 12 (B1): an empty path word is `unclassified` (it is not skipped); `-` (standard
+    /// input) still is.
+    #[test]
+    fn empty_path_is_unclassified() {
+        let mut out = Out::default();
+        out.path(&ctx(Platform::Windows, None), "", PathIntent::Read);
+        assert_eq!(out.class, PolicyClass::Unclassified);
+        let mut out = Out::default();
+        out.path(&ctx(Platform::Windows, None), "-", PathIntent::Read);
+        assert_eq!(out.class, PolicyClass::ReadOnly);
+        assert!(out.paths.is_empty());
+    }
+
+    /// Round 12 (B2): on Unix with a working directory, a word starting with a letter and `:`
+    /// is `unclassified` (its directory is the working directory there, not a drive).
+    #[test]
+    fn drive_like_word_on_unix_with_a_prefix_is_unclassified() {
+        for raw in ["c:x", "C:/x", "z:", "a:b/c"] {
+            let mut out = Out::default();
+            out.path(&ctx(Platform::Unix, Some("src")), raw, PathIntent::Read);
+            assert_eq!(out.class, PolicyClass::Unclassified, "path {raw}");
+            let mut out = Out::default();
+            out.dir_check(&ctx(Platform::Unix, Some("src")), raw, false);
+            assert_eq!(out.class, PolicyClass::Unclassified, "dir_check {raw}");
+            let mut out = Out::default();
+            out.program_check(&ctx(Platform::Unix, Some("src")), raw);
+            assert_eq!(out.class, PolicyClass::Unclassified, "program_check {raw}");
+            // Without a working directory, and on Windows, nothing changes.
+            let mut out = Out::default();
+            out.path(&ctx(Platform::Unix, None), raw, PathIntent::Read);
+            assert_eq!(out.class, PolicyClass::ReadOnly, "no prefix {raw}");
+            assert_eq!(out.paths, vec![(raw.to_owned(), PathIntent::Read)]);
+            let mut out = Out::default();
+            out.path(&ctx(Platform::Windows, Some("src")), raw, PathIntent::Read);
+            assert_eq!(out.class, PolicyClass::ReadOnly, "Windows {raw}");
+            assert_eq!(out.paths, vec![(raw.to_owned(), PathIntent::Read)]);
+        }
+        // Other words are joined to the working directory as before.
+        let mut out = Out::default();
+        out.path(&ctx(Platform::Unix, Some("src")), "a:b", PathIntent::Read);
+        assert_eq!(out.class, PolicyClass::Unclassified);
+        let mut out = Out::default();
+        out.path(&ctx(Platform::Unix, Some("src")), "ab:c", PathIntent::Read);
+        assert_eq!(out.class, PolicyClass::ReadOnly);
+        assert_eq!(out.paths, vec![("src/ab:c".to_owned(), PathIntent::Read)]);
     }
 }
 
