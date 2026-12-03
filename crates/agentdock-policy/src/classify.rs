@@ -1,0 +1,650 @@
+//! Operation classification (P4-2, issue #8, ADR-0002 APR-1..APR-11, TR-3).
+//!
+//! [`classify_permission`] turns an ACP `session/request_permission` `toolCall` into the
+//! contract's [`PolicyClass`] and checks every path it names with the P4-1 workspace scope.
+//! It looks only at `kind`, `rawInput` (the command) and `locations`; the agent-written `title` is
+//! used for the approval fingerprint and never for the class.
+//!
+//! # How a command is classified
+//!
+//! * The command is split into segments ([`tokenize`]) and the class is the **maximum** over all
+//!   segments, in the order of [`PolicyClass`] (least to most severe).
+//! * A command string is parsed with POSIX quoting (the packet's rule). Each word is also kept
+//!   with its backslashes (how PowerShell and cmd would pass `C:\x\git.exe`), and the stricter
+//!   class of the two forms wins. `powershell -Command` bodies are parsed as PowerShell and
+//!   `cmd /c` bodies as cmd. Known gap: a top-level string that PowerShell runs is still split
+//!   with POSIX rules (`echo \; x` is one command for POSIX, two for PowerShell).
+//! * Wrappers are stripped (`sudo`, `env`, `nice`, `time`, `command`, `exec`, `nohup`,
+//!   `timeout`, `xargs`, `uv run`, `npx`, `pnpm dlx`, `bunx`, shell keywords such as `if` and
+//!   `then`) and shells are unwrapped (`bash -c`, `cmd /c`, `powershell -Command` /
+//!   `-EncodedCommand`, `env -S`, `npx -c`, `find -exec`), at most [`MAX_UNWRAP_DEPTH`] levels.
+//! * Anything that cannot be recovered (substitutions, expansions, unterminated quotes, input
+//!   over [`MAX_INPUT_BYTES`], deeper nesting, unknown options of a wrapper or shell, a command
+//!   that reads commands from standard input) is [`PolicyClass::Unclassified`], which only a user
+//!   may approve. Nothing here ever turns a failure into `read_only` (APR-2, APR-7).
+//! * The parser is one linear pass with an explicit state; no regex, no recursion on input
+//!   content (APR-3). Recursion happens only per unwrap level and is bounded by the depth limit.
+//!
+//! # Limits (APR-11: defense in depth, not a guarantee)
+//!
+//! Classification is a heuristic over the text an agent shows before it acts. It cannot see
+//! shell aliases and functions, Git aliases that shadow nothing (an unknown Git subcommand is
+//! `unclassified` for that reason), repository configuration that changes what a command does
+//! (for example a configured `+` push refspec or diff drivers), what scripts and programs do
+//! (`python x.py`, `npm test`, `make` are `command`), or the arguments `xargs` reads at run
+//! time. When an agent runs in its own bypass mode it asks nothing, and nothing is classified.
+//!
+//! # Paths
+//!
+//! Path arguments of file commands, redirection targets, `cd` targets, `git -C`, `rawInput.cwd`
+//! and every `locations[].path` are checked with [`WorkspaceScope::check`]. Relative paths
+//! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
+//! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. A glob argument checks the directory
+//! before its first wildcard. Writes to protected configuration (`.git/config`, `.git/hooks/`,
+//! `.github/workflows/`, any `policy.json`) are at least [`PolicyClass::ConfigWrite`] (APR-9,
+//! APR-10). The decisions are returned in [`Classification::paths`]; refusing on a `Deny` is
+//! P4-3's job. A `Delete` decision is P4-1's: see `path_scope` for links, `\\?\` prefixes and
+//! TOCTOU.
+
+use std::collections::HashSet;
+
+use agentdock_core::ids::Sha256Hex;
+use serde::Serialize;
+use serde_json::Value;
+
+use crate::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
+
+mod rules;
+pub mod tokenize;
+
+use tokenize::Dialect;
+pub use tokenize::{split_segments, Segment};
+
+/// Backend classification of an operation (schema `$defs.PolicyClass`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyClass {
+    // ordered from least to most severe; max() of segments wins
+    ReadOnly,
+    WorkspaceEdit,
+    Command,
+    ConfigWrite,
+    ExternalWrite,
+    PrWrite,
+    GitPush,
+    WorktreeRemove,
+    BranchDelete,
+    PrMerge,
+    ForcePush,
+    DestructiveCommand,
+    Unclassified,
+}
+
+impl PolicyClass {
+    /// pr_merge, force_push, branch_delete, worktree_remove, destructive_command, unclassified
+    /// (schema PolicyClass): only a user may approve these.
+    pub fn user_only(self) -> bool {
+        matches!(
+            self,
+            Self::PrMerge
+                | Self::ForcePush
+                | Self::BranchDelete
+                | Self::WorktreeRemove
+                | Self::DestructiveCommand
+                | Self::Unclassified
+        )
+    }
+
+    /// Mapping to `OperationKind` when AgentDock itself would execute it (schema PolicyClass
+    /// description). `PrWrite` → `None` (the caller picks pr_create / pr_update / pr_comment);
+    /// `ForcePush` → `"destructive_command"`.
+    pub fn operation_kind(self) -> Option<&'static str> {
+        match self {
+            Self::GitPush => Some("git_push"),
+            Self::ExternalWrite => Some("external_write"),
+            Self::PrMerge => Some("pr_merge"),
+            Self::BranchDelete => Some("branch_delete"),
+            Self::WorktreeRemove => Some("worktree_remove"),
+            Self::DestructiveCommand | Self::ForcePush => Some("destructive_command"),
+            Self::ReadOnly
+            | Self::WorkspaceEdit
+            | Self::Command
+            | Self::ConfigWrite
+            | Self::PrWrite
+            | Self::Unclassified => None,
+        }
+    }
+}
+
+/// Larger commands are `unclassified` (APR-2; Acpira's cap).
+pub const MAX_INPUT_BYTES: usize = 16 * 1024;
+/// More nested shells than this are `unclassified`.
+pub const MAX_UNWRAP_DEPTH: u8 = 4;
+/// At most this many paths are checked per tool call; more is `unclassified`.
+pub const MAX_CHECKED_PATHS: usize = 256;
+
+/// The result of [`classify_permission`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct Classification {
+    pub class: PolicyClass,
+    /// Short machine-made strings such as `"segment 2: git push --force"`. They name rules, never
+    /// echo command text (which may contain secrets).
+    pub reasons: Vec<String>,
+    /// Every location and path argument, as checked (relative paths after `cd` handling), with
+    /// the P4-1 decision.
+    pub paths: Vec<(String, ScopeDecision)>,
+    /// `acp_permission_fingerprint(toolCallId, title)`.
+    pub fingerprint: Sha256Hex,
+}
+
+/// Per-level state while classifying.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Ctx {
+    pub depth: u8,
+    /// Directory that relative paths are resolved against, from `cd` and friends (relative to
+    /// the caller's base when itself relative).
+    pub prefix: Option<String>,
+    /// The command reads a pipe, a redirection or a heredoc.
+    pub stdin: bool,
+    pub label: String,
+    /// Words of the current segment whose POSIX form differs from the backslash form:
+    /// `(posix, literal)`.
+    pub aliases: Vec<(String, String)>,
+}
+
+impl Ctx {
+    fn child(&self) -> Self {
+        Self {
+            depth: self.depth.saturating_add(1),
+            aliases: Vec::new(),
+            ..self.clone()
+        }
+    }
+}
+
+/// Accumulated result.
+#[derive(Debug)]
+pub(crate) struct Out {
+    pub class: PolicyClass,
+    pub reasons: Vec<String>,
+    pub paths: Vec<(String, PathIntent)>,
+}
+
+impl Default for Out {
+    fn default() -> Self {
+        Self {
+            class: PolicyClass::ReadOnly,
+            reasons: Vec::new(),
+            paths: Vec::new(),
+        }
+    }
+}
+
+impl Out {
+    pub(crate) fn raise(&mut self, ctx: &Ctx, class: PolicyClass, reason: &str) {
+        if class > PolicyClass::ReadOnly {
+            self.reasons.push(if ctx.label.is_empty() {
+                reason.to_owned()
+            } else {
+                format!("{}: {reason}", ctx.label)
+            });
+        }
+        self.class = self.class.max(class);
+    }
+
+    /// Raises the class to at least `config_write` when `raw` (after `cd` handling) is written
+    /// and names protected configuration. Does not record the path.
+    pub(crate) fn policy_check(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
+        let full = join(ctx.prefix.as_deref(), raw);
+        if matches!(intent, PathIntent::Write | PathIntent::Delete) && is_policy_file(&full) {
+            self.raise(
+                ctx,
+                PolicyClass::ConfigWrite,
+                "writes protected configuration",
+            );
+        }
+    }
+
+    /// Records a path argument. Device names are skipped; a glob checks its directory; writes to
+    /// protected configuration raise the class to at least `config_write`.
+    pub(crate) fn path(&mut self, ctx: &Ctx, raw: &str, intent: PathIntent) {
+        let alias = ctx
+            .aliases
+            .iter()
+            .find(|(posix, _)| posix == raw)
+            .map(|(_, literal)| literal.as_str());
+        if let Some(literal) = alias {
+            self.policy_check(ctx, literal, intent);
+        }
+        let raw = match alias {
+            Some(literal) if cfg!(windows) => literal,
+            _ => raw,
+        };
+        if raw.is_empty() || raw == "-" || is_device(raw) {
+            return;
+        }
+        self.policy_check(ctx, raw, intent);
+        let full = join(ctx.prefix.as_deref(), raw);
+        match glob_dir(raw) {
+            Some(dir) => {
+                // The wildcard acts on entries of `dir`, not on `dir` itself.
+                let intent = match intent {
+                    PathIntent::Delete => PathIntent::Write,
+                    other => other,
+                };
+                self.paths.push((join(ctx.prefix.as_deref(), dir), intent));
+            }
+            None => self.paths.push((full, intent)),
+        }
+    }
+}
+
+fn is_device(raw: &str) -> bool {
+    let l = raw.to_ascii_lowercase();
+    matches!(
+        l.as_str(),
+        "/dev/null"
+            | "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/stdin"
+            | "/dev/tty"
+            | "nul"
+            | "nul:"
+            | "$null"
+    ) || l.starts_with("/dev/fd/")
+}
+
+pub(crate) fn is_absolute(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    raw.starts_with('/')
+        || raw.starts_with('\\')
+        || (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic())
+}
+
+pub(crate) fn join(prefix: Option<&str>, raw: &str) -> String {
+    match prefix {
+        Some(p) if !is_absolute(raw) => format!("{}/{raw}", p.trim_end_matches(['/', '\\'])),
+        _ => raw.to_owned(),
+    }
+}
+
+/// For a glob argument, the directory part before the first wildcard (`"."` when none).
+fn glob_dir(raw: &str) -> Option<&str> {
+    let first = raw.find(['*', '?', '['])?;
+    match raw[..first].rfind(['/', '\\']) {
+        Some(0) => Some(&raw[..1]),
+        Some(sep) => Some(&raw[..sep]),
+        None => Some("."),
+    }
+}
+
+/// `.git/config`, `.git/hooks/...`, `.github/workflows/...` and any `policy.json` (P4-3's policy
+/// file lives in app data as `policy.json`). Case-insensitive, either separator, trailing dots
+/// and spaces ignored (Windows strips them).
+pub(crate) fn is_policy_file(path: &str) -> bool {
+    let lower = path.to_lowercase();
+    let parts: Vec<&str> = lower
+        .split(['/', '\\'])
+        .map(|c| c.trim_end_matches(['.', ' ']))
+        .filter(|c| !c.is_empty())
+        .collect();
+    if parts.last() == Some(&"policy.json") {
+        return true;
+    }
+    if parts.ends_with(&[".git", "config"]) {
+        return true;
+    }
+    parts
+        .windows(2)
+        .any(|w| w == [".git", "hooks"] || w == [".github", "workflows"])
+}
+
+/// Classifies `text` in each of `dialects` and merges the results: the class is the maximum,
+/// reasons are combined, and paths come from the dialect native to this platform (PowerShell on
+/// Windows, POSIX elsewhere) when it produced any. Returns the class of `text`.
+pub(crate) fn analyze_text(
+    text: &str,
+    ctx: &Ctx,
+    dialects: &[Dialect],
+    out: &mut Out,
+) -> PolicyClass {
+    let mut results: Vec<(Dialect, Out)> = Vec::with_capacity(dialects.len());
+    for &dialect in dialects {
+        let mut sub = Out::default();
+        classify_text(text, ctx, dialect, &mut sub);
+        results.push((dialect, sub));
+    }
+    let preference: &[Dialect] = if cfg!(windows) {
+        &[Dialect::PowerShell, Dialect::Cmd, Dialect::Posix]
+    } else {
+        &[Dialect::Posix, Dialect::PowerShell, Dialect::Cmd]
+    };
+    let chosen = preference
+        .iter()
+        .filter_map(|d| results.iter().position(|(rd, _)| rd == d))
+        .find(|&i| !results[i].1.paths.is_empty());
+    let mut class = PolicyClass::ReadOnly;
+    for (i, (_, sub)) in results.into_iter().enumerate() {
+        class = class.max(sub.class);
+        out.class = out.class.max(sub.class);
+        out.reasons.extend(sub.reasons);
+        if Some(i) == chosen {
+            out.paths.extend(sub.paths);
+        }
+    }
+    class
+}
+
+/// Classifies `text` in one dialect. Returns the maximum class of its segments.
+fn classify_text(text: &str, ctx: &Ctx, dialect: Dialect, out: &mut Out) -> PolicyClass {
+    if text.len() > MAX_INPUT_BYTES {
+        out.raise(ctx, PolicyClass::Unclassified, "input over 16 KiB");
+        return PolicyClass::Unclassified;
+    }
+    if ctx.depth > MAX_UNWRAP_DEPTH {
+        out.raise(ctx, PolicyClass::Unclassified, "unwrap depth over 4");
+        return PolicyClass::Unclassified;
+    }
+    let segments = match tokenize::parse(text, dialect) {
+        Ok(s) => s,
+        Err(reason) => {
+            let why = format!("not recoverable: {reason}");
+            out.raise(ctx, PolicyClass::Unclassified, &why);
+            return PolicyClass::Unclassified;
+        }
+    };
+    if segments.is_empty() {
+        out.raise(ctx, PolicyClass::Unclassified, "empty command");
+        return PolicyClass::Unclassified;
+    }
+    let mut prefix = ctx.prefix.clone();
+    let mut max = PolicyClass::ReadOnly;
+    for (n, seg) in segments.iter().enumerate() {
+        let label = if ctx.label.is_empty() {
+            format!("segment {}", n + 1)
+        } else {
+            format!("{} > segment {}", ctx.label, n + 1)
+        };
+        let mut sctx = Ctx {
+            depth: ctx.depth,
+            prefix: prefix.clone(),
+            stdin: seg.stdin || ctx.stdin,
+            label,
+            aliases: Vec::new(),
+        };
+        // POSIX drops a backslash before any character (`C:\x\git.exe` → `C:xgit.exe`), while
+        // PowerShell and cmd keep it. Words that differ are remembered so that paths can use the
+        // backslash form on Windows and protected-file checks look at both forms.
+        sctx.aliases = seg
+            .argv
+            .iter()
+            .zip(&seg.literal)
+            .chain(seg.redirects.iter().map(|r| (&r.target, &r.literal)))
+            .filter(|(p, l)| p != l)
+            .map(|(p, l)| (p.clone(), l.clone()))
+            .collect();
+        let before = sctx.clone();
+        let mut class = if seg.argv.is_empty() {
+            PolicyClass::ReadOnly
+        } else {
+            rules::classify_argv(&seg.argv, &mut sctx, out)
+        };
+        // A program named with backslashes (`C:\tools\git.exe push --force`): classify the
+        // backslash form of `argv[0]` too and keep the stricter class.
+        if let (Some(p0), Some(l0)) = (seg.argv.first(), seg.literal.first()) {
+            if p0 != l0 {
+                let mut argv = seg.argv.clone();
+                argv[0] = l0.clone();
+                let mut other = Out::default();
+                let mut octx = before;
+                class = class.max(rules::classify_argv(&argv, &mut octx, &mut other));
+                out.class = out.class.max(other.class);
+                out.reasons.extend(other.reasons);
+            }
+        }
+        for r in &seg.redirects {
+            let intent = if r.write {
+                PathIntent::Write
+            } else {
+                PathIntent::Read
+            };
+            if r.write && class == PolicyClass::ReadOnly && !is_device(&r.target) {
+                class = PolicyClass::Command;
+                out.raise(&sctx, class, "write redirection");
+            }
+            out.path(&sctx, &r.target, intent);
+        }
+        prefix = sctx.prefix;
+        max = max.max(class);
+    }
+    max
+}
+
+fn dedup(reasons: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    reasons
+        .into_iter()
+        .filter(|r| seen.insert(r.clone()))
+        .collect()
+}
+
+/// Classifies a command string. `depth` is the number of shells already unwrapped (0 for a
+/// top-level command). Exposed for tests and for P6/P7 when AgentDock classifies its own
+/// commands. Returns the class and the reasons.
+pub fn classify_command(command: &str, depth: u8) -> (PolicyClass, Vec<String>) {
+    let ctx = Ctx {
+        depth,
+        ..Ctx::default()
+    };
+    let mut out = Out::default();
+    analyze_text(command, &ctx, &[Dialect::Posix], &mut out);
+    (out.class, dedup(out.reasons))
+}
+
+/// Where the command of a `toolCall` is.
+enum CommandSource<'a> {
+    None,
+    Text(&'a str),
+    Argv(Vec<String>),
+    Invalid,
+}
+
+fn command_source(raw: Option<&Value>) -> CommandSource<'_> {
+    let Some(raw) = raw.and_then(Value::as_object) else {
+        return CommandSource::None;
+    };
+    if let Some(command) = raw.get("command") {
+        return match command {
+            Value::String(s) => CommandSource::Text(s),
+            Value::Array(items) => {
+                let argv: Option<Vec<String>> = items
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                match argv {
+                    Some(argv) if !argv.is_empty() => CommandSource::Argv(argv),
+                    _ => CommandSource::Invalid,
+                }
+            }
+            _ => CommandSource::Invalid,
+        };
+    }
+    for key in ["cmd", "commandLine"] {
+        if let Some(command) = raw.get(key) {
+            return match command.as_str() {
+                Some(s) => CommandSource::Text(s),
+                None => CommandSource::Invalid,
+            };
+        }
+    }
+    CommandSource::None
+}
+
+/// Classifies an ACP `toolCall` (untrusted JSON: `toolCallId`, `title`, `kind`, `rawInput`,
+/// `locations`). `scope` and `base` (the session cwd) are used for every path (P4-1).
+pub fn classify_permission(
+    tool_call: &Value,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+) -> Classification {
+    let tool_call_id = tool_call.get("toolCallId").and_then(Value::as_str);
+    // `title` is agent text: it feeds the fingerprint only, never the class.
+    let title = tool_call
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let fingerprint =
+        agentdock_core::acp_permission_fingerprint(tool_call_id.unwrap_or_default(), title);
+
+    let top = Ctx {
+        label: "tool call".to_owned(),
+        ..Ctx::default()
+    };
+    let mut out = Out::default();
+    if tool_call_id.is_none() {
+        out.raise(&top, PolicyClass::Unclassified, "toolCallId missing");
+    }
+    let raw_input = tool_call.get("rawInput");
+
+    // (path, intent, is a location). Checked in this order: `rawInput.cwd`, locations, command
+    // paths.
+    let mut checks: Vec<(String, PathIntent, bool)> = Vec::new();
+    // Working directory of the command, if the agent states one.
+    let mut cmd_ctx = Ctx::default();
+    if let Some(cwd) = raw_input.and_then(|r| r.get("cwd")).and_then(Value::as_str) {
+        checks.push((cwd.to_owned(), PathIntent::Cwd, false));
+        cmd_ctx.prefix = Some(cwd.to_owned());
+    }
+
+    let source = command_source(raw_input);
+    let has_command = !matches!(source, CommandSource::None);
+    match source {
+        CommandSource::None => {}
+        CommandSource::Invalid => {
+            out.raise(
+                &top,
+                PolicyClass::Unclassified,
+                "rawInput command malformed",
+            );
+        }
+        CommandSource::Text(text) => {
+            analyze_text(text, &cmd_ctx, &[Dialect::Posix], &mut out);
+        }
+        CommandSource::Argv(argv) => {
+            let len: usize = argv.iter().map(|a| a.len() + 1).sum();
+            if len > MAX_INPUT_BYTES {
+                out.raise(&top, PolicyClass::Unclassified, "input over 16 KiB");
+            } else {
+                cmd_ctx.label = "argv".to_owned();
+                rules::classify_argv(&argv, &mut cmd_ctx, &mut out);
+            }
+        }
+    }
+
+    // The kind is agent-provided too: it can raise the class, never lower the command's.
+    let kind = tool_call.get("kind").and_then(Value::as_str);
+    let location_intent = match kind {
+        Some("read" | "search") => Some(PathIntent::Read),
+        Some("edit" | "move") => {
+            out.raise(&top, PolicyClass::WorkspaceEdit, "edit");
+            Some(PathIntent::Write)
+        }
+        Some("delete") => {
+            out.raise(&top, PolicyClass::WorkspaceEdit, "delete");
+            Some(PathIntent::Delete)
+        }
+        Some("fetch") => {
+            out.raise(&top, PolicyClass::Command, "fetch");
+            Some(PathIntent::Read)
+        }
+        Some("think" | "switch_mode") => Some(PathIntent::Read),
+        _ => {
+            if !has_command {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "execute or unknown kind without a command",
+                );
+            }
+            None
+        }
+    };
+    // Locations of a command follow the command's class.
+    let location_intent = location_intent.unwrap_or(match out.class {
+        PolicyClass::ReadOnly => PathIntent::Read,
+        PolicyClass::DestructiveCommand | PolicyClass::Unclassified => PathIntent::Delete,
+        _ => PathIntent::Write,
+    });
+
+    let command_paths = std::mem::take(&mut out.paths);
+    match tool_call.get("locations") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                match item.get("path").and_then(Value::as_str) {
+                    Some(p) => checks.push((p.to_owned(), location_intent, true)),
+                    None => out.raise(&top, PolicyClass::Unclassified, "location without a path"),
+                }
+            }
+        }
+        Some(_) => out.raise(&top, PolicyClass::Unclassified, "locations malformed"),
+    }
+    checks.extend(command_paths.into_iter().map(|(p, i)| (p, i, false)));
+    if checks.len() > MAX_CHECKED_PATHS {
+        out.raise(&top, PolicyClass::Unclassified, "too many paths");
+        checks.truncate(MAX_CHECKED_PATHS);
+    }
+
+    let mut paths = Vec::with_capacity(checks.len());
+    for (raw, intent, is_location) in checks {
+        let decision = scope.check(&raw, Some(base), intent);
+        let allowed = match &decision {
+            ScopeDecision::Allow(p) => Some(p.as_path().to_owned()),
+            _ => None,
+        };
+        if is_location {
+            if matches!(intent, PathIntent::Write | PathIntent::Delete) && is_policy_file(&raw) {
+                out.raise(
+                    &top,
+                    PolicyClass::ConfigWrite,
+                    "writes protected configuration",
+                );
+            }
+            match (kind, &allowed) {
+                (Some("read" | "search"), None) => {
+                    out.raise(&top, PolicyClass::Unclassified, "read location not allowed");
+                }
+                (Some("delete"), None) => {
+                    out.raise(
+                        &top,
+                        PolicyClass::DestructiveCommand,
+                        "delete location not allowed",
+                    );
+                }
+                (Some("delete"), Some(p)) if std::fs::metadata(p).is_ok_and(|m| m.is_dir()) => {
+                    out.raise(&top, PolicyClass::DestructiveCommand, "deletes a directory");
+                }
+                _ => {}
+            }
+        }
+        if let Some(p) = &allowed {
+            if matches!(intent, PathIntent::Write | PathIntent::Delete)
+                && is_policy_file(&p.to_string_lossy())
+            {
+                out.raise(
+                    &top,
+                    PolicyClass::ConfigWrite,
+                    "writes protected configuration",
+                );
+            }
+        }
+        paths.push((raw, decision));
+    }
+
+    Classification {
+        class: out.class,
+        reasons: dedup(out.reasons),
+        paths,
+        fingerprint,
+    }
+}

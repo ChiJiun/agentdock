@@ -10,8 +10,16 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+# acp_permission_fingerprint and Sha256Hex for classify_permission (P4-2 section 9).
+agentdock-core = { path = "../agentdock-core" }
+# PowerShell -EncodedCommand decoding (P4-2 section 9; 0.23.1 is the latest release, already in
+# Cargo.lock through Tauri). Without the default `simd-unsafe` feature.
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 # Canonicalize without the verbatim `\\?\` prefix on Windows (P4-1 section 9).
 dunce = "1.0.5"
+# PolicyClass serialization and the untrusted ACP toolCall JSON (same versions as agentdock-core).
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 tempfile = "3.27.0"
