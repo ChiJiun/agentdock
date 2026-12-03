@@ -148,27 +148,7 @@ impl WorktreeManager {
         task_id: &TaskId,
     ) -> Result<WorktreePlan, WorktreeError> {
         let start = self.allowed(repo_input)?;
-        if !start.as_path().is_dir() {
-            return Err(WorktreeError::NotARepository);
-        }
-        let out = match self
-            .git
-            .run(&start, &["rev-parse", "--show-toplevel"], TIMEOUT_DEFAULT)
-            .await
-        {
-            Ok(out) if out.status == 0 => out,
-            Ok(_) | Err(GitError::Failed { .. }) => return Err(WorktreeError::NotARepository),
-            Err(e) => return Err(e.into()),
-        };
-        let top = String::from_utf8(out.stdout).map_err(|_| WorktreeError::NotARepository)?;
-        let top = top.trim_end_matches(['\r', '\n']);
-        if top.is_empty() {
-            return Err(WorktreeError::NotARepository);
-        }
-        let top = dunce::canonicalize(top).map_err(|_| WorktreeError::NotARepository)?;
-        // The top level can lie above the approved input (an approved subdirectory of a
-        // repository): check it again.
-        let repo = self.allowed(top.to_str().ok_or(WorktreeError::NotARepository)?)?;
+        let repo = self.top_level(&start).await?;
 
         let slug = slug_for_task(task_id);
         let branch = format!("{BRANCH_PREFIX}{slug}");
@@ -190,9 +170,21 @@ impl WorktreeManager {
     /// Idempotent create, serialized per repository. See the module docs for what is undone on
     /// failure.
     pub async fn create(&self, plan: &WorktreePlan) -> Result<CreatedWorktree, WorktreeError> {
+        self.create_with_hook(plan, &mut || {}).await
+    }
+
+    /// [`WorktreeManager::create`] with a callback that runs after the branch step and before
+    /// `git worktree add` (tests use it to move the branch or check it out elsewhere inside
+    /// that window, so the rollback rules are exercised).
+    #[doc(hidden)]
+    pub async fn create_with_hook(
+        &self,
+        plan: &WorktreePlan,
+        after_branch: &mut (dyn FnMut() + Send),
+    ) -> Result<CreatedWorktree, WorktreeError> {
         let lock = self.repo_lock(plan.repo.as_path());
         let _guard = lock.lock().await;
-        self.create_locked(plan).await
+        self.create_locked(plan, after_branch).await
     }
 
     fn repo_lock(&self, repo: &Path) -> Arc<tokio::sync::Mutex<()>> {
@@ -200,8 +192,19 @@ impl WorktreeManager {
         locks.entry(path_key(repo)).or_default().clone()
     }
 
-    async fn create_locked(&self, plan: &WorktreePlan) -> Result<CreatedWorktree, WorktreeError> {
+    async fn create_locked(
+        &self,
+        plan: &WorktreePlan,
+        after_branch: &mut (dyn FnMut() + Send),
+    ) -> Result<CreatedWorktree, WorktreeError> {
         self.check_plan(plan)?;
+        // `WorktreePlan` has public fields, so `repo` may not come from `plan`: it must be the
+        // top level of its repository, and that top level must be approved (an approved
+        // subdirectory of a repository outside the roots is refused here, before any write).
+        let top = self.top_level(&plan.repo).await?;
+        if !same_path(top.as_path(), plan.repo.as_path()) {
+            return Err(WorktreeError::NotARepository);
+        }
         let branch_ref = format!("refs/heads/{}", plan.branch);
 
         // 1. The commit the new branch starts at.
@@ -311,6 +314,8 @@ impl WorktreeManager {
             self.branch_tip(plan, &branch_ref).await?
         };
 
+        after_branch();
+
         // 5. Then the worktree.
         let path = plan.path.to_str().ok_or(GitError::BadArgument)?;
         let failure = match self
@@ -382,8 +387,8 @@ impl WorktreeManager {
             .any(|r| r.branch.as_deref() == Some(branch_ref) || same_path(&r.path, &plan.path))
         {
             return format!(
-                "partially created worktree kept at {path} on branch {branch} for manual \
-                 inspection"
+                "a worktree uses branch {branch} or is registered at {path}; branch and folder \
+                 kept for manual inspection"
             );
         }
         let folder = if std::fs::symlink_metadata(&plan.path).is_ok() {
@@ -429,6 +434,31 @@ impl WorktreeManager {
             return Err(GitError::BadArgument.into());
         }
         Ok(())
+    }
+
+    /// The canonical top level of the repository containing `start`
+    /// (`git rev-parse --show-toplevel`), checked against the source roots again: it can lie
+    /// above an approved subdirectory.
+    async fn top_level(&self, start: &ScopedPath) -> Result<ScopedPath, WorktreeError> {
+        if !start.as_path().is_dir() {
+            return Err(WorktreeError::NotARepository);
+        }
+        let out = match self
+            .git
+            .run(start, &["rev-parse", "--show-toplevel"], TIMEOUT_DEFAULT)
+            .await
+        {
+            Ok(out) if out.status == 0 => out,
+            Ok(_) | Err(GitError::Failed { .. }) => return Err(WorktreeError::NotARepository),
+            Err(e) => return Err(e.into()),
+        };
+        let top = String::from_utf8(out.stdout).map_err(|_| WorktreeError::NotARepository)?;
+        let top = top.trim_end_matches(['\r', '\n']);
+        if top.is_empty() {
+            return Err(WorktreeError::NotARepository);
+        }
+        let top = dunce::canonicalize(top).map_err(|_| WorktreeError::NotARepository)?;
+        self.allowed(top.to_str().ok_or(WorktreeError::NotARepository)?)
     }
 
     fn allowed(&self, input: &str) -> Result<ScopedPath, WorktreeError> {

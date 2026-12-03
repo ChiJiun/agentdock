@@ -668,3 +668,168 @@ async fn failed_checkout_removes_only_new_branch() {
     assert!(undo.contains("kept"), "{undo}");
     assert_eq!(branches(&fx.src), before, "no other branch changed");
 }
+
+// ---- Round 2 (review of PR #120) ----
+
+/// A plan built by hand whose `repo` is an approved subdirectory, not the repository top level
+/// (which lies outside the approved root): `create` must refuse it without any Git write.
+#[tokio::test]
+async fn forged_subdirectory_plan_is_rejected() {
+    let fx = fixture().await;
+    let sub = fx.src.join("sub dir");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("f.txt"), "f\n").unwrap();
+    ok(&fx.src, &["add", "-A"]);
+    ok(&fx.src, &["commit", "-q", "-m", "sub"]);
+    let before = branches(&fx.src);
+    let root = fx.base.join("narrow.worktrees");
+    let narrow = fx
+        .manager(std::slice::from_ref(&sub), root.clone())
+        .unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&sub)).unwrap();
+    let ScopeDecision::Allow(repo) = scope.check(s(&sub), None, PathIntent::Read) else {
+        panic!("the subdirectory is approved");
+    };
+    let slug = slug_for_task(&TaskId::generate());
+    let forged = WorktreePlan {
+        repo,
+        branch: format!("agentdock/task-{slug}"),
+        path: root.join(format!("task-{slug}")),
+    };
+    let r = narrow.create(&forged).await;
+    assert!(matches!(r, Err(WorktreeError::Scope(_))), "{r:?}");
+    assert_eq!(
+        branches(&fx.src),
+        before,
+        "no branch in the outer repository"
+    );
+    assert!(!root.exists(), "no worktree root created");
+}
+
+/// The commit the test moves the task branch to inside the hook. On Windows it holds a file
+/// named `aux.txt`, so checking it out fails; `main` and the index are left unchanged.
+#[cfg(windows)]
+fn moved_commit(fx: &Fx) -> String {
+    let mut child = plain_git(&fx.src)
+        .args(["hash-object", "-w", "--stdin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"reserved\n")
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let blob = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    ok(
+        &fx.src,
+        &[
+            "-c",
+            "core.protectNTFS=false",
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("100644,{blob},aux.txt"),
+        ],
+    );
+    let tree = ok(&fx.src, &["-c", "core.protectNTFS=false", "write-tree"]);
+    let commit = ok(
+        &fx.src,
+        &["commit-tree", &tree, "-p", "HEAD", "-m", "moved"],
+    );
+    ok(&fx.src, &["reset", "-q"]);
+    commit
+}
+
+/// Unix: any other commit; the checkout fails because the root is read-only.
+#[cfg(unix)]
+fn moved_commit(fx: &Fx) -> String {
+    ok(
+        &fx.src,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "moved"],
+    )
+}
+
+/// The branch this attempt created moves before the rollback (someone committed to it): the
+/// compare-and-delete must fail and keep it.
+#[tokio::test]
+async fn rollback_keeps_a_branch_that_moved() {
+    let fx = fixture().await;
+    let plan = fx.plan(&TaskId::generate()).await;
+    let moved = moved_commit(&fx);
+    #[cfg(unix)]
+    if break_checkout(&fx).is_none() {
+        return;
+    }
+    let (src, branch_ref, target) = (
+        fx.src.clone(),
+        format!("refs/heads/{}", plan.branch),
+        moved.clone(),
+    );
+    let mut hook = move || {
+        ok(&src, &["update-ref", &branch_ref, &target]);
+    };
+    let r = fx.mgr.create_with_hook(&plan, &mut hook).await;
+    restore_checkout(&fx);
+    let Err(WorktreeError::GitFailed { undo, .. }) = r else {
+        panic!("expected GitFailed, got {r:?}");
+    };
+    assert!(branch_exists(&fx.src, &plan.branch), "{undo}");
+    assert_eq!(
+        ok(
+            &fx.src,
+            &["rev-parse", &format!("refs/heads/{}", plan.branch)]
+        ),
+        moved
+    );
+    assert!(undo.contains("kept"), "{undo}");
+}
+
+/// Another worktree starts using the branch before the rollback: the branch is kept and the
+/// other worktree is untouched.
+#[tokio::test]
+async fn rollback_keeps_a_branch_used_by_another_worktree() {
+    let fx = fixture().await;
+    let plan = fx.plan(&TaskId::generate()).await;
+    let elsewhere = fx.base.join("elsewhere wt");
+    let (src, branch, other) = (fx.src.clone(), plan.branch.clone(), elsewhere.clone());
+    let mut hook = move || {
+        ok(&src, &["worktree", "add", s(&other), &branch]);
+    };
+    let r = fx.mgr.create_with_hook(&plan, &mut hook).await;
+    let Err(WorktreeError::GitFailed { undo, .. }) = r else {
+        panic!("expected GitFailed, got {r:?}");
+    };
+    assert!(branch_exists(&fx.src, &plan.branch), "{undo}");
+    assert!(undo.contains("kept"), "{undo}");
+    assert_eq!(
+        ok(&elsewhere, &["symbolic-ref", "--short", "HEAD"]),
+        plan.branch
+    );
+    assert!(!plan.path.exists());
+}
+
+/// A registered worktree whose folder was replaced by a link is not returned as existing.
+#[tokio::test]
+async fn registered_worktree_replaced_by_link_is_not_reused() {
+    let fx = fixture().await;
+    let plan = fx.plan(&TaskId::generate()).await;
+    fx.mgr.create(&plan).await.unwrap();
+    let moved = fx.base.join("moved away");
+    std::fs::rename(&plan.path, &moved).unwrap();
+    make_dir_link(&moved, &plan.path);
+    let r = fx.mgr.create(&plan).await;
+    assert!(
+        matches!(&r, Err(WorktreeError::GitFailed { undo, .. }) if undo.contains("nothing was changed")),
+        "{r:?}"
+    );
+    assert!(moved.join("readme.txt").exists());
+    assert!(branch_exists(&fx.src, &plan.branch));
+}
