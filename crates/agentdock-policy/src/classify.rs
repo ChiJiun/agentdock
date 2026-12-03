@@ -2675,9 +2675,10 @@ mod round13_word_tests {
     /// records a path itself or skips one through a device list.
     #[test]
     fn path_recording_has_one_exit() {
-        let classify = include_str!("classify.rs");
+        // A Windows checkout may have CRLF line endings.
+        let classify = include_str!("classify.rs").replace("\r\n", "\n");
         let classify = &classify[..classify.find("#[cfg(test)]").unwrap()];
-        let rules = include_str!("classify/rules.rs");
+        let rules = include_str!("classify/rules.rs").replace("\r\n", "\n");
         let rules = &rules[..rules.find("#[cfg(test)]").unwrap_or(rules.len())];
         let start = classify.find("    fn path_at(").expect("path_at");
         let body = &classify[start..start + classify[start..].find("\n    }\n").unwrap()];
