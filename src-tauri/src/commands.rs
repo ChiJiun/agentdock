@@ -1,6 +1,7 @@
 //! Typed IPC commands. The frontend only reaches Rust through these (docs/architecture.md line 28).
 
 pub mod startup;
+pub mod trust;
 
 use std::path::{Path, PathBuf};
 

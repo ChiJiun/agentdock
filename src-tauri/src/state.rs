@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use agentdock_core::redact::Redactor;
+use agentdock_orchestrator::TrustGate;
 use agentdock_store::{ArtifactStore, RecoveryReport, Store};
 use serde::Serialize;
 
@@ -21,6 +22,9 @@ pub struct Ready {
     pub artifacts: Arc<ArtifactStore>,
     pub redactor: Arc<Redactor>,
     pub recovery: RecoveryReport,
+    /// Workspace trust gate (P3-9): records in `<app data>/workspace-trust.json`, user rules in
+    /// `<app data>/trust-rules.json`.
+    pub trust: Arc<TrustGate>,
     // Later packets add fields here, e.g. `pub approvals: Arc<ApprovalService>` (P4-3a).
 }
 

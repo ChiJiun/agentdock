@@ -5,6 +5,9 @@
 //!   into session events in the store, in contract order; permissions go to a
 //!   [`PermissionHandler`] (P4-3). Cancel, shutdown and close follow the single state table of
 //!   `docs/tasks/P4-3-approval-engine.md` §5A (rows owned by `SessionRuntime` only).
+//! - [`trust_gate`] (P3-9): [`TrustGate`] must allow every agent launch
+//!   ([`TrustGate::check_before_launch`]); it re-scans the project-level agent configuration each
+//!   time and compares it with what the user confirmed.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -13,8 +16,10 @@ mod acp_map;
 mod bound;
 mod error;
 pub mod session_runtime;
+pub mod trust_gate;
 
 pub use error::OrchestratorError;
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
+pub use trust_gate::{TrustError, TrustGate, TrustReport};
