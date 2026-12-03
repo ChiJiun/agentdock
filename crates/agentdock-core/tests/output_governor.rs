@@ -625,15 +625,22 @@ fn has_truncated(out: &[GovernorOutput]) -> bool {
     })
 }
 
-/// Runs `chunks` through a governor, then end_turn, and checks the fail-closed contract.
-fn run_chunks(chunks: &[(String, u64)]) -> (Vec<GovernorOutput>, u64) {
+/// Runs `chunks` through a governor, ends the message with `before_other_event`, sends a
+/// "resumed" message and ends the turn. Returns the output, the dropped bytes, and whether the
+/// channel was in the dropping state before the boundary.
+fn run_chunks(chunks: &[(String, u64)]) -> (Vec<GovernorOutput>, u64, bool) {
     let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
     let mut out = vec![];
     for (c, now) in chunks {
         out.extend(g.push_chunk(Channel::AgentMessage, c, *now, &red()));
     }
+    let was_dropping = g.is_dropping(Channel::AgentMessage);
+    out.extend(g.before_other_event(1_000_000, &red()));
+    assert!(!g.is_dropping(Channel::AgentMessage), "boundary ends it");
+    let dropped = g.dropped_bytes();
+    out.extend(g.push_chunk(Channel::AgentMessage, "resumed", 1_000_001, &red()));
     out.extend(g.end_turn(&red()));
-    (out, g.dropped_bytes())
+    (out, dropped, was_dropping)
 }
 
 #[test]
@@ -646,16 +653,18 @@ fn long_header_value_fails_closed_single_chunk() {
                     "p".repeat(pad),
                     value_of(len)
                 );
-                let (out, dropped) = run_chunks(&[(input.clone(), 0)]);
+                let (out, dropped, was_dropping) = run_chunks(&[(input.clone(), 0)]);
                 let all = texts(&out);
                 let what = format!("{head:?} len {len} pad {pad}");
                 assert_no_window(&all, COOKIE_SECRET, &what);
-                assert!(all.contains("after"), "{what}: text resumes");
+                assert!(all.ends_with("resumed"), "{what}: text resumes");
                 // The line start is in the first half of the first segment and the line goes
                 // past its end: no safe cut exists there.
                 if pad <= 4000 && pad + 1 + head.len() + len > 8192 {
                     assert!(dropped > 0, "{what}: dropped_bytes");
                     assert!(has_truncated(&out), "{what}: Truncated");
+                    // (the state starts and ends inside the one flush of end of message here)
+                    let _ = was_dropping;
                 }
             }
         }
@@ -672,12 +681,13 @@ fn long_header_value_fails_closed_when_streamed() {
             .enumerate()
             .map(|(i, c)| (String::from_utf8_lossy(c).into_owned(), i as u64 * 20))
             .collect();
-        let (out, dropped) = run_chunks(&chunks);
+        let (out, dropped, was_dropping) = run_chunks(&chunks);
         let all = texts(&out);
         assert_no_window(&all, COOKIE_SECRET, head);
         assert!(dropped > 0, "{head}: dropped_bytes");
         assert!(has_truncated(&out), "{head}: Truncated");
-        assert!(all.contains("lead") && all.contains("after"), "{head}");
+        assert!(was_dropping, "{head}: is_dropping");
+        assert!(all.contains("lead") && all.ends_with("resumed"), "{head}");
     }
 }
 
@@ -728,15 +738,16 @@ fn long_structured_values_fail_closed() {
             } else {
                 vec![(input.clone(), 0)]
             };
-            let (out, dropped) = run_chunks(&chunks);
+            let (out, dropped, was_dropping) = run_chunks(&chunks);
             let all = texts(&out);
             let what = format!("{name} streamed={streamed}");
             assert_no_window(&all, ARRAY_SECRET, &what);
             assert!(dropped > 0, "{what}: dropped_bytes");
             assert!(has_truncated(&out), "{what}: Truncated");
-            if name != "unclosed" {
-                assert!(all.contains("after"), "{what}: text resumes");
+            if streamed {
+                assert!(was_dropping, "{what}: is_dropping");
             }
+            assert!(all.ends_with("resumed"), "{what}: text resumes");
         }
     }
 }
@@ -836,6 +847,155 @@ fn degenerate_limits_do_not_panic_or_leak() {
     assert_eq!(limited(&out).len(), 1);
     let out = g.before_other_event(0, &red());
     assert_eq!(limited(&out).len(), 1);
+}
+
+// ----- Round 4: drop to the message boundary (inputs from the round 3 review) -----
+
+fn chunked(input: &str, size: usize, step_ms: u64) -> Vec<(String, u64)> {
+    input
+        .as_bytes()
+        .chunks(size)
+        .enumerate()
+        .map(|(i, c)| (String::from_utf8_lossy(c).into_owned(), i as u64 * step_ms))
+        .collect()
+}
+
+fn assert_closed(input: &str, secrets: &[&str], what: &str) {
+    for (mode, chunks) in [
+        ("single", vec![(input.to_string(), 0u64)]),
+        ("8 bytes / 20 ms", chunked(input, 8, 20)),
+        ("64 bytes / 20 ms", chunked(input, 64, 20)),
+    ] {
+        let (out, dropped, was_dropping) = run_chunks(&chunks);
+        let all = texts(&out);
+        let what = format!("{what} [{mode}]");
+        for secret in secrets {
+            assert_no_window(&all, secret, &what);
+        }
+        assert!(dropped > 0, "{what}: dropped_bytes");
+        assert!(has_truncated(&out), "{what}: Truncated");
+        assert!(was_dropping, "{what}: is_dropping");
+        assert!(
+            all.ends_with("resumed"),
+            "{what}: resumes after the boundary"
+        );
+    }
+}
+
+fn elements(n: usize, note_every: Option<usize>) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!(
+            "    'k{i}=FAKEARRAYELEM{i:04}x',
+"
+        ));
+        if note_every.is_some_and(|k| (i + 1) % k == 0) {
+            s.push_str(
+                "    \"'Cookie': note\",
+",
+            );
+        }
+    }
+    s
+}
+
+#[test]
+fn r4_array_after_other_headers_is_dropped_to_the_boundary() {
+    let secrets: Vec<String> = (0..800).map(|i| format!("FAKEARRAYELEM{i:04}x")).collect();
+    let refs: Vec<&str> = secrets.iter().step_by(37).map(String::as_str).collect();
+    let body = elements(800, None);
+    for lead in [
+        "x = 1
+auth Bearer abcdefghijklmnop; 'Cookie': [
+"
+        .to_string(),
+        format!(
+            "x = 1
+key sk-ant-{} 'Cookie': [
+",
+            "A".repeat(28)
+        ),
+    ] {
+        let input = format!(
+            "{lead}{body}  ]
+after
+"
+        );
+        assert_closed(&input, &refs, "b1a");
+    }
+}
+
+#[test]
+fn r4_array_with_decoy_cookie_notes_is_dropped_to_the_boundary() {
+    let secrets: Vec<String> = (0..800).map(|i| format!("FAKEARRAYELEM{i:04}x")).collect();
+    let refs: Vec<&str> = secrets.iter().step_by(37).map(String::as_str).collect();
+    let input = format!(
+        "h = {{
+  'Cookie': [
+{}  ]
+}}
+after
+",
+        elements(800, Some(10))
+    );
+    assert_closed(&input, &refs, "b1b");
+}
+
+#[test]
+fn r4_quote_confusion_does_not_end_the_dropping_early() {
+    let y = "y".repeat(20_000);
+    let reset = format!(
+        "Cookie: [ 'x{y}
+ ' ]
+  'FAKERESETMODESECRET0123',
+]
+after
+"
+    );
+    assert_closed(&reset, &["FAKERESETMODESECRET0123"], "b2 reset");
+    let escape = format!(
+        "Cookie: [ {y} \\\" ] \\\" 
+  'FAKEESCAPEMODESECRET0123',
+]
+after
+"
+    );
+    assert_closed(&escape, &["FAKEESCAPEMODESECRET0123"], "b2 escape");
+}
+
+#[test]
+fn r4_dropping_state_is_visible_and_ends_at_every_boundary() {
+    let long = format!("Cookie: {}", value_of(9000));
+    for boundary in ["event", "channel", "end_turn"] {
+        let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+        let mut out = g.push_chunk(Channel::AgentMessage, &long, 0, &red());
+        out.extend(g.tick(500, &red()));
+        assert!(g.is_dropping(Channel::AgentMessage), "{boundary}");
+        assert!(!g.is_dropping(Channel::AgentThought), "{boundary}");
+        // more text of the same message is dropped, and counted
+        let before = g.dropped_bytes();
+        out.extend(g.push_chunk(Channel::AgentMessage, "more of it", 501, &red()));
+        assert_eq!(g.dropped_bytes(), before + 10, "{boundary}");
+        match boundary {
+            "event" => {
+                out.extend(g.before_other_event(502, &red()));
+                out.extend(g.push_chunk(Channel::AgentMessage, "fresh", 503, &red()));
+            }
+            "channel" => {
+                out.extend(g.push_chunk(Channel::AgentThought, "other", 502, &red()));
+                assert!(!g.is_dropping(Channel::AgentMessage), "{boundary}");
+                out.extend(g.push_chunk(Channel::AgentMessage, "fresh", 503, &red()));
+            }
+            _ => {
+                out.extend(g.end_turn(&red()));
+                assert!(!g.is_dropping(Channel::AgentMessage), "{boundary}");
+                out.extend(g.push_chunk(Channel::AgentMessage, "fresh", 503, &red()));
+            }
+        }
+        out.extend(g.end_turn(&red()));
+        assert!(texts(&out).ends_with("fresh"), "{boundary}");
+        assert!(!texts(&out).contains("more of it"), "{boundary}");
+    }
 }
 
 struct Rng(u64);
@@ -940,7 +1100,7 @@ fn fuzz_random_chunks_never_leak_fake_secrets() {
 
 #[test]
 #[ignore = "perf measurement; run with: cargo test --release -p agentdock-core --test output_governor -- --ignored --nocapture"]
-fn perf_single_chunk_scales_linearly() {
+fn perf_scales_linearly() {
     let ghp = format!("ghp_{}", "0".repeat(36));
     let plain = format!(
         "{} {} {ghp}
@@ -948,6 +1108,25 @@ fn perf_single_chunk_scales_linearly() {
         "lorem ipsum dolor sit amet ".repeat(30),
         "Authorization: Bearer FAKEtok12345678SECRET",
     );
+    let unlimited = || {
+        gov(
+            OutputLimits {
+                max_turn_bytes: usize::MAX,
+                max_message_bytes: usize::MAX,
+                max_turn_events: u32::MAX,
+                ..Default::default()
+            },
+            LimitAction::Truncated,
+        )
+    };
+    let report = |name: &str, mib: usize, last: &mut f64, secs: f64, deltas: usize| {
+        println!(
+            "{name} {mib} MiB: {secs:.3}s ({:.2}x previous), {deltas} deltas",
+            if *last > 0.0 { secs / *last } else { 1.0 },
+        );
+        *last = secs;
+    };
+    // One big chunk.
     let kinds: [(&str, String, String); 3] = [
         ("plain text", String::new(), plain),
         (
@@ -969,26 +1148,67 @@ fn perf_single_chunk_scales_linearly() {
         let mut last = 0.0f64;
         for mib in [1usize, 2, 4, 8] {
             let input = format!("{head}{}", unit.repeat(mib * 1024 * 1024 / unit.len()));
-            let mut g = gov(
-                OutputLimits {
-                    max_turn_bytes: usize::MAX,
-                    max_message_bytes: usize::MAX,
-                    max_turn_events: u32::MAX,
-                    ..Default::default()
-                },
-                LimitAction::Truncated,
-            );
+            let mut g = unlimited();
             let t = std::time::Instant::now();
             let mut out = g.push_chunk(Channel::AgentMessage, &input, 0, &red());
             out.extend(g.end_turn(&red()));
-            let secs = t.elapsed().as_secs_f64();
-            println!(
-                "{name} {mib} MiB: {secs:.3}s ({:.2}x previous), {} deltas",
-                if last > 0.0 { secs / last } else { 1.0 },
-                out.len()
-            );
             assert!(!texts(&out).contains("ghp_0000"));
-            last = secs;
+            report(name, mib, &mut last, t.elapsed().as_secs_f64(), out.len());
         }
+    }
+    // Entering and leaving the dropping state again and again.
+    let mut last = 0.0f64;
+    for mib in [1usize, 2, 4, 8] {
+        let line = format!(
+            "Cookie: {}
+",
+            value_of(6000)
+        );
+        let mut g = unlimited();
+        let t = std::time::Instant::now();
+        let mut out = vec![];
+        for i in 0..(mib * 1024 * 1024 / line.len()) {
+            out.extend(g.push_chunk(Channel::AgentMessage, &line, i as u64, &red()));
+            out.extend(g.tick(i as u64 + 1000, &red()));
+            out.extend(g.before_other_event(i as u64 + 1000, &red()));
+        }
+        out.extend(g.end_turn(&red()));
+        report(
+            "re-entering drop state",
+            mib,
+            &mut last,
+            t.elapsed().as_secs_f64(),
+            out.len(),
+        );
+    }
+    // One byte per chunk, carry close to 4096 (open header lines of 3900 characters).
+    let mut last = 0.0f64;
+    for mib in [1usize, 2, 4, 8] {
+        let line = format!(
+            "Cookie: {}
+",
+            "c".repeat(3900)
+        );
+        let input = line.repeat(mib * 1024 * 1024 / line.len());
+        let mut g = unlimited();
+        let t = std::time::Instant::now();
+        let mut out = vec![];
+        let mut buf = [0u8; 4];
+        for (i, ch) in input.chars().enumerate() {
+            out.extend(g.push_chunk(
+                Channel::AgentMessage,
+                ch.encode_utf8(&mut buf),
+                i as u64 / 8,
+                &red(),
+            ));
+        }
+        out.extend(g.end_turn(&red()));
+        report(
+            "1-byte chunks, carry ~4K",
+            mib,
+            &mut last,
+            t.elapsed().as_secs_f64(),
+            out.len(),
+        );
     }
 }

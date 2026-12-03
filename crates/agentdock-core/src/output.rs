@@ -20,13 +20,16 @@
 //!
 //! A match that is longer than that and for which no safe cut exists (a long header value, a long
 //! structured array) **fails closed**: the window is emitted redacted (its `applied` set gains
-//! `Truncated`) and the channel enters a dropping state. The rest of the interrupted match is
-//! dropped, counted in `dropped_bytes`, up to the next newline outside any open `[`/`{` (the
-//! structure depth is tracked conservatively: the larger of a quote-aware and a quote-blind
-//! count). The dropping state ends there (the newline itself is kept), or at `end_turn`, a
-//! channel change or `before_other_event`; it never lasts longer than the per-message and
-//! per-turn byte limits, which already bound every byte that can reach it. Better to drop too
-//! much than to leak.
+//! `Truncated`) and the channel enters a dropping state. **All remaining output of that message
+//! is dropped**, counted in `dropped_bytes`, until the next message boundary: a channel change,
+//! [`OutputGovernor::before_other_event`], [`OutputGovernor::end_turn`], or a per-message or
+//! per-turn byte limit (which stops all text anyway). No structure is parsed: dropping too much is
+//! the point.
+//!
+//! [`OutputGovernor::is_dropping`] tells the caller that a channel is in that state: it turns true
+//! in the call that emitted the `Truncated` delta and false again in the call that ends the
+//! message. P3-5b should check it after every `push_chunk` and `tick` and record or show it (for
+//! example in the event that carries the `Truncated` delta); `dropped_bytes` gives the amount.
 //!
 //! # Known limits, to be repeated in any UI or doc that mentions this module
 //!
@@ -41,7 +44,9 @@
 //!   only sent after the next chunk, [`OutputGovernor::before_other_event`] or
 //!   [`OutputGovernor::end_turn`] (a tick flushes only what is older than the cut).
 //! - `before_other_event` and a channel change flush everything: a secret that straddles such a
-//!   flush is not detected (the halves belong to different events).
+//!   flush is not detected (the halves belong to different events). In particular, calling them in
+//!   the middle of a long array or a long header value cuts that value in two; P3-5b must not
+//!   interleave other events or channels inside one message.
 //! - When a limit fires, the text before the cut is redacted first and the last `carry_chars`
 //!   characters (which could be the start of a secret) are discarded and counted as dropped.
 //! - `carry_chars` larger than 4096 is clamped to 4096 by [`OutputGovernor::new`].
@@ -176,77 +181,11 @@ struct ChannelBuf {
     first_at_ms: u64,
     in_private_key: bool,
     key_tail: String,
-    /// Fail-closed state after a fallback: the rest of the interrupted match is dropped.
-    dropping: Option<DropState>,
-}
-
-/// Bracket depth of the match that a fallback interrupted, tracked in two ways (honoring quotes
-/// and blind to them); the larger depth decides, so the state never ends early.
-#[derive(Default)]
-struct DropState {
-    depth_quoted: u32,
-    depth_blind: u32,
-    quote: Option<char>,
-    escaped: bool,
-}
-
-impl DropState {
-    /// Depth after the text of the interrupted match: from the header name (found through the
-    /// marker the redactor left at the end of the window) or, when that is not possible, from the
-    /// start of the last line.
-    fn seed(window: &str, redacted: &str) -> Self {
-        let mut state = Self::default();
-        state.feed(seed_text(window, redacted), false);
-        state
-    }
-
-    /// Scans `text`; with `stop_at_newline`, returns the index of the first newline that is
-    /// outside every structure.
-    fn feed(&mut self, text: &str, stop_at_newline: bool) -> Option<usize> {
-        for (i, c) in text.char_indices() {
-            if c == '\n' && stop_at_newline && self.depth_quoted.max(self.depth_blind) == 0 {
-                return Some(i);
-            }
-            match c {
-                '[' | '{' => self.depth_blind = self.depth_blind.saturating_add(1),
-                ']' | '}' => self.depth_blind = self.depth_blind.saturating_sub(1),
-                _ => {}
-            }
-            if self.escaped {
-                self.escaped = false;
-            } else if c == '\\' {
-                self.escaped = true;
-            } else if let Some(q) = self.quote {
-                if c == q {
-                    self.quote = None;
-                }
-            } else if c == '"' || c == '\'' {
-                self.quote = Some(c);
-            } else if c == '[' || c == '{' {
-                self.depth_quoted = self.depth_quoted.saturating_add(1);
-            } else if c == ']' || c == '}' {
-                self.depth_quoted = self.depth_quoted.saturating_sub(1);
-            }
-        }
-        None
-    }
-}
-
-/// The part of `window` that belongs to the match that runs to the end of the window.
-fn seed_text<'a>(window: &'a str, redacted: &str) -> &'a str {
-    let last_line = window.rfind('\n').map_or(window, |i| &window[i + 1..]);
-    let Some(marker) = redacted
-        .rfind(MARKER_PREFIX)
-        .filter(|_| ends_with_marker(redacted))
-    else {
-        return last_line;
-    };
-    let line_start = redacted[..marker].rfind('\n').map_or(0, |i| i + 1);
-    let header = redacted[line_start..marker].trim();
-    if header.is_empty() {
-        return last_line;
-    }
-    window.rfind(header).map_or(last_line, |p| &window[p..])
+    /// Fail-closed state after a fallback: everything up to the next message boundary is
+    /// dropped.
+    dropping: bool,
+    /// `carry.chars().count()`, kept in step with `carry`.
+    carry_chars: usize,
 }
 
 struct Part {
@@ -362,6 +301,11 @@ impl OutputGovernor {
 
         self.turn_bytes += text.len();
         self.message_bytes += text.len();
+        if self.bufs[channel.index()].dropping {
+            // Fail closed: counted now, never buffered.
+            self.dropped_bytes += text.len() as u64;
+            return out;
+        }
         self.append(channel, text, now_ms);
         if self.due(channel, now_ms) {
             self.flush_channel(channel, Mode::Partial, redactor, &mut out);
@@ -418,6 +362,11 @@ impl OutputGovernor {
         self.cancel
     }
 
+    /// Whether `channel` is in the fail-closed dropping state (see the module documentation).
+    pub fn is_dropping(&self, channel: Channel) -> bool {
+        self.bufs[channel.index()].dropping
+    }
+
     /// Bytes received but not emitted in the current turn (see the module documentation); still
     /// readable after `end_turn` until the next turn receives its first chunk or event.
     pub fn dropped_bytes(&self) -> u64 {
@@ -441,7 +390,7 @@ impl OutputGovernor {
         }
         // Characters against characters decide "unusually long carry"; the floor itself is in bytes
         // because it is compared with `pending.len()`.
-        let floor = if buf.carry.chars().count() > self.limits.carry_chars.saturating_mul(4) {
+        let floor = if buf.carry_chars > self.limits.carry_chars.saturating_mul(4) {
             buf.carry.len()
         } else {
             0
@@ -525,7 +474,7 @@ fn flush_buf(
     let mut discarded = 0u64;
     if buf.pending.is_empty() && (mode == Mode::Partial || buf.carry.is_empty()) {
         if mode == Mode::Final {
-            buf.dropping = None;
+            buf.dropping = false;
         }
         return (parts, discarded);
     }
@@ -548,7 +497,7 @@ fn flush_buf(
     }
     if mode == Mode::Final {
         // Another event or channel, or the end of the turn: the interrupted line is over.
-        buf.dropping = None;
+        buf.dropping = false;
     }
     (parts, discarded)
 }
@@ -593,19 +542,12 @@ impl ChannelBuf {
                 }
             }
         }
-        if let Some(state) = self.dropping.as_mut() {
-            // Fail closed: the rest of the interrupted match is not emitted. The newline that
-            // ends it is kept.
-            match state.feed(&input, true) {
-                Some(i) => {
-                    dropped += i as u64;
-                    input = input[i..].to_owned();
-                    self.dropping = None;
-                }
-                None => return dropped + input.len() as u64,
-            }
+        if self.dropping {
+            // Fail closed: nothing is emitted until the next message boundary.
+            return dropped + input.len() as u64;
         }
         let mut window = std::mem::take(&mut self.carry);
+        self.carry_chars = 0;
         window.push_str(&input);
 
         if has_open_private_key(&window) {
@@ -634,11 +576,12 @@ impl ChannelBuf {
             let r = redactor.redact_text(&window);
             let mut applied = r.applied;
             applied.insert(RedactionRule::Truncated);
-            self.dropping = Some(DropState::seed(&window, &r.value));
+            self.dropping = true;
             self.emit(parts, r.value, applied);
             return dropped;
         } else {
             self.carry = tail.to_owned();
+            self.carry_chars = tail.chars().count();
         }
         self.emit(parts, prefix.value, prefix.applied);
         discarded
