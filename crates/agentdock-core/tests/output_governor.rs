@@ -1627,3 +1627,90 @@ fn r7_fuzz_secrets_with_whitespace_across_modes_and_cuts() {
         assert_no_window(&all, secret, &format!("r7 fuzz {case} {name} cut={cut}"));
     }
 }
+
+// ---- round 8: the newline last resort of `safe_cut` needs `carry_chars` characters after it ----
+
+const NL_SECRET: &str = "PASSWORD_LINE_ONE\nPASSWORD_LINE_TWO";
+
+fn nl_red() -> Redactor {
+    Redactor::new(&[NL_SECRET.to_string()], &[])
+}
+
+fn nl_leads() -> [String; 2] {
+    [
+        format!("Cookie: {}\n", "v".repeat(5000)),
+        format!("lead Bearer {} ", "T".repeat(5000)),
+    ]
+}
+
+fn nl_run(lead: &str, cut: usize, mode: u8, limit_at_first: bool) -> String {
+    let r = nl_red();
+    let (a, b) = split_at_char(NL_SECRET, cut);
+    let first = format!("{lead}{a}");
+    let rest = format!("{b} done\n");
+    let limits = if limit_at_first {
+        OutputLimits {
+            max_message_bytes: first.len(),
+            ..Default::default()
+        }
+    } else {
+        OutputLimits::default()
+    };
+    let mut g = gov(limits, LimitAction::Truncated);
+    let mut out = vec![];
+    match mode {
+        0 => {
+            out.extend(g.push_chunk(Channel::AgentMessage, &first, 0, &r));
+            out.extend(g.tick(200, &r));
+            out.extend(g.push_chunk(Channel::AgentMessage, &rest, 300, &r));
+        }
+        1 => {
+            let all = format!("{first}{rest}");
+            out.extend(g.push_chunk(Channel::AgentMessage, &all, 0, &r));
+        }
+        _ => {
+            let all = format!("{first}{rest}");
+            for (c, now) in chunked(&all, 37, 20) {
+                out.extend(g.push_chunk(Channel::AgentMessage, &c, now, &r));
+            }
+        }
+    }
+    out.extend(g.end_turn(&r));
+    texts(&out)
+}
+
+#[test]
+fn r8_secret_with_newline_never_leaks_through_the_newline_last_resort() {
+    for lead in &nl_leads() {
+        for cut in 1..NL_SECRET.chars().count() {
+            for mode in 0..3u8 {
+                let all = nl_run(lead, cut, mode, false);
+                assert_no_window(&all, NL_SECRET, &format!("r8 cut={cut} mode={mode}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn r8_secret_with_newline_never_leaks_in_limit_mode() {
+    for lead in &nl_leads() {
+        for cut in 1..NL_SECRET.chars().count() {
+            for mode in 0..3u8 {
+                let all = nl_run(lead, cut, mode, true);
+                assert_no_window(&all, NL_SECRET, &format!("r8 limit cut={cut} mode={mode}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn r8_reviewer_repro_exact_inputs() {
+    let r = nl_red();
+    let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+    let first = format!("Cookie: {}\nPASSWORD_LINE_ONE\nPASS", "v".repeat(5000));
+    let mut out = g.push_chunk(Channel::AgentMessage, &first, 0, &r);
+    out.extend(g.tick(200, &r));
+    out.extend(g.push_chunk(Channel::AgentMessage, "WORD_LINE_TWO done\n", 300, &r));
+    out.extend(g.end_turn(&r));
+    assert_no_window(&texts(&out), NL_SECRET, "r8 repro");
+}

@@ -39,11 +39,13 @@
 //! `W`, so `redact(W)` recognizes it whole. `redact(W[..c])` and `redact(W[c..])` each see only a
 //! piece of it, so the equality of condition 3 does not hold and that `c` is never chosen. (This
 //! does not depend on the secret containing no whitespace.) Matches longer than `carry_chars` are
-//! outside the guarantee, as everywhere else. With no qualifying `c` the whole window is dropped and
-//! the `Delta` that carries `Truncated` contains only the marker `[REDACTED:truncated]`.
+//! outside the guarantee, as everywhere else. (When the equality holds, the emitted text is
+//! `redact(W[..c])` and a prefix of `redact(W)`, so which candidate is picked only changes how
+//! much is kept, never safety; the one exception is a candidate that violates condition 1.) With no
+//! qualifying `c` the whole window is dropped and the `Delta` that carries `Truncated` contains only the marker `[REDACTED:truncated]`.
 //!
 //! Cost: candidates are tried from the back, at most `FALLBACK_CANDIDATES` (32) of them (the
-//! earliest allowed position, then the position after each whitespace character to its left, then
+//! latest allowed position, then the position after each whitespace character to its left, then
 //! the line start); each costs two `redact_text` calls on at most one window (about 12,288
 //! characters). The fallback runs at most once per message, so the work is bounded by
 //! 33 window redactions per entry into the dropping state.
@@ -709,14 +711,15 @@ fn safe_cut(
         }
         d = if d == 0 { 1 } else { d * 2 };
     }
-    // Last resort before failing closed: right after the last newline. No plain match and no
-    // token spans a newline, and the text after it (shorter than the usual carry) stays raw. Not
-    // allowed when a match runs to the end of the window (a structured value that is still
-    // open).
+    // Last resort before failing closed: right after the last newline. Like every other
+    // candidate it needs at least `carry_chars` characters after it (otherwise a secret that
+    // contains a newline could straddle the cut); the text after it stays raw. Not allowed when a
+    // match runs to the end of the window (a structured value that is still open).
     if !ends_with_marker(&whole.value) {
         if let Some(nl) = window.rfind('\n') {
             let c = nl + 1;
-            if window[c..].chars().count() <= MAX_CARRY_CHARS.max(carry_chars) {
+            let after = window[c..].chars().count();
+            if c > 0 && after >= carry_chars && after <= MAX_CARRY_CHARS.max(carry_chars) {
                 let head = redactor.redact_text(&window[..c]);
                 let tail = redactor.redact_text(&window[c..]);
                 if head.value.len() + tail.value.len() == whole.value.len()
@@ -771,7 +774,8 @@ fn fallback_cut(
     if let Some(nl) = window[..latest].rfind('\n') {
         cands.push(nl + 1);
     }
-    cands.dedup();
+    let mut seen = std::collections::HashSet::new();
+    cands.retain(|c| seen.insert(*c));
     for c in cands {
         if c == 0 || c > latest {
             continue;
