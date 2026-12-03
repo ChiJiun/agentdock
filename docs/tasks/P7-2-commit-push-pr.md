@@ -254,7 +254,7 @@ All line numbers refer to main `c9e33cf`.
 
 | crate | Version | Status |
 | --- | --- | --- |
-| `tempfile` | `3.27.0` (MIT OR Apache-2.0), the version in main `Cargo.lock` | P7-2b adds it to `[dependencies]` of `crates/agentdock-orchestrator/Cargo.toml` (on main `8fef41f` the orchestrator has no `tempfile` at all) for the PR body file of §5 (`tempfile::NamedTempFile`); CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; only if no earlier packet added it (P4-6b adds the same entry, README "Shared files") |
+| `tempfile` | `3.27.0` (MIT OR Apache-2.0), the version in main `Cargo.lock` | P7-2b adds it to `[dependencies]` of `crates/agentdock-orchestrator/Cargo.toml` (on main `bba2620` the orchestrator has no `tempfile` at all) for the PR body file of §5 (`tempfile::NamedTempFile`); CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; only if no earlier packet added it (P4-6b adds the same entry, README "Shared files") |
 
 Crate dependencies added (`+` in §3 `Crate deps used`): `agentdock-orchestrator` gains `agentdock-integrations` (path) for `PublishService` (each only if no earlier packet added it, README "Shared files").
 

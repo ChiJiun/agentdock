@@ -39,7 +39,7 @@ P7-1a new:
 - `src-tauri/src/commands/changes.rs` (`changes_summary`, `changes_file_diff`)
 - `src-tauri/tests/fixtures/ipc/changes_summary.json`
 
-P7-1a modified: `crates/agentdock-integrations/src/git.rs` (exports; if `git.rs` becomes `git/mod.rs`, move it in this PR), `crates/agentdock-integrations/Cargo.toml` (adds `serde` with `derive` for the §4 types: not a dependency of this crate on main `8fef41f`; §9), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`.
+P7-1a modified: `crates/agentdock-integrations/src/git.rs` (exports; if `git.rs` becomes `git/mod.rs`, move it in this PR), `crates/agentdock-integrations/Cargo.toml` (adds `serde` with `derive` for the §4 types: not a dependency of this crate on main `bba2620`; §9), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`.
 
 P7-1b new: `src/ipc/changes.ts`, `src/components/ChangesPanel.tsx`, `src/components/ChangesPanel.test.tsx`.
 
@@ -229,7 +229,7 @@ All line numbers refer to main `c9e33cf`.
 
 ## 9. Dependencies
 
-No new crate in the workspace. P7-1a adds `serde` (`features = ["derive"]`, the version `agentdock-core` uses on main `8fef41f`: `1.0.229`) to `crates/agentdock-integrations/Cargo.toml`, which on main has no `serde`, if no earlier packet has added it (P6-1a adds the same entry, README "Shared files"); the §4 types derive `serde::Serialize`.
+No new crate in the workspace. P7-1a adds `serde` (`features = ["derive"]`, the version `agentdock-core` uses on main `bba2620`: `1.0.229`) to `crates/agentdock-integrations/Cargo.toml`, which on main has no `serde`, if no earlier packet has added it (P6-1a adds the same entry, README "Shared files"); the §4 types derive `serde::Serialize`.
 
 Crate dependencies added (`+` in §3 `Crate deps used`): `src-tauri` gains `agentdock-integrations` (path) for the `changes_*` commands (each only if no earlier packet added it, README "Shared files").
 

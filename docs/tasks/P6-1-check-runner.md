@@ -351,7 +351,7 @@ All line numbers refer to main `c9e33cf`.
 
 | crate | Version | Status |
 | --- | --- | --- |
-| `tokio-util` | `0.7.20` (MIT), the version in main `Cargo.lock` (`8fef41f`; a transitive dependency there) | CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; each manifest gains it only if no earlier packet added it (README "Shared files"; P6-2 adds it to `src-tauri`) |
+| `tokio-util` | `0.7.20` (MIT), the version in main `Cargo.lock` (`bba2620`; a transitive dependency there) | CONVENTIONS §0 rule 2 (b): already in main `Cargo.lock`, same version, `cargo deny check` passes, no separate audit; each manifest gains it only if no earlier packet added it (README "Shared files"; P6-2 adds it to `src-tauri`) |
 | `libc` (dev, `cfg(unix)`) | reuse P3-2's | — |
 
 Everything else reused: `agentdock-process`, `agentdock-policy`, `serde`, `serde_json`, `thiserror`, `tokio`.

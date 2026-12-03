@@ -21,10 +21,12 @@ Checks:
           is defined in at most one packet; a line that itself says it is a re-export, a reuse, an
           extension or a mirror of another packet's type is not a definition.
   deps    the §3 line `Crate deps used: <crate>: dep, +dep, dev:dep; <crate>: ...` is a planning
-          reference (CONVENTIONS §0 rule 2 lets the implementer add a workspace path crate or a
-          crate already in Cargo.lock). Violations: a third-party crate marked `+` that §9 does
-          not name, or that is not in the base Cargo.lock and has no §9 line naming it with its
-          audit. Warnings only: a crate §3 changes that the line does not list; a declared
+          reference (CONVENTIONS §0 rule 2 lets the implementer add a workspace path crate along an
+          allowed edge, or a crate already in Cargo.lock). Violations: a third-party crate marked
+          `+` that §9 does not name; one that rule 2 (b) does not cover (not in the base Cargo.lock,
+          or a per-crate license exception in deny.toml) without a §9 line that names it and says
+          `needs audit` (and not `no separate audit`); a `+agentdock-*` edge outside
+          `ALLOWED_PATH_EDGES` (rule 2 (a)). Warnings only: a crate §3 changes that the line does not list; a declared
           dependency that is neither in that crate's Cargo.toml on the base (normal and dev
           compared separately), nor added here (`+`, with §3 listing the Cargo.toml), nor added
           by a transitive §2 prerequisite (`KNOWN_DEPS` for frozen ones); and the reverse scan
@@ -90,6 +92,19 @@ EXTRA_CRATES = {"tracing", "serde", "serde_json", "tempfile", "thiserror", "toki
                 "sha2", "rand", "regex", "getrandom", "tokio-util"}
 # A prose line that names a crate only to say it is not used carries this marker.
 NO_DEP_MARK = "<!-- lint: not a dependency -->"
+# rule 2 (a): path edges an implementer may add without stopping. CONVENTIONS §2 "Crate dependency
+# direction" block, plus the desktop host and the orchestrator depending on any crate drawn below them.
+_BELOW_ORCH = {"agentdock-store", "agentdock-acp", "agentdock-policy", "agentdock-integrations",
+               "agentdock-core", "agentdock-process"}
+ALLOWED_PATH_EDGES = (
+    {("src-tauri", d) for d in _BELOW_ORCH | {"agentdock-orchestrator"}}
+    | {("agentdock-orchestrator", d) for d in _BELOW_ORCH}
+    | {(c, "agentdock-core") for c in ("agentdock-store", "agentdock-acp", "agentdock-policy", "agentdock-integrations")}
+    | {("agentdock-acp", "agentdock-process"), ("agentdock-integrations", "agentdock-process"),
+       ("agentdock-integrations", "agentdock-policy")}
+)
+NEEDS_AUDIT_RE = re.compile(r"needs\W{0,4}audit", re.I)
+NO_AUDIT_RE = re.compile(r"no\W+(?:separate\W+)?audit", re.I)
 DECL_RE = re.compile(r"^\s*(?:[-*]\s*)?Crate deps used:\s*(.*)$")
 
 PKT_ID = r"P\d-\d+[a-z]?"
@@ -161,6 +176,17 @@ class Base:
         except tomllib.TOMLDecodeError as e:
             raise LintError(f"Cargo.lock on {self.ref} does not parse: {e}") from None
         return {norm(p["name"]) for p in data.get("package", []) if "name" in p}
+
+    def license_exceptions(self) -> set[str]:
+        """Crates that deny.toml lets through only with a per-crate license exception."""
+        text = self.read("deny.toml")
+        if text is None:
+            return set()
+        try:
+            data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise LintError(f"deny.toml on {self.ref} does not parse: {e}") from None
+        return {norm(e["crate"]) for e in data.get("licenses", {}).get("exceptions", []) if "crate" in e}
 
 
 class Packet:
@@ -465,6 +491,7 @@ def check_deps(packets, by_id, base, out, warn):
     """`out` gets the violations (rule 2 (b) audit gate), `warn` the planning-reference gaps."""
     names = known_crates(base)
     lock = base.lock_names()
+    license_exc = base.license_exceptions()
     ext = "|".join(sorted((re.escape(n.replace("-", "_")) for n in names), key=len, reverse=True))
     use_re = re.compile(r"(?<![\w:-])(agentdock_\w+|%s)::" % ext)  # not `std::time::`, `crate::x::`
     tick_re = re.compile(r"`(%s)`" % "|".join(sorted((re.escape(n) for n in names | {n.replace("-", "_") for n in names}),
@@ -500,14 +527,21 @@ def check_deps(packets, by_id, base, out, warn):
                     if f"{crate_dir(c)}/Cargo.toml" not in sec3:
                         warn.append((p, ln, "deps", f"`{c}: +{label}`: §3 does not list `{crate_dir(c)}/Cargo.toml`"))
                     if dep.startswith("agentdock-"):
-                        continue  # workspace path crate: rule 2 (a)
+                        if (c, dep) not in ALLOWED_PATH_EDGES:
+                            out.append((p, ln, "deps", f"`{c}: +{label}`: the edge {c} → {dep} is not one CONVENTIONS §0 "
+                                                       f"rule 2 (a) allows (§2 direction block; desktop and orchestrator "
+                                                       f"may depend on any crate below them)"))
+                        continue
                     name_re = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(dep).replace("\\-", "[-_]"))
                     if not name_re.search(sec9):
                         out.append((p, ln, "deps", f"`{c}: +{label}`: §9 does not name `{dep}`"))
-                    elif dep not in lock and not any(name_re.search(l) and re.search(r"audit", l, re.I)
-                                                     for l in sec9.split("\n")):
-                        out.append((p, ln, "deps", f"`{c}: +{label}`: `{dep}` is not in Cargo.lock on {base.ref}, "
-                                                   f"so §9 names it with its dependency audit (CONVENTIONS §0 rule 2)"))
+                    elif (dep not in lock or dep in license_exc) and not any(
+                            name_re.search(l) and NEEDS_AUDIT_RE.search(l) and not NO_AUDIT_RE.search(l)
+                            for l in sec9.split("\n")):
+                        why = (f"needs a per-crate license exception in deny.toml" if dep in lock
+                               else f"is not in Cargo.lock on {base.ref}")
+                        out.append((p, ln, "deps", f"`{c}: +{label}`: `{dep}` {why}, so a §9 line names it and says "
+                                                   f"**needs audit** (not `no separate audit`; CONVENTIONS §0 rule 2 (b), §4)"))
                     continue
                 on_main = dep in have[kind] or (kind == "dev" and dep in have["normal"])
                 if on_main:
