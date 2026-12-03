@@ -1,0 +1,38 @@
+[package]
+name = "agentdock-integrations"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+agentdock-core = { path = "../agentdock-core" }
+agentdock-policy = { path = "../agentdock-policy" }
+agentdock-process = { path = "../agentdock-process" }
+thiserror = "2.0.21"
+# Same pin and features as agentdock-process (ADR-0002): kill the whole git process tree.
+process-wrap = { version = "=10.0.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
+# `macros` for `try_join!` in the capped reader (P5-1 section 9 lists process, io-util, time).
+tokio = { version = "1.54.1", features = ["process", "io-util", "rt", "time", "macros"] }
+
+[target.'cfg(windows)'.dependencies]
+# Must equal the `windows` version process-wrap 10.0.1 uses (CreationFlags takes its type).
+windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Test-only local named pipe used as an observable stand-in for a UNC share (round 6).
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }
+
+[dev-dependencies]
+# Same version agentdock-policy already uses; temp repos for the integration tests.
+tempfile = "3.27.0"
+
+[[bin]]
+name = "agentdock-test-marker"
+path = "src/bin/agentdock-test-marker.rs"
+test = false
+doc = false

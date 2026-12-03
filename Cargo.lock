@@ -94,6 +94,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentdock-integrations"
+version = "0.1.0"
+dependencies = [
+ "agentdock-core",
+ "agentdock-policy",
+ "agentdock-process",
+ "process-wrap",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows",
+]
+
+[[package]]
 name = "agentdock-mock-agent"
 version = "0.1.0"
 dependencies = [
