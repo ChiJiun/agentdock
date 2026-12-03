@@ -8,8 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentdock_acp::{
-    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason, InitializeInfo,
-    PermissionDecision, PermissionKind, StopReason, EVENT_CHANNEL_CAPACITY,
+    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason, ConfigOptionView,
+    InitializeInfo, ModeView, NewSessionInfo, PermissionDecision, PermissionKind, StopReason,
+    EVENT_CHANNEL_CAPACITY,
 };
 use agentdock_process::ExitKind;
 use common::*;
@@ -451,6 +452,184 @@ async fn prompt_error_is_agent_error() {
         matches!(&err, AcpError::Agent { code: -32603, message } if message == "boom"),
         "{err:?}"
     );
+    h.finish().await;
+}
+
+// --- P3-10a: session modes and config options ---
+
+/// Like [`start`], but opens the session with `new_session_info`.
+async fn start_info(scenario: &str) -> (Harness, NewSessionInfo) {
+    let dir = TempDir::new(scenario);
+    let cmd = command(mock_agent(), scenario, dir.path());
+    let (conn, info, rx) = AcpConnection::start(&cmd, AcpTimeouts::default())
+        .await
+        .expect("start");
+    let session = conn
+        .new_session_info(dir.path())
+        .await
+        .expect("session/new");
+    assert_eq!(session.id, AcpSessionId("mock-session-1".into()));
+    let h = Harness {
+        conn: Arc::new(conn),
+        info,
+        rx,
+        session: session.id.clone(),
+        _dir: dir,
+    };
+    (h, session)
+}
+
+/// The `set-calls: ...` text the `modes` / `config-options` mock sends on every prompt: every
+/// `session/set_mode` and `session/set_config_option` request it received, in order.
+async fn mock_set_calls(h: &mut Harness) -> String {
+    assert_eq!(
+        h.conn.prompt(&h.session, "report").await.unwrap(),
+        StopReason::EndTurn
+    );
+    let (text, others) = drain_now(&mut h.rx);
+    assert!(others.is_empty(), "{others:?}");
+    text.split("set-calls: ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no set-calls text in {text:?}"))
+        .to_owned()
+}
+
+fn mode(id: &str, name: &str) -> ModeView {
+    ModeView {
+        id: id.into(),
+        name: name.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_session_info_reads_modes() {
+    let (mut h, info) = start_info("modes").await;
+    assert_eq!(info.current_mode.as_deref(), Some("ask"));
+    assert_eq!(
+        info.available_modes,
+        vec![mode("ask", "Ask"), mode("code", "Code")]
+    );
+    assert!(info.config_options.is_empty());
+
+    // The scenario reports a mode change on its first prompt; the facade passes it through raw.
+    assert_eq!(
+        h.conn.prompt(&h.session, "x").await.unwrap(),
+        StopReason::EndTurn
+    );
+    let mut mode_updates = vec![];
+    while let Ok(event) = h.rx.try_recv() {
+        if let AcpEvent::SessionUpdate { update, .. } = event {
+            if update["sessionUpdate"] == "current_mode_update" {
+                mode_updates.push(update["currentModeId"].clone());
+            }
+        }
+    }
+    assert_eq!(mode_updates, vec![serde_json::json!("code")]);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn new_session_info_reads_config_options() {
+    let (h, info) = start_info("config-options").await;
+    assert_eq!(info.current_mode, None);
+    assert!(info.available_modes.is_empty());
+    assert_eq!(
+        info.config_options,
+        vec![
+            ConfigOptionView {
+                id: "mode".into(),
+                category: Some("mode".into()),
+                current_value: Some("ask".into()),
+                values: vec!["ask".into(), "code".into()],
+            },
+            ConfigOptionView {
+                id: "model".into(),
+                category: Some("model".into()),
+                current_value: Some("mock-model-a".into()),
+                // Flattened from two groups, in wire order.
+                values: vec!["mock-model-a".into(), "mock-model-b".into()],
+            },
+            ConfigOptionView {
+                id: "effort".into(),
+                category: Some("thought_level".into()),
+                current_value: Some("medium".into()),
+                values: vec!["low".into(), "medium".into(), "high".into()],
+            },
+        ]
+    );
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_modes_is_empty_not_error() {
+    let (h, info) = start_info("no-modes").await;
+    assert_eq!(info.current_mode, None);
+    assert!(info.available_modes.is_empty());
+    assert!(info.config_options.is_empty());
+    // `new_session` stays a thin wrapper and still works on the same connection.
+    assert_eq!(
+        h.conn.new_session(h._dir.path()).await.unwrap(),
+        AcpSessionId("mock-session-1".into())
+    );
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_mode_rejects_unoffered_id() {
+    let (mut h, _) = start_info("modes").await;
+    let err = h.conn.set_mode(&h.session, "yolo").await.unwrap_err();
+    assert!(
+        matches!(&err, AcpError::OptionNotOffered(o) if o == "yolo"),
+        "{err:?}"
+    );
+    // A session the facade did not open offers nothing.
+    let other = AcpSessionId("other-session".into());
+    assert!(matches!(
+        h.conn.set_mode(&other, "code").await,
+        Err(AcpError::OptionNotOffered(_))
+    ));
+    assert_eq!(mock_set_calls(&mut h).await, "none");
+
+    // An offered id is sent and answered.
+    h.conn.set_mode(&h.session, "code").await.unwrap();
+    assert_eq!(mock_set_calls(&mut h).await, "set_mode code");
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn set_mode_config_option_refuses_model_category() {
+    let (mut h, _) = start_info("config-options").await;
+    // (config id, value, what `OptionNotOffered` names)
+    for (config_id, value, named) in [
+        // Offered values of options that are not `mode` options.
+        ("model", "mock-model-b", "model"),
+        ("effort", "high", "effort"),
+        // A `mode` option, but a value it does not offer.
+        ("mode", "yolo", "yolo"),
+        ("missing", "code", "missing"),
+    ] {
+        let err = h
+            .conn
+            .set_mode_config_option(&h.session, config_id, value)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, AcpError::OptionNotOffered(o) if o == named),
+            "{config_id}: {err:?}"
+        );
+    }
+    // No `modes` in this scenario: `set_mode` has nothing to choose from.
+    assert!(matches!(
+        h.conn.set_mode(&h.session, "code").await,
+        Err(AcpError::OptionNotOffered(_))
+    ));
+    assert_eq!(mock_set_calls(&mut h).await, "none");
+
+    h.conn
+        .set_mode_config_option(&h.session, "mode", "code")
+        .await
+        .unwrap();
+    assert_eq!(mock_set_calls(&mut h).await, "set_config_option mode=code");
     h.finish().await;
 }
 

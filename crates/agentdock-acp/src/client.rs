@@ -22,6 +22,7 @@
 mod events;
 mod permissions;
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -32,7 +33,8 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities,
     InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
     RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionNotification, TextContent,
+    SessionConfigOptionValue, SessionNotification, SetSessionConfigOptionRequest,
+    SetSessionModeRequest, TextContent,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{is_connection_terminated, is_incoming_transport_closed, Agent};
@@ -44,8 +46,8 @@ use tokio::task::JoinHandle;
 
 use crate::framing::{framed_lines, line_sink, FrameError, FramingStats, DEFAULT_MAX_LINE_BYTES};
 pub use events::{
-    AcpEvent, AcpSessionId, CloseReason, PermissionDecision, PermissionKind, PermissionOptionView,
-    PermissionTicket, StopReason,
+    AcpEvent, AcpSessionId, CloseReason, ConfigOptionView, ModeView, NewSessionInfo,
+    PermissionDecision, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
 };
 use permissions::{Outcome, PermissionRegistry, PermissionResponder};
 
@@ -135,6 +137,9 @@ pub struct AcpConnection {
     timeouts: AcpTimeouts,
     stats: Arc<Mutex<FramingStats>>,
     life: Lifecycle,
+    /// The last [`NewSessionInfo`] of every session this connection opened; `set_mode` and
+    /// `set_mode_config_option` only send what it offers (P3-10).
+    sessions: Mutex<HashMap<AcpSessionId, NewSessionInfo>>,
 }
 
 impl std::fmt::Debug for AcpConnection {
@@ -250,6 +255,7 @@ impl AcpConnection {
                     timeouts: t,
                     stats,
                     life,
+                    sessions: Mutex::new(HashMap::new()),
                 },
                 info,
                 events_rx,
@@ -261,15 +267,89 @@ impl AcpConnection {
         }
     }
 
+    /// `session/new`, returning only the session id (see [`new_session_info`](Self::new_session_info)).
     pub async fn new_session(&self, cwd: &Path) -> Result<AcpSessionId, AcpError> {
+        self.new_session_info(cwd).await.map(|info| info.id)
+    }
+
+    /// `session/new` and the optional `modes` / `configOptions` of its response (absent →
+    /// `None` / empty, never an error). The result is also kept as the session's offer for
+    /// [`set_mode`](Self::set_mode) and [`set_mode_config_option`](Self::set_mode_config_option).
+    pub async fn new_session_info(&self, cwd: &Path) -> Result<NewSessionInfo, AcpError> {
         self.ensure_open()?;
         let request = self
             .cx
             .send_request(NewSessionRequest::new(cwd.to_path_buf()))
             .block_task();
+        let response = match tokio::time::timeout(self.timeouts.new_session, request).await {
+            Err(_) => return Err(AcpError::Timeout("session/new")),
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) => return Err(self.life.shared.map_error(e)),
+        };
+        let info = events::new_session_info(response);
+        lock(&self.sessions).insert(info.id.clone(), info.clone());
+        Ok(info)
+    }
+
+    /// `session/set_mode`. `mode_id` must be one of the session's `available_modes` from its
+    /// last [`NewSessionInfo`]; otherwise `Err(OptionNotOffered)` and nothing is sent. Waits for
+    /// the agent's answer at most `AcpTimeouts::new_session`.
+    pub async fn set_mode(&self, session: &AcpSessionId, mode_id: &str) -> Result<(), AcpError> {
+        let offered = lock(&self.sessions)
+            .get(session)
+            .is_some_and(|info| info.available_modes.iter().any(|m| m.id == mode_id));
+        if !offered {
+            return Err(AcpError::OptionNotOffered(mode_id.to_owned()));
+        }
+        self.ensure_open()?;
+        let request = self
+            .cx
+            .send_request(SetSessionModeRequest::new(
+                session.0.clone(),
+                mode_id.to_owned(),
+            ))
+            .block_task();
         match tokio::time::timeout(self.timeouts.new_session, request).await {
-            Err(_) => Err(AcpError::Timeout("session/new")),
-            Ok(Ok(response)) => Ok(AcpSessionId(response.session_id.0.to_string())),
+            Err(_) => Err(AcpError::Timeout("session/set_mode")),
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(e)) => Err(self.life.shared.map_error(e)),
+        }
+    }
+
+    /// `session/set_config_option` for a `select` option whose category is `mode`, with a value
+    /// that option offers (both from the session's last [`NewSessionInfo`]). Any other option
+    /// (`model`, `thought_level`, no category, ...) or value → `Err(OptionNotOffered)` and
+    /// nothing is sent: AgentDock never changes the agent's model or effort (P3-10 §1). Waits
+    /// for the agent's answer at most `AcpTimeouts::new_session`.
+    pub async fn set_mode_config_option(
+        &self,
+        session: &AcpSessionId,
+        config_id: &str,
+        value: &str,
+    ) -> Result<(), AcpError> {
+        // `Some(true)`: a `mode` option offering `value`; `Some(false)`: a `mode` option that
+        // does not offer it; `None`: no such option, or not a `mode` option.
+        let offered = lock(&self.sessions).get(session).and_then(|info| {
+            info.config_options
+                .iter()
+                .find(|o| o.id == config_id && o.category.as_deref() == Some("mode"))
+                .map(|o| o.values.iter().any(|v| v == value))
+        });
+        match offered {
+            Some(true) => {}
+            Some(false) => return Err(AcpError::OptionNotOffered(value.to_owned())),
+            None => return Err(AcpError::OptionNotOffered(config_id.to_owned())),
+        }
+        self.ensure_open()?;
+        let request = SetSessionConfigOptionRequest::new(
+            session.0.clone(),
+            config_id.to_owned(),
+            SessionConfigOptionValue::value_id(value.to_owned()),
+        );
+        let request = self.cx.send_request(request).block_task();
+        match tokio::time::timeout(self.timeouts.new_session, request).await {
+            Err(_) => Err(AcpError::Timeout("session/set_config_option")),
+            Ok(Ok(_)) => Ok(()),
             Ok(Err(e)) => Err(self.life.shared.map_error(e)),
         }
     }

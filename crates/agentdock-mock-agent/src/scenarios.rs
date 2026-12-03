@@ -3,7 +3,7 @@
 use std::process::{exit, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::wire;
 use crate::{send, sleep_bounded, write_raw, Ctx, Msg};
@@ -38,6 +38,9 @@ pub enum Scenario {
     PermissionTwo,
     PermissionFault,
     Scripted,
+    Modes,
+    ConfigOptions,
+    NoModes,
 }
 
 impl Scenario {
@@ -64,6 +67,9 @@ impl Scenario {
             "permission-two" => Self::PermissionTwo,
             "permission-fault" => Self::PermissionFault,
             "scripted" => Self::Scripted,
+            "modes" => Self::Modes,
+            "config-options" => Self::ConfigOptions,
+            "no-modes" => Self::NoModes,
             _ => return None,
         })
     }
@@ -98,9 +104,16 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 // Right after the response: the client may not have stored the session id yet.
                 send(&wire::text_chunk("early update"));
             }
+            Scenario::Modes => send(&wire::result(id, modes_session_result())),
+            Scenario::ConfigOptions => send(&wire::result(id, config_session_result(None))),
+            // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
             _ => send(&wire::result(id, wire::new_session_result())),
         },
         "session/prompt" => run_prompt(ctx, id, &prompt_text(params)),
+        "session/set_mode" if ctx.scenario == Scenario::Modes => set_mode(id, params),
+        "session/set_config_option" if ctx.scenario == Scenario::ConfigOptions => {
+            set_config_option(id, params);
+        }
         _ => send(&wire::error(id, -32601, "Method not found")),
     }
 }
@@ -165,14 +178,155 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         Scenario::PermissionFault => permission_fault(ctx),
         // `early-update` prompts follow the `scripted` directives (no directive → `echo`).
         Scenario::Scripted | Scenario::EarlyUpdate => scripted(ctx, id, text),
+        Scenario::Modes => {
+            if !FIRST_PROMPT_SEEN.replace(true) {
+                send(&mode_update("code"));
+            }
+            report_set_calls(id);
+        }
+        Scenario::ConfigOptions => report_set_calls(id),
         // The remaining scenarios fail earlier (initialize/session/new) or never read stdin.
         Scenario::Echo
         | Scenario::HangInit
         | Scenario::WrongVersion
         | Scenario::ExitEarly
         | Scenario::SleepForever
-        | Scenario::AuthRequired => echo(id, text),
+        | Scenario::AuthRequired
+        | Scenario::NoModes => echo(id, text),
     }
+}
+
+// ---- modes / config-options (P3-10) ------------------------------------------------------
+
+thread_local! {
+    /// Every `session/set_mode` / `session/set_config_option` request received, in order, as
+    /// `set_mode <modeId>` / `set_config_option <configId>=<value>` (also the refused ones).
+    static SET_CALLS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// `modes`: the first prompt has run (it sends the mode change once).
+    static FIRST_PROMPT_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+const MODE_IDS: [(&str, &str); 2] = [("ask", "Ask"), ("code", "Code")];
+
+fn modes_session_result() -> Value {
+    let modes: Vec<Value> = MODE_IDS
+        .iter()
+        .map(|(id, name)| json!({"id": id, "name": name}))
+        .collect();
+    json!({"sessionId": wire::SESSION_ID,
+           "modes": {"currentModeId": "ask", "availableModes": modes}})
+}
+
+/// `configOptions` with categories `mode`, `model` (grouped values) and `thought_level`.
+/// `changed` replaces one option's `currentValue` (the `session/set_config_option` answer).
+fn config_options(changed: Option<(&str, &str)>) -> Value {
+    let current = |config_id: &str, default: &str| -> String {
+        match changed {
+            Some((id, value)) if id == config_id => value.to_owned(),
+            _ => default.to_owned(),
+        }
+    };
+    json!([
+        {"id": "mode", "name": "Mode", "category": "mode", "type": "select",
+         "currentValue": current("mode", "ask"),
+         "options": [{"value": "ask", "name": "Ask"}, {"value": "code", "name": "Code"}]},
+        {"id": "model", "name": "Model", "category": "model", "type": "select",
+         "currentValue": current("model", "mock-model-a"),
+         "options": [
+            {"group": "fast", "name": "Fast", "options": [{"value": "mock-model-a", "name": "A"}]},
+            {"group": "smart", "name": "Smart", "options": [{"value": "mock-model-b", "name": "B"}]}]},
+        {"id": "effort", "name": "Thought level", "category": "thought_level", "type": "select",
+         "currentValue": current("effort", "medium"),
+         "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"},
+                     {"value": "high", "name": "High"}]}
+    ])
+}
+
+fn config_session_result(changed: Option<(&str, &str)>) -> Value {
+    json!({"sessionId": wire::SESSION_ID, "configOptions": config_options(changed)})
+}
+
+fn mode_update(mode_id: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":wire::SESSION_ID,
+        "update":{"sessionUpdate":"current_mode_update","currentModeId":mode_id}}})
+}
+
+fn param_str<'a>(params: Option<&'a Value>, name: &str) -> &'a str {
+    params
+        .and_then(|p| p.get(name))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+}
+
+fn record_set_call(call: String) {
+    SET_CALLS.with(|calls| calls.borrow_mut().push(call));
+}
+
+/// Accepts an offered mode id (empty result); anything else is `-32602`.
+fn set_mode(id: &Value, params: Option<&Value>) {
+    let mode_id = param_str(params, "modeId");
+    record_set_call(format!("set_mode {mode_id}"));
+    if MODE_IDS.iter().any(|(offered, _)| *offered == mode_id) {
+        send(&wire::result(id, json!({})));
+    } else {
+        send(&wire::error(id, -32602, "Invalid params"));
+    }
+}
+
+/// Accepts a value the option offers and answers the full `configOptions` with it applied
+/// (not remembered for later answers); anything else is `-32602`.
+fn set_config_option(id: &Value, params: Option<&Value>) {
+    let config_id = param_str(params, "configId");
+    let value = params.and_then(|p| p.get("value"));
+    let shown = match value {
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+        None => String::new(),
+    };
+    record_set_call(format!("set_config_option {config_id}={shown}"));
+    let offered = config_options(None).as_array().is_some_and(|options| {
+        options
+            .iter()
+            .find(|o| o["id"] == config_id)
+            .is_some_and(|o| config_values(o).contains(&shown))
+    });
+    if offered && matches!(value, Some(Value::String(_))) {
+        send(&wire::result(
+            id,
+            json!({"configOptions": config_options(Some((config_id, &shown)))}),
+        ));
+    } else {
+        send(&wire::error(id, -32602, "Invalid params"));
+    }
+}
+
+/// The select values of one option, flattened from groups.
+fn config_values(option: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in option["options"].as_array().into_iter().flatten() {
+        match entry["options"].as_array() {
+            Some(group) => out.extend(
+                group
+                    .iter()
+                    .filter_map(|o| o["value"].as_str().map(str::to_owned)),
+            ),
+            None => out.extend(entry["value"].as_str().map(str::to_owned)),
+        }
+    }
+    out
+}
+
+/// Final message of a `modes` / `config-options` turn: `set-calls: <calls joined by "; ">`
+/// or `set-calls: none`, then `end_turn`.
+fn report_set_calls(id: &Value) {
+    let calls = SET_CALLS.with(|calls| calls.borrow().join("; "));
+    let calls = if calls.is_empty() {
+        "none".to_owned()
+    } else {
+        calls
+    };
+    send(&wire::text_chunk(&format!("set-calls: {calls}")));
+    end_turn(id);
 }
 
 fn end_turn(id: &Value) {
@@ -618,6 +772,9 @@ mod tests {
             "permission-two",
             "permission-fault",
             "scripted",
+            "modes",
+            "config-options",
+            "no-modes",
         ] {
             assert!(Scenario::parse(name).is_some(), "{name}");
         }

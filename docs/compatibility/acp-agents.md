@@ -4,20 +4,20 @@ Status: living document (P3-6). A row is filled **only** from a run someone actu
 
 ## Results
 
-| Agent | Version | Launch | OS / version | initialize | session/new | prompt streaming | cancel | permission forwarding | behavior when login is needed | test date | AgentDock commit | notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| mock (`agentdock-mock-agent`) | workspace 0.1.0 | executable (debug build) | Windows 11 Pro 10.0.26300 | pass | pass | pass | pass | pass | n/a | 2026-11-29 | base `05ef93b` + P3-6 branch | `cargo test -p agentdock-acp --test client_mock` on the implementer's machine; Linux and `windows-latest` results are the CI jobs of the PR |
-| claude-agent-acp | 0.109.1 (npm, checked 2026-11-22) | node_script | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | needs Node >= 22 |
-| claude-agent-acp | 0.109.1 | node_script | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | needs Node >= 22 |
-| claude-agent-acp | standalone release binary | executable | Windows 11 x64 | not run | not run | not run | not run | not run | not run | not run | not run | no Node.js needed (claude-agent-acp README "Standalone executables") |
-| codex-acp | 2.9.0 (npm, checked 2026-11-22) | node_script | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | package `@agentclientprotocol/codex-acp`, not `@zed-industries/codex-acp` |
-| codex-acp | 2.9.0 | node_script | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | |
-| Gemini CLI (`@google/gemini-cli`) | 0.72.0 (npm latest, checked 2026-12-03) | node_script, `args: ["--acp"]` | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | needs Node >= 20; Google login or `GEMINI_API_KEY`; see "Gemini CLI and Grok Build" below |
-| Gemini CLI (`@google/gemini-cli`) | 0.72.0 | node_script, `args: ["--acp"]` | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | |
-| Grok Build (`grok`) | not checked (npm `@xai-official/grok` was 1.0.100 on 2026-12-03; the installer's version was not checked) | executable, `args: ["agent", "stdio"]` | Windows 11 x64 | not run | not run | not run | not run | not run | not run | not run | not run | PowerShell installer; Windows is documented as "PowerShell or WSL"; see below |
-| Grok Build (`grok`) | not checked | executable, `args: ["agent", "stdio"]` | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | |
+| Agent | Version | Launch | OS / version | initialize | session/new | prompt streaming | cancel | permission forwarding | session modes | config options | behavior when login is needed | test date | AgentDock commit | notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| mock (`agentdock-mock-agent`) | workspace 0.1.0 | executable (debug build) | Windows 11 Pro 10.0.26300 | pass | pass | pass | pass | pass | pass (P3-10a) | pass (P3-10a) | n/a | 2026-11-29 | base `05ef93b` + P3-6 branch | `cargo test -p agentdock-acp --test client_mock` on the implementer's machine; Linux and `windows-latest` results are the CI jobs of the PR; `session modes` / `config options`: scenarios `modes`, `config-options`, `no-modes` on the P3-10a branch (base `b739480`), 2026-12-04 |
+| claude-agent-acp | 0.109.1 (npm, checked 2026-11-22) | node_script | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | needs Node >= 22 |
+| claude-agent-acp | 0.109.1 | node_script | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | needs Node >= 22 |
+| claude-agent-acp | standalone release binary | executable | Windows 11 x64 | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | no Node.js needed (claude-agent-acp README "Standalone executables") |
+| codex-acp | 2.9.0 (npm, checked 2026-11-22) | node_script | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | package `@agentclientprotocol/codex-acp`, not `@zed-industries/codex-acp` |
+| codex-acp | 2.9.0 | node_script | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | |
+| Gemini CLI (`@google/gemini-cli`) | 0.72.0 (npm latest, checked 2026-12-03) | node_script, `args: ["--acp"]` | Windows 11 | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | needs Node >= 20; Google login or `GEMINI_API_KEY`; see "Gemini CLI and Grok Build" below |
+| Gemini CLI (`@google/gemini-cli`) | 0.72.0 | node_script, `args: ["--acp"]` | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | |
+| Grok Build (`grok`) | not checked (npm `@xai-official/grok` was 1.0.100 on 2026-12-03; the installer's version was not checked) | executable, `args: ["agent", "stdio"]` | Windows 11 x64 | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | PowerShell installer; Windows is documented as "PowerShell or WSL"; see below |
+| Grok Build (`grok`) | not checked | executable, `args: ["agent", "stdio"]` | Linux (Ubuntu 24.04) | not run | not run | not run | not run | not run | not run | not run | not run | not run | not run | |
 
-Cell values: `pass`, `fail (<short reason>)`, `not run`, `n/a`. Put the exact `claude-agent-acp` / `codex-acp` version that `package.json` reports, the Node version and the OS build in the row, and the AgentDock commit the E2E ran at.
+Cell values: `pass`, `fail (<short reason>)`, `not run`, `n/a`. `session modes` and `config options` (P3-10) record what the agent's `session/new` response exposes: `modes` (`currentModeId`, `availableModes`) and `configOptions` (with their categories). For a real agent write which one it sends and its mode ids, for example `yes: default, plan` or `absent`; the owner's E2E fills them, a model never does. Put the exact `claude-agent-acp` / `codex-acp` version that `package.json` reports, the Node version and the OS build in the row, and the AgentDock commit the E2E ran at.
 
 ## Gemini CLI and Grok Build (P3-8)
 
