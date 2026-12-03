@@ -40,6 +40,7 @@ P3-10b:
 - New: `crates/agentdock-orchestrator/src/config_snapshot.rs` (pure mapping), `crates/agentdock-store/src/migrations/000N_session_config.sql` (next free number when it merges), `src-tauri/src/commands/session_config.rs`, `src/ipc/sessionConfig.ts`, `src/components/SessionConfigBadge.tsx`, `src/components/SessionConfigBadge.test.tsx`.
 - Modified (fixed files): `crates/agentdock-orchestrator/src/session_runtime.rs` (launch step and update mapping), `crates/agentdock-orchestrator/src/acp_map.rs` (`current_mode_update`, `config_option_update` no longer `Ignored`), `crates/agentdock-orchestrator/tests/session_runtime_mock.rs`, `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, line 88, gains the migration), `crates/agentdock-store/src/projector/apply.rs` (move `session.config_reported` out of the "no projection row" arm P2-8a put it in, into its own arm), `crates/agentdock-store/src/projector/mod.rs` (the read model: `SessionRow` (line 100), `session_row` (line 188) and the column list of `sessions_of` (line 274) gain the snapshot columns; `read.rs` only reads events), `crates/agentdock-orchestrator/tests/real_agent_e2e.rs` or `crates/agentdock-acp/tests/real_agent_e2e.rs` (wherever P3-6/P3-8 put it: one `#[ignore]` test per agent), `src-tauri` registration files as in P3-7, `src/i18n/messages.ts`.
 - Ripple: `SessionRow` gains columns → `rg -n "SessionRow \{|FROM sessions" crates src-tauri`: every literal and column list (known: `projector/mod.rs` 100, 189, 275).
+- Ripple: `SessionConfig.permission_mode: Option<String>` (P3-5b's type, `session_runtime.rs` 112 at `66e0f25`) → `rg -n "SessionConfig \{" crates src-tauri`: every literal adds it (README "Shared files", P3-5b item).
 - Ripple: the migration, if it is the first to land (README "Shared files") → `rg -n "MIGRATIONS\[0\]|user_version|version, 2|pre-v2|supported, 1" crates src-tauri` (known: `crates/agentdock-store/tests/lock_and_migrate.rs` 114–121, 212, 214, 217, 226, 254, 270, 293; `src/projector/lifecycle.rs` 1388).
 
 ## 4. Public types and signatures
@@ -155,6 +156,7 @@ cargo test -p agentdock-acp --test adapters_config                        # P3-1
 cargo test -p agentdock-orchestrator --test session_runtime_mock -- --test-threads=1   # P3-10b: previous count + 8
 cargo test -p agentdock-orchestrator --lib config_snapshot::             # P3-10b: the 3 unit tests above (the 8 runtime tests run in the session_runtime_mock line)
 npm test                                                                  # 3 new tests
+npm run typecheck                                                         # the IPC code `adapter_forbidden_mode` is typed (CONVENTIONS §0 rule 6)
 python -B -I docs/contracts/validate_fixtures.py
 cargo clippy --workspace --all-targets -- -D warnings                     # every test target of every workspace member compiles (§3 ripple hits)
 ```

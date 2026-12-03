@@ -1,6 +1,6 @@
 # P3-9: Workspace trust gate (detect project-level agent configuration, confirm before launching an agent)
 
-> **繁中摘要**：在 AgentDock 啟動任何 ACP agent 子程序之前，先掃描該次啟動的工作目錄（task worktree）與專案主 checkout，找出會被 agent 讀取並可能執行程式的專案層設定（`.claude/settings.json` 的 hooks、`.claude/settings.local.json`、`.mcp.json`、`.codex/` 下的 `config.toml` 與 hooks、`.gemini/settings.json` 等），列給使用者確認；使用者確認信任前、或確認後這些檔案的內容有變（例如 agent 在 worktree 裡改了 hooks），一律不啟動。偵測規則是有版本的資料：內建一份，使用者可在 app data 加規則但不能刪內建規則。信任紀錄存在 app data（不在 repo），用檔案 sha256 判斷是否變更。只讀檔、只記檔名與頂層 key 名稱，不記內容（設定裡可能有 token）。限制要誠實揭露：只管得到 AgentDock 自己啟動的程序，使用者自己在終端機跑的 agent 不受影響；規則清單會隨 agent 版本過時。本包提供 gate、Tauri command 與確認對話框；P8-3 在每次 `SessionRuntime::launch` 前呼叫它，被擋時以 `interrupted{workspace_trust_required}` 停下。模型等級：強模型實作＋強模型審查。
+> **繁中摘要**：在 AgentDock 啟動任何 ACP agent 子程序之前，先掃描該次啟動的工作目錄（task worktree）與專案主 checkout，找出會被 agent 讀取並可能執行程式的專案層設定（`.claude/settings.json` 的 hooks、`.claude/settings.local.json`、`.mcp.json`、`.codex/` 下的 `config.toml` 與 hooks、`.gemini/settings.json` 等），列給使用者確認；使用者確認信任前、或確認後這些檔案的內容有變（例如 agent 在 worktree 裡改了 hooks），一律不啟動。偵測規則是有版本的資料：內建一份，使用者可在 app data 加規則但不能刪內建規則。信任紀錄存在 app data（不在 repo），用檔案 sha256 判斷是否變更；紀錄以專案為單位，同專案平行 task 的 worktree 設定不同時會輪流要求重新確認（已知限制，只會多問、不會少擋）。只讀檔、只記檔名與頂層 key 名稱，不記內容（設定裡可能有 token）。限制要誠實揭露：只管得到 AgentDock 自己啟動的程序，使用者自己在終端機跑的 agent 不受影響；規則清單會隨 agent 版本過時。本包提供 gate、Tauri command 與確認對話框；P8-3 在每次 `SessionRuntime::launch` 前呼叫它，被擋時以 `interrupted{workspace_trust_required}` 停下。模型等級：強模型實作＋強模型審查。
 
 Issues: #8, #42 | Gate (#51): G7 (host policy) | Model tier: **St**
 
@@ -157,7 +157,7 @@ Built-in rules v1 (every row cites its source; anything not checked is left out 
 2. `load_rules`: parse, validate (id, path shape, ≤ 128 rules, `source` present), merge; built-in ids win. `effective_version` as in §4.
 3. `scan`: build `WorkspaceScope::new(&[worktree, main_checkout])`; for each rule and each root the rule allows (`roots`, absent = both), `scope.check(abs_path_string, None, PathIntent::Read)`: `Allow` → `symlink_metadata`; missing → not detected; present → read (re-check the scope right after opening, P4-1 TOCTOU note), digest with `agentdock_core::canonical::sha256_bytes`, top-level keys (`serde_json` for `.json`; for `.toml` take the names of top-level `[table]` headers and `key =` lines at depth 0 by a line scan, no TOML crate); `Deny(ResolvesOutsideRoots)` → `ResolvesOutsideScope`; `Ask(_)` (`ShortName83` or `NonExistentParentChain`, P4-1 `AskReason`) → also `ResolvesOutsideScope` (`ScanProblem` has no separate variant; the file is not read). Either problem makes `evaluate` return `NeedsConfirmation{reason: Unfingerprintable}` (`NeedReason`, §4). Never log a file's contents; `tracing` gets rule id and relative path only.
 4. `evaluate` as in §4. A detected list containing any `problem` is never `Trusted`: the user must fix it (the dialog says why) — confirming does not help, so `confirm` returns `Required{Unfingerprintable}` again.
-5. `TrustGate`: the trust file is `{ "version": 1, "records": [TrustRecord] }` (≤ 256 records), read on every call (small), written atomically (temp + rename in the same directory). `check_before_launch` = `status` → `Trusted` → `Ok`, else `Err(Required)`.
+5. `TrustGate`: the trust file is `{ "version": 1, "records": [TrustRecord] }` (≤ 256 records), read on every call (small), written atomically (temp + rename in the same directory). `check_before_launch` = `status` → `Trusted` → `Ok`, else `Err(Required)`. **One record per project** (decision, not per project + worktree): `confirm` replaces the project's record with the set it just scanned, worktree entries included. Parallel tasks of one project share it, so when their worktrees' executable config differs (an agent edited a hook in its worktree, or the tasks started from bases whose config differs), confirming for one task makes the other one's next launch ask again, and back. This is a **known limitation that fails closed**: a launch still needs an exact match with what the user confirmed, it only asks more often. Keying by project + worktree was rejected for alpha because every new task's worktree would then start without a record and ask on its first launch even when nothing differs from the project's confirmed config; a V1 split into a project part and a per-worktree part removes both costs.
 6. Tauri commands (each starts with `state.ready()?`, P3-7): `workspace_trust_status(project_id, task_id?) -> TrustView`, `workspace_trust_confirm(project_id, task_id?, shown_digest)`, `workspace_trust_revoke(project_id)`. The backend resolves `project_root` and the worktree from the store; the frontend sends ids and the digest it showed, never paths.
 7. `WorkspaceTrustDialog`: lists each detected entry (agent, relative path, root, effects, top-level key names, problem), all as text nodes; a fixed notice: "AgentDock only controls agents it starts. Agents you run yourself still read these files. The detection list can be out of date for new agent versions." (en + zh-TW); buttons "Trust this workspace" and "Not now". No keyboard shortcut confirms (same rule as UX-61). This packet also owns the attention text for `safety_stop` with reason `workspace_trust_required` in `src/i18n/messages.ts` (en + zh-TW; P8-3a only writes the interruption, P4-5b owns the `denial_limit_reached` text): "Paused before starting the agent: this workspace has agent configuration you have not trusted yet. Review it, then resume or cancel."
 
@@ -180,7 +180,7 @@ Built-in rules v1 (every row cites its source; anything not checked is left out 
 | `instructions_only_in_main_checkout` | `AGENTS.md` changed only in the worktree → still `Trusted`; changed in the main checkout → `ConfigChanged` |
 | `claude_skills_not_hashed` | 300 files under `.claude/skills/` → no `TooManyEntries`, no entry for them; a new file under `.claude/hooks/` → `ConfigChanged` |
 
-`crates/agentdock-orchestrator` unit tests in `trust_gate.rs`: `confirm_with_stale_digest_rejected`, `check_before_launch_rescans_every_time` (confirm, then modify a file, then `check_before_launch` → `Err(Required)`), `trust_file_written_atomically` (temp file not left behind), `revoke_requires_confirmation_again`.
+`crates/agentdock-orchestrator` unit tests in `trust_gate.rs`: `confirm_with_stale_digest_rejected`, `check_before_launch_rescans_every_time` (confirm, then modify a file, then `check_before_launch` → `Err(Required)`), `trust_file_written_atomically` (temp file not left behind), `revoke_requires_confirmation_again`, `one_record_per_project_fails_closed` (confirm with worktree A; worktree B with an identical `.claude/settings.json` → `Ok`; B with one changed byte → `Err(Required{ConfigChanged})`; confirm for B, then A with its original file → `Err(Required{ConfigChanged})`).
 
 `WorkspaceTrustDialog.test.tsx`: `renders_paths_as_text` (`<img>` in a key name renders as text), `no_keyboard_confirm`, `shows_coverage_notice`, `sends_shown_digest`.
 
@@ -188,7 +188,7 @@ Built-in rules v1 (every row cites its source; anything not checked is left out 
 
 ```bash
 cargo test -p agentdock-policy --test trust_scan          # 12 pass on each OS (the junction test is cfg(windows), the symlink test cfg(unix))
-cargo test -p agentdock-orchestrator trust_gate           # 4 pass
+cargo test -p agentdock-orchestrator trust_gate           # 5 pass
 npm test                                                  # 4 new tests pass
 cargo clippy --workspace --all-targets -- -D warnings     # every test target of every workspace member compiles
 ```
@@ -215,6 +215,7 @@ St. A bypass here runs repository-controlled hooks with the user's credentials b
 
 - Caching the scan result between confirm and launch: the agent can edit `.claude/settings.json` in its worktree during a run; the next launch (repair, reviewer) must see it. Re-scan in `check_before_launch`.
 - Scanning only the worktree: Claude Code reads the main checkout's `settings.local.json` for worktree sessions.
+- Keeping one record per worktree "to stop the re-asking" between parallel tasks: that is the rejected design of §5 step 5; the alternating prompt is the stated limitation (the dialog's list shows which worktree's file differs).
 - Storing or logging file contents (hook commands, MCP `env` values can hold tokens). Names and digests only.
 - Letting the frontend send a path to trust: it sends ids and the digest it showed.
 - Treating "nothing detected" as trusted: rules lag behind agent releases; first use always asks.

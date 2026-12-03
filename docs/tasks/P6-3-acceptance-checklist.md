@@ -103,6 +103,7 @@ export async function acceptanceReset(taskId: string, itemId: string): Promise<v
 cargo test -p agentdock-orchestrator --test acceptance_flow -- --test-threads=1   # 10 pass
 cargo test -p agentdock-store                                                      # projector + migration (+ lock_and_migrate)
 npm test                                                                           # 4 new tests
+npm run typecheck                                                                  # the IPC code `unverified_items` is typed (CONVENTIONS §0 rule 6)
 python -B -I docs/contracts/validate_fixtures.py
 cargo clippy --workspace --all-targets -- -D warnings                              # every test target of every workspace member compiles (§3 ripple hits)
 ```
