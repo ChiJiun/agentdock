@@ -101,6 +101,8 @@ dependencies = [
  "agentdock-policy",
  "agentdock-process",
  "process-wrap",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

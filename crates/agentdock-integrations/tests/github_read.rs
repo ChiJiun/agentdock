@@ -1,0 +1,557 @@
+//! P7-3 integration tests: the GitHub CLI wrapper against a fake `gh`
+//! (`agentdock-test-fake-gh`). No network, no real `gh`, no real account: the child environment
+//! is built only from the list each test passes, with HOME, USERPROFILE, GH_CONFIG_DIR and
+//! XDG_CONFIG_HOME pointing into the test's temp directory (space and CJK in the name, WT-4).
+
+#[path = "support/fake_gh.rs"]
+mod fake_gh;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use agentdock_integrations::github::read::{
+    ci_for_pr, default_branch, open_issues, parse_created_pr_url, pr_head, pr_lookup_by_head,
+    CiBucket, CiVerdict, PrState,
+};
+use agentdock_integrations::github::{Gh, GhError, GitHubRepo, MAX_STDOUT};
+use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
+use serde_json::{json, Value};
+
+const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
+const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+const API_PREFIX: &[&str] = &["api", "--method", "GET", "--hostname", "github.com"];
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    bin: PathBuf,
+    gh: Gh,
+    cwd: ScopedPath,
+    env: Vec<(String, String)>,
+}
+
+fn repo() -> GitHubRepo {
+    GitHubRepo {
+        owner: "acme".into(),
+        name: "widget".into(),
+    }
+}
+
+fn pair(n: &str, v: &str) -> (String, String) {
+    (n.to_string(), v.to_string())
+}
+
+async fn fx(script: Value) -> Fx {
+    let tmp = tempfile::Builder::new()
+        .prefix("agent dock 測試-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap();
+    let root = tmp.path().to_path_buf();
+    let bin = root.join("bin 工具");
+    let home = root.join("home 家");
+    let work = root.join("work 工作");
+    for d in [&bin, &home, &work] {
+        std::fs::create_dir(d).unwrap();
+    }
+    fake_gh::install(&bin, &script);
+    let gh = Gh::discover(None, std::slice::from_ref(&bin))
+        .await
+        .unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root)).unwrap();
+    let cwd = match scope.check(work.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+    let h = home.to_str().unwrap();
+    let mut env = vec![
+        pair("HOME", h),
+        pair("USERPROFILE", h),
+        pair("GH_CONFIG_DIR", home.join("gh").to_str().unwrap()),
+        pair("XDG_CONFIG_HOME", h),
+    ];
+    // A Windows process without SystemRoot cannot load some system DLLs; not a secret.
+    if cfg!(windows) {
+        if let Ok(v) = std::env::var("SystemRoot") {
+            env.push(pair("SystemRoot", &v));
+        }
+    }
+    Fx {
+        _tmp: tmp,
+        bin,
+        gh,
+        cwd,
+        env,
+    }
+}
+
+fn rule(prefix: &[&str], contains: Option<&str>, exit: i64, stdout: &str, stderr: &str) -> Value {
+    let mut r = json!({ "argv_prefix": prefix, "exit": exit, "stdout": stdout, "stderr": stderr });
+    if let Some(c) = contains {
+        r["contains"] = json!(c);
+    }
+    r
+}
+
+fn api(contains: &str, body: &Value) -> Value {
+    rule(API_PREFIX, Some(contains), 0, &body.to_string(), "")
+}
+
+fn issues_path(page: u32) -> String {
+    format!("repos/acme/widget/issues?state=open&per_page=100&page={page}")
+}
+
+fn issue(n: u64) -> Value {
+    json!({
+        "number": n,
+        "title": format!("Issue {n}"),
+        "html_url": format!("https://github.com/acme/widget/issues/{n}"),
+    })
+}
+
+fn pr_row(n: u64) -> Value {
+    let mut v = issue(n);
+    v["pull_request"] =
+        json!({ "url": format!("https://api.github.com/repos/acme/widget/pulls/{n}") });
+    v
+}
+
+fn pull(n: u64, sha: &str, state: &str, draft: bool, merged: bool, full_name: &str) -> Value {
+    json!({
+        "number": n,
+        "html_url": format!("https://github.com/{full_name}/pull/{n}"),
+        "state": state,
+        "draft": draft,
+        "merged_at": if merged { json!("2026-12-01T00:00:00Z") } else { Value::Null },
+        "head": { "sha": sha, "ref": "agentdock/task-1", "repo": { "full_name": full_name } },
+        "base": { "ref": "main", "repo": { "full_name": "acme/widget" } },
+        "user": { "login": "octocat" },
+    })
+}
+
+fn checks_rule(exit: i64, stdout: &str, stderr: &str) -> Value {
+    rule(&["pr", "checks", "7"], None, exit, stdout, stderr)
+}
+
+fn check(name: &str, bucket: &str) -> Value {
+    json!({
+        "name": name,
+        "state": "WHATEVER",
+        "bucket": bucket,
+        "link": "https://github.com/acme/widget/actions/runs/1",
+        "workflow": "CI",
+    })
+}
+
+fn head_rule(sha: &str) -> Value {
+    api(
+        "repos/acme/widget/pulls/7",
+        &pull(7, sha, "open", false, false, "acme/widget"),
+    )
+}
+
+#[tokio::test]
+async fn issues_exclude_prs_and_page_past_them() {
+    let page1: Vec<Value> = (1..=100).map(pr_row).collect();
+    let page2: Vec<Value> = (101..=103).map(issue).collect();
+    let f = fx(json!({ "rules": [
+        api(&issues_path(1), &json!(page1)),
+        api(&issues_path(2), &json!(page2)),
+    ]}))
+    .await;
+    let list = open_issues(&f.gh, &f.cwd, &repo(), &f.env).await.unwrap();
+    assert_eq!(
+        list.items.iter().map(|i| i.number).collect::<Vec<_>>(),
+        vec![101, 102, 103]
+    );
+    assert!(!list.truncated);
+    assert_eq!(fake_gh::log(&f.bin).len(), 2);
+}
+
+#[tokio::test]
+async fn issues_full_pages_report_truncated() {
+    let rules: Vec<Value> = (1..=5u32)
+        .map(|p| {
+            let rows: Vec<Value> = (1..=100u64)
+                .map(|i| issue(u64::from(p - 1) * 100 + i))
+                .collect();
+            api(&issues_path(p), &json!(rows))
+        })
+        .collect();
+    let f = fx(json!({ "rules": rules })).await;
+    let list = open_issues(&f.gh, &f.cwd, &repo(), &f.env).await.unwrap();
+    assert_eq!(list.items.len(), 30);
+    assert!(list.truncated);
+}
+
+#[tokio::test]
+async fn issue_titles_single_line_and_bounded() {
+    let title = format!("first\r\nsecond\tthird\n{}", "x".repeat(500));
+    let row = json!({
+        "number": 1,
+        "title": title,
+        "html_url": "https://github.com/acme/widget/issues/1",
+    });
+    let f = fx(json!({ "rules": [api(&issues_path(1), &json!([row]))] })).await;
+    let list = open_issues(&f.gh, &f.cwd, &repo(), &f.env).await.unwrap();
+    let t = &list.items[0].title;
+    assert!(t.starts_with("first second third x"), "{t}");
+    assert!(!t.chars().any(char::is_control));
+    assert_eq!(t.chars().count(), 200);
+}
+
+/// Documented choice: the row is kept and its URL is emptied.
+#[tokio::test]
+async fn non_github_issue_url_dropped() {
+    let row = json!({ "number": 4, "title": "x", "html_url": "javascript:alert(1)" });
+    let f = fx(json!({ "rules": [api(&issues_path(1), &json!([row, issue(5)]))] })).await;
+    let list = open_issues(&f.gh, &f.cwd, &repo(), &f.env).await.unwrap();
+    assert_eq!(list.items.len(), 2);
+    assert_eq!(list.items[0].number, 4);
+    assert_eq!(list.items[0].url, "");
+    assert_eq!(list.items[1].url, "https://github.com/acme/widget/issues/5");
+}
+
+#[tokio::test]
+async fn lookup_by_head_ignores_fork_with_same_branch() {
+    let rows = json!([
+        pull(9, SHA_B, "open", false, false, "fork/widget"),
+        pull(7, SHA_A, "open", true, false, "acme/widget"),
+    ]);
+    let f = fx(json!({ "rules": [api(
+        "repos/acme/widget/pulls?state=all&head=acme:agentdock/task-1&per_page=10",
+        &rows,
+    )]}))
+    .await;
+    let pr = pr_lookup_by_head(&f.gh, &f.cwd, &repo(), "agentdock/task-1", &f.env)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pr.number, 7);
+    assert_eq!(pr.state, PrState::Draft);
+    assert_eq!(pr.head_sha, SHA_A);
+    assert_eq!(pr.head_ref, "agentdock/task-1");
+    assert_eq!(pr.base_ref, "main");
+    assert_eq!(pr.author, "octocat");
+    assert_eq!(pr.url, "https://github.com/acme/widget/pull/7");
+}
+
+#[tokio::test]
+async fn lookup_by_head_none() {
+    let f = fx(json!({ "rules": [api("pulls?state=all", &json!([]))] })).await;
+    let pr = pr_lookup_by_head(&f.gh, &f.cwd, &repo(), "agentdock/task-1", &f.env)
+        .await
+        .unwrap();
+    assert_eq!(pr, None);
+}
+
+#[tokio::test]
+async fn ci_success_pending_failure_nochecks() {
+    let cases = [
+        (
+            checks_rule(
+                0,
+                &json!([check("a", "pass"), check("b", "skipping")]).to_string(),
+                "",
+            ),
+            CiVerdict::Success,
+        ),
+        (
+            checks_rule(
+                8,
+                &json!([check("a", "pass"), check("b", "pending")]).to_string(),
+                "",
+            ),
+            CiVerdict::Pending,
+        ),
+        (
+            checks_rule(
+                0,
+                &json!([check("a", "pass"), check("b", "fail")]).to_string(),
+                "",
+            ),
+            CiVerdict::Failure,
+        ),
+        (
+            checks_rule(
+                1,
+                "",
+                "no checks reported on the 'agentdock/task-1' branch\n",
+            ),
+            CiVerdict::NoChecks,
+        ),
+    ];
+    for (checks, verdict) in cases {
+        let f = fx(json!({ "rules": [head_rule(SHA_A), checks] })).await;
+        let snap = ci_for_pr(&f.gh, &f.cwd, &repo(), 7, SHA_A, &f.env)
+            .await
+            .unwrap();
+        assert_eq!(snap.verdict, verdict);
+        assert_eq!(snap.head_sha, SHA_A);
+        if verdict == CiVerdict::NoChecks {
+            assert!(snap.checks.is_empty());
+        } else {
+            assert_eq!(snap.checks.len(), 2);
+            assert_eq!(snap.checks[0].name, "a");
+            assert_eq!(snap.checks[0].workflow.as_deref(), Some("CI"));
+            assert_eq!(snap.checks[0].bucket, CiBucket::Pass);
+        }
+        // Head read, checks, head read again.
+        assert_eq!(fake_gh::log(&f.bin).len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn unknown_bucket_is_pending() {
+    let checks = json!([check("a", "pass"), check("b", "weird")]).to_string();
+    let f = fx(json!({ "rules": [head_rule(SHA_A), checks_rule(0, &checks, "")] })).await;
+    let snap = ci_for_pr(&f.gh, &f.cwd, &repo(), 7, SHA_A, &f.env)
+        .await
+        .unwrap();
+    assert_eq!(snap.checks[1].bucket, CiBucket::Pending);
+    assert_eq!(snap.verdict, CiVerdict::Pending);
+}
+
+#[tokio::test]
+async fn only_skipping_is_nochecks() {
+    let checks = json!([check("a", "skipping"), check("b", "skipping")]).to_string();
+    let f = fx(json!({ "rules": [head_rule(SHA_A), checks_rule(0, &checks, "")] })).await;
+    let snap = ci_for_pr(&f.gh, &f.cwd, &repo(), 7, SHA_A, &f.env)
+        .await
+        .unwrap();
+    assert_eq!(snap.verdict, CiVerdict::NoChecks);
+}
+
+#[tokio::test]
+async fn ci_head_changed_before() {
+    let checks = json!([check("a", "pass")]).to_string();
+    let f = fx(json!({ "rules": [head_rule(SHA_B), checks_rule(0, &checks, "")] })).await;
+    let err = ci_for_pr(&f.gh, &f.cwd, &repo(), 7, SHA_A, &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::HeadChanged);
+    assert!(fake_gh::argvs(&f.bin)
+        .iter()
+        .all(|a| a.first().map(String::as_str) != Some("pr")));
+}
+
+#[tokio::test]
+async fn ci_head_changed_after() {
+    let checks = json!([check("a", "pass")]).to_string();
+    let mut first = head_rule(SHA_A);
+    first["max_uses"] = json!(1);
+    let f = fx(json!({ "rules": [first, head_rule(SHA_B), checks_rule(0, &checks, "")] })).await;
+    let err = ci_for_pr(&f.gh, &f.cwd, &repo(), 7, SHA_A, &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::HeadChanged);
+    assert_eq!(fake_gh::log(&f.bin).len(), 3);
+}
+
+#[tokio::test]
+async fn ci_nonzero_without_marker_is_failed() {
+    let f = fx(json!({ "rules": [
+        head_rule(SHA_A),
+        checks_rule(1, "", "GraphQL: Could not resolve to a PullRequest\n"),
+    ]}))
+    .await;
+    let err = ci_for_pr(&f.gh, &f.cwd, &repo(), 7, SHA_A, &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::Failed);
+}
+
+#[tokio::test]
+async fn env_cannot_redirect_host_or_repo() {
+    let mut f =
+        fx(json!({ "rules": [api("repos/acme/widget", &json!({ "default_branch": "main" }))] }))
+            .await;
+    f.env.extend([
+        pair("GH_HOST", "evil.example"),
+        pair("GH_REPO", "someone/else"),
+        pair("GH_ENTERPRISE_TOKEN", "enterprise-test-token"),
+        pair("GITHUB_ENTERPRISE_TOKEN", "enterprise-test-token"),
+        pair("GH_TOKEN", "test-token-not-real"),
+        pair("GIT_WORK_TREE", "/elsewhere"),
+        pair("GH_PAGER", "less"),
+        pair("SOME_SECRET", "nope"),
+    ]);
+    let branch = default_branch(&f.gh, &f.cwd, &repo(), &f.env)
+        .await
+        .unwrap();
+    assert_eq!(branch, "main");
+    let log = fake_gh::log(&f.bin);
+    let env = &log[0]["env"];
+    assert_eq!(env["GH_HOST"], Value::Null);
+    assert_eq!(env["GH_REPO"], Value::Null);
+    assert_eq!(env["GH_ENTERPRISE_TOKEN"], Value::Null);
+    assert_eq!(env["GITHUB_ENTERPRISE_TOKEN"], Value::Null);
+    assert_eq!(env["GIT_WORK_TREE"], Value::Null);
+    assert_eq!(env["GH_TOKEN"], "test-token-not-real");
+    assert_eq!(env["GH_PROMPT_DISABLED"], "1");
+    assert_eq!(env["GH_NO_UPDATE_NOTIFIER"], "1");
+    assert_eq!(env["NO_COLOR"], "1");
+    assert_eq!(env["GH_PAGER"], "");
+    assert_eq!(env["GIT_TERMINAL_PROMPT"], "0");
+    assert!(env["GH_CONFIG_DIR"].as_str().unwrap().contains("home 家"));
+    let names: Vec<&str> = log[0]["env_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert!(!names.iter().any(|n| n.eq_ignore_ascii_case("SOME_SECRET")));
+}
+
+#[tokio::test]
+async fn failure_never_surfaces_stderr() {
+    let secret = format!(
+        "HTTP 401: Bad credentials ghp_SECRETSECRET{}",
+        "0".repeat(22)
+    );
+    let f = fx(json!({ "rules": [rule(API_PREFIX, None, 1, "", &secret)] })).await;
+    let err = default_branch(&f.gh, &f.cwd, &repo(), &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::Failed);
+    for text in [err.to_string(), format!("{err:?}")] {
+        assert!(!text.contains("ghp_"), "{text}");
+        assert!(!text.contains("401"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn timeout_kills() {
+    let mut warm_up = api("repos/acme/widget", &json!({ "default_branch": "main" }));
+    warm_up["max_uses"] = json!(1);
+    let mut slow = api("repos/acme/widget", &json!({ "default_branch": "main" }));
+    slow["sleep_ms"] = json!(5000);
+    let f = fx(json!({ "rules": [warm_up, slow] })).await;
+    let gh = f.gh.clone().with_limits(Duration::from_secs(1), MAX_STDOUT);
+    // The first start of a freshly copied executable can take seconds on Windows (antivirus
+    // scan); that is not what this test measures.
+    default_branch(&gh, &f.cwd, &repo(), &f.env).await.unwrap();
+    let started = Instant::now();
+    let err = default_branch(&gh, &f.cwd, &repo(), &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::Timeout);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn oversized_stdout_rejected() {
+    let mut big = rule(API_PREFIX, None, 0, &"x".repeat(1024 * 1024), "");
+    big["stdout_repeat"] = json!(9);
+    let f = fx(json!({ "rules": [big] })).await;
+    let err = default_branch(&f.gh, &f.cwd, &repo(), &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::BadResponse);
+}
+
+#[test]
+fn created_pr_url_parsed_and_repo_checked() {
+    let out = "Creating pull request for agentdock/task-1 into main in acme/widget\n\nhttps://github.com/acme/widget/pull/12\n";
+    assert_eq!(
+        parse_created_pr_url(out, &repo()),
+        Some((12, "https://github.com/acme/widget/pull/12".to_string()))
+    );
+    assert_eq!(
+        parse_created_pr_url("https://github.com/ACME/Widget/pull/3\r\n", &repo()).map(|p| p.0),
+        Some(3)
+    );
+    for bad in [
+        "https://github.com/x/y/pull/12",
+        "https://github.com/acme/widget/pull/0",
+        "https://github.com/acme/widget/pull/12/files",
+        "http://github.com/acme/widget/pull/12",
+        "https://github.com/acme/widget/issues/12",
+        "",
+    ] {
+        assert_eq!(parse_created_pr_url(bad, &repo()), None, "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn read_queries_never_write() {
+    let checks = json!([check("a", "pass")]).to_string();
+    let f = fx(json!({ "rules": [
+        api(&issues_path(1), &json!([issue(1)])),
+        api("pulls?state=all", &json!([pull(7, SHA_A, "closed", false, true, "acme/widget")])),
+        head_rule(SHA_A),
+        api("repos/acme/widget", &json!({ "default_branch": "main" })),
+        checks_rule(0, &checks, ""),
+    ]}))
+    .await;
+    let r = repo();
+    open_issues(&f.gh, &f.cwd, &r, &f.env).await.unwrap();
+    let merged = pr_lookup_by_head(&f.gh, &f.cwd, &r, "agentdock/task-1", &f.env)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(merged.state, PrState::Merged);
+    pr_head(&f.gh, &f.cwd, &r, 7, &f.env).await.unwrap();
+    ci_for_pr(&f.gh, &f.cwd, &r, 7, SHA_A, &f.env)
+        .await
+        .unwrap();
+    default_branch(&f.gh, &f.cwd, &r, &f.env).await.unwrap();
+
+    let argvs = fake_gh::argvs(&f.bin);
+    assert_eq!(argvs.len(), 7);
+    let forbidden = [
+        "create",
+        "merge",
+        "edit",
+        "comment",
+        "close",
+        "post",
+        "patch",
+        "put",
+        "delete",
+        "-f",
+        "-F",
+        "--field",
+        "--raw-field",
+        "--input",
+        "-X",
+    ];
+    for argv in &argvs {
+        for a in argv {
+            assert!(
+                !forbidden.iter().any(|w| a.eq_ignore_ascii_case(w)),
+                "{argv:?}"
+            );
+        }
+        if let Some(i) = argv.iter().position(|a| a == "--method") {
+            assert_eq!(argv[i + 1], "GET");
+        }
+    }
+}
+
+/// Manual, opt-in: needs network, a real `gh` on PATH and `gh auth login` done.
+#[tokio::test]
+#[ignore = "needs network and gh auth; set AGENTDOCK_GH_E2E=1"]
+async fn real_gh_lists_issues_of_this_repo() {
+    if std::env::var("AGENTDOCK_GH_E2E").as_deref() != Ok("1") {
+        return;
+    }
+    let dirs: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    let gh = Gh::discover(None, &dirs).await.unwrap();
+    let here = std::env::current_dir().unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&here)).unwrap();
+    let ScopeDecision::Allow(cwd) = scope.check(here.to_str().unwrap(), None, PathIntent::Cwd)
+    else {
+        panic!("scope");
+    };
+    let host: Vec<(String, String)> = std::env::vars().collect();
+    let r = GitHubRepo {
+        owner: "ChiJiun".into(),
+        name: "agentdock".into(),
+    };
+    let list = open_issues(&gh, &cwd, &r, &host).await.unwrap();
+    assert!(!list.items.is_empty());
+}
