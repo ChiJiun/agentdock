@@ -3846,4 +3846,97 @@ mod classify_cases {
         );
         assert_eq!(c.class, Unclassified, "{:?}", c.reasons);
     }
+
+    // ---- round 14 -----------------------------------------------------------------------
+
+    /// Round 14 (B1): on Windows a native program (Rust's `rg`, `cargo`) opens `/dev/stdin` as
+    /// `C:\dev\stdin` (and one started from Git Bash as `C:\proc\self\fd\0`), a directory any
+    /// user may create. `/dev/...` is a device on Unix only; on Windows the argv form (read in
+    /// the POSIX dialect) is `unclassified`, never skipped.
+    #[test]
+    fn round14_b1_windows_argv_dev_paths_are_not_skipped() {
+        let f = fixture();
+        let run = |argv: serde_json::Value, platform: Platform| {
+            classify_with(
+                &f,
+                &json!({"toolCallId": "c", "kind": "execute", "rawInput": {"command": argv}}),
+                platform,
+            )
+        };
+        for (argv, _dev) in [
+            (json!(["rg", "-e", "x", "/dev/stdin"]), "/dev/stdin"),
+            (
+                json!(["rg", "--ignore-file", "/dev/stdin", "x"]),
+                "/dev/stdin",
+            ),
+            (json!(["rg", "x", "/dev/null"]), "/dev/null"),
+            (
+                json!(["cargo", "test", "--manifest-path", "/dev/stdin"]),
+                "/dev/stdin",
+            ),
+            (json!(["cat", "/dev/fd/0"]), "/dev/fd/0"),
+        ] {
+            let c = run(argv.clone(), Platform::Windows);
+            assert_eq!(c.class, Unclassified, "Windows {argv}: {:?}", c.reasons);
+            assert!(
+                c.reasons.iter().any(|r| r.contains("device path")),
+                "Windows {argv}: {:?}",
+                c.reasons
+            );
+        }
+        // On Unix they are devices.
+        for (argv, want) in [
+            (json!(["rg", "x", "/dev/null"]), ReadOnly),
+            (json!(["cat", "/dev/fd/0"]), ReadOnly),
+        ] {
+            let c = run(argv.clone(), Platform::Unix);
+            assert_eq!(c.class, want, "Unix {argv}: {:?}", c.reasons);
+        }
+    }
+
+    /// Round 14 (suggestion 4): after `-Path:` and a space PowerShell binds the next word, even
+    /// one that looks like a parameter (`-Raw`); it is a path and goes to P4-1.
+    #[test]
+    fn round14_powershell_colon_value_that_looks_like_a_parameter() {
+        let f = fixture();
+        let c = classify_with(
+            &f,
+            &json!({"toolCallId": "c", "kind": "execute",
+                    "rawInput": {"command": "Get-Content -Path: -Raw"}}),
+            Platform::Windows,
+        );
+        assert!(
+            c.paths.iter().any(|(p, _)| p == "-Raw"),
+            "-Raw not checked: {:?} {:?}",
+            c.class,
+            c.paths
+        );
+    }
+
+    /// Round 14 (suggestion 3): the URL authority is ASCII (no full-width `＠` or `．`, no
+    /// zero-width characters).
+    #[test]
+    fn round14_fetch_url_authority_is_ascii() {
+        let f = fixture();
+        for url in [
+            "https://a\u{ff20}b.example",
+            "https://a\u{ff0e}example",
+            "https://a\u{200b}b.example",
+            "https://\u{0430}.example",
+            "https://a.example\u{3002}com",
+        ] {
+            let c = classify(
+                &f,
+                json!({"toolCallId": "c", "kind": "fetch", "rawInput": {"url": url}}),
+            );
+            assert_eq!(c.class, Unclassified, "{url:?}: {:?}", c.reasons);
+        }
+        // A non-ASCII path or query is not the authority.
+        let c = classify(
+            &f,
+            json!({"toolCallId": "c", "kind": "fetch",
+                   "rawInput": {"url": "https://a.example/\u{6e2c}\u{8a66}?q=\u{4e00}"}}),
+        );
+        assert_eq!(c.class, Command, "{:?}", c.reasons);
+    }
 }

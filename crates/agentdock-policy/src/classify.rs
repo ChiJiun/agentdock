@@ -195,8 +195,9 @@
 //!     Unix a word like `c:x` with a working directory is `unclassified` (it is relative there).
 //!     Round 13: a path word has exactly two outcomes, P4-1 or `unclassified`. It is skipped
 //!     only under a rule of [`NOT_PATH_RULES`], which names the program, dialect, platform,
-//!     position and intent (POSIX standard input `-` of `cat`, `head`, `tail`, `wc`, `grep`,
-//!     `rg`, `sed` operands; POSIX devices `/dev/null|stdin|stdout|stderr|fd/N` in the POSIX
+//!     position and intent (standard input `-` of GNU `cat`, `head`, `tail`, `wc`, `grep` and
+//!     `rg` operands; devices `/dev/null|stdin|stdout|stderr|fd/N` in the POSIX dialect on
+//!     Unix only, round 14, while on Windows every `/dev` path is `unclassified` in the POSIX
 //!     dialect; `nul` / `nul:` in PowerShell and cmd on Windows). [`classify_word`] is the one
 //!     decision; `ls -`, `Get-Content -`, `cat nul` (POSIX) and `Get-Content /dev/stdin`
 //!     (PowerShell) go to P4-1.
@@ -645,25 +646,31 @@ const BOTH_PLATFORMS: &[Platform] = &[Platform::Unix, Platform::Windows];
 /// the call `unclassified`. Each rule names its programs, dialects, platforms, positions and
 /// intents; outside them the word is a path. A test lists every rule and checks its scope.
 pub(crate) const NOT_PATH_RULES: &[NotPathRule] = &[
-    // POSIX `cat`, `head`, `tail`, `wc`, `grep`, `rg` and `sed` read standard input for an
-    // operand `-` (`ls -`, `grep -f -`, PowerShell's `cat` alias and every cmdlet read a file
-    // named `-`).
+    // GNU coreutils and grep, and ripgrep, read standard input for an operand `-` (`ls -`,
+    // `grep -f -`, PowerShell's `cat` alias and every cmdlet read a file named `-`). Round 14:
+    // this is GNU behaviour, not POSIX: FreeBSD and macOS `head`, `tail` and `wc` read a file
+    // named `-`, so they must leave this list before macOS is supported. `sed` is not listed
+    // (its rule refuses a file name starting with `-`).
     NotPathRule {
         name: "POSIX standard input",
-        programs: Some(&["cat", "head", "tail", "wc", "grep", "rg", "sed"]),
+        programs: Some(&["cat", "head", "tail", "wc", "grep", "rg"]),
         dialects: &[Dialect::Posix],
         platforms: BOTH_PLATFORMS,
         sites: &[Site::Operand],
         intents: &[PathIntent::Read],
         matches: is_dash,
     },
-    // POSIX shells (and Git Bash) open these devices; PowerShell resolves `/dev/...` on the
-    // current drive. Other `/dev` paths are `unclassified` in the POSIX dialect.
+    // Unix opens these devices. Round 14: Unix only. On Windows only MSYS programs (Git
+    // Bash's own) map `/dev/...`; a native program (`rg`, `cargo`) opens `C:\dev\stdin`, or
+    // `C:\proc\self\fd\0` when started from Git Bash, and PowerShell resolves `/dev/...` on
+    // the current drive. On Windows every `/dev` path is therefore `unclassified` in the POSIX
+    // dialect (the argv form included) and goes to P4-1 in PowerShell; on Unix the other `/dev`
+    // paths are `unclassified` in the POSIX dialect.
     NotPathRule {
         name: "POSIX device",
         programs: None,
         dialects: &[Dialect::Posix],
-        platforms: BOTH_PLATFORMS,
+        platforms: &[Platform::Unix],
         sites: &[Site::Operand, Site::OptionValue],
         intents: &[PathIntent::Read, PathIntent::Write],
         matches: is_posix_device,
@@ -698,7 +705,8 @@ fn word_error(ctx: &Ctx, raw: &str) -> Option<&'static str> {
 
 /// Round 13 (B1): the single decision on a path word: [`word_error`], then
 /// [`NOT_PATH_RULES`], then (POSIX dialect) any other `/dev` path is `unclassified`
-/// (`/dev/fd/../x`, `/dev/tty`, any case); everything else goes to P4-1.
+/// (`/dev/fd/../x`, `/dev/tty`, any case; round 14: on Windows every `/dev` path, since the
+/// device rule is Unix only); everything else goes to P4-1.
 pub(crate) fn classify_word(ctx: &Ctx, raw: &str, intent: PathIntent, site: Site) -> Word {
     if let Some(reason) = word_error(ctx, raw) {
         return Word::Unclassified(reason);
@@ -1661,7 +1669,8 @@ fn fetch_input_known(raw: Option<&Value>) -> bool {
 
 /// Round 12 (B3): `http://` or `https://` (any case) followed by a host. Round 13: no
 /// whitespace, control character or `\\` anywhere, and the authority (up to `/`, `?` or `#`)
-/// is not empty, has no user information (`@`) and starts with a letter, a digit or `[`. Which
+/// is not empty, has no user information (`@`; round 14: ASCII letters, digits and `- . _ : [ ]`
+/// only) and starts with a letter, a digit or `[`. Which
 /// host it is (`localhost`, `[::1]`, a private address) is not checked: B-c.
 fn is_http_url(url: &str) -> bool {
     let lower = url.to_ascii_lowercase();
@@ -1678,7 +1687,11 @@ fn is_http_url(url: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    !authority.contains('@')
+    // Round 14: the authority is ASCII letters, digits and `- . _ : [ ]` only (no full-width
+    // `＠` or `．`, no zero-width or other look-alike characters).
+    authority
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"-._:[]".contains(&b))
         && authority
             .chars()
             .next()
@@ -2563,7 +2576,7 @@ mod round13_word_tests {
         };
         assert_eq!(
             stdin.programs,
-            Some(&["cat", "head", "tail", "wc", "grep", "rg", "sed"][..])
+            Some(&["cat", "head", "tail", "wc", "grep", "rg"][..])
         );
         assert_eq!(stdin.dialects, [Dialect::Posix]);
         assert_eq!(stdin.platforms, [Platform::Unix, Platform::Windows]);
@@ -2571,7 +2584,8 @@ mod round13_word_tests {
         assert_eq!(stdin.intents, [PathIntent::Read]);
         assert_eq!(dev.programs, None);
         assert_eq!(dev.dialects, [Dialect::Posix]);
-        assert_eq!(dev.platforms, [Platform::Unix, Platform::Windows]);
+        // Round 14: Unix only.
+        assert_eq!(dev.platforms, [Platform::Unix]);
         assert_eq!(dev.intents, [PathIntent::Read, PathIntent::Write]);
         assert_eq!(nul.programs, None);
         assert_eq!(nul.dialects, [Dialect::PowerShell, Dialect::Cmd]);
@@ -2617,7 +2631,7 @@ mod round13_word_tests {
             "a.rs",
             "--",
         ];
-        let stdin_programs = ["cat", "head", "tail", "wc", "grep", "rg", "sed"];
+        let stdin_programs = ["cat", "head", "tail", "wc", "grep", "rg"];
         let mut failures = Vec::new();
         for &program in PROGRAMS {
             for &dialect in DIALECTS {
@@ -2643,7 +2657,11 @@ mod round13_word_tests {
                                     && intent == PathIntent::Read
                                 {
                                     Word::NotAPath("POSIX standard input")
-                                } else if devices.contains(&w) && posix && rw {
+                                } else if devices.contains(&w)
+                                    && posix
+                                    && platform == Platform::Unix
+                                    && rw
+                                {
                                     Word::NotAPath("POSIX device")
                                 } else if (lower == "nul" || lower == "nul:")
                                     && !posix
@@ -2671,8 +2689,11 @@ mod round13_word_tests {
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
-    /// Lint: path words are recorded in one place, which has no early exit; no rule file
-    /// records a path itself or skips one through a device list.
+    /// Lint: path words are recorded in one place (`Out::path_at`), which has no early exit;
+    /// no rule file records a path itself or keeps the removed `stdout | stderr` skip.
+    /// Round 14: this is all it guarantees. It does not see a literal `continue` in a rule, a
+    /// rule that never calls `out.path` for a word, a wrong `NotAPath` in [`classify_word`] or
+    /// a location skipped in the final loop; those are covered by the behaviour tests only.
     #[test]
     fn path_recording_has_one_exit() {
         // A Windows checkout may have CRLF line endings.
