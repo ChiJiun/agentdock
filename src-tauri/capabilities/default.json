@@ -8,6 +8,9 @@
     "allow-adapters-discover",
     "allow-adapters-save",
     "allow-startup-status",
-    "allow-attention-list"
+    "allow-attention-list",
+    "allow-workspace-trust-status",
+    "allow-workspace-trust-confirm",
+    "allow-workspace-trust-revoke"
   ]
 }

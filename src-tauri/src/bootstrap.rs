@@ -11,6 +11,7 @@ use std::sync::Arc;
 use agentdock_core::redact::Redactor;
 use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
+use agentdock_orchestrator::TrustGate;
 use agentdock_store::{ArtifactStore, Error as StoreError, OpenOptions, Store};
 
 use crate::state::{Ready, StartupStatus};
@@ -21,6 +22,10 @@ pub const DB_FILE_NAME: &str = "agentdock.sqlite3";
 pub const ARTIFACTS_DIR: &str = "artifacts";
 /// Default worktree root (P5-2).
 pub const WORKTREES_DIR: &str = "worktrees";
+/// Workspace trust records inside the app data directory (P3-9; never inside a repository).
+pub const TRUST_FILE_NAME: &str = "workspace-trust.json";
+/// Optional user trust rules inside the app data directory (P3-9; adds to the built-in rules).
+pub const TRUST_RULES_FILE_NAME: &str = "trust-rules.json";
 
 /// Values of rule-matching environment variables shorter than this are not known secrets.
 const MIN_SECRET_LEN: usize = 8;
@@ -83,6 +88,11 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
 
     let redactor = Redactor::new(&known_secrets(input.host_env), &input.home_dirs);
     let artifacts = open_artifacts(&data_dir.join(ARTIFACTS_DIR))?;
+    // Reads nothing at construction; every check loads the files again (P3-9).
+    let trust = TrustGate::new(
+        data_dir.join(TRUST_FILE_NAME),
+        data_dir.join(TRUST_RULES_FILE_NAME),
+    );
 
     // Later packets construct their services here. Construction must not write events.
     Ok(Ready {
@@ -91,6 +101,7 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         artifacts: Arc::new(artifacts),
         redactor: Arc::new(redactor),
         recovery,
+        trust: Arc::new(trust),
     })
 }
 
