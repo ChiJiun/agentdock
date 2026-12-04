@@ -16,10 +16,15 @@ agentdock-process = { path = "../agentdock-process" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 thiserror = "2.0.21"
+# P5-2: canonical worktree paths (same version agentdock-policy uses) and the task slug hash
+# (same version agentdock-core uses); both already in Cargo.lock (CONVENTIONS section 0 rule 2 (b)).
+dunce = "1.0.5"
+sha2 = "0.11.1"
 # Same pin and features as agentdock-process (ADR-0002): kill the whole git process tree.
 process-wrap = { version = "=10.0.1", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "process-group", "creation-flags"] }
-# `macros` for `try_join!` in the capped reader (P5-1 section 9 lists process, io-util, time).
-tokio = { version = "1.54.1", features = ["process", "io-util", "rt", "time", "macros"] }
+# `macros` for `try_join!` in the capped reader (P5-1 section 9 lists process, io-util, time);
+# `sync` for the per-repository create lock (P5-2).
+tokio = { version = "1.54.1", features = ["process", "io-util", "rt", "time", "macros", "sync"] }
 # `CancellationToken` for the check runner (P6-1a section 9; already in Cargo.lock).
 tokio-util = "0.7.20"
 
@@ -30,6 +35,8 @@ windows = { version = "0.62.2", features = ["Win32_System_Threading"] }
 [target.'cfg(windows)'.dev-dependencies]
 # Test-only local named pipe used as an observable stand-in for a UNC share (round 6).
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_System_IO"] }
+# P5-2: junction worktree roots for the link tests (same version agentdock-policy uses).
+junction = { version = "1.4.2", default-features = false }
 
 [dev-dependencies]
 # Same version agentdock-policy already uses; temp repos for the integration tests.
