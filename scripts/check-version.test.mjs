@@ -1,7 +1,7 @@
 // node --test scripts/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -175,6 +175,24 @@ test('cli_exit_codes', () => {
   } finally {
     rmSync(good, { recursive: true, force: true });
     rmSync(bad, { recursive: true, force: true });
+  }
+});
+
+test('crlf_files_are_parsed', () => {
+  // A checkout with core.autocrlf=true has CRLF in every file.
+  const toCrlf = (file) => writeFileSync(file, readFileSync(file, 'utf8').replace(/\r?\n/g, '\r\n'));
+  const root = fixture({ cargo: 'version.workspace = true' });
+  try {
+    for (const f of ['package.json', 'Cargo.toml', 'src-tauri/Cargo.toml', 'src-tauri/tauri.conf.json']) {
+      toCrlf(join(root, f));
+    }
+    assert.deepEqual(checkVersions(readVersions(root), 'v0.1.0-alpha.1'), { ok: true, problems: [] });
+    writeFileSync(join(root, 'src-tauri', 'Cargo.toml'), '[package]\r\nname = "x"\r\nversion = "0.1.0"\r\n');
+    const r = checkVersions(readVersions(root));
+    assert.equal(r.ok, false);
+    assert.match(r.problems.join('\n'), /src-tauri\/Cargo\.toml/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

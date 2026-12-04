@@ -9,6 +9,11 @@ import { fileURLToPath } from 'node:url';
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const WORKFLOW = join(ROOT, '.github', 'workflows', 'release.yml');
 
+// Normalised to LF so the checks and mutations behave the same in a CRLF checkout
+// (core.autocrlf=true on Windows).
+const toLf = (text) => text.replace(/\r\n/g, '\n');
+const readWorkflow = () => toLf(readFileSync(WORKFLOW, 'utf8'));
+
 // Text with comments removed (whole-line and trailing), so a comment cannot satisfy or trip a check.
 export function stripComments(text) {
   return text
@@ -19,8 +24,29 @@ export function stripComments(text) {
 }
 
 export function guardProblems(text) {
-  const t = stripComments(text);
+  const t = stripComments(toLf(text));
   const problems = [];
+
+  // Trigger allow-list: `on:` in block form with only `push` (only `tags` inside) and
+  // `workflow_dispatch`. Flow forms (`on: [push, pull_request]`) are rejected.
+  const onMatch = /^on:(.*)\n((?:[ \t]+.*\n|\n)*)/m.exec(`${t}\n`);
+  if (!onMatch) {
+    problems.push('on: block missing');
+  } else {
+    if (onMatch[1].trim() !== '') problems.push(`on: must be a block, found inline value: ${onMatch[1].trim()}`);
+    let inPush = false;
+    for (const line of onMatch[2].split('\n')) {
+      if (line.trim() === '') continue;
+      const indent = /^ */.exec(line)[0].length;
+      const key = /^\s*([A-Za-z_]+):/.exec(line)?.[1];
+      if (indent === 2) {
+        inPush = key === 'push';
+        if (key !== 'push' && key !== 'workflow_dispatch') problems.push(`trigger not allowed: ${key ?? line.trim()}`);
+      } else if (inPush && indent === 4 && key !== 'tags') {
+        problems.push(`push trigger may only have tags, found: ${key ?? line.trim()}`);
+      }
+    }
+  }
 
   // Triggers: only alpha tags (+ dispatch).
   const tagLine = /^\s*tags:\s*\[(.*)\]\s*$/m.exec(t);
@@ -77,19 +103,33 @@ export function guardProblems(text) {
   const tokenUses = [...t.matchAll(/github\.token|GITHUB_TOKEN/g)];
   if (tokenUses.length !== 1) problems.push(`github.token must be used exactly once (found ${tokenUses.length})`);
 
-  // Untrusted expressions must not be interpolated into a script body.
-  for (const m of t.matchAll(/^\s*(?:-\s*)?run:\s*(.*)$/gm)) {
-    if (/\$\{\{/.test(m[1])) problems.push(`expression inside run line: ${m[1]}`);
+  // Untrusted expressions must not be interpolated into a script body: check the whole `run:`
+  // value, including every line of a `run: |` / `run: >` block (bounded by indentation).
+  const lines = t.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^(\s*)(-\s+)?run:\s*(.*)$/.exec(lines[i]);
+    if (!m) continue;
+    const keyIndent = m[1].length + (m[2] ? m[2].length : 0);
+    let body = m[3];
+    if (/^[|>][+-]?\d*$/.test(body.trim())) {
+      body = '';
+      for (let j = i + 1; j < lines.length; j++) {
+        if (lines[j].trim() === '') continue;
+        if (/^ */.exec(lines[j])[0].length <= keyIndent) break;
+        body += `${lines[j]}\n`;
+      }
+    }
+    if (/\$\{\{/.test(body)) problems.push(`expression inside run script (line ${i + 1})`);
   }
   return problems;
 }
 
 test('workflow_passes_guards', () => {
-  assert.deepEqual(guardProblems(readFileSync(WORKFLOW, 'utf8')), []);
+  assert.deepEqual(guardProblems(readWorkflow()), []);
 });
 
 // Mutations: each broken variant must be caught.
-const base = () => readFileSync(WORKFLOW, 'utf8');
+const base = readWorkflow;
 const mutations = {
   tag_pattern_widened: (s) => s.replace("'v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+'", "'v*'"),
   pull_request_trigger: (s) => s.replace('  workflow_dispatch: {}', '  workflow_dispatch: {}\n  pull_request:'),
@@ -105,6 +145,12 @@ const mutations = {
   publish_step_added: (s) => s + '\n      - run: gh release edit "$TAG" --draft=false\n',
   secret_referenced: (s) => s.replace('GH_TOKEN: ${{ github.token }}', 'GH_TOKEN: ${{ secrets.PAT }}'),
   expression_in_run: (s) => s.replace('run: npm ci', 'run: echo ${{ github.ref_name }}'),
+  expression_in_run_block: (s) =>
+    s.replace('gh release create "$RELEASE_TAG" \\', 'gh release create "${{ github.ref_name }}" \\'),
+  trigger_workflow_run: (s) => s.replace('  workflow_dispatch: {}', '  workflow_dispatch: {}\n  workflow_run:\n    workflows: [CI]'),
+  trigger_issue_comment: (s) => s.replace('  workflow_dispatch: {}', '  workflow_dispatch: {}\n  issue_comment:'),
+  trigger_flow_form: (s) => s.replace(/^on:\n(?: {2,}.*\n)+/m, 'on: [push, pull_request]\n'),
+  push_branches_added: (s) => s.replace("    tags: ['v", "    branches: [main]\n    tags: ['v"),
 };
 
 for (const [name, mutate] of Object.entries(mutations)) {

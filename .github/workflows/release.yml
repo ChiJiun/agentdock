@@ -77,6 +77,8 @@ jobs:
           if (Test-Path $report) { Remove-Item $report }
           $env:AGENTDOCK_SMOKE_REPORT = $report
           $a = Start-Process -FilePath $app -PassThru
+          # Known PowerShell quirk: ExitCode can be $null unless the process Handle was read.
+          $null = $a.Handle
           if (-not $a.WaitForExit(90000)) {
             Stop-Process -Id $a.Id -Force
             throw 'installed app did not exit within 90 seconds'
