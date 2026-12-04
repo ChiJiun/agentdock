@@ -19,6 +19,9 @@ tauri-build = { version = "2.7.6", features = [] }
 [dependencies]
 agentdock-acp = { path = "../crates/agentdock-acp" }
 agentdock-core = { path = "../crates/agentdock-core" }
+# `TrustGate` in `Ready` and the workspace trust commands (P3-9).
+agentdock-orchestrator = { path = "../crates/agentdock-orchestrator" }
+agentdock-policy = { path = "../crates/agentdock-policy" }
 agentdock-store = { path = "../crates/agentdock-store" }
 tauri = { version = "2.12.7", features = [] }
 serde = { version = "1.0.229", features = ["derive"] }

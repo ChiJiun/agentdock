@@ -1,0 +1,56 @@
+{
+  "needs_confirmation": {
+    "status": "needs_confirmation",
+    "reason": "unfingerprintable",
+    "detected": [
+      {
+        "rule_id": "builtin.claude.settings",
+        "agent": "claude",
+        "effects": ["hooks", "permissions", "agent_settings"],
+        "root": "worktree",
+        "rel_path": ".claude/settings.json",
+        "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bytes": 58,
+        "top_level_keys": ["<img src=x onerror=alert(1)>", "hooks"]
+      },
+      {
+        "rule_id": "builtin.claude.mcp",
+        "agent": "claude",
+        "effects": ["mcp_servers"],
+        "root": "main_checkout",
+        "rel_path": ".mcp.json",
+        "bytes": 0,
+        "top_level_keys": [],
+        "problem": "resolves_outside_scope"
+      }
+    ],
+    "shown_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "rules_version": "1",
+    "scanned_worktree": true
+  },
+  "trusted": {
+    "status": "trusted",
+    "detected": [
+      {
+        "rule_id": "builtin.instructions.agents_md",
+        "agent": "any",
+        "effects": ["instructions"],
+        "root": "main_checkout",
+        "rel_path": "AGENTS.md",
+        "digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "bytes": 12,
+        "top_level_keys": []
+      }
+    ],
+    "rules_version": "1+0123456789ab",
+    "scanned_worktree": false
+  },
+  "error_codes": ["trust_required", "trust_digest_mismatch", "trust_store_unavailable"],
+  "values": {
+    "statuses": ["trusted", "needs_confirmation"],
+    "need_reasons": ["first_use", "config_changed", "rules_changed", "unfingerprintable"],
+    "scan_problems": ["resolves_outside_scope", "too_large", "too_many_entries", "unreadable"],
+    "scan_roots": ["worktree", "main_checkout"],
+    "effects": ["hooks", "mcp_servers", "permissions", "agent_settings", "instructions"]
+  }
+}

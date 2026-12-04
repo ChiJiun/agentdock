@@ -2,6 +2,7 @@
 
 pub mod attention;
 pub mod startup;
+pub mod trust;
 
 use std::path::{Path, PathBuf};
 
