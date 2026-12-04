@@ -487,7 +487,13 @@ async fn path_with_spaces_cjk_and_newline_ok() {
             file(&set, "dir \"q\"/tab\tname.txt").kind,
             ChangeKind::Modified
         );
+        let d = fx.diff(None, "dir \"q\"/tab\tname.txt").await.unwrap();
+        assert!(d.contains("+2"), "{d}");
     }
+    // The section check matches git's quoting of the `diff --git` line both ways.
+    let _global = GlobalConfig::set("[core]\n\tquotePath = false\n");
+    let d = fx.diff(None, "空白 檔案.txt").await.unwrap();
+    assert!(d.contains("+2"), "{d}");
 }
 
 #[tokio::test]
@@ -596,6 +602,144 @@ async fn pathspec_magic_not_interpreted() {
     }
 }
 
+const SECRET: &str = "SECRET_VALUE=do-not-show";
+
+/// A literal pathspec `x` also matches everything below a directory `x/`: the diff of `x` must
+/// not bring in the files of a directory that replaced it, or that it replaced.
+fn assert_only_own(d: &str, own: &str) {
+    assert!(d.contains(own), "{d}");
+    assert!(!d.contains("SECRET_VALUE"), "secret leaked: {d}");
+    assert!(!d.contains("notes"), "sibling leaked: {d}");
+}
+
+#[tokio::test]
+async fn file_replaced_by_directory_not_widened() {
+    let fx = fixture().await;
+    fx.write("x", "file x\n");
+    fx.commit_all("x");
+    let base = fx.head();
+    fx.git(&["rm", "-q", "x"]);
+    fx.write("x/.env", format!("{SECRET}\n"));
+    fx.write("x/notes.txt", "notes\n");
+    fx.commit_all("x is a directory");
+    let set = fx.set(Some(&base)).await;
+    assert_eq!(paths(&set), ["x", "x/.env", "x/notes.txt"]);
+    assert_only_own(&fx.diff(Some(&base), "x").await.unwrap(), "-file x");
+    assert!(matches!(
+        fx.diff(Some(&base), "x/.env").await,
+        Err(DiffError::Sensitive)
+    ));
+}
+
+#[tokio::test]
+async fn directory_replaced_by_file_not_widened() {
+    let fx = fixture().await;
+    fx.write("y/.env", format!("{SECRET}\n"));
+    fx.write("y/notes.txt", "notes\n");
+    fx.commit_all("y is a directory");
+    let base = fx.head();
+    fx.git(&["rm", "-q", "-r", "y"]);
+    fx.write("y", "file y\n");
+    fx.commit_all("y is a file");
+    let set = fx.set(Some(&base)).await;
+    assert_eq!(paths(&set), ["y", "y/.env", "y/notes.txt"]);
+    assert_only_own(&fx.diff(Some(&base), "y").await.unwrap(), "+file y");
+}
+
+#[tokio::test]
+async fn staged_directory_over_deleted_file_not_widened() {
+    let fx = fixture().await;
+    fx.write("z", "file z\n");
+    fx.commit_all("z");
+    fx.git(&["rm", "-q", "z"]);
+    fx.write("z/.env", format!("{SECRET}\n"));
+    fx.write("z/notes.txt", "notes\n");
+    fx.git(&["add", "z/.env", "z/notes.txt"]);
+    let set = fx.set(None).await;
+    assert_eq!(paths(&set), ["z", "z/.env", "z/notes.txt"]);
+    assert_only_own(&fx.diff(None, "z").await.unwrap(), "-file z");
+}
+
+/// A rename keeps the sensitivity of its old name: `.env` renamed to `notes.txt` (with a small
+/// edit, so it is a rename with a similarity below 100%) is not shown under either name.
+#[tokio::test]
+async fn renamed_sensitive_file_stays_sensitive() {
+    let fx = fixture().await;
+    let lines: String = (0..8)
+        .map(|i| format!("KEY_{i}=value-{i}-xxxxxxxx\n"))
+        .collect();
+    fx.write(".env", &lines);
+    fx.commit_all("env");
+    fx.git(&["mv", ".env", "notes.txt"]);
+    fx.write("notes.txt", lines.replace("KEY_0=value-0", "KEY_0=changed"));
+    let set = fx.set(None).await;
+    assert_eq!(paths(&set), ["notes.txt"]);
+    let f = file(&set, "notes.txt");
+    assert_eq!(f.kind, ChangeKind::Renamed, "{f:?}");
+    assert_eq!(f.old_path.as_deref(), Some(".env"));
+    assert!(f.sensitive, "{f:?}");
+    for p in ["notes.txt", ".env"] {
+        assert!(
+            matches!(fx.diff(None, p).await, Err(DiffError::Sensitive)),
+            "{p}"
+        );
+    }
+}
+
+/// The change-list pathspecs are literal too: `[a].txt` as a glob would also match `a.txt`, whose
+/// stale stat data `git diff` would then refresh by rewriting the index.
+#[tokio::test]
+async fn listing_pathspec_is_literal() {
+    let fx = fixture().await;
+    fx.write("[a].txt", "magic\n");
+    fx.write("a.txt", "plain\n");
+    fx.commit_all("files");
+    fx.write("[a].txt", "magic changed\n");
+    let f = std::fs::File::options()
+        .write(true)
+        .open(fx.repo.join("a.txt"))
+        .unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(30))
+        .unwrap();
+    let index = fx.repo.join(".git").join("index");
+    let before = std::fs::read(&index).unwrap();
+    let set = fx.set(None).await;
+    assert_eq!(paths(&set), ["[a].txt"]);
+    assert_eq!(
+        std::fs::read(&index).unwrap(),
+        before,
+        "`[a].txt` was a glob: the diff refreshed a.txt in the index"
+    );
+}
+
+/// Untracked links inside the worktree: a symlink to an ignored `.env` is sensitive by its target
+/// name, and a hard link (to `.env` or to a file outside the worktree) is not read at all.
+/// Unix only: Windows symlinks need a privilege, and Windows hard links are not detected (no
+/// link count without `unsafe` code; documented in `git::diff`).
+#[cfg(unix)]
+#[tokio::test]
+async fn untracked_links_to_sensitive_or_outside_not_read() {
+    let fx = fixture().await;
+    fx.write(".gitignore", ".env\n");
+    fx.commit_all("ignore");
+    fx.write(".env", format!("{SECRET}\n"));
+    std::fs::write(fx.base.join("outside.txt"), "OUTSIDE-HL\n").unwrap();
+    std::os::unix::fs::symlink(".env", fx.repo.join("sym.txt")).unwrap();
+    std::fs::hard_link(fx.repo.join(".env"), fx.repo.join("hl-env.txt")).unwrap();
+    std::fs::hard_link(fx.base.join("outside.txt"), fx.repo.join("hl.txt")).unwrap();
+    let set = fx.set(None).await;
+    assert_eq!(paths(&set), ["hl-env.txt", "hl.txt", "sym.txt"]);
+    assert!(file(&set, "sym.txt").sensitive);
+    for p in ["hl-env.txt", "hl.txt", "sym.txt"] {
+        assert_eq!(file(&set, p).added, None, "{p} was read");
+        let r = fx.diff(None, p).await;
+        assert!(
+            matches!(r, Err(DiffError::Sensitive | DiffError::NotReadable)),
+            "{p}: {r:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn untracked_diff_synthesized() {
     let fx = fixture().await;
@@ -697,6 +841,22 @@ async fn external_diff_and_textconv_not_run() {
             control.exists(),
             "control: plain git did not run the program"
         );
+    }
+}
+
+/// The section check reads the `diff --git a/.. b/..` line: the user's `diff.mnemonicPrefix` /
+/// `diff.noprefix` (global config, trusted) must not change it.
+#[tokio::test]
+async fn mnemonic_prefix_config_does_not_break_diff() {
+    let fx = fixture().await;
+    fx.write("README.md", "changed\n");
+    for config in [
+        "[diff]\n\tmnemonicPrefix = true\n",
+        "[diff]\n\tnoprefix = true\n",
+    ] {
+        let _global = GlobalConfig::set(config);
+        let d = fx.diff(None, "README.md").await.unwrap();
+        assert!(d.contains("+changed"), "{config}: {d}");
     }
 }
 

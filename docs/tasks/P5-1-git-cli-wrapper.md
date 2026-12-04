@@ -121,7 +121,7 @@ Subcommands the wrapper accepts (`COMMANDS`; a flag not listed is `BadArgument`,
 - subcommand `rev-parse`: `--show-toplevel`, `--verify`, `--quiet`, `--abbrev-ref`; read-only
 - subcommand `symbolic-ref`: `--short`, `-q`; read-only
 - subcommand `status`: `-z`, `--branch`, `--porcelain=<value>`, `--untracked-files=<value>`, `--ignored=<value>`; read-only
-- subcommand `diff`: `--name-status`, `--numstat`, `--name-only`, `-z`, `-M`, `--cached`, `--no-ext-diff`, `--no-textconv`, `--no-color`; read-only
+- subcommand `diff`: `--name-status`, `--numstat`, `--name-only`, `-z`, `-M`, `--cached`, `--no-ext-diff`, `--no-textconv`, `--no-color`, `--src-prefix=a/`, `--dst-prefix=b/`; read-only
 - subcommand `show-ref`: `--verify`, `--quiet`; read-only
 - subcommand `for-each-ref`: `--format=<value>`; read-only
 - subcommand `cat-file`: `-e`; read-only

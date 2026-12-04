@@ -7,11 +7,14 @@
 //! the wrapper's preflight). `cat-file -e` has no `-z` and prints nothing.
 //!
 //! Content rules: [`file_diff`] only accepts a path that is in a freshly computed change set and
-//! passes it as `:(literal)<path>` after `--`; the content of a sensitive file
-//! ([`is_sensitive_path`]) is never returned and never read by AgentDock (Git's own `numstat` is
-//! kept); an untracked file is read only after the worktree scope check
-//! (`WorkspaceScope::check(.., Read)`), so a link to outside the worktree is never followed. Diff
-//! content is returned to the caller only; nothing here logs or stores it.
+//! passes it as `:(literal)<path>` after `--`, with `:(exclude,literal)<path>/` (a literal
+//! pathspec also matches a directory's contents), and returns only the output sections whose
+//! `diff --git` line names that entry; the content of a sensitive file ([`is_sensitive_path`],
+//! of the path, a rename's old path, or an untracked link's resolved target) is never returned
+//! and never read by AgentDock (Git's own `numstat` is kept); an untracked file is read only after
+//! the worktree scope check (`WorkspaceScope::check(.., Read)`), so a link to outside the
+//! worktree is never followed (Unix: nor a hard link; Windows hard links are not detected, see
+//! `open_new_file`). Diff content is returned to the caller only; nothing here logs or stores it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -194,8 +197,8 @@ async fn collect(
     }
 
     let files_capped = files.len() > MAX_FILES;
-    let mut files: Vec<ChangedFile> = files.into_values().take(MAX_FILES).collect();
-    count_new_files(worktree, &mut files, &against);
+    let files: Vec<ChangedFile> = files.into_values().take(MAX_FILES).collect();
+    let files = count_new_files_blocking(worktree, files, &against).await?;
     let added = files.iter().filter_map(|f| f.added).map(u64::from).sum();
     let removed = files.iter().filter_map(|f| f.removed).map(u64::from).sum();
     Ok(Collected {
@@ -247,10 +250,14 @@ async fn valid_base(
 }
 
 /// `git --no-optional-locks diff [<mode>] -z -M --no-ext-diff --no-textconv --no-color <rev>`
-/// (no mode: the patch). Every `git diff` of this module is built here.
+/// (no mode: the patch, with `--src-prefix=a/ --dst-prefix=b/` for [`own_hunks`]). Every
+/// `git diff` of this module is built here.
 fn diff_args<'a>(mode: Option<&'a str>, rev: &'a str) -> Vec<&'a str> {
     let mut args = vec!["--no-optional-locks", "diff"];
-    args.extend(mode);
+    match mode {
+        Some(m) => args.push(m),
+        None => args.extend(["--src-prefix=a/", "--dst-prefix=b/"]),
+    }
     args.extend([
         "-z",
         "-M",
@@ -460,8 +467,65 @@ fn checked_read_path(
     }
 }
 
+/// Opens a file AgentDock reads itself (untracked, or new on an unborn branch): only after the
+/// scope check (a link to outside the worktree is refused), never when the resolved name is
+/// sensitive (a link to `.env` inside the worktree), only a regular file (checked before opening,
+/// so a FIFO is never opened, and again on the handle), and on Unix never a file with more than
+/// one hard link (a hard link to a file outside the worktree or to a sensitive one cannot be told
+/// apart by its path). Windows hard links are not detected: the link count needs
+/// `GetFileInformationByHandle`, i.e. `unsafe` code, which the workspace denies (the same gap as
+/// `agentdock_policy::path_scope`'s hard-link note). The time between the check and the open is
+/// not closed either (`path_scope`'s TOCTOU note).
+fn open_new_file(
+    scope: &WorkspaceScope,
+    worktree: &ScopedPath,
+    rel: &str,
+) -> Result<(std::fs::File, u64), DiffError> {
+    let p = checked_read_path(scope, worktree, rel).ok_or(DiffError::NotReadable)?;
+    if is_sensitive_path(&p.as_path().to_string_lossy()) {
+        return Err(DiffError::Sensitive);
+    }
+    if !std::fs::metadata(p.as_path()).is_ok_and(|m| m.is_file()) {
+        return Err(DiffError::NotReadable);
+    }
+    let file = std::fs::File::open(p.as_path()).map_err(|_| DiffError::NotReadable)?;
+    let meta = file.metadata().map_err(|_| DiffError::NotReadable)?;
+    if !meta.is_file() || has_other_links(&meta) {
+        return Err(DiffError::NotReadable);
+    }
+    Ok((file, meta.len()))
+}
+
+#[cfg(unix)]
+fn has_other_links(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn has_other_links(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// [`count_new_files`] on the blocking pool (it reads up to [`COUNT_BUDGET`] bytes).
+async fn count_new_files_blocking(
+    worktree: &ScopedPath,
+    mut files: Vec<ChangedFile>,
+    against: &Against,
+) -> Result<Vec<ChangedFile>, GitError> {
+    let worktree = worktree.clone();
+    let against = against.clone();
+    tokio::task::spawn_blocking(move || {
+        count_new_files(&worktree, &mut files, &against);
+        files
+    })
+    .await
+    .map_err(|_| GitError::Io(std::io::ErrorKind::Other))
+}
+
 /// Line counts of the untracked (and, on an unborn branch, the new) files that are listed, read
-/// by AgentDock: sensitive files are not read, everything else only after the scope check.
+/// by AgentDock: sensitive files are not read, everything else only through [`open_new_file`]
+/// (a file whose resolved name is sensitive is marked `sensitive`).
 fn count_new_files(worktree: &ScopedPath, files: &mut [ChangedFile], against: &Against) {
     let Some(scope) = read_scope(worktree) else {
         return;
@@ -473,19 +537,15 @@ fn count_new_files(worktree: &ScopedPath, files: &mut [ChangedFile], against: &A
         if !new || f.sensitive {
             continue;
         }
-        let Some(p) = checked_read_path(&scope, worktree, &f.path) else {
-            continue;
+        let (mut file, len) = match open_new_file(&scope, worktree, &f.path) {
+            Ok(opened) => opened,
+            Err(DiffError::Sensitive) => {
+                f.sensitive = true;
+                continue;
+            }
+            Err(_) => continue,
         };
-        let Ok(meta) = std::fs::metadata(p.as_path()) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        let Ok(mut file) = std::fs::File::open(p.as_path()) else {
-            continue;
-        };
-        let whole = meta.len() <= MAX_COUNT_BYTES && meta.len() <= budget;
+        let whole = len <= MAX_COUNT_BYTES && len <= budget;
         let limit = if whole {
             MAX_COUNT_BYTES
         } else {
@@ -543,7 +603,12 @@ pub async fn file_diff(
         return Err(DiffError::Binary);
     }
     match (&c.against, entry.kind) {
-        (_, ChangeKind::Untracked) | (Against::Nothing, _) => new_file_diff(worktree, entry),
+        (_, ChangeKind::Untracked) | (Against::Nothing, _) => {
+            let (worktree, entry) = (worktree.clone(), entry.clone());
+            tokio::task::spawn_blocking(move || new_file_diff(&worktree, &entry))
+                .await
+                .map_err(|_| DiffError::NotReadable)?
+        }
         (Against::Commit(rev), _) => tracked_diff(git, worktree, rev, entry).await,
     }
 }
@@ -554,26 +619,122 @@ async fn tracked_diff(
     rev: &str,
     entry: &ChangedFile,
 ) -> Result<FileDiff, DiffError> {
-    // `:(literal)`: the name is never read as pathspec magic or a glob.
-    let new = format!(":(literal){}", entry.path);
-    let old = entry.old_path.as_ref().map(|o| format!(":(literal){o}"));
+    // `:(literal)`: the name is never read as pathspec magic or a glob. A literal pathspec `x`
+    // still matches everything below a directory `x/` (a file replaced by a directory, or the
+    // reverse, puts both in the change set), so `x/` is excluded; and every section of the output
+    // must be one of this entry's own (`own_hunks`), so nothing else is returned even if git
+    // matched more.
+    let mut specs = Vec::new();
+    for p in std::iter::once(&entry.path).chain(entry.old_path.iter()) {
+        specs.push(format!(":(literal){p}"));
+        specs.push(format!(":(exclude,literal){p}/"));
+    }
     let mut args = diff_args(None, rev);
     args.push("--");
-    args.push(&new);
-    if let Some(o) = &old {
-        args.push(o);
-    }
+    args.extend(specs.iter().map(String::as_str));
     let (out, dropped) = git
         .run_truncated(worktree, &args, TIMEOUT, MAX_DIFF_BYTES + HEADER_ROOM)
         .await?;
     ok(&out)?;
-    let body = from_first_hunk(&out.stdout);
-    let (hunks_text, cut) = cap_text(body, MAX_DIFF_BYTES);
+    let body = own_hunks(&out.stdout, entry).ok_or(DiffError::NotReadable)?;
+    let (hunks_text, cut) = cap_text(&body, MAX_DIFF_BYTES);
     Ok(FileDiff {
         path: entry.path.clone(),
         hunks_text,
         truncated: dropped || cut,
     })
+}
+
+/// The hunks (each section from its first `@@`) of a patch, or `None` when any section's
+/// `diff --git` line is not one of `entry`'s own: `a/<p> b/<p>` (a type change prints two such
+/// sections) or, for a rename, `a/<old> b/<new>` and the `old` pair. A last section cut before
+/// the end of its first line (output limit) has nothing to show and is skipped.
+fn own_hunks(out: &[u8], entry: &ChangedFile) -> Option<Vec<u8>> {
+    let mut pairs = vec![(entry.path.as_str(), entry.path.as_str())];
+    if let Some(old) = entry.old_path.as_deref() {
+        pairs.push((old, entry.path.as_str()));
+        pairs.push((old, old));
+    }
+    let headers: Vec<Vec<u8>> = pairs
+        .iter()
+        .flat_map(|(a, b)| [true, false].map(|high| diff_git_line(a, b, high)))
+        .collect();
+    let mut body = Vec::new();
+    for section in sections(out) {
+        let Some(end) = section.iter().position(|b| *b == b'\n') else {
+            continue;
+        };
+        if !headers
+            .iter()
+            .any(|h| section.get(..end) == Some(h.as_slice()))
+        {
+            return None;
+        }
+        body.extend_from_slice(from_first_hunk(section));
+    }
+    Some(body)
+}
+
+/// The parts of a patch that start with a `diff ` line (`diff --git`, and `diff --cc` /
+/// `diff --combined`, which never match a header and so are refused). Bytes before the first one
+/// are dropped. Inside a section no line starts with `diff `: hunk lines start with ` `, `+`,
+/// `-`, `@` or `\`.
+fn sections(out: &[u8]) -> Vec<&[u8]> {
+    let mut starts: Vec<usize> = Vec::new();
+    if out.starts_with(b"diff ") {
+        starts.push(0);
+    }
+    starts.extend(
+        out.windows(6)
+            .enumerate()
+            .filter(|(_, w)| *w == b"\ndiff ")
+            .map(|(i, _)| i + 1),
+    );
+    starts
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &s)| out.get(s..starts.get(k + 1).copied().unwrap_or(out.len())))
+        .collect()
+}
+
+/// `diff --git a/<a> b/<b>` as git prints it with `--src-prefix=a/ --dst-prefix=b/`: each side
+/// C-quoted when it has a control character, `"`, `\` or DEL, or (`high`, `core.quotePath`, the
+/// default) a byte >= 0x80 (Git's `quote_two` / `quote_c_style`).
+fn diff_git_line(a: &str, b: &str, high: bool) -> Vec<u8> {
+    let mut line = b"diff --git ".to_vec();
+    line.extend(c_quoted(&format!("a/{a}"), high));
+    line.push(b' ');
+    line.extend(c_quoted(&format!("b/{b}"), high));
+    line
+}
+
+fn c_quoted(name: &str, high: bool) -> Vec<u8> {
+    let must = |c: u8| c < 0x20 || c == b'"' || c == b'\\' || c == 0x7f || (high && c >= 0x80);
+    if !name.bytes().any(must) {
+        return name.as_bytes().to_vec();
+    }
+    let mut q = vec![b'"'];
+    for c in name.bytes() {
+        let esc = match c {
+            0x07 => Some(b'a'),
+            0x08 => Some(b'b'),
+            b'\t' => Some(b't'),
+            b'\n' => Some(b'n'),
+            0x0b => Some(b'v'),
+            0x0c => Some(b'f'),
+            b'\r' => Some(b'r'),
+            b'"' => Some(b'"'),
+            b'\\' => Some(b'\\'),
+            _ => None,
+        };
+        match esc {
+            Some(e) => q.extend([b'\\', e]),
+            None if must(c) => q.extend(format!("\\{c:03o}").bytes()),
+            None => q.push(c),
+        }
+    }
+    q.push(b'"');
+    q
 }
 
 /// The bytes from the first line that starts with `@@` (header lines are dropped).
@@ -605,15 +766,11 @@ fn cap_text(bytes: &[u8], cap: usize) -> (String, bool) {
     (s, true)
 }
 
-/// `@@ -0,0 +1,N @@` and every line with `+`, read only after the scope check, at most
-/// [`MAX_DIFF_BYTES`] in total.
+/// `@@ -0,0 +1,N @@` and every line with `+`, read only through [`open_new_file`], at most
+/// [`MAX_DIFF_BYTES`] in total. Blocking.
 fn new_file_diff(worktree: &ScopedPath, entry: &ChangedFile) -> Result<FileDiff, DiffError> {
     let scope = read_scope(worktree).ok_or(DiffError::NotReadable)?;
-    let p = checked_read_path(&scope, worktree, &entry.path).ok_or(DiffError::NotReadable)?;
-    if !std::fs::metadata(p.as_path()).is_ok_and(|m| m.is_file()) {
-        return Err(DiffError::NotReadable);
-    }
-    let file = std::fs::File::open(p.as_path()).map_err(|_| DiffError::NotReadable)?;
+    let (file, _) = open_new_file(&scope, worktree, &entry.path)?;
     let mut buf = Vec::new();
     file.take(MAX_DIFF_BYTES as u64 + 1)
         .read_to_end(&mut buf)
@@ -694,6 +851,79 @@ mod tests {
         let out = b"diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
         assert_eq!(from_first_hunk(out), b"@@ -1 +1 @@\n-a\n+b\n");
         assert_eq!(from_first_hunk(b"diff --git a/x b/x\nold mode\n"), b"");
+    }
+
+    fn entry(path: &str, old: Option<&str>) -> ChangedFile {
+        ChangedFile {
+            old_path: old.map(str::to_string),
+            ..new_entry(path, ChangeKind::Modified)
+        }
+    }
+
+    const OWN: &[u8] = b"diff --git a/x b/x\ndeleted file mode 100644\nindex 1..0\n--- a/x\n+++ /dev/null\n@@ -1 +0,0 @@\n-file x\n";
+    const CHILD: &[u8] = b"diff --git a/x/.env b/x/.env\nnew file mode 100644\n--- /dev/null\n+++ b/x/.env\n@@ -0,0 +1 @@\n+SECRET\n";
+
+    #[test]
+    fn only_own_sections_are_returned() {
+        let x = entry("x", None);
+        assert_eq!(own_hunks(OWN, &x).unwrap(), b"@@ -1 +0,0 @@\n-file x\n");
+        // a section of another path (here below `x/`), before or after the own one: refused
+        assert_eq!(own_hunks(&[OWN, CHILD].concat(), &x), None);
+        assert_eq!(own_hunks(&[CHILD, OWN].concat(), &x), None);
+        assert_eq!(own_hunks(CHILD, &x), None);
+        // combined diffs are never accepted
+        assert_eq!(own_hunks(b"diff --cc x\n@@@ -1 -1 +1 @@@\n", &x), None);
+        // a type change prints two sections of the same path
+        let two = [
+            OWN,
+            b"diff --git a/x b/x\nnew file mode 120000\n@@ -0,0 +1 @@\n+t\n",
+        ]
+        .concat();
+        assert_eq!(
+            own_hunks(&two, &x).unwrap(),
+            b"@@ -1 +0,0 @@\n-file x\n@@ -0,0 +1 @@\n+t\n"
+        );
+        // a rename: `a/old b/new`, or the two halves when git did not pair them
+        let r = entry("new", Some("old"));
+        assert!(own_hunks(b"diff --git a/old b/new\n@@ -1 +1 @@\n-a\n+b\n", &r).is_some());
+        assert!(own_hunks(
+            b"diff --git a/old b/old\n@@ -1 +0,0 @@\n-a\ndiff --git a/new b/new\n@@ -0,0 +1 @@\n+b\n",
+            &r
+        )
+        .is_some());
+        assert_eq!(own_hunks(b"diff --git a/new b/old\n", &r), None);
+        // a section cut inside its first line (output limit) shows nothing and is not refused
+        assert_eq!(
+            own_hunks(&[OWN, b"diff --git a/x/.e"].concat(), &x).unwrap(),
+            b"@@ -1 +0,0 @@\n-file x\n"
+        );
+        // a hunk line never starts a section
+        let body = b"diff --git a/x b/x\n@@ -1 +1 @@\n-diff --git a/y b/y\n+diff --git a/z b/z\n";
+        assert!(own_hunks(body, &x)
+            .unwrap()
+            .ends_with(b"+diff --git a/z b/z\n"));
+    }
+
+    #[test]
+    fn diff_git_line_quotes_like_git() {
+        assert_eq!(
+            diff_git_line("a b.txt", "a b.txt", true),
+            b"diff --git a/a b.txt b/a b.txt"
+        );
+        assert_eq!(
+            diff_git_line("d \"q\"/t\tn\\x", "d \"q\"/t\tn\\x", true),
+            b"diff --git \"a/d \\\"q\\\"/t\\tn\\\\x\" \"b/d \\\"q\\\"/t\\tn\\\\x\""
+        );
+        // `新` is e6 96 b0; DEL and other control bytes are octal
+        assert_eq!(
+            diff_git_line("新", "x\u{7f}\u{1}", true),
+            b"diff --git \"a/\\346\\226\\260\" \"b/x\\177\\001\""
+        );
+        // core.quotePath=false keeps bytes >= 0x80 as they are
+        assert_eq!(
+            diff_git_line("新", "新", false),
+            "diff --git a/新 b/新".as_bytes()
+        );
     }
 
     #[test]
