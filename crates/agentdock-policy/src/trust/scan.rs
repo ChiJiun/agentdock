@@ -215,6 +215,11 @@ fn read_checked(
     if bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(ScanProblem::TooLarge);
     }
+    // Not covered by a test: making a path change between the open above and this check needs
+    // a hook inside this function (or a racing thread that is not deterministic). The check is
+    // the same `check` every other path goes through, and the comparison is `ScopedPath`
+    // equality, so a swap that still resolves to the same place is accepted on purpose. It
+    // narrows the window, it does not close it (P4-1 TOCTOU note: no handle-level APIs).
     match check(scope, path) {
         Checked::Allowed(again) if again == *scoped => Ok(bytes),
         _ => Err(ScanProblem::ResolvesOutsideScope),
@@ -675,6 +680,18 @@ mod tests {
         }
         let deep = format!("a = {}{}\n", "[".repeat(1000), "]".repeat(1000));
         assert!(toml_keys(&deep).is_none());
+    }
+
+    /// `MAX_TOML_NESTING` = 32 nested values below the top-level one: 33 brackets are readable,
+    /// 34 are not. The same limit counts inline tables.
+    #[test]
+    fn toml_nesting_limit_boundary() {
+        let arrays = |n: usize| format!("a = {}{}\nb = 1\n", "[".repeat(n), "]".repeat(n));
+        assert_eq!(keys(&arrays(MAX_TOML_NESTING + 1)), ["a", "b"]);
+        assert!(toml_keys(&arrays(MAX_TOML_NESTING + 2)).is_none());
+        let tables = |n: usize| format!("a = {}{}\n", "{ k = ".repeat(n - 1) + "{", "}".repeat(n));
+        assert_eq!(keys(&tables(MAX_TOML_NESTING + 1)), ["a"]);
+        assert!(toml_keys(&tables(MAX_TOML_NESTING + 2)).is_none());
     }
 
     #[test]
