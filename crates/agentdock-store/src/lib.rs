@@ -12,6 +12,8 @@
 //! * [`Store::recover`] (P2-6): startup crash recovery inside `system.recovery_started` …
 //!   `system.recovery_completed`; the projector enforces the recovery bracket.
 //! * [`ArtifactStore`] (P3-5b): content-addressed artifact files (redacted raw tool I/O).
+//! * [`Store::attention_input`] (P8-1b): the facts `agentdock_core::attention::derive_attention`
+//!   derives the inbox from, read in one transaction (items are derived, never stored).
 //! * [`Store::session_config`] (P3-10b): the session's latest config snapshot and the facts the
 //!   "edited without asking" hint is derived from.
 //!
@@ -24,6 +26,7 @@
 
 mod append;
 mod artifacts;
+mod attention_input;
 mod error;
 mod migrate;
 mod open;
@@ -99,10 +102,15 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 1,
         sql: include_str!("migrations/0001_init.sql"),
     },
-    // P3-10b: the session's latest config snapshot and permission request count, backfilled.
+    // P8-1b: attention facts (task entered/ack seqs, session last stop and ack seq), backfilled.
     Migration {
         version: 2,
-        sql: include_str!("migrations/0002_session_config.sql"),
+        sql: include_str!("migrations/0002_attention_columns.sql"),
+    },
+    // P3-10b: the session's latest config snapshot and permission request count, backfilled.
+    Migration {
+        version: 3,
+        sql: include_str!("migrations/0003_session_config.sql"),
     },
 ];
 

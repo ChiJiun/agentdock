@@ -8,6 +8,7 @@
     "allow-adapters-discover",
     "allow-adapters-save",
     "allow-startup-status",
+    "allow-attention-list",
     "allow-session-config"
   ]
 }

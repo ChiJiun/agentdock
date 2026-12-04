@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "adapters_discover",
     "adapters_save",
     "startup_status",
+    "attention_list",
     "session_config",
 ];
 

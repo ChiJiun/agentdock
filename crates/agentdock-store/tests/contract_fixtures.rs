@@ -355,10 +355,11 @@ fn session_config_columns(path: &std::path::Path) -> Vec<(String, Option<serde_j
         .collect()
 }
 
-/// P3-10b: migration 0002's backfill gives a v1 database's rows the values the projector gives
-/// the same events (fixtures with `session.config_reported` and `acp_permission` requests).
+/// P3-10b: the session config migration's backfill gives the rows of a database written before
+/// it the values the projector gives the same events (fixtures with `session.config_reported` and
+/// `acp_permission` requests).
 #[test]
-fn migration_0002_backfill_matches_the_projector() {
+fn session_config_backfill_matches_the_projector() {
     let (mut snapshots, mut requests) = (0, 0);
     for fx in common::load_fixtures() {
         let name = &fx.name;
@@ -373,18 +374,11 @@ fn migration_0002_backfill_matches_the_projector() {
         let projected = session_config_columns(&path);
         snapshots += projected.iter().filter(|r| r.1.is_some()).count();
         requests += projected.iter().map(|r| r.2).sum::<i64>();
-        // Back to a v1 database: the rows a v1 build projected, without the new columns.
-        {
-            let conn = rusqlite::Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "ALTER TABLE sessions DROP COLUMN config_snapshot_json;
-                 ALTER TABLE sessions DROP COLUMN permission_requests_received;
-                 PRAGMA user_version = 1;",
-            )
-            .unwrap();
-        }
-        drop(Store::open(common::opts(&dir)).unwrap());
-        assert_eq!(session_config_columns(&path), projected, "{name}");
+        // The rows a build without the session config columns projected; opening migrates them.
+        let older = common::copy_before_migration(&path, "ADD COLUMN config_snapshot_json");
+        drop(Store::open(common::opts(&older)).unwrap());
+        let backfilled = session_config_columns(&common::opts(&older).path);
+        assert_eq!(backfilled, projected, "{name}");
     }
     // The fixtures exercise both columns, so the comparison is not vacuous.
     assert!(snapshots > 0 && requests > 0, "{snapshots} {requests}");

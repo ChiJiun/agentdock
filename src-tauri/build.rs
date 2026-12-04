@@ -9,6 +9,7 @@ fn main() {
             "adapters_discover",
             "adapters_save",
             "startup_status",
+            "attention_list",
             "session_config",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
