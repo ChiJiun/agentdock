@@ -18,6 +18,10 @@ use crate::path_scope::ScopeDecision;
 
 /// The rule id of the built-in deny for a path P4-1 refused (`any_deny`).
 pub const BUILTIN_PATH_SCOPE: &str = "builtin.path_scope";
+/// The rule id recorded when an `Allow` rule matched but the agent offered no allow option, so
+/// the request is denied (P4-3 §5 step 4 "no allow-type option → treat as denied"). Recording
+/// the `Allow` rule's id on a denial would misstate what that rule did.
+pub const BUILTIN_NO_ALLOW_OPTION: &str = "builtin.no_allow_option";
 /// The only `PolicyFile.version` this build reads.
 pub const POLICY_FILE_VERSION: u32 = 1;
 /// At most this many rules per file.
@@ -194,12 +198,99 @@ impl std::error::Error for PolicyFileError {}
 /// Missing → empty rules. Rejects (besides the §5 step 2 checks: version, rule count, id format,
 /// unique ids, reserved `builtin.` prefix) any `Allow` rule whose class [`requires_user`]
 /// (`PolicyFileError::AllowForUserOnlyClass { rule_id }`): such a file is an error, never
-/// silently trimmed.
+/// silently trimmed. [`load_policy`] is what the approval engine uses.
 pub fn load_policy_file(path: &Path) -> Result<PolicyFile, PolicyFileError> {
+    let Some(bytes) = read_policy_bytes(path)? else {
+        return Ok(PolicyFile::default());
+    };
+    let parsed: PolicyFile = serde_json::from_slice(&bytes).map_err(|e| parse_error(&e))?;
+    validate(&parsed)?;
+    Ok(parsed)
+}
+
+/// What [`load_policy`] made of `<app data>/policy.json` (not IPC yet: P4-4 shows it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyStatus {
+    /// The file is valid, or there is none.
+    Loaded,
+    /// Valid JSON that [`load_policy_file`] refuses: only its well-formed `Deny` rules apply
+    /// (`deny_rules` of them) and every `Allow` rule is ignored, so the result is never less
+    /// strict than what the user wrote.
+    DenyRulesOnly {
+        error: PolicyFileError,
+        deny_rules: usize,
+    },
+    /// Unreadable, too large or not JSON: no rule applies, every request goes to the user (a
+    /// `Deny` rule of the file is lost too).
+    Ignored { error: PolicyFileError },
+}
+
+/// The rules the approval engine applies, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PolicyLoad {
+    pub file: PolicyFile,
+    pub status: PolicyStatus,
+}
+
+/// [`load_policy_file`] for the approval engine: an invalid file does not turn into "no rules"
+/// when its `Deny` rules can still be read (see [`PolicyStatus`]).
+pub fn load_policy(path: &Path) -> PolicyLoad {
+    let ignored = |error| PolicyLoad {
+        file: PolicyFile::default(),
+        status: PolicyStatus::Ignored { error },
+    };
+    let bytes = match read_policy_bytes(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
+            return PolicyLoad {
+                file: PolicyFile::default(),
+                status: PolicyStatus::Loaded,
+            }
+        }
+        Err(error) => return ignored(error),
+    };
+    let error = match serde_json::from_slice::<PolicyFile>(&bytes) {
+        Ok(file) => match validate(&file) {
+            Ok(()) => {
+                return PolicyLoad {
+                    file,
+                    status: PolicyStatus::Loaded,
+                }
+            }
+            Err(error) => error,
+        },
+        Err(e) => parse_error(&e),
+    };
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return ignored(error);
+    };
+    let rules: Vec<PolicyRule> = json
+        .get("rules")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|rule| serde_json::from_value::<PolicyRule>(rule.clone()).ok())
+        .filter(|rule| rule.decision == RuleDecision::Deny && usable_id(&rule.id))
+        .collect();
+    PolicyLoad {
+        status: PolicyStatus::DenyRulesOnly {
+            error,
+            deny_rules: rules.len(),
+        },
+        file: PolicyFile {
+            version: POLICY_FILE_VERSION,
+            rules,
+        },
+    }
+}
+
+/// `None` when the file does not exist.
+fn read_policy_bytes(path: &Path) -> Result<Option<Vec<u8>>, PolicyFileError> {
     let io = |e: std::io::Error| PolicyFileError::Io(e.kind().to_string());
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(PolicyFile::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(io(e)),
     };
     let mut bytes = Vec::new();
@@ -211,16 +302,25 @@ pub fn load_policy_file(path: &Path) -> Result<PolicyFile, PolicyFileError> {
             "larger than {MAX_FILE_BYTES} bytes"
         )));
     }
-    let parsed: PolicyFile = serde_json::from_slice(&bytes).map_err(|e| {
-        PolicyFileError::Parse(format!(
-            "{:?} error at line {} column {}",
-            e.classify(),
-            e.line(),
-            e.column()
-        ))
-    })?;
-    validate(&parsed)?;
-    Ok(parsed)
+    Ok(Some(bytes))
+}
+
+fn parse_error(e: &serde_json::Error) -> PolicyFileError {
+    PolicyFileError::Parse(format!(
+        "{:?} error at line {} column {}",
+        e.classify(),
+        e.line(),
+        e.column()
+    ))
+}
+
+/// `^[a-z0-9_.-]{1,64}$` without the reserved `builtin.` prefix.
+fn usable_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b))
+        && !id.starts_with(RESERVED_PREFIX)
 }
 
 fn validate(file: &PolicyFile) -> Result<(), PolicyFileError> {
@@ -517,5 +617,91 @@ mod tests {
         let err = load_policy_file(&path).unwrap_err();
         assert!(matches!(err, PolicyFileError::Parse(_)), "{err:?}");
         assert!(!err.to_string().contains("sekrit_value"), "{err}");
+    }
+
+    /// Round 2 (owner decision): an invalid file keeps only its usable Deny rules; a file that is
+    /// not JSON applies no rule; both say why. Never less strict than the file the user wrote.
+    #[test]
+    fn invalid_policy_keeps_only_usable_deny_rules() {
+        let dir = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        let missing = load_policy(&dir.path().join("policy.json"));
+        assert_eq!(missing.status, PolicyStatus::Loaded);
+        assert_eq!(missing.file, PolicyFile::default());
+
+        let (_dir, path) = write_file(
+            r#"{"version":1,"rules":[{"id":"allow-cmd","class":"command","decision":"allow"},{"id":"deny-push","class":"git_push","decision":"deny"}]}"#,
+        );
+        let valid = load_policy(&path);
+        assert_eq!(valid.status, PolicyStatus::Loaded);
+        assert_eq!(Ok(valid.file), load_policy_file(&path));
+
+        // Fails validation (an Allow for a user-only class): every Allow rule goes, every usable
+        // Deny rule stays; a Deny rule with a bad id, a reserved id or an unknown class goes too.
+        let (_dir, path) = write_file(
+            r#"{"version":1,"rules":[
+                {"id":"allow-merge","class":"pr_merge","decision":"allow"},
+                {"id":"allow-cmd","class":"command","decision":"allow"},
+                {"id":"deny-push","class":"git_push","decision":"deny"},
+                {"id":"Bad Id","class":"command","decision":"deny"},
+                {"id":"builtin.x","class":"command","decision":"deny"},
+                {"id":"deny-future","class":"some_future_class","decision":"deny"},
+                {"id":"deny-edit","class":"workspace_edit","decision":"deny"}]}"#,
+        );
+        let load = load_policy(&path);
+        assert!(
+            matches!(
+                &load.status,
+                PolicyStatus::DenyRulesOnly {
+                    error: PolicyFileError::Parse(_),
+                    deny_rules: 2,
+                }
+            ),
+            "{:?}",
+            load.status
+        );
+        let kept: Vec<&str> = load.file.rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(kept, ["deny-push", "deny-edit"]);
+        assert_eq!(
+            decide(PolicyClass::Command, NO_PATHS, &load.file),
+            PolicyDecision::AskUser,
+            "an Allow rule of an invalid file applied"
+        );
+        assert_eq!(
+            decide(PolicyClass::GitPush, NO_PATHS, &load.file),
+            PolicyDecision::Deny {
+                rule_id: "deny-push".into()
+            }
+        );
+
+        // Parses, fails `validate` only: the validation error is reported.
+        let (_dir, path) = write_file(
+            r#"{"version":2,"rules":[{"id":"a","class":"command","decision":"allow"},{"id":"b","class":"command","decision":"deny"}]}"#,
+        );
+        let load = load_policy(&path);
+        assert_eq!(
+            load.status,
+            PolicyStatus::DenyRulesOnly {
+                error: PolicyFileError::Version(2),
+                deny_rules: 1,
+            }
+        );
+
+        // Not JSON: nothing applies.
+        let (_dir, path) = write_file(r#"{"version":1,"rules":[{"id":"b","#);
+        let load = load_policy(&path);
+        assert!(
+            matches!(
+                &load.status,
+                PolicyStatus::Ignored {
+                    error: PolicyFileError::Parse(_)
+                }
+            ),
+            "{:?}",
+            load.status
+        );
+        assert_eq!(load.file, PolicyFile::default());
     }
 }

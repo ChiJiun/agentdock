@@ -51,11 +51,12 @@ use agentdock_core::{
     ApprovalSource, ApprovalState, EventBody, EventEnvelope, InterruptionReason, OperationId,
     OperationKind, PolicyClass as WireClass, ProjectId, Redaction, ResumePhase, SessionId,
     SessionOutcome, SessionState, SessionTrigger, Sha256Hex, TaskId, TaskState, TaskTrigger,
-    Timestamp,
+    Timestamp, TurnId,
 };
 use agentdock_policy::{
-    classify_permission, decide, load_policy_file, requires_user, PathIntent, PathVerdict,
-    PolicyClass, PolicyDecision, PolicyFile, ScopeDecision, ScopedPath, WorkspaceScope,
+    classify_permission, decide, load_policy, requires_user, PathIntent, PathVerdict, PolicyClass,
+    PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, ScopeDecision, ScopedPath,
+    WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
@@ -192,6 +193,10 @@ pub struct ApprovalService {
     /// refused instead of recorded (P4-3 §5A "Verified during implementation", first item).
     session_gens: Mutex<HashMap<SessionId, u64>>,
     task_gens: Mutex<HashMap<TaskId, u64>>,
+    /// The last turn of each session that [`ApprovalService::cancel_for_session`] cancelled: a
+    /// permission of that turn is refused unrecorded even when it reaches `on_permission` only
+    /// after the cancel finished (§5A row C5; the agent asks after `session/cancel`).
+    cancelled_turns: Mutex<HashMap<SessionId, TurnId>>,
 }
 
 /// The ACP outcomes of the §5 step 4 table this service decides (cancel and close are §5A).
@@ -473,6 +478,26 @@ fn recorded_operations(
         .collect()
 }
 
+/// The turn the session runs now: the `turn_id` of its latest transition to `active` that names
+/// one (S05 / S17), read inside `tx`. Only meaningful while the session is `active` or
+/// `awaiting_permission`.
+fn current_turn(tx: &Tx<'_>, session: &SessionId) -> Result<Option<TurnId>, ApprovalError> {
+    let turn: Option<String> = tx
+        .sql()
+        .query_row(
+            "SELECT (SELECT json_extract(envelope_json, '$.payload.turn_id') FROM events \
+             WHERE session_id = ?1 AND type = 'session.state_changed' \
+             AND json_extract(envelope_json, '$.payload.to') = 'active' \
+             AND json_extract(envelope_json, '$.payload.turn_id') IS NOT NULL \
+             ORDER BY seq DESC LIMIT 1)",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e.into()))?;
+    turn.map(|t| TurnId::parse(&t).map_err(|e| ApprovalError::Rejected(e.to_string())))
+        .transpose()
+}
+
 fn adapter_of(tx: &Tx<'_>, session: &SessionId) -> Result<Option<String>, ApprovalError> {
     tx.sql()
         .query_row(
@@ -660,6 +685,9 @@ fn resolve_in_tx(
             use AcpPermissionOptionKind as K;
             let allow = first_option(rec, &[K::AllowOnce, K::AllowAlways]);
             let reject = first_option(rec, &[K::RejectOnce, K::RejectAlways]);
+            // An approval that becomes a denial for lack of an allow option was not decided by
+            // the Allow rule: a policy record names the built-in rule instead.
+            let approved_without_allow = outcome == Outcome::Approved && allow.is_none();
             // `allow_always` is answered but recorded with scope `once`
             // (`acp-capabilities.md` line 102); no allow option → denied.
             let (state, option, refusal) = match (outcome, allow, reject) {
@@ -688,10 +716,10 @@ fn resolve_in_tx(
                 None => (PermissionDecision::Cancelled, cancelled_outcome()),
             };
             // An expiry names no rule; a policy deny that becomes a refusal keeps its rule.
-            let rule = if outcome == Outcome::Expired {
-                None
-            } else {
-                rule_id
+            let rule = match (outcome, rule_id) {
+                (Outcome::Expired, _) => None,
+                (_, Some(_)) if approved_without_allow => Some(BUILTIN_NO_ALLOW_OPTION),
+                (_, rule) => rule,
             };
             w.append(
                 tx,
@@ -828,23 +856,36 @@ pub(crate) fn classify_checked(
 enum RuleSource {
     /// `<app data>/policy.json`, read for every request (never a file of a repo).
     File(PathBuf),
-    /// [`ApprovalService::with_policy_file`]: rules given directly (tests).
+    /// [`ApprovalService::with_unchecked_policy_for_tests`]: rules given directly, unvalidated.
     Fixed(PolicyFile),
 }
 
 impl RuleSource {
-    /// The rules of this request. An unreadable or invalid file decides nothing (every request
-    /// goes to the user), and the error is logged without the file's contents.
-    fn load(&self) -> PolicyFile {
+    /// The rules of this request ([`load_policy`]): a file that fails validation keeps only its
+    /// usable `Deny` rules, a file that is not JSON applies none (every request goes to the
+    /// user). The error is logged without the file's contents.
+    fn load(&self) -> PolicyLoad {
         match self {
-            Self::Fixed(file) => file.clone(),
-            Self::File(path) => match load_policy_file(path) {
-                Ok(file) => file,
-                Err(e) => {
-                    tracing::warn!(error = %e, "policy rules ignored; every request goes to the user");
-                    PolicyFile::default()
-                }
+            Self::Fixed(file) => PolicyLoad {
+                file: file.clone(),
+                status: PolicyStatus::Loaded,
             },
+            Self::File(path) => {
+                let load = load_policy(path);
+                match &load.status {
+                    PolicyStatus::Loaded => {}
+                    PolicyStatus::DenyRulesOnly { error, deny_rules } => tracing::warn!(
+                        error = %error,
+                        deny_rules,
+                        "invalid policy file: only its deny rules apply"
+                    ),
+                    PolicyStatus::Ignored { error } => tracing::warn!(
+                        error = %error,
+                        "policy file ignored; every request goes to the user"
+                    ),
+                }
+                load
+            }
         }
     }
 }
@@ -902,7 +943,7 @@ fn prepare(
 
     let scope = scope_of(row.worktree_path.as_deref());
     let (class, verdict) = classify_checked(tool_call, scope.as_ref());
-    let decision = decide(class, verdict, &policy.load());
+    let decision = decide(class, verdict, &policy.load().file);
 
     let mut rules = BTreeSet::new();
     let raw_id = tool_call
@@ -987,6 +1028,7 @@ impl ApprovalService {
             lock: tokio::sync::Mutex::new(()),
             session_gens: Mutex::new(HashMap::new()),
             task_gens: Mutex::new(HashMap::new()),
+            cancelled_turns: Mutex::new(HashMap::new()),
         }
     }
 
@@ -997,12 +1039,21 @@ impl ApprovalService {
         self
     }
 
-    /// Uses `file` instead of reading `policy_path` (tests: P4-3 §6 builds a `PolicyFile` that
-    /// `load_policy_file` would refuse, to prove that [`decide`] itself never lets policy approve
-    /// a user-only class). The desktop app never calls it: its rules come from app data only.
-    pub fn with_policy_file(mut self, file: PolicyFile) -> Self {
+    /// **Tests only.** Uses `file` as is instead of reading `policy_path`: no validation at all
+    /// (P4-3 §6 builds a `PolicyFile` that `load_policy_file` refuses, to prove that [`decide`]
+    /// and the projector themselves never let policy approve a user-only class). Hidden from
+    /// the docs; the desktop app never calls it (its rules come from app data only, through
+    /// [`load_policy`]). Public only because the integration tests are another crate.
+    #[doc(hidden)]
+    pub fn with_unchecked_policy_for_tests(mut self, file: PolicyFile) -> Self {
         self.rules = Arc::new(RuleSource::Fixed(file));
         self
+    }
+
+    /// What the policy file currently gives (read now, like every request reads it), for the
+    /// UI to say why rules do not apply (P4-4 shows it).
+    pub fn policy_status(&self) -> PolicyStatus {
+        self.rules.load().status
     }
 
     fn generation(&self, session: &SessionId, task: &TaskId) -> (u64, u64) {
@@ -1061,11 +1112,11 @@ impl ApprovalService {
         let PermissionContext {
             task_id,
             session_id,
+            turn_id,
             ticket,
             tool_call,
             options,
             connection,
-            ..
         } = ctx;
         // §5 step 6: a pending approval keeps only a weak reference.
         let conn = Arc::downgrade(&connection);
@@ -1098,6 +1149,14 @@ impl ApprovalService {
                 ticket,
                 &session_id,
                 "the turn or the task was cancelled before the request was recorded",
+            );
+        }
+        if lock(&self.cancelled_turns).get(&session_id) == Some(&turn_id) {
+            return Self::refuse(
+                &conn,
+                ticket,
+                &session_id,
+                "the request belongs to a turn that was already cancelled",
             );
         }
         let id = prepared.payload.approval_id.clone();
@@ -1267,13 +1326,19 @@ impl ApprovalService {
         let _serial = self.lock.lock().await;
         let store = Arc::clone(&self.store);
         let session = session_id.clone();
-        let cancelled = blocking(move || {
+        let (cancelled, turn) = blocking(move || {
             run_tx(&store, |tx| {
                 let Some(info) = tx.session_info(&session).map_err(store_error)? else {
-                    return Ok(None);
+                    return Ok((None, None));
+                };
+                let turn = match info.state {
+                    SessionState::Active | SessionState::AwaitingPermission => {
+                        current_turn(tx, &session)?
+                    }
+                    _ => None,
                 };
                 let Some(pending) = info.pending_approval else {
-                    return Ok(None);
+                    return Ok((None, turn));
                 };
                 let rec = read_record(tx, &pending)?.ok_or(ApprovalError::NotFound)?;
                 let blocking = blocking_on(tx, &rec)?;
@@ -1305,10 +1370,13 @@ impl ApprovalService {
                 if let Some(rs) = blocking {
                     w.append(tx, None, by.actor(), task_back(&rec, rs), &none)?;
                 }
-                Ok(Some(rec.id))
+                Ok((Some(rec.id), turn))
             })
         })
         .await??;
+        if let Some(turn) = turn {
+            lock(&self.cancelled_turns).insert(session_id.clone(), turn);
+        }
         if let Some(id) = cancelled {
             // `K` also answers and drops every waiting request of the session (§5A row C2 step 2).
             self.answer(&id, PermissionDecision::Cancelled);
@@ -1342,6 +1410,11 @@ impl ApprovalService {
 
     async fn handle_closed(&self, session_id: SessionId, reason: CloseReason) {
         let _serial = self.lock.lock().await;
+        // The connection is gone: no later request of this session can reach `on_permission`.
+        // (Sessions that close while not `awaiting_permission` are not reported here; their
+        // entries stay, a few bytes each.)
+        lock(&self.session_gens).remove(&session_id);
+        lock(&self.cancelled_turns).remove(&session_id);
         let store = Arc::clone(&self.store);
         let session = session_id.clone();
         let r = reason.clone();

@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentdock_acp::{
-    AcpConnection, CloseReason, PermissionOptionView, PermissionTicket, StopReason,
+    AcpConnection, CloseReason, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
 };
 use agentdock_core::payload::common::Interruption;
 use agentdock_core::payload::TaskCreatedPayload;
@@ -26,7 +26,9 @@ use agentdock_orchestrator::{
     PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig,
     SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
 };
-use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+use agentdock_policy::{
+    PolicyClass, PolicyFile, PolicyFileError, PolicyRule, PolicyStatus, RuleDecision,
+};
 use agentdock_store::Store;
 use agentdock_store::{
     ArtifactStore, ContractProjector, OpenOptions, Projector, StreamItem, MIGRATIONS,
@@ -42,18 +44,71 @@ const QUIET: Duration = Duration::from_millis(700);
 
 // ---- clock, store, service ------------------------------------------------------------------
 
-struct ManualClock(Mutex<Timestamp>);
+/// A manual clock with an optional one-shot gate: once armed, the next `now()` call blocks its
+/// thread until the test opens the gate. `on_permission` reads the clock right after it noted
+/// the cancel generations and before it records anything, so a test can cancel exactly there.
+struct ManualClock {
+    t: Mutex<Timestamp>,
+    gate: Arc<(Mutex<Gate>, std::sync::Condvar)>,
+}
+
+#[derive(Default)]
+struct Gate {
+    armed: bool,
+    entered: bool,
+    open: bool,
+}
 
 impl Clock for ManualClock {
     fn now(&self) -> Timestamp {
-        *self.0.lock().unwrap()
+        let (gate, cv) = &*self.gate;
+        let mut g = gate.lock().unwrap();
+        if g.armed && !g.entered {
+            g.entered = true;
+            cv.notify_all();
+            let deadline = Instant::now() + LONG;
+            while !g.open && Instant::now() < deadline {
+                g = cv.wait_timeout(g, Duration::from_millis(50)).unwrap().0;
+            }
+        }
+        drop(g);
+        *self.t.lock().unwrap()
     }
 }
 
 impl ManualClock {
+    fn new() -> Self {
+        Self {
+            t: Mutex::new(Timestamp::now()),
+            gate: Arc::new((Mutex::new(Gate::default()), std::sync::Condvar::new())),
+        }
+    }
+
     fn advance(&self, d: Duration) {
-        let mut t = self.0.lock().unwrap();
+        let mut t = self.t.lock().unwrap();
         *t = timestamp_after(*t, d).unwrap();
+    }
+
+    fn arm_gate(&self) {
+        *self.gate.0.lock().unwrap() = Gate {
+            armed: true,
+            ..Gate::default()
+        };
+    }
+
+    /// Waits (polling, without blocking the runtime) until a caller is held at the gate.
+    async fn wait_entered(&self) {
+        let deadline = Instant::now() + LONG;
+        while !self.gate.0.lock().unwrap().entered {
+            assert!(Instant::now() < deadline, "nobody reached the clock gate");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn open_gate(&self) {
+        let (gate, cv) = &*self.gate;
+        gate.lock().unwrap().open = true;
+        cv.notify_all();
     }
 }
 
@@ -148,7 +203,7 @@ fn harness(tag: &str, rules: Rules) -> H {
 }
 
 fn harness_with(env: Env, rules: Rules) -> H {
-    let clock = Arc::new(ManualClock(Mutex::new(Timestamp::now())));
+    let clock = Arc::new(ManualClock::new());
     let policy = env.dir.path().join("app data").join("policy.json");
     let mut svc = ApprovalService::new(
         Arc::clone(&env.store),
@@ -159,7 +214,7 @@ fn harness_with(env: Env, rules: Rules) -> H {
     match rules {
         Rules::None => {}
         Rules::File(text) => std::fs::write(&policy, text).unwrap(),
-        Rules::Fixed(file) => svc = svc.with_policy_file(file),
+        Rules::Fixed(file) => svc = svc.with_unchecked_policy_for_tests(file),
     }
     let svc = Arc::new(svc);
     let expiry = tokio::spawn(Arc::clone(&svc).run_expiry_loop());
@@ -376,14 +431,25 @@ async fn close(rt: &SessionRuntime, outcome: SessionOutcome) {
 
 /// Gives the service another `toolCall` (an agent that asks for something else than the mock's
 /// fixed request) while keeping the real ticket, so the mock still gets the real answer.
+/// With `reject_only`, the service also sees only the request's `reject_*` options (an agent
+/// that offers no allow option); the mock is still answered with its own option ids.
 struct Rewrite {
     inner: Arc<ApprovalService>,
     tool_call: Value,
+    reject_only: bool,
 }
 
 impl PermissionHandler for Rewrite {
     fn on_permission(&self, mut ctx: PermissionContext) -> BoxFut<'_> {
         ctx.tool_call = self.tool_call.clone();
+        if self.reject_only {
+            ctx.options.retain(|o| {
+                matches!(
+                    o.kind,
+                    PermissionKind::RejectOnce | PermissionKind::RejectAlways
+                )
+            });
+        }
         self.inner.on_permission(ctx)
     }
     fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
@@ -398,6 +464,7 @@ fn rewrite(h: &H, tool_call: Value) -> Arc<dyn PermissionHandler> {
     Arc::new(Rewrite {
         inner: Arc::clone(&h.svc),
         tool_call,
+        reject_only: false,
     })
 }
 
@@ -1546,7 +1613,7 @@ async fn restart_invalidates_pending() {
     let fresh = ApprovalService::new(
         Arc::clone(&store),
         dir.path().join("app data").join("policy.json"),
-        Arc::new(ManualClock(Mutex::new(Timestamp::now()))) as Arc<dyn Clock>,
+        Arc::new(ManualClock::new()) as Arc<dyn Clock>,
         DEFAULT_ACP_TTL,
     );
     assert_eq!(
@@ -1804,6 +1871,327 @@ async fn permission_in_pr_state_is_refused_unrecorded() {
     assert!(!printed(&h, &sid).contains("approved"));
     assert_eq!(task_state(&h), TaskState::Pr);
     close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- round 2: persist first on every resolution path ----------------------------------------
+
+/// A store whose projector holds every `approval.resolved` commit for 1.5 s and notes, at the
+/// end of that window, whether the mock already wrote its `ANSWER-MARK` file. Returns the env,
+/// those notes and the mark path (outside the worktree).
+fn slow_env(tag: &str) -> (Env, Arc<Mutex<Vec<bool>>>, PathBuf) {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let env = env_with(tag, |workdir| {
+        Some(Box::new(SlowResolve {
+            inner: ContractProjector::new().unwrap(),
+            target: mark_of(workdir),
+            edited_before_commit: Arc::clone(&seen),
+        }))
+    });
+    let mark = mark_of(&env.workdir);
+    (env, seen, mark)
+}
+
+fn mark_of(workdir: &Path) -> PathBuf {
+    workdir.parent().unwrap().join("answer mark.txt")
+}
+
+/// `EDIT-PATH` of `edit me.txt` in the worktree, with an `ANSWER-MARK`.
+fn marked_edit(h: &H, mark: &Path) -> String {
+    format!(
+        "EDIT-PATH: {}\nANSWER-MARK: {}",
+        h.env.workdir.join("edit me.txt").display(),
+        mark.display()
+    )
+}
+
+/// The mock got `want` only after the one `approval.resolved` committed.
+fn assert_answered_after_commit(seen: &Mutex<Vec<bool>>, mark: &Path, want: &str) {
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [false],
+        "the mock had its answer before approval.resolved committed"
+    );
+    assert_eq!(std::fs::read_to_string(mark).unwrap(), want);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_turn_persists_before_answer() {
+    let (env, seen, mark) = slow_env("cancel order");
+    let h = harness_with(env, Rules::None);
+    let (sid, rt, turn) = start(&h, "scripted", &[], &marked_edit(&h, &mark), None).await;
+    pending(&h).await;
+    rt.cancel().await.unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+    assert_answered_after_commit(&seen, &mark, "cancelled");
+    cancelled_then_t17(&h.env.events(), ActorKind::User);
+    assert_eq!(h.env.session_state(&sid), SessionState::Idle);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_cancel_persists_before_answer() {
+    let (env, seen, mark) = slow_env("task cancel order");
+    let h = harness_with(env, Rules::None);
+    let (_sid, rt, turn) = start(&h, "scripted", &[], &marked_edit(&h, &mark), None).await;
+    let p = pending(&h).await;
+    let ids = h
+        .svc
+        .cancel_open_for_task(&h.env.task, CancelActor::User)
+        .await
+        .unwrap();
+    assert_eq!(ids, std::slice::from_ref(&p.approval_id));
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+    assert_answered_after_commit(&seen, &mark, "cancelled");
+    let r = the_resolution(&h.env.events()).clone();
+    assert_eq!(r.payload["state"], "cancelled");
+    assert_eq!(r.actor.kind, ActorKind::User);
+    let mut t21 = task_change(
+        TaskState::AwaitingApproval,
+        TaskState::Cancelled,
+        TaskTrigger::UserCancel,
+    );
+    t21.approval_id = Some(p.approval_id.clone());
+    h.env
+        .append(None, ActorKind::User, EventBody::TaskStateChanged(t21));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiry_persists_before_answer() {
+    let (env, seen, mark) = slow_env("expiry order");
+    let h = harness_with(env, Rules::None);
+    let (sid, rt, turn) = start(&h, "scripted", &[], &marked_edit(&h, &mark), None).await;
+    let p = pending(&h).await;
+    h.clock.advance(DEFAULT_ACP_TTL + Duration::from_secs(1));
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert_answered_after_commit(&seen, &mark, "reject-once");
+    assert!(printed(&h, &sid).contains("denied"));
+    let r = the_resolution(&h.env.events()).clone();
+    assert_eq!(r.payload["state"], "expired");
+    assert_eq!(r.actor.kind, ActorKind::Policy);
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Expired);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_decision_persists_before_answer() {
+    let (env, seen, mark) = slow_env("policy order");
+    let h = harness_with(
+        env,
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "edits", "class": "workspace_edit", "decision": "allow"}]}"#,
+        ),
+    );
+    let (sid, rt, turn) = start(&h, "scripted", &[], &marked_edit(&h, &mark), None).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert_answered_after_commit(&seen, &mark, "allow-once");
+    assert!(printed(&h, &sid).contains("approved"));
+    let r = the_resolution(&h.env.events()).clone();
+    assert_eq!(r.payload["state"], "approved");
+    assert_eq!(r.actor.kind, ActorKind::Policy);
+    assert_eq!(r.payload["policy_rule_id"], "edits");
+    close(&rt, SessionOutcome::Succeeded).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- round 2: cancels racing a permission request -------------------------------------------
+
+/// A task cancel that lands after `on_permission` started but before it recorded anything: the
+/// request is refused and nothing is recorded (the cancel generation check).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_cancel_while_permission_is_prepared_records_nothing() {
+    let h = harness("cancel race", Rules::None);
+    // Nothing else may read the clock while the gate is armed.
+    h.expiry.abort();
+    h.clock.arm_gate();
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    h.clock.wait_entered().await;
+    let ids = h
+        .svc
+        .cancel_open_for_task(&h.env.task, CancelActor::User)
+        .await
+        .unwrap();
+    assert!(ids.is_empty(), "nothing was open yet");
+    h.clock.open_gate();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+
+    let evs = h.env.events();
+    assert!(
+        !evs.iter()
+            .any(|e| e.event_type.as_str().starts_with("approval.")),
+        "a request of a cancelled task was recorded"
+    );
+    assert!(session_move(&evs, &sid, "active", "awaiting_permission").is_empty());
+    assert_eq!(h.env.session_state(&sid), SessionState::Idle);
+    assert_eq!(task_state(&h), TaskState::Running);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+}
+
+/// The agent asks for a permission only after its turn was cancelled (the cancel came before
+/// `on_permission` started): refused unrecorded, so the turn ends and the session is not stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_after_turn_cancel_is_refused_unrecorded() {
+    let h = harness("after cancel", Rules::None);
+    let (sid, rt, turn) = start(&h, "scripted", &[], "TICKS: 300 100\nON-CANCEL: ask", None).await;
+    let deadline = Instant::now() + LONG;
+    while !printed(&h, &sid).contains("tick 0") {
+        assert!(Instant::now() < deadline, "no tick");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    rt.cancel().await.unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+
+    let evs = h.env.events();
+    assert!(
+        !evs.iter()
+            .any(|e| e.event_type.as_str().starts_with("approval.")),
+        "a request of a cancelled turn was recorded"
+    );
+    assert!(evs
+        .iter()
+        .any(|e| e.event_type.as_str() == "session.tool_call"));
+    assert_eq!(h.env.session_state(&sid), SessionState::Idle);
+    assert_eq!(task_state(&h), TaskState::Running);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- round 2: policy edges ------------------------------------------------------------------
+
+/// `config_write` is user-only although the projector would accept a policy approval of it, so
+/// only `decide` keeps an Allow rule from approving it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_cannot_approve_config_write() {
+    // `load_policy_file` refuses this file; the service gets it directly (§6).
+    let h = harness(
+        "config write",
+        Rules::Fixed(fixed(
+            PolicyClass::ConfigWrite,
+            RuleDecision::Allow,
+            "allow-config",
+        )),
+    );
+    let handler = rewrite(
+        &h,
+        json!({"toolCallId": "call_1", "title": "Set name", "kind": "execute",
+               "rawInput": {"command": "git config user.email x@y"}}),
+    );
+    let (sid, rt, turn) = start(&h, "permission", &[], "set the name", Some(handler)).await;
+    let p = pending(&h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::ConfigWrite));
+    assert!(p.user_only);
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        of_type(&h.env.events(), "approval.resolved").is_empty(),
+        "policy approved config_write"
+    );
+    assert!(!turn.is_finished(), "the agent got an answer");
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(!printed(&h, &sid).contains("approved"));
+    assert_eq!(the_resolution(&h.env.events()).actor.kind, ActorKind::User);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+/// An Allow rule matches but the agent offers no allow option: the record names the built-in
+/// rule that decided it, not the Allow rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_approval_without_allow_option_names_builtin_rule() {
+    let h = harness(
+        "no allow option",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "commands", "class": "command", "decision": "allow"}]}"#,
+        ),
+    );
+    let handler = Arc::new(Rewrite {
+        inner: Arc::clone(&h.svc),
+        tool_call: json!({"toolCallId": "call_1", "title": "Run tests", "kind": "execute",
+                          "rawInput": {"command": "cargo test"}}),
+        reject_only: true,
+    });
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", Some(handler)).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(printed(&h, &sid).contains("denied"));
+    let evs = h.env.events();
+    let requested = of_type(&evs, "approval.requested");
+    assert_eq!(requested[0].payload["classified_kind"], "command");
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "denied");
+    assert_eq!(r.actor.kind, ActorKind::Policy);
+    assert_eq!(
+        r.payload["policy_rule_id"],
+        agentdock_policy::BUILTIN_NO_ALLOW_OPTION
+    );
+    assert_ne!(r.payload["policy_rule_id"], "commands");
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+/// A policy file that fails validation keeps its Deny rules (stricter than the user's file),
+/// drops every Allow rule, and the service reports why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_policy_file_keeps_only_deny_rules() {
+    let h = harness(
+        "invalid policy",
+        Rules::File(
+            r#"{"version": 1, "rules": [
+                {"id": "allow-merge", "class": "pr_merge", "decision": "allow"},
+                {"id": "commands", "class": "command", "decision": "allow"},
+                {"id": "deny-unclassified", "class": "unclassified", "decision": "deny"}]}"#,
+        ),
+    );
+    assert_eq!(
+        h.svc.policy_status(),
+        PolicyStatus::DenyRulesOnly {
+            error: PolicyFileError::AllowForUserOnlyClass {
+                rule_id: "allow-merge".into()
+            },
+            deny_rules: 1,
+        }
+    );
+    let (sid, rt, turn) = start(&h, "scripted", &[], "ASK-QUESTION: q", None).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    let id = h.env.store.approvals_of(&h.env.task).unwrap()[0].id.clone();
+    assert_refusal(&h, &sid, &id, "denied", ActorKind::Policy);
+    assert_eq!(
+        the_resolution(&h.env.events()).payload["policy_rule_id"],
+        "deny-unclassified"
+    );
+    close(&rt, SessionOutcome::Cancelled).await;
+
+    // Not JSON: no rule applies, and the status says so.
+    let policy = h.env.dir.path().join("app data").join("policy.json");
+    std::fs::write(&policy, "{ not json").unwrap();
+    assert!(matches!(
+        h.svc.policy_status(),
+        PolicyStatus::Ignored {
+            error: PolicyFileError::Parse(_)
+        }
+    ));
+    std::fs::remove_file(&policy).unwrap();
+    assert_eq!(h.svc.policy_status(), PolicyStatus::Loaded);
     assert_replays(&h.env.store);
     h.expiry.abort();
 }

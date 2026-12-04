@@ -748,8 +748,9 @@ fn scripted(ctx: &Ctx, id: &Value, text: &str) {
 fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
     let prompt_nonce = directive(text, "Verdict nonce");
     let on_cancel = directive(text, "ON-CANCEL").and_then(OnCancel::parse);
+    let mark = directive(text, "ANSWER-MARK");
     if let (Some(path), Some(_)) = (directive(text, "REVIEWER-EDIT-PATH"), prompt_nonce) {
-        scripted_edit(ctx, id, path, on_cancel);
+        scripted_edit(ctx, id, path, on_cancel, mark);
     } else if let (Some(nonce), Some(verdict)) = (prompt_nonce, ctx.arg.as_deref()) {
         // `--nonce` overrides the nonce found in the prompt.
         let n = ctx.nonce.as_deref().unwrap_or(nonce);
@@ -758,9 +759,9 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
         )));
         end_turn(id);
     } else if let Some(path) = directive(text, "EDIT-PATH") {
-        scripted_edit(ctx, id, path, on_cancel);
+        scripted_edit(ctx, id, path, on_cancel, mark);
     } else if let Some(title) = directive(text, "ASK-QUESTION") {
-        ask_question(ctx, id, title, on_cancel);
+        ask_question(ctx, id, title, on_cancel, mark);
     } else if let Some(path) = directive(text, "EDIT-UNASKED") {
         // P3-10b: an edit the agent reports without asking for permission (nothing is written).
         send(&wire::tool_call_edit("call_1", "Edit file", path));
@@ -777,7 +778,24 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
     }
 }
 
-fn scripted_edit(ctx: &Ctx, id: &Value, path: &str, on_cancel: Option<OnCancel>) {
+/// `ANSWER-MARK: <path>`: the moment the permission answer arrives (any answer, `cancelled`
+/// included), its `<optionId or cancelled>` is written to `<path>`, before anything else is
+/// sent. Tests check that the file does not exist while `approval.resolved` is not committed.
+fn mark_answer(mark: Option<&str>, answer: Option<&Answer>) {
+    if let (Some(path), Some(answer)) = (mark, answer) {
+        if std::fs::write(path, answer.label()).is_err() {
+            exit(3);
+        }
+    }
+}
+
+fn scripted_edit(
+    ctx: &Ctx,
+    id: &Value,
+    path: &str,
+    on_cancel: Option<OnCancel>,
+    mark: Option<&str>,
+) {
     send(&wire::tool_call(
         "call_1",
         "Edit file",
@@ -794,6 +812,7 @@ fn scripted_edit(ctx: &Ctx, id: &Value, path: &str, on_cancel: Option<OnCancel>)
         return;
     }
     let answer = wait_answers(ctx, &[PERM_1]).and_then(|a| a.into_iter().next());
+    mark_answer(mark, answer.as_ref());
     finish_single_permission(id, answer, || {
         std::fs::write(path, EDIT_MARKER).map_err(|e| e.to_string())
     });
@@ -817,7 +836,13 @@ fn wait_then_on_cancel(ctx: &Ctx, id: &Value, mode: OnCancel) {
 /// `ASK-QUESTION: <title>`: a question-style permission with three `allow_once` options and no
 /// `reject_*` option; text `answer=<optionId or cancelled>`, then `end_turn` (also after a
 /// `cancelled` answer: the agent goes on without the answer).
-fn ask_question(ctx: &Ctx, id: &Value, title: &str, on_cancel: Option<OnCancel>) {
+fn ask_question(
+    ctx: &Ctx,
+    id: &Value,
+    title: &str,
+    on_cancel: Option<OnCancel>,
+    mark: Option<&str>,
+) {
     // A tool call of kind `other` with no `rawInput` and no `locations`.
     send(
         &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":wire::SESSION_ID,
@@ -836,7 +861,9 @@ fn ask_question(ctx: &Ctx, id: &Value, title: &str, on_cancel: Option<OnCancel>)
         wait_then_on_cancel(ctx, id, mode);
         return;
     }
-    match wait_answers(ctx, &[PERM_1]).and_then(|a| a.into_iter().next()) {
+    let answer = wait_answers(ctx, &[PERM_1]).and_then(|a| a.into_iter().next());
+    mark_answer(mark, answer.as_ref());
+    match answer {
         Some(answer) => {
             send(&wire::text_chunk(&format!("answer={}", answer.label())));
             end_turn(id);

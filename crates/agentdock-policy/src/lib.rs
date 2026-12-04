@@ -30,6 +30,7 @@ pub use path_scope::{
     AskReason, DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,
 };
 pub use rules::{
-    decide, load_policy_file, requires_user, PathVerdict, PolicyDecision, PolicyFile,
-    PolicyFileError, PolicyRule, RuleDecision,
+    decide, load_policy, load_policy_file, requires_user, PathVerdict, PolicyDecision, PolicyFile,
+    PolicyFileError, PolicyLoad, PolicyRule, PolicyStatus, RuleDecision, BUILTIN_NO_ALLOW_OPTION,
+    BUILTIN_PATH_SCOPE,
 };
