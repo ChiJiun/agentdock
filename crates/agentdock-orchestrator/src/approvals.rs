@@ -179,15 +179,15 @@ struct Live {
 }
 
 pub struct ApprovalService {
-    store: Arc<Store>,
-    rules: Arc<RuleSource>,
-    clock: Arc<dyn Clock>,
-    acp_ttl: Duration,
-    redactor: Arc<Redactor>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) rules: Arc<RuleSource>,
+    pub(crate) clock: Arc<dyn Clock>,
+    pub(crate) acp_ttl: Duration,
+    pub(crate) redactor: Arc<Redactor>,
     live: Mutex<HashMap<ApprovalId, Live>>,
     /// Serializes every resolution path of this service (record, user, policy, expiry, cancel,
     /// close): the commit and the answer of one approval are never interleaved with another path.
-    lock: tokio::sync::Mutex<()>,
+    pub(crate) lock: tokio::sync::Mutex<()>,
     /// Bumped by every turn cancel of a session and every cancel of a task's open approvals. A
     /// permission whose generation changed between the start of `on_permission` and its commit is
     /// refused instead of recorded (P4-3 §5A "Verified during implementation", first item).
@@ -197,11 +197,13 @@ pub struct ApprovalService {
     /// permission of that turn is refused unrecorded even when it reaches `on_permission` only
     /// after the cancel finished (§5A row C5; the agent asks after `session/cancel`).
     cancelled_turns: Mutex<HashMap<SessionId, TurnId>>,
+    /// Operations `execute_guarded` has started and not finished (P4-3b, [`crate::guarded`]).
+    pub(crate) in_flight: crate::guarded::Registry,
 }
 
 /// The ACP outcomes of the §5 step 4 table this service decides (cancel and close are §5A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Approved,
     Denied,
     Expired,
@@ -209,13 +211,13 @@ enum Outcome {
 
 /// One row of the `approvals` projection (read inside a transaction).
 #[derive(Debug, Clone)]
-struct Record {
+pub(crate) struct Record {
     id: ApprovalId,
     task: TaskId,
     project: ProjectId,
     session: Option<SessionId>,
     source: ApprovalSource,
-    state: ApprovalState,
+    pub(crate) state: ApprovalState,
     operation_kind: String,
     classified: Option<WireClass>,
     fingerprint: Sha256Hex,
@@ -223,7 +225,7 @@ struct Record {
     title: String,
     acp: Option<AcpPermissionContext>,
     expires_at: Option<Timestamp>,
-    consumed: bool,
+    pub(crate) consumed: bool,
 }
 
 /// What `on_permission` prepared outside the lock (classification and policy need file I/O).
@@ -241,7 +243,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, ApprovalError> {
     tokio::task::spawn_blocking(f)
@@ -250,7 +252,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 /// One store transaction; an `Err` from `f` rolls back everything `f` appended.
-fn run_tx<T>(
+pub(crate) fn run_tx<T>(
     store: &Store,
     f: impl FnOnce(&mut Tx<'_>) -> Result<T, ApprovalError>,
 ) -> Result<T, ApprovalError> {
@@ -269,7 +271,7 @@ fn run_tx<T>(
     }
 }
 
-fn store_error(e: agentdock_store::Error) -> ApprovalError {
+pub(crate) fn store_error(e: agentdock_store::Error) -> ApprovalError {
     ApprovalError::Rejected(e.to_string())
 }
 
@@ -316,7 +318,7 @@ fn policy_class(c: WireClass) -> PolicyClass {
 
 /// `OperationKind → PolicyClass` (`checkpoint-and-replay.md` line 96, inverted; P4-3 §5 P4-3b
 /// step 6). One match, no wildcard arm.
-fn operation_class(kind: OperationKind) -> PolicyClass {
+pub(crate) fn operation_class(kind: OperationKind) -> PolicyClass {
     match kind {
         OperationKind::GitPush => PolicyClass::GitPush,
         OperationKind::PrCreate | OperationKind::PrUpdate | OperationKind::PrComment => {
@@ -402,7 +404,7 @@ fn parse_record(v: &Value) -> Result<Record, ApprovalError> {
 }
 
 /// The approval `id`, read inside `tx`.
-fn read_record(tx: &Tx<'_>, id: &ApprovalId) -> Result<Option<Record>, ApprovalError> {
+pub(crate) fn read_record(tx: &Tx<'_>, id: &ApprovalId) -> Result<Option<Record>, ApprovalError> {
     let json: Option<String> = tx
         .sql()
         .query_row(
@@ -509,15 +511,15 @@ fn adapter_of(tx: &Tx<'_>, session: &SessionId) -> Result<Option<String>, Approv
 }
 
 /// Builds one event and appends it inside `tx`.
-struct Writer<'a> {
-    store: &'a Store,
-    project: &'a ProjectId,
-    task: &'a TaskId,
-    adapter: Option<&'a str>,
+pub(crate) struct Writer<'a> {
+    pub(crate) store: &'a Store,
+    pub(crate) project: &'a ProjectId,
+    pub(crate) task: &'a TaskId,
+    pub(crate) adapter: Option<&'a str>,
 }
 
 impl Writer<'_> {
-    fn append(
+    pub(crate) fn append(
         &self,
         tx: &mut Tx<'_>,
         session: Option<&SessionId>,
@@ -553,7 +555,7 @@ fn session_change(from: SessionState, to: SessionState, trigger: SessionTrigger)
     EventBody::SessionStateChanged(session_payload(from, to, trigger))
 }
 
-fn task_change(
+pub(crate) fn task_change(
     from: TaskState,
     to: TaskState,
     trigger: TaskTrigger,
@@ -573,7 +575,7 @@ fn task_change(
     }
 }
 
-fn back_state(rs: ApprovalReturnState) -> TaskState {
+pub(crate) fn back_state(rs: ApprovalReturnState) -> TaskState {
     match rs {
         ApprovalReturnState::Running => TaskState::Running,
         ApprovalReturnState::Pr => TaskState::Pr,
@@ -608,7 +610,7 @@ fn task_back(rec: &Record, rs: ApprovalReturnState) -> EventBody {
     ))
 }
 
-fn resolved(
+pub(crate) fn resolved(
     rec: &Record,
     state: ResolvedState,
     policy_rule_id: Option<&str>,
@@ -853,7 +855,7 @@ pub(crate) fn classify_checked(
 }
 
 /// Where the policy rules come from.
-enum RuleSource {
+pub(crate) enum RuleSource {
     /// `<app data>/policy.json`, read for every request (never a file of a repo).
     File(PathBuf),
     /// [`ApprovalService::with_unchecked_policy_for_tests`]: rules given directly, unvalidated.
@@ -864,7 +866,7 @@ impl RuleSource {
     /// The rules of this request ([`load_policy`]): a file that fails validation keeps only its
     /// usable `Deny` rules, a file that is not JSON applies none (every request goes to the
     /// user). The error is logged without the file's contents.
-    fn load(&self) -> PolicyLoad {
+    pub(crate) fn load(&self) -> PolicyLoad {
         match self {
             Self::Fixed(file) => PolicyLoad {
                 file: file.clone(),
@@ -1029,6 +1031,7 @@ impl ApprovalService {
             session_gens: Mutex::new(HashMap::new()),
             task_gens: Mutex::new(HashMap::new()),
             cancelled_turns: Mutex::new(HashMap::new()),
+            in_flight: crate::guarded::Registry::default(),
         }
     }
 
@@ -1188,7 +1191,7 @@ impl ApprovalService {
     }
 
     /// Commits one resolution of `id` and then answers the agent. The caller holds `self.lock`.
-    async fn resolve_locked(
+    pub(crate) async fn resolve_locked(
         &self,
         id: &ApprovalId,
         outcome: Outcome,
