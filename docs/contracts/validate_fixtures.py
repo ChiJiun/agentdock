@@ -79,7 +79,7 @@ SUBSCHEMA_LIST_KEYS = {"oneOf", "anyOf", "allOf"}
 SUBSCHEMA_MAP_KEYS = {"properties", "$defs"}
 VALUE_KEYS = {
     "$schema", "$id", "$ref", "$comment", "title", "description", "type", "required", "enum", "const",
-    "minimum", "maximum", "minLength", "maxLength", "pattern", "format", "minItems", "examples",
+    "minimum", "maximum", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "examples",
 }
 SUPPORTED = SUBSCHEMA_KEYS | SUBSCHEMA_LIST_KEYS | SUBSCHEMA_MAP_KEYS | VALUE_KEYS
 
@@ -167,6 +167,8 @@ class Validator:
         if isinstance(instance, list):
             if "minItems" in schema and len(instance) < schema["minItems"]:
                 errs.append(f"{path}: fewer than {schema['minItems']} items")
+            if "maxItems" in schema and len(instance) > schema["maxItems"]:
+                errs.append(f"{path}: more than {schema['maxItems']} items")
             if "items" in schema:
                 for i, item in enumerate(instance):
                     errs += self.errors(item, schema["items"], f"{path}[{i}]")
@@ -343,6 +345,8 @@ class Replay:
         self.deleted_id_claims = []  # (recovery_completed event, key, ids claimed to belong to a deleted task)
         self.ready_snapshot = None  # a session.config_reported{session_ready} waiting for its session's S02
         self.denial_limited = set()  # sessions with a session.denial_limit_reached
+        self.verdicts = {}  # reviewer session -> its session.review_verdict_recorded verdict
+        self.checklists = {}  # task_id -> checklist of its latest task.acceptance_recorded
 
     def err(self, ev, msg):
         self.errors.append(f"{self.name} seq={ev.get('seq')} {ev.get('type')}: {msg}")
@@ -471,6 +475,8 @@ class Replay:
             self.err(ev, f"{edge['id']}: trigger {p['trigger']} not in {edge['triggers']}")
         for cond in edge.get("conditions", []):
             getattr(self, "cond_" + cond)(ev, p, t, tid)
+        if frm == "review" and to in ("pr", "completed"):  # T28 / T29 (the schema allows acceptance_ack only there)
+            self.acceptance_ack(ev, p, tid, edge["id"])
         self._generic_task_rules(ev, p, t, tid)
         if to == "interrupted":
             intr = p["interruption"]
@@ -807,7 +813,124 @@ class Replay:
                          f"(session is {s['state']})")
         if sid in self.denial_limited:
             self.err(ev, "at most one session.denial_limit_reached per session")
+        if sid in self.verdicts:  # P2-8c: P8-3b parses nothing after the breaker tripped
+            self.err(ev, "a reviewer session's session.denial_limit_reached must come before its "
+                         "session.review_verdict_recorded")
         self.denial_limited.add(sid)
+
+    def review_verdict(self, ev, p):
+        """P2-8 §5: the verdict the orchestrator parsed from a reviewer session's output (P8-3b)."""
+        sid = ev["session_id"]
+        s = self.sessions[sid]
+        if ev["actor"]["kind"] != "orchestrator":
+            self.err(ev, "session.review_verdict_recorded is written by the orchestrator")
+        if s["role"] != "review":
+            self.err(ev, f"session.review_verdict_recorded needs a session whose role is review (role is {s['role']})")
+        if s["state"] in ("closed", "failed"):
+            self.err(ev, f"session.review_verdict_recorded is written before the reviewer session is closed or failed "
+                         f"(session is {s['state']})")
+        if sid in self.verdicts:
+            self.err(ev, "at most one session.review_verdict_recorded per reviewer session")
+        limited = sid in self.denial_limited
+        if p.get("error") == "denial_limit" and not limited:
+            self.err(ev, "error denial_limit needs an earlier session.denial_limit_reached of this session")
+        if limited and (p["verdict"] != "unparseable" or p.get("error") != "denial_limit"):
+            self.err(ev, "after a session.denial_limit_reached the reviewer's verdict is only unparseable with error "
+                         "denial_limit")
+        self.verdicts[sid] = p["verdict"]
+
+    def acceptance_recorded(self, ev, p):
+        """P2-8 §5: the task's acceptance checklist after a change (P6-3)."""
+        tid, actor = ev["task_id"], ev["actor"]["kind"]
+        items = p["checklist"]["items"]
+        ids = [i["item_id"] for i in items]
+        repeated = sorted({x for x in ids if ids.count(x) > 1})
+        if repeated:
+            self.err(ev, f"checklist item_id must be unique ({', '.join(repeated)} repeated)")
+        if actor not in ("user", "orchestrator", "adapter"):
+            self.err(ev, "task.acceptance_recorded is written by the user, the orchestrator or the adapter")
+        if p["change"] == "defined":
+            st = self.tasks[tid]["state"]
+            if actor != "user":
+                self.err(ev, "change defined is written only by the user")
+            if st not in ("queued", "preparing", "running"):
+                self.err(ev, f"change defined only while the task is queued, preparing or running (task is {st})")
+            for i in items:
+                if i["status"] != "failing":
+                    self.err(ev, f"change defined: every item starts failing (item {i['item_id']} is {i['status']})")
+                if "evidence" in i:
+                    self.err(ev, f"change defined: items carry no evidence (item {i['item_id']})")
+        else:
+            self.item_changed(ev, p, tid, actor)
+        self.checklists[tid] = p["checklist"]
+
+    def item_changed(self, ev, p, tid, actor):
+        iid, prev = p["item_id"], self.checklists.get(tid)
+        if prev is None:
+            return self.err(ev, "change item_changed needs an earlier checklist of this task")
+        old_items, new_items = prev["items"], p["checklist"]["items"]
+        if [i["item_id"] for i in old_items] != [i["item_id"] for i in new_items]:
+            return self.err(ev, "item_changed keeps the items of the previous checklist (change defined replaces them)")
+        pairs = {o["item_id"]: (o, n) for o, n in zip(old_items, new_items)}
+        if iid not in pairs:
+            return self.err(ev, f"item_changed names item {iid}, which the checklist does not have")
+        for other, (o, n) in pairs.items():
+            if other != iid and o != n:
+                self.err(ev, f"item_changed changes only item {iid} (item {other} differs from the previous checklist)")
+        old, new = pairs[iid]
+        if any(old[k] != new[k] for k in ("description", "verification")):
+            self.err(ev, f"item_changed changes only the status and evidence of item {iid}")
+        frm, to, evidence = old["status"], new["status"], new.get("evidence")
+        if frm == to:
+            return self.err(ev, f"item_changed must change the status of item {iid} (it stays {to})")
+        if to != "passed" and evidence is not None:
+            self.err(ev, f"item {iid}: a {to} item carries no evidence")
+        if to == "claimed":
+            if frm != "failing":
+                self.err(ev, f"item {iid}: only a failing item can be claimed (it is {frm})")
+            if actor != "adapter":
+                self.err(ev, f"item {iid}: only the adapter claims an item (actor is {actor})")
+        elif to == "failing":
+            if actor not in ("user", "orchestrator"):
+                self.err(ev, f"item {iid}: only the user or the orchestrator marks an item failing (actor is {actor})")
+        elif actor == "user":
+            if not evidence or "user_confirmed_at" not in evidence:
+                self.err(ev, f"item {iid} marked passed by the user needs evidence user_confirmed_at")
+        elif actor == "orchestrator":
+            self.check_evidence(ev, tid, iid, new, evidence)
+        else:
+            self.err(ev, f"item {iid} is marked passed only by the user or the orchestrator (actor is {actor})")
+
+    def check_evidence(self, ev, tid, iid, item, evidence):
+        """A passed check.finished of the task named like the item's check, after the task last entered verifying."""
+        if not evidence or "check_id" not in evidence:
+            return self.err(ev, f"item {iid} marked passed by the orchestrator needs evidence check_id")
+        if item["verification"]["kind"] != "check":
+            return self.err(ev, f"item {iid} is verified manually: only the user marks it passed")
+        cid, want = evidence["check_id"], item["verification"]["check_name"]
+        c = self.checks.get(cid)
+        if c is None or c["task_id"] != tid:
+            return self.err(ev, f"item {iid}: evidence {cid} is not a check of this task")
+        if c["state"] != "passed":
+            return self.err(ev, f"item {iid}: evidence check {cid} is {c['state']}, not passed")
+        if c["name"] != want:
+            self.err(ev, f"item {iid}: evidence check {cid} is named {c['name']}, not {want}")
+        since = self.tasks[tid]["state_entered"].get("verifying")
+        if since is None or c["finished_seq"] < since:
+            self.err(ev, f"item {iid}: evidence check {cid} finished before the task last entered verifying")
+
+    def acceptance_ack(self, ev, p, tid, rule):
+        """T28 / T29: the user's acknowledgement of the items of the latest checklist that are not passed."""
+        cl = self.checklists.get(tid)
+        open_items = sorted(i["item_id"] for i in cl["items"] if i["status"] != "passed") if cl else []
+        ack = p.get("acceptance_ack")
+        if ack is None:
+            if open_items:
+                self.err(ev, f"{rule} while acceptance items are not passed ({', '.join(open_items)}) needs "
+                             f"acceptance_ack")
+        elif sorted(ack["unverified_item_ids"]) != open_items:
+            self.err(ev, f"acceptance_ack.unverified_item_ids must be the items of the task's latest checklist that "
+                         f"are not passed ({', '.join(open_items) or 'none'})")
 
     def session_ack(self, ev, p):
         s = self.sessions[ev["session_id"]]
@@ -1167,7 +1290,7 @@ class Replay:
             self.err(ev, "outcome_unknown is assigned by crash recovery")
         elif p["state"] != "outcome_unknown" and ev["actor"]["kind"] not in RESULT_ACTORS:
             self.err(ev, f"check results are reported by the orchestrator or integration, not {ev['actor']['kind']}")
-        c["state"] = p["state"]
+        c["state"], c["finished_seq"] = p["state"], ev["seq"]
 
     # -- usage / summary ------------------------------------------------------------------------
     def usage(self, ev, p):
@@ -1295,6 +1418,8 @@ class Replay:
             "session.config_reported": self.config_reported,
             "session.client_method_handled": self.client_method_handled,
             "session.denial_limit_reached": self.denial_limit_reached,
+            "session.review_verdict_recorded": self.review_verdict,
+            "task.acceptance_recorded": self.acceptance_recorded,
             "session.result_acknowledged": self.session_ack, "session.archived": self.session_archived,
             "session.unarchived": self.session_unarchived, "session.summary_recorded": self.summary,
             "approval.requested": self.approval_requested, "approval.resolved": self.approval_resolved,
@@ -2720,6 +2845,179 @@ def _m_denial_event_by_adapter(ev):
     return ev
 
 
+# -- P2-8c: review verdicts, T28 by the user only, acceptance checklists (fixture 14) ------------------------------
+def _f14_verdict(ev, verdict):
+    return _find(ev, "session.review_verdict_recorded", lambda e: e["payload"]["verdict"] == verdict)
+
+
+def _items(e):
+    """The items of a task.acceptance_recorded by item_id (the same objects, so edits apply to the event)."""
+    return {i["item_id"]: i for i in e["payload"]["checklist"]["items"]}
+
+
+def _f14_item(ev, item_id, status):
+    """The task.acceptance_recorded{item_changed} that moves `item_id` to `status`."""
+    return _find(ev, "task.acceptance_recorded", lambda e: e["payload"].get("item_id") == item_id
+                 and _items(e)[item_id]["status"] == status)
+
+
+def _f14_evidence_from(ev, i, item_id, evidence):
+    """Gives `item_id` this evidence in ev[i] and in every later checklist of that task (they repeat the item)."""
+    for e in ev[i:]:
+        if e["type"] == "task.acceptance_recorded" and e["task_id"] == ev[i]["task_id"]:
+            _items(e)[item_id]["evidence"] = evidence
+
+
+def _f14_t28(ev):
+    return _find(ev, "task.state_changed", lambda e: e["payload"]["from"] == "review" and e["payload"]["to"] == "pr")
+
+
+def _f14_defined(ev):
+    return _find(ev, "task.acceptance_recorded", lambda e: e["payload"]["change"] == "defined")
+
+
+def _m_orchestrator_moves_review_to_pr(ev):
+    ev[_f14_t28(ev)]["actor"] = _ORCH
+    return ev
+
+
+def _m_verdict_on_primary_session(ev):
+    i = _f14_verdict(ev, "mergeable")
+    reviewer = _find(ev, "session.created", lambda e: e["session_id"] == ev[i]["session_id"])
+    ev[i]["session_id"] = ev[reviewer]["payload"]["parent_session_id"]
+    return ev
+
+
+def _m_second_verdict_same_reviewer(ev):
+    i = _f14_verdict(ev, "mergeable")
+    ev.insert(i + 1, _clone(ev[i], 1))
+    return _renumber(ev)
+
+
+def _m_adapter_marks_item_passed(ev):
+    ev[_f14_item(ev, "ac_changelog", "passed")]["actor"] = {"kind": "adapter", "id": "claude-code"}
+    return ev
+
+
+def _m_check_evidence_of_failed_check(ev):
+    # A failed `cargo test` check finished after the task entered review (so after its last verifying entry).
+    i = _f14_item(ev, "ac_tests", "passed")
+    cid = "chk_ZZZZZZZZZZZZZZZZZZZZZZZZ01"
+    ev[i:i] = [_new_event(ev, i - 1, "check.started", _ORCH, {"check_id": cid, "name": "cargo test", "origin": "local",
+                                                              "command": ["cargo", "test"], "cwd": "."}, 1),
+               _new_event(ev, i - 1, "check.finished", _ORCH, {"check_id": cid, "state": "failed", "exit_code": 1}, 2)]
+    _f14_evidence_from(ev, i + 2, "ac_tests", {"check_id": cid})
+    return _renumber(ev)
+
+
+def _m_defined_with_passed_item(ev):
+    _items(ev[_f14_defined(ev)])["ac_docs"]["status"] = "passed"
+    return ev
+
+
+def _m_verdict_by_adapter(ev):
+    ev[_f14_verdict(ev, "mergeable")]["actor"] = {"kind": "adapter", "id": "codex"}
+    return ev
+
+
+def _m_verdict_after_reviewer_closed(ev):
+    i = _f14_verdict(ev, "mergeable")  # the reviewer's close is the next event
+    for k in ("occurred_at", "recorded_at"):
+        ev[i][k], ev[i + 1][k] = ev[i + 1][k], ev[i][k]
+    ev[i], ev[i + 1] = ev[i + 1], ev[i]
+    return _renumber(ev)
+
+
+def _m_unparseable_without_error(ev):
+    del ev[_f14_verdict(ev, "unparseable")]["payload"]["error"]
+    return ev
+
+
+def _m_unparseable_with_counts(ev):
+    ev[_f14_verdict(ev, "unparseable")]["payload"]["blocking_count"] = 1
+    return ev
+
+
+def _m_mergeable_with_error(ev):
+    ev[_f14_verdict(ev, "mergeable")]["payload"]["error"] = "bad_json"
+    return ev
+
+
+def _m_verdict_denial_limit_without_event(ev):
+    reviewer = ev[_f14_verdict(ev, "unparseable")]["session_id"]
+    return _drop(ev, lambda e: e["type"] == "session.denial_limit_reached" and e.get("session_id") == reviewer)
+
+
+def _m_defined_by_orchestrator(ev):
+    ev[_f14_defined(ev)]["actor"] = _ORCH
+    return ev
+
+
+def _m_defined_in_review(ev):
+    # Right after T23 the checklist is again all failing, so the copy replaces it with an equal one.
+    i = _f14_item(ev, "ac_tests", "passed")
+    ev.insert(i, _clone(ev[_f14_defined(ev)], 1, ev[i - 1]["recorded_at"]))
+    return _renumber(ev)
+
+
+def _m_item_changed_without_item_id(ev):
+    del ev[_f14_item(ev, "ac_docs", "passed")]["payload"]["item_id"]
+    return ev
+
+
+def _m_item_changed_two_items(ev):
+    tests = _items(ev[_f14_item(ev, "ac_docs", "passed")])["ac_tests"]  # the last change: nothing depends on it
+    tests["status"] = "failing"
+    del tests["evidence"]
+    return ev
+
+
+def _m_check_evidence_before_verifying(ev):
+    # The `cargo test` check of the first verifying round passed, but the task entered verifying again since.
+    i = _f14_item(ev, "ac_tests", "passed")
+    first = _find(ev, "check.started", lambda e: e["task_id"] == ev[i]["task_id"] and e["payload"]["name"] == "cargo test")
+    _f14_evidence_from(ev, i, "ac_tests", {"check_id": ev[first]["payload"]["check_id"]})
+    return ev
+
+
+def _m_user_passed_without_evidence(ev):
+    del _items(ev[_f14_item(ev, "ac_docs", "passed")])["ac_docs"]["evidence"]
+    return ev
+
+
+def _m_ack_on_other_transition(ev):
+    t28 = ev[_f14_t28(ev)]
+    i = max(k for k, e in enumerate(ev) if e["type"] == "task.state_changed" and e["task_id"] == t28["task_id"]
+            and e["payload"]["to"] == "review")  # the T23 before that task's T28
+    ev[i]["payload"]["acceptance_ack"] = {"unverified_item_ids": ["ac_docs"]}
+    return ev
+
+
+def _m_ack_items_mismatch(ev):
+    ev[_f14_t28(ev)]["payload"]["acceptance_ack"]["unverified_item_ids"] = ["ac_docs", "ac_tests"]
+    return ev
+
+
+def _m_t28_unverified_without_ack(ev):
+    del ev[_f14_t28(ev)]["payload"]["acceptance_ack"]
+    return ev
+
+
+def _m_denial_after_verdict(ev):
+    i = _f14_verdict(ev, "mergeable")  # the reviewer is idle, so the breaker may trip there
+    denial = _clone(ev[_find(ev, "session.denial_limit_reached")], 1, ev[i]["recorded_at"])
+    denial["task_id"], denial["session_id"] = ev[i]["task_id"], ev[i]["session_id"]
+    ev.insert(i + 1, denial)
+    return _renumber(ev)
+
+
+def _m_mergeable_after_denial(ev):
+    p = ev[_f14_verdict(ev, "unparseable")]["payload"]
+    p["verdict"] = "mergeable"
+    del p["error"]
+    return ev
+
+
 MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_gap, "cursor not gap-free"),
     ("01-happy-path-pr.jsonl", _m_illegal_transition, "illegal task transition"),
@@ -2882,6 +3180,48 @@ MUTATIONS = [
      "at most one session.denial_limit_reached per session"),
     ("14-harness-additions.jsonl", _m_denial_event_by_adapter,
      "session.denial_limit_reached is written by the orchestrator"),
+    # P2-8c: review verdicts, T28 by the user only, acceptance checklists
+    ("14-harness-additions.jsonl", _m_orchestrator_moves_review_to_pr, "T28: actor orchestrator not in ['user']"),
+    ("14-harness-additions.jsonl", _m_verdict_on_primary_session,
+     "session.review_verdict_recorded needs a session whose role is review (role is primary)"),
+    ("14-harness-additions.jsonl", _m_second_verdict_same_reviewer,
+     "at most one session.review_verdict_recorded per reviewer session"),
+    ("14-harness-additions.jsonl", _m_adapter_marks_item_passed,
+     "item ac_changelog is marked passed only by the user or the orchestrator (actor is adapter)"),
+    ("14-harness-additions.jsonl", _m_check_evidence_of_failed_check,
+     "item ac_tests: evidence check chk_ZZZZZZZZZZZZZZZZZZZZZZZZ01 is failed, not passed"),
+    ("14-harness-additions.jsonl", _m_defined_with_passed_item,
+     "change defined: every item starts failing (item ac_docs is passed)"),
+    ("14-harness-additions.jsonl", _m_verdict_by_adapter,
+     "session.review_verdict_recorded is written by the orchestrator"),
+    ("14-harness-additions.jsonl", _m_verdict_after_reviewer_closed,
+     "session.review_verdict_recorded is written before the reviewer session is closed or failed (session is "
+     "closed)"),
+    ("14-harness-additions.jsonl", _m_unparseable_without_error, "$.payload: missing required 'error'"),
+    ("14-harness-additions.jsonl", _m_unparseable_with_counts, "$.payload.blocking_count: expected const 0, got 1"),
+    ("14-harness-additions.jsonl", _m_mergeable_with_error, "$.payload: must not match {\"required\": [\"error\"]}"),
+    ("14-harness-additions.jsonl", _m_verdict_denial_limit_without_event,
+     "error denial_limit needs an earlier session.denial_limit_reached of this session"),
+    ("14-harness-additions.jsonl", _m_defined_by_orchestrator, "change defined is written only by the user"),
+    ("14-harness-additions.jsonl", _m_defined_in_review,
+     "change defined only while the task is queued, preparing or running (task is review)"),
+    ("14-harness-additions.jsonl", _m_item_changed_without_item_id, "$.payload: missing required 'item_id'"),
+    ("14-harness-additions.jsonl", _m_item_changed_two_items,
+     "item_changed changes only item ac_docs (item ac_tests differs from the previous checklist)"),
+    ("14-harness-additions.jsonl", _m_check_evidence_before_verifying,
+     "item ac_tests: evidence check chk_01JDQ014000000000000000002 finished before the task last entered verifying"),
+    ("14-harness-additions.jsonl", _m_user_passed_without_evidence,
+     "item ac_docs marked passed by the user needs evidence user_confirmed_at"),
+    ("14-harness-additions.jsonl", _m_ack_on_other_transition, "$.payload.from: expected const 'review', got 'verifying'"),
+    ("14-harness-additions.jsonl", _m_ack_items_mismatch,
+     "acceptance_ack.unverified_item_ids must be the items of the task's latest checklist that are not passed "
+     "(ac_docs)"),
+    ("14-harness-additions.jsonl", _m_t28_unverified_without_ack,
+     "T28 while acceptance items are not passed (ac_docs) needs acceptance_ack"),
+    ("14-harness-additions.jsonl", _m_denial_after_verdict,
+     "a reviewer session's session.denial_limit_reached must come before its session.review_verdict_recorded"),
+    ("14-harness-additions.jsonl", _m_mergeable_after_denial,
+     "after a session.denial_limit_reached the reviewer's verdict is only unparseable with error denial_limit"),
 ]
 
 

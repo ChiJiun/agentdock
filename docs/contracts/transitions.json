@@ -32,7 +32,7 @@
       { "id": "T25", "from": "verifying", "to": "failed", "actors": ["orchestrator"], "triggers": ["repair_limit_reached"], "durability": "persist_then_report", "conditions": ["no_open_operations"] },
       { "id": "T26", "from": "verifying", "to": "cancelled", "actors": ["user"], "triggers": ["user_cancel"], "durability": "persist_then_act", "conditions": ["no_open_operations"] },
       { "id": "T27", "from": "review", "to": "running", "actors": ["orchestrator"], "triggers": ["review_blocking_findings"], "durability": "persist_then_report" },
-      { "id": "T28", "from": "review", "to": "pr", "actors": ["user", "orchestrator"], "triggers": ["review_passed"], "durability": "persist_then_report", "conditions": ["no_unreconciled_operations"] },
+      { "id": "T28", "from": "review", "to": "pr", "actors": ["user"], "triggers": ["review_passed"], "durability": "persist_then_report", "conditions": ["no_unreconciled_operations"] },
       { "id": "T29", "from": "review", "to": "completed", "actors": ["user"], "triggers": ["accepted_without_pr"], "durability": "persist_then_report", "conditions": ["no_unreconciled_operations"] },
       { "id": "T30", "from": "review", "to": "interrupted", "actors": ["user", "orchestrator", "adapter", "recovery"], "triggers": ["interruption"], "durability": "persist_then_report", "conditions": ["no_open_operations"] },
       { "id": "T31", "from": "review", "to": "failed", "actors": ["orchestrator"], "triggers": ["repair_limit_reached"], "durability": "persist_then_report", "conditions": ["no_open_operations"] },

@@ -368,6 +368,7 @@ pub fn task_change(
         interruption: None,
         failure: None,
         checkpoint_id: None,
+        acceptance_ack: None,
     }
 }
 
