@@ -3955,14 +3955,26 @@ mod classify_cases {
     /// case), `-` and `/dev/...` go to P4-1 or make the call `unclassified` in every dialect,
     /// on both platforms. B1: Git for Windows (MSYS) `grep`, `head`, `wc`, `tail` and `sed`
     /// open `nul` as an ordinary file name, and a workspace may hold a junction named `nul`
-    /// (made here through `\\?\`, on every host).
+    /// (made here through `\\?\`, on every host). A Unix host also makes `NUL` and `NUL:`
+    /// (another name on a case-sensitive file system; without a link there `NUL` is an
+    /// ordinary path inside the workspace, which P4-1 allows).
     #[test]
     fn round15_b1_nul_is_never_skipped() {
         let f = fixture();
-        let links = [
-            verbatim_dir_link(&f.outside, &f.repo.join("nul")),
-            verbatim_dir_link(&f.outside, &f.repo.join("src").join("nul")),
-        ];
+        let names: &[&str] = if cfg!(windows) {
+            &["nul"]
+        } else {
+            &["nul", "NUL", "NUL:"]
+        };
+        let mut links = Vec::new();
+        for name in names {
+            for dir in [f.repo.clone(), f.repo.join("src")] {
+                // On Windows a plain path ending in `nul` is the device, so there is no check.
+                if cfg!(windows) || fs::symlink_metadata(dir.join(name)).is_err() {
+                    links.push(verbatim_dir_link(&f.outside, &dir.join(name)));
+                }
+            }
+        }
         let run = |input: serde_json::Value, platform: Platform| {
             classify_with(
                 &f,
