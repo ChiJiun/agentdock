@@ -111,14 +111,19 @@ fn backups(dir: &TempDir, label: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn v1_v2(v2_sql: &'static str) -> &'static [Migration] {
-    Box::leak(Box::new([
-        MIGRATIONS[0],
-        Migration {
-            version: 2,
-            sql: v2_sql,
-        },
-    ]))
+/// The newest schema version of this build (`MIGRATIONS` is `1..=n`).
+fn current() -> i64 {
+    i64::try_from(MIGRATIONS.len()).unwrap()
+}
+
+/// `MIGRATIONS` plus one more step with `sql` (version `current() + 1`).
+fn with_next(sql: &'static str) -> &'static [Migration] {
+    let mut all = MIGRATIONS.to_vec();
+    all.push(Migration {
+        version: current() + 1,
+        sql,
+    });
+    Box::leak(all.into_boxed_slice())
 }
 
 /// Retries while the OS has not yet released a dead process's lock (Windows may be late).
@@ -202,19 +207,19 @@ fn upgrade_backs_up_and_keeps_data() {
         write_events(&store, 10);
     }
     assert!(
-        backups(&dir, "pre-v1").is_empty(),
+        backups(&dir, &format!("pre-v{}", current())).is_empty(),
         "a new database needs no backup"
     );
     {
-        let store = open_with(&path, v1_v2("ALTER TABLE meta ADD COLUMN x TEXT;")).unwrap();
+        let store = open_with(&path, with_next("ALTER TABLE meta ADD COLUMN x TEXT;")).unwrap();
         assert_eq!(count_events(&store), 10);
     }
-    let found = backups(&dir, "pre-v2");
+    let found = backups(&dir, &format!("pre-v{}", current() + 1));
     assert_eq!(found.len(), 1, "{found:?}");
-    assert_eq!(user_version(&found[0]), 1);
+    assert_eq!(user_version(&found[0]), current());
     assert_eq!(raw_count(&found[0]), 10);
 
-    assert_eq!(user_version(&path), 2);
+    assert_eq!(user_version(&path), current() + 1);
     assert_eq!(raw_count(&path), 10);
     Connection::open(&path)
         .unwrap()
@@ -222,8 +227,8 @@ fn upgrade_backs_up_and_keeps_data() {
         .unwrap();
 }
 
-fn assert_restored_v1(path: &Path) {
-    assert_eq!(user_version(path), 1);
+fn assert_restored(path: &Path) {
+    assert_eq!(user_version(path), current());
     assert_eq!(raw_count(path), 10);
     let raw = Connection::open(path).unwrap();
     assert!(
@@ -248,15 +253,15 @@ fn failed_migration_restores() {
     let dir = temp();
     let path = db_path(&dir);
     write_events(&open_with(&path, MIGRATIONS).unwrap(), 10);
-    let broken = v1_v2("ALTER TABLE meta ADD COLUMN x TEXT; CREATE TABLE broken (;");
+    let broken = with_next("ALTER TABLE meta ADD COLUMN x TEXT; CREATE TABLE broken (;");
     match open_with(&path, broken) {
         Err(Error::Migration { version, backup }) => {
-            assert_eq!(version, 2);
+            assert_eq!(version, current() + 1);
             assert!(backup.exists());
         }
         other => panic!("{:?}", other.err()),
     }
-    assert_restored_v1(&path);
+    assert_restored(&path);
 }
 
 #[test]
@@ -264,15 +269,15 @@ fn migration_that_escapes_its_transaction_is_restored_from_backup() {
     let dir = temp();
     let path = db_path(&dir);
     write_events(&open_with(&path, MIGRATIONS).unwrap(), 10);
-    let escaping = v1_v2("COMMIT; CREATE TABLE escaped (a INTEGER) STRICT;");
+    let escaping = with_next("COMMIT; CREATE TABLE escaped (a INTEGER) STRICT;");
     match open_with(&path, escaping) {
         Err(Error::Migration { version, backup }) => {
-            assert_eq!(version, 2);
+            assert_eq!(version, current() + 1);
             assert!(backup.exists());
         }
         other => panic!("{:?}", other.err()),
     }
-    assert_restored_v1(&path);
+    assert_restored(&path);
 }
 
 #[test]
@@ -290,14 +295,15 @@ fn too_new_is_refused() {
     match Store::open(opts(&path)) {
         Err(Error::TooNew { found, supported }) => {
             assert_eq!(found, 99);
-            assert_eq!(supported, 1);
+            assert_eq!(supported, current());
         }
         other => panic!("{:?}", other.err()),
     }
     assert_eq!(fs::read(&path).unwrap(), bytes);
     assert_eq!(fs::metadata(&path).unwrap().len(), bytes.len() as u64);
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
-    assert!(backups(&dir, "pre-v1").is_empty());
+    assert!(backups(&dir, &format!("pre-v{}", current())).is_empty());
+    assert!(backups(&dir, "pre-v99").is_empty());
 }
 
 #[test]

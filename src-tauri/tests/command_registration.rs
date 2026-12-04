@@ -1,20 +1,29 @@
-//! A Tauri command is registered in three places (CONVENTIONS §0 rule 8): the `AppManifest`
-//! command list in `build.rs`, an `allow-*` permission in the capability, and
-//! `generate_handler!` in `lib.rs`. A missing one makes Tauri refuse the call at run time, which
-//! no other test notices. Every packet that adds a command adds its name to `COMMANDS`.
+//! CONVENTIONS §0 rule 8: every Tauri command is registered in all three places. A command
+//! missing from one of them is refused by Tauri at run time and no other test notices.
+//!
+//! Set equalities, never substring searches: (1) the quoted names in `build.rs`'s
+//! `.commands(&[..])`; (2) the `allow-*` permissions of `capabilities/default.json`, `allow-`
+//! removed and `-` replaced by `_` (other entries such as `core:default` are ignored); (3) the
+//! items of `generate_handler![..]` in `src/lib.rs`, each reduced to its last `::` segment.
 
 use std::collections::BTreeSet;
 
+/// Every `#[tauri::command]` of the app. A packet that adds a command adds it here.
 const COMMANDS: &[&str] = &[
     "app_info",
     "adapters_list",
     "adapters_discover",
     "adapters_save",
     "startup_status",
+    "attention_list",
     "workspace_trust_status",
     "workspace_trust_confirm",
     "workspace_trust_revoke",
 ];
+
+const BUILD_RS: &str = include_str!("../build.rs");
+const CAPABILITY: &str = include_str!("../capabilities/default.json");
+const LIB_RS: &str = include_str!("../src/lib.rs");
 
 fn expected() -> BTreeSet<String> {
     let set: BTreeSet<String> = COMMANDS.iter().map(|c| c.to_string()).collect();
@@ -22,66 +31,75 @@ fn expected() -> BTreeSet<String> {
     set
 }
 
-/// The text between `open` (first occurrence after `start`) and the next `close`.
-fn between<'a>(text: &'a str, start: &str, open: &str, close: &str) -> &'a str {
-    let from = text
-        .find(start)
-        .unwrap_or_else(|| panic!("{start} not found"));
-    let rest = &text[from..];
-    let body = &rest[rest.find(open).unwrap() + open.len()..];
-    &body[..body.find(close).unwrap()]
+/// The text between `open` (first occurrence) and the next `close`.
+fn between<'a>(text: &'a str, open: &str, close: &str) -> &'a str {
+    let start = text
+        .find(open)
+        .unwrap_or_else(|| panic!("{open} not found"))
+        + open.len();
+    let len = text[start..]
+        .find(close)
+        .unwrap_or_else(|| panic!("{close} not found after {open}"));
+    &text[start..start + len]
 }
 
-/// The quoted names inside `build.rs`'s `.commands(&[..])`.
 fn build_rs_commands() -> BTreeSet<String> {
-    let list = between(include_str!("../build.rs"), ".commands(", "&[", "]");
-    list.split('"')
-        .skip(1)
-        .step_by(2)
-        .map(str::to_string)
-        .collect()
+    let list = between(BUILD_RS, ".commands(&[", "]");
+    let names: Vec<String> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or_else(|| panic!("not a quoted name in build.rs: {s}"))
+                .to_string()
+        })
+        .collect();
+    let set: BTreeSet<String> = names.iter().cloned().collect();
+    assert_eq!(set.len(), names.len(), "duplicate in build.rs");
+    set
 }
 
-/// The `allow-*` entries of the capability's `permissions`, as command names.
 fn capability_commands() -> BTreeSet<String> {
-    let cap: serde_json::Value =
-        serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
-    cap["permissions"]
-        .as_array()
-        .unwrap()
+    let json: serde_json::Value = serde_json::from_str(CAPABILITY).unwrap();
+    let permissions = json["permissions"].as_array().expect("permissions array");
+    let names: Vec<String> = permissions
         .iter()
         .filter_map(|p| p.as_str())
         .filter_map(|p| p.strip_prefix("allow-"))
         .map(|p| p.replace('-', "_"))
-        .collect()
+        .collect();
+    let set: BTreeSet<String> = names.iter().cloned().collect();
+    assert_eq!(set.len(), names.len(), "duplicate in default.json");
+    set
 }
 
-/// The items of `generate_handler![..]`, each reduced to its last `::` segment.
 fn handler_commands() -> BTreeSet<String> {
-    let list = between(include_str!("../src/lib.rs"), "generate_handler!", "[", "]");
-    list.split(',')
+    let list = between(LIB_RS, "generate_handler![", "]");
+    let names: Vec<String> = list
+        .split(',')
         .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(|item| item.rsplit("::").next().unwrap().to_string())
-        .collect()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.rsplit("::").next().unwrap_or(s).to_string())
+        .collect();
+    let set: BTreeSet<String> = names.iter().cloned().collect();
+    assert_eq!(set.len(), names.len(), "duplicate in generate_handler!");
+    set
 }
 
 #[test]
 fn every_command_is_registered() {
-    let expected = expected();
+    let want = expected();
     assert_eq!(
         build_rs_commands(),
-        expected,
-        "src-tauri/build.rs AppManifest"
+        want,
+        "src-tauri/build.rs AppManifest commands"
     );
     assert_eq!(
         capability_commands(),
-        expected,
-        "src-tauri/capabilities/default.json allow-* permissions"
+        want,
+        "capabilities/default.json allow-*"
     );
-    assert_eq!(
-        handler_commands(),
-        expected,
-        "generate_handler! in src-tauri/src/lib.rs"
-    );
+    assert_eq!(handler_commands(), want, "src/lib.rs generate_handler!");
 }

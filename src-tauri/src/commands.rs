@@ -1,5 +1,6 @@
 //! Typed IPC commands. The frontend only reaches Rust through these (docs/architecture.md line 28).
 
+pub mod attention;
 pub mod startup;
 pub mod trust;
 
@@ -84,6 +85,7 @@ fn adapter_error(err: AdapterError) -> IpcError {
         AdapterError::BadScript => "adapter_bad_script",
         AdapterError::BadArg => "adapter_bad_arg",
         AdapterError::ForbiddenEnv(_) => "adapter_forbidden_env",
+        AdapterError::ForbiddenMode => "adapter_forbidden_mode",
         AdapterError::Io(_) => "adapter_io",
     };
     IpcError {
@@ -225,6 +227,7 @@ mod tests {
                 args: vec![],
                 auth_env_names: vec![],
                 extra_env: vec![("XDG_CONFIG_HOME".into(), "/elsewhere".into())],
+                permission_mode: None,
             }],
         };
         let target = dir.join(ADAPTER_FILE_NAME);
@@ -247,6 +250,7 @@ mod tests {
                 args: vec![],
                 auth_env_names: vec![],
                 extra_env: vec![],
+                permission_mode: None,
             }],
         }
     }
@@ -350,6 +354,10 @@ mod tests {
         assert_eq!(
             adapter_error(AdapterError::BadVersion).code,
             "adapter_bad_version"
+        );
+        assert_eq!(
+            adapter_error(AdapterError::ForbiddenMode).code,
+            "adapter_forbidden_mode"
         );
     }
 }

@@ -195,6 +195,7 @@ pub fn discover(env: &DiscoverEnv) -> Vec<Candidate> {
                     .map(|s| (*s).to_string())
                     .collect(),
                 extra_env: Vec::new(),
+                permission_mode: None,
             };
             if suggested.validate().is_ok() {
                 found += 1;
