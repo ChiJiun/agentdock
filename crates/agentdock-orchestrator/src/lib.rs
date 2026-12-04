@@ -8,12 +8,16 @@
 //! - [`trust_gate`] (P3-9): [`TrustGate`] must allow every agent launch
 //!   ([`TrustGate::check_before_launch`]); it re-scans the project-level agent configuration each
 //!   time and compares it with what the user confirmed.
+//! - [`config_snapshot`] (P3-10b): what the agent reports it runs with (permission mode, model,
+//!   effort, agent version) → `session.config_reported` payloads; unreported values are
+//!   `unknown`, never guessed.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod acp_map;
 mod bound;
+pub mod config_snapshot;
 mod error;
 pub mod session_runtime;
 pub mod trust_gate;

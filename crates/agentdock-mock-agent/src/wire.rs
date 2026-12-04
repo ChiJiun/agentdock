@@ -58,6 +58,13 @@ pub fn tool_call(id: &str, title: &str, command: &str) -> Value {
                   "rawInput":{"command":command}}}})
 }
 
+/// A `tool_call` of kind `edit` on `path` (P3-10b: an edit reported without a permission request).
+pub fn tool_call_edit(id: &str, title: &str, path: &str) -> Value {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":SESSION_ID,
+        "update":{"sessionUpdate":"tool_call","toolCallId":id,"title":title,"kind":"edit","status":"in_progress",
+                  "locations":[{"path":path}]}}})
+}
+
 /// `status` is `"completed"` or `"failed"`.
 pub fn tool_call_done(id: &str, status: &str) -> Value {
     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":SESSION_ID,

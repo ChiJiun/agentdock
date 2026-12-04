@@ -73,6 +73,7 @@ async fn launch_writes_created_capabilities_ready_in_order() {
         [
             "session.created",
             "session.capabilities_detected",
+            "session.config_reported",
             "session.state_changed"
         ]
     );
@@ -86,8 +87,8 @@ async fn launch_writes_created_capabilities_ready_in_order() {
     );
     assert_eq!(ses[1].payload["snapshot"]["protocol_version"], 1);
     assert_eq!(transitions(&ses), [t("starting", "idle", "session_ready")]);
-    assert_eq!(ses[2].payload["external_session_id"], "mock-session-1");
-    assert_eq!(ses[2].actor.kind, agentdock_core::ActorKind::Adapter);
+    assert_eq!(ses[3].payload["external_session_id"], "mock-session-1");
+    assert_eq!(ses[3].actor.kind, agentdock_core::ActorKind::Adapter);
     assert_eq!(env.session_state(&sid), SessionState::Idle);
     assert!(handler.calls().is_empty());
 
@@ -976,5 +977,426 @@ async fn close_disconnected_after_restart() {
     live.shutdown(SessionOutcome::Cancelled).await.unwrap();
     assert_eq!(env.session_state(&sid), SessionState::Closed);
     assert_eq!(env.session_state(&idle), SessionState::Closed);
+    assert_replays(&env.store);
+}
+
+// ---- P3-10b: session launch snapshot (`session.config_reported`) ---------------------------
+
+type Ev = agentdock_core::EventEnvelope;
+
+/// The session's `session.config_reported` events.
+fn config_events<'a>(ses: &[&'a Ev]) -> Vec<&'a Ev> {
+    ses.iter()
+        .copied()
+        .filter(|e| e.event_type.as_str() == "session.config_reported")
+        .collect()
+}
+
+/// The `session_ready` snapshot is the event right before S02, in the same transaction.
+fn ready_snapshot<'a>(ses: &[&'a Ev]) -> &'a Ev {
+    let s02 = ses
+        .iter()
+        .position(|e| e.payload["trigger"] == "session_ready" && e.payload["to"] == "idle")
+        .expect("S02");
+    let snap = ses[s02 - 1];
+    assert_eq!(snap.event_type.as_str(), "session.config_reported");
+    assert_eq!(snap.payload["trigger"], "session_ready");
+    // Adjacent in the whole log (no other writer between them), not only within the session.
+    assert_eq!(
+        snap.seq + 1,
+        ses[s02].seq,
+        "snapshot at seq n, S02 at n + 1"
+    );
+    assert_eq!(snap.actor.kind, agentdock_core::ActorKind::Adapter);
+    snap
+}
+
+fn reported(v: &serde_json::Value, value: &str, source: &str) {
+    assert_eq!(v["status"], "reported", "{v}");
+    assert_eq!(v["value"], value, "{v}");
+    assert_eq!(v["source"], source, "{v}");
+}
+
+fn unknown(v: &serde_json::Value) {
+    assert_eq!(v, &serde_json::json!({"status": "unknown"}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_written_with_s02_in_one_tx() {
+    let env = Env::new("snapshot");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "modes", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let snap = ready_snapshot(&ses);
+    reported(&snap.payload["permission_mode"], "ask", "acp_session_modes");
+    assert!(snap.payload.get("requested_permission_mode").is_none());
+    assert_eq!(config_events(&ses).len(), 1);
+    let row = env.store.session_config(&sid).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(row.snapshot.as_ref().unwrap()).unwrap(),
+        snap.payload
+    );
+
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// The mock's `set-calls` text only proves the request was sent; that it was sent before S02 is
+/// shown by the store: S02 is the event right after the snapshot that already records the mode
+/// as set, and `launch` writes them only after `session/set_mode` answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requested_mode_is_set_before_ready() {
+    let env = Env::new("set mode");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let mut cfg = env.config(mock_agent(), "modes", &[]);
+    cfg.permission_mode = Some("code".into());
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let snap = ready_snapshot(&ses);
+    assert_eq!(snap.payload["requested_permission_mode"], "code");
+    reported(
+        &snap.payload["permission_mode"],
+        "code",
+        "acp_session_modes",
+    );
+
+    // The first prompt of `modes` reports `current_mode_update{code}`: identical, so nothing.
+    rt.prompt("hi", PromptOrigin::User).await.unwrap();
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    assert_eq!(delta_text(&ses), "set-calls: set_mode code");
+    assert_eq!(config_events(&ses).len(), 1);
+    let row = env.store.session_config(&sid).unwrap().unwrap();
+    assert!(!row.mode_drifted());
+
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requested_mode_via_config_option_reports_its_source() {
+    let env = Env::new("set option");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let mut cfg = env.config(mock_agent(), "config-options", &[]);
+    cfg.permission_mode = Some("code".into());
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let snap = ready_snapshot(&ses);
+    assert_eq!(snap.payload["requested_permission_mode"], "code");
+    reported(
+        &snap.payload["permission_mode"],
+        "code",
+        "acp_config_options",
+    );
+
+    rt.prompt("hi", PromptOrigin::User).await.unwrap();
+    let evs = env.events();
+    let text = delta_text(&of_session(&evs, &sid));
+    assert_eq!(text, "set-calls: set_config_option mode=code");
+    assert!(!text.contains("set_mode"));
+
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unoffered_mode_fails_launch() {
+    let env = Env::new("no such mode");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let exe = unique_mock_copy(&env.dir, "plan");
+    let mut cfg = env.config(exe.clone(), "modes", &[]);
+    cfg.permission_mode = Some("plan".into());
+    let sid = cfg.session_id.clone();
+    let err = launch_with(&env, cfg, &handler).await.unwrap_err();
+    assert!(matches!(err, OrchestratorError::LaunchFailed(_)), "{err:?}");
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    assert_eq!(
+        transitions(&ses),
+        [t("starting", "failed", "launch_failed")]
+    );
+    let last = last_transition(&ses);
+    assert_eq!(last.payload["error"]["code"], "permission_mode_unavailable");
+    assert_eq!(last.payload["outcome"], "failed");
+    assert!(config_events(&ses).is_empty());
+    assert_eq!(env.session_state(&sid), SessionState::Failed);
+    let gone = gone_within(Duration::from_secs(15), || image_running(&exe)).await;
+    if !gone {
+        force_kill_image(&exe);
+    }
+    assert!(gone, "the agent process is still running");
+    assert_replays(&env.store);
+}
+
+/// Every way `launch` sets a requested mode: `session/set_mode` (scenarios with `modes`) and
+/// `session/set_config_option` on the category `mode` option (scenarios with `configOptions`).
+/// Each pair is (scenario that accepts the switch, scenario that refuses it, source reported).
+const MODE_PATHS: [(&str, &str, &str); 2] = [
+    ("modes", "modes-locked", "acp_session_modes"),
+    (
+        "config-options",
+        "config-options-locked",
+        "acp_config_options",
+    ),
+];
+
+/// The agent offers the mode but refuses to switch (`modes-locked`, `config-options-locked`):
+/// on every set path the launch fails before S02, so the first prompt can never run in a mode
+/// other than the requested one. A set sent after S02, or its error ignored, leaves an idle
+/// session instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_mode_fails_launch() {
+    for (_, scenario, _) in MODE_PATHS {
+        let env = Env::new("mode refused");
+        let handler = FakeHandler::new(Mode::Passive, &env.store);
+        let exe = unique_mock_copy(&env.dir, scenario);
+        let mut cfg = env.config(exe.clone(), scenario, &[]);
+        cfg.permission_mode = Some("code".into());
+        let sid = cfg.session_id.clone();
+        let err = launch_with(&env, cfg, &handler).await.expect_err(scenario);
+        assert!(
+            matches!(err, OrchestratorError::LaunchFailed(_)),
+            "{scenario}: {err:?}"
+        );
+
+        let evs = env.events();
+        let ses = of_session(&evs, &sid);
+        assert_eq!(
+            transitions(&ses),
+            [t("starting", "failed", "launch_failed")],
+            "{scenario}"
+        );
+        let last = last_transition(&ses);
+        assert_eq!(
+            last.payload["error"]["code"], "permission_mode_rejected",
+            "{scenario}"
+        );
+        assert_eq!(last.payload["outcome"], "failed", "{scenario}");
+        assert!(config_events(&ses).is_empty(), "{scenario}");
+        assert_eq!(env.session_state(&sid), SessionState::Failed, "{scenario}");
+        let gone = gone_within(Duration::from_secs(15), || image_running(&exe)).await;
+        if !gone {
+            force_kill_image(&exe);
+        }
+        assert!(gone, "{scenario}: the agent process is still running");
+        assert_replays(&env.store);
+    }
+}
+
+/// The order itself, without a failure: with `--arg <file>` the mock writes each set request
+/// to the file as soon as it arrives and answers 1.5 s later. While the request is recorded but
+/// not answered, the session must still be `starting` with no S02; S02 follows the answer. On
+/// every set path (a set sent after S02 is recorded only once the session is already idle).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn requested_mode_is_answered_before_s02() {
+    for (scenario, _, source) in MODE_PATHS {
+        let env = Env::new("mode order");
+        let handler = FakeHandler::new(Mode::Passive, &env.store);
+        let record = env.dir.path().join(format!("set requests {scenario}.log"));
+        let record_arg = record.to_str().unwrap().to_owned();
+        let mut cfg = env.config(mock_agent(), scenario, &["--arg", &record_arg]);
+        cfg.permission_mode = Some("code".into());
+        let sid = cfg.session_id.clone();
+
+        let watch = async {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !record.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{scenario}: no set request recorded"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Recorded, not yet answered: nothing of S02 may exist.
+            let evs = env.events();
+            let ses = of_session(&evs, &sid);
+            let early = transitions(&ses);
+            assert!(early.is_empty(), "{scenario}: {early:?}");
+            assert!(config_events(&ses).is_empty(), "{scenario}");
+            assert_eq!(
+                env.session_state(&sid),
+                SessionState::Starting,
+                "{scenario}"
+            );
+        };
+        let (rt, ()) = tokio::join!(launch_with(&env, cfg, &handler), watch);
+        let rt = rt.expect(scenario);
+
+        let recorded = std::fs::read_to_string(&record).unwrap();
+        let expected = match scenario {
+            "modes" => "set_mode code",
+            _ => "set_config_option mode=code",
+        };
+        assert_eq!(
+            recorded.lines().collect::<Vec<_>>(),
+            [expected],
+            "{scenario}"
+        );
+        let evs = env.events();
+        let ses = of_session(&evs, &sid);
+        assert_eq!(
+            transitions(&ses),
+            [t("starting", "idle", "session_ready")],
+            "{scenario}"
+        );
+        let snap = ready_snapshot(&ses);
+        reported(&snap.payload["permission_mode"], "code", source);
+        rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+        assert_replays(&env.store);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unknown_values_recorded_as_unknown() {
+    let env = Env::new("unknown");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "no-modes", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    // The mock's `initialize` has no `agentInfo`.
+    let caps = ses
+        .iter()
+        .find(|e| e.event_type.as_str() == "session.capabilities_detected")
+        .unwrap();
+    assert!(caps.payload["snapshot"].get("agent_info").is_none());
+    let snap = ready_snapshot(&ses);
+    for key in ["permission_mode", "model", "effort", "agent_version"] {
+        unknown(&snap.payload[key]);
+    }
+
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn never_sets_model_or_effort() {
+    let env = Env::new("no model set");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "config-options", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    rt.prompt("hi", PromptOrigin::User).await.unwrap();
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    assert_eq!(delta_text(&ses), "set-calls: none");
+    let snap = ready_snapshot(&ses);
+    reported(
+        &snap.payload["permission_mode"],
+        "ask",
+        "acp_config_options",
+    );
+    reported(&snap.payload["model"], "mock-model-a", "acp_config_options");
+    reported(&snap.payload["effort"], "medium", "acp_config_options");
+    unknown(&snap.payload["agent_version"]);
+
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_mode_change_recorded_once() {
+    let env = Env::new("mode change");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "modes", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    // Only the first prompt sends `current_mode_update{code}`.
+    rt.prompt("one", PromptOrigin::User).await.unwrap();
+    rt.prompt("two", PromptOrigin::User).await.unwrap();
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let configs = config_events(&ses);
+    assert_eq!(configs.len(), 2, "session_ready + one agent_update");
+    let update = configs[1];
+    assert_eq!(update.payload["trigger"], "agent_update");
+    assert_eq!(update.actor.kind, agentdock_core::ActorKind::Adapter);
+    reported(
+        &update.payload["permission_mode"],
+        "code",
+        "acp_session_modes",
+    );
+    let row = env.store.session_config(&sid).unwrap().unwrap();
+    assert_eq!(
+        serde_json::to_value(row.snapshot.as_ref().unwrap()).unwrap(),
+        update.payload,
+        "the projection holds the latest snapshot"
+    );
+    assert!(!row.mode_drifted(), "no mode was requested");
+
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_request_count_projected() {
+    let env = Env::new("perm count");
+    let handler = FakeHandler::new(Mode::Recording, &env.store);
+    let cfg = env.config(mock_agent(), "permission", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = Arc::new(launch(&env, cfg, &handler).await);
+    env.set_running();
+    let before = env.store.session_config(&sid).unwrap().unwrap();
+    assert_eq!(before.permission_requests_received, 0);
+
+    let turn = tokio::spawn({
+        let rt = Arc::clone(&rt);
+        async move { rt.prompt("run the tests", PromptOrigin::User).await }
+    });
+    env.wait_state(&sid, SessionState::AwaitingPermission, LONG)
+        .await;
+    let row = env.store.session_config(&sid).unwrap().unwrap();
+    assert_eq!(row.permission_requests_received, 1);
+    assert!(!row.edits_without_permission());
+
+    rt.cancel().await.unwrap();
+    let (_, stop) = tokio::time::timeout(LONG, turn)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(stop, StopReason::Cancelled);
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    let after = env.store.session_config(&sid).unwrap().unwrap();
+    assert_eq!(after.permission_requests_received, 1);
+    assert_replays(&env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edits_without_permission_flag() {
+    let env = Env::new("unasked edit");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let cfg = env.config(mock_agent(), "scripted", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+    let before = env.store.session_config(&sid).unwrap().unwrap();
+    assert!(!before.edits_without_permission());
+
+    let target = env.workdir.join("edit me.txt");
+    let prompt = format!("EDIT-UNASKED: {}", target.display());
+    let (_, stop) = rt.prompt(&prompt, PromptOrigin::User).await.unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+    let row = env.store.session_config(&sid).unwrap().unwrap();
+    assert_eq!(row.permission_requests_received, 0);
+    assert!(row.edits_without_permission());
+    assert!(handler.calls().is_empty(), "no permission was requested");
+    assert!(!target.exists());
+
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
     assert_replays(&env.store);
 }

@@ -31,7 +31,10 @@ pub(crate) enum Mapped {
     Plan(Vec<PlanEntryMapped>),
     /// `usage_update`.
     Usage(UsageMapped),
-    /// Not part of the v1 contract (`available_commands_update`, `current_mode_update`,
+    /// `current_mode_update` / `config_option_update` (P3-10b): the raw update, for
+    /// `config_snapshot::apply_update`.
+    Config(Value),
+    /// Not part of the v1 contract (`available_commands_update`, `session_info_update`,
     /// `notice`, ...; contract line 95) or malformed: nothing is written.
     Ignored,
 }
@@ -75,6 +78,7 @@ pub(crate) fn map_update(update: &Value) -> Mapped {
         "tool_call" | "tool_call_update" => tool_call(update),
         "plan" => plan(update),
         "usage_update" => usage(update),
+        "current_mode_update" | "config_option_update" => Mapped::Config(update.clone()),
         _ => Mapped::Ignored,
     }
 }
@@ -416,10 +420,16 @@ mod tests {
 
     #[test]
     fn updates_outside_the_contract_are_ignored() {
+        for kind in ["current_mode_update", "config_option_update"] {
+            let update = json!({"sessionUpdate": kind});
+            assert_eq!(
+                map_update(&update),
+                Mapped::Config(update.clone()),
+                "{kind}"
+            );
+        }
         for kind in [
             "available_commands_update",
-            "current_mode_update",
-            "config_option_update",
             "session_info_update",
             "notice",
             "compaction_started",

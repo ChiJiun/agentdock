@@ -22,6 +22,7 @@ const COMMANDS: &[&str] = &[
     "environment_report",
     "changes_summary",
     "changes_file_diff",
+    "session_config",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

@@ -16,6 +16,7 @@ fn main() {
             "environment_report",
             "changes_summary",
             "changes_file_diff",
+            "session_config",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }
