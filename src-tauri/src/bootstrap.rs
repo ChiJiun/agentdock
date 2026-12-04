@@ -11,7 +11,9 @@ use std::sync::Arc;
 use agentdock_core::redact::Redactor;
 use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
-use agentdock_orchestrator::{AcceptanceService, TrustGate};
+use agentdock_orchestrator::{
+    AcceptanceService, ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL,
+};
 use agentdock_store::{ArtifactStore, Error as StoreError, OpenOptions, Store};
 
 use crate::state::{Ready, StartupStatus};
@@ -28,6 +30,9 @@ pub const TRUST_FILE_NAME: &str = "workspace-trust.json";
 pub const CHECKS_FILE_NAME: &str = "checks.json";
 /// Optional user trust rules inside the app data directory (P3-9; adds to the built-in rules).
 pub const TRUST_RULES_FILE_NAME: &str = "trust-rules.json";
+/// The user's approval policy rules (P4-3a). Only this app data file is read; never a policy
+/// file of a repository or worktree.
+pub const POLICY_FILE_NAME: &str = "policy.json";
 
 /// Values of rule-matching environment variables shorter than this are not known secrets.
 const MIN_SECRET_LEN: usize = 8;
@@ -103,6 +108,15 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         Arc::clone(&redactor),
         data_dir.join(CHECKS_FILE_NAME),
     );
+    // Reads nothing and writes no event at construction; the rule file is read for every
+    // permission request (P4-3a). The expiry loop is started by `crate::run` after startup.
+    let approvals = ApprovalService::new(
+        Arc::clone(&store),
+        data_dir.join(POLICY_FILE_NAME),
+        Arc::new(SystemClock),
+        DEFAULT_ACP_TTL,
+    )
+    .with_redactor(Arc::clone(&redactor));
 
     // Later packets construct their services here. Construction must not write events.
     Ok(Ready {
@@ -113,6 +127,7 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         recovery,
         trust: Arc::new(trust),
         acceptance: Arc::new(acceptance),
+        approvals: Arc::new(approvals),
     })
 }
 

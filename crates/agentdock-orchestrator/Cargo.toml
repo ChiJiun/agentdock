@@ -35,6 +35,10 @@ tokio-util = "0.7.20"
 [dev-dependencies]
 # `fixture-replay`: the tests replay every event they produced into a fresh store.
 agentdock-store = { path = "../agentdock-store", features = ["fixture-replay"] }
+# P4-3a `approvals_adversarial`: a test `Projector` (its trait names `rusqlite::Transaction`) that
+# delays the commit of `approval.resolved`. Same version and features as `agentdock-store`; already
+# in Cargo.lock (CONVENTIONS §0 rule 2 (b)).
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup"] }
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 # P6-1b check_events: canonical temp paths (same version agentdock-integrations uses).
 dunce = "1.0.5"

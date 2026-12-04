@@ -14,6 +14,9 @@
 //! - [`acceptance`] (P6-3): [`AcceptanceService`], the task's acceptance checklist; only the user
 //!   defines it and marks items verified, and [`AcceptanceService::unverified`] feeds the T28/T29
 //!   guard (P8-3b).
+//! - [`approvals`] (P4-3a): [`ApprovalService`], the [`PermissionHandler`] of every session; the
+//!   user decision API ([`ApprovalService::resolve_by_user`]) and approval expiry. Every
+//!   resolution is committed before the agent is answered.
 //! - [`checks`] (P6-1b): [`CheckService`] runs the user's configured checks in the task worktree
 //!   and is the only writer of `check.started` / `check.finished`; no API accepts a result.
 
@@ -22,6 +25,7 @@
 
 pub mod acceptance;
 mod acp_map;
+pub mod approvals;
 mod bound;
 pub mod checks;
 pub mod config_snapshot;
@@ -30,6 +34,10 @@ pub mod session_runtime;
 pub mod trust_gate;
 
 pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
+pub use approvals::{
+    timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval,
+    SystemClock, UserDecision, DEFAULT_ACP_TTL,
+};
 pub use checks::{CheckService, CheckServiceError, RepoLookup};
 pub use error::OrchestratorError;
 pub use session_runtime::{

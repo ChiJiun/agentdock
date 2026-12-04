@@ -9,12 +9,16 @@
 //! * [`classify`] (P4-2): [`classify_permission`] turns an ACP permission `toolCall` into a
 //!   [`PolicyClass`] from the parsed command, paths and URLs (never the agent's title) and checks
 //!   every path with [`path_scope`]. Defense in depth, not a guarantee (ADR-0002 APR-11).
+//! * [`rules`] (P4-3a): the user's rule file `<app data>/policy.json` and [`decide`], the pure
+//!   policy decision for a classified operation (user-only classes and `Ask` paths always go to
+//!   the user).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod classify;
 pub mod path_scope;
+pub mod rules;
 pub mod trust;
 
 pub use classify::{
@@ -24,4 +28,9 @@ pub use classify::{
 };
 pub use path_scope::{
     AskReason, DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,
+};
+pub use rules::{
+    decide, load_policy, load_policy_file, requires_user, PathVerdict, PolicyDecision, PolicyFile,
+    PolicyFileError, PolicyLoad, PolicyRule, PolicyStatus, RuleDecision, BUILTIN_NO_ALLOW_OPTION,
+    BUILTIN_PATH_SCOPE,
 };
