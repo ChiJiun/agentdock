@@ -11,6 +11,9 @@ const MIRRORS: Record<string, string> = {
   CONFIG_VALUE_SOURCES: '/$defs/ConfigValue/properties/source',
   ACCEPTANCE_STATUSES: '/$defs/AcceptanceItem/properties/status',
   VERIFICATION_KINDS: '/$defs/AcceptanceItem/properties/verification',
+  POLICY_CLASSES: '/$defs/PolicyClass',
+  APPROVAL_SOURCES: '/$defs/ApprovalSource',
+  APPROVAL_STATES: '/$defs/ApprovalState',
 };
 
 function at(pointer: string): unknown {

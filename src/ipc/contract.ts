@@ -19,3 +19,18 @@ export type AcceptanceStatus = typeof ACCEPTANCE_STATUSES[number];
 /** The `kind` consts of `/$defs/AcceptanceItem/properties/verification/oneOf` (P2-8c). */
 export const VERIFICATION_KINDS = ['check', 'manual'] as const;
 export type VerificationKind = typeof VERIFICATION_KINDS[number];
+
+/** `/$defs/PolicyClass` (P4-4). */
+export const POLICY_CLASSES = [
+  'read_only', 'workspace_edit', 'command', 'config_write', 'git_push', 'pr_write', 'external_write',
+  'pr_merge', 'force_push', 'branch_delete', 'worktree_remove', 'destructive_command', 'unclassified',
+] as const;
+export type PolicyClass = typeof POLICY_CLASSES[number];
+
+/** `/$defs/ApprovalSource` (P4-4). */
+export const APPROVAL_SOURCES = ['acp_permission', 'host_policy'] as const;
+export type ApprovalSource = typeof APPROVAL_SOURCES[number];
+
+/** `/$defs/ApprovalState` (P4-4). */
+export const APPROVAL_STATES = ['pending', 'approved', 'denied', 'expired', 'cancelled', 'invalidated', 'answered'] as const;
+export type ApprovalState = typeof APPROVAL_STATES[number];

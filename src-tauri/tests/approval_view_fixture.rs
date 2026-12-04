@@ -1,0 +1,107 @@
+//! P4-4: the approval IPC shapes and IPC-only value sets that `src/ipc/approvals.ts` mirrors
+//! (CONVENTIONS §0 rule 10 (a)). The TS tests read the same two JSON files.
+
+use std::collections::BTreeSet;
+
+use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
+use agentdock_desktop::commands::approvals::{
+    approval_error_code, ApprovalView, Decision, PolicyHint,
+};
+use agentdock_orchestrator::ApprovalError;
+
+fn set(value: &serde_json::Value, key: &str) -> BTreeSet<String> {
+    value[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("{key} is not an array"))
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn approval_view_serializes_exactly_like_shared_fixture() {
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/ipc/approval_view.json")).unwrap();
+    let view = ApprovalView {
+        approval_id: ApprovalId::parse("apr_01JD0000000000000000000000").unwrap(),
+        task_id: TaskId::parse("tsk_01JD0000000000000000000000").unwrap(),
+        source: ApprovalSource::AcpPermission,
+        classified_kind: Some(PolicyClass::Command),
+        operation_kind: "tool_call".into(),
+        title: "Run the unit tests".into(),
+        operation_fingerprint: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
+        expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
+        user_only: false,
+        policy_hint: PolicyHint::AskUser,
+    };
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        expected,
+        "Rust ApprovalView drifted from the TS contract fixture"
+    );
+}
+
+#[test]
+fn approval_values_match_fixture() {
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/ipc/approval_values.json")).unwrap();
+
+    // Each list is built by an exhaustive `match`: a new variant fails to compile until listed.
+    let errors = [
+        ApprovalError::NotFound,
+        ApprovalError::NotPending,
+        ApprovalError::Expired,
+        ApprovalError::WrongTask,
+        ApprovalError::FingerprintMismatch,
+        ApprovalError::Rejected("x".into()),
+    ];
+    let codes: BTreeSet<String> = errors
+        .iter()
+        .map(|e| {
+            match e {
+                ApprovalError::NotFound
+                | ApprovalError::NotPending
+                | ApprovalError::Expired
+                | ApprovalError::WrongTask
+                | ApprovalError::FingerprintMismatch
+                | ApprovalError::Rejected(_) => {}
+            }
+            approval_error_code(e).to_string()
+        })
+        .collect();
+    assert_eq!(codes, set(&fixture, "resolve_errors"));
+
+    let hints: BTreeSet<String> = [
+        PolicyHint::AskUser,
+        PolicyHint::PolicyDenied,
+        PolicyHint::PolicyApproved,
+    ]
+    .into_iter()
+    .map(|h| {
+        match h {
+            PolicyHint::AskUser | PolicyHint::PolicyDenied | PolicyHint::PolicyApproved => {}
+        }
+        serde_json::to_value(h)
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string()
+    })
+    .collect();
+    assert_eq!(hints, set(&fixture, "policy_hints"));
+
+    // The accepted strings of `Decision`: every fixture value parses, and the parsed variants
+    // (matched exhaustively) account for every variant.
+    let decisions = set(&fixture, "decisions");
+    let mut seen = BTreeSet::new();
+    for text in &decisions {
+        let d: Decision = serde_json::from_value(serde_json::json!(text))
+            .unwrap_or_else(|_| panic!("{text} is not accepted by approval_resolve"));
+        seen.insert(match d {
+            Decision::Approve => "approve",
+            Decision::Deny => "deny",
+        });
+    }
+    assert_eq!(seen.len(), 2, "a Decision variant has no fixture value");
+    assert_eq!(decisions.len(), 2);
+}

@@ -15,6 +15,7 @@ import { StartupGate } from './components/StartupBanner';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { EnvironmentWarning } from './components/EnvironmentWarning';
 import { ChangesView } from './components/ChangesPanel';
+import { ApprovalsView } from './components/ApprovalCard';
 import { isTauri } from './ipc/commands';
 import { LanguageProvider, useT } from './i18n/context';
 import { t, type MessageKey } from './i18n/messages';
@@ -292,6 +293,9 @@ export default function App() {
         <section className="session-content">
           <div className="session-title-row"><div><div className="eyebrow"><span className="eyebrow-marker"/>{project.description}</div><h1>{displayDemoText(active.title, uiLocale)}</h1><div className="session-summary"><Status status={active.status}/><span className="summary-divider"/><AgentMark agent={active.agent}/><span>{active.agent}</span><span className="summary-divider"/><GitBranch size={14}/><span>{active.worktree}</span></div></div><button className="icon-button more-button" disabled title={tr('session.more')} aria-label={tr('session.more')}><MoreHorizontal size={21}/></button></div>
           <div className="session-progress"><div className="progress-heading"><span>{tr('session.workflow')} <span className="progress-sub">{tr('session.demo')}</span></span><span>{Math.round(active.progress * 100)}%</span></div><ProgressRail value={active.progress}/><div className="workflow-steps"><span className="step-complete"><CheckCheck size={14}/> {tr('session.plan')}</span><span className="step-complete"><Check size={14}/> {tr('session.inspect')}</span><span className={active.status === 'complete' ? 'step-complete' : 'step-current'}><span className="step-ring"/> {tr('session.review')}</span><span className="step-muted">PR / CI</span></div></div>
+          {/* Desktop: real approvals only (P4-4). Demo sessions carry no task id, so nothing is polled;
+              the P8-3a task view passes it. Demo mode never calls IPC. */}
+          {desktop && <ApprovalsView taskId={undefined} taskName={displayDemoText(active.title, uiLocale)}/>}
           <Timeline entries={active.entries} locale={uiLocale}/>
         </section>
         <div className="composer-dock"><Composer inputRef={composerRef} onSubmit={submitMessage}/><div className="compose-footnote"><span><ShieldCheck size={13}/> {tr('composer.permissions')}</span><span>{tr('composer.shiftEnter')}</span></div><EnvironmentWarning report={env.report}/></div>
