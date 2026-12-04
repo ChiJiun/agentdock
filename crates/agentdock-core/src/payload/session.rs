@@ -8,7 +8,7 @@ use super::common::{
 };
 use super::PayloadRules;
 use crate::enums::{LaunchMethod, SessionOutcome, SessionRole, SessionState, SessionTrigger};
-use crate::ids::{AdapterId, ApprovalId, SessionId, SummaryId, TurnId};
+use crate::ids::{AdapterId, ApprovalId, GitSha, SessionId, SummaryId, TurnId};
 
 pub mod rule {
     pub const CREATED_EXTERNAL_ID: &str =
@@ -34,6 +34,12 @@ pub mod rule {
         "session.client_method_handled: decision denied requires deny_reason and carries no bytes";
     pub const CLIENT_FS_ALLOWED: &str =
         "session.client_method_handled: decision allowed carries no deny_reason";
+    pub const VERDICT_UNPARSEABLE: &str =
+        "session.review_verdict_recorded: verdict unparseable requires error and zero counts";
+    pub const VERDICT_PARSED: &str =
+        "session.review_verdict_recorded: verdict mergeable/blocking carries no error";
+    pub const VERDICT_COUNTS: &str =
+        "session.review_verdict_recorded: blocking_count and suggestion_count are at most 50";
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -455,6 +461,62 @@ pub struct SessionDenialLimitReachedPayload {
 }
 
 impl PayloadRules for SessionDenialLimitReachedPayload {}
+
+string_enum!(ReviewVerdict {
+    Mergeable,
+    Blocking,
+    Unparseable
+});
+string_enum!(ReviewVerdictError {
+    NoBlock,
+    MultipleBlocks,
+    WrongNonce,
+    BadJson,
+    Inconsistent,
+    TooLarge,
+    TurnNotEnded,
+    DenialLimit
+});
+
+/// Most findings of one kind a verdict reports (schema `maximum`).
+pub const MAX_VERDICT_COUNT: u32 = 50;
+
+/// The verdict the orchestrator parsed from a reviewer session's output (P2-8c; written by
+/// P8-3b). It never moves the task: T28 is the user's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionReviewVerdictRecordedPayload {
+    pub verdict: ReviewVerdict,
+    /// The commit the reviewer was briefed with.
+    pub head_sha: GitSha,
+    pub blocking_count: u32,
+    pub suggestion_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary_id: Option<SummaryId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<ReviewVerdictError>,
+}
+
+impl PayloadRules for SessionReviewVerdictRecordedPayload {
+    /// Schema `SessionReviewVerdictRecordedPayload.allOf`: 1 clause (and the counts' `maximum`).
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.blocking_count > MAX_VERDICT_COUNT || self.suggestion_count > MAX_VERDICT_COUNT {
+            return Err(rule::VERDICT_COUNTS);
+        }
+        match self.verdict {
+            ReviewVerdict::Unparseable
+                if self.error.is_none()
+                    || self.blocking_count != 0
+                    || self.suggestion_count != 0 =>
+            {
+                Err(rule::VERDICT_UNPARSEABLE)
+            }
+            ReviewVerdict::Mergeable | ReviewVerdict::Blocking if self.error.is_some() => {
+                Err(rule::VERDICT_PARSED)
+            }
+            _ => Ok(()),
+        }
+    }
+}
 
 #[cfg(test)]
 mod output_limit_tests {

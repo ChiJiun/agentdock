@@ -2564,6 +2564,7 @@ mod tests {
                 interruption: None,
                 failure: None,
                 checkpoint_id: None,
+                acceptance_ack: None,
             }),
         );
         let created = EventBody::SessionCreated(SessionCreatedPayload {

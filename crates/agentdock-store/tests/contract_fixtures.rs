@@ -515,3 +515,67 @@ fn denial_limit_event_not_counted_against_itself() {
         "{m}"
     );
 }
+
+/// P2-8c, CONVENTIONS §0 rule 7: the verdict, checklist and `acceptance_ack` rules read only
+/// earlier events. Fixture 14's two P2-8c tasks on their own (renumbered from 1): a reviewer
+/// that trips the breaker and then gets `unparseable{denial_limit}`, and a checklist whose last
+/// item is confirmed after the T28 that acknowledged it. A rule reading a later event (the
+/// final all-passed checklist at the T28, the verdict at the breaker trip) fails the rebuild.
+#[test]
+fn rebuild_ignores_later_verdict_and_checklist() {
+    let fx = fixture_14();
+    let first = fx
+        .events
+        .iter()
+        .position(|e| e.event_type.as_str() == "task.acceptance_recorded")
+        .unwrap()
+        - 1;
+    assert_eq!(fx.events[first].event_type.as_str(), "task.created");
+    let offset = fx.events[first].seq - 1;
+    let events: Vec<_> = fx.events[first..]
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            e.seq -= offset;
+            if let Some(through) = e.payload.get("through_seq").and_then(|v| v.as_u64()) {
+                e.payload["through_seq"] = serde_json::json!(through - offset);
+            }
+            e
+        })
+        .collect();
+    let at = |ty: &str| {
+        events
+            .iter()
+            .position(|e| e.event_type.as_str() == ty)
+            .unwrap_or_else(|| panic!("no {ty}"))
+    };
+    let t28 = events
+        .iter()
+        .position(|e| e.payload.get("acceptance_ack").is_some())
+        .unwrap();
+    let last_item = events
+        .iter()
+        .rposition(|e| e.event_type.as_str() == "task.acceptance_recorded")
+        .unwrap();
+    assert!(t28 < last_item, "the last item is confirmed after the T28");
+    let denial = at("session.denial_limit_reached");
+    let verdict = events
+        .iter()
+        .rposition(|e| e.event_type.as_str() == "session.review_verdict_recorded")
+        .unwrap();
+    assert!(denial < verdict && events[verdict].session_id == events[denial].session_id);
+    assert_eq!(events[verdict].payload["error"], "denial_limit");
+
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    for env in events {
+        let seq = env.seq;
+        store
+            .replay_fixture_event(env)
+            .unwrap_or_else(|e| panic!("seq {seq}: {e}"));
+    }
+    let db = common::opts(&dir).path;
+    let appended = dump_projections(&db);
+    store.rebuild_projections().unwrap();
+    assert_eq!(dump_projections(&db), appended);
+}

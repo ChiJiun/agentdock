@@ -2358,6 +2358,487 @@ fn policy_refusal_without_rule_id() {
     });
 }
 
+// P2-8c (fixture 14), the validator's 23 mutations: seq 96 defines task v's checklist, seq 122
+// is its T23, seq 123 the orchestrator's `ac_tests` passed (check seq 121), seq 124 creates its
+// reviewer, seq 132 is the `mergeable` verdict, seq 133 closes the reviewer, seq 134 the user's
+// `ac_changelog` passed, seq 135 the user's T28 with `acceptance_ack`, seq 136 the user's
+// `ac_docs` passed. Task x's reviewer trips the breaker at seq 158 and gets the `unparseable`
+// verdict at seq 159.
+
+fn items_mut(e: &mut Value) -> &mut Vec<Value> {
+    e["payload"]["checklist"]["items"].as_array_mut().unwrap()
+}
+
+fn item_mut<'a>(e: &'a mut Value, id: &str) -> &'a mut Value {
+    items_mut(e)
+        .iter_mut()
+        .find(|i| i["item_id"] == id)
+        .unwrap()
+}
+
+/// `_f14_evidence_from`: `id` carries `evidence` in ev[i] and every later checklist of that task.
+fn evidence_from(ev: &mut Ev, i: usize, id: &str, evidence: &Value) {
+    let task = ev[i]["task_id"].clone();
+    for e in ev[i..].iter_mut() {
+        if e["type"] == "task.acceptance_recorded" && e["task_id"] == task {
+            item_mut(e, id)["evidence"] = evidence.clone();
+        }
+    }
+}
+
+#[test]
+fn f14_replays_with_p2_8c_events() {
+    assert_eq!(first_rejection(&mut load(F14)), None);
+}
+
+#[test]
+fn orchestrator_moves_review_to_pr() {
+    check(F14, 135, "T28: actor Orchestrator not allowed", |ev| {
+        ev[134]["actor"] = orch();
+    });
+}
+
+#[test]
+fn verdict_on_primary_session() {
+    check(
+        F14,
+        132,
+        "session.review_verdict_recorded needs a session whose role is review (role is primary)",
+        |ev| ev[131]["session_id"] = ev[123]["payload"]["parent_session_id"].clone(),
+    );
+}
+
+#[test]
+fn second_verdict_same_reviewer() {
+    check(
+        F14,
+        133,
+        "at most one session.review_verdict_recorded per reviewer session",
+        |ev| {
+            let e = clone_ev(&ev[131], 1, None);
+            ev.insert(132, e);
+        },
+    );
+}
+
+#[test]
+fn adapter_marks_item_passed() {
+    check(
+        F14,
+        134,
+        "item ac_changelog is marked passed only by the user or the orchestrator (actor is \
+         adapter)",
+        |ev| ev[133]["actor"] = adapter(),
+    );
+}
+
+#[test]
+fn check_evidence_of_failed_check() {
+    check(
+        F14,
+        125,
+        "item ac_tests: evidence check chk_ZZZZZZZZZZZZZZZZZZZZZZZZ01 is failed, not passed",
+        |ev| {
+            let cid = zid("chk", 1);
+            let mut started = new_event(
+                ev,
+                121,
+                "check.started",
+                orch(),
+                json!({"check_id": cid, "name": "cargo test", "origin": "local",
+                    "command": ["cargo", "test"], "cwd": "."}),
+                1,
+            );
+            started["task_id"] = ev[121]["task_id"].clone();
+            let mut finished = new_event(
+                ev,
+                121,
+                "check.finished",
+                orch(),
+                json!({"check_id": cid, "state": "failed", "exit_code": 1}),
+                2,
+            );
+            finished["task_id"] = ev[121]["task_id"].clone();
+            ev.insert(122, finished);
+            ev.insert(122, started);
+            evidence_from(ev, 124, "ac_tests", &json!({"check_id": cid}));
+        },
+    );
+}
+
+#[test]
+fn defined_with_passed_item() {
+    check(
+        F14,
+        96,
+        "change defined: every item starts failing (item ac_docs is passed)",
+        |ev| item_mut(&mut ev[95], "ac_docs")["status"] = json!("passed"),
+    );
+}
+
+#[test]
+fn defined_with_evidence() {
+    check(
+        F14,
+        96,
+        "change defined: items carry no evidence (item ac_docs)",
+        |ev| {
+            item_mut(&mut ev[95], "ac_docs")["evidence"] =
+                json!({"user_confirmed_at": ev[95]["recorded_at"].clone()});
+        },
+    );
+}
+
+#[test]
+fn checklist_item_id_repeated() {
+    check(
+        F14,
+        96,
+        "task.acceptance_recorded: a checklist holds 1 to 64 items with unique item_id",
+        |ev| {
+            let first = items_mut(&mut ev[95])[0].clone();
+            items_mut(&mut ev[95])[1] = first;
+        },
+    );
+}
+
+#[test]
+fn acceptance_by_policy() {
+    check(
+        F14,
+        96,
+        "task.acceptance_recorded is written by the user, the orchestrator or the adapter",
+        |ev| ev[95]["actor"] = policy(),
+    );
+}
+
+#[test]
+fn verdict_by_adapter() {
+    check(
+        F14,
+        132,
+        "session.review_verdict_recorded is written by the orchestrator",
+        |ev| ev[131]["actor"] = json!({"kind": "adapter", "id": "codex"}),
+    );
+}
+
+#[test]
+fn verdict_after_reviewer_closed() {
+    check(
+        F14,
+        133,
+        "session.review_verdict_recorded is written before the reviewer session is closed or \
+         failed (session is closed)",
+        |ev| swap_keep_time(ev, 131, 132),
+    );
+}
+
+#[test]
+fn unparseable_without_error() {
+    check(
+        F14,
+        159,
+        "verdict unparseable requires error and zero counts",
+        |ev| {
+            remove(&mut ev[158]["payload"], "error");
+        },
+    );
+}
+
+#[test]
+fn unparseable_with_counts() {
+    check(
+        F14,
+        159,
+        "verdict unparseable requires error and zero counts",
+        |ev| {
+            ev[158]["payload"]["blocking_count"] = json!(1);
+        },
+    );
+}
+
+#[test]
+fn mergeable_with_error() {
+    check(
+        F14,
+        132,
+        "verdict mergeable/blocking carries no error",
+        |ev| {
+            ev[131]["payload"]["error"] = json!("bad_json");
+        },
+    );
+}
+
+#[test]
+fn verdict_denial_limit_without_event() {
+    check(
+        F14,
+        158,
+        "error denial_limit needs an earlier session.denial_limit_reached of this session",
+        |ev| {
+            assert_eq!(ev[157]["type"], "session.denial_limit_reached");
+            ev.remove(157);
+        },
+    );
+}
+
+#[test]
+fn defined_by_orchestrator() {
+    check(
+        F14,
+        96,
+        "change defined is written only by the user",
+        |ev| {
+            ev[95]["actor"] = orch();
+        },
+    );
+}
+
+#[test]
+fn defined_in_review() {
+    check(
+        F14,
+        123,
+        "change defined only while the task is queued, preparing or running (task is review)",
+        |ev| {
+            let e = clone_ev(&ev[95], 1, Some(&ev[121]["recorded_at"]));
+            ev.insert(122, e);
+        },
+    );
+}
+
+#[test]
+fn item_changed_without_item_id() {
+    check(
+        F14,
+        136,
+        "item_id is required exactly when change is item_changed",
+        |ev| remove(&mut ev[135]["payload"], "item_id"),
+    );
+}
+
+#[test]
+fn item_changed_without_checklist() {
+    // Without the definition (seq 96) the adapter's claim moves up to seq 105.
+    check(
+        F14,
+        105,
+        "change item_changed needs an earlier checklist of this task",
+        |ev| {
+            ev.remove(95);
+        },
+    );
+}
+
+#[test]
+fn item_changed_two_items() {
+    check(
+        F14,
+        136,
+        "item_changed changes only item ac_docs (item ac_tests differs from the previous \
+         checklist)",
+        |ev| {
+            let tests = item_mut(&mut ev[135], "ac_tests");
+            tests["status"] = json!("failing");
+            remove(tests, "evidence");
+        },
+    );
+}
+
+#[test]
+fn item_changed_keeps_status() {
+    check(
+        F14,
+        136,
+        "item_changed must change the status of item ac_docs (it stays failing)",
+        |ev| {
+            let docs = item_mut(&mut ev[135], "ac_docs");
+            docs["status"] = json!("failing");
+            remove(docs, "evidence");
+        },
+    );
+}
+
+#[test]
+fn item_changed_rewrites_description() {
+    check(
+        F14,
+        136,
+        "item_changed changes only the status and evidence of item ac_docs",
+        |ev| item_mut(&mut ev[135], "ac_docs")["description"] = json!("Something else."),
+    );
+}
+
+#[test]
+fn item_changed_drops_an_item() {
+    check(
+        F14,
+        136,
+        "item_changed keeps the items of the previous checklist (change defined replaces them)",
+        |ev| {
+            items_mut(&mut ev[135]).remove(0);
+        },
+    );
+}
+
+#[test]
+fn check_evidence_before_verifying() {
+    check(
+        F14,
+        123,
+        "item ac_tests: evidence check chk_01JDQ014000000000000000002 finished before the task \
+         last entered verifying",
+        |ev| {
+            let cid = ev[108]["payload"]["check_id"].clone();
+            assert_eq!(ev[108]["payload"]["name"], "cargo test");
+            evidence_from(ev, 122, "ac_tests", &json!({"check_id": cid}));
+        },
+    );
+}
+
+#[test]
+fn check_evidence_of_other_name() {
+    check(
+        F14,
+        123,
+        "item ac_tests: evidence check chk_01JDQ014000000000000000004 is named cargo test, not \
+         cargo nextest",
+        |ev| {
+            for e in ev
+                .iter_mut()
+                .filter(|e| e["type"] == "task.acceptance_recorded")
+            {
+                item_mut(e, "ac_tests")["verification"]["check_name"] = json!("cargo nextest");
+            }
+        },
+    );
+}
+
+#[test]
+fn check_evidence_on_manual_item() {
+    check(
+        F14,
+        123,
+        "item ac_tests is verified manually: only the user marks it passed",
+        |ev| {
+            for e in ev
+                .iter_mut()
+                .filter(|e| e["type"] == "task.acceptance_recorded")
+            {
+                item_mut(e, "ac_tests")["verification"] = json!({"kind": "manual"});
+            }
+        },
+    );
+}
+
+#[test]
+fn orchestrator_passes_without_check_id() {
+    check(
+        F14,
+        123,
+        "item ac_tests marked passed by the orchestrator needs evidence check_id",
+        |ev| {
+            let at = ev[122]["recorded_at"].clone();
+            evidence_from(ev, 122, "ac_tests", &json!({"user_confirmed_at": at}));
+        },
+    );
+}
+
+#[test]
+fn user_passed_without_evidence() {
+    check(
+        F14,
+        136,
+        "item ac_docs marked passed by the user needs evidence user_confirmed_at",
+        |ev| remove(item_mut(&mut ev[135], "ac_docs"), "evidence"),
+    );
+}
+
+#[test]
+fn claimed_by_user() {
+    check(
+        F14,
+        106,
+        "item ac_changelog: only the adapter claims an item (actor is user)",
+        |ev| ev[105]["actor"] = user(),
+    );
+}
+
+#[test]
+fn adapter_marks_item_failing() {
+    check(
+        F14,
+        114,
+        "item ac_changelog: only the user or the orchestrator marks an item failing (actor is \
+         adapter)",
+        |ev| ev[113]["actor"] = adapter(),
+    );
+}
+
+#[test]
+fn ack_on_other_transition() {
+    check(
+        F14,
+        122,
+        "acceptance_ack only on review to pr/completed (T28/T29)",
+        |ev| ev[121]["payload"]["acceptance_ack"] = json!({"unverified_item_ids": ["ac_docs"]}),
+    );
+}
+
+#[test]
+fn ack_items_mismatch() {
+    check(
+        F14,
+        135,
+        "acceptance_ack.unverified_item_ids must be the items of the task's latest checklist \
+         that are not passed (ac_docs)",
+        |ev| {
+            ev[134]["payload"]["acceptance_ack"]["unverified_item_ids"] =
+                json!(["ac_docs", "ac_tests"]);
+        },
+    );
+}
+
+#[test]
+fn t28_unverified_without_ack() {
+    check(
+        F14,
+        135,
+        "T28 while acceptance items are not passed (ac_docs) needs acceptance_ack",
+        |ev| remove(&mut ev[134]["payload"], "acceptance_ack"),
+    );
+}
+
+#[test]
+fn denial_after_verdict() {
+    check(
+        F14,
+        133,
+        "a reviewer session's session.denial_limit_reached must come before its \
+         session.review_verdict_recorded",
+        |ev| {
+            let mut e = clone_ev(&ev[157], 1, Some(&ev[131]["recorded_at"]));
+            e["task_id"] = ev[131]["task_id"].clone();
+            e["session_id"] = ev[131]["session_id"].clone();
+            ev.insert(132, e);
+        },
+    );
+}
+
+#[test]
+fn mergeable_after_denial() {
+    check(
+        F14,
+        159,
+        "after a session.denial_limit_reached the reviewer's verdict is only unparseable with \
+         error denial_limit",
+        |ev| {
+            ev[158]["payload"]["verdict"] = json!("mergeable");
+            remove(&mut ev[158]["payload"], "error");
+        },
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 
 /// ADR-0003 §9: two writers race to record operations with the same idempotency_key; the append

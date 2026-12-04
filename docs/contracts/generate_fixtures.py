@@ -484,7 +484,7 @@ def f01():
     fx.usage(r, "unknown", reporter="none", scope="snapshot")
     fx.end_turn(r, rt)
     fx.close(r, "succeeded")
-    fx.tr(t, "pr", "review_passed")
+    fx.tr(t, "pr", "review_passed", USER)
     fx.push_and_pr(t)
     fx.tr(t, "ci", "pr_published", INTEG)
     fx.check(t, "ci / build", origin="ci")
@@ -1183,7 +1183,11 @@ def f14():
             "offer no reject_* option, marked with approval.resolved.refusal (the user's, a rule's and an expiry), "
             "with an approved request between them; a session that trips the denial limit and its task interrupted "
             "with denial_limit_reached; a task interrupted with workspace_trust_required while preparing. Both "
-            "safety stops are needs_reply / safety_stop.")
+            "safety stops are needs_reply / safety_stop. P2-8c: an acceptance checklist defined by the user, an item "
+            "claimed by the agent and reset by the user, an item passed by the orchestrator with the evidence of a "
+            "cargo test check of the last verifying round, an item confirmed by the user; a reviewer's mergeable "
+            "verdict, then T28 by the user acknowledging the one unverified item, which the user confirms after "
+            "T28; a reviewer stopped by the denial limit whose verdict is unparseable with error denial_limit.")
     t = fx.task("Harness additions: config snapshot and client fs records")
     fx.tr(t, "preparing", "scheduled")
     p = fx.session(t)
@@ -1271,13 +1275,92 @@ def f14():
     w = fx.task("Harness additions: workspace trust")
     fx.tr(w, "preparing", "scheduled")
     fx.interrupt(w, "workspace_trust_required", ORCH)
-    fx.write({t: "review", q: "running", d: "interrupted", w: "interrupted"},
-             {p: "idle", r: "closed", c: "idle", s: "idle"},
+
+    # P2-8c: an acceptance checklist whose items move by every legal kind of change (the agent's claim, the user
+    # resetting it, a check's evidence, the user's confirmation), a reviewer's mergeable verdict, T28 by the user
+    # acknowledging the one unverified item, and that item confirmed after T28 (a rule that read a later checklist
+    # would reject the T28 when the projections are rebuilt).
+    checklist = {"version": 1, "items": [
+        {"item_id": "ac_tests", "description": "The new tests pass.",
+         "verification": {"kind": "check", "check_name": "cargo test"}, "status": "failing"},
+        {"item_id": "ac_changelog", "description": "The changelog names the change.",
+         "verification": {"kind": "manual"}, "status": "failing"},
+        {"item_id": "ac_docs", "description": "The README documents the new option.",
+         "verification": {"kind": "manual"}, "status": "failing"}]}
+
+    def acceptance(tid, actor, item_id=None, status=None, evidence=None):
+        """task.acceptance_recorded: `defined` without item_id, otherwise `item_changed` of that one item."""
+        payload = {"change": "defined" if item_id is None else "item_changed", "checklist": checklist}
+        if item_id is not None:
+            item = next(i for i in checklist["items"] if i["item_id"] == item_id)
+            item["status"] = status
+            item.pop("evidence", None)
+            if evidence:
+                item["evidence"] = evidence
+            payload["item_id"] = item_id
+        fx.emit("task.acceptance_recorded", actor, json.loads(json.dumps(payload)), task=tid)
+
+    v = fx.task("Harness additions: review verdict and acceptance checklist")
+    acceptance(v, USER)
+    fx.tr(v, "preparing", "scheduled")
+    e = fx.session(v)
+    fx.ready(e)
+    fx.tr(v, "running", "session_ready")
+    turn = fx.prompt(e, "Implement the objective.")
+    fx.say(e, turn, "Implemented the change and updated the changelog.")
+    fx.end_turn(e, turn)
+    acceptance(v, adapter("claude-code"), "ac_changelog", "claimed")
+    fx.tr(v, "verifying", "implementation_done")
+    fx.checkpoint(v, dirty=True)
+    fx.check(v, "cargo test")  # passes, but this verifying round fails on clippy
+    fx.check(v, "cargo clippy", state="failed")
+    fx.tr(v, "running", "checks_failed")
+    acceptance(v, USER, "ac_changelog", "failing")  # the user found no changelog entry
+    turn = fx.prompt(e, "Fix the clippy warnings and add the changelog entry.", origin="orchestrator")
+    fx.end_turn(e, turn)
+    fx.tr(v, "verifying", "implementation_done")
+    fx.checkpoint(v, dirty=True)
+    tests = fx.check(v, "cargo test")
+    fx.tr(v, "review", "checks_passed")
+    acceptance(v, ORCH, "ac_tests", "passed", {"check_id": tests})
+    rv = fx.session(v, role="review", adapter_id="codex", parent=e)
+    fx.ready(rv)
+    rt = fx.prompt(rv, "Review the diff independently.", origin="orchestrator")
+    fx.say(rv, rt, "No blocking findings; one suggestion.")
+    fx.end_turn(rv, rt)
+    findings = fx.summary(rv, "completion", "No blocking findings. Suggestion: name the new option in the README.")
+    fx.emit("session.review_verdict_recorded", ORCH, {"verdict": "mergeable", "head_sha": "1" * 40,
+                                                      "blocking_count": 0, "suggestion_count": 1,
+                                                      "summary_id": findings}, task=v, session=rv)
+    fx.close(rv, "succeeded")
+    acceptance(v, USER, "ac_changelog", "passed", {"user_confirmed_at": fx.at()})
+    fx.tr(v, "pr", "review_passed", USER, acceptance_ack={"unverified_item_ids": ["ac_docs"]})
+    acceptance(v, USER, "ac_docs", "passed", {"user_confirmed_at": fx.at()})
+
+    # P2-8c: a reviewer whose turn the denial limit cancelled; its verdict is unparseable{denial_limit}.
+    x = fx.task("Harness additions: reviewer stopped by the denial limit")
+    g = fx.drive_to(x, "review")
+    rx = fx.session(x, role="review", adapter_id="codex", parent=g)
+    fx.ready(rx)
+    rt = fx.prompt(rx, "Review the diff independently.", origin="orchestrator")
+    fx.end_turn(rx, rt, stop="cancelled")  # the breaker cancelled the reviewer's turn (P4-5b)
+    fx.emit("session.denial_limit_reached", ORCH, {"trip": "consecutive", "consecutive": 3, "total": 3,
+                                                   "limits": {"consecutive": 3, "total": 20}}, task=x, session=rx)
+    fx.emit("session.review_verdict_recorded", ORCH, {"verdict": "unparseable", "head_sha": "1" * 40,
+                                                      "blocking_count": 0, "suggestion_count": 0,
+                                                      "error": "denial_limit"}, task=x, session=rx)
+    fx.close(rx, "cancelled")
+    fx.write({t: "review", q: "running", d: "interrupted", w: "interrupted", v: "pr", x: "review"},
+             {p: "idle", r: "closed", c: "idle", s: "idle", e: "idle", rv: "closed", g: "idle", rx: "closed"},
              [att("needs_reply", "phase_decision_pending", t),
               att("needs_review", "child_result_unviewed", t, r),
               att("background", "workflow_step", q),
               att("needs_reply", "safety_stop", d),
-              att("needs_reply", "safety_stop", w)])
+              att("needs_reply", "safety_stop", w),
+              att("needs_reply", "phase_decision_pending", v),
+              att("needs_review", "child_result_unviewed", v, rv),
+              att("needs_reply", "phase_decision_pending", x),
+              att("needs_review", "child_result_unviewed", x, rx)])
 
 
 def samples():
