@@ -46,6 +46,7 @@ pub enum AttentionReason {
     Queued,
     Paused,
     WaitingForReset,
+    SafetyStop,
 }
 
 impl AttentionKind {
@@ -73,6 +74,7 @@ impl AttentionReason {
         AttentionReason::Queued,
         AttentionReason::Paused,
         AttentionReason::WaitingForReset,
+        AttentionReason::SafetyStop,
     ];
 }
 
@@ -302,6 +304,15 @@ pub fn derive_attention(input: &AttentionInput, filter_archived: bool) -> Vec<At
                     add(Background, R::Paused, tid, None, None, t.last_seq);
                 } else if intr.is_some_and(|i| i.auto_resume_armed) {
                     add(Background, R::WaitingForReset, tid, None, None, t.last_seq);
+                } else if intr.is_some_and(|i| {
+                    matches!(
+                        i.reason,
+                        InterruptionReason::DenialLimitReached
+                            | InterruptionReason::WorkspaceTrustRequired
+                    )
+                }) {
+                    // A safety stop waits for the user; viewing it does not clear it.
+                    add(NeedsReply, R::SafetyStop, tid, None, None, t.last_seq);
                 } else if unviewed {
                     add(
                         NeedsReview,
@@ -710,6 +721,27 @@ mod tests {
         );
         t.ack_seq = t.entered_seq;
         assert!(kr(&input(vec![t], vec![], vec![])).is_empty());
+    }
+
+    #[test]
+    fn safety_stops_need_a_reply_until_the_task_leaves_interrupted() {
+        for reason in [
+            InterruptionReason::DenialLimitReached,
+            InterruptionReason::WorkspaceTrustRequired,
+        ] {
+            let mut t = task(1, TaskState::Interrupted);
+            t.interruption = Some(interruption(reason, false));
+            assert_eq!(
+                kr(&input(vec![t.clone()], vec![], vec![])),
+                [(NeedsReply, R::SafetyStop)]
+            );
+            // Viewing it does not clear it: only leaving `interrupted` does.
+            t.ack_seq = t.entered_seq;
+            assert_eq!(
+                kr(&input(vec![t], vec![], vec![])),
+                [(NeedsReply, R::SafetyStop)]
+            );
+        }
     }
 
     #[test]

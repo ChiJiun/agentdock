@@ -11,7 +11,7 @@ use std::path::Path;
 use agentdock_core::attention::{derive_attention, AttentionItem, AttentionReason, LastStop};
 use agentdock_core::payload::common::AcpStopReason;
 use agentdock_core::{EventEnvelope, TaskId};
-use agentdock_store::Store;
+use agentdock_store::{NoopProjector, Store, MIGRATIONS};
 use rusqlite::Connection;
 
 /// `expected.json["attention"]` of a fixture (the archived-filtered list).
@@ -128,6 +128,95 @@ fn attention_columns(path: &Path) -> Vec<String> {
     out
 }
 
+/// `(name, type, notnull, default)` of every column of `table`, in column order.
+fn table_info(conn: &Connection, table: &str) -> Vec<(String, String, bool, Option<String>)> {
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info('{table}')"
+        ))
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+/// Turns a current database into the one the build before the attention migration wrote: a new
+/// database built with `MIGRATIONS` up to (not including) the attention migration, holding every
+/// row of `path` in the columns that schema has, replaces `path`. Nothing is undone by hand, so a
+/// migration added after the attention one needs no edit here; opening the result with the full
+/// `MIGRATIONS` runs the attention migration and every later one. The projections of the older
+/// columns are what that build's projector wrote, because P8-1b does not change how they are
+/// maintained.
+fn downgrade_to_previous_version(path: &Path) {
+    let attention = MIGRATIONS
+        .iter()
+        .position(|m| m.sql.contains("ADD COLUMN entered_seq"))
+        .unwrap();
+    let previous_set = &MIGRATIONS[..attention];
+    let fresh_dir = common::temp_dir();
+    let fresh_path = common::opts(&fresh_dir).path;
+    drop(
+        Store::open_with(
+            common::opts(&fresh_dir),
+            Box::new(NoopProjector),
+            previous_set,
+        )
+        .unwrap(),
+    );
+    let fresh = Connection::open(&fresh_path).unwrap();
+    let tables: Vec<String> = fresh
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // Column lists of the older schema, read before the current database is attached.
+    let columns: Vec<(String, String)> = tables
+        .iter()
+        .map(|table| {
+            let cols: Vec<String> = table_info(&fresh, table)
+                .into_iter()
+                .map(|(name, ..)| format!("\"{name}\""))
+                .collect();
+            (table.clone(), cols.join(", "))
+        })
+        .collect();
+    fresh
+        .execute("ATTACH DATABASE ?1 AS current", [path.to_str().unwrap()])
+        .unwrap();
+    for (table, cols) in &columns {
+        // `meta` already has the new database's rows; `events` goes in seq order (its gap-free
+        // trigger), which `ORDER BY 1, 2` (authority_id, seq) gives.
+        let verb = if table == "meta" {
+            "INSERT OR REPLACE"
+        } else {
+            "INSERT"
+        };
+        fresh
+            .execute_batch(&format!(
+                "{verb} INTO main.{table} ({cols}) SELECT {cols} FROM current.{table} ORDER BY 1, 2"
+            ))
+            .unwrap();
+    }
+    fresh.execute_batch("DETACH DATABASE current").unwrap();
+    let version: i64 = fresh
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, i64::try_from(attention).unwrap());
+    drop(fresh);
+    // No connection is open, so neither database has a WAL left that SQLite would replay.
+    for p in [&fresh_path, &path.to_path_buf()] {
+        let wal = format!("{}-wal", p.display());
+        assert!(!Path::new(&wal).exists(), "{wal} left behind");
+    }
+    std::fs::copy(&fresh_path, path).unwrap();
+}
+
 #[test]
 fn migration_backfills_columns() {
     let fixtures = common::load_fixtures();
@@ -142,20 +231,17 @@ fn migration_backfills_columns() {
             drop(store);
             attention_columns(&path)
         };
-        // The rows a build without the attention columns projected (built by the migrations
-        // before the attention one, whatever comes after it). The older columns are what that
-        // build's projector wrote, because this packet does not change how they are maintained.
-        let older = common::copy_before_migration(&path, "ADD COLUMN entered_seq");
+        downgrade_to_previous_version(&path);
 
-        // Opening runs the attention migration (and every later one) on the existing rows.
-        let store = Store::open(common::opts(&older)).unwrap();
+        // Opening runs the attention migration on the existing rows.
+        let store = Store::open(common::opts(&dir)).unwrap();
         drop(store);
         assert_eq!(
-            attention_columns(&common::opts(&older).path),
+            attention_columns(&path),
             projected,
             "{name}: backfill != projector"
         );
-        let store = Store::open(common::opts(&older)).unwrap();
+        let store = Store::open(common::opts(&dir)).unwrap();
         let got = derived(&store, fx.deleted_task.as_ref());
         assert_eq!(as_set(name, &got), expected_attention(name), "{name}");
     }

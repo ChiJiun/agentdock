@@ -107,10 +107,15 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("migrations/0002_attention_columns.sql"),
     },
-    // P3-10b: the session's latest config snapshot and permission request count, backfilled.
+    // P2-8b: approvals.request_kind and approvals.refusal (NULL for earlier rows).
     Migration {
         version: 3,
-        sql: include_str!("migrations/0003_session_config.sql"),
+        sql: include_str!("migrations/0003_approval_request_kind.sql"),
+    },
+    // P3-10b: the session's latest config snapshot and permission request count, backfilled.
+    Migration {
+        version: 4,
+        sql: include_str!("migrations/0004_session_config.sql"),
     },
 ];
 

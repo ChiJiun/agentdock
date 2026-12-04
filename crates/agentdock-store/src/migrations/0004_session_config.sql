@@ -1,4 +1,4 @@
--- AgentDock store schema v3 (P3-10b): the session's launch snapshot and its permission request
+-- AgentDock store schema v4 (P3-10b): the session's launch snapshot and its permission request
 -- count (schema `Session.config_snapshot`, `Session.permission_requests_received`).
 --
 --   sessions.config_snapshot_json          payload of the session's latest session.config_reported
@@ -12,7 +12,7 @@
 ALTER TABLE sessions ADD COLUMN config_snapshot_json TEXT CHECK (config_snapshot_json IS NULL OR json_valid(config_snapshot_json));
 ALTER TABLE sessions ADD COLUMN permission_requests_received INTEGER NOT NULL DEFAULT 0 CHECK (permission_requests_received >= 0);
 
--- Rows projected by an earlier build (v1 or v2), from the events they were projected from (the
+-- Rows projected by an earlier build (v1 to v3), from the events they were projected from (the
 -- same rules as the projector, `src/projector/apply.rs`). On a new database these statements
 -- touch no row.
 UPDATE sessions SET

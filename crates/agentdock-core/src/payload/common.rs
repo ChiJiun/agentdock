@@ -204,6 +204,9 @@ impl PayloadRules for TextOrRef {
 pub struct AcpPermissionOption {
     pub option_id: String,
     pub kind: AcpPermissionOptionKind,
+    /// The agent's option text, redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

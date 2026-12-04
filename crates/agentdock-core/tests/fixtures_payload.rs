@@ -30,7 +30,7 @@ fn every_fixture_event_decodes_to_typed_body_and_reencodes() {
         assert_eq!(payload, env.payload, "{file}:{line_no}");
         typed_types.insert(env.event_type.as_str().to_owned());
     }
-    // The fixtures exercise all 34 known event types, so none of the typed payloads is untested.
+    // The fixtures exercise all 35 known event types, so none of the typed payloads is untested.
     let all: BTreeSet<String> = KnownEventType::ALL
         .iter()
         .map(|k| EventType::Known(*k).as_str().to_owned())
@@ -138,6 +138,8 @@ mod all_optional_fields {
             "decision": "allowed", "path": "src/a.rs", "bytes": 5, "turn_id": id("trn")}));
         rt::<SessionClientMethodHandledPayload>(json!({"method": "fs_write_text_file",
             "decision": "denied", "deny_reason": "not_utf8", "path": "[outside workspace]"}));
+        rt::<SessionDenialLimitReachedPayload>(json!({"trip": "total", "consecutive": 1,
+            "total": 20, "limits": {"consecutive": 3, "total": 20}}));
     }
 
     #[test]
@@ -149,9 +151,21 @@ mod all_optional_fields {
             "scope": "once", "return_state": "pr", "expires_at": TS,
             "acp": {"tool_call_id": "c", "options": [{"option_id": "o", "kind": "allow_once"}]}}),
         );
+        rt::<ApprovalRequestedPayload>(
+            json!({"approval_id": id("apr"), "source": "acp_permission",
+            "operation_kind": "tool_call", "classified_kind": "unclassified",
+            "operation_fingerprint": "c".repeat(64), "title": "t", "scope": "once",
+            "request_kind": "question",
+            "acp": {"tool_call_id": "c", "options": [
+                {"option_id": "a", "kind": "allow_once", "name": "A"},
+                {"option_id": "b", "kind": "allow_once", "name": "B"}]}}),
+        );
         rt::<ApprovalResolvedPayload>(json!({"approval_id": id("apr"), "state": "approved",
             "scope": "task", "policy_rule_id": "r",
             "acp_outcome": {"outcome": "selected", "option_id": "o"}}));
+        rt::<ApprovalResolvedPayload>(json!({"approval_id": id("apr"), "state": "cancelled",
+            "refusal": "denied", "policy_rule_id": "r",
+            "acp_outcome": {"outcome": "cancelled"}}));
         rt::<OperationRecordedPayload>(json!({"operation_id": id("op"), "kind": "git_push",
             "repeatability": "non_repeatable", "idempotency_key": "d".repeat(64),
             "approval_id": id("apr"), "reconcile_strategy": "remote_ref_compare",

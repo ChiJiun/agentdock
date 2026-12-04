@@ -892,3 +892,65 @@ fn client_fs_decision_couples_reason_and_bytes() {
         Err(session::rule::CLIENT_FS_DENIED)
     );
 }
+
+// P2-8b: permission questions and refusals (schema `ApprovalRequestedPayload.allOf[1]`,
+// `ApprovalResolvedPayload.allOf[0..2]`).
+
+#[test]
+fn request_kind_only_on_acp_permission() {
+    let question = fixture("approval.requested", |p| p["request_kind"] == "question");
+    assert_eq!(outcome(&question), Ok(()));
+    let host = fixture("approval.requested", |p| p["source"] == "host_policy");
+    assert_eq!(outcome(&host), Ok(()));
+    for kind in ["question", "permission"] {
+        let mut bad = host.clone();
+        bad["payload"]["request_kind"] = json!(kind);
+        assert_eq!(
+            outcome(&bad),
+            Err(approval::rule::REQUEST_KIND_SOURCE),
+            "{kind}"
+        );
+    }
+}
+
+fn resolved(p: Value) -> Value {
+    with_payload(fixture("approval.resolved", |_| true), p)
+}
+
+#[test]
+fn answered_selects_an_option() {
+    let good = json!({"approval_id": "apr_01JDQ014000000000000000001", "state": "answered",
+        "acp_outcome": {"outcome": "selected", "option_id": "nextest"}});
+    assert_eq!(outcome(&resolved(good.clone())), Ok(()));
+    let mut bad = good.clone();
+    bad["acp_outcome"] = json!({"outcome": "cancelled"});
+    assert_eq!(
+        outcome(&resolved(bad)),
+        Err(approval::rule::ANSWERED_OUTCOME)
+    );
+    let mut bad = good;
+    bad.as_object_mut().unwrap().remove("acp_outcome");
+    assert_eq!(
+        outcome(&resolved(bad)),
+        Err(approval::rule::ANSWERED_OUTCOME)
+    );
+}
+
+#[test]
+fn refusal_is_a_cancelled_answer() {
+    let good = json!({"approval_id": "apr_01JDQ014000000000000000002", "state": "cancelled",
+        "refusal": "denied", "acp_outcome": {"outcome": "cancelled"}});
+    assert_eq!(outcome(&resolved(good.clone())), Ok(()));
+    let mut expired = good.clone();
+    expired["refusal"] = json!("expired");
+    assert_eq!(outcome(&resolved(expired)), Ok(()));
+    let mut bad = good.clone();
+    bad["state"] = json!("denied");
+    assert_eq!(outcome(&resolved(bad)), Err(approval::rule::REFUSAL_SHAPE));
+    let mut bad = good.clone();
+    bad["acp_outcome"] = json!({"outcome": "selected", "option_id": "allow"});
+    assert_eq!(outcome(&resolved(bad)), Err(approval::rule::REFUSAL_SHAPE));
+    let mut bad = good;
+    bad.as_object_mut().unwrap().remove("acp_outcome");
+    assert_eq!(outcome(&resolved(bad)), Err(approval::rule::REFUSAL_SHAPE));
+}

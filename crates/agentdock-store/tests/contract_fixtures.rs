@@ -383,3 +383,87 @@ fn session_config_backfill_matches_the_projector() {
     // The fixtures exercise both columns, so the comparison is not vacuous.
     assert!(snapshots > 0 && requests > 0, "{snapshots} {requests}");
 }
+
+fn fixture_14() -> common::Fixture {
+    common::load_fixtures()
+        .into_iter()
+        .find(|f| f.name.starts_with("14-"))
+        .unwrap()
+}
+
+type ApprovalKinds = Vec<(String, Option<String>, Option<String>)>;
+
+/// `(approval_id, request_kind, refusal)` of every approval row, read through a raw connection.
+fn approval_kinds(db: &std::path::Path) -> ApprovalKinds {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT approval_id, request_kind, refusal FROM approvals ORDER BY approval_id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    rows
+}
+
+/// P2-8b: the projection keeps `request_kind` and `refusal` as the events state them (absent =
+/// NULL), on append and on rebuild.
+#[test]
+fn refusal_is_projected() {
+    let fx = fixture_14();
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    for env in fx.events.clone() {
+        store.replay_fixture_event(env).unwrap();
+    }
+    let db = common::opts(&dir).path;
+    let some = |s: &str| Some(s.to_owned());
+    let apr = |n: u32| format!("apr_01JDQ01400000000000000000{n}");
+    let want: ApprovalKinds = vec![
+        // The question the user answered.
+        (apr(1), some("question"), None),
+        // The user's refusal, the rule's refusal, the approved request, the expiry.
+        (apr(2), some("permission"), some("denied")),
+        (apr(3), None, some("denied")),
+        (apr(4), None, None),
+        (apr(5), None, some("expired")),
+    ];
+    assert_eq!(approval_kinds(&db), want);
+    store.rebuild_projections().unwrap();
+    assert_eq!(approval_kinds(&db), want);
+}
+
+/// P2-8b, CONVENTIONS §0 rule 7: the "at most one per session" rule reads only earlier events,
+/// so the event being appended (already in `events`) does not count against itself.
+#[test]
+fn denial_limit_event_not_counted_against_itself() {
+    let fx = fixture_14();
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    // Task 1 and its primary session, up to the session's S02 (idle).
+    for env in fx.events[..6].iter().cloned() {
+        store.replay_fixture_event(env).unwrap();
+    }
+    let session = &fx.events[2];
+    assert_eq!(session.event_type.as_str(), "session.created");
+    let template = fx
+        .events
+        .iter()
+        .find(|e| e.event_type.as_str() == "session.denial_limit_reached")
+        .unwrap();
+    let denial = |seq: u64| {
+        let mut e = template.clone();
+        e.seq = seq;
+        e.id = EventId::generate();
+        e.task_id = session.task_id.clone();
+        e.session_id = session.session_id.clone();
+        e
+    };
+    store.replay_fixture_event(denial(7)).unwrap();
+    let m = rejected(store.replay_fixture_event(denial(8)));
+    assert!(
+        m.contains("at most one session.denial_limit_reached per session"),
+        "{m}"
+    );
+}
