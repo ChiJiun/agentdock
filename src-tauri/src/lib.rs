@@ -34,7 +34,9 @@ pub fn run() {
             commands::session_config::session_config,
             commands::acceptance::acceptance_define,
             commands::acceptance::acceptance_confirm,
-            commands::acceptance::acceptance_reset
+            commands::acceptance::acceptance_reset,
+            commands::approvals::approvals_pending,
+            commands::approvals::approval_resolve
         ])
         .setup(|app| {
             smoke::install(app);
@@ -76,6 +78,10 @@ fn start(app: &tauri::AppHandle) {
             .await
             .unwrap_or_else(|_| Err(failed("startup_internal", "the startup task stopped"))),
         };
+        // Approval expiry (P4-3a) runs only once startup succeeded (after recovery).
+        if let Ok(ready) = &result {
+            tauri::async_runtime::spawn(Arc::clone(&ready.approvals).run_expiry_loop());
+        }
         // `try_state` instead of `state`: never panic (AppState is managed in `run`).
         if let Some(state) = handle.try_state::<AppState>() {
             state.set(result);

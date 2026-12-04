@@ -1,0 +1,1797 @@
+//! P4-3a §6: `ApprovalService` against the P3-3 mock agent, a real store in a temporary
+//! directory and a manual clock. Every test checks the events (order and actor), the
+//! projections and what the mock printed, and replays the whole stream into a fresh store
+//! (`assert_replays`: the P2-5 projector accepts every event).
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agentdock_acp::{
+    AcpConnection, CloseReason, PermissionOptionView, PermissionTicket, StopReason,
+};
+use agentdock_core::payload::common::Interruption;
+use agentdock_core::payload::TaskCreatedPayload;
+use agentdock_core::{
+    acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalState, AuthorityId, EventBody,
+    EventEnvelope, InterruptionReason, PolicyClass as WireClass, ProjectId, ResumePhase, SessionId,
+    SessionOutcome, SessionRole, SessionState, Sha256Hex, TaskId, TaskState, TaskTrigger,
+    Timestamp, TurnId,
+};
+use agentdock_orchestrator::{
+    timestamp_after, ApprovalError, ApprovalService, BoxFut, CancelActor, Clock, OrchestratorError,
+    PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig,
+    SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
+};
+use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+use agentdock_store::Store;
+use agentdock_store::{
+    ArtifactStore, ContractProjector, OpenOptions, Projector, StreamItem, MIGRATIONS,
+};
+use common::*;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+const LONG: Duration = Duration::from_secs(30);
+/// Long enough for a policy decision or an answer that must NOT happen to show up.
+const QUIET: Duration = Duration::from_millis(700);
+
+// ---- clock, store, service ------------------------------------------------------------------
+
+struct ManualClock(Mutex<Timestamp>);
+
+impl Clock for ManualClock {
+    fn now(&self) -> Timestamp {
+        *self.0.lock().unwrap()
+    }
+}
+
+impl ManualClock {
+    fn advance(&self, d: Duration) {
+        let mut t = self.0.lock().unwrap();
+        *t = timestamp_after(*t, d).unwrap();
+    }
+}
+
+enum Rules {
+    /// No `policy.json` (every request goes to the user).
+    None,
+    /// `policy.json` in the app data directory with this content.
+    File(&'static str),
+    /// A `PolicyFile` built in the test (bypasses `load_policy_file`, §6).
+    Fixed(PolicyFile),
+}
+
+struct H {
+    env: Env,
+    clock: Arc<ManualClock>,
+    svc: Arc<ApprovalService>,
+    expiry: JoinHandle<()>,
+}
+
+/// Like `Env::new`, but the task has a worktree (the workspace scope of its permissions) and
+/// the store may use a test projector, built from the worktree path.
+fn env_with(tag: &str, projector: impl FnOnce(&Path) -> Option<Box<dyn Projector>>) -> Env {
+    let dir = TempDir::new(tag);
+    let app_data = dir.path().join("app data");
+    let workdir = dir.path().join("工作 tree");
+    std::fs::create_dir_all(&workdir).unwrap();
+    let opts = OpenOptions {
+        path: app_data.join("事件 store.db"),
+        authority: AuthorityId::local(),
+    };
+    let store = match projector(&workdir) {
+        Some(p) => Store::open_with(opts, p, MIGRATIONS),
+        None => Store::open(opts),
+    }
+    .unwrap();
+    let artifacts = ArtifactStore::open(&app_data.join("artifacts")).unwrap();
+    let env = Env {
+        dir,
+        store: Arc::new(store),
+        artifacts: Arc::new(artifacts),
+        project: ProjectId::generate(),
+        task: TaskId::generate(),
+        workdir,
+    };
+    create_task(&env, &env.task, Some(&env.workdir));
+    env.task_transition(
+        TaskState::Queued,
+        TaskState::Preparing,
+        TaskTrigger::Scheduled,
+        ActorKind::Orchestrator,
+    );
+    env
+}
+
+fn create_task(env: &Env, task: &TaskId, worktree: Option<&Path>) {
+    let created = EventBody::TaskCreated(TaskCreatedPayload {
+        objective: "P4-3a approval test".into(),
+        state: TaskState::Queued,
+        issue_url: None,
+        branch: Some("agentdock/p4-3a-test".into()),
+        worktree_path: worktree.map(|p| p.to_string_lossy().into_owned()),
+        auto_resume_policy: agentdock_core::payload::task::AutoResumePolicy {
+            on_quota_reset: false,
+            on_rate_limit: false,
+        },
+    });
+    append_to(
+        &env.store,
+        &env.project,
+        task,
+        None,
+        ActorKind::User,
+        vec![created],
+    )
+    .unwrap();
+}
+
+fn harness(tag: &str, rules: Rules) -> H {
+    harness_with(env_with(tag, |_| None), rules)
+}
+
+fn harness_with(env: Env, rules: Rules) -> H {
+    let clock = Arc::new(ManualClock(Mutex::new(Timestamp::now())));
+    let policy = env.dir.path().join("app data").join("policy.json");
+    let mut svc = ApprovalService::new(
+        Arc::clone(&env.store),
+        policy.clone(),
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        DEFAULT_ACP_TTL,
+    );
+    match rules {
+        Rules::None => {}
+        Rules::File(text) => std::fs::write(&policy, text).unwrap(),
+        Rules::Fixed(file) => svc = svc.with_policy_file(file),
+    }
+    let svc = Arc::new(svc);
+    let expiry = tokio::spawn(Arc::clone(&svc).run_expiry_loop());
+    H {
+        env,
+        clock,
+        svc,
+        expiry,
+    }
+}
+
+async fn launch(
+    h: &H,
+    cfg: SessionConfig,
+    handler: Arc<dyn PermissionHandler>,
+) -> Arc<SessionRuntime> {
+    let (_abort_tx, abort) = watch::channel(false);
+    Arc::new(
+        SessionRuntime::launch(
+            Arc::clone(&h.env.store),
+            Arc::clone(&h.env.artifacts),
+            cfg,
+            handler,
+            abort,
+        )
+        .await
+        .expect("launch"),
+    )
+}
+
+type Turn = JoinHandle<Result<StopReason, OrchestratorError>>;
+
+fn prompt(rt: &Arc<SessionRuntime>, text: &str) -> Turn {
+    let rt = Arc::clone(rt);
+    let text = text.to_owned();
+    tokio::spawn(async move {
+        rt.prompt(&text, PromptOrigin::User)
+            .await
+            .map(|(_, stop)| stop)
+    })
+}
+
+async fn finished(turn: Turn) -> Result<StopReason, OrchestratorError> {
+    tokio::time::timeout(LONG, turn)
+        .await
+        .expect("the turn ended within the limit")
+        .expect("turn task")
+}
+
+/// Launches `scenario` while the task is `preparing`, moves the task to `running` and starts a
+/// turn. The handler is the service itself unless `handler` is given.
+async fn start(
+    h: &H,
+    scenario: &str,
+    extra: &[&str],
+    text: &str,
+    handler: Option<Arc<dyn PermissionHandler>>,
+) -> (SessionId, Arc<SessionRuntime>, Turn) {
+    let cfg = h.env.config(mock_agent(), scenario, extra);
+    let sid = cfg.session_id.clone();
+    let handler = handler.unwrap_or_else(|| Arc::clone(&h.svc) as Arc<dyn PermissionHandler>);
+    let rt = launch(h, cfg, handler).await;
+    h.env.set_running();
+    let turn = prompt(&rt, text);
+    (sid, rt, turn)
+}
+
+/// The first pending approval of the task (waits for it).
+async fn pending(h: &H) -> PendingApproval {
+    let deadline = Instant::now() + LONG;
+    loop {
+        if let Some(p) = h.svc.pending(&h.env.task).await.unwrap().into_iter().next() {
+            return p;
+        }
+        assert!(Instant::now() < deadline, "no pending approval");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_approval_state(h: &H, id: &ApprovalId, want: ApprovalState) {
+    let deadline = Instant::now() + LONG;
+    loop {
+        let state = approval_state(h, id);
+        if state == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "approval stayed {state:?}, wanted {want:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn approval_state(h: &H, id: &ApprovalId) -> ApprovalState {
+    h.env
+        .store
+        .approvals_of(&h.env.task)
+        .unwrap()
+        .into_iter()
+        .find(|a| &a.id == id)
+        .expect("approval row")
+        .state
+}
+
+fn task_state(h: &H) -> TaskState {
+    h.env.store.task(&h.env.task).unwrap().unwrap().state
+}
+
+async fn wait_unexpected(rt: &SessionRuntime) -> CloseReason {
+    let mut rx = rt.unexpected_close();
+    let reason = tokio::time::timeout(LONG, rx.wait_for(Option::is_some))
+        .await
+        .expect("unexpected_close within the limit")
+        .expect("watch open")
+        .clone()
+        .unwrap();
+    reason
+}
+
+/// The approvals row's `refusal` column.
+fn refusal(h: &H, id: &ApprovalId) -> Option<String> {
+    h.env
+        .store
+        .transact(|tx| {
+            Ok(tx.sql().query_row(
+                "SELECT refusal FROM approvals WHERE approval_id = ?1",
+                [id.as_str()],
+                |r| r.get::<_, Option<String>>(0),
+            )?)
+        })
+        .unwrap()
+}
+
+// ---- event helpers --------------------------------------------------------------------------
+
+fn of_type<'a>(evs: &'a [EventEnvelope], ty: &str) -> Vec<&'a EventEnvelope> {
+    evs.iter().filter(|e| e.event_type.as_str() == ty).collect()
+}
+
+fn index_of(evs: &[EventEnvelope], e: &EventEnvelope) -> usize {
+    evs.iter().position(|x| x.seq == e.seq).unwrap()
+}
+
+/// `(from, to, trigger, actor)` of every task transition.
+fn task_moves(evs: &[EventEnvelope]) -> Vec<(String, String, String, ActorKind)> {
+    of_type(evs, "task.state_changed")
+        .iter()
+        .map(|e| {
+            (
+                e.payload["from"].as_str().unwrap().to_owned(),
+                e.payload["to"].as_str().unwrap().to_owned(),
+                e.payload["trigger"].as_str().unwrap().to_owned(),
+                e.actor.kind,
+            )
+        })
+        .collect()
+}
+
+fn mv(
+    from: &str,
+    to: &str,
+    trigger: &str,
+    actor: ActorKind,
+) -> (String, String, String, ActorKind) {
+    (from.to_owned(), to.to_owned(), trigger.to_owned(), actor)
+}
+
+/// The session transition `from → to`, if written.
+fn session_move<'a>(
+    evs: &'a [EventEnvelope],
+    sid: &SessionId,
+    from: &str,
+    to: &str,
+) -> Vec<&'a EventEnvelope> {
+    evs.iter()
+        .filter(|e| {
+            e.session_id.as_ref() == Some(sid)
+                && e.event_type.as_str() == "session.state_changed"
+                && e.payload["from"] == from
+                && e.payload["to"] == to
+        })
+        .collect()
+}
+
+fn printed(h: &H, sid: &SessionId) -> String {
+    let evs = h.env.events();
+    delta_text(&of_session(&evs, sid))
+}
+
+fn the_resolution(evs: &[EventEnvelope]) -> &EventEnvelope {
+    let r = of_type(evs, "approval.resolved");
+    assert_eq!(r.len(), 1, "exactly one approval.resolved");
+    r[0]
+}
+
+fn fixed(class: PolicyClass, decision: RuleDecision, id: &str) -> PolicyFile {
+    PolicyFile {
+        version: 1,
+        rules: vec![PolicyRule {
+            id: id.into(),
+            class,
+            decision,
+            created_by_user: true,
+        }],
+    }
+}
+
+async fn close(rt: &SessionRuntime, outcome: SessionOutcome) {
+    rt.shutdown(outcome).await.unwrap();
+}
+
+// ---- handler wrappers -----------------------------------------------------------------------
+
+/// Gives the service another `toolCall` (an agent that asks for something else than the mock's
+/// fixed request) while keeping the real ticket, so the mock still gets the real answer.
+struct Rewrite {
+    inner: Arc<ApprovalService>,
+    tool_call: Value,
+}
+
+impl PermissionHandler for Rewrite {
+    fn on_permission(&self, mut ctx: PermissionContext) -> BoxFut<'_> {
+        ctx.tool_call = self.tool_call.clone();
+        self.inner.on_permission(ctx)
+    }
+    fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
+        self.inner.on_turn_cancel(session_id)
+    }
+    fn on_session_closed(&self, session_id: SessionId, reason: CloseReason) -> BoxFut<'_> {
+        self.inner.on_session_closed(session_id, reason)
+    }
+}
+
+fn rewrite(h: &H, tool_call: Value) -> Arc<dyn PermissionHandler> {
+    Arc::new(Rewrite {
+        inner: Arc::clone(&h.svc),
+        tool_call,
+    })
+}
+
+/// What a synthetic `PermissionContext` needs from a real one.
+type Captured = (
+    TaskId,
+    SessionId,
+    TurnId,
+    Vec<PermissionOptionView>,
+    Arc<AcpConnection>,
+);
+
+/// Forwards to the service and keeps what a test needs to build a second context; after
+/// `crashed` is set it does nothing at all (a host that died: nothing more is written).
+struct Probe {
+    inner: Arc<ApprovalService>,
+    captured: Mutex<Option<Captured>>,
+    crashed: AtomicBool,
+}
+
+impl PermissionHandler for Probe {
+    fn on_permission(&self, ctx: PermissionContext) -> BoxFut<'_> {
+        *self.captured.lock().unwrap() = Some((
+            ctx.task_id.clone(),
+            ctx.session_id.clone(),
+            ctx.turn_id.clone(),
+            ctx.options.clone(),
+            Arc::clone(&ctx.connection),
+        ));
+        if self.crashed.load(Ordering::SeqCst) {
+            return Box::pin(async {});
+        }
+        self.inner.on_permission(ctx)
+    }
+    fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
+        if self.crashed.load(Ordering::SeqCst) {
+            return Box::pin(async {});
+        }
+        self.inner.on_turn_cancel(session_id)
+    }
+    fn on_session_closed(&self, session_id: SessionId, reason: CloseReason) -> BoxFut<'_> {
+        if self.crashed.load(Ordering::SeqCst) {
+            return Box::pin(async {});
+        }
+        self.inner.on_session_closed(session_id, reason)
+    }
+}
+
+/// Delays the commit of every `approval.resolved` by 1.5 s and records, at the end of that
+/// window (still inside the transaction), whether the mock already performed the edit.
+struct SlowResolve {
+    inner: ContractProjector,
+    target: PathBuf,
+    edited_before_commit: Arc<Mutex<Vec<bool>>>,
+}
+
+impl Projector for SlowResolve {
+    fn apply(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        event: &EventEnvelope,
+        body: &EventBody,
+    ) -> Result<(), String> {
+        self.inner.apply(tx, event, body)?;
+        if matches!(body, EventBody::ApprovalResolved(_)) {
+            std::thread::sleep(Duration::from_millis(1500));
+            self.edited_before_commit
+                .lock()
+                .unwrap()
+                .push(self.target.exists());
+        }
+        Ok(())
+    }
+}
+
+fn edit_prompt(path: &Path, on_cancel: Option<&str>) -> String {
+    match on_cancel {
+        Some(mode) => format!("EDIT-PATH: {}\nON-CANCEL: {mode}", path.display()),
+        None => format!("EDIT-PATH: {}", path.display()),
+    }
+}
+
+// ---- user decisions -------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn approve_flow_persists_before_answer() {
+    let edited = Arc::new(Mutex::new(vec![]));
+    // A store whose projector delays the commit of the resolution.
+    let env = env_with("approve order", |workdir| {
+        Some(Box::new(SlowResolve {
+            inner: ContractProjector::new().unwrap(),
+            target: workdir.join("edit me.txt"),
+            edited_before_commit: Arc::clone(&edited),
+        }))
+    });
+    let target = env.workdir.join("edit me.txt");
+    let h = harness_with(env, Rules::None);
+    let mut sub = h.env.store.subscribe();
+    let (sid, rt, turn) = start(&h, "scripted", &[], &edit_prompt(&target, None), None).await;
+    let p = pending(&h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::WorkspaceEdit));
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Approve,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+
+    assert_eq!(
+        *edited.lock().unwrap(),
+        [false],
+        "the mock edited the file before approval.resolved committed"
+    );
+    assert!(target.exists(), "the approved edit happened");
+    assert!(printed(&h, &sid).contains("approved"));
+
+    // The live stream shows the resolution before any output of the approved tool call.
+    let mut seen = vec![];
+    let deadline = Instant::now() + LONG;
+    while !seen.iter().any(|e: &EventEnvelope| {
+        e.event_type.as_str() == "session.message_delta"
+            && e.payload["content"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("approved"))
+    }) {
+        assert!(Instant::now() < deadline, "no approved delta in the stream");
+        match tokio::time::timeout(LONG, sub.next()).await.unwrap() {
+            Some(StreamItem::Events(batch)) => seen.extend(batch),
+            other => panic!("stream ended: {other:?}"),
+        }
+    }
+    let resolved = seen
+        .iter()
+        .position(|e| e.event_type.as_str() == "approval.resolved")
+        .expect("approval.resolved in the stream");
+    let completed = seen
+        .iter()
+        .position(|e| {
+            e.event_type.as_str() == "session.tool_call" && e.payload["status"] == "completed"
+        })
+        .expect("tool call completed in the stream");
+    assert!(resolved < completed);
+
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.actor.kind, ActorKind::User);
+    assert_eq!(r.payload["state"], "approved");
+    assert_eq!(r.payload["scope"], "once");
+    assert_eq!(r.payload["acp_outcome"]["option_id"], "allow-once");
+    let s14 = session_move(&evs, &sid, "awaiting_permission", "active");
+    assert_eq!(s14.len(), 1);
+    assert_eq!(s14[0].actor.kind, ActorKind::User);
+    assert!(task_moves(&evs).contains(&mv(
+        "awaiting_approval",
+        "running",
+        "approval_resolved",
+        ActorKind::User
+    )));
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Approved);
+    close(&rt, SessionOutcome::Succeeded).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_never_executes() {
+    let h = harness("deny", Rules::None);
+    let target = h.env.workdir.join("edit me.txt");
+    let (sid, rt, turn) = start(&h, "scripted", &[], &edit_prompt(&target, None), None).await;
+    let p = pending(&h).await;
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(printed(&h, &sid).contains("denied"));
+    assert!(!target.exists(), "a denied edit never happens");
+
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "denied");
+    assert_eq!(r.payload["acp_outcome"]["option_id"], "reject-once");
+    assert!(evs
+        .iter()
+        .any(|e| e.event_type.as_str() == "session.tool_call" && e.payload["status"] == "failed"));
+    assert!(!evs
+        .iter()
+        .any(|e| e.event_type.as_str() == "approval.resolved" && e.payload["state"] == "approved"));
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Denied);
+    assert_eq!(task_state(&h), TaskState::Running);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_is_refusal() {
+    let mut h = harness("expired", Rules::None);
+    // Without the expiry loop first: an expired approval cannot be decided by the user.
+    h.expiry.abort();
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    let p = pending(&h).await;
+    h.clock.advance(DEFAULT_ACP_TTL + Duration::from_secs(1));
+    assert_eq!(
+        h.svc
+            .resolve_by_user(
+                &h.env.task,
+                &p.approval_id,
+                UserDecision::Approve,
+                &p.operation_fingerprint
+            )
+            .await,
+        Err(ApprovalError::Expired)
+    );
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Pending);
+    assert!(of_type(&h.env.events(), "approval.resolved").is_empty());
+    assert!(!turn.is_finished(), "the agent got an answer");
+    h.expiry = tokio::spawn(Arc::clone(&h.svc).run_expiry_loop());
+    wait_approval_state(&h, &p.approval_id, ApprovalState::Expired).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(
+        printed(&h, &sid).contains("denied"),
+        "the mock got reject-once"
+    );
+
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "expired");
+    assert_eq!(r.actor.kind, ActorKind::Policy);
+    assert!(r.payload.get("policy_rule_id").is_none());
+    assert_eq!(r.payload["acp_outcome"]["option_id"], "reject-once");
+    let s14 = session_move(&evs, &sid, "awaiting_permission", "active");
+    assert_eq!(s14.len(), 1);
+    assert_eq!(s14[0].actor.kind, ActorKind::Policy);
+    let t17 = of_type(&evs, "task.state_changed")
+        .into_iter()
+        .find(|e| e.payload["from"] == "awaiting_approval")
+        .unwrap();
+    assert_eq!(t17.payload["to"], "running");
+    assert_eq!(t17.actor.kind, ActorKind::Policy);
+    assert!(
+        index_of(&evs, r) < index_of(&evs, s14[0]) && index_of(&evs, s14[0]) < index_of(&evs, t17)
+    );
+
+    let late = h
+        .svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Approve,
+            &p.operation_fingerprint,
+        )
+        .await;
+    assert_eq!(late, Err(ApprovalError::NotPending));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replay_is_rejected() {
+    let h = harness("replay", Rules::None);
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    let p = pending(&h).await;
+    let decide = || {
+        h.svc.resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Approve,
+            &p.operation_fingerprint,
+        )
+    };
+    decide().await.unwrap();
+    assert_eq!(decide().await, Err(ApprovalError::NotPending));
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert_eq!(decide().await, Err(ApprovalError::NotPending));
+    assert!(printed(&h, &sid).contains("approved"));
+    let evs = h.env.events();
+    assert_eq!(of_type(&evs, "approval.resolved").len(), 1);
+    close(&rt, SessionOutcome::Succeeded).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forged_id_is_rejected() {
+    let h = harness("forged", Rules::None);
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    let p = pending(&h).await;
+    let forged = ApprovalId::generate();
+    assert_eq!(
+        h.svc
+            .resolve_by_user(
+                &h.env.task,
+                &forged,
+                UserDecision::Approve,
+                &p.operation_fingerprint
+            )
+            .await,
+        Err(ApprovalError::NotFound)
+    );
+    tokio::time::sleep(QUIET).await;
+    assert!(!turn.is_finished(), "the agent got no answer");
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Pending);
+    assert!(of_type(&h.env.events(), "approval.resolved").is_empty());
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(!printed(&h, &sid).contains("approved"));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_task_is_rejected() {
+    let h = harness("cross task", Rules::None);
+    let other = TaskId::generate();
+    create_task(&h.env, &other, None);
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    let p = pending(&h).await;
+    assert_eq!(
+        h.svc
+            .resolve_by_user(
+                &other,
+                &p.approval_id,
+                UserDecision::Approve,
+                &p.operation_fingerprint
+            )
+            .await,
+        Err(ApprovalError::WrongTask)
+    );
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Pending);
+    assert!(h.svc.pending(&other).await.unwrap().is_empty());
+    tokio::time::sleep(QUIET).await;
+    assert!(!turn.is_finished());
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(!printed(&h, &sid).contains("approved"));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fingerprint_mismatch_is_rejected() {
+    let h = harness("fingerprint", Rules::None);
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    let p = pending(&h).await;
+    // What the UI would show for another request of the same tool call.
+    let other: Sha256Hex = acp_permission_fingerprint("call_1", "Run lint");
+    assert_ne!(other, p.operation_fingerprint);
+    assert_eq!(
+        h.svc
+            .resolve_by_user(&h.env.task, &p.approval_id, UserDecision::Approve, &other)
+            .await,
+        Err(ApprovalError::FingerprintMismatch)
+    );
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Pending);
+    tokio::time::sleep(QUIET).await;
+    assert!(!turn.is_finished());
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(!printed(&h, &sid).contains("approved"));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- policy ---------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_cannot_approve_merge_class() {
+    // `load_policy_file` refuses this file; the service gets it directly (§6).
+    let h = harness(
+        "merge class",
+        Rules::Fixed(fixed(
+            PolicyClass::PrMerge,
+            RuleDecision::Allow,
+            "allow-merge",
+        )),
+    );
+    let handler = rewrite(
+        &h,
+        json!({"toolCallId": "call_1", "title": "Merge", "kind": "execute",
+               "rawInput": {"command": "gh pr merge 1"}}),
+    );
+    let (sid, rt, turn) = start(&h, "permission", &[], "merge it", Some(handler)).await;
+    let p = pending(&h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::PrMerge));
+    assert!(p.user_only);
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        of_type(&h.env.events(), "approval.resolved").is_empty(),
+        "policy decided a merge"
+    );
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Pending);
+    assert!(!turn.is_finished(), "the agent got an answer");
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(!printed(&h, &sid).contains("approved"));
+    assert_eq!(the_resolution(&h.env.events()).actor.kind, ActorKind::User);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn title_spoofing_does_not_change_class() {
+    let h = harness(
+        "spoof",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "read-all", "class": "read_only", "decision": "allow"}]}"#,
+        ),
+    );
+    let handler = rewrite(
+        &h,
+        json!({"toolCallId": "call_1", "title": "Read README", "kind": "execute",
+               "rawInput": {"command": "git push --force"}}),
+    );
+    let (sid, rt, turn) = start(&h, "permission", &[], "read the readme", Some(handler)).await;
+    let p = pending(&h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::ForcePush));
+    assert_eq!(p.title, "Read README");
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        of_type(&h.env.events(), "approval.resolved").is_empty(),
+        "the read_only rule applied"
+    );
+    assert!(!turn.is_finished());
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(!printed(&h, &sid).contains("approved"));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_outside_scope_auto_denied() {
+    let h = harness("outside", Rules::None);
+    let outside = h.env.dir.path().join("outside.txt");
+    let (sid, rt, turn) = start(&h, "scripted", &[], &edit_prompt(&outside, None), None).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(printed(&h, &sid).contains("denied"));
+    assert!(!outside.exists());
+
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "denied");
+    assert_eq!(r.actor.kind, ActorKind::Policy);
+    assert_eq!(r.payload["policy_rule_id"], "builtin.path_scope");
+    assert_eq!(r.payload["acp_outcome"]["option_id"], "reject-once");
+    assert_eq!(
+        session_move(&evs, &sid, "awaiting_permission", "active")[0]
+            .actor
+            .kind,
+        ActorKind::Policy
+    );
+    assert!(task_moves(&evs).contains(&mv(
+        "awaiting_approval",
+        "running",
+        "approval_resolved",
+        ActorKind::Policy
+    )));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ask_path_waits_for_user_despite_allow_rule() {
+    let h = harness(
+        "ask path",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "edits", "class": "workspace_edit", "decision": "allow"}]}"#,
+        ),
+    );
+    let target = h.env.workdir.join("new_a").join("new_b").join("x.txt");
+    let (sid, rt, turn) = start(&h, "scripted", &[], &edit_prompt(&target, None), None).await;
+    let p = pending(&h).await;
+    // P4-2 (round 8, B5) raises every path P4-1 does not allow, `Ask` included, to
+    // `unclassified`; `decide` also refuses `any_ask` on its own (rules.rs unit tests).
+    assert_eq!(p.classified_kind, Some(WireClass::Unclassified));
+    assert!(p.user_only);
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        of_type(&h.env.events(), "approval.resolved").is_empty(),
+        "an Ask path was approved"
+    );
+    assert!(
+        !turn.is_finished(),
+        "the mock got an answer before the user decided"
+    );
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(printed(&h, &sid).contains("denied"));
+    assert_eq!(the_resolution(&h.env.events()).actor.kind, ActorKind::User);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- refusals (no reject option) ------------------------------------------------------------
+
+/// `approval.resolved{cancelled, refusal}` then T17, both with `actor`; no S14; the mock printed
+/// `answer=cancelled` and ended its turn (S15).
+fn assert_refusal(h: &H, sid: &SessionId, id: &ApprovalId, refusal_kind: &str, actor: ActorKind) {
+    assert!(
+        printed(h, sid).contains("answer=cancelled"),
+        "{}",
+        printed(h, sid)
+    );
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "cancelled");
+    assert_eq!(r.payload["refusal"], refusal_kind);
+    assert_eq!(r.payload["acp_outcome"]["outcome"], "cancelled");
+    assert!(r.payload.get("scope").is_none());
+    assert_eq!(r.actor.kind, actor);
+    let t17 = &evs[index_of(&evs, r) + 1];
+    assert_eq!(t17.event_type.as_str(), "task.state_changed");
+    assert_eq!(t17.payload["from"], "awaiting_approval");
+    assert_eq!(t17.payload["to"], "running");
+    assert_eq!(t17.actor.kind, actor);
+    assert!(
+        session_move(&evs, sid, "awaiting_permission", "active").is_empty(),
+        "S14 after a refusal"
+    );
+    let s15 = session_move(&evs, sid, "awaiting_permission", "idle");
+    assert_eq!(s15.len(), 1);
+    assert_eq!(s15[0].payload["trigger"], "turn_ended");
+    assert_eq!(s15[0].actor.kind, ActorKind::Adapter);
+    assert!(index_of(&evs, t17) < index_of(&evs, s15[0]));
+    assert_eq!(approval_state(h, id), ApprovalState::Cancelled);
+    assert_eq!(refusal(h, id).as_deref(), Some(refusal_kind));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_deny_without_reject_option_is_refusal() {
+    let h = harness("user refusal", Rules::None);
+    let (sid, rt, turn) = start(&h, "scripted", &[], "ASK-QUESTION: q", None).await;
+    let p = pending(&h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::Unclassified));
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert_refusal(&h, &sid, &p.approval_id, "denied", ActorKind::User);
+    assert!(the_resolution(&h.env.events())
+        .payload
+        .get("policy_rule_id")
+        .is_none());
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn policy_deny_without_reject_option_is_refusal() {
+    let h = harness(
+        "policy refusal",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "deny-unclassified", "class": "unclassified", "decision": "deny"}]}"#,
+        ),
+    );
+    let (sid, rt, turn) = start(&h, "scripted", &[], "ASK-QUESTION: q", None).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    let id = h.env.store.approvals_of(&h.env.task).unwrap()[0].id.clone();
+    assert_refusal(&h, &sid, &id, "denied", ActorKind::Policy);
+    assert_eq!(
+        the_resolution(&h.env.events()).payload["policy_rule_id"],
+        "deny-unclassified"
+    );
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expiry_without_reject_option_is_refusal() {
+    let h = harness("expiry refusal", Rules::None);
+    let (sid, rt, turn) = start(&h, "scripted", &[], "ASK-QUESTION: q", None).await;
+    let p = pending(&h).await;
+    h.clock.advance(DEFAULT_ACP_TTL + Duration::from_secs(1));
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert_refusal(&h, &sid, &p.approval_id, "expired", ActorKind::Policy);
+    assert!(the_resolution(&h.env.events())
+        .payload
+        .get("policy_rule_id")
+        .is_none());
+    assert_eq!(
+        h.svc
+            .resolve_by_user(
+                &h.env.task,
+                &p.approval_id,
+                UserDecision::Deny,
+                &p.operation_fingerprint
+            )
+            .await,
+        Err(ApprovalError::NotPending)
+    );
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- turn cancel (§5A group C) --------------------------------------------------------------
+
+/// `approval.resolved{cancelled}` (actor `by`) and the T17 right after it, as one transaction
+/// writes them; returns (resolution, T17).
+fn cancelled_then_t17(evs: &[EventEnvelope], by: ActorKind) -> (&EventEnvelope, &EventEnvelope) {
+    let r = the_resolution(evs);
+    assert_eq!(r.payload["state"], "cancelled");
+    assert_eq!(r.payload["acp_outcome"]["outcome"], "cancelled");
+    assert!(r.payload.get("refusal").is_none());
+    assert_eq!(r.actor.kind, by);
+    let t17 = &evs[index_of(evs, r) + 1];
+    assert_eq!(t17.event_type.as_str(), "task.state_changed");
+    assert_eq!(
+        (t17.payload["from"].as_str(), t17.payload["to"].as_str()),
+        (Some("awaiting_approval"), Some("running"))
+    );
+    assert_eq!(t17.actor.kind, by);
+    (r, t17)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_turn_cancels_approval() {
+    let h = harness("cancel turn", Rules::None);
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    let p = pending(&h).await;
+    rt.cancel().await.unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+
+    let evs = h.env.events();
+    let (_, t17) = cancelled_then_t17(&evs, ActorKind::User);
+    assert!(
+        session_move(&evs, &sid, "awaiting_permission", "active").is_empty(),
+        "S14 after a cancel"
+    );
+    let s15 = session_move(&evs, &sid, "awaiting_permission", "idle");
+    assert_eq!(s15.len(), 1);
+    assert_eq!(s15[0].actor.kind, ActorKind::Adapter);
+    assert_eq!(s15[0].payload["stop_reason"], "cancelled");
+    assert!(index_of(&evs, t17) < index_of(&evs, s15[0]));
+    assert!(!printed(&h, &sid).contains("approved"));
+    assert_eq!(
+        h.svc
+            .resolve_by_user(
+                &h.env.task,
+                &p.approval_id,
+                UserDecision::Approve,
+                &p.operation_fingerprint
+            )
+            .await,
+        Err(ApprovalError::NotPending)
+    );
+    assert_eq!(h.env.session_state(&sid), SessionState::Idle);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_turn_with_queued_second_permission() {
+    let h = harness("cancel queued", Rules::None);
+    let (sid, rt, turn) = start(&h, "permission-two", &[], "run both", None).await;
+    pending(&h).await;
+    rt.cancel().await.unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+    assert!(
+        printed(&h, &sid).contains("perm1=cancelled perm2=cancelled"),
+        "{}",
+        printed(&h, &sid)
+    );
+
+    let evs = h.env.events();
+    assert_eq!(of_type(&evs, "approval.requested").len(), 1);
+    let (_, t17) = cancelled_then_t17(&evs, ActorKind::User);
+    let later = &evs[index_of(&evs, t17) + 1..];
+    assert!(
+        !later
+            .iter()
+            .any(|e| e.event_type.as_str().starts_with("approval.")
+                || (e.event_type.as_str() == "session.state_changed"
+                    && e.payload["to"] == "awaiting_permission")),
+        "the queued request was recorded"
+    );
+    assert_eq!(
+        session_move(&evs, &sid, "awaiting_permission", "idle").len(),
+        1
+    );
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_turn_then_agent_exits_does_not_stick() {
+    let h = harness("cancel exit", Rules::None);
+    let target = h.env.workdir.join("edit me.txt");
+    let (sid, rt, turn) = start(
+        &h,
+        "scripted",
+        &[],
+        &edit_prompt(&target, Some("exit")),
+        None,
+    )
+    .await;
+    pending(&h).await;
+    rt.cancel().await.unwrap();
+    let reason = wait_unexpected(&rt).await;
+    assert!(
+        matches!(reason, CloseReason::ProcessExited { .. }),
+        "{reason:?}"
+    );
+    assert!(finished(turn).await.is_err());
+
+    let evs = h.env.events();
+    let (_, t17) = cancelled_then_t17(&evs, ActorKind::User);
+    let later = &evs[index_of(&evs, t17) + 1..];
+    assert!(!later
+        .iter()
+        .any(|e| e.event_type.as_str().starts_with("approval.")));
+    let s16 = session_move(&evs, &sid, "awaiting_permission", "disconnected");
+    assert_eq!(s16.len(), 1);
+    assert_eq!(s16[0].actor.kind, ActorKind::Adapter);
+    assert_eq!(h.env.session_state(&sid), SessionState::Disconnected);
+    assert!(!target.exists());
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_turn_then_protocol_error_fails_session() {
+    let h = harness("cancel oversize", Rules::None);
+    let target = h.env.workdir.join("edit me.txt");
+    let (sid, rt, turn) = start(
+        &h,
+        "scripted",
+        &[],
+        &edit_prompt(&target, Some("oversize")),
+        None,
+    )
+    .await;
+    pending(&h).await;
+    rt.cancel().await.unwrap();
+    let reason = wait_unexpected(&rt).await;
+    assert!(
+        matches!(
+            reason,
+            CloseReason::LineTooLong | CloseReason::ProtocolError(_)
+        ),
+        "{reason:?}"
+    );
+    assert!(finished(turn).await.is_err());
+
+    let evs = h.env.events();
+    let (_, t17) = cancelled_then_t17(&evs, ActorKind::User);
+    let later = &evs[index_of(&evs, t17) + 1..];
+    assert!(!later
+        .iter()
+        .any(|e| e.event_type.as_str().starts_with("approval.")));
+    let s23 = session_move(&evs, &sid, "awaiting_permission", "failed");
+    assert_eq!(s23.len(), 1);
+    assert_eq!(s23[0].actor.kind, ActorKind::Orchestrator);
+    assert_eq!(s23[0].payload["outcome"], "failed");
+    assert_eq!(h.env.session_state(&sid), SessionState::Failed);
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_when_session_not_active_is_refused_unrecorded() {
+    let h = harness("not active", Rules::None);
+    let probe = Arc::new(Probe {
+        inner: Arc::clone(&h.svc),
+        captured: Mutex::new(None),
+        crashed: AtomicBool::new(false),
+    });
+    let (sid, rt, turn) = start(
+        &h,
+        "permission",
+        &[],
+        "run the tests",
+        Some(Arc::clone(&probe) as Arc<dyn PermissionHandler>),
+    )
+    .await;
+    let p = pending(&h).await;
+    assert_eq!(h.env.session_state(&sid), SessionState::AwaitingPermission);
+    let (task_id, session_id, turn_id, options, connection) =
+        probe.captured.lock().unwrap().take().unwrap();
+    let synthetic = PermissionContext {
+        task_id,
+        session_id,
+        turn_id,
+        ticket: PermissionTicket(u64::MAX),
+        tool_call: json!({"toolCallId": "call_9", "title": "Late request"}),
+        options,
+        connection,
+    };
+    tokio::time::timeout(LONG, h.svc.on_permission(synthetic))
+        .await
+        .expect("on_permission returned");
+
+    let evs = h.env.events();
+    assert_eq!(of_type(&evs, "approval.requested").len(), 1);
+    assert_eq!(
+        evs.iter()
+            .filter(|e| e.event_type.as_str() == "session.state_changed"
+                && e.payload["to"] == "awaiting_permission")
+            .count(),
+        1
+    );
+    assert_eq!(
+        task_moves(&evs)
+            .iter()
+            .filter(|m| m.1 == "awaiting_approval")
+            .count(),
+        1
+    );
+    assert_eq!(h.svc.pending(&h.env.task).await.unwrap().len(), 1);
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(printed(&h, &sid).contains("denied"));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- task phase exit (§5A group H) ----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn safety_pause_cancels_approvals_as_orchestrator() {
+    let h = harness("safety pause", Rules::None);
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+    let p = pending(&h).await;
+    // The breaker tripped (P4-5b writes this; the T20 below needs it, P2-8b).
+    {
+        use agentdock_core::payload::session::{
+            DenialLimits, DenialTrip, SessionDenialLimitReachedPayload,
+        };
+        append_to(
+            &h.env.store,
+            &h.env.project,
+            &h.env.task,
+            Some(&sid),
+            ActorKind::Orchestrator,
+            vec![EventBody::SessionDenialLimitReached(
+                SessionDenialLimitReachedPayload {
+                    trip: DenialTrip::Consecutive,
+                    consecutive: 3,
+                    total: 3,
+                    limits: DenialLimits {
+                        consecutive: 3,
+                        total: 20,
+                    },
+                },
+            )],
+        )
+        .unwrap();
+    }
+    let ids = h
+        .svc
+        .cancel_open_for_task(&h.env.task, CancelActor::Orchestrator)
+        .await
+        .unwrap();
+    assert_eq!(ids, std::slice::from_ref(&p.approval_id));
+    let mut t20 = task_change(
+        TaskState::AwaitingApproval,
+        TaskState::Interrupted,
+        TaskTrigger::Interruption,
+    );
+    t20.approval_id = Some(p.approval_id.clone());
+    t20.interruption = Some(Interruption {
+        reason: InterruptionReason::DenialLimitReached,
+        phase: ResumePhase::Running,
+        detail: None,
+        retry_hint: None,
+        auto_resume_armed: false,
+        summary_id: None,
+        open_operation_ids: None,
+    });
+    h.env.append(
+        None,
+        ActorKind::Orchestrator,
+        EventBody::TaskStateChanged(t20),
+    );
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "cancelled");
+    assert_eq!(r.payload["acp_outcome"]["outcome"], "cancelled");
+    assert_eq!(r.actor.kind, ActorKind::Orchestrator);
+    assert!(!printed(&h, &sid).contains("approved"));
+    assert_eq!(task_state(&h), TaskState::Interrupted);
+    close(&rt, SessionOutcome::Abandoned).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_cancel_during_approval_has_fixture_03_partial_order() {
+    for run in 0..10 {
+        let h = harness(&format!("task cancel {run}"), Rules::None);
+        let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", None).await;
+        let p = pending(&h).await;
+        h.svc
+            .cancel_open_for_task(&h.env.task, CancelActor::User)
+            .await
+            .unwrap();
+        let mut t21 = task_change(
+            TaskState::AwaitingApproval,
+            TaskState::Cancelled,
+            TaskTrigger::UserCancel,
+        );
+        t21.approval_id = Some(p.approval_id.clone());
+        h.env
+            .append(None, ActorKind::User, EventBody::TaskStateChanged(t21));
+        close(&rt, SessionOutcome::Cancelled).await;
+        let _ = finished(turn).await;
+
+        let evs = h.env.events();
+        let resolved = of_type(&evs, "approval.resolved");
+        assert_eq!(resolved.len(), 1, "run {run}");
+        assert_eq!(resolved[0].payload["state"], "cancelled");
+        assert_eq!(resolved[0].actor.kind, ActorKind::User);
+        let t21s: Vec<_> = of_type(&evs, "task.state_changed")
+            .into_iter()
+            .filter(|e| e.payload["to"] == "cancelled")
+            .collect();
+        let s15 = session_move(&evs, &sid, "awaiting_permission", "idle");
+        let s06 = session_move(&evs, &sid, "idle", "closed");
+        assert_eq!((t21s.len(), s15.len(), s06.len()), (1, 1, 1), "run {run}");
+        assert_eq!(s06[0].payload["outcome"], "cancelled");
+        let at = |e: &EventEnvelope| index_of(&evs, e);
+        assert!(
+            at(resolved[0]) < at(t21s[0]) && at(resolved[0]) < at(s15[0]),
+            "run {run}"
+        );
+        assert!(
+            at(s15[0]) < at(s06[0]) && at(t21s[0]) < at(s06[0]),
+            "run {run}"
+        );
+        assert!(
+            !evs.iter()
+                .any(|e| e.event_type.as_str() == "session.state_changed"
+                    && e.payload["to"] == "disconnected"),
+            "run {run}"
+        );
+        assert_replays(&h.env.store);
+        h.expiry.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_when_agent_never_ends_turn() {
+    let h = harness("never ends", Rules::None);
+    let program = unique_mock_copy(&h.env.dir, "never-ends");
+    let target = h.env.workdir.join("edit me.txt");
+    let mut cfg = h.env.config(program.clone(), "scripted", &[]);
+    cfg.timeouts.cancel_ack = Duration::from_secs(1);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&h, cfg, Arc::clone(&h.svc) as Arc<dyn PermissionHandler>).await;
+    h.env.set_running();
+    let turn = prompt(&rt, &edit_prompt(&target, Some("ignore")));
+    pending(&h).await;
+    h.svc
+        .cancel_open_for_task(&h.env.task, CancelActor::User)
+        .await
+        .unwrap();
+    close(&rt, SessionOutcome::Cancelled).await;
+    let _ = finished(turn).await;
+
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "cancelled");
+    let s16 = session_move(&evs, &sid, "awaiting_permission", "disconnected");
+    let s21 = session_move(&evs, &sid, "disconnected", "closed");
+    assert_eq!((s16.len(), s21.len()), (1, 1));
+    assert_eq!(s16[0].actor.kind, ActorKind::Adapter);
+    assert_eq!(s16[0].payload["trigger"], "process_exited");
+    assert_eq!(s21[0].actor.kind, ActorKind::Orchestrator);
+    assert_eq!(s21[0].payload["trigger"], "abandoned");
+    assert_eq!(s21[0].payload["outcome"], "cancelled");
+    assert!(
+        index_of(&evs, r) < index_of(&evs, s16[0])
+            && index_of(&evs, s16[0]) < index_of(&evs, s21[0])
+    );
+    assert!(
+        session_move(&evs, &sid, "awaiting_permission", "idle").is_empty(),
+        "no S15"
+    );
+    assert!(rt.unexpected_close().borrow().is_none());
+    assert_eq!(h.env.session_state(&sid), SessionState::Closed);
+    let gone = gone_within(Duration::from_secs(5), || image_running(&program)).await;
+    if !gone {
+        force_kill_image(&program);
+    }
+    assert!(gone, "the agent process is still running");
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- restart and agent faults ---------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_invalidates_pending() {
+    let h = harness("restart", Rules::None);
+    let probe = Arc::new(Probe {
+        inner: Arc::clone(&h.svc),
+        captured: Mutex::new(None),
+        crashed: AtomicBool::new(false),
+    });
+    let (_sid, rt, turn) = start(
+        &h,
+        "permission",
+        &[],
+        "run the tests",
+        Some(Arc::clone(&probe) as Arc<dyn PermissionHandler>),
+    )
+    .await;
+    let p = pending(&h).await;
+    probe.captured.lock().unwrap().take();
+
+    // The host dies: nothing is written any more, every object is dropped.
+    probe.crashed.store(true, Ordering::SeqCst);
+    turn.abort();
+    let _ = turn.await;
+    drop(rt);
+    h.expiry.abort();
+    let H { env, svc, .. } = h;
+    drop(svc);
+    drop(probe);
+    let Env {
+        store, dir, task, ..
+    } = env;
+    let deadline = Instant::now() + LONG;
+    while Arc::strong_count(&store) > 1 {
+        assert!(Instant::now() < deadline, "the old store is still in use");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let path = store.path().to_owned();
+    drop(store);
+
+    let store = Arc::new(
+        Store::open(OpenOptions {
+            path,
+            authority: AuthorityId::local(),
+        })
+        .unwrap(),
+    );
+    let report = store.recover(Timestamp::now()).unwrap();
+    assert_eq!(
+        report.approvals_invalidated,
+        std::slice::from_ref(&p.approval_id)
+    );
+    let row = store
+        .approvals_of(&task)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(row.state, ApprovalState::Invalidated);
+
+    let fresh = ApprovalService::new(
+        Arc::clone(&store),
+        dir.path().join("app data").join("policy.json"),
+        Arc::new(ManualClock(Mutex::new(Timestamp::now()))) as Arc<dyn Clock>,
+        DEFAULT_ACP_TTL,
+    );
+    assert_eq!(
+        fresh
+            .resolve_by_user(
+                &task,
+                &p.approval_id,
+                UserDecision::Approve,
+                &p.operation_fingerprint
+            )
+            .await,
+        Err(ApprovalError::NotPending)
+    );
+    assert!(fresh.pending(&task).await.unwrap().is_empty());
+    let evs = all_events(&store);
+    assert!(!evs
+        .iter()
+        .any(|e| e.event_type.as_str() == "approval.resolved" && e.payload["state"] == "approved"));
+    assert_replays(&store);
+    drop(fresh);
+    drop(store);
+    drop(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_exit_invalidates_pending() {
+    let h = harness("agent exit", Rules::None);
+    let (sid, rt, turn) = start(
+        &h,
+        "permission-fault",
+        &["--arg", "exit"],
+        "run the tests",
+        None,
+    )
+    .await;
+    let reason = wait_unexpected(&rt).await;
+    assert!(
+        matches!(reason, CloseReason::ProcessExited { .. }),
+        "{reason:?}"
+    );
+    assert!(finished(turn).await.is_err());
+
+    let evs = h.env.events();
+    let s16 = session_move(&evs, &sid, "awaiting_permission", "disconnected");
+    assert_eq!(s16.len(), 1);
+    assert_eq!(s16[0].actor.kind, ActorKind::Adapter);
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "invalidated");
+    assert_eq!(r.actor.kind, ActorKind::Orchestrator);
+    let t20 = of_type(&evs, "task.state_changed")
+        .into_iter()
+        .find(|e| e.payload["to"] == "interrupted")
+        .expect("T20");
+    assert_eq!(t20.payload["from"], "awaiting_approval");
+    assert_eq!(t20.actor.kind, ActorKind::Adapter);
+    assert_eq!(
+        t20.payload["interruption"]["reason"],
+        "adapter_disconnected"
+    );
+    assert!(index_of(&evs, s16[0]) < index_of(&evs, r) && index_of(&evs, r) < index_of(&evs, t20));
+    assert_eq!(task_state(&h), TaskState::Interrupted);
+    assert_eq!(h.env.session_state(&sid), SessionState::Disconnected);
+    assert!(h.svc.pending(&h.env.task).await.unwrap().is_empty());
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protocol_error_cancels_then_fails_session() {
+    let h = harness("protocol error", Rules::None);
+    let (sid, rt, turn) = start(
+        &h,
+        "permission-fault",
+        &["--arg", "oversize"],
+        "run the tests",
+        None,
+    )
+    .await;
+    let reason = wait_unexpected(&rt).await;
+    assert!(
+        matches!(
+            reason,
+            CloseReason::LineTooLong | CloseReason::ProtocolError(_)
+        ),
+        "{reason:?}"
+    );
+    assert!(finished(turn).await.is_err());
+
+    let evs = h.env.events();
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "cancelled");
+    assert_eq!(r.payload["acp_outcome"]["outcome"], "cancelled");
+    assert_eq!(r.actor.kind, ActorKind::Orchestrator);
+    let s23 = session_move(&evs, &sid, "awaiting_permission", "failed");
+    assert_eq!(s23.len(), 1);
+    assert_eq!(s23[0].payload["outcome"], "failed");
+    assert_eq!(s23[0].actor.kind, ActorKind::Orchestrator);
+    let t20 = of_type(&evs, "task.state_changed")
+        .into_iter()
+        .find(|e| e.payload["to"] == "interrupted")
+        .expect("T20");
+    assert_eq!(t20.payload["interruption"]["reason"], "session_unavailable");
+    assert_eq!(t20.actor.kind, ActorKind::Orchestrator);
+    assert!(
+        index_of(&evs, r) < index_of(&evs, s23[0]) && index_of(&evs, s23[0]) < index_of(&evs, t20)
+    );
+    assert_eq!(task_state(&h), TaskState::Interrupted);
+    assert_eq!(h.env.session_state(&sid), SessionState::Failed);
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+// ---- task state -----------------------------------------------------------------------------
+
+/// T13 → passing local check → T23 (as `acceptance_flow.rs`).
+fn into_review(env: &Env) {
+    use agentdock_core::payload::check::{
+        CheckFinishState, CheckFinishedPayload, CheckStartedPayload,
+    };
+    use agentdock_core::{CheckId, CheckOrigin};
+    env.task_transition(
+        TaskState::Running,
+        TaskState::Verifying,
+        TaskTrigger::ImplementationDone,
+        ActorKind::Orchestrator,
+    );
+    let check_id = CheckId::generate();
+    env.append(
+        None,
+        ActorKind::Orchestrator,
+        EventBody::CheckStarted(CheckStartedPayload {
+            check_id: check_id.clone(),
+            name: "cargo test".into(),
+            origin: CheckOrigin::Local,
+            command: None,
+            cwd: None,
+            external_url: None,
+        }),
+    );
+    env.append(
+        None,
+        ActorKind::Orchestrator,
+        EventBody::CheckFinished(CheckFinishedPayload {
+            check_id,
+            state: CheckFinishState::Passed,
+            exit_code: Some(0),
+            duration_ms: None,
+            artifact: None,
+        }),
+    );
+    env.task_transition(
+        TaskState::Verifying,
+        TaskState::Review,
+        TaskTrigger::ChecksPassed,
+        ActorKind::Orchestrator,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_phase_permission_is_non_blocking() {
+    let h = harness("review phase", Rules::None);
+    let readme = h.env.workdir.join("README.md");
+    std::fs::write(&readme, "# readme").unwrap();
+    // The coding session, then the reviewer launched in `review`.
+    let coding_cfg = h.env.config(mock_agent(), "echo", &[]);
+    let coding_id = coding_cfg.session_id.clone();
+    let coding = launch(
+        &h,
+        coding_cfg,
+        Arc::clone(&h.svc) as Arc<dyn PermissionHandler>,
+    )
+    .await;
+    h.env.set_running();
+    into_review(&h.env);
+    let mut cfg = h.env.config(mock_agent(), "permission", &[]);
+    cfg.role = SessionRole::Review;
+    cfg.parent_session_id = Some(coding_id);
+    let sid = cfg.session_id.clone();
+    let handler = rewrite(
+        &h,
+        json!({"toolCallId": "call_1", "title": "Read README", "kind": "read",
+               "locations": [{"path": readme.to_string_lossy()}]}),
+    );
+    let reviewer = launch(&h, cfg, handler).await;
+    let turn = prompt(&reviewer, "review it");
+    let p = pending(&h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::ReadOnly));
+
+    let evs = h.env.events();
+    let requested = of_type(&evs, "approval.requested");
+    assert!(requested[0].payload.get("return_state").is_none());
+    assert!(
+        !task_moves(&evs).iter().any(|m| m.1 == "awaiting_approval"),
+        "no T12"
+    );
+    assert_eq!(task_state(&h), TaskState::Review);
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Approve,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(printed(&h, &sid).contains("approved"));
+    let evs = h.env.events();
+    assert_eq!(the_resolution(&evs).payload["state"], "approved");
+    assert_eq!(
+        session_move(&evs, &sid, "awaiting_permission", "active").len(),
+        1
+    );
+    assert!(
+        !task_moves(&evs).iter().any(|m| m.0 == "awaiting_approval"),
+        "no T-back"
+    );
+    assert_eq!(task_state(&h), TaskState::Review);
+    close(&reviewer, SessionOutcome::Succeeded).await;
+    close(&coding, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn permission_in_pr_state_is_refused_unrecorded() {
+    let h = harness("pr state", Rules::None);
+    let cfg = h.env.config(mock_agent(), "permission", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&h, cfg, Arc::clone(&h.svc) as Arc<dyn PermissionHandler>).await;
+    h.env.set_running();
+    into_review(&h.env);
+    h.env.task_transition(
+        TaskState::Review,
+        TaskState::Pr,
+        TaskTrigger::ReviewPassed,
+        ActorKind::User,
+    );
+    let turn = prompt(&rt, "run the tests");
+    assert_eq!(
+        finished(turn).await.unwrap(),
+        StopReason::Cancelled,
+        "answered cancelled"
+    );
+
+    let evs = h.env.events();
+    assert!(!evs
+        .iter()
+        .any(|e| e.event_type.as_str().starts_with("approval.")));
+    assert!(!evs
+        .iter()
+        .any(|e| e.event_type.as_str() == "session.state_changed"
+            && e.payload["to"] == "awaiting_permission"));
+    assert!(!printed(&h, &sid).contains("approved"));
+    assert_eq!(task_state(&h), TaskState::Pr);
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}

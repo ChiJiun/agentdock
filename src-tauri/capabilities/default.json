@@ -18,6 +18,8 @@
     "allow-session-config",
     "allow-acceptance-define",
     "allow-acceptance-confirm",
-    "allow-acceptance-reset"
+    "allow-acceptance-reset",
+    "allow-approvals-pending",
+    "allow-approval-resolve"
   ]
 }

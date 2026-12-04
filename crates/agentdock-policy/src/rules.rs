@@ -1,0 +1,521 @@
+//! Host policy rules (P4-3a §4, §5 step 2): the user's rule file `<app data>/policy.json` and the
+//! pure decision for one classified operation.
+//!
+//! - The file is read from the app data directory only, never from a repository or worktree
+//!   (stricter than ADR-0002 APR-9: alpha reads no project-level rules at all), so an agent cannot
+//!   edit it.
+//! - [`requires_user`] classes (P4-2's `user_only()` set plus `config_write`) are never approved by
+//!   policy: a file with an `Allow` rule for one is refused at load, and [`decide`] ignores such a
+//!   rule if it reaches it anyway.
+//! - Any `Ask` path (P4-1) means the user decides; only a `Deny` may settle it without the user.
+//! - `git_push` is approved only by a rule the user created (`created_by_user`).
+
+use std::io::{ErrorKind, Read};
+use std::path::Path;
+
+use crate::classify::PolicyClass;
+use crate::path_scope::ScopeDecision;
+
+/// The rule id of the built-in deny for a path P4-1 refused (`any_deny`).
+pub const BUILTIN_PATH_SCOPE: &str = "builtin.path_scope";
+/// The only `PolicyFile.version` this build reads.
+pub const POLICY_FILE_VERSION: u32 = 1;
+/// At most this many rules per file.
+pub const MAX_RULES: usize = 64;
+/// A larger file is refused before it is parsed.
+const MAX_FILE_BYTES: u64 = 256 * 1024;
+const RESERVED_PREFIX: &str = "builtin.";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicyRule {
+    /// `^[a-z0-9_.-]{1,64}$`; the `builtin.` prefix is reserved.
+    pub id: String,
+    pub class: PolicyClass,
+    pub decision: RuleDecision,
+    /// Set by the settings UI. NOTE: in alpha the file is hand-written in app data, so this flag is
+    /// self-declared and only records intent; the real protection is that the file lives outside
+    /// every repo/worktree (agents cannot edit it).
+    #[serde(default)]
+    pub created_by_user: bool,
+}
+
+/// not IPC: `<app data>/policy.json` format only (§5 step 2); no schema enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleDecision {
+    Allow,
+    Deny,
+}
+
+/// not IPC: the `<app data>/policy.json` format. `version` 1; at most [`MAX_RULES`] rules.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PolicyFile {
+    pub version: u32,
+    pub rules: Vec<PolicyRule>,
+}
+
+impl Default for PolicyFile {
+    /// What a missing file means: version 1, no rules.
+    fn default() -> Self {
+        Self {
+            version: POLICY_FILE_VERSION,
+            rules: Vec::new(),
+        }
+    }
+}
+
+/// not IPC: what [`decide`] returns to the approval engine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Approve { rule_id: String },
+    Deny { rule_id: String },
+    AskUser,
+}
+
+/// The classes no policy may approve: `class.user_only()` (P4-2) or `class == ConfigWrite`.
+pub fn requires_user(class: PolicyClass) -> bool {
+    class.user_only() || class == PolicyClass::ConfigWrite
+}
+
+/// What the path checks of P4-2's `Classification.paths` said, reduced for [`decide`]
+/// (host-policy operations pass both false).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PathVerdict {
+    pub any_deny: bool,
+    pub any_ask: bool,
+}
+
+impl PathVerdict {
+    /// From **every** entry of `Classification.paths`. The match has no wildcard arm: a new
+    /// `ScopeDecision` variant fails to compile here instead of passing as `Allow`.
+    pub fn of(paths: &[(String, ScopeDecision)]) -> Self {
+        let mut verdict = Self::default();
+        for (_, decision) in paths {
+            match decision {
+                ScopeDecision::Allow(_) => {}
+                ScopeDecision::Ask(_) => verdict.any_ask = true,
+                ScopeDecision::Deny(_) => verdict.any_deny = true,
+            }
+        }
+        verdict
+    }
+}
+
+/// Pure. Order: built-in deny (`paths.any_deny` → `Deny{builtin.path_scope}`) → user Deny rules →
+/// `requires_user(class)` or `paths.any_ask` → AskUser (no Allow rule is consulted) → user Allow
+/// rules (GitPush only if `created_by_user`) → AskUser. Invalid file content was already rejected
+/// at load.
+pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> PolicyDecision {
+    if paths.any_deny {
+        return PolicyDecision::Deny {
+            rule_id: BUILTIN_PATH_SCOPE.to_owned(),
+        };
+    }
+    let of_class = |decision: RuleDecision| {
+        file.rules
+            .iter()
+            .filter(move |r| r.class == class && r.decision == decision)
+    };
+    if let Some(rule) = of_class(RuleDecision::Deny).next() {
+        return PolicyDecision::Deny {
+            rule_id: rule.id.clone(),
+        };
+    }
+    if requires_user(class) || paths.any_ask {
+        return PolicyDecision::AskUser;
+    }
+    match of_class(RuleDecision::Allow).find(|r| class != PolicyClass::GitPush || r.created_by_user)
+    {
+        Some(rule) => PolicyDecision::Approve {
+            rule_id: rule.id.clone(),
+        },
+        None => PolicyDecision::AskUser,
+    }
+}
+
+/// not IPC: returned by [`load_policy_file`] only (the checks of §5 step 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyFileError {
+    /// The I/O error kind (never the path or the content).
+    Io(String),
+    /// Where the JSON is malformed (category, line, column), never the content.
+    Parse(String),
+    Version(u32),
+    TooManyRules,
+    BadId(String),
+    DuplicateId(String),
+    ReservedPrefix(String),
+    AllowForUserOnlyClass {
+        rule_id: String,
+    },
+}
+
+/// A rule id as shown in a message: escaped and cut to the id length limit (an id that failed
+/// the format check may be anything).
+fn shown(id: &str) -> String {
+    id.chars().take(64).flat_map(char::escape_debug).collect()
+}
+
+impl std::fmt::Display for PolicyFileError {
+    /// Names the file and the rule id, never the file's contents.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(kind) => write!(f, "policy.json could not be read: {kind}"),
+            Self::Parse(at) => write!(f, "policy.json is not a valid policy file: {at}"),
+            Self::Version(v) => write!(
+                f,
+                "policy.json has version {v}; this build reads version {POLICY_FILE_VERSION}"
+            ),
+            Self::TooManyRules => write!(f, "policy.json has more than {MAX_RULES} rules"),
+            Self::BadId(id) => write!(
+                f,
+                "policy.json: rule id \"{}\" is not ^[a-z0-9_.-]{{1,64}}$",
+                shown(id)
+            ),
+            Self::DuplicateId(id) => {
+                write!(f, "policy.json: rule id \"{}\" is used twice", shown(id))
+            }
+            Self::ReservedPrefix(id) => write!(
+                f,
+                "policy.json: rule id \"{}\" uses the reserved prefix {RESERVED_PREFIX}",
+                shown(id)
+            ),
+            Self::AllowForUserOnlyClass { rule_id } => write!(
+                f,
+                "policy.json: rule \"{}\" allows a class only the user may approve",
+                shown(rule_id)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PolicyFileError {}
+
+/// Missing → empty rules. Rejects (besides the §5 step 2 checks: version, rule count, id format,
+/// unique ids, reserved `builtin.` prefix) any `Allow` rule whose class [`requires_user`]
+/// (`PolicyFileError::AllowForUserOnlyClass { rule_id }`): such a file is an error, never
+/// silently trimmed.
+pub fn load_policy_file(path: &Path) -> Result<PolicyFile, PolicyFileError> {
+    let io = |e: std::io::Error| PolicyFileError::Io(e.kind().to_string());
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(PolicyFile::default()),
+        Err(e) => return Err(io(e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(PolicyFileError::Parse(format!(
+            "larger than {MAX_FILE_BYTES} bytes"
+        )));
+    }
+    let parsed: PolicyFile = serde_json::from_slice(&bytes).map_err(|e| {
+        PolicyFileError::Parse(format!(
+            "{:?} error at line {} column {}",
+            e.classify(),
+            e.line(),
+            e.column()
+        ))
+    })?;
+    validate(&parsed)?;
+    Ok(parsed)
+}
+
+fn validate(file: &PolicyFile) -> Result<(), PolicyFileError> {
+    if file.version != POLICY_FILE_VERSION {
+        return Err(PolicyFileError::Version(file.version));
+    }
+    if file.rules.len() > MAX_RULES {
+        return Err(PolicyFileError::TooManyRules);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for rule in &file.rules {
+        let id = &rule.id;
+        let well_formed = (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_.-".contains(&b));
+        if !well_formed {
+            return Err(PolicyFileError::BadId(id.clone()));
+        }
+        if id.starts_with(RESERVED_PREFIX) {
+            return Err(PolicyFileError::ReservedPrefix(id.clone()));
+        }
+        if !seen.insert(id.as_str()) {
+            return Err(PolicyFileError::DuplicateId(id.clone()));
+        }
+        if rule.decision == RuleDecision::Allow && requires_user(rule.class) {
+            return Err(PolicyFileError::AllowForUserOnlyClass {
+                rule_id: id.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL: [PolicyClass; 13] = [
+        PolicyClass::ReadOnly,
+        PolicyClass::WorkspaceEdit,
+        PolicyClass::Command,
+        PolicyClass::ConfigWrite,
+        PolicyClass::ExternalWrite,
+        PolicyClass::PrWrite,
+        PolicyClass::GitPush,
+        PolicyClass::WorktreeRemove,
+        PolicyClass::BranchDelete,
+        PolicyClass::PrMerge,
+        PolicyClass::ForcePush,
+        PolicyClass::DestructiveCommand,
+        PolicyClass::Unclassified,
+    ];
+
+    fn rule(id: &str, class: PolicyClass, decision: RuleDecision) -> PolicyRule {
+        PolicyRule {
+            id: id.into(),
+            class,
+            decision,
+            created_by_user: true,
+        }
+    }
+
+    fn file(rules: Vec<PolicyRule>) -> PolicyFile {
+        PolicyFile { version: 1, rules }
+    }
+
+    const NO_PATHS: PathVerdict = PathVerdict {
+        any_deny: false,
+        any_ask: false,
+    };
+
+    /// A directory whose name has a space and CJK characters (CONVENTIONS §5).
+    fn write_file(json: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(&path, json).unwrap();
+        (dir, path)
+    }
+
+    #[test]
+    fn user_only_classes_never_auto_approved() {
+        let user_only = [
+            PolicyClass::PrMerge,
+            PolicyClass::ForcePush,
+            PolicyClass::BranchDelete,
+            PolicyClass::WorktreeRemove,
+            PolicyClass::DestructiveCommand,
+            PolicyClass::Unclassified,
+            PolicyClass::ConfigWrite,
+        ];
+        // Built in the test, not loaded: `load_policy_file` would refuse it.
+        let allow_all = file(
+            user_only
+                .iter()
+                .enumerate()
+                .map(|(i, c)| rule(&format!("allow-{i}"), *c, RuleDecision::Allow))
+                .collect(),
+        );
+        for class in user_only {
+            assert_eq!(
+                decide(class, NO_PATHS, &allow_all),
+                PolicyDecision::AskUser,
+                "{class:?}"
+            );
+        }
+        let required: Vec<PolicyClass> = ALL.into_iter().filter(|c| requires_user(*c)).collect();
+        let mut want = user_only.to_vec();
+        want.sort();
+        assert_eq!(required, want);
+    }
+
+    #[test]
+    fn allow_rule_for_user_only_class_rejected_at_load() {
+        for class in ["config_write", "destructive_command", "unclassified"] {
+            let (_dir, path) = write_file(&format!(
+                r#"{{"version":1,"rules":[{{"id":"r1","class":"{class}","decision":"allow","created_by_user":true}}]}}"#
+            ));
+            assert_eq!(
+                load_policy_file(&path),
+                Err(PolicyFileError::AllowForUserOnlyClass {
+                    rule_id: "r1".into()
+                }),
+                "{class}"
+            );
+            let (_dir, path) = write_file(&format!(
+                r#"{{"version":1,"rules":[{{"id":"r1","class":"{class}","decision":"deny"}}]}}"#
+            ));
+            let loaded = load_policy_file(&path).unwrap();
+            assert_eq!(loaded.rules.len(), 1, "{class}");
+            assert_eq!(loaded.rules[0].decision, RuleDecision::Deny);
+        }
+    }
+
+    #[test]
+    fn path_ask_never_auto_approved() {
+        let ask = PathVerdict {
+            any_deny: false,
+            any_ask: true,
+        };
+        let allow = file(vec![rule(
+            "allow-edit",
+            PolicyClass::WorkspaceEdit,
+            RuleDecision::Allow,
+        )]);
+        assert_eq!(
+            decide(PolicyClass::WorkspaceEdit, ask, &allow),
+            PolicyDecision::AskUser
+        );
+        let deny = file(vec![rule(
+            "deny-edit",
+            PolicyClass::WorkspaceEdit,
+            RuleDecision::Deny,
+        )]);
+        assert_eq!(
+            decide(PolicyClass::WorkspaceEdit, ask, &deny),
+            PolicyDecision::Deny {
+                rule_id: "deny-edit".into()
+            }
+        );
+        let both = PathVerdict {
+            any_deny: true,
+            any_ask: true,
+        };
+        assert_eq!(
+            decide(PolicyClass::WorkspaceEdit, both, &allow),
+            PolicyDecision::Deny {
+                rule_id: BUILTIN_PATH_SCOPE.into()
+            }
+        );
+    }
+
+    #[test]
+    fn git_push_allow_requires_created_by_user() {
+        let mut push = rule("allow-push", PolicyClass::GitPush, RuleDecision::Allow);
+        push.created_by_user = false;
+        assert_eq!(
+            decide(PolicyClass::GitPush, NO_PATHS, &file(vec![push.clone()])),
+            PolicyDecision::AskUser
+        );
+        push.created_by_user = true;
+        assert_eq!(
+            decide(PolicyClass::GitPush, NO_PATHS, &file(vec![push])),
+            PolicyDecision::Approve {
+                rule_id: "allow-push".into()
+            }
+        );
+    }
+
+    #[test]
+    fn deny_rule_wins_over_allow() {
+        for rules in [
+            vec![
+                rule("a", PolicyClass::Command, RuleDecision::Allow),
+                rule("d", PolicyClass::Command, RuleDecision::Deny),
+            ],
+            vec![
+                rule("d", PolicyClass::Command, RuleDecision::Deny),
+                rule("a", PolicyClass::Command, RuleDecision::Allow),
+            ],
+        ] {
+            assert_eq!(
+                decide(PolicyClass::Command, NO_PATHS, &file(rules)),
+                PolicyDecision::Deny {
+                    rule_id: "d".into()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn path_denied_is_builtin_deny() {
+        let denied = PathVerdict {
+            any_deny: true,
+            any_ask: false,
+        };
+        let allow = file(vec![rule(
+            "allow-read",
+            PolicyClass::ReadOnly,
+            RuleDecision::Allow,
+        )]);
+        assert_eq!(
+            decide(PolicyClass::ReadOnly, denied, &allow),
+            PolicyDecision::Deny {
+                rule_id: BUILTIN_PATH_SCOPE.into()
+            }
+        );
+    }
+
+    #[test]
+    fn default_is_ask() {
+        for class in ALL {
+            assert_eq!(
+                decide(class, NO_PATHS, &PolicyFile::default()),
+                PolicyDecision::AskUser,
+                "{class:?}"
+            );
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        assert_eq!(
+            load_policy_file(&dir.path().join("policy.json")),
+            Ok(PolicyFile::default())
+        );
+    }
+
+    #[test]
+    fn builtin_prefix_rejected_in_file() {
+        let (_dir, path) = write_file(
+            r#"{"version":1,"rules":[{"id":"builtin.x","class":"read_only","decision":"deny"}]}"#,
+        );
+        assert_eq!(
+            load_policy_file(&path),
+            Err(PolicyFileError::ReservedPrefix("builtin.x".into()))
+        );
+        for (json, want) in [
+            (
+                r#"{"version":2,"rules":[]}"#.to_owned(),
+                PolicyFileError::Version(2),
+            ),
+            (
+                r#"{"version":1,"rules":[{"id":"Bad Id","class":"read_only","decision":"deny"}]}"#
+                    .to_owned(),
+                PolicyFileError::BadId("Bad Id".into()),
+            ),
+            (
+                r#"{"version":1,"rules":[{"id":"a","class":"read_only","decision":"deny"},{"id":"a","class":"command","decision":"deny"}]}"#
+                    .to_owned(),
+                PolicyFileError::DuplicateId("a".into()),
+            ),
+            (
+                format!(
+                    r#"{{"version":1,"rules":[{}]}}"#,
+                    (0..=MAX_RULES)
+                        .map(|i| format!(r#"{{"id":"r{i}","class":"read_only","decision":"deny"}}"#))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                PolicyFileError::TooManyRules,
+            ),
+        ] {
+            let (_dir, path) = write_file(&json);
+            assert_eq!(load_policy_file(&path), Err(want));
+        }
+        // A parse error names where, never what: the unknown class text is not echoed.
+        let (_dir, path) = write_file(
+            r#"{"version":1,"rules":[{"id":"a","class":"sekrit_value","decision":"deny"}]}"#,
+        );
+        let err = load_policy_file(&path).unwrap_err();
+        assert!(matches!(err, PolicyFileError::Parse(_)), "{err:?}");
+        assert!(!err.to_string().contains("sekrit_value"), "{err}");
+    }
+}

@@ -759,6 +759,8 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
         end_turn(id);
     } else if let Some(path) = directive(text, "EDIT-PATH") {
         scripted_edit(ctx, id, path, on_cancel);
+    } else if let Some(title) = directive(text, "ASK-QUESTION") {
+        ask_question(ctx, id, title, on_cancel);
     } else if let Some(path) = directive(text, "EDIT-UNASKED") {
         // P3-10b: an edit the agent reports without asking for permission (nothing is written).
         send(&wire::tool_call_edit("call_1", "Edit file", path));
@@ -788,23 +790,60 @@ fn scripted_edit(ctx: &Ctx, id: &Value, path: &str, on_cancel: Option<OnCancel>)
         path,
     ));
     if let Some(mode) = on_cancel {
-        // The permission answer is ignored; only `session/cancel` moves the mock on.
-        wait_for_cancel(ctx);
-        match mode {
-            OnCancel::Exit => exit(6),
-            OnCancel::Oversize => oversize(),
-            OnCancel::Ignore => {
-                sleep_bounded();
-                exit(0);
-            }
-            OnCancel::End | OnCancel::Ask => cancelled(id),
-        }
+        wait_then_on_cancel(ctx, id, mode);
         return;
     }
     let answer = wait_answers(ctx, &[PERM_1]).and_then(|a| a.into_iter().next());
     finish_single_permission(id, answer, || {
         std::fs::write(path, EDIT_MARKER).map_err(|e| e.to_string())
     });
+}
+
+/// `ON-CANCEL` of an edit or question flow: the permission answer is ignored; only
+/// `session/cancel` moves the mock on.
+fn wait_then_on_cancel(ctx: &Ctx, id: &Value, mode: OnCancel) {
+    wait_for_cancel(ctx);
+    match mode {
+        OnCancel::Exit => exit(6),
+        OnCancel::Oversize => oversize(),
+        OnCancel::Ignore => {
+            sleep_bounded();
+            exit(0);
+        }
+        OnCancel::End | OnCancel::Ask => cancelled(id),
+    }
+}
+
+/// `ASK-QUESTION: <title>`: a question-style permission with three `allow_once` options and no
+/// `reject_*` option; text `answer=<optionId or cancelled>`, then `end_turn` (also after a
+/// `cancelled` answer: the agent goes on without the answer).
+fn ask_question(ctx: &Ctx, id: &Value, title: &str, on_cancel: Option<OnCancel>) {
+    // A tool call of kind `other` with no `rawInput` and no `locations`.
+    send(
+        &json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":wire::SESSION_ID,
+        "update":{"sessionUpdate":"tool_call","toolCallId":"call_1","title":title,"kind":"other",
+                  "status":"pending"}}}),
+    );
+    send(
+        &json!({"jsonrpc":"2.0","id":PERM_1,"method":"session/request_permission",
+        "params":{"sessionId":wire::SESSION_ID,
+        "toolCall":{"toolCallId":"call_1","title":title,"kind":"other"},
+        "options":[{"optionId":"opt-a","name":"Option A","kind":"allow_once"},
+                   {"optionId":"opt-b","name":"Option B","kind":"allow_once"},
+                   {"optionId":"opt-c","name":"Option C","kind":"allow_once"}]}}),
+    );
+    if let Some(mode) = on_cancel {
+        wait_then_on_cancel(ctx, id, mode);
+        return;
+    }
+    match wait_answers(ctx, &[PERM_1]).and_then(|a| a.into_iter().next()) {
+        Some(answer) => {
+            send(&wire::text_chunk(&format!("answer={}", answer.label())));
+            end_turn(id);
+        }
+        // `session/cancel` arrived first.
+        None => cancelled(id),
+    }
 }
 
 #[cfg(test)]

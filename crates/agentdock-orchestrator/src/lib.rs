@@ -14,12 +14,16 @@
 //! - [`acceptance`] (P6-3): [`AcceptanceService`], the task's acceptance checklist; only the user
 //!   defines it and marks items verified, and [`AcceptanceService::unverified`] feeds the T28/T29
 //!   guard (P8-3b).
+//! - [`approvals`] (P4-3a): [`ApprovalService`], the [`PermissionHandler`] of every session; the
+//!   user decision API ([`ApprovalService::resolve_by_user`]) and approval expiry. Every
+//!   resolution is committed before the agent is answered.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod acceptance;
 mod acp_map;
+pub mod approvals;
 mod bound;
 pub mod config_snapshot;
 mod error;
@@ -27,6 +31,10 @@ pub mod session_runtime;
 pub mod trust_gate;
 
 pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
+pub use approvals::{
+    timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval,
+    SystemClock, UserDecision, DEFAULT_ACP_TTL,
+};
 pub use error::OrchestratorError;
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
