@@ -31,7 +31,10 @@ pub fn run() {
             commands::environment::environment_report,
             commands::changes::changes_summary,
             commands::changes::changes_file_diff,
-            commands::session_config::session_config
+            commands::session_config::session_config,
+            commands::acceptance::acceptance_define,
+            commands::acceptance::acceptance_confirm,
+            commands::acceptance::acceptance_reset
         ])
         .setup(|app| {
             smoke::install(app);
