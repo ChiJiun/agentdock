@@ -376,10 +376,12 @@ async fn sibling_reached_via_dotdot_is_denied() {
         panic!("worktree is not a usable cwd")
     };
     let b_name = b.path.file_name().unwrap().to_str().unwrap();
-    for rel in [
-        format!("../{b_name}/readme.txt"),
-        format!("..\\{b_name}\\readme.txt"),
-    ] {
+    let mut inputs = vec![format!("../{b_name}/readme.txt")];
+    // `\` is a separator only on Windows; on Unix it is part of one file name inside A.
+    if cfg!(windows) {
+        inputs.push(format!("..\\{b_name}\\readme.txt"));
+    }
+    for rel in inputs {
         let d = scope.check(&rel, Some(&cwd), PathIntent::Read);
         assert!(matches!(d, ScopeDecision::Deny(_)), "{rel}: {d:?}");
     }
