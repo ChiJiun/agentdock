@@ -17,6 +17,8 @@
 //! - [`approvals`] (P4-3a): [`ApprovalService`], the [`PermissionHandler`] of every session; the
 //!   user decision API ([`ApprovalService::resolve_by_user`]) and approval expiry. Every
 //!   resolution is committed before the agent is answered.
+//! - [`checks`] (P6-1b): [`CheckService`] runs the user's configured checks in the task worktree
+//!   and is the only writer of `check.started` / `check.finished`; no API accepts a result.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -25,6 +27,7 @@ pub mod acceptance;
 mod acp_map;
 pub mod approvals;
 mod bound;
+pub mod checks;
 pub mod config_snapshot;
 mod error;
 pub mod session_runtime;
@@ -35,6 +38,7 @@ pub use approvals::{
     timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval,
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
+pub use checks::{CheckService, CheckServiceError, RepoLookup};
 pub use error::OrchestratorError;
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
