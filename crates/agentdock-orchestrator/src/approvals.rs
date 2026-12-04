@@ -1,0 +1,1920 @@
+//! `ApprovalService` (P4-3a): the [`PermissionHandler`] of every session, the user decision API
+//! and approval expiry (`docs/tasks/P4-3-approval-engine.md` §4, §5 P4-3a, §5A).
+//!
+//! # Guarantees
+//!
+//! - **Persist first, then answer the agent.** Every answer to `session/request_permission`
+//!   (`AcpConnection::respond_permission`) is sent only after the transaction holding its
+//!   `approval.resolved` committed (`acp-capabilities.md` line 94). Refusals that record nothing
+//!   (§5A row C5, a task state that allows no approval) answer `cancelled` and write nothing.
+//! - **Only checked classifications decide.** The class comes from
+//!   [`agentdock_policy::classify_permission`], which checks every path with the task's workspace
+//!   scope (P4-1); the command-only classifier is never used here. Without a usable workspace
+//!   scope the request is `unclassified` with an `Ask` path verdict, so the user decides.
+//! - **Policy never approves a user-only class** ([`agentdock_policy::requires_user`]), never
+//!   approves with an `Ask` path, and the rule file is read from the app data directory only.
+//! - **User decisions** are accepted only for an approval that exists, belongs to the given task,
+//!   is still pending, has not expired and shows the same fingerprint the user saw; the actor is
+//!   always `user` (the caller cannot choose it).
+//! - Every check and every write of one resolution happens inside **one** store transaction
+//!   (`BEGIN IMMEDIATE`), reading the approval, session and task state there (§5A rule 7). A
+//!   service-wide async lock serializes the resolution paths of this service, so exactly one path
+//!   commits a resolution and only that one answers the agent.
+//!
+//! # Tickets
+//!
+//! A pending ACP approval keeps only a `Weak<AcpConnection>` and its ticket (§5 step 6): a pending
+//! approval does not keep the agent process alive. After a restart the map is empty and recovery
+//! (P2-6) has invalidated every pending approval; tickets are never restored.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
+
+use agentdock_acp::{
+    AcpConnection, CloseReason, PermissionDecision, PermissionKind, PermissionOptionView,
+    PermissionTicket,
+};
+use agentdock_core::payload::approval::{AcpOutcome, AcpOutcomeKind, Refusal, ResolvedState};
+use agentdock_core::payload::common::{
+    AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind, Failure, Interruption,
+};
+use agentdock_core::payload::operation::AbandonReason;
+use agentdock_core::payload::{
+    ApprovalRequestedPayload, ApprovalResolvedPayload, OperationAbandonedPayload,
+    SessionStateChangedPayload, TaskStateChangedPayload,
+};
+use agentdock_core::redact::{RedactionRule, Redactor, REDACTION_POLICY_VERSION};
+use agentdock_core::{
+    acp_permission_fingerprint, Actor, ActorKind, ApprovalId, ApprovalReturnState, ApprovalScope,
+    ApprovalSource, ApprovalState, EventBody, EventEnvelope, InterruptionReason, OperationId,
+    OperationKind, PolicyClass as WireClass, ProjectId, Redaction, ResumePhase, SessionId,
+    SessionOutcome, SessionState, SessionTrigger, Sha256Hex, TaskId, TaskState, TaskTrigger,
+    Timestamp, TurnId,
+};
+use agentdock_policy::{
+    classify_permission, decide, load_policy, requires_user, PathIntent, PathVerdict, PolicyClass,
+    PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, ScopeDecision, ScopedPath,
+    WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
+};
+use agentdock_store::{NewEvent, Store, Tx};
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::bound::{bound_within, TOOL_CALL_ID};
+use crate::session_runtime::{BoxFut, PermissionContext, PermissionHandler};
+
+/// Default lifetime of an ACP permission request (P4-3 §11: PR #25's 90 s expires when a person
+/// steps away; owner question 1 in `docs/tasks/README.md`).
+pub const DEFAULT_ACP_TTL: Duration = Duration::from_secs(10 * 60);
+/// How often [`ApprovalService::run_expiry_loop`] looks for expired approvals.
+const EXPIRY_TICK: Duration = Duration::from_secs(1);
+/// Schema `AcpPermissionContext.options[].option_id` and `.name` `maxLength`.
+const OPTION_TEXT: usize = 256;
+
+/// What the user chose on the approval card. IPC: the `decision` parameter of `approval_resolve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserDecision {
+    Approve,
+    Deny,
+}
+
+/// Who cancels open approvals (`cancel_for_session`, `cancel_open_for_task`): the contract allows
+/// only these two actors for `cancelled` (`validate_fixtures.py` `approval_resolved`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelActor {
+    User,
+    Orchestrator,
+}
+
+impl CancelActor {
+    fn actor(self) -> ActorKind {
+        match self {
+            Self::User => ActorKind::User,
+            Self::Orchestrator => ActorKind::Orchestrator,
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ApprovalError {
+    #[error("approval not found")]
+    NotFound,
+    /// Replay, already resolved, or invalidated by recovery.
+    #[error("approval is not pending")]
+    NotPending,
+    #[error("approval expired")]
+    Expired,
+    #[error("approval belongs to another task")]
+    WrongTask,
+    #[error("approval content changed; reload")]
+    FingerprintMismatch,
+    #[error("store rejected the event: {0}")]
+    Rejected(String),
+}
+
+/// The time source of expiry and of `expires_at` (tests use a manual clock).
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Timestamp;
+}
+
+/// [`Timestamp::now`].
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Timestamp {
+        Timestamp::now()
+    }
+}
+
+/// `t + d` (milliseconds), or `None` outside the years 0000–9999. `Timestamp` has no arithmetic,
+/// so the civil date is computed here (days-from-civil inverse, proleptic Gregorian calendar).
+pub fn timestamp_after(t: Timestamp, d: Duration) -> Option<Timestamp> {
+    let ms = t.unix_millis() + i128::try_from(d.as_millis()).ok()?;
+    let (secs, milli) = (ms.div_euclid(1000), ms.rem_euclid(1000));
+    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i128::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    Timestamp::parse(&format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{milli:03}Z",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    ))
+    .ok()
+}
+
+/// A pending approval as the approval card lists it (`approvals_pending`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApproval {
+    pub approval_id: ApprovalId,
+    pub source: ApprovalSource,
+    /// `tool_call` or an `OperationKind`.
+    pub operation_kind: String,
+    /// ACP permissions only.
+    pub classified_kind: Option<WireClass>,
+    /// Redacted when it was requested.
+    pub title: String,
+    pub operation_fingerprint: Sha256Hex,
+    pub expires_at: Option<Timestamp>,
+    /// [`requires_user`] of the class (host-policy: of the operation kind's class).
+    pub user_only: bool,
+}
+
+/// The live part of a pending ACP approval (never restored after a restart).
+struct Live {
+    conn: Weak<AcpConnection>,
+    ticket: PermissionTicket,
+}
+
+pub struct ApprovalService {
+    store: Arc<Store>,
+    rules: Arc<RuleSource>,
+    clock: Arc<dyn Clock>,
+    acp_ttl: Duration,
+    redactor: Arc<Redactor>,
+    live: Mutex<HashMap<ApprovalId, Live>>,
+    /// Serializes every resolution path of this service (record, user, policy, expiry, cancel,
+    /// close): the commit and the answer of one approval are never interleaved with another path.
+    lock: tokio::sync::Mutex<()>,
+    /// Bumped by every turn cancel of a session and every cancel of a task's open approvals. A
+    /// permission whose generation changed between the start of `on_permission` and its commit is
+    /// refused instead of recorded (P4-3 §5A "Verified during implementation", first item).
+    session_gens: Mutex<HashMap<SessionId, u64>>,
+    task_gens: Mutex<HashMap<TaskId, u64>>,
+    /// The last turn of each session that [`ApprovalService::cancel_for_session`] cancelled: a
+    /// permission of that turn is refused unrecorded even when it reaches `on_permission` only
+    /// after the cancel finished (§5A row C5; the agent asks after `session/cancel`).
+    cancelled_turns: Mutex<HashMap<SessionId, TurnId>>,
+}
+
+/// The ACP outcomes of the §5 step 4 table this service decides (cancel and close are §5A).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Approved,
+    Denied,
+    Expired,
+}
+
+/// One row of the `approvals` projection (read inside a transaction).
+#[derive(Debug, Clone)]
+struct Record {
+    id: ApprovalId,
+    task: TaskId,
+    project: ProjectId,
+    session: Option<SessionId>,
+    source: ApprovalSource,
+    state: ApprovalState,
+    operation_kind: String,
+    classified: Option<WireClass>,
+    fingerprint: Sha256Hex,
+    operation: Option<OperationId>,
+    title: String,
+    acp: Option<AcpPermissionContext>,
+    expires_at: Option<Timestamp>,
+    consumed: bool,
+}
+
+/// What `on_permission` prepared outside the lock (classification and policy need file I/O).
+struct Prepared {
+    project: ProjectId,
+    adapter: Option<String>,
+    task_state: TaskState,
+    return_state: Option<ApprovalReturnState>,
+    payload: ApprovalRequestedPayload,
+    rules: BTreeSet<RedactionRule>,
+    decision: PolicyDecision,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, ApprovalError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| ApprovalError::Rejected(format!("internal: {e}")))
+}
+
+/// One store transaction; an `Err` from `f` rolls back everything `f` appended.
+fn run_tx<T>(
+    store: &Store,
+    f: impl FnOnce(&mut Tx<'_>) -> Result<T, ApprovalError>,
+) -> Result<T, ApprovalError> {
+    let mut failed = None;
+    let out = store.transact(|tx| match f(tx) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            failed = Some(e);
+            Err(agentdock_store::Error::Rejected("rolled back".into()))
+        }
+    });
+    match (out, failed) {
+        (Ok(v), _) => Ok(v),
+        (Err(_), Some(e)) => Err(e),
+        (Err(e), None) => Err(store_error(e)),
+    }
+}
+
+fn store_error(e: agentdock_store::Error) -> ApprovalError {
+    ApprovalError::Rejected(e.to_string())
+}
+
+fn wire<T: DeserializeOwned>(s: &str) -> Option<T> {
+    serde_json::from_value(Value::String(s.to_owned())).ok()
+}
+
+/// P4-2's class → the schema enum (one exhaustive match each way; no second list of names).
+pub(crate) fn wire_class(c: PolicyClass) -> WireClass {
+    match c {
+        PolicyClass::ReadOnly => WireClass::ReadOnly,
+        PolicyClass::WorkspaceEdit => WireClass::WorkspaceEdit,
+        PolicyClass::Command => WireClass::Command,
+        PolicyClass::ConfigWrite => WireClass::ConfigWrite,
+        PolicyClass::ExternalWrite => WireClass::ExternalWrite,
+        PolicyClass::PrWrite => WireClass::PrWrite,
+        PolicyClass::GitPush => WireClass::GitPush,
+        PolicyClass::WorktreeRemove => WireClass::WorktreeRemove,
+        PolicyClass::BranchDelete => WireClass::BranchDelete,
+        PolicyClass::PrMerge => WireClass::PrMerge,
+        PolicyClass::ForcePush => WireClass::ForcePush,
+        PolicyClass::DestructiveCommand => WireClass::DestructiveCommand,
+        PolicyClass::Unclassified => WireClass::Unclassified,
+    }
+}
+
+fn policy_class(c: WireClass) -> PolicyClass {
+    match c {
+        WireClass::ReadOnly => PolicyClass::ReadOnly,
+        WireClass::WorkspaceEdit => PolicyClass::WorkspaceEdit,
+        WireClass::Command => PolicyClass::Command,
+        WireClass::ConfigWrite => PolicyClass::ConfigWrite,
+        WireClass::ExternalWrite => PolicyClass::ExternalWrite,
+        WireClass::PrWrite => PolicyClass::PrWrite,
+        WireClass::GitPush => PolicyClass::GitPush,
+        WireClass::WorktreeRemove => PolicyClass::WorktreeRemove,
+        WireClass::BranchDelete => PolicyClass::BranchDelete,
+        WireClass::PrMerge => PolicyClass::PrMerge,
+        WireClass::ForcePush => PolicyClass::ForcePush,
+        WireClass::DestructiveCommand => PolicyClass::DestructiveCommand,
+        WireClass::Unclassified => PolicyClass::Unclassified,
+    }
+}
+
+/// `OperationKind → PolicyClass` (`checkpoint-and-replay.md` line 96, inverted; P4-3 §5 P4-3b
+/// step 6). One match, no wildcard arm.
+fn operation_class(kind: OperationKind) -> PolicyClass {
+    match kind {
+        OperationKind::GitPush => PolicyClass::GitPush,
+        OperationKind::PrCreate | OperationKind::PrUpdate | OperationKind::PrComment => {
+            PolicyClass::PrWrite
+        }
+        OperationKind::PrMerge => PolicyClass::PrMerge,
+        OperationKind::BranchDelete => PolicyClass::BranchDelete,
+        OperationKind::WorktreeRemove => PolicyClass::WorktreeRemove,
+        OperationKind::DestructiveCommand => PolicyClass::DestructiveCommand,
+        OperationKind::ExternalWrite => PolicyClass::ExternalWrite,
+    }
+}
+
+impl Record {
+    /// The class this approval is decided under (an unknown kind counts as `unclassified`).
+    fn class(&self) -> PolicyClass {
+        match self.source {
+            ApprovalSource::AcpPermission => self
+                .classified
+                .map_or(PolicyClass::Unclassified, policy_class),
+            ApprovalSource::HostPolicy => wire::<OperationKind>(&self.operation_kind)
+                .map_or(PolicyClass::Unclassified, operation_class),
+        }
+    }
+
+    fn pending_view(&self) -> PendingApproval {
+        PendingApproval {
+            approval_id: self.id.clone(),
+            source: self.source,
+            operation_kind: self.operation_kind.clone(),
+            classified_kind: self.classified,
+            title: self.title.clone(),
+            operation_fingerprint: self.fingerprint.clone(),
+            expires_at: self.expires_at,
+            user_only: requires_user(self.class()),
+        }
+    }
+}
+
+const RECORD_JSON: &str = "json_object('approval_id', a.approval_id, 'task_id', a.task_id, \
+     'project_id', t.project_id, 'session_id', a.session_id, 'source', a.source, \
+     'state', a.state, 'operation_kind', a.operation_kind, 'classified_kind', a.classified_kind, \
+     'operation_fingerprint', a.operation_fingerprint, 'operation_id', a.operation_id, \
+     'title', a.title, 'acp_json', a.acp_json, 'expires_at', a.expires_at, \
+     'consumed', a.consumed, 'requested_seq', a.requested_seq)";
+
+fn parse_record(v: &Value) -> Result<Record, ApprovalError> {
+    let bad = || ApprovalError::Rejected("approvals projection does not decode".into());
+    let s = |k: &str| v.get(k).and_then(Value::as_str);
+    let opt = |k: &str| s(k).map(str::to_owned);
+    Ok(Record {
+        id: ApprovalId::parse(s("approval_id").ok_or_else(bad)?).map_err(|_| bad())?,
+        task: TaskId::parse(s("task_id").ok_or_else(bad)?).map_err(|_| bad())?,
+        project: ProjectId::parse(s("project_id").ok_or_else(bad)?).map_err(|_| bad())?,
+        session: opt("session_id")
+            .map(|x| SessionId::parse(&x))
+            .transpose()
+            .map_err(|_| bad())?,
+        source: s("source").and_then(wire).ok_or_else(bad)?,
+        state: s("state").and_then(wire).ok_or_else(bad)?,
+        operation_kind: opt("operation_kind").ok_or_else(bad)?,
+        classified: match s("classified_kind") {
+            None => None,
+            Some(k) => Some(wire(k).ok_or_else(bad)?),
+        },
+        fingerprint: Sha256Hex::parse(s("operation_fingerprint").ok_or_else(bad)?)
+            .map_err(|_| bad())?,
+        operation: opt("operation_id")
+            .map(|x| OperationId::parse(&x))
+            .transpose()
+            .map_err(|_| bad())?,
+        title: opt("title").ok_or_else(bad)?,
+        acp: match s("acp_json") {
+            None => None,
+            Some(j) => Some(serde_json::from_str(j).map_err(|_| bad())?),
+        },
+        expires_at: opt("expires_at")
+            .map(|x| Timestamp::parse(&x))
+            .transpose()
+            .map_err(|_| bad())?,
+        consumed: v.get("consumed").and_then(Value::as_i64) == Some(1),
+    })
+}
+
+/// The approval `id`, read inside `tx`.
+fn read_record(tx: &Tx<'_>, id: &ApprovalId) -> Result<Option<Record>, ApprovalError> {
+    let json: Option<String> = tx
+        .sql()
+        .query_row(
+            &format!(
+                "SELECT (SELECT {RECORD_JSON} FROM approvals a JOIN tasks t \
+                 ON t.task_id = a.task_id WHERE a.approval_id = ?1)"
+            ),
+            [id.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e.into()))?;
+    json.map(|j| {
+        serde_json::from_str::<Value>(&j)
+            .map_err(|_| ApprovalError::Rejected("approvals projection does not decode".into()))
+            .and_then(|v| parse_record(&v))
+    })
+    .transpose()
+}
+
+/// Every approval matching `filter` (an SQL condition on `a`, with `?1` bound to `arg`), in
+/// request order, read inside `tx`.
+fn read_records(tx: &Tx<'_>, filter: &str, arg: &str) -> Result<Vec<Record>, ApprovalError> {
+    let json: String = tx
+        .sql()
+        .query_row(
+            &format!(
+                "SELECT json_group_array(json(r)) FROM (SELECT {RECORD_JSON} AS r FROM approvals a \
+                 JOIN tasks t ON t.task_id = a.task_id WHERE {filter} ORDER BY a.requested_seq)"
+            ),
+            [arg],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e.into()))?;
+    let rows: Vec<Value> = serde_json::from_str(&json)
+        .map_err(|_| ApprovalError::Rejected("approvals projection does not decode".into()))?;
+    let mut out: Vec<(i64, Record)> = rows
+        .iter()
+        .map(|v| {
+            let seq = v.get("requested_seq").and_then(Value::as_i64).unwrap_or(0);
+            parse_record(v).map(|r| (seq, r))
+        })
+        .collect::<Result<_, _>>()?;
+    out.sort_by_key(|(seq, _)| *seq);
+    Ok(out.into_iter().map(|(_, r)| r).collect())
+}
+
+/// `recorded` operations of the task with the state of their approval.
+fn recorded_operations(
+    tx: &Tx<'_>,
+    task: &TaskId,
+) -> Result<Vec<(OperationId, ApprovalState)>, ApprovalError> {
+    let json: String = tx
+        .sql()
+        .query_row(
+            "SELECT json_group_array(json_array(o.operation_id, a.state)) FROM operations o \
+             JOIN approvals a ON a.approval_id = o.approval_id \
+             WHERE o.task_id = ?1 AND o.state = 'recorded'",
+            [task.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e.into()))?;
+    let rows: Vec<(String, String)> = serde_json::from_str(&json)
+        .map_err(|_| ApprovalError::Rejected("operations projection does not decode".into()))?;
+    rows.into_iter()
+        .map(|(op, state)| {
+            Ok((
+                OperationId::parse(&op).map_err(|e| ApprovalError::Rejected(e.to_string()))?,
+                wire(&state).ok_or_else(|| {
+                    ApprovalError::Rejected("approvals projection does not decode".into())
+                })?,
+            ))
+        })
+        .collect()
+}
+
+/// The turn the session runs now: the `turn_id` of its latest transition to `active` that names
+/// one (S05 / S17), read inside `tx`. Only meaningful while the session is `active` or
+/// `awaiting_permission`.
+fn current_turn(tx: &Tx<'_>, session: &SessionId) -> Result<Option<TurnId>, ApprovalError> {
+    let turn: Option<String> = tx
+        .sql()
+        .query_row(
+            "SELECT (SELECT json_extract(envelope_json, '$.payload.turn_id') FROM events \
+             WHERE session_id = ?1 AND type = 'session.state_changed' \
+             AND json_extract(envelope_json, '$.payload.to') = 'active' \
+             AND json_extract(envelope_json, '$.payload.turn_id') IS NOT NULL \
+             ORDER BY seq DESC LIMIT 1)",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e.into()))?;
+    turn.map(|t| TurnId::parse(&t).map_err(|e| ApprovalError::Rejected(e.to_string())))
+        .transpose()
+}
+
+fn adapter_of(tx: &Tx<'_>, session: &SessionId) -> Result<Option<String>, ApprovalError> {
+    tx.sql()
+        .query_row(
+            "SELECT (SELECT adapter_id FROM sessions WHERE session_id = ?1)",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .map_err(|e| store_error(e.into()))
+}
+
+/// Builds one event and appends it inside `tx`.
+struct Writer<'a> {
+    store: &'a Store,
+    project: &'a ProjectId,
+    task: &'a TaskId,
+    adapter: Option<&'a str>,
+}
+
+impl Writer<'_> {
+    fn append(
+        &self,
+        tx: &mut Tx<'_>,
+        session: Option<&SessionId>,
+        actor: ActorKind,
+        body: EventBody,
+        rules: &BTreeSet<RedactionRule>,
+    ) -> Result<(), ApprovalError> {
+        let id = match actor {
+            ActorKind::Adapter => self.adapter.map(str::to_owned),
+            _ => None,
+        };
+        let now = Timestamp::now();
+        let envelope = EventEnvelope::new_live(
+            self.store.authority().clone(),
+            Some(self.project.clone()),
+            Some(self.task.clone()),
+            session.cloned(),
+            Actor { kind: actor, id },
+            &body,
+            Redaction {
+                policy_version: REDACTION_POLICY_VERSION,
+                applied_rules: rules.iter().map(|r| r.as_str().to_owned()).collect(),
+            },
+            now,
+            now,
+        );
+        tx.append(NewEvent { envelope }).map_err(store_error)?;
+        Ok(())
+    }
+}
+
+fn session_change(from: SessionState, to: SessionState, trigger: SessionTrigger) -> EventBody {
+    EventBody::SessionStateChanged(session_payload(from, to, trigger))
+}
+
+fn task_change(
+    from: TaskState,
+    to: TaskState,
+    trigger: TaskTrigger,
+    approval: &ApprovalId,
+) -> TaskStateChangedPayload {
+    TaskStateChangedPayload {
+        from,
+        to,
+        trigger,
+        resume_phase: None,
+        return_state: None,
+        approval_id: Some(approval.clone()),
+        interruption: None,
+        failure: None,
+        checkpoint_id: None,
+        acceptance_ack: None,
+    }
+}
+
+fn back_state(rs: ApprovalReturnState) -> TaskState {
+    match rs {
+        ApprovalReturnState::Running => TaskState::Running,
+        ApprovalReturnState::Pr => TaskState::Pr,
+        ApprovalReturnState::Ci => TaskState::Ci,
+    }
+}
+
+fn back_phase(rs: ApprovalReturnState) -> ResumePhase {
+    match rs {
+        ApprovalReturnState::Running => ResumePhase::Running,
+        ApprovalReturnState::Pr => ResumePhase::Pr,
+        ApprovalReturnState::Ci => ResumePhase::Ci,
+    }
+}
+
+/// `Some(return_state)` when the task is `awaiting_approval` on `rec` (a blocking approval).
+fn blocking_on(tx: &Tx<'_>, rec: &Record) -> Result<Option<ApprovalReturnState>, ApprovalError> {
+    let task = tx.task(&rec.task).map_err(store_error)?;
+    Ok(task.and_then(|t| match t.awaiting {
+        Some((id, rs)) if id == rec.id && t.state == TaskState::AwaitingApproval => Some(rs),
+        _ => None,
+    }))
+}
+
+/// T-back (T17 / T18 / T19) of a blocking approval.
+fn task_back(rec: &Record, rs: ApprovalReturnState) -> EventBody {
+    EventBody::TaskStateChanged(task_change(
+        TaskState::AwaitingApproval,
+        back_state(rs),
+        TaskTrigger::ApprovalResolved,
+        &rec.id,
+    ))
+}
+
+fn resolved(
+    rec: &Record,
+    state: ResolvedState,
+    policy_rule_id: Option<&str>,
+    refusal: Option<Refusal>,
+    acp_outcome: Option<AcpOutcome>,
+) -> EventBody {
+    let scope = matches!(state, ResolvedState::Approved | ResolvedState::Denied)
+        .then_some(ApprovalScope::Once);
+    EventBody::ApprovalResolved(ApprovalResolvedPayload {
+        approval_id: rec.id.clone(),
+        state,
+        scope,
+        policy_rule_id: policy_rule_id.map(str::to_owned),
+        refusal,
+        acp_outcome,
+    })
+}
+
+fn cancelled_outcome() -> Option<AcpOutcome> {
+    Some(AcpOutcome {
+        outcome: AcpOutcomeKind::Cancelled,
+        option_id: None,
+    })
+}
+
+fn first_option(rec: &Record, kinds: &[AcpPermissionOptionKind]) -> Option<String> {
+    let options = rec
+        .acp
+        .as_ref()
+        .map(|a| a.options.as_slice())
+        .unwrap_or(&[]);
+    kinds.iter().find_map(|kind| {
+        options
+            .iter()
+            .find(|o| o.kind == *kind)
+            .map(|o| o.option_id.clone())
+    })
+}
+
+/// One resolution row of the §5 step 4 table (approved / denied / expired by `actor`) for
+/// `rec`, inside `tx`. Returns the answer for the agent (ACP) or `None` (host policy).
+fn resolve_in_tx(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    rec: &Record,
+    outcome: Outcome,
+    actor: ActorKind,
+    rule_id: Option<&str>,
+) -> Result<Option<PermissionDecision>, ApprovalError> {
+    if rec.state != ApprovalState::Pending {
+        return Err(ApprovalError::NotPending);
+    }
+    let blocking = blocking_on(tx, rec)?;
+    let none = BTreeSet::new();
+    match rec.source {
+        ApprovalSource::AcpPermission => {
+            let session = rec.session.as_ref().ok_or(ApprovalError::NotPending)?;
+            let info = tx
+                .session_info(session)
+                .map_err(store_error)?
+                .ok_or(ApprovalError::NotPending)?;
+            if info.state != SessionState::AwaitingPermission
+                || info.pending_approval.as_ref() != Some(&rec.id)
+            {
+                return Err(ApprovalError::NotPending);
+            }
+            let adapter = adapter_of(tx, session)?;
+            let w = Writer {
+                store,
+                project: &rec.project,
+                task: &rec.task,
+                adapter: adapter.as_deref(),
+            };
+            use AcpPermissionOptionKind as K;
+            let allow = first_option(rec, &[K::AllowOnce, K::AllowAlways]);
+            let reject = first_option(rec, &[K::RejectOnce, K::RejectAlways]);
+            // An approval that becomes a denial for lack of an allow option was not decided by
+            // the Allow rule: a policy record names the built-in rule instead.
+            let approved_without_allow = outcome == Outcome::Approved && allow.is_none();
+            // `allow_always` is answered but recorded with scope `once`
+            // (`acp-capabilities.md` line 102); no allow option → denied.
+            let (state, option, refusal) = match (outcome, allow, reject) {
+                (Outcome::Approved, Some(allow), _) => (ResolvedState::Approved, Some(allow), None),
+                (Outcome::Approved | Outcome::Denied, _, Some(reject)) => {
+                    (ResolvedState::Denied, Some(reject), None)
+                }
+                (Outcome::Approved | Outcome::Denied, _, None) => {
+                    (ResolvedState::Cancelled, None, Some(Refusal::Denied))
+                }
+                (Outcome::Expired, _, Some(reject)) => (ResolvedState::Expired, Some(reject), None),
+                (Outcome::Expired, _, None) => {
+                    (ResolvedState::Cancelled, None, Some(Refusal::Expired))
+                }
+            };
+            let (answer, acp_outcome) = match option {
+                Some(option_id) => (
+                    PermissionDecision::Selected {
+                        option_id: option_id.clone(),
+                    },
+                    Some(AcpOutcome {
+                        outcome: AcpOutcomeKind::Selected,
+                        option_id: Some(option_id),
+                    }),
+                ),
+                None => (PermissionDecision::Cancelled, cancelled_outcome()),
+            };
+            // An expiry names no rule; a policy deny that becomes a refusal keeps its rule.
+            let rule = match (outcome, rule_id) {
+                (Outcome::Expired, _) => None,
+                (_, Some(_)) if approved_without_allow => Some(BUILTIN_NO_ALLOW_OPTION),
+                (_, rule) => rule,
+            };
+            w.append(
+                tx,
+                Some(session),
+                actor,
+                resolved(rec, state, rule, refusal, acp_outcome),
+                &none,
+            )?;
+            if refusal.is_none() {
+                // S14: never after a refusal (a `cancelled` answer, §5A).
+                let s14 = SessionStateChangedPayload {
+                    approval_id: Some(rec.id.clone()),
+                    ..session_payload(
+                        SessionState::AwaitingPermission,
+                        SessionState::Active,
+                        SessionTrigger::PermissionResolved,
+                    )
+                };
+                w.append(
+                    tx,
+                    Some(session),
+                    actor,
+                    EventBody::SessionStateChanged(s14),
+                    &none,
+                )?;
+            }
+            if let Some(rs) = blocking {
+                w.append(tx, None, actor, task_back(rec, rs), &none)?;
+            }
+            Ok(Some(answer))
+        }
+        ApprovalSource::HostPolicy => {
+            let w = Writer {
+                store,
+                project: &rec.project,
+                task: &rec.task,
+                adapter: None,
+            };
+            let state = match outcome {
+                Outcome::Approved => ResolvedState::Approved,
+                Outcome::Denied => ResolvedState::Denied,
+                Outcome::Expired => ResolvedState::Expired,
+            };
+            let rule = if outcome == Outcome::Expired {
+                None
+            } else {
+                rule_id
+            };
+            w.append(
+                tx,
+                None,
+                actor,
+                resolved(rec, state, rule, None, None),
+                &none,
+            )?;
+            let reason = match outcome {
+                Outcome::Approved => None,
+                Outcome::Denied => Some(AbandonReason::ApprovalDenied),
+                Outcome::Expired => Some(AbandonReason::ApprovalExpired),
+            };
+            if let (Some(reason), Some(op)) = (reason, &rec.operation) {
+                w.append(
+                    tx,
+                    None,
+                    ActorKind::Orchestrator,
+                    EventBody::OperationAbandoned(OperationAbandonedPayload {
+                        operation_id: op.clone(),
+                        reason,
+                    }),
+                    &none,
+                )?;
+            }
+            if let Some(rs) = blocking {
+                w.append(tx, None, actor, task_back(rec, rs), &none)?;
+            }
+            Ok(None)
+        }
+    }
+}
+
+fn session_payload(
+    from: SessionState,
+    to: SessionState,
+    trigger: SessionTrigger,
+) -> SessionStateChangedPayload {
+    SessionStateChangedPayload {
+        from,
+        to,
+        trigger,
+        turn_id: None,
+        stop_reason: None,
+        external_session_id: None,
+        launch_method: None,
+        approval_id: None,
+        outcome: None,
+        error: None,
+    }
+}
+
+/// The workspace scope of the task and its cwd (the task worktree), or `None` when it has none
+/// or it is unusable (the request is then `unclassified` with an `Ask` verdict).
+fn scope_of(worktree: Option<&str>) -> Option<(WorkspaceScope, ScopedPath)> {
+    let root = worktree?;
+    let scope = WorkspaceScope::new(&[PathBuf::from(root)]).ok()?;
+    match scope.check(root, None, PathIntent::Cwd) {
+        ScopeDecision::Allow(base) => Some((scope, base)),
+        ScopeDecision::Ask(_) | ScopeDecision::Deny(_) => None,
+    }
+}
+
+/// Class and path verdict of an ACP `toolCall`, only from the path-checked classifier
+/// (`classify_permission`; P4-2 review: the command-only classifier may say `read_only` without
+/// any path check and must never feed an auto-approval).
+pub(crate) fn classify_checked(
+    tool_call: &Value,
+    scope: Option<&(WorkspaceScope, ScopedPath)>,
+) -> (PolicyClass, PathVerdict) {
+    match scope {
+        Some((scope, base)) => {
+            let c = classify_permission(tool_call, scope, base);
+            (c.class, PathVerdict::of(&c.paths))
+        }
+        None => (
+            PolicyClass::Unclassified,
+            PathVerdict {
+                any_deny: false,
+                any_ask: true,
+            },
+        ),
+    }
+}
+
+/// Where the policy rules come from.
+enum RuleSource {
+    /// `<app data>/policy.json`, read for every request (never a file of a repo).
+    File(PathBuf),
+    /// [`ApprovalService::with_unchecked_policy_for_tests`]: rules given directly, unvalidated.
+    Fixed(PolicyFile),
+}
+
+impl RuleSource {
+    /// The rules of this request ([`load_policy`]): a file that fails validation keeps only its
+    /// usable `Deny` rules, a file that is not JSON applies none (every request goes to the
+    /// user). The error is logged without the file's contents.
+    fn load(&self) -> PolicyLoad {
+        match self {
+            Self::Fixed(file) => PolicyLoad {
+                file: file.clone(),
+                status: PolicyStatus::Loaded,
+            },
+            Self::File(path) => {
+                let load = load_policy(path);
+                match &load.status {
+                    PolicyStatus::Loaded => {}
+                    PolicyStatus::DenyRulesOnly { error, deny_rules } => tracing::warn!(
+                        error = %error,
+                        deny_rules,
+                        "invalid policy file: only its deny rules apply"
+                    ),
+                    PolicyStatus::Ignored { error } => tracing::warn!(
+                        error = %error,
+                        "policy file ignored; every request goes to the user"
+                    ),
+                }
+                load
+            }
+        }
+    }
+}
+
+fn option_kind(kind: PermissionKind) -> Option<AcpPermissionOptionKind> {
+    match kind {
+        PermissionKind::AllowOnce => Some(AcpPermissionOptionKind::AllowOnce),
+        PermissionKind::AllowAlways => Some(AcpPermissionOptionKind::AllowAlways),
+        PermissionKind::RejectOnce => Some(AcpPermissionOptionKind::RejectOnce),
+        PermissionKind::RejectAlways => Some(AcpPermissionOptionKind::RejectAlways),
+        PermissionKind::Unknown => None,
+    }
+}
+
+/// §5 steps 3.1–3.5 up to the commit: guards, classification, policy, the payload.
+#[allow(clippy::too_many_arguments)]
+fn prepare(
+    store: &Store,
+    redactor: &Redactor,
+    policy: &RuleSource,
+    task: &TaskId,
+    session: &SessionId,
+    tool_call: &Value,
+    options: &[PermissionOptionView],
+    expires_at: Option<Timestamp>,
+) -> Result<Prepared, String> {
+    let info = store
+        .session_info(session)
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown session")?;
+    if &info.task_id != task {
+        return Err("session belongs to another task".into());
+    }
+    // §5A row C5: S10 is legal only from `active`.
+    if info.state != SessionState::Active {
+        return Err(format!("session is {:?}, not active", info.state));
+    }
+    let row = store
+        .task(task)
+        .map_err(|e| e.to_string())?
+        .ok_or("unknown task")?;
+    // `checkpoint-and-replay.md` line 96: blocking in `running`, non-blocking in `verifying` /
+    // `review`, refused in every other state (T33 / T40 allow only actor policy).
+    let return_state = match row.state {
+        TaskState::Running => Some(ApprovalReturnState::Running),
+        TaskState::Verifying | TaskState::Review => None,
+        other => return Err(format!("task is {other:?}; no permission can be recorded")),
+    };
+    let adapter = store
+        .sessions_of(task)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|s| &s.id == session)
+        .map(|s| s.adapter_id.as_str().to_owned());
+
+    let scope = scope_of(row.worktree_path.as_deref());
+    let (class, verdict) = classify_checked(tool_call, scope.as_ref());
+    let decision = decide(class, verdict, &policy.load().file);
+
+    let mut rules = BTreeSet::new();
+    let raw_id = tool_call
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let (tool_call_id, _) = bound_within(raw_id, TOOL_CALL_ID);
+    let title = redactor.redact_text(
+        tool_call
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    );
+    rules.extend(title.applied);
+    let title = title.value;
+    let mut recorded = Vec::new();
+    for o in options {
+        let Some(kind) = option_kind(o.kind) else {
+            continue;
+        };
+        if o.option_id.chars().count() > OPTION_TEXT {
+            continue;
+        }
+        let name = redactor.redact_text(&o.name);
+        rules.extend(name.applied);
+        let (name, cut) = bound_within(&name.value, OPTION_TEXT);
+        if cut {
+            rules.insert(RedactionRule::Truncated);
+        }
+        recorded.push(AcpPermissionOption {
+            option_id: o.option_id.clone(),
+            kind,
+            name: Some(name),
+        });
+    }
+    if recorded.is_empty() {
+        return Err("the request offers no option AgentDock can record".into());
+    }
+    let payload = ApprovalRequestedPayload {
+        approval_id: ApprovalId::generate(),
+        source: ApprovalSource::AcpPermission,
+        operation_kind: "tool_call".into(),
+        classified_kind: Some(wire_class(class)),
+        // Of the stored (bounded, redacted) values: the validator recomputes it from them.
+        operation_fingerprint: acp_permission_fingerprint(&tool_call_id, &title),
+        operation_id: None,
+        title,
+        scope: ApprovalScope::Once,
+        return_state,
+        acp: Some(AcpPermissionContext {
+            tool_call_id,
+            options: recorded,
+        }),
+        expires_at,
+        request_kind: None,
+    };
+    Ok(Prepared {
+        project: info.project_id,
+        adapter,
+        task_state: row.state,
+        return_state,
+        payload,
+        rules,
+        decision,
+    })
+}
+
+impl ApprovalService {
+    pub fn new(
+        store: Arc<Store>,
+        policy_path: PathBuf,
+        clock: Arc<dyn Clock>,
+        acp_ttl: Duration,
+    ) -> Self {
+        Self {
+            store,
+            rules: Arc::new(RuleSource::File(policy_path)),
+            clock,
+            acp_ttl,
+            redactor: Arc::new(Redactor::new(&[], &[])),
+            live: Mutex::new(HashMap::new()),
+            lock: tokio::sync::Mutex::new(()),
+            session_gens: Mutex::new(HashMap::new()),
+            task_gens: Mutex::new(HashMap::new()),
+            cancelled_turns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The redactor of titles and option names (the app's, with its known secrets and home
+    /// directories). Without it only the built-in patterns apply.
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.redactor = redactor;
+        self
+    }
+
+    /// **Tests only.** Uses `file` as is instead of reading `policy_path`: no validation at all
+    /// (P4-3 §6 builds a `PolicyFile` that `load_policy_file` refuses, to prove that [`decide`]
+    /// and the projector themselves never let policy approve a user-only class). Hidden from
+    /// the docs; the desktop app never calls it (its rules come from app data only, through
+    /// [`load_policy`]). Public only because the integration tests are another crate.
+    #[doc(hidden)]
+    pub fn with_unchecked_policy_for_tests(mut self, file: PolicyFile) -> Self {
+        self.rules = Arc::new(RuleSource::Fixed(file));
+        self
+    }
+
+    /// What the policy file currently gives (read now, like every request reads it), for the
+    /// UI to say why rules do not apply (P4-4 shows it).
+    pub fn policy_status(&self) -> PolicyStatus {
+        self.rules.load().status
+    }
+
+    fn generation(&self, session: &SessionId, task: &TaskId) -> (u64, u64) {
+        (
+            lock(&self.session_gens).get(session).copied().unwrap_or(0),
+            lock(&self.task_gens).get(task).copied().unwrap_or(0),
+        )
+    }
+
+    fn bump_session(&self, session: &SessionId) {
+        *lock(&self.session_gens).entry(session.clone()).or_insert(0) += 1;
+    }
+
+    fn bump_task(&self, task: &TaskId) {
+        *lock(&self.task_gens).entry(task.clone()).or_insert(0) += 1;
+    }
+
+    /// Answers the live ticket of `id` (only after the commit that resolved it) and forgets it.
+    fn answer(&self, id: &ApprovalId, decision: PermissionDecision) {
+        let Some(live) = lock(&self.live).remove(id) else {
+            return;
+        };
+        let answered = match live.conn.upgrade() {
+            Some(conn) => conn
+                .respond_permission(live.ticket, decision)
+                .map_err(|e| e.to_string()),
+            None => Err("connection gone".to_owned()),
+        };
+        if let Err(error) = answered {
+            // The store is not changed (§5 step 4): the resolution is already committed.
+            tracing::warn!(approval_id = %id.as_str(), %error, "the agent could not be answered");
+        }
+    }
+
+    /// §5A row C5 and the other refusals: nothing is recorded, the agent is answered `cancelled`.
+    fn refuse(
+        conn: &Weak<AcpConnection>,
+        ticket: PermissionTicket,
+        session: &SessionId,
+        why: &str,
+    ) {
+        let answered = conn.upgrade().map(|c| {
+            c.respond_permission(ticket, PermissionDecision::Cancelled)
+                .map_err(|e| e.to_string())
+        });
+        tracing::warn!(
+            session_id = %session.as_str(),
+            reason = why,
+            answered = matches!(answered, Some(Ok(()))),
+            "permission request refused without recording it (P4-3 §5A row C5)"
+        );
+    }
+
+    async fn handle_permission(&self, ctx: PermissionContext) {
+        let gen0 = self.generation(&ctx.session_id, &ctx.task_id);
+        let PermissionContext {
+            task_id,
+            session_id,
+            turn_id,
+            ticket,
+            tool_call,
+            options,
+            connection,
+        } = ctx;
+        // §5 step 6: a pending approval keeps only a weak reference.
+        let conn = Arc::downgrade(&connection);
+        drop(connection);
+        let expires_at = timestamp_after(self.clock.now(), self.acp_ttl);
+        let prepared = {
+            let (store, redactor, policy) = (
+                Arc::clone(&self.store),
+                Arc::clone(&self.redactor),
+                Arc::clone(&self.rules),
+            );
+            let (task, session) = (task_id.clone(), session_id.clone());
+            blocking(move || {
+                prepare(
+                    &store, &redactor, &policy, &task, &session, &tool_call, &options, expires_at,
+                )
+            })
+            .await
+        };
+        let prepared = match prepared {
+            Ok(Ok(p)) => p,
+            Ok(Err(why)) => return Self::refuse(&conn, ticket, &session_id, &why),
+            Err(e) => return Self::refuse(&conn, ticket, &session_id, &e.to_string()),
+        };
+
+        let _serial = self.lock.lock().await;
+        if self.generation(&session_id, &task_id) != gen0 {
+            return Self::refuse(
+                &conn,
+                ticket,
+                &session_id,
+                "the turn or the task was cancelled before the request was recorded",
+            );
+        }
+        if lock(&self.cancelled_turns).get(&session_id) == Some(&turn_id) {
+            return Self::refuse(
+                &conn,
+                ticket,
+                &session_id,
+                "the request belongs to a turn that was already cancelled",
+            );
+        }
+        let id = prepared.payload.approval_id.clone();
+        let decision = prepared.decision.clone();
+        let committed = {
+            let store = Arc::clone(&self.store);
+            let (task, session) = (task_id.clone(), session_id.clone());
+            blocking(move || record(&store, &task, &session, prepared)).await
+        };
+        match committed {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => {
+                return Self::refuse(&conn, ticket, &session_id, &e.to_string());
+            }
+        }
+        lock(&self.live).insert(id.clone(), Live { conn, ticket });
+        let (outcome, rule) = match decision {
+            PolicyDecision::Approve { rule_id } => (Outcome::Approved, rule_id),
+            PolicyDecision::Deny { rule_id } => (Outcome::Denied, rule_id),
+            // Wait for the user or the expiry.
+            PolicyDecision::AskUser => return,
+        };
+        if let Err(e) = self
+            .resolve_locked(&id, outcome, ActorKind::Policy, Some(rule))
+            .await
+        {
+            tracing::warn!(approval_id = %id.as_str(), error = %e, "policy decision not recorded");
+        }
+    }
+
+    /// Commits one resolution of `id` and then answers the agent. The caller holds `self.lock`.
+    async fn resolve_locked(
+        &self,
+        id: &ApprovalId,
+        outcome: Outcome,
+        actor: ActorKind,
+        rule: Option<String>,
+    ) -> Result<(), ApprovalError> {
+        let store = Arc::clone(&self.store);
+        let approval = id.clone();
+        let answer = blocking(move || {
+            run_tx(&store, |tx| {
+                let rec = read_record(tx, &approval)?.ok_or(ApprovalError::NotFound)?;
+                resolve_in_tx(tx, &store, &rec, outcome, actor, rule.as_deref())
+            })
+        })
+        .await??;
+        if let Some(decision) = answer {
+            self.answer(id, decision);
+        }
+        Ok(())
+    }
+
+    /// Called from the Tauri command. `shown_fingerprint` is the operation_fingerprint the UI
+    /// displayed. Check order: `NotFound` → `WrongTask` → `NotPending` → `Expired` →
+    /// `FingerprintMismatch`; then the §5 step 4 row with actor `user`, committed before the
+    /// agent is answered.
+    pub async fn resolve_by_user(
+        &self,
+        task_id: &TaskId,
+        approval_id: &ApprovalId,
+        decision: UserDecision,
+        shown_fingerprint: &Sha256Hex,
+    ) -> Result<(), ApprovalError> {
+        let _serial = self.lock.lock().await;
+        let now = self.clock.now();
+        let store = Arc::clone(&self.store);
+        let (task, approval, shown) = (
+            task_id.clone(),
+            approval_id.clone(),
+            shown_fingerprint.clone(),
+        );
+        let outcome = match decision {
+            UserDecision::Approve => Outcome::Approved,
+            UserDecision::Deny => Outcome::Denied,
+        };
+        let answer = blocking(move || {
+            run_tx(&store, |tx| {
+                let rec = read_record(tx, &approval)?.ok_or(ApprovalError::NotFound)?;
+                if rec.task != task {
+                    return Err(ApprovalError::WrongTask);
+                }
+                if rec.state != ApprovalState::Pending {
+                    return Err(ApprovalError::NotPending);
+                }
+                if rec.expires_at.is_some_and(|at| now >= at) {
+                    return Err(ApprovalError::Expired);
+                }
+                if rec.fingerprint != shown {
+                    return Err(ApprovalError::FingerprintMismatch);
+                }
+                resolve_in_tx(tx, &store, &rec, outcome, ActorKind::User, None)
+            })
+        })
+        .await??;
+        if let Some(decision) = answer {
+            self.answer(approval_id, decision);
+        }
+        Ok(())
+    }
+
+    /// The task's pending approvals, in request order (`approvals_pending`).
+    pub async fn pending(&self, task_id: &TaskId) -> Result<Vec<PendingApproval>, ApprovalError> {
+        let store = Arc::clone(&self.store);
+        let task = task_id.clone();
+        blocking(move || {
+            run_tx(&store, |tx| {
+                read_records(tx, "a.task_id = ?1 AND a.state = 'pending'", task.as_str())
+            })
+        })
+        .await?
+        .map(|records| records.iter().map(Record::pending_view).collect())
+    }
+
+    /// Background loop: every 1 s, expire pending approvals whose `expires_at <= now`
+    /// (`approval.resolved{expired}` or the `refusal: expired` shape, actor policy).
+    pub async fn run_expiry_loop(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(EXPIRY_TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.expire_due().await;
+        }
+    }
+
+    async fn expire_due(&self) {
+        let _serial = self.lock.lock().await;
+        let now = self.clock.now();
+        let store = Arc::clone(&self.store);
+        let due = blocking(move || {
+            run_tx(&store, |tx| {
+                read_records(tx, "a.state = ?1 AND a.expires_at IS NOT NULL", "pending")
+            })
+        })
+        .await;
+        let due = match due {
+            Ok(Ok(records)) => records,
+            Ok(Err(e)) | Err(e) => {
+                tracing::warn!(error = %e, "pending approvals could not be read for expiry");
+                return;
+            }
+        };
+        for rec in due
+            .into_iter()
+            .filter(|r| r.expires_at.is_some_and(|at| at <= now))
+        {
+            if let Err(e) = self
+                .resolve_locked(&rec.id, Outcome::Expired, ActorKind::Policy, None)
+                .await
+            {
+                tracing::warn!(approval_id = %rec.id.as_str(), error = %e, "expiry not recorded");
+            }
+        }
+    }
+
+    /// The current turn is being cancelled (§5A row C2 steps 1–2): if the session has a pending
+    /// approval, persist `approval.resolved{cancelled}` with actor `by` (+ T-back when blocking) in
+    /// one transaction, then answer the ticket `cancelled`. No pending approval → `Ok(())` and
+    /// nothing written. `Orchestrator` only for a non-blocking approval; a blocking one →
+    /// `Err(Rejected)`, nothing written.
+    pub async fn cancel_for_session(
+        &self,
+        session_id: &SessionId,
+        by: CancelActor,
+    ) -> Result<(), ApprovalError> {
+        self.bump_session(session_id);
+        let _serial = self.lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let session = session_id.clone();
+        let (cancelled, turn) = blocking(move || {
+            run_tx(&store, |tx| {
+                let Some(info) = tx.session_info(&session).map_err(store_error)? else {
+                    return Ok((None, None));
+                };
+                let turn = match info.state {
+                    SessionState::Active | SessionState::AwaitingPermission => {
+                        current_turn(tx, &session)?
+                    }
+                    _ => None,
+                };
+                let Some(pending) = info.pending_approval else {
+                    return Ok((None, turn));
+                };
+                let rec = read_record(tx, &pending)?.ok_or(ApprovalError::NotFound)?;
+                let blocking = blocking_on(tx, &rec)?;
+                if blocking.is_some() && by == CancelActor::Orchestrator {
+                    return Err(ApprovalError::Rejected(
+                        "a blocking approval is cancelled by the user only (T17)".into(),
+                    ));
+                }
+                let w = Writer {
+                    store: &store,
+                    project: &rec.project,
+                    task: &rec.task,
+                    adapter: None,
+                };
+                let none = BTreeSet::new();
+                w.append(
+                    tx,
+                    Some(&session),
+                    by.actor(),
+                    resolved(
+                        &rec,
+                        ResolvedState::Cancelled,
+                        None,
+                        None,
+                        cancelled_outcome(),
+                    ),
+                    &none,
+                )?;
+                if let Some(rs) = blocking {
+                    w.append(tx, None, by.actor(), task_back(&rec, rs), &none)?;
+                }
+                Ok((Some(rec.id), turn))
+            })
+        })
+        .await??;
+        if let Some(turn) = turn {
+            lock(&self.cancelled_turns).insert(session_id.clone(), turn);
+        }
+        if let Some(id) = cancelled {
+            // `K` also answers and drops every waiting request of the session (§5A row C2 step 2).
+            self.answer(&id, PermissionDecision::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Phase-exit step 2 (§5A row H0): every open approval of the task → `cancelled` (actor `by`)
+    /// and its agent answered `cancelled`; host-policy operations of those approvals →
+    /// `abandoned`, approved-but-unused host-policy grants → `invalidated` (actor orchestrator);
+    /// any other `recorded` operation of the task → `abandoned`. Writes no task transition and no
+    /// session event. Returns the approvals it cancelled or invalidated.
+    pub async fn cancel_open_for_task(
+        &self,
+        task_id: &TaskId,
+        by: CancelActor,
+    ) -> Result<Vec<ApprovalId>, ApprovalError> {
+        self.bump_task(task_id);
+        let _serial = self.lock.lock().await;
+        let store = Arc::clone(&self.store);
+        let task = task_id.clone();
+        let done = blocking(move || run_tx(&store, |tx| cancel_open_in_tx(tx, &store, &task, by)))
+            .await??;
+        for (id, source) in &done {
+            if *source == ApprovalSource::AcpPermission {
+                self.answer(id, PermissionDecision::Cancelled);
+            }
+        }
+        Ok(done.into_iter().map(|(id, _)| id).collect())
+    }
+
+    async fn handle_closed(&self, session_id: SessionId, reason: CloseReason) {
+        let _serial = self.lock.lock().await;
+        // The connection is gone: no later request of this session can reach `on_permission`.
+        // (Sessions that close while not `awaiting_permission` are not reported here; their
+        // entries stay, a few bytes each.)
+        lock(&self.session_gens).remove(&session_id);
+        lock(&self.cancelled_turns).remove(&session_id);
+        let store = Arc::clone(&self.store);
+        let session = session_id.clone();
+        let r = reason.clone();
+        let result =
+            blocking(move || run_tx(&store, |tx| close_in_tx(tx, &store, &session, &r))).await;
+        match result {
+            Ok(Ok(Some(id))) => {
+                // A4: best effort, the connection is broken; A2: the process is gone.
+                self.answer(&id, PermissionDecision::Cancelled);
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) | Err(e) => tracing::warn!(
+                session_id = %session_id.as_str(),
+                error = %e,
+                "the close of a session awaiting permission could not be recorded"
+            ),
+        }
+    }
+}
+
+/// §5 step 3.5: approval.requested + S10 (+ T12 when blocking), all actor adapter, in one
+/// transaction that re-reads the session and task state.
+fn record(
+    store: &Store,
+    task: &TaskId,
+    session: &SessionId,
+    p: Prepared,
+) -> Result<(), ApprovalError> {
+    run_tx(store, |tx| {
+        let info = tx
+            .session_info(session)
+            .map_err(store_error)?
+            .ok_or_else(|| ApprovalError::Rejected("unknown session".into()))?;
+        if info.state != SessionState::Active {
+            return Err(ApprovalError::Rejected("session is not active".into()));
+        }
+        let state = tx.task(task).map_err(store_error)?.map(|t| t.state);
+        if state != Some(p.task_state) {
+            return Err(ApprovalError::Rejected("the task state changed".into()));
+        }
+        let w = Writer {
+            store,
+            project: &p.project,
+            task,
+            adapter: p.adapter.as_deref(),
+        };
+        let id = p.payload.approval_id.clone();
+        let return_state = p.return_state;
+        w.append(
+            tx,
+            Some(session),
+            ActorKind::Adapter,
+            EventBody::ApprovalRequested(p.payload),
+            &p.rules,
+        )?;
+        let none = BTreeSet::new();
+        let mut s10 = session_payload(
+            SessionState::Active,
+            SessionState::AwaitingPermission,
+            SessionTrigger::PermissionRequested,
+        );
+        s10.approval_id = Some(id.clone());
+        w.append(
+            tx,
+            Some(session),
+            ActorKind::Adapter,
+            EventBody::SessionStateChanged(s10),
+            &none,
+        )?;
+        if let Some(rs) = return_state {
+            let mut t12 = task_change(
+                TaskState::Running,
+                TaskState::AwaitingApproval,
+                TaskTrigger::ApprovalRequested,
+                &id,
+            );
+            t12.return_state = Some(rs);
+            w.append(
+                tx,
+                None,
+                ActorKind::Adapter,
+                EventBody::TaskStateChanged(t12),
+                &none,
+            )?;
+        }
+        Ok(())
+    })
+}
+
+fn cancel_open_in_tx(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    task: &TaskId,
+    by: CancelActor,
+) -> Result<Vec<(ApprovalId, ApprovalSource)>, ApprovalError> {
+    let none = BTreeSet::new();
+    let open = read_records(
+        tx,
+        "a.task_id = ?1 AND (a.state = 'pending' OR (a.state = 'approved' \
+         AND a.source = 'host_policy' AND a.consumed = 0))",
+        task.as_str(),
+    )?;
+    let mut done = Vec::new();
+    let mut project = None;
+    for rec in &open {
+        let w = Writer {
+            store,
+            project: &rec.project,
+            task: &rec.task,
+            adapter: None,
+        };
+        project.get_or_insert_with(|| rec.project.clone());
+        let abandon = |tx: &mut Tx<'_>, reason| match &rec.operation {
+            Some(op) => w.append(
+                tx,
+                None,
+                ActorKind::Orchestrator,
+                EventBody::OperationAbandoned(OperationAbandonedPayload {
+                    operation_id: op.clone(),
+                    reason,
+                }),
+                &none,
+            ),
+            None => Ok(()),
+        };
+        match (rec.source, rec.state) {
+            (ApprovalSource::AcpPermission, ApprovalState::Pending) => {
+                w.append(
+                    tx,
+                    rec.session.as_ref(),
+                    by.actor(),
+                    resolved(
+                        rec,
+                        ResolvedState::Cancelled,
+                        None,
+                        None,
+                        cancelled_outcome(),
+                    ),
+                    &none,
+                )?;
+            }
+            (ApprovalSource::HostPolicy, ApprovalState::Pending) => {
+                w.append(
+                    tx,
+                    None,
+                    by.actor(),
+                    resolved(rec, ResolvedState::Cancelled, None, None, None),
+                    &none,
+                )?;
+                abandon(tx, AbandonReason::ApprovalCancelled)?;
+            }
+            (ApprovalSource::HostPolicy, ApprovalState::Approved) if !rec.consumed => {
+                w.append(
+                    tx,
+                    None,
+                    ActorKind::Orchestrator,
+                    resolved(rec, ResolvedState::Invalidated, None, None, None),
+                    &none,
+                )?;
+                abandon(tx, AbandonReason::ApprovalInvalidated)?;
+            }
+            (ApprovalSource::AcpPermission | ApprovalSource::HostPolicy, _) => continue,
+        }
+        done.push((rec.id.clone(), rec.source));
+    }
+    // Defensive (§5 step 7): a `recorded` operation whose approval already ended.
+    for (op, state) in recorded_operations(tx, task)? {
+        let reason = match state {
+            ApprovalState::Denied => AbandonReason::ApprovalDenied,
+            ApprovalState::Expired => AbandonReason::ApprovalExpired,
+            ApprovalState::Cancelled => AbandonReason::ApprovalCancelled,
+            ApprovalState::Invalidated => AbandonReason::ApprovalInvalidated,
+            ApprovalState::Pending | ApprovalState::Approved | ApprovalState::Answered => continue,
+        };
+        let project = match &project {
+            Some(p) => p.clone(),
+            None => tx
+                .task(task)
+                .map_err(store_error)?
+                .map(|t| t.project_id)
+                .ok_or(ApprovalError::NotFound)?,
+        };
+        let w = Writer {
+            store,
+            project: &project,
+            task,
+            adapter: None,
+        };
+        w.append(
+            tx,
+            None,
+            ActorKind::Orchestrator,
+            EventBody::OperationAbandoned(OperationAbandonedPayload {
+                operation_id: op,
+                reason,
+            }),
+            &none,
+        )?;
+    }
+    Ok(done)
+}
+
+/// §5 step 6: rows C3, C4, A2, A4 and H3 of §5A. Returns the approval it ended, if any.
+fn close_in_tx(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    session: &SessionId,
+    reason: &CloseReason,
+) -> Result<Option<ApprovalId>, ApprovalError> {
+    let Some(info) = tx.session_info(session).map_err(store_error)? else {
+        return Ok(None);
+    };
+    // The user's S14 committed first (rule 7): the runtime re-reads and writes S12 / S13.
+    if info.state != SessionState::AwaitingPermission {
+        return Ok(None);
+    }
+    // Rows C3 / C4: the approval of a cancelled turn is already resolved; only a pending one is
+    // ended here (A2 / A4).
+    let pending = match &info.pending_approval {
+        Some(id) => read_record(tx, id)?.filter(|r| r.state == ApprovalState::Pending),
+        None => None,
+    };
+    let blocking = match &pending {
+        Some(rec) => blocking_on(tx, rec)?,
+        None => None,
+    };
+    let adapter = adapter_of(tx, session)?;
+    let w = Writer {
+        store,
+        project: &info.project_id,
+        task: &info.task_id,
+        adapter: adapter.as_deref(),
+    };
+    let none = BTreeSet::new();
+    let interruption = |reason: InterruptionReason, rs: ApprovalReturnState, rec: &Record| {
+        let mut p = task_change(
+            TaskState::AwaitingApproval,
+            TaskState::Interrupted,
+            TaskTrigger::Interruption,
+            &rec.id,
+        );
+        p.interruption = Some(Interruption {
+            reason,
+            phase: back_phase(rs),
+            detail: None,
+            retry_hint: None,
+            auto_resume_armed: false,
+            summary_id: None,
+            open_operation_ids: None,
+        });
+        EventBody::TaskStateChanged(p)
+    };
+    match reason {
+        CloseReason::ProcessExited { .. } | CloseReason::ShutDown => {
+            // A2 / C3 / H3: S16 first, then `invalidated` (legal only after S16), then T20.
+            w.append(
+                tx,
+                Some(session),
+                ActorKind::Adapter,
+                session_change(
+                    SessionState::AwaitingPermission,
+                    SessionState::Disconnected,
+                    SessionTrigger::ProcessExited,
+                ),
+                &none,
+            )?;
+            if let Some(rec) = &pending {
+                w.append(
+                    tx,
+                    Some(session),
+                    ActorKind::Orchestrator,
+                    resolved(rec, ResolvedState::Invalidated, None, None, None),
+                    &none,
+                )?;
+                if let Some(rs) = blocking {
+                    w.append(
+                        tx,
+                        None,
+                        ActorKind::Adapter,
+                        interruption(InterruptionReason::AdapterDisconnected, rs, rec),
+                        &none,
+                    )?;
+                }
+            }
+        }
+        CloseReason::ProtocolError(_) | CloseReason::LineTooLong => {
+            // A4 / C4: `cancelled` first (S23 needs no pending approval), then S23, then T20.
+            if let Some(rec) = &pending {
+                w.append(
+                    tx,
+                    Some(session),
+                    ActorKind::Orchestrator,
+                    resolved(
+                        rec,
+                        ResolvedState::Cancelled,
+                        None,
+                        None,
+                        cancelled_outcome(),
+                    ),
+                    &none,
+                )?;
+            }
+            let code = match reason {
+                CloseReason::LineTooLong => "line_too_long",
+                _ => "protocol_error",
+            };
+            let mut s23 = session_payload(
+                SessionState::AwaitingPermission,
+                SessionState::Failed,
+                SessionTrigger::ProtocolError,
+            );
+            s23.outcome = Some(SessionOutcome::Failed);
+            s23.error = Some(Failure {
+                code: code.into(),
+                message: None,
+            });
+            w.append(
+                tx,
+                Some(session),
+                ActorKind::Orchestrator,
+                EventBody::SessionStateChanged(s23),
+                &none,
+            )?;
+            if let (Some(rec), Some(rs)) = (&pending, blocking) {
+                w.append(
+                    tx,
+                    None,
+                    ActorKind::Orchestrator,
+                    interruption(InterruptionReason::SessionUnavailable, rs, rec),
+                    &none,
+                )?;
+            }
+        }
+    }
+    Ok(pending.map(|r| r.id))
+}
+
+impl PermissionHandler for ApprovalService {
+    fn on_permission(&self, ctx: PermissionContext) -> BoxFut<'_> {
+        Box::pin(self.handle_permission(ctx))
+    }
+
+    /// P3-5's trait has no actor: a turn cancel through `SessionRuntime::cancel` is the user's.
+    fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
+        Box::pin(async move {
+            if let Err(e) = self
+                .cancel_for_session(&session_id, CancelActor::User)
+                .await
+            {
+                tracing::warn!(
+                    session_id = %session_id.as_str(),
+                    error = %e,
+                    "the pending approval of a cancelled turn could not be cancelled"
+                );
+            }
+        })
+    }
+
+    fn on_session_closed(&self, session_id: SessionId, reason: CloseReason) -> BoxFut<'_> {
+        Box::pin(self.handle_closed(session_id, reason))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_after_adds_across_dates() {
+        let t = Timestamp::parse("2026-12-31T23:59:59.900Z").unwrap();
+        assert_eq!(
+            timestamp_after(t, Duration::from_millis(250))
+                .unwrap()
+                .to_string(),
+            "2027-01-01T00:00:00.150Z"
+        );
+        let leap = Timestamp::parse("2028-02-28T12:00:00.000Z").unwrap();
+        assert_eq!(
+            timestamp_after(leap, Duration::from_secs(86_400))
+                .unwrap()
+                .to_string(),
+            "2028-02-29T12:00:00.000Z"
+        );
+        assert_eq!(
+            timestamp_after(leap, DEFAULT_ACP_TTL).unwrap().to_string(),
+            "2028-02-28T12:10:00.000Z"
+        );
+    }
+
+    fn scratch(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir = std::env::temp_dir().join(format!(
+            "agent dock 測試-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join("work tree")).unwrap();
+        long_path(&dir)
+    }
+
+    /// The canonical long form of an existing directory, without the `\\?\` prefix: the
+    /// windows-latest runner's TEMP is an 8.3 path (`C:\Users\RUNNER~1\...`), which the
+    /// workspace scope treats as an ask (APR-5), so no worktree under it is a usable scope.
+    fn long_path(path: &std::path::Path) -> PathBuf {
+        let canonical = std::fs::canonicalize(path).unwrap();
+        match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+            _ => canonical,
+        }
+    }
+
+    fn allow(id: &str, class: PolicyClass) -> agentdock_policy::PolicyRule {
+        agentdock_policy::PolicyRule {
+            id: id.into(),
+            class,
+            decision: agentdock_policy::RuleDecision::Allow,
+            created_by_user: true,
+        }
+    }
+
+    /// P4-2 review: the command-only classifier says `read_only` for `cat ../secret.txt` without
+    /// any path check. `classify_checked` must use the path-checked classifier, so an Allow rule
+    /// for `read_only` never approves a read outside the workspace.
+    #[test]
+    fn only_path_checked_classification_feeds_decide() {
+        let dir = scratch("checked");
+        let root = dir.join("work tree");
+        std::fs::write(dir.join("secret.txt"), "outside").unwrap();
+        std::fs::write(root.join("inside.txt"), "inside").unwrap();
+        let scope = scope_of(root.to_str());
+        assert!(scope.is_some(), "the worktree is a usable scope");
+        let file = PolicyFile {
+            version: 1,
+            rules: vec![allow("read-all", PolicyClass::ReadOnly)],
+        };
+        let outside = serde_json::json!({
+            "toolCallId": "call_1", "title": "Read", "kind": "execute",
+            "rawInput": {"command": "cat ../secret.txt"}
+        });
+        let (class, verdict) = classify_checked(&outside, scope.as_ref());
+        let decision = decide(class, verdict, &file);
+        assert!(
+            !matches!(decision, PolicyDecision::Approve { .. }),
+            "{class:?} {verdict:?} → {decision:?}"
+        );
+        // The same rule does approve a read inside the workspace (the test is not vacuous).
+        let inside = serde_json::json!({
+            "toolCallId": "call_2", "title": "Read", "kind": "execute",
+            "rawInput": {"command": "cat inside.txt"}
+        });
+        let (class, verdict) = classify_checked(&inside, scope.as_ref());
+        assert_eq!(
+            decide(class, verdict, &file),
+            PolicyDecision::Approve {
+                rule_id: "read-all".into()
+            },
+            "{class:?} {verdict:?}"
+        );
+        // No usable scope (no worktree): unclassified + Ask, never an approval.
+        let (class, verdict) = classify_checked(&inside, None);
+        assert_eq!(class, PolicyClass::Unclassified);
+        assert!(verdict.any_ask);
+        assert_eq!(decide(class, verdict, &file), PolicyDecision::AskUser);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `OperationKind` → class: one exhaustive match; the classes P4-3b needs map as §5 step 6.
+    #[test]
+    fn wire_and_policy_classes_round_trip() {
+        for c in [
+            PolicyClass::ReadOnly,
+            PolicyClass::WorkspaceEdit,
+            PolicyClass::Command,
+            PolicyClass::ConfigWrite,
+            PolicyClass::ExternalWrite,
+            PolicyClass::PrWrite,
+            PolicyClass::GitPush,
+            PolicyClass::WorktreeRemove,
+            PolicyClass::BranchDelete,
+            PolicyClass::PrMerge,
+            PolicyClass::ForcePush,
+            PolicyClass::DestructiveCommand,
+            PolicyClass::Unclassified,
+        ] {
+            assert_eq!(policy_class(wire_class(c)), c);
+            // Same snake_case spelling on both sides.
+            assert_eq!(
+                serde_json::to_value(c).unwrap(),
+                serde_json::to_value(wire_class(c)).unwrap()
+            );
+        }
+        assert_eq!(
+            operation_class(OperationKind::PrMerge),
+            PolicyClass::PrMerge
+        );
+        assert!(requires_user(operation_class(
+            OperationKind::WorktreeRemove
+        )));
+    }
+}

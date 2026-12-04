@@ -306,7 +306,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use agentdock_core::ids::Sha256Hex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
@@ -318,7 +318,7 @@ use tokenize::Dialect;
 pub use tokenize::{split_segments, Segment};
 
 /// Backend classification of an operation (schema `$defs.PolicyClass`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyClass {
     // ordered from least to most severe; max() of segments wins
