@@ -1,0 +1,429 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import viewFixture from '../../src-tauri/tests/fixtures/ipc/approval_view.json';
+import valuesFixture from '../../src-tauri/tests/fixtures/ipc/approval_values.json';
+import cardSource from './ApprovalCard.tsx?raw';
+import bannerSource from './ApprovalBanner.tsx?raw';
+import { ApprovalCard, ApprovalsView } from './ApprovalCard';
+import { ApprovalBanner } from './ApprovalBanner';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { catalogs } from '../i18n/messages';
+import {
+  APPROVALS_POLL_MS, DECISIONS, POLICY_HINTS, RESOLVE_ERRORS, isApprovalView,
+  type ApprovalView, type Decision, type ResolveError,
+} from '../ipc/approvals';
+import { APPROVAL_STATES, POLICY_CLASSES, type ApprovalState } from '../ipc/contract';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const internals = window as unknown as Record<string, unknown>;
+const en = catalogs['en-US'];
+const zh = catalogs['zh-TW'];
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+
+/** The shared Rust fixture, checked by the type guard; tests override fields from contract arrays. */
+function view(overrides: Partial<ApprovalView> = {}): ApprovalView {
+  const base: unknown = structuredClone(viewFixture);
+  if (!isApprovalView(base)) throw new Error('approval_view.json does not match ApprovalView');
+  // The fixture's expires_at is fixed in the past; a live card needs a future one.
+  return { ...base, expires_at: future(), ...overrides };
+}
+
+/** A second approval id: the fixture id with its last character changed. */
+function idN(n: number): string {
+  return viewFixture.approval_id.slice(0, -1) + String(n);
+}
+
+const future = () => new Date(Date.now() + 10 * 60_000).toISOString();
+
+function mount(node: React.ReactNode, locale: Locale = 'en-US') {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => root?.render(<LanguageProvider locale={locale}>{node}</LanguageProvider>));
+  return container;
+}
+
+async function flush() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+}
+
+function button(page: ParentNode, label: string): HTMLButtonElement {
+  const found = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.trim() === label);
+  if (!found) throw new Error(`no button "${label}"`);
+  return found;
+}
+
+function press(target: EventTarget, init: KeyboardEventInit) {
+  act(() => { target.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })); });
+}
+
+let pending: ApprovalView[];
+let resolveReply: () => Promise<unknown>;
+
+function calls(command: string) {
+  return tauri.invoke.mock.calls.filter(([name]) => name === command);
+}
+
+beforeEach(() => {
+  internals.__TAURI_INTERNALS__ = {};
+  pending = [view({ expires_at: future() })];
+  resolveReply = async () => undefined;
+  tauri.invoke.mockReset();
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'approvals_pending') return structuredClone(pending);
+    if (command === 'approval_resolve') return resolveReply();
+    throw new Error(`unexpected command ${command}`);
+  });
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  delete internals.__TAURI_INTERNALS__;
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe('ApprovalCard', () => {
+  it('shows_full_command_without_truncation', () => {
+    const command = `${'ls; '.repeat(125)}\nrm -rf ~`.padEnd(1000, 'x');
+    expect(command.length).toBe(1000);
+    const page = mount(<ApprovalCard approval={view({ command })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('pre')?.textContent).toBe(command);
+  });
+
+  it('shows_the_title_as_the_command_when_the_backend_sends_no_command', () => {
+    const title = 'git push --force origin main';
+    const page = mount(<ApprovalCard approval={view({ title })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('pre')?.textContent).toBe(title);
+  });
+
+  it('renders_agent_text_as_text_not_html', () => {
+    const hostile = '<img src=x onerror=alert(1)>';
+    const page = mount(<ApprovalCard approval={view({ title: hostile, command: `${hostile}<b>x</b>` })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('img, b')).toBeNull();
+    expect(page.textContent).toContain(hostile);
+    expect(page.querySelector('pre')?.textContent).toBe(`${hostile}<b>x</b>`);
+  });
+
+  it('heading_names_each_policy_class_in_both_languages', () => {
+    for (const kind of POLICY_CLASSES) {
+      for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+        const page = mount(<ApprovalCard approval={view({ classified_kind: kind })} onResolve={vi.fn()}/>, locale);
+        expect(page.querySelector('h3')?.textContent, `${kind} ${locale}`)
+          .toBe(catalog[`approval.kind.${kind}` as keyof typeof catalog]);
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+  });
+
+  it('no_keyboard_shortcut_resolves', () => {
+    const onResolve = vi.fn(async () => undefined);
+    const page = mount(<ApprovalCard approval={view()} onResolve={onResolve}/>);
+    const card = page.querySelector<HTMLElement>('article')!;
+    const keys: KeyboardEventInit[] = [
+      { key: 'y' }, { key: 'n' }, { key: 'Enter' }, { key: 'a' }, { key: 'Enter', ctrlKey: true },
+    ];
+    for (const init of keys) {
+      press(document, init);
+      press(window, init);
+      press(card, init);
+      press(card.querySelector('h3')!, init);
+    }
+    expect(onResolve).not.toHaveBeenCalled();
+    for (const b of page.querySelectorAll('button')) {
+      expect(b.hasAttribute('accesskey'), b.textContent ?? '').toBe(false);
+    }
+  });
+
+  it('source_has_no_key_handler_html_injection_or_access_key', () => {
+    for (const source of [cardSource, bannerSource]) {
+      expect(source).not.toMatch(/dangerouslySetInnerHTML/);
+      expect(source).not.toMatch(/onKey(Down|Up|Press)|addEventListener\(\s*['"]key/);
+      expect(source).not.toMatch(/accessKey/i);
+    }
+  });
+
+  it('only_approve_once_and_deny_buttons_exist', () => {
+    const page = mount(<ApprovalCard approval={view()} onResolve={vi.fn()}/>);
+    expect([...page.querySelectorAll('button')].map(b => b.textContent)).toEqual([en['approval.approve'], en['approval.deny']]);
+  });
+
+  it('button_click_resolves_once', async () => {
+    let finish: () => void = () => undefined;
+    const onResolve = vi.fn((_d: Decision) => new Promise<void>(done => { finish = done; }));
+    const page = mount(<ApprovalCard approval={view()} onResolve={onResolve}/>);
+    const approve = button(page, en['approval.approve']);
+    act(() => { approve.click(); approve.click(); });
+    expect(onResolve).toHaveBeenCalledTimes(1);
+    expect(onResolve).toHaveBeenCalledWith('approve');
+    expect([...page.querySelectorAll('button')].every(b => b.disabled)).toBe(true);
+    await act(async () => { finish(); });
+    expect(page.querySelector('button')?.disabled).toBe(false);
+  });
+
+  it('deny_button_sends_deny', () => {
+    const onResolve = vi.fn(async () => undefined);
+    const page = mount(<ApprovalCard approval={view()} onResolve={onResolve}/>);
+    act(() => button(page, en['approval.deny']).click());
+    expect(onResolve).toHaveBeenCalledWith('deny');
+  });
+
+  it('user_only_notice_shown', () => {
+    const page = mount(<ApprovalCard approval={view({ user_only: true })} onResolve={vi.fn()}/>);
+    expect(page.textContent).toContain('Only you can approve');
+    act(() => root?.render(<LanguageProvider locale="en-US"><ApprovalCard approval={view({ user_only: false })} onResolve={vi.fn()}/></LanguageProvider>));
+    expect(page.textContent).not.toContain('Only you can approve');
+  });
+
+  it('expired_disables_buttons', () => {
+    const page = mount(<ApprovalCard approval={view({ expires_at: new Date(Date.now() - 1000).toISOString() })} onResolve={vi.fn()}/>);
+    const buttons = [...page.querySelectorAll('button')];
+    expect(buttons).toHaveLength(2);
+    expect(buttons.every(b => b.disabled)).toBe(true);
+    expect(page.textContent).toContain(en['approval.expired']);
+  });
+
+  it('countdown_updates_every_second_and_disables_at_expiry', () => {
+    vi.useFakeTimers();
+    const page = mount(<ApprovalCard approval={view({ expires_at: new Date(Date.now() + 2500).toISOString() })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('button')?.disabled).toBe(false);
+    expect(page.textContent).toContain('0:02');
+    act(() => { vi.advanceTimersByTime(1000); });
+    expect(page.textContent).toContain('0:01');
+    act(() => { vi.advanceTimersByTime(2000); });
+    expect(page.querySelector('button')?.disabled).toBe(true);
+    expect(page.textContent).toContain(en['approval.expired']);
+  });
+
+  it('resolved_line_texts', () => {
+    const expected: Record<Exclude<ApprovalState, 'pending'>, [string, string]> = {
+      approved: ['You approved once', '你已核准一次'],
+      denied: ['You denied — the command did not run', '你已拒絕，指令未執行'],
+      expired: ['Expired — treated as denied', '已逾時，視為拒絕'],
+      cancelled: ['Withdrawn because of cancel', '因取消而撤回'],
+      invalidated: ['Invalidated because AgentDock restarted', '因 AgentDock 重新啟動而失效'],
+      answered: ['You answered — not a permission', '你已回答，這不是權限核准'],
+    };
+    const states = APPROVAL_STATES.filter((s): s is Exclude<ApprovalState, 'pending'> => s !== 'pending');
+    expect(states).toHaveLength(6);
+    for (const outcome of states) {
+      for (const [i, locale] of (['en-US', 'zh-TW'] as const).entries()) {
+        const page = mount(<ApprovalCard approval={view()} onResolve={vi.fn()} resolved={{ outcome }}/>, locale);
+        expect(page.textContent, `${outcome} ${locale}`).toContain(expected[outcome][i]);
+        // Collapsed to one line: no buttons, no command block.
+        expect(page.querySelector('button, pre')).toBeNull();
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+  });
+});
+
+describe('ApprovalBanner', () => {
+  it('shows_count_and_calls_onShow', () => {
+    const onShow = vi.fn();
+    const page = mount(<ApprovalBanner count={2} summary="Approval needed: 2" onShow={onShow}/>);
+    expect(page.querySelector('[role="status"]')?.textContent).toContain('Approval needed: 2');
+    act(() => button(page, en['approval.show']).click());
+    expect(onShow).toHaveBeenCalledTimes(1);
+  });
+
+  it('writes_the_assertive_region_only_from_announcement', () => {
+    const page = mount(<ApprovalBanner count={1} summary="s" onShow={vi.fn()}/>);
+    const region = page.querySelector('[aria-live="assertive"]')!;
+    expect(region.textContent).toBe('');
+    expect(region.closest('[role="status"]')).toBeNull();
+    act(() => root?.render(<LanguageProvider locale="en-US"><ApprovalBanner count={1} summary="s" announcement="Approval needed: demo" onShow={vi.fn()}/></LanguageProvider>));
+    expect(region.textContent).toBe('Approval needed: demo');
+  });
+});
+
+describe('ApprovalsView', () => {
+  const taskId = viewFixture.task_id;
+
+  it('without_a_task_it_renders_nothing_and_calls_no_ipc', async () => {
+    const page = mount(<ApprovalsView taskId={undefined}/>);
+    await flush();
+    expect(tauri.invoke).not.toHaveBeenCalled();
+    expect(page.querySelector('article, [aria-live]')).toBeNull();
+  });
+
+  it('banner_show_focuses_card_heading_not_button', async () => {
+    const page = mount(<ApprovalsView taskId={taskId} taskName="Fix CI"/>);
+    await flush();
+    act(() => button(page, en['approval.show']).click());
+    const heading = page.querySelector('article h3')!;
+    expect(document.activeElement).toBe(heading);
+    expect(document.activeElement?.tagName).not.toBe('BUTTON');
+    expect(heading.getAttribute('tabindex')).toBe('-1');
+  });
+
+  it('banner_is_hidden_while_every_card_is_on_screen', async () => {
+    const observers: { callback: IntersectionObserverCallback; targets: Element[] }[] = [];
+    vi.stubGlobal('IntersectionObserver', class {
+      readonly entry: (typeof observers)[number];
+      constructor(callback: IntersectionObserverCallback) { this.entry = { callback, targets: [] }; observers.push(this.entry); }
+      observe(el: Element) { this.entry.targets.push(el); }
+      unobserve() { /* unused */ }
+      disconnect() { /* unused */ }
+    });
+    const page = mount(<ApprovalsView taskId={taskId}/>);
+    await flush();
+    const report = (isIntersecting: boolean) => act(() => {
+      for (const o of observers) o.callback(o.targets.map(target => ({ target, isIntersecting }) as IntersectionObserverEntry), {} as IntersectionObserver);
+    });
+    report(true);
+    expect(page.querySelector('button.approval-show')).toBeNull();
+    report(false);
+    expect(page.querySelector('button.approval-show')).not.toBeNull();
+  });
+
+  it('assertive_announcement_only_for_new_approval', async () => {
+    vi.useFakeTimers();
+    const page = mount(<ApprovalsView taskId={taskId} taskName="Fix CI"/>);
+    await flush();
+    const region = page.querySelector('[aria-live="assertive"]')!;
+    const first = region.textContent;
+    expect(first).toContain('Fix CI');
+    // The same result again: the region is not rewritten.
+    const writes: string[] = [];
+    const watcher = new MutationObserver(() => writes.push(region.textContent ?? ''));
+    watcher.observe(region, { childList: true, characterData: true, subtree: true });
+    await act(async () => { vi.advanceTimersByTime(APPROVALS_POLL_MS); });
+    await flush();
+    expect(calls('approvals_pending').length).toBeGreaterThanOrEqual(2);
+    expect(watcher.takeRecords()).toHaveLength(0);
+    expect(region.textContent).toBe(first);
+    // One new approval: the region changes.
+    pending = [...pending, view({ approval_id: idN(1), expires_at: future() })];
+    await act(async () => { vi.advanceTimersByTime(APPROVALS_POLL_MS); });
+    await flush();
+    expect(region.textContent).not.toBe(first);
+    expect(region.textContent).toContain('2');
+    watcher.disconnect();
+  });
+
+  it('only_the_approval_announcement_is_assertive', async () => {
+    const page = mount(<ApprovalsView taskId={taskId}/>);
+    await flush();
+    resolveReply = async () => { throw { code: 'not_pending', message: 'x' }; };
+    act(() => button(page, en['approval.approve']).click());
+    await flush();
+    expect(page.querySelectorAll('[aria-live="assertive"], [role="alert"]')).toHaveLength(1);
+  });
+
+  it('sends_the_shown_fingerprint_and_collapses_the_card', async () => {
+    const page = mount(<ApprovalsView taskId={taskId}/>);
+    await flush();
+    act(() => button(page, en['approval.deny']).click());
+    await flush();
+    expect(calls('approval_resolve')).toEqual([[
+      'approval_resolve',
+      { taskId, approvalId: viewFixture.approval_id, decision: 'deny', fingerprint: viewFixture.operation_fingerprint },
+    ]]);
+    expect(page.textContent).toContain(en['approval.result.denied']);
+    expect(page.querySelector('pre, article button')).toBeNull();
+  });
+
+  it('every_decision_value_is_sent_verbatim', async () => {
+    for (const decision of DECISIONS) {
+      tauri.invoke.mockClear();
+      const page = mount(<ApprovalsView taskId={taskId}/>);
+      await flush();
+      act(() => button(page, en[decision === 'approve' ? 'approval.approve' : 'approval.deny']).click());
+      await flush();
+      expect(calls('approval_resolve')[0]?.[1]).toMatchObject({ decision });
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('backend_errors_show_their_message_and_reload_the_list', async () => {
+    const messages: Record<ResolveError, string> = {
+      not_found: en['approval.error.not_found'],
+      not_pending: 'This approval was already handled or is no longer valid',
+      expired: 'Expired; treated as denied',
+      wrong_task: en['approval.error.wrong_task'],
+      fingerprint_mismatch: 'Content changed; reloaded',
+      rejected: en['approval.error.rejected'],
+    };
+    for (const error of RESOLVE_ERRORS) {
+      tauri.invoke.mockClear();
+      resolveReply = async () => { throw { code: error, message: 'internal detail' }; };
+      const page = mount(<ApprovalsView taskId={taskId}/>);
+      await flush();
+      const before = calls('approvals_pending').length;
+      act(() => button(page, en['approval.approve']).click());
+      await flush();
+      expect(page.textContent, error).toContain(messages[error]);
+      expect(page.textContent).not.toContain('internal detail');
+      expect(calls('approvals_pending').length, error).toBeGreaterThan(before);
+      // The card is still decidable only if the backend still lists it.
+      expect(page.querySelector('article button')).not.toBeNull();
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('invalid_items_from_the_backend_are_not_rendered', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const broken: Record<string, unknown> = { ...view() };
+    delete broken.operation_fingerprint;
+    broken.title = 'must not appear';
+    pending = [broken as unknown as ApprovalView];
+    const page = mount(<ApprovalsView taskId={taskId}/>);
+    await flush();
+    expect(page.querySelector('article')).toBeNull();
+    expect(page.textContent).not.toContain('must not appear');
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+
+  it('inbox_rows_are_not_part_of_this_view_and_no_global_key_resolves', async () => {
+    const page = mount(<ApprovalsView taskId={taskId}/>);
+    await flush();
+    for (const key of ['y', 'n', 'a', 'Enter']) press(document, { key });
+    expect(calls('approval_resolve')).toHaveLength(0);
+    expect(page.querySelectorAll('article')).toHaveLength(1);
+  });
+});
+
+describe('IPC contract', () => {
+  it('invalid_ipc_item_is_dropped', () => {
+    const missing: Record<string, unknown> = { ...view() };
+    delete missing.operation_fingerprint;
+    expect(isApprovalView(missing)).toBe(false);
+    expect(isApprovalView({ ...view(), operation_fingerprint: 'A'.repeat(64) })).toBe(false);
+    expect(isApprovalView({ ...view(), approval_id: 'x' })).toBe(false);
+    expect(isApprovalView({ ...view(), classified_kind: 'nope' })).toBe(false);
+    expect(isApprovalView({ ...view(), policy_hint: 'nope' })).toBe(false);
+    expect(isApprovalView(null)).toBe(false);
+  });
+
+  it('ipc_fixture_matches_type_guard', () => {
+    expect(isApprovalView(viewFixture)).toBe(true);
+  });
+
+  it('approval_values_match_fixture', () => {
+    expect(new Set(RESOLVE_ERRORS)).toEqual(new Set(valuesFixture.resolve_errors));
+    expect(new Set(POLICY_HINTS)).toEqual(new Set(valuesFixture.policy_hints));
+    expect(new Set(DECISIONS)).toEqual(new Set(valuesFixture.decisions));
+    expect(RESOLVE_ERRORS.length).toBe(valuesFixture.resolve_errors.length);
+    expect(POLICY_HINTS.length).toBe(valuesFixture.policy_hints.length);
+    expect(DECISIONS.length).toBe(valuesFixture.decisions.length);
+  });
+});
