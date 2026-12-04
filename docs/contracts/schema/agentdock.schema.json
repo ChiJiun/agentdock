@@ -116,7 +116,8 @@
       "type": "string",
       "enum": [
         "quota_exhausted", "rate_limited", "adapter_disconnected", "process_crashed", "host_crashed",
-        "auth_required", "user_paused", "remote_unreachable", "integration_unavailable", "session_unavailable"
+        "auth_required", "user_paused", "remote_unreachable", "integration_unavailable", "session_unavailable",
+        "denial_limit_reached", "workspace_trust_required"
       ]
     },
     "HintSource": {
@@ -301,7 +302,7 @@
 
     "ApprovalState": {
       "type": "string",
-      "enum": ["pending", "approved", "denied", "expired", "cancelled", "invalidated"]
+      "enum": ["pending", "approved", "denied", "expired", "cancelled", "invalidated", "answered"]
     },
     "ApprovalSource": {
       "description": "acp_permission = an ACP session/request_permission from the agent; host_policy = a gate AgentDock itself enforces (push, PR, merge, destructive command).",
@@ -338,7 +339,8 @@
             "required": ["option_id", "kind"],
             "properties": {
               "option_id": { "type": "string", "maxLength": 256 },
-              "kind": { "$ref": "#/$defs/AcpPermissionOptionKind" }
+              "kind": { "$ref": "#/$defs/AcpPermissionOptionKind" },
+              "name": { "description": "The agent's option text, redacted.", "$ref": "#/$defs/RedactedText", "maxLength": 256 }
             }
           }
         }
@@ -603,7 +605,9 @@
         "requested_at": { "$ref": "#/$defs/Timestamp" },
         "expires_at": { "$ref": "#/$defs/Timestamp" },
         "decided_at": { "$ref": "#/$defs/Timestamp" },
-        "decided_by": { "$ref": "#/$defs/Actor" }
+        "decided_by": { "$ref": "#/$defs/Actor" },
+        "request_kind": { "description": "approval.requested.request_kind; absent = permission.", "type": "string", "enum": ["permission", "question"] },
+        "refusal": { "description": "approval.resolved.refusal of a cancelled resolution; absent = no refusal marker.", "type": "string", "enum": ["denied", "expired"] }
       },
       "allOf": [
         { "if": { "properties": { "source": { "const": "acp_permission" } } },
@@ -663,7 +667,8 @@
         "reconcile_needed",
         "interruption_needs_decision", "failure_needs_decision",
         "child_result_unviewed", "task_outcome_unviewed",
-        "agent_working", "workflow_step", "queued", "paused", "waiting_for_reset"
+        "agent_working", "workflow_step", "queued", "paused", "waiting_for_reset",
+        "safety_stop"
       ]
     },
     "AcknowledgementMethod": {
@@ -693,7 +698,7 @@
         "session.created", "session.capabilities_detected", "session.state_changed", "session.prompt_submitted",
         "session.message_delta", "session.tool_call", "session.plan_updated", "session.summary_recorded",
         "session.output_limited", "session.result_acknowledged", "session.archived", "session.unarchived",
-        "session.config_reported", "session.client_method_handled",
+        "session.config_reported", "session.client_method_handled", "session.denial_limit_reached",
         "approval.requested", "approval.resolved",
         "operation.recorded", "operation.started", "operation.succeeded", "operation.failed",
         "operation.outcome_unknown", "operation.reconciled", "operation.abandoned",
@@ -1015,6 +1020,26 @@
           "then": { "not": { "required": ["deny_reason"] } } }
       ]
     },
+    "SessionDenialLimitReachedPayload": {
+      "description": "The approval circuit breaker tripped for this session (actor orchestrator, P4-5b): trip names the limit that was reached, consecutive and total are the session's refusal counts at that moment. At most one per session.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trip", "consecutive", "total", "limits"],
+      "properties": {
+        "trip": { "type": "string", "enum": ["consecutive", "total"] },
+        "consecutive": { "type": "integer", "minimum": 0 },
+        "total": { "type": "integer", "minimum": 0 },
+        "limits": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["consecutive", "total"],
+          "properties": {
+            "consecutive": { "type": "integer", "minimum": 1, "maximum": 1000 },
+            "total": { "type": "integer", "minimum": 1, "maximum": 1000 }
+          }
+        }
+      }
+    },
     "EmptyPayload": { "type": "object", "additionalProperties": false, "properties": {} },
     "SessionArchivedPayload": {
       "description": "auto: a child session whose outcome is succeeded/cancelled, whose result was opened, and which the user never restored (the UI emits it only after the user navigated away). user: manual archive, only in a terminal state.",
@@ -1045,12 +1070,15 @@
         "scope": { "$ref": "#/$defs/ApprovalScope" },
         "return_state": { "$ref": "#/$defs/ApprovalReturnState" },
         "acp": { "$ref": "#/$defs/AcpPermissionContext" },
-        "expires_at": { "$ref": "#/$defs/Timestamp" }
+        "expires_at": { "$ref": "#/$defs/Timestamp" },
+        "request_kind": { "description": "question: the agent asks the user to pick one of its options (P4-5a); only for source acp_permission, classified_kind read_only or unclassified, and at least two options, all allow_once. Absent = permission.", "type": "string", "enum": ["permission", "question"] }
       },
       "allOf": [
         { "if": { "properties": { "source": { "const": "acp_permission" } } },
           "then": { "required": ["acp", "classified_kind"], "properties": { "operation_kind": { "const": "tool_call" } } },
-          "else": { "required": ["operation_id"], "not": { "anyOf": [ { "required": ["acp"] }, { "required": ["classified_kind"] } ] }, "properties": { "operation_kind": { "$ref": "#/$defs/OperationKind" } } } }
+          "else": { "required": ["operation_id"], "not": { "anyOf": [ { "required": ["acp"] }, { "required": ["classified_kind"] } ] }, "properties": { "operation_kind": { "$ref": "#/$defs/OperationKind" } } } },
+        { "if": { "required": ["request_kind"] },
+          "then": { "properties": { "source": { "const": "acp_permission" } } } }
       ]
     },
     "ApprovalResolvedPayload": {
@@ -1059,9 +1087,10 @@
       "required": ["approval_id", "state"],
       "properties": {
         "approval_id": { "$ref": "#/$defs/ApprovalId" },
-        "state": { "type": "string", "enum": ["approved", "denied", "expired", "cancelled", "invalidated"] },
+        "state": { "type": "string", "enum": ["approved", "denied", "expired", "cancelled", "invalidated", "answered"] },
         "scope": { "$ref": "#/$defs/ApprovalScope" },
         "policy_rule_id": { "type": "string", "maxLength": 128 },
+        "refusal": { "description": "A refusal (by the user or a rule: denied; by timeout: expired) of a permission request that offered no reject_* option, so it was answered 'cancelled'. Lets the denial limit (P4-5b) tell it from a turn cancel.", "type": "string", "enum": ["denied", "expired"] },
         "acp_outcome": {
           "description": "What AgentDock answered to session/request_permission. 'cancelled' is mandatory for pending requests when the turn is cancelled.",
           "type": "object",
@@ -1073,7 +1102,13 @@
           },
           "allOf": [ { "if": { "properties": { "outcome": { "const": "selected" } } }, "then": { "required": ["option_id"] } } ]
         }
-      }
+      },
+      "allOf": [
+        { "if": { "properties": { "state": { "const": "answered" } }, "required": ["state"] },
+          "then": { "required": ["acp_outcome"], "properties": { "acp_outcome": { "properties": { "outcome": { "const": "selected" } } } } } },
+        { "if": { "required": ["refusal"] },
+          "then": { "required": ["acp_outcome"], "properties": { "state": { "const": "cancelled" }, "acp_outcome": { "properties": { "outcome": { "const": "cancelled" } } } } } }
+      ]
     },
     "OperationRecordedPayload": {
       "type": "object",
@@ -1237,7 +1272,7 @@
         { "if": { "properties": { "type": { "enum": ["system.recovery_started", "system.recovery_completed"] } } },
           "then": { "not": { "anyOf": [ { "required": ["project_id"] }, { "required": ["task_id"] }, { "required": ["session_id"] } ] } },
           "else": { "required": ["project_id", "task_id"] } },
-        { "if": { "properties": { "type": { "enum": ["session.created", "session.capabilities_detected", "session.state_changed", "session.prompt_submitted", "session.message_delta", "session.tool_call", "session.plan_updated", "session.summary_recorded", "session.output_limited", "session.result_acknowledged", "session.archived", "session.unarchived", "session.config_reported", "session.client_method_handled", "usage.reported"] } } },
+        { "if": { "properties": { "type": { "enum": ["session.created", "session.capabilities_detected", "session.state_changed", "session.prompt_submitted", "session.message_delta", "session.tool_call", "session.plan_updated", "session.summary_recorded", "session.output_limited", "session.result_acknowledged", "session.archived", "session.unarchived", "session.config_reported", "session.client_method_handled", "session.denial_limit_reached", "usage.reported"] } } },
           "then": { "required": ["session_id"] } },
         { "if": { "properties": { "provenance": { "const": "acp_replay" } } },
           "then": { "properties": { "type": { "enum": ["session.message_delta", "session.tool_call", "session.plan_updated"] } } } },
@@ -1262,6 +1297,7 @@
             { "if": { "properties": { "type": { "const": "session.unarchived" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionUnarchivedPayload" } } } },
             { "if": { "properties": { "type": { "const": "session.config_reported" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionConfigReportedPayload" } } } },
             { "if": { "properties": { "type": { "const": "session.client_method_handled" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionClientMethodHandledPayload" } } } },
+            { "if": { "properties": { "type": { "const": "session.denial_limit_reached" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/SessionDenialLimitReachedPayload" } } } },
             { "if": { "properties": { "type": { "const": "approval.requested" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/ApprovalRequestedPayload" } } } },
             { "if": { "properties": { "type": { "const": "approval.resolved" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/ApprovalResolvedPayload" } } } },
             { "if": { "properties": { "type": { "const": "operation.recorded" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/OperationRecordedPayload" } } } },

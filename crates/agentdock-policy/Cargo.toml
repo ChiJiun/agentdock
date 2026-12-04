@@ -10,8 +10,13 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+# Sha256Hex, Timestamp and the sha256 helper of the trust scan (P3-9).
+agentdock-core = { path = "../agentdock-core" }
 # Canonicalize without the verbatim `\\?\` prefix on Windows (P4-1 section 9).
 dunce = "1.0.5"
+# Trust rules file and the trust types (P3-9); both already in Cargo.lock.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
 
 [dev-dependencies]
 tempfile = "3.27.0"

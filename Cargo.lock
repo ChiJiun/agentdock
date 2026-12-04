@@ -87,6 +87,8 @@ dependencies = [
  "agentdock-acp",
  "agentdock-core",
  "agentdock-integrations",
+ "agentdock-orchestrator",
+ "agentdock-policy",
  "agentdock-store",
  "serde",
  "serde_json",
@@ -127,8 +129,10 @@ version = "0.1.0"
 dependencies = [
  "agentdock-acp",
  "agentdock-core",
+ "agentdock-policy",
  "agentdock-process",
  "agentdock-store",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
@@ -139,8 +143,11 @@ dependencies = [
 name = "agentdock-policy"
 version = "0.1.0"
 dependencies = [
+ "agentdock-core",
  "dunce",
  "junction",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 

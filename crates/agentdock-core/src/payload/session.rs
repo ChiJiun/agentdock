@@ -434,6 +434,28 @@ impl PayloadRules for SessionClientMethodHandledPayload {
     }
 }
 
+string_enum!(DenialTrip { Consecutive, Total });
+
+/// The circuit breaker's configured limits (schema range 1..=1000 each).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenialLimits {
+    pub consecutive: u32,
+    pub total: u32,
+}
+
+/// The approval circuit breaker tripped for this session (P2-8b; written by P4-5b).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionDenialLimitReachedPayload {
+    pub trip: DenialTrip,
+    /// The session's consecutive refusals when the breaker tripped.
+    pub consecutive: u64,
+    /// The session's refusals in total when the breaker tripped.
+    pub total: u64,
+    pub limits: DenialLimits,
+}
+
+impl PayloadRules for SessionDenialLimitReachedPayload {}
+
 #[cfg(test)]
 mod output_limit_tests {
     use super::*;

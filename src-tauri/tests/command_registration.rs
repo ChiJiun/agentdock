@@ -16,6 +16,9 @@ const COMMANDS: &[&str] = &[
     "adapters_save",
     "startup_status",
     "attention_list",
+    "workspace_trust_status",
+    "workspace_trust_confirm",
+    "workspace_trust_revoke",
     "environment_report",
 ];
 

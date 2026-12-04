@@ -1,0 +1,160 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "builtin.claude.settings",
+      "agent": "claude",
+      "path": ".claude/settings.json",
+      "kind": "file",
+      "effects": ["hooks", "permissions", "agent_settings"],
+      "source": "https://code.claude.com/docs/en/settings"
+    },
+    {
+      "id": "builtin.claude.settings_local",
+      "agent": "claude",
+      "path": ".claude/settings.local.json",
+      "kind": "file",
+      "effects": ["hooks", "permissions", "agent_settings"],
+      "source": "https://code.claude.com/docs/en/settings"
+    },
+    {
+      "id": "builtin.claude.mcp",
+      "agent": "claude",
+      "path": ".mcp.json",
+      "kind": "file",
+      "effects": ["mcp_servers"],
+      "source": "https://code.claude.com/docs/en/mcp"
+    },
+    {
+      "id": "builtin.claude.hooks_dir",
+      "agent": "claude",
+      "path": ".claude/hooks",
+      "kind": "dir",
+      "effects": ["hooks"],
+      "source": "https://code.claude.com/docs/en/settings"
+    },
+    {
+      "id": "builtin.claude.agents_dir",
+      "agent": "claude",
+      "path": ".claude/agents",
+      "kind": "dir",
+      "effects": ["agent_settings"],
+      "source": "https://code.claude.com/docs/en/settings"
+    },
+    {
+      "id": "builtin.claude.commands_dir",
+      "agent": "claude",
+      "path": ".claude/commands",
+      "kind": "dir",
+      "effects": ["agent_settings"],
+      "source": "https://code.claude.com/docs/en/settings"
+    },
+    {
+      "id": "builtin.codex.dir",
+      "agent": "codex",
+      "path": ".codex",
+      "kind": "dir",
+      "effects": ["hooks", "agent_settings"],
+      "source": "https://developers.openai.com/codex/config-advanced"
+    },
+    {
+      "id": "builtin.gemini.settings",
+      "agent": "gemini",
+      "path": ".gemini/settings.json",
+      "kind": "file",
+      "effects": ["hooks", "mcp_servers", "agent_settings"],
+      "source": "https://geminicli.com/docs/cli/trusted-folders/"
+    },
+    {
+      "id": "builtin.grok.config",
+      "agent": "grok",
+      "path": ".grok/config.toml",
+      "kind": "file",
+      "effects": ["mcp_servers", "permissions", "agent_settings"],
+      "source": "https://docs.grok.com/build/settings.md"
+    },
+    {
+      "id": "builtin.grok.hooks_dir",
+      "agent": "grok",
+      "path": ".grok/hooks",
+      "kind": "dir",
+      "effects": ["hooks"],
+      "source": "https://docs.grok.com/build/features/hooks.md"
+    },
+    {
+      "id": "builtin.grok.plugins_dir",
+      "agent": "grok",
+      "path": ".grok/plugins",
+      "kind": "dir",
+      "effects": ["hooks", "mcp_servers", "agent_settings"],
+      "source": "https://docs.grok.com/build/features/skills-plugins-marketplaces.md"
+    },
+    {
+      "id": "builtin.grok.workflows_dir",
+      "agent": "grok",
+      "path": ".grok/workflows",
+      "kind": "dir",
+      "effects": ["agent_settings"],
+      "source": "https://docs.grok.com/build/features/workflows.md"
+    },
+    {
+      "id": "builtin.grok.agents_dir",
+      "agent": "grok",
+      "path": ".grok/agents",
+      "kind": "dir",
+      "effects": ["agent_settings"],
+      "source": "https://docs.grok.com/build/features/subagents.md"
+    },
+    {
+      "id": "builtin.grok.cursor_hooks",
+      "agent": "grok",
+      "path": ".cursor/hooks.json",
+      "kind": "file",
+      "effects": ["hooks"],
+      "source": "https://docs.grok.com/build/features/hooks.md"
+    },
+    {
+      "id": "builtin.grok.cursor_mcp",
+      "agent": "grok",
+      "path": ".cursor/mcp.json",
+      "kind": "file",
+      "effects": ["mcp_servers"],
+      "source": "https://docs.grok.com/build/features/mcp-servers.md"
+    },
+    {
+      "id": "builtin.grok.envrc",
+      "agent": "grok",
+      "path": ".envrc",
+      "kind": "file",
+      "effects": ["agent_settings"],
+      "source": "https://docs.grok.com/build/settings/reference.md"
+    },
+    {
+      "id": "builtin.instructions.agents_md",
+      "agent": "any",
+      "path": "AGENTS.md",
+      "kind": "file",
+      "effects": ["instructions"],
+      "source": "docs/architecture.md#security-model",
+      "roots": ["main_checkout"]
+    },
+    {
+      "id": "builtin.instructions.claude_md",
+      "agent": "any",
+      "path": "CLAUDE.md",
+      "kind": "file",
+      "effects": ["instructions"],
+      "source": "docs/architecture.md#security-model",
+      "roots": ["main_checkout"]
+    },
+    {
+      "id": "builtin.instructions.gemini_md",
+      "agent": "any",
+      "path": "GEMINI.md",
+      "kind": "file",
+      "effects": ["instructions"],
+      "source": "docs/architecture.md#security-model",
+      "roots": ["main_checkout"]
+    }
+  ]
+}

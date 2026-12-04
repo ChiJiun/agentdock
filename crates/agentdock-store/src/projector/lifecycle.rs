@@ -7,7 +7,10 @@
 //! allow-list (`recovery_rules`, P2-6), the "waiting session" archive rules outside the bracket
 //! that need attention (P8-1), and task deletion.
 
-use agentdock_core::payload::common::{AcknowledgementMethod, CapabilitySnapshot};
+use agentdock_core::payload::approval::{Refusal, RequestKind};
+use agentdock_core::payload::common::{
+    AcknowledgementMethod, AcpPermissionOptionKind, CapabilitySnapshot,
+};
 use agentdock_core::payload::operation::{
     FailureEffect, OperationTarget, OutcomeUnknownCause, ReconcileFinding,
 };
@@ -238,13 +241,16 @@ struct Approval {
     expires_at: Option<String>,
     consumed: bool,
     acp: Option<agentdock_core::payload::common::AcpPermissionContext>,
+    /// `approval.requested.request_kind == question` (NULL = permission).
+    question: bool,
 }
 
 fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
     let row = tx
         .query_row(
             "SELECT task_id, session_id, state, source, operation_kind, classified_kind, \
-             operation_fingerprint, return_state, expires_at, consumed, acp_json \
+             operation_fingerprint, return_state, expires_at, consumed, acp_json, \
+             request_kind IS 'question' \
              FROM approvals WHERE approval_id = ?1",
             [id],
             |r| {
@@ -256,7 +262,7 @@ fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
                         r.get::<_, Option<String>>(5)?,
                     ),
                     (r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?),
-                    r.get::<_, Option<String>>(10)?,
+                    (r.get::<_, Option<String>>(10)?, r.get::<_, bool>(11)?),
                 ))
             },
         )
@@ -265,7 +271,7 @@ fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
         (task_id, session_id, state),
         (source, kind, classified),
         (fingerprint, return_state, expires_at, consumed),
-        acp,
+        (acp, question),
     )) = row
     else {
         return Ok(None);
@@ -283,6 +289,7 @@ fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
         expires_at,
         consumed,
         acp: acp.map(|a| serde_json::from_str(&a)).transpose()?,
+        question,
     }))
 }
 
@@ -423,6 +430,7 @@ pub(super) fn before(tx: &Transaction<'_>, ev: &EventEnvelope, body: &EventBody)
         }
         EventBody::SessionConfigReported(p) => config_reported(tx, ev, p),
         EventBody::SessionClientMethodHandled(p) => client_method_handled(tx, ev, p),
+        EventBody::SessionDenialLimitReached(_) => denial_limit_reached(tx, ev),
         EventBody::SessionResultAcknowledged(p) => session_ack(tx, ev, p),
         EventBody::SessionArchived(p) => session_archived(tx, ev, p),
         EventBody::SessionUnarchived(p) => session_unarchived(tx, ev, p),
@@ -630,6 +638,56 @@ fn client_method_handled(
                 .into()
         })
     }
+}
+
+/// Whether an event of type `ty` naming `column = id` comes before `ev`. CONVENTIONS §0 rule 7:
+/// bounded by `seq < ev.seq`, because the store inserts before it projects and a rebuild runs
+/// with every later event already in `events`.
+fn earlier_event(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    column: &str,
+    id: &str,
+    ty: &str,
+) -> R<bool> {
+    let seq = i64::try_from(ev.seq).map_err(|_| Reject("seq out of range".into()))?;
+    Ok(tx
+        .query_row(
+            &format!(
+                "SELECT 1 FROM events WHERE authority_id = ?1 AND seq < ?2 AND {column} = ?3 \
+                 AND type = ?4 LIMIT 1"
+            ),
+            rusqlite::params![ev.authority_id.as_str(), seq, id, ty],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// `session.denial_limit_reached`: the approval circuit breaker tripped (P2-8 §5, P4-5b).
+fn denial_limit_reached(tx: &Transaction<'_>, ev: &EventEnvelope) -> R<()> {
+    ensure(actor(ev) == ActorKind::Orchestrator, || {
+        "session.denial_limit_reached is written by the orchestrator".into()
+    })?;
+    let sid = ev_session(ev)?;
+    let state = known_session(tx, sid)?.state;
+    ensure(
+        matches!(
+            state,
+            SessionState::Idle | SessionState::Active | SessionState::AwaitingPermission
+        ),
+        || {
+            format!(
+                "session.denial_limit_reached needs a session that is idle, active or \
+                 awaiting_permission (session is {})",
+                state.as_str()
+            )
+        },
+    )?;
+    ensure(
+        !earlier_event(tx, ev, "session_id", sid, "session.denial_limit_reached")?,
+        || "at most one session.denial_limit_reached per session".into(),
+    )
 }
 
 fn session_ack(
@@ -844,6 +902,28 @@ fn approval_requested(
             )?;
         }
     }
+    if p.request_kind == Some(RequestKind::Question) {
+        // P2-8 §5 (the P4-5a rule); the schema allows request_kind only for acp_permission.
+        ensure(
+            matches!(
+                p.classified_kind,
+                Some(PolicyClass::ReadOnly | PolicyClass::Unclassified)
+            ),
+            || {
+                "request_kind question is only for classified_kind read_only or unclassified \
+                 (a question names no command or path)"
+                    .into()
+            },
+        )?;
+        let options = p.acp.as_ref().map_or(&[][..], |a| &a.options[..]);
+        ensure(
+            options.len() >= 2
+                && options
+                    .iter()
+                    .all(|o| o.kind == AcpPermissionOptionKind::AllowOnce),
+            || "request_kind question needs at least two options, all allow_once".into(),
+        )?;
+    }
     let rs = p.return_state.map(|r| r.as_str());
     match st {
         TaskState::Running | TaskState::Pr | TaskState::Ci => {
@@ -906,14 +986,32 @@ fn approval_resolved(
     ensure(a.state == ApprovalState::Pending || unused_grant, || {
         format!("approval already {}", a.state_name)
     })?;
-    let allowed: &[ActorKind] = match p.state {
-        ResolvedState::Approved | ResolvedState::Denied => &[ActorKind::User, ActorKind::Policy],
-        ResolvedState::Expired => &[ActorKind::Policy, ActorKind::Orchestrator],
-        ResolvedState::Cancelled => &[ActorKind::User, ActorKind::Orchestrator],
-        ResolvedState::Invalidated => &[ActorKind::Recovery, ActorKind::Orchestrator],
+    // P2-8 §5: a refusal marker takes the actors of the state it stands for, not those of
+    // `cancelled`.
+    let refusal = p.refusal.filter(|_| p.state == ResolvedState::Cancelled);
+    let (label, allowed): (String, &[ActorKind]) = match refusal {
+        Some(r) => (
+            format!("cancelled with refusal {}", name(&r)?),
+            match r {
+                Refusal::Denied => &[ActorKind::User, ActorKind::Policy],
+                Refusal::Expired => &[ActorKind::Policy, ActorKind::Orchestrator],
+            },
+        ),
+        None => (
+            state.clone(),
+            match p.state {
+                ResolvedState::Approved | ResolvedState::Denied => {
+                    &[ActorKind::User, ActorKind::Policy]
+                }
+                ResolvedState::Expired => &[ActorKind::Policy, ActorKind::Orchestrator],
+                ResolvedState::Cancelled => &[ActorKind::User, ActorKind::Orchestrator],
+                ResolvedState::Invalidated => &[ActorKind::Recovery, ActorKind::Orchestrator],
+                ResolvedState::Answered => &[ActorKind::User],
+            },
+        ),
     };
     ensure(allowed.contains(&actor), || {
-        format!("{state} cannot be decided by {}", actor.as_str())
+        format!("{label} cannot be decided by {}", actor.as_str())
     })?;
     if p.state == ResolvedState::Approved && actor != ActorKind::User {
         if a.source == ApprovalSource::HostPolicy && human_only_kind(&a.kind) {
@@ -934,10 +1032,14 @@ fn approval_resolved(
     }
     ensure(
         !(actor == ActorKind::Policy
-            && matches!(p.state, ResolvedState::Approved | ResolvedState::Denied)
+            && (matches!(p.state, ResolvedState::Approved | ResolvedState::Denied)
+                || refusal == Some(Refusal::Denied))
             && p.policy_rule_id.is_none()),
         || "policy decisions must name policy_rule_id".into(),
     )?;
+    ensure(p.state != ResolvedState::Answered || a.question, || {
+        "answered resolves only a question (request_kind question)".into()
+    })?;
     if p.state == ResolvedState::Invalidated && actor == ActorKind::Orchestrator && !unused_grant {
         let gone = match &a.session_id {
             Some(sid) => session(tx, sid)?.is_none_or(|s| !live_session(s.state)),
@@ -969,20 +1071,30 @@ fn approval_resolved(
     ensure(live_acp, || {
         "acp_outcome only applies to live ACP permission requests".into()
     })?;
+    let options = a.acp.iter().flat_map(|acp| acp.options.iter());
     if p.state == ResolvedState::Cancelled {
-        return ensure(out.outcome == AcpOutcomeKind::Cancelled, || {
+        ensure(out.outcome == AcpOutcomeKind::Cancelled, || {
             "cancelled approvals answer the agent with outcome 'cancelled'".into()
+        })?;
+        let reject_offered = options.clone().any(|o| {
+            matches!(
+                o.kind,
+                AcpPermissionOptionKind::RejectOnce | AcpPermissionOptionKind::RejectAlways
+            )
+        });
+        return ensure(refusal.is_none() || !(a.question || reject_offered), || {
+            "refusal is only for a permission request that offers no reject_* option (with one, \
+             select it as denied or expired)"
+                .into()
         });
     }
-    let want = if p.state == ResolvedState::Approved {
+    let want = if matches!(p.state, ResolvedState::Approved | ResolvedState::Answered) {
         "allow_"
     } else {
         "reject_"
     };
-    let kind = a
-        .acp
-        .iter()
-        .flat_map(|acp| acp.options.iter())
+    let kind = options
+        .clone()
         .find(|o| Some(o.option_id.as_str()) == out.option_id.as_deref())
         .map(|o| name(&o.kind))
         .transpose()?;
@@ -1371,6 +1483,41 @@ pub(super) fn task_transition(
             actor(ev) != ActorKind::Recovery || intr.reason == InterruptionReason::HostCrashed,
             || "recovery may only interrupt with reason host_crashed".into(),
         )?;
+        // P2-8 §5: the safety stops (P4-5b, P8-3a).
+        let sources: &[TaskState] = match intr.reason {
+            InterruptionReason::DenialLimitReached => {
+                &[TaskState::Running, TaskState::AwaitingApproval]
+            }
+            InterruptionReason::WorkspaceTrustRequired => {
+                &[TaskState::Preparing, TaskState::Running, TaskState::Review]
+            }
+            _ => &[],
+        };
+        if !sources.is_empty() {
+            let reason = name(&intr.reason)?;
+            ensure(actor(ev) == ActorKind::Orchestrator, || {
+                format!("interruption reason {reason} is written only by the orchestrator")
+            })?;
+            ensure(sources.contains(&p.from), || {
+                let names: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+                let (last, rest) = names.split_last().unwrap_or((&"", &[]));
+                format!(
+                    "interruption reason {reason} is entered only from {} or {last} (task is {})",
+                    rest.join(", "),
+                    p.from.as_str()
+                )
+            })?;
+            if intr.reason == InterruptionReason::DenialLimitReached {
+                ensure(
+                    earlier_event(tx, ev, "task_id", task_id, "session.denial_limit_reached")?,
+                    || {
+                        "interruption reason denial_limit_reached needs an earlier \
+                         session.denial_limit_reached of one of the task's sessions"
+                            .into()
+                    },
+                )?;
+            }
+        }
         if intr.auto_resume_armed {
             let policy = task(tx, task_id)?.policy;
             let (flag, on) = match intr.reason {

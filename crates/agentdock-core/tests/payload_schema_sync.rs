@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use agentdock_core::payload::approval::{AcpOutcomeKind, ResolvedState};
+use agentdock_core::payload::approval::{AcpOutcomeKind, Refusal, RequestKind, ResolvedState};
 use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::*;
 use agentdock_core::payload::operation::{
@@ -45,6 +45,8 @@ const ENUM_POINTERS: &[&str] = &[
     "/$defs/Cost/properties/basis/enum",
     "/$defs/Usage/properties/scope/enum",
     "/$defs/Session/properties/archived_by/enum",
+    "/$defs/Approval/properties/request_kind/enum",
+    "/$defs/Approval/properties/refusal/enum",
     "/$defs/ConfigValue/properties/status/enum",
     "/$defs/ConfigValue/properties/source/enum",
     "/$defs/TaskDeletedPayload/properties/final_state/enum",
@@ -62,7 +64,10 @@ const ENUM_POINTERS: &[&str] = &[
     "/$defs/SessionClientMethodHandledPayload/properties/method/enum",
     "/$defs/SessionClientMethodHandledPayload/properties/decision/enum",
     "/$defs/SessionClientMethodHandledPayload/properties/deny_reason/enum",
+    "/$defs/SessionDenialLimitReachedPayload/properties/trip/enum",
+    "/$defs/ApprovalRequestedPayload/properties/request_kind/enum",
     "/$defs/ApprovalResolvedPayload/properties/state/enum",
+    "/$defs/ApprovalResolvedPayload/properties/refusal/enum",
     "/$defs/ApprovalResolvedPayload/properties/acp_outcome/properties/outcome/enum",
     "/$defs/OperationFailedPayload/properties/effect/enum",
     "/$defs/OperationOutcomeUnknownPayload/properties/cause/enum",
@@ -87,7 +92,8 @@ const ALLOF_CLAUSES: &[(&str, usize)] = &[
     ("SessionOutputLimitedPayload", 1),
     ("SessionClientMethodHandledPayload", 2),
     ("ConfigValue", 2),
-    ("ApprovalRequestedPayload", 1),
+    ("ApprovalRequestedPayload", 2),
+    ("ApprovalResolvedPayload", 2),
     ("Interruption", 1),
     ("RetryHint", 1),
     ("Usage", 3),
@@ -191,6 +197,12 @@ fn payload_enums_match_schema() {
         "/$defs/Session/properties/archived_by/enum",
         ArchivedBy::ALL,
     );
+    // The read model's `request_kind` and `refusal` have the values of the approval events.
+    c.check(
+        "/$defs/Approval/properties/request_kind/enum",
+        RequestKind::ALL,
+    );
+    c.check("/$defs/Approval/properties/refusal/enum", Refusal::ALL);
     c.check(
         "/$defs/ConfigValue/properties/status/enum",
         ConfigValueStatus::ALL,
@@ -255,8 +267,20 @@ fn payload_enums_match_schema() {
         ClientFsDenyReason::ALL,
     );
     c.check(
+        "/$defs/SessionDenialLimitReachedPayload/properties/trip/enum",
+        DenialTrip::ALL,
+    );
+    c.check(
+        "/$defs/ApprovalRequestedPayload/properties/request_kind/enum",
+        RequestKind::ALL,
+    );
+    c.check(
         "/$defs/ApprovalResolvedPayload/properties/state/enum",
         ResolvedState::ALL,
+    );
+    c.check(
+        "/$defs/ApprovalResolvedPayload/properties/refusal/enum",
+        Refusal::ALL,
     );
     c.check(
         "/$defs/ApprovalResolvedPayload/properties/acp_outcome/properties/outcome/enum",
