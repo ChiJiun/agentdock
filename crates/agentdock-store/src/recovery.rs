@@ -376,6 +376,7 @@ impl Store {
             }),
             failure: None,
             checkpoint_id: None,
+            acceptance_ack: None,
         });
         Ok(Step {
             project: ProjectId::parse(&row[1]).map_err(bad)?,

@@ -405,6 +405,7 @@ known_event_types! {
     TaskOutcomeAcknowledged => "task.outcome_acknowledged",
     TaskPolicyUpdated => "task.policy_updated",
     TaskDeleted => "task.deleted",
+    TaskAcceptanceRecorded => "task.acceptance_recorded",
     SessionCreated => "session.created",
     SessionCapabilitiesDetected => "session.capabilities_detected",
     SessionStateChanged => "session.state_changed",
@@ -420,6 +421,7 @@ known_event_types! {
     SessionConfigReported => "session.config_reported",
     SessionClientMethodHandled => "session.client_method_handled",
     SessionDenialLimitReached => "session.denial_limit_reached",
+    SessionReviewVerdictRecorded => "session.review_verdict_recorded",
     ApprovalRequested => "approval.requested",
     ApprovalResolved => "approval.resolved",
     OperationRecorded => "operation.recorded",
@@ -578,13 +580,13 @@ mod tests {
             CheckOrigin,
         );
 
-        // EventType: known names vs schema, and exactly 35 of them.
+        // EventType: known names vs schema, and exactly 37 of them.
         let known: BTreeSet<String> = KnownEventType::ALL
             .iter()
             .map(|k| k.as_str().to_owned())
             .collect();
         assert_eq!(known, schema_set(&schema, "EventType"));
-        assert_eq!(KnownEventType::ALL.len(), 35);
+        assert_eq!(KnownEventType::ALL.len(), 37);
         checked.insert("EventType".to_owned());
 
         // Schema enums that belong to payloads are P2-2. They are listed so that a newly added
