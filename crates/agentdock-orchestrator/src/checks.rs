@@ -52,11 +52,15 @@ pub type RepoLookup = Arc<dyn Fn(&ProjectId) -> Option<String> + Send + Sync>;
 
 /// Checks running at the same time over all tasks.
 pub const MAX_PARALLEL: usize = 2;
-/// Characters of stdout / stderr kept in the log artifact (the last ones, see [`keep_tail`]).
-/// Together with the header they stay below `MAX_TEXT_CHARS` (65,536), so the one
-/// `Redactor::redact_text` call over the whole log does not cut it.
+/// Characters of stdout / stderr kept in the log artifact, at most (the last ones, redacted; see
+/// [`redact_tail`]). Together with the header the log stays below `MAX_TEXT_CHARS`.
 const STDOUT_LOG_CHARS: usize = 40_000;
 const STDERR_LOG_CHARS: usize = 20_000;
+/// Characters redacted together with the kept part of a stream, in front of it, then dropped
+/// (P2-7 asks for at least 256 characters of overlap when a stream is cut).
+const REDACT_MARGIN: usize = 8_192;
+/// [`redact_tail`] stops halving its window here.
+const MIN_KEEP_CHARS: usize = 1_024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CheckServiceError {
@@ -124,6 +128,17 @@ impl CheckService {
                 slots: Arc::new(Semaphore::new(MAX_PARALLEL)),
             }),
         }
+    }
+
+    /// Tests only: replaces the global limit of parallel checks (0 = no slot is ever free).
+    /// Has no effect once the service has been cloned.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_max_parallel(mut self, n: usize) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.slots = Arc::new(Semaphore::new(n));
+        }
+        self
     }
 
     /// Writes check.started, runs, writes check.finished. Returns the finished payload.
@@ -340,7 +355,7 @@ impl Inner {
         let path_ok = row
             .worktree_path
             .as_deref()
-            .is_none_or(|p| Path::new(p) == plan.path);
+            .is_none_or(|p| same_recorded_path(p, &plan.path));
         if !branch_ok || !path_ok {
             return Err(unavailable(
                 "the task's recorded worktree is not the one derived for it",
@@ -413,13 +428,25 @@ impl Inner {
         let redactor = Arc::clone(&self.redactor);
         let artifacts = Arc::clone(&self.artifacts);
         blocking(move || {
-            let red = redactor.redact_text(&log_text(&run));
-            let artifact = artifacts.put(red.value.as_bytes(), "log").ok()?;
-            Some((artifact, red.applied))
+            let (log, rules) = redacted_log(&redactor, &run);
+            let artifact = artifacts.put(log.as_bytes(), "log").ok()?;
+            Some((artifact, rules))
         })
         .await
         .ok()
         .flatten()
+    }
+}
+
+/// The worktree path recorded in `task.created` names the plan's path. On Windows paths are
+/// case-insensitive and accept `/` as a separator (ADR-0002 WT-9), so both sides are compared
+/// folded; elsewhere exactly. A mismatch refuses the run (fail closed).
+fn same_recorded_path(recorded: &str, plan: &Path) -> bool {
+    if cfg!(windows) {
+        let fold = |s: &str| s.replace('/', "\\").to_lowercase();
+        fold(recorded) == fold(&plan.to_string_lossy())
+    } else {
+        Path::new(recorded) == plan
     }
 }
 
@@ -443,132 +470,288 @@ fn describe(error: &ErrorReason) -> String {
     }
 }
 
-/// Header, then stdout and stderr in separate sections (their relative order is unknown). Not
-/// redacted yet: the caller redacts the whole text at once.
-fn log_text(run: &CheckRun) -> String {
+/// The redacted log: a header, then stdout and stderr in separate sections (their relative order
+/// is unknown). Each part is redacted on its own **before** it is shortened ([`redact_tail`]).
+fn redacted_log(redactor: &Redactor, run: &CheckRun) -> (String, Rules) {
+    let mut rules = Rules::new();
     let stdout = String::from_utf8_lossy(&run.stdout);
-    let (stdout, out_cut) = keep_tail(&stdout, STDOUT_LOG_CHARS);
-    let (stderr, err_cut) = keep_tail(&run.stderr_tail, STDERR_LOG_CHARS);
+    let (stdout, out_cut) = redact_tail(redactor, &stdout, STDOUT_LOG_CHARS, &mut rules);
+    let (stderr, err_cut) = redact_tail(redactor, &run.stderr_tail, STDERR_LOG_CHARS, &mut rules);
     let or_dash = |v: Option<String>| v.unwrap_or_else(|| "-".to_owned());
-    format!(
+    let header = format!(
         "# head_before: {}\n# head_after: {}\n# exit_code: {}\n# error: {}\n\
-         # stdout_truncated: {}\n# stderr_truncated: {}\n## stdout\n{stdout}\n## stderr\n{stderr}\n",
+         # stdout_truncated: {}\n# stderr_truncated: {}\n",
         or_dash(run.head_before.clone()),
         or_dash(run.head_after.clone()),
         or_dash(run.exit_code.map(|c| c.to_string())),
         or_dash(run.error.as_ref().map(describe)),
         run.stdout_truncated || out_cut,
         err_cut,
-    )
+    );
+    let header = redactor.redact_text(&header);
+    rules.extend(header.applied);
+    let log = format!("{}## stdout\n{stdout}\n## stderr\n{stderr}\n", header.value);
+    (log, rules)
 }
 
-/// Characters that can be part of a token the redactor looks for.
-fn token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '=' | '~')
-}
-
-/// The first line of `text` that contains both `marker` and `PRIVATE KEY`: (start, end after
-/// its newline).
-fn key_line(text: &str, marker: &str) -> Option<(usize, usize)> {
-    let mut from = 0;
-    while let Some(found) = text.get(from..)?.find(marker) {
-        let at = from + found;
-        let start = text.get(..at)?.rfind('\n').map_or(0, |n| n + 1);
-        let rest = text.get(at..)?;
-        let end = rest.find('\n').map_or(text.len(), |n| at + n + 1);
-        if text.get(start..end)?.contains("PRIVATE KEY") {
-            return Some((start, end));
+/// The end of `text`, redacted, at most `limit` characters. Returns whether anything was dropped.
+///
+/// P2-7 (`agentdock_core::redact` module docs): redaction is single-chunk, so a secret cut in
+/// half is not recognized, and a caller that cuts must keep at least 256 characters of overlap.
+/// So the text is never cut before it is redacted except at the start of a window that is
+/// [`REDACT_MARGIN`] characters longer than what is kept: the window is redacted as a whole,
+/// then the first [`REDACT_MARGIN`] characters of the redacted window (where a secret cut at the
+/// window start would be, unrecognized) are dropped, and the rest is cut to `limit`. A cut after
+/// redaction can only split a `[REDACTED:..]` marker, never a secret. Limit: a secret (or its
+/// context, such as a header name) longer than [`REDACT_MARGIN`] characters that crosses the
+/// window start can still be kept in part.
+///
+/// The redactor bounds its output to `MAX_TEXT_CHARS` and keeps the **head**; when redaction
+/// grows the window past that bound, the window is halved until it fits, so the end of the
+/// output (where failures are) is what remains.
+fn redact_tail(redactor: &Redactor, text: &str, limit: usize, rules: &mut Rules) -> (String, bool) {
+    let mut keep = limit;
+    loop {
+        let (out, cut, applied) = redact_window(redactor, text, keep);
+        if !applied.contains(&RedactionRule::Truncated) || keep <= MIN_KEEP_CHARS {
+            rules.extend(applied);
+            return (out, cut);
         }
-        from = at + marker.len();
+        keep /= 2;
     }
-    None
 }
 
-/// The last `max_chars` characters of `text`, cut so that redaction still sees whole secrets:
-/// the kept part starts after the first newline (single-line secrets and header context stay
-/// whole), or, without a newline, at the first character that cannot be part of a token; then a
-/// private key block whose `BEGIN` line was cut off is dropped through its `END` line.
-/// Returns whether anything was dropped.
-fn keep_tail(text: &str, max_chars: usize) -> (&str, bool) {
+/// One attempt of [`redact_tail`] with `keep` characters.
+fn redact_window(redactor: &Redactor, text: &str, keep: usize) -> (String, bool, Rules) {
     let total = text.chars().count();
-    if total <= max_chars {
-        return (text, false);
-    }
-    let start = text
-        .char_indices()
-        .nth(total - max_chars)
-        .map_or(text.len(), |(i, _)| i);
-    let mut kept = text.get(start..).unwrap_or_default();
-    let skip = match kept.find('\n') {
-        Some(n) => n + 1,
-        None => kept.find(|c: char| !token_char(c)).unwrap_or(0),
+    let window = keep + REDACT_MARGIN;
+    let (src, from_middle) = if total <= window {
+        (text, false)
+    } else {
+        let start = text
+            .char_indices()
+            .nth(total - window)
+            .map_or(text.len(), |(i, _)| i);
+        (text.get(start..).unwrap_or_default(), true)
     };
-    kept = kept.get(skip..).unwrap_or_default();
-    if let Some((end_start, end_end)) = key_line(kept, "-----END ") {
-        let opened = key_line(kept, "-----BEGIN ").is_some_and(|(b, _)| b < end_start);
-        if !opened {
-            kept = kept.get(end_end..).unwrap_or_default();
-        }
-    }
-    (kept, true)
+    let red = redactor.redact_text(src);
+    let len = red.value.chars().count();
+    let margin = if from_middle { REDACT_MARGIN } else { 0 };
+    let skip = len - keep.min(len.saturating_sub(margin));
+    let out: String = red.value.chars().skip(skip).collect();
+    (out, from_middle || skip > 0, red.applied)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn short_text_is_kept_whole() {
-        assert_eq!(keep_tail("abc\ndef", 10), ("abc\ndef", false));
-    }
-
-    #[test]
-    fn cut_starts_after_a_newline() {
-        let text = format!("token=ghp_{}\nlast line", "0".repeat(36));
-        let (kept, cut) = keep_tail(&text, 20);
-        assert!(cut);
-        assert_eq!(kept, "last line");
-    }
-
-    #[test]
-    fn cut_without_newline_skips_the_partial_token() {
-        let text = format!("x ghp_{} tail", "0".repeat(36));
-        let (kept, cut) = keep_tail(&text, 20);
-        assert!(cut);
-        assert_eq!(kept, " tail");
-    }
-
-    #[test]
-    fn orphan_private_key_end_is_dropped() {
-        let text =
-            "-----BEGIN RSA PRIVATE KEY-----\nAAAA\nBBBB\n-----END RSA PRIVATE KEY-----\nok\n";
-        let (kept, cut) = keep_tail(text, 45);
-        assert!(cut);
-        assert_eq!(kept, "ok\n");
-        let whole = "pre\n-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n";
-        let long = format!("{}\n{whole}", "y".repeat(50));
-        let (kept, _) = keep_tail(&long, whole.chars().count() + 2);
-        assert!(kept.contains("-----BEGIN RSA PRIVATE KEY-----"), "{kept}");
-    }
-
-    #[test]
-    fn whole_log_redacted_once_stays_under_the_text_bound() {
-        let run = CheckRun {
+    fn run_with(stdout: String, stderr: String) -> CheckRun {
+        CheckRun {
             state: RunState::Failed,
             exit_code: Some(1),
             duration: std::time::Duration::ZERO,
             error: None,
             head_before: Some("a".repeat(40)),
             head_after: Some("a".repeat(40)),
-            stdout: format!("{}\nend ghp_{}\n", "x".repeat(200_000), "0".repeat(36)).into_bytes(),
-            stdout_truncated: true,
-            stderr_tail: "e\n".repeat(40_000),
-        };
-        let red = Redactor::new(&[], &[]).redact_text(&log_text(&run));
-        assert!(!red.applied.contains(&RedactionRule::Truncated));
-        assert!(red.value.contains("end [REDACTED:github_token]"));
-        assert!(red
-            .value
-            .contains("# stdout_truncated: true\n# stderr_truncated: true"));
+            stdout: stdout.into_bytes(),
+            stdout_truncated: false,
+            stderr_tail: stderr,
+        }
+    }
+
+    /// `filler` repeated (and cut) to exactly `chars` characters (all fillers are ASCII).
+    fn fill(filler: &str, chars: usize) -> String {
+        filler.repeat(chars / filler.len() + 1)[..chars].to_owned()
+    }
+
+    /// One secret the redactor finds only with its context (`text`); `value` must never appear,
+    /// not even in part (any 6 characters of it), whatever the cut point.
+    struct Case {
+        name: &'static str,
+        text: &'static str,
+        value: &'static str,
+        filler: &'static str,
+        redactor: Redactor,
+    }
+
+    fn cases() -> Vec<Case> {
+        let plain = || Redactor::new(&[], &[]);
+        vec![
+            Case {
+                name: "json header on one long line",
+                text: r#""authorization":"Basic dXNlcjpzM2NyM3RQYXNzd29yZA==""#,
+                value: "dXNlcjpzM2NyM3RQYXNzd29yZA==",
+                filler: r#""k":"v","#,
+                redactor: plain(),
+            },
+            Case {
+                name: "bearer token on one long line",
+                text: "Bearer abcdEFGH12345678ijklMNOPqrst",
+                value: "abcdEFGH12345678ijklMNOPqrst",
+                filler: ", ",
+                redactor: plain(),
+            },
+            Case {
+                name: "multi-line set-cookie header",
+                text: "set-cookie: [\n  'sid=S3cr3tS3ss10nV4lu3; Path=/; HttpOnly'\n]\n",
+                value: "S3cr3tS3ss10nV4lu3",
+                filler: "log line\n",
+                redactor: plain(),
+            },
+            Case {
+                name: "carriage-return progress output",
+                text: "\rAuthorization: Basic dXNlcjpwcm9ncmVzc1Bhc3M=\r",
+                value: "dXNlcjpwcm9ncmVzc1Bhc3M=",
+                filler: "\rprogress 42%",
+                redactor: plain(),
+            },
+            Case {
+                name: "known secret with spaces",
+                text: " correct horse battery staple ",
+                value: "correct horse battery staple",
+                filler: " lorem",
+                redactor: Redactor::new(&["correct horse battery staple".to_owned()], &[]),
+            },
+        ]
+    }
+
+    /// The first 6 characters of `value` found in `out`, if any.
+    fn part_of(out: &str, value: &str) -> Option<String> {
+        let chars: Vec<char> = value.chars().collect();
+        chars
+            .windows(6)
+            .map(|w| w.iter().collect::<String>())
+            .find(|part| out.contains(part.as_str()))
+    }
+
+    /// The stream is `<filler> text <filler>`, built so that the point `dist` characters before
+    /// its end falls at every 3rd character of `text`: the cut points of a stream are at its
+    /// limit and at its limit plus the redaction margin.
+    /// Returns the first leak of this case (one line), if any.
+    fn sweep(case: &Case, limit: usize, into_stderr: bool) -> Option<String> {
+        // The secret is found when nothing is cut.
+        let whole = case
+            .redactor
+            .redact_text(&format!("{0}{1}{0}", case.filler, case.text))
+            .value;
+        assert_eq!(
+            part_of(&whole, case.value),
+            None,
+            "{}: not redacted at all",
+            case.name
+        );
+        let len = case.text.chars().count();
+        for dist in [limit, limit + REDACT_MARGIN] {
+            for at in (1..len).step_by(3) {
+                let post = fill(case.filler, dist - (len - at));
+                let stream = format!("{}{}{post}", fill(case.filler, 70_000), case.text);
+                let run = if into_stderr {
+                    run_with(String::new(), stream)
+                } else {
+                    run_with(stream, String::new())
+                };
+                let (log, _) = redacted_log(&case.redactor, &run);
+                if let Some(part) = part_of(&log, case.value) {
+                    return Some(format!(
+                        "{}: cut {dist} from the end at {at}: {part:?} is in the log",
+                        case.name
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn cut_secret_in_stdout_never_leaks() {
+        let leaks: Vec<_> = cases()
+            .iter()
+            .filter_map(|c| sweep(c, STDOUT_LOG_CHARS, false))
+            .collect();
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    #[test]
+    fn cut_secret_in_stderr_never_leaks() {
+        let leaks: Vec<_> = cases()
+            .iter()
+            .filter_map(|c| sweep(c, STDERR_LOG_CHARS, true))
+            .collect();
+        assert!(leaks.is_empty(), "{leaks:#?}");
+    }
+
+    #[test]
+    fn shrinking_redaction_never_exposes_the_window_start() {
+        // After the cut the stream is mostly a known secret that redaction shrinks to a short
+        // marker: the redacted window is shorter than what is kept, and its start (where a
+        // secret cut by the window start is, unrecognized) must still be dropped.
+        let known = format!("known-{}", "Q".repeat(94));
+        let redactor = Redactor::new(std::slice::from_ref(&known), &[]);
+        let case = &cases()[1];
+        let len = case.text.chars().count();
+        let dist = STDOUT_LOG_CHARS + REDACT_MARGIN;
+        for at in (1..len).step_by(3) {
+            let post = fill(&format!("{known}\n"), dist - (len - at));
+            let stream = format!("{}{}{post}", fill(case.filler, 70_000), case.text);
+            let (log, _) = redacted_log(&redactor, &run_with(stream, String::new()));
+            assert!(log.contains("[REDACTED:"), "the known secret is redacted");
+            let part = part_of(&log, case.value);
+            assert!(
+                part.is_none(),
+                "{} (cut at {at}): {part:?} leaked",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn tail_kept_when_redaction_grows_the_text() {
+        // Every line grows from 9 to 30 characters: the redacted stream is far over the
+        // redactor's own bound, which would keep its head and drop the end.
+        let stream = format!("{}FINAL FAILURE LINE\n", "cookie:a\n".repeat(4_444));
+        let (log, rules) =
+            redacted_log(&Redactor::new(&[], &[]), &run_with(stream.clone(), stream));
+        let stdout = log.split("## stderr").next().unwrap_or_default();
+        assert!(stdout.contains("FINAL FAILURE LINE"), "stdout tail lost");
+        assert!(
+            log.trim_end().ends_with("FINAL FAILURE LINE"),
+            "stderr tail lost"
+        );
+        assert!(log.contains("# stdout_truncated: true\n# stderr_truncated: true"));
+        assert!(rules.contains(&RedactionRule::AuthHeader));
+        assert!(log.chars().count() <= agentdock_core::redact::MAX_TEXT_CHARS);
+    }
+
+    #[test]
+    fn short_output_is_kept_whole_and_redacted() {
+        let run = run_with(
+            format!("line one\ntoken=ghp_{}\nend\n", "0".repeat(36)),
+            "warning\n".to_owned(),
+        );
+        let (log, rules) = redacted_log(&Redactor::new(&[], &[]), &run);
+        assert!(log.contains("## stdout\nline one\ntoken=[REDACTED:github_token]\nend\n"));
+        assert!(log.contains("## stderr\nwarning\n"));
+        assert!(log.contains("# stdout_truncated: false\n# stderr_truncated: false"));
+        assert!(rules.contains(&RedactionRule::GithubToken));
+    }
+
+    #[test]
+    fn header_error_is_redacted() {
+        let mut run = run_with(String::new(), String::new());
+        run.error = Some(ErrorReason::Spawn(format!("bad ghp_{}", "0".repeat(36))));
+        let (log, _) = redacted_log(&Redactor::new(&[], &[]), &run);
+        assert!(
+            log.contains("# error: spawn: bad [REDACTED:github_token]"),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn recorded_path_comparison() {
+        let plan = Path::new("C:\\wt\\Task-ABC");
+        assert!(same_recorded_path("C:\\wt\\Task-ABC", plan));
+        assert!(!same_recorded_path("C:\\wt\\Task-ABD", plan));
+        assert_eq!(same_recorded_path("c:/WT/task-abc", plan), cfg!(windows));
     }
 }

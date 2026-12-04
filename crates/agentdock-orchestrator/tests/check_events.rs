@@ -9,7 +9,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agentdock_core::payload::check::CheckFinishState;
@@ -152,8 +152,26 @@ struct Fx {
     /// The uniquely named copy of the helper every check of this fixture runs.
     exe: PathBuf,
     base: PathBuf,
+    /// Runs once inside the service's repository lookup (step 3, after the state check and
+    /// before `check.started`), when set.
+    hook: Hook,
     /// Declared last: the store is closed before the directory is removed.
     _dir: TempDir,
+}
+
+type Hook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+/// Fixture variations.
+#[derive(Default)]
+struct Opts {
+    /// Leave the task in `running`.
+    running: bool,
+    /// The `worktree_path` recorded in `task.created` instead of the plan's.
+    recorded_path: Option<String>,
+    /// The `branch` recorded in `task.created` instead of the plan's.
+    recorded_branch: Option<String>,
+    /// Replaces the service's global limit of parallel checks.
+    max_parallel: Option<usize>,
 }
 
 fn def(exe: &Path, args: &[&str]) -> CheckDef {
@@ -172,18 +190,19 @@ impl Fx {
     /// A store and a task in `verifying` (T01, T02, T04, T13) whose worktree exists, plus
     /// `checks.json` with `checks(exe)` for the task's project.
     async fn new(tag: &str, checks: impl FnOnce(&Path) -> Vec<CheckDef>) -> Fx {
-        let fx = Fx::new_running(tag, checks).await;
-        fx.transition(
-            TaskState::Running,
-            TaskState::Verifying,
-            TaskTrigger::ImplementationDone,
-        )
-        .unwrap();
-        fx
+        Fx::with(tag, checks, Opts::default()).await
     }
 
     /// Like [`Fx::new`], but the task stays in `running`.
     async fn new_running(tag: &str, checks: impl FnOnce(&Path) -> Vec<CheckDef>) -> Fx {
+        let opts = Opts {
+            running: true,
+            ..Opts::default()
+        };
+        Fx::with(tag, checks, opts).await
+    }
+
+    async fn with(tag: &str, checks: impl FnOnce(&Path) -> Vec<CheckDef>, opts: Opts) -> Fx {
         isolate_git_env();
         let dir = TempDir::new(tag);
         let base = dunce::canonicalize(dir.path()).unwrap();
@@ -243,6 +262,8 @@ impl Fx {
 
         let repo = src.to_str().unwrap().to_owned();
         let owner = project.clone();
+        let hook: Hook = Arc::new(Mutex::new(None));
+        let lookup_hook = hook.clone();
         let svc = CheckService::new(
             store.clone(),
             artifacts,
@@ -250,8 +271,17 @@ impl Fx {
             mgr,
             git,
             checks_file.clone(),
-            Arc::new(move |p: &ProjectId| (*p == owner).then(|| repo.clone())),
+            Arc::new(move |p: &ProjectId| {
+                if let Some(f) = lookup_hook.lock().unwrap().take() {
+                    f();
+                }
+                (*p == owner).then(|| repo.clone())
+            }),
         );
+        let svc = match opts.max_parallel {
+            Some(n) => svc.with_max_parallel(n),
+            None => svc,
+        };
         let fx = Fx {
             svc,
             store,
@@ -262,14 +292,21 @@ impl Fx {
             checks_file,
             exe,
             base,
+            hook,
             _dir: dir,
         };
         let created = EventBody::TaskCreated(TaskCreatedPayload {
             objective: "P6-1b check events".into(),
             state: TaskState::Queued,
             issue_url: None,
-            branch: Some(fx.plan.branch.clone()),
-            worktree_path: Some(fx.plan.path.to_string_lossy().into_owned()),
+            branch: Some(
+                opts.recorded_branch
+                    .unwrap_or_else(|| fx.plan.branch.clone()),
+            ),
+            worktree_path: Some(
+                opts.recorded_path
+                    .unwrap_or_else(|| fx.plan.path.to_string_lossy().into_owned()),
+            ),
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
@@ -288,6 +325,14 @@ impl Fx {
             TaskTrigger::SessionReady,
         )
         .unwrap();
+        if !opts.running {
+            fx.transition(
+                TaskState::Running,
+                TaskState::Verifying,
+                TaskTrigger::ImplementationDone,
+            )
+            .unwrap();
+        }
         fx
     }
 
@@ -738,4 +783,105 @@ async fn invalid_checks_file_is_refused() {
     std::fs::write(&fx.checks_file, b"{ not json").unwrap();
     assert!(matches!(fx.run().await, Err(CheckServiceError::Config(_))));
     assert!(fx.check_events().is_empty());
+}
+
+#[tokio::test]
+async fn task_leaving_verifying_before_started_writes_nothing() {
+    let fx = Fx::new("left-verifying", |exe| vec![def(exe, &["exit", "0"])]).await;
+    // After the first state check, before check.started: T22 moves the task back to running.
+    let (store, project, task) = (fx.store.clone(), fx.project.clone(), fx.task.clone());
+    *fx.hook.lock().unwrap() = Some(Box::new(move || {
+        let back = EventBody::TaskStateChanged(task_change(
+            TaskState::Verifying,
+            TaskState::Running,
+            TaskTrigger::ChecksFailed,
+        ));
+        append_to(
+            &store,
+            &project,
+            &task,
+            None,
+            ActorKind::Orchestrator,
+            vec![back],
+        )
+        .unwrap();
+    }));
+    assert!(matches!(fx.run().await, Err(CheckServiceError::WrongState)));
+    assert!(fx.hook.lock().unwrap().is_none(), "the hook ran");
+    assert!(fx.check_events().is_empty());
+}
+
+#[tokio::test]
+async fn recorded_worktree_mismatch_rejected() {
+    let recorded_path = Opts {
+        recorded_path: Some("/elsewhere/task-other".to_owned()),
+        ..Opts::default()
+    };
+    let recorded_branch = Opts {
+        recorded_branch: Some("agentdock/task-other".to_owned()),
+        ..Opts::default()
+    };
+    for (tag, opts) in [
+        ("other-path", recorded_path),
+        ("other-branch", recorded_branch),
+    ] {
+        let fx = Fx::with(tag, |exe| vec![def(exe, &["exit", "0"])], opts).await;
+        match fx.run().await {
+            Err(CheckServiceError::WorktreeNotReady(WorktreeStatus::RepositoryUnavailable {
+                ..
+            })) => {}
+            other => {
+                panic!("{tag}: expected WorktreeNotReady(RepositoryUnavailable), got {other:?}")
+            }
+        }
+        assert!(fx.check_events().is_empty(), "{tag}");
+    }
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_a_slot_spawns_nothing() {
+    let opts = Opts {
+        max_parallel: Some(0),
+        ..Opts::default()
+    };
+    let fx = Fx::with(
+        "no-slot",
+        |exe| {
+            let pidfile = exe.with_extension("pid");
+            vec![def(exe, &["spawn-child", pidfile.to_str().unwrap()])]
+        },
+        opts,
+    )
+    .await;
+    let token = CancellationToken::new();
+    let run = {
+        let svc = fx.svc.clone();
+        let task = fx.task.clone();
+        let token = token.clone();
+        tokio::spawn(async move { svc.run(&task, "unit", token).await })
+    };
+    // No slot is ever free: only the cancel lets the run go on, and then nothing is spawned.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(fx.check_events().is_empty(), "nothing before a slot");
+    token.cancel();
+    let Ok(joined) = tokio::time::timeout(Duration::from_secs(120), run).await else {
+        // A run stuck waiting for a slot keeps its blocking thread forever, and dropping the
+        // test runtime waits for that thread: a panic here would hang the test process instead
+        // of failing it. End the process with a failure instead.
+        eprintln!("FAILED: a cancelled run is still waiting for a slot after 120 s");
+        std::process::exit(101);
+    };
+    let result = joined.unwrap().unwrap();
+    assert_eq!(result.state, CheckFinishState::Cancelled);
+    assert!(
+        !fx.exe.with_extension("pid").exists(),
+        "the check was spawned"
+    );
+    let types: Vec<_> = fx
+        .check_events()
+        .iter()
+        .map(|e| e.event_type.as_str().to_owned())
+        .collect();
+    assert_eq!(types, ["check.started", "check.finished"]);
+    fx.assert_no_helper_left().await;
 }
