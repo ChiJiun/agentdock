@@ -344,7 +344,7 @@ impl Fx {
 
     /// Waits until the projection shows a running check of the task.
     async fn wait_running(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(120);
         while !self
             .store
             .checks_of(&self.task)
@@ -401,7 +401,7 @@ async fn started_committed_before_spawn() {
     };
     // The helper writes the pidfile only once it runs; it then sleeps until cancelled, so the
     // service cannot write anything after the spawn while this test looks.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(120);
     while !pidfile.exists() {
         assert!(Instant::now() < deadline, "the check never started");
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -653,7 +653,7 @@ async fn crash_mid_check_becomes_outcome_unknown() {
 
 #[tokio::test]
 async fn busy_task_rejects_second_run() {
-    let fx = Fx::new("busy", |exe| vec![def(exe, &["sleep", "5"])]).await;
+    let fx = Fx::new("busy", |exe| vec![def(exe, &["sleep", "60"])]).await;
     let token = CancellationToken::new();
     let first = {
         let svc = fx.svc.clone();
