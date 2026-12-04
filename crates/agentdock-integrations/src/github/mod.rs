@@ -187,21 +187,8 @@ impl Gh {
     /// a native `.exe` is accepted: a `.cmd` / `.bat` / `.ps1` shim would need `cmd.exe`
     /// (CONVENTIONS section 7). Does not run gh.
     pub async fn discover(explicit: Option<&Path>, path_dirs: &[PathBuf]) -> Result<Self, GhError> {
-        let exe = match explicit {
-            Some(p) => {
-                (p.is_absolute() && p.is_file() && is_native_exe(p)).then(|| p.to_path_buf())
-            }
-            None => {
-                let name = if cfg!(windows) { "gh.exe" } else { "gh" };
-                path_dirs
-                    .iter()
-                    // Relative and empty entries would resolve against the current directory.
-                    .filter(|d| d.is_absolute())
-                    .map(|d| d.join(name))
-                    .find(|c| c.is_file())
-            }
-        }
-        .ok_or(GhError::NotFound)?;
+        let exe = select_exe(explicit, path_dirs, cfg!(windows), &|p: &Path| p.is_file())
+            .ok_or(GhError::NotFound)?;
         Ok(Self {
             exe,
             timeout: GH_TIMEOUT,
@@ -256,14 +243,35 @@ impl Gh {
     }
 }
 
-/// On Windows only a native executable can be started without a shell.
-fn is_native_exe(p: &Path) -> bool {
-    if cfg!(windows) {
-        p.extension()
-            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("exe"))
-    } else {
-        true
+/// Which file [`Gh::discover`] uses. Pure apart from `is_file`, and the platform is a parameter,
+/// so the Windows rules are tested on every OS.
+fn select_exe(
+    explicit: Option<&Path>,
+    path_dirs: &[PathBuf],
+    windows: bool,
+    is_file: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    match explicit {
+        Some(p) => {
+            (p.is_absolute() && is_native_exe(p, windows) && is_file(p)).then(|| p.to_path_buf())
+        }
+        None => {
+            let name = if windows { "gh.exe" } else { "gh" };
+            path_dirs
+                .iter()
+                // Relative and empty entries would resolve against the current directory.
+                .filter(|d| d.is_absolute())
+                .map(|d| d.join(name))
+                .find(|c| is_file(c))
+        }
     }
+}
+
+/// On Windows only a native executable can be started without a shell.
+fn is_native_exe(p: &Path, windows: bool) -> bool {
+    !windows
+        || p.extension()
+            .is_some_and(|e| e.to_string_lossy().eq_ignore_ascii_case("exe"))
 }
 
 /// Environment names are case-insensitive on Windows and exact elsewhere.
@@ -445,6 +453,92 @@ async fn drain_stderr<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `select_exe` with an injected file system: only `files` exist.
+    fn select(
+        explicit: Option<&Path>,
+        dirs: &[PathBuf],
+        windows: bool,
+        files: &[PathBuf],
+    ) -> Option<PathBuf> {
+        select_exe(explicit, dirs, windows, &|p: &Path| {
+            files.iter().any(|f| f == p)
+        })
+    }
+
+    #[test]
+    fn exe_selection_rules() {
+        let base = std::env::temp_dir().join("agent dock 測試 select");
+        let (abs_a, abs_b) = (base.join("a"), base.join("b"));
+        let rel = PathBuf::from("rel dir");
+        for (windows, name) in [(true, "gh.exe"), (false, "gh")] {
+            let files = vec![rel.join(name), abs_b.join(name), abs_a.join("gh.cmd")];
+            // Relative and empty PATH entries are skipped even when they hold gh.
+            assert_eq!(
+                select(
+                    None,
+                    &[rel.clone(), PathBuf::new(), abs_a.clone(), abs_b.clone()],
+                    windows,
+                    &files
+                ),
+                Some(abs_b.join(name)),
+                "windows={windows}"
+            );
+            assert_eq!(
+                select(None, std::slice::from_ref(&rel), windows, &files),
+                None
+            );
+            // An explicit path must be absolute and exist; no PATH fallback.
+            assert_eq!(
+                select(
+                    Some(&rel.join(name)),
+                    std::slice::from_ref(&abs_b),
+                    windows,
+                    &files
+                ),
+                None
+            );
+            assert_eq!(
+                select(
+                    Some(&abs_a.join(name)),
+                    std::slice::from_ref(&abs_b),
+                    windows,
+                    &files
+                ),
+                None
+            );
+            assert_eq!(
+                select(Some(&abs_b.join(name)), &[], windows, &files),
+                Some(abs_b.join(name))
+            );
+        }
+        // Windows: only `gh.exe` on PATH, and an explicit shim is refused (any case).
+        let shims: Vec<PathBuf> = ["gh.cmd", "gh.bat", "gh.ps1", "gh.CMD", "gh"]
+            .iter()
+            .map(|n| abs_a.join(n))
+            .collect();
+        assert_eq!(
+            select(None, std::slice::from_ref(&abs_a), true, &shims),
+            None
+        );
+        for shim in &shims {
+            assert_eq!(select(Some(shim), &[], true, &shims), None, "{shim:?}");
+        }
+        assert_eq!(
+            select(
+                Some(&abs_a.join("gh.EXE")),
+                &[],
+                true,
+                &[abs_a.join("gh.EXE")]
+            ),
+            Some(abs_a.join("gh.EXE"))
+        );
+        // Elsewhere an explicit file is taken as it is.
+        assert_eq!(
+            select(Some(&abs_a.join("gh.cmd")), &[], false, &shims),
+            Some(abs_a.join("gh.cmd"))
+        );
+    }
 
     fn parse(url: &str) -> Option<(String, String)> {
         GitHubRepo::from_remote_url(url).map(|r| (r.owner, r.name))

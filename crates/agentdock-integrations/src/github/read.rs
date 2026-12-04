@@ -273,9 +273,10 @@ pub async fn default_branch(
 
 /// Parses the PR URL printed by `gh pr create`; checks it belongs to `repo`. The last line that
 /// looks like `https://github.com/<owner>/<name>/pull/<n>` decides; if it names another
-/// repository (owner and name compared case-insensitively), the result is `None`.
+/// repository (owner and name compared case-insensitively) or its number does not fit in a
+/// `u64`, the result is `None` (no fallback to an earlier line).
 pub fn parse_created_pr_url(stdout: &str, repo: &GitHubRepo) -> Option<(u64, String)> {
-    let (line, owner, name, number) = stdout.lines().rev().find_map(|line| {
+    let (line, owner, name, digits) = stdout.lines().rev().find_map(|line| {
         let rest = line.strip_prefix("https://github.com/")?;
         let mut parts = rest.split('/');
         let (owner, name, pull, number) =
@@ -285,8 +286,9 @@ pub fn parse_created_pr_url(stdout: &str, repo: &GitHubRepo) -> Option<(u64, Str
         if parts.next().is_some() || pull != "pull" || !digits_ok {
             return None;
         }
-        Some((line, owner, name, number.parse::<u64>().ok()?))
+        Some((line, owner, name, number))
     })?;
+    let number = digits.parse::<u64>().ok()?;
     let found = GitHubRepo {
         owner: owner.to_string(),
         name: name.to_string(),

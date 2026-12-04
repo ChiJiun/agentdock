@@ -6,15 +6,27 @@
 //! Only the values of [`LOGGED_ENV`] are logged; every other variable is logged by name only.
 //!
 //! Script: `{"rules": [{"argv_prefix": [...], "contains": "...", "max_uses": n, "exit": 0,
-//! "stdout": "...", "stdout_repeat": n, "stderr": "...", "sleep_ms": 0,
+//! "stdout": "...", "stderr": "...", "pid_tree": false, "sleep_ms": 0,
 //! "touch_after_sleep": "file-name"}]}`. A rule matches when
 //! the arguments start with `argv_prefix`, the arguments joined with spaces contain `contains`
 //! (optional) and the rule was used fewer than `max_uses` times before (optional; counted from
 //! the log). The first matching rule wins; no match exits with 99.
+//!
+//! `pid_tree: true` (P7-3 review round 3: the kill is proved by observable state, not by a
+//! time window): as soon as the rule is chosen, before logging or anything else, the process
+//! writes `started.pid`, then starts a grandchild (itself with [`GRANDCHILD_ARG`]) that writes
+//! `grandchild.pid` and sleeps [`GRANDCHILD_SLEEP`]. A pid file holds `<pid> <start token>`
+//! (Linux: the start time from `/proc/self/stat`, so a reused pid is recognised; elsewhere `0`)
+//! and is written to a temporary name and renamed, so it is never read half-written.
 
 use std::io::Write;
 use std::path::Path;
+use std::process::Stdio;
 use std::time::Duration;
+
+/// First argument that makes this binary act as the grandchild of a `pid_tree` rule.
+const GRANDCHILD_ARG: &str = "__agentdock_fake_gh_grandchild";
+const GRANDCHILD_SLEEP: Duration = Duration::from_secs(120);
 
 use serde_json::{json, Map, Value};
 
@@ -52,6 +64,11 @@ fn run() -> i32 {
         .skip(1)
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
+    if argv.first().map(String::as_str) == Some(GRANDCHILD_ARG) {
+        write_pid_file(dir, "grandchild.pid");
+        std::thread::sleep(GRANDCHILD_SLEEP);
+        return 0;
+    }
     let Some(script) = std::fs::read_to_string(dir.join("fake-gh.json"))
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -72,10 +89,21 @@ fn run() -> i32 {
         .enumerate()
         .find(|(i, rule)| matches(rule, *i, &argv, &joined, &previous))
         .map(|(i, _)| i);
+    let rule = chosen.and_then(|i| rules.get(i));
+    if rule
+        .and_then(|r| r.get("pid_tree"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        write_pid_file(dir, "started.pid");
+        if !spawn_grandchild(&exe) {
+            return 97;
+        }
+    }
 
     write_log(&log_path, &argv, chosen);
 
-    let Some(rule) = chosen.and_then(|i| rules.get(i)) else {
+    let Some(rule) = rule else {
         eprintln!("fake gh: no rule matched");
         return 99;
     };
@@ -87,18 +115,10 @@ fn run() -> i32 {
         let _ = std::fs::File::create(dir.join(name));
     }
     let stdout = rule.get("stdout").and_then(Value::as_str).unwrap_or("");
-    let repeat = rule
-        .get("stdout_repeat")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
     {
         let mut out = std::io::stdout().lock();
-        for _ in 0..repeat {
-            // The reader may stop early (output cap); a broken pipe is expected then.
-            if out.write_all(stdout.as_bytes()).is_err() {
-                break;
-            }
-        }
+        // The reader may stop early (output cap); a broken pipe is expected then.
+        let _ = out.write_all(stdout.as_bytes());
         let _ = out.flush();
     }
     if let Some(err) = rule.get("stderr").and_then(Value::as_str) {
@@ -135,6 +155,47 @@ fn matches(rule: &Value, index: usize, argv: &[String], joined: &str, previous: 
         }
     }
     true
+}
+
+/// Starts this binary again as a grandchild of the caller's process. No stdio is inherited, so
+/// it holds none of the parent's pipes; on Windows without a console window (the parent runs
+/// with `CREATE_NO_WINDOW`, so a console child would open a new window).
+fn spawn_grandchild(exe: &Path) -> bool {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(GRANDCHILD_ARG)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    // The handle is dropped without waiting: the grandchild outlives this process unless the
+    // whole tree is killed.
+    cmd.spawn().is_ok()
+}
+
+/// `<pid> <start token>`, written to a temporary file and renamed into place.
+fn write_pid_file(dir: &Path, name: &str) {
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let content = format!("{} {}\n", std::process::id(), start_token());
+    if std::fs::write(&tmp, content).is_ok() {
+        let _ = std::fs::rename(&tmp, dir.join(name));
+    }
+}
+
+/// Linux: field 22 (start time in clock ticks) of `/proc/self/stat`; `0` elsewhere.
+fn start_token() -> String {
+    std::fs::read_to_string("/proc/self/stat")
+        .ok()
+        .and_then(|s| {
+            let after = s.rsplit_once(')')?.1;
+            // Fields after the command name start at field 3 (state); field 22 is index 19.
+            after.split_whitespace().nth(19).map(str::to_string)
+        })
+        .unwrap_or_else(|| "0".to_string())
 }
 
 fn write_log(path: &Path, argv: &[String], rule: Option<usize>) {

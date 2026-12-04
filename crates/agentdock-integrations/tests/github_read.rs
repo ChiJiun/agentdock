@@ -420,40 +420,114 @@ async fn failure_never_surfaces_stderr() {
     }
 }
 
-/// Deviation from P7-3 section 6 ("`Timeout` within 3 s"): a wall-clock bound that tight failed
-/// under parallel load on Windows (review round 1). The test proves the kill instead: the fake
-/// gh sleeps, then creates a marker file; after the timeout the test waits past the end of the
-/// sleep and the marker must not exist. No wall-clock bound on the call itself: `Timeout` (and
-/// not `Ok`) already shows the call did not wait for the process to finish on its own.
+/// Deviation from P7-3 section 6 ("`Timeout` within 3 s"): no wall-clock window (review rounds 1
+/// and 2: under load every window was too short or proved nothing). The kill is proved by
+/// observable state instead: the slow rule writes `started.pid`, starts a grandchild that
+/// writes `grandchild.pid`, and both sleep far longer than the test. A timed-out call whose pid
+/// files are missing killed the process before it started its tree, which proves nothing, so
+/// the attempt is repeated (at most `ATTEMPTS` times). For an attempt where both started, the
+/// call must be `Timeout` and both processes must be gone within `GONE_WITHIN` (the whole tree
+/// is killed, not only the direct child). PID reuse: see `fake_gh::process_alive`.
 #[tokio::test]
-async fn timeout_kills() {
-    const SLEEP_MS: u64 = 5000;
+async fn timeout_kills_whole_tree() {
+    const ATTEMPTS: usize = 5;
+    const GONE_WITHIN: Duration = Duration::from_secs(10);
     let mut warm_up = api("repos/acme/widget", &json!({ "default_branch": "main" }));
     warm_up["max_uses"] = json!(1);
     warm_up["sleep_ms"] = json!(100);
     warm_up["touch_after_sleep"] = json!("control.marker");
     let mut slow = api("repos/acme/widget", &json!({ "default_branch": "main" }));
-    slow["sleep_ms"] = json!(SLEEP_MS);
-    slow["touch_after_sleep"] = json!("survived.marker");
-    let f = fx(json!({ "rules": [warm_up, slow] })).await;
-    // The first start of a freshly copied executable can take seconds on Windows (antivirus
-    // scan); warm up with the default limits, that is not what this test measures. The warm-up
-    // is also the positive control: a process that is not killed does create its marker.
-    default_branch(&f.gh, &f.cwd, &repo(), &f.env)
-        .await
-        .unwrap();
+    slow["pid_tree"] = json!(true);
+    slow["sleep_ms"] = json!(120_000);
+    let script = json!({ "rules": [warm_up, slow] });
+    let f = fx(script.clone()).await;
+    // A file name unique to this test process, so a reused pid of anything else never matches.
+    let stem = format!("gh-timeout-{}", std::process::id());
+    let exe = fake_gh::install_as(&f.bin, &stem, &script);
+    let image = exe.file_name().unwrap().to_string_lossy().into_owned();
+    let gh = Gh::discover(Some(&exe), &[]).await.unwrap();
+    // Positive control, and the first start of the freshly copied executable (an antivirus scan
+    // can take seconds on Windows): a call that is not timed out runs to the end and writes its
+    // marker.
+    assert_eq!(
+        default_branch(&gh, &f.cwd, &repo(), &f.env).await.unwrap(),
+        "main"
+    );
     assert!(f.bin.join("control.marker").exists());
-    let gh = f.gh.clone().with_limits(Duration::from_secs(1), MAX_STDOUT);
-    let err = default_branch(&gh, &f.cwd, &repo(), &f.env)
+
+    let gh = gh.with_limits(Duration::from_secs(5), MAX_STDOUT);
+    let mut indeterminate = Vec::new();
+    for attempt in 1..=ATTEMPTS {
+        for name in ["started.pid", "grandchild.pid"] {
+            let _ = std::fs::remove_file(f.bin.join(name));
+        }
+        let err = default_branch(&gh, &f.cwd, &repo(), &f.env)
+            .await
+            .unwrap_err();
+        assert_eq!(err, GhError::Timeout);
+        let started = fake_gh::read_pid_file(&f.bin, "started.pid");
+        let grandchild = fake_gh::read_pid_file(&f.bin, "grandchild.pid");
+        let (Some(child), Some(grandchild)) = (started.clone(), grandchild.clone()) else {
+            indeterminate.push(format!(
+                "attempt {attempt}: started.pid {:?}, grandchild.pid {:?}",
+                started.is_some(),
+                grandchild.is_some()
+            ));
+            continue;
+        };
+        let deadline = Instant::now() + GONE_WITHIN;
+        loop {
+            let alive: Vec<u32> = [&child, &grandchild]
+                .into_iter()
+                .filter(|(pid, token)| fake_gh::process_alive(*pid, token, &image))
+                .map(|(pid, _)| *pid)
+                .collect();
+            if alive.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "still running {GONE_WITHIN:?} after the timeout: {alive:?} (child {}, grandchild {})",
+                child.0,
+                grandchild.0
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    panic!("the process tree never started before the timeout: {indeterminate:?}");
+}
+
+/// The default cap (`MAX_STDOUT`, 8 MiB) of a discovered `Gh`: valid JSON just over it is
+/// rejected, and the same JSON is accepted with a larger cap.
+#[tokio::test]
+async fn default_cap_rejects_over_8_mib() {
+    let body = json!({ "default_branch": "main", "pad": "x".repeat(MAX_STDOUT) });
+    let f = fx(json!({ "rules": [api("repos/acme/widget", &body)] })).await;
+    let err = default_branch(&f.gh, &f.cwd, &repo(), &f.env)
         .await
         .unwrap_err();
-    assert_eq!(err, GhError::Timeout);
-    // The process started before the call returned, so a survivor creates the marker before
-    // this deadline.
-    let deadline = Instant::now() + Duration::from_millis(SLEEP_MS + 2000);
-    tokio::time::sleep(deadline.saturating_duration_since(Instant::now())).await;
-    assert!(!f.bin.join("survived.marker").exists());
-    assert_eq!(fake_gh::log(&f.bin).len(), 2);
+    assert_eq!(err, GhError::BadResponse);
+    let larger = f.gh.clone().with_limits(GH_TIMEOUT, 2 * MAX_STDOUT);
+    assert_eq!(
+        default_branch(&larger, &f.cwd, &repo(), &f.env)
+            .await
+            .unwrap(),
+        "main"
+    );
+}
+
+/// PRL-6: the "no checks" message only counts with empty stdout.
+#[tokio::test]
+async fn ci_marker_with_output_is_failed() {
+    let f = fx(json!({ "rules": [
+        head_rule(SHA_A),
+        checks_rule(1, "[]", "no checks reported on the 'agentdock/task-1' branch\n"),
+    ]}))
+    .await;
+    let err = ci_for_pr(&f.gh, &f.cwd, &repo(), 7, SHA_A, &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, GhError::Failed);
 }
 
 /// The cap is what rejects the output: the same valid JSON is accepted without a small cap.
@@ -619,6 +693,11 @@ fn created_pr_url_parsed_and_repo_checked() {
         "http://github.com/acme/widget/pull/12",
         "https://github.com/acme/widget/issues/12",
         "",
+        // The last PR URL decides, even when its number does not fit: no fallback to an earlier
+        // line.
+        "https://github.com/acme/widget/pull/5\nhttps://github.com/acme/widget/pull/99999999999999999999999\n",
+        // Same when the last one names another repository.
+        "https://github.com/acme/widget/pull/5\nhttps://github.com/x/y/pull/6\n",
     ] {
         assert_eq!(parse_created_pr_url(bad, &repo()), None, "{bad}");
     }
