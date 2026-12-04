@@ -17,6 +17,9 @@
 //! - [`approvals`] (P4-3a): [`ApprovalService`], the [`PermissionHandler`] of every session; the
 //!   user decision API ([`ApprovalService::resolve_by_user`]) and approval expiry. Every
 //!   resolution is committed before the agent is answered.
+//! - [`guarded`] (P4-3b): [`ApprovalService::execute_guarded`], every non-repeatable operation
+//!   AgentDock itself performs: record intent → host-policy approval → started → effect → result;
+//!   the effect runs only after `operation.started` committed.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -27,6 +30,7 @@ pub mod approvals;
 mod bound;
 pub mod config_snapshot;
 mod error;
+pub mod guarded;
 pub mod session_runtime;
 pub mod trust_gate;
 
@@ -36,6 +40,7 @@ pub use approvals::{
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
 pub use error::OrchestratorError;
+pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
