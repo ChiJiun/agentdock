@@ -53,3 +53,10 @@ name = "agentdock-test-check"
 path = "src/bin/agentdock-test-check.rs"
 test = false
 doc = false
+
+[[bin]]
+# P7-3 test helper: a fake `gh` driven by a JSON script. Never shipped.
+name = "agentdock-test-fake-gh"
+path = "src/bin/agentdock-test-fake-gh.rs"
+test = false
+doc = false
