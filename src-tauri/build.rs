@@ -13,6 +13,7 @@ fn main() {
             "workspace_trust_status",
             "workspace_trust_confirm",
             "workspace_trust_revoke",
+            "environment_report",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }

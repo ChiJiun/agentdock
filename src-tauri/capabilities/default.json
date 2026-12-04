@@ -11,6 +11,7 @@
     "allow-attention-list",
     "allow-workspace-trust-status",
     "allow-workspace-trust-confirm",
-    "allow-workspace-trust-revoke"
+    "allow-workspace-trust-revoke",
+    "allow-environment-report"
   ]
 }

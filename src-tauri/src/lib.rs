@@ -27,7 +27,8 @@ pub fn run() {
             commands::attention::attention_list,
             commands::trust::workspace_trust_status,
             commands::trust::workspace_trust_confirm,
-            commands::trust::workspace_trust_revoke
+            commands::trust::workspace_trust_revoke,
+            commands::environment::environment_report
         ])
         .setup(|app| {
             smoke::install(app);
