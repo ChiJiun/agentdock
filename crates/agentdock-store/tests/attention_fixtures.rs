@@ -141,46 +141,80 @@ fn table_info(conn: &Connection, table: &str) -> Vec<(String, String, bool, Opti
     rows.map(Result::unwrap).collect()
 }
 
-/// Turns a current database into the one the previous migration set (`MIGRATIONS` without the
-/// attention migration, the last entry) wrote: the attention columns dropped and `user_version`
-/// set back. The projections of the older columns are what that build's projector wrote, because
-/// this packet does not change how they are maintained.
+/// Turns a current database into the one the build before the attention migration wrote: a new
+/// database built with `MIGRATIONS` up to (not including) the attention migration, holding every
+/// row of `path` in the columns that schema has, replaces `path`. Nothing is undone by hand, so a
+/// migration added after the attention one needs no edit here; opening the result with the full
+/// `MIGRATIONS` runs the attention migration and every later one. The projections of the older
+/// columns are what that build's projector wrote, because P8-1b does not change how they are
+/// maintained.
 fn downgrade_to_previous_version(path: &Path) {
     let attention = MIGRATIONS
         .iter()
         .position(|m| m.sql.contains("ADD COLUMN entered_seq"))
         .unwrap();
-    assert_eq!(
-        attention,
-        MIGRATIONS.len() - 1,
-        "a migration after the attention columns exists: undo it here too before dropping them"
-    );
-    let previous = i64::try_from(MIGRATIONS.len()).unwrap() - 1;
-    let conn = Connection::open(path).unwrap();
-    conn.execute_batch(
-        "ALTER TABLE tasks DROP COLUMN entered_seq; ALTER TABLE tasks DROP COLUMN ack_seq; \
-         ALTER TABLE sessions DROP COLUMN last_stop; \
-         ALTER TABLE sessions DROP COLUMN limited_turn_id; \
-         ALTER TABLE sessions DROP COLUMN ack_seq;",
-    )
-    .unwrap();
-    conn.pragma_update(None, "user_version", previous).unwrap();
-    drop(conn);
-
-    // The downgraded tables have exactly the columns of a database built by the previous set.
+    let previous_set = &MIGRATIONS[..attention];
     let fresh_dir = common::temp_dir();
-    let fresh_opts = common::opts(&fresh_dir);
-    let previous_set = &MIGRATIONS[..MIGRATIONS.len() - 1];
-    drop(Store::open_with(fresh_opts.clone(), Box::new(NoopProjector), previous_set).unwrap());
-    let fresh = Connection::open(&fresh_opts.path).unwrap();
-    let downgraded = Connection::open(path).unwrap();
-    for table in ["tasks", "sessions"] {
-        assert_eq!(
-            table_info(&downgraded, table),
-            table_info(&fresh, table),
-            "{table}"
-        );
+    let fresh_path = common::opts(&fresh_dir).path;
+    drop(
+        Store::open_with(
+            common::opts(&fresh_dir),
+            Box::new(NoopProjector),
+            previous_set,
+        )
+        .unwrap(),
+    );
+    let fresh = Connection::open(&fresh_path).unwrap();
+    let tables: Vec<String> = fresh
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY name",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    // Column lists of the older schema, read before the current database is attached.
+    let columns: Vec<(String, String)> = tables
+        .iter()
+        .map(|table| {
+            let cols: Vec<String> = table_info(&fresh, table)
+                .into_iter()
+                .map(|(name, ..)| format!("\"{name}\""))
+                .collect();
+            (table.clone(), cols.join(", "))
+        })
+        .collect();
+    fresh
+        .execute("ATTACH DATABASE ?1 AS current", [path.to_str().unwrap()])
+        .unwrap();
+    for (table, cols) in &columns {
+        // `meta` already has the new database's rows; `events` goes in seq order (its gap-free
+        // trigger), which `ORDER BY 1, 2` (authority_id, seq) gives.
+        let verb = if table == "meta" {
+            "INSERT OR REPLACE"
+        } else {
+            "INSERT"
+        };
+        fresh
+            .execute_batch(&format!(
+                "{verb} INTO main.{table} ({cols}) SELECT {cols} FROM current.{table} ORDER BY 1, 2"
+            ))
+            .unwrap();
     }
+    fresh.execute_batch("DETACH DATABASE current").unwrap();
+    let version: i64 = fresh
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, i64::try_from(attention).unwrap());
+    drop(fresh);
+    // No connection is open, so neither database has a WAL left that SQLite would replay.
+    for p in [&fresh_path, &path.to_path_buf()] {
+        let wal = format!("{}-wal", p.display());
+        assert!(!Path::new(&wal).exists(), "{wal} left behind");
+    }
+    std::fs::copy(&fresh_path, path).unwrap();
 }
 
 #[test]

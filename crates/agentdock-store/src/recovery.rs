@@ -91,6 +91,7 @@ fn steps() -> [(String, Build); 6] {
             state: ResolvedState::Invalidated,
             scope: None,
             policy_rule_id: None,
+            refusal: None,
             acp_outcome: None,
         });
         let session = (!session.is_empty())

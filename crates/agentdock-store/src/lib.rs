@@ -103,6 +103,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 2,
         sql: include_str!("migrations/0002_attention_columns.sql"),
     },
+    // P2-8b: approvals.request_kind and approvals.refusal (NULL for earlier rows).
+    Migration {
+        version: 3,
+        sql: include_str!("migrations/0003_approval_request_kind.sql"),
+    },
 ];
 
 /// Fields drop in declaration order: the connection is closed before the file lock is released.
