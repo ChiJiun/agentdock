@@ -272,6 +272,27 @@ async fn moved_registration_is_relocated() {
 }
 
 #[tokio::test]
+async fn nested_registered_worktree_revokes() {
+    let fx = fixture().await;
+    let a = fx.created().await;
+    let b = fx.created().await;
+    // A sibling whose name only extends A's folder name is not nested (component boundary).
+    let a_name = a.path.file_name().unwrap().to_str().unwrap();
+    let sibling = fx.root.join(format!("{a_name}b"));
+    ok(&fx.src, &["worktree", "add", "-q", "--detach", s(&sibling)]);
+    assert!(fx.mgr.task_scope(&a).await.is_ok());
+    // B's worktree moved inside A: A's scope would contain B's files.
+    let nested = a.path.join("nested b");
+    ok(&fx.src, &["worktree", "move", s(&b.path), s(&nested)]);
+    assert_eq!(fx.mgr.probe(&b).await, WorktreeStatus::Relocated);
+    assert_eq!(fx.mgr.probe(&a).await, WorktreeStatus::Relocated);
+    assert_eq!(
+        fx.mgr.task_scope(&a).await.unwrap_err(),
+        WorktreeStatus::Relocated
+    );
+}
+
+#[tokio::test]
 async fn revoked_source_root_is_unavailable() {
     let fx = fixture().await;
     let a = fx.created().await;

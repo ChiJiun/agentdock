@@ -19,12 +19,23 @@
 //! treat a status from an earlier probe (including the startup [`WorktreeManager::probe_all`])
 //! as authorization: a folder replaced by a link, a registration moved to another branch or a
 //! revoked source root only shows up in a new probe.
+//!
+//! What `Ready` does not promise:
+//!
+//! * The worktree's `.git` file and its contents are not checked. Run Git in it only through
+//!   the P5-1 wrapper ([`crate::git::Git`]), whose layout check verifies the gitdir and its
+//!   back link before any git process starts.
+//! * Before using the worktree (or any path below it) as a process cwd, pass it through
+//!   `scope.check(.., PathIntent::Cwd)` of the returned scope and use the returned path.
+//! * Known limitation: only the working trees registered in **this** repository's porcelain are
+//!   checked for nesting. A worktree of another repository, or a plain clone, placed inside the
+//!   folder is just files inside this task's scope.
 
 use std::io::ErrorKind;
 
 use agentdock_policy::path_scope::WorkspaceScope;
 
-use super::{parse_sha, same_path, WorktreeError, WorktreeManager, WorktreePlan};
+use super::{parse_sha, path_key, same_path, WorktreeError, WorktreeManager, WorktreePlan};
 
 /// Longest [`WorktreeStatus::RepositoryUnavailable`] reason, in characters.
 const MAX_REASON: usize = 240;
@@ -41,9 +52,15 @@ pub enum WorktreeStatus {
     BranchOnly,
     /// Folder exists but is not registered for this branch (or registered with another branch /
     /// detached, then `registered_branch` is that full ref name or `None` when detached).
+    /// `None` therefore covers both "registered detached" and "not registered at all"; the two
+    /// are not told apart here.
     Orphan { registered_branch: Option<String> },
-    /// Registered, but the folder was replaced by a link, moved or removed (canonical path
-    /// differs), or the task branch is registered at another path (`git worktree move`).
+    /// Registered for this branch, but the location can no longer be authorized: the folder was
+    /// replaced by a link, moved or removed (canonical path differs), the task branch is
+    /// registered at another path (`git worktree move`), or another registered working tree of
+    /// the same repository now lies inside the folder (its files would be inside this task's
+    /// scope). `Relocated` rather than `Orphan`, because the registration itself is still this
+    /// task's; only where it is or what it contains changed.
     Relocated,
     /// Neither branch nor folder exists (not created yet, or removed by the user).
     Missing,
@@ -123,6 +140,15 @@ impl WorktreeManager {
                 });
             }
             if !self.still_in_place(&plan.path) {
+                return Ok(WorktreeStatus::Relocated);
+            }
+            // Another registered working tree inside this folder (`git worktree move` of another
+            // task's worktree into it) would be inside this task's scope.
+            let own = path_key(&plan.path);
+            if records.iter().any(|r| {
+                let key = path_key(&r.path);
+                key.len() > own.len() && key.starts_with(&own)
+            }) {
                 return Ok(WorktreeStatus::Relocated);
             }
             let head_sha = rec
