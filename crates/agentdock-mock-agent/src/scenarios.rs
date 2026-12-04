@@ -39,7 +39,9 @@ pub enum Scenario {
     PermissionFault,
     Scripted,
     Modes,
+    ModesLocked,
     ConfigOptions,
+    ConfigOptionsLocked,
     NoModes,
 }
 
@@ -68,7 +70,9 @@ impl Scenario {
             "permission-fault" => Self::PermissionFault,
             "scripted" => Self::Scripted,
             "modes" => Self::Modes,
+            "modes-locked" => Self::ModesLocked,
             "config-options" => Self::ConfigOptions,
+            "config-options-locked" => Self::ConfigOptionsLocked,
             "no-modes" => Self::NoModes,
             _ => return None,
         })
@@ -91,6 +95,7 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
     // Recorded in every scenario before anything is answered, so `set-calls` also lists the
     // set requests a scenario refuses with -32601.
     if let Some(call) = describe_set_call(method, params) {
+        announce_set_call(ctx, &call);
         record_set_call(call);
     }
     match method {
@@ -109,15 +114,27 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 // Right after the response: the client may not have stored the session id yet.
                 send(&wire::text_chunk("early update"));
             }
-            Scenario::Modes => send(&wire::result(id, modes_session_result())),
-            Scenario::ConfigOptions => send(&wire::result(id, config_session_result(None))),
+            Scenario::Modes | Scenario::ModesLocked => {
+                send(&wire::result(id, modes_session_result()));
+            }
+            Scenario::ConfigOptions | Scenario::ConfigOptionsLocked => {
+                send(&wire::result(id, config_session_result(None)));
+            }
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
             _ => send(&wire::result(id, wire::new_session_result())),
         },
         "session/prompt" => run_prompt(ctx, id, &prompt_text(params)),
         "session/set_mode" if ctx.scenario == Scenario::Modes => set_mode(id, params),
+        // `modes-locked`: the modes are offered, but no switch is allowed.
+        "session/set_mode" if ctx.scenario == Scenario::ModesLocked => {
+            send(&wire::error(id, -32603, "Mode change refused"));
+        }
         "session/set_config_option" if ctx.scenario == Scenario::ConfigOptions => {
             set_config_option(id, params);
+        }
+        // `config-options-locked`: the options are offered, but no option can be changed.
+        "session/set_config_option" if ctx.scenario == Scenario::ConfigOptionsLocked => {
+            send(&wire::error(id, -32603, "Config change refused"));
         }
         _ => send(&wire::error(id, -32601, "Method not found")),
     }
@@ -189,7 +206,9 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
             }
             report_set_calls(id);
         }
-        Scenario::ConfigOptions => report_set_calls(id),
+        Scenario::ConfigOptions | Scenario::ModesLocked | Scenario::ConfigOptionsLocked => {
+            report_set_calls(id);
+        }
         // The remaining scenarios fail earlier (initialize/session/new) or never read stdin.
         Scenario::Echo
         | Scenario::HangInit
@@ -275,6 +294,41 @@ fn param_str<'a>(params: Option<&'a Value>, name: &str) -> &'a str {
         .and_then(|p| p.get(name))
         .and_then(Value::as_str)
         .unwrap_or_default()
+}
+
+/// How long `modes`, `modes-locked`, `config-options` and `config-options-locked` wait before
+/// answering a set request when `--arg <file>` is given.
+const SET_ANSWER_DELAY: Duration = Duration::from_millis(1500);
+
+/// With `--arg <file>` in the four scenarios that handle set requests: appends the
+/// `set-calls` entry as one line to the file (flushed) the moment the request arrives, then
+/// waits [`SET_ANSWER_DELAY`] before the request is answered. Tests watch the file to check
+/// what the client did between sending the request and getting its answer.
+fn announce_set_call(ctx: &Ctx, call: &str) {
+    let handles_set = matches!(
+        ctx.scenario,
+        Scenario::Modes
+            | Scenario::ModesLocked
+            | Scenario::ConfigOptions
+            | Scenario::ConfigOptionsLocked
+    );
+    let Some(path) = ctx.arg.as_deref().filter(|_| handles_set) else {
+        return;
+    };
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut file| {
+            use std::io::Write;
+            writeln!(file, "{call}")?;
+            file.flush()
+        });
+    if written.is_err() {
+        eprintln!("mock-agent: cannot record the set request");
+        exit(3);
+    }
+    std::thread::sleep(SET_ANSWER_DELAY);
 }
 
 fn record_set_call(call: String) {
@@ -705,6 +759,12 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
         end_turn(id);
     } else if let Some(path) = directive(text, "EDIT-PATH") {
         scripted_edit(ctx, id, path, on_cancel);
+    } else if let Some(path) = directive(text, "EDIT-UNASKED") {
+        // P3-10b: an edit the agent reports without asking for permission (nothing is written).
+        send(&wire::tool_call_edit("call_1", "Edit file", path));
+        send(&wire::tool_call_done("call_1", "completed"));
+        send(&wire::text_chunk("edited without asking"));
+        end_turn(id);
     } else if let Some(value) = directive(text, "TICKS") {
         ticks(ctx, id, value, on_cancel);
     } else if let Some(say) = directive(text, "SAY") {
@@ -832,6 +892,39 @@ mod tests {
         );
     }
 
+    /// `--arg <file>`: the four set scenarios write each set request to the file before it is
+    /// answered (the answer waits `SET_ANSWER_DELAY`); a scenario that does not handle set
+    /// requests ignores `--arg` here.
+    #[test]
+    fn set_requests_are_written_to_the_arg_file() {
+        let dir = std::env::temp_dir().join(format!("mock-set-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("set.log");
+        let _ = std::fs::remove_file(&record);
+        let with_arg = |scenario| Ctx {
+            arg: Some(record.to_str().unwrap().to_owned()),
+            ..ctx(scenario)
+        };
+        let set_mode = json!({"jsonrpc": "2.0", "id": 1, "method": "session/set_mode",
+            "params": {"sessionId": SESSION_ID, "modeId": "code"}});
+        let set_option = json!({"jsonrpc": "2.0", "id": 2, "method": "session/set_config_option",
+            "params": {"sessionId": SESSION_ID, "configId": "mode", "value": "code"}});
+        dispatch(&with_arg(Scenario::Echo), &set_mode);
+        assert!(!record.exists(), "echo must ignore --arg");
+        let started = Instant::now();
+        dispatch(&with_arg(Scenario::ModesLocked), &set_mode);
+        dispatch(&with_arg(Scenario::ConfigOptionsLocked), &set_option);
+        assert!(started.elapsed() >= SET_ANSWER_DELAY * 2);
+        assert_eq!(
+            std::fs::read_to_string(&record)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            ["set_mode code", "set_config_option mode=code"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn every_listed_scenario_parses() {
         for name in [
@@ -857,7 +950,9 @@ mod tests {
             "permission-fault",
             "scripted",
             "modes",
+            "modes-locked",
             "config-options",
+            "config-options-locked",
             "no-modes",
         ] {
             assert!(Scenario::parse(name).is_some(), "{name}");

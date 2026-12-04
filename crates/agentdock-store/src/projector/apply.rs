@@ -13,8 +13,8 @@ use agentdock_core::transitions::{
     TaskFacts, TaskTransitionRequest, TransitionTable,
 };
 use agentdock_core::{
-    EventBody, EventEnvelope, InterruptionReason, OperationId, OperationState, SessionState,
-    SessionTrigger, TaskState, TaskTrigger,
+    ApprovalSource, EventBody, EventEnvelope, InterruptionReason, OperationId, OperationState,
+    SessionState, SessionTrigger, TaskState, TaskTrigger,
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Serialize;
@@ -246,6 +246,13 @@ pub(super) fn apply(
             }
             Ok(())
         }
+        // P3-10b: the session keeps its latest snapshot (schema `Session.config_snapshot`).
+        EventBody::SessionConfigReported(p) => update_one(
+            tx,
+            "UPDATE sessions SET config_snapshot_json = ?2 WHERE session_id = ?1",
+            params![ids.session()?, json(p)?],
+            "session",
+        ),
         // The event carries the whole checklist after the change (P2-8c), so the projection is
         // that list (P6-3); `lifecycle` already checked it against the previous one.
         EventBody::TaskAcceptanceRecorded(p) => update_one(
@@ -254,14 +261,12 @@ pub(super) fn apply(
             params![ids.task()?, json(&p.checklist)?],
             "task",
         ),
-        // Transcript, usage and recovery bookkeeping events have no projection row. P2-8a's two
-        // session events have none yet either (P3-10b gives `session.config_reported` its own),
-        // nor does P2-8c's review verdict.
+        // Transcript, usage and recovery bookkeeping events have no projection row, nor has
+        // P2-8a's `session.client_method_handled`, nor does P2-8c's review verdict.
         EventBody::SessionMessageDelta(_)
         | EventBody::SessionToolCall(_)
         | EventBody::SessionPlanUpdated(_)
         | EventBody::SessionSummaryRecorded(_)
-        | EventBody::SessionConfigReported(_)
         | EventBody::SessionClientMethodHandled(_)
         | EventBody::SessionDenialLimitReached(_)
         | EventBody::SessionReviewVerdictRecorded(_)
@@ -581,6 +586,16 @@ fn approval_requested(tx: &Transaction<'_>, ids: &Ids<'_>, p: &ApprovalRequested
             opt_name(p.request_kind.as_ref())?,
         ],
     )?;
+    // P3-10b: schema `Session.permission_requests_received`.
+    if let (ApprovalSource::AcpPermission, Some(session)) = (p.source, ids.session) {
+        update_one(
+            tx,
+            "UPDATE sessions SET permission_requests_received = permission_requests_received + 1 \
+             WHERE session_id = ?1",
+            params![session],
+            "session",
+        )?;
+    }
     Ok(())
 }
 

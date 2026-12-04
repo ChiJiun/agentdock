@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agentdock_core::{AuthorityId, EventEnvelope, SessionId, SessionState, TaskId, TaskState};
-use agentdock_store::{OpenOptions, Store};
+use agentdock_store::{NoopProjector, OpenOptions, Store, MIGRATIONS};
+use rusqlite::Connection;
 use tempfile::TempDir;
 
 /// Final states a fixture's `*.expected.json` promises.
@@ -120,4 +121,61 @@ pub fn final_states(
         tasks.insert(task.id, task.state);
     }
     (tasks, sessions)
+}
+
+/// A database built by the migrations before the one whose SQL contains `marker`, holding the
+/// rows of `path` (every column that schema has; events in seq order, so the append-only
+/// triggers accept them): what a build without that migration wrote, without depending on how
+/// many migrations come after it. Opening it with the full `MIGRATIONS` runs that migration and
+/// every later one on the existing rows.
+pub fn copy_before_migration(path: &Path, marker: &str) -> TempDir {
+    let index = MIGRATIONS
+        .iter()
+        .position(|m| m.sql.contains(marker))
+        .unwrap_or_else(|| panic!("no migration contains {marker:?}"));
+    let dir = temp_dir();
+    let target = opts(&dir);
+    drop(
+        Store::open_with(
+            target.clone(),
+            Box::new(NoopProjector),
+            &MIGRATIONS[..index],
+        )
+        .unwrap(),
+    );
+    let conn = Connection::open(&target.path).unwrap();
+    conn.execute("ATTACH DATABASE ?1 AS src", [path.to_str().unwrap()])
+        .unwrap();
+    let tables: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM main.sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap();
+        let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    };
+    for table in tables {
+        let columns: Vec<String> = {
+            let mut stmt = conn
+                .prepare("SELECT name FROM pragma_table_info(?1, 'main') ORDER BY cid")
+                .unwrap();
+            let rows = stmt.query_map([&table], |r| r.get::<_, String>(0)).unwrap();
+            rows.map(|c| format!("\"{}\"", c.unwrap())).collect()
+        };
+        let list = columns.join(", ");
+        let order = if table == "events" {
+            " ORDER BY authority_id, seq"
+        } else {
+            ""
+        };
+        conn.execute_batch(&format!(
+            "DELETE FROM main.\"{table}\"; \
+             INSERT INTO main.\"{table}\" ({list}) SELECT {list} FROM src.\"{table}\"{order};"
+        ))
+        .unwrap();
+    }
+    conn.execute("DETACH DATABASE src", []).unwrap();
+    dir
 }

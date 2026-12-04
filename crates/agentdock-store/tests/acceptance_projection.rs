@@ -64,22 +64,20 @@ fn acceptance_json_follows_latest_event_and_is_backfilled() {
         projected(&store, &want);
         drop(store);
 
-        // The migration's backfill on rows projected before the column was kept (the column is
-        // cleared; running only the backfill keeps this test valid when later migrations exist).
-        let migration = MIGRATIONS
+        // A database written by the build before this migration: opening it with the full
+        // `MIGRATIONS` adds the column and backfills it from the events.
+        let old = common::copy_before_migration(&path, "ADD COLUMN acceptance_json");
+        let old_path = common::opts(&old).path;
+        let before: i64 = Connection::open(&old_path)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        let index = MIGRATIONS
             .iter()
-            .find(|m| m.sql.contains("ADD COLUMN acceptance_json"))
+            .position(|m| m.sql.contains("ADD COLUMN acceptance_json"))
             .unwrap();
-        let backfill = migration
-            .sql
-            .replace("ALTER TABLE tasks ADD COLUMN acceptance_json TEXT;", "");
-        assert_ne!(backfill, migration.sql);
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch("UPDATE tasks SET acceptance_json = NULL")
-            .unwrap();
-        conn.execute_batch(&backfill).unwrap();
-        drop(conn);
-        let store = Store::open(common::opts(&dir)).unwrap();
+        assert_eq!(before, MIGRATIONS[index].version - 1);
+        let store = Store::open(common::opts(&old)).unwrap();
         projected(&store, &want);
     }
     assert!(seen > 0, "no fixture defines a checklist");

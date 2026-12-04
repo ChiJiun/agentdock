@@ -319,6 +319,7 @@ impl Env {
                 cancel_ack: Duration::from_secs(5),
             },
             supersedes_session_id: None,
+            permission_mode: None,
         }
     }
 

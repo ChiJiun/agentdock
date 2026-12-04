@@ -370,6 +370,32 @@ fn stale_confirm_rejected() {
     common::assert_replays(&env.store);
 }
 
+/// The UI showed `failing`, but the adapter claimed the item meanwhile: the user's confirm was
+/// about a different status, so it is refused and nothing is written.
+#[test]
+fn confirm_after_claim_is_stale() {
+    let env = Env::new("acceptance-claim-stale");
+    let svc = service(&env);
+    three_lines(&svc, &env);
+    let claim = item_changed(&env, "ac_1", AcceptanceStatus::Claimed, None);
+    common::append_to(
+        &env.store,
+        &env.project,
+        &env.task,
+        None,
+        ActorKind::Adapter,
+        vec![claim],
+    )
+    .unwrap();
+    let n = acceptance_events(&env).len();
+    let err = svc
+        .confirm_item(&env.task, "ac_1", AcceptanceStatus::Failing)
+        .unwrap_err();
+    assert!(matches!(err, AcceptanceError::Stale), "{err:?}");
+    assert_eq!(acceptance_events(&env).len(), n);
+    assert_eq!(stored(&env).items[0].status, AcceptanceStatus::Claimed);
+}
+
 #[test]
 fn adapter_cannot_mark_passed() {
     let env = Env::new("acceptance-adapter");

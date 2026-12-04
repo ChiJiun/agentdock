@@ -22,6 +22,8 @@ pub(crate) const AGENT_VERSION: usize = 128;
 pub(crate) const AUTH_METHOD_ID: usize = 128;
 /// `session.state_changed.external_session_id` (and `session.created`).
 pub(crate) const EXTERNAL_SESSION_ID: usize = 512;
+/// `ConfigValue.value` and `SessionConfigReportedPayload.requested_permission_mode` (P3-10b).
+pub(crate) const CONFIG_VALUE: usize = 128;
 /// `RedactedText` (titles, plan entries, `Failure.message`, prompt and message text).
 pub(crate) const TEXT: usize = MAX_TEXT_CHARS;
 /// This crate's own, tighter bound of `Failure.message` (a `RedactedText`).
@@ -120,8 +122,8 @@ mod tests {
     /// `session.tool_call` (`tool_call_id`, `title`, `locations[]`), `session.plan_updated`
     /// (`entries[].content`), `usage.reported` (`cost.unit`), `session.capabilities_detected`
     /// (`agent_info.{name,title,version}`, `auth_method_ids[]`), `session.state_changed` /
-    /// `session.created` (`external_session_id`), every `Failure.message` and the prompt text
-    /// (`RedactedText`). Not listed: `session.message_delta` text (bounded by the P3-5a
+    /// `session.created` (`external_session_id`), `session.config_reported` (`ConfigValue.value`,
+    /// `requested_permission_mode`), every `Failure.message` and the prompt text (`RedactedText`). Not listed: `session.message_delta` text (bounded by the P3-5a
     /// governor), `Usage.provider` / `model` (never written here: `None`),
     /// `acp_agent_capabilities` (an object without `maxLength`; its strings are redacted),
     /// `Failure.code` (fixed codes of this crate, not agent data).
@@ -174,6 +176,11 @@ mod tests {
                 EXTERNAL_SESSION_ID,
             ),
             ("/RedactedText", TEXT),
+            ("/ConfigValue/properties/value", CONFIG_VALUE),
+            (
+                "/SessionConfigReportedPayload/properties/requested_permission_mode",
+                CONFIG_VALUE,
+            ),
         ];
         for (ptr, limit) in want {
             assert_eq!(max(ptr), limit as u64, "{ptr}");

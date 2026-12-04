@@ -7,6 +7,8 @@ import * as contract from './contract';
  * `enum`, or a `oneOf` of objects tagged by a `kind` const.
  */
 const MIRRORS: Record<string, string> = {
+  CONFIG_VALUE_STATUSES: '/$defs/ConfigValue/properties/status',
+  CONFIG_VALUE_SOURCES: '/$defs/ConfigValue/properties/source',
   ACCEPTANCE_STATUSES: '/$defs/AcceptanceItem/properties/status',
   VERIFICATION_KINDS: '/$defs/AcceptanceItem/properties/verification',
 };
