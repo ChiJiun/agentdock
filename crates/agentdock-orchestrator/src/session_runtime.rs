@@ -2508,6 +2508,141 @@ mod tests {
         assert_eq!(clean.requested_permission_mode, Some("r".repeat(128)));
     }
 
+    /// P3-10b #126 review: `write_all_counted` reports `false` when a `session.config_reported`
+    /// is left out (session not idle/active/awaiting_permission) or the whole list is dropped
+    /// (closing), so `on_updates` does not advance the snapshot it compares against.
+    #[test]
+    fn write_all_counted_reports_what_was_left_out() {
+        use agentdock_core::payload::task::{AutoResumePolicy, TaskCreatedPayload};
+        use agentdock_core::payload::TaskStateChangedPayload;
+        use agentdock_core::{TaskState, TaskTrigger};
+
+        let (ctx, dir) = temp_ctx("counted", &[]);
+        let task_event = |kind: ActorKind, body: EventBody| {
+            let now = Timestamp::now();
+            let envelope = EventEnvelope::new_live(
+                ctx.store.authority().clone(),
+                Some(ctx.project.clone()),
+                Some(ctx.task.clone()),
+                None,
+                Actor { kind, id: None },
+                &body,
+                Redaction {
+                    policy_version: REDACTION_POLICY_VERSION,
+                    applied_rules: Vec::new(),
+                },
+                now,
+                now,
+            );
+            ctx.store
+                .transact(|tx| tx.append(NewEvent { envelope }).map(|_| ()))
+                .unwrap();
+        };
+        task_event(
+            ActorKind::User,
+            EventBody::TaskCreated(TaskCreatedPayload {
+                objective: "write_all_counted".into(),
+                state: TaskState::Queued,
+                issue_url: None,
+                branch: None,
+                worktree_path: None,
+                auto_resume_policy: AutoResumePolicy {
+                    on_quota_reset: false,
+                    on_rate_limit: false,
+                },
+            }),
+        );
+        task_event(
+            ActorKind::Orchestrator,
+            EventBody::TaskStateChanged(TaskStateChangedPayload {
+                from: TaskState::Queued,
+                to: TaskState::Preparing,
+                trigger: TaskTrigger::Scheduled,
+                resume_phase: None,
+                return_state: None,
+                approval_id: None,
+                interruption: None,
+                failure: None,
+                checkpoint_id: None,
+            }),
+        );
+        let created = EventBody::SessionCreated(SessionCreatedPayload {
+            role: SessionRole::Primary,
+            parent_session_id: None,
+            adapter_id: ctx.adapter.clone(),
+            launch_method: LaunchMethod::New,
+            external_session_id: None,
+            supersedes_session_id: None,
+            handoff_summary_id: None,
+        });
+        ctx.store
+            .transact(|tx| ctx.append(tx, ActorKind::Orchestrator, created, &no_rules()))
+            .unwrap();
+        let update = || {
+            let payload = SessionConfigReportedPayload {
+                trigger: ConfigTrigger::AgentUpdate,
+                permission_mode: reported("code"),
+                model: config_snapshot::unknown(),
+                effort: config_snapshot::unknown(),
+                agent_version: config_snapshot::unknown(),
+                requested_permission_mode: None,
+            };
+            vec![(
+                ActorKind::Adapter,
+                EventBody::SessionConfigReported(payload),
+                no_rules(),
+            )]
+        };
+        let configs = || {
+            ctx.store
+                .events_after(ctx.store.authority(), 0, 1000)
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type.as_str() == "session.config_reported")
+                .count()
+        };
+
+        // `starting`: left out alone.
+        assert!(!ctx.write_all_counted(update()).unwrap());
+        assert_eq!(configs(), 0);
+        assert!(ctx.write_all_counted(Vec::new()).unwrap());
+
+        // `idle`: written. (S02 needs the launch's capability snapshot first.)
+        let info = agentdock_acp::InitializeInfo {
+            protocol_version: 1,
+            agent_capabilities: serde_json::json!({}),
+            auth_methods: Vec::new(),
+            agent_info: None,
+            client_advertised: serde_json::json!({}),
+        };
+        let (snapshot, _) = clean_snapshot(&ctx.redactor, &info);
+        let detected =
+            EventBody::SessionCapabilitiesDetected(SessionCapabilitiesDetectedPayload { snapshot });
+        ctx.store
+            .transact(|tx| ctx.append(tx, ActorKind::Adapter, detected, &no_rules()))
+            .unwrap();
+        let mut ready = change(
+            SessionState::Starting,
+            SessionState::Idle,
+            SessionTrigger::SessionReady,
+        );
+        ready.external_session_id = Some("mock-session-1".into());
+        ready.launch_method = Some(LaunchMethod::New);
+        ctx.store
+            .transact(|tx| ctx.append(tx, ActorKind::Adapter, state_body(ready), &no_rules()))
+            .unwrap();
+        assert!(ctx.write_all_counted(update()).unwrap());
+        assert_eq!(configs(), 1);
+
+        // `closing` and no turn running: the whole list is dropped.
+        ctx.closing.store(true, Ordering::SeqCst);
+        assert!(!ctx.write_all_counted(update()).unwrap());
+        assert_eq!(configs(), 1);
+
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// #115 review B1: `Cost.unit` (maxLength 32), `tool_call_id` (256) and `locations[]`
     /// (4096) stay within the schema, the truncation marker included.
     #[test]
