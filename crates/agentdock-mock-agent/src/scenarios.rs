@@ -39,6 +39,7 @@ pub enum Scenario {
     PermissionFault,
     Scripted,
     Modes,
+    ModesLocked,
     ConfigOptions,
     NoModes,
 }
@@ -68,6 +69,7 @@ impl Scenario {
             "permission-fault" => Self::PermissionFault,
             "scripted" => Self::Scripted,
             "modes" => Self::Modes,
+            "modes-locked" => Self::ModesLocked,
             "config-options" => Self::ConfigOptions,
             "no-modes" => Self::NoModes,
             _ => return None,
@@ -109,13 +111,19 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
                 // Right after the response: the client may not have stored the session id yet.
                 send(&wire::text_chunk("early update"));
             }
-            Scenario::Modes => send(&wire::result(id, modes_session_result())),
+            Scenario::Modes | Scenario::ModesLocked => {
+                send(&wire::result(id, modes_session_result()));
+            }
             Scenario::ConfigOptions => send(&wire::result(id, config_session_result(None))),
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
             _ => send(&wire::result(id, wire::new_session_result())),
         },
         "session/prompt" => run_prompt(ctx, id, &prompt_text(params)),
         "session/set_mode" if ctx.scenario == Scenario::Modes => set_mode(id, params),
+        // `modes-locked`: the modes are offered, but no switch is allowed.
+        "session/set_mode" if ctx.scenario == Scenario::ModesLocked => {
+            send(&wire::error(id, -32603, "Mode change refused"));
+        }
         "session/set_config_option" if ctx.scenario == Scenario::ConfigOptions => {
             set_config_option(id, params);
         }
@@ -189,7 +197,7 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
             }
             report_set_calls(id);
         }
-        Scenario::ConfigOptions => report_set_calls(id),
+        Scenario::ConfigOptions | Scenario::ModesLocked => report_set_calls(id),
         // The remaining scenarios fail earlier (initialize/session/new) or never read stdin.
         Scenario::Echo
         | Scenario::HangInit
@@ -863,6 +871,7 @@ mod tests {
             "permission-fault",
             "scripted",
             "modes",
+            "modes-locked",
             "config-options",
             "no-modes",
         ] {

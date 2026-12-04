@@ -1139,6 +1139,40 @@ async fn unoffered_mode_fails_launch() {
     assert_replays(&env.store);
 }
 
+/// The agent offers the mode but refuses to switch (`modes-locked`): the launch fails before
+/// S02, so the first prompt can never run in a mode other than the requested one. Also proves
+/// that `session/set_mode` is awaited before S02 (a set sent after S02, or its error ignored,
+/// leaves an idle session).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rejected_mode_fails_launch() {
+    let env = Env::new("mode refused");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let exe = unique_mock_copy(&env.dir, "locked");
+    let mut cfg = env.config(exe.clone(), "modes-locked", &[]);
+    cfg.permission_mode = Some("code".into());
+    let sid = cfg.session_id.clone();
+    let err = launch_with(&env, cfg, &handler).await.unwrap_err();
+    assert!(matches!(err, OrchestratorError::LaunchFailed(_)), "{err:?}");
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    assert_eq!(
+        transitions(&ses),
+        [t("starting", "failed", "launch_failed")]
+    );
+    let last = last_transition(&ses);
+    assert_eq!(last.payload["error"]["code"], "permission_mode_rejected");
+    assert_eq!(last.payload["outcome"], "failed");
+    assert!(config_events(&ses).is_empty());
+    assert_eq!(env.session_state(&sid), SessionState::Failed);
+    let gone = gone_within(Duration::from_secs(15), || image_running(&exe)).await;
+    if !gone {
+        force_kill_image(&exe);
+    }
+    assert!(gone, "the agent process is still running");
+    assert_replays(&env.store);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_values_recorded_as_unknown() {
     let env = Env::new("unknown");

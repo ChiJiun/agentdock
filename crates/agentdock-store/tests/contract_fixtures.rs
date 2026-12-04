@@ -384,6 +384,54 @@ fn session_config_backfill_matches_the_projector() {
     assert!(snapshots > 0 && requests > 0, "{snapshots} {requests}");
 }
 
+/// P3-10b #126 review: only `approval.requested{source: acp_permission}` counts, in the
+/// projector and in the backfill. Fixture 01 inline (the file is unchanged): its first
+/// `host_policy` approval (requested at seq 39, resolved at 41) also names the task's first
+/// session, idle at that point.
+#[test]
+fn session_config_counts_only_acp_permission_requests() {
+    let fx = common::load_fixtures()
+        .into_iter()
+        .find(|f| f.name.starts_with("01-"))
+        .unwrap();
+    let session = fx.events[2].session_id.clone().unwrap();
+    let mut events = fx.events.clone();
+    let host = events
+        .iter()
+        .find(|e| {
+            e.event_type.as_str() == "approval.requested" && e.payload["source"] == "host_policy"
+        })
+        .unwrap();
+    assert_eq!(host.seq, 39);
+    let approval = host.payload["approval_id"].clone();
+    for e in events.iter_mut().filter(|e| {
+        e.event_type.as_str().starts_with("approval.") && e.payload["approval_id"] == approval
+    }) {
+        e.session_id = Some(session.clone());
+    }
+    let dir = common::temp_dir();
+    let path = common::opts(&dir).path;
+    {
+        let store = Store::open(common::opts(&dir)).unwrap();
+        for env in events {
+            let seq = env.seq;
+            store
+                .replay_fixture_event(env)
+                .unwrap_or_else(|e| panic!("seq {seq}: {e}"));
+        }
+    }
+    let projected = session_config_columns(&path);
+    let row = projected.iter().find(|r| r.0 == session.as_str()).unwrap();
+    // The ACP permission request of seq 12 only.
+    assert_eq!(row.2, 1, "{projected:?}");
+    let older = common::copy_before_migration(&path, "ADD COLUMN config_snapshot_json");
+    drop(Store::open(common::opts(&older)).unwrap());
+    assert_eq!(
+        session_config_columns(&common::opts(&older).path),
+        projected
+    );
+}
+
 fn fixture_14() -> common::Fixture {
     common::load_fixtures()
         .into_iter()

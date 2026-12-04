@@ -301,11 +301,17 @@ impl Ctx {
     /// before S06). While `shutdown` waits for a running turn (H2), its text is still written.
     /// The dropped events are counted in a warning (no agent text in it).
     fn write_all(&self, items: Vec<(ActorKind, EventBody, Rules)>) -> StoreResult<()> {
+        self.write_all_counted(items).map(|_| ())
+    }
+
+    /// [`Self::write_all`], and whether every item was written (`false`: the whole list was
+    /// dropped, or a `session.config_reported` was left out).
+    fn write_all_counted(&self, items: Vec<(ActorKind, EventBody, Rules)>) -> StoreResult<bool> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let count = items.len();
-        let dropped = self.store.transact(|tx| {
+        let (dropped, all_written) = self.store.transact(|tx| {
             let state = self.info(tx)?.state;
             let in_turn = matches!(
                 state,
@@ -314,18 +320,20 @@ impl Ctx {
             if matches!(state, SessionState::Closed | SessionState::Failed)
                 || (self.closing.load(Ordering::SeqCst) && !in_turn)
             {
-                return Ok(true);
+                return Ok((true, false));
             }
+            let mut all_written = true;
             for (actor, body, rules) in items {
                 // `session.config_reported{agent_update}` is accepted only while the session is
                 // idle, active or awaiting_permission (P2-8 §5); otherwise it is left out alone.
                 let live = matches!(state, SessionState::Idle) || in_turn;
                 if matches!(body, EventBody::SessionConfigReported(_)) && !live {
+                    all_written = false;
                     continue;
                 }
                 self.append(tx, actor, body, &rules)?;
             }
-            Ok(false)
+            Ok((false, all_written))
         })?;
         if dropped {
             tracing::warn!(
@@ -334,7 +342,7 @@ impl Ctx {
                 "agent output after the session was closed was not written"
             );
         }
-        Ok(())
+        Ok(all_written)
     }
 }
 
@@ -874,6 +882,10 @@ impl EventLoop {
     async fn on_updates(&mut self, batch: Vec<Value>) {
         let turn = self.turn.clone();
         let now = self.now_ms();
+        // `config` is the last snapshot written to the store: a snapshot that was not written
+        // (write error, or left out by `write_all_counted`) must not become the base of the next
+        // comparison, or the change it carried would never be recorded.
+        let written = self.config.clone();
         let mut config = self.config.clone();
         let result = self
             .with_governor(move |g, ctx| {
@@ -928,9 +940,14 @@ impl EventLoop {
                         }
                     }
                 }
-                if let Err(e) = ctx.write_all(pending) {
-                    first_error.get_or_insert(e.to_string());
-                }
+                let config = match ctx.write_all_counted(pending) {
+                    Ok(true) => config,
+                    Ok(false) => written,
+                    Err(e) => {
+                        first_error.get_or_insert(e.to_string());
+                        written
+                    }
+                };
                 (first_error, pushed, g.cancel_requested(), config)
             })
             .await;
@@ -2359,6 +2376,7 @@ impl SessionRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentdock_core::payload::session::{ConfigTrigger, ConfigValueSource};
     use SessionState as S;
     use SessionTransitionId as Id;
 
@@ -2448,6 +2466,46 @@ mod tests {
 
     fn chars(s: &str) -> usize {
         s.chars().count()
+    }
+
+    fn reported(value: &str) -> ConfigValue {
+        ConfigValue {
+            status: ConfigValueStatus::Reported,
+            value: Some(value.to_owned()),
+            source: Some(ConfigValueSource::AcpSessionModes),
+        }
+    }
+
+    /// P3-10b #126 review: a value of at most 128 characters (counted as characters, not bytes)
+    /// is kept as reported; a longer one becomes `unknown`, and an over-long requested mode is
+    /// dropped, never cut.
+    #[test]
+    fn clean_config_keeps_128_chars_and_drops_longer() {
+        let redactor = Redactor::new(&[], &[]);
+        let ascii_128 = "m".repeat(128);
+        let cjk_128 = "模".repeat(128);
+        let ascii_129 = "m".repeat(129);
+        let raw = SessionConfigReportedPayload {
+            trigger: ConfigTrigger::SessionReady,
+            permission_mode: reported(&ascii_128),
+            model: reported(&cjk_128),
+            effort: reported(&ascii_129),
+            agent_version: config_snapshot::unknown(),
+            requested_permission_mode: Some("r".repeat(129)),
+        };
+        let (clean, _) = clean_config(&redactor, &raw);
+        assert_eq!(clean.permission_mode, reported(&ascii_128));
+        assert_eq!(clean.model, reported(&cjk_128));
+        assert_eq!(clean.effort, config_snapshot::unknown());
+        assert_eq!(clean.agent_version, config_snapshot::unknown());
+        assert_eq!(clean.requested_permission_mode, None);
+
+        let raw = SessionConfigReportedPayload {
+            requested_permission_mode: Some("r".repeat(128)),
+            ..raw
+        };
+        let (clean, _) = clean_config(&redactor, &raw);
+        assert_eq!(clean.requested_permission_mode, Some("r".repeat(128)));
     }
 
     /// #115 review B1: `Cost.unit` (maxLength 32), `tool_call_id` (256) and `locations[]`
