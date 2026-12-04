@@ -19,6 +19,7 @@ const COMMANDS: &[&str] = &[
     "workspace_trust_status",
     "workspace_trust_confirm",
     "workspace_trust_revoke",
+    "environment_report",
     "session_config",
 ];
 

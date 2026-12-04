@@ -3,7 +3,7 @@ import {
   ArrowUpRight, Bell, Bot, Check, CheckCheck, Globe2,
   ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Command, Cpu, FileCode2,
   FileDiff, FolderGit2, GitBranch, HardDrive, Layers3, Menu,
-  MoreHorizontal, PanelRightClose, Plus, Search, Settings2, ShieldCheck, Sparkles,
+  MonitorCog, MoreHorizontal, PanelRightClose, Plus, Search, Settings2, ShieldCheck, Sparkles,
   TerminalSquare, X,
 } from 'lucide-react';
 import { Composer } from './components/Composer';
@@ -12,6 +12,8 @@ import { MonitorInbox } from './components/MonitorInbox';
 import { SessionSwitcher } from './components/SessionSwitcher';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { StartupGate } from './components/StartupBanner';
+import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
+import { EnvironmentWarning } from './components/EnvironmentWarning';
 import { isTauri } from './ipc/commands';
 import { LanguageProvider, useT } from './i18n/context';
 import { t, type MessageKey } from './i18n/messages';
@@ -200,6 +202,9 @@ export default function App() {
   useEffect(() => { document.documentElement.lang = uiLocale; }, [uiLocale]);
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [envOpen, setEnvOpen] = useState(false);
+  const closeEnv = useCallback(() => setEnvOpen(false), []);
+  const env = useEnvironmentReport(isTauri());
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
   const bellRef = useRef<HTMLButtonElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -276,7 +281,7 @@ export default function App() {
     <main className="main">
       <header className="topbar">
         <div className="breadcrumbs"><FolderGit2 size={15}/><span>{project.name}</span><ChevronRight size={13}/><strong>{active ? displayDemoText(active.title, uiLocale) : tr('session.noSelected')}</strong></div>
-        <div className="topbar-actions"><span className="mode-pill"><span/> {tr('header.demo')}</span><button className="icon-button" aria-label={tr('header.switchSessions')} title={tr('header.switchSessions')} onClick={() => { setMonitorOpen(false); setLanguageOpen(false); setSwitcherOpen(true); }}><Search size={16}/></button><div className="language-anchor"><button ref={langButtonRef} className="language-toggle" onClick={() => { setMonitorOpen(false); setSwitcherOpen(false); setLanguageOpen(v => !v); }} aria-label={tr('header.language')} title={tr('header.language')} aria-expanded={languageOpen}><Globe2 size={14}/><span>{uiLocale === 'zh-TW' ? '繁中' : 'EN'}</span></button>{languageOpen && <LanguageSettingsPanel settings={settings} onChange={setSettings} projectId={project.id} sessionId={active?.id} onClose={closeLanguage}/>}</div><div className="monitor-anchor"><button ref={bellRef} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: blockingCount })} title={tr('header.monitorTitle')} aria-expanded={monitorOpen} onClick={() => { setSwitcherOpen(false); setLanguageOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/>{blockingCount > 0 && <span className="bell-count">{blockingCount > 99 ? '99+' : blockingCount}</span>}</button>{monitorOpen && <MonitorInbox items={monitorItems} dismissed={dismissed} onDismiss={item => setDismissed(old => new Set([...old, dismissKey(item)]))} onSelect={jumpToMonitorItem} onClose={closeMonitor}/>}</div><button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button></div>
+        <div className="topbar-actions"><span className="mode-pill"><span/> {tr('header.demo')}</span><button className="icon-button" aria-label={tr('header.switchSessions')} title={tr('header.switchSessions')} onClick={() => { setMonitorOpen(false); setLanguageOpen(false); setSwitcherOpen(true); }}><Search size={16}/></button><div className="language-anchor"><button ref={langButtonRef} className="language-toggle" onClick={() => { setMonitorOpen(false); setSwitcherOpen(false); setLanguageOpen(v => !v); }} aria-label={tr('header.language')} title={tr('header.language')} aria-expanded={languageOpen}><Globe2 size={14}/><span>{uiLocale === 'zh-TW' ? '繁中' : 'EN'}</span></button>{languageOpen && <LanguageSettingsPanel settings={settings} onChange={setSettings} projectId={project.id} sessionId={active?.id} onClose={closeLanguage}/>}</div>{desktop && <div className="language-anchor"><button className="icon-button" onClick={() => { setMonitorOpen(false); setSwitcherOpen(false); setLanguageOpen(false); setEnvOpen(v => !v); }} aria-label={tr('env.open')} title={tr('env.open')} aria-expanded={envOpen}><MonitorCog size={16}/></button>{envOpen && <EnvironmentPanel report={env.report} loading={env.loading} error={env.error} onRefresh={env.refresh} onClose={closeEnv}/>}</div>}<div className="monitor-anchor"><button ref={bellRef} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: blockingCount })} title={tr('header.monitorTitle')} aria-expanded={monitorOpen} onClick={() => { setSwitcherOpen(false); setLanguageOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/>{blockingCount > 0 && <span className="bell-count">{blockingCount > 99 ? '99+' : blockingCount}</span>}</button>{monitorOpen && <MonitorInbox items={monitorItems} dismissed={dismissed} onDismiss={item => setDismissed(old => new Set([...old, dismissKey(item)]))} onSelect={jumpToMonitorItem} onClose={closeMonitor}/>}</div><button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button></div>
       </header>
       <div className="preview-banner"><CircleAlert size={15}/><span>{tr('preview.banner')}</span><a href="https://github.com/ChiJiun/agentdock/issues/6" target="_blank" rel="noreferrer">{tr('preview.acp')} <ArrowUpRight size={12}/></a></div>
       {active ? <>
@@ -285,7 +290,7 @@ export default function App() {
           <div className="session-progress"><div className="progress-heading"><span>{tr('session.workflow')} <span className="progress-sub">{tr('session.demo')}</span></span><span>{Math.round(active.progress * 100)}%</span></div><ProgressRail value={active.progress}/><div className="workflow-steps"><span className="step-complete"><CheckCheck size={14}/> {tr('session.plan')}</span><span className="step-complete"><Check size={14}/> {tr('session.inspect')}</span><span className={active.status === 'complete' ? 'step-complete' : 'step-current'}><span className="step-ring"/> {tr('session.review')}</span><span className="step-muted">PR / CI</span></div></div>
           <Timeline entries={active.entries} locale={uiLocale}/>
         </section>
-        <div className="composer-dock"><Composer inputRef={composerRef} onSubmit={submitMessage}/><div className="compose-footnote"><span><ShieldCheck size={13}/> {tr('composer.permissions')}</span><span>{tr('composer.shiftEnter')}</span></div></div>
+        <div className="composer-dock"><Composer inputRef={composerRef} onSubmit={submitMessage}/><div className="compose-footnote"><span><ShieldCheck size={13}/> {tr('composer.permissions')}</span><span>{tr('composer.shiftEnter')}</span></div><EnvironmentWarning report={env.report}/></div>
       </> : <section className="empty-main"><Bot size={32}/><h1>{tr('main.noSessions')}</h1><p>{tr('main.createHelp')}</p><button className="primary-button" onClick={createSession}><Plus size={16}/> {tr('main.create')}</button></section>}
       <div className="bottom-bar"><span><span className="connection-dot"/> {tr('footer.preview')}</span><span><Cpu size={13}/> {tr('footer.disconnected')} <span className="bottom-divider"/> <Command size={13}/> AgentDock 0.1</span></div>
     </main>

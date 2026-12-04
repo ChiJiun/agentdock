@@ -25,7 +25,37 @@ fn spawn_child(pidfile: &str) {
     std::fs::rename(&tmp, pidfile).expect("rename pidfile");
 }
 
+/// P5-4 fake program: a copy of this helper renamed to `git`, `node`, `bash`, ... that has a file
+/// `<its own file name>.out` next to it prints that file, leaves `<file name>.ran` (proof that it
+/// was run) and exits 0, whatever the arguments. Optional siblings: `<file name>.exit` holds the
+/// exit code; with `<file name>.hang` it never exits (sleeps 600 s after printing).
+fn fake_program() -> Option<ExitCode> {
+    let me = std::env::current_exe().ok()?;
+    let sibling = |ext: &str| {
+        let mut p = me.clone().into_os_string();
+        p.push(ext);
+        std::path::PathBuf::from(p)
+    };
+    let text = std::fs::read(sibling(".out")).ok()?;
+    let _ = std::fs::write(sibling(".ran"), b"");
+    let mut stdout = std::io::stdout().lock();
+    let _ = stdout.write_all(&text);
+    let _ = stdout.flush();
+    drop(stdout);
+    if sibling(".hang").exists() {
+        sleep_secs(600);
+    }
+    let code = std::fs::read_to_string(sibling(".exit"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+    Some(ExitCode::from(code))
+}
+
 fn main() -> ExitCode {
+    if let Some(code) = fake_program() {
+        return code;
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or_default();
     match arg(0) {
