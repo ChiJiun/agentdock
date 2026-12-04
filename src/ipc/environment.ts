@@ -25,7 +25,8 @@ export interface ProbeResult {
   reason?: EnvReason;
   used_by: string[];
 }
-export interface EnvReport { os: string; probes: ProbeResult[]; platform_skipped_checks: string[]; }
+/** `unreadable_files`: AgentDock's own settings files that exist but could not be read (counted as empty). */
+export interface EnvReport { os: string; probes: ProbeResult[]; platform_skipped_checks: string[]; unreadable_files: string[]; }
 
 const isOneOf = <T extends string>(list: readonly T[], v: unknown): v is T => typeof v === 'string' && (list as readonly string[]).includes(v);
 const optString = (v: unknown) => v === undefined || typeof v === 'string';
@@ -34,7 +35,7 @@ const strings = (v: unknown) => Array.isArray(v) && v.every(s => typeof s === 's
 export function isEnvReport(v: unknown): v is EnvReport {
   if (typeof v !== 'object' || v === null) return false;
   const o = v as Record<string, unknown>;
-  return typeof o.os === 'string' && strings(o.platform_skipped_checks) && Array.isArray(o.probes) && o.probes.every(p => {
+  return typeof o.os === 'string' && strings(o.platform_skipped_checks) && strings(o.unreadable_files) && Array.isArray(o.probes) && o.probes.every(p => {
     if (typeof p !== 'object' || p === null) return false;
     const r = p as Record<string, unknown>;
     return isOneOf(PROBES, r.probe) && isOneOf(PROBE_STATUSES, r.status) && isOneOf(SEVERITIES, r.severity) &&
@@ -55,7 +56,11 @@ export async function environmentReport(): Promise<EnvReport> {
   return result;
 }
 
-/** Vendor install pages, opened only by the user's click (docs/dev/windows-environment.md). */
+/**
+ * Vendor install pages (docs/dev/windows-environment.md). Shown as selectable text, not links:
+ * the app has no way to open the system browser yet (Tauri drops `target="_blank"` without a
+ * new-window handler, and the opener plugin is not allowed), so the user copies the address.
+ */
 export const INSTALL_LINKS: Partial<Record<Probe, string>> = {
   git: 'https://git-scm.com/install/windows',
   git_bash: 'https://code.claude.com/docs/en/setup',
@@ -69,9 +74,11 @@ export const failed = (p: ProbeResult) => p.status !== 'found';
 
 /**
  * The probes the composer warns about: a failed `blocking` probe, or a failed `advisory` probe
- * used by the chosen adapter (by any configured adapter while no adapter is chosen).
+ * used by the chosen adapter (by any configured adapter while no adapter is chosen). Blocking
+ * probes come first.
  */
 export function warnedProbes(report: EnvReport, adapterId?: string): ProbeResult[] {
   return report.probes.filter(p => failed(p) && (p.severity === 'blocking' ||
-    (p.severity === 'advisory' && (adapterId === undefined ? p.used_by.length > 0 : p.used_by.includes(adapterId)))));
+    (p.severity === 'advisory' && (adapterId === undefined ? p.used_by.length > 0 : p.used_by.includes(adapterId)))))
+    .sort((a, b) => SEVERITIES.indexOf(a.severity) - SEVERITIES.indexOf(b.severity));
 }

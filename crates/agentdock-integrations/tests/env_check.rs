@@ -38,10 +38,30 @@ impl Sandbox {
             std::env::set_var(key, &home);
         }
         std::env::set_var("GIT_CONFIG_GLOBAL", home.join(".gitconfig"));
+        // The injected environment names the home folder only in the variable this platform
+        // uses (USERPROFILE on Windows, HOME elsewhere); the other one points somewhere else, so
+        // reading the wrong variable shows up as a path without `~`.
+        let elsewhere = tmp.path().join("not home");
+        let (own, other) = if cfg!(windows) {
+            ("USERPROFILE", "HOME")
+        } else {
+            ("HOME", "USERPROFILE")
+        };
         let mut env = HashMap::new();
-        env.insert("USERPROFILE".to_string(), home.clone().into_os_string());
-        env.insert("HOME".to_string(), home.into_os_string());
+        env.insert(own.to_string(), home.into_os_string());
+        env.insert(other.to_string(), elsewhere.into_os_string());
         Self { tmp, env }
+    }
+
+    fn home(&self) -> PathBuf {
+        self.root().join("home")
+    }
+
+    /// Like [`Sandbox::fake`], plus a sibling file `<name>.<ext>` holding `content`.
+    fn fake_with(&self, rel: &str, out: &str, ext: &str, content: &str) -> PathBuf {
+        let path = self.fake(rel, out);
+        std::fs::write(sidecar(&path, ext), content).unwrap();
+        path
     }
 
     fn root(&self) -> &Path {
@@ -306,4 +326,130 @@ async fn never_runs_shells() {
     }
     assert!(ran(&git), "git --version is the one program that may run");
     assert!(!report.probes.is_empty());
+}
+
+// ---- Round 2 (review of PR #124): each test below kills a mutant the §6 tests let through.
+
+/// A `--version` that never exits is cut off by the 5 s timeout (and its tree killed).
+#[tokio::test]
+async fn hung_version_probe_times_out() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = Sandbox::new();
+    let git = sb.fake_with(
+        &format!("hang/{}", exe("git")),
+        "git version 2.45.0\n",
+        "hang",
+        "",
+    );
+    let started = std::time::Instant::now();
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        sb.run(vec![git.parent().unwrap().into()], &[], &[]),
+    )
+    .await
+    .expect("run must return within 8 s although git --version never exits");
+    let r = probe(&report, Probe::Git).unwrap();
+    assert_eq!(r.status, ProbeStatus::Unusable, "{r:?}");
+    assert_eq!(r.reason, Some("version_unreadable"));
+    assert!(started.elapsed() >= std::time::Duration::from_secs(4));
+    assert!(ran(&git));
+}
+
+/// More than 4 KiB of `--version` output is not accepted.
+#[tokio::test]
+async fn oversized_version_output_unreadable() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = Sandbox::new();
+    let out = format!("git version 2.45.0\n{}", "x".repeat(5000));
+    let git = sb.fake(&format!("big/{}", exe("git")), &out);
+    let report = sb.run(vec![git.parent().unwrap().into()], &[], &[]).await;
+    let r = probe(&report, Probe::Git).unwrap();
+    assert_eq!(r.status, ProbeStatus::Unusable, "{r:?}");
+    assert_eq!(r.reason, Some("version_unreadable"));
+}
+
+/// A `--version` that exits non-zero is not trusted, even with a valid version line.
+#[tokio::test]
+async fn nonzero_exit_unreadable() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = Sandbox::new();
+    let git = sb.fake_with(
+        &format!("fail/{}", exe("git")),
+        "git version 2.45.0\n",
+        "exit",
+        "3",
+    );
+    let report = sb.run(vec![git.parent().unwrap().into()], &[], &[]).await;
+    let r = probe(&report, Probe::Git).unwrap();
+    assert_eq!(r.status, ProbeStatus::Unusable, "{r:?}");
+    assert_eq!(r.reason, Some("version_unreadable"));
+}
+
+/// Shell probes are information only: AgentDock itself needs none of them.
+#[tokio::test]
+async fn shell_probes_are_info() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = Sandbox::new();
+    let report = sb.run(vec![], &[], &[]).await;
+    let shells: &[Probe] = if cfg!(windows) {
+        &[Probe::Pwsh, Probe::WindowsPowershell, Probe::Wsl]
+    } else {
+        &[Probe::GitBash]
+    };
+    for p in shells {
+        let r = probe(&report, *p).unwrap_or_else(|| panic!("{p:?} not reported"));
+        assert_eq!(r.severity, Severity::Info, "{r:?}");
+    }
+}
+
+/// Paths under the home folder are shown with `~`, read from the platform's own variable.
+#[tokio::test]
+async fn paths_under_home_shown_with_tilde() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = Sandbox::new();
+    let git = sb.fake(
+        &format!("home/tools/{}", exe("git")),
+        "git version 2.45.0\n",
+    );
+    assert!(git.starts_with(sb.home()));
+    let report = sb.run(vec![git.parent().unwrap().into()], &[], &[]).await;
+    let shown = probe(&report, Probe::Git).unwrap().path.clone().unwrap();
+    assert!(shown.starts_with('~'), "{shown}");
+    assert!(!shown.contains("home"), "{shown}");
+    assert!(shown.ends_with(&exe("git")), "{shown}");
+}
+
+/// A relative `CLAUDE_CODE_GIT_BASH_PATH` is never resolved.
+#[cfg(windows)]
+#[tokio::test]
+async fn claude_git_bash_path_relative_rejected() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sb = Sandbox::new();
+    sb.env.insert(
+        "CLAUDE_CODE_GIT_BASH_PATH".into(),
+        OsString::from("relative\\bash.exe"),
+    );
+    let report = sb.run(vec![], &[], &[]).await;
+    let r = probe(&report, Probe::ClaudeGitBashPath).unwrap();
+    assert_eq!(r.status, ProbeStatus::Unusable, "{r:?}");
+    assert_eq!(r.reason, Some("not_bash_exe"));
+    assert_eq!(r.path, None);
+}
+
+/// Git for Windows also ships `<Git>\mingw64\bin\git.exe`; Git Bash is still `<Git>\bin\bash.exe`.
+#[cfg(windows)]
+#[tokio::test]
+async fn git_bash_found_for_mingw64_git() {
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let sb = Sandbox::new();
+    let git = sb.fake(
+        "Git\\mingw64\\bin\\git.exe",
+        "git version 2.45.0.windows.1\n",
+    );
+    sb.fake("Git\\bin\\bash.exe", "bash\n");
+    let report = sb.run(vec![git.parent().unwrap().into()], &[], &[]).await;
+    let r = probe(&report, Probe::GitBash).unwrap();
+    assert_eq!(r.status, ProbeStatus::Found, "{r:?}");
+    let expected = sb.root().join("Git").join("bin").join("bash.exe");
+    assert_eq!(Path::new(r.path.as_deref().unwrap()), expected.as_path());
 }

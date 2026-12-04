@@ -4,6 +4,14 @@ import { useT } from '../i18n/context';
 import { INSTALL_LINKS, SEVERITIES, environmentReport, failed, type EnvReport } from '../ipc/environment';
 import { STARTUP_POLL_MS } from '../ipc/startup';
 
+/**
+ * An install page address as selectable text, not a link: the app cannot open the system
+ * browser yet (docs/dev/windows-environment.md, "Install links"), so the user copies it.
+ */
+export function InstallUrl({ url }: { url: string }) {
+  return <code data-install-url style={{ userSelect: 'all', wordBreak: 'break-all' }}>{url}</code>;
+}
+
 interface EnvState { report: EnvReport | null; loading: boolean; error?: string }
 
 /**
@@ -37,7 +45,7 @@ export function useEnvironmentReport(enabled: boolean): EnvState & { refresh: ()
 }
 
 /**
- * Read-only environment check (P5-4). Install pages are plain links the user may click; nothing
+ * Read-only environment check (P5-4). Install page addresses are shown as text to copy; nothing
  * is opened, installed or changed by this panel. Everything is rendered as text.
  */
 export function EnvironmentPanel({ report, loading, error, onRefresh, onClose }: {
@@ -76,12 +84,16 @@ export function EnvironmentPanel({ report, loading, error, onRefresh, onClose }:
           {p.path !== undefined && <><br/><small>{p.path}</small></>}
           {p.reason !== undefined && <><br/><small>{tr(`env.reason.${p.reason}`)}</small></>}
           {p.used_by.length > 0 && <><br/><small>{tr('env.usedBy', { list: p.used_by.join(', ') })}</small></>}
-          {link !== undefined && <><br/><small><a href={link} target="_blank" rel="noreferrer noopener">{tr('env.install')}</a> ({link})</small></>}
+          {link !== undefined && <><br/><small>{tr('env.install')} <InstallUrl url={link}/></small></>}
         </div>;
       })}
+      {report !== null && report.unreadable_files.length > 0 && <small role="alert" data-env-unreadable>
+        {tr('env.unreadable', { files: report.unreadable_files.join(', ') })}
+      </small>}
       {report !== null && report.platform_skipped_checks.length > 0 && <div data-env-skipped>
         <strong>{tr('env.skippedTitle', { os: report.os })}</strong>
-        <ul>{report.platform_skipped_checks.map(name => <li key={name}>{name}</li>)}</ul>
+        {/* Index in the key: two projects may have checks with the same name. */}
+        <ul>{report.platform_skipped_checks.map((name, i) => <li key={`${i}:${name}`}>{name}</li>)}</ul>
         <small>{tr('env.skippedNote')}</small>
       </div>}
     </div>

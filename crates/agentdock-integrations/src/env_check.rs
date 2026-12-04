@@ -72,6 +72,9 @@ pub struct EnvReport {
     pub probes: Vec<ProbeResult>,
     /// Names of the configured checks whose `platforms` excludes this OS: not run here.
     pub platform_skipped_checks: Vec<String>,
+    /// AgentDock's own settings files (`adapters.json`, `checks.json`) that exist but could not
+    /// be read; the report then treats them as empty. Filled by the caller, empty from [`run`].
+    pub unreadable_files: Vec<String>,
 }
 
 /// Not in any place the probe looks.
@@ -282,6 +285,7 @@ pub async fn run(inputs: EnvInputs<'_>) -> EnvReport {
         os: std::env::consts::OS,
         probes,
         platform_skipped_checks,
+        unreadable_files: vec![],
     }
 }
 
@@ -333,13 +337,25 @@ fn find_in(dirs: &[&Path], name: &str) -> Option<PathBuf> {
 }
 
 /// The parent of the `cmd` or `bin` directory that holds `git.exe` (ASCII case-insensitive).
+/// Git for Windows also ships `<Git>\mingw64\bin\git.exe` (`mingw32`, `clangarm64` on other
+/// architectures); its root is then one level higher.
 fn git_root(git_exe: &Path) -> Option<&Path> {
     let dir = git_exe.parent()?;
     let name = dir.file_name()?;
-    if name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("bin") {
-        dir.parent()
+    if !(name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("bin")) {
+        return None;
+    }
+    let root = dir.parent()?;
+    let is_mingw = name.eq_ignore_ascii_case("bin")
+        && root.file_name().is_some_and(|n| {
+            ["mingw64", "mingw32", "clangarm64"]
+                .iter()
+                .any(|m| n.eq_ignore_ascii_case(m))
+        });
+    if is_mingw {
+        root.parent()
     } else {
-        None
+        Some(root)
     }
 }
 
@@ -397,8 +413,12 @@ async fn version_output(exe: &Path) -> Option<String> {
         let mut buf = Vec::new();
         let mut limited = stdout.take(VERSION_OUTPUT_LIMIT + 1);
         limited.read_to_end(&mut buf).await.ok()?;
+        if buf.len() as u64 > VERSION_OUTPUT_LIMIT {
+            // Too much output: do not wait for a program that may still be writing.
+            return None;
+        }
         let code = proc.wait().await.ok()?;
-        (code == Some(0) && buf.len() as u64 <= VERSION_OUTPUT_LIMIT).then_some(buf)
+        (code == Some(0)).then_some(buf)
     };
     let out = tokio::time::timeout(VERSION_TIMEOUT, read)
         .await
@@ -446,5 +466,11 @@ mod tests {
         assert_eq!(git_root(&p.join("CMD").join("git.exe")), Some(p));
         assert_eq!(git_root(&p.join("bin").join("git.exe")), Some(p));
         assert_eq!(git_root(&p.join("mingw64").join("git.exe")), None);
+        let mingw = p.join("mingw64").join("bin").join("git.exe");
+        assert_eq!(git_root(&mingw), Some(p));
+        assert_eq!(
+            git_root(&p.join("other").join("bin").join("git.exe")),
+            Some(p.join("other").as_path())
+        );
     }
 }

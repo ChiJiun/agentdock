@@ -205,7 +205,7 @@ export default function App() {
   const [envOpen, setEnvOpen] = useState(false);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
   const env = useEnvironmentReport(isTauri());
-  const [dismissed,setDismissed] = useState<Set<string>>(() => new Set());
+  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
   const bellRef = useRef<HTMLButtonElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const monitorItems = useMemo(() => deriveMonitorItems(sessions.map(session => ({ ...session, title: displayDemoText(session.title, uiLocale) })), projects, session => {

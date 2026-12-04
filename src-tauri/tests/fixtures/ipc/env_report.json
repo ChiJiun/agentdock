@@ -28,7 +28,8 @@
         "used_by": []
       }
     ],
-    "platform_skipped_checks": ["linux verifier"]
+    "platform_skipped_checks": ["linux verifier"],
+    "unreadable_files": ["checks.json"]
   },
   "probes": ["git", "git_bash", "claude_git_bash_path", "pwsh", "windows_powershell", "node", "wsl"],
   "statuses": ["found", "missing", "unusable"],

@@ -59,15 +59,16 @@ describe('EnvironmentPanel', () => {
       <EnvironmentPanel report={report()} loading={false} onRefresh={refresh} onClose={noop}/>
       <EnvironmentWarning report={report()}/>
     </>);
-    const links = [...page.querySelectorAll('a')];
-    expect(links.length).toBeGreaterThan(0);
-    for (const a of links) {
-      expect(a.getAttribute('href')).toMatch(/^https:\/\//);
-      expect(a.getAttribute('rel')).toContain('noreferrer');
-    }
-    // Found probes get no install link; failed ones do.
-    expect(page.querySelector('[data-probe="node"] a')).toBeNull();
-    expect(page.querySelector('[data-probe="git"] a')?.getAttribute('href')).toBe('https://git-scm.com/install/windows');
+    // The app cannot open the system browser (no opener, Tauri drops target=_blank): the
+    // address is shown as selectable text in the panel and in the warning, never as a link.
+    expect(page.querySelectorAll('a')).toHaveLength(0);
+    const urls = [...page.querySelectorAll('[data-install-url]')].map(el => el.textContent);
+    expect(urls.length).toBeGreaterThan(0);
+    for (const url of urls) expect(url).toMatch(/^https:\/\//);
+    // Found probes get no install address; failed ones do, in the panel and in the warning.
+    expect(page.querySelector('[data-probe="node"] [data-install-url]')).toBeNull();
+    expect(page.querySelector('[data-probe="git"] [data-install-url]')?.textContent).toBe('https://git-scm.com/install/windows');
+    expect(page.querySelector('[data-env-warning] [data-install-url]')?.textContent).toBe('https://git-scm.com/install/windows');
     act(() => page.querySelector<HTMLButtonElement>('[data-env-refresh]')?.click());
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(open).not.toHaveBeenCalled();
@@ -126,5 +127,13 @@ describe('EnvironmentPanel', () => {
     const page = render(<EnvironmentPanel report={report()} loading={false} onRefresh={noop} onClose={noop}/>);
     expect(page.textContent).toContain('linux verifier');
     expect(page.textContent).toContain('2.20.0');
+    expect(page.querySelector('[data-env-unreadable]')?.textContent).toContain('checks.json');
+    act(() => root?.unmount());
+    // Two projects may each have a check with the same name: both rows are shown.
+    const twice = { ...report(), platform_skipped_checks: ['lint', 'lint'] };
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const again = render(<EnvironmentPanel report={twice} loading={false} onRefresh={noop} onClose={noop}/>);
+    expect(again.querySelectorAll('[data-env-skipped] li')).toHaveLength(2);
+    expect(errors).not.toHaveBeenCalled();
   });
 });

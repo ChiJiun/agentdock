@@ -17,32 +17,45 @@ const CHECK_FILE_NAME: &str = "checks.json";
 
 #[tauri::command]
 pub async fn environment_report(state: tauri::State<'_, AppState>) -> Result<EnvReport, IpcError> {
-    environment_report_in(&state).await
+    let path_dirs: Vec<PathBuf> =
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
+    // Only AgentDock's own process environment (never an agent's settings file).
+    let env = |name: &str| -> Option<OsString> { std::env::var_os(name) };
+    environment_report_in(&state, path_dirs, &env).await
 }
 
 /// Body of `environment_report`: refused until startup is Ready, like every command except
-/// `startup_status`.
-pub(crate) async fn environment_report_in(state: &AppState) -> Result<EnvReport, IpcError> {
+/// `startup_status`. `path_dirs` and `env` are the host's (injected by tests).
+pub(crate) async fn environment_report_in(
+    state: &AppState,
+    path_dirs: Vec<PathBuf>,
+    env: &(dyn Fn(&str) -> Option<OsString> + Sync),
+) -> Result<EnvReport, IpcError> {
     let ready = state.ready()?;
-    let (adapters, checks) = configured(&ready.data_dir);
-    let path_dirs: Vec<PathBuf> =
-        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect();
-    let env = |name: &str| -> Option<OsString> { std::env::var_os(name) };
-    Ok(env_check::run(EnvInputs {
+    let (adapters, checks, unreadable) = configured(&ready.data_dir);
+    let mut report = env_check::run(EnvInputs {
         path_dirs,
-        env: &env,
+        env,
         // AgentDock has no git path setting yet; P5-1's discovery then uses PATH only.
         git_setting: None,
         adapters: &adapters,
         checks: &checks,
     })
-    .await)
+    .await;
+    report.unreadable_files = unreadable.into_iter().map(str::to_string).collect();
+    Ok(report)
 }
 
-/// The configured adapters and checks. A missing or invalid file counts as empty: the
-/// environment report is informational and the adapter and check screens report those errors.
-fn configured(data_dir: &Path) -> (Vec<AdapterUse>, Vec<CheckDef>) {
-    let adapters = load_adapter_file(&data_dir.join(super::ADAPTER_FILE_NAME))
+/// The configured adapters and checks, and the names of the files that exist but could not be
+/// read. Such a file counts as empty here (the report is informational; the adapter and check
+/// screens report the error itself), and the panel says that it could not be read.
+fn configured(data_dir: &Path) -> (Vec<AdapterUse>, Vec<CheckDef>, Vec<&'static str>) {
+    let mut unreadable = Vec::new();
+    let file = load_adapter_file(&data_dir.join(super::ADAPTER_FILE_NAME));
+    if file.is_err() {
+        unreadable.push(super::ADAPTER_FILE_NAME);
+    }
+    let adapters = file
         .map(|f| f.adapters)
         .unwrap_or_default()
         .into_iter()
@@ -58,10 +71,14 @@ fn configured(data_dir: &Path) -> (Vec<AdapterUse>, Vec<CheckDef>) {
             }
         })
         .collect();
-    let checks = CheckFile::load(&data_dir.join(CHECK_FILE_NAME))
-        .map(|f| f.projects.into_values().flatten().collect())
-        .unwrap_or_default();
-    (adapters, checks)
+    let checks = match CheckFile::load(&data_dir.join(CHECK_FILE_NAME)) {
+        Ok(f) => f.projects.into_values().flatten().collect(),
+        Err(_) => {
+            unreadable.push(CHECK_FILE_NAME);
+            vec![]
+        }
+    };
+    (adapters, checks, unreadable)
 }
 
 #[cfg(test)]
@@ -136,6 +153,7 @@ mod tests {
                 },
             ],
             platform_skipped_checks: vec!["linux verifier".into()],
+            unreadable_files: vec!["checks.json".into()],
         };
         assert_eq!(serde_json::to_value(&report).unwrap(), fixture()["report"]);
     }
@@ -186,10 +204,68 @@ mod tests {
         assert_eq!(reasons, fixture_set("reasons"));
     }
 
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
     #[test]
     fn env_report_refused_until_ready() {
         let state = AppState::default();
-        let err = tauri::async_runtime::block_on(environment_report_in(&state)).unwrap_err();
+        let err = tauri::async_runtime::block_on(environment_report_in(&state, vec![], &no_env))
+            .unwrap_err();
         assert_eq!(err.code, "starting");
+    }
+
+    /// The command reads `<app data>/adapters.json`: a `NodeScript` adapter makes a missing
+    /// `node` blocking. An unreadable `checks.json` is reported, not silently dropped.
+    #[test]
+    fn env_adapter_file_drives_node_severity() {
+        let dir = std::env::temp_dir().join(format!("agent dock 測試-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("app data");
+        let state = AppState::default();
+        let boot = crate::bootstrap::bootstrap(crate::bootstrap::BootstrapInput {
+            data_dir: data_dir.clone(),
+            host_env: &[],
+            home_dirs: vec![],
+            now: agentdock_core::time::Timestamp::now(),
+        })
+        .unwrap();
+        state.set(Ok(std::sync::Arc::new(boot)));
+
+        let node = dir.join(if cfg!(windows) { "node.exe" } else { "node" });
+        let script = dir.join("node_modules").join("codex-acp").join("index.js");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&node, "").unwrap();
+        std::fs::write(&script, "").unwrap();
+        let file = serde_json::json!({
+            "version": 1,
+            "adapters": [{
+                "id": "codex",
+                "label": "Codex",
+                "launch": { "type": "node_script", "node": node, "script": script },
+            }],
+        });
+        std::fs::write(
+            data_dir.join(super::super::ADAPTER_FILE_NAME),
+            file.to_string(),
+        )
+        .unwrap();
+        std::fs::write(data_dir.join(CHECK_FILE_NAME), "not json").unwrap();
+
+        // No PATH entries: node is missing.
+        let report =
+            tauri::async_runtime::block_on(environment_report_in(&state, vec![], &no_env)).unwrap();
+        let node = report
+            .probes
+            .iter()
+            .find(|p| p.probe == Probe::Node)
+            .unwrap();
+        assert_eq!(node.status, ProbeStatus::Missing, "{node:?}");
+        assert_eq!(node.severity, Severity::Blocking, "{node:?}");
+        assert_eq!(node.used_by, vec!["codex".to_string()]);
+        assert_eq!(report.unreadable_files, vec!["checks.json".to_string()]);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
