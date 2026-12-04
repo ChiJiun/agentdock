@@ -2272,6 +2272,92 @@ fn policy_updated_by_orchestrator() {
     });
 }
 
+#[test]
+fn config_reported_by_orchestrator() {
+    check(
+        F14,
+        10,
+        "session.config_reported is written by the adapter",
+        |ev| ev[9]["actor"] = orch(),
+    );
+}
+
+#[test]
+fn agent_update_while_starting() {
+    check(
+        F14,
+        5,
+        "trigger agent_update is written only while the session is idle, active or \
+         awaiting_permission (session is starting)",
+        |ev| {
+            let e = clone_ev(&ev[9], 1, Some(&ev[3]["recorded_at"]));
+            ev.insert(4, e);
+        },
+    );
+}
+
+#[test]
+fn client_method_handled_by_adapter() {
+    check(
+        F14,
+        11,
+        "session.client_method_handled is written by the orchestrator",
+        |ev| ev[10]["actor"] = adapter(),
+    );
+}
+
+#[test]
+fn client_method_handled_while_idle() {
+    check(
+        F14,
+        15,
+        "session.client_method_handled needs a session in a prompt turn (active or \
+         awaiting_permission; session is idle)",
+        |ev| {
+            let e = clone_ev(&ev[10], 1, Some(&ev[13]["recorded_at"]));
+            ev.insert(14, e);
+        },
+    );
+}
+
+#[test]
+fn read_only_session_on_primary() {
+    check(
+        F14,
+        12,
+        "deny_reason read_only_session is only for a fs_write_text_file of a review session",
+        |ev| ev[11]["payload"]["deny_reason"] = json!("read_only_session"),
+    );
+}
+
+// P2-8b (fixture 14): seq 41 answers the question apr…001, seq 59 is the policy refusal of
+// apr…003, seq 68 approves the ordinary permission request apr…004.
+
+#[test]
+fn policy_answers_question() {
+    check(F14, 41, "answered cannot be decided by policy", |ev| {
+        ev[40]["actor"] = policy();
+        ev[40]["payload"]["policy_rule_id"] = json!("policy.answer_all");
+    });
+}
+
+#[test]
+fn answered_permission_request() {
+    check(
+        F14,
+        68,
+        "answered resolves only a question (request_kind question)",
+        |ev| ev[67]["payload"]["state"] = json!("answered"),
+    );
+}
+
+#[test]
+fn policy_refusal_without_rule_id() {
+    check(F14, 59, "policy decisions must name policy_rule_id", |ev| {
+        remove(&mut ev[58]["payload"], "policy_rule_id");
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 
 /// ADR-0003 §9: two writers race to record operations with the same idempotency_key; the append

@@ -124,6 +124,8 @@ contract_enum!(InterruptionReason {
     RemoteUnreachable,
     IntegrationUnavailable,
     SessionUnavailable,
+    DenialLimitReached,
+    WorkspaceTrustRequired,
 });
 contract_enum!(SessionRole {
     Primary,
@@ -147,7 +149,8 @@ contract_enum!(ApprovalState {
     Denied,
     Expired,
     Cancelled,
-    Invalidated
+    Invalidated,
+    Answered
 });
 contract_enum!(ApprovalSource {
     AcpPermission,
@@ -416,6 +419,7 @@ known_event_types! {
     SessionUnarchived => "session.unarchived",
     SessionConfigReported => "session.config_reported",
     SessionClientMethodHandled => "session.client_method_handled",
+    SessionDenialLimitReached => "session.denial_limit_reached",
     ApprovalRequested => "approval.requested",
     ApprovalResolved => "approval.resolved",
     OperationRecorded => "operation.recorded",
@@ -574,13 +578,13 @@ mod tests {
             CheckOrigin,
         );
 
-        // EventType: known names vs schema, and exactly 34 of them.
+        // EventType: known names vs schema, and exactly 35 of them.
         let known: BTreeSet<String> = KnownEventType::ALL
             .iter()
             .map(|k| k.as_str().to_owned())
             .collect();
         assert_eq!(known, schema_set(&schema, "EventType"));
-        assert_eq!(KnownEventType::ALL.len(), 34);
+        assert_eq!(KnownEventType::ALL.len(), 35);
         checked.insert("EventType".to_owned());
 
         // Schema enums that belong to payloads are P2-2. They are listed so that a newly added

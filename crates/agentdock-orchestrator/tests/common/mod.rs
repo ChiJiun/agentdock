@@ -664,6 +664,7 @@ impl FakeHandler {
                 Some(AcpPermissionOption {
                     option_id: o.option_id.clone(),
                     kind,
+                    name: None,
                 })
             })
             .collect();
@@ -682,6 +683,7 @@ impl FakeHandler {
                 options,
             }),
             expires_at: None,
+            request_kind: None,
         });
         let mut s10 = session_change(
             SessionState::Active,
@@ -723,6 +725,7 @@ impl FakeHandler {
             state: ResolvedState::Cancelled,
             scope: None,
             policy_rule_id: None,
+            refusal: None,
             acp_outcome: Some(AcpOutcome {
                 outcome: AcpOutcomeKind::Cancelled,
                 option_id: None,
@@ -764,6 +767,7 @@ impl FakeHandler {
                 state,
                 scope: None,
                 policy_rule_id: None,
+                refusal: None,
                 acp_outcome: acp,
             })
         };

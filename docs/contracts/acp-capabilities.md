@@ -92,7 +92,7 @@ A reattach can still fail (the agent's own storage may be gone). That is `S03 st
 | `tool_call` / `tool_call_update` | `session.tool_call` (`rawInput`/`rawOutput` → redacted artifact only) |
 | `plan` | `session.plan_updated` |
 | `usage_update` | `usage.reported` with `source: provider_reported`, `reporter: acp_usage_update`; `used/size` → `context_window`, `cost` → `cost{amount, unit, basis: reported}`; scope `cumulative` |
-| `session/request_permission` | `approval.requested{source: acp_permission, operation_kind: tool_call, classified_kind}` → `active → awaiting_permission` → task `running → awaiting_approval`. `classified_kind` (`PolicyClass`) is computed by the Rust backend from the unwrapped command, path or URL, never from agent text; user-only classes cannot be approved by policy ([checkpoint-and-replay.md](checkpoint-and-replay.md)). |
+| `session/request_permission` | `approval.requested{source: acp_permission, operation_kind: tool_call, classified_kind}` → `active → awaiting_permission` → task `running → awaiting_approval`. `classified_kind` (`PolicyClass`) is computed by the Rust backend from the unwrapped command, path or URL, never from agent text; user-only classes cannot be approved by policy ([checkpoint-and-replay.md](checkpoint-and-replay.md)). Each option's `name` is kept, redacted. A request the backend treats as a question (P4-5a: `read_only` or `unclassified`, at least two options, all `allow_once`) carries `request_kind: question` and is resolved `answered` by the user. |
 | permission answer | `approval.resolved` (with `acp_outcome`) persisted **before** the JSON-RPC response is sent |
 | `current_mode_update` / `config_option_update` | `session.config_reported{trigger: agent_update}` when one of the four values changes |
 | `available_commands_update`, `session_info_update`, `notice`, `compaction_*` | Not part of the v1 contract. May be stored later as new event types (additive). `notice` is live-only and never part of history. |
@@ -103,7 +103,7 @@ A reattach can still fail (the agent's own storage may be gone). That is `S03 st
 
 **Honest scope (ADR-0002 APR-11).** An agent running in its own bypass or full-access mode (for example Claude Code `bypassPermissions`, Codex full access) sends no `session/request_permission` and executes its own tools; AgentDock cannot intercept or approve those, and the UI must label such a session as not policy-enforced (issue #26). The approval guarantees in this contract cover only what reaches AgentDock.
 
-`allow_always` / `reject_always`: AgentDock records the selected option, but its own scope (`ApprovalScope`) is decided by host policy; selecting `allow_always` never creates a persistent AgentDock rule without a separate, explicit settings change.
+`allow_always` / `reject_always`: AgentDock records the selected option, but its own scope (`ApprovalScope`) is decided by host policy; selecting `allow_always` never creates a persistent AgentDock rule without a separate, explicit settings change. When a request offers no `reject_*` option, a refusal by the user or a rule, or its expiry, can only be answered with outcome `cancelled`; AgentDock then records `approval.resolved{state: cancelled, refusal: denied | expired}` so that the denial limit (P4-5b) counts it and does not take it for a turn cancel.
 
 ## v2 draft compatibility strategy
 
