@@ -117,6 +117,11 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 4,
         sql: include_str!("migrations/0004_session_config.sql"),
     },
+    // P6-3: tasks.acceptance_json (the latest checklist), backfilled.
+    Migration {
+        version: 5,
+        sql: include_str!("migrations/0005_task_acceptance.sql"),
+    },
 ];
 
 /// Fields drop in declaration order: the connection is closed before the file lock is released.

@@ -253,9 +253,16 @@ pub(super) fn apply(
             params![ids.session()?, json(p)?],
             "session",
         ),
+        // The event carries the whole checklist after the change (P2-8c), so the projection is
+        // that list (P6-3); `lifecycle` already checked it against the previous one.
+        EventBody::TaskAcceptanceRecorded(p) => update_one(
+            tx,
+            "UPDATE tasks SET acceptance_json = ?2 WHERE task_id = ?1",
+            params![ids.task()?, json(&p.checklist)?],
+            "task",
+        ),
         // Transcript, usage and recovery bookkeeping events have no projection row, nor has
-        // P2-8a's `session.client_method_handled`, nor do P2-8c's verdict and checklist (P6-3
-        // gives the checklist `acceptance_json`).
+        // P2-8a's `session.client_method_handled`, nor does P2-8c's review verdict.
         EventBody::SessionMessageDelta(_)
         | EventBody::SessionToolCall(_)
         | EventBody::SessionPlanUpdated(_)
@@ -263,7 +270,6 @@ pub(super) fn apply(
         | EventBody::SessionClientMethodHandled(_)
         | EventBody::SessionDenialLimitReached(_)
         | EventBody::SessionReviewVerdictRecorded(_)
-        | EventBody::TaskAcceptanceRecorded(_)
         | EventBody::UsageReported(_)
         | EventBody::SystemRecoveryStarted(_)
         | EventBody::SystemRecoveryCompleted(_) => Ok(()),

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use agentdock_core::redact::Redactor;
 use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
-use agentdock_orchestrator::TrustGate;
+use agentdock_orchestrator::{AcceptanceService, TrustGate};
 use agentdock_store::{ArtifactStore, Error as StoreError, OpenOptions, Store};
 
 use crate::state::{Ready, StartupStatus};
@@ -24,6 +24,8 @@ pub const ARTIFACTS_DIR: &str = "artifacts";
 pub const WORKTREES_DIR: &str = "worktrees";
 /// Workspace trust records inside the app data directory (P3-9; never inside a repository).
 pub const TRUST_FILE_NAME: &str = "workspace-trust.json";
+/// The user's check commands (P6-1a); acceptance items name them (P6-3).
+pub const CHECKS_FILE_NAME: &str = "checks.json";
 /// Optional user trust rules inside the app data directory (P3-9; adds to the built-in rules).
 pub const TRUST_RULES_FILE_NAME: &str = "trust-rules.json";
 
@@ -94,14 +96,23 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         data_dir.join(TRUST_RULES_FILE_NAME),
     );
 
+    let store = Arc::new(store);
+    let redactor = Arc::new(redactor);
+    let acceptance = AcceptanceService::new(
+        Arc::clone(&store),
+        Arc::clone(&redactor),
+        data_dir.join(CHECKS_FILE_NAME),
+    );
+
     // Later packets construct their services here. Construction must not write events.
     Ok(Ready {
         data_dir,
-        store: Arc::new(store),
+        store,
         artifacts: Arc::new(artifacts),
-        redactor: Arc::new(redactor),
+        redactor,
         recovery,
         trust: Arc::new(trust),
+        acceptance: Arc::new(acceptance),
     })
 }
 

@@ -11,10 +11,14 @@
 //! - [`config_snapshot`] (P3-10b): what the agent reports it runs with (permission mode, model,
 //!   effort, agent version) → `session.config_reported` payloads; unreported values are
 //!   `unknown`, never guessed.
+//! - [`acceptance`] (P6-3): [`AcceptanceService`], the task's acceptance checklist; only the user
+//!   defines it and marks items verified, and [`AcceptanceService::unverified`] feeds the T28/T29
+//!   guard (P8-3b).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod acceptance;
 mod acp_map;
 mod bound;
 pub mod config_snapshot;
@@ -22,6 +26,7 @@ mod error;
 pub mod session_runtime;
 pub mod trust_gate;
 
+pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
 pub use error::OrchestratorError;
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,

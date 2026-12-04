@@ -29,7 +29,10 @@ pub fn run() {
             commands::trust::workspace_trust_confirm,
             commands::trust::workspace_trust_revoke,
             commands::environment::environment_report,
-            commands::session_config::session_config
+            commands::session_config::session_config,
+            commands::acceptance::acceptance_define,
+            commands::acceptance::acceptance_confirm,
+            commands::acceptance::acceptance_reset
         ])
         .setup(|app| {
             smoke::install(app);

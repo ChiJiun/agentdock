@@ -1,0 +1,42 @@
+{
+  "checklist": {
+    "version": 1,
+    "items": [
+      {
+        "item_id": "ac_1",
+        "description": "<img src=x onerror=alert(1)> renders as text",
+        "verification": { "kind": "manual" },
+        "status": "failing"
+      },
+      {
+        "item_id": "ac_tests",
+        "description": "cargo test passes",
+        "verification": { "kind": "check", "check_name": "cargo test" },
+        "status": "claimed"
+      },
+      {
+        "item_id": "ac_docs",
+        "description": "Docs updated",
+        "verification": { "kind": "manual" },
+        "status": "passed",
+        "evidence": { "user_confirmed_at": "2026-12-04T02:00:07.000Z" }
+      },
+      {
+        "item_id": "ac_lint",
+        "description": "clippy is clean",
+        "verification": { "kind": "check", "check_name": "cargo clippy" },
+        "status": "passed",
+        "evidence": { "check_id": "chk_01JD0000000000000000000000" }
+      }
+    ]
+  },
+  "error_codes": [
+    "not_found",
+    "acceptance_wrong_state",
+    "acceptance_invalid",
+    "acceptance_unknown_check",
+    "acceptance_no_such_item",
+    "acceptance_stale",
+    "acceptance_store_error"
+  ]
+}

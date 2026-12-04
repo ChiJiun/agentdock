@@ -13,6 +13,9 @@
     "allow-workspace-trust-confirm",
     "allow-workspace-trust-revoke",
     "allow-environment-report",
-    "allow-session-config"
+    "allow-session-config",
+    "allow-acceptance-define",
+    "allow-acceptance-confirm",
+    "allow-acceptance-reset"
   ]
 }
