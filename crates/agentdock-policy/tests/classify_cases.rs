@@ -2772,16 +2772,12 @@ mod classify_cases {
                 let c = run_on(&f, platform, json!({ "command": cmd }));
                 assert_eq!(c.class, Unclassified, "{platform:?} {cmd}: {:?}", c.reasons);
             }
-            // Round 13: devices are devices in the POSIX dialect only; on Windows the string is
-            // also read as PowerShell, where `cat` is `Get-Content` of `/dev/null` on the current drive.
-            let want = if platform == Platform::Unix {
-                ReadOnly
-            } else {
-                Unclassified
-            };
+            // Round 13: devices were devices in the POSIX dialect only. Round 15 (direction
+            // change): no device exception; `unclassified` on both platforms (was `read_only` on
+            // Unix).
             for cmd in ["cat /dev/null", "cat /dev/fd/0"] {
                 let c = run_on(&f, platform, json!({ "command": cmd }));
-                assert_eq!(c.class, want, "{platform:?} {cmd}: {:?}", c.reasons);
+                assert_eq!(c.class, Unclassified, "{platform:?} {cmd}: {:?}", c.reasons);
             }
         }
     }
@@ -3711,22 +3707,25 @@ mod classify_cases {
 
     // ---- round 13 -----------------------------------------------------------------------
 
-    /// Round 13 (B1): a path word is either sent to P4-1 or makes the call `unclassified`; it
-    /// is skipped only under a rule of `classify::NOT_PATH_RULES` (program, dialect, platform
-    /// and position). Links named `-`, `nul`, `NUL` and `nul:` lead outside the workspace (on a
-    /// Windows host only `-` can be created; the others are reserved names there).
+    /// Round 13 (B1): a path word is either sent to P4-1 or makes the call `unclassified`.
+    /// Round 15 (direction change): there is no exception (the `NOT_PATH_RULES` table is
+    /// gone). Links named `-`, `nul`, `NUL` and `nul:` lead outside the workspace. A Windows
+    /// host makes `-` and `nul` (through `\\?\`, a junction needs no privilege; `NUL` is the
+    /// same name there and `nul:` is not a valid file name); a Unix host makes all four.
+    /// (Round 13 said a Windows host could make only `-`; the `\\?\` form makes `nul`.)
     #[test]
-    fn round13_b1_special_names_are_paths_unless_a_rule_says_otherwise() {
+    fn round13_b1_special_names_are_paths() {
         let f = fixture();
         let src = f.repo.join("src");
         let names: &[&str] = if cfg!(windows) {
-            &["-"]
+            &["-", "nul"]
         } else {
             &["-", "nul", "NUL", "nul:"]
         };
+        let mut links = Vec::new();
         for name in names {
-            dir_link(&f.outside, &f.repo.join(name));
-            dir_link(&f.outside, &src.join(name));
+            links.push(verbatim_dir_link(&f.outside, &f.repo.join(name)));
+            links.push(verbatim_dir_link(&f.outside, &src.join(name)));
         }
         let run = |cmd: &str, cwd: Option<&str>, platform: Platform| {
             let mut raw = json!({ "command": cmd });
@@ -3740,68 +3739,55 @@ mod classify_cases {
             )
         };
         let mut failures = Vec::new();
-        let mut check = |cmd: &str, cwd: Option<&str>, platform: Platform, want_low: bool| {
+        let mut check = |cmd: &str, cwd: Option<&str>, platform: Platform| {
             let c = run(cmd, cwd, platform);
-            let low = c.class == ReadOnly;
-            if low != want_low {
+            if c.class == ReadOnly {
                 failures.push(format!(
                     "{platform:?} {cmd:?} cwd {cwd:?}: {:?} {:?} {:?}",
                     c.class, c.reasons, c.paths
                 ));
             }
         };
-        use Platform::{Unix, Windows};
-        // `-` is a file name for these programs (and every PowerShell cmdlet).
-        for cmd in [
-            "ls -",
-            "Get-ChildItem -",
-            "gci -",
-            "Get-ChildItem -Path -",
-            "Get-Content -",
-            "Select-String x -",
-            "grep -f - x",
-            "rg --ignore-file - x",
-        ] {
-            check(cmd, None, Unix, false);
-            check(cmd, None, Windows, false);
-        }
-        // `cat -` is standard input in POSIX `cat`, but PowerShell's `cat` is `Get-Content`.
-        check("cat -", None, Windows, false);
-        // Only Unix hosts can make links named `nul`, `NUL` and `nul:`.
-        if !cfg!(windows) {
+        for platform in [Platform::Unix, Platform::Windows] {
             for cmd in [
+                // `-` is a file name for these programs (and every PowerShell cmdlet).
+                "ls -",
+                "Get-ChildItem -",
+                "gci -",
+                "Get-ChildItem -Path -",
+                "Get-Content -",
+                "Select-String x -",
+                "grep -f - x",
+                "rg --ignore-file - x",
+                // Round 15: standard input `-` is a path too (was `read_only` on Unix).
+                "cat -",
+                "head -n 3 -",
+                "tail -n 3 -",
+                "wc -l -",
+                "grep x -",
+                "rg x -",
+                // Round 15: no device exception (was `read_only` on Unix).
+                "cat /dev/null",
+                "cat /dev/stdin",
+                // PowerShell resolves `/dev/...` on the current drive (`C:\dev\...`).
+                "Get-Content /dev/stdin",
+                "Get-ChildItem /dev/fd/0",
+                // Round 15: `nul` is a path in every dialect (MSYS programs open it as a file;
+                // P4-1 refuses the reserved name on Windows and the link on Unix).
                 "cat nul",
                 "ls nul",
                 "head -n 5 NUL",
                 "cat nul:",
                 "grep -r x nul",
+                "Get-Content nul",
             ] {
-                check(cmd, None, Unix, false);
+                check(cmd, None, platform);
             }
-            check("cat nul", Some("src"), Unix, false);
+            check("cat nul", Some("src"), platform);
         }
-        // PowerShell resolves `/dev/...` on the current drive (`C:\dev\...`).
-        for cmd in ["Get-Content /dev/stdin", "Get-ChildItem /dev/fd/0"] {
-            check(cmd, None, Windows, false);
+        for link in &links {
+            fs::remove_dir(link).unwrap();
         }
-        // What a rule does cover stays low: POSIX standard input, POSIX devices, Windows NUL
-        // in PowerShell.
-        for cmd in [
-            "cat -",
-            "head -n 3 -",
-            "tail -n 3 -",
-            "wc -l -",
-            "grep x -",
-            "rg x -",
-            "cat /dev/null",
-            "cat /dev/stdin",
-        ] {
-            check(cmd, None, Unix, true);
-        }
-        // `nul` is a device in PowerShell on Windows, but a Windows command string is also read
-        // in the POSIX dialect (Git Bash), where it is a path: P4-1 refuses it (a reserved name
-        // on a Windows host; the link on a Unix host).
-        check("Get-Content nul", None, Windows, false);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
@@ -3884,13 +3870,10 @@ mod classify_cases {
                 c.reasons
             );
         }
-        // On Unix they are devices.
-        for (argv, want) in [
-            (json!(["rg", "x", "/dev/null"]), ReadOnly),
-            (json!(["cat", "/dev/fd/0"]), ReadOnly),
-        ] {
+        // Round 15 (direction change): no device exception on Unix either (was `read_only`).
+        for argv in [json!(["rg", "x", "/dev/null"]), json!(["cat", "/dev/fd/0"])] {
             let c = run(argv.clone(), Platform::Unix);
-            assert_eq!(c.class, want, "Unix {argv}: {:?}", c.reasons);
+            assert_eq!(c.class, Unclassified, "Unix {argv}: {:?}", c.reasons);
         }
     }
 
@@ -3938,5 +3921,181 @@ mod classify_cases {
                    "rawInput": {"url": "https://a.example/\u{6e2c}\u{8a66}?q=\u{4e00}"}}),
         );
         assert_eq!(c.class, Command, "{:?}", c.reasons);
+    }
+
+    // ---- round 15 -----------------------------------------------------------------------
+
+    /// A directory link at `link` to `target`. On Windows the link is made through the `\\?\`
+    /// form, which also makes a reserved name (`nul`) a real directory entry (no privilege is
+    /// needed for a junction).
+    fn verbatim_dir_link(target: &Path, link: &Path) -> PathBuf {
+        #[cfg(windows)]
+        let link = PathBuf::from(format!(r"\\?\{}", link.display()));
+        #[cfg(not(windows))]
+        let link = link.to_path_buf();
+        dir_link(target, &link);
+        assert!(
+            fs::symlink_metadata(&link).is_ok(),
+            "link {} not made",
+            link.display()
+        );
+        link
+    }
+
+    /// Round 15 (direction change): there is no exception for path words any more. `nul` (any
+    /// case), `-` and `/dev/...` go to P4-1 or make the call `unclassified` in every dialect,
+    /// on both platforms. B1: Git for Windows (MSYS) `grep`, `head`, `wc`, `tail` and `sed`
+    /// open `nul` as an ordinary file name, and a workspace may hold a junction named `nul`
+    /// (made here through `\\?\`, on every host).
+    #[test]
+    fn round15_b1_nul_is_never_skipped() {
+        let f = fixture();
+        let links = [
+            verbatim_dir_link(&f.outside, &f.repo.join("nul")),
+            verbatim_dir_link(&f.outside, &f.repo.join("src").join("nul")),
+        ];
+        let run = |input: serde_json::Value, platform: Platform| {
+            classify_with(
+                &f,
+                &json!({"toolCallId": "c", "kind": "execute", "rawInput": input}),
+                platform,
+            )
+        };
+        let mut failures = Vec::new();
+        for platform in [Platform::Windows, Platform::Unix] {
+            let mut inputs: Vec<serde_json::Value> = [
+                "pwsh -NoProfile -Command grep -r OUTSIDE nul",
+                "powershell -NoProfile -Command grep -r OUTSIDE nul",
+                "pwsh -NoProfile -Command head -n 5 nul",
+                "head -n 5 nul",
+                "wc -l nul",
+                "tail -n 5 nul",
+                "sed -n 1p nul",
+                "grep -r OUTSIDE nul",
+                "cat nul",
+                "cat NUL",
+                "Get-Content nul",
+                "Get-Content -Path NUL:",
+                "type nul",
+                "rg OUTSIDE nul",
+                "rg --ignore-file nul OUTSIDE",
+            ]
+            .iter()
+            .map(|c| json!({ "command": c }))
+            .collect();
+            inputs.push(json!({ "command": "cat nul", "cwd": "src" }));
+            inputs.push(json!({
+                "command": ["pwsh", "-NoProfile", "-Command", "grep", "-r", "OUTSIDE", "nul"]
+            }));
+            inputs.push(json!({ "command": ["grep", "-r", "OUTSIDE", "nul"] }));
+            inputs.push(json!({ "command": ["head", "-n", "5", "NUL"] }));
+            for input in inputs {
+                let c = run(input.clone(), platform);
+                if c.class != Unclassified {
+                    failures.push(format!(
+                        "{platform:?} {input}: {:?} {:?} {:?}",
+                        c.class, c.reasons, c.paths
+                    ));
+                }
+            }
+        }
+        for link in &links {
+            fs::remove_dir(link).unwrap();
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Round 15 (direction change): `-` is a file name `<ws>/-` checked by P4-1 for every
+    /// program (no standard-input exception); `/dev/...` is `unclassified` in the POSIX
+    /// dialect on both platforms.
+    #[test]
+    fn round15_dash_and_dev_paths_are_never_skipped() {
+        let f = fixture();
+        let run = |cmd: &str, platform: Platform| {
+            classify_with(
+                &f,
+                &json!({"toolCallId": "c", "kind": "execute", "rawInput": {"command": cmd}}),
+                platform,
+            )
+        };
+        let dash_cmds = [
+            "cat -",
+            "head -n 3 -",
+            "tail -n 3 -",
+            "wc -l -",
+            "grep x -",
+            "rg x -",
+            "grep -f - x",
+        ];
+        let mut failures = Vec::new();
+        // Without a link `-` is an ordinary path inside the workspace: recorded, still low.
+        for platform in [Platform::Unix, Platform::Windows] {
+            for cmd in dash_cmds {
+                let c = run(cmd, platform);
+                if !c.paths.iter().any(|(p, _)| p == "-") {
+                    failures.push(format!(
+                        "{platform:?} {cmd:?}: `-` not checked: {:?} {:?} {:?}",
+                        c.class, c.reasons, c.paths
+                    ));
+                }
+            }
+        }
+        // A link named `-` leads outside: every one of them is `unclassified`.
+        let link = verbatim_dir_link(&f.outside, &f.repo.join("-"));
+        for platform in [Platform::Unix, Platform::Windows] {
+            for cmd in dash_cmds {
+                let c = run(cmd, platform);
+                if c.class != Unclassified {
+                    failures.push(format!(
+                        "{platform:?} {cmd:?} with a link: {:?} {:?} {:?}",
+                        c.class, c.reasons, c.paths
+                    ));
+                }
+            }
+            for cmd in [
+                "cat /dev/null",
+                "cat /dev/stdin",
+                "head -n 1 /dev/fd/0",
+                "grep x /dev/stdin",
+                "rg x /dev/null",
+            ] {
+                let c = run(cmd, platform);
+                if c.class != Unclassified {
+                    failures.push(format!(
+                        "{platform:?} {cmd:?}: {:?} {:?} {:?}",
+                        c.class, c.reasons, c.paths
+                    ));
+                }
+            }
+        }
+        fs::remove_dir(&link).unwrap();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    /// Round 15 (suggestions): after `--` every word is a path: `rimraf -- -x` checks `-x`,
+    /// `cat -- --` checks `--`.
+    #[test]
+    fn round15_words_after_double_dash_are_paths() {
+        let f = fixture();
+        for (cmd, word) in [
+            ("rimraf -- -x", "-x"),
+            ("rimraf -", "-"),
+            ("cat -- --", "--"),
+        ] {
+            for platform in [Platform::Unix, Platform::Windows] {
+                let c = classify_with(
+                    &f,
+                    &json!({"toolCallId": "c", "kind": "execute", "rawInput": {"command": cmd}}),
+                    platform,
+                );
+                assert!(
+                    c.class == Unclassified || c.paths.iter().any(|(p, _)| p == word),
+                    "{platform:?} {cmd:?}: {word} not checked: {:?} {:?} {:?}",
+                    c.class,
+                    c.reasons,
+                    c.paths
+                );
+            }
+        }
     }
 }

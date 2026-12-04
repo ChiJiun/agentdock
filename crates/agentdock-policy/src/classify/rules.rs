@@ -740,8 +740,6 @@ const FIND_ACTIONS: &[&str] = &[
 /// [`READ_TABLE`] and [`COMMAND_TABLE`] (git, shells and `powershell` check their own);
 /// `workspace_edit` never comes from a shell command. Classes from `config_write` up are kept.
 fn program_rule(name: &str, argv: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
-    // Round 13: the program for `NOT_PATH_RULES`.
-    ctx.program = name.to_owned();
     let rule = program_rule_inner(name, argv, ctx, out);
     let passes = matches!(
         name,
@@ -3321,8 +3319,14 @@ fn delete_rule(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rul
 
 fn delete_once(name: &str, args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
     if name == "rimraf" {
-        for a in args.iter().filter(|a| !a.starts_with('-')) {
-            out.path(ctx, a, PathIntent::Delete);
+        // Round 15: after `--` every word is a path (`rimraf -- -x`), and so is `-`.
+        let mut operands = false;
+        for a in args {
+            if operands || a == "-" || !a.starts_with('-') {
+                out.path(ctx, a, PathIntent::Delete);
+            } else if a == "--" {
+                operands = true;
+            }
         }
         return (DestructiveCommand, "rimraf");
     }

@@ -1547,14 +1547,18 @@ mod classify_hostile {
             ],
             Unclassified,
         );
-        // Round 14: devices are devices on Unix only; on Windows a native program opens
-        // `C:\dev\...`, so every `/dev` path is `unclassified` in the POSIX dialect.
-        expect(&[
-            ("cat /dev/null", ReadOnly, Unclassified),
-            ("cat /dev/stdin", ReadOnly, Unclassified),
-            ("cat /dev/fd/0", ReadOnly, Unclassified),
-            ("head -n 1 /dev/fd/12", ReadOnly, Unclassified),
-        ]);
+        // Round 14: devices were devices on Unix only. Round 15 (direction change): there is no
+        // device exception; every `/dev` path is `unclassified` in the POSIX dialect, on both
+        // platforms (it was `read_only` on Unix).
+        both(
+            &[
+                "cat /dev/null",
+                "cat /dev/stdin",
+                "cat /dev/fd/0",
+                "head -n 1 /dev/fd/12",
+            ],
+            Unclassified,
+        );
     }
 
     /// Round 9 (B2): options that read a list of paths (`--files0-from`) are not allowed.
