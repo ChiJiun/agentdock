@@ -1,0 +1,165 @@
+name: Release
+
+# P9-1 (docs/tasks/P9-1-release-packaging.md). Builds the Windows NSIS installer, smoke-tests the
+# INSTALLED app, and (tag pushes only) creates a DRAFT pre-release. This workflow never publishes a
+# release and never marks one as latest: the owner reviews and publishes by hand
+# (docs/dev/release-process.md).
+#
+# - push of a tag v<major>.<minor>.<patch>-alpha.<n>: build + smoke + checksum + draft release.
+# - workflow_dispatch: dry run. Same build, smoke and checksum, uploads a workflow artifact, creates
+#   no release (the draft-release job only runs for a tag push, even if dispatched on a tag ref).
+# Action pins use the same full-SHA convention as rust.yml (P1-3).
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+']
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      # rustup >= 1.28 no longer installs the toolchain on `rustup show`; this reads rust-toolchain.toml.
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup show
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Tag push: the three version fields must equal the tag. Dispatch: they must agree with each other.
+      - name: Check version consistency (tag)
+        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: node scripts/check-version.mjs "$env:RELEASE_TAG"
+      - name: Check version consistency (dispatch)
+        if: github.event_name != 'push'
+        run: node scripts/check-version.mjs
+      - name: Build NSIS installer
+        run: npm run tauri build -- --bundles nsis
+      # Smoke runs against the INSTALLED app (not the build output) so missing files or wrong
+      # install paths show up. The report comes from smoke mode (src-tauri/src/smoke.rs).
+      - name: Installer smoke (install, launch, uninstall)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installers = @(Get-ChildItem -Path target\release\bundle\nsis -Filter 'AgentDock_*_x64-setup.exe')
+          if ($installers.Count -ne 1) { throw "expected exactly one installer, found $($installers.Count)" }
+          $installer = $installers[0].FullName
+          $dir = Join-Path $env:RUNNER_TEMP 'agentdock-install'
+          if (Test-Path $dir) { throw "install dir already exists: $dir" }
+
+          # NSIS: /S silent, /D= must be the last argument and unquoted (path has no spaces).
+          $p = Start-Process -FilePath $installer -ArgumentList '/S', "/D=$dir" -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          $uninstaller = Join-Path $dir 'uninstall.exe'
+          if (-not (Test-Path $uninstaller)) { throw 'uninstall.exe missing after install' }
+          $apps = @(Get-ChildItem -Path $dir -Filter '*.exe' | Where-Object { $_.Name -notlike 'uninstall*' })
+          if ($apps.Count -ne 1) { throw "expected exactly one app exe in $dir, found $($apps.Count)" }
+          $app = $apps[0].FullName
+
+          $report = Join-Path $env:RUNNER_TEMP 'agentdock-installed-smoke.json'
+          if (Test-Path $report) { Remove-Item $report }
+          $env:AGENTDOCK_SMOKE_REPORT = $report
+          $a = Start-Process -FilePath $app -PassThru
+          if (-not $a.WaitForExit(90000)) {
+            Stop-Process -Id $a.Id -Force
+            throw 'installed app did not exit within 90 seconds'
+          }
+          if ($a.ExitCode -ne 0) { throw "installed app exit code $($a.ExitCode)" }
+          $r = Get-Content -Raw $report | ConvertFrom-Json
+          if ($r.ok -ne $true) { throw 'smoke report is not ok' }
+          Remove-Item Env:AGENTDOCK_SMOKE_REPORT
+
+          # The NSIS uninstaller re-launches itself from %TEMP%, so waiting on the process is not
+          # enough: poll until the install directory is gone.
+          Start-Process -FilePath $uninstaller -ArgumentList '/S' | Out-Null
+          $deadline = (Get-Date).AddSeconds(90)
+          while ((Test-Path $dir) -and ((Get-Date) -lt $deadline)) { Start-Sleep -Seconds 2 }
+          if (Test-Path $dir) { throw "install directory still exists after uninstall: $dir" }
+          Write-Host "installer smoke ok (app_version $($r.app_version))"
+      - name: Compute SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = @(Get-ChildItem -Path target\release\bundle\nsis -Filter 'AgentDock_*_x64-setup.exe')[0]
+          New-Item -ItemType Directory -Path release-out | Out-Null
+          Copy-Item $installer.FullName release-out\
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $installer.FullName).Hash.ToLowerInvariant()
+          $line = "$hash  $($installer.Name)`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'release-out\SHA256SUMS.txt'), $line, [System.Text.UTF8Encoding]::new($false))
+          Get-Content release-out\SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: agentdock-windows-nsis
+          path: |
+            release-out/AgentDock_*_x64-setup.exe
+            release-out/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  draft-release:
+    # Tag pushes only. A workflow_dispatch run never creates a release, even on a tag ref.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    needs: build-windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # only this job; needed for `gh release create --draft`
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: agentdock-windows-nsis
+          path: release-out
+      - name: Verify checksum and write release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cd release-out
+          test "$(ls | wc -l)" -eq 2
+          sha256sum -c SHA256SUMS.txt
+          cd ..
+          # Template + build provenance, so the draft names the commit and checksum even before
+          # the owner fills in the placeholders.
+          {
+            cat docs/release/v0.1.0-alpha.md
+            printf '\n---\n\n## Build provenance (generated by the Release workflow)\n\n'
+            printf -- '- Tag: `%s`\n- Commit: `%s`\n\n' "$RELEASE_TAG" "$RELEASE_SHA"
+            printf 'SHA-256:\n\n```text\n'
+            cat release-out/SHA256SUMS.txt
+            printf '```\n'
+          } > release-notes.md
+      # Draft + pre-release only. No `gh release edit`, no `--latest`, no publishing here.
+      - name: Create draft pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft --prerelease --latest=false --verify-tag \
+            --title "AgentDock $RELEASE_TAG" \
+            --notes-file release-notes.md \
+            release-out/AgentDock_*_x64-setup.exe \
+            release-out/SHA256SUMS.txt
