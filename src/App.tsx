@@ -14,6 +14,7 @@ import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { StartupGate } from './components/StartupBanner';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { EnvironmentWarning } from './components/EnvironmentWarning';
+import { ChangesView } from './components/ChangesPanel';
 import { isTauri } from './ipc/commands';
 import { LanguageProvider, useT } from './i18n/context';
 import { t, type MessageKey } from './i18n/messages';
@@ -133,7 +134,7 @@ function Timeline({ entries, locale }: { entries: TimelineEntry[]; locale: impor
 
 type InspectorTab = 'changes' | 'checks' | 'context';
 
-function Inspector({ session, project, settings, onClose }: { session: Session; project: Project; settings: LanguageSettings; onClose: () => void }) {
+function Inspector({ session, project, settings, onClose, taskId }: { session: Session; project: Project; settings: LanguageSettings; onClose: () => void; taskId?: string }) {
   const tr = useT();
   const snapshot = languageSnapshot(settings, { projectId: project.id, sessionId: session.id });
   const [tab, setTab] = useState<InspectorTab>('changes');
@@ -159,7 +160,10 @@ function Inspector({ session, project, settings, onClose }: { session: Session; 
       ))}
     </div>
     <div className="inspector-body" id="inspector-pane" role="tabpanel" aria-labelledby={`inspector-tab-${tab}`}>
-      {tab === 'changes' && <>
+      {/* Desktop: real Git data only (P7-1b). Demo sessions carry no task id, so the view says it is
+          not linked; the P8-3a task view passes `taskId`. The browser preview keeps the sample. */}
+      {tab === 'changes' && isTauri() && <ChangesView taskId={taskId}/>}
+      {tab === 'changes' && !isTauri() && <>
         <div className="evidence-callout"><FileDiff size={15}/> {tr('inspector.simulatedChanges')}</div>
         <div className="diff-summary"><span>{tr('inspector.fileCount')}</span><span><b className="added">+18</b> <b className="removed">−4</b></span></div>
         <div className="changed-file"><FileCode2 size={15}/><span>.github/workflows/ci.yml</span><span className="file-delta">+12 −3</span></div>
