@@ -18,7 +18,9 @@ use agentdock_core::payload::operation::{
     AbandonReason, FailureEffect, OutcomeUnknownCause, ReconcileFinding,
 };
 use agentdock_core::payload::session::*;
-use agentdock_core::payload::task::TaskDeletedFinalState;
+use agentdock_core::payload::task::{
+    AcceptanceChange, AcceptanceStatus, TaskDeletedFinalState, Verification,
+};
 
 fn schema() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -50,6 +52,8 @@ const ENUM_POINTERS: &[&str] = &[
     "/$defs/ConfigValue/properties/status/enum",
     "/$defs/ConfigValue/properties/source/enum",
     "/$defs/TaskDeletedPayload/properties/final_state/enum",
+    "/$defs/AcceptanceItem/properties/status/enum",
+    "/$defs/TaskAcceptanceRecordedPayload/properties/change/enum",
     "/$defs/SessionPromptSubmittedPayload/properties/origin/enum",
     "/$defs/SessionMessageDeltaPayload/properties/channel/enum",
     "/$defs/SessionToolCallPayload/properties/kind/enum",
@@ -65,6 +69,8 @@ const ENUM_POINTERS: &[&str] = &[
     "/$defs/SessionClientMethodHandledPayload/properties/decision/enum",
     "/$defs/SessionClientMethodHandledPayload/properties/deny_reason/enum",
     "/$defs/SessionDenialLimitReachedPayload/properties/trip/enum",
+    "/$defs/SessionReviewVerdictRecordedPayload/properties/verdict/enum",
+    "/$defs/SessionReviewVerdictRecordedPayload/properties/error/enum",
     "/$defs/ApprovalRequestedPayload/properties/request_kind/enum",
     "/$defs/ApprovalResolvedPayload/properties/state/enum",
     "/$defs/ApprovalResolvedPayload/properties/refusal/enum",
@@ -86,7 +92,9 @@ const NOT_TRANSCRIBED_ENUMS: &[(&str, &str)] = &[(
 /// Number of `allOf` clauses per schema definition that Rust transcribes (`validate()` of the
 /// payload, or of the nested type of the same name).
 const ALLOF_CLAUSES: &[(&str, usize)] = &[
-    ("TaskStateChangedPayload", 7),
+    ("TaskStateChangedPayload", 8),
+    ("TaskAcceptanceRecordedPayload", 1),
+    ("SessionReviewVerdictRecordedPayload", 1),
     ("SessionStateChangedPayload", 7),
     ("SessionCreatedPayload", 1),
     ("SessionOutputLimitedPayload", 1),
@@ -216,6 +224,14 @@ fn payload_enums_match_schema() {
         TaskDeletedFinalState::ALL,
     );
     c.check(
+        "/$defs/AcceptanceItem/properties/status/enum",
+        AcceptanceStatus::ALL,
+    );
+    c.check(
+        "/$defs/TaskAcceptanceRecordedPayload/properties/change/enum",
+        AcceptanceChange::ALL,
+    );
+    c.check(
         "/$defs/SessionPromptSubmittedPayload/properties/origin/enum",
         PromptOrigin::ALL,
     );
@@ -271,6 +287,14 @@ fn payload_enums_match_schema() {
         DenialTrip::ALL,
     );
     c.check(
+        "/$defs/SessionReviewVerdictRecordedPayload/properties/verdict/enum",
+        ReviewVerdict::ALL,
+    );
+    c.check(
+        "/$defs/SessionReviewVerdictRecordedPayload/properties/error/enum",
+        ReviewVerdictError::ALL,
+    );
+    c.check(
         "/$defs/ApprovalRequestedPayload/properties/request_kind/enum",
         RequestKind::ALL,
     );
@@ -306,6 +330,42 @@ fn payload_enums_match_schema() {
         "/$defs/CheckFinishedPayload/properties/state/enum",
         CheckFinishState::ALL,
     );
+    // `AcceptanceItem.verification` is a `oneOf` whose shapes differ by a `kind` `const`; the
+    // enum walk does not see it. One Rust variant per shape (match keeps this exhaustive).
+    let kinds: BTreeSet<String> = [
+        Verification::Check {
+            check_name: "cargo test".into(),
+        },
+        Verification::Manual,
+    ]
+    .iter()
+    .map(|v| {
+        match v {
+            Verification::Check { .. } | Verification::Manual => {}
+        }
+        let value = serde_json::to_value(v).unwrap();
+        assert_eq!(
+            &serde_json::from_value::<Verification>(value.clone()).unwrap(),
+            v
+        );
+        value["kind"].as_str().unwrap().to_owned()
+    })
+    .collect();
+    let schema_kinds: BTreeSet<String> = c
+        .schema
+        .pointer("/$defs/AcceptanceItem/properties/verification/oneOf")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|shape| {
+            shape["properties"]["kind"]["const"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds, schema_kinds, "Verification kinds differ from schema");
+
     let listed: BTreeSet<String> = ENUM_POINTERS.iter().map(|p| (*p).to_owned()).collect();
     assert_eq!(c.seen, listed, "ENUM_POINTERS is not what this test checks");
 }
