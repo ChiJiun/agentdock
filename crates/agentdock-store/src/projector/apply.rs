@@ -247,7 +247,8 @@ pub(super) fn apply(
             Ok(())
         }
         // Transcript, usage and recovery bookkeeping events have no projection row. P2-8a's two
-        // session events have none yet either (P3-10b gives `session.config_reported` its own).
+        // session events have none yet either (P3-10b gives `session.config_reported` its own),
+        // nor do P2-8c's verdict and checklist (P6-3 gives the checklist `acceptance_json`).
         EventBody::SessionMessageDelta(_)
         | EventBody::SessionToolCall(_)
         | EventBody::SessionPlanUpdated(_)
@@ -255,6 +256,8 @@ pub(super) fn apply(
         | EventBody::SessionConfigReported(_)
         | EventBody::SessionClientMethodHandled(_)
         | EventBody::SessionDenialLimitReached(_)
+        | EventBody::SessionReviewVerdictRecorded(_)
+        | EventBody::TaskAcceptanceRecorded(_)
         | EventBody::UsageReported(_)
         | EventBody::SystemRecoveryStarted(_)
         | EventBody::SystemRecoveryCompleted(_) => Ok(()),

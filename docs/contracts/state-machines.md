@@ -119,7 +119,7 @@ stateDiagram-v2
 | T25 | `verifying` | `failed` | orchestrator | `repair_limit_reached` | persist_then_report | `no_open_operations` |
 | T26 | `verifying` | `cancelled` | user | `user_cancel` | persist_then_act | `no_open_operations` |
 | T27 | `review` | `running` | orchestrator | `review_blocking_findings` | persist_then_report | — |
-| T28 | `review` | `pr` | user, orchestrator | `review_passed` | persist_then_report | `no_unreconciled_operations` |
+| T28 | `review` | `pr` | user | `review_passed` | persist_then_report | `no_unreconciled_operations` |
 | T29 | `review` | `completed` | user | `accepted_without_pr` | persist_then_report | `no_unreconciled_operations` |
 | T30 | `review` | `interrupted` | user, orchestrator, adapter, recovery | `interruption` | persist_then_report | `no_open_operations` |
 | T31 | `review` | `failed` | orchestrator | `repair_limit_reached` | persist_then_report | `no_open_operations` |

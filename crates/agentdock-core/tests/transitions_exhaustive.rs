@@ -55,6 +55,7 @@ fn task_payload(from: TaskState, to: TaskState, trigger: TaskTrigger) -> TaskSta
         interruption: None,
         failure: None,
         checkpoint_id: None,
+        acceptance_ack: None,
     }
 }
 
@@ -824,16 +825,33 @@ mod transitions_conditions {
 
     #[test]
     fn merge_is_not_reachable_from_review_without_reconcile() {
+        let r = run(S::Review, S::Pr, A::User, T::ReviewPassed, |_, f| {
+            f.ops_outcome_unknown = 1;
+        });
+        failed("T28", Condition::NoUnreconciledOperations, r);
+    }
+
+    #[test]
+    fn t28_rejects_orchestrator() {
+        // P2-8c: only the user moves a reviewed task to pr; a verdict never does.
         let r = run(
             S::Review,
             S::Pr,
             A::Orchestrator,
             T::ReviewPassed,
-            |_, f| {
-                f.ops_outcome_unknown = 1;
-            },
+            |_, _| {},
         );
-        failed("T28", Condition::NoUnreconciledOperations, r);
+        assert_eq!(
+            r,
+            Err(TransitionError::Actor {
+                rule: "T28".to_owned(),
+                actor: A::Orchestrator
+            })
+        );
+        assert_eq!(
+            run(S::Review, S::Pr, A::User, T::ReviewPassed, |_, _| {}),
+            Ok("T28".to_owned())
+        );
     }
 
     #[test]
