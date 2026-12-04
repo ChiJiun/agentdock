@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 agentdock-acp = { path = "../agentdock-acp" }
 agentdock-core = { path = "../agentdock-core" }
+# `CheckFile::for_project` (P6-1a): acceptance items verified by a check name one (P6-3).
 # Check runner, worktree scope and Git for CheckService (P6-1b).
 agentdock-integrations = { path = "../agentdock-integrations" }
 # Workspace trust rules, scan and evaluation for TrustGate (P3-9).

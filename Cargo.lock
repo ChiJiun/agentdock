@@ -148,6 +148,7 @@ name = "agentdock-policy"
 version = "0.1.0"
 dependencies = [
  "agentdock-core",
+ "base64 0.23.1",
  "dunce",
  "junction",
  "serde",

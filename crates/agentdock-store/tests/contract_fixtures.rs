@@ -332,6 +332,106 @@ fn replay_keeps_the_cursor_rules_and_runs_the_projector() {
     assert_eq!(store.head_seq(&first.authority_id).unwrap(), 2);
 }
 
+/// `(session_id, config_snapshot_json, permission_requests_received)` of every session row; the
+/// snapshot parsed, since the backfill keeps the envelope's key order and the projector writes
+/// serde's (the column is only ever read back through serde).
+fn session_config_columns(path: &std::path::Path) -> Vec<(String, Option<serde_json::Value>, i64)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, config_snapshot_json, permission_requests_received FROM sessions \
+             ORDER BY session_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows.into_iter()
+        .map(|(id, snap, n)| (id, snap.map(|s| serde_json::from_str(&s).unwrap()), n))
+        .collect()
+}
+
+/// P3-10b: the session config migration's backfill gives the rows of a database written before
+/// it the values the projector gives the same events (fixtures with `session.config_reported` and
+/// `acp_permission` requests).
+#[test]
+fn session_config_backfill_matches_the_projector() {
+    let (mut snapshots, mut requests) = (0, 0);
+    for fx in common::load_fixtures() {
+        let name = &fx.name;
+        let dir = common::temp_dir();
+        let path = common::opts(&dir).path;
+        {
+            let store = Store::open(common::opts(&dir)).unwrap();
+            for env in fx.events.clone() {
+                store.replay_fixture_event(env).unwrap();
+            }
+        }
+        let projected = session_config_columns(&path);
+        snapshots += projected.iter().filter(|r| r.1.is_some()).count();
+        requests += projected.iter().map(|r| r.2).sum::<i64>();
+        // The rows a build without the session config columns projected; opening migrates them.
+        let older = common::copy_before_migration(&path, "ADD COLUMN config_snapshot_json");
+        drop(Store::open(common::opts(&older)).unwrap());
+        let backfilled = session_config_columns(&common::opts(&older).path);
+        assert_eq!(backfilled, projected, "{name}");
+    }
+    // The fixtures exercise both columns, so the comparison is not vacuous.
+    assert!(snapshots > 0 && requests > 0, "{snapshots} {requests}");
+}
+
+/// P3-10b #126 review: only `approval.requested{source: acp_permission}` counts, in the
+/// projector and in the backfill. Fixture 01 inline (the file is unchanged): its first
+/// `host_policy` approval (requested at seq 39, resolved at 41) also names the task's first
+/// session, idle at that point.
+#[test]
+fn session_config_counts_only_acp_permission_requests() {
+    let fx = common::load_fixtures()
+        .into_iter()
+        .find(|f| f.name.starts_with("01-"))
+        .unwrap();
+    let session = fx.events[2].session_id.clone().unwrap();
+    let mut events = fx.events.clone();
+    let host = events
+        .iter()
+        .find(|e| {
+            e.event_type.as_str() == "approval.requested" && e.payload["source"] == "host_policy"
+        })
+        .unwrap();
+    assert_eq!(host.seq, 39);
+    let approval = host.payload["approval_id"].clone();
+    for e in events.iter_mut().filter(|e| {
+        e.event_type.as_str().starts_with("approval.") && e.payload["approval_id"] == approval
+    }) {
+        e.session_id = Some(session.clone());
+    }
+    let dir = common::temp_dir();
+    let path = common::opts(&dir).path;
+    {
+        let store = Store::open(common::opts(&dir)).unwrap();
+        for env in events {
+            let seq = env.seq;
+            store
+                .replay_fixture_event(env)
+                .unwrap_or_else(|e| panic!("seq {seq}: {e}"));
+        }
+    }
+    let projected = session_config_columns(&path);
+    let row = projected.iter().find(|r| r.0 == session.as_str()).unwrap();
+    // The ACP permission request of seq 12 only.
+    assert_eq!(row.2, 1, "{projected:?}");
+    let older = common::copy_before_migration(&path, "ADD COLUMN config_snapshot_json");
+    drop(Store::open(common::opts(&older)).unwrap());
+    assert_eq!(
+        session_config_columns(&common::opts(&older).path),
+        projected
+    );
+}
+
 fn fixture_14() -> common::Fixture {
     common::load_fixtures()
         .into_iter()

@@ -8,19 +8,28 @@
 //! - [`trust_gate`] (P3-9): [`TrustGate`] must allow every agent launch
 //!   ([`TrustGate::check_before_launch`]); it re-scans the project-level agent configuration each
 //!   time and compares it with what the user confirmed.
+//! - [`config_snapshot`] (P3-10b): what the agent reports it runs with (permission mode, model,
+//!   effort, agent version) → `session.config_reported` payloads; unreported values are
+//!   `unknown`, never guessed.
+//! - [`acceptance`] (P6-3): [`AcceptanceService`], the task's acceptance checklist; only the user
+//!   defines it and marks items verified, and [`AcceptanceService::unverified`] feeds the T28/T29
+//!   guard (P8-3b).
 //! - [`checks`] (P6-1b): [`CheckService`] runs the user's configured checks in the task worktree
 //!   and is the only writer of `check.started` / `check.finished`; no API accepts a result.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod acceptance;
 mod acp_map;
 mod bound;
 pub mod checks;
+pub mod config_snapshot;
 mod error;
 pub mod session_runtime;
 pub mod trust_gate;
 
+pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
 pub use checks::{CheckService, CheckServiceError, RepoLookup};
 pub use error::OrchestratorError;
 pub use session_runtime::{

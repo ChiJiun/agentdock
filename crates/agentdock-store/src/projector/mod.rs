@@ -21,6 +21,8 @@ pub(crate) use recovery_rules::{bracket, Bracket};
 
 use agentdock_core::payload::common::Interruption;
 use agentdock_core::payload::operation::OperationTarget;
+use agentdock_core::payload::task::AcceptanceChecklist;
+use agentdock_core::payload::SessionConfigReportedPayload;
 use agentdock_core::transitions::{try_table, TransitionTable};
 use agentdock_core::{
     AdapterId, ApprovalId, ApprovalReturnState, ApprovalScope, ApprovalSource, ApprovalState,
@@ -29,10 +31,11 @@ use agentdock_core::{
     TaskId, TaskState, Timestamp,
 };
 use rusqlite::types::Type;
+use rusqlite::OptionalExtension;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::{Projector, Result, Store};
+use crate::{Projector, Result, Store, Tx};
 
 /// Checks transitions and maintains the projections (see the module docs).
 pub struct ContractProjector {
@@ -94,6 +97,8 @@ pub struct TaskRow {
     pub interruption: Option<Interruption>,
     pub awaiting: Option<(ApprovalId, ApprovalReturnState)>,
     pub last_seq: u64,
+    /// `tasks.acceptance_json`: the checklist of the latest `task.acceptance_recorded` (P6-3).
+    pub acceptance: Option<AcceptanceChecklist>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -106,6 +111,39 @@ pub struct SessionRow {
     pub parent_session_id: Option<SessionId>,
     pub archived: bool,
     pub last_seq: u64,
+    /// Payload of the session's latest `session.config_reported` (P3-10b); `None` before one.
+    pub config_snapshot: Option<SessionConfigReportedPayload>,
+    /// Number of `approval.requested{source: acp_permission}` of the session (P3-10b).
+    pub permission_requests_received: u64,
+}
+
+/// What `session_config` (P3-10b) reads for one session.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionConfigRow {
+    /// Payload of the latest `session.config_reported`; `None` before the session was ready.
+    pub snapshot: Option<SessionConfigReportedPayload>,
+    pub permission_requests_received: u64,
+    /// `session.tool_call` events of the session whose `kind` is `edit`, `delete` or `move`.
+    pub edit_tool_calls: u64,
+}
+
+impl SessionConfigRow {
+    /// AgentDock set a permission mode and the agent's latest reported mode is another one.
+    pub fn mode_drifted(&self) -> bool {
+        let Some(s) = &self.snapshot else {
+            return false;
+        };
+        match (&s.requested_permission_mode, &s.permission_mode.value) {
+            (Some(requested), Some(reported)) => requested != reported,
+            _ => false,
+        }
+    }
+
+    /// The session edited, deleted or moved files and never asked for permission: only a hint
+    /// that the agent may run in its own auto / bypass mode, never proof of it.
+    pub fn edits_without_permission(&self) -> bool {
+        self.edit_tool_calls > 0 && self.permission_requests_received == 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,7 +205,7 @@ fn seq(col: usize, v: i64) -> rusqlite::Result<u64> {
 }
 
 const TASK_COLUMNS: &str = "task_id, project_id, state, objective, branch, worktree_path, \
-     interruption_json, awaiting_approval_id, awaiting_return_state, last_seq";
+     interruption_json, awaiting_approval_id, awaiting_return_state, last_seq, acceptance_json";
 
 fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
     let awaiting_id = opt(7, row.get(7)?, |s| Ok(ApprovalId::parse(s)?))?;
@@ -182,6 +220,7 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         interruption: opt(6, row.get(6)?, |s| Ok(serde_json::from_str(s)?))?,
         awaiting: awaiting_id.zip(awaiting_rs),
         last_seq: seq(9, row.get(9)?)?,
+        acceptance: opt(10, row.get(10)?, |s| Ok(serde_json::from_str(s)?))?,
     })
 }
 
@@ -195,6 +234,8 @@ fn session_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRow> {
         parent_session_id: opt(5, row.get(5)?, |s| Ok(SessionId::parse(s)?))?,
         archived: row.get(6)?,
         last_seq: seq(7, row.get(7)?)?,
+        config_snapshot: opt(8, row.get(8)?, |s| Ok(serde_json::from_str(s)?))?,
+        permission_requests_received: seq(9, row.get(9)?)?,
     })
 }
 
@@ -247,6 +288,17 @@ fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
     })
 }
 
+impl Tx<'_> {
+    /// [`Store::task`] inside the caller's transaction: sees the events appended in it so far.
+    pub fn task(&self, id: &TaskId) -> Result<Option<TaskRow>> {
+        let mut stmt = self.sql().prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE task_id = ?1"
+        ))?;
+        let mut rows = stmt.query_map([id.as_str()], task_row)?;
+        Ok(rows.next().transpose()?)
+    }
+}
+
 impl Store {
     pub fn task(&self, id: &TaskId) -> Result<Option<TaskRow>> {
         let guard = self.lock();
@@ -272,10 +324,46 @@ impl Store {
         let guard = self.lock();
         let mut stmt = guard.conn.prepare(
             "SELECT session_id, task_id, state, role, adapter_id, parent_session_id, archived, \
-             last_seq FROM sessions WHERE task_id = ?1 ORDER BY rowid",
+             last_seq, config_snapshot_json, permission_requests_received FROM sessions \
+             WHERE task_id = ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map([task.as_str()], session_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// P3-10b: the session's latest config snapshot, its permission request count and its
+    /// edit / delete / move tool calls (read from the events; both reads under the one store lock,
+    /// so no append runs between them). `None` for an unknown session.
+    pub fn session_config(&self, session: &SessionId) -> Result<Option<SessionConfigRow>> {
+        let guard = self.lock();
+        let conn = &guard.conn;
+        let row = conn
+            .query_row(
+                "SELECT config_snapshot_json, permission_requests_received FROM sessions \
+                 WHERE session_id = ?1",
+                [session.as_str()],
+                |row| {
+                    Ok((
+                        opt(0, row.get(0)?, |s| Ok(serde_json::from_str(s)?))?,
+                        seq(1, row.get(1)?)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((snapshot, permission_requests_received)) = row else {
+            return Ok(None);
+        };
+        let edits: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND type = 'session.tool_call' \
+             AND json_extract(envelope_json, '$.payload.kind') IN ('edit', 'delete', 'move')",
+            [session.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(Some(SessionConfigRow {
+            snapshot,
+            permission_requests_received,
+            edit_tool_calls: seq(0, edits)?,
+        }))
     }
 
     /// The task's approvals, in request order.

@@ -10,6 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:scripts": "node --test scripts/check-version.test.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

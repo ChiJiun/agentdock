@@ -1,0 +1,69 @@
+{
+  "summary": {
+    "status": {
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "branch": "agentdock/task-0123456789ab",
+      "upstream": {
+        "kind": "tracking",
+        "upstream": "origin/agentdock/task-0123456789ab",
+        "ahead": 2,
+        "behind": 0
+      },
+      "staged": 1,
+      "unstaged": 2,
+      "untracked": 2,
+      "conflicted": 0,
+      "ignored": 3,
+      "ignored_capped": false
+    },
+    "changes": {
+      "base_sha": "89abcdef0123456789abcdef0123456789abcdef",
+      "files": [
+        { "path": ".env", "kind": "untracked", "binary": false, "sensitive": true },
+        {
+          "path": "<script>alert(1)</script>.md",
+          "kind": "added",
+          "added": 3,
+          "removed": 0,
+          "binary": false,
+          "sensitive": false
+        },
+        { "path": "logo.png", "kind": "modified", "binary": true, "sensitive": false },
+        {
+          "path": "src/新 名稱.ts",
+          "old_path": "src/old name.ts",
+          "kind": "renamed",
+          "added": 1,
+          "removed": 1,
+          "binary": false,
+          "sensitive": false
+        }
+      ],
+      "files_capped": false,
+      "added": 4,
+      "removed": 1
+    }
+  },
+  "values": {
+    "upstream_kinds": ["no_remote", "no_upstream", "tracking", "gone"],
+    "change_kinds": [
+      "added",
+      "modified",
+      "deleted",
+      "renamed",
+      "untracked",
+      "type_changed",
+      "conflicted"
+    ]
+  },
+  "error_codes": [
+    "not_found",
+    "worktree_not_ready",
+    "internal",
+    "git_failed",
+    "path_not_changed",
+    "sensitive_file",
+    "binary_file",
+    "file_not_readable"
+  ]
+}
