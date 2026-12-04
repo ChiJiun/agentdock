@@ -21,6 +21,7 @@ pub(crate) use recovery_rules::{bracket, Bracket};
 
 use agentdock_core::payload::common::Interruption;
 use agentdock_core::payload::operation::OperationTarget;
+use agentdock_core::payload::task::AcceptanceChecklist;
 use agentdock_core::transitions::{try_table, TransitionTable};
 use agentdock_core::{
     AdapterId, ApprovalId, ApprovalReturnState, ApprovalScope, ApprovalSource, ApprovalState,
@@ -32,7 +33,7 @@ use rusqlite::types::Type;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use crate::{Projector, Result, Store};
+use crate::{Projector, Result, Store, Tx};
 
 /// Checks transitions and maintains the projections (see the module docs).
 pub struct ContractProjector {
@@ -94,6 +95,8 @@ pub struct TaskRow {
     pub interruption: Option<Interruption>,
     pub awaiting: Option<(ApprovalId, ApprovalReturnState)>,
     pub last_seq: u64,
+    /// `tasks.acceptance_json`: the checklist of the latest `task.acceptance_recorded` (P6-3).
+    pub acceptance: Option<AcceptanceChecklist>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -167,7 +170,7 @@ fn seq(col: usize, v: i64) -> rusqlite::Result<u64> {
 }
 
 const TASK_COLUMNS: &str = "task_id, project_id, state, objective, branch, worktree_path, \
-     interruption_json, awaiting_approval_id, awaiting_return_state, last_seq";
+     interruption_json, awaiting_approval_id, awaiting_return_state, last_seq, acceptance_json";
 
 fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
     let awaiting_id = opt(7, row.get(7)?, |s| Ok(ApprovalId::parse(s)?))?;
@@ -182,6 +185,7 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         interruption: opt(6, row.get(6)?, |s| Ok(serde_json::from_str(s)?))?,
         awaiting: awaiting_id.zip(awaiting_rs),
         last_seq: seq(9, row.get(9)?)?,
+        acceptance: opt(10, row.get(10)?, |s| Ok(serde_json::from_str(s)?))?,
     })
 }
 
@@ -245,6 +249,17 @@ fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
         exit_code: row.get(5)?,
         started_seq: seq(6, row.get(6)?)?,
     })
+}
+
+impl Tx<'_> {
+    /// [`Store::task`] inside the caller's transaction: sees the events appended in it so far.
+    pub fn task(&self, id: &TaskId) -> Result<Option<TaskRow>> {
+        let mut stmt = self.sql().prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM tasks WHERE task_id = ?1"
+        ))?;
+        let mut rows = stmt.query_map([id.as_str()], task_row)?;
+        Ok(rows.next().transpose()?)
+    }
 }
 
 impl Store {

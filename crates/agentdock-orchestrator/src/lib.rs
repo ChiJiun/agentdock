@@ -8,16 +8,21 @@
 //! - [`trust_gate`] (P3-9): [`TrustGate`] must allow every agent launch
 //!   ([`TrustGate::check_before_launch`]); it re-scans the project-level agent configuration each
 //!   time and compares it with what the user confirmed.
+//! - [`acceptance`] (P6-3): [`AcceptanceService`], the task's acceptance checklist; only the user
+//!   defines it and marks items verified, and [`AcceptanceService::unverified`] feeds the T28/T29
+//!   guard (P8-3b).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod acceptance;
 mod acp_map;
 mod bound;
 mod error;
 pub mod session_runtime;
 pub mod trust_gate;
 
+pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
 pub use error::OrchestratorError;
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,

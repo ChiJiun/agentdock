@@ -108,6 +108,12 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 3,
         sql: include_str!("migrations/0003_approval_request_kind.sql"),
     },
+    // P6-3: tasks.acceptance_json. File 0005 because P3-10b (PR #126) holds 0004; the version is
+    // the next free one on main (re-numbered by whichever of the two merges second).
+    Migration {
+        version: 4,
+        sql: include_str!("migrations/0005_task_acceptance.sql"),
+    },
 ];
 
 /// Fields drop in declaration order: the connection is closed before the file lock is released.
