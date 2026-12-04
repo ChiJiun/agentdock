@@ -73,6 +73,17 @@ struct H {
     expiry: JoinHandle<()>,
 }
 
+/// The canonical long form of an existing directory, without the `\\?\` prefix: the
+/// windows-latest runner's TEMP is an 8.3 path (`C:\Users\RUNNER~1\...`), which the workspace
+/// scope treats as an ask (APR-5), so no worktree under it would be a usable scope.
+fn long_path(path: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(path).unwrap();
+    match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+        _ => canonical,
+    }
+}
+
 /// Like `Env::new`, but the task has a worktree (the workspace scope of its permissions) and
 /// the store may use a test projector, built from the worktree path.
 fn env_with(tag: &str, projector: impl FnOnce(&Path) -> Option<Box<dyn Projector>>) -> Env {
@@ -80,6 +91,7 @@ fn env_with(tag: &str, projector: impl FnOnce(&Path) -> Option<Box<dyn Projector
     let app_data = dir.path().join("app data");
     let workdir = dir.path().join("工作 tree");
     std::fs::create_dir_all(&workdir).unwrap();
+    let workdir = long_path(&workdir);
     let opts = OpenOptions {
         path: app_data.join("事件 store.db"),
         authority: AuthorityId::local(),

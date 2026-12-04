@@ -1742,7 +1742,18 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(dir.join("work tree")).unwrap();
-        dir
+        long_path(&dir)
+    }
+
+    /// The canonical long form of an existing directory, without the `\\?\` prefix: the
+    /// windows-latest runner's TEMP is an 8.3 path (`C:\Users\RUNNER~1\...`), which the
+    /// workspace scope treats as an ask (APR-5), so no worktree under it is a usable scope.
+    fn long_path(path: &std::path::Path) -> PathBuf {
+        let canonical = std::fs::canonicalize(path).unwrap();
+        match canonical.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+            Some(rest) if !rest.starts_with(r"UNC\") => PathBuf::from(rest),
+            _ => canonical,
+        }
     }
 
     fn allow(id: &str, class: PolicyClass) -> agentdock_policy::PolicyRule {
