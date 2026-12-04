@@ -20,6 +20,8 @@ const COMMANDS: &[&str] = &[
     "workspace_trust_confirm",
     "workspace_trust_revoke",
     "environment_report",
+    "changes_summary",
+    "changes_file_diff",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");
