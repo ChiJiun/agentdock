@@ -3786,7 +3786,7 @@ mod classify_cases {
             check("cat nul", Some("src"), platform);
         }
         for link in &links {
-            fs::remove_dir(link).unwrap();
+            remove_dir_link(link);
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -3942,6 +3942,15 @@ mod classify_cases {
         link
     }
 
+    /// Removes a link made by [`verbatim_dir_link`]: a junction is a directory entry on
+    /// Windows, a Unix symbolic link is a file entry.
+    fn remove_dir_link(link: &Path) {
+        #[cfg(windows)]
+        fs::remove_dir(link).unwrap();
+        #[cfg(not(windows))]
+        fs::remove_file(link).unwrap();
+    }
+
     /// Round 15 (direction change): there is no exception for path words any more. `nul` (any
     /// case), `-` and `/dev/...` go to P4-1 or make the call `unclassified` in every dialect,
     /// on both platforms. B1: Git for Windows (MSYS) `grep`, `head`, `wc`, `tail` and `sed`
@@ -4000,7 +4009,7 @@ mod classify_cases {
             }
         }
         for link in &links {
-            fs::remove_dir(link).unwrap();
+            remove_dir_link(link);
         }
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
@@ -4068,7 +4077,7 @@ mod classify_cases {
                 }
             }
         }
-        fs::remove_dir(&link).unwrap();
+        remove_dir_link(&link);
         assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
