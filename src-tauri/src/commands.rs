@@ -2,6 +2,7 @@
 
 pub mod acceptance;
 pub mod attention;
+pub mod changes;
 pub mod environment;
 pub mod session_config;
 pub mod startup;

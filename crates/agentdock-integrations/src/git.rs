@@ -270,6 +270,10 @@ use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
+// P7-1a: read-only status counts and the task's change set / per-file diff, built on `Git`.
+pub mod diff;
+pub mod status;
+
 /// Minimum Git: `git worktree list --porcelain -z` needs 2.36.
 pub const MIN_GIT: (u32, u32) = (2, 36);
 pub const TIMEOUT_DEFAULT: Duration = Duration::from_secs(30);
@@ -1760,8 +1764,8 @@ impl Git {
         }
     }
 
-    /// [`Git::run`] with explicit output caps. Public only so the tests can use a small cap.
-    /// The preflight uses the default caps and `min(timeout, TIMEOUT_DEFAULT)`.
+    /// [`Git::run`] with explicit output caps (tests use a small cap; the P7-1a listings a larger
+    /// one). The preflight uses the default caps and `min(timeout, TIMEOUT_DEFAULT)`.
     #[doc(hidden)]
     pub async fn run_with_limits(
         &self,
@@ -1775,6 +1779,33 @@ impl Git {
             .await
     }
 
+    /// Like [`Git::run`], but stdout beyond `keep` bytes is read and dropped instead of failing
+    /// with [`GitError::OutputTooLarge`] (P7-1a: the per-file diff shows its first 512 KiB, the
+    /// ignored count stops early). The returned flag is `true` when anything was dropped. git
+    /// still runs to its end, bounded by `timeout`; at most `keep` bytes are held in memory.
+    pub async fn run_truncated(
+        &self,
+        cwd: &ScopedPath,
+        args: &[&str],
+        timeout: Duration,
+        keep: usize,
+    ) -> Result<(GitOutput, bool), GitError> {
+        let mut out = self
+            .run_mode(
+                cwd,
+                args,
+                timeout,
+                keep,
+                MAX_STDERR,
+                StdoutMode::Truncate,
+                &mut || {},
+            )
+            .await?;
+        let dropped = out.stdout.len() > keep;
+        out.stdout.truncate(keep);
+        Ok((out, dropped))
+    }
+
     /// [`Git::run_with_limits`] with a callback that runs between the preflight and the command
     /// (tests use it to change the config inside that window).
     #[doc(hidden)]
@@ -1785,7 +1816,30 @@ impl Git {
         timeout: Duration,
         max_stdout: usize,
         max_stderr: usize,
-        after_preflight: &mut dyn FnMut(),
+        after_preflight: &mut (dyn FnMut() + Send),
+    ) -> Result<GitOutput, GitError> {
+        self.run_mode(
+            cwd,
+            args,
+            timeout,
+            max_stdout,
+            max_stderr,
+            StdoutMode::Keep,
+            after_preflight,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_mode(
+        &self,
+        cwd: &ScopedPath,
+        args: &[&str],
+        timeout: Duration,
+        max_stdout: usize,
+        max_stderr: usize,
+        mode: StdoutMode,
+        after_preflight: &mut (dyn FnMut() + Send),
     ) -> Result<GitOutput, GitError> {
         let read_only = validate_args(args)?;
         let budget = timeout.min(TIMEOUT_DEFAULT);
@@ -1824,12 +1878,13 @@ impl Git {
             }
         }
         let captured = self
-            .exec(
+            .exec_mode(
                 cwd.as_path(),
                 args,
                 timeout,
                 max_stdout,
                 max_stderr,
+                mode,
                 prepared.layout.as_ref(),
             )
             .await?;
@@ -2162,27 +2217,6 @@ impl Git {
             })
     }
 
-    async fn exec(
-        &self,
-        cwd: &Path,
-        args: &[&str],
-        timeout: Duration,
-        max_stdout: usize,
-        max_stderr: usize,
-        layout: Option<&Layout>,
-    ) -> Result<Captured, GitError> {
-        self.exec_mode(
-            cwd,
-            args,
-            timeout,
-            max_stdout,
-            max_stderr,
-            StdoutMode::Keep,
-            layout,
-        )
-        .await
-    }
-
     /// The only place that starts a git command: safe config, `--no-pager`, `-C`, the arguments,
     /// and the repository chosen by Rust: `GIT_DIR`, `GIT_COMMON_DIR`, `GIT_WORK_TREE` and
     /// `GIT_CEILING_DIRECTORIES` (the work tree's parent) when a layout was resolved; without a
@@ -2253,6 +2287,9 @@ enum StdoutMode {
     /// `ls-files --stage -z` entries of mode 160000 only (the index can be much larger than the
     /// cap; gitlinks are few).
     Gitlinks,
+    /// The first `cap + 1` bytes; the rest is read and dropped (so git is never blocked on a
+    /// full pipe). `cap + 1` lets [`Git::run_truncated`] tell "exactly `cap`" from "more".
+    Truncate,
 }
 
 /// The flags one (sub)command accepts. Anything that starts with `-` before a `--` must be listed
@@ -2438,6 +2475,10 @@ const COMMANDS: &[Cmd] = &[
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
+                // P7-1a: fixed `a/` `b/` names on the `diff --git` line whatever
+                // `diff.noprefix` / `diff.mnemonicPrefix` say (the section check reads it).
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
             ],
             &[],
             &[],
@@ -2788,6 +2829,7 @@ async fn spawn_capped(
             match mode {
                 StdoutMode::Keep => read_capped(stdout, max_stdout).await,
                 StdoutMode::Gitlinks => read_gitlinks(stdout, max_stdout).await,
+                StdoutMode::Truncate => read_truncated(stdout, max_stdout).await,
             }
         };
         tokio::try_join!(out, read_capped(stderr, max_stderr))
@@ -2879,6 +2921,27 @@ async fn read_capped<R: AsyncRead + Unpin>(mut reader: R, max: usize) -> Result<
             return Err(GitError::OutputTooLarge);
         }
         buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
+    }
+}
+
+/// Keeps the first `cap + 1` bytes and drains the rest to EOF.
+async fn read_truncated<R: AsyncRead + Unpin>(
+    mut reader: R,
+    cap: usize,
+) -> Result<Vec<u8>, GitError> {
+    let keep = cap.saturating_add(1);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = reader
+            .read(&mut chunk)
+            .await
+            .map_err(|e| GitError::Io(e.kind()))?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        let room = keep.saturating_sub(buf.len()).min(n);
+        buf.extend_from_slice(chunk.get(..room).unwrap_or_default());
     }
 }
 
@@ -4075,6 +4138,15 @@ mod tests {
                 "--",
                 ":(literal)-x",
             ],
+            vec![
+                "diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "HEAD",
+                "--",
+                ":(literal)x",
+                ":(exclude,literal)x/",
+            ],
             vec!["rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
             vec!["rev-parse", "--show-toplevel"],
             vec!["rev-parse", "--abbrev-ref", "b@{u}"],
@@ -4157,6 +4229,8 @@ mod tests {
             vec!["diff", "--output=x"],
             vec!["diff", "--no-index"],
             vec!["diff", "--no-renames"],
+            vec!["diff", "--src-prefix=x/"],
+            vec!["diff", "--dst-prefix=../"],
             vec!["push", "--force"],
             vec!["push", "-f"],
             vec!["push", "--receive-pack=x"],

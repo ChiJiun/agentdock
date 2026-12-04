@@ -29,6 +29,8 @@ pub fn run() {
             commands::trust::workspace_trust_confirm,
             commands::trust::workspace_trust_revoke,
             commands::environment::environment_report,
+            commands::changes::changes_summary,
+            commands::changes::changes_file_diff,
             commands::session_config::session_config,
             commands::acceptance::acceptance_define,
             commands::acceptance::acceptance_confirm,
