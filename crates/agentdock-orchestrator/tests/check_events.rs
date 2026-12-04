@@ -864,14 +864,11 @@ async fn cancel_while_waiting_for_a_slot_spawns_nothing() {
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(fx.check_events().is_empty(), "nothing before a slot");
     token.cancel();
-    let Ok(joined) = tokio::time::timeout(Duration::from_secs(120), run).await else {
-        // A run stuck waiting for a slot keeps its blocking thread forever, and dropping the
-        // test runtime waits for that thread: a panic here would hang the test process instead
-        // of failing it. End the process with a failure instead.
-        eprintln!("FAILED: a cancelled run is still waiting for a slot after 120 s");
-        std::process::exit(101);
-    };
-    let result = joined.unwrap().unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(120), run)
+        .await
+        .expect("a cancelled run must not wait for a slot")
+        .unwrap()
+        .unwrap();
     assert_eq!(result.state, CheckFinishState::Cancelled);
     assert!(
         !fx.exe.with_extension("pid").exists(),

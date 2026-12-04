@@ -154,10 +154,11 @@ impl CheckService {
         let (task, name) = (task_id.clone(), check_name.to_owned());
         let handle = tokio::runtime::Handle::try_current()
             .map_err(|e| CheckServiceError::Internal(e.to_string()))?;
-        // Detached, so dropping this future does not stop a check half way. A blocking thread
-        // drives it because the P5-1 `Git` futures inside are not `Send` (`tokio::spawn` would
-        // need them to be); the future returned here stays `Send`.
-        tokio::task::spawn_blocking(move || handle.block_on(inner.run_one(&task, &name, cancel)))
+        // Detached, so dropping this future does not stop a check half way. When the runtime
+        // shuts down the task is dropped: the check process tree is killed and the check stays
+        // `running` until crash recovery ends it as `outcome_unknown`.
+        handle
+            .spawn(async move { inner.run_one(&task, &name, cancel).await })
             .await
             .map_err(|e| CheckServiceError::Internal(e.to_string()))?
     }
