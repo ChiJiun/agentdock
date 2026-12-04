@@ -14,6 +14,8 @@
 //! * [`ArtifactStore`] (P3-5b): content-addressed artifact files (redacted raw tool I/O).
 //! * [`Store::attention_input`] (P8-1b): the facts `agentdock_core::attention::derive_attention`
 //!   derives the inbox from, read in one transaction (items are derived, never stored).
+//! * [`Store::session_config`] (P3-10b): the session's latest config snapshot and the facts the
+//!   "edited without asking" hint is derived from.
 //!
 //! The lock is not reliable on network drives (SMB/NFS); such database paths are unsupported.
 //! Every method blocks (SQLite I/O, `busy_timeout`): call it from a dedicated thread or
@@ -47,7 +49,9 @@ use rusqlite::{Connection, OptionalExtension};
 pub use append::{NewEvent, Tx};
 pub use artifacts::ArtifactStore;
 pub use error::{Error, Result};
-pub use projector::{ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionRow, TaskRow};
+pub use projector::{
+    ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionConfigRow, SessionRow, TaskRow,
+};
 pub use recovery::RecoveryReport;
 pub use subscribe::{StreamItem, Subscription, SUBSCRIBER_BUFFER};
 
@@ -107,6 +111,11 @@ pub static MIGRATIONS: &[Migration] = &[
     Migration {
         version: 3,
         sql: include_str!("migrations/0003_approval_request_kind.sql"),
+    },
+    // P3-10b: the session's latest config snapshot and permission request count, backfilled.
+    Migration {
+        version: 4,
+        sql: include_str!("migrations/0004_session_config.sql"),
     },
 ];
 

@@ -2,6 +2,7 @@
 
 pub mod attention;
 pub mod environment;
+pub mod session_config;
 pub mod startup;
 pub mod trust;
 

@@ -1,0 +1,13 @@
+{
+  "view": {
+    "permission_mode": { "status": "reported", "value": "code", "source": "acp_session_modes" },
+    "model": { "status": "unknown" },
+    "effort": { "status": "unknown" },
+    "agent_version": { "status": "unknown" },
+    "requested_permission_mode": "ask",
+    "mode_drifted": true,
+    "permission_requests_received": 0,
+    "edits_without_permission": true
+  },
+  "error_codes": ["starting", "startup_failed", "internal", "invalid_session_id", "session_not_found", "store_error"]
+}

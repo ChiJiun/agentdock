@@ -212,6 +212,15 @@ const en = {
   'trust.stillRequired': 'Not trusted: {reason}',
   'trust.failed': 'The workspace trust check failed: {message}',
   'attention.safetyStop.workspaceTrustRequired': 'Paused before starting the agent: this workspace has agent configuration you have not trusted yet. Review it, then resume or cancel.',
+  'sessionConfig.label': 'Session configuration reported by the agent',
+  'sessionConfig.mode': 'Mode: {value}',
+  'sessionConfig.model': 'Model: {value}',
+  'sessionConfig.effort': 'Effort: {value}',
+  'sessionConfig.agentVersion': 'Agent version: {value}',
+  'sessionConfig.unknown': 'Unknown',
+  'sessionConfig.modeNotSet': 'Mode not set by AgentDock',
+  'sessionConfig.modeDrifted': 'The agent changed its mode',
+  'sessionConfig.editsWithoutPermission': 'This session edited files without ever asking for permission. The agent may be running in its own auto or bypass mode; AgentDock cannot see or enforce that.',
 } as const;
 
 export type MessageKey = keyof typeof en;
@@ -427,6 +436,15 @@ const zh: Record<MessageKey, string> = {
   'trust.stillRequired': '尚未信任：{reason}',
   'trust.failed': '工作區信任檢查失敗：{message}',
   'attention.safetyStop.workspaceTrustRequired': '已在啟動 agent 前暫停：這個工作區有你尚未信任的 agent 設定。請先檢視，再決定繼續或取消任務。',
+  'sessionConfig.label': 'agent 回報的工作階段設定',
+  'sessionConfig.mode': '模式：{value}',
+  'sessionConfig.model': '模型：{value}',
+  'sessionConfig.effort': '推理強度：{value}',
+  'sessionConfig.agentVersion': 'agent 版本：{value}',
+  'sessionConfig.unknown': '未知',
+  'sessionConfig.modeNotSet': 'AgentDock 未設定模式',
+  'sessionConfig.modeDrifted': 'agent 自行變更了模式',
+  'sessionConfig.editsWithoutPermission': '這個工作階段編輯了檔案，卻從未請求權限。agent 可能正以它自己的自動或略過權限模式執行；AgentDock 看不到也無法強制這一點。',
 };
 
 export const catalogs: Readonly<Record<Locale, Readonly<Record<MessageKey, string>>>> = {

@@ -401,6 +401,69 @@ async fn grok_shutdown_reaps_tree() {
     shutdown_reaps_tree("grok").await;
 }
 
+/// P3-10b compatibility matrix columns `session modes` and `config options`: what the agent
+/// itself advertises after `session/new` (and its `agentInfo.version`). Prints ids and
+/// categories only (no values of other options); sets nothing. The owner copies the output into
+/// `docs/compatibility/acp-agents.md`.
+async fn reports_config_snapshot(id: &str) {
+    let config = config_or_fail(id);
+    let repo = temp_repo("e2e-config");
+    let cwd = dunce::canonicalize(repo.path()).expect("canonical repo path");
+    let command = config.to_command(cwd.clone());
+    let (conn, info, _rx) = AcpConnection::start(&command, AcpTimeouts::default())
+        .await
+        .unwrap_or_else(|e| panic!("starting `{id}` failed: {e}. {}", login_hint(id)));
+    let session = conn
+        .new_session_info(&cwd)
+        .await
+        .unwrap_or_else(|e| panic!("session/new on `{id}` failed: {e}. {}", login_hint(id)));
+    let version = info
+        .agent_info
+        .as_ref()
+        .and_then(|a| a.get("version"))
+        .and_then(|v| v.as_str());
+    let modes: Vec<&str> = session
+        .available_modes
+        .iter()
+        .map(|m| m.id.as_str())
+        .collect();
+    let options: Vec<String> = session
+        .config_options
+        .iter()
+        .map(|o| format!("{} ({})", o.id, o.category.as_deref().unwrap_or("-")))
+        .collect();
+    println!(
+        "{id}: agentInfo.version={version:?}; session modes: current={:?} available={modes:?}; \
+         config options: {options:?}",
+        session.current_mode
+    );
+    conn.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn claude_reports_config_snapshot() {
+    reports_config_snapshot("claude").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn codex_reports_config_snapshot() {
+    reports_config_snapshot("codex").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn gemini_reports_config_snapshot() {
+    reports_config_snapshot("gemini").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs real agent; set AGENTDOCK_REAL_AGENT_E2E=1"]
+async fn grok_reports_config_snapshot() {
+    reports_config_snapshot("grok").await;
+}
+
 /// Not ignored: proves the configuration check fails loudly instead of returning, which is
 /// what the `#[ignore]`d tests rely on. Runs only when the variable is unset.
 #[test]

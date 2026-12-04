@@ -54,12 +54,14 @@ use agentdock_core::payload::common::{
     UsageScope, UsageSource,
 };
 use agentdock_core::payload::session::{
-    OutputLimit, OutputLimitAction, PlanEntry, PromptOrigin as WireOrigin,
+    ConfigValue, ConfigValueStatus, OutputLimit, OutputLimitAction, PlanEntry,
+    PromptOrigin as WireOrigin,
 };
 use agentdock_core::payload::{
-    SessionCapabilitiesDetectedPayload, SessionCreatedPayload, SessionMessageDeltaPayload,
-    SessionOutputLimitedPayload, SessionPlanUpdatedPayload, SessionPromptSubmittedPayload,
-    SessionStateChangedPayload, SessionToolCallPayload, UsageReportedPayload,
+    SessionCapabilitiesDetectedPayload, SessionConfigReportedPayload, SessionCreatedPayload,
+    SessionMessageDeltaPayload, SessionOutputLimitedPayload, SessionPlanUpdatedPayload,
+    SessionPromptSubmittedPayload, SessionStateChangedPayload, SessionToolCallPayload,
+    UsageReportedPayload,
 };
 use agentdock_core::redact::{RedactionRule, Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
@@ -74,6 +76,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
 use crate::acp_map::{self, Mapped};
 use crate::bound::{self, bound_within};
+use crate::config_snapshot;
 use crate::error::OrchestratorError;
 
 /// Flush timer of the event loop (`governor.tick`).
@@ -136,6 +139,10 @@ pub struct SessionConfig {
     pub timeouts: AcpTimeouts,
     /// The session this one replaces after a pause, crash or agent exit (§5A row H9).
     pub supersedes_session_id: Option<SessionId>,
+    /// `AdapterConfig::permission_mode` (P3-10): set with `session/set_mode` (or the agent's
+    /// `mode` config option) before the session is ready; a mode the agent does not offer fails
+    /// the launch. `None`: AgentDock sets no mode (the agent's own default applies).
+    pub permission_mode: Option<String>,
 }
 
 /// Who submitted a prompt; the actor of `session.prompt_submitted` and S05.
@@ -294,11 +301,17 @@ impl Ctx {
     /// before S06). While `shutdown` waits for a running turn (H2), its text is still written.
     /// The dropped events are counted in a warning (no agent text in it).
     fn write_all(&self, items: Vec<(ActorKind, EventBody, Rules)>) -> StoreResult<()> {
+        self.write_all_counted(items).map(|_| ())
+    }
+
+    /// [`Self::write_all`], and whether every item was written (`false`: the whole list was
+    /// dropped, or a `session.config_reported` was left out).
+    fn write_all_counted(&self, items: Vec<(ActorKind, EventBody, Rules)>) -> StoreResult<bool> {
         if items.is_empty() {
-            return Ok(());
+            return Ok(true);
         }
         let count = items.len();
-        let dropped = self.store.transact(|tx| {
+        let (dropped, all_written) = self.store.transact(|tx| {
             let state = self.info(tx)?.state;
             let in_turn = matches!(
                 state,
@@ -307,12 +320,20 @@ impl Ctx {
             if matches!(state, SessionState::Closed | SessionState::Failed)
                 || (self.closing.load(Ordering::SeqCst) && !in_turn)
             {
-                return Ok(true);
+                return Ok((true, false));
             }
+            let mut all_written = true;
             for (actor, body, rules) in items {
+                // `session.config_reported{agent_update}` is accepted only while the session is
+                // idle, active or awaiting_permission (P2-8 §5); otherwise it is left out alone.
+                let live = matches!(state, SessionState::Idle) || in_turn;
+                if matches!(body, EventBody::SessionConfigReported(_)) && !live {
+                    all_written = false;
+                    continue;
+                }
                 self.append(tx, actor, body, &rules)?;
             }
-            Ok(false)
+            Ok((false, all_written))
         })?;
         if dropped {
             tracing::warn!(
@@ -321,7 +342,7 @@ impl Ctx {
                 "agent output after the session was closed was not written"
             );
         }
-        Ok(())
+        Ok(all_written)
     }
 }
 
@@ -536,7 +557,8 @@ fn other_item(
                 estimator: None,
             },
         }),
-        Mapped::Text { .. } | Mapped::Ignored => return (None, None),
+        // `Config` is handled by `on_updates` (it needs the previous snapshot).
+        Mapped::Text { .. } | Mapped::Config(_) | Mapped::Ignored => return (None, None),
     };
     (Some((ActorKind::Adapter, body, rules)), error)
 }
@@ -692,6 +714,8 @@ struct EventLoop {
     close_handled: bool,
     /// Governor cancels whose handler step is done: send `session/cancel` for that turn.
     governor_cancel_tx: mpsc::UnboundedSender<TurnId>,
+    /// The latest config snapshot as the agent reported it (raw, before redaction; P3-10b).
+    config: Option<SessionConfigReportedPayload>,
 }
 
 enum Next {
@@ -858,6 +882,11 @@ impl EventLoop {
     async fn on_updates(&mut self, batch: Vec<Value>) {
         let turn = self.turn.clone();
         let now = self.now_ms();
+        // `config` is the last snapshot written to the store: a snapshot that was not written
+        // (write error, or left out by `write_all_counted`) must not become the base of the next
+        // comparison, or the change it carried would never be recorded.
+        let written = self.config.clone();
+        let mut config = self.config.clone();
         let result = self
             .with_governor(move |g, ctx| {
                 let mut pending: Vec<(ActorKind, EventBody, Rules)> = vec![];
@@ -871,6 +900,34 @@ impl EventLoop {
                             pending.extend(output_items(turn.as_ref(), outs, g.dropped_bytes()));
                         }
                         Mapped::Ignored => {}
+                        // P3-10b: a new snapshot only when one of the four values changed (also
+                        // after redaction and bounding).
+                        Mapped::Config(raw) => {
+                            let Some(prev) = config.as_ref() else {
+                                continue;
+                            };
+                            let Some(next) = config_snapshot::apply_update(prev, &raw) else {
+                                continue;
+                            };
+                            let (old, _) = clean_config(&ctx.redactor, prev);
+                            let (new, rules) = clean_config(&ctx.redactor, &next);
+                            config = Some(next);
+                            let changed = new.permission_mode != old.permission_mode
+                                || new.model != old.model
+                                || new.effort != old.effort
+                                || new.agent_version != old.agent_version;
+                            if changed {
+                                // Text first, so the order of the agent's updates is kept.
+                                let outs = g.before_other_event(now, &ctx.redactor);
+                                pending.extend(output_items(
+                                    turn.as_ref(),
+                                    outs,
+                                    g.dropped_bytes(),
+                                ));
+                                let body = EventBody::SessionConfigReported(new);
+                                pending.push((ActorKind::Adapter, body, rules));
+                            }
+                        }
                         other => {
                             // Text first, so the order of the agent's updates is kept.
                             let outs = g.before_other_event(now, &ctx.redactor);
@@ -883,13 +940,19 @@ impl EventLoop {
                         }
                     }
                 }
-                if let Err(e) = ctx.write_all(pending) {
-                    first_error.get_or_insert(e.to_string());
-                }
-                (first_error, pushed, g.cancel_requested())
+                let config = match ctx.write_all_counted(pending) {
+                    Ok(true) => config,
+                    Ok(false) => written,
+                    Err(e) => {
+                        first_error.get_or_insert(e.to_string());
+                        written
+                    }
+                };
+                (first_error, pushed, g.cancel_requested(), config)
             })
             .await;
-        if let Some((error, pushed, cancel)) = result {
+        if let Some((error, pushed, cancel, config)) = result {
+            self.config = config;
             if let Some(e) = error {
                 self.note_error(e);
             }
@@ -1625,6 +1688,48 @@ fn clean_snapshot(
     (snapshot, rules.into_inner())
 }
 
+/// A config snapshot with every agent string redacted (P3-10b), and the redaction rules that
+/// fired (stored with `session.config_reported`). A value longer than the schema's 128
+/// characters after redaction is not stored at all (`unknown`): a cut value would name another
+/// mode or model.
+fn clean_config(
+    redactor: &Redactor,
+    raw: &SessionConfigReportedPayload,
+) -> (SessionConfigReportedPayload, Rules) {
+    let mut rules = Rules::new();
+    let mut clean_str = |s: &str| {
+        let red = redactor.redact_text(s);
+        let fits = !red.value.is_empty() && red.value.chars().count() <= bound::CONFIG_VALUE;
+        fits.then(|| {
+            rules.extend(red.applied);
+            red.value
+        })
+    };
+    let requested_permission_mode = raw
+        .requested_permission_mode
+        .as_deref()
+        .and_then(&mut clean_str);
+    let mut clean = |v: &ConfigValue| match (v.status, v.value.as_deref()) {
+        (ConfigValueStatus::Reported, Some(value)) => match clean_str(value) {
+            Some(value) => ConfigValue {
+                value: Some(value),
+                ..v.clone()
+            },
+            None => config_snapshot::unknown(),
+        },
+        _ => v.clone(),
+    };
+    let p = SessionConfigReportedPayload {
+        trigger: raw.trigger,
+        permission_mode: clean(&raw.permission_mode),
+        model: clean(&raw.model),
+        effort: clean(&raw.effort),
+        agent_version: clean(&raw.agent_version),
+        requested_permission_mode,
+    };
+    (p, rules)
+}
+
 /// Refuses an artifact directory inside the agent's working directory: the agent could read the
 /// raw tool I/O there and it could be committed (`events.md` line 113, P3-5 "never inside a user
 /// repo"). Only the working directory is known here, not the repository root.
@@ -1659,8 +1764,12 @@ fn check_artifact_root(root: &std::path::Path, cwd: &std::path::Path) -> Result<
 
 impl SessionRuntime {
     /// S01 `session.created` (committed before the spawn) → spawn + `initialize` →
-    /// `session.capabilities_detected` → `session/new` → S02 `starting → idle`. Any failure after
-    /// S01 writes S03 `starting → failed (launch_failed)` with outcome `failed` (row A5). When
+    /// `session.capabilities_detected` → `session/new` → the requested permission mode, if any
+    /// (P3-10b: `session/set_mode`, or the agent's `mode` config option) →
+    /// `session.config_reported{session_ready}` + S02 `starting → idle` in one transaction. Any
+    /// failure after S01 writes S03 `starting → failed (launch_failed)` with outcome `failed`
+    /// (row A5; a requested mode the agent does not offer: `permission_mode_unavailable`, refused
+    /// by the agent: `permission_mode_rejected`). When
     /// `abort` turns true during the launch (row H7) the process is stopped and S03 is written
     /// with outcome `cancelled`; before S01 nothing is written. Returns `Err(Aborted)` then.
     ///
@@ -1820,9 +1929,9 @@ impl SessionRuntime {
         let new_session = tokio::select! {
             biased;
             () = aborted(&mut abort) => None,
-            r = conn.new_session(&cfg.cwd) => Some(r),
+            r = conn.new_session_info(&cfg.cwd) => Some(r),
         };
-        let acp_session = match new_session {
+        let session_info = match new_session {
             None => {
                 give_up(SessionOutcome::Cancelled, None).await?;
                 return Err(OrchestratorError::Aborted);
@@ -1833,14 +1942,69 @@ impl SessionRuntime {
                 give_up(SessionOutcome::Failed, Some(f)).await?;
                 return Err(OrchestratorError::LaunchFailed(message));
             }
-            Some(Ok(id)) => id,
+            Some(Ok(info)) => info,
         };
+        let acp_session = session_info.id.clone();
         if *abort.borrow() {
             give_up(SessionOutcome::Cancelled, None).await?;
             return Err(OrchestratorError::Aborted);
         }
 
-        // S02 starting → idle (adapter), state read in the same transaction.
+        // P3-10b: the requested permission mode, before the session is ready (never after S02:
+        // the first prompt would run in the agent's default mode). Only `mode` is ever set.
+        if let Some(mode) = cfg.permission_mode.as_deref() {
+            // `Some(None)`: `session/set_mode`; `Some(Some(id))`: the `mode` config option `id`.
+            let target = if session_info.available_modes.iter().any(|m| m.id == mode) {
+                Some(None)
+            } else {
+                config_snapshot::mode_option(&session_info, mode).map(|o| Some(o.id.clone()))
+            };
+            let Some(target) = target else {
+                let message = format!("{} does not offer mode {mode}", cfg.adapter_id.as_str());
+                let f = failure("permission_mode_unavailable", &message);
+                let message = f.0.message.clone().unwrap_or_default();
+                give_up(SessionOutcome::Failed, Some(f)).await?;
+                return Err(OrchestratorError::LaunchFailed(message));
+            };
+            let set = async {
+                match &target {
+                    None => conn.set_mode(&acp_session, mode).await,
+                    Some(id) => conn.set_mode_config_option(&acp_session, id, mode).await,
+                }
+            };
+            let answered = tokio::select! {
+                biased;
+                () = aborted(&mut abort) => None,
+                r = set => Some(r),
+            };
+            match answered {
+                None => {
+                    give_up(SessionOutcome::Cancelled, None).await?;
+                    return Err(OrchestratorError::Aborted);
+                }
+                Some(Err(e)) => {
+                    let f = failure("permission_mode_rejected", &e.to_string());
+                    let message = f.0.message.clone().unwrap_or_default();
+                    give_up(SessionOutcome::Failed, Some(f)).await?;
+                    return Err(OrchestratorError::LaunchFailed(message));
+                }
+                Some(Ok(())) => {}
+            }
+            if *abort.borrow() {
+                give_up(SessionOutcome::Cancelled, None).await?;
+                return Err(OrchestratorError::Aborted);
+            }
+        }
+        let config = config_snapshot::snapshot_at_ready(
+            &info,
+            &session_info,
+            cfg.permission_mode.as_deref(),
+        );
+        let (config_clean, config_rules) = clean_config(&ctx.redactor, &config);
+
+        // `session.config_reported{session_ready}` then S02 starting → idle (both adapter), one
+        // transaction, state read inside it (P2-8 §5: the snapshot is immediately followed by
+        // the session's S02).
         let ready = {
             let ctx = ctx.clone();
             let mut rules = Rules::new();
@@ -1858,6 +2022,8 @@ impl SessionRuntime {
                         if state != SessionState::Starting {
                             return Ok(Some(state));
                         }
+                        let body = EventBody::SessionConfigReported(config_clean);
+                        ctx.append(tx, ActorKind::Adapter, body, &config_rules)?;
                         let mut p = change(
                             SessionState::Starting,
                             SessionState::Idle,
@@ -1915,6 +2081,7 @@ impl SessionRuntime {
             prompt: None,
             close_handled: false,
             governor_cancel_tx,
+            config: Some(config),
         };
         tokio::spawn(event_loop.run(rx, cmd_rx, governor_cancels));
         Ok(SessionRuntime {
@@ -2209,6 +2376,7 @@ impl SessionRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agentdock_core::payload::session::{ConfigTrigger, ConfigValueSource};
     use SessionState as S;
     use SessionTransitionId as Id;
 
@@ -2298,6 +2466,182 @@ mod tests {
 
     fn chars(s: &str) -> usize {
         s.chars().count()
+    }
+
+    fn reported(value: &str) -> ConfigValue {
+        ConfigValue {
+            status: ConfigValueStatus::Reported,
+            value: Some(value.to_owned()),
+            source: Some(ConfigValueSource::AcpSessionModes),
+        }
+    }
+
+    /// P3-10b #126 review: a value of at most 128 characters (counted as characters, not bytes)
+    /// is kept as reported; a longer one becomes `unknown`, and an over-long requested mode is
+    /// dropped, never cut.
+    #[test]
+    fn clean_config_keeps_128_chars_and_drops_longer() {
+        let redactor = Redactor::new(&[], &[]);
+        let ascii_128 = "m".repeat(128);
+        let cjk_128 = "模".repeat(128);
+        let ascii_129 = "m".repeat(129);
+        let raw = SessionConfigReportedPayload {
+            trigger: ConfigTrigger::SessionReady,
+            permission_mode: reported(&ascii_128),
+            model: reported(&cjk_128),
+            effort: reported(&ascii_129),
+            agent_version: config_snapshot::unknown(),
+            requested_permission_mode: Some("r".repeat(129)),
+        };
+        let (clean, _) = clean_config(&redactor, &raw);
+        assert_eq!(clean.permission_mode, reported(&ascii_128));
+        assert_eq!(clean.model, reported(&cjk_128));
+        assert_eq!(clean.effort, config_snapshot::unknown());
+        assert_eq!(clean.agent_version, config_snapshot::unknown());
+        assert_eq!(clean.requested_permission_mode, None);
+
+        let raw = SessionConfigReportedPayload {
+            requested_permission_mode: Some("r".repeat(128)),
+            ..raw
+        };
+        let (clean, _) = clean_config(&redactor, &raw);
+        assert_eq!(clean.requested_permission_mode, Some("r".repeat(128)));
+    }
+
+    /// P3-10b #126 review: `write_all_counted` reports `false` when a `session.config_reported`
+    /// is left out (session not idle/active/awaiting_permission) or the whole list is dropped
+    /// (closing), so `on_updates` does not advance the snapshot it compares against.
+    #[test]
+    fn write_all_counted_reports_what_was_left_out() {
+        use agentdock_core::payload::task::{AutoResumePolicy, TaskCreatedPayload};
+        use agentdock_core::payload::TaskStateChangedPayload;
+        use agentdock_core::{TaskState, TaskTrigger};
+
+        let (ctx, dir) = temp_ctx("counted", &[]);
+        let task_event = |kind: ActorKind, body: EventBody| {
+            let now = Timestamp::now();
+            let envelope = EventEnvelope::new_live(
+                ctx.store.authority().clone(),
+                Some(ctx.project.clone()),
+                Some(ctx.task.clone()),
+                None,
+                Actor { kind, id: None },
+                &body,
+                Redaction {
+                    policy_version: REDACTION_POLICY_VERSION,
+                    applied_rules: Vec::new(),
+                },
+                now,
+                now,
+            );
+            ctx.store
+                .transact(|tx| tx.append(NewEvent { envelope }).map(|_| ()))
+                .unwrap();
+        };
+        task_event(
+            ActorKind::User,
+            EventBody::TaskCreated(TaskCreatedPayload {
+                objective: "write_all_counted".into(),
+                state: TaskState::Queued,
+                issue_url: None,
+                branch: None,
+                worktree_path: None,
+                auto_resume_policy: AutoResumePolicy {
+                    on_quota_reset: false,
+                    on_rate_limit: false,
+                },
+            }),
+        );
+        task_event(
+            ActorKind::Orchestrator,
+            EventBody::TaskStateChanged(TaskStateChangedPayload {
+                from: TaskState::Queued,
+                to: TaskState::Preparing,
+                trigger: TaskTrigger::Scheduled,
+                resume_phase: None,
+                return_state: None,
+                approval_id: None,
+                interruption: None,
+                failure: None,
+                checkpoint_id: None,
+                acceptance_ack: None,
+            }),
+        );
+        let created = EventBody::SessionCreated(SessionCreatedPayload {
+            role: SessionRole::Primary,
+            parent_session_id: None,
+            adapter_id: ctx.adapter.clone(),
+            launch_method: LaunchMethod::New,
+            external_session_id: None,
+            supersedes_session_id: None,
+            handoff_summary_id: None,
+        });
+        ctx.store
+            .transact(|tx| ctx.append(tx, ActorKind::Orchestrator, created, &no_rules()))
+            .unwrap();
+        let update = || {
+            let payload = SessionConfigReportedPayload {
+                trigger: ConfigTrigger::AgentUpdate,
+                permission_mode: reported("code"),
+                model: config_snapshot::unknown(),
+                effort: config_snapshot::unknown(),
+                agent_version: config_snapshot::unknown(),
+                requested_permission_mode: None,
+            };
+            vec![(
+                ActorKind::Adapter,
+                EventBody::SessionConfigReported(payload),
+                no_rules(),
+            )]
+        };
+        let configs = || {
+            ctx.store
+                .events_after(ctx.store.authority(), 0, 1000)
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type.as_str() == "session.config_reported")
+                .count()
+        };
+
+        // `starting`: left out alone.
+        assert!(!ctx.write_all_counted(update()).unwrap());
+        assert_eq!(configs(), 0);
+        assert!(ctx.write_all_counted(Vec::new()).unwrap());
+
+        // `idle`: written. (S02 needs the launch's capability snapshot first.)
+        let info = agentdock_acp::InitializeInfo {
+            protocol_version: 1,
+            agent_capabilities: serde_json::json!({}),
+            auth_methods: Vec::new(),
+            agent_info: None,
+            client_advertised: serde_json::json!({}),
+        };
+        let (snapshot, _) = clean_snapshot(&ctx.redactor, &info);
+        let detected =
+            EventBody::SessionCapabilitiesDetected(SessionCapabilitiesDetectedPayload { snapshot });
+        ctx.store
+            .transact(|tx| ctx.append(tx, ActorKind::Adapter, detected, &no_rules()))
+            .unwrap();
+        let mut ready = change(
+            SessionState::Starting,
+            SessionState::Idle,
+            SessionTrigger::SessionReady,
+        );
+        ready.external_session_id = Some("mock-session-1".into());
+        ready.launch_method = Some(LaunchMethod::New);
+        ctx.store
+            .transact(|tx| ctx.append(tx, ActorKind::Adapter, state_body(ready), &no_rules()))
+            .unwrap();
+        assert!(ctx.write_all_counted(update()).unwrap());
+        assert_eq!(configs(), 1);
+
+        // `closing` and no turn running: the whole list is dropped.
+        ctx.closing.store(true, Ordering::SeqCst);
+        assert!(!ctx.write_all_counted(update()).unwrap());
+        assert_eq!(configs(), 1);
+
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// #115 review B1: `Cost.unit` (maxLength 32), `tool_call_id` (256) and `locations[]`
