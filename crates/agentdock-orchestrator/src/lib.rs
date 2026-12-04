@@ -8,16 +8,20 @@
 //! - [`trust_gate`] (P3-9): [`TrustGate`] must allow every agent launch
 //!   ([`TrustGate::check_before_launch`]); it re-scans the project-level agent configuration each
 //!   time and compares it with what the user confirmed.
+//! - [`checks`] (P6-1b): [`CheckService`] runs the user's configured checks in the task worktree
+//!   and is the only writer of `check.started` / `check.finished`; no API accepts a result.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod acp_map;
 mod bound;
+pub mod checks;
 mod error;
 pub mod session_runtime;
 pub mod trust_gate;
 
+pub use checks::{CheckService, CheckServiceError, RepoLookup};
 pub use error::OrchestratorError;
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,

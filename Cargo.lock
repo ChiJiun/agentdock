@@ -129,13 +129,17 @@ version = "0.1.0"
 dependencies = [
  "agentdock-acp",
  "agentdock-core",
+ "agentdock-integrations",
  "agentdock-policy",
  "agentdock-process",
  "agentdock-store",
+ "dunce",
+ "junction",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
