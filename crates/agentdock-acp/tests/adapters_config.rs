@@ -48,6 +48,7 @@ fn adapter(id: &str, launch: Launch) -> AdapterConfig {
         args: vec![],
         auth_env_names: vec![],
         extra_env: vec![],
+        permission_mode: None,
     }
 }
 
@@ -215,6 +216,90 @@ fn secret_like_extra_env_rejected() {
             "{name}"
         );
     }
+}
+
+/// P3-10a: `permission_mode` is 1..=128 characters without control characters, and the bypass
+/// ids P3-6 §11 verified are refused in any letter case, through `validate`, `save` and `load`.
+#[test]
+fn permission_mode_validation() {
+    let dir = TempDir::new("adapter-mode");
+    let mut config = exe_adapter("claude", exe_in(dir.path()));
+    assert_eq!(config.validate(), Ok(()), "unset is allowed");
+    for mode in [
+        "bypassPermissions",
+        "BYPASSPERMISSIONS",
+        "agent-full-access",
+        "AGENT-FULL-ACCESS",
+    ] {
+        config.permission_mode = Some(mode.into());
+        assert_eq!(
+            config.validate(),
+            Err(AdapterError::ForbiddenMode),
+            "{mode}"
+        );
+    }
+    for bad in [
+        String::new(),
+        "a".repeat(129),
+        "de\nfault".into(),
+        "default\0".into(),
+    ] {
+        config.permission_mode = Some(bad.clone());
+        assert_eq!(config.validate(), Err(AdapterError::BadArg), "{bad:?}");
+    }
+    for good in [
+        "default",
+        "plan",
+        "a".repeat(128).as_str(),
+        &"模".repeat(128),
+    ] {
+        config.permission_mode = Some(good.to_owned());
+        assert_eq!(config.validate(), Ok(()), "{good}");
+    }
+
+    // The file round trip: unset is not written; a forbidden id is neither saved nor loaded.
+    let target = dir.path().join("adapters.json");
+    config.permission_mode = None;
+    let file = AdapterFile {
+        version: 1,
+        adapters: vec![config.clone()],
+    };
+    save_adapter_file(&target, &file).expect("save");
+    let text = std::fs::read_to_string(&target).expect("read");
+    assert!(!text.contains("permission_mode"), "{text}");
+    assert_eq!(load_adapter_file(&target).expect("load"), file);
+
+    config.permission_mode = Some("code".into());
+    let file = AdapterFile {
+        version: 1,
+        adapters: vec![config.clone()],
+    };
+    save_adapter_file(&target, &file).expect("save");
+    assert_eq!(load_adapter_file(&target).expect("load"), file);
+
+    config.permission_mode = Some("bypassPermissions".into());
+    let refused = AdapterFile {
+        version: 1,
+        adapters: vec![config],
+    };
+    assert_eq!(
+        save_adapter_file(&target, &refused),
+        Err(AdapterError::ForbiddenMode)
+    );
+    assert_eq!(load_adapter_file(&target).expect("load"), file, "unchanged");
+    let edited = text_with_mode(&std::fs::read_to_string(&target).expect("read"));
+    std::fs::write(&target, edited).expect("write");
+    assert_eq!(load_adapter_file(&target), Err(AdapterError::ForbiddenMode));
+}
+
+/// The saved file with its `"code"` mode replaced by a bypass id, as a hand edit would do.
+fn text_with_mode(saved: &str) -> String {
+    let out = saved.replace(
+        "\"permission_mode\": \"code\"",
+        "\"permission_mode\": \"Agent-Full-Access\"",
+    );
+    assert_ne!(out, saved, "the saved file names the mode: {saved}");
+    out
 }
 
 #[test]

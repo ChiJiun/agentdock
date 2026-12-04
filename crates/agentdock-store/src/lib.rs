@@ -12,6 +12,8 @@
 //! * [`Store::recover`] (P2-6): startup crash recovery inside `system.recovery_started` …
 //!   `system.recovery_completed`; the projector enforces the recovery bracket.
 //! * [`ArtifactStore`] (P3-5b): content-addressed artifact files (redacted raw tool I/O).
+//! * [`Store::attention_input`] (P8-1b): the facts `agentdock_core::attention::derive_attention`
+//!   derives the inbox from, read in one transaction (items are derived, never stored).
 //!
 //! The lock is not reliable on network drives (SMB/NFS); such database paths are unsupported.
 //! Every method blocks (SQLite I/O, `busy_timeout`): call it from a dedicated thread or
@@ -22,6 +24,7 @@
 
 mod append;
 mod artifacts;
+mod attention_input;
 mod error;
 mod migrate;
 mod open;
@@ -95,10 +98,15 @@ pub static MIGRATIONS: &[Migration] = &[
         version: 1,
         sql: include_str!("migrations/0001_init.sql"),
     },
-    // P2-8b: approvals.request_kind and approvals.refusal (NULL for earlier rows).
+    // P8-1b: attention facts (task entered/ack seqs, session last stop and ack seq), backfilled.
     Migration {
         version: 2,
-        sql: include_str!("migrations/0002_approval_request_kind.sql"),
+        sql: include_str!("migrations/0002_attention_columns.sql"),
+    },
+    // P2-8b: approvals.request_kind and approvals.refusal (NULL for earlier rows).
+    Migration {
+        version: 3,
+        sql: include_str!("migrations/0003_approval_request_kind.sql"),
     },
 ];
 
