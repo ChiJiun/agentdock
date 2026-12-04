@@ -892,3 +892,207 @@ fn client_fs_decision_couples_reason_and_bytes() {
         Err(session::rule::CLIENT_FS_DENIED)
     );
 }
+
+// P2-8b: permission questions and refusals (schema `ApprovalRequestedPayload.allOf[1]`,
+// `ApprovalResolvedPayload.allOf[0..2]`).
+
+#[test]
+fn request_kind_only_on_acp_permission() {
+    let question = fixture("approval.requested", |p| p["request_kind"] == "question");
+    assert_eq!(outcome(&question), Ok(()));
+    let host = fixture("approval.requested", |p| p["source"] == "host_policy");
+    assert_eq!(outcome(&host), Ok(()));
+    for kind in ["question", "permission"] {
+        let mut bad = host.clone();
+        bad["payload"]["request_kind"] = json!(kind);
+        assert_eq!(
+            outcome(&bad),
+            Err(approval::rule::REQUEST_KIND_SOURCE),
+            "{kind}"
+        );
+    }
+}
+
+fn resolved(p: Value) -> Value {
+    with_payload(fixture("approval.resolved", |_| true), p)
+}
+
+#[test]
+fn answered_selects_an_option() {
+    let good = json!({"approval_id": "apr_01JDQ014000000000000000001", "state": "answered",
+        "acp_outcome": {"outcome": "selected", "option_id": "nextest"}});
+    assert_eq!(outcome(&resolved(good.clone())), Ok(()));
+    let mut bad = good.clone();
+    bad["acp_outcome"] = json!({"outcome": "cancelled"});
+    assert_eq!(
+        outcome(&resolved(bad)),
+        Err(approval::rule::ANSWERED_OUTCOME)
+    );
+    let mut bad = good;
+    bad.as_object_mut().unwrap().remove("acp_outcome");
+    assert_eq!(
+        outcome(&resolved(bad)),
+        Err(approval::rule::ANSWERED_OUTCOME)
+    );
+}
+
+#[test]
+fn refusal_is_a_cancelled_answer() {
+    let good = json!({"approval_id": "apr_01JDQ014000000000000000002", "state": "cancelled",
+        "refusal": "denied", "acp_outcome": {"outcome": "cancelled"}});
+    assert_eq!(outcome(&resolved(good.clone())), Ok(()));
+    let mut expired = good.clone();
+    expired["refusal"] = json!("expired");
+    assert_eq!(outcome(&resolved(expired)), Ok(()));
+    let mut bad = good.clone();
+    bad["state"] = json!("denied");
+    assert_eq!(outcome(&resolved(bad)), Err(approval::rule::REFUSAL_SHAPE));
+    let mut bad = good.clone();
+    bad["acp_outcome"] = json!({"outcome": "selected", "option_id": "allow"});
+    assert_eq!(outcome(&resolved(bad)), Err(approval::rule::REFUSAL_SHAPE));
+    let mut bad = good;
+    bad.as_object_mut().unwrap().remove("acp_outcome");
+    assert_eq!(outcome(&resolved(bad)), Err(approval::rule::REFUSAL_SHAPE));
+}
+
+// P2-8c: `SessionReviewVerdictRecordedPayload.allOf[0]`, `TaskAcceptanceRecordedPayload.allOf[0]`,
+// `TaskStateChangedPayload.allOf[7]` (`acceptance_ack`) and the checklist limits.
+
+fn verdict(p: Value) -> Value {
+    with_payload(fixture("session.review_verdict_recorded", |_| true), p)
+}
+
+#[test]
+fn unparseable_verdict_names_its_error_and_counts_nothing() {
+    let good = json!({"verdict": "unparseable", "head_sha": "1111111111111111111111111111111111111111",
+        "blocking_count": 0, "suggestion_count": 0, "error": "bad_json"});
+    assert_eq!(outcome(&verdict(good.clone())), Ok(()));
+    let mut bad = good.clone();
+    bad.as_object_mut().unwrap().remove("error");
+    assert_eq!(
+        outcome(&verdict(bad)),
+        Err(session::rule::VERDICT_UNPARSEABLE)
+    );
+    for count in ["blocking_count", "suggestion_count"] {
+        let mut bad = good.clone();
+        bad[count] = json!(1);
+        assert_eq!(
+            outcome(&verdict(bad)),
+            Err(session::rule::VERDICT_UNPARSEABLE),
+            "{count}"
+        );
+    }
+}
+
+#[test]
+fn parsed_verdict_carries_no_error() {
+    for v in ["mergeable", "blocking"] {
+        let good = json!({"verdict": v, "head_sha": "1111111111111111111111111111111111111111",
+            "blocking_count": 2, "suggestion_count": 50});
+        assert_eq!(outcome(&verdict(good.clone())), Ok(()), "{v}");
+        let mut bad = good.clone();
+        bad["error"] = json!("denial_limit");
+        assert_eq!(
+            outcome(&verdict(bad)),
+            Err(session::rule::VERDICT_PARSED),
+            "{v}"
+        );
+        let mut bad = good;
+        bad["blocking_count"] = json!(51);
+        assert_eq!(
+            outcome(&verdict(bad)),
+            Err(session::rule::VERDICT_COUNTS),
+            "{v}"
+        );
+    }
+}
+
+fn acceptance(pred: impl Fn(&Value) -> bool) -> Value {
+    fixture("task.acceptance_recorded", pred)
+}
+
+#[test]
+fn item_changed_names_its_item_and_defined_names_none() {
+    let defined = acceptance(|p| p["change"] == "defined");
+    assert_eq!(outcome(&defined), Ok(()));
+    let mut bad = defined;
+    bad["payload"]["item_id"] = json!("ac_tests");
+    assert_eq!(outcome(&bad), Err(task::rule::ACCEPTANCE_ITEM_ID));
+    let changed = acceptance(|p| p["change"] == "item_changed");
+    assert_eq!(outcome(&changed), Ok(()));
+    let mut bad = changed;
+    bad["payload"].as_object_mut().unwrap().remove("item_id");
+    assert_eq!(outcome(&bad), Err(task::rule::ACCEPTANCE_ITEM_ID));
+}
+
+#[test]
+fn checklist_limits() {
+    let good = acceptance(|p| p["change"] == "defined");
+    let item = good["payload"]["checklist"]["items"][0].clone();
+    let mut bad = good.clone();
+    bad["payload"]["checklist"]["version"] = json!(2);
+    assert_eq!(outcome(&bad), Err(task::rule::CHECKLIST_VERSION));
+    let mut bad = good.clone();
+    bad["payload"]["checklist"]["items"] = json!([]);
+    assert_eq!(outcome(&bad), Err(task::rule::CHECKLIST_ITEMS));
+    let many: Vec<Value> = (0..65)
+        .map(|i| {
+            let mut it = item.clone();
+            it["item_id"] = json!(format!("ac_{i}"));
+            it
+        })
+        .collect();
+    let mut ok = good.clone();
+    ok["payload"]["checklist"]["items"] = json!(many[..64]);
+    assert_eq!(outcome(&ok), Ok(()));
+    let mut bad = good.clone();
+    bad["payload"]["checklist"]["items"] = json!(many);
+    assert_eq!(outcome(&bad), Err(task::rule::CHECKLIST_ITEMS));
+    let mut bad = good.clone();
+    bad["payload"]["checklist"]["items"] = json!([item.clone(), item.clone()]);
+    assert_eq!(outcome(&bad), Err(task::rule::CHECKLIST_ITEMS));
+    let mut ok = good.clone();
+    ok["payload"]["checklist"]["items"][0]["item_id"] = json!(format!("ac_{}", "a".repeat(40)));
+    assert_eq!(outcome(&ok), Ok(()));
+    let too_long = format!("ac_{}", "a".repeat(41));
+    for id in ["tests", "ac_", "ac_Tests", too_long.as_str()] {
+        let mut bad = good.clone();
+        bad["payload"]["checklist"]["items"][0]["item_id"] = json!(id);
+        assert_eq!(
+            outcome(&bad),
+            Err(task::rule::ACCEPTANCE_ITEM_ID_SHAPE),
+            "{id}"
+        );
+    }
+    let mut bad = acceptance(|p| p["change"] == "item_changed");
+    bad["payload"]["item_id"] = json!("ac-tests");
+    assert_eq!(outcome(&bad), Err(task::rule::ACCEPTANCE_ITEM_ID_SHAPE));
+}
+
+#[test]
+fn acceptance_ack_only_on_t28_and_t29() {
+    let t28 = fixture("task.state_changed", |p| p.get("acceptance_ack").is_some());
+    assert_eq!(outcome(&t28), Ok(()));
+    let mut t29 = t28.clone();
+    t29["payload"]["to"] = json!("completed");
+    assert_eq!(outcome(&t29), Ok(()));
+    let ack = t28["payload"]["acceptance_ack"].clone();
+    let mut t23 =
+        state_changed(json!({"from": "verifying", "to": "review", "trigger": "checks_passed"}));
+    assert_eq!(outcome(&t23), Ok(()));
+    t23["payload"]["acceptance_ack"] = ack;
+    assert_eq!(outcome(&t23), Err(task::rule::ACCEPTANCE_ACK_TRANSITION));
+    let mut t27 = t28.clone();
+    t27["payload"]["to"] = json!("running");
+    assert_eq!(outcome(&t27), Err(task::rule::ACCEPTANCE_ACK_TRANSITION));
+    let mut bad = t28.clone();
+    bad["payload"]["acceptance_ack"]["unverified_item_ids"] = json!([]);
+    assert_eq!(outcome(&bad), Err(task::rule::ACCEPTANCE_ACK_ITEMS));
+    let mut bad = t28.clone();
+    bad["payload"]["acceptance_ack"]["unverified_item_ids"] = json!(["docs"]);
+    assert_eq!(outcome(&bad), Err(task::rule::ACCEPTANCE_ITEM_ID_SHAPE));
+    let mut bad = t28;
+    let many: Vec<String> = (0..65).map(|i| format!("ac_{i}")).collect();
+    bad["payload"]["acceptance_ack"]["unverified_item_ids"] = json!(many);
+    assert_eq!(outcome(&bad), Err(task::rule::ACCEPTANCE_ACK_ITEMS));
+}

@@ -19,7 +19,19 @@ pub mod rule {
     pub const HOST_POLICY_SHAPE: &str =
         "approval.requested: source host_policy requires operation_id and an OperationKind operation_kind, and forbids acp and classified_kind";
     pub const ACP_OPTION: &str = "approval.resolved: acp_outcome selected requires option_id";
+    pub const REQUEST_KIND_SOURCE: &str =
+        "approval.requested: request_kind is only for source acp_permission";
+    pub const ANSWERED_OUTCOME: &str =
+        "approval.resolved: state answered requires acp_outcome selected";
+    pub const REFUSAL_SHAPE: &str =
+        "approval.resolved: refusal requires state cancelled and acp_outcome cancelled";
 }
+
+string_enum!(RequestKind {
+    Permission,
+    Question
+});
+string_enum!(Refusal { Denied, Expired });
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalRequestedPayload {
@@ -40,11 +52,15 @@ pub struct ApprovalRequestedPayload {
     pub acp: Option<AcpPermissionContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
+    /// `question`: the agent asks the user to pick one of its options (P4-5a). Absent =
+    /// `permission`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_kind: Option<RequestKind>,
 }
 
 impl PayloadRules for ApprovalRequestedPayload {
-    /// Schema `ApprovalRequestedPayload.allOf` (one if/then/else) plus the `operation_kind`
-    /// pattern.
+    /// Schema `ApprovalRequestedPayload.allOf` (an if/then/else on `source`, and `request_kind`
+    /// only with `source: acp_permission`) plus the `operation_kind` pattern.
     fn validate(&self) -> Result<(), &'static str> {
         if !is_snake_name(&self.operation_kind) {
             return Err(rule::OPERATION_KIND_SHAPE);
@@ -72,6 +88,9 @@ impl PayloadRules for ApprovalRequestedPayload {
                 }
             }
         }
+        if self.request_kind.is_some() && self.source != ApprovalSource::AcpPermission {
+            return Err(rule::REQUEST_KIND_SOURCE);
+        }
         if let Some(acp) = &self.acp {
             acp.validate()?;
         }
@@ -84,7 +103,8 @@ string_enum!(ResolvedState {
     Denied,
     Expired,
     Cancelled,
-    Invalidated
+    Invalidated,
+    Answered
 });
 string_enum!(AcpOutcomeKind {
     Selected,
@@ -107,12 +127,28 @@ pub struct ApprovalResolvedPayload {
     pub scope: Option<ApprovalScope>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_rule_id: Option<String>,
+    /// A refusal of a permission request that offered no `reject_*` option, answered
+    /// `cancelled` (P4-5b counts it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Refusal>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_outcome: Option<AcpOutcome>,
 }
 
 impl PayloadRules for ApprovalResolvedPayload {
+    /// Schema `ApprovalResolvedPayload.allOf` (`answered` selects an option; `refusal` is a
+    /// `cancelled` answer) plus the `acp_outcome` clause.
     fn validate(&self) -> Result<(), &'static str> {
+        let outcome = self.acp_outcome.as_ref().map(|o| o.outcome);
+        if self.state == ResolvedState::Answered && outcome != Some(AcpOutcomeKind::Selected) {
+            return Err(rule::ANSWERED_OUTCOME);
+        }
+        if self.refusal.is_some()
+            && (self.state != ResolvedState::Cancelled
+                || outcome != Some(AcpOutcomeKind::Cancelled))
+        {
+            return Err(rule::REFUSAL_SHAPE);
+        }
         if let Some(outcome) = &self.acp_outcome {
             if outcome.outcome == AcpOutcomeKind::Selected && outcome.option_id.is_none() {
                 return Err(rule::ACP_OPTION);

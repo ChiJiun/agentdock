@@ -20,12 +20,18 @@
 //! No events are written here: intent is carried by `task.created{branch, worktree_path}` and a
 //! failure by P8-3 (`T10 preparing -> failed`).
 //!
+//! [`probe`] (P5-3) reports a task worktree's current state read-only and gives the per-task
+//! [`WorkspaceScope`]; callers call [`WorktreeManager::task_scope`] again before every use.
+//!
 //! Path comparison (WT-9): paths are compared component by component; on Windows each component
 //! is compared case-insensitively and `/` counts as a separator (Git for Windows prints forward
 //! slashes). Folding is wider than NTFS (see `agentdock_policy::path_scope`), which only makes
 //! the checks here refuse more (a path that differs only in case counts as the same path).
 
 pub mod porcelain;
+pub mod probe;
+
+pub use probe::WorktreeStatus;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -648,11 +654,17 @@ fn overlaps(sources: &WorkspaceScope, root: &Path) -> Result<bool, WorktreeError
 /// `<top>/.git` for a main working tree; for a linked worktree (a `.git` file `gitdir: <dir>`)
 /// the directory named by `<dir>/commondir` (or `<dir>` itself when it has none, as for a
 /// submodule). Paths are joined and normalized lexically; nothing is canonicalized, and a
-/// network path (`\\` or `//`) is never opened. `None` when anything is unexpected.
+/// network path (two leading separators in any mix: `\\`, `//`, `\/`, `/\`) is never opened.
+/// `None` when anything is unexpected.
 fn common_dir(top: &Path) -> Option<PathBuf> {
     fn resolve(base: &Path, value: &str) -> Option<PathBuf> {
         let value = value.trim();
-        if value.is_empty() || value.starts_with("\\\\") || value.starts_with("//") {
+        let mut lead = value.chars();
+        let unc_like = matches!(
+            (lead.next(), lead.next()),
+            (Some('/' | '\\'), Some('/' | '\\'))
+        );
+        if value.is_empty() || unc_like {
             return None;
         }
         let p = Path::new(value);
@@ -743,4 +755,34 @@ fn may_have_run(e: &GitError) -> bool {
             | GitError::ConfigChangedDuringRun(_)
             | GitError::Io(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P5-2 review: a gitfile value starting with two separators in any mix is a network path
+    /// and is never opened (the lock key falls back to the top level).
+    #[test]
+    fn common_dir_refuses_mixed_separator_unc() {
+        let top = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        for value in [
+            "\\\\agentdock.invalid\\share\\gitdir",
+            "//agentdock.invalid/share/gitdir",
+            "\\/agentdock.invalid/share/gitdir",
+            "/\\agentdock.invalid\\share\\gitdir",
+        ] {
+            std::fs::write(top.path().join(".git"), format!("gitdir: {value}\n")).unwrap();
+            assert_eq!(common_dir(top.path()), None, "{value}");
+        }
+        // A plain relative gitdir still resolves.
+        std::fs::write(top.path().join(".git"), "gitdir: sub/gitdir\n").unwrap();
+        assert_eq!(
+            common_dir(top.path()),
+            Some(top.path().join("sub").join("gitdir"))
+        );
+    }
 }

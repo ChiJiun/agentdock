@@ -11,14 +11,16 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;
 
-use agentdock_core::payload::approval::{AcpOutcomeKind, ResolvedState};
+use agentdock_core::payload::approval::{AcpOutcomeKind, Refusal, RequestKind, ResolvedState};
 use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::*;
 use agentdock_core::payload::operation::{
     AbandonReason, FailureEffect, OutcomeUnknownCause, ReconcileFinding,
 };
 use agentdock_core::payload::session::*;
-use agentdock_core::payload::task::TaskDeletedFinalState;
+use agentdock_core::payload::task::{
+    AcceptanceChange, AcceptanceStatus, TaskDeletedFinalState, Verification,
+};
 
 fn schema() -> Value {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -45,9 +47,13 @@ const ENUM_POINTERS: &[&str] = &[
     "/$defs/Cost/properties/basis/enum",
     "/$defs/Usage/properties/scope/enum",
     "/$defs/Session/properties/archived_by/enum",
+    "/$defs/Approval/properties/request_kind/enum",
+    "/$defs/Approval/properties/refusal/enum",
     "/$defs/ConfigValue/properties/status/enum",
     "/$defs/ConfigValue/properties/source/enum",
     "/$defs/TaskDeletedPayload/properties/final_state/enum",
+    "/$defs/AcceptanceItem/properties/status/enum",
+    "/$defs/TaskAcceptanceRecordedPayload/properties/change/enum",
     "/$defs/SessionPromptSubmittedPayload/properties/origin/enum",
     "/$defs/SessionMessageDeltaPayload/properties/channel/enum",
     "/$defs/SessionToolCallPayload/properties/kind/enum",
@@ -62,7 +68,12 @@ const ENUM_POINTERS: &[&str] = &[
     "/$defs/SessionClientMethodHandledPayload/properties/method/enum",
     "/$defs/SessionClientMethodHandledPayload/properties/decision/enum",
     "/$defs/SessionClientMethodHandledPayload/properties/deny_reason/enum",
+    "/$defs/SessionDenialLimitReachedPayload/properties/trip/enum",
+    "/$defs/SessionReviewVerdictRecordedPayload/properties/verdict/enum",
+    "/$defs/SessionReviewVerdictRecordedPayload/properties/error/enum",
+    "/$defs/ApprovalRequestedPayload/properties/request_kind/enum",
     "/$defs/ApprovalResolvedPayload/properties/state/enum",
+    "/$defs/ApprovalResolvedPayload/properties/refusal/enum",
     "/$defs/ApprovalResolvedPayload/properties/acp_outcome/properties/outcome/enum",
     "/$defs/OperationFailedPayload/properties/effect/enum",
     "/$defs/OperationOutcomeUnknownPayload/properties/cause/enum",
@@ -81,13 +92,16 @@ const NOT_TRANSCRIBED_ENUMS: &[(&str, &str)] = &[(
 /// Number of `allOf` clauses per schema definition that Rust transcribes (`validate()` of the
 /// payload, or of the nested type of the same name).
 const ALLOF_CLAUSES: &[(&str, usize)] = &[
-    ("TaskStateChangedPayload", 7),
+    ("TaskStateChangedPayload", 8),
+    ("TaskAcceptanceRecordedPayload", 1),
+    ("SessionReviewVerdictRecordedPayload", 1),
     ("SessionStateChangedPayload", 7),
     ("SessionCreatedPayload", 1),
     ("SessionOutputLimitedPayload", 1),
     ("SessionClientMethodHandledPayload", 2),
     ("ConfigValue", 2),
-    ("ApprovalRequestedPayload", 1),
+    ("ApprovalRequestedPayload", 2),
+    ("ApprovalResolvedPayload", 2),
     ("Interruption", 1),
     ("RetryHint", 1),
     ("Usage", 3),
@@ -191,6 +205,12 @@ fn payload_enums_match_schema() {
         "/$defs/Session/properties/archived_by/enum",
         ArchivedBy::ALL,
     );
+    // The read model's `request_kind` and `refusal` have the values of the approval events.
+    c.check(
+        "/$defs/Approval/properties/request_kind/enum",
+        RequestKind::ALL,
+    );
+    c.check("/$defs/Approval/properties/refusal/enum", Refusal::ALL);
     c.check(
         "/$defs/ConfigValue/properties/status/enum",
         ConfigValueStatus::ALL,
@@ -202,6 +222,14 @@ fn payload_enums_match_schema() {
     c.check(
         "/$defs/TaskDeletedPayload/properties/final_state/enum",
         TaskDeletedFinalState::ALL,
+    );
+    c.check(
+        "/$defs/AcceptanceItem/properties/status/enum",
+        AcceptanceStatus::ALL,
+    );
+    c.check(
+        "/$defs/TaskAcceptanceRecordedPayload/properties/change/enum",
+        AcceptanceChange::ALL,
     );
     c.check(
         "/$defs/SessionPromptSubmittedPayload/properties/origin/enum",
@@ -255,8 +283,28 @@ fn payload_enums_match_schema() {
         ClientFsDenyReason::ALL,
     );
     c.check(
+        "/$defs/SessionDenialLimitReachedPayload/properties/trip/enum",
+        DenialTrip::ALL,
+    );
+    c.check(
+        "/$defs/SessionReviewVerdictRecordedPayload/properties/verdict/enum",
+        ReviewVerdict::ALL,
+    );
+    c.check(
+        "/$defs/SessionReviewVerdictRecordedPayload/properties/error/enum",
+        ReviewVerdictError::ALL,
+    );
+    c.check(
+        "/$defs/ApprovalRequestedPayload/properties/request_kind/enum",
+        RequestKind::ALL,
+    );
+    c.check(
         "/$defs/ApprovalResolvedPayload/properties/state/enum",
         ResolvedState::ALL,
+    );
+    c.check(
+        "/$defs/ApprovalResolvedPayload/properties/refusal/enum",
+        Refusal::ALL,
     );
     c.check(
         "/$defs/ApprovalResolvedPayload/properties/acp_outcome/properties/outcome/enum",
@@ -282,6 +330,42 @@ fn payload_enums_match_schema() {
         "/$defs/CheckFinishedPayload/properties/state/enum",
         CheckFinishState::ALL,
     );
+    // `AcceptanceItem.verification` is a `oneOf` whose shapes differ by a `kind` `const`; the
+    // enum walk does not see it. One Rust variant per shape (match keeps this exhaustive).
+    let kinds: BTreeSet<String> = [
+        Verification::Check {
+            check_name: "cargo test".into(),
+        },
+        Verification::Manual,
+    ]
+    .iter()
+    .map(|v| {
+        match v {
+            Verification::Check { .. } | Verification::Manual => {}
+        }
+        let value = serde_json::to_value(v).unwrap();
+        assert_eq!(
+            &serde_json::from_value::<Verification>(value.clone()).unwrap(),
+            v
+        );
+        value["kind"].as_str().unwrap().to_owned()
+    })
+    .collect();
+    let schema_kinds: BTreeSet<String> = c
+        .schema
+        .pointer("/$defs/AcceptanceItem/properties/verification/oneOf")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .map(|shape| {
+            shape["properties"]["kind"]["const"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(kinds, schema_kinds, "Verification kinds differ from schema");
+
     let listed: BTreeSet<String> = ENUM_POINTERS.iter().map(|p| (*p).to_owned()).collect();
     assert_eq!(c.seen, listed, "ENUM_POINTERS is not what this test checks");
 }

@@ -24,7 +24,15 @@ pub fn run() {
             commands::adapters_discover,
             commands::adapters_save,
             commands::startup::startup_status,
-            commands::attention::attention_list
+            commands::attention::attention_list,
+            commands::trust::workspace_trust_status,
+            commands::trust::workspace_trust_confirm,
+            commands::trust::workspace_trust_revoke,
+            commands::environment::environment_report,
+            commands::session_config::session_config,
+            commands::acceptance::acceptance_define,
+            commands::acceptance::acceptance_confirm,
+            commands::acceptance::acceptance_reset
         ])
         .setup(|app| {
             smoke::install(app);

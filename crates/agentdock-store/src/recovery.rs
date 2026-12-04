@@ -91,6 +91,7 @@ fn steps() -> [(String, Build); 6] {
             state: ResolvedState::Invalidated,
             scope: None,
             policy_rule_id: None,
+            refusal: None,
             acp_outcome: None,
         });
         let session = (!session.is_empty())
@@ -375,6 +376,7 @@ impl Store {
             }),
             failure: None,
             checkpoint_id: None,
+            acceptance_ack: None,
         });
         Ok(Step {
             project: ProjectId::parse(&row[1]).map_err(bad)?,

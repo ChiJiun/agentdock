@@ -4,6 +4,8 @@
 //!   Windows/Unix rules on the raw string and symlink/junction resolution on the filesystem.
 //!   Every place that reads, writes, deletes or starts a child process in a path goes through it
 //!   first (CONVENTIONS section 6 invariant 4).
+//! * [`trust`] (P3-9): workspace trust rules, the scan of project-level agent configuration and
+//!   its evaluation against what the user confirmed (the orchestrator's `TrustGate` stores it).
 //! * [`classify`] (P4-2): [`classify_permission`] turns an ACP permission `toolCall` into a
 //!   [`PolicyClass`] from the parsed command, paths and URLs (never the agent's title) and checks
 //!   every path with [`path_scope`]. Defense in depth, not a guarantee (ADR-0002 APR-11).
@@ -13,6 +15,7 @@
 
 pub mod classify;
 pub mod path_scope;
+pub mod trust;
 
 pub use classify::{
     classify_command, classify_command_on, classify_permission, classify_permission_on,

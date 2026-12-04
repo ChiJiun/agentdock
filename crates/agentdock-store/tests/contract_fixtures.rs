@@ -331,3 +331,251 @@ fn replay_keeps_the_cursor_rules_and_runs_the_projector() {
     assert!(rejected(store.replay_fixture_event(second)).contains("projector"));
     assert_eq!(store.head_seq(&first.authority_id).unwrap(), 2);
 }
+
+/// `(session_id, config_snapshot_json, permission_requests_received)` of every session row; the
+/// snapshot parsed, since the backfill keeps the envelope's key order and the projector writes
+/// serde's (the column is only ever read back through serde).
+fn session_config_columns(path: &std::path::Path) -> Vec<(String, Option<serde_json::Value>, i64)> {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT session_id, config_snapshot_json, permission_requests_received FROM sessions \
+             ORDER BY session_id",
+        )
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get::<_, Option<String>>(1)?, r.get(2)?))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    rows.into_iter()
+        .map(|(id, snap, n)| (id, snap.map(|s| serde_json::from_str(&s).unwrap()), n))
+        .collect()
+}
+
+/// P3-10b: the session config migration's backfill gives the rows of a database written before
+/// it the values the projector gives the same events (fixtures with `session.config_reported` and
+/// `acp_permission` requests).
+#[test]
+fn session_config_backfill_matches_the_projector() {
+    let (mut snapshots, mut requests) = (0, 0);
+    for fx in common::load_fixtures() {
+        let name = &fx.name;
+        let dir = common::temp_dir();
+        let path = common::opts(&dir).path;
+        {
+            let store = Store::open(common::opts(&dir)).unwrap();
+            for env in fx.events.clone() {
+                store.replay_fixture_event(env).unwrap();
+            }
+        }
+        let projected = session_config_columns(&path);
+        snapshots += projected.iter().filter(|r| r.1.is_some()).count();
+        requests += projected.iter().map(|r| r.2).sum::<i64>();
+        // The rows a build without the session config columns projected; opening migrates them.
+        let older = common::copy_before_migration(&path, "ADD COLUMN config_snapshot_json");
+        drop(Store::open(common::opts(&older)).unwrap());
+        let backfilled = session_config_columns(&common::opts(&older).path);
+        assert_eq!(backfilled, projected, "{name}");
+    }
+    // The fixtures exercise both columns, so the comparison is not vacuous.
+    assert!(snapshots > 0 && requests > 0, "{snapshots} {requests}");
+}
+
+/// P3-10b #126 review: only `approval.requested{source: acp_permission}` counts, in the
+/// projector and in the backfill. Fixture 01 inline (the file is unchanged): its first
+/// `host_policy` approval (requested at seq 39, resolved at 41) also names the task's first
+/// session, idle at that point.
+#[test]
+fn session_config_counts_only_acp_permission_requests() {
+    let fx = common::load_fixtures()
+        .into_iter()
+        .find(|f| f.name.starts_with("01-"))
+        .unwrap();
+    let session = fx.events[2].session_id.clone().unwrap();
+    let mut events = fx.events.clone();
+    let host = events
+        .iter()
+        .find(|e| {
+            e.event_type.as_str() == "approval.requested" && e.payload["source"] == "host_policy"
+        })
+        .unwrap();
+    assert_eq!(host.seq, 39);
+    let approval = host.payload["approval_id"].clone();
+    for e in events.iter_mut().filter(|e| {
+        e.event_type.as_str().starts_with("approval.") && e.payload["approval_id"] == approval
+    }) {
+        e.session_id = Some(session.clone());
+    }
+    let dir = common::temp_dir();
+    let path = common::opts(&dir).path;
+    {
+        let store = Store::open(common::opts(&dir)).unwrap();
+        for env in events {
+            let seq = env.seq;
+            store
+                .replay_fixture_event(env)
+                .unwrap_or_else(|e| panic!("seq {seq}: {e}"));
+        }
+    }
+    let projected = session_config_columns(&path);
+    let row = projected.iter().find(|r| r.0 == session.as_str()).unwrap();
+    // The ACP permission request of seq 12 only.
+    assert_eq!(row.2, 1, "{projected:?}");
+    let older = common::copy_before_migration(&path, "ADD COLUMN config_snapshot_json");
+    drop(Store::open(common::opts(&older)).unwrap());
+    assert_eq!(
+        session_config_columns(&common::opts(&older).path),
+        projected
+    );
+}
+
+fn fixture_14() -> common::Fixture {
+    common::load_fixtures()
+        .into_iter()
+        .find(|f| f.name.starts_with("14-"))
+        .unwrap()
+}
+
+type ApprovalKinds = Vec<(String, Option<String>, Option<String>)>;
+
+/// `(approval_id, request_kind, refusal)` of every approval row, read through a raw connection.
+fn approval_kinds(db: &std::path::Path) -> ApprovalKinds {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let mut stmt = conn
+        .prepare("SELECT approval_id, request_kind, refusal FROM approvals ORDER BY approval_id")
+        .unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    rows
+}
+
+/// P2-8b: the projection keeps `request_kind` and `refusal` as the events state them (absent =
+/// NULL), on append and on rebuild.
+#[test]
+fn refusal_is_projected() {
+    let fx = fixture_14();
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    for env in fx.events.clone() {
+        store.replay_fixture_event(env).unwrap();
+    }
+    let db = common::opts(&dir).path;
+    let some = |s: &str| Some(s.to_owned());
+    let apr = |n: u32| format!("apr_01JDQ01400000000000000000{n}");
+    let want: ApprovalKinds = vec![
+        // The question the user answered.
+        (apr(1), some("question"), None),
+        // The user's refusal, the rule's refusal, the approved request, the expiry.
+        (apr(2), some("permission"), some("denied")),
+        (apr(3), None, some("denied")),
+        (apr(4), None, None),
+        (apr(5), None, some("expired")),
+    ];
+    assert_eq!(approval_kinds(&db), want);
+    store.rebuild_projections().unwrap();
+    assert_eq!(approval_kinds(&db), want);
+}
+
+/// P2-8b, CONVENTIONS §0 rule 7: the "at most one per session" rule reads only earlier events,
+/// so the event being appended (already in `events`) does not count against itself.
+#[test]
+fn denial_limit_event_not_counted_against_itself() {
+    let fx = fixture_14();
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    // Task 1 and its primary session, up to the session's S02 (idle).
+    for env in fx.events[..6].iter().cloned() {
+        store.replay_fixture_event(env).unwrap();
+    }
+    let session = &fx.events[2];
+    assert_eq!(session.event_type.as_str(), "session.created");
+    let template = fx
+        .events
+        .iter()
+        .find(|e| e.event_type.as_str() == "session.denial_limit_reached")
+        .unwrap();
+    let denial = |seq: u64| {
+        let mut e = template.clone();
+        e.seq = seq;
+        e.id = EventId::generate();
+        e.task_id = session.task_id.clone();
+        e.session_id = session.session_id.clone();
+        e
+    };
+    store.replay_fixture_event(denial(7)).unwrap();
+    let m = rejected(store.replay_fixture_event(denial(8)));
+    assert!(
+        m.contains("at most one session.denial_limit_reached per session"),
+        "{m}"
+    );
+}
+
+/// P2-8c, CONVENTIONS §0 rule 7: the verdict, checklist and `acceptance_ack` rules read only
+/// earlier events. Fixture 14's two P2-8c tasks on their own (renumbered from 1): a reviewer
+/// that trips the breaker and then gets `unparseable{denial_limit}`, and a checklist whose last
+/// item is confirmed after the T28 that acknowledged it. A rule reading a later event (the
+/// final all-passed checklist at the T28, the verdict at the breaker trip) fails the rebuild.
+#[test]
+fn rebuild_ignores_later_verdict_and_checklist() {
+    let fx = fixture_14();
+    let first = fx
+        .events
+        .iter()
+        .position(|e| e.event_type.as_str() == "task.acceptance_recorded")
+        .unwrap()
+        - 1;
+    assert_eq!(fx.events[first].event_type.as_str(), "task.created");
+    let offset = fx.events[first].seq - 1;
+    let events: Vec<_> = fx.events[first..]
+        .iter()
+        .cloned()
+        .map(|mut e| {
+            e.seq -= offset;
+            if let Some(through) = e.payload.get("through_seq").and_then(|v| v.as_u64()) {
+                e.payload["through_seq"] = serde_json::json!(through - offset);
+            }
+            e
+        })
+        .collect();
+    let at = |ty: &str| {
+        events
+            .iter()
+            .position(|e| e.event_type.as_str() == ty)
+            .unwrap_or_else(|| panic!("no {ty}"))
+    };
+    let t28 = events
+        .iter()
+        .position(|e| e.payload.get("acceptance_ack").is_some())
+        .unwrap();
+    let last_item = events
+        .iter()
+        .rposition(|e| e.event_type.as_str() == "task.acceptance_recorded")
+        .unwrap();
+    assert!(t28 < last_item, "the last item is confirmed after the T28");
+    let denial = at("session.denial_limit_reached");
+    let verdict = events
+        .iter()
+        .rposition(|e| e.event_type.as_str() == "session.review_verdict_recorded")
+        .unwrap();
+    assert!(denial < verdict && events[verdict].session_id == events[denial].session_id);
+    assert_eq!(events[verdict].payload["error"], "denial_limit");
+
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    for env in events {
+        let seq = env.seq;
+        store
+            .replay_fixture_event(env)
+            .unwrap_or_else(|e| panic!("seq {seq}: {e}"));
+    }
+    let db = common::opts(&dir).path;
+    let appended = dump_projections(&db);
+    store.rebuild_projections().unwrap();
+    assert_eq!(dump_projections(&db), appended);
+}

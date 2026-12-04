@@ -49,15 +49,17 @@ pub use operation::{
 };
 pub use session::{
     SessionArchivedPayload, SessionCapabilitiesDetectedPayload, SessionClientMethodHandledPayload,
-    SessionConfigReportedPayload, SessionCreatedPayload, SessionMessageDeltaPayload,
-    SessionOutputLimitedPayload, SessionPlanUpdatedPayload, SessionPromptSubmittedPayload,
-    SessionResultAcknowledgedPayload, SessionStateChangedPayload, SessionSummaryRecordedPayload,
+    SessionConfigReportedPayload, SessionCreatedPayload, SessionDenialLimitReachedPayload,
+    SessionMessageDeltaPayload, SessionOutputLimitedPayload, SessionPlanUpdatedPayload,
+    SessionPromptSubmittedPayload, SessionResultAcknowledgedPayload,
+    SessionReviewVerdictRecordedPayload, SessionStateChangedPayload, SessionSummaryRecordedPayload,
     SessionToolCallPayload, SessionUnarchivedPayload,
 };
 pub use system::{RecoveryCompletedPayload, RecoveryStartedPayload, UsageReportedPayload};
 pub use task::{
-    TaskCheckpointRecordedPayload, TaskCreatedPayload, TaskDeletedPayload,
-    TaskOutcomeAcknowledgedPayload, TaskPolicyUpdatedPayload, TaskStateChangedPayload,
+    TaskAcceptanceRecordedPayload, TaskCheckpointRecordedPayload, TaskCreatedPayload,
+    TaskDeletedPayload, TaskOutcomeAcknowledgedPayload, TaskPolicyUpdatedPayload,
+    TaskStateChangedPayload,
 };
 
 /// Per-payload rules of the schema that serde cannot express. One `&'static str` per rule; the
@@ -128,6 +130,7 @@ event_bodies! {
     TaskOutcomeAcknowledged => TaskOutcomeAcknowledgedPayload,
     TaskPolicyUpdated => TaskPolicyUpdatedPayload,
     TaskDeleted => TaskDeletedPayload,
+    TaskAcceptanceRecorded => TaskAcceptanceRecordedPayload,
     SessionCreated => SessionCreatedPayload,
     SessionCapabilitiesDetected => SessionCapabilitiesDetectedPayload,
     SessionStateChanged => SessionStateChangedPayload,
@@ -142,6 +145,8 @@ event_bodies! {
     SessionUnarchived => SessionUnarchivedPayload,
     SessionConfigReported => SessionConfigReportedPayload,
     SessionClientMethodHandled => SessionClientMethodHandledPayload,
+    SessionDenialLimitReached => SessionDenialLimitReachedPayload,
+    SessionReviewVerdictRecorded => SessionReviewVerdictRecordedPayload,
     ApprovalRequested => ApprovalRequestedPayload,
     ApprovalResolved => ApprovalResolvedPayload,
     OperationRecorded => OperationRecordedPayload,

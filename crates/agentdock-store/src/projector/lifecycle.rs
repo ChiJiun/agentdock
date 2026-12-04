@@ -7,14 +7,21 @@
 //! allow-list (`recovery_rules`, P2-6), the "waiting session" archive rules outside the bracket
 //! that need attention (P8-1), and task deletion.
 
-use agentdock_core::payload::common::{AcknowledgementMethod, CapabilitySnapshot};
+use agentdock_core::payload::approval::{Refusal, RequestKind};
+use agentdock_core::payload::common::{
+    AcknowledgementMethod, AcpPermissionOptionKind, CapabilitySnapshot,
+};
 use agentdock_core::payload::operation::{
     FailureEffect, OperationTarget, OutcomeUnknownCause, ReconcileFinding,
 };
 use agentdock_core::payload::session::{
-    ArchivedBy, ClientFsDenyReason, ClientFsMethod, ConfigTrigger, OutputLimitAction, UnarchivedBy,
+    ArchivedBy, ClientFsDenyReason, ClientFsMethod, ConfigTrigger, OutputLimitAction,
+    ReviewVerdict, ReviewVerdictError, UnarchivedBy,
 };
-use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
+use agentdock_core::payload::task::{
+    AcceptanceChange, AcceptanceChecklist, AcceptanceEvidence, AcceptanceItem, AcceptanceStatus,
+    AutoResumePolicy, CheckpointWorktree, Verification,
+};
 use agentdock_core::payload::*;
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalSource, ApprovalState, CheckState, EventBody,
@@ -238,13 +245,16 @@ struct Approval {
     expires_at: Option<String>,
     consumed: bool,
     acp: Option<agentdock_core::payload::common::AcpPermissionContext>,
+    /// `approval.requested.request_kind == question` (NULL = permission).
+    question: bool,
 }
 
 fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
     let row = tx
         .query_row(
             "SELECT task_id, session_id, state, source, operation_kind, classified_kind, \
-             operation_fingerprint, return_state, expires_at, consumed, acp_json \
+             operation_fingerprint, return_state, expires_at, consumed, acp_json, \
+             request_kind IS 'question' \
              FROM approvals WHERE approval_id = ?1",
             [id],
             |r| {
@@ -256,7 +266,7 @@ fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
                         r.get::<_, Option<String>>(5)?,
                     ),
                     (r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?),
-                    r.get::<_, Option<String>>(10)?,
+                    (r.get::<_, Option<String>>(10)?, r.get::<_, bool>(11)?),
                 ))
             },
         )
@@ -265,7 +275,7 @@ fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
         (task_id, session_id, state),
         (source, kind, classified),
         (fingerprint, return_state, expires_at, consumed),
-        acp,
+        (acp, question),
     )) = row
     else {
         return Ok(None);
@@ -283,6 +293,7 @@ fn approval(tx: &Transaction<'_>, id: &str) -> R<Option<Approval>> {
         expires_at,
         consumed,
         acp: acp.map(|a| serde_json::from_str(&a)).transpose()?,
+        question,
     }))
 }
 
@@ -423,6 +434,9 @@ pub(super) fn before(tx: &Transaction<'_>, ev: &EventEnvelope, body: &EventBody)
         }
         EventBody::SessionConfigReported(p) => config_reported(tx, ev, p),
         EventBody::SessionClientMethodHandled(p) => client_method_handled(tx, ev, p),
+        EventBody::SessionDenialLimitReached(_) => denial_limit_reached(tx, ev),
+        EventBody::SessionReviewVerdictRecorded(p) => review_verdict(tx, ev, p),
+        EventBody::TaskAcceptanceRecorded(p) => acceptance_recorded(tx, ev, p),
         EventBody::SessionResultAcknowledged(p) => session_ack(tx, ev, p),
         EventBody::SessionArchived(p) => session_archived(tx, ev, p),
         EventBody::SessionUnarchived(p) => session_unarchived(tx, ev, p),
@@ -629,6 +643,398 @@ fn client_method_handled(
             "deny_reason read_only_session is only for a fs_write_text_file of a review session"
                 .into()
         })
+    }
+}
+
+/// Whether an event of type `ty` naming `column = id` comes before `ev`. CONVENTIONS §0 rule 7:
+/// bounded by `seq < ev.seq`, because the store inserts before it projects and a rebuild runs
+/// with every later event already in `events`.
+fn earlier_event(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    column: &str,
+    id: &str,
+    ty: &str,
+) -> R<bool> {
+    let seq = i64::try_from(ev.seq).map_err(|_| Reject("seq out of range".into()))?;
+    Ok(tx
+        .query_row(
+            &format!(
+                "SELECT 1 FROM events WHERE authority_id = ?1 AND seq < ?2 AND {column} = ?3 \
+                 AND type = ?4 LIMIT 1"
+            ),
+            rusqlite::params![ev.authority_id.as_str(), seq, id, ty],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// `session.denial_limit_reached`: the approval circuit breaker tripped (P2-8 §5, P4-5b).
+fn denial_limit_reached(tx: &Transaction<'_>, ev: &EventEnvelope) -> R<()> {
+    ensure(actor(ev) == ActorKind::Orchestrator, || {
+        "session.denial_limit_reached is written by the orchestrator".into()
+    })?;
+    let sid = ev_session(ev)?;
+    let state = known_session(tx, sid)?.state;
+    ensure(
+        matches!(
+            state,
+            SessionState::Idle | SessionState::Active | SessionState::AwaitingPermission
+        ),
+        || {
+            format!(
+                "session.denial_limit_reached needs a session that is idle, active or \
+                 awaiting_permission (session is {})",
+                state.as_str()
+            )
+        },
+    )?;
+    ensure(
+        !earlier_event(tx, ev, "session_id", sid, "session.denial_limit_reached")?,
+        || "at most one session.denial_limit_reached per session".into(),
+    )?;
+    // P2-8c: P8-3b parses nothing after the breaker tripped.
+    ensure(
+        !earlier_event(tx, ev, "session_id", sid, "session.review_verdict_recorded")?,
+        || {
+            "a reviewer session's session.denial_limit_reached must come before its \
+             session.review_verdict_recorded"
+                .into()
+        },
+    )
+}
+
+/// `review_verdict`: the verdict the orchestrator parsed from a reviewer session's output
+/// (P2-8 §5, P8-3b). It never moves the task (T28 is the user's).
+fn review_verdict(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    p: &SessionReviewVerdictRecordedPayload,
+) -> R<()> {
+    ensure(actor(ev) == ActorKind::Orchestrator, || {
+        "session.review_verdict_recorded is written by the orchestrator".into()
+    })?;
+    let sid = ev_session(ev)?;
+    let s = known_session(tx, sid)?;
+    let role: String = tx.query_row(
+        "SELECT role FROM sessions WHERE session_id = ?1",
+        [sid],
+        |r| r.get(0),
+    )?;
+    ensure(wire::<SessionRole>(&role)? == SessionRole::Review, || {
+        format!(
+            "session.review_verdict_recorded needs a session whose role is review (role is {role})"
+        )
+    })?;
+    ensure(
+        !matches!(s.state, SessionState::Closed | SessionState::Failed),
+        || {
+            format!(
+                "session.review_verdict_recorded is written before the reviewer session is closed \
+                 or failed (session is {})",
+                s.state.as_str()
+            )
+        },
+    )?;
+    ensure(
+        !earlier_event(tx, ev, "session_id", sid, "session.review_verdict_recorded")?,
+        || "at most one session.review_verdict_recorded per reviewer session".into(),
+    )?;
+    let limited = earlier_event(tx, ev, "session_id", sid, "session.denial_limit_reached")?;
+    let denial_error = p.error == Some(ReviewVerdictError::DenialLimit);
+    ensure(!denial_error || limited, || {
+        "error denial_limit needs an earlier session.denial_limit_reached of this session".into()
+    })?;
+    ensure(
+        !limited || (p.verdict == ReviewVerdict::Unparseable && denial_error),
+        || {
+            "after a session.denial_limit_reached the reviewer's verdict is only unparseable with \
+             error denial_limit"
+                .into()
+        },
+    )
+}
+
+fn status_name(s: AcceptanceStatus) -> &'static str {
+    match s {
+        AcceptanceStatus::Failing => "failing",
+        AcceptanceStatus::Claimed => "claimed",
+        AcceptanceStatus::Passed => "passed",
+    }
+}
+
+/// The checklist of the task's latest `task.acceptance_recorded` before `ev` (CONVENTIONS §0
+/// rule 7: bounded by `seq < ev.seq`; "latest" is the greatest such `seq`).
+fn latest_checklist(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    task_id: &str,
+) -> R<Option<AcceptanceChecklist>> {
+    let seq = i64::try_from(ev.seq).map_err(|_| Reject("seq out of range".into()))?;
+    let row: Option<String> = tx
+        .query_row(
+            "SELECT json_extract(envelope_json, '$.payload.checklist') FROM events \
+             WHERE authority_id = ?1 AND seq < ?2 AND task_id = ?3 \
+             AND type = 'task.acceptance_recorded' ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![ev.authority_id.as_str(), seq, task_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(row.map(|s| serde_json::from_str(&s)).transpose()?)
+}
+
+/// `acceptance_recorded`: the task's acceptance checklist after a change (P2-8 §5, P6-3). The
+/// item ids are unique and well formed (`AcceptanceChecklist::validate`).
+fn acceptance_recorded(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    p: &TaskAcceptanceRecordedPayload,
+) -> R<()> {
+    let a = actor(ev);
+    ensure(
+        matches!(
+            a,
+            ActorKind::User | ActorKind::Orchestrator | ActorKind::Adapter
+        ),
+        || {
+            "task.acceptance_recorded is written by the user, the orchestrator or the adapter"
+                .into()
+        },
+    )?;
+    let tid = ev_task(ev)?;
+    match p.change {
+        AcceptanceChange::Defined => {
+            let st = task(tx, tid)?.state;
+            ensure(a == ActorKind::User, || {
+                "change defined is written only by the user".into()
+            })?;
+            ensure(
+                matches!(
+                    st,
+                    TaskState::Queued | TaskState::Preparing | TaskState::Running
+                ),
+                || {
+                    format!(
+                        "change defined only while the task is queued, preparing or running \
+                         (task is {})",
+                        st.as_str()
+                    )
+                },
+            )?;
+            for i in &p.checklist.items {
+                ensure(i.status == AcceptanceStatus::Failing, || {
+                    format!(
+                        "change defined: every item starts failing (item {} is {})",
+                        i.item_id,
+                        status_name(i.status)
+                    )
+                })?;
+                ensure(i.evidence.is_none(), || {
+                    format!(
+                        "change defined: items carry no evidence (item {})",
+                        i.item_id
+                    )
+                })?;
+            }
+            Ok(())
+        }
+        AcceptanceChange::ItemChanged => item_changed(tx, ev, p, tid, a),
+    }
+}
+
+/// `item_changed`: exactly the named item changes status, by the legal moves of P2-8 §5.
+fn item_changed(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    p: &TaskAcceptanceRecordedPayload,
+    tid: &str,
+    a: ActorKind,
+) -> R<()> {
+    let iid = p
+        .item_id
+        .as_deref()
+        .ok_or_else(|| Reject("change item_changed names no item_id".into()))?;
+    let prev = latest_checklist(tx, ev, tid)?.ok_or_else(|| {
+        Reject("change item_changed needs an earlier checklist of this task".into())
+    })?;
+    let ids = |c: &AcceptanceChecklist| -> Vec<String> {
+        c.items.iter().map(|i| i.item_id.clone()).collect()
+    };
+    ensure(ids(&prev) == ids(&p.checklist), || {
+        "item_changed keeps the items of the previous checklist (change defined replaces them)"
+            .into()
+    })?;
+    let pos = prev
+        .items
+        .iter()
+        .position(|i| i.item_id == iid)
+        .ok_or_else(|| {
+            Reject(format!(
+                "item_changed names item {iid}, which the checklist does not have"
+            ))
+        })?;
+    for (o, n) in prev.items.iter().zip(&p.checklist.items) {
+        ensure(o.item_id == iid || o == n, || {
+            format!(
+                "item_changed changes only item {iid} (item {} differs from the previous \
+                 checklist)",
+                o.item_id
+            )
+        })?;
+    }
+    let (old, new) = (&prev.items[pos], &p.checklist.items[pos]);
+    ensure(
+        old.description == new.description && old.verification == new.verification,
+        || format!("item_changed changes only the status and evidence of item {iid}"),
+    )?;
+    let (frm, to) = (status_name(old.status), status_name(new.status));
+    ensure(frm != to, || {
+        format!("item_changed must change the status of item {iid} (it stays {to})")
+    })?;
+    ensure(
+        new.status == AcceptanceStatus::Passed || new.evidence.is_none(),
+        || format!("item {iid}: a {to} item carries no evidence"),
+    )?;
+    match (new.status, a) {
+        (AcceptanceStatus::Claimed, _) => {
+            ensure(old.status == AcceptanceStatus::Failing, || {
+                format!("item {iid}: only a failing item can be claimed (it is {frm})")
+            })?;
+            ensure(a == ActorKind::Adapter, || {
+                format!(
+                    "item {iid}: only the adapter claims an item (actor is {})",
+                    a.as_str()
+                )
+            })
+        }
+        (AcceptanceStatus::Failing, _) => ensure(
+            matches!(a, ActorKind::User | ActorKind::Orchestrator),
+            || {
+                format!(
+                    "item {iid}: only the user or the orchestrator marks an item failing (actor \
+                     is {})",
+                    a.as_str()
+                )
+            },
+        ),
+        (AcceptanceStatus::Passed, ActorKind::User) => ensure(
+            matches!(new.evidence, Some(AcceptanceEvidence::UserConfirmed { .. })),
+            || format!("item {iid} marked passed by the user needs evidence user_confirmed_at"),
+        ),
+        (AcceptanceStatus::Passed, ActorKind::Orchestrator) => check_evidence(tx, ev, tid, new),
+        (AcceptanceStatus::Passed, _) => Err(Reject(format!(
+            "item {iid} is marked passed only by the user or the orchestrator (actor is {})",
+            a.as_str()
+        ))),
+    }
+}
+
+/// The orchestrator's `passed` cites a passed `check.finished` of the task, named like the
+/// item's check, that finished after the task last entered `verifying`.
+fn check_evidence(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    tid: &str,
+    item: &AcceptanceItem,
+) -> R<()> {
+    let iid = &item.item_id;
+    let Some(AcceptanceEvidence::Check { check_id }) = &item.evidence else {
+        return Err(Reject(format!(
+            "item {iid} marked passed by the orchestrator needs evidence check_id"
+        )));
+    };
+    let Verification::Check { check_name: want } = &item.verification else {
+        return Err(Reject(format!(
+            "item {iid} is verified manually: only the user marks it passed"
+        )));
+    };
+    let cid = check_id.as_str();
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT task_id, name, state FROM checks WHERE check_id = ?1",
+            [cid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((_, cname, cstate)) = row.filter(|(t, _, _)| t == tid) else {
+        return Err(Reject(format!(
+            "item {iid}: evidence {cid} is not a check of this task"
+        )));
+    };
+    ensure(cstate == "passed", || {
+        format!("item {iid}: evidence check {cid} is {cstate}, not passed")
+    })?;
+    ensure(cname == *want, || {
+        format!("item {iid}: evidence check {cid} is named {cname}, not {want}")
+    })?;
+    let since: Option<i64> = tx.query_row(
+        "SELECT entered_verifying_seq FROM tasks WHERE task_id = ?1",
+        [tid],
+        |r| r.get(0),
+    )?;
+    let seq = i64::try_from(ev.seq).map_err(|_| Reject("seq out of range".into()))?;
+    let finished: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM events WHERE authority_id = ?1 AND seq < ?2 AND task_id = ?3 \
+             AND type = 'check.finished' \
+             AND json_extract(envelope_json, '$.payload.check_id') = ?4 \
+             ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![ev.authority_id.as_str(), seq, tid, cid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    ensure(
+        matches!((since, finished), (Some(s), Some(f)) if f >= s),
+        || {
+            format!(
+                "item {iid}: evidence check {cid} finished before the task last entered verifying"
+            )
+        },
+    )
+}
+
+/// T28 / T29: `acceptance_ack` lists exactly the items of the latest checklist that are not
+/// passed, and is required when there are any (P2-8 §5, P6-3 / P8-3b).
+fn acceptance_ack(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    task_id: &str,
+    rule: &str,
+    p: &TaskStateChangedPayload,
+) -> R<()> {
+    let mut open: Vec<String> = latest_checklist(tx, ev, task_id)?
+        .map(|c| {
+            c.items
+                .into_iter()
+                .filter(|i| i.status != AcceptanceStatus::Passed)
+                .map(|i| i.item_id)
+                .collect()
+        })
+        .unwrap_or_default();
+    open.sort();
+    match &p.acceptance_ack {
+        None => ensure(open.is_empty(), || {
+            format!(
+                "{rule} while acceptance items are not passed ({}) needs acceptance_ack",
+                open.join(", ")
+            )
+        }),
+        Some(ack) => {
+            let mut got = ack.unverified_item_ids.clone();
+            got.sort();
+            ensure(got == open, || {
+                let listed = if open.is_empty() {
+                    "none".to_owned()
+                } else {
+                    open.join(", ")
+                };
+                format!(
+                    "acceptance_ack.unverified_item_ids must be the items of the task's latest \
+                     checklist that are not passed ({listed})"
+                )
+            })
+        }
     }
 }
 
@@ -844,6 +1250,28 @@ fn approval_requested(
             )?;
         }
     }
+    if p.request_kind == Some(RequestKind::Question) {
+        // P2-8 §5 (the P4-5a rule); the schema allows request_kind only for acp_permission.
+        ensure(
+            matches!(
+                p.classified_kind,
+                Some(PolicyClass::ReadOnly | PolicyClass::Unclassified)
+            ),
+            || {
+                "request_kind question is only for classified_kind read_only or unclassified \
+                 (a question names no command or path)"
+                    .into()
+            },
+        )?;
+        let options = p.acp.as_ref().map_or(&[][..], |a| &a.options[..]);
+        ensure(
+            options.len() >= 2
+                && options
+                    .iter()
+                    .all(|o| o.kind == AcpPermissionOptionKind::AllowOnce),
+            || "request_kind question needs at least two options, all allow_once".into(),
+        )?;
+    }
     let rs = p.return_state.map(|r| r.as_str());
     match st {
         TaskState::Running | TaskState::Pr | TaskState::Ci => {
@@ -906,14 +1334,32 @@ fn approval_resolved(
     ensure(a.state == ApprovalState::Pending || unused_grant, || {
         format!("approval already {}", a.state_name)
     })?;
-    let allowed: &[ActorKind] = match p.state {
-        ResolvedState::Approved | ResolvedState::Denied => &[ActorKind::User, ActorKind::Policy],
-        ResolvedState::Expired => &[ActorKind::Policy, ActorKind::Orchestrator],
-        ResolvedState::Cancelled => &[ActorKind::User, ActorKind::Orchestrator],
-        ResolvedState::Invalidated => &[ActorKind::Recovery, ActorKind::Orchestrator],
+    // P2-8 §5: a refusal marker takes the actors of the state it stands for, not those of
+    // `cancelled`.
+    let refusal = p.refusal.filter(|_| p.state == ResolvedState::Cancelled);
+    let (label, allowed): (String, &[ActorKind]) = match refusal {
+        Some(r) => (
+            format!("cancelled with refusal {}", name(&r)?),
+            match r {
+                Refusal::Denied => &[ActorKind::User, ActorKind::Policy],
+                Refusal::Expired => &[ActorKind::Policy, ActorKind::Orchestrator],
+            },
+        ),
+        None => (
+            state.clone(),
+            match p.state {
+                ResolvedState::Approved | ResolvedState::Denied => {
+                    &[ActorKind::User, ActorKind::Policy]
+                }
+                ResolvedState::Expired => &[ActorKind::Policy, ActorKind::Orchestrator],
+                ResolvedState::Cancelled => &[ActorKind::User, ActorKind::Orchestrator],
+                ResolvedState::Invalidated => &[ActorKind::Recovery, ActorKind::Orchestrator],
+                ResolvedState::Answered => &[ActorKind::User],
+            },
+        ),
     };
     ensure(allowed.contains(&actor), || {
-        format!("{state} cannot be decided by {}", actor.as_str())
+        format!("{label} cannot be decided by {}", actor.as_str())
     })?;
     if p.state == ResolvedState::Approved && actor != ActorKind::User {
         if a.source == ApprovalSource::HostPolicy && human_only_kind(&a.kind) {
@@ -934,10 +1380,14 @@ fn approval_resolved(
     }
     ensure(
         !(actor == ActorKind::Policy
-            && matches!(p.state, ResolvedState::Approved | ResolvedState::Denied)
+            && (matches!(p.state, ResolvedState::Approved | ResolvedState::Denied)
+                || refusal == Some(Refusal::Denied))
             && p.policy_rule_id.is_none()),
         || "policy decisions must name policy_rule_id".into(),
     )?;
+    ensure(p.state != ResolvedState::Answered || a.question, || {
+        "answered resolves only a question (request_kind question)".into()
+    })?;
     if p.state == ResolvedState::Invalidated && actor == ActorKind::Orchestrator && !unused_grant {
         let gone = match &a.session_id {
             Some(sid) => session(tx, sid)?.is_none_or(|s| !live_session(s.state)),
@@ -969,20 +1419,30 @@ fn approval_resolved(
     ensure(live_acp, || {
         "acp_outcome only applies to live ACP permission requests".into()
     })?;
+    let options = a.acp.iter().flat_map(|acp| acp.options.iter());
     if p.state == ResolvedState::Cancelled {
-        return ensure(out.outcome == AcpOutcomeKind::Cancelled, || {
+        ensure(out.outcome == AcpOutcomeKind::Cancelled, || {
             "cancelled approvals answer the agent with outcome 'cancelled'".into()
+        })?;
+        let reject_offered = options.clone().any(|o| {
+            matches!(
+                o.kind,
+                AcpPermissionOptionKind::RejectOnce | AcpPermissionOptionKind::RejectAlways
+            )
+        });
+        return ensure(refusal.is_none() || !(a.question || reject_offered), || {
+            "refusal is only for a permission request that offers no reject_* option (with one, \
+             select it as denied or expired)"
+                .into()
         });
     }
-    let want = if p.state == ResolvedState::Approved {
+    let want = if matches!(p.state, ResolvedState::Approved | ResolvedState::Answered) {
         "allow_"
     } else {
         "reject_"
     };
-    let kind = a
-        .acp
-        .iter()
-        .flat_map(|acp| acp.options.iter())
+    let kind = options
+        .clone()
         .find(|o| Some(o.option_id.as_str()) == out.option_id.as_deref())
         .map(|o| name(&o.kind))
         .transpose()?;
@@ -1371,6 +1831,41 @@ pub(super) fn task_transition(
             actor(ev) != ActorKind::Recovery || intr.reason == InterruptionReason::HostCrashed,
             || "recovery may only interrupt with reason host_crashed".into(),
         )?;
+        // P2-8 §5: the safety stops (P4-5b, P8-3a).
+        let sources: &[TaskState] = match intr.reason {
+            InterruptionReason::DenialLimitReached => {
+                &[TaskState::Running, TaskState::AwaitingApproval]
+            }
+            InterruptionReason::WorkspaceTrustRequired => {
+                &[TaskState::Preparing, TaskState::Running, TaskState::Review]
+            }
+            _ => &[],
+        };
+        if !sources.is_empty() {
+            let reason = name(&intr.reason)?;
+            ensure(actor(ev) == ActorKind::Orchestrator, || {
+                format!("interruption reason {reason} is written only by the orchestrator")
+            })?;
+            ensure(sources.contains(&p.from), || {
+                let names: Vec<&str> = sources.iter().map(|s| s.as_str()).collect();
+                let (last, rest) = names.split_last().unwrap_or((&"", &[]));
+                format!(
+                    "interruption reason {reason} is entered only from {} or {last} (task is {})",
+                    rest.join(", "),
+                    p.from.as_str()
+                )
+            })?;
+            if intr.reason == InterruptionReason::DenialLimitReached {
+                ensure(
+                    earlier_event(tx, ev, "task_id", task_id, "session.denial_limit_reached")?,
+                    || {
+                        "interruption reason denial_limit_reached needs an earlier \
+                         session.denial_limit_reached of one of the task's sessions"
+                            .into()
+                    },
+                )?;
+            }
+        }
         if intr.auto_resume_armed {
             let policy = task(tx, task_id)?.policy;
             let (flag, on) = match intr.reason {
@@ -1386,6 +1881,10 @@ pub(super) fn task_transition(
                 format!("auto_resume_armed but task policy {flag} is false")
             })?;
         }
+    }
+    if p.from == TaskState::Review && matches!(to, TaskState::Pr | TaskState::Completed) {
+        let rule = if to == TaskState::Pr { "T28" } else { "T29" };
+        acceptance_ack(tx, ev, task_id, rule, p)?;
     }
     Ok(())
 }

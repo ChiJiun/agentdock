@@ -1,0 +1,38 @@
+{
+  "report": {
+    "os": "windows",
+    "probes": [
+      {
+        "probe": "git_bash",
+        "status": "missing",
+        "severity": "advisory",
+        "reason": "not_found",
+        "used_by": ["claude"]
+      },
+      {
+        "probe": "git",
+        "status": "unusable",
+        "severity": "blocking",
+        "path": "~\\scoop\\apps\\git\\current\\cmd\\git.exe",
+        "version": "2.20.0",
+        "distribution": "git_for_windows",
+        "reason": "version_too_old",
+        "used_by": ["agentdock"]
+      },
+      {
+        "probe": "node",
+        "status": "found",
+        "severity": "info",
+        "path": "C:\\Program Files\\nodejs\\node.exe",
+        "version": "22.11.0",
+        "used_by": []
+      }
+    ],
+    "platform_skipped_checks": ["linux verifier"],
+    "unreadable_files": ["checks.json"]
+  },
+  "probes": ["git", "git_bash", "claude_git_bash_path", "pwsh", "windows_powershell", "node", "wsl"],
+  "statuses": ["found", "missing", "unusable"],
+  "severities": ["blocking", "advisory", "info"],
+  "reasons": ["not_found", "git_not_found", "git_root_unknown", "path_not_found", "not_bash_exe", "version_unreadable", "version_too_old"]
+}

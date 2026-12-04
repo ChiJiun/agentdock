@@ -1,12 +1,23 @@
 {
   "fixture": "14-harness-additions.jsonl",
-  "description": "Contract additions for the alpha harness (P2-8). P2-8a: each session records its launch snapshot (session.config_reported{session_ready}) right before its S02, the coding agent reports a mode change (agent_update), and AgentDock records the ACP fs requests it handled: one read allowed and one write refused in the coding session, and the reviewer's write refused as read_only_session.",
+  "description": "Contract additions for the alpha harness (P2-8). P2-8a: each session records its launch snapshot (session.config_reported{session_ready}) right before its S02, the coding agent reports a mode change (agent_update), and AgentDock records the ACP fs requests it handled: one read allowed and one write refused in the coding session, and the reviewer's write refused as read_only_session. P2-8b: a permission question answered by the user; three refusals of requests that offer no reject_* option, marked with approval.resolved.refusal (the user's, a rule's and an expiry), with an approved request between them; a session that trips the denial limit and its task interrupted with denial_limit_reached; a task interrupted with workspace_trust_required while preparing. Both safety stops are needs_reply / safety_stop. P2-8c: an acceptance checklist defined by the user, an item claimed by the agent and reset by the user, an item passed by the orchestrator with the evidence of a cargo test check of the last verifying round, an item confirmed by the user; a reviewer's mergeable verdict, then T28 by the user acknowledging the one unverified item, which the user confirms after T28; a reviewer stopped by the denial limit whose verdict is unparseable with error denial_limit.",
   "final_task_states": {
-    "tsk_01JDQ014000000000000000001": "review"
+    "tsk_01JDQ014000000000000000001": "review",
+    "tsk_01JDQ014000000000000000002": "running",
+    "tsk_01JDQ014000000000000000003": "interrupted",
+    "tsk_01JDQ014000000000000000004": "interrupted",
+    "tsk_01JDQ014000000000000000005": "pr",
+    "tsk_01JDQ014000000000000000006": "review"
   },
   "final_session_states": {
     "ses_01JDQ014000000000000000001": "idle",
-    "ses_01JDQ014000000000000000002": "closed"
+    "ses_01JDQ014000000000000000002": "closed",
+    "ses_01JDQ014000000000000000003": "idle",
+    "ses_01JDQ014000000000000000004": "idle",
+    "ses_01JDQ014000000000000000005": "idle",
+    "ses_01JDQ014000000000000000006": "closed",
+    "ses_01JDQ014000000000000000007": "idle",
+    "ses_01JDQ014000000000000000008": "closed"
   },
   "attention": [
     {
@@ -19,6 +30,43 @@
       "reason": "child_result_unviewed",
       "task_id": "tsk_01JDQ014000000000000000001",
       "session_id": "ses_01JDQ014000000000000000002"
+    },
+    {
+      "kind": "background",
+      "reason": "workflow_step",
+      "task_id": "tsk_01JDQ014000000000000000002"
+    },
+    {
+      "kind": "needs_reply",
+      "reason": "safety_stop",
+      "task_id": "tsk_01JDQ014000000000000000003"
+    },
+    {
+      "kind": "needs_reply",
+      "reason": "safety_stop",
+      "task_id": "tsk_01JDQ014000000000000000004"
+    },
+    {
+      "kind": "needs_reply",
+      "reason": "phase_decision_pending",
+      "task_id": "tsk_01JDQ014000000000000000005"
+    },
+    {
+      "kind": "needs_review",
+      "reason": "child_result_unviewed",
+      "task_id": "tsk_01JDQ014000000000000000005",
+      "session_id": "ses_01JDQ014000000000000000006"
+    },
+    {
+      "kind": "needs_reply",
+      "reason": "phase_decision_pending",
+      "task_id": "tsk_01JDQ014000000000000000006"
+    },
+    {
+      "kind": "needs_review",
+      "reason": "child_result_unviewed",
+      "task_id": "tsk_01JDQ014000000000000000006",
+      "session_id": "ses_01JDQ014000000000000000008"
     }
   ]
 }

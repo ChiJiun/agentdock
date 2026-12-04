@@ -10,7 +10,7 @@ The three kinds are the three inbox sections of the merged UX spec ([`docs/ux/st
 
 | Kind | UX inbox section | UX classification rule | Reasons |
 | --- | --- | --- | --- |
-| `needs_reply` | **Needs your reply** | rule 1: `awaiting-approval` or `awaiting-input` | `approval_pending` (= `awaiting-approval`); `agent_turn_ended`, `output_limited`, `session_unavailable`, `phase_decision_pending`, `reconcile_needed` (= `awaiting-input`: the work is blocked until the user answers or decides) |
+| `needs_reply` | **Needs your reply** | rule 1: `awaiting-approval` or `awaiting-input` | `approval_pending` (= `awaiting-approval`); `agent_turn_ended`, `output_limited`, `session_unavailable`, `phase_decision_pending`, `reconcile_needed`, `safety_stop` (= `awaiting-input`: the work is blocked until the user answers or decides) |
 | `needs_review` | **New results to review** | rule 4: terminal state (`completed`, `failed`, `interrupted`, `cancelled`) and not viewed | `task_outcome_unviewed` (completed, cancelled), `failure_needs_decision` (failed), `interruption_needs_decision` (interrupted), `child_result_unviewed` (a finished sub-task) |
 | `background` | **Running in background** | rule 5: `running`, `queued` or `paused` | `queued`, `workflow_step`, `agent_working`, `paused` (`interrupted{user_paused}`, labelled "Paused"), `waiting_for_reset` (see Divergences) |
 
@@ -32,6 +32,7 @@ Per task (by task state):
 | `running`, a session with role `primary`/`implementation`/`repair` is live, and one of them is `starting`, `suspended`, `idle` without a finished turn (no stop reason yet), or `idle` after a turn the user cancelled (stop reason `cancelled`, not an output limit) | `background / workflow_step` (the task is still running although no agent is working or asking; UX section 4 rule 5: `running` → Running in background) |
 | `interrupted{reason: user_paused}` | `background / paused` |
 | `interrupted`, other reason, `auto_resume_armed` | `background / waiting_for_reset` (show `retry_hint.not_before` and its source) |
+| `interrupted{reason: denial_limit_reached}` or `interrupted{reason: workspace_trust_required}` (never armed) | `needs_reply / safety_stop` (the denial limit tripped, P4-5b, or the workspace is not trusted yet, P8-3a); viewing it does not clear it, only leaving `interrupted` does |
 | `interrupted`, other reason, not armed, not viewed since it entered `interrupted` | `needs_review / interruption_needs_decision` |
 | `failed` and not viewed since it entered `failed` | `needs_review / failure_needs_decision` (retry, abandon, inspect) |
 | `completed` or `cancelled` and not viewed since it entered that state | `needs_review / task_outcome_unviewed` |
@@ -84,3 +85,4 @@ Each is a deliberate difference; the default would be to follow the UX spec.
 | A main session with several child sessions; a child is archived only after it finished **and** the user actually opened its result; the main session never auto-archives | `Session.parent_session_id`, `outcome`; `session.result_acknowledged{method: opened}`; `session.archived{by: auto}` legal only for opened children with outcome `succeeded`/`cancelled` that were never restored; `session.unarchived{by: user}` / `{by: system}`; `child_result_unviewed` until viewed; a system unarchive during crash recovery is written by the recovery actor | `01`, `08`, `12`, `13` |
 | Three kinds of to-dos — needs reply / needs review / background — derivable from events | `AttentionItem` derived by the rules above | every fixture's `.expected.json` |
 | Agent crashed, reattach rejected, output limit, review refusal, review waiting for a decision, unknown operation outcome after the task ended | `session_unavailable`, `interruption_needs_decision` (`reason: session_unavailable`), `output_limited`, `agent_turn_ended` for any role, `phase_decision_pending`, `reconcile_needed` | `10`, `11`, `12` |
+| Too many refused permission requests, or an untrusted workspace, stop the task until the user decides | `session.denial_limit_reached` then `interrupted{reason: denial_limit_reached}`; `interrupted{reason: workspace_trust_required}`; both `needs_reply / safety_stop` until the task leaves `interrupted` | `14` |
