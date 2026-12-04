@@ -25,6 +25,9 @@ pub fn run() {
             commands::adapters_save,
             commands::startup::startup_status,
             commands::attention::attention_list,
+            commands::trust::workspace_trust_status,
+            commands::trust::workspace_trust_confirm,
+            commands::trust::workspace_trust_revoke,
             commands::session_config::session_config
         ])
         .setup(|app| {

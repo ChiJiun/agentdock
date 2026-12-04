@@ -3,6 +3,7 @@
 pub mod attention;
 pub mod session_config;
 pub mod startup;
+pub mod trust;
 
 use std::path::{Path, PathBuf};
 
