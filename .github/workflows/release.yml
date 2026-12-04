@@ -126,7 +126,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          fetch-depth: 0 # full history and all remote branches, needed for the ancestry check below
           persist-credentials: false
+      # Never produce a draft from a commit that did not go through main (and so its PR review).
+      - name: Require tagged commit to be on main
+        env:
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$RELEASE_SHA" origin/main || {
+            echo "tagged commit $RELEASE_SHA is not an ancestor of origin/main" >&2
+            exit 1
+          }
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: agentdock-windows-nsis

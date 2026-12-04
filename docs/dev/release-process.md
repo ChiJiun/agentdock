@@ -8,7 +8,7 @@ The `Release` workflow (`.github/workflows/release.yml`, P9-1) builds the Window
 
 - Runs on a push of a tag matching `v[0-9]+.[0-9]+.[0-9]+-alpha.[0-9]+`, or on a manual `workflow_dispatch` (dry run).
 - Both: checks that `package.json`, `Cargo.toml` (`[workspace.package]`, inherited by `src-tauri`) and `src-tauri/tauri.conf.json` agree (`node scripts/check-version.mjs`), builds `AgentDock_<version>_x64-setup.exe` with `npm run tauri build -- --bundles nsis`, installs it silently into a temp directory, launches the installed app in smoke mode (`AGENTDOCK_SMOKE_REPORT`, requires `ok: true`), uninstalls it and checks the directory is gone, then writes `SHA256SUMS.txt` and uploads both files as a workflow artifact (14 days).
-- Tag push only: the tag must equal the version, then the `draft-release` job (the only job with `contents: write`) creates a draft pre-release with the installer, `SHA256SUMS.txt` and the notes (`docs/release/v0.1.0-alpha.md` plus a generated "Build provenance" section).
+- Tag push only: the tag must equal the version, then the `draft-release` job (which first requires the tagged commit to be an ancestor of `origin/main`,; it is the only job with `contents: write`) creates a draft pre-release with the installer, `SHA256SUMS.txt` and the notes (`docs/release/v0.1.0-alpha.md` plus a generated "Build provenance" section).
 - Dry run: no release is created, even if dispatched on a tag ref. Download the artifact from the run page to inspect it.
 
 ## Steps
@@ -16,7 +16,7 @@ The `Release` workflow (`.github/workflows/release.yml`, P9-1) builds the Window
 1. **Bump the version** to the release version, for example `0.1.0-alpha.1`, in three places: `package.json` `version`, `Cargo.toml` `[workspace.package] version` (`src-tauri` inherits it with `version.workspace = true`) and `src-tauri/tauri.conf.json` `version`. Refresh `package-lock.json` and `Cargo.lock` if they change. Check: `node scripts/check-version.mjs v0.1.0-alpha.1`.
 2. **Fill in the release notes** `docs/release/v0.1.0-alpha.md` (what works with evidence, requirements) and re-read `docs/release/known-limitations.md`. Do not claim a feature that was not verified for this build.
 3. **Open a PR**, get it reviewed, let CI pass, merge (by the project's normal rules).
-4. **Dry run (optional)**: Actions, Release, Run workflow, on the branch or main. Confirm it is green and that the artifact has the installer and `SHA256SUMS.txt`.
+4. **Dry run (required before the first tag)**: after the PR is merged, run the workflow by hand on `main` (Actions, Release, Run workflow). GitHub only lets you dispatch a workflow that already exists on the default branch ([docs](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/manually-run-a-workflow)), so this cannot be done before the merge. Do not push the first tag until this run is green and its artifact has the installer and `SHA256SUMS.txt`. The smoke step has never run on a real runner before this.
 5. **Tag the merge commit** (annotated tag) and push it:
 
    ```sh
