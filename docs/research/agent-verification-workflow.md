@@ -77,3 +77,37 @@ Formal checks run when relevant risk/changed boundaries require them, not on eve
 P0: three observed recurring defects → three executable guardrails and regression fixtures. P1: one end-to-end native app journey and feature map with preserved evidence. P2: one TLA+ race counterexample and one Lean policy pilot. P3: compare baseline and changed workflow on median/p90 time-to-verified-merge, human interventions, escaped defects, revert/fix-forward rates, false positives, CI minutes and token cost. Do not claim improvement without a comparable sample.
 
 Existing owners: [#65](https://github.com/ChiJiun/agentdock/issues/65) task recovery; [#49](https://github.com/ChiJiun/agentdock/issues/49) integration/review; [#48](https://github.com/ChiJiun/agentdock/issues/48) evidence/cache; [#6](https://github.com/ChiJiun/agentdock/issues/6) ACP; [#66](https://github.com/ChiJiun/agentdock/issues/66) cross-cutting verification design. Do not duplicate their state machines.
+
+## F. Ambitious prompts must resolve to verification work
+
+Owner-provided screenshots of @poteto posts on 2026-12-06 suggested prompts that feel ambitious: make a flow much faster, delete a large part of a codebase without breaking behavior, turn fixed bugs into property tests, and find implicit invariants to prove or refute. AgentDock may use that style only as an exploration prompt. The accepted output is never the slogan itself; it must resolve to measurable verification work.
+
+- **Performance claims** require a baseline, workload, environment, median/p90 result and regression gate. “100x faster” without a benchmark is not evidence.
+- **Deletion claims** require dead-code or reachability evidence, impacted tests, rollback path and a smaller reviewed diff. Deleting code to meet a percentage target is not a quality goal.
+- **Bug-fix claims** should, where the bug class is repeatable, add a regression, property or stateful test with a negative fixture that fails before the fix.
+- **Invariant claims** must name the invariant, scope, assumptions and counterexample search. A model, proof sketch or passing test with no exercised cases is not sufficient; watch for vacuous truth.
+
+Preferred prompt shape: “Find the invariant, produce a counterexample or a test that would catch its violation, and bind the result to the changed SHA.” Avoid prompt shapes that ask an agent to assert speed, safety or completeness without an executable check.
+
+## G. Quality vocabulary for task contracts
+
+Use precise quality terms in issue acceptance criteria so agents optimize the intended property instead of a vague notion of “better”. For AgentDock, the most relevant terms are:
+
+- **Liveness** and **deadlock-free**: task, approval and integration flows eventually progress or fail visibly; no owner waits forever on a stale session, worktree or approval.
+- **Linearizability**: approval decisions, evidence binding and integration ownership have one authoritative order; stale approvals after a head change are invalid.
+- **Vacuous truth**: a test or proof that passes because its precondition never occurs. Require exercised-case evidence for property and formal checks.
+- **Perceived latency**, **optimistic UI** and **progressive disclosure**: UI may show progress early, but must not present unverified agent claims as completed evidence.
+- **Graceful degradation**: missing ACP capabilities, unavailable agents or failed checks degrade to explicit unsupported/blocked states, not silent permission widening.
+- **Information scent**: status, diff, evidence and approval surfaces should make the next safe action obvious without hiding risk.
+
+Each term used in an issue should map to an observable check, fixture, metric or explicit non-goal. Vocabulary is not a substitute for acceptance criteria.
+
+## H. Comment policy for agent-written code
+
+Do not impose a blanket “no comments” rule. Bad comments mislead later agents because agents often treat comments as current truth; good comments preserve invariants that code alone cannot state. AgentDock policy is therefore restrictive rather than absolute:
+
+- Default to no comment. Prefer names, types, small functions, tests and linked ADRs/issues.
+- Allow comments only for why, invariants, safety boundaries, protocol quirks, external bugs or non-obvious failure modes. Link the ADR, issue or test that makes the claim checkable.
+- Ban comments that restate the code, narrate obvious steps, summarize a whole file, or carry TODOs without an owner and issue.
+- Treat stale comments as defects. When behavior changes, update or delete the comment in the same diff; reviewers should challenge comments that cannot be verified.
+- In policy, ACP, process and evidence code, high-value comments are expected where they state invariants such as “deny wins even under bypass”, “AgentDock session id is not the ACP session id”, or “side effects must not replay after crash”.
