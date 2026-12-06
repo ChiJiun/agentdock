@@ -60,6 +60,13 @@ impl PrCiFlow {
         self.ci.record_finished(key);
     }
 
+    /// Rolls back both repair ledgers after a refused repair append, so
+    /// the same failure observation can plan the repair again.
+    pub fn rollback_repair(&mut self) {
+        self.task.rollback_repair(self.ci.expected_head());
+        self.ci.rollback_repair();
+    }
+
     /// Starts a new PR/CI round after repair while preserving repair history.
     pub fn begin_round(&mut self, expected_head: impl Into<String>) {
         self.ci = CiFlowState::new(expected_head);

@@ -47,6 +47,7 @@ fn project(store: &Store, task: &TaskId) -> agentdock_orchestrator::tasks::PrCiP
         checks: &checks,
         live_status: None,
         publish_blockers: None,
+        entered_ci_seq: None,
     })
 }
 

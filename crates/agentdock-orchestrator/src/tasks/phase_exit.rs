@@ -78,6 +78,12 @@ pub enum PhaseError {
     HeadChanged { expected: String, found: String },
     #[error("no CI checks were reported; completion needs CI evidence")]
     NoChecks,
+    #[error("CI is still pending; completion needs a successful CI observation")]
+    CiPending,
+    #[error("CI failed; completion needs a successful CI observation")]
+    CiFailed,
+    #[error("CI status is unavailable; completion needs a successful CI observation")]
+    CiUnavailable,
 }
 
 struct CheckedPlanRequest {
@@ -188,6 +194,11 @@ impl TaskService {
     }
 
     /// Plans T39 for the user's Accept action.
+    ///
+    /// Only a `Success` observation may complete: every other kind is
+    /// refused here, before the checked transition runs, so a pending,
+    /// failed, or unavailable CI can never plan `Complete` even when the
+    /// supplied facts claim passing checks.
     pub fn plan_accept_ci(
         &self,
         state: TaskState,
@@ -195,16 +206,32 @@ impl TaskService {
         facts: &TaskFacts,
         now: Timestamp,
     ) -> Result<PhasePlan, PhaseError> {
-        if matches!(observation, CiObservationKind::NoChecks) {
-            return Err(PhaseError::NoChecks);
-        }
-        if let CiObservationKind::HeadChanged { expected, found } = observation {
-            return Err(PhaseError::HeadChanged {
-                expected: expected.clone(),
-                found: found.clone(),
-            });
+        match observation {
+            CiObservationKind::Success => {}
+            CiObservationKind::NoChecks => return Err(PhaseError::NoChecks),
+            CiObservationKind::Pending => return Err(PhaseError::CiPending),
+            CiObservationKind::Failure { .. } => return Err(PhaseError::CiFailed),
+            CiObservationKind::Unavailable => return Err(PhaseError::CiUnavailable),
+            CiObservationKind::HeadChanged { expected, found } => {
+                return Err(PhaseError::HeadChanged {
+                    expected: expected.clone(),
+                    found: found.clone(),
+                });
+            }
         }
         self.phase_exit_plan(state, PhaseExit::Complete, facts, now)
+    }
+
+    /// Rolls back the repair ledger entry for `head`.
+    ///
+    /// The caller invokes this when the repair plan's append is refused, so
+    /// the same failure observation can plan the repair again instead of
+    /// staying stuck at `AlreadyRepairedForHead`.
+    pub fn rollback_repair(&mut self, head: &str) {
+        if self.repair_triggered_for_head.as_deref() == Some(head.to_ascii_lowercase().as_str()) {
+            self.repair_triggered_for_head = None;
+            self.repair_history.pop();
+        }
     }
 
     /// Plans the P8-4 exits that P8-3 `phase_exit` will later execute.
@@ -273,17 +300,20 @@ impl TaskService {
                 reason: StayReason::AlreadyRepairedForHead,
             });
         }
-        self.repair_triggered_for_head = Some(head);
-        self.repair_history.push(Round {
+        // Plan against a candidate ledger first: the repair is committed
+        // only after checked planning succeeds, so a refused plan leaves
+        // the failure retryable instead of consuming the one repair.
+        let mut candidate = self.repair_history.clone();
+        candidate.push(Round {
             phase: TaskState::Ci,
             failing: failed.iter().cloned().collect::<BTreeSet<_>>(),
         });
-        if let Some(reason) = stop_reason(&self.repair_history, self.max_repair_rounds) {
+        let plan = if let Some(reason) = stop_reason(&candidate, self.max_repair_rounds) {
             let message = match reason {
                 RepairStopReason::MaxRounds => "repair round limit reached",
                 RepairStopReason::SameFailureTwice => "same CI failure twice",
             };
-            let plan = self.phase_exit_plan(
+            self.phase_exit_plan(
                 state,
                 PhaseExit::Fail(Failure {
                     code: "repair_limit".to_owned(),
@@ -291,10 +321,12 @@ impl TaskService {
                 }),
                 facts,
                 now,
-            )?;
-            return Ok(PhaseOutcome::Transition(Box::new(plan)));
-        }
-        let plan = self.phase_exit_plan(state, PhaseExit::Repair { failed }, facts, now)?;
+            )?
+        } else {
+            self.phase_exit_plan(state, PhaseExit::Repair { failed }, facts, now)?
+        };
+        self.repair_triggered_for_head = Some(head);
+        self.repair_history = candidate;
         Ok(PhaseOutcome::Transition(Box::new(plan)))
     }
 
@@ -514,6 +546,58 @@ mod tests {
             ),
             Err(PhaseError::Transition(_))
         ));
+    }
+
+    #[test]
+    fn accept_refuses_pending_failure_and_unavailable() {
+        let service = TaskService::new(3);
+        assert_eq!(
+            service.plan_accept_ci(TaskState::Ci, &CiObservationKind::Pending, &facts(), now()),
+            Err(PhaseError::CiPending)
+        );
+        assert_eq!(
+            service.plan_accept_ci(
+                TaskState::Ci,
+                &CiObservationKind::Failure {
+                    failed: vec!["rust-linux".into()]
+                },
+                &facts(),
+                now()
+            ),
+            Err(PhaseError::CiFailed)
+        );
+        assert_eq!(
+            service.plan_accept_ci(
+                TaskState::Ci,
+                &CiObservationKind::Unavailable,
+                &facts(),
+                now()
+            ),
+            Err(PhaseError::CiUnavailable)
+        );
+    }
+
+    #[test]
+    fn rolled_back_repair_can_be_planned_again() {
+        let mut service = TaskService::new(3);
+        let failure = || CiObservationKind::Failure {
+            failed: vec!["rust-linux".into()],
+        };
+        let first = transition(
+            service
+                .plan_ci_observation(TaskState::Ci, "aaaa", failure(), &facts(), now())
+                .unwrap(),
+        );
+        assert_eq!(first.rule_id, "T38");
+        service.rollback_repair("AAAA");
+        assert!(service.repair_history().is_empty());
+        let retry = transition(
+            service
+                .plan_ci_observation(TaskState::Ci, "aaaa", failure(), &facts(), now())
+                .unwrap(),
+        );
+        assert_eq!(retry.rule_id, "T38");
+        assert_eq!(retry.to, TaskState::Running);
     }
 
     #[test]

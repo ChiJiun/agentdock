@@ -227,6 +227,40 @@ fn refused_append_rolls_back_adapter_bookkeeping() {
 }
 
 #[test]
+fn refused_repair_append_can_be_retried_after_rollback() {
+    let mut flow = PrCiFlow::new(SHA_A, 3);
+    let outcome = flow
+        .observe_ci(
+            TaskState::Ci,
+            &snapshot(SHA_A, CiBucket::Fail, CiVerdict::Failure),
+            &facts(),
+            now(),
+        )
+        .unwrap();
+    let batch = batch_for_ci_integration(&ctx(), &outcome, flow.ci().known()).unwrap();
+    let mut sink = RefusingSink::default();
+    assert!(matches!(
+        execute_batch(batch, &mut sink),
+        AppendExecution::Refused { .. }
+    ));
+
+    flow.rollback_repair();
+    let retry = flow
+        .observe_ci(
+            TaskState::Ci,
+            &snapshot(SHA_A, CiBucket::Fail, CiVerdict::Failure),
+            &facts(),
+            now(),
+        )
+        .unwrap();
+    let retry_batch = batch_for_ci_integration(&ctx(), &retry, flow.ci().known()).unwrap();
+    assert_eq!(
+        task_transitions(&retry_batch.events),
+        vec![(TaskState::Ci, TaskState::Running)]
+    );
+}
+
+#[test]
 fn unknown_finish_check_is_refused_before_append() {
     let mut flow = PrCiFlow::new(SHA_A, 3);
     let pending = flow

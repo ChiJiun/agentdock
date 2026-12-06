@@ -109,6 +109,12 @@ impl CiFlowState {
         );
     }
 
+    /// Clears the repair marker when the repair append was refused, so the
+    /// next failure observation reports `Repair` again.
+    pub fn rollback_repair(&mut self) {
+        self.repair_triggered_for_head = None;
+    }
+
     /// Marks a known check finished after the event writer commits the finish.
     pub fn record_finished(&mut self, key: &str) {
         if let Some(known) = self.known.get_mut(key) {

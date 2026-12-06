@@ -6,7 +6,10 @@
 //! never decides availability itself: `actions` is computed here, and the
 //! accept command re-derives the same view before appending anything.
 //!
-//! Durable derivation mirrors the store's `ci_checks` fact: no CI checks is
+//! Durable derivation mirrors the store's `ci_checks` fact: only CI checks
+//! started after `entered_ci_seq` count (the current CI round, as in
+//! `projector/facts.rs`), so a stale failure from an earlier repair round
+//! cannot block the current round. Within the round: no CI checks is
 //! `NoChecks` (negative evidence, never a pass), any running check is
 //! `Pending`, any non-passed finished check is `Failure`, and `Success`
 //! needs at least one CI check with every CI check passed. `HeadChanged`
@@ -28,8 +31,13 @@ use super::pr_phase::PublishBlocker;
 /// mean "gate not evaluated", never "gate passed".
 pub struct PhaseInputs<'a> {
     pub task_state: TaskState,
-    /// Every check of the task; CI-origin checks are selected inside.
+    /// Every check of the task; current-round CI-origin checks are
+    /// selected inside.
     pub checks: &'a [CheckRow],
+    /// Seq at which the task entered its current CI round; CI checks
+    /// started at or before it belong to earlier rounds. `None` counts
+    /// from the beginning, mirroring the store fact.
+    pub entered_ci_seq: Option<u64>,
     pub live_status: Option<&'a CiStatus>,
     pub publish_blockers: Option<&'a [PublishBlocker]>,
 }
@@ -107,10 +115,11 @@ pub enum ActionReason {
 
 /// Derives the phase view. Pure: same inputs, same view.
 pub fn project_phase(inputs: &PhaseInputs<'_>) -> PrCiPhaseView {
+    let since = inputs.entered_ci_seq.unwrap_or(0);
     let ci_checks: Vec<&CheckRow> = inputs
         .checks
         .iter()
-        .filter(|c| c.origin == CheckOrigin::Ci)
+        .filter(|c| c.origin == CheckOrigin::Ci && c.started_seq > since)
         .collect();
     let status = inputs
         .live_status
@@ -279,6 +288,10 @@ mod tests {
     use agentdock_core::{CheckId, TaskId};
 
     fn check(name: &str, origin: CheckOrigin, state: CheckState) -> CheckRow {
+        check_at(name, origin, state, 1)
+    }
+
+    fn check_at(name: &str, origin: CheckOrigin, state: CheckState, started_seq: u64) -> CheckRow {
         CheckRow {
             id: CheckId::generate(),
             task_id: TaskId::generate(),
@@ -286,7 +299,7 @@ mod tests {
             origin,
             state,
             exit_code: None,
-            started_seq: 1,
+            started_seq,
         }
     }
 
@@ -296,6 +309,7 @@ mod tests {
             checks,
             live_status: None,
             publish_blockers: None,
+            entered_ci_seq: None,
         })
     }
 
@@ -326,6 +340,7 @@ mod tests {
             checks: &[],
             live_status: None,
             publish_blockers: Some(&[PublishBlocker::NoPr]),
+            entered_ci_seq: None,
         });
         assert_eq!(
             blocked.actions.publish.reason,
@@ -336,6 +351,7 @@ mod tests {
             checks: &[],
             live_status: None,
             publish_blockers: Some(&[]),
+            entered_ci_seq: None,
         });
         assert!(ready.actions.publish.available);
         assert_eq!(ready.actions.publish.actor, ActionActor::Integration);
@@ -402,6 +418,34 @@ mod tests {
     }
 
     #[test]
+    fn stale_round_one_failure_does_not_block_round_two_accept() {
+        let checks = [
+            check_at("test", CheckOrigin::Ci, CheckState::Failed, 3),
+            check_at("test", CheckOrigin::Ci, CheckState::Passed, 9),
+        ];
+        let v = project_phase(&PhaseInputs {
+            task_state: TaskState::Ci,
+            checks: &checks,
+            live_status: None,
+            publish_blockers: None,
+            entered_ci_seq: Some(5),
+        });
+        assert_eq!(
+            v.phase,
+            PhaseView::Ci {
+                status: CiStatus::Success,
+                checks: vec![CiCheckView {
+                    name: "test".to_owned(),
+                    state: CheckState::Passed,
+                    exit_code: None
+                }]
+            }
+        );
+        assert!(v.actions.accept.available);
+        assert_eq!(accept_refusal(&v), None);
+    }
+
+    #[test]
     fn live_head_changed_overrides_durable_success() {
         let passed = [check("test", CheckOrigin::Ci, CheckState::Passed)];
         let live = CiStatus::HeadChanged {
@@ -413,6 +457,7 @@ mod tests {
             checks: &passed,
             live_status: Some(&live),
             publish_blockers: None,
+            entered_ci_seq: None,
         });
         assert_eq!(accept_refusal(&v), Some(ActionReason::HeadChanged));
         assert!(!v.actions.repair.available);
