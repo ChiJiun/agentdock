@@ -19,6 +19,9 @@
 //!   resolution is committed before the agent is answered.
 //! - [`checks`] (P6-1b): [`CheckService`] runs the user's configured checks in the task worktree
 //!   and is the only writer of `check.started` / `check.finished`; no API accepts a result.
+//! - [`guarded`] (P4-3b): [`ApprovalService::execute_guarded`], every non-repeatable operation
+//!   AgentDock itself performs: record intent → host-policy approval → started → effect → result;
+//!   the effect runs only after `operation.started` committed.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -30,6 +33,7 @@ mod bound;
 pub mod checks;
 pub mod config_snapshot;
 mod error;
+pub mod guarded;
 pub mod session_runtime;
 pub mod trust_gate;
 
@@ -40,6 +44,7 @@ pub use approvals::{
 };
 pub use checks::{CheckService, CheckServiceError, RepoLookup};
 pub use error::OrchestratorError;
+pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
