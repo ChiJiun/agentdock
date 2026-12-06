@@ -45,10 +45,19 @@ source migration and codebase cleanup. They are gates, not slogans.
    checks. Process supervision, approvals, Git writes, credential handling,
    event-store replay, and update/install paths need negative tests and
    evidence bound to SHA/tree/toolchain/commands.
-4. **Formal methods stay targeted.** Use property tests, state-machine tests,
-   or model checking for approval, no-replay, worktree ownership, and event
-   ordering invariants. Do not add formal tooling as decoration; every model
-   needs a non-vacuous precondition and a counterexample path.
+4. **Find implicit state machines before formalizing them.** Inventory boolean
+   flags, status strings, event handlers, retry/cancel/timeout paths, restart
+   recovery, and UI/backend projections for Task, Session, Approval, Worktree,
+   Check, PR, and CI. Convert each implicit machine into an explicit
+   state/transition table with owner, allowed transitions, forbidden
+   transitions, side effects, and evidence. Use property tests for local
+   transitions. Use TLA+/TLC only for concurrent, restart, cancellation, or
+   integration invariants such as at-most-one integration owner, no merge
+   without valid evidence, no stale approval after head change, and no replay
+   of completed side effects. Every TLA+ model must record state bounds,
+   fairness assumptions, counterexample traces, exercised preconditions, and
+   the model-to-runtime mapping; a model whose precondition never fires is
+   vacuous and is not evidence.
 5. **Ambitious prompts resolve to evidence.** "Make it faster", "delete the
    duplicate code", "prove this invariant", and "port this module" are
    exploration prompts until they produce benchmarks, reachability evidence,
@@ -63,6 +72,11 @@ source migration and codebase cleanup. They are gates, not slogans.
 8. **Repair is evidence-gated.** Autonomous repair may propose a patch, but it
    must not widen scope, replay side effects, or claim completion without the
    same evidence a human PR would need.
+9. **Merge requires clean-context review.** The reviewer session must not carry
+   the implementation conversation's assumptions or conclusions. Give it only
+   the PR diff, linked issue/ADR, repository rules, and evidence artifacts; it
+   must independently pass or block the PR before merge. A same-context agent
+   summary, CI green alone, or author self-review is not a substitute.
 
 ## Current-codebase refactor tranches
 
@@ -76,7 +90,7 @@ more foreign code.
 | R2 vacuous-test sweep | Tests can pass while exercising nothing important | Search for tests with weak assertions, skipped setup, or mocks that replace the unit under test | At least one negative fixture or mutation-style check per critical workflow touched |
 | R3 guardrail conversion | Repeated review findings should stop recurring | Convert the top repeated findings into clippy config, type constraints, or regression tests | Guardrail fails on the old pattern and passes on the fixed pattern |
 | R4 feature-map pilot | UI/backend changes need executable maps | Map one flow end to end: create task -> prepare worktree -> run mock agent -> approval -> evidence -> review | Feature map names entry points, side effects, and evidence artifacts |
-| R5 invariant tests | Approval/no-replay/event ordering are safety-critical | Add property/state-machine tests for approval decisions, event replay, and worktree ownership | Counterexample search runs in CI or a documented targeted command |
+| R5 implicit state machines | Approval/no-replay/event ordering are safety-critical and partly implicit | Inventory Task/Session/Approval/Worktree/Check/PR/CI flags, handlers, retry/cancel/timeout/restart paths; publish state/transition tables; add property tests for local transitions and one TLA+/TLC model for integration ownership or stale-approval races | Inventory has no unowned status/flag; TLA+ counterexample search runs in CI or a documented targeted command with exercised preconditions |
 | R6 comment cleanup | Comments should not become stale architecture | Remove narration comments in touched files; keep invariant comments with links | Diff shows comment deletions or link-backed invariant comments only |
 
 ## Candidate matrix
@@ -135,8 +149,16 @@ verification fields:
 - Import-tree diff before/after, including transitive licenses.
 - Feature map for the user-visible behavior being preserved or added.
 - Negative tests for the failure mode the candidate is supposed to prevent.
+- Implicit state machine inventory for any touched Task/Session/Approval/
+  Worktree/Check/PR/CI flow, including forbidden transitions and restart or
+  cancellation paths. If TLA+/TLC is used, include bounds, fairness
+  assumptions, exercised preconditions, counterexample traces, and the
+  model-to-runtime mapping.
 - Evidence bound to SHA/tree/toolchain/commands; agent summaries are not
   evidence.
+- Clean-context review result: reviewer session had no implementation-context
+  pollution, reviewed the diff and evidence independently, and explicitly
+  passed or blocked merge.
 - Rollback path: feature flag, facade swap, dependency removal, or revert
   commit that does not replay side effects.
 - Upstream tracking owner and cadence for security fixes.
