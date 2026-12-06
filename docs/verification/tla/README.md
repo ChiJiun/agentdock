@@ -23,10 +23,12 @@ liveness.
 | `Integrators` | 2 | Minimum shape that can violate at-most-one ownership |
 | `MaxAttempts` | 2 | Crash plus one retry; verified bound (see Run results) |
 
-The witness and mutation checks below were run at `MaxAttempts = 3`.
-Raising the proof bound to 3 is a longer optional run; the state space
-grows sharply (a 3-attempt run passed depth 33 / 7M distinct states
-without completing inside the pilot session).
+The witness checks run at `MaxAttempts = 3` (set in
+`AgentDockApprovalWitness.cfg`); the mutation checks copy the proof
+config and run at `MaxAttempts = 2`, which is enough to reach each
+counterexample. Raising the proof bound to 3 is a longer optional run;
+the state space grows sharply (a 3-attempt run passed depth 33 / 7M
+distinct states without completing inside the pilot session).
 
 ## Invariants checked
 
@@ -68,7 +70,8 @@ Toolchain: Temurin JRE 17.0.21.1+2, TLC 2026.12.03.193208, `-workers 4`.
 - Witnesses (`MaxAttempts = 3`, one invariant per run): all three
   violated as expected — head change after approval (27 distinct states),
   unknown effect reached (622), completion reached (557).
-- Mutations (`MaxAttempts = 3`): all four killed —
+- Mutations (`MaxAttempts = 2`, proof config copied by
+  `run_mutations.sh`): all four killed —
   `MutStaleApproval` → `NoStaleApprovalStart`,
   `MutTwoOwners` → `AtMostOneOwner`,
   `MutReplay` → `NoCompletedReplay`,
