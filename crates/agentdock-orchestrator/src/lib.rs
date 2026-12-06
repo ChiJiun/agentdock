@@ -32,6 +32,7 @@ pub mod config_snapshot;
 mod error;
 pub mod guarded;
 pub mod session_runtime;
+pub mod tasks;
 pub mod trust_gate;
 
 pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
