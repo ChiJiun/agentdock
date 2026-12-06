@@ -85,3 +85,16 @@ V1 expands Local CI, caching and the integration queue via #47–#49. V2 and Lat
 - Inventory the real CI check names and triggers first, so each required check runs on every relevant PR. Add Rust/Tauri Windows CI as required only after it is stable.
 - For a single maintainer, a required human approving review may make PRs unmergeable. Confirm available reviewers and that the ruleset is satisfiable before enabling it.
 - Changing a ruleset needs repository administration permission. A merged docs PR does not show that permission.
+
+## Source-backed agent verification rollout
+
+Specification: [Agent verification workflow](research/agent-verification-workflow.md), [#66](https://github.com/ChiJiun/agentdock/issues/66). This is a phased extension, not a prerequisite for the first usable desktop Alpha.
+
+| Stage | Deliverable | Acceptance |
+| --- | --- | --- |
+| P0 | Three reproducible failure-to-guardrail conversions | Negative fixtures fail before guardrail and pass after; measure false positives and overhead |
+| P1 | One real user-path verification skill and 3–5 feature maps | Launch/doctor/drive/evidence/cleanup succeeds; evidence survives cleanup; native vs mock explicitly distinguished |
+| P2 | Implicit state machine inventory for Task/Session/Approval/Worktree/Check/PR/CI, one TLA+/TLC concurrency/restart/cancellation model, and one small Lean policy pilot | Record counterexample, assumptions, exercised preconditions and runtime conformance tests; no ungrounded production-proof claim |
+| P3 | Comparative verified-completion benchmark | Median/p90 duration, human interventions, escaped defects, CI time and token cost compared with baseline |
+
+Re-use #65, #49, #48, #6 and existing CI/approval gates rather than building a second controller.
