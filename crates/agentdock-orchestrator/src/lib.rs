@@ -28,6 +28,7 @@ pub mod acceptance;
 mod acp_map;
 pub mod approvals;
 mod bound;
+pub mod checks;
 pub mod config_snapshot;
 mod error;
 pub mod guarded;
