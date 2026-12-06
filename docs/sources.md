@@ -13,6 +13,8 @@ Snapshot: 2026-11-17 (source audit for [Issue #1](https://github.com/ChiJiun/age
 5. **Track provenance.** Every transplanted file requires source repository, immutable commit, path, license, derivative changes, upstream update policy and test coverage.
 6. **Prefer one owner for each concern.** Do not combine different agent loops into a massive core.
 
+The executable candidate queue for future dependency, protocol-adapter, reuse, reimplementation, research-only, and excluded decisions is maintained in [research/source-migration-candidates.md](research/source-migration-candidates.md). That matrix does not authorize copying by itself; each candidate still needs the migration PR template below.
+
 ## How this snapshot was verified
 
 - Full commit SHAs, default branches and SPDX license IDs were read from the GitHub REST API (`gh api repos/<owner>/<repo>` and `.../commits/<branch>`) on 2026-11-17.
