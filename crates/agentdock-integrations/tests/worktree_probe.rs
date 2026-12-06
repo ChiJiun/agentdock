@@ -207,6 +207,30 @@ async fn branch_only_detected() {
 }
 
 #[tokio::test]
+async fn branch_only_reconciles_after_manager_restart() {
+    let fx = fixture().await;
+    let a = fx.plan().await;
+    // Crash point: the branch was created, but `git worktree add` never registered a worktree.
+    ok(&fx.src, &["branch", "--no-track", &a.branch]);
+    let branch_tip = ok(&fx.src, &["rev-parse", &format!("refs/heads/{}", a.branch)]);
+    ok(&fx.src, &["commit", "-q", "--allow-empty", "-m", "later"]);
+
+    let restarted = fx.manager(std::slice::from_ref(&fx.src));
+    drop(fx.mgr);
+    assert_eq!(restarted.probe(&a).await, WorktreeStatus::BranchOnly);
+    let created = restarted.create(&a).await.unwrap();
+    assert!(created.reused_existing_branch && !created.already_existed);
+    assert_eq!(created.base_sha, branch_tip);
+    assert_eq!(
+        restarted.probe(&a).await,
+        WorktreeStatus::Ready {
+            head_sha: branch_tip
+        }
+    );
+    assert!(restarted.task_scope(&a).await.is_ok());
+}
+
+#[tokio::test]
 async fn orphan_folder_detected_and_kept() {
     let fx = fixture().await;
     let a = fx.plan().await;
