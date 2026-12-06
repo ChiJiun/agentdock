@@ -15,3 +15,13 @@
 - Working in an environment with other services: no system package upgrades, systemctl, firewall changes or unrelated container operations.
 - After editing, inspect diff and run targeted tests/build/lint. Clearly distinguish implemented vs tested.
 - Prefer feature branches + PRs; main should remain a stable documentation baseline.
+
+## Verification and code quality
+
+- Verification claims must bind evidence to SHA/tree, toolchain, commands and observed side effects. An agent statement, mock, model-checker run or screenshot alone is not merge proof.
+- Ambitious prompts are exploration aids only. Speed, deletion, bug-fix and invariant claims must resolve to benchmarks, reachability evidence, property/regression tests or counterexample searches.
+- Turn repeated failures into guardrails in this order: type/API/architecture constraint, lint/static check, regression or property test, runtime check, then AGENTS.md reminder. Include a negative fixture where practical.
+- Quality terms in issues must map to observable checks. Watch for vacuous truth: a test or proof that passes because its precondition was never exercised is not evidence.
+- For Task/Session/Approval/Worktree/Check/PR/CI changes, inventory implicit state machines before formalizing them; use TLA+/TLC only for concurrent, restart, cancellation, retry or integration invariants with exercised preconditions and model-to-runtime mapping.
+- Comments default to none. Allow only why, invariant, safety-boundary, protocol-quirk or external-bug comments linked to an ADR, issue or test; delete stale comments in the same diff.
+- Keep detailed rationale in docs/ADRs/issues. This file should stay short enough that agents actually follow it.
