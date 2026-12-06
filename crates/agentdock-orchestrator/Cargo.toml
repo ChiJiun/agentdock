@@ -13,6 +13,7 @@ workspace = true
 agentdock-acp = { path = "../agentdock-acp" }
 agentdock-core = { path = "../agentdock-core" }
 # `CheckFile::for_project` (P6-1a): acceptance items verified by a check name one (P6-3).
+# Check runner, worktree scope and Git for CheckService (P6-1b).
 agentdock-integrations = { path = "../agentdock-integrations" }
 # Workspace trust rules, scan and evaluation for TrustGate (P3-9).
 agentdock-policy = { path = "../agentdock-policy" }
@@ -28,6 +29,8 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # `rt` (spawn, spawn_blocking for the store and the output governor), `sync` (channels, watch),
 # `time` (flush timer, cancel_ack wait), `macros` (`select!`).
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+# `CancellationToken` taken by CheckService::run / run_all (P6-1 section 9; already in Cargo.lock).
+tokio-util = "0.7.20"
 
 [dev-dependencies]
 # `fixture-replay`: the tests replay every event they produced into a fresh store.
@@ -37,3 +40,9 @@ agentdock-store = { path = "../agentdock-store", features = ["fixture-replay"] }
 # in Cargo.lock (CONVENTIONS §0 rule 2 (b)).
 rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "backup"] }
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+# P6-1b check_events: canonical temp paths (same version agentdock-integrations uses).
+dunce = "1.0.5"
+
+[target.'cfg(windows)'.dev-dependencies]
+# P6-1b check_events: junction for the relocated-worktree test (same version P5-3 uses).
+junction = { version = "1.4.2", default-features = false }
