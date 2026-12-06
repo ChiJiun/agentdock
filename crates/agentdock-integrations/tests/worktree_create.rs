@@ -347,6 +347,62 @@ async fn existing_unregistered_folder_is_orphan_and_kept() {
 }
 
 #[tokio::test]
+async fn branch_and_unregistered_folder_crash_keeps_both() {
+    let fx = fixture().await;
+    let plan = fx.plan(&TaskId::generate()).await;
+    // Simulated crash after `git branch` and after a partial folder appeared, but before Git
+    // registered the worktree. Reconciliation must not delete either side of the partial state.
+    ok(&fx.src, &["branch", "--no-track", &plan.branch, "HEAD"]);
+    std::fs::create_dir_all(&plan.path).unwrap();
+    std::fs::write(plan.path.join("partial.txt"), "partial\n").unwrap();
+    let before = branches(&fx.src);
+
+    let r = fx.mgr.create(&plan).await;
+    assert!(
+        matches!(&r, Err(WorktreeError::Orphan { path }) if *path == plan.path),
+        "{r:?}"
+    );
+    assert!(branch_exists(&fx.src, &plan.branch));
+    assert_eq!(branches(&fx.src), before);
+    assert_eq!(
+        std::fs::read_to_string(plan.path.join("partial.txt")).unwrap(),
+        "partial\n"
+    );
+    assert_eq!(
+        entries(&plan.path),
+        BTreeSet::from(["partial.txt".to_string()])
+    );
+}
+
+#[tokio::test]
+async fn create_revalidates_same_path_after_registration_changed() {
+    let fx = fixture().await;
+    let plan = fx.plan(&TaskId::generate()).await;
+    fx.mgr.create(&plan).await.unwrap();
+
+    // The recorded path is later registered for another branch. A restarted manager must
+    // revalidate the same path instead of treating the old plan as still owned by this task.
+    ok(&fx.src, &["worktree", "remove", s(&plan.path)]);
+    ok(&fx.src, &["branch", "other"]);
+    ok(&fx.src, &["worktree", "add", s(&plan.path), "other"]);
+    let restarted = fx
+        .manager(std::slice::from_ref(&fx.src), fx.root.clone())
+        .unwrap();
+
+    let r = restarted.create(&plan).await;
+    assert!(
+        matches!(&r, Err(WorktreeError::Orphan { path }) if *path == plan.path),
+        "{r:?}"
+    );
+    assert_eq!(
+        ok(&plan.path, &["symbolic-ref", "--short", "HEAD"]),
+        "other"
+    );
+    assert!(branch_exists(&fx.src, &plan.branch));
+    assert!(branch_exists(&fx.src, "other"));
+}
+
+#[tokio::test]
 async fn branch_checked_out_elsewhere_is_rejected() {
     let fx = fixture().await;
     let plan = fx.plan(&TaskId::generate()).await;

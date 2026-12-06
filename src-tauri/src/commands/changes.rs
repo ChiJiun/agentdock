@@ -723,6 +723,23 @@ mod tests {
             assert_eq!(err.code, "path_not_changed", "{unlisted}");
         }
 
+        // Same recorded path, different registered branch: store finalization must not revive
+        // the old task scope, and the changes command must not auto-create or repair it.
+        git_ok(
+            &repo,
+            &["worktree", "remove", "--force", plan.path.to_str().unwrap()],
+        );
+        git_ok(&repo, &["branch", "other"]);
+        git_ok(
+            &repo,
+            &["worktree", "add", plan.path.to_str().unwrap(), "other"],
+        );
+        assert_eq!(summary(&task).unwrap_err().code, "worktree_not_ready");
+        assert_eq!(
+            git_ok(&plan.path, &["symbolic-ref", "--short", "HEAD"]),
+            "other"
+        );
+
         std::fs::remove_dir_all(&plan.path).unwrap();
         assert_eq!(summary(&task).unwrap_err().code, "worktree_not_ready");
         drop(ready);
