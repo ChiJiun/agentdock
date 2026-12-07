@@ -1,0 +1,12 @@
+{
+  "approval_id": "apr_01JD0000000000000000000000",
+  "task_id": "tsk_01JD0000000000000000000000",
+  "source": "acp_permission",
+  "classified_kind": "command",
+  "operation_kind": "tool_call",
+  "title": "Run the unit tests",
+  "operation_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "expires_at": "2026-12-04T02:10:00.000Z",
+  "user_only": false,
+  "policy_hint": "ask_user"
+}
