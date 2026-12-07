@@ -1,0 +1,71 @@
+//! Repair stop conditions (P8-3 §1, ADR-0002 PRL-3).
+//!
+//! Pure: the caller records one [`Round`] per failed verification or CI
+//! observation and asks whether another repair may start.
+
+use std::collections::BTreeSet;
+
+use agentdock_core::TaskState;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Round {
+    pub phase: TaskState,
+    pub failing: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairStopReason {
+    MaxRounds,
+    SameFailureTwice,
+}
+
+pub fn stop_reason(history: &[Round], max_rounds: u8) -> Option<RepairStopReason> {
+    if let [.., previous, latest] = history {
+        if previous.phase == latest.phase
+            && !latest.failing.is_empty()
+            && previous.failing == latest.failing
+        {
+            return Some(RepairStopReason::SameFailureTwice);
+        }
+    }
+    if history.len() > usize::from(max_rounds) {
+        return Some(RepairStopReason::MaxRounds);
+    }
+    None
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn round(phase: TaskState, failing: &[&str]) -> Round {
+        Round {
+            phase,
+            failing: failing.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn same_failure_twice_stops_before_round_limit() {
+        let history = [
+            round(TaskState::Ci, &["rust-linux"]),
+            round(TaskState::Ci, &["rust-linux"]),
+        ];
+        assert_eq!(
+            stop_reason(&history, 3),
+            Some(RepairStopReason::SameFailureTwice)
+        );
+    }
+
+    #[test]
+    fn exceeding_round_limit_stops() {
+        let history = [
+            round(TaskState::Ci, &["a"]),
+            round(TaskState::Ci, &["b"]),
+            round(TaskState::Ci, &["c"]),
+            round(TaskState::Ci, &["d"]),
+        ];
+        assert_eq!(stop_reason(&history, 3), Some(RepairStopReason::MaxRounds));
+    }
+}
