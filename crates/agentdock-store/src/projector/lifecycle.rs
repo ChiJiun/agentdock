@@ -116,6 +116,7 @@ struct Task {
     awaiting_approval_id: Option<String>,
     paused: bool,
     policy: AutoResumePolicy,
+    entered_ci_seq: Option<i64>,
     /// `None`: no checkpoint; `Some(None)`: the latest checkpoint carries no worktree.
     checkpoint: Option<Option<CheckpointWorktree>>,
 }
@@ -128,11 +129,12 @@ fn task(tx: &Transaction<'_>, id: &str) -> R<Task> {
         String,
         Option<i64>,
         Option<String>,
+        Option<i64>,
     );
-    let (state, awaiting, intr, policy, cp_seq, cp): Cols = tx
+    let (state, awaiting, intr, policy, cp_seq, cp, entered_ci_seq): Cols = tx
         .query_row(
             "SELECT state, awaiting_approval_id, interruption_json, auto_resume_policy_json, \
-             checkpoint_seq, checkpoint_worktree_json FROM tasks WHERE task_id = ?1",
+             checkpoint_seq, checkpoint_worktree_json, entered_ci_seq FROM tasks WHERE task_id = ?1",
             [id],
             |r| {
                 Ok((
@@ -142,6 +144,7 @@ fn task(tx: &Transaction<'_>, id: &str) -> R<Task> {
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
+                    r.get(6)?,
                 ))
             },
         )
@@ -160,6 +163,7 @@ fn task(tx: &Transaction<'_>, id: &str) -> R<Task> {
         paused: state == TaskState::Interrupted
             && interruption.is_some_and(|i| i.reason == InterruptionReason::UserPaused),
         policy: serde_json::from_str(&policy)?,
+        entered_ci_seq,
         checkpoint,
     })
 }
@@ -1536,6 +1540,26 @@ fn operation_recorded(
     Ok(())
 }
 
+/// Current CI evidence for a merge start: at least one CI check started
+/// after the task entered `ci`, and every such check passed. An approval
+/// detour does not reset `entered_ci_seq`, so evidence from before the
+/// detour still counts; evidence from an earlier `ci` entry does not.
+fn current_ci_evidence_passed(tx: &Transaction<'_>, t: &Task, task_id: &str) -> R<bool> {
+    let since = t.entered_ci_seq.unwrap_or(0);
+    let mut stmt = tx.prepare(
+        "SELECT state FROM checks WHERE task_id = ?1 AND origin = 'ci' AND started_seq > ?2",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![task_id, since])?;
+    let mut started = 0usize;
+    while let Some(r) = rows.next()? {
+        started += 1;
+        if wire::<CheckState>(&r.get::<_, String>(0)?)? != CheckState::Passed {
+            return Ok(false);
+        }
+    }
+    Ok(started > 0)
+}
+
 /// Rules 3, 4, 9, 10; validator lines 980-1020.
 fn operation_started(
     tx: &Transaction<'_>,
@@ -1595,6 +1619,11 @@ fn operation_started(
                 "pr_merge expected_sha must equal the PR head AgentDock last pushed ({})",
                 head.as_deref().unwrap_or("None")
             )
+        })?;
+        ensure(current_ci_evidence_passed(tx, &t, &op.task_id)?, || {
+            "pr_merge cannot start without current CI evidence: CI checks since entering ci \
+             must have passed"
+                .into()
         })?;
     }
     ensure(op_states(op.kind).contains(&t.state), || {
