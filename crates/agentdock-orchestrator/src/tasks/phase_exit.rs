@@ -121,6 +121,11 @@ impl TaskService {
         &self.repair_history
     }
 
+    /// Clears the head-change stop so a new round can plan again.
+    pub fn begin_round(&mut self) {
+        self.stopped_head = None;
+    }
+
     /// Plans T34 when P8-4's publish gate has already passed.
     pub fn plan_pr_published(
         &self,
@@ -161,12 +166,7 @@ impl TaskService {
         facts: &TaskFacts,
         now: Timestamp,
     ) -> Result<PhaseOutcome, PhaseError> {
-        if let Some((expected, found)) = &self.stopped_head {
-            return Err(PhaseError::HeadChanged {
-                expected: expected.clone(),
-                found: found.clone(),
-            });
-        }
+        self.ensure_not_stopped()?;
         if state != TaskState::Ci {
             return Err(self.forbidden(state, TaskState::Running, facts, now));
         }
@@ -206,6 +206,7 @@ impl TaskService {
         facts: &TaskFacts,
         now: Timestamp,
     ) -> Result<PhasePlan, PhaseError> {
+        self.ensure_not_stopped()?;
         match observation {
             CiObservationKind::Success => {}
             CiObservationKind::NoChecks => return Err(PhaseError::NoChecks),
@@ -242,6 +243,9 @@ impl TaskService {
         facts: &TaskFacts,
         now: Timestamp,
     ) -> Result<PhasePlan, PhaseError> {
+        if matches!(exit, PhaseExit::Complete) {
+            self.ensure_not_stopped()?;
+        }
         let (to, actor, trigger) = match (&exit, state) {
             (PhaseExit::Complete, TaskState::Ci) => (
                 TaskState::Completed,
@@ -328,6 +332,16 @@ impl TaskService {
         self.repair_triggered_for_head = Some(head);
         self.repair_history = candidate;
         Ok(PhaseOutcome::Transition(Box::new(plan)))
+    }
+
+    fn ensure_not_stopped(&self) -> Result<(), PhaseError> {
+        if let Some((expected, found)) = &self.stopped_head {
+            return Err(PhaseError::HeadChanged {
+                expected: expected.clone(),
+                found: found.clone(),
+            });
+        }
+        Ok(())
     }
 
     fn checked_plan(
@@ -526,6 +540,59 @@ mod tests {
             ),
             Err(PhaseError::HeadChanged { .. })
         ));
+    }
+
+    #[test]
+    fn stopped_head_blocks_accept_with_retained_success() {
+        let mut service = TaskService::new(3);
+        let _ = service
+            .plan_ci_observation(
+                TaskState::Ci,
+                "aaaa",
+                CiObservationKind::HeadChanged {
+                    expected: "aaaa".into(),
+                    found: "bbbb".into(),
+                },
+                &facts(),
+                now(),
+            )
+            .unwrap();
+        assert_eq!(
+            service.plan_accept_ci(TaskState::Ci, &CiObservationKind::Success, &facts(), now()),
+            Err(PhaseError::HeadChanged {
+                expected: "aaaa".into(),
+                found: "bbbb".into(),
+            })
+        );
+        assert_eq!(
+            service.phase_exit_plan(TaskState::Ci, PhaseExit::Complete, &facts(), now()),
+            Err(PhaseError::HeadChanged {
+                expected: "aaaa".into(),
+                found: "bbbb".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn begin_round_clears_head_changed_stop() {
+        let mut service = TaskService::new(3);
+        let _ = service
+            .plan_ci_observation(
+                TaskState::Ci,
+                "aaaa",
+                CiObservationKind::HeadChanged {
+                    expected: "aaaa".into(),
+                    found: "bbbb".into(),
+                },
+                &facts(),
+                now(),
+            )
+            .unwrap();
+        service.begin_round();
+        let plan = service
+            .plan_accept_ci(TaskState::Ci, &CiObservationKind::Success, &facts(), now())
+            .unwrap();
+        assert_eq!(plan.rule_id, "T39");
     }
 
     #[test]

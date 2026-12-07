@@ -312,6 +312,72 @@ fn integrated_no_checks_and_head_change_cannot_accept() {
 }
 
 #[test]
+fn integrated_retained_success_cannot_accept_after_head_changed_stop() {
+    let mut flow = PrCiFlow::new(SHA_A, 3);
+    let success = flow
+        .observe_ci(
+            TaskState::Ci,
+            &snapshot(SHA_A, CiBucket::Pass, CiVerdict::Success),
+            &facts(),
+            now(),
+        )
+        .unwrap();
+    assert!(success.observation.accept_allowed());
+
+    let changed = flow
+        .observe_ci(
+            TaskState::Ci,
+            &snapshot(SHA_B, CiBucket::Pass, CiVerdict::Success),
+            &facts(),
+            now(),
+        )
+        .unwrap();
+    assert!(matches!(changed.phase, PhaseOutcome::Stopped { .. }));
+    assert_eq!(
+        flow.accept(TaskState::Ci, &success.observation, &facts(), now()),
+        Err(PhaseError::HeadChanged {
+            expected: SHA_A.into(),
+            found: SHA_B.into(),
+        })
+    );
+}
+
+#[test]
+fn integrated_begin_round_after_head_change_allows_new_round_accept() {
+    let mut flow = PrCiFlow::new(SHA_A, 3);
+    let changed = flow
+        .observe_ci(
+            TaskState::Ci,
+            &snapshot(SHA_B, CiBucket::Pass, CiVerdict::Success),
+            &facts(),
+            now(),
+        )
+        .unwrap();
+    assert!(matches!(changed.phase, PhaseOutcome::Stopped { .. }));
+
+    flow.begin_round(SHA_B);
+    let success = flow
+        .observe_ci(
+            TaskState::Ci,
+            &snapshot(SHA_B, CiBucket::Pass, CiVerdict::Success),
+            &facts(),
+            now(),
+        )
+        .unwrap();
+    assert_eq!(
+        success.phase,
+        PhaseOutcome::Stay {
+            reason: StayReason::CiSuccessAwaitingUser
+        }
+    );
+    let accepted = flow
+        .accept(TaskState::Ci, &success.observation, &facts(), now())
+        .unwrap();
+    assert_eq!(accepted.rule_id, "T39");
+    assert_eq!(accepted.to, TaskState::Completed);
+}
+
+#[test]
 fn integrated_pr_operation_failure_uses_checked_phase_exit() {
     let flow = PrCiFlow::new(SHA_A, 3);
     let plan = flow

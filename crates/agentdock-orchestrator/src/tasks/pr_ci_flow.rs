@@ -69,6 +69,7 @@ impl PrCiFlow {
 
     /// Starts a new PR/CI round after repair while preserving repair history.
     pub fn begin_round(&mut self, expected_head: impl Into<String>) {
+        self.task.begin_round();
         self.ci = CiFlowState::new(expected_head);
     }
 

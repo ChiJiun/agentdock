@@ -245,11 +245,10 @@ pub fn diff_ci_checks(
                 }
             }
             Some(_) => {
-                // A finished check that appears again is a GitHub re-run: start a
-                // new check id, and finish it in the same poll if already terminal.
-                plans.push(start_plan(&key, check));
-                if let Some(state) = finish {
-                    plans.push(CiEventPlan::Finish { key, state });
+                // P8-4: a re-run starts a new id only when the bucket returns
+                // to pending; a repeated terminal snapshot is idempotent.
+                if finish.is_none() {
+                    plans.push(start_plan(&key, check));
                 }
             }
         }
@@ -420,6 +419,39 @@ mod tests {
         );
         assert_eq!(plans.len(), 1);
         assert!(matches!(plans[0], CiEventPlan::Start { .. }));
+    }
+
+    #[test]
+    fn finished_terminal_check_is_not_restarted() {
+        for bucket in [CiBucket::Pass, CiBucket::Fail, CiBucket::Cancel] {
+            let plans = diff_ci_checks(
+                &known(true),
+                &snapshot(vec![check("build", Some("ci"), bucket)], CiVerdict::Success),
+            );
+            assert!(plans.is_empty());
+        }
+    }
+
+    #[test]
+    fn repeated_success_snapshot_yields_no_duplicate_plans() {
+        let mut flow = CiFlowState::new(SHA_A);
+        let snap = snapshot(
+            vec![check("build", Some("ci"), CiBucket::Pass)],
+            CiVerdict::Success,
+        );
+        let first = flow.observe_snapshot(&snap);
+        assert_eq!(first.plans.len(), 2);
+        for plan in &first.plans {
+            match plan {
+                CiEventPlan::Start { key, .. } => {
+                    flow.record_started(key.clone(), CheckId::generate());
+                }
+                CiEventPlan::Finish { key, .. } => flow.record_finished(key),
+            }
+        }
+        let second = flow.observe_snapshot(&snap);
+        assert_eq!(second.status, CiStatus::Success);
+        assert!(second.plans.is_empty());
     }
 
     #[test]
