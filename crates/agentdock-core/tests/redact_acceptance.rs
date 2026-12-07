@@ -3,6 +3,8 @@
 //! Section letters and numbers in the test names match the checklist: `a_*` names, `b01_*` ..
 //! `b11_*` spellings, `c_*` invariants. Every secret below is the obvious fake `FAKEVAL9`.
 
+use std::collections::BTreeMap;
+
 use agentdock_core::redact::*;
 use serde_json::json;
 
@@ -37,6 +39,148 @@ fn assert_all_clean(cases: &[&str]) {
     for c in cases {
         assert_clean(c);
     }
+}
+
+struct SecretShapeFixture {
+    name: &'static str,
+    input: String,
+    forbidden: &'static str,
+    rule: RedactionRule,
+    marker: &'static str,
+}
+
+#[test]
+fn named_secret_shape_fixtures_prove_each_rule_fired() {
+    let ghp = format!("ghp_{}", "0".repeat(36));
+    let pat = format!("github_pat_{}", "A1b2C3d4E5".repeat(4));
+    let fixtures = [
+        SecretShapeFixture {
+            name: "api_key/sk",
+            input: "key sk-ant-api03-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1".into(),
+            forbidden: "sk-ant-api03-Ab1Ab1Ab1Ab1Ab1Ab1Ab1Ab1",
+            rule: RedactionRule::ApiKey,
+            marker: "[REDACTED:api_key]",
+        },
+        SecretShapeFixture {
+            name: "github_token/ghp",
+            input: format!("token {ghp} end"),
+            forbidden: "ghp_000000000000000000000000000000000000",
+            rule: RedactionRule::GithubToken,
+            marker: "[REDACTED:github_token]",
+        },
+        SecretShapeFixture {
+            name: "github_token/pat",
+            input: format!("token {pat} end"),
+            forbidden: "github_pat_A1b2C3d4E5A1b2C3d4E5",
+            rule: RedactionRule::GithubToken,
+            marker: "[REDACTED:github_token]",
+        },
+        SecretShapeFixture {
+            name: "auth_header/authorization",
+            input: "Authorization: Basic FAKEVAL9".into(),
+            forbidden: FAKE,
+            rule: RedactionRule::AuthHeader,
+            marker: "[REDACTED:auth_header]",
+        },
+        SecretShapeFixture {
+            name: "auth_header/cookie",
+            input: "Cookie: sid=FAKEVAL9; Path=/".into(),
+            forbidden: FAKE,
+            rule: RedactionRule::AuthHeader,
+            marker: "[REDACTED:auth_header]",
+        },
+        SecretShapeFixture {
+            name: "auth_header/bearer",
+            input: "Bearer FAKEVAL9".into(),
+            forbidden: FAKE,
+            rule: RedactionRule::AuthHeader,
+            marker: "[REDACTED:auth_header]",
+        },
+        SecretShapeFixture {
+            name: "private_key/block",
+            input: "-----BEGIN PRIVATE KEY-----\nFAKEVAL9\n-----END PRIVATE KEY-----".into(),
+            forbidden: FAKE,
+            rule: RedactionRule::PrivateKey,
+            marker: "[REDACTED:private_key]",
+        },
+        SecretShapeFixture {
+            name: "known_secret/configured",
+            input: "configured s3cr3t-value-123 here".into(),
+            forbidden: "s3cr3t-value-123",
+            rule: RedactionRule::KnownSecret,
+            marker: "[REDACTED:known_secret]",
+        },
+        SecretShapeFixture {
+            name: "home_path/windows",
+            input: "open C:\\Users\\alice\\secret.txt".into(),
+            forbidden: "C:\\Users\\alice",
+            rule: RedactionRule::HomePath,
+            marker: "~\\secret.txt",
+        },
+        SecretShapeFixture {
+            name: "home_path/unix",
+            input: "open /home/alice/secret.txt".into(),
+            forbidden: "/home/alice",
+            rule: RedactionRule::HomePath,
+            marker: "~/secret.txt",
+        },
+    ];
+
+    let mut exercised: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for fixture in &fixtures {
+        assert!(
+            fixture.input.contains(fixture.forbidden),
+            "{} precondition did not contain its forbidden shape",
+            fixture.name
+        );
+        let out = red().redact_text(&fixture.input);
+        assert!(
+            !out.value.contains(fixture.forbidden),
+            "{} leaked forbidden shape: {:?}",
+            fixture.name,
+            out.value
+        );
+        assert!(
+            out.applied.contains(&fixture.rule),
+            "{} did not report {:?}; applied={:?} output={:?}",
+            fixture.name,
+            fixture.rule,
+            out.applied,
+            out.value
+        );
+        assert!(
+            out.value.contains(fixture.marker),
+            "{} missing marker {:?} in {:?}",
+            fixture.name,
+            fixture.marker,
+            out.value
+        );
+        let again = red().redact_text(&out.value);
+        assert_eq!(again.value, out.value, "{} not idempotent", fixture.name);
+        assert!(
+            again.applied.is_empty(),
+            "{} second pass reported {:?}",
+            fixture.name,
+            again.applied
+        );
+        *exercised.entry(fixture.rule.as_str()).or_default() += 1;
+    }
+
+    for rule in [
+        RedactionRule::ApiKey,
+        RedactionRule::GithubToken,
+        RedactionRule::AuthHeader,
+        RedactionRule::PrivateKey,
+        RedactionRule::KnownSecret,
+        RedactionRule::HomePath,
+    ] {
+        assert!(
+            exercised.get(rule.as_str()).copied().unwrap_or_default() > 0,
+            "rule {} was not exercised; exercised={exercised:?}",
+            rule.as_str()
+        );
+    }
+    assert_eq!(exercised.values().sum::<usize>(), fixtures.len());
 }
 
 // ---- A. Names -----------------------------------------------------------------------------

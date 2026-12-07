@@ -80,6 +80,57 @@ fn secret_split_across_chunks_is_redacted() {
 }
 
 #[test]
+fn secret_shape_split_fixtures_count_exercised_preconditions() {
+    let mut exercised: std::collections::BTreeMap<&'static str, usize> =
+        std::collections::BTreeMap::new();
+    let mut total_cases = 0usize;
+
+    for (name, secret, token) in secrets() {
+        let token_start = secret.find(&token).expect("fixture token is in secret");
+        for split in [
+            token_start + 1,
+            token_start + token.len() / 2,
+            token_start + token.len() - 1,
+        ] {
+            let (a, b) = split_at_char(&secret, split);
+            let combined = format!("lead {a}{b} tail");
+            assert!(
+                combined.contains(&token),
+                "{name} split {split}: precondition token missing"
+            );
+            assert!(
+                !a.contains(&token) && !b.contains(&token),
+                "{name} split {split}: token was not actually split"
+            );
+
+            let mut g = gov(OutputLimits::default(), LimitAction::Truncated);
+            let mut out = g.push_chunk(Channel::AgentMessage, &format!("lead {a}"), 0, &red());
+            out.extend(g.tick(200, &red()));
+            out.extend(g.push_chunk(Channel::AgentMessage, &format!("{b} tail"), 300, &red()));
+            out.extend(g.end_turn(&red()));
+
+            let all = texts(&out);
+            assert_no_window(&all, &token, &format!("{name} split {split}"));
+            assert!(
+                all.contains("[REDACTED:"),
+                "{name} split {split}: no redaction marker in {all:?}"
+            );
+            *exercised.entry(name).or_default() += 1;
+            total_cases += 1;
+        }
+    }
+
+    assert_eq!(total_cases, secrets().len() * 3);
+    for (name, _, _) in secrets() {
+        assert_eq!(
+            exercised.get(name).copied().unwrap_or_default(),
+            3,
+            "{name} split fixtures were not all exercised: {exercised:?}"
+        );
+    }
+}
+
+#[test]
 fn private_key_body_in_later_chunks_is_dropped() {
     let mut g = gov(
         OutputLimits {
