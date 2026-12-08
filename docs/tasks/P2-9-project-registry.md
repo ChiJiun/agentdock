@@ -35,7 +35,7 @@ Non-goals: everything about how a tier is suggested, confirmed or enforced (P2-1
 - P2-9a prerequisites: P2-8c (the contract sub-PRs are sequential; P2-9a edits the same schema, validator and generator after them), P2-5 (projector and fixture conformance tests).
 - P2-9b prerequisites: P2-9a, P3-7 (`AppState`, command bodies `*_in`), P5-1 (`Git` wrapper).
 - Parallel: P1-4, P3-11, P5-5. P2-9a must not run at the same time as another contract packet.
-- Overlap with open PRs: #147 (P6-2) edits the command registration files (`src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/tests/command_registration.rs`), `src-tauri/src/state.rs`, `src-tauri/src/bootstrap.rs` and `src/i18n/messages.ts`, and adds a reader of `projects` (R4); P2-9b starts after #147 is merged and rebases on it.
+- Overlap with open PRs: #147 (P6-2) edits the command registration files (`src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/tests/command_registration.rs`), `src-tauri/src/state.rs`, `src-tauri/src/bootstrap.rs` and `src/i18n/messages.ts`, and adds a reader of `projects` (R4); P2-9b starts after #147 is merged and rebases on it. #152 (P7-2a) also edits `crates/agentdock-orchestrator/src/lib.rs` (module declarations): adjacent-line conflicts only, the later of the two rebases (review round 4).
 - Dependants: P6-4 (project picker), P8-5a (create task), P9-3 (onboarding), P2-10 (policy tier), P9-2b (walkthrough).
 
 ## 3. Files
@@ -176,6 +176,11 @@ export const PROJECT_ERROR_CODES = [/* exactly project_view.json `error_codes` *
 export async function projectsList(): Promise<ProjectView[]>;
 export async function projectRegister(path: string, name?: string): Promise<ProjectView>;
 export async function projectRemove(projectId: string): Promise<void>;
+// src/components/AddProjectForm.tsx (P2-9b) — calls project_register itself; onAdded gets the registered view
+export function AddProjectForm(props: { onAdded: (view: ProjectView) => void; onCancel?: () => void }): JSX.Element;
+// src/components/ProjectList.tsx (P2-9b) — the caller passes projects_list's result and refetches after onRemoved;
+// "Remove" calls project_remove itself (after its confirm dialog)
+export function ProjectList(props: { projects: ProjectView[]; onRemoved: (projectId: string) => void }): JSX.Element;
 ```
 
 ## 5. Implementation steps

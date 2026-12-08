@@ -4,6 +4,8 @@
 
 Issues: #10, #47, #51 | Gate (#51): G6 (controlled runner is usable on a real repo) | Model tier: **S/R**
 
+Size (CONVENTIONS §0 rule 5): about 750 changed lines, so it is **two PRs by default** (review round 4): PR 1 Rust (BOM strip, `templates.rs`, `edit.rs`, `check_settings.rs` commands and registration, `check_settings_view.json`, `check_edit.rs` tests; ~420) and PR 2 frontend (`checkSettings.ts`, `CheckSettings`, the Settings → Checks section and their tests; ~330). PR 2 starts after PR 1 is merged.
+
 Line numbers refer to main `30ea8a1` (2026-12-08).
 
 ## 1. Goal and non-goals
@@ -12,7 +14,7 @@ Goals:
 
 - **Read and edit one project's checks** in `<data_dir>/checks.json` (format of P6-1a: `CheckFile { version: 1, projects: { <project_id>: [CheckDef] } }`, `crates/agentdock-integrations/src/checks/config.rs` lines 19–46; at most `MAX_CHECKS_PER_PROJECT` = 16, line 13). Other projects' entries are kept semantically (the file is re-serialized from the parsed `CheckFile`, so formatting changes; the PR says so). **Unknown fields are not silently dropped** (review round 2): `CheckFile` and `CheckDef` (config.rs 19–46) have no `deny_unknown_fields` and no catch-all field, so re-serializing would lose any key they do not know. `save_project_checks` therefore parses the file on disk also as `serde_json::Value` and refuses to save (`checks_unknown_fields`, nothing written, the key path in the message) when any object key at the file, project or check level is not a field name of `CheckFile` / `CheckDef`. The user edits such a file by hand or removes the key; version 1 has no other fields, so a file written by AgentDock never hits this.
 - **Templates** (`CheckTemplate`): `rust_cargo_test` (`cargo` + `["test", "--workspace"]`), `node_npm_test` (`node` + `[<npm-cli.js>, "test"]`; on Windows npm is a `.cmd` shim that the runner refuses, CONVENTIONS §7, so the template resolves `npm-cli.js` next to `node.exe`: `<node dir>\node_modules\npm\bin\npm-cli.js`), `python_pytest` (`python` + `["-m", "pytest"]`), `custom` (empty). Program paths are resolved read-only (`which`-style search of the `PATH` entries for the executable; on Windows `.exe` only) and shown with "not found on PATH" when missing; nothing is installed.
-- **Optimistic lock**: `checks_load(project_id)` returns the project's checks and `digest` = SHA-256 of the file bytes (or `"absent"`); `checks_save(project_id, checks, digest)` re-reads the file, compares the digest (mismatch → `checks_changed_on_disk`, nothing written), validates the whole new `CheckFile` with `CheckFile::validate` (line 185; the same rules the runner uses), writes `checks.json.tmp` in the same folder, flushes and renames over `checks.json`.
+- **Optimistic lock**: `checks_load(project_id)` returns the project's checks and `digest` = SHA-256 of the file bytes (or `"absent"`); `checks_save(project_id, checks, digest)` re-reads the file, compares the digest (mismatch → `checks_changed_on_disk`, nothing written), validates the whole new `CheckFile` with `CheckFile::validate` (`config.rs` line 137, private today: this packet makes it `pub(crate)`; it calls `CheckDef::validate`, line 185, per check and returns `CheckConfigError::Invalid { index, reason }`; the same rules the runner uses), writes `checks.json.tmp` in the same folder, flushes and renames over `checks.json`.
 - **UTF-8 BOM**: `CheckFile::load` (line 124) strips a leading `EF BB BF` before `serde_json::from_slice` (line 131); today such a file is rejected as `CheckConfigError::Json`.
 - **UI** `CheckSettings`, mounted as the **Checks** section of P3-11's `SettingsView` (`SETTINGS_SECTIONS` gains `'checks'`; [ui-mount-map.md](ui-mount-map.md)): project picker (`projects_list`, P2-9b), the project's checks as rows (name, program, args, timeout, platforms), "Add from template", "Remove", "Save", and the validation error text by code. The runner re-reads the file on every run (`crates/agentdock-orchestrator/src/checks.rs` 331–335), so a save takes effect on the next run without a restart.
 
@@ -22,7 +24,7 @@ Non-goals: running a check from this screen (P6-2 / P8-5b); detecting the projec
 
 - Prerequisites: P6-1a (`CheckFile`, `CheckDef`, `validate`), P2-9b (`projects_list`, project ids), P3-7 (`AppState`, data dir), P3-11 (`SettingsView`, where the Checks section is added; review round 3).
 - Parallel: P6-2 (open PR #147; this packet does not touch `src-tauri/src/commands/checks.rs` or `src/components/ChecksPanel.tsx`, but both edit the command registration files and `src/i18n/messages.ts`: P6-4 starts after #147 is merged), P5-5.
-- Dependants: P9-3 (onboarding offers it after adding a project), P9-2b.
+- Dependants: P9-3 (onboarding offers it after adding a project), P8-7 (`open_check_settings` exit), P9-2b.
 
 ## 3. Files
 
@@ -35,7 +37,7 @@ New:
 - `src-tauri/tests/fixtures/ipc/check_settings_view.json` (`{ "view": <one ProjectChecksView>, "templates": [<every TemplateId>], "error_codes": [<every CheckEditError code>] }`; Rust tests `check_settings_view_matches_fixture` and `check_edit_codes_match_fixture` (exhaustive `match`) in `commands/check_settings.rs`; TS test in `CheckSettings.test.tsx`; CONVENTIONS §0 rule 10 (a))
 - `src/ipc/checkSettings.ts`, `src/components/CheckSettings.tsx`, `src/components/CheckSettings.test.tsx`
 
-Modified: `crates/agentdock-integrations/src/checks/config.rs` (BOM strip in `load`), `crates/agentdock-integrations/src/checks/mod.rs` (module root: `pub mod templates; pub mod edit;`), the registration of the three commands (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod check_settings;`), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-checks-load`, `allow-checks-save`, `allow-check-templates`), `src-tauri/tests/command_registration.rs`; `src/components/SettingsView.tsx` (created by P3-11; the Checks section), `src/i18n/messages.ts`.
+Modified: `crates/agentdock-integrations/src/checks/config.rs` (BOM strip in `load`; `CheckFile::validate` becomes `pub(crate)`), `crates/agentdock-integrations/src/checks/mod.rs` (module root: `pub mod templates; pub mod edit;`), the registration of the three commands (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod check_settings;`), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-checks-load`, `allow-checks-save`, `allow-check-templates`), `src-tauri/tests/command_registration.rs`; `src/components/SettingsView.tsx` (created by P3-11; the Checks section), `src/i18n/messages.ts`.
 
 Crate deps used: agentdock-integrations: serde, serde_json, sha2, thiserror; src-tauri: agentdock-integrations, serde, tauri
 
@@ -58,7 +60,7 @@ pub struct FileDigest(pub String);   // lowercase hex SHA-256 of the file bytes,
 #[derive(Debug, thiserror::Error)]
 pub enum CheckEditError {
     #[error("checks.json changed on disk; reload it")] ChangedOnDisk,
-    #[error("invalid checks: {0}")] Invalid(&'static str),     // from CheckFile::validate
+    #[error("invalid check {index}: {reason}")] Invalid { index: usize, reason: &'static str },   // from CheckFile::validate's CheckConfigError::Invalid
     #[error("checks.json cannot be read: {0}")] Config(#[from] super::config::CheckConfigError),
     #[error("checks.json cannot be written")] Io,
     #[error("checks.json has a field AgentDock does not know: {0}")] UnknownFields(String),   // IPC checks_unknown_fields; the key path only, never a value
@@ -75,6 +77,9 @@ export const CHECK_EDIT_ERROR_CODES = [/* exactly the fixture's error_codes */] 
 export async function checksLoad(projectId: string): Promise<{ checks: unknown[]; digest: string }>;
 export async function checksSave(projectId: string, checks: unknown[], digest: string): Promise<{ digest: string }>;
 export async function checkTemplates(): Promise<unknown[]>;
+// src/components/CheckSettings.tsx — loads projects_list itself; initialProjectId preselects the picker
+// (P9-3's "Set up checks" passes the project just added; no value → the first live project)
+export function CheckSettings(props: { initialProjectId?: string }): JSX.Element;
 ```
 
 ## 5. Implementation steps
@@ -100,7 +105,7 @@ export async function checkTemplates(): Promise<unknown[]>;
 | `unknown_field_refused` | a file with `"note": "x"` at the top level, and one with `"retries": 2` inside a check → `UnknownFields` naming the key path, file byte-identical |
 | `templates_resolve_read_only` | fake PATH dir with `cargo`(`.exe`) → `program_found`; `npm.cmd` only → `NodeNpmTest` not found; nothing executed |
 
-`src-tauri`: `check_settings_view_matches_fixture`, `check_edit_codes_match_fixture`; `command_registration.rs` gains the three names. `src/components/CheckSettings.test.tsx`: `TEMPLATE_IDS` equals the fixture; adding a template fills a row; "Save" sends the digest it loaded; `checks_changed_on_disk` shows the reload text; `SettingsView` with the Checks section selected renders `CheckSettings`.
+`src-tauri`: `check_settings_view_matches_fixture`, `check_edit_codes_match_fixture`; `command_registration.rs` gains the three names. `src/components/CheckSettings.test.tsx`: `TEMPLATE_IDS` equals the fixture; adding a template fills a row; "Save" sends the digest it loaded; `checks_changed_on_disk` shows the reload text; `SettingsView` with the Checks section selected renders `CheckSettings`; `initialProjectId` preselects that project and loads its checks with `checks_load`.
 
 ## 7. Acceptance commands and expected results
 

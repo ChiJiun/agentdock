@@ -40,17 +40,17 @@ New:
 
 - `crates/agentdock-acp/src/adapters/probe.rs` (`AdapterReport`, `ProbeStage`, `ModeStatus`, `connection_test`)
 - `crates/agentdock-acp/tests/adapter_probe.rs` (mock agent scenarios `echo`, `modes`, `modes-locked`, `no-modes`, `auth-required`, `hang-init`, `exit-early`)
-- `src-tauri/src/commands/adapter_test.rs` (`adapter_test`)
+- `src-tauri/src/commands/adapter_test.rs` (`adapter_test`, `adapter_launch_preview`; §4)
 - `src-tauri/tests/fixtures/ipc/adapter_report.json` (`{ "report": <one AdapterReport at stage done>, "stages": [<every ProbeStage>], "mode_statuses": [<every ModeStatus>], "error_codes": [<every code adapter_test returns>] }`; Rust tests `adapter_report_matches_fixture` and `probe_enums_match_fixture` (exhaustive `match`) in `commands/adapter_test.rs`; TS test in `AdapterSettings.test.tsx`; CONVENTIONS §0 rule 10 (a))
 - `src/ipc/adapters.ts` (wrappers for the existing `adapters_list`, `adapters_discover`, `adapters_save` and the new `adapter_test`; `AdapterReport`)
 - `src/components/AdapterSettings.tsx`, `src/components/AdapterSettings.test.tsx`
 - `src/components/SettingsView.tsx`, `src/components/SettingsView.test.tsx` (`SETTINGS_SECTIONS`, UI-only)
 - `src-tauri/tests/fixtures/ipc/launch_preview.json` (`{ "preview": <one LaunchPreview>, "error_codes": ["launch_preview_changed", …] }`; Rust test `launch_preview_matches_fixture`; TS test in `AdapterSettings.test.tsx`; CONVENTIONS §0 rule 10 (a))
 
-Modified: `crates/agentdock-acp/src/adapters.rs` (`pub mod probe;` and re-exports; `launch_preview(&AdapterConfig) -> LaunchPreview`), `src-tauri/src/commands.rs` (`adapters_save`, line 182, takes the whole `AdapterFile`; it gains `shown_digests: BTreeMap<String, String>` (adapter id → digest) for the configs that are new or changed against the file on disk, and the digest check; error code `launch_preview_changed`), the registration of `adapter_test` and `adapter_launch_preview` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod adapter_test;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-adapter-test`), `src-tauri/tests/command_registration.rs` (`COMMANDS`); `src/App.tsx` (line 111: the Settings button is enabled in desktop mode and opens `SettingsView`), `src/i18n/messages.ts`, `src/styles.css`.
+Modified: `crates/agentdock-acp/Cargo.toml` (`agentdock-core` path dependency, an allowed edge (CONVENTIONS crate graph): `Redactor` for `stderr_tail` and `canonical_sha256` for the preview digest; no new `Cargo.lock` package), `crates/agentdock-acp/src/adapters.rs` (`pub mod probe;` and re-exports; `launch_preview(&AdapterConfig) -> LaunchPreview`), `src-tauri/src/commands.rs` (`adapters_save`, line 182, takes the whole `AdapterFile`; it gains `shown_digests: BTreeMap<String, String>` (adapter id → digest) for the configs that are new or changed against the file on disk, and the digest check; error code `launch_preview_changed`), the registration of `adapter_test` and `adapter_launch_preview` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod adapter_test;`), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-adapter-test`, `allow-adapter-launch-preview`), `src-tauri/tests/command_registration.rs` (`COMMANDS`); `src/App.tsx` (line 111: the Settings button is enabled in desktop mode and opens `SettingsView`), `src/i18n/messages.ts`, `src/styles.css`.
 - Ripple (CONVENTIONS §0 rule 6): `rg -n "adapters_save|adaptersSave" src-tauri src crates` (known at `30ea8a1`: `src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/tests/command_registration.rs`; no frontend caller yet, so this packet's new `adapters.ts` wrapper (§3 New) is the first).
 
-Crate deps used: agentdock-acp: agentdock-process, serde, serde_json, thiserror, tokio; src-tauri: agentdock-acp, serde, tauri
+Crate deps used: agentdock-acp: +agentdock-core, agentdock-process, serde, serde_json, thiserror, tokio; src-tauri: agentdock-acp, agentdock-core, serde, tauri
 
 ## 4. Public types and signatures
 
@@ -77,13 +77,17 @@ pub struct AdapterReport {
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct LaunchPreview { pub program: String, pub args: Vec<String>, pub cwd_rule: String /* "task worktree" */, pub env_names: Vec<String>, pub digest: String }
-/// Pure: what `to_command` would run for this config; `digest` = sha256 of the canonical JSON of the other fields.
+/// Pure: what `to_command` would run for this config; `digest` = `agentdock_core::canonical_sha256` of the canonical JSON of the other fields.
 pub fn launch_preview(cfg: &AdapterConfig) -> Result<LaunchPreview, AdapterError>;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AuthMethodView { pub id: String, pub name: Option<String> }
 /// Starts the adapter, runs initialize + session/new in `scratch_cwd`, never prompts, always shuts down.
 pub async fn connection_test(cfg: &AdapterConfig, scratch_cwd: &std::path::Path, host_env: &[(String, String)],
-    timeout: std::time::Duration) -> AdapterReport;
+    timeout: std::time::Duration, redactor: &agentdock_core::redact::Redactor) -> AdapterReport;   // redactor: the app's (P2-7)
+
+// src-tauri/src/commands/adapter_test.rs (P3-11); registered as rule 8 requires (§3)
+#[tauri::command] pub async fn adapter_test(state: tauri::State<'_, AppState>, adapter_id: String) -> Result<AdapterReport, IpcError>;
+#[tauri::command] pub async fn adapter_launch_preview(config: AdapterConfig) -> Result<LaunchPreview, IpcError>;   // pure; no spawn
 ```
 
 ```ts
@@ -97,9 +101,18 @@ export interface AdapterReportView { adapter_id: string; stage: typeof PROBE_STA
 export async function adapterTest(adapterId: string): Promise<AdapterReportView>;
 export async function adapterLaunchPreview(config: unknown): Promise<{ program: string; args: string[]; cwd_rule: string; env_names: string[]; digest: string }>;
 export async function adaptersSave(file: unknown, shownDigests: Record<string, string>): Promise<void>;
+// In-memory only (not persisted): the last report per adapter id, written by adapterTest. Read by P8-5a's
+// CreateTaskForm (agent picker status) and P9-3's onboarding step 2 (review round 4).
+export function lastAdapterReports(): ReadonlyMap<string, AdapterReportView>;
 
 // src/components/SettingsView.tsx — UI-only section ids; later packets append theirs
 export const SETTINGS_SECTIONS = ['agents'] as const;   // P6-4 'checks', P8-5a 'projects', P9-2a 'dogfood'
+// Opened by the shell's Settings button (no initialSection → 'agents'), by P8-5a's "Manage projects" ('projects') and by
+// P9-3's "Set up checks" ('checks'); onClose returns to the workspace.
+export function SettingsView(props: { initialSection?: string; onClose: () => void }): JSX.Element;
+// src/components/AdapterSettings.tsx — loads its own data (adapters_list, adapters_discover); onReport is called after
+// every adapter_test with its report (P9-3 marks step 2 done on a report at stage `done`)
+export function AdapterSettings(props: { onReport?: (report: AdapterReportView) => void }): JSX.Element;
 ```
 
 ## 5. Implementation steps
@@ -128,7 +141,7 @@ export const SETTINGS_SECTIONS = ['agents'] as const;   // P6-4 'checks', P8-5a 
 | `exit_early_carries_stderr_tail` | scenario `exit-early` writing a line with a fake token to stderr → `stderr_tail` contains the line with the token redacted; ≤ 2 KiB |
 | `launch_preview_is_exact` | `node_script` config → `program` is the Node path, `args` start with the script path then the configured args; `env_names` has no values; same config → same digest, one arg changed → different digest |
 
-`src-tauri`: `adapter_report_matches_fixture`, `probe_enums_match_fixture`, `launch_preview_matches_fixture`, `save_requires_shown_digest` (save with a digest of a different config → `launch_preview_changed`, file unchanged); `command_registration.rs` gains `adapter_test` and `adapter_launch_preview`. `src/components/AdapterSettings.test.tsx`: mode selector lists exactly `report.modes` plus "Do not set a mode"; an `unavailable` saved mode shows the warning and saving the proposal sends `permission_mode: null`; `auth_required` shows each method name as text and the terminal hint; `PROBE_STAGES` / `MODE_STATUSES` equal the fixture arrays; nothing is saved without a click on "Save"; the preview (program and every argument) is shown before saving and `adaptersSave` receives its digest; an empty detected list shows the help text and "Add manually"; the manual form for `node_script` builds the config and goes through the same preview; `stderr_tail` renders as text. `SettingsView.test.tsx`: the Settings button opens it in desktop mode (mocked `isTauri`), stays disabled in the preview, and the Agents section renders `AdapterSettings`.
+`src-tauri`: `adapter_report_matches_fixture`, `probe_enums_match_fixture`, `launch_preview_matches_fixture`, `save_requires_shown_digest` (save with a digest of a different config → `launch_preview_changed`, file unchanged); `command_registration.rs` gains `adapter_test` and `adapter_launch_preview`. `src/components/AdapterSettings.test.tsx`: after "Test connection", `onReport` is called once with the report and `lastAdapterReports().get(id)` equals it; mode selector lists exactly `report.modes` plus "Do not set a mode"; an `unavailable` saved mode shows the warning and saving the proposal sends `permission_mode: null`; `auth_required` shows each method name as text and the terminal hint; `PROBE_STAGES` / `MODE_STATUSES` equal the fixture arrays; nothing is saved without a click on "Save"; the preview (program and every argument) is shown before saving and `adaptersSave` receives its digest; an empty detected list shows the help text and "Add manually"; the manual form for `node_script` builds the config and goes through the same preview; `stderr_tail` renders as text. `SettingsView.test.tsx`: the Settings button opens it in desktop mode (mocked `isTauri`), stays disabled in the preview, and the Agents section renders `AdapterSettings`.
 
 ## 7. Acceptance commands and expected results
 

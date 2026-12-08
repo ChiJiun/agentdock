@@ -10,7 +10,7 @@ Line numbers refer to main `30ea8a1` (2026-12-08).
 
 Goals:
 
-- **One table** `ERROR_EXITS` in `src/lib/errorExits.ts`: key = an IPC error code or a task `Failure.code`, value = message key and one `ExitAction`: `open_adapter_settings` (P3-11), `open_check_settings` (P6-4), `open_project_settings` (P2-9b), `retry_task` (P8-3a `task_retry`, T47), `resume_task` (T44), `retest_adapter`, `reveal_path` (opens the folder in the OS file manager through the existing opener, path taken from the backend view, never typed), `copy_diagnostics`, `none_contact` (text only, with the reason).
+- **One table** `ERROR_EXITS` in `src/lib/errorExits.ts`: key = an IPC error code or a task `Failure.code`, value = message key and one `ExitAction`: `open_adapter_settings` (P3-11), `open_check_settings` (P6-4), `open_project_settings` (P2-9b), `retry_task` (P8-3a `task_retry`, T47), `resume_task` (T44), `retest_adapter`, `copy_diagnostics`, `none_contact` (text only, with the reason).
 - **Completeness test**: the union of every `*_ERROR_CODES` array the IPC modules export (`src/ipc/*.ts`, each mirrored from its Rust enum by an IPC fixture) and the failure codes the orchestrator writes (`rg -n "Failure \{ code: \"" crates/agentdock-orchestrator`, collected into `src-tauri/tests/fixtures/ipc/failure_codes.json` by a Rust test with the same list the code uses) equals the keys of `ERROR_EXITS`.
 - **`ErrorExit` component**: used by `TaskActions` / the task header for a `failed` task (shows `Failure.code` and message and the action), and by the forms of P2-9b, P3-11, P6-4, P8-5 instead of their ad-hoc error text.
 - **Diagnostics**: `diagnostics_snapshot()` command returns app version, OS version, the startup status, the last 20 error codes with timestamps and event ids from this run (kept in memory), and nothing else; "Copy diagnostics" puts it on the clipboard as text.
@@ -39,7 +39,7 @@ Crate deps used: src-tauri: serde, serde_json, tauri
 ```ts
 // src/lib/errorExits.ts
 export const EXIT_ACTIONS = ['open_adapter_settings', 'open_check_settings', 'open_project_settings', 'retry_task',
-  'resume_task', 'retest_adapter', 'reveal_path', 'copy_diagnostics', 'none_contact'] as const;   // UI-only
+  'resume_task', 'retest_adapter', 'copy_diagnostics', 'none_contact'] as const;   // UI-only
 export type ExitAction = typeof EXIT_ACTIONS[number];
 export const ERROR_EXITS: Readonly<Record<string, { message: string; action: ExitAction }>>;
 ```
@@ -64,7 +64,7 @@ pub struct RecentError { pub code: String, pub at: String, pub event_id: Option<
 
 ## 6. Tests to write first
 
-`src/lib/errorExits.test.ts`: `every_code_has_an_exit` (the union of every exported `*_ERROR_CODES` array and `failure_codes.json` equals the table keys, both ways); `every_message_localized` (en and zh-TW non-empty). `ErrorExit.test.tsx`: each action renders its button; `reveal_path` only with a backend-provided path. Rust: `diagnostics_has_no_paths_or_env` (snapshot JSON contains no `\\`, `/home`, `C:` or environment variable names).
+`src/lib/errorExits.test.ts`: `every_code_has_an_exit` (the union of every exported `*_ERROR_CODES` array and `failure_codes.json` equals the table keys, both ways); `every_message_localized` (en and zh-TW non-empty). `ErrorExit.test.tsx`: each action renders its button. Rust: `diagnostics_has_no_paths_or_env` (snapshot JSON contains no `\\`, `/home`, `C:` or environment variable names).
 
 ## 7. Acceptance commands and expected results
 
@@ -81,7 +81,7 @@ cargo test -p agentdock-desktop --test command_registration
 
 ## 9. Dependencies
 
-None new.
+None new. No Tauri plugin is added: there is no opener in the app (P1-2's capability forbids `opener:`), so a "show the folder" exit (`reveal_path`) is not in this packet (review round 4); if it is wanted later it is a custom command that takes a backend-issued id, never a path, and starts `explorer.exe /select,` without a shell.
 
 ## 10. Model tier
 

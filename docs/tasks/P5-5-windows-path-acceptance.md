@@ -4,6 +4,8 @@
 
 Issues: #8, #9, #6 | Gate (#51): G4 (worktrees), G7 (path escape), G8 (no orphan processes) | Model tier: **S/R**
 
+Size (CONVENTIONS §0 rule 5): about 280 changed lines, mostly tests (`worktree_release.rs` ~120, the classification and adversarial tests ~80, one enum variant with its mapping ~30, the mock scenario ~40, messages ~10), one PR.
+
 Line numbers refer to main `30ea8a1` (2026-12-08).
 
 ## 1. Goal and non-goals
