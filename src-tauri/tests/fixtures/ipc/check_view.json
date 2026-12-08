@@ -1,0 +1,36 @@
+{
+  "finished": {
+    "check_id": "chk_01JD0000000000000000000000",
+    "name": "unit tests",
+    "origin": "local",
+    "state": "failed",
+    "command": ["/opt/node bin/node", "--test", "a b"],
+    "exit_code": 1,
+    "duration_ms": 4210,
+    "started_at": "2026-12-08T02:10:00.000Z",
+    "has_log": true
+  },
+  "running": {
+    "check_id": "chk_01JD0000000000000000000001",
+    "name": "typecheck",
+    "origin": "local",
+    "state": "running",
+    "command": ["npm", "run", "typecheck"],
+    "started_at": "2026-12-08T02:11:00.000Z",
+    "has_log": false
+  },
+  "log": {
+    "text": "## stdout\nok\n",
+    "truncated": false
+  },
+  "error_codes": [
+    "not_found",
+    "conflict",
+    "unknown_check",
+    "worktree_not_ready",
+    "checks_config_invalid",
+    "git_unavailable",
+    "log_unavailable",
+    "internal"
+  ]
+}

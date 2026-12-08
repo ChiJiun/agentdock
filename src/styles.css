@@ -880,6 +880,125 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .check-item small {
   color:#91ab95
 }
+.checks-panel {
+  display:flex;
+  flex-direction:column;
+  gap:10px
+}
+.checks-actions {
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:8px
+}
+.checks-actions button {
+  padding:6px 10px;
+  border:1px solid #4a5a52;
+  border-radius:6px;
+  background:#2b3431;
+  color:#dce8de;
+  font:inherit;
+  font-size:12px;
+  cursor:pointer
+}
+.checks-actions button:disabled {
+  opacity:.55;
+  cursor:not-allowed
+}
+.checks-reason,.checks-empty,.check-meta small,.check-origin,.check-log-note {
+  color:#91ab95;
+  font-size:11px
+}
+.checks-error {
+  padding:8px 10px;
+  border:1px solid #8a5a4a;
+  border-radius:6px;
+  color:#f0c9b8;
+  font-size:11px
+}
+.checks-list {
+  display:flex;
+  flex-direction:column;
+  margin:0;
+  padding:0;
+  list-style:none
+}
+.check-row {
+  display:flex;
+  flex-direction:column;
+  gap:6px;
+  padding:12px 5px;
+  border-bottom:1px solid #38423d;
+  color:#b9c7bd;
+  font-size:11px
+}
+.check-row-head {
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:8px
+}
+.check-status {
+  display:inline-flex;
+  align-items:center;
+  gap:5px;
+  font-weight:700
+}
+.check-status-pass {
+  color:#8fd19e
+}
+.check-status-fail {
+  color:#f0a79a
+}
+.check-status-blocked {
+  color:#e6c98a
+}
+.check-command {
+  font-family:"Cascadia Code",Consolas,monospace;
+  overflow-wrap:anywhere;
+  white-space:pre-wrap
+}
+.check-meta {
+  display:flex;
+  align-items:center;
+  flex-wrap:wrap;
+  gap:10px
+}
+.check-log-toggle {
+  padding:2px 8px;
+  border:1px solid #4a5a52;
+  border-radius:5px;
+  background:transparent;
+  color:#dce8de;
+  font:inherit;
+  font-size:11px;
+  cursor:pointer
+}
+.check-log pre {
+  max-height:260px;
+  margin:4px 0 0;
+  overflow:auto;
+  padding:8px;
+  border-radius:6px;
+  background:#1d2421;
+  font-family:"Cascadia Code",Consolas,monospace;
+  font-size:11px;
+  white-space:pre-wrap;
+  overflow-wrap:anywhere
+}
+.check-status .spin {
+  animation:checks-spin 1s linear infinite
+}
+@keyframes checks-spin {
+  to {
+    transform:rotate(360deg)
+  }
+}
+@media (prefers-reduced-motion:reduce) {
+  .check-status .spin {
+    animation:none
+  }
+}
 .detail-row {
   display:flex;
   flex-direction:column;
