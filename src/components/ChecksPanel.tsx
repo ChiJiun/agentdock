@@ -1,0 +1,231 @@
+import { useEffect, useState, type ReactElement } from 'react';
+import { CircleCheck, CircleSlash, CircleX, LoaderCircle } from 'lucide-react';
+import { useT } from '../i18n/context';
+import type { MessageKey } from '../i18n/messages';
+import {
+  badgeOf, checkLog, checksCancel, checksList, checksRun, displayCommand,
+  type CheckBadge, type CheckState, type CheckView,
+} from '../ipc/checks';
+import { ipcErrorCode } from '../ipc/trust';
+
+/** P6-2 §5: poll while the Checks tab is shown (P8-2 replaces this with the event subscription). */
+export const CHECKS_POLL_MS = 1000;
+
+/**
+ * IPC-only: authority = `ERROR_CODES` in src-tauri/src/commands/checks.rs; the fixture
+ * `check_view.json` `error_codes` lists the same set (a test compares them).
+ */
+export const RUN_ERRORS: Record<string, MessageKey> = {
+  not_found: 'checks.error.not_found',
+  conflict: 'checks.error.conflict',
+  unknown_check: 'checks.error.unknown_check',
+  worktree_not_ready: 'checks.error.worktree_not_ready',
+  checks_config_invalid: 'checks.error.checks_config_invalid',
+  git_unavailable: 'checks.error.git_unavailable',
+  log_unavailable: 'checks.error.log_unavailable',
+  internal: 'checks.error.internal',
+};
+
+const STARTUP_ERRORS: Record<string, MessageKey> = {
+  starting: 'checks.error.starting',
+  startup_failed: 'checks.error.startup_failed',
+};
+
+/** Text per state. Everything that is not a result (`errored`, `cancelled`, `outcome_unknown`) is BLOCKED with its own reason, never FAIL. */
+const STATUS_TEXT: Record<CheckState, MessageKey> = {
+  running: 'checks.status.running',
+  passed: 'checks.status.pass',
+  failed: 'checks.status.fail',
+  errored: 'checks.blocked.errored',
+  cancelled: 'checks.blocked.cancelled',
+  outcome_unknown: 'checks.blocked.outcome_unknown',
+};
+
+const ICONS: Record<CheckBadge, typeof CircleCheck> = {
+  pass: CircleCheck,
+  fail: CircleX,
+  blocked: CircleSlash,
+  running: LoaderCircle,
+};
+
+/** Checks that failed. A BLOCKED check is not a failure of the code, so it is not counted. */
+export function failedCount(checks: CheckView[]): number {
+  return checks.filter(c => c.state === 'failed').length;
+}
+
+type Failure = { code?: string; message: string };
+
+function toFailure(err: unknown): Failure {
+  const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
+    ? (err as { message: string }).message : String(err);
+  return { code: ipcErrorCode(err), message };
+}
+
+function useFailureText() {
+  const tr = useT();
+  return (f: Failure) => {
+    const key = f.code !== undefined
+      ? (Object.hasOwn(RUN_ERRORS, f.code) ? RUN_ERRORS[f.code] : STARTUP_ERRORS[f.code])
+      : undefined;
+    return tr(key ?? 'checks.error.unknown', { message: f.message });
+  };
+}
+
+export interface ChecksPanelProps {
+  checks: CheckView[];
+  /** `TaskState` snake_case; only `verifying` allows running the checks. */
+  taskState: string;
+  onRun: () => Promise<void>;
+  onCancel: () => Promise<void>;
+  loadLog: (checkId: string) => Promise<{ text: string; truncated: boolean }>;
+}
+
+type LogState =
+  | { open: boolean; status: 'loading' }
+  | { open: boolean; status: 'ok'; text: string; truncated: boolean }
+  | { open: boolean; status: 'failed' };
+
+/**
+ * Checks tab (P6-2, UX-64, UX-67, UX-80): only checks AgentDock itself ran. Status is an icon
+ * plus text (never color alone); the command, the exit code and the log are rendered as text
+ * nodes. Nothing here sends a result: "Run checks again" and "Cancel" only start or stop the
+ * backend's own run. What the agent says about tests in chat is not shown.
+ */
+export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog }: ChecksPanelProps): ReactElement {
+  const tr = useT();
+  const failureText = useFailureText();
+  const [logs, setLogs] = useState<Record<string, LogState>>({});
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<Failure>();
+  const canRun = taskState === 'verifying';
+  const running = checks.some(c => c.state === 'running');
+
+  async function act(job: () => Promise<void>) {
+    setBusy(true);
+    setFailure(undefined);
+    try {
+      await job();
+    } catch (err) {
+      setFailure(toFailure(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function toggleLog(checkId: string) {
+    const known = logs[checkId];
+    if (known) {
+      setLogs(old => ({ ...old, [checkId]: { ...known, open: !known.open } }));
+      return;
+    }
+    setLogs(old => ({ ...old, [checkId]: { open: true, status: 'loading' } }));
+    try {
+      const log = await loadLog(checkId);
+      setLogs(old => ({ ...old, [checkId]: { open: old[checkId]?.open ?? true, status: 'ok', ...log } }));
+    } catch {
+      // Not cached: closing and opening again retries.
+      setLogs(old => ({ ...old, [checkId]: { open: old[checkId]?.open ?? true, status: 'failed' } }));
+    }
+  }
+
+  return <div className="checks-panel">
+    <div className="checks-actions">
+      <button type="button" className="checks-run" disabled={!canRun || busy} onClick={() => void act(onRun)}>{tr('checks.run')}</button>
+      {running && <button type="button" className="checks-cancel" onClick={() => void act(onCancel)}>{tr('checks.cancel')}</button>}
+      {!canRun && <small className="checks-reason">{tr('checks.runDisabled')}</small>}
+    </div>
+    {failure && <div className="checks-error" role="alert">{failureText(failure)}</div>}
+    {checks.length === 0
+      ? <p className="checks-empty">{tr('checks.empty')}</p>
+      : <ul className="checks-list" aria-label={tr('checks.list')}>
+        {checks.map(check => {
+          const badge = badgeOf(check.state);
+          const Icon = ICONS[badge];
+          const log = logs[check.check_id];
+          const open = log?.open === true;
+          const logId = `check-log-${check.check_id}`;
+          return <li key={check.check_id} className={`check-row check-${badge}`} data-check-id={check.check_id}>
+            <div className="check-row-head">
+              <span className={`check-status check-status-${badge}`}>
+                <Icon size={15} aria-hidden="true" className={badge === 'running' ? 'spin' : undefined}/>
+                {tr(STATUS_TEXT[check.state])}
+              </span>
+              <strong className="check-name">{check.name}</strong>
+              {check.origin === 'ci' && <small className="check-origin">{tr('checks.origin.ci')}</small>}
+            </div>
+            <code className="check-command">{displayCommand(check.command)}</code>
+            <div className="check-meta">
+              {check.exit_code !== undefined && <small>{tr('checks.exitCode', { code: check.exit_code })}</small>}
+              {check.duration_ms !== undefined && <small>{tr('checks.duration', { seconds: (check.duration_ms / 1000).toFixed(1) })}</small>}
+              {check.has_log && <button
+                type="button" className="check-log-toggle" aria-expanded={open} aria-controls={logId}
+                onClick={() => void toggleLog(check.check_id)}
+              >{open ? tr('checks.hideLog') : tr('checks.viewLog')}</button>}
+            </div>
+            {open && <div className="check-log" id={logId}>
+              {log?.status === 'loading' && <small>{tr('checks.logLoading')}</small>}
+              {log?.status === 'failed' && <small role="alert">{tr('checks.logError')}</small>}
+              {log?.status === 'ok' && <>
+                {log.truncated && <small className="check-log-note">{tr('checks.logTruncated')}</small>}
+                <pre>{log.text === '' ? tr('checks.logEmpty') : log.text}</pre>
+              </>}
+            </div>}
+          </li>;
+        })}
+      </ul>}
+  </div>;
+}
+
+/**
+ * Polls `checks_list` every {@link CHECKS_POLL_MS} while `enabled` (the Checks tab is shown) and
+ * the task is known. The next poll is scheduled only after the previous answer; answers after
+ * the tab was left or the task changed are dropped. A failed poll keeps the last list.
+ */
+export function useChecksPolling(taskId: string | undefined, enabled: boolean) {
+  const [state, setState] = useState<{ checks: CheckView[]; loaded: boolean; failure?: Failure }>({ checks: [], loaded: false });
+  useEffect(() => {
+    setState({ checks: [], loaded: false });
+  }, [taskId]);
+  useEffect(() => {
+    if (taskId === undefined || !enabled) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = () => {
+      checksList(taskId)
+        .then(checks => { if (active) setState({ checks, loaded: true }); },
+          (err: unknown) => { if (active) setState(old => ({ ...old, failure: toFailure(err) })); })
+        .finally(() => { if (active) timer = setTimeout(poll, CHECKS_POLL_MS); });
+    };
+    poll();
+    return () => {
+      active = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [taskId, enabled]);
+  return state;
+}
+
+/** The desktop Checks tab: the polled list in {@link ChecksPanel}; without a task it says so and calls nothing. */
+export function ChecksTab(
+  { taskId, taskState, poll }: { taskId: string | undefined; taskState: string; poll: ReturnType<typeof useChecksPolling> },
+) {
+  const tr = useT();
+  const failureText = useFailureText();
+  if (taskId === undefined) return <p className="checks-empty">{tr('checks.notLinked')}</p>;
+  // Nothing was read yet: say so (or why not) instead of showing an empty list as "no checks".
+  if (!poll.loaded) {
+    return poll.failure
+      ? <div className="checks-error" role="status">{failureText(poll.failure)}</div>
+      : <p className="checks-empty">{tr('checks.loading')}</p>;
+  }
+  return <>
+    {poll.failure && <div className="checks-error" role="status">{failureText(poll.failure)} {tr('checks.stale')}</div>}
+    <ChecksPanel
+      checks={poll.checks}
+      taskState={taskState}
+      onRun={() => checksRun(taskId)}
+      onCancel={() => checksCancel(taskId)}
+      loadLog={checkId => checkLog(taskId, checkId)}
+    />
+  </>;
+}

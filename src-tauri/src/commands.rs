@@ -4,6 +4,7 @@ pub mod acceptance;
 pub mod approvals;
 pub mod attention;
 pub mod changes;
+pub mod checks;
 pub mod environment;
 pub mod session_config;
 pub mod startup;
