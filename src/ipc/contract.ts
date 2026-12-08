@@ -34,3 +34,11 @@ export type ApprovalSource = typeof APPROVAL_SOURCES[number];
 /** `/$defs/ApprovalState` (P4-4). */
 export const APPROVAL_STATES = ['pending', 'approved', 'denied', 'expired', 'cancelled', 'invalidated', 'answered'] as const;
 export type ApprovalState = typeof APPROVAL_STATES[number];
+
+/** `/$defs/CheckState` (P6-2). */
+export const CHECK_STATES = ['running', 'passed', 'failed', 'errored', 'cancelled', 'outcome_unknown'] as const;
+export type CheckState = typeof CHECK_STATES[number];
+
+/** `/$defs/CheckOrigin` (P6-2). */
+export const CHECK_ORIGINS = ['local', 'ci'] as const;
+export type CheckOrigin = typeof CHECK_ORIGINS[number];

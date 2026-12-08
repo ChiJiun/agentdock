@@ -128,6 +128,7 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         trust: Arc::new(trust),
         acceptance: Arc::new(acceptance),
         approvals: Arc::new(approvals),
+        checks: crate::commands::checks::ChecksRuntime::default(),
     })
 }
 
