@@ -273,6 +273,8 @@ use tokio::process::Command;
 // P7-1a: read-only status counts and the task's change set / per-file diff, built on `Git`.
 pub mod diff;
 pub mod status;
+// P7-2a: commit (sensitive files refused), task-branch-only push, read-only remote ref probe.
+pub mod write;
 
 /// Minimum Git: `git worktree list --porcelain -z` needs 2.36.
 pub const MIN_GIT: (u32, u32) = (2, 36);

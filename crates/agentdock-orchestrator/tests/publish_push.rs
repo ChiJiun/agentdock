@@ -1,0 +1,881 @@
+//! P7-2a §6 `publish_push.rs`: `PublishService::commit` / `push` / `reconcile` with a temp store,
+//! a source repository, its P5-2 task worktree and a local bare `origin`. The task is advanced to
+//! `pr` with fixture-01-style events (commit in `running`, the clean checkpoint written on entering
+//! `verifying`, one `passed` local check, `review`, `pr`); approvals go through P4-3a
+//! `resolve_by_user`. Every store is replayed through the projector again (`assert_replays`).
+//!
+//! The wrapper refuses local remotes, so `origin` is `https://agentdock.invalid/<key>`, which the
+//! isolated **global** git config (trusted by the wrapper) rewrites to a test-only remote helper
+//! connecting to the bare repository's `receive-pack` / `upload-pack` (see `git_write.rs` in
+//! agentdock-integrations). No push ever leaves the machine.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use agentdock_core::payload::check::CheckFinishState;
+use agentdock_core::payload::operation::ReconcileFinding;
+use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
+use agentdock_core::payload::{
+    CheckFinishedPayload, CheckStartedPayload, TaskCheckpointRecordedPayload, TaskCreatedPayload,
+};
+use agentdock_core::redact::Redactor;
+use agentdock_core::{
+    ActorKind, AuthorityId, CheckId, CheckOrigin, CheckpointId, EventBody, EventEnvelope, GitSha,
+    OperationId, OperationState, ProjectId, TaskId, TaskState, TaskTrigger, Timestamp,
+};
+use agentdock_integrations::git::Git;
+use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
+use agentdock_orchestrator::publish::{EffectHook, EffectPoint};
+use agentdock_orchestrator::{
+    ApprovalService, GuardError, PublishError, PublishService, SystemClock, UserDecision,
+    DEFAULT_ACP_TTL,
+};
+use agentdock_policy::path_scope::WorkspaceScope;
+use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+use agentdock_store::{Error as StoreError, OpenOptions, Store};
+use common::{all_events, append_to, assert_replays, task_change, TempDir};
+
+const HELPER_URL: &str = "https://agentdock.invalid/";
+const TOKEN: &str = "ghp_000000000000000000000000000000000000";
+/// Bound on waits; generous because a loaded Windows host can take seconds per git call.
+const LONG: Duration = Duration::from_secs(300);
+const CHILD_DIR: &str = "AGENTDOCK_P72A_CRASH_DIR";
+const CHILD_TASK: &str = "AGENTDOCK_P72A_CRASH_TASK";
+const CHILD_PROJECT: &str = "AGENTDOCK_P72A_CRASH_PROJECT";
+const HOME_VAR: &str = "AGENTDOCK_P72A_GIT_HOME";
+
+// ---- isolated git configuration and the local remote helper ---------------------------------
+
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+fn fwd(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// The helper directory (`<home>/bin`). Created once per test process; a crash child inherits
+/// the parent's (HOME, PATH and this variable are in its environment).
+fn helper_bin() -> &'static Path {
+    HOME.get_or_init(|| {
+        if let Some(home) = std::env::var_os(HOME_VAR) {
+            return PathBuf::from(home).join("bin");
+        }
+        let home = TempDir::new("home");
+        let dir = dunce::canonicalize(home.path()).unwrap();
+        std::mem::forget(home);
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(bin.join("remotes")).unwrap();
+        let global = dir.join(".gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[user]\n\tname = t\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n\
+                 [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n"
+            ),
+        )
+        .unwrap();
+        let helper = bin.join("git-remote-agentdocktest");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ndir=$(cat \"{}/$2\") || exit 1\n\
+                 unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
+                 export GIT_DIR=\"$dir\"\n\
+                 while read -r line; do\n  case \"$line\" in\n\
+                 \x20   capabilities) printf 'connect\\n\\n' ;;\n\
+                 \x20   'connect git-upload-pack') printf '\\n'; exec git upload-pack \"$dir\" ;;\n\
+                 \x20   'connect git-receive-pack') printf '\\n'; exec git receive-pack \"$dir\" ;;\n\
+                 \x20   *) exit 1 ;;\n  esac\ndone\n",
+                fwd(&bin.join("remotes"))
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
+            std::env::set_var(key, &dir);
+        }
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+        std::env::set_var(HOME_VAR, &dir);
+        let mut dirs = vec![bin.clone()];
+        dirs.extend(path_dirs());
+        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+        bin
+    })
+}
+
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
+}
+
+fn git_exe() -> PathBuf {
+    for d in path_dirs() {
+        let c = d.join(if cfg!(windows) { "git.exe" } else { "git" });
+        if d.is_absolute() && c.is_file() {
+            return c;
+        }
+    }
+    panic!("no git on PATH");
+}
+
+/// Plain git (not the wrapper under test).
+fn plain(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(git_exe())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+// ---- fixture ----------------------------------------------------------------------------------
+
+struct Fx {
+    svc: PublishService,
+    approvals: Arc<ApprovalService>,
+    store: Arc<Store>,
+    git: Git,
+    mgr: Arc<WorktreeManager>,
+    redactor: Arc<Redactor>,
+    src: PathBuf,
+    project: ProjectId,
+    task: TaskId,
+    plan: WorktreePlan,
+    bare: PathBuf,
+    base: PathBuf,
+    /// Head `seq` when the test's own steps start.
+    mark: u64,
+    /// Declared last: the store is closed before the directory is removed.
+    dir: Option<TempDir>,
+}
+
+fn open_store(app_data: &Path) -> Store {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Store::open(OpenOptions {
+            path: app_data.join("事件 store.db"),
+            authority: AuthorityId::local(),
+        }) {
+            Ok(store) => return store,
+            Err(StoreError::AlreadyOpen) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("open store: {e:?}"),
+        }
+    }
+}
+
+impl Fx {
+    /// Source repository with `origin`, the task worktree, the store and a task in `running`.
+    async fn new(tag: &str) -> Fx {
+        static N: AtomicU32 = AtomicU32::new(0);
+        let bin = helper_bin();
+        let dir = TempDir::new(tag);
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let src = base.join("src repo");
+        let bare = base.join("origin 遠端.git");
+        std::fs::create_dir_all(&src).unwrap();
+        plain(&base, &["init", "-q", "--bare", &fwd(&bare)]);
+        plain(&bare, &["config", "core.logAllRefUpdates", "true"]);
+        let key = format!(
+            "p{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        );
+        std::fs::write(bin.join("remotes").join(&key), fwd(&bare)).unwrap();
+        plain(&src, &["init", "-q", "-b", "main"]);
+        std::fs::write(src.join("readme.txt"), "source\n").unwrap();
+        plain(&src, &["add", "readme.txt"]);
+        plain(&src, &["commit", "-q", "-m", "init"]);
+        plain(
+            &src,
+            &["remote", "add", "origin", &format!("{HELPER_URL}{key}")],
+        );
+        let task = TaskId::generate();
+        let mut fx = Fx::open(&base, task, ProjectId::generate(), None).await;
+        fx.mgr.create(&fx.plan).await.unwrap();
+        fx.dir = Some(dir);
+        let created = EventBody::TaskCreated(TaskCreatedPayload {
+            objective: "P7-2a publish".into(),
+            state: TaskState::Queued,
+            issue_url: None,
+            branch: Some(fx.plan.branch.clone()),
+            worktree_path: Some(fx.plan.path.to_string_lossy().into_owned()),
+            auto_resume_policy: AutoResumePolicy {
+                on_quota_reset: false,
+                on_rate_limit: false,
+            },
+        });
+        fx.append(ActorKind::User, created);
+        fx.move_to(
+            TaskState::Queued,
+            TaskState::Preparing,
+            TaskTrigger::Scheduled,
+        );
+        fx.move_to(
+            TaskState::Preparing,
+            TaskState::Running,
+            TaskTrigger::SessionReady,
+        );
+        fx.mark = fx.head();
+        fx
+    }
+
+    /// Services over an existing directory (also the crash child's and the parent's after it).
+    async fn open(base: &Path, task: TaskId, project: ProjectId, policy: Option<PolicyFile>) -> Fx {
+        helper_bin();
+        let src = base.join("src repo");
+        let app_data = base.join("app data");
+        let redactor = Arc::new(Redactor::new(&[], &[]));
+        let git = Git::discover(
+            None,
+            &path_dirs(),
+            app_data.join("empty hooks"),
+            redactor.clone(),
+        )
+        .await
+        .unwrap();
+        let mgr = Arc::new(
+            WorktreeManager::new(
+                git.clone(),
+                WorkspaceScope::new(std::slice::from_ref(&src)).unwrap(),
+                WorktreeManager::default_root(&src),
+            )
+            .unwrap(),
+        );
+        let plan = mgr.plan(src.to_str().unwrap(), &task).await.unwrap();
+        let store = Arc::new(open_store(&app_data));
+        let mut approvals = ApprovalService::new(
+            store.clone(),
+            app_data.join("policy.json"),
+            Arc::new(SystemClock),
+            DEFAULT_ACP_TTL,
+        );
+        if let Some(file) = policy {
+            approvals = approvals.with_unchecked_policy_for_tests(file);
+        }
+        let approvals = Arc::new(approvals);
+        let mut fx = Fx {
+            svc: PublishService::new(
+                store.clone(),
+                approvals.clone(),
+                mgr.clone(),
+                git.clone(),
+                redactor.clone(),
+                Arc::new(|_| None),
+            ),
+            approvals,
+            mark: store.head_seq(&AuthorityId::local()).unwrap(),
+            store,
+            git,
+            mgr,
+            redactor,
+            src,
+            project,
+            task,
+            plan,
+            bare: base.join("origin 遠端.git"),
+            base: base.to_path_buf(),
+            dir: None,
+        };
+        fx.svc = fx.service();
+        fx
+    }
+
+    /// A new `PublishService` over the fixture's store, approvals, worktrees and git.
+    fn service(&self) -> PublishService {
+        let (owner, repo) = (
+            self.project.clone(),
+            self.src.to_string_lossy().into_owned(),
+        );
+        PublishService::new(
+            self.store.clone(),
+            self.approvals.clone(),
+            self.mgr.clone(),
+            self.git.clone(),
+            self.redactor.clone(),
+            Arc::new(move |p: &ProjectId| (*p == owner).then(|| repo.clone())),
+        )
+    }
+
+    fn head(&self) -> u64 {
+        self.store.head_seq(&AuthorityId::local()).unwrap()
+    }
+
+    fn append(&self, actor: ActorKind, body: EventBody) {
+        append_to(
+            &self.store,
+            &self.project,
+            &self.task,
+            None,
+            actor,
+            vec![body],
+        )
+        .unwrap();
+    }
+
+    fn move_to(&self, from: TaskState, to: TaskState, trigger: TaskTrigger) {
+        let actor = if to == TaskState::Pr {
+            ActorKind::User
+        } else {
+            ActorKind::Orchestrator
+        };
+        self.append(
+            actor,
+            EventBody::TaskStateChanged(task_change(from, to, trigger)),
+        );
+    }
+
+    fn check(&self, state: CheckFinishState) {
+        let check_id = CheckId::generate();
+        self.append(
+            ActorKind::Orchestrator,
+            EventBody::CheckStarted(CheckStartedPayload {
+                check_id: check_id.clone(),
+                name: "unit".into(),
+                origin: CheckOrigin::Local,
+                command: Some(vec!["cargo".into(), "test".into()]),
+                cwd: Some(".".into()),
+                external_url: None,
+            }),
+        );
+        self.append(
+            ActorKind::Orchestrator,
+            EventBody::CheckFinished(CheckFinishedPayload {
+                check_id,
+                state,
+                exit_code: Some(i64::from(state != CheckFinishState::Passed)),
+                duration_ms: Some(10),
+                artifact: None,
+            }),
+        );
+    }
+
+    fn worktree_file(&self, name: &str, text: &str) {
+        std::fs::write(self.plan.path.join(name), text).unwrap();
+    }
+
+    /// Commit in `running`, T13, the clean `verifying` checkpoint, one passed local check, T23,
+    /// T28. Returns the tested HEAD.
+    async fn advance_to_pr(&mut self) -> String {
+        self.worktree_file("功能 file.txt", "feature\n");
+        let head = self
+            .svc
+            .commit(&self.task, "功能：新增")
+            .await
+            .unwrap()
+            .head_sha;
+        self.move_to(
+            TaskState::Running,
+            TaskState::Verifying,
+            TaskTrigger::ImplementationDone,
+        );
+        self.append(
+            ActorKind::Orchestrator,
+            EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+                checkpoint_id: CheckpointId::generate(),
+                phase: TaskState::Verifying,
+                through_seq: self.head(),
+                worktree: Some(CheckpointWorktree {
+                    head_sha: GitSha::parse(&head).unwrap(),
+                    branch: self.plan.branch.clone(),
+                    dirty: false,
+                    diff_sha256: None,
+                }),
+                open_operation_ids: vec![],
+                pending_approval_ids: vec![],
+            }),
+        );
+        self.check(CheckFinishState::Passed);
+        self.move_to(
+            TaskState::Verifying,
+            TaskState::Review,
+            TaskTrigger::ChecksPassed,
+        );
+        self.move_to(TaskState::Review, TaskState::Pr, TaskTrigger::ReviewPassed);
+        self.mark = self.head();
+        head
+    }
+
+    fn new_events(&self) -> Vec<EventEnvelope> {
+        all_events(&self.store)
+            .into_iter()
+            .filter(|e| e.seq > self.mark)
+            .collect()
+    }
+
+    fn bare_ref(&self) -> Option<String> {
+        let out = Command::new(git_exe())
+            .arg("-C")
+            .arg(&self.bare)
+            .args(["rev-parse", "--verify", "-q"])
+            .arg(format!("refs/heads/{}", self.plan.branch))
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    /// Lines of the bare repository's reflog for the task branch (0 when it has none).
+    fn bare_reflog_entries(&self) -> usize {
+        let log = self
+            .bare
+            .join("logs")
+            .join("refs")
+            .join("heads")
+            .join(&self.plan.branch);
+        std::fs::read_to_string(log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    fn ops(&self) -> Vec<agentdock_store::OperationRow> {
+        self.store.operations_of(&self.task).unwrap()
+    }
+
+    /// `svc.push` in its own task; the test decides the approval meanwhile.
+    fn spawn_push(
+        &self,
+        svc: PublishService,
+    ) -> tokio::task::JoinHandle<Result<String, PublishError>> {
+        let task = self.task.clone();
+        tokio::spawn(async move { svc.push(&task).await })
+    }
+
+    async fn decide(&self, decision: UserDecision) {
+        let deadline = Instant::now() + LONG;
+        let p = loop {
+            if let Some(p) = self.approvals.pending(&self.task).await.unwrap().pop() {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "no approval was requested");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        self.approvals
+            .resolve_by_user(
+                &self.task,
+                &p.approval_id,
+                decision,
+                &p.operation_fingerprint,
+            )
+            .await
+            .unwrap();
+    }
+
+    /// A push expected to be refused before any approval is requested: bounded, so a gate that
+    /// wrongly lets it through fails the test instead of waiting for an approval forever.
+    async fn refused_push(&self) -> Result<String, PublishError> {
+        tokio::time::timeout(LONG, self.service().push(&self.task))
+            .await
+            .expect("refused without asking for approval")
+    }
+
+    /// One push the user approves, with `svc`.
+    async fn approved_push(&self, svc: PublishService) -> Result<String, PublishError> {
+        let h = self.spawn_push(svc);
+        self.decide(UserDecision::Approve).await;
+        tokio::time::timeout(LONG, h).await.unwrap().unwrap()
+    }
+}
+
+fn ty(e: &EventEnvelope) -> &str {
+    e.event_type.as_str()
+}
+
+fn shape(evs: &[EventEnvelope]) -> Vec<(String, ActorKind)> {
+    evs.iter()
+        .map(|e| {
+            let name = if ty(e) == "task.state_changed" {
+                format!(
+                    "task {}->{}",
+                    e.payload["from"].as_str().unwrap(),
+                    e.payload["to"].as_str().unwrap()
+                )
+            } else {
+                ty(e).to_owned()
+            };
+            (name, e.actor.kind)
+        })
+        .collect()
+}
+
+fn of_type<'a>(evs: &'a [EventEnvelope], t: &str) -> Vec<&'a EventEnvelope> {
+    evs.iter().filter(|e| ty(e) == t).collect()
+}
+
+fn s(name: &str, actor: ActorKind) -> (String, ActorKind) {
+    (name.to_owned(), actor)
+}
+
+// ---- tests ------------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_event_order_matches_fixture_01() {
+    let mut fx = Fx::new("order").await;
+    let head = fx.advance_to_pr().await;
+    let pushed = fx.approved_push(fx.service()).await.unwrap();
+    assert_eq!(pushed, head);
+    assert_eq!(fx.bare_ref().as_deref(), Some(head.as_str()));
+    let evs = fx.new_events();
+    use ActorKind::*;
+    assert_eq!(
+        shape(&evs),
+        vec![
+            s("task.checkpoint_recorded", Orchestrator),
+            s("operation.recorded", Orchestrator),
+            s("approval.requested", Policy),
+            s("task pr->awaiting_approval", Policy),
+            s("approval.resolved", User),
+            s("task awaiting_approval->pr", User),
+            s("operation.started", Orchestrator),
+            s("operation.succeeded", Integration),
+        ]
+    );
+    assert_eq!(evs[0].payload["phase"], "pr");
+    assert_eq!(evs[0].payload["worktree"]["head_sha"], head.as_str());
+    assert_eq!(evs[0].payload["worktree"]["dirty"], false);
+    let target = &evs[1].payload["target"];
+    assert_eq!(evs[1].payload["kind"], "git_push");
+    assert_eq!(target["remote"], "origin");
+    assert_eq!(target["ref"], format!("refs/heads/{}", fx.plan.branch));
+    assert_eq!(target["expected_sha"], head.as_str());
+    assert_eq!(evs[1].payload["reconcile_strategy"], "remote_ref_compare");
+    assert_eq!(evs[2].payload["return_state"], "pr");
+    assert_eq!(evs[7].payload["result"]["remote_sha"], head.as_str());
+    assert_eq!(fx.bare_reflog_entries(), 1);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_push_never_runs() {
+    let mut fx = Fx::new("denied").await;
+    fx.advance_to_pr().await;
+    let h = fx.spawn_push(fx.service());
+    fx.decide(UserDecision::Deny).await;
+    let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    assert!(
+        matches!(r, Err(PublishError::Guard(GuardError::Denied))),
+        "{r:?}"
+    );
+    let evs = fx.new_events();
+    assert_eq!(of_type(&evs, "operation.abandoned").len(), 1);
+    assert!(of_type(&evs, "operation.started").is_empty());
+    assert_eq!(fx.bare_ref(), None, "nothing was pushed");
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dirty_worktree_refused() {
+    let mut fx = Fx::new("dirty").await;
+    fx.advance_to_pr().await;
+    fx.worktree_file("uncommitted.txt", "x\n");
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::Dirty)), "{r:?}");
+    assert!(fx.new_events().is_empty(), "no events");
+    assert_eq!(fx.bare_ref(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untested_commit_refused() {
+    let mut fx = Fx::new("untested").await;
+    let tested = fx.advance_to_pr().await;
+    fx.worktree_file("later.txt", "after the checks\n");
+    let later = fx.svc.commit(&fx.task, "after checks").await.unwrap();
+    assert_ne!(later.head_sha, tested);
+    fx.mark = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::UntestedCommit)), "{r:?}");
+    assert!(of_type(&fx.new_events(), "operation.recorded").is_empty());
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_check_refused() {
+    let mut fx = Fx::new("failed-check").await;
+    fx.advance_to_pr().await;
+    fx.check(CheckFinishState::Failed);
+    fx.mark = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::UntestedCommit)), "{r:?}");
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_state_refused() {
+    let fx = Fx::new("wrong-state").await;
+    let r = fx.refused_push().await;
+    assert!(
+        matches!(&r, Err(PublishError::WrongState(state, "pr")) if state == "running"),
+        "{r:?}"
+    );
+    assert!(fx.new_events().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_push_twice_does_not_duplicate() {
+    let mut fx = Fx::new("twice").await;
+    let head = fx.advance_to_pr().await;
+    fx.approved_push(fx.service()).await.unwrap();
+    let after_first = fx.head();
+    let r = fx.refused_push().await;
+    assert!(
+        matches!(&r, Err(PublishError::AlreadyDone { remote_sha }) if *remote_sha == head),
+        "{r:?}"
+    );
+    assert_eq!(fx.head(), after_first, "no new events");
+    assert_eq!(of_type(&fx.new_events(), "operation.recorded").len(), 1);
+    assert_eq!(fx.bare_reflog_entries(), 1);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_timeout_is_outcome_unknown() {
+    let mut fx = Fx::new("timeout").await;
+    fx.advance_to_pr().await;
+    let svc = fx
+        .service()
+        .with_push_timeout_for_tests(Duration::from_millis(1));
+    let r = fx.approved_push(svc).await;
+    assert!(
+        matches!(r, Err(PublishError::Guard(GuardError::OutcomeUnknown))),
+        "{r:?}"
+    );
+    let evs = fx.new_events();
+    let unknown = of_type(&evs, "operation.outcome_unknown");
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].payload["cause"], "killed");
+    assert!(of_type(&evs, "operation.failed").is_empty(), "never failed");
+    let op = fx.ops().pop().unwrap();
+    assert_eq!(op.state, OperationState::OutcomeUnknown);
+    // A later reconcile decides (read-only).
+    let finding = fx.service().reconcile(&op.id).await.unwrap();
+    assert_eq!(finding, ReconcileFinding::NotApplied);
+    assert_eq!(
+        fx.ops().pop().unwrap().state,
+        OperationState::ReconciledNotApplied
+    );
+    assert_eq!(fx.bare_ref(), None);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_push_blocked_while_outcome_unknown() {
+    let mut fx = Fx::new("blocked").await;
+    fx.advance_to_pr().await;
+    let svc = fx
+        .service()
+        .with_push_timeout_for_tests(Duration::from_millis(1));
+    assert!(fx.approved_push(svc).await.is_err());
+    let before = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::NeedsReconcile)), "{r:?}");
+    assert_eq!(fx.head(), before, "nothing written");
+    assert_eq!(fx.bare_ref(), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn superseding_push_after_not_applied() {
+    let mut fx = Fx::new("supersede").await;
+    let head = fx.advance_to_pr().await;
+    let svc = fx
+        .service()
+        .with_push_timeout_for_tests(Duration::from_millis(1));
+    assert!(fx.approved_push(svc).await.is_err());
+    let first = fx.ops().pop().unwrap().id;
+    assert_eq!(
+        fx.service().reconcile(&first).await.unwrap(),
+        ReconcileFinding::NotApplied
+    );
+    let r = fx.approved_push(fx.service()).await;
+    assert_eq!(r.unwrap(), head);
+    let evs = fx.new_events();
+    let recorded = of_type(&evs, "operation.recorded");
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].payload["supersedes_operation_id"],
+        first.as_str()
+    );
+    assert_eq!(
+        of_type(&evs, "approval.requested").len(),
+        2,
+        "a new approval"
+    );
+    assert_eq!(fx.bare_ref().as_deref(), Some(head.as_str()));
+    assert_eq!(fx.bare_reflog_entries(), 1);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn push_error_text_redacted() {
+    let mut fx = Fx::new("redacted").await;
+    fx.advance_to_pr().await;
+    plain(
+        &fx.src,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            &format!("https://user:{TOKEN}@127.0.0.1:1/x.git"),
+        ],
+    );
+    let r = fx.approved_push(fx.service()).await;
+    // A network failure may have landed: §5 P7-2a step 7 writes `outcome_unknown`, not `failed`.
+    let err = r.unwrap_err();
+    assert!(!err.to_string().contains(TOKEN), "{err}");
+    let evs = fx.new_events();
+    assert!(
+        !of_type(&evs, "operation.outcome_unknown").is_empty()
+            || !of_type(&evs, "operation.failed").is_empty(),
+        "the push ended"
+    );
+    for e in all_events(&fx.store) {
+        let text = serde_json::to_string(&e).unwrap();
+        assert!(!text.contains(TOKEN), "token in {}", ty(&e));
+    }
+    assert_replays(&fx.store);
+}
+
+// ---- crash tests (a child process is killed inside the effect) --------------------------------
+
+/// Killed on drop so a failing test leaves no process behind.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Child role: push with a policy that approves `git_push`; at `point` the effect reports and
+/// waits until the parent kills this process.
+async fn crash_child(point: EffectPoint) {
+    let base = PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
+    let task = TaskId::parse(&std::env::var(CHILD_TASK).unwrap()).unwrap();
+    let project = ProjectId::parse(&std::env::var(CHILD_PROJECT).unwrap()).unwrap();
+    let policy = PolicyFile {
+        version: 1,
+        rules: vec![PolicyRule {
+            id: "push".into(),
+            class: PolicyClass::GitPush,
+            decision: RuleDecision::Allow,
+            created_by_user: true,
+        }],
+    };
+    let fx = Fx::open(&base, task, project, Some(policy)).await;
+    let hook: EffectHook = Arc::new(move |at| {
+        Box::pin(async move {
+            if at == point {
+                println!("READY-TO-DIE");
+                std::io::stdout().flush().unwrap();
+                tokio::time::sleep(Duration::from_secs(120)).await;
+            }
+        })
+    });
+    let _ = fx
+        .service()
+        .with_effect_hook_for_tests(hook)
+        .push(&fx.task)
+        .await;
+}
+
+/// Parent role: runs the child (test `name`) to its effect point, kills it, recovers (P2-6) and reconciles.
+async fn crash_and_reconcile(name: &str) -> (Fx, ReconcileFinding) {
+    let mut fx = Fx::new(name).await;
+    fx.advance_to_pr().await;
+    let dir = fx.dir.take().unwrap();
+    let (base, task, project) = (fx.base.clone(), fx.task.clone(), fx.project.clone());
+    drop(fx);
+    let mut child = KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, &base)
+            .env(CHILD_TASK, task.as_str())
+            .env(CHILD_PROJECT, project.as_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut out = BufReader::new(child.0.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut ready = false;
+    while out.read_line(&mut line).unwrap() > 0 {
+        // libtest prints the test name on the same line: `test <name> ... READY-TO-DIE`.
+        if line.trim_end().ends_with("READY-TO-DIE") {
+            ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(ready, "the child did not reach the effect");
+    child.0.kill().unwrap();
+    child.0.wait().unwrap();
+    drop(child);
+
+    let mut fx = Fx::open(&base, task, project, None).await;
+    fx.dir = Some(dir);
+    fx.store.recover(Timestamp::now()).unwrap();
+    let evs = all_events(&fx.store);
+    let unknown = of_type(&evs, "operation.outcome_unknown");
+    assert_eq!(unknown.len(), 1);
+    assert_eq!(unknown[0].payload["cause"], "host_crash");
+    assert_eq!(of_type(&evs, "operation.started").len(), 1);
+    let op: OperationId = fx.ops().pop().unwrap().id;
+    let finding = fx.service().reconcile(&op).await.unwrap();
+    let evs = all_events(&fx.store);
+    let reconciled = of_type(&evs, "operation.reconciled");
+    assert_eq!(reconciled.len(), 1);
+    assert_eq!(reconciled[0].actor.kind, ActorKind::Integration);
+    assert_eq!(of_type(&evs, "operation.started").len(), 1, "never re-run");
+    (fx, finding)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_after_started_then_reconcile_applied() {
+    if std::env::var_os(CHILD_DIR).is_some() {
+        return crash_child(EffectPoint::AfterPush).await;
+    }
+    let (fx, finding) = crash_and_reconcile("crash_after_started_then_reconcile_applied").await;
+    assert_eq!(finding, ReconcileFinding::Applied);
+    assert_eq!(
+        fx.ops().pop().unwrap().state,
+        OperationState::ReconciledApplied
+    );
+    assert_eq!(fx.bare_reflog_entries(), 1, "pushed exactly once");
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crash_before_push_reconcile_not_applied() {
+    if std::env::var_os(CHILD_DIR).is_some() {
+        return crash_child(EffectPoint::BeforePush).await;
+    }
+    let (fx, finding) = crash_and_reconcile("crash_before_push_reconcile_not_applied").await;
+    assert_eq!(finding, ReconcileFinding::NotApplied);
+    assert_eq!(fx.bare_ref(), None, "no automatic re-push");
+    assert_eq!(fx.bare_reflog_entries(), 0);
+    assert_replays(&fx.store);
+}

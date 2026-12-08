@@ -1,0 +1,400 @@
+//! P7-2a §6 `git_write.rs`: `commit_all`, `push_ref` and `remote_ref_sha` through the P5-1
+//! wrapper. Temp repositories have a space and CJK characters in their path.
+//!
+//! The wrapper refuses local remotes (a local path in the repository config, and the local
+//! transport through `protocol.file.allow=never`), so the "origin" here is a local bare repository
+//! reached through a test-only remote helper: the isolated **global** config (trusted by the
+//! wrapper) rewrites `https://agentdock.invalid/<key>` to `agentdocktest::<key>`, and
+//! `git-remote-agentdocktest` connects git to `upload-pack` / `receive-pack` of the bare repository
+//! named by `<key>`. Nothing leaves the machine.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use agentdock_core::redact::Redactor;
+use agentdock_integrations::git::write::{
+    commit_all, push_ref, remote_ref_sha, WriteError, MAX_COMMIT_MESSAGE_CHARS,
+};
+use agentdock_integrations::git::Git;
+use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
+
+const BRANCH: &str = "agentdock/task-0123456789ab";
+const HELPER_URL: &str = "https://agentdock.invalid/";
+
+// ---- isolated git configuration and the local remote helper ---------------------------------
+
+struct Home {
+    bin: PathBuf,
+}
+
+static HOME: OnceLock<Home> = OnceLock::new();
+
+fn fwd(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/")
+}
+
+/// Once per test process, before any git runs: a private HOME whose global config has an
+/// identity, no signing and the `insteadOf` rewrite; the helper directory goes first on PATH.
+fn home() -> &'static Home {
+    HOME.get_or_init(|| {
+        let dir = tempfile::Builder::new()
+            .prefix("agent dock 測試-home-")
+            .tempdir()
+            .unwrap()
+            .keep();
+        let dir = dunce::canonicalize(dir).unwrap();
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(bin.join("remotes")).unwrap();
+        let global = dir.join(".gitconfig");
+        std::fs::write(
+            &global,
+            format!(
+                "[user]\n\tname = t\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n\
+                 [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n"
+            ),
+        )
+        .unwrap();
+        let helper = bin.join("git-remote-agentdocktest");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ndir=$(cat \"{}/$2\") || exit 1\n\
+                 unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
+                 export GIT_DIR=\"$dir\"\n\
+                 while read -r line; do\n  case \"$line\" in\n\
+                 \x20   capabilities) printf 'connect\\n\\n' ;;\n\
+                 \x20   'connect git-upload-pack') printf '\\n'; exec git upload-pack \"$dir\" ;;\n\
+                 \x20   'connect git-receive-pack') printf '\\n'; exec git receive-pack \"$dir\" ;;\n\
+                 \x20   *) exit 1 ;;\n  esac\ndone\n",
+                fwd(&bin.join("remotes"))
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
+            std::env::set_var(key, &dir);
+        }
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+        let mut dirs = vec![bin.clone()];
+        dirs.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+        Home { bin }
+    })
+}
+
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
+}
+
+fn git_exe() -> PathBuf {
+    for d in path_dirs() {
+        let c = d.join(if cfg!(windows) { "git.exe" } else { "git" });
+        if d.is_absolute() && c.is_file() {
+            return c;
+        }
+    }
+    panic!("no git on PATH");
+}
+
+/// Plain git (not the wrapper under test).
+fn plain(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new(git_exe())
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+struct Fx {
+    git: Git,
+    repo: PathBuf,
+    wt: ScopedPath,
+    bare: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+/// A repository with one commit on `main`, and `origin` = a fresh bare repository through the
+/// helper (reflog on, so a test can count ref updates).
+async fn fx() -> Fx {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let home = home();
+    let dir = tempfile::Builder::new()
+        .prefix("agent dock 測試-")
+        .tempdir()
+        .unwrap();
+    let base = dunce::canonicalize(dir.path()).unwrap();
+    let repo = base.join("工作 repo");
+    let bare = base.join("origin 遠端.git");
+    std::fs::create_dir_all(&repo).unwrap();
+    plain(&base, &["init", "-q", "--bare", &fwd(&bare)]);
+    plain(&bare, &["config", "core.logAllRefUpdates", "true"]);
+    let key = format!(
+        "w{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::SeqCst)
+    );
+    std::fs::write(home.bin.join("remotes").join(&key), fwd(&bare)).unwrap();
+    plain(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("readme.txt"), "one\n").unwrap();
+    plain(&repo, &["add", "readme.txt"]);
+    plain(&repo, &["commit", "-q", "-m", "init"]);
+    plain(
+        &repo,
+        &["remote", "add", "origin", &format!("{HELPER_URL}{key}")],
+    );
+    let git = Git::discover(
+        None,
+        &path_dirs(),
+        base.join("empty hooks"),
+        Arc::new(Redactor::new(&[], &[])),
+    )
+    .await
+    .unwrap();
+    let scope = WorkspaceScope::new(std::slice::from_ref(&repo)).unwrap();
+    let wt = match scope.check(repo.to_str().unwrap(), None, PathIntent::Cwd) {
+        ScopeDecision::Allow(p) => p,
+        other => panic!("scope: {other:?}"),
+    };
+    Fx {
+        git,
+        repo,
+        wt,
+        bare,
+        _dir: dir,
+    }
+}
+
+impl Fx {
+    fn staged(&self) -> String {
+        plain(&self.repo, &["diff", "--cached", "--name-only"])
+    }
+
+    fn bare_ref(&self) -> Option<String> {
+        let out = Command::new(git_exe())
+            .arg("-C")
+            .arg(&self.bare)
+            .args([
+                "rev-parse",
+                "--verify",
+                "-q",
+                &format!("refs/heads/{BRANCH}"),
+            ])
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    async fn commit_file(&self, name: &str, text: &str) -> String {
+        std::fs::write(self.repo.join(name), text).unwrap();
+        commit_all(&self.git, &self.wt, &format!("add {name}"))
+            .await
+            .unwrap()
+            .head_sha
+    }
+}
+
+// ---- commit_all ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn commit_creates_commit_with_message() {
+    let f = fx().await;
+    std::fs::write(f.repo.join("新 檔案.txt"), "x\n").unwrap();
+    let message = "功能：新增檔案\n\n第二段 body";
+    let c = commit_all(&f.git, &f.wt, message).await.unwrap();
+    assert_eq!(c.branch, "main");
+    assert_eq!(c.head_sha, plain(&f.repo, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        plain(&f.repo, &["log", "-1", "--format=%B", &c.head_sha]),
+        message
+    );
+    assert_eq!(plain(&f.repo, &["status", "--porcelain"]), "");
+}
+
+#[tokio::test]
+async fn nothing_to_commit() {
+    let f = fx().await;
+    let head = plain(&f.repo, &["rev-parse", "HEAD"]);
+    let r = commit_all(&f.git, &f.wt, "nothing").await;
+    assert!(matches!(r, Err(WriteError::NothingToCommit)), "{r:?}");
+    assert_eq!(plain(&f.repo, &["rev-parse", "HEAD"]), head);
+}
+
+#[tokio::test]
+async fn sensitive_file_blocks_and_restores_index() {
+    let f = fx().await;
+    let head = plain(&f.repo, &["rev-parse", "HEAD"]);
+    std::fs::write(f.repo.join(".env"), "TOKEN=fake\n").unwrap();
+    std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
+    let r = commit_all(&f.git, &f.wt, "with env").await;
+    match r {
+        Err(WriteError::SensitiveFiles(files)) => assert_eq!(files, vec![".env".to_owned()]),
+        other => panic!("expected SensitiveFiles, got {other:?}"),
+    }
+    assert_eq!(f.staged(), "", "the index was restored");
+    assert!(f.repo.join(".env").is_file() && f.repo.join("a.txt").is_file());
+    assert_eq!(plain(&f.repo, &["rev-parse", "HEAD"]), head, "no commit");
+}
+
+#[tokio::test]
+async fn bad_message_rejected() {
+    let f = fx().await;
+    std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
+    let long = "x".repeat(MAX_COMMIT_MESSAGE_CHARS + 1);
+    for message in ["", "  \n\t ", "a\0b", long.as_str()] {
+        let r = commit_all(&f.git, &f.wt, message).await;
+        assert!(matches!(r, Err(WriteError::BadMessage)), "{r:?}");
+    }
+    assert_eq!(f.staged(), "", "nothing was staged for a bad message");
+    let ok = "y".repeat(MAX_COMMIT_MESSAGE_CHARS);
+    commit_all(&f.git, &f.wt, &format!("{ok}\n\n  "))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn hooks_not_run_on_commit() {
+    let f = fx().await;
+    let marker = f.repo.parent().unwrap().join("pre-commit.marker");
+    let hook = f.repo.join(".git").join("hooks").join("pre-commit");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n\"{}\" \"{}\"\n",
+            fwd(Path::new(env!("CARGO_BIN_EXE_agentdock-test-marker"))),
+            fwd(&marker)
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    f.commit_file("a.txt", "a\n").await;
+    assert!(!marker.exists(), "the repository's pre-commit hook ran");
+}
+
+// ---- push_ref / remote_ref_sha ------------------------------------------------------------
+
+#[tokio::test]
+async fn push_fast_forward_ok() {
+    let f = fx().await;
+    let first = f.commit_file("a.txt", "a\n").await;
+    push_ref(&f.git, &f.wt, "origin", BRANCH, &first)
+        .await
+        .unwrap();
+    assert_eq!(f.bare_ref().as_deref(), Some(first.as_str()));
+    let second = f.commit_file("b.txt", "b\n").await;
+    push_ref(&f.git, &f.wt, "origin", BRANCH, &second)
+        .await
+        .unwrap();
+    assert_eq!(f.bare_ref().as_deref(), Some(second.as_str()));
+}
+
+#[tokio::test]
+async fn push_non_fast_forward_rejected_not_forced() {
+    let f = fx().await;
+    // A commit that is not an ancestor of ours, pushed with plain git.
+    let tree = plain(&f.repo, &["rev-parse", "HEAD^{tree}"]);
+    let other = plain(&f.repo, &["commit-tree", &tree, "-m", "unrelated"]);
+    plain(
+        &f.repo,
+        &[
+            "push",
+            "-q",
+            "origin",
+            &format!("{other}:refs/heads/{BRANCH}"),
+        ],
+    );
+    assert_eq!(f.bare_ref().as_deref(), Some(other.as_str()));
+    let ours = f.commit_file("a.txt", "a\n").await;
+    let r = push_ref(&f.git, &f.wt, "origin", BRANCH, &ours).await;
+    assert!(matches!(r, Err(WriteError::Rejected)), "{r:?}");
+    assert_eq!(f.bare_ref().as_deref(), Some(other.as_str()), "not forced");
+}
+
+#[tokio::test]
+async fn push_refuses_non_task_branch() {
+    let f = fx().await;
+    let head = f.commit_file("a.txt", "a\n").await;
+    for branch in [
+        "main",
+        "refs/heads/main",
+        "+agentdock/task-aaaaaaaaaaaa",
+        "agentdock/task-AAAAAAAAAAAA",
+        "agentdock/task-aaaaaaaaaaa",
+        "agentdock/task-aaaaaaaaaaaaa",
+        "agentdock/task-aaaaaaaaaaaa:refs/heads/main",
+    ] {
+        let r = push_ref(&f.git, &f.wt, "origin", branch, &head).await;
+        assert!(
+            matches!(&r, Err(WriteError::NotTaskBranch(b)) if b == branch),
+            "{branch}: {r:?}"
+        );
+    }
+    assert_eq!(plain(&f.bare, &["for-each-ref"]), "", "nothing was pushed");
+}
+
+#[tokio::test]
+async fn push_refuses_url_remote() {
+    let f = fx().await;
+    let head = f.commit_file("a.txt", "a\n").await;
+    let bare = fwd(&f.bare);
+    for remote in [
+        "https://example.invalid/x.git",
+        bare.as_str(),
+        "-origin",
+        "agentdocktest::x",
+        // A plain name that `git remote` does not list.
+        "origin2",
+    ] {
+        let r = push_ref(&f.git, &f.wt, remote, BRANCH, &head).await;
+        assert!(matches!(r, Err(WriteError::BadArgument)), "{remote}: {r:?}");
+    }
+    for sha in ["HEAD", "main", &head.to_uppercase(), &head[..39]] {
+        let r = push_ref(&f.git, &f.wt, "origin", BRANCH, sha).await;
+        assert!(matches!(r, Err(WriteError::BadArgument)), "{sha}: {r:?}");
+    }
+    assert_eq!(plain(&f.bare, &["for-each-ref"]), "", "nothing was pushed");
+}
+
+#[tokio::test]
+async fn remote_ref_sha_absent_and_present() {
+    let f = fx().await;
+    assert_eq!(
+        remote_ref_sha(&f.git, &f.wt, "origin", BRANCH)
+            .await
+            .unwrap(),
+        None
+    );
+    let head = f.commit_file("a.txt", "a\n").await;
+    push_ref(&f.git, &f.wt, "origin", BRANCH, &head)
+        .await
+        .unwrap();
+    assert_eq!(
+        remote_ref_sha(&f.git, &f.wt, "origin", BRANCH)
+            .await
+            .unwrap(),
+        Some(head)
+    );
+}
