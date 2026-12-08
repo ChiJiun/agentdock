@@ -442,8 +442,11 @@ pub fn read_log(ready: &Ready, task: &TaskId, check: &CheckId) -> Result<CheckLo
         .ok_or_else(|| error("log_unavailable", "this check has no log"))?;
 
     let unavailable = || error("log_unavailable", "the log is not available");
-    let root = ready.artifacts.root();
-    let scope = WorkspaceScope::new(&[root.to_path_buf()]).map_err(|_| unavailable())?;
+    let scope =
+        WorkspaceScope::new(&[ready.artifacts.root().to_path_buf()]).map_err(|_| unavailable())?;
+    // The scope's canonical root, not the configured one: on Windows the configured path may be
+    // an 8.3 short name or a junction, which the scope compares against its canonical form.
+    let root = scope.roots().first().ok_or_else(unavailable)?;
     let joined = root.join(&artifact.path);
     let target = joined.to_str().ok_or_else(unavailable)?;
     let ScopeDecision::Allow(path) = scope.check(target, None, PathIntent::Read) else {

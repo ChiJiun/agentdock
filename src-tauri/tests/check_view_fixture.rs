@@ -126,9 +126,15 @@ struct Env {
 }
 
 fn env(tag: &str) -> Env {
+    env_in(tag, |dir| dir.join("app data 資料"))
+}
+
+/// `data_dir` of the app, derived from the temporary directory.
+fn env_in(tag: &str, data_dir: impl FnOnce(&Path) -> PathBuf) -> Env {
     let dir = TempDir::new(tag);
+    let data_dir = data_dir(&dir.0);
     let ready = bootstrap(BootstrapInput {
-        data_dir: dir.0.join("app data 資料"),
+        data_dir,
         host_env: &[],
         home_dirs: vec![],
         now: Timestamp::now(),
@@ -373,6 +379,34 @@ fn check_log_rejects_path_outside_artifacts() {
         assert!(!err.message.contains("SECRET"));
     }
     assert!(root.is_dir());
+}
+
+/// The configured artifact root is not in canonical form (here a `..` segment; on the Windows
+/// runner the temporary directory is an 8.3 short name): a legitimate log is still read, and an
+/// escaping path is still refused.
+#[test]
+fn check_log_reads_when_artifact_root_is_not_canonical() {
+    let e = env_in("noncanon", |dir| {
+        std::fs::create_dir_all(dir.join("detour")).unwrap();
+        dir.join("detour").join("..").join("app data 資料")
+    });
+    let (project, task) = verifying_task(&e.ready);
+    let artifact = e.ready.artifacts.put(b"through a detour", "log").unwrap();
+    let id = finished_check(&e.ready, &project, &task, Some(artifact));
+    assert_eq!(
+        read_log(&e.ready, &task, &id).unwrap().text,
+        "through a detour"
+    );
+    let escaping = ArtifactRef {
+        path: "../../secret.txt".into(),
+        sha256: agentdock_core::Sha256Hex::parse(&"c".repeat(64)).unwrap(),
+        bytes: 1,
+    };
+    let id = finished_check(&e.ready, &project, &task, Some(escaping));
+    assert_eq!(
+        read_log(&e.ready, &task, &id).unwrap_err().code,
+        "log_unavailable"
+    );
 }
 
 #[test]
