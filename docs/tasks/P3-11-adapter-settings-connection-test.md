@@ -6,13 +6,15 @@ Issues: #6, #42, #51 | Gate (#51): G2 (real agents connect), G1 (usable install)
 
 Line numbers refer to main `30ea8a1` (2026-12-08).
 
+Size (CONVENTIONS §0 rule 5): about 450 changed lines (`probe.rs` ~180, command ~40, `AdapterSettings` ~150, tests ~80 without the mock scenarios). If it grows past 500, split the frontend (`src/ipc/adapters.ts`, `AdapterSettings`) into a second PR after the Rust part.
+
 ## 1. Goal and non-goals
 
 Goals:
 
 - **Connection test** `adapter_test(adapter)`: launch the configured adapter exactly as a task would (`AdapterConfig::to_command`, `crates/agentdock-acp/src/adapters.rs` line 338; P3-2 process rules), `AcpConnection::start` → `initialize` → `session/new` with `cwd` = `<data_dir>/adapter-test/` (created empty; never a repository, so no project-level agent config is read and the P3-9 trust gate is not involved) → read the reported modes → shut the process down. **No prompt**, no event, no session row; 30 s overall timeout; the process tree is gone when the command returns (Job Object, P3-2).
 - **What it reports** (`AdapterReport`): stage reached (`spawn` / `initialize` / `new_session` / `done`), `agentInfo.name` and `agentInfo.version` verbatim (`InitializeInfo.agent_info`, `crates/agentdock-acp/src/client.rs` lines 66–78; absent → `null`, shown as "not reported", never guessed), ACP protocol version, `authMethods` ids and names verbatim, the reported mode ids minus `FORBIDDEN_PERMISSION_MODES` (`adapters.rs` line 110), the current mode id, and the status of the saved `permission_mode`: `not_set`, `available`, `unavailable` (not reported this time), `forbidden`.
-- **Sign-in** (ACP `authenticate` decision, recorded here): alpha does **not** call `authenticate`. An `auth_required` error from `session/new` (JSON-RPC `-32000`, the mock agent's `auth-required` scenario) → stage `initialize` (the last stage that completed), `error_code: "auth_required"`, the reported methods listed verbatim, and the text "Sign in with the agent's own CLI in a terminal, then test again" with the known commands for Claude Code and Codex. Whether AgentDock should call `authenticate` for some method is decided after the owner's walkthrough (P9-2b step 3; README open question 30).
+- **Sign-in** (ACP `authenticate` decision, recorded here): alpha does **not** call `authenticate`. An `auth_required` error from `session/new` (JSON-RPC `-32000`, the mock agent's `auth-required` scenario) → stage `initialize` (the last stage that completed), `error_code: "auth_required"`, the reported methods listed verbatim, and the text "Sign in with the agent's own CLI in a terminal, then test again" with the known commands for Claude Code and Codex. Whether AgentDock should call `authenticate` for some method is decided after the owner's walkthrough (P9-2b step 4; README open question 30).
 - **Honest permission modes** (T3 Code report, interaction pattern only): the mode selector lists only the ids of the latest successful test; forbidden ids are never listed; a saved mode with status `unavailable` is shown with "This agent did not offer this mode" and one proposal, "Do not set a mode" (AgentDock sends no `session/set_mode`, P3-10 / README open question 23), applied only when the user confirms. There is no automatic fallback to a guessed "strictest" mode: no mode id per adapter is verified before the owner's E2E (P3-10 §11), so none is proposed.
 - **`.cmd` shims**: a configured `.cmd` / `.bat` / `.ps1` launch is already refused by validation (`AdapterError` at `adapters.rs` line 237); the screen shows that message and the "Use the detected Node script" action from `adapters_discover`. AgentDock never starts a shim through a shell (repo rule; the T3 report's "launch `.cmd` via the shell" is not adopted, PR description lists the difference).
 - **Settings screen** `AdapterSettings`: configured adapters (label, launch target, version from the last test, status chip), "Test connection", the mode selector, "Save" (`adapters_save`), and a "Detected on this computer" list from `adapters_discover` with "Add". The last report per adapter is kept in memory only (re-test after restart).
@@ -115,7 +117,7 @@ npm run typecheck && npm test
 
 Windows-only (CI): `adapter_probe` runs in `rust-windows` (`hang_init_times_out_and_kills` proves the Job Object ends the tree).
 
-Manual (owner, P9-2b step 3): Claude Code and Codex adapters each reach `done` on Windows; record the reported versions, mode ids and whether `auth_required` appeared before signing in.
+Manual (owner, P9-2b step 4): Claude Code and Codex adapters each reach `done` on Windows; record the reported versions, mode ids and whether `auth_required` appeared before signing in.
 
 ## 8. Spec references and porting sources
 

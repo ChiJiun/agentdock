@@ -176,6 +176,8 @@ graph LR
   P4_4 --> P8_2
   P6_2 --> P8_2
   P7_1b --> P8_2
+  P3_7 --> P8_2
+  P1_2 --> P8_2
   P3_6 --> P8_3[P8-3]
   P4_3a --> P8_3
   P6_1b --> P8_3
@@ -300,6 +302,7 @@ graph LR
   P2_9b --> P8_5a
   P3_11 --> P8_5a
   P8_6a --> P8_5a
+  P8_4 --> P8_5a
   P8_5a --> P8_5b[P8-5b]
   P7_1b --> P8_5b
   P6_2 --> P8_5b
@@ -325,7 +328,7 @@ graph LR
   P6_4 --> P8_7
 ```
 
-The graph has exactly one edge per prerequisite in each packet's §2 (`docs/tasks/lint_packets.py` check `graph`, CONVENTIONS §0 rule 11): when a §2 changes, the graph changes in the same PR. `P8_3` stands for both sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3b; P4-5b needs P8-3a. Of the 2026-12-08 packets, P3-12, P8-5a and P8-6a need only P8-3a (the edge is drawn from `P8_3`); `P8_6a --> P8_2` records that P8-2's store-changed part moved to P8-6a (P8-2 is still in the lint script's `FROZEN` table, so its §2 is not compared with the graph; README open question 31).
+The graph has exactly one edge per prerequisite in each packet's §2 (`docs/tasks/lint_packets.py` check `graph`, CONVENTIONS §0 rule 11): when a §2 changes, the graph changes in the same PR. `P8_3` stands for both sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3b; P4-5b needs P8-3a. Of the 2026-12-08 packets, P3-12 and P8-6a need only P8-3a (the edge is drawn from `P8_3`); P8-5a needs P8-3a and P8-3b (one `P8_3` edge; P8-3b creates `FindingsPanel`) and P8-4 (`PrPhasePanel`, review round 2); `P8_6a --> P8_2` records that P8-2's store-changed part moved to P8-6a (P8-2 is still in the lint script's `FROZEN` table, so its §2 is not compared with the graph; README open question 31).
 
 ## Parallelization
 
@@ -354,7 +357,7 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 16 | P9-1 | the workflow can land earlier; the v0.1.0-alpha tag waits for P9-2b |
 | 17 | P8-7 | beta; after the alpha release |
 
-Critical path (2026-12-08): P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P8-3a → P8-6a → P8-5a → P8-6b (or P8-5b, P9-3; same wave) → P9-2b → P9-1 (tag). Strong-model capacity should go here first. Before 2026-12-08 the path ended P7-2a → P7-2b → P8-4 → P9-1; P8-4 (wave 12) now has two waves of slack before P9-2b. The new alpha packets outside the path have slack too: P1-4, P2-9b and P3-11 (wave 8) are needed from wave 13; P5-5, P6-4 and P2-10a (wave 9) from wave 14; P2-10b (wave 14) from wave 15. P2-9a (wave 7) gates P2-9b → P8-5a, so a slipping contract PR can become critical.
+Critical path (2026-12-08, revised 2026-12-09): P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P8-3a → P8-6a (or P8-3b, P8-4; same wave) → P8-5a → P8-6b (or P8-5b, P9-3, P2-10b; same wave) → P9-2b → P9-1 (tag). Strong-model capacity should go here first. Before 2026-12-08 the path ended P7-2a → P7-2b → P8-4 → P9-1; since review round 2 P8-5a mounts P8-3b's `FindingsPanel` and P8-4's `PrPhasePanel`, so P8-3b and P8-4 (wave 12) have no slack, and P7-2b (wave 11, before P8-4) is on the path too. Every wave-14 packet is needed by P9-2b in wave 15, so P2-10b has no slack either. The new alpha packets outside the path have slack: P1-4, P2-9b and P3-11 (wave 8) are needed from wave 13; P5-5, P6-4 and P2-10a (wave 9) from wave 14. P2-9a (wave 7) gates P2-9b → P8-5a, so a slipping contract PR can become critical.
 
 The 2026-12-03 additions do not lengthen it: each new packet has at least one wave of slack (P3-9 wave 8 → P8-3a wave 11; P6-3 wave 8 → P8-3b wave 12; P4-5b in wave 12 runs beside P8-4). Two can still become critical if they slip: the P2-8 contract sub-PRs are sequential and gate P8-3a (P2-8b) and P8-3b (P2-8c), and P3-9 gates P8-3a. Schedule them early, with strong-model capacity. The release (P9-1) now also waits for P3-10b, P4-5b, P4-6b, P5-4 and P6-3.
 
@@ -400,7 +403,7 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 | G5 | Git status/diff shown; commits; human confirmation before PR | P2-8c, P4-3, P4-4, P4-5, P5-1, P7-1, P7-2, P7-3, P8-3b, P8-4, P8-5 | not started |
 | G6 | Controlled runner runs tests; PASS/FAIL/BLOCKED with logs; no agent self-reported PASS; real CI evidence | P6-1, P6-2, P6-3, P6-4, P7-3, P8-3, P8-4, P8-5 | not started |
 | G7 | Host policy and path escape: denied operations never run; no cross-task access | P2-5, P2-8, P2-9, P2-10, P3-9, P3-10, P4-1, P4-2, P4-3, P4-4, P4-5, P4-6, P5-3, P5-5, P7-2 | not started |
-| G8 | 10 real tasks with the required mix; recovery without data loss; no orphan processes | P2-3, P2-4, P2-6, P3-2, P3-3, P5-5, P6-1, P8-*, P9-2 (P9-2b walkthrough first) | not started |
+| G8 | 10 real tasks with the required mix; recovery without data loss; no orphan processes | P2-3, P2-4, P2-6, P3-2, P3-3, P5-5, P6-1, P8-1..P8-6, P9-2 (P9-2b walkthrough first) | not started |
 | G9 | Release: traceable commit, release notes, known limits, installer checksum | P9-1 | not started |
 
 ## Not yet covered (alpha gaps, intentionally out of these packets)
@@ -424,11 +427,12 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 - Policy rule settings screen (alpha uses hand-written `policy.json` in app data). The check settings screen is now P6-4 (2026-12-08).
 - Folder picker for "Add project" (needs `tauri-plugin-dialog`, not audited; P2-9b uses a path text field; open question 29).
 - ACP `authenticate` (alpha never calls it; P3-11 shows the agent's sign-in methods; open question 30).
-- Moving existing task worktrees when the data folder moves to Local (P1-4 leaves them where they are).
+- Removing the unused `worktrees` directory that `bootstrap` creates in the data folder (task worktrees live next to each repository, WT-1, so the move to Local does not touch them; P1-4 does not copy the empty directory).
+- A GitHub CLI check (`gh` installed and signed in): the environment check (P5-4) has no `gh` probe; onboarding (P9-3) shows a fixed `gh auth login` hint and the P9-2b walkthrough signs in by hand (step 4). A missing or signed-out `gh` shows up only when the PR phase (P8-4) fails.
 - Antigravity (`agy acp`) is experimental (P3-12) and not part of any alpha gate or the P9-2b walkthrough; a personal-plan "user-only" mode for it is not planned for alpha.
 - Highlight-and-comment on a plan or diff (V1; see the V1 list).
 - Error messages that name the next action for every code (P8-7, beta).
-- **Policy tier effects beyond stricter approvals** (P2-9): tier 0 pushing directly to the default branch and per-tier allowed target branches. Both need a new guarded operation kind (for example `default_branch_push`) in `execute_guarded` (P7-2a), a matching `OperationKind` / `PolicyClass` contract change, and tests that it is refused for tiers 1–4, refused without a user-created rule, and never replayed after a crash. In alpha every tier keeps P7-2a's push invariants.
+- **Policy tier effects beyond stricter approvals** (P2-10): tier 0 pushing directly to the default branch and per-tier allowed target branches. Both need a new guarded operation kind (for example `default_branch_push`) in `execute_guarded` (P7-2a), a matching `OperationKind` / `PolicyClass` contract change, and tests that it is refused for tiers 1–4, refused without a user-created rule, and never replayed after a crash. In alpha every tier keeps P7-2a's push invariants.
 - A user-editable tier rule file and more detector ecosystems (Go, `pyproject.toml`, Maven); alpha ships the built-in table only (P2-10a).
 - **Cancel / close / recovery races verified during implementation** (tracked in one GitHub issue, see the line below; each packet's "Verified during implementation" paragraph lists them). The normal paths of P4-3 §5A are specified and must match the contract; these cases are confirmed by tests while implementing, and a race is only a blocking finding in a review if it causes a contract violation or two packets contradicting each other:
   - H0 steps 1–3 are not atomic (a new permission or `operation.started` between the steps; the user's next cancel succeeds): P8-3 `task_flow` and P4-3 adversarial tests.
@@ -476,7 +480,7 @@ Items 20–28 (harness borrowings, 2026-12-03) are **alpha defaults already adop
 27. **T28 narrowed to `user`** (P2-8c) — adopted as proposed: `transitions.json` currently allows `orchestrator`; no packet writes T28 as orchestrator; fixture 01 line 36 changes to `user`; `transitions_exhaustive.rs` is adjusted in P2-8c.
 28. **Attention for safety stops** (P2-8b) — adopted as proposed: `needs_reply / safety_stop` (instead of `needs_review / interruption_needs_decision`) for `denial_limit_reached` and `workspace_trust_required`.
 
-Items 29–35 (real-use alpha, 2026-12-08) are defaults the packets adopt; the owner can change them.
+Items 29–39 (real-use alpha, 2026-12-08 and 2026-12-09) are defaults the packets adopt; the owner can change them.
 
 29. **Folder picker** (P2-9b, P9-2a): adding `tauri-plugin-dialog` needs a dependency audit; until then "Add project" is a path text field and the dogfood export path is typed or defaulted.
 30. **ACP `authenticate`** (P3-11): never called in alpha; the connection test lists the agent's sign-in methods and the user signs in with the agent's own CLI. Revisit after the owner's walkthrough (P9-2b step 4) shows whether Claude Code or Codex need it.
@@ -487,7 +491,8 @@ Items 29–35 (real-use alpha, 2026-12-08) are defaults the packets adopt; the o
 35. **"Needs you" grouping** (P8-5a): `failed` stays in "Needs you" until opened (P8-2's acknowledgement once merged, before that only within the current run).
 36. **Declaration file format** (P2-10a): `.agentdock/policy.json` (JSON, `schema_version` / `tier` / `reason`) was chosen over `.agentdock/policy.toml` (needs a TOML parser as a new direct dependency) and a fixed `AGENTS.md` section (free-form, agent-edited prose); see `docs/architecture/project-policy-file.md`. Owner to confirm.
 37. **Declaration changes and workspace trust** (P2-10a): the declaration is read only for a trusted root, but a later edit of `.agentdock/policy.json` does not revoke trust (P3-9's rule table does not list it); the change is visible only through its hash in the next assessment. Alternative: add it to P3-9's built-in trust rules so any edit asks for trust again.
-38. **Detector rule set** (P2-10a): the alpha table (static-site files and docs-only → 0; one author without deploy files → 1; CI + several authors → 2; payment / auth / exchange SDKs → 3; TLA+ files and Raft crates → 4; none → 2) is the packets' proposal; owner to confirm the lists. A global CLAUDE.md reference to the declaration format is the owner's decision and outside this repository.
+38. **Detector rule set** (P2-10a): the alpha table (static-site files and docs-only → 0; CI workflow files → 2, evidence only; payment / auth / exchange SDKs → 3; TLA+ files and Raft crates → 4; none → 2) is the packets' proposal; owner to confirm the lists. There is no tier-1 rule and no author-count signal in alpha: the P5-1 Git wrapper refuses `git log` (review round 2); counting authors needs a new read-only `log` shape with its own safety tests (V1 list). A global CLAUDE.md reference to the declaration format is the owner's decision and outside this repository.
+39. **Command Allow rules at tier 3–4** (P2-10b): `tighten` turns a policy `Approve` into `AskUser` only for `git_push`, `pr_write` and `external_write`; a user-created Allow rule for `command` still auto-approves at tier 3 and 4 in alpha (the rule is the user's own explicit choice, and commands run inside the task worktree). Alternative: tier 3–4 also ask for every command, which makes rules for commands useless there. Either way the tier only affects requests that reach AgentDock (ADR-0002 APR-11).
 
 ## Existing document issues
 
@@ -522,4 +527,4 @@ Not written yet; listed so the scope is visible.
 - Inline review comments (UX-66), including highlight-and-comment on an agent's plan or diff that is sent back to the agent as a prompt (interaction pattern seen in Antigravity's review flow; 2026-12-08).
 - A user-only mode for Antigravity on a personal plan (no orchestrator prompts; P3-12 non-goal).
 - Multi-repo / fork push support.
-- Policy tier V1: tier 0 direct push to the default branch and per-tier target branches as a new guarded operation (see "Not yet covered"); user-editable detector rules.
+- Policy tier V1: tier 0 direct push to the default branch and per-tier target branches as a new guarded operation (see "Not yet covered"); user-editable detector rules; a read-only `git log` shape in the P5-1 wrapper (with safety tests) and an author-count signal for tier 1 (README open question 38).

@@ -1,23 +1,26 @@
-# P8-6: Transcript and live output, Composer, Stop (a: store-changed events, per-session transcript read and stop command; b: transcript view, composer and docked approval card)
+# P8-6: Transcript and live output, Composer, Stop (a: store-changed events, task session list, per-session transcript read and stop command; b: session tabs, transcript view, composer and docked approval card)
 
-> **繁中摘要**：alpha 要能在 App 裡看到 agent 的對話與即時輸出、送出訊息、按 Stop。**P8-6a（後端）**：(1) 把 P8-2 的 store-changed 段提前到這裡做（`src-tauri/src/events.rs` 的 `spawn_store_change_emitter`，100 ms 合併一次；前端 `useStoreChanges`）；P8-2 之後只負責把其他面板的輪詢換掉與收件匣（P8-2 已加註記）。(2) 依 session 篩選的讀取 API `Store::session_events_after`（用既有的 `events_session` 索引）與 IPC `transcript_page`，把 `session.prompt_submitted`／`message_delta`／`tool_call`／`plan_updated`／狀態變化整理成對話項目；大型工具輸出本來就存成 artifact，對話只顯示參照，點開才用 `artifact_preview` 讀前 64 KiB。(3) `task_stop_turn`：只取消目前這一輪（ACP `session/cancel`），不暫停也不取消 task。**證據規則（T3 報告，alpha 驗收）**：使用者的 prompt 只有在同一個 turn 出現 agent 的輸出（訊息、工具呼叫或計畫）後才標為「agent 已回應」，之前一律是「已送出，等待 agent」；turn 結束卻沒有任何 agent 輸出就標「agent 沒有回應」。T3 報告建議「即時輸出不寫進 event store」，但 repo 的契約已經把 `session.message_delta` 寫進 store（P3-5a 有合併與上限），以 repo 為準，PR 描述列出這個差異。**P8-6b（UI）**：`TranscriptView`、把現有 `Composer` 接到 P8-3a 的 `task_prompt`、Stop 按鈕、核准卡停靠在輸入框上方（直接用 P4-4 的 `ApprovalCard`；顯示完整指令與 fingerprint 綁定由進行中的 P4-4 修正 PR 負責，本包不改 `ApprovalCard`）。模型等級：a 一般模型實作＋強模型審查；b 一般模型。
+> **繁中摘要**：alpha 要能在 App 裡看到 agent 的對話與即時輸出、送出訊息、按 Stop。**P8-6a（後端）**：(1) 把 P8-2 的 store-changed 段提前到這裡做（`src-tauri/src/events.rs` 的 `spawn_store_change_emitter`，100 ms 合併一次；前端 `useStoreChanges`）；P8-2 之後只負責把其他面板的輪詢換掉與收件匣（P8-2 已加註記）。(2) 依 session 篩選的讀取 API `Store::session_events_after`（用既有的 `events_session` 索引）與 IPC `transcript_page`，把 `session.prompt_submitted`／`message_delta`／`tool_call`／`plan_updated`／狀態變化整理成對話項目；大型工具輸出本來就存成 artifact，對話只顯示參照，點開才用 `artifact_preview` 讀前 64 KiB。(3) `task_sessions(task_id)`：列出 task 的所有 session（角色、狀態、取代關係、是否為目前的 live session），前端才拿得到 session id；repair 重啟後舊 session 的對話仍可唯讀查看（2026-12-09 第 2 輪 review B1）。(4) `task_stop_turn`：只取消目前這一輪（ACP `session/cancel`），不暫停也不取消 task。**證據規則（T3 報告，alpha 驗收）**：使用者的 prompt 只有在同一個 turn 出現 agent 的輸出（訊息、工具呼叫或計畫）後才標為「agent 已回應」，之前一律是「已送出，等待 agent」；turn 結束卻沒有任何 agent 輸出就標「agent 沒有回應」。T3 報告建議「即時輸出不寫進 event store」，但 repo 的契約已經把 `session.message_delta` 寫進 store（P3-5a 有合併與上限），以 repo 為準，PR 描述列出這個差異。`transcript_page` 支援往後讀（`after_seq`）與往前翻頁（`before_seq`），沒有游標時回最新一頁。**P8-6b（UI）**：`TaskSessionTabs`（session 切換，預設目前的 live session）、`TranscriptView`、把現有 `Composer` 接到 P8-3a 的 `task_prompt`、Stop 按鈕、核准卡停靠在輸入框上方（直接用 P4-4 的 `ApprovalCard`；顯示完整指令與 fingerprint 綁定由進行中的 P4-4 修正 PR 負責，本包不改 `ApprovalCard`）。模型等級：a 一般模型實作＋強模型審查；b 一般模型。
 
 Issues: #6, #7, #2, #51 | Gate (#51): G2 (prompt, stream, cancel with a real agent), G3 | Model tier: **a: S/R; b: S**
 
 Line numbers refer to main `30ea8a1` (2026-12-08).
 
+Size (CONVENTIONS §0 rule 5): P8-6a is estimated at about 400 changed lines (Rust ~300, TS ~60, fixture ~40). If it grows past that, split off `task_sessions` + `artifact_preview` into a P8-6a2 PR after `transcript_page` and the emitter.
+
 Two PRs:
 
-- **P8-6a**: store-changed emitter and hook (moved here from P8-2), `Store::session_events_after`, `transcript_page`, `artifact_preview`, `task_stop_turn`.
-- **P8-6b**: `TranscriptView`, `Composer` wiring, Stop button, approval dock.
+- **P8-6a**: store-changed emitter and hook (moved here from P8-2), `Store::session_events_after` / `session_events_before` / `task_sessions`, the `task_sessions` command, `transcript_page`, `artifact_preview`, `task_stop_turn`.
+- **P8-6b**: `TaskSessionTabs`, `TranscriptView`, `Composer` wiring, Stop button, approval dock.
 
 ## 1. Goal and non-goals
 
 Goals:
 
 - **Store change events (P8-6a, moved from P8-2 §1 goals 1–2)**: `spawn_store_change_emitter(app, store)` subscribes to `Store::subscribe()` (`crates/agentdock-store/src/subscribe.rs` line 53) after bootstrap reaches `Ready` and emits the Tauri event `store-changed { head_seq }`, at most one per 100 ms; on `StreamItem::Lagged` it emits too. `useStoreChanges()` subscribes once and exposes `headSeq`. P8-6 uses it for the transcript; P8-5a for the sidebar; P8-2 later replaces the polling of P4-4, P6-2 and P7-1 with it.
-- **Per-session read (P8-6a)**: `Store::session_events_after(authority, session, after_seq, limit)` — the same contract as `events_after` (`crates/agentdock-store/src/read.rs` line 12) filtered by `session_id` (index `events_session`, `0001_init.sql` line 26). The transcript also needs the session's `approval.*` events, which carry the `session_id`.
-- **`transcript_page(session_id, after_seq, limit ≤ 500)` (P8-6a)** returns `TranscriptPage { items, last_seq, turn }`, items built from events only:
+- **Per-session read (P8-6a)**: `Store::session_events_after(authority, session, after_seq, limit)` — the same contract as `events_after` (`crates/agentdock-store/src/read.rs` line 12) filtered by `session_id` (index `events_session`, `0001_init.sql` line 26). The transcript also needs the session's `approval.*` events, which carry the `session_id`. `Store::session_events_before(authority, session, before_seq, limit)` returns the `limit` events just before `before_seq`, in `seq` order (for "Load earlier").
+- **Task sessions (P8-6a, review round 2 B1)**: P8-3a's `TaskView` carries no session id and a repair relaunch creates a new session (`supersedes_session_id`), so the frontend needs a list. `task_sessions(task_id) -> Vec<TaskSessionView>` reads the `sessions` projection (index `sessions_task`, `0001_init.sql` line 118) through `Store::task_sessions(&TaskId)`, ordered by `launch_seq`: `session_id`, `role` (schema `SessionRole`: `implementation`, `repair`, `review`, …), `state`, `adapter_id`, `supersedes_session_id`, `outcome`, and `live` (true for the one implementation-or-repair session that is not `closed` / `failed` and not superseded; at most one per task). Unknown task → `unknown_task`.
+- **`transcript_page(session_id, after_seq?, before_seq?, limit ≤ 500)` (P8-6a)**: neither cursor → the latest `limit` events; `after_seq` → newer events (refetch); `before_seq` → older events ("Load earlier"); both → `bad_cursor`. Returns `TranscriptPage { items, first_seq, last_seq, has_earlier, turn_running }`, items built from events only:
   - `user_prompt` (`session.prompt_submitted`, `origin`, content, `turn_id`, `delivery`),
   - `agent_text` (consecutive `session.message_delta` of one turn and channel merged; channel shown as a label, `thought` collapsed by default),
   - `tool_call` (`session.tool_call`: title, kind, status, locations as text, `approval_id`, and the `raw_io` artifact references with their sizes — never the raw content inline),
@@ -25,7 +28,7 @@ Goals:
 - **Delivery evidence (T3 report, alpha acceptance)**: `delivery` of a `user_prompt` is `agent_responded` when an event of the agent appears in the same turn after it (`session.message_delta` with channel agent message, `session.tool_call`, or `session.plan_updated` with that `turn_id`; when a delta has no `turn_id`, the first such event after the prompt and before the next `session.state_changed` that ends the turn); `no_response` when the turn ended (state change with a `stop_reason`) without one; otherwise `sent`. The UI never says "delivered" on the strength of the `session/prompt` request alone.
 - **`artifact_preview(artifact_id, max_bytes ≤ 65536)` (P8-6a)**: the first bytes of an artifact as UTF-8 text (lossy), only for artifacts referenced by an event of a session or task (looked up in the events, never a path from the frontend), with `truncated: bool`. Artifacts are already redacted when written (P2-7, P3-5a).
 - **Stop (P8-6a)**: `task_stop_turn(task_id)` → `TaskService::stop_turn(task)` → the task's live implementation session `SessionRuntime::cancel()` (`crates/agentdock-orchestrator/src/session_runtime.rs` line 2186: ACP `session/cancel`; pending approvals of that turn are cancelled by P4-3 §5A). The task stays in its state (`running` / `awaiting_approval` → `running` per P4-3); no pause, no cancel. Refused with `no_live_turn` when there is no running turn.
-- **UI (P8-6b)**: `TranscriptView` for the selected task's implementation session (and, read-only, for its reviewer sessions), newest at the bottom, "Load earlier" pages backwards, refetch on `headSeq` change; `Composer` sends through `task_prompt` (P8-3a, `origin: user`), shows "Agent is working…" and a **Stop** button while a turn runs; the pending approval of the task is shown in a dock directly above the composer using P4-4's `ApprovalCard` unchanged, so the user reads the request (full command and fingerprint binding come from the P4-4 follow-up PR, which this packet does not touch) before typing anything else.
+- **UI (P8-6b)**: `TaskSessionTabs` above the transcript lists the task's sessions from `task_sessions` ("Implementation", "Repair 1 (replaced)", "Reviewer" …, en + zh-TW), selects the `live` session by default and switches when a new live session appears; a non-live session is read-only (no composer, no Stop). `TranscriptView` for the selected session, newest at the bottom, "Load earlier" pages backwards with `before_seq`, refetch with `after_seq` on `headSeq` change; `Composer` sends through `task_prompt` (P8-3a, `origin: user`), shows "Agent is working…" and a **Stop** button while a turn runs; the pending approval of the task is shown in a dock directly above the composer using P4-4's `ApprovalCard` unchanged, so the user reads the request (full command and fingerprint binding come from the P4-4 follow-up PR, which this packet does not touch) before typing anything else.
 
 Non-goals: writing live output outside the store or dropping `session.message_delta` events (the contract keeps them; see the 繁中摘要); transcript search, export or compaction (V1); editing or resending a prompt; markdown rendering of agent text (text nodes only in alpha); showing raw tool I/O inline.
 
@@ -35,6 +38,7 @@ Non-goals: writing live output outside the store or dropping `session.message_de
 - P8-6b prerequisites: P8-6a, P8-5a (the task workspace layout and selected task), P4-4 (`ApprovalCard`, `approvals` IPC).
 - Parallel: P8-3b, P8-4, P9-2a, P3-12.
 - Dependants: P8-2 (uses the emitter and hook), P8-5a (uses the hook), P8-7, P9-2b.
+- Overlap with open PRs: none of P8-6's files are edited by #147 (P6-2) or #149 (P4-4 follow-up); P8-6b uses `ApprovalCard` as #149 leaves it.
 
 ## 3. Files
 
@@ -42,14 +46,15 @@ P8-6a new:
 
 - `src-tauri/src/events.rs` (`StoreChanged`, `spawn_store_change_emitter`; moved here from P8-2's §3 list)
 - `src/hooks/useStoreChanges.ts` (moved here from P8-2's §3 list)
-- `src-tauri/src/commands/transcript.rs` (`transcript_page`, `artifact_preview`; `TranscriptPage`, `TranscriptItem`, `Delivery`)
+- `src-tauri/src/commands/transcript.rs` (`task_sessions`, `transcript_page`, `artifact_preview`; `TaskSessionView`, `TranscriptPage`, `TranscriptItem`, `Delivery`)
 - `src-tauri/tests/transcript.rs` (store with fixture events plus hand-built sessions)
-- `src-tauri/tests/fixtures/ipc/transcript_page.json` (`{ "page": <one TranscriptPage with one item of every kind and every delivery value>, "item_kinds": [...], "deliveries": [...], "error_codes": [...] }`; Rust tests `transcript_page_matches_fixture` and `transcript_enums_match_fixture` (exhaustive `match`) in `commands/transcript.rs`; TS test in `src/components/TranscriptView.test.tsx` (P8-6b) and `src/ipc/transcript.test.ts` (P8-6a); CONVENTIONS §0 rule 10 (a))
+- `src-tauri/tests/fixtures/ipc/transcript_page.json` (`{ "page": <one TranscriptPage with one item of every kind and every delivery value>, "sessions": [<a TaskSessionView list: implementation (superseded), repair (live), review>], "item_kinds": [...], "deliveries": [...], "error_codes": [...] }`; Rust tests `transcript_page_matches_fixture` and `transcript_enums_match_fixture` (exhaustive `match`) in `commands/transcript.rs`; TS test in `src/components/TranscriptView.test.tsx` (P8-6b) and `src/ipc/transcript.test.ts` (P8-6a); CONVENTIONS §0 rule 10 (a))
 - `src/ipc/transcript.ts`, `src/ipc/transcript.test.ts`
 
-P8-6a modified: `crates/agentdock-store/src/read.rs` (`session_events_after`), `crates/agentdock-orchestrator/src/tasks/mod.rs` (`TaskService::stop_turn`), `src-tauri/src/commands/tasks.rs` (created by P8-3a, a prerequisite; `task_stop_turn` and its error code `no_live_turn`), `src-tauri/tests/fixtures/ipc/task_view.json` (created by P8-3a; `error_codes` gains `no_live_turn`), `src/ipc/tasks.ts` (created by P8-3a; `taskStopTurn`, `TASK_ERROR_CODES`), `src-tauri/src/lib.rs` (spawn the emitter after `Ready`; `generate_handler!`), the registration of `transcript_page`, `artifact_preview` and `task_stop_turn` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod transcript;`), `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-transcript-page`, `allow-artifact-preview`, `allow-task-stop-turn`, and the event permission that lets the window listen to `store-changed`), `src-tauri/tests/command_registration.rs`.
+P8-6a modified: `crates/agentdock-store/src/read.rs` (`session_events_after`, `session_events_before`, `task_sessions` and its row type `TaskSessionRow`), `crates/agentdock-orchestrator/src/tasks/mod.rs` (`TaskService::stop_turn`), `src-tauri/src/commands/tasks.rs` (created by P8-3a, a prerequisite; `task_stop_turn` and its error code `no_live_turn`), `src-tauri/tests/fixtures/ipc/task_view.json` (created by P8-3a; `error_codes` gains `no_live_turn`), `src/ipc/tasks.ts` (created by P8-3a; `taskStopTurn`, `TASK_ERROR_CODES`), `src-tauri/src/lib.rs` (spawn the emitter after `Ready`; `generate_handler!`), the registration of `task_sessions`, `transcript_page`, `artifact_preview` and `task_stop_turn` (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod transcript;`), `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-task-sessions`, `allow-transcript-page`, `allow-artifact-preview`, `allow-task-stop-turn`, and the event permission that lets the window listen to `store-changed`), `src-tauri/tests/command_registration.rs`.
+- Ripple (CONVENTIONS §0 rule 6; the new IPC code `no_live_turn` reaches the frontend): `rg -n "TaskError::|TASK_ERROR_CODES|error_codes" crates src-tauri src` (known: `src-tauri/src/commands/tasks.rs` (created by P8-3a), `task_view.json` and `src/ipc/tasks.ts` (created by P8-3a)); `npm run typecheck` is part of the acceptance.
 
-P8-6b new: `src/components/TranscriptView.tsx`, `src/components/TranscriptView.test.tsx`, `src/components/ApprovalDock.tsx`, `src/components/ApprovalDock.test.tsx`.
+P8-6b new: `src/components/TaskSessionTabs.tsx`, `src/components/TaskSessionTabs.test.tsx`, `src/components/TranscriptView.tsx`, `src/components/TranscriptView.test.tsx`, `src/components/ApprovalDock.tsx`, `src/components/ApprovalDock.test.tsx`.
 
 P8-6b modified: `src/components/Composer.tsx` (props: `onSubmit`, `busy`, `onStop`; the demo timeline write is removed), `src/App.tsx` (main pane: `TranscriptView` + `ApprovalDock` + `Composer` for the selected task; `App.tsx` line 272–281 `submitMessage` demo path removed), `src/i18n/messages.ts`, `src/styles.css`.
 
@@ -69,7 +74,15 @@ impl Store {
     /// Events of `session` with `seq > after_seq`, in `seq` order, at most `limit` (index `events_session`).
     pub fn session_events_after(&self, authority: &AuthorityId, session: &SessionId, after_seq: u64, limit: usize)
         -> Result<Vec<EventEnvelope>>;
+    /// The `limit` events of `session` just before `before_seq`, returned in ascending `seq` order.
+    pub fn session_events_before(&self, authority: &AuthorityId, session: &SessionId, before_seq: u64, limit: usize)
+        -> Result<Vec<EventEnvelope>>;
+    /// The task's sessions from the `sessions` projection, ordered by `launch_seq`.
+    pub fn task_sessions(&self, task: &TaskId) -> Result<Vec<TaskSessionRow>>;
 }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSessionRow { pub session_id: SessionId, pub role: String, pub state: String, pub adapter_id: String,
+    pub launch_seq: u64, pub supersedes_session_id: Option<SessionId>, pub outcome: Option<String> }
 
 // crates/agentdock-orchestrator/src/tasks/mod.rs (P8-6a) — adds a method to P8-3a's TaskService:
 //   pub async fn stop_turn(&self, task: &TaskId) -> Result<(), TaskError>;   // SessionRuntime::cancel of the live implementation session
@@ -94,9 +107,13 @@ pub enum TranscriptItem {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ArtifactRef { pub artifact_id: String, pub bytes: u64 }
 #[derive(Debug, Clone, serde::Serialize)]
-pub struct TranscriptPage { pub items: Vec<TranscriptItem>, pub last_seq: u64, pub turn_running: bool }
-#[tauri::command] pub async fn transcript_page(state: tauri::State<'_, AppState>, session_id: String, after_seq: u64, limit: u32)
-    -> Result<TranscriptPage, IpcError>;
+pub struct TranscriptPage { pub items: Vec<TranscriptItem>, pub first_seq: u64, pub last_seq: u64, pub has_earlier: bool, pub turn_running: bool }
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TaskSessionView { pub session_id: String, pub role: String, pub state: String, pub adapter_id: String,
+    pub supersedes_session_id: Option<String>, pub outcome: Option<String>, pub live: bool }
+#[tauri::command] pub async fn task_sessions(state: tauri::State<'_, AppState>, task_id: String) -> Result<Vec<TaskSessionView>, IpcError>;
+#[tauri::command] pub async fn transcript_page(state: tauri::State<'_, AppState>, session_id: String, after_seq: Option<u64>,
+    before_seq: Option<u64>, limit: u32) -> Result<TranscriptPage, IpcError>;
 #[tauri::command] pub async fn artifact_preview(state: tauri::State<'_, AppState>, artifact_id: String, max_bytes: u32)
     -> Result<ArtifactPreview, IpcError>;
 #[derive(Debug, Clone, serde::Serialize)]
@@ -107,7 +124,8 @@ pub struct ArtifactPreview { pub text: String, pub truncated: bool }
 // src/ipc/transcript.ts (P8-6a) — mirrors of P8-6a's TranscriptItem kinds and Delivery (checked by transcript_page.json)
 export const TRANSCRIPT_ITEM_KINDS = ['user_prompt', 'agent_text', 'tool_call', 'plan', 'notice', 'approval'] as const;
 export const DELIVERIES = ['sent', 'agent_responded', 'no_response'] as const;
-export async function transcriptPage(sessionId: string, afterSeq: number, limit: number): Promise<unknown>;
+export async function taskSessions(taskId: string): Promise<unknown>;   // TaskSessionView[], checked against transcript_page.json `sessions`
+export async function transcriptPage(sessionId: string, cursor: { afterSeq?: number; beforeSeq?: number }, limit: number): Promise<unknown>;
 export async function artifactPreview(artifactId: string, maxBytes: number): Promise<{ text: string; truncated: boolean }>;
 ```
 
@@ -117,17 +135,18 @@ export async function artifactPreview(artifactId: string, maxBytes: number): Pro
 
 1. Write the §6 tests.
 2. `events.rs` exactly as P8-2 §4–§5 specify it (coalescing, `Lagged`, spawned once after `Ready`); `useStoreChanges` as P8-2 §4 specifies it, plus a 10 s fallback refetch.
-3. `session_events_after`: `SELECT envelope_json FROM events WHERE authority_id = ?1 AND session_id = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4`.
-4. `transcript_page`: decode with the P2-2 bodies; build items in one pass; merge deltas per (turn, channel) while consecutive; compute `delivery` with a second pass over the page plus, when the page ends inside a turn, a look-ahead query limited to the rest of that turn; `turn_running` from the session projection. Unknown event types (future) are skipped, never an error. Text is passed as stored (already redacted) and bounded to 64 KiB per item with a "…(shortened)" marker.
+3. `session_events_after`: `SELECT envelope_json FROM events WHERE authority_id = ?1 AND session_id = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4`; `session_events_before`: the same with `seq < ?3 ORDER BY seq DESC LIMIT ?4`, reversed; `task_sessions`: `SELECT … FROM sessions WHERE task_id = ? ORDER BY launch_seq`. `task_sessions` (command) marks `live` as described in §1.
+4. `transcript_page`: pick the query from the cursor (§1); `has_earlier` = an event of the session exists before `first_seq`; decode with the P2-2 bodies; build items in one pass; merge deltas per (turn, channel) while consecutive; compute `delivery` with a second pass over the page plus, when the page ends inside a turn, a look-ahead query limited to the rest of that turn; `turn_running` from the session projection. Unknown event types (future) are skipped, never an error. Text is passed as stored (already redacted) and bounded to 64 KiB per item with a "…(shortened)" marker.
 5. `artifact_preview`: find the artifact id in the events of the session or task first (`raw_io` references, P3-5a), then read through `ArtifactStore`; unknown id → `artifact_not_found`.
 6. `TaskService::stop_turn`: under the task lock read the live implementation session; no runtime or no running turn → `TaskError::Transition("no_live_turn")`; else release the lock and `cancel()` (the turn's end is recorded by P3-5b as for any cancel).
 
 ### P8-6b
 
 1. Write the §6 tests.
-2. `TranscriptView`: initial `transcriptPage(session, 0, 500)` for short sessions, else the last 500 (a `head` query), "Load earlier"; refetch after `headSeq` changes; each item kind rendered as text; tool artifacts as "Output (12 KiB) — Show" → `artifactPreview`; `user_prompt` shows `Sent — waiting for the agent` / `Agent responded` / `The agent did not respond to this message` (en + zh-TW).
-3. `Composer`: enabled when the task is `running` or `awaiting_approval` and no turn is running; Enter sends `taskPrompt`; while a turn runs, the send button becomes **Stop** → `taskStopTurn`.
-4. `ApprovalDock`: pending approvals of the selected task (P4-4's list call), rendered with `ApprovalCard` directly above the composer; the composer stays usable (an answer to the agent does not approve anything).
+2. `TaskSessionTabs` (props `{ taskId, selected, onSelect }`): `taskSessions(taskId)` on mount and on `headSeq` change; selects the `live` session when nothing is selected or when the selected one was the previous live session and a new live session appeared (repair relaunch); labels by role and order, "(replaced)" when superseded.
+3. `TranscriptView`: initial `transcriptPage(session, {}, 500)` (the latest page), "Load earlier" while `has_earlier` → `transcriptPage(session, { beforeSeq: first_seq }, 500)`; refetch after `headSeq` changes; each item kind rendered as text; tool artifacts as "Output (12 KiB) — Show" → `artifactPreview`; `user_prompt` shows `Sent — waiting for the agent` / `Agent responded` / `The agent did not respond to this message` (en + zh-TW).
+4. `Composer`: shown only for the `live` session; enabled when the task is `running` or `awaiting_approval` and no turn is running; Enter sends `taskPrompt`; while a turn runs, the send button becomes **Stop** → `taskStopTurn`.
+5. `ApprovalDock`: pending approvals of the selected task (P4-4's list call), rendered with `ApprovalCard` directly above the composer; the composer stays usable (an answer to the agent does not approve anything).
 
 ## 6. Tests to write first
 
@@ -143,23 +162,26 @@ P8-6a — `src-tauri/tests/transcript.rs`:
 | `artifact_preview_requires_reference` | an artifact id not referenced by any event → `artifact_not_found` |
 | `session_filter_uses_index` | `EXPLAIN QUERY PLAN` of `session_events_after` names `events_session` |
 | `emitter_coalesces` | 50 appends within 100 ms → at most 2 emits; `Lagged` → one emit |
+| `task_sessions_after_repair_relaunch` | an implementation session closed `superseded` and a repair session that supersedes it → both listed in launch order, only the repair one `live`; `transcript_page` of the old session still returns its items |
+| `page_before_returns_earlier` | 1 200 events: no cursor → the last 500, `has_earlier`; `before_seq = first_seq` → the 500 before; the first page has `has_earlier = false` |
+| `both_cursors_refused` | `after_seq` and `before_seq` together → `bad_cursor` |
 
 Orchestrator (in `task_flow.rs` or a new `stop_turn.rs`): `stop_turn_cancels_turn_only` (mock `slow`: `stop_turn` → turn ends `cancelled`, task still `running`, no `task.state_changed` written); `stop_turn_without_turn_refused`.
 
-P8-6b — `TranscriptView.test.tsx`: every `TRANSCRIPT_ITEM_KINDS` and `DELIVERIES` value from the fixture renders as text; an agent text containing `<img src=x onerror=…>` renders literally; "Show" calls `artifact_preview` once. `Composer` / `ApprovalDock` tests: Stop shown only while `turn_running`; send disabled while a turn runs; the dock renders the fixture approval above the composer.
+P8-6b — `TaskSessionTabs.test.tsx` (fixture `sessions`): the live repair session is selected by default; selecting the replaced implementation session shows its transcript and hides the composer and Stop; a new live session in a refetch moves the selection. `TranscriptView.test.tsx`: every `TRANSCRIPT_ITEM_KINDS` and `DELIVERIES` value from the fixture renders as text; "Load earlier" sends `beforeSeq` = the page's `first_seq`; an agent text containing `<img src=x onerror=…>` renders literally; "Show" calls `artifact_preview` once. `Composer` / `ApprovalDock` tests: Stop shown only while `turn_running`; send disabled while a turn runs; the dock renders the fixture approval above the composer.
 
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-desktop --test transcript                  # 8 pass
+cargo test -p agentdock-desktop --test transcript                  # 11 pass
 cargo test -p agentdock-store                                      # session_events_after tests pass
 cargo test -p agentdock-orchestrator stop_turn                     # 2 pass
-cargo test -p agentdock-desktop --test command_registration        # transcript_page, artifact_preview, task_stop_turn
+cargo test -p agentdock-desktop --test command_registration        # task_sessions, transcript_page, artifact_preview, task_stop_turn
 cargo clippy --workspace --all-targets -- -D warnings
 npm run typecheck && npm test && npm run build
 ```
 
-Manual (owner, P9-2b steps 5–6): with Claude Code and with Codex, send a prompt, watch the reply stream in, see the prompt change to "Agent responded" only when the reply starts, press Stop during a long turn, and confirm the task stays `running`.
+Manual (owner, P9-2b steps 6–7): with Claude Code and with Codex, send a prompt, watch the reply stream in, see the prompt change to "Agent responded" only when the reply starts, press Stop during a long turn, and confirm the task stays `running`.
 
 ## 8. Spec references and porting sources
 
@@ -189,5 +211,6 @@ P8-6a: standard model implements, strong model reviews (delivery rule, read limi
 - [ ] Does `delivery` depend only on agent events of the same turn?
 - [ ] Is raw tool output only fetched on demand, through an id found in the events?
 - [ ] Does Stop cancel only the turn?
+- [ ] Can the UI find every session of a task (including the one a repair relaunch replaced), and is only the live one writable?
 - [ ] Is the approval card shown above the composer without changes to `ApprovalCard`?
 - [ ] Is the store-changed code written once (here), with P8-2's note matching it?

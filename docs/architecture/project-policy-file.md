@@ -1,6 +1,6 @@
 # Project policy declaration file (`.agentdock/policy.json`)
 
-> **繁中摘要**：這份文件定義任何 repo 都能放的「專案 policy 等級宣告檔」`.agentdock/policy.json`（`schema_version`、`tier`、`reason` 三個欄位），讓 AgentDock 與其他工具用同一種方式辨識專案的嚴格度。宣告檔只是**建議**：AgentDock 把它當成不受信任的輸入，只在 workspace trust（P3-9）確認後才讀；它可以讓建議等級變嚴，但比自動辨識寬鬆時不會生效，只會在 UI 顯示衝突。實際生效的等級永遠來自使用者在 AgentDock 內的確認事件（P2-9）。文末附可貼進任何 repo `AGENTS.md` 的一行範本。全域 CLAUDE.md 要不要引用這份格式，由擁有者決定，不在此文件範圍。
+> **繁中摘要**：這份文件定義任何 repo 都能放的「專案 policy 等級宣告檔」`.agentdock/policy.json`（`schema_version`、`tier`、`reason` 三個欄位），讓 AgentDock 與其他工具用同一種方式辨識專案的嚴格度。宣告檔只是**建議**：AgentDock 把它當成不受信任的輸入，只在 workspace trust（P3-9）確認後才讀；它可以讓建議等級變嚴，但比自動辨識寬鬆時不會生效，只會在 UI 顯示衝突。實際生效的等級永遠來自使用者在 AgentDock 內的確認事件（P2-9）。文末附可貼進任何 repo `AGENTS.md` 的兩行範本（含「agent 不得修改宣告檔」）。全域 CLAUDE.md 要不要引用這份格式，由擁有者決定，不在此文件範圍。
 
 Status: Proposed (2026-12-08). Implemented by task packets P2-10a (reader) and P2-10b (confirmation); see [P2-10](../tasks/P2-10-project-policy-tier.md) and the events in [P2-9](../tasks/P2-9-project-registry.md).
 
@@ -17,12 +17,14 @@ A small, machine-readable file that lets a repository say how careful an agent-d
 | Tier | Meaning | AgentDock alpha behaviour |
 | --- | --- | --- |
 | 0 | Personal website, notes, documentation only | Same as tier 2 in alpha (direct push to the default branch is a V1 item) |
-| 1 | Personal tool | Same as tier 2 in alpha |
+| 1 | Personal tool | Same as tier 2 in alpha (the alpha detector has no tier-1 rule; only a declaration or the user picks it) |
 | 2 | Team product (default when nothing is known) | Today's defaults: pushes only to the task's own branch, fast-forward only, only commits whose checks passed; PR + CI |
-| 3 | Touches money, permissions or personal data | Tier 2, and policy rules can no longer auto-approve `git_push`, PR writes or external writes: each one asks the user |
-| 4 | Distributed system or protocol core | Tier 3, plus a "get a design review before merging" notice |
+| 3 | Touches money, permissions or personal data | Tier 2, and policy rules can no longer auto-approve `git_push`, PR writes or external writes: each one asks the user. A user Allow rule for commands still auto-approves in alpha (AgentDock README open question 39) |
+| 4 | Distributed system or protocol core | Tier 3, plus a "get a design review before merging" notice on the project's tier badge and in the create-task form (a notice only, no merge gate) |
 
 A tier never makes AgentDock less strict than tier 2's defaults in alpha.
+
+Scope (AgentDock ADR-0002 APR-11): the tier changes only approval requests that reach AgentDock (ACP permission requests) and operations AgentDock runs itself (`execute_guarded`). It does not change an agent runtime's own permission settings; an agent in its own bypass or full-access mode is not governed by it.
 
 ## Format
 
@@ -80,4 +82,5 @@ Because agents can edit repository files, the file is treated as untrusted input
 
 ```markdown
 - Policy tier: see `.agentdock/policy.json` (format: AgentDock `docs/architecture/project-policy-file.md`). Treat tier 3 and 4 as "ask a human before pushing, opening PRs or writing outside the repository".
+- Agents must not edit `.agentdock/policy.json`; changes need a human.
 ```

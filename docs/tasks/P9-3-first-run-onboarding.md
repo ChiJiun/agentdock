@@ -6,6 +6,8 @@ Issues: #2, #51 | Gate (#51): G1 (a new user can reach a first task) | Model tie
 
 Line numbers refer to main `30ea8a1` (2026-12-08).
 
+Review round 2 (2026-12-09): step 2 no longer depends only on a test in the current run (the guide covered the main pane after every restart), and the project step names the GitHub CLI sign-in that the PR and CI phases need (AgentDock has no `gh` probe in alpha; README "Not yet covered").
+
 ## 1. Goal and non-goals
 
 Goals:
@@ -13,8 +15,8 @@ Goals:
 - `Onboarding` panel shown in the main pane when, after startup is `ready` (P3-7; after P1-4's `legacy_data` choice if any), any step below is not done and the user has not chosen "Skip for now" in this profile.
 - Steps, each done-state derived from data (no new backend state):
   1. **Environment**: `environment_report` (P5-4, `src-tauri/src/commands/environment.rs` line 19) has no `blocking` item. Rendered with the existing `EnvironmentPanel`; "Check again" re-runs it. A blocking item shows its P5-4 text; nothing is installed.
-  2. **Agent**: `adapters_list` has at least one adapter and at least one `adapterTest` report in this run reached `done` (P3-11). Rendered with `AdapterSettings`; a report with `auth_required` shows P3-11's sign-in hint.
-  3. **Project**: `projects_list` (P2-9b) is non-empty. Rendered with `AddProjectForm`; after success an optional "Set up checks" link opens P6-4's `CheckSettings` for that project (skippable; P8-3 blocks verification without a runnable check and says so later, README open question 25).
+  2. **Agent**: `adapters_list` has at least one adapter, **and** either at least one `adapterTest` report in this run reached `done` (P3-11) or `tasks_list` is non-empty (an adapter already ran a task, so after a restart the step stays done without a new test). Rendered with `AdapterSettings`; a report with `auth_required` shows P3-11's sign-in hint.
+  3. **Project**: `projects_list` (P2-9b) is non-empty. Rendered with `AddProjectForm`; below it a fixed text (en + zh-TW, no probe, not a done-condition): "Creating a pull request later needs the GitHub CLI signed in: run `gh auth login` in a terminal."; after success an optional "Set up checks" link opens P6-4's `CheckSettings` for that project (skippable; P8-3 blocks verification without a runnable check and says so later, README open question 25).
   4. **First task**: `tasks_list` is non-empty. Rendered with P8-5a's `CreateTaskForm`, preselecting the project of step 3 and the adapter of step 2.
 - A step can be opened in any order; the next undone step is highlighted. When all four are done the panel disappears for good (the derived state stays done as long as data exists).
 - "Skip for now" stores `agentdock.onboarding.skipped = true` in `localStorage` (UI preference only); "Show setup guide" in the settings menu clears it.
@@ -60,7 +62,7 @@ export function nextStep(done: Record<OnboardingStep, boolean>): OnboardingStep 
 
 ## 6. Tests to write first
 
-`src/lib/onboardingSteps.test.ts`: all zero → nothing done, next `environment`; blocking 0 and no adapters → next `agent`; an adapter without a successful test is not done; all done → `nextStep` `null`. `src/components/Onboarding.test.tsx` (IPC mocked): steps render in order; the embedded forms' success callbacks refresh the inputs; "Skip for now" hides the panel and writes the `localStorage` key; no IPC call with a side effect (`project_register`, `task_create`, `adapters_save`) happens without a click inside the embedded form.
+`src/lib/onboardingSteps.test.ts`: all zero → nothing done, next `environment`; blocking 0 and no adapters → next `agent`; an adapter without a successful test is not done; all done → `nextStep` `null`; restart case `{ blockingEnvItems: 0, adapters: 1, adaptersTestedOk: 0, projects: 1, tasks: 1 }` → all done (the guide does not reappear after a restart); `{ adapters: 1, adaptersTestedOk: 0, tasks: 0 }` → `agent` not done. `src/components/Onboarding.test.tsx` (IPC mocked): steps render in order; the embedded forms' success callbacks refresh the inputs; "Skip for now" hides the panel and writes the `localStorage` key; no IPC call with a side effect (`project_register`, `task_create`, `adapters_save`) happens without a click inside the embedded form.
 
 ## 7. Acceptance commands and expected results
 
@@ -68,7 +70,7 @@ export function nextStep(done: Record<OnboardingStep, boolean>): OnboardingStep 
 npm run typecheck && npm test && npm run build    # onboarding tests pass
 ```
 
-Manual (owner, P9-2b step 2): on a clean Windows account, the guide appears after the first start and leads to a first task without editing any JSON file.
+Manual (owner, P9-2b steps 3–6): on a clean Windows account, the guide appears after the first start and leads to a first task without editing any JSON file.
 
 ## 8. Spec references and porting sources
 
@@ -88,6 +90,8 @@ Standard model.
 - Storing "onboarding completed" in the backend (it would disagree with the real data).
 - Auto-running a connection test or creating a task for the user.
 - Treating `advisory` environment items as blocking.
+- Making a done-state depend only on something that resets every run (a test result in memory): the guide would cover the main pane after each restart.
+- Running `gh` from the frontend to check the sign-in (no new probe in this packet; the text is static).
 
 ## 12. Reviewer checklist
 

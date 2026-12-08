@@ -1,10 +1,12 @@
 # P2-9: Project registry (a: `project.*` contract, including the user-only policy tier event, and projection; b: `ProjectService`, IPC and the add-project form)
 
-> **繁中摘要**：擁有者 2026-12-08 決定：專案登錄改由事件產生（不再讓 `projects` 表永遠是空的），並加入「專案 policy 分級」（0 個人網站／筆記、1 個人工具、2 團隊產品〔預設〕、3 碰錢／權限／個資、4 分散式／協定核心）。本包只負責**事件與投影**；分級的辨識器、宣告檔、合併規則、核准收緊與 UI 在 [P2-10](P2-10-project-policy-tier.md)。**P2-9a** 是契約包（比照 P2-8／PR #108）：新增 `project.registered`（payload：`name`、`local_path`、選填 `remote_origin`、`environment_id`、選填 `default_branch`、選填初始 `policy_tier` 與 `tier_basis`）、`project.removed`（空 payload）與 `project.policy_tier_changed`（`from`、`to`、`basis`：當時的建議等級、證據摘要、規則表版本、宣告檔狀態與 SHA-256）三種事件，actor 只能是 `user`，**store 的 projector 會拒絕非 user 寫入**；**實際生效的等級只來自這些 user 事件，沒有等級（含舊資料）一律視為 2**；envelope 新增 `project.*` 專用路由（必須有 `project_id`、不得有 `task_id`／`session_id`）；migration 讓 `projects` 多 `removed_at` 與 `policy_tier` 兩欄，並對未移除專案的 `local_path` 建部分唯一索引；validator 加 V1–V8 與 mutation、新增 fixture 15。**P2-9b**：orchestrator 的 `ProjectService`（用 P5-1 的 Git 確認是 repo 根目錄並取 canonical path、remote URL 去掉帳密、`environment_id` 固定 `local`、還有未結束的 task 時拒絕移除）、Tauri 指令 `projects_list`／`project_register`／`project_remove`、`src/ipc/projects.ts`、`AddProjectForm` 與 `ProjectList`（等級先以純文字顯示；資料夾選擇器需要 `tauri-plugin-dialog`，未經 audit，列為開放問題）。這是 P6-4、P8-5、P9-3 與 P2-10 的前置。模型等級：a 強模型實作＋強模型審查；b 一般模型實作＋強模型審查。
+> **繁中摘要**：擁有者 2026-12-08 決定：專案登錄改由事件產生（不再讓 `projects` 表永遠是空的），並加入「專案 policy 分級」（0 個人網站／筆記、1 個人工具、2 團隊產品〔預設〕、3 碰錢／權限／個資、4 分散式／協定核心）。本包只負責**事件與投影**；分級的辨識器、宣告檔、合併規則、核准收緊與 UI 在 [P2-10](P2-10-project-policy-tier.md)。**P2-9a** 是契約包（比照 P2-8／PR #108）：新增 `project.registered`（payload：`name`、`local_path`、選填 `remote_origin`、`environment_id`、選填 `default_branch`、選填初始 `policy_tier` 與 `tier_basis`）、`project.removed`（空 payload）與 `project.policy_tier_changed`（`from`、`to`、`basis`：當時的建議等級、證據摘要、規則表版本、宣告檔狀態與 SHA-256）三種事件，actor 只能是 `user`，**store 的 projector 會拒絕非 user 寫入**；**實際生效的等級只來自這些 user 事件，沒有等級（含舊資料）一律視為 2**；envelope 新增 `project.*` 專用路由（必須有 `project_id`、不得有 `task_id`／`session_id`）；migration 讓 `projects` 多 `removed_at` 與 `policy_tier` 兩欄，並對未移除專案的 `local_path` 建部分唯一索引；validator 加 V1–V8 與 mutation、新增 fixture 15；`rebuild_projections` 要一併清空 `projects`（不然重建時撞主鍵、App 開不起來），fixture 比對也要涵蓋 `projects`；actor 檢查放在 `lifecycle::before`，比照 `task.policy_updated`。**P2-9b**：orchestrator 的 `ProjectService`（用 P5-1 的 Git 確認是 repo 根目錄並取 canonical path、remote URL 去掉帳密、`default_branch` 用 wrapper 已允許的 `rev-parse --abbrev-ref refs/remotes/origin/HEAD` 取得（`symbolic-ref` 只允許讀 `HEAD`）、`environment_id` 固定 `local`、還有未結束的 task 時拒絕移除）、Tauri 指令 `projects_list`／`project_register`／`project_remove`、`src/ipc/projects.ts`、`AddProjectForm` 與 `ProjectList`（等級先以純文字顯示；資料夾選擇器需要 `tauri-plugin-dialog`，未經 audit，列為開放問題）。這是 P6-4、P8-5、P9-3 與 P2-10 的前置。模型等級：a 強模型實作＋強模型審查；b 一般模型實作＋強模型審查。
 
 Issues: #7, #51 | Gate (#51): G1 (a usable install), G3 (project state survives restart), G7 (the user-only tier event that P2-10 enforces) | Model tier: **a: St; b: S/R**
 
 Line numbers refer to main `30ea8a1` (2026-12-08) unless a line names another commit.
+
+Size (CONVENTIONS §0 rule 5): P2-9a is about 450 changed lines without the generated fixture (schema ~120, validator and mutations ~150, core ~80, store ~100). If it grows past that, split it into P2-9a1 (schema, validator, mutations, fixture 15, core payloads and envelope) and P2-9a2 (migration, projector, `recovery.rs`, `projects.rs`), merged in that order. P2-9b is about 350.
 
 **P2-9a is a contract packet.** CONVENTIONS §0 rule 4 ("do not edit ADRs or contracts") does not apply to it: like PR #108 and P2-8 it edits `docs/contracts/` and the "Enforcement boundary" section that ADR-0003 mirrors (the validator requires both copies to be identical). It changes nothing else in ADR-0003.
 
@@ -49,13 +51,14 @@ P2-9a modified:
 
 - `docs/contracts/schema/agentdock.schema.json`: `EventType` (line 694) gains `project.registered`, `project.removed`, `project.policy_tier_changed`; new `$defs` `PolicyTier` (integer 0..=4), `TierEvidence`, `DeclarationState`, `TierBasis`, `ProjectRegisteredPayload`, `ProjectPolicyTierChangedPayload`; `$defs/Project` (521–533) gains optional `removed_at` and `policy_tier`; the envelope `allOf` (1354–1361) gains the `project.*` branch and the non-system branch excludes `project.*`; the payload `allOf` (from line 1363) maps the three types.
 - `docs/contracts/validate_fixtures.py` (rules V1–V8 of §5 and one mutation each, `MUTATIONS` line 3021), `docs/contracts/generate_fixtures.py` (fixture 15), `docs/contracts/events.md`, `docs/contracts/README.md` (count line 32 and the Enforcement boundary section) and `docs/decisions/0003-task-session-event-contracts.md` (the mirrored section and the counts on lines 24 and 156 only).
+- `crates/agentdock-store/src/recovery.rs` (review round 2 B4: `rebuild_projections` lines 278–282 gain `DELETE FROM projects;` after `DELETE FROM tasks;`, and the doc comment's table list at line 268 names `projects`; without it the replayed `project.registered` hits the primary key, the rebuild is rejected and opening a store with stale projections fails), `crates/agentdock-store/tests/contract_fixtures.rs` (`dump_projections`, lines 252–262, gains `("projects", "project_id")` so the rebuild comparison covers the table; the fixture counts of R5), `crates/agentdock-store/src/projector/lifecycle.rs` (`before`, line 401 pattern: three arms `ensure(actor(ev) == ActorKind::User, …)` for the `project.*` events).
 - `crates/agentdock-core/src/event.rs` (routing branch, `EnvelopeError::ProjectRouting`), `crates/agentdock-core/src/enums.rs` (`KnownEventType`, three variants), `crates/agentdock-core/src/payload/mod.rs` (`pub mod project;`, `EventBody` arms), `crates/agentdock-store/src/lib.rs` (`MIGRATIONS`, lines 100–123; `mod projects;` and the `ProjectRow` re-export), `crates/agentdock-store/src/projector/apply.rs` (three arms), `crates/agentdock-store/src/projector/mod.rs` (line 13 comment).
 - Ripple (search-driven, CONVENTIONS §0 rule 6; re-run on the current main over `crates`, `src-tauri` and every workspace member before implementing and before opening the PR; line numbers at `30ea8a1`, orientation only):
-  - R1 event-type count → `rg -n "KnownEventType|ALL\.len\(\)|== 37|37 event" crates src-tauri` (known: `crates/agentdock-core/src/enums.rs` 583 and 589 assert 37 → 40).
+  - R1 event-type count → `rg -n "KnownEventType|ALL\.len\(\)|== 37|37 event|37 known" crates src-tauri` (known: `crates/agentdock-core/src/enums.rs` 583 and 589 assert 37 → 40; `crates/agentdock-core/tests/fixtures_payload.rs` 33, a comment).
   - R2 envelope routing → `rg -n "EnvelopeError::|MissingRouting|SystemRouting|MissingSession" crates src-tauri` (every exhaustive `match` gets the new variant).
   - R3 projector arms → `rg -n "EventBody::" crates/agentdock-store/src/projector/apply.rs` (the new bodies get their own arms).
   - R4 readers of `projects` → `rg -n "FROM projects|INTO projects|projects \(" crates src-tauri` (known: `src-tauri/src/commands/trust.rs` 103 and `src-tauri/src/commands/changes.rs` 147 add `AND removed_at IS NULL`; test helpers that insert rows directly keep working because both new columns are nullable).
-  - R5 fixture and mutation counts → `rg -n "14 fixtures|14 streams|fixtures_match|155 negative|negative mutations" docs crates src-tauri` (known: contracts README 32, ADR-0003 24 and 156, `crates/agentdock-store/tests/contract_fixtures.rs` count assertion).
+  - R5 fixture and mutation counts → `rg -n "14 fixtures|14 streams|fixtures_match|155 negative|negative mutations|fixtures\.len\(\), 14|all_14_fixtures" docs crates src-tauri` (known: contracts README 32, ADR-0003 24 and 156, `crates/agentdock-store/tests/contract_fixtures.rs` 13, 15 and 287, `crates/agentdock-store/tests/attention_fixtures.rs` 60 and 62; the test names `all_14_fixtures_*` are renamed).
   - R6 migration version → `rg -n "MIGRATIONS\[|user_version|supported, " crates src-tauri`.
   - R7 schema enum mirrors → `rg -n "EVENT_TYPES|event_types" src src-tauri` (none on `30ea8a1`).
 
@@ -80,7 +83,7 @@ pub enum PolicyTier { Tier0 = 0, Tier1 = 1, Tier2 = 2, Tier3 = 3, Tier4 = 4 }
 impl Default for PolicyTier { fn default() -> Self { PolicyTier::Tier2 } }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum TierSignalKind { FileName, FileExtension, DirHasFiles, OnlyDocs, Dependency, AuthorCount, Declaration }
+pub enum TierSignalKind { FileName, FileExtension, DirHasFiles, OnlyDocs, Dependency, Declaration }   // no author count in alpha (P2-10 §1)
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierEvidence { pub rule_id: String, pub signal: TierSignalKind, pub tier: PolicyTier,
@@ -123,6 +126,9 @@ impl Store {
     pub fn projects(&self) -> Result<Vec<ProjectRow>>;                       // live rows (removed_at IS NULL), ordered by name
     pub fn project(&self, id: &ProjectId) -> Result<Option<ProjectRow>>;       // live or removed
     pub fn policy_tier_for_task(&self, task: &TaskId) -> Result<PolicyTier>;   // task's project; no project row or NULL → Tier2
+    /// The tier of the most recently removed project with exactly this `local_path` (NULL → Tier2), if any.
+    /// P2-10b uses it so that remove + register again cannot drop a tier without the lowering confirmation.
+    pub fn last_removed_tier(&self, local_path: &str) -> Result<Option<PolicyTier>>;
 }
 // crates/agentdock-core/src/event.rs (P2-9a): EnvelopeError gains one variant (adds a variant to P2-1's enum)
 //     #[error("project events require project_id and forbid task_id and session_id")] ProjectRouting,
@@ -189,13 +195,14 @@ export async function projectRemove(projectId: string): Promise<void>;
    Update `MUTATIONS` (155 + 8 at `30ea8a1`), the count lines (R5) and both Enforcement boundary copies.
 4. `generate_fixtures.py`: fixture 15 only (fixtures 01–14 unchanged).
 5. Core: `KnownEventType::{ProjectRegistered, ProjectRemoved, ProjectPolicyTierChanged}`, payload module, `EventBody` arms, envelope branch (`ProjectRouting`). `PolicyTier::try_from(u8)` rejects 5..=255.
-6. Store: migration, `MIGRATIONS` row, projector arms. Every `project.*` arm first checks `actor.kind == user`, else a projector error (the append is rolled back; this is the store's own rejection, independent of the validator). `registered` → `INSERT` with `policy_tier` = payload value or NULL; `removed` → `removed_at`; `policy_tier_changed` → reads the row's current tier (NULL → 2, a projection read, CONVENTIONS §0 rule 7), refuses a `from` mismatch, a removed or unknown project, then `UPDATE projects SET policy_tier = ?`. `policy_tier_for_task`: `SELECT p.policy_tier FROM tasks t LEFT JOIN projects p ON p.project_id = t.project_id WHERE t.task_id = ?`, NULL or no project row → `Tier2`, no task row → `Error`.
-7. R4 and every R search again.
+6. Store: migration, `MIGRATIONS` row, projector arms. The actor rule lives in `lifecycle::before` like `task.policy_updated` (line 401): for each `project.*` body `ensure(actor(ev) == ActorKind::User, …)` — an allow-list of exactly `User`, never a deny-list of other kinds — so a non-user event is a projector error and the append is rolled back (the store's own rejection, independent of the validator). `registered` → `INSERT` with `policy_tier` = payload value or NULL; `removed` → `removed_at`; `policy_tier_changed` → reads the row's current tier (NULL → 2, a projection read, CONVENTIONS §0 rule 7), refuses a `from` mismatch, a removed or unknown project, then `UPDATE projects SET policy_tier = ?`. `policy_tier_for_task`: `SELECT p.policy_tier FROM tasks t LEFT JOIN projects p ON p.project_id = t.project_id WHERE t.task_id = ?`, NULL or no project row → `Tier2`, no task row → `Error`.
+7. `recovery.rs`: `DELETE FROM projects;` in `rebuild_projections` and the doc comment; `contract_fixtures.rs`: `dump_projections` gains `projects`. `last_removed_tier`: `SELECT policy_tier FROM projects WHERE local_path = ? AND removed_at IS NOT NULL ORDER BY removed_at DESC, rowid DESC LIMIT 1`.
+8. R4 and every R search again.
 
 ### P2-9b
 
 1. Write the §6 tests.
-2. `register`: trim; reject empty or > 4096 bytes; canonicalize exactly the way P5-2 does (`crates/agentdock-integrations/src/worktree.rs` 465–477); the folder must equal its canonical top level → else `NotRepoRoot`; refuse a path equal to or below `Ready.data_dir` or equal to / below / above a live project (`NestedPath`); remote from `git remote get-url origin` without `user:pass@`, run through the redactor (P2-7); `default_branch` from `git symbolic-ref --short refs/remotes/origin/HEAD`, else `None`; `name` = given or folder name (1..=200 chars, else `BadName`); append `project.registered` (actor `user`, `environment_id: "local"`, no `policy_tier`) in one `Store::transact` that re-checks uniqueness.
+2. `register`: trim; reject empty or > 4096 bytes; canonicalize exactly the way P5-2 does (`crates/agentdock-integrations/src/worktree.rs` 465–477); the folder must equal its canonical top level → else `NotRepoRoot`; refuse a path equal to or below `Ready.data_dir` or equal to / below / above a live project (`NestedPath`); remote from `git remote get-url origin` without `user:pass@`, run through the redactor (P2-7); `default_branch` from `git rev-parse --abbrev-ref refs/remotes/origin/HEAD` (review round 2 B6: the P5-1 wrapper allows `rev-parse` with `--abbrev-ref` and any positional, `crates/agentdock-integrations/src/git.rs` 2437–2445, but `symbolic_ref_shape` at 2342 accepts only `HEAD`), output `origin/<name>` stripped of `origin/`, any error or an output that is not `origin/<name>` → `None`; `name` = given or folder name (1..=200 chars, else `BadName`); append `project.registered` (actor `user`, `environment_id: "local"`, no `policy_tier`) in one `Store::transact` that re-checks uniqueness.
 3. `remove`: inside one transaction, the project is live and has no task outside `completed` / `failed` / `cancelled` (else `UnknownProject` / `HasOpenTasks`); append `project.removed` (actor `user`).
 4. Commands map 1:1; IPC codes `not_found`, `not_repo_root`, `already_registered`, `nested_path`, `unknown_project`, `has_open_tasks`, `bad_name`, `git_failed`, `store_failed` (messages never contain the remote URL or file contents).
 5. `AddProjectForm` (path field with the example `C:\src\my-repo`, optional name, en + zh-TW message per code, `onAdded(view)`); `ProjectList` (name, path, remote host only, the tier as plain text "Tier 2", "Remove" with a confirm dialog: "AgentDock forgets this project; files and Git data are not touched").
@@ -212,21 +219,23 @@ P2-9a — `crates/agentdock-store/tests/project_registry.rs`:
 | `remove_marks_removed_at` | `removed_at` set; `Store::projects` no longer lists it |
 | `live_path_unique` | second live registration of the same path rejected, nothing committed; after remove the path registers again |
 | `routing_rejects_task_id` | `project.*` with a `task_id`, or without `project_id` → `EnvelopeError::ProjectRouting` |
-| `actor_must_be_user` | each of the three event types with actor `orchestrator`, `agent` and `policy` → rejected, nothing committed |
-| `tier_change_actor_must_be_user` | `project.policy_tier_changed` by `orchestrator` or `agent` → rejected by the projector even when the envelope and payload are otherwise valid; the row's tier is unchanged |
+| `actor_must_be_user` | for each of the three event types and **every** `ActorKind::ALL` value other than `User` → rejected, nothing committed (the list comes from `ALL`, so a new actor kind is covered automatically) |
+| `tier_change_actor_must_be_user` | `project.policy_tier_changed` by every non-user `ActorKind` → rejected by the projector even when the envelope and payload are otherwise valid; the row's tier is unchanged |
+| `rebuild_restores_projects` | register two projects, change one tier, remove one; `rebuild_projections` succeeds and `dump_projections` before and after are equal (also covers the removed row) |
+| `last_removed_tier_found` | register at tier 3, remove → `last_removed_tier(path) == Some(Tier3)`; never-registered path → `None` |
 | `tier_change_from_must_match` | `from` 1 while current is 2 → rejected; after a valid 2 → 3, the row reads 3 |
-| `rebuild_matches_append_for_fixture_15` | rebuild equals append-time projection |
+| `rebuild_matches_append_for_fixture_15` | rebuild equals append-time projection, `projects` included |
 
 Validator: one mutation per V1–V8, each asserting its message. Core: payload `deny_unknown_fields`; `PolicyTier` 5 rejected; `KnownEventType::ALL.len() == 40`.
 
-P2-9b — `crates/agentdock-orchestrator/tests/project_service.rs`: `registers_repo_root_canonical`, `subfolder_is_not_repo_root`, `not_a_repo` / `missing_folder`, `remote_userinfo_stripped` (the token appears in no event), `nested_and_duplicate_refused`, `remove_refused_with_open_task`; `src-tauri`: `project_view_matches_fixture`, `project_error_codes_match_fixture`, `command_registration.rs` gains three names; `AddProjectForm.test.tsx` (every error code has a message; path sent unchanged), `ProjectList.test.tsx` (remote host only; remove confirms first).
+P2-9b — `crates/agentdock-orchestrator/tests/project_service.rs`: `default_branch_from_origin_head` (a clone of a temp bare repository whose `origin/HEAD` points to `main` → `default_branch == Some("main")`), `default_branch_absent_without_origin_head` (no remote → `None`, registration still succeeds), `registers_repo_root_canonical`, `subfolder_is_not_repo_root`, `not_a_repo` / `missing_folder`, `remote_userinfo_stripped` (the token appears in no event), `nested_and_duplicate_refused`, `remove_refused_with_open_task`; `src-tauri`: `project_view_matches_fixture`, `project_error_codes_match_fixture`, `command_registration.rs` gains three names; `AddProjectForm.test.tsx` (every error code has a message; path sent unchanged), `ProjectList.test.tsx` (remote host only; remove confirms first).
 
 ## 7. Acceptance commands and expected results
 
 ```bash
 python -B -I docs/contracts/validate_fixtures.py                  # P2-9a: 15 fixtures, every mutation rejected with its message
 cargo test -p agentdock-core                                      # payload and envelope tests pass
-cargo test -p agentdock-store --test project_registry             # 10 pass
+cargo test -p agentdock-store --test project_registry             # 12 pass
 cargo test -p agentdock-store                                     # fixture conformance (15 fixtures) passes
 cargo test -p agentdock-orchestrator --test project_service       # P2-9b
 cargo test -p agentdock-desktop --test command_registration       # P2-9b: three new commands registered
@@ -254,6 +263,8 @@ P2-9a: strong model implements and reviews (contract, envelope, store invariants
 
 - Inserting into `projects` from the service instead of through an event: the rebuild would lose the project.
 - Accepting `project.policy_tier_changed` from any actor but `user` in the store (the validator rule alone is not enough: the store must refuse it on append).
+- Forgetting `DELETE FROM projects` in `rebuild_projections`: the first rebuild after this packet fails on the primary key and the app does not open. Because the rebuild now empties `projects`, any test that inserts a `projects` row directly and then calls `rebuild_projections` loses that row: such tests register projects through `project.registered` events instead.
+- Reading the default branch with `symbolic-ref` on another ref than `HEAD` (the P5-1 wrapper refuses it, and `default_branch` would silently stay `None`).
 - Reading a NULL `policy_tier` as anything but 2.
 - Requiring `project.registered` before every `task.created`: breaks fixtures 01–14 and existing user data.
 - Comparing paths as strings before canonicalization (`C:\Repo` vs `c:\repo\`, `\\?\` prefixes, 8.3 names).
@@ -264,5 +275,6 @@ P2-9a: strong model implements and reviews (contract, envelope, store invariants
 - [ ] Do schema, validator, Rust envelope and store agree on `project.*` routing and on "actor user only", and does the projector reject a non-user tier change on its own?
 - [ ] Are there exactly eight new mutations, each asserting its own message, and are both Enforcement boundary copies identical? Are fixtures 01–14 unchanged?
 - [ ] Do `ProjectRow.policy_tier` and `policy_tier_for_task` read NULL and a missing project row as 2?
+- [ ] Does `rebuild_projections` empty `projects`, and does `dump_projections` compare it?
 - [ ] Do the two existing readers ignore removed projects?
 - [ ] Is the stored path canonical and the remote free of credentials? Is remove refused while a task is open, and does it touch no file?

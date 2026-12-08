@@ -21,6 +21,7 @@ Non-goals: deleting worktrees (#37); enabling Developer Mode or editing Git conf
 
 - Prerequisites: P3-2 (Job Object), P3-5b (`SessionRuntime::shutdown`), P4-3a (`ApprovalService`), P5-2 (`WorktreeError`, `create`).
 - Parallel: P1-4, P2-9, P3-11, P6-4.
+- Overlap with open PRs: #149 (P4-4 follow-up) edits `crates/agentdock-orchestrator/tests/approvals_adversarial.rs` (part D adds tests there) and `src/i18n/messages.ts`; P5-5 starts after #149 is merged and rebases on it. #147 (P6-2) also edits `src/i18n/messages.ts` (adjacent entries only).
 - Dependant: P9-2b (the walkthrough repeats A and B by hand on the owner's machine).
 
 ## 3. Files
