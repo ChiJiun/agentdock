@@ -11,11 +11,12 @@
 
 mod common;
 
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use agentdock_core::payload::check::CheckFinishState;
@@ -26,20 +27,23 @@ use agentdock_core::payload::{
 };
 use agentdock_core::redact::Redactor;
 use agentdock_core::{
-    ActorKind, AuthorityId, CheckId, CheckOrigin, CheckpointId, EventBody, EventEnvelope, GitSha,
-    OperationId, OperationState, ProjectId, TaskId, TaskState, TaskTrigger, Timestamp,
+    ActorKind, ApprovalReturnState, AuthorityId, CheckId, CheckOrigin, CheckpointId, EventBody,
+    EventEnvelope, GitSha, OperationId, OperationKind, OperationState, ProjectId,
+    ReconcileStrategy, TaskId, TaskState, TaskTrigger, Timestamp,
 };
 use agentdock_integrations::git::Git;
 use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
 use agentdock_orchestrator::publish::{EffectHook, EffectPoint};
 use agentdock_orchestrator::{
-    ApprovalService, GuardError, PublishError, PublishService, SystemClock, UserDecision,
-    DEFAULT_ACP_TTL,
+    ApprovalService, EffectOutcome, GuardError, OperationRequest, PublishError, PublishService,
+    SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
 use common::{all_events, append_to, assert_replays, task_change, TempDir};
+use serde_json::json;
+use tokio::sync::Notify;
 
 const HELPER_URL: &str = "https://agentdock.invalid/";
 const TOKEN: &str = "ghp_000000000000000000000000000000000000";
@@ -52,64 +56,109 @@ const HOME_VAR: &str = "AGENTDOCK_P72A_GIT_HOME";
 
 // ---- isolated git configuration and the local remote helper ---------------------------------
 
-static HOME: OnceLock<PathBuf> = OnceLock::new();
+/// The private HOME shared by the fixtures alive at the same time; removed when the last one is
+/// dropped (retrying while a git or helper process that just exited still holds a file). A crash
+/// child reuses its parent's and never removes it.
+struct Home {
+    dir: PathBuf,
+    bin: PathBuf,
+    owned: bool,
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        if self.owned {
+            remove_dir_retrying(&self.dir);
+        }
+    }
+}
+
+fn remove_dir_retrying(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while dir.exists() && std::fs::remove_dir_all(dir).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+static HOME: Mutex<Weak<Home>> = Mutex::new(Weak::new());
+static ORIGINAL_PATH: OnceLock<OsString> = OnceLock::new();
 
 fn fwd(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// The helper directory (`<home>/bin`). Created once per test process; a crash child inherits
-/// the parent's (HOME, PATH and this variable are in its environment).
-fn helper_bin() -> &'static Path {
-    HOME.get_or_init(|| {
-        if let Some(home) = std::env::var_os(HOME_VAR) {
-            return PathBuf::from(home).join("bin");
-        }
-        let home = TempDir::new("home");
-        let dir = dunce::canonicalize(home.path()).unwrap();
-        std::mem::forget(home);
-        let bin = dir.join("bin");
-        std::fs::create_dir_all(bin.join("remotes")).unwrap();
-        let global = dir.join(".gitconfig");
-        std::fs::write(
-            &global,
-            format!(
-                "[user]\n\tname = t\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n\
-                 [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n"
-            ),
-        )
-        .unwrap();
-        let helper = bin.join("git-remote-agentdocktest");
-        std::fs::write(
-            &helper,
-            format!(
-                "#!/bin/sh\ndir=$(cat \"{}/$2\") || exit 1\n\
-                 unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
-                 export GIT_DIR=\"$dir\"\n\
-                 while read -r line; do\n  case \"$line\" in\n\
-                 \x20   capabilities) printf 'connect\\n\\n' ;;\n\
-                 \x20   'connect git-upload-pack') printf '\\n'; exec git upload-pack \"$dir\" ;;\n\
-                 \x20   'connect git-receive-pack') printf '\\n'; exec git receive-pack \"$dir\" ;;\n\
-                 \x20   *) exit 1 ;;\n  esac\ndone\n",
-                fwd(&bin.join("remotes"))
-            ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
-            std::env::set_var(key, &dir);
-        }
-        std::env::set_var("GIT_CONFIG_GLOBAL", &global);
-        std::env::set_var(HOME_VAR, &dir);
-        let mut dirs = vec![bin.clone()];
-        dirs.extend(path_dirs());
-        std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
-        bin
-    })
+/// Before any git of a fixture runs: a private HOME whose global config has an identity, no
+/// signing and the `insteadOf` rewrite; the helper directory goes first on PATH. The P5-1 wrapper
+/// passes only allow-listed variables of **this process** to git (no per-command environment), so
+/// HOME / PATH are set process-wide; a new HOME is made only while no fixture holds the old one.
+/// A crash child inherits HOME, PATH and `HOME_VAR` from its parent.
+fn home() -> Arc<Home> {
+    let mut slot = HOME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(home) = slot.upgrade() {
+        return home;
+    }
+    if std::env::var_os(CHILD_DIR).is_some() {
+        let dir = PathBuf::from(std::env::var_os(HOME_VAR).expect("parent HOME"));
+        let home = Arc::new(Home {
+            bin: dir.join("bin"),
+            dir,
+            owned: false,
+        });
+        *slot = Arc::downgrade(&home);
+        return home;
+    }
+    let original = ORIGINAL_PATH.get_or_init(|| std::env::var_os("PATH").unwrap_or_default());
+    // `Home::drop` removes it (with a longer retry than `TempDir`'s).
+    let tmp = TempDir::new("home");
+    let dir = dunce::canonicalize(tmp.path()).unwrap();
+    std::mem::forget(tmp);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(bin.join("remotes")).unwrap();
+    let global = dir.join(".gitconfig");
+    std::fs::write(
+        &global,
+        format!(
+            "[user]\n\tname = t\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n\
+             [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n"
+        ),
+    )
+    .unwrap();
+    let helper = bin.join("git-remote-agentdocktest");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\ndir=$(cat \"{}/$2\") || exit 1\n\
+             unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
+             export GIT_DIR=\"$dir\"\n\
+             while read -r line; do\n  case \"$line\" in\n\
+             \x20   capabilities) printf 'connect\\n\\n' ;;\n\
+             \x20   'connect git-upload-pack') printf '\\n'; exec git upload-pack \"$dir\" ;;\n\
+             \x20   'connect git-receive-pack') printf '\\n'; exec git receive-pack \"$dir\" ;;\n\
+             \x20   *) exit 1 ;;\n  esac\ndone\n",
+            fwd(&bin.join("remotes"))
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
+        std::env::set_var(key, &dir);
+    }
+    std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+    std::env::set_var(HOME_VAR, &dir);
+    let mut dirs = vec![bin.clone()];
+    dirs.extend(std::env::split_paths(original));
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    let home = Arc::new(Home {
+        dir,
+        bin,
+        owned: true,
+    });
+    *slot = Arc::downgrade(&home);
+    home
 }
 
 fn path_dirs() -> Vec<PathBuf> {
@@ -162,8 +211,10 @@ struct Fx {
     base: PathBuf,
     /// Head `seq` when the test's own steps start.
     mark: u64,
-    /// Declared last: the store is closed before the directory is removed.
+    /// The store is closed before the directory is removed.
     dir: Option<TempDir>,
+    /// Last: the shared HOME outlives the repositories.
+    home: Arc<Home>,
 }
 
 fn open_store(app_data: &Path) -> Store {
@@ -186,7 +237,7 @@ impl Fx {
     /// Source repository with `origin`, the task worktree, the store and a task in `running`.
     async fn new(tag: &str) -> Fx {
         static N: AtomicU32 = AtomicU32::new(0);
-        let bin = helper_bin();
+        let home = home();
         let dir = TempDir::new(tag);
         let base = dunce::canonicalize(dir.path()).unwrap();
         let src = base.join("src repo");
@@ -199,7 +250,7 @@ impl Fx {
             std::process::id(),
             N.fetch_add(1, Ordering::SeqCst)
         );
-        std::fs::write(bin.join("remotes").join(&key), fwd(&bare)).unwrap();
+        std::fs::write(home.bin.join("remotes").join(&key), fwd(&bare)).unwrap();
         plain(&src, &["init", "-q", "-b", "main"]);
         std::fs::write(src.join("readme.txt"), "source\n").unwrap();
         plain(&src, &["add", "readme.txt"]);
@@ -240,7 +291,7 @@ impl Fx {
 
     /// Services over an existing directory (also the crash child's and the parent's after it).
     async fn open(base: &Path, task: TaskId, project: ProjectId, policy: Option<PolicyFile>) -> Fx {
-        helper_bin();
+        let home = home();
         let src = base.join("src repo");
         let app_data = base.join("app data");
         let redactor = Arc::new(Redactor::new(&[], &[]));
@@ -294,6 +345,7 @@ impl Fx {
             bare: base.join("origin 遠端.git"),
             base: base.to_path_buf(),
             dir: None,
+            home,
         };
         fx.svc = fx.service();
         fx
@@ -726,6 +778,123 @@ async fn superseding_push_after_not_applied() {
     assert_replays(&fx.store);
 }
 
+/// A running or undecided push of another HEAD (other idempotency key) still blocks: it may land
+/// later.
+#[tokio::test(flavor = "multi_thread")]
+async fn undecided_push_of_other_head_blocks() {
+    let mut fx = Fx::new("other head").await;
+    fx.advance_to_pr().await;
+    let other = "2".repeat(40);
+    let branch = fx.plan.branch.clone();
+    // Rule 9: a checkpoint before the simulated push's `operation.started`.
+    fx.append(
+        ActorKind::Orchestrator,
+        EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+            checkpoint_id: CheckpointId::generate(),
+            phase: TaskState::Pr,
+            through_seq: fx.head(),
+            worktree: Some(CheckpointWorktree {
+                head_sha: GitSha::parse(&other).unwrap(),
+                branch: branch.clone(),
+                dirty: false,
+                diff_sha256: None,
+            }),
+            open_operation_ids: vec![],
+            pending_approval_ids: vec![],
+        }),
+    );
+    let req = OperationRequest {
+        task_id: fx.task.clone(),
+        kind: OperationKind::GitPush,
+        target: json!({
+            "description": format!("push {branch} to origin"),
+            "remote": "origin",
+            "ref": format!("refs/heads/{branch}"),
+            "expected_sha": other,
+        }),
+        reconcile_strategy: ReconcileStrategy::RemoteRefCompare,
+        return_state: Some(ApprovalReturnState::Pr),
+        supersedes_operation_id: None,
+    };
+    let approvals = Arc::clone(&fx.approvals);
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (r2, l2) = (Arc::clone(&reached), Arc::clone(&release));
+    let h = tokio::spawn(async move {
+        approvals
+            .execute_guarded(req, move || async move {
+                r2.notify_one();
+                l2.notified().await;
+                EffectOutcome::Unknown {
+                    error: "simulated".into(),
+                }
+            })
+            .await
+    });
+    fx.decide(UserDecision::Approve).await;
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the simulated effect started");
+    // While the other HEAD's push runs (`started`).
+    let before = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::InProgress)), "{r:?}");
+    assert_eq!(fx.head(), before, "nothing written");
+    release.notify_one();
+    let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    assert!(matches!(r, Err(GuardError::OutcomeUnknown)), "{r:?}");
+    // After it ended in `outcome_unknown`.
+    let before = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::NeedsReconcile)), "{r:?}");
+    assert_eq!(fx.head(), before, "nothing written");
+    assert_eq!(fx.bare_ref(), None);
+}
+
+/// A second push while the first one's effect runs: `InProgress`, nothing written.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_while_another_runs_is_in_progress() {
+    let mut fx = Fx::new("in progress").await;
+    let head = fx.advance_to_pr().await;
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (r2, l2) = (Arc::clone(&reached), Arc::clone(&release));
+    let hook: EffectHook = Arc::new(move |at| {
+        let (reached, release) = (Arc::clone(&r2), Arc::clone(&l2));
+        Box::pin(async move {
+            if at == EffectPoint::BeforePush {
+                reached.notify_one();
+                release.notified().await;
+            }
+        })
+    });
+    let h = fx.spawn_push(fx.service().with_effect_hook_for_tests(hook));
+    fx.decide(UserDecision::Approve).await;
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the effect started");
+    let before = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::InProgress)), "{r:?}");
+    assert_eq!(fx.head(), before, "nothing written");
+    release.notify_one();
+    let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    assert_eq!(r.unwrap(), head);
+    assert_eq!(of_type(&fx.new_events(), "operation.recorded").len(), 1);
+    assert_eq!(fx.bare_reflog_entries(), 1);
+    assert_replays(&fx.store);
+}
+
+/// Without an `origin` remote the push is refused before any event.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_without_origin_is_no_remote() {
+    let mut fx = Fx::new("no origin").await;
+    fx.advance_to_pr().await;
+    plain(&fx.src, &["remote", "rename", "origin", "upstream"]);
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::NoRemote)), "{r:?}");
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn push_error_text_redacted() {
     let mut fx = Fx::new("redacted").await;
@@ -806,11 +975,14 @@ async fn crash_and_reconcile(name: &str) -> (Fx, ReconcileFinding) {
     fx.advance_to_pr().await;
     let dir = fx.dir.take().unwrap();
     let (base, task, project) = (fx.base.clone(), fx.task.clone(), fx.project.clone());
+    // Keeps the HOME (helper, remotes map) for the child and the parent's reopened fixture.
+    let home = Arc::clone(&fx.home);
     drop(fx);
     let mut child = KillOnDrop(
         Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env(CHILD_DIR, &base)
+            .env(HOME_VAR, &home.dir)
             .env(CHILD_TASK, task.as_str())
             .env(CHILD_PROJECT, project.as_str())
             .stdin(Stdio::null())

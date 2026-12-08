@@ -8,10 +8,12 @@
 //! `git-remote-agentdocktest` connects git to `upload-pack` / `receive-pack` of the bare repository
 //! named by `<key>`. Nothing leaves the machine.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use agentdock_core::redact::Redactor;
 use agentdock_integrations::git::write::{
@@ -25,20 +27,44 @@ const HELPER_URL: &str = "https://agentdock.invalid/";
 
 // ---- isolated git configuration and the local remote helper ---------------------------------
 
+/// The private HOME shared by the fixtures alive at the same time; removed when the last one is
+/// dropped (retrying while a git or helper process that just exited still holds a file).
 struct Home {
+    dir: PathBuf,
     bin: PathBuf,
 }
 
-static HOME: OnceLock<Home> = OnceLock::new();
+impl Drop for Home {
+    fn drop(&mut self) {
+        remove_dir_retrying(&self.dir);
+    }
+}
+
+fn remove_dir_retrying(dir: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while dir.exists() && std::fs::remove_dir_all(dir).is_err() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+static HOME: Mutex<Weak<Home>> = Mutex::new(Weak::new());
+static ORIGINAL_PATH: OnceLock<OsString> = OnceLock::new();
 
 fn fwd(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
 }
 
-/// Once per test process, before any git runs: a private HOME whose global config has an
-/// identity, no signing and the `insteadOf` rewrite; the helper directory goes first on PATH.
-fn home() -> &'static Home {
-    HOME.get_or_init(|| {
+/// Before any git of a fixture runs: a private HOME whose global config has an identity, no
+/// signing and the `insteadOf` rewrite; the helper directory goes first on PATH. The P5-1 wrapper
+/// passes only allow-listed variables of **this process** to git (no per-command environment), so
+/// HOME / PATH are set process-wide; a new HOME is made only while no fixture holds the old one.
+fn home() -> Arc<Home> {
+    let mut slot = HOME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(home) = slot.upgrade() {
+        return home;
+    }
+    let original = ORIGINAL_PATH.get_or_init(|| std::env::var_os("PATH").unwrap_or_default());
+    {
         let dir = tempfile::Builder::new()
             .prefix("agent dock 測試-home-")
             .tempdir()
@@ -82,12 +108,12 @@ fn home() -> &'static Home {
         }
         std::env::set_var("GIT_CONFIG_GLOBAL", &global);
         let mut dirs = vec![bin.clone()];
-        dirs.extend(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        ));
+        dirs.extend(std::env::split_paths(original));
         std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
-        Home { bin }
-    })
+        let home = Arc::new(Home { dir, bin });
+        *slot = Arc::downgrade(&home);
+        home
+    }
 }
 
 fn path_dirs() -> Vec<PathBuf> {
@@ -129,6 +155,8 @@ struct Fx {
     wt: ScopedPath,
     bare: PathBuf,
     _dir: tempfile::TempDir,
+    /// Last: dropped after the repositories.
+    _home: Arc<Home>,
 }
 
 /// A repository with one commit on `main`, and `origin` = a fresh bare repository through the
@@ -179,6 +207,7 @@ async fn fx() -> Fx {
         wt,
         bare,
         _dir: dir,
+        _home: home,
     }
 }
 
@@ -396,5 +425,40 @@ async fn remote_ref_sha_absent_and_present() {
             .await
             .unwrap(),
         Some(head)
+    );
+}
+
+#[tokio::test]
+async fn push_never_pushes_tags_with_follow_tags_config() {
+    let f = fx().await;
+    // A user's `push.followTags=true` (allowed in the repository config by the wrapper) and an
+    // annotated tag on the pushed commit: only the task branch may reach the remote.
+    plain(&f.repo, &["config", "push.followTags", "true"]);
+    let head = f.commit_file("a.txt", "a\n").await;
+    plain(&f.repo, &["tag", "-a", "v9.9.9", "-m", "release", &head]);
+    push_ref(&f.git, &f.wt, "origin", BRANCH, &head)
+        .await
+        .unwrap();
+    assert_eq!(f.bare_ref().as_deref(), Some(head.as_str()));
+    assert_eq!(
+        plain(&f.bare, &["for-each-ref", "--format=%(refname)"]),
+        format!("refs/heads/{BRANCH}"),
+        "nothing but the task branch was pushed"
+    );
+}
+
+#[tokio::test]
+async fn deleting_tracked_sensitive_file_is_allowed() {
+    let f = fx().await;
+    std::fs::write(f.repo.join(".env"), "TOKEN=fake\n").unwrap();
+    plain(&f.repo, &["add", "-f", ".env"]);
+    plain(&f.repo, &["commit", "-q", "-m", "tracked env"]);
+    std::fs::remove_file(f.repo.join(".env")).unwrap();
+    let c = commit_all(&f.git, &f.wt, "remove env").await.unwrap();
+    assert_eq!(c.head_sha, plain(&f.repo, &["rev-parse", "HEAD"]));
+    assert_eq!(
+        plain(&f.repo, &["ls-files", ".env"]),
+        "",
+        "the deletion was committed"
     );
 }

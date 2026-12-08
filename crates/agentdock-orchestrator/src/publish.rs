@@ -29,7 +29,8 @@ use agentdock_core::{
 };
 use agentdock_integrations::git::status::{status_counts, UpstreamState};
 use agentdock_integrations::git::write::{
-    commit_all, push_ref_with_timeout, remote_ref_sha, Committed, WriteError, PUSH_TIMEOUT,
+    commit_all, push_ref_with_timeout, remote_exists, remote_ref_sha, Committed, WriteError,
+    PUSH_TIMEOUT,
 };
 use agentdock_integrations::git::Git;
 use agentdock_integrations::worktree::WorktreeManager;
@@ -63,6 +64,17 @@ pub enum PublishError {
     NoRemote,
     #[error("a previous attempt has an unknown outcome; reconcile it first")]
     NeedsReconcile,
+    /// A push of this task is recorded or started (its approval may still be open): finish or
+    /// decide that one; there is nothing to reconcile yet.
+    #[error("a push of this task is already waiting for approval or running")]
+    InProgress,
+    /// The commit exists in the worktree, but its checkpoint was not written (the task moved on,
+    /// or the store refused): the caller must not treat this as "nothing was committed".
+    #[error("committed {} but no checkpoint was recorded: {reason}", committed.head_sha)]
+    CommittedWithoutCheckpoint {
+        committed: Committed,
+        reason: String,
+    },
     /// The same push already succeeded (or was reconciled applied); nothing was written.
     #[error("already pushed")]
     AlreadyDone { remote_sha: String },
@@ -168,8 +180,9 @@ impl PublishService {
     }
 
     /// Task in `running` (before verifying) or `pr`. `git add -A` + commit, then
-    /// `task.checkpoint_recorded{phase: <state>, worktree{head_sha, branch, dirty: false}}`.
-    /// A commit in `pr` makes the next push `UntestedCommit` by design.
+    /// `task.checkpoint_recorded{phase: <state>, worktree{head_sha, branch, dirty}}` with `dirty`
+    /// probed after the commit. A commit in `pr` makes the next push `UntestedCommit` by design.
+    /// Once the commit exists, a failure to record it is `CommittedWithoutCheckpoint`.
     pub async fn commit(&self, task: &TaskId, message: &str) -> Result<Committed, PublishError> {
         let row = self.row(task).await?;
         if !matches!(row.state, TaskState::Running | TaskState::Pr) {
@@ -180,9 +193,21 @@ impl PublishService {
         }
         let (_, wt) = self.worktree(&row).await?;
         let committed = commit_all(&self.git, &wt, message).await?;
-        self.checkpoint(&row, &committed.head_sha, &committed.branch)
-            .await?;
-        Ok(committed)
+        let recorded = async {
+            let counts = status_counts(&self.git, &wt)
+                .await
+                .map_err(WriteError::from)?;
+            let dirty = counts.staged + counts.unstaged + counts.untracked + counts.conflicted > 0;
+            self.checkpoint(&row, &committed.head_sha, &committed.branch, dirty)
+                .await
+        };
+        match recorded.await {
+            Ok(()) => Ok(committed),
+            Err(e) => Err(PublishError::CommittedWithoutCheckpoint {
+                committed,
+                reason: e.to_string(),
+            }),
+        }
     }
 
     /// Task in `pr`. Pushes the tested HEAD of the task branch to `origin` through
@@ -199,7 +224,12 @@ impl PublishService {
         if counts.staged + counts.unstaged + counts.untracked + counts.conflicted > 0 {
             return Err(PublishError::Dirty);
         }
-        if counts.upstream == UpstreamState::NoRemote {
+        // Checked before any event: without `origin` the push could only fail after approval.
+        if counts.upstream == UpstreamState::NoRemote
+            || !remote_exists(&self.git, &wt, REMOTE)
+                .await
+                .map_err(WriteError::from)?
+        {
             return Err(PublishError::NoRemote);
         }
         if counts.branch.as_deref() != Some(branch.as_str()) {
@@ -222,7 +252,7 @@ impl PublishService {
             blocking(move || store.transact(|tx| push_gate(tx, &id, &h, key.as_str()))?).await?;
 
         // Rule 9 binds `operation.started` to the latest checkpoint: one before every push.
-        self.checkpoint(&row, &head, &branch).await?;
+        self.checkpoint(&row, &head, &branch, false).await?;
         let req = OperationRequest {
             task_id: task.clone(),
             kind: OperationKind::GitPush,
@@ -392,13 +422,14 @@ impl PublishService {
         }
     }
 
-    /// `task.checkpoint_recorded{phase: <state>, worktree{head, branch, dirty: false}}`, actor
+    /// `task.checkpoint_recorded{phase: <state>, worktree{head, branch, dirty}}`, actor
     /// orchestrator, only while the task is still in the state `row` was read in.
     async fn checkpoint(
         &self,
         row: &TaskRow,
         head: &str,
         branch: &str,
+        dirty: bool,
     ) -> Result<(), PublishError> {
         let head = GitSha::parse(head).map_err(|_| PublishError::UntestedCommit)?;
         let (store, row, branch) = (Arc::clone(&self.store), row.clone(), branch.to_owned());
@@ -434,7 +465,7 @@ impl PublishService {
                     worktree: Some(CheckpointWorktree {
                         head_sha: head.clone(),
                         branch: branch.clone(),
-                        dirty: false,
+                        dirty,
                         diff_sha256: None,
                     }),
                     open_operation_ids,
@@ -474,7 +505,9 @@ fn push_gate(
     // Tested commit: the first checkpoint after the task last entered `verifying` (P8-3 writes it
     // on entering), which must be that phase's, clean and at HEAD; and the projection's
     // `local_checks` since entering: at least one, all passed. An approval detour does not move
-    // `entered_verifying_seq` (projector `apply.rs`).
+    // `entered_verifying_seq` (projector `apply.rs`). The checks query must stay equal to the
+    // projector's `local_checks` fact (`agentdock-store` `projector/facts.rs`), which the store does
+    // not expose to this crate.
     let since = "(SELECT entered_verifying_seq FROM tasks WHERE task_id = ?1)";
     let mut stmt = sql.prepare(&format!(
         "SELECT json_extract(envelope_json, '$.payload.phase'), \
@@ -508,7 +541,17 @@ fn push_gate(
         return Ok(Err(PublishError::UntestedCommit));
     }
 
-    // Any push of this task still undecided blocks a new one (stricter than the same key).
+    // Any push of this task still open or undecided blocks a new one, whatever its key: a push of
+    // an earlier HEAD may still land.
+    let open: i64 = sql.query_row(
+        "SELECT COUNT(*) FROM operations WHERE task_id = ?1 AND kind = 'git_push' \
+         AND state IN ('recorded', 'started')",
+        [id],
+        |r| r.get(0),
+    )?;
+    if open > 0 {
+        return Ok(Err(PublishError::InProgress));
+    }
     let undecided: i64 = sql.query_row(
         "SELECT COUNT(*) FROM operations WHERE task_id = ?1 AND kind = 'git_push' \
          AND (state = 'outcome_unknown' OR (state = 'failed' AND failure_effect <> 'none'))",
@@ -553,7 +596,8 @@ fn push_gate(
             | OperationState::ReconciledUndeterminable,
         ) => supersede(),
         Some(OperationState::Failed) if effect.as_deref() == Some("none") => supersede(),
-        // `recorded` / `started` (still open), `outcome_unknown`, `failed{unknown}`.
+        Some(OperationState::Recorded | OperationState::Started) => Err(PublishError::InProgress),
+        // `outcome_unknown`, `failed{unknown}` (already refused above), unreadable state.
         _ => Err(PublishError::NeedsReconcile),
     })
 }

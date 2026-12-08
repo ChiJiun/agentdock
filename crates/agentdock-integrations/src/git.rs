@@ -2560,7 +2560,17 @@ const COMMANDS: &[Cmd] = &[
     Cmd {
         name: "push",
         bare_ok: false,
-        spec: shaped(spec(&["--porcelain"], &[], &[], false), push_shape),
+        // P7-2a: `push.followTags` / `push.recurseSubmodules` (global or repo config) would push
+        // refs beyond the refspec; the two `no` forms switch them off. No other value is allowed.
+        spec: shaped(
+            spec(
+                &["--porcelain", "--no-follow-tags", "--recurse-submodules=no"],
+                &[],
+                &[],
+                false,
+            ),
+            push_shape,
+        ),
         subs: &[],
     },
     Cmd {
@@ -4165,6 +4175,14 @@ mod tests {
             vec!["reset", "-q"],
             vec!["commit", "-m", "--not-an-option"],
             vec!["push", "--porcelain", "origin", "abc:refs/heads/b"],
+            vec![
+                "push",
+                "--porcelain",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "origin",
+                "abc:refs/heads/b",
+            ],
             vec!["ls-remote", "--refs", "origin", "refs/heads/b"],
             vec!["remote"],
             vec!["remote", "get-url", "origin"],
@@ -4238,6 +4256,21 @@ mod tests {
             vec!["push", "--receive-pack=x"],
             vec!["push", "--exec=x"],
             vec!["push", "--force-with-lease"],
+            vec!["push", "--follow-tags", "origin", "abc:refs/heads/b"],
+            vec!["push", "--tags", "origin", "abc:refs/heads/b"],
+            vec![
+                "push",
+                "--recurse-submodules=on-demand",
+                "origin",
+                "a:refs/heads/b",
+            ],
+            vec![
+                "push",
+                "--recurse-submodules",
+                "no",
+                "origin",
+                "a:refs/heads/b",
+            ],
             vec!["commit", "--amend"],
             vec!["commit", "-F", "x"],
             vec!["commit", "-C", "HEAD"],
