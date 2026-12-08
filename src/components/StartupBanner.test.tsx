@@ -8,7 +8,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { StartupBanner } from './StartupBanner';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { isStartupStatus, mergeStartupStatus, watchStartupStatus, type StartupStatus } from '../ipc/startup';
+import {
+  isStartupStatus, LEGACY_ERROR_CODES, mergeStartupStatus, STARTUP_STATES, watchStartupStatus, type StartupStatus,
+} from '../ipc/startup';
+import fixture from '../../src-tauri/tests/fixtures/ipc/startup_states.json';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -98,6 +101,61 @@ describe('StartupBanner', () => {
     const ready: StartupStatus = { state: 'ready', recovered_items: 1 };
     expect(mergeStartupStatus(ready, { state: 'starting' })).toEqual(ready);
     expect(mergeStartupStatus({ state: 'starting' }, ready)).toEqual(ready);
+  });
+});
+
+describe('legacy_data (P1-4)', () => {
+  const legacy: StartupStatus = {
+    state: 'legacy_data',
+    legacy_dir: 'C:\\Users\\x\\AppData\\Roaming\\<i>dev</i>',
+    data_dir: 'C:\\Users\\x\\AppData\\Local\\dev.agentdock.desktop',
+  };
+  const buttons = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>('[data-startup-banner] button')];
+  afterEach(() => tauri.invoke.mockReset());
+
+  it('value lists match the shared fixture', () => {
+    expect(new Set(STARTUP_STATES)).toEqual(new Set(fixture.states));
+    expect(new Set(LEGACY_ERROR_CODES)).toEqual(new Set(fixture.legacy_error_codes));
+    expect(isStartupStatus(legacy)).toBe(true);
+    expect(isStartupStatus({ state: 'legacy_data', legacy_dir: 'a' })).toBe(false);
+  });
+
+  it('shows both paths as text and both buttons; the workspace is inert', () => {
+    const page = render(legacy);
+    expect(page.querySelector('i')).toBeNull();
+    expect(page.textContent).toContain('C:\\Users\\x\\AppData\\Roaming\\<i>dev</i>');
+    expect(page.textContent).toContain('C:\\Users\\x\\AppData\\Local\\dev.agentdock.desktop');
+    expect(buttons(page).map(b => b.textContent)).toEqual(['Copy old data and restart', 'Start with empty data']);
+    expect(workspace(page).hasAttribute('inert')).toBe(true);
+    act(() => root?.unmount());
+    expect(render(legacy, 'zh-TW').textContent).toContain('複製舊資料並重新啟動');
+  });
+
+  it.each([['legacy_data_copy', 0], ['legacy_data_skip', 1]] as const)('%s is called once', async (command, index) => {
+    tauri.invoke.mockResolvedValue(undefined);
+    const page = render(legacy);
+    await act(async () => buttons(page)[index]!.click());
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    expect(tauri.invoke).toHaveBeenCalledWith(command);
+    expect(buttons(page).every(b => b.disabled)).toBe(true);
+  });
+
+  it.each(fixture.legacy_error_codes)('error %s has a message; copy is offered only when it can succeed', async code => {
+    tauri.invoke.mockRejectedValue({ code, message: 'm' });
+    const page = render(legacy);
+    await act(async () => buttons(page)[0]!.click());
+    const alert = page.querySelector('[data-startup-banner] [role="alert"]')!.textContent!;
+    expect(alert).not.toContain('error code');
+    const labels = buttons(page).map(b => b.textContent);
+    expect(labels).toEqual(code === 'nothing_to_copy' || code === 'target_has_database'
+      ? ['Start with empty data'] : ['Copy old data and restart', 'Start with empty data']);
+    expect(buttons(page).some(b => b.disabled)).toBe(false);
+  });
+
+  it('a copied start names the old folder once', () => {
+    const page = render({ state: 'ready', recovered_items: 0, legacy_copied_from: 'C:\\old' });
+    expect(page.textContent).toContain('copied from C:\\old');
+    expect(workspace(page).hasAttribute('inert')).toBe(false);
   });
 });
 

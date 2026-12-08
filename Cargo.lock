@@ -94,6 +94,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "thiserror 2.0.21",
  "tokio-util",
 ]
 

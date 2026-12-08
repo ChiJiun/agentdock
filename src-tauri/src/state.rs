@@ -54,6 +54,9 @@ pub enum StartupStatus {
     Starting,
     Ready {
         recovered_items: usize,
+        /// Set on the first start after a legacy copy (P1-4): the old folder the user may delete.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_copied_from: Option<String>,
     },
     Failed {
         code: String,
@@ -64,6 +67,12 @@ pub enum StartupStatus {
         /// path itself could not be resolved).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data_dir: Option<String>,
+    },
+    /// Data of an earlier build was found in the legacy (Roaming) folder (P1-4). Nothing else
+    /// starts until the user picks `legacy_data_copy` or `legacy_data_skip`, which restart the app.
+    LegacyData {
+        legacy_dir: String,
+        data_dir: String,
     },
 }
 
@@ -83,6 +92,7 @@ pub fn recovered_items(report: &RecoveryReport) -> usize {
 #[derive(Default)]
 pub struct AppState {
     inner: OnceLock<Result<Arc<Ready>, StartupStatus>>,
+    legacy_notice: OnceLock<String>,
 }
 
 impl AppState {
@@ -107,6 +117,7 @@ impl AppState {
             None => StartupStatus::Starting,
             Some(Ok(ready)) => StartupStatus::Ready {
                 recovered_items: recovered_items(&ready.recovery),
+                legacy_copied_from: self.legacy_notice.get().cloned(),
             },
             Some(Err(status)) => status.clone(),
         }
@@ -115,6 +126,11 @@ impl AppState {
     /// Only the bootstrap task calls this; a second call is ignored.
     pub(crate) fn set(&self, r: Result<Arc<Ready>, StartupStatus>) {
         let _ = self.inner.set(r);
+    }
+
+    /// The old folder named once after a legacy copy (P1-4); set before [`AppState::set`].
+    pub(crate) fn set_legacy_notice(&self, legacy_dir: String) {
+        let _ = self.legacy_notice.set(legacy_dir);
     }
 }
 
@@ -178,10 +194,57 @@ mod tests {
         let json = serde_json::to_value(failed("x")).unwrap();
         assert_eq!(json["state"], "failed");
         assert!(json.get("backup").is_none());
-        let ready = serde_json::to_value(StartupStatus::Ready { recovered_items: 2 }).unwrap();
+        let ready = serde_json::to_value(StartupStatus::Ready {
+            recovered_items: 2,
+            legacy_copied_from: None,
+        })
+        .unwrap();
         assert_eq!(
             ready,
             serde_json::json!({"state": "ready", "recovered_items": 2})
         );
+    }
+
+    /// CONVENTIONS §0 rule 10 (a): the `state` tags and legacy error codes equal the shared fixture
+    /// the TS tests also read. Both maps are exhaustive `match`es: a new variant fails to compile.
+    #[test]
+    fn startup_states_match_fixture() {
+        use crate::data_dir::LegacyDataError;
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/ipc/startup_states.json"))
+                .unwrap();
+        let tag = |s: &StartupStatus| match s {
+            StartupStatus::Starting => "starting",
+            StartupStatus::Ready { .. } => "ready",
+            StartupStatus::Failed { .. } => "failed",
+            StartupStatus::LegacyData { .. } => "legacy_data",
+        };
+        let samples = [
+            StartupStatus::Starting,
+            StartupStatus::Ready {
+                recovered_items: 0,
+                legacy_copied_from: Some("old".into()),
+            },
+            failed("x"),
+            StartupStatus::LegacyData {
+                legacy_dir: "old".into(),
+                data_dir: "new".into(),
+            },
+        ];
+        for s in &samples {
+            assert_eq!(serde_json::to_value(s).unwrap()["state"], tag(s));
+        }
+        let states: Vec<&str> = samples.iter().map(tag).collect();
+        assert_eq!(fixture["states"], serde_json::json!(states));
+        let codes: Vec<&str> = [
+            LegacyDataError::NothingToCopy,
+            LegacyDataError::TargetHasDatabase,
+            LegacyDataError::LegacyInUse,
+            LegacyDataError::Io(String::new()),
+        ]
+        .iter()
+        .map(LegacyDataError::code)
+        .collect();
+        assert_eq!(fixture["legacy_error_codes"], serde_json::json!(codes));
     }
 }
