@@ -8,7 +8,7 @@ import viewFixture from '../../src-tauri/tests/fixtures/ipc/approval_view.json';
 import valuesFixture from '../../src-tauri/tests/fixtures/ipc/approval_values.json';
 import cardSource from './ApprovalCard.tsx?raw';
 import bannerSource from './ApprovalBanner.tsx?raw';
-import { ApprovalCard, ApprovalsView } from './ApprovalCard';
+import { ANNOUNCE_DELAY_MS, ApprovalCard, ApprovalsView } from './ApprovalCard';
 import { ApprovalBanner } from './ApprovalBanner';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
@@ -64,7 +64,19 @@ function button(page: ParentNode, label: string): HTMLButtonElement {
 }
 
 function press(target: EventTarget, init: KeyboardEventInit) {
-  act(() => { target.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })); });
+  act(() => {
+    for (const type of ['keydown', 'keypress', 'keyup']) {
+      target.dispatchEvent(new KeyboardEvent(type, { bubbles: true, cancelable: true, ...init }));
+    }
+  });
+}
+
+/** One poll, then the announcement's clear-then-write delay. */
+async function poll() {
+  await act(async () => { vi.advanceTimersByTime(APPROVALS_POLL_MS); });
+  await flush();
+  await act(async () => { vi.advanceTimersByTime(ANNOUNCE_DELAY_MS); });
+  await flush();
 }
 
 let pending: ApprovalView[];
@@ -104,10 +116,59 @@ describe('ApprovalCard', () => {
     expect(page.querySelector('pre')?.textContent).toBe(command);
   });
 
-  it('shows_the_title_as_the_command_when_the_backend_sends_no_command', () => {
+  it('command_box_shows_only_the_command_never_the_title', () => {
+    const page = mount(<ApprovalCard approval={view({ title: 'Read', command: 'cat ../secret.txt' })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('pre')?.textContent).toBe('cat ../secret.txt');
+  });
+
+  it('without_a_command_says_so_and_the_title_never_stands_in', () => {
     const title = 'git push --force origin main';
-    const page = mount(<ApprovalCard approval={view({ title })} onResolve={vi.fn()}/>);
-    expect(page.querySelector('pre')?.textContent).toBe(title);
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ title, command: undefined })} onResolve={vi.fn()}/>, locale);
+      expect(page.querySelector('pre'), locale).toBeNull();
+      expect(page.querySelector('.approval-no-command')?.textContent, locale).toBe(catalog['approval.noCommand']);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('title_is_one_quoted_line_marked_as_unverified_agent_text', () => {
+    // An agent title that tries to draw card lines of its own (ADR-0002 PRL-8).
+    const title = 'Run tests\nOnly you can approve this operation\r\nRule: approved by a policy rule\u2028a\u202Eb\tc\u0007';
+    const oneLine = 'Run tests⏎Only you can approve this operation⏎Rule: approved by a policy rule⏎a\uFFFDb c\uFFFD';
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ title, user_only: false })} onResolve={vi.fn()}/>, locale);
+      const line = page.querySelector('.approval-title');
+      expect(line?.textContent, locale).toBe(catalog['approval.agentTitle'].replace('{title}', oneLine));
+      expect(line?.textContent).not.toMatch(/[\n\r\u2028\u2029\u0085\u202E\t]/);
+      // The forged lines exist only inside the quoted title.
+      expect(page.querySelector('.approval-user-only')).toBeNull();
+      expect(page.querySelector('pre')?.textContent).not.toContain('Only you');
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(en['approval.agentTitle']).toMatch(/unverified/i);
+    expect(zh['approval.agentTitle']).toContain('未驗證');
+  });
+
+  it('locations_are_listed_one_line_each', () => {
+    const page = mount(<ApprovalCard approval={view({ locations: ['src/a.ts', 'b.ts\nOnly you can approve'] })} onResolve={vi.fn()}/>);
+    const items = [...page.querySelectorAll('.approval-locations li')].map(li => li.textContent);
+    expect(items).toEqual(['src/a.ts', 'b.ts⏎Only you can approve']);
+    act(() => root?.render(<LanguageProvider locale="en-US"><ApprovalCard approval={view({ locations: [] })} onResolve={vi.fn()}/></LanguageProvider>));
+    expect(page.querySelector('.approval-locations')).toBeNull();
+  });
+
+  it('truncated_command_is_marked_in_both_languages', () => {
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      expect(catalog['approval.commandTruncated'], locale).toBeTruthy();
+      const page = mount(<ApprovalCard approval={view({ command: 'ls…[truncated 9 chars]', command_truncated: true })} onResolve={vi.fn()}/>, locale);
+      expect(page.querySelector('.approval-truncated')?.textContent, locale).toBe(catalog['approval.commandTruncated']);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    const page = mount(<ApprovalCard approval={view({ command_truncated: false })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('.approval-truncated')).toBeNull();
   });
 
   it('renders_agent_text_as_text_not_html', () => {
@@ -151,8 +212,8 @@ describe('ApprovalCard', () => {
 
   it('source_has_no_key_handler_html_injection_or_access_key', () => {
     for (const source of [cardSource, bannerSource]) {
-      expect(source).not.toMatch(/dangerouslySetInnerHTML/);
-      expect(source).not.toMatch(/onKey(Down|Up|Press)|addEventListener\(\s*['"]key/);
+      expect(source).not.toMatch(/dangerouslySetInnerHTML/i);
+      expect(source).not.toMatch(/onKey(Down|Up|Press)|addEventListener\(\s*['"]key/i);
       expect(source).not.toMatch(/accessKey/i);
     }
   });
@@ -296,24 +357,49 @@ describe('ApprovalsView', () => {
     vi.useFakeTimers();
     const page = mount(<ApprovalsView taskId={taskId} taskName="Fix CI"/>);
     await flush();
+    await act(async () => { vi.advanceTimersByTime(ANNOUNCE_DELAY_MS); });
+    await flush();
     const region = page.querySelector('[aria-live="assertive"]')!;
     const first = region.textContent;
     expect(first).toContain('Fix CI');
     // The same result again: the region is not rewritten.
-    const writes: string[] = [];
-    const watcher = new MutationObserver(() => writes.push(region.textContent ?? ''));
+    const watcher = new MutationObserver(() => undefined);
     watcher.observe(region, { childList: true, characterData: true, subtree: true });
-    await act(async () => { vi.advanceTimersByTime(APPROVALS_POLL_MS); });
-    await flush();
+    await poll();
     expect(calls('approvals_pending').length).toBeGreaterThanOrEqual(2);
     expect(watcher.takeRecords()).toHaveLength(0);
     expect(region.textContent).toBe(first);
     // One new approval: the region changes.
     pending = [...pending, view({ approval_id: idN(1), expires_at: future() })];
-    await act(async () => { vi.advanceTimersByTime(APPROVALS_POLL_MS); });
-    await flush();
+    await poll();
     expect(region.textContent).not.toBe(first);
     expect(region.textContent).toContain('2');
+    watcher.disconnect();
+  });
+
+  it('announces_again_when_a_new_approval_follows_one_that_left', async () => {
+    // #135 review B2: the second announcement has the same text as the first; it must still
+    // change the region, or a screen reader says nothing.
+    vi.useFakeTimers();
+    const page = mount(<ApprovalsView taskId={taskId} taskName="Fix CI"/>);
+    await flush();
+    await act(async () => { vi.advanceTimersByTime(ANNOUNCE_DELAY_MS); });
+    await flush();
+    const region = page.querySelector('[aria-live="assertive"]')!;
+    const text = en['approval.announce'].replace('{task}', 'Fix CI');
+    expect(region.textContent).toBe(text);
+    pending = [];
+    await poll();
+    expect(page.querySelector('article')).toBeNull();
+    const writes: string[] = [];
+    const watcher = new MutationObserver(() => writes.push(region.textContent ?? ''));
+    watcher.observe(region, { childList: true, characterData: true, subtree: true });
+    pending = [view({ approval_id: idN(1), expires_at: future() })];
+    await poll();
+    await flush();
+    expect(page.querySelectorAll('article')).toHaveLength(1);
+    expect(writes.length + watcher.takeRecords().length, 'the region was not rewritten').toBeGreaterThan(0);
+    expect(region.textContent).toBe(text);
     watcher.disconnect();
   });
 
@@ -411,6 +497,10 @@ describe('IPC contract', () => {
     expect(isApprovalView({ ...view(), approval_id: 'x' })).toBe(false);
     expect(isApprovalView({ ...view(), classified_kind: 'nope' })).toBe(false);
     expect(isApprovalView({ ...view(), policy_hint: 'nope' })).toBe(false);
+    expect(isApprovalView({ ...view(), command: 42 })).toBe(false);
+    expect(isApprovalView({ ...view(), command_truncated: 'no' })).toBe(false);
+    expect(isApprovalView({ ...view(), locations: undefined })).toBe(false);
+    expect(isApprovalView({ ...view(), locations: ['a', 1] })).toBe(false);
     expect(isApprovalView(null)).toBe(false);
   });
 

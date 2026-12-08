@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, approvalResolve, approvalsPending,
+  APPROVALS_POLL_MS, approvalResolve, approvalsPending, singleLine,
   type ApprovalView, type Decision, type ResolveError,
 } from '../ipc/approvals';
 import type { ApprovalState } from '../ipc/contract';
@@ -80,9 +80,12 @@ export interface ApprovalCardProps {
 }
 
 /**
- * One pending approval (UX-60): operation class, the full command wrapped (never truncated), scope,
- * rule and whether only the user may approve. `title` and `command` come from the agent: they are
- * React text nodes only (CSS `pre-wrap` keeps the line breaks), never HTML (PRL-8).
+ * One pending approval (UX-60): operation class, the full command wrapped (cut only past the
+ * backend's bound, and then marked), scope, rule and whether only the user may approve. `title`
+ * and `command` come from the agent: they are React text nodes only, never HTML. The command box
+ * shows only `command` (CSS `pre-wrap` keeps its line breaks); the title is the agent's own,
+ * unverified description, on one quoted line, and never stands in for the command (ADR-0002
+ * PRL-8, #135 review B1).
  */
 export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProps) {
   const tr = useT();
@@ -112,14 +115,18 @@ export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProp
   const headingId = `approval-heading-${approval.approval_id}`;
   const heading = approval.classified_kind === undefined
     ? tr('approval.kind.none') : tr(`approval.kind.${approval.classified_kind}`);
-  const command = approval.command ?? approval.title;
+  const title = tr('approval.agentTitle', { title: singleLine(approval.title) });
   return <article className="approval-card" data-approval-id={approval.approval_id} aria-labelledby={headingId}>
     <h3 id={headingId} tabIndex={-1}>{heading}</h3>
-    {approval.command !== undefined && <p className="approval-title">{approval.title}</p>}
-    <pre className="approval-command">{command}</pre>
-    {approval.locations !== undefined && approval.locations.length > 0 && <div className="approval-locations">
+    <p className="approval-title" title={title}>{title}</p>
+    {approval.command !== undefined
+      ? <pre className="approval-command">{approval.command}</pre>
+      : <p className="approval-no-command">{tr('approval.noCommand')}</p>}
+    {approval.command !== undefined && approval.command_truncated
+      && <p className="approval-truncated">{tr('approval.commandTruncated')}</p>}
+    {approval.locations.length > 0 && <div className="approval-locations">
       <small>{tr('approval.locations')}</small>
-      <ul>{approval.locations.map((location, i) => <li key={`${i}-${location}`}><code>{location}</code></li>)}</ul>
+      <ul>{approval.locations.map((location, i) => <li key={`${i}-${location}`}><code>{singleLine(location)}</code></li>)}</ul>
     </div>}
     <p className="approval-meta">
       <span>{tr('approval.scopeOnce')}</span>
@@ -132,6 +139,13 @@ export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProp
 }
 
 type Notice = { key: MessageKey; vars?: Record<string, string> };
+
+/**
+ * A new approval's announcement first empties the assertive region and writes the text this
+ * much later: the same text as the last announcement is still a change, so a screen reader
+ * announces it again (UX-52, #135 review B2).
+ */
+export const ANNOUNCE_DELAY_MS = 100;
 
 /**
  * A task's pending approvals (P4-4 §5): polls `approvals_pending` every {@link APPROVALS_POLL_MS}
@@ -150,6 +164,7 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
   const seen = useRef<ReadonlySet<string>>(new Set());
   const seq = useRef({ started: 0, applied: 0 });
   const active = useRef<string | undefined>(undefined);
+  const announceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const nameRef = useRef(taskName);
   nameRef.current = taskName;
   const label = useRef(tr);
@@ -171,14 +186,22 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
     setItems(list);
     if (fresh.length > 0) {
       const name = nameRef.current ?? label.current('approval.thisTask');
-      setAnnouncement(list.length > 1
+      const text = list.length > 1
         ? label.current('approval.announceCount', { task: name, count: list.length })
-        : label.current('approval.announce', { task: name }));
+        : label.current('approval.announce', { task: name });
+      if (announceTimer.current !== undefined) clearTimeout(announceTimer.current);
+      setAnnouncement('');
+      announceTimer.current = setTimeout(() => {
+        announceTimer.current = undefined;
+        if (active.current === task) setAnnouncement(text);
+      }, ANNOUNCE_DELAY_MS);
     }
   }, []);
 
   useEffect(() => {
     active.current = taskId;
+    if (announceTimer.current !== undefined) clearTimeout(announceTimer.current);
+    announceTimer.current = undefined;
     seen.current = new Set();
     seq.current = { started: 0, applied: 0 };
     setItems([]); setDone([]); setNotice(undefined); setAnnouncement(''); setOffscreen(new Set());
@@ -193,6 +216,8 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
       alive = false;
       active.current = undefined;
       if (timer !== undefined) clearTimeout(timer);
+      if (announceTimer.current !== undefined) clearTimeout(announceTimer.current);
+      announceTimer.current = undefined;
     };
   }, [taskId, load]);
 

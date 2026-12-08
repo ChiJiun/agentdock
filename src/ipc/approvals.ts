@@ -32,11 +32,15 @@ export interface ApprovalView {
   source: ApprovalSource;
   classified_kind?: PolicyClass;     // acp_permission only
   operation_kind: string;            // "tool_call" or an OperationKind
-  title: string;                     // already redacted by the backend; render as text, never as HTML
-  /** Full command (redacted) when the backend knows it; P4-3a does not send it yet, the card then shows `title`. */
+  /** Agent-written description, already redacted: unverified, shown on one quoted line, never as the command. */
+  title: string;
+  /** The input the backend classified (`rawInput`), redacted; absent when the backend has none (never filled from `title`). */
   command?: string;
-  /** Paths the operation touches; P4-3a does not send them yet. */
-  locations?: string[];
+  /** `command` was cut at the backend's bound. */
+  command_truncated: boolean;
+  /** `toolCall.locations[].path`, redacted. */
+  locations: string[];
+  /** Binds what the card shows (for ACP requests the command and locations too); sent back with the decision. */
   operation_fingerprint: string;     // 64 lowercase hex
   expires_at?: string;               // RFC 3339
   user_only: boolean;
@@ -60,11 +64,25 @@ export function isApprovalView(v: unknown): v is ApprovalView {
     optional(v.classified_kind, oneOf(POLICY_CLASSES)) &&
     isString(v.operation_kind) && isString(v.title) &&
     optional(v.command, isString) &&
-    optional(v.locations, x => Array.isArray(x) && x.every(isString)) &&
+    typeof v.command_truncated === 'boolean' &&
+    Array.isArray(v.locations) && v.locations.every(isString) &&
     isString(v.operation_fingerprint) && FINGERPRINT.test(v.operation_fingerprint) &&
     optional(v.expires_at, isString) &&
     typeof v.user_only === 'boolean' &&
     oneOf(POLICY_HINTS)(v.policy_hint);
+}
+
+const REPLACEMENT = String.fromCodePoint(0xfffd);
+
+/**
+ * Agent text on one line (ADR-0002 PRL-8): every line break becomes ⏎, a tab a space, and any
+ * other control or bidi-control character U+FFFD, so it cannot draw lines of its own on a card.
+ */
+export function singleLine(text: string): string {
+  return text
+    .replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎')
+    .replace(/\t/g, ' ')
+    .replace(/[\p{Cc}\p{Bidi_Control}]/gu, REPLACEMENT);
 }
 
 function requireTauri(command: string) {

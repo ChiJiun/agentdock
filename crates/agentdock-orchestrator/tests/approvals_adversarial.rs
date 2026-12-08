@@ -870,6 +870,87 @@ async fn fingerprint_mismatch_is_rejected() {
     h.expiry.abort();
 }
 
+/// #135 review B1: the card shows the command the classifier read (`rawInput`), not the
+/// agent-written title, and the fingerprint it sends back binds that command. A fingerprint shown
+/// for the same tool call id and title but another command is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_title_other_command_is_fingerprint_mismatch() {
+    let call = |command: &str| {
+        json!({"toolCallId": "call_1", "title": "Read", "kind": "execute",
+               "rawInput": {"command": command}})
+    };
+    // What a card showed for `cat a.txt`.
+    let seen = {
+        let h = harness("bind seen", Rules::None);
+        let (_sid, rt, turn) = start(
+            &h,
+            "permission",
+            &[],
+            "read it",
+            Some(rewrite(&h, call("cat a.txt"))),
+        )
+        .await;
+        let p = pending(&h).await;
+        assert_eq!(p.command.as_deref(), Some("cat a.txt"));
+        h.svc
+            .resolve_by_user(
+                &h.env.task,
+                &p.approval_id,
+                UserDecision::Deny,
+                &p.operation_fingerprint,
+            )
+            .await
+            .unwrap();
+        finished(turn).await.unwrap();
+        close(&rt, SessionOutcome::Cancelled).await;
+        h.expiry.abort();
+        p.operation_fingerprint
+    };
+
+    let h = harness("bind other", Rules::None);
+    let (sid, rt, turn) = start(
+        &h,
+        "permission",
+        &[],
+        "read it",
+        Some(rewrite(&h, call("cat b.txt"))),
+    )
+    .await;
+    let p = pending(&h).await;
+    assert_eq!(p.title, "Read");
+    assert_eq!(p.command.as_deref(), Some("cat b.txt"));
+    assert!(!p.command_truncated);
+    // The other card's fingerprint, and the title-only fingerprint of the stored event.
+    for stale in [seen, acp_permission_fingerprint("call_1", "Read")] {
+        assert_ne!(stale, p.operation_fingerprint);
+        assert_eq!(
+            h.svc
+                .resolve_by_user(&h.env.task, &p.approval_id, UserDecision::Approve, &stale)
+                .await,
+            Err(ApprovalError::FingerprintMismatch)
+        );
+    }
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Pending);
+    tokio::time::sleep(QUIET).await;
+    assert!(!turn.is_finished(), "the agent got an answer");
+    assert!(of_type(&h.env.events(), "approval.resolved").is_empty());
+
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(!printed(&h, &sid).contains("approved"));
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
 // ---- policy ---------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -934,6 +1015,7 @@ async fn title_spoofing_does_not_change_class() {
     let p = pending(&h).await;
     assert_eq!(p.classified_kind, Some(WireClass::ForcePush));
     assert_eq!(p.title, "Read README");
+    assert_eq!(p.command.as_deref(), Some("git push --force"));
     tokio::time::sleep(QUIET).await;
     assert!(
         of_type(&h.env.events(), "approval.resolved").is_empty(),

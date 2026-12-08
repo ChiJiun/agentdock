@@ -45,13 +45,13 @@ use agentdock_core::payload::{
     ApprovalRequestedPayload, ApprovalResolvedPayload, OperationAbandonedPayload,
     SessionStateChangedPayload, TaskStateChangedPayload,
 };
-use agentdock_core::redact::{RedactionRule, Redactor, REDACTION_POLICY_VERSION};
+use agentdock_core::redact::{Redacted, RedactionRule, Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
-    acp_permission_fingerprint, Actor, ActorKind, ApprovalId, ApprovalReturnState, ApprovalScope,
-    ApprovalSource, ApprovalState, EventBody, EventEnvelope, InterruptionReason, OperationId,
-    OperationKind, PolicyClass as WireClass, ProjectId, Redaction, ResumePhase, SessionId,
-    SessionOutcome, SessionState, SessionTrigger, Sha256Hex, TaskId, TaskState, TaskTrigger,
-    Timestamp, TurnId,
+    acp_permission_fingerprint, canonical_json, sha256_bytes, Actor, ActorKind, ApprovalId,
+    ApprovalReturnState, ApprovalScope, ApprovalSource, ApprovalState, EventBody, EventEnvelope,
+    InterruptionReason, OperationId, OperationKind, PolicyClass as WireClass, ProjectId, Redaction,
+    ResumePhase, SessionId, SessionOutcome, SessionState, SessionTrigger, Sha256Hex, TaskId,
+    TaskState, TaskTrigger, Timestamp, TurnId,
 };
 use agentdock_policy::{
     classify_permission, decide, load_policy, requires_user, PathIntent, PathVerdict, PolicyClass,
@@ -62,7 +62,7 @@ use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::bound::{bound_within, TOOL_CALL_ID};
+use crate::bound::{bound_within, LOCATION, TEXT, TOOL_CALL_ID};
 use crate::session_runtime::{BoxFut, PermissionContext, PermissionHandler};
 
 /// Default lifetime of an ACP permission request (P4-3 §11: PR #25's 90 s expires when a person
@@ -164,12 +164,127 @@ pub struct PendingApproval {
     pub operation_kind: String,
     /// ACP permissions only.
     pub classified_kind: Option<WireClass>,
-    /// Redacted when it was requested.
+    /// Redacted when it was requested. Written by the agent: a description, never the command.
     pub title: String,
+    /// ACP permissions: the input the classifier read (`rawInput`), redacted and bounded
+    /// ([`Shown`]). `None` when the request has none or this process does not hold it.
+    pub command: Option<String>,
+    /// `command` was cut at the bound (its text ends with a truncation marker).
+    pub command_truncated: bool,
+    /// ACP permissions: `toolCall.locations[].path`, redacted and bounded.
+    pub locations: Vec<String>,
+    /// What the card shows and `resolve_by_user` compares: [`card_fingerprint`] (for ACP
+    /// permissions it binds `command` and `locations` too, not only the stored fingerprint of
+    /// the tool call id and title).
     pub operation_fingerprint: Sha256Hex,
     pub expires_at: Option<Timestamp>,
     /// [`requires_user`] of the class (host-policy: of the operation kind's class).
     pub user_only: bool,
+}
+
+/// What the approval card shows of an ACP request besides its agent-written title (#135 review
+/// B1): the input the classifier read (`rawInput`, P4-2 `classify_permission`) and the
+/// `locations` paths, redacted with the service's redactor and bounded like stored text. Held in
+/// memory only, like the ticket: a pending ACP approval never survives a restart (P2-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shown {
+    command: Option<String>,
+    /// The redactor (which bounds its output) or [`bound_within`] cut the command.
+    command_truncated: bool,
+    locations: Vec<String>,
+}
+
+/// `rawInput` fields that do not change what a command runs (P4-2 `COMMAND_FIELDS`). A
+/// `rawInput` with a string `command` and only these besides is shown as the bare command;
+/// any other `rawInput` is shown whole, as JSON, so nothing the classifier read is hidden.
+const NOT_RUN_FIELDS: &[&str] = &[
+    "description",
+    "timeout",
+    "timeout_ms",
+    "run_in_background",
+    "is_background",
+    "delay_ms",
+];
+
+impl Shown {
+    pub(crate) fn of(tool_call: &Value, redactor: &Redactor) -> Self {
+        let raw = tool_call.get("rawInput").filter(|v| !v.is_null());
+        let bare = raw.and_then(Value::as_object).and_then(|o| {
+            let only = o
+                .keys()
+                .all(|k| k == "command" || NOT_RUN_FIELDS.contains(&k.as_str()));
+            o.get("command").and_then(Value::as_str).filter(|_| only)
+        });
+        let redacted = match (bare, raw) {
+            (Some(command), _) => Some(redactor.redact_text(command)),
+            (None, Some(raw)) => {
+                let raw = redactor.redact_json(raw);
+                // A float or a too deep value has no canonical form; plain JSON then.
+                let text = canonical_json(&raw.value).unwrap_or_else(|_| raw.value.to_string());
+                Some(Redacted {
+                    value: text,
+                    applied: raw.applied,
+                })
+            }
+            (None, None) => None,
+        };
+        let (command, command_truncated) = match redacted {
+            Some(r) => {
+                let (c, cut) = bound_within(&r.value, TEXT);
+                (
+                    Some(c),
+                    cut || r.applied.contains(&RedactionRule::Truncated),
+                )
+            }
+            None => (None, false),
+        };
+        let locations = tool_call
+            .get("locations")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|l| l.get("path").and_then(Value::as_str))
+                    .map(|p| bound_within(&redactor.redact_text(p).value, LOCATION).0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Shown {
+            command,
+            command_truncated,
+            locations,
+        }
+    }
+}
+
+/// The fingerprint the approval card shows and sends back (#135 review B1). A host-policy
+/// approval keeps its operation's fingerprint (the idempotency key of the whole target). An ACP
+/// approval's stored fingerprint covers only the tool call id and the agent-written title
+/// (`checkpoint-and-replay.md` Rule 2), so the card's one also binds what the card shows of the
+/// request: the class and [`Shown`]. Redacted, bounded values only: the raw input may hold a
+/// secret, and a hash of it would let anyone holding the card test guesses. A command past the
+/// redactor's bound is therefore bound up to the cut (and the card says it was cut).
+pub(crate) fn card_fingerprint(
+    source: ApprovalSource,
+    stored: &Sha256Hex,
+    classified: Option<WireClass>,
+    shown: Option<&Shown>,
+) -> Sha256Hex {
+    match source {
+        ApprovalSource::HostPolicy => stored.clone(),
+        ApprovalSource::AcpPermission => {
+            let shown =
+                shown.map(|s| serde_json::json!([s.command, s.command_truncated, s.locations]));
+            let parts = serde_json::json!([
+                "agentdock.approval_card.v1",
+                stored.as_str(),
+                classified,
+                shown
+            ]);
+            // Strings, booleans and nulls only: canonical JSON cannot fail.
+            sha256_bytes(canonical_json(&parts).unwrap_or_default().as_bytes())
+        }
+    }
 }
 
 /// The live part of a pending ACP approval (never restored after a restart).
@@ -185,6 +300,8 @@ pub struct ApprovalService {
     pub(crate) acp_ttl: Duration,
     pub(crate) redactor: Arc<Redactor>,
     live: Mutex<HashMap<ApprovalId, Live>>,
+    /// What the card shows of each open ACP approval ([`Shown`]); dropped with its ticket.
+    shown: Mutex<HashMap<ApprovalId, Shown>>,
     /// Serializes every resolution path of this service (record, user, policy, expiry, cancel,
     /// close): the commit and the answer of one approval are never interleaved with another path.
     pub(crate) lock: tokio::sync::Mutex<()>,
@@ -237,6 +354,7 @@ struct Prepared {
     payload: ApprovalRequestedPayload,
     rules: BTreeSet<RedactionRule>,
     decision: PolicyDecision,
+    shown: Shown,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -344,14 +462,21 @@ impl Record {
         }
     }
 
-    fn pending_view(&self) -> PendingApproval {
+    fn card_fingerprint(&self, shown: Option<&Shown>) -> Sha256Hex {
+        card_fingerprint(self.source, &self.fingerprint, self.classified, shown)
+    }
+
+    fn pending_view(&self, shown: Option<&Shown>) -> PendingApproval {
         PendingApproval {
             approval_id: self.id.clone(),
             source: self.source,
             operation_kind: self.operation_kind.clone(),
             classified_kind: self.classified,
             title: self.title.clone(),
-            operation_fingerprint: self.fingerprint.clone(),
+            command: shown.and_then(|s| s.command.clone()),
+            command_truncated: shown.is_some_and(|s| s.command_truncated),
+            locations: shown.map(|s| s.locations.clone()).unwrap_or_default(),
+            operation_fingerprint: self.card_fingerprint(shown),
             expires_at: self.expires_at,
             user_only: requires_user(self.class()),
         }
@@ -1010,6 +1135,7 @@ fn prepare(
         payload,
         rules,
         decision,
+        shown: Shown::of(tool_call, redactor),
     })
 }
 
@@ -1027,6 +1153,7 @@ impl ApprovalService {
             acp_ttl,
             redactor: Arc::new(Redactor::new(&[], &[])),
             live: Mutex::new(HashMap::new()),
+            shown: Mutex::new(HashMap::new()),
             lock: tokio::sync::Mutex::new(()),
             session_gens: Mutex::new(HashMap::new()),
             task_gens: Mutex::new(HashMap::new()),
@@ -1076,6 +1203,7 @@ impl ApprovalService {
 
     /// Answers the live ticket of `id` (only after the commit that resolved it) and forgets it.
     fn answer(&self, id: &ApprovalId, decision: PermissionDecision) {
+        lock(&self.shown).remove(id);
         let Some(live) = lock(&self.live).remove(id) else {
             return;
         };
@@ -1164,6 +1292,8 @@ impl ApprovalService {
         }
         let id = prepared.payload.approval_id.clone();
         let decision = prepared.decision.clone();
+        // Before the commit: no poll ever lists this approval without what its card shows.
+        lock(&self.shown).insert(id.clone(), prepared.shown.clone());
         let committed = {
             let store = Arc::clone(&self.store);
             let (task, session) = (task_id.clone(), session_id.clone());
@@ -1172,6 +1302,7 @@ impl ApprovalService {
         match committed {
             Ok(Ok(())) => {}
             Ok(Err(e)) | Err(e) => {
+                lock(&self.shown).remove(&id);
                 return Self::refuse(&conn, ticket, &session_id, &e.to_string());
             }
         }
@@ -1236,6 +1367,7 @@ impl ApprovalService {
             UserDecision::Approve => Outcome::Approved,
             UserDecision::Deny => Outcome::Denied,
         };
+        let card = lock(&self.shown).get(approval_id).cloned();
         let answer = blocking(move || {
             run_tx(&store, |tx| {
                 let rec = read_record(tx, &approval)?.ok_or(ApprovalError::NotFound)?;
@@ -1248,7 +1380,7 @@ impl ApprovalService {
                 if rec.expires_at.is_some_and(|at| now >= at) {
                     return Err(ApprovalError::Expired);
                 }
-                if rec.fingerprint != shown {
+                if rec.card_fingerprint(card.as_ref()) != shown {
                     return Err(ApprovalError::FingerprintMismatch);
                 }
                 resolve_in_tx(tx, &store, &rec, outcome, ActorKind::User, None)
@@ -1265,13 +1397,17 @@ impl ApprovalService {
     pub async fn pending(&self, task_id: &TaskId) -> Result<Vec<PendingApproval>, ApprovalError> {
         let store = Arc::clone(&self.store);
         let task = task_id.clone();
-        blocking(move || {
+        let records = blocking(move || {
             run_tx(&store, |tx| {
                 read_records(tx, "a.task_id = ?1 AND a.state = 'pending'", task.as_str())
             })
         })
-        .await?
-        .map(|records| records.iter().map(Record::pending_view).collect())
+        .await??;
+        let shown = lock(&self.shown);
+        Ok(records
+            .iter()
+            .map(|r| r.pending_view(shown.get(&r.id)))
+            .collect())
     }
 
     /// Background loop: every 1 s, expire pending approvals whose `expires_at <= now`
@@ -1885,6 +2021,139 @@ mod tests {
         assert!(verdict.any_ask);
         assert_eq!(decide(class, verdict, &file), PolicyDecision::AskUser);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const SECRET: &str = "sekrit-value-123";
+
+    fn shown(tool_call: Value) -> Shown {
+        Shown::of(&tool_call, &Redactor::new(&[SECRET.to_owned()], &[]))
+    }
+
+    /// #135 review B1: the card shows the input the classifier read (`rawInput`), redacted,
+    /// never the agent-written title.
+    #[test]
+    fn shown_command_is_the_redacted_raw_input_not_the_title() {
+        let s = shown(serde_json::json!({
+            "toolCallId": "c", "title": "Read", "kind": "execute",
+            "rawInput": {"command": "cat ../secret.txt", "description": "Read a file"}
+        }));
+        assert_eq!(s.command.as_deref(), Some("cat ../secret.txt"));
+        assert!(!s.command_truncated);
+        // A field that changes what runs is shown too: the whole rawInput, as JSON.
+        let s = shown(serde_json::json!({
+            "title": "Read", "rawInput": {"command": "ls", "cwd": "/elsewhere"}
+        }));
+        assert_eq!(
+            s.command.as_deref(),
+            Some(r#"{"command":"ls","cwd":"/elsewhere"}"#)
+        );
+        let s = shown(serde_json::json!({
+            "title": "Read", "rawInput": {"command": ["git", "push", "--force"]}
+        }));
+        assert_eq!(
+            s.command.as_deref(),
+            Some(r#"{"command":["git","push","--force"]}"#)
+        );
+        for raw in [
+            serde_json::json!({"command": format!("curl -H 'X: {SECRET}' x")}),
+            serde_json::json!({"command": format!("curl -H 'X: {SECRET}' x"), "cwd": "w"}),
+        ] {
+            let c = shown(serde_json::json!({"rawInput": raw})).command.unwrap();
+            assert!(!c.contains(SECRET) && c.contains("[REDACTED:"), "{c}");
+        }
+        // Nothing to show: the card says so; the title never stands in.
+        assert_eq!(
+            shown(serde_json::json!({"title": "git push --force"})).command,
+            None
+        );
+        assert_eq!(
+            shown(serde_json::json!({"title": "x", "rawInput": null})).command,
+            None
+        );
+    }
+
+    #[test]
+    fn shown_command_over_the_bound_is_marked_truncated() {
+        for raw in [
+            serde_json::json!({"command": "x".repeat(TEXT + 10)}),
+            // Shown as JSON: the redactor bounds each string, this crate the whole text.
+            serde_json::json!({"command": "x".repeat(TEXT - 5), "cwd": "y".repeat(TEXT - 5)}),
+        ] {
+            let s = shown(serde_json::json!({ "rawInput": raw }));
+            assert!(s.command_truncated);
+            let c = s.command.unwrap();
+            assert!(c.chars().count() <= TEXT);
+            assert!(
+                c.contains("…[truncated"),
+                "the cut is marked in the text too"
+            );
+        }
+        let s = shown(serde_json::json!({"rawInput": {"command": "x".repeat(TEXT)}}));
+        assert!(!s.command_truncated);
+        assert_eq!(s.command.unwrap().chars().count(), TEXT);
+    }
+
+    #[test]
+    fn shown_locations_are_redacted_and_bounded() {
+        let s = shown(serde_json::json!({"locations": [
+            {"path": format!("/w/{SECRET}/a.rs"), "line": 3},
+            {"line": 4},
+            {"path": "p".repeat(5000)}
+        ]}));
+        assert_eq!(s.locations.len(), 2);
+        assert!(!s.locations[0].contains(SECRET), "{}", s.locations[0]);
+        assert!(s.locations[1].chars().count() <= LOCATION);
+    }
+
+    /// The card fingerprint of an ACP approval changes with everything the card shows besides
+    /// the title (which the stored fingerprint already covers); a host-policy approval keeps its
+    /// operation's fingerprint (the idempotency key of the whole target).
+    #[test]
+    fn card_fingerprint_binds_command_and_locations() {
+        let base = acp_permission_fingerprint("call_1", "Read");
+        let class = Some(WireClass::ReadOnly);
+        let card = |tool_call: Value| {
+            card_fingerprint(
+                ApprovalSource::AcpPermission,
+                &base,
+                class,
+                Some(&shown(tool_call)),
+            )
+        };
+        let a = card(serde_json::json!({"rawInput": {"command": "cat a.txt"}}));
+        assert_eq!(
+            a,
+            card(serde_json::json!({"rawInput": {"command": "cat a.txt"}}))
+        );
+        for other in [
+            card(serde_json::json!({"rawInput": {"command": "cat b.txt"}})),
+            card(serde_json::json!({"rawInput": {"command": "cat a.txt"},
+                                    "locations": [{"path": "a.txt"}]})),
+            card(serde_json::json!({})),
+            card_fingerprint(ApprovalSource::AcpPermission, &base, class, None),
+            card_fingerprint(
+                ApprovalSource::AcpPermission,
+                &base,
+                Some(WireClass::Command),
+                Some(&shown(
+                    serde_json::json!({"rawInput": {"command": "cat a.txt"}}),
+                )),
+            ),
+            base.clone(),
+        ] {
+            assert_ne!(a, other);
+        }
+        // The truncation flag is bound too.
+        let mut cut = shown(serde_json::json!({"rawInput": {"command": "cat a.txt"}}));
+        cut.command_truncated = true;
+        assert_ne!(
+            a,
+            card_fingerprint(ApprovalSource::AcpPermission, &base, class, Some(&cut))
+        );
+        assert_eq!(
+            card_fingerprint(ApprovalSource::HostPolicy, &base, None, None),
+            base
+        );
     }
 
     /// `OperationKind` → class: one exhaustive match; the classes P4-3b needs map as §5 step 6.

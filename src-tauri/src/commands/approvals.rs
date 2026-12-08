@@ -54,9 +54,18 @@ pub struct ApprovalView {
     pub classified_kind: Option<PolicyClass>,
     /// `tool_call` or an `OperationKind`.
     pub operation_kind: String,
-    /// Redacted by the backend when it was requested; render as text, never as HTML.
+    /// Redacted by the backend when it was requested; render as text, never as HTML. Written by
+    /// the agent: a description, never the command (#135 review B1).
     pub title: String,
-    /// What the user approves; sent back unchanged with the decision.
+    /// The input the classifier read (`rawInput`), redacted; absent when the backend has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// `command` was longer than the bound and was cut (its text ends with a marker).
+    pub command_truncated: bool,
+    /// `toolCall.locations[].path`, redacted.
+    pub locations: Vec<String>,
+    /// What the user approves (for ACP permissions it binds `command` and `locations` too); sent
+    /// back unchanged with the decision.
     pub operation_fingerprint: Sha256Hex,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
@@ -74,6 +83,9 @@ impl ApprovalView {
             classified_kind: p.classified_kind,
             operation_kind: p.operation_kind,
             title: p.title,
+            command: p.command,
+            command_truncated: p.command_truncated,
+            locations: p.locations,
             operation_fingerprint: p.operation_fingerprint,
             expires_at: p.expires_at,
             user_only: p.user_only,
@@ -271,11 +283,15 @@ mod tests {
             classified_kind: Some(PolicyClass::Command),
             operation_kind: "tool_call".into(),
             title: "<b>Run tests</b>".into(),
+            command: None,
+            command_truncated: false,
+            locations: vec![],
             operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
             expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
             user_only: false,
             policy_hint: PolicyHint::AskUser,
         };
+        // Without a command the field is absent (the card says so; the title never stands in).
         assert_eq!(
             serde_json::to_value(&view).unwrap(),
             serde_json::json!({
@@ -285,6 +301,8 @@ mod tests {
                 "classified_kind": "command",
                 "operation_kind": "tool_call",
                 "title": "<b>Run tests</b>",
+                "command_truncated": false,
+                "locations": [],
                 "operation_fingerprint": fingerprint(),
                 "expires_at": "2026-12-04T02:10:00.000Z",
                 "user_only": false,
