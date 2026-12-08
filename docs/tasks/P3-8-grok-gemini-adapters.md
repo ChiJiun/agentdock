@@ -4,6 +4,8 @@
 
 Issues: #6, #42 | Gate (#51): G2 extension (agents beyond Claude Code and Codex; not an alpha gate item) | Model tier: **standard model** (E2E run by a human)
 
+> **Correction (2026-12-08; this packet is merged, its text below is not rewritten).** 繁中：(1) 非目標中「Antigravity CLI（`agy`）是否支援 ACP 沒有查證」已過時：`agy acp` 從 1.5.0（2026-11-04）起提供 ACP server，擁有者 2026-12-08 決定把它列為**實驗性** adapter，見 P3-12（最低版本 1.5.24、強制 `default` 模式、個人方案不由 orchestrator 派工）。(2) Gemini CLI 降為次要選項，只建議給付費 API key 或企業授權（Code Assist Standard／Enterprise、Agent Platform）使用。(3) 停止服務的對象兩個官方來源說法不同：Google Developers Blog（2026-05-19）寫 2026-06-18 起 Google AI Pro／Ultra 與免費的 Gemini Code Assist for individuals 不再能用 Gemini CLI；geminicli.com 的 ACP 頁寫「Unpaid tier and Google One users」。本包第 105 與 127 行的描述以這兩個來源為準重新理解，`docs/compatibility/acp-agents.md` 已同步。English: `agy acp` exists since agy 1.5.0 and is now an experimental adapter (P3-12); Gemini CLI is a secondary option for paid API keys and organization licenses only; the two official sources word the 2026-06-18 cut-off differently (https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/ : Google AI Pro / Ultra and free Gemini Code Assist for individuals; https://geminicli.com/docs/cli/acp-mode/ : "Unpaid tier and Google One users"). Also `--acp` is the current flag and `--experimental-acp` is deprecated, although the CLI reference page still lists only the old flag (checked 2026-12-08).
+
 ## 1. Goal and non-goals
 
 Goals:
