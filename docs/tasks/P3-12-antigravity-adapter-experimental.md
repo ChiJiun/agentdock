@@ -1,0 +1,137 @@
+# P3-12: Antigravity CLI (`agy acp`) adapter, experimental (minimum version, forced `default` mode, no orchestrator work on a personal plan)
+
+> **繁中摘要**：擁有者 2026-12-08 決定：Google 的 agent 改走 Antigravity CLI 的 `agy acp`，列為**實驗性** adapter，不擋 alpha、不列入 alpha 必測；Gemini CLI 降為只給付費 API key／企業授權的次要選項（P3-8 已合併，正文不改，只加更正註記）。硬條件全部在 Rust 後端強制：(1) 最低版本 1.5.24（1.5.24 修正了非 strict 模式繞過 `.env`／`.git` 等保護與 Ask 規則的問題）；版本取自 `initialize` 的 `agentInfo.version`，低於 1.5.24 或無法判讀都拒絕啟動（fail closed）。(2) 建立 session 後讀目前模式，不是 `default` 就切回 `default`，並在 log 記錄原本的模式；agent 沒提供 `default` 就拒絕啟動；設定檔的 `permission_mode` 對這個 adapter 只能是 `default`，參數裡的 `--dangerously-skip-permissions` 一律拒絕。(3) 使用者要在設定畫面宣告帳號類型；宣告為個人方案或沒宣告時，後端拒絕用它建立 task（AgentDock 的每個 task 都由 orchestrator 自動派送 prompt、修復與 review，等同由 orchestrator 派工；官方 FAQ 允許用 ACP 等第三方 UI 包裝，但不允許在第三方軟體中直接使用方案權益或 OAuth token）。(4) agent 在 `_meta.antigravity.autoReview` 宣告的自動審查只記錄、顯示，**絕不**當成人類核准。另外：`client_fs` 維持關閉、程序由 Job Object 回收、`session/list` 回報的 cwd 不可信（AgentDock 不使用它）。模型等級：一般模型實作＋強模型審查。
+
+Issues: #6, #42 | Gate (#51): none (experimental; not an alpha gate, not part of the alpha walkthrough) | Model tier: **S/R**
+
+Line numbers refer to main `30ea8a1` (2026-12-08). External facts were checked on 2026-12-08; each has its source in §8. They change often: re-check them before implementing and write the date in the PR.
+
+## 1. Goal and non-goals
+
+Goals:
+
+- **Registry entry** in `crates/agentdock-acp/src/adapters/discover.rs` `KNOWN` (lines 63–107): id `antigravity`, label "Antigravity CLI (experimental)", `Source::Binary { name: "agy" }`, args `["acp"]`, `auth_env_names: ["GEMINI_API_KEY"]` (the install page says the API key is read only from that variable and that `.env` files are not loaded), note "experimental; needs agy >= 1.5.24". Discovery also looks in `%LOCALAPPDATA%\agy\bin` (the official `install.ps1` installs `agy.exe` there).
+- **Minimum version 1.5.24** (hard): after `initialize`, parse `agentInfo.version` as `MAJOR.MINOR.PATCH` (a pre-release or build suffix is ignored for the comparison); `< 1.5.24`, missing or unparsable → the launch fails with `agent_version_unsupported` and nothing else is sent. The P3-11 connection test shows the same result.
+- **Forced `default` mode** (hard): for this adapter `AdapterConfig.permission_mode` must be `Some("default")` (validation error `adapter_mode_fixed` otherwise; the settings screen shows the mode as fixed). P3-10's launch path then always calls `session/set_mode("default")` after `session/new`; before that call, the runtime reads the current mode from the `session/new` answer and, when it is not `default`, writes one `tracing::warn!` line with the adapter id and the original mode id (an id, never user data). If `default` is not among the reported modes → `permission_mode_unavailable` (P3-10, fail closed). Background: 1.5.7 made Auto the default Agent Mode where Auto is supported.
+- **No bypass flag**: any argument equal to `--dangerously-skip-permissions` (or starting with `--dangerously`) is refused by validation for every adapter (`adapter_forbidden_arg`), not only this one.
+- **Account type** (hard): new optional field `AdapterConfig.account_kind` (`personal` | `business` | `api_key` | `agent_platform`), set by the user in `AdapterSettings` with an explanation and the FAQ link. For `antigravity`, `None` or `personal` → `TaskService::create`, `resume` and `retry` refuse with `TaskError::AdapterNotAllowed` (IPC `adapter_not_allowed`): every AgentDock task sends orchestrator prompts and may relaunch repair and reviewer sessions on its own, which this packet treats as orchestrator dispatch. Other adapters ignore the field.
+- **autoReview is never an approval**: agy 1.5.25 adds `agentCapabilities._meta.antigravity.autoReview` and the same metadata on tool calls and permission requests in auto / accept-edits modes. AgentDock keeps the raw `_meta` in the recorded tool call / approval request (P2-2 already strips `_meta` from derived capabilities), shows "Agent self-review: <value>" as text on the approval card, and the approval still waits for the user or a policy rule. In `default` mode the metadata should not appear; the test covers it anyway.
+- **Process and file access**: `client_fs` stays `false` (P4-6 default); the Job Object ends the process tree (P3-2); AgentDock does not call `session/list`, and a `cwd` reported by the agent is never used as a path.
+
+Non-goals: making agy an alpha requirement; Google sign-in inside AgentDock (the user signs in with `agy` itself, e.g. `agy acp --login` per the CLI ACP page); a "user-only" mode in which a personal-plan user drives agy without orchestrator prompts (V1 if wanted); reading agy's keyring entries; Gemini CLI changes (P3-8, see its 2026-12-08 note).
+
+## 2. Prerequisites and parallel work
+
+- Prerequisites: P3-8 (third-party registry pattern), P3-10a (mode switch after `session/new`, fail closed), P3-11 (connection test and settings screen), P8-3a (`TaskService::create` / `resume` / `retry`).
+- Parallel: P8-5, P8-6, P9-3. Not on the alpha critical path; the release does not wait for it.
+
+## 3. Files
+
+New:
+
+- `crates/agentdock-acp/tests/antigravity_adapter.rs`
+- `crates/agentdock-acp/src/adapters/version.rs` (`AgentVersion`, `parse_agent_version`, `MIN_ANTIGRAVITY`)
+
+Modified:
+
+- `crates/agentdock-acp/src/adapters/discover.rs` (`KNOWN` entry, `%LOCALAPPDATA%\agy\bin` in `DiscoverEnv::from_host` `agent_bin_dirs`), `crates/agentdock-acp/src/adapters.rs` (`account_kind` field, `AccountKind`, validation rules `adapter_mode_fixed` and `adapter_forbidden_arg`, `pub mod version;`), `crates/agentdock-acp/src/adapters/probe.rs` (created by P3-11, a prerequisite; version verdict in `AdapterReport`), `crates/agentdock-orchestrator/src/session_runtime.rs` (version check after `initialize`; original-mode warning before the P3-10 `set_mode`), `crates/agentdock-orchestrator/src/tasks/mod.rs` (`create`, `resume`, `retry` check; `TaskError::AdapterNotAllowed`), `src-tauri/src/commands/tasks.rs` (created by P8-3a, a prerequisite; IPC code `adapter_not_allowed`), `src-tauri/tests/fixtures/ipc/task_view.json` (created by P8-3a; `error_codes` gains `adapter_not_allowed`), `src/ipc/tasks.ts` (created by P8-3a; `TASK_ERROR_CODES`), `src/components/AdapterSettings.tsx` (created by P3-11; account kind selector, fixed mode text), `src/components/ApprovalCard.tsx` (the self-review text line), `src/i18n/messages.ts`, `crates/agentdock-mock-agent/src/scenarios.rs` and `crates/agentdock-mock-agent/README.md` (scenario `agy-like`: `agentInfo.version` from the scenario argument, modes `default`/`accept-edits`/`auto` with current `auto`, and a permission request carrying `_meta.antigravity.autoReview`; README "Shared files" mock-agent rules).
+- Ripple (search-driven, CONVENTIONS §0 rule 6; line numbers at `30ea8a1`, orientation only):
+  - `AdapterConfig.account_kind` → `rg -n "AdapterConfig \{" crates src-tauri` (every struct literal; README "Shared files" names the known ones).
+  - New `AdapterError` variants → `rg -n "AdapterError::" crates src-tauri` (every exhaustive `match`, including the IPC mapping in `src-tauri/src/commands.rs` 75–87) and `rg -n "adapter_forbidden_mode" src` (the TS list of adapter error codes, if one exists by then).
+  - `TaskError::AdapterNotAllowed` → `rg -n "TaskError::" crates src-tauri` (P8-3a's IPC mapping and fixture).
+  - `Scenario::` → `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`.
+
+Crate deps used: agentdock-acp: serde, serde_json, thiserror; agentdock-orchestrator: agentdock-acp, agentdock-core, tracing; src-tauri: agentdock-orchestrator, serde, tauri; agentdock-mock-agent: serde_json
+
+## 4. Public types and signatures
+
+```rust
+// crates/agentdock-acp/src/adapters/version.rs
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AgentVersion { pub major: u32, pub minor: u32, pub patch: u32 }
+pub const MIN_ANTIGRAVITY: AgentVersion = AgentVersion { major: 1, minor: 5, patch: 24 };
+/// "1.5.26", "v1.5.26", "1.5.26-beta.1" → Some; anything else → None. Pure.
+pub fn parse_agent_version(raw: &str) -> Option<AgentVersion>;
+
+// crates/agentdock-acp/src/adapters.rs — AdapterConfig gains (adds a field to P3-6's struct):
+//     #[serde(default, skip_serializing_if = "Option::is_none")] pub account_kind: Option<AccountKind>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind { Personal, Business, ApiKey, AgentPlatform }   // not IPC-only: part of adapters.json (config file format)
+// AdapterError gains (adds variants to P3-6's enum): ModeFixed { required: &'static str }, ForbiddenArg(String),
+//     AgentVersionUnsupported { found: Option<String> }
+
+// crates/agentdock-orchestrator/src/tasks/mod.rs — TaskError gains (adds a variant to P8-3a's enum):
+//     #[error("this agent cannot be used for AgentDock tasks with the declared account type")] AdapterNotAllowed,
+```
+
+## 5. Implementation steps
+
+1. Re-check the facts of §8 (release notes and docs pages); if the minimum version or the mode ids changed, stop and report.
+2. Write the §6 tests.
+3. `parse_agent_version` and `MIN_ANTIGRAVITY`.
+4. Validation (`AdapterConfig::validate`): for id `antigravity`, `permission_mode` must be `Some("default")`; for every adapter, refuse `--dangerously*` arguments.
+5. Runtime: after `initialize`, for `antigravity`, compare the version → `agent_version_unsupported` (the session goes to `failed` exactly like P3-10's `permission_mode_unavailable` path, `session_runtime.rs` 1955–2001); after `session/new`, log the original mode when it is not `default`, then P3-10's `set_mode` runs as for any adapter with a configured mode.
+6. `TaskService::create` / `resume` / `retry`: load the adapter config; `antigravity` with `account_kind` `None` or `Personal` → `AdapterNotAllowed` before any event is written.
+7. UI: account kind selector (required for `antigravity`, hidden for others) with the FAQ link as text; the mode shown as "default (fixed for this agent)"; `ApprovalCard` shows the self-review metadata as a text line under the request.
+8. Update `docs/compatibility/acp-agents.md` if any fact changed in step 1.
+
+## 6. Tests to write first
+
+`crates/agentdock-acp/tests/antigravity_adapter.rs` and unit tests:
+
+| Test | Expected |
+| --- | --- |
+| `version_parse_table` | `1.5.24` ok; `v1.5.26` ok; `1.5.26-beta.1` → 1.5.26; `1.5`, `abc`, `` → None |
+| `old_or_unknown_version_refused` | mock `agy-like 1.5.23` → `agent_version_unsupported`, no `session/new` sent; missing `agentInfo` → same |
+| `auto_mode_switched_to_default` | mock `agy-like 1.5.26` (current `auto`) → `set_mode("default")` sent before any prompt; one warn log line names `auto`; snapshot `permission_mode: default` |
+| `mode_other_than_default_rejected` | config with `permission_mode: "auto"` or `None` for `antigravity` → `ModeFixed` |
+| `dangerous_flag_refused_for_every_adapter` | args `["acp", "--dangerously-skip-permissions"]` → `ForbiddenArg` for `antigravity` and for `claude` |
+| `autoreview_is_not_approval` | the scenario's permission request with `_meta.antigravity.autoReview` → approval stays `pending` until the simulated user answers; no policy decision is derived from the metadata |
+
+`crates/agentdock-orchestrator` (`task_flow` or a new test file): `personal_plan_cannot_create_task` (`account_kind` `None` and `Personal` → `AdapterNotAllowed`, no event; `Business` → created). `src-tauri`: the task error fixture gains `adapter_not_allowed`. `AdapterSettings.test.tsx`: the account selector is shown only for `antigravity`.
+
+## 7. Acceptance commands and expected results
+
+```bash
+cargo test -p agentdock-acp --test antigravity_adapter     # passes
+cargo test -p agentdock-acp version                         # parse table passes
+cargo test -p agentdock-orchestrator personal_plan          # passes
+cargo clippy --workspace --all-targets -- -D warnings
+npm run typecheck && npm test
+```
+
+Manual (owner, optional, not an alpha gate): with agy >= 1.5.24 installed and signed in with an account type that allows it, the P3-11 connection test reaches `done`, shows the version and the reported modes, and a test task starts in `default` mode.
+
+## 8. Spec references and porting sources
+
+- Antigravity ACP docs: https://antigravity.google/docs/ide/extensions/acp/ (command `agy` with argument `acp`, ACP v1, auth ids `oauth-personal`, `oauth-business`, `gemini-api-key`, `agent-platform`, `terminal-login`, the `--dangerously-skip-permissions` flag, default false) and https://antigravity.google/docs/cli/acp/ (`agy acp --login`); neither page lists the session modes (checked 2026-12-08).
+- Install: https://antigravity.google/docs/cli/install (credentials in the OS keyring, `.env` not loaded, API key only from `GEMINI_API_KEY`); `install.ps1` installs to `%LOCALAPPDATA%\agy\bin\agy.exe`.
+- Terms: https://antigravity.google/docs/faq (third-party UIs such as ACP wrappers are allowed; using plan entitlements or OAuth tokens directly in third-party software, or as a raw model proxy, is not).
+- Release history (dates from the GitHub Releases API; the CHANGELOG itself has no dates): 1.5.0 (2026-11-04) first `agy acp`, modes default / accept-edits / plan; 1.5.4 adds auto; 1.5.7 Auto becomes the default Agent Mode where supported; 1.5.24 (2026-12-04) fixes non-strict modes (default / accept-edits / auto) bypassing the `.env`, `.git`, `.vscode`, `~/.gemini` protections, Ask rules and `force_ask` hooks; 1.5.25 (2026-12-05) adds `_meta.antigravity.autoReview`; 1.5.26 (2026-12-08) latest. The release URLs are listed in `docs/compatibility/acp-agents.md`.
+- Gemini CLI transition: https://developers.googleblog.com/an-important-update-transitioning-gemini-cli-to-antigravity-cli/ (2026-05-19).
+- No porting source; Antigravity is closed source (`docs/sources.md`).
+
+## 9. Dependencies
+
+None new.
+
+## 10. Model tier
+
+Standard model implements; strong model reviews (fail-closed paths, approval semantics of the metadata).
+
+## 11. Common mistakes and pitfalls
+
+- Treating an unknown version as "probably new enough".
+- Trusting the mode the agent starts in, or skipping `set_mode` when the agent says it is already `default` (send it anyway; it is idempotent).
+- Turning `autoReview: approved` into a policy approval.
+- Letting the orchestrator relaunch a repair or reviewer session on a personal plan because the task was created before the account type changed (resume and retry check again).
+- Passing the user's whole environment so agy reads a different key (P3-6 allowlist only).
+
+## 12. Reviewer checklist
+
+- [ ] Are all three hard conditions enforced in Rust, with a test each?
+- [ ] Is the original mode logged without user data?
+- [ ] Is the self-review metadata only displayed?
+- [ ] Do the external facts carry their check date and URL?
+- [ ] Is agy absent from every alpha gate and from P9-2b's required steps?

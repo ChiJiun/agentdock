@@ -1,8 +1,13 @@
-# P9-2: Alpha dogfood log (per-task metrics derived from events, export, gate-8 and self-hosting tracking)
+# P9-2: Alpha dogfood log (a: per-task metrics derived from events, export, gate-8 tracking; b: real-agent walkthrough on Windows and the dogfood run)
 
-> **繁中摘要**：#51 要求連續完成至少 10 個真實開發任務（含 2 個併發、2 個測試失敗修復、1 個 App 中斷恢復），之後 20–30 個任務要記錄完成時間、人工介入、失敗率與恢復成功率。本包用事件推導每個 task 的指標（純函式，不另存資料、不估算任何額度），提供匯出成 Markdown／CSV 的 command 與按鈕，並在 `docs/dogfood/` 放記錄範本與 gate 8 的勾選表。人工介入的定義寫死在程式與文件中，避免各自解讀。模型等級：一般模型可。
+> **繁中摘要**：#51 要求連續完成至少 10 個真實開發任務（含 2 個併發、2 個測試失敗修復、1 個 App 中斷恢復），之後 20–30 個任務要記錄完成時間、人工介入、失敗率與恢復成功率。**P9-2a**（原本的內容）用事件推導每個 task 的指標（純函式，不另存資料、不估算任何額度），提供匯出成 Markdown／CSV 的 command 與按鈕，並在 `docs/dogfood/` 放記錄範本與 gate 8 的勾選表。人工介入的定義寫死在程式與文件中，避免各自解讀。**P9-2b**（2026-12-08 新增）：在 Windows 上用真實 Claude Code 與 Codex 走完整流程的手動步驟文件 `docs/dogfood/real-agent-walkthrough.md`，以及依此執行的第一輪 dogfood；每一步標明 **[擁有者]**（必須由擁有者本人操作：登入 agent、使用自己的訂閱、對自己的 GitHub repo 推送與建立 PR、在乾淨的 Windows 帳號安裝、判斷結果）或 **[agent]**（專案 agent 可以自己做：建置、跑自動測試、整理紀錄）。Antigravity（P3-12）不在必做步驟內。模型等級：a 一般模型可；b 文件由一般模型撰寫，執行由擁有者。
 
-Issues: #51 | Gate (#51): G8 (10 real tasks with the required mix), self-hosting gate (20–30 tasks with metrics) | Model tier: **standard model**
+Issues: #51 | Gate (#51): G8 (10 real tasks with the required mix), self-hosting gate (20–30 tasks with metrics), and the owner confirmation every gate needs (README "Issue #51 gate tracking") | Model tier: **a: standard model; b: standard model writes the document, the owner runs it**
+
+Two PRs (split on 2026-12-08):
+
+- **P9-2a**: everything in §1–§12 that is not marked P9-2b (metrics, export, `docs/dogfood/README.md`, `log-template.md`).
+- **P9-2b**: `docs/dogfood/real-agent-walkthrough.md` (the manual end-to-end steps below) and the owner's first run of it, recorded in the log.
 
 ## 1. Goal and non-goals
 
@@ -24,12 +29,30 @@ Goals:
 - Tauri command `dogfood_export(format: "markdown" | "csv", path)`: writes the table to a path the user picked in a save dialog (default `Documents\AgentDock-dogfood-<date>.md`), never inside a repository unless the user chose it.
 - `docs/dogfood/README.md`: how to run the dogfood period, what counts as a "real development task", the intervention definition, the gate-8 checklist, and a template `docs/dogfood/log-template.md` with columns for the owner's manual notes (task link, what went wrong, unexpected overwrite or data loss yes/no).
 
+P9-2b goals — the walkthrough document, one numbered step per line, each marked **[owner]** (only the owner can do it: it uses the owner's agent sign-in, subscription or API key, GitHub push rights, a Windows account, or the owner's judgment) or **[agent]** (a project agent can do it without the owner). Every step names the packet it exercises and what to record:
+
+1. **[agent]** Build the installer from the commit under test (P9-1 workflow artifact, or `npm run tauri build` on Windows); record the commit SHA and the installer checksum.
+2. **[owner]** On a clean Windows user account, install and start. On an account that ran an older build, the P1-4 banner appears: choose "Copy old data", restart, check the tasks and adapters are there and the old Roaming folder still exists. Record the data folder (`%LOCALAPPDATA%\dev.agentdock.desktop`).
+3. **[owner]** Onboarding (P9-3) step 1: the environment check shows no blocking item (Git for Windows, Node). Record any advisory item.
+4. **[owner]** Sign in to Claude Code (`claude`, then `/login`) and to Codex (`codex login`) in their own terminals; AgentDock never sees the credentials. In Settings → Agents (P3-11) add both, press "Test connection" before and after signing in; both reach `done`. Record the reported agent versions, the mode ids, whether `auth_required` appeared before sign-in (answers README open question 30) and the mode chosen for each adapter (README open question 23).
+5. **[owner]** Add a real repository the owner controls, with a CI workflow and push rights (P2-9b); in the tier dialog (P2-10b) record the suggested tier and its evidence, confirm a tier (lowering asks twice), and note whether the suggestion matched the repository; set up one check from a template (P6-4) and one check that can be made to fail.
+6. **[owner]** Create a task with Claude Code (P8-5a) with a small objective. In the transcript (P8-6b) the first prompt shows "Sent — waiting for the agent" and changes to "Agent responded" only when the reply starts (T3 delivery evidence). Record the time to the first reply.
+7. **[owner]** When the agent asks to run a command, the approval card sits above the composer and shows the full command (P4-4 follow-up); approve one request, deny another. During a long turn press **Stop**: the turn ends, the task stays `running` (P8-6a).
+8. **[owner]** "Done — run checks" (P8-5b): ask for a draft commit message, edit it, commit; the checks run; make the failing check fail once and see the repair round, then pass.
+9. **[owner]** Review → "Proceed to PR" (the user's click, P8-3b) → push and create the PR through approval cards (P7-2, P8-4) → CI runs → "Accept". On GitHub the PR is open and **not merged**.
+10. **[owner]** Repeat steps 6–8 with Codex (step 9 optional).
+11. **[owner]** Interruption: end AgentDock in Task Manager during a running turn; start it again; the task is `interrupted` (`host_crashed`); "Resume task"; it completes. After closing AgentDock, Task Manager shows no agent process left (`node.exe` of the adapter, `claude`, `codex`).
+12. **[owner]** Windows cases (P5-5): cancel a task, then delete its worktree folder in Explorer — it deletes. Optional, only when Developer Mode is off: a repository with a symbolic link and `core.symlinks=true` shows the named symlink error, not a generic Git failure.
+13. **[owner]** Two tasks of the same project in parallel (G4): both reach `verifying` without touching each other's worktree.
+14. **[agent]** Export the dogfood log (P9-2a `dogfood_export`), fill `log-template.md` from the owner's notes, and post the summary to issue #51 as a draft for the owner to publish.
+
 Non-goals: telemetry or any network upload; quota or cost estimates (only `usage.reported` values the provider reported may be summed, and only as "reported cost" with its unit; no remaining-quota numbers — CONVENTIONS invariant 7); dashboards; editing events.
 
 ## 2. Prerequisites and parallel work
 
-- Prerequisites: P2-2 (decoded bodies), P2-4 (`events_after`), P3-7 (`AppState`), P8-3 (the triggers it counts exist).
-- Parallel: P9-1.
+- P9-2a prerequisites: P2-2 (decoded bodies), P2-4 (`events_after`), P3-7 (`AppState`), P8-3 (the triggers it counts exist).
+- P9-2b prerequisites: P9-2a (export), P9-3 (onboarding), P8-4 (PR and CI), P8-5b (task workspace and commit dialog), P8-6b (transcript, composer, Stop), P6-4 (check templates), P1-4 (data folder), P5-5 (Windows cases), P2-10b (policy tier dialog and enforcement). The P4-4 follow-up PR (full command on the approval card) is assumed merged before step 7; if it is not, step 7 records that the command was not fully shown.
+- Parallel: P9-1 (the release is tagged only after the P9-2b walkthrough passed).
 
 ## 3. Files
 
@@ -41,6 +64,7 @@ New:
 - `src-tauri/src/commands/dogfood.rs`
 - `docs/dogfood/README.md`
 - `docs/dogfood/log-template.md`
+- P9-2b: `docs/dogfood/real-agent-walkthrough.md` (§1 P9-2b steps, en with a zh-TW summary, each step's marker, packet and what to record)
 
 Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`, and the dialog permission for the save path), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/App.tsx` (an "Export dogfood log" item in the settings/menu area), `src/i18n/messages.ts`.
 
@@ -107,6 +131,7 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 5. Export: markdown table with one row per task plus the summary and the gate-8 checklist (`[x]`/`[ ]`); CSV with the per-task columns. Objective preview and issue URL are already user text; still run them through the `Redactor` before writing a file.
 6. `dogfood_export`: the path comes from the Tauri save dialog in the frontend; the backend refuses paths inside any registered project repository unless the dialog result is explicitly confirmed (`confirm_inside_repo: true` parameter, default false) — avoids committing the log by accident.
 7. `docs/dogfood/README.md` and `log-template.md` per §1.
+8. P9-2b: write `real-agent-walkthrough.md` from §1's list (re-check each step against the merged packets; a step whose packet changed gets the new button names); the owner runs it on Windows; the project agent records the results (pass / fail / not run with the reason, per step) in the log and opens issues for failures. A failed **[owner]** step is never marked passed by an agent.
 
 ## 6. Tests to write first
 
@@ -147,6 +172,8 @@ npm run typecheck && npm test && npm run build
 
 No Windows-only items (the save dialog is exercised manually on Windows by the owner during dogfooding).
 
+P9-2b: no automated command. Done when the log records every step of the walkthrough with its result, every **[owner]** step was run by the owner (agents only fill in the record), and the failures have issues. Antigravity (P3-12) is not part of it.
+
 ## 8. Spec references and porting sources
 
 - Issue #51: Release Gate item 8 (10 real tasks: 2 concurrent, 2 test-failure repairs, 1 app interruption recovery; no data loss or unexpected overwrite) and the Self-hosting gate (20–30 tasks with completion time, human intervention, failure rate, recovery success rate; keep the old tools as fallback).
@@ -160,7 +187,7 @@ None new (Tauri dialog plugin: if P1-2 did not add `tauri-plugin-dialog`, add it
 
 ## 10. Model tier
 
-Standard model.
+P9-2a: standard model. P9-2b: standard model writes the document and the record; the owner runs the steps.
 
 ## 11. Common mistakes and pitfalls
 
@@ -179,3 +206,4 @@ Standard model.
 - [ ] Are there no quota/remaining numbers anywhere?
 - [ ] Are CSV and Markdown outputs injection-safe and redacted?
 - [ ] Is the default export location outside repositories?
+- [ ] P9-2b: is every step marked [owner] or [agent], and does nothing that needs the owner's sign-in, subscription or GitHub rights carry [agent]?

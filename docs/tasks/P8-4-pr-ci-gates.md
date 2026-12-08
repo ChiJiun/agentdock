@@ -4,6 +4,20 @@
 
 Issues: #10, #15 | Gate (#51): G5 (PR after human confirmation; merge stays authorized-only), G6 (real CI evidence, not agent claims), G8 | Model tier: **strong model implements, strong model reviews**
 
+### Relationship to PR #145 (added 2026-12-08)
+
+> **繁中摘要**：PR #145（main `30ea8a1`）已經完成本包的「純邏輯」部分：PR 發布條件（`publish_gate` 自由函式、`PublishBlocker` 8 種）、CI 快照比對（`diff_ci_checks`）、輪詢退避、CI 狀態與「每個 head 只送回一次」、事件批次規劃（`event_append.rs`，但 `src/` 裡沒有任何 `EventAppendSink` 實作）與 PR／CI 畫面的投影（`projection.rs`），並有 13 個 `ci_phase` 單元測試與 13 個 `pr_ci_flow` 整合測試（純規劃層）。**還沒做的**：真正寫入 store、`CiWatcher` 背景輪詢迴圈、`TaskService` 上的 async 方法（`publish_gate`、`accept_ci`、`ci_send_back`、`fail_pr`）、Tauri 指令 `commands/ci.rs`、`PrPhasePanel`，以及需要 store／session 的測試。本包接著做這些，**不重寫** #145 的判斷邏輯；store 層的測試放進新檔 `tests/pr_ci_store_flow.rs`，避免和既有測試名稱衝突。#145 的 `TaskService`／`PhaseExit` 會在 P8-3a 第 0 步改名為 `PhasePlanner`／`PlannedExit`。
+
+| Item of this packet | On main `30ea8a1` (#145) | Still to do here |
+| --- | --- | --- |
+| `PublishBlocker`, the gate rules (§1 T34 conditions) | `tasks/pr_phase.rs` 13–22 (`PublishBlocker`, 8 variants), 37 (`pub fn publish_gate(&PublishEvidence)`), 83 (`read_pr_for_publish`) | the async `TaskService::publish_gate(&TaskId)` of §4 = read `PublishEvidence` from projections and P7-3, call the free function, then write T34 through P8-3's transition helper |
+| `CiStatus`, `KnownCheck`, `CiEventPlan`, `diff_ci_checks`, `next_poll_delay`, `CI_POLL`, `CI_POLL_MAX` | `tasks/ci_phase.rs` (`diff_ci_checks` 224, `CiFlowState` 70, `read_ci_snapshot` 261; `CiEventPlan::Finish` carries a `CheckFinishState`) | nothing; use them as they are |
+| Repair once per head, repair limit, accept refusal, phase-exit plans | `tasks/phase_exit.rs` (#145's planner; `PhasePlanner` after P8-3a step 0), `tasks/pr_ci_flow.rs` (`PrCiFlow`: `publish`, `observe_ci`, `accept`, `fail_operation`) | drive them from real events: the repair history comes from events (P8-3 "Relationship to PR #145"), not from the planner's memory |
+| Event writing | `tasks/event_append.rs`: batches (`batch_for_*`), `trait EventAppendSink` (line 119), `execute_batch`; no implementation of the trait in `src/` | implement `EventAppendSink` over `Store::transact` in `crates/agentdock-orchestrator/src/tasks/store_sink.rs` (new); actor `integration` for `check.*{origin: ci}` and T34 |
+| `CiWatcher`, async `accept_ci`, `ci_send_back`, `fail_pr` | none | all of §4's async API and §5 steps 3, 4, 4b |
+| `src-tauri/src/commands/ci.rs`, `PrPhasePanel` | none | as §3 |
+| Tests | `ci_phase` unit tests: 13 (§6's seven plus `finished_terminal_check_is_not_restarted`, `repeated_success_snapshot_yields_no_duplicate_plans`, `no_checks_is_not_acceptable`, `head_changed_stops_without_plans`, `failure_repairs_once_per_head`, `gh_outage_backs_off`); `tests/pr_ci_flow.rs`: 13 planner-level tests (some share names with §6, e.g. `ci_failure_sends_back_once_per_head`, `head_changed_outside_stops_polling`, `no_checks_cannot_complete`) | §6's store-level table goes into the new `tests/pr_ci_store_flow.rs`; the existing 13 + 13 stay and must keep passing |
+
 ## 1. Goal and non-goals
 
 Goals:
@@ -31,17 +45,21 @@ Non-goals: merge (`pr_merge`) — not in alpha; the UI shows "Merge on GitHub yo
 
 New:
 
-- `crates/agentdock-orchestrator/src/tasks/pr_phase.rs` (`publish_gate`, T34)
-- `crates/agentdock-orchestrator/src/tasks/ci_phase.rs` (`CiWatcher`, mapping, T38/T42, user acceptance T39)
-- `crates/agentdock-orchestrator/tests/pr_ci_flow.rs`
+- `crates/agentdock-orchestrator/src/tasks/ci_watcher.rs` (`CiWatcher`: the polling loop around #145's `ci_phase` functions; T38/T42 decisions handed to `TaskService`)
+- `crates/agentdock-orchestrator/src/tasks/store_sink.rs` (`EventAppendSink` over `Store::transact`)
+- `crates/agentdock-orchestrator/tests/pr_ci_store_flow.rs` (§6's store-level table)
 - `src-tauri/src/commands/ci.rs` (`task_accept_ci`, `task_ci_send_back`, `task_pr_status`, `task_fail_pr`)
 - `src/components/PrPhasePanel.tsx`, `src/components/PrPhasePanel.test.tsx`
 
-Modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (created by P8-3a, a prerequisite; start/stop the watcher on entering/leaving `ci`), `crates/agentdock-orchestrator/src/checks.rs` (created by P6-1b; shared `append_check_started/finished` helpers accepting `origin` and actor), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/App.tsx`, `src/i18n/messages.ts`.
+Modified (on main since #145, see "Relationship to PR #145"; logic reused, not rewritten): `crates/agentdock-orchestrator/src/tasks/pr_phase.rs` (only if the async gate needs a helper there), `crates/agentdock-orchestrator/src/tasks/ci_phase.rs` (only if the watcher needs a helper there), `crates/agentdock-orchestrator/tests/pr_ci_flow.rs` (unchanged unless P8-3a step 0's rename touched it).
+
+Modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (on main since #145; P8-3a, a prerequisite, adds `TaskService`; here: start/stop the watcher on entering/leaving `ci`, the async methods of §4), `crates/agentdock-orchestrator/src/checks.rs` (created by P6-1b; shared `append_check_started/finished` helpers accepting `origin` and actor), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/App.tsx`, `src/i18n/messages.ts`.
 
 Crate deps used: agentdock-orchestrator: agentdock-core, agentdock-integrations, agentdock-store, serde, thiserror, tokio; src-tauri: agentdock-orchestrator, serde, tauri
 
 ## 4. Public types and signatures
+
+Since #145 (`30ea8a1`) `PublishBlocker`, `CiStatus`, `KnownCheck`, `CiEventPlan`, `diff_ci_checks`, `CI_POLL` and `CI_POLL_MAX` exist in `tasks/pr_phase.rs` / `tasks/ci_phase.rs`; where they differ from the block below (8 blocker variants, `CiEventPlan::Finish` with `CheckFinishState`, the free function `publish_gate(&PublishEvidence) -> Result<(), Vec<PublishBlocker>>`), **main wins** and this block is the intent. What this packet adds are the `TaskService` methods (the async `publish_gate(&TaskId)` wraps the free function) and `CiWatcher` (in the new `tasks/ci_watcher.rs`, not `ci_phase.rs`).
 
 ```rust
 // crates/agentdock-orchestrator/src/tasks/pr_phase.rs
@@ -118,7 +136,9 @@ impl TaskService {
 | `cancel_maps_to_cancelled` | bucket cancel → `Finish{cancelled}` |
 | `same_name_different_workflow_distinct` | two checks named `build` in different workflows → two keys |
 
-`crates/agentdock-orchestrator/tests/pr_ci_flow.rs` (task driven to `pr` via P8-3 helpers, approvals resolved by a simulated user):
+(These seven are on main since #145, together with six more; see "Relationship to PR #145".)
+
+`crates/agentdock-orchestrator/tests/pr_ci_store_flow.rs` (new; the planner-level `tests/pr_ci_flow.rs` of #145 stays as it is; task driven to `pr` via P8-3 helpers, approvals resolved by a simulated user):
 
 | Test | Expected |
 | --- | --- |
@@ -146,12 +166,13 @@ impl TaskService {
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-orchestrator ci_phase::                             # 7 unit tests pass
-cargo test -p agentdock-orchestrator --test pr_ci_flow -- --test-threads=1  # 18 pass
+cargo test -p agentdock-orchestrator ci_phase::                             # 13 unit tests pass (on main since #145)
+cargo test -p agentdock-orchestrator --test pr_ci_flow                      # 13 planner-level tests pass (on main since #145)
+cargo test -p agentdock-orchestrator --test pr_ci_store_flow -- --test-threads=1  # 18 pass
 npm test                                                                    # PrPhasePanel tests pass
 ```
 
-Windows-only (CI): `pr_ci_flow` runs in the `windows-latest` job as well.
+Windows-only (CI): `pr_ci_flow` and `pr_ci_store_flow` run in the `windows-latest` job as well.
 
 Manual (owner, with a test GitHub repository that has a CI workflow): run a task through review → push → PR → CI; make CI fail once and confirm the task returns to `running`; then green → Accept → `completed`; confirm on GitHub that the PR is still open and unmerged.
 

@@ -4,6 +4,8 @@
 
 Issues: #7, #36, #2 (UX) | Gate (#51): G3 (real state after restart), G8 | Model tier: **standard model**
 
+> **Note (2026-12-08, planning PR for the real-use alpha; the packet text below is otherwise unchanged).** 繁中：store-changed 段（§1 前兩個目標、§3 的 `src-tauri/src/events.rs` 與 `src/hooks/useStoreChanges.ts`、§4 的 `StoreChanged`／`spawn_store_change_emitter`）**提前到 P8-6a 實作**，因為對話串流（P8-6）與 task 側欄（P8-5a）都需要它，而本包還要等 P8-1b、P4-4、P6-2、P7-1。分工：P8-6a 依本包 §4–§5 的規格建立 emitter 與 hook（行為不變）；本包之後只做「把 P4-4／P6-2／P7-1 的輪詢換成 hook」、收件匣、徽章與 `opened` 確認，並把 `events.rs`、`useStoreChanges.ts` 視為**修改**（created by P8-6a），不再新建。English: the store-change part (§1 goals 1–2, `src-tauri/src/events.rs`, `src/hooks/useStoreChanges.ts`, §4 `StoreChanged` / `spawn_store_change_emitter`) is implemented by **P8-6a** as specified here; when this packet is picked up it modifies those files (created by P8-6a) instead of creating them, and P8-6a is an added prerequisite. The `FROZEN` entry for this packet in `lint_packets.py` ("open implementation PR #27") is stale — #27 is a Node reference PR (ADR-0004) — see README open question 31.
+
 ## 1. Goal and non-goals
 
 Goals:
@@ -19,7 +21,7 @@ Non-goals: bulk "Mark completed as reviewed" (blocked by attention.md Divergence
 
 ## 2. Prerequisites and parallel work
 
-- Prerequisites: P8-1b (`attention_list`), P3-7 (`AppState`), P1-2 (`isTauri()`), P4-4, P6-2, P7-1 (polling to replace; if one of them is not merged yet, skip its replacement and say so in the PR).
+- Prerequisites: P8-1b (`attention_list`), P3-7 (`AppState`), P1-2 (`isTauri()`), P4-4, P6-2, P7-1 (polling to replace; if one of them is not merged yet, skip its replacement and say so in the PR), P8-6a (store-changed emitter and hook; added 2026-12-08, see the note above).
 - Parallel: P8-3, P8-4 (backend only).
 
 ## 3. Files
