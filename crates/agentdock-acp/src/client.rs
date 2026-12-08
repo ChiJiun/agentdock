@@ -12,14 +12,15 @@
 //!
 //! SDK callbacks run inside the SDK dispatch loop. They never wait for the user and never call
 //! `block_task` (SDK `concepts/ordering.rs`): the notification callback awaits only free space
-//! in the bounded event channel (deliberate backpressure), and the permission callback stores
-//! the responder in the [`permissions`] queue and returns.
+//! in the bounded event channel (deliberate backpressure), and the permission and fs callbacks
+//! store the responder in the [`permissions`] / [`fs_requests`] queue and return (no file I/O).
 //!
-//! Client methods this facade does not register (`fs/*`, `terminal/*`, anything else) are
-//! answered `-32601` method not found by the SDK's unhandled-request fallback
-//! (`jsonrpc/incoming_actor.rs`, `reject_unhandled`); alpha advertises none of them.
+//! Client methods this facade does not register (`terminal/*`, `fs/*` unless
+//! [`ClientOptions::client_fs`], anything else) are answered `-32601` method not found by the
+//! SDK's unhandled-request fallback (`jsonrpc/incoming_actor.rs`, `reject_unhandled`).
 
 mod events;
+mod fs_requests;
 mod permissions;
 
 use std::collections::HashMap;
@@ -31,13 +32,16 @@ use std::time::Duration;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities,
-    InitializeRequest, NewSessionRequest, PromptRequest, RequestPermissionOutcome,
-    RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionConfigOptionValue, SessionNotification, SetSessionConfigOptionRequest,
-    SetSessionModeRequest, TextContent,
+    InitializeRequest, NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigOptionValue, SessionNotification,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent, WriteTextFileRequest,
+    WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{is_connection_terminated, is_incoming_transport_closed, Agent};
+use agent_client_protocol::{
+    is_connection_terminated, is_incoming_transport_closed, Agent, ErrorCode,
+};
 use agentdock_process::{AgentCommand, AgentProcess, ExitKind, ProcessError, ShutdownTimeouts};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -46,9 +50,11 @@ use tokio::task::JoinHandle;
 
 use crate::framing::{framed_lines, line_sink, FrameError, FramingStats, DEFAULT_MAX_LINE_BYTES};
 pub use events::{
-    AcpEvent, AcpSessionId, CloseReason, ConfigOptionView, ModeView, NewSessionInfo,
-    PermissionDecision, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
+    AcpEvent, AcpSessionId, CloseReason, ConfigOptionView, FsRequest, FsResponse, FsTicket,
+    ModeView, NewSessionInfo, PermissionDecision, PermissionKind, PermissionOptionView,
+    PermissionTicket, StopReason, MAX_FS_WRITE_BYTES,
 };
+use fs_requests::{FsRegistry, FsResponder};
 use permissions::{Outcome, PermissionRegistry, PermissionResponder};
 
 /// Capacity of the event channel returned by [`AcpConnection::start`]. A full channel stops
@@ -76,6 +82,14 @@ pub struct InitializeInfo {
     pub agent_info: Option<Value>,
     /// Exactly the `clientCapabilities` object written to the agent.
     pub client_advertised: Value,
+}
+
+/// What the client advertises in `initialize`. Default: nothing beyond today's capabilities.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClientOptions {
+    /// Advertise `fs.readTextFile` / `fs.writeTextFile` and forward those requests as
+    /// [`AcpEvent::FsRequested`]. Copied from `AdapterConfig::client_fs`.
+    pub client_fs: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -152,14 +166,15 @@ impl std::fmt::Debug for AcpConnection {
 
 impl AcpConnection {
     /// Spawns the agent (P3-2), wires framing (P3-1) into `agent_client_protocol::Lines`, runs
-    /// `initialize` with `protocolVersion: 1` and AgentDock's client capabilities (no `fs`, no
-    /// `terminal`). Any answer other than version 1 ends the process and returns
-    /// `UnsupportedProtocolVersion`; every other failure also ends the process tree before
-    /// returning. Returns the connection and the bounded event receiver
+    /// `initialize` with `protocolVersion: 1` and AgentDock's client capabilities (`fs` only
+    /// when `opts.client_fs`, never `terminal`). Any answer other than version 1 ends the
+    /// process and returns `UnsupportedProtocolVersion`; every other failure also ends the
+    /// process tree before returning. Returns the connection and the bounded event receiver
     /// ([`EVENT_CHANNEL_CAPACITY`]). Must be called inside a Tokio runtime.
     pub async fn start(
         cmd: &AgentCommand,
         t: AcpTimeouts,
+        opts: ClientOptions,
     ) -> Result<(Self, InitializeInfo, mpsc::Receiver<AcpEvent>), AcpError> {
         let mut process = AgentProcess::spawn(cmd)?;
         let runtime = tokio::runtime::Handle::try_current()
@@ -171,6 +186,7 @@ impl AcpConnection {
 
         let shared = Arc::new(Shared::default());
         let registry = Arc::new(PermissionRegistry::default());
+        let fs = Arc::new(FsRegistry::default());
         let tap = Arc::new(InitTap::default());
         let (events_tx, events_rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
 
@@ -221,7 +237,10 @@ impl AcpConnection {
         let conn_task = runtime.spawn(run_connection(
             transport,
             events_tx.clone(),
-            Arc::clone(&registry),
+            Queues {
+                permissions: Arc::clone(&registry),
+                fs: opts.client_fs.then(|| Arc::clone(&fs)),
+            },
             Arc::clone(&shared),
             cx_tx,
             stop_rx,
@@ -231,6 +250,7 @@ impl AcpConnection {
         let life = Lifecycle {
             shared,
             registry,
+            fs,
             stop: Mutex::new(Some(stop_tx)),
             conn_task: Mutex::new(Some(conn_task)),
             proc_ctl: Mutex::new(Some(proc_ctl_tx)),
@@ -239,7 +259,7 @@ impl AcpConnection {
 
         let handshake = async {
             let cx = cx_rx.await.map_err(|_| AcpError::Closed)?;
-            let info = initialize(&cx, &tap, &life.shared).await?;
+            let info = initialize(&cx, &tap, &life.shared, opts).await?;
             Ok::<_, AcpError>((cx, info))
         };
         let result = match tokio::time::timeout(t.initialize, handshake).await {
@@ -401,6 +421,14 @@ impl AcpConnection {
         Ok(())
     }
 
+    /// Answers one queued fs request. `Err(UnknownTicket)` when it is already answered or the
+    /// connection is closed (every queued request was then answered `-32603`). A response of
+    /// the other kind (`WriteOk` to a read, `ReadOk` to a write) is answered `-32603` "file
+    /// operation failed".
+    pub fn respond_fs(&self, ticket: FsTicket, response: FsResponse) -> Result<(), AcpError> {
+        self.life.fs.respond(ticket, response)
+    }
+
     /// Answers every open permission `cancelled`, ends the connection, then
     /// `AgentProcess::shutdown` (stdin close, grace, kill the whole tree). Idempotent: later
     /// calls return the first result. Emits `Closed { ShutDown }` unless the connection had
@@ -471,6 +499,7 @@ impl Shared {
 struct Lifecycle {
     shared: Arc<Shared>,
     registry: Arc<PermissionRegistry>,
+    fs: Arc<FsRegistry>,
     stop: Mutex<Option<oneshot::Sender<()>>>,
     conn_task: Mutex<Option<JoinHandle<()>>>,
     proc_ctl: Mutex<Option<oneshot::Sender<oneshot::Sender<ExitKind>>>>,
@@ -485,8 +514,10 @@ impl Lifecycle {
             return kind.clone();
         }
         self.shared.shutting_down.store(true, Ordering::SeqCst);
-        // Queue the `cancelled` answers before the connection stops, so they are flushed.
+        // Queue the `cancelled` / `-32603` answers before the connection stops, so they are
+        // flushed.
         self.registry.close();
+        self.fs.close();
         if let Some(stop) = take(&self.stop) {
             let _ = stop.send(());
         }
@@ -604,10 +635,17 @@ enum End {
     ProcessExited(Option<i32>),
 }
 
+/// The queues the SDK callbacks fill.
+struct Queues {
+    permissions: Arc<PermissionRegistry>,
+    /// `Some` only when `ClientOptions::client_fs`: the fs handlers are registered then only.
+    fs: Option<Arc<FsRegistry>>,
+}
+
 async fn run_connection<T>(
     transport: T,
     events: mpsc::Sender<AcpEvent>,
-    registry: Arc<PermissionRegistry>,
+    queues: Queues,
     shared: Arc<Shared>,
     cx_tx: oneshot::Sender<ConnectionTo<Agent>>,
     mut stop: oneshot::Receiver<()>,
@@ -615,11 +653,32 @@ async fn run_connection<T>(
 ) where
     T: agent_client_protocol::ConnectTo<agent_client_protocol::Client> + 'static,
 {
+    let Queues {
+        permissions: registry,
+        fs,
+    } = queues;
     let notification_tx = events.clone();
     let permission_tx = events.clone();
     let permission_registry = Arc::clone(&registry);
     let mut exit_main = exit_rx.clone();
-    let result = agent_client_protocol::Client
+    let main = async move |cx: ConnectionTo<Agent>| {
+        let _ = cx_tx.send(cx.clone());
+        let end = tokio::select! {
+            _ = &mut stop => End::Stop,
+            () = cx.incoming_closed() => End::IncomingClosed,
+            code = exit_code(&mut exit_main) => {
+                // Lines the agent wrote before exiting are still read, unless a grandchild
+                // keeps stdout open: then stop waiting after EXIT_GRACE.
+                tokio::select! {
+                    _ = &mut stop => End::Stop,
+                    () = cx.incoming_closed() => End::ProcessExited(code),
+                    () = tokio::time::sleep(EXIT_GRACE) => End::ProcessExited(code),
+                }
+            }
+        };
+        Ok(end)
+    };
+    let builder = agent_client_protocol::Client
         .v1()
         .on_receive_notification(
             async move |n: SessionNotification, _cx| {
@@ -657,30 +716,85 @@ async fn run_connection<T>(
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
-        )
-        .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let _ = cx_tx.send(cx.clone());
-            let end = tokio::select! {
-                _ = &mut stop => End::Stop,
-                () = cx.incoming_closed() => End::IncomingClosed,
-                code = exit_code(&mut exit_main) => {
-                    // Lines the agent wrote before exiting are still read, unless a grandchild
-                    // keeps stdout open: then stop waiting after EXIT_GRACE.
-                    tokio::select! {
-                        _ = &mut stop => End::Stop,
-                        () = cx.incoming_closed() => End::ProcessExited(code),
-                        () = tokio::time::sleep(EXIT_GRACE) => End::ProcessExited(code),
-                    }
-                }
-            };
-            Ok(end)
-        })
-        .await;
+        );
+    let result = match fs.clone() {
+        // Not advertised: no handler, so the SDK keeps answering `fs/*` with `-32601`.
+        None => builder.connect_with(transport, main).await,
+        Some(fs) => {
+            let (read_fs, read_tx) = (Arc::clone(&fs), events.clone());
+            let write_tx = events.clone();
+            builder
+                .on_receive_request(
+                    async move |request: ReadTextFileRequest,
+                                responder: Responder<ReadTextFileResponse>,
+                                _cx| {
+                        let fs_request = FsRequest::Read {
+                            path: request.path.to_string_lossy().into_owned(),
+                            line: request.line,
+                            limit: request.limit,
+                        };
+                        let session = AcpSessionId(request.session_id.0.to_string());
+                        forward_fs(&read_fs, &read_tx, session, fs_request, SdkRead(responder))
+                            .await;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |request: WriteTextFileRequest,
+                                responder: Responder<WriteTextFileResponse>,
+                                _cx| {
+                        if request.content.len() > MAX_FS_WRITE_BYTES {
+                            // Answered here; never forwarded, never recorded (P4-6 §11 path 1).
+                            let _ =
+                                responder.respond_with_error(agent_client_protocol::Error::new(
+                                    ErrorCode::INVALID_PARAMS,
+                                    "file too large",
+                                ));
+                            return Ok(());
+                        }
+                        let fs_request = FsRequest::Write {
+                            path: request.path.to_string_lossy().into_owned(),
+                            content: request.content,
+                        };
+                        let session = AcpSessionId(request.session_id.0.to_string());
+                        forward_fs(&fs, &write_tx, session, fs_request, SdkWrite(responder)).await;
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_with(transport, main)
+                .await
+        }
+    };
 
     let reason = close_reason(result, &shared, exit_rx).await;
     shared.closed.store(true, Ordering::SeqCst);
     registry.close();
+    if let Some(fs) = &fs {
+        fs.close();
+    }
     let _ = events.send(AcpEvent::Closed { reason }).await;
+}
+
+/// Queues one fs request and emits its event. Never waits for the answer: only free channel
+/// space is awaited, as for updates and permissions.
+async fn forward_fs(
+    fs: &FsRegistry,
+    events: &mpsc::Sender<AcpEvent>,
+    session: AcpSessionId,
+    request: FsRequest,
+    responder: impl FsResponder + 'static,
+) {
+    if let Some(ticket) = fs.enqueue(Box::new(responder)) {
+        let _ = events
+            .send(AcpEvent::FsRequested {
+                ticket,
+                session,
+                request,
+            })
+            .await;
+    }
 }
 
 async fn close_reason(
@@ -721,11 +835,12 @@ async fn initialize(
     cx: &ConnectionTo<Agent>,
     tap: &InitTap,
     shared: &Shared,
+    opts: ClientOptions,
 ) -> Result<InitializeInfo, AcpError> {
     let capabilities = ClientCapabilities::new()
         .fs(FileSystemCapabilities::new()
-            .read_text_file(false)
-            .write_text_file(false))
+            .read_text_file(opts.client_fs)
+            .write_text_file(opts.client_fs))
         .terminal(false);
     let request =
         InitializeRequest::new(ProtocolVersion::V1).client_capabilities(capabilities.clone());
@@ -860,6 +975,44 @@ impl PermissionResponder for SdkResponder {
         };
         // Fails only when the connection is gone; there is nobody left to answer then.
         let _ = self.0.respond(RequestPermissionResponse::new(outcome));
+    }
+}
+
+/// `-32603` "file operation failed": the answer to a response of the wrong kind.
+fn fs_mismatch() -> agent_client_protocol::Error {
+    agent_client_protocol::Error::new(ErrorCode::INTERNAL_ERROR, "file operation failed")
+}
+
+fn fs_refused(code: i32, message: &'static str) -> agent_client_protocol::Error {
+    agent_client_protocol::Error::new(ErrorCode::new(code), message)
+}
+
+struct SdkRead(Responder<ReadTextFileResponse>);
+
+impl FsResponder for SdkRead {
+    fn respond(self: Box<Self>, response: FsResponse) {
+        // Fails only when the connection is gone; there is nobody left to answer then.
+        let _ = match response {
+            FsResponse::ReadOk { content } => self.0.respond(ReadTextFileResponse::new(content)),
+            FsResponse::Refused { code, message } => {
+                self.0.respond_with_error(fs_refused(code, message))
+            }
+            FsResponse::WriteOk => self.0.respond_with_error(fs_mismatch()),
+        };
+    }
+}
+
+struct SdkWrite(Responder<WriteTextFileResponse>);
+
+impl FsResponder for SdkWrite {
+    fn respond(self: Box<Self>, response: FsResponse) {
+        let _ = match response {
+            FsResponse::WriteOk => self.0.respond(WriteTextFileResponse::new()),
+            FsResponse::Refused { code, message } => {
+                self.0.respond_with_error(fs_refused(code, message))
+            }
+            FsResponse::ReadOk { .. } => self.0.respond_with_error(fs_mismatch()),
+        };
     }
 }
 

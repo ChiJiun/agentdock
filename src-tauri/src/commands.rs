@@ -234,6 +234,7 @@ mod tests {
                 auth_env_names: vec![],
                 extra_env: vec![("XDG_CONFIG_HOME".into(), "/elsewhere".into())],
                 permission_mode: None,
+                client_fs: false,
             }],
         };
         let target = dir.join(ADAPTER_FILE_NAME);
@@ -257,6 +258,7 @@ mod tests {
                 auth_env_names: vec![],
                 extra_env: vec![],
                 permission_mode: None,
+                client_fs: false,
             }],
         }
     }

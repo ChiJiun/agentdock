@@ -83,9 +83,50 @@ pub enum AcpEvent {
         tool_call: serde_json::Value,
         options: Vec<PermissionOptionView>,
     },
+    /// An `fs/read_text_file` or `fs/write_text_file` request (only when
+    /// `ClientOptions::client_fs` advertised them). Answer it with `AcpConnection::respond_fs`.
+    FsRequested {
+        ticket: FsTicket,
+        session: AcpSessionId,
+        request: FsRequest,
+    },
     /// Emitted exactly once per connection, as the last event.
     Closed { reason: CloseReason },
 }
+
+/// Facade-local fs request handle: monotonically increasing per connection, never reused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FsTicket(pub u64);
+
+/// One ACP client fs request. Every field is agent data (untrusted); `path` is as sent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsRequest {
+    Read {
+        path: String,
+        line: Option<u32>,
+        limit: Option<u32>,
+    },
+    /// `content` is at most [`MAX_FS_WRITE_BYTES`]; larger writes are answered `-32602` by
+    /// the facade and never emitted.
+    Write { path: String, content: String },
+}
+
+/// The answer to one [`FsRequest`].
+#[derive(Debug)]
+pub enum FsResponse {
+    ReadOk {
+        content: String,
+    },
+    WriteOk,
+    /// A JSON-RPC error. `message` is a fixed AgentDock string: never the path or agent text.
+    Refused {
+        code: i32,
+        message: &'static str,
+    },
+}
+
+/// Largest `fs/write_text_file` content the facade forwards (4 MiB).
+pub const MAX_FS_WRITE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseReason {

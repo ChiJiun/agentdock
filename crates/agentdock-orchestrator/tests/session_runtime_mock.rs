@@ -86,6 +86,10 @@ async fn launch_writes_created_capabilities_ready_in_order() {
         "snapshot keeps no _meta"
     );
     assert_eq!(ses[1].payload["snapshot"]["protocol_version"], 1);
+    // P4-6a: `client_fs: false` (the default) advertises no ACP fs.
+    let advertised = &ses[1].payload["snapshot"]["client_advertised"];
+    assert_eq!(advertised["fs_read_text_file"], false, "{advertised}");
+    assert_eq!(advertised["fs_write_text_file"], false, "{advertised}");
     assert_eq!(transitions(&ses), [t("starting", "idle", "session_ready")]);
     assert_eq!(ses[3].payload["external_session_id"], "mock-session-1");
     assert_eq!(ses[3].actor.kind, agentdock_core::ActorKind::Adapter);
@@ -179,6 +183,37 @@ async fn prompt_turn_events_in_order() {
     assert_eq!(s09.payload["turn_id"], turn.as_str());
     assert_eq!(s09.actor.kind, agentdock_core::ActorKind::Adapter);
     assert_eq!(env.session_state(&sid), SessionState::Idle);
+
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// P4-6a: until P4-6b routes `fs/*` to `ClientFsService`, a session that advertises ACP fs
+/// answers every request `-32603`, reads and writes nothing, and records nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fs_request_refused_until_p4_6b() {
+    let env = Env::new("fs refused");
+    let handler = FakeHandler::new(Mode::Passive, &env.store);
+    let target = env.workdir.join("input.txt");
+    std::fs::write(&target, "original").unwrap();
+    let arg = target.to_string_lossy().into_owned();
+    let mut cfg = env.config(mock_agent(), "fs-client", &["--arg", &arg]);
+    cfg.client_fs = true;
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+    let (_, stop) = rt.prompt("go", PromptOrigin::User).await.unwrap();
+    assert_eq!(stop, StopReason::EndTurn);
+
+    let evs = env.events();
+    let ses = of_session(&evs, &sid);
+    let advertised = &ses[1].payload["snapshot"]["client_advertised"];
+    assert_eq!(advertised["fs_read_text_file"], true, "{advertised}");
+    assert_eq!(advertised["fs_write_text_file"], true, "{advertised}");
+    assert_eq!(delta_text(&ses), "read=error -32603 write=error -32603");
+    assert!(!types(&ses).contains(&"session.client_method_handled".to_owned()));
+    assert!(!std::path::Path::new(&format!("{arg}.out")).exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+    assert!(handler.calls().is_empty());
 
     rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
     assert_replays(&env.store);

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentdock_acp::{
-    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason, ConfigOptionView,
-    InitializeInfo, ModeView, NewSessionInfo, PermissionDecision, PermissionKind, StopReason,
-    EVENT_CHANNEL_CAPACITY,
+    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, ClientOptions, CloseReason,
+    ConfigOptionView, InitializeInfo, ModeView, NewSessionInfo, PermissionDecision, PermissionKind,
+    StopReason, EVENT_CHANNEL_CAPACITY,
 };
 use agentdock_process::ExitKind;
 use common::*;
@@ -30,9 +30,10 @@ struct Harness {
 async fn start(scenario: &str) -> Harness {
     let dir = TempDir::new(scenario);
     let cmd = command(mock_agent(), scenario, dir.path());
-    let (conn, info, rx) = AcpConnection::start(&cmd, AcpTimeouts::default())
-        .await
-        .expect("start");
+    let (conn, info, rx) =
+        AcpConnection::start(&cmd, AcpTimeouts::default(), ClientOptions::default())
+            .await
+            .expect("start");
     let session = conn.new_session(dir.path()).await.expect("session/new");
     assert_eq!(session, AcpSessionId("mock-session-1".into()));
     Harness {
@@ -98,7 +99,7 @@ async fn rejects_protocol_v2_and_kills_process() {
     let dir = TempDir::new("wrong-version");
     let exe = unique_mock_copy(&dir, "v2");
     let cmd = command(exe.clone(), "wrong-version", dir.path());
-    let err = AcpConnection::start(&cmd, AcpTimeouts::default())
+    let err = AcpConnection::start(&cmd, AcpTimeouts::default(), ClientOptions::default())
         .await
         .expect_err("v2 must be refused");
     assert!(
@@ -122,7 +123,7 @@ async fn initialize_timeout_is_reported() {
         ..AcpTimeouts::default()
     };
     let started = Instant::now();
-    let err = AcpConnection::start(&cmd, t)
+    let err = AcpConnection::start(&cmd, t, ClientOptions::default())
         .await
         .expect_err("hang-init must time out");
     assert!(matches!(err, AcpError::Timeout("initialize")), "{err:?}");
@@ -140,7 +141,7 @@ async fn exit_before_initialize_is_an_error() {
     let cmd = command(mock_agent(), "exit-early", dir.path());
     let result = tokio::time::timeout(
         Duration::from_secs(20),
-        AcpConnection::start(&cmd, AcpTimeouts::default()),
+        AcpConnection::start(&cmd, AcpTimeouts::default(), ClientOptions::default()),
     )
     .await
     .expect("start must not hang");
@@ -461,9 +462,10 @@ async fn prompt_error_is_agent_error() {
 async fn start_info(scenario: &str) -> (Harness, NewSessionInfo) {
     let dir = TempDir::new(scenario);
     let cmd = command(mock_agent(), scenario, dir.path());
-    let (conn, info, rx) = AcpConnection::start(&cmd, AcpTimeouts::default())
-        .await
-        .expect("start");
+    let (conn, info, rx) =
+        AcpConnection::start(&cmd, AcpTimeouts::default(), ClientOptions::default())
+            .await
+            .expect("start");
     let session = conn
         .new_session_info(dir.path())
         .await
