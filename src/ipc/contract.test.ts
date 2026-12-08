@@ -14,6 +14,8 @@ const MIRRORS: Record<string, string> = {
   POLICY_CLASSES: '/$defs/PolicyClass',
   APPROVAL_SOURCES: '/$defs/ApprovalSource',
   APPROVAL_STATES: '/$defs/ApprovalState',
+  CHECK_STATES: '/$defs/CheckState',
+  CHECK_ORIGINS: '/$defs/CheckOrigin',
 };
 
 function at(pointer: string): unknown {
