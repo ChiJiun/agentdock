@@ -2,7 +2,7 @@
 
 > **繁中摘要**：這裡是 v0.1.0-alpha（P1–P9）的實作任務包，目標是讓能力較弱的模型（通常是透過 MCP 操作擁有者 Linux VM 的模型）照著做就能一次完成，再由 Codex／Claude Code 依每包的 §12 檢查清單 review。先讀 [CONVENTIONS.md](CONVENTIONS.md)（共用規則、12 節格式、Linux 前置套件、Windows CI 判讀）與 [ADR-0004](../decisions/0004-rust-primary-backend.md)（後端全 Rust、Node PR 只當行為參考）。本檔列出：任務包總覽與模型等級、依賴圖與平行化建議、#51 alpha gate 對照、尚未涵蓋的項目、待擁有者決定的問題、既有文件問題，以及 V1 待寫清單。行號：2026-12-03 harness PR 新增與修改的內容一律以 main `3584f3a` 為準（先前在 `bc75159` 查到的行號，所在檔案到 `3584f3a` 都沒變動，所以相同），其餘原始任務包以 main `c9e33cf` 為準；引用其他 commit（如 #112 head）的行會在旁邊標明。
 
-Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line numbers: the packets and edits of the 2026-12-03 harness PR (P2-8, P3-9, P3-10, P4-5, P4-6, P5-4, P6-3 and the harness edits of P4-3, P4-4, P6-1, P8-3, P9-2, CONVENTIONS and this file) refer to main `3584f3a` (lines first checked at `bc75159` lie in files that did not change between `bc75159` and `3584f3a`, so they are the same; `git diff --stat bc75159 3584f3a` lists only P3-5b's files and the store's `lib.rs`, whose `MIGRATIONS` line is cited at `3584f3a`); the rest of the original packets refer to main `c9e33cf`; a line that cites another commit (e.g. #112's head) says so next to it.
+Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line numbers: the packets and edits of the 2026-12-03 harness PR (P2-8, P3-9, P3-10, P4-5, P4-6, P5-4, P6-3 and the harness edits of P4-3, P4-4, P6-1, P8-3, P9-2, CONVENTIONS and this file) refer to main `3584f3a` (lines first checked at `bc75159` lie in files that did not change between `bc75159` and `3584f3a`, so they are the same; `git diff --stat bc75159 3584f3a` lists only P3-5b's files and the store's `lib.rs`, whose `MIGRATIONS` line is cited at `3584f3a`); the rest of the original packets refer to main `c9e33cf`; a line that cites another commit (e.g. #112's head) says so next to it. The 2026-12-08 real-use alpha packets and edits (P1-4, P2-9, P2-10, P3-11, P3-12, P5-5, P6-4, P8-5, P8-6, P8-7, P9-3, and the dated notes or sections added to P3-8, P8-2, P8-3, P8-4 and P9-2) refer to main `30ea8a1`.
 
 ## How to use
 
@@ -12,6 +12,7 @@ Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line nu
 4. Reviewers (Codex / Claude Code) use the packet's §12 checklist plus CONVENTIONS §6 invariants.
 5. If a packet contradicts an ADR or contract, the ADR/contract wins; write the contradiction in the PR.
 6. After editing any packet or this README, run `python -B -I docs/tasks/lint_packets.py`; it must report 0 violations (CONVENTIONS §0 rule 11). It is not in CI yet.
+7. A packet that creates or moves a UI component also updates [ui-mount-map.md](ui-mount-map.md): every component has a packet that mounts it (screen, condition, entry), or a named later phase and a line in "Not yet covered". The same file maps each P9-2b walkthrough step to its packet, component and IPC command (review round 3 of PR #148).
 
 ## Packet index
 
@@ -61,7 +62,18 @@ Tier: **S** = standard model is enough; **S/R** = standard model implements, str
 | [P8-3](P8-3-orchestrator-local-phases.md) | Orchestrator, local phases | #10, #9, #6, #15 | G2, G3, G4, G6, G8 | St |
 | [P8-4](P8-4-pr-ci-gates.md) | PR and CI phases, no merge | #10, #15 | G5, G6, G8 | St |
 | [P9-1](P9-1-release-packaging.md) | v0.1.0-alpha release packaging | #51, #41, #55 | G1, G9 | S |
-| [P9-2](P9-2-alpha-dogfood-log.md) | Alpha dogfood log | #51 | G8, self-hosting | S |
+| [P9-2](P9-2-alpha-dogfood-log.md) | Alpha dogfood log (a: metrics and export, b: real-agent walkthrough on Windows, owner-run) | #51 | G8, self-hosting | a: S; b: S (owner runs it) |
+| [P1-4](P1-4-app-data-local.md) | App data in `%LOCALAPPDATA%`, user-confirmed copy of the old Roaming data | #4, #51 | G1 | S/R |
+| [P2-9](P2-9-project-registry.md) | Project registry (a: `project.*` contract incl. the user-only `project.policy_tier_changed`, projection; b: service, IPC, add-project form) | #7, #51 | G1, G3, G7 | a: St; b: S/R |
+| [P2-10](P2-10-project-policy-tier.md) | Project policy tier (a: read-only bounded detector with a versioned rule table, `.agentdock/policy.json` reader after workspace trust, `combine`, `tighten`; b: confirmation service, `tighten` at both `decide` call sites, dialog, badge, upgrade notice) | #51 | G7 | a: St; b: S/R |
+| [P3-11](P3-11-adapter-settings-connection-test.md) | Adapter settings screen and connection test (version, sign-in state, honest modes) | #6, #42, #51 | G1, G2 | S/R |
+| [P3-12](P3-12-antigravity-adapter-experimental.md) | Antigravity CLI (`agy acp`) adapter, **experimental** (not an alpha gate) | #6, #42 | — | S/R |
+| [P5-5](P5-5-windows-path-acceptance.md) | Windows and path acceptance tests from the T3 Code review | #8, #9, #6 | G4, G7, G8 | S/R |
+| [P6-4](P6-4-check-templates-editor.md) | `checks.json` templates and per-project editor | #10, #47, #51 | G6 | S/R |
+| [P8-5](P8-5-task-workspace-ui.md) | Task workspace UI (a: real data, create form, "Needs you" inbox, inspector task id; b: Done → checks, commit dialog) | #2, #10, #51 | G1, G5, G6 | a: S/R; b: S/R |
+| [P8-6](P8-6-transcript-composer-stop.md) | Transcript and live output, composer, Stop (a: store-changed, transcript read, stop; b: UI) | #6, #7, #2, #51 | G2, G3 | a: S/R; b: S |
+| [P8-7](P8-7-error-recovery-exits.md) | Error recovery exits (**beta**, not an alpha gate) | #15, #2 | — | S/R |
+| [P9-3](P9-3-first-run-onboarding.md) | First-run onboarding (environment → agent → project → first task) | #2, #51 | G1 | S |
 
 Honest note on tiers: "S" means the packet's rules are fully tabulated, not that the area is trivial. Every packet touching process lifetime, event ordering, approvals or Git writes is **St**; do not downgrade it to save cost.
 
@@ -79,6 +91,29 @@ Eight items from the owner's research report (untracked `reports/大廠內部 co
 | 6 | ACP `fs` executed by the Rust backend inside the workspace scope; coverage disclosed; adapter usage verified by a spike | P4-6 (`terminal/*` stays V1), P2-8a (`session.client_method_handled`), P4-3 (non-goal updated) |
 | 7 | Windows environment check; Linux-only verifiers marked; never install anything | P5-4, P6-1 (`CheckDef.platforms`) |
 | 8 | Acceptance checklist JSON, items start failing, only AgentDock checks or a human flip them, agents only claim | P6-3 (format, rules, user flips), P2-8c (`task.acceptance_recorded`), P8-3b (T28/T29 guard); automatic verification is V1 |
+
+### Real-use alpha additions (owner decisions, 2026-12-08)
+
+The alpha is done when it can be **really used on Windows with real agents** (Claude Code and Codex), not only when the earlier packets are merged. The project's agents drive every remaining packet. Gaps between "all packets merged" and that goal, and where each one is covered:
+
+| # | Decision or gap | Packets |
+| --- | --- | --- |
+| 1 | Projects are event-sourced (`project.registered` / `project.removed`, migration, list IPC); prerequisite of per-project checks | P2-9a (contract, store), P2-9b (service, IPC, form) |
+| 1a | Project policy tier 0–4 (default 2), owner request 2026-12-08: read-only bounded detector with a versioned rule table, repository declaration `.agentdock/policy.json` read only after workspace trust ([format](../architecture/project-policy-file.md)), stricter of the two suggested, effective tier only from a user event that records suggestion, evidence, rule version and declaration hash; alpha only makes approvals stricter (tier 3–4: no policy auto-approval of push, PR writes, external writes); P7-2a push invariants for every tier | P2-9a (events), P2-10a (detector, declaration, `tighten`), P2-10b (confirmation, wiring, UI) |
+| 2 | Configure and test adapters without editing JSON; version and sign-in state; ACP `authenticate` not called in alpha; only modes the agent reports are offered (T3 Code pattern) | P3-11 |
+| 3 | Google agent through `agy acp`, experimental: minimum 1.5.24, forced `default` mode, no orchestrator work on a personal plan; Gemini CLI only for paid API keys / organization licenses | P3-12, P3-8 (dated correction), `docs/compatibility/acp-agents.md` |
+| 4 | App data in `%LOCALAPPDATA%` (not Roaming), old data detected and copied only after the user confirms | P1-4 |
+| 5 | Check templates and a simple editor instead of hand-written `checks.json` | P6-4 |
+| 6 | No demo in the desktop app; create-task form; "Needs you" inbox grouped by state (Antigravity pattern); Done → checks; agent-drafted, human-confirmed commit message; inspector bound to the task | P8-5a, P8-5b |
+| 7 | Transcript and live output, composer, Stop; approval card docked above the composer; a prompt counts as delivered only when the agent's turn shows output (T3 Code) | P8-6a, P8-6b (store-changed moved here from P8-2) |
+| 8 | First-run onboarding | P9-3 |
+| 9 | T3 Code alpha cases: worktree released after cancel, symlink permission errors, `.cmd` shims never started, link escapes never auto-approved | P5-5 (tests on merged packets), P8-6 (delivery evidence) |
+| 10 | Manual real-agent walkthrough with owner-only steps marked | P9-2b |
+| 11 | #145 built P8-4's pure planning code early, with a planner named `TaskService` | P8-3 and P8-4 "Relationship to PR #145" (P8-3a step 0 renames it to `PhasePlanner`) |
+| 12 | Error messages that say what to do next | P8-7 (beta) |
+| 13 | A task summary written by AgentDock from its own records (checks, changes, approvals, acceptance; the agent's self-report not trusted), item 4 of the Antigravity report's first five | **deferred to V1** (review round 4): in alpha the same facts are in the Inspector tabs (Changes, Checks, Acceptance, Findings) and the PR panel; README "Not yet covered" and the V1 list |
+
+Where the research reports and the repository disagree, the repository wins: `.cmd` shims are never started through a shell (P3-6 / P3-2 rule; T3 Code starts them via the shell); `session.message_delta` stays in the event store (contract; T3 Code keeps live output out of its store); the full-command approval card is the in-progress P4-4 follow-up PR, not a new packet.
 
 ## Dependency graph
 
@@ -143,6 +178,8 @@ graph LR
   P4_4 --> P8_2
   P6_2 --> P8_2
   P7_1b --> P8_2
+  P3_7 --> P8_2
+  P1_2 --> P8_2
   P3_6 --> P8_3[P8-3]
   P4_3a --> P8_3
   P6_1b --> P8_3
@@ -152,7 +189,7 @@ graph LR
   P7_2b --> P8_4
   P1_3 --> P9_1[P9-1]
   P3_7 --> P9_1
-  P8_3 --> P9_2[P9-2]
+  P8_3 --> P9_2a[P9-2a]
   P2_5 --> P2_8a[P2-8a]
   P2_8a --> P2_8b[P2-8b]
   P2_8b --> P2_8c[P2-8c]
@@ -228,12 +265,75 @@ graph LR
   P7_2a --> P8_4
   P7_3 --> P8_4
   P1_2 --> P9_1
-  P2_2 --> P9_2
-  P2_4 --> P9_2
-  P3_7 --> P9_2
+  P2_2 --> P9_2a
+  P2_4 --> P9_2a
+  P3_7 --> P9_2a
+  P3_11 --> P9_2a
+  P3_7 --> P1_4[P1-4]
+  P1_2 --> P1_4
+  P2_8c --> P2_9a[P2-9a]
+  P2_5 --> P2_9a
+  P2_9a --> P2_9b[P2-9b]
+  P3_7 --> P2_9b
+  P5_1 --> P2_9b
+  P2_9a --> P2_10a[P2-10a]
+  P3_9 --> P2_10a
+  P4_3a --> P2_10a
+  P2_9b --> P2_10b[P2-10b]
+  P2_10a --> P2_10b
+  P7_2a --> P2_10b
+  P8_5a --> P2_10b
+  P3_6 --> P3_11[P3-11]
+  P3_10a --> P3_11
+  P3_7 --> P3_11
+  P3_8 --> P3_12[P3-12]
+  P3_10a --> P3_12
+  P3_11 --> P3_12
+  P8_3 --> P3_12
+  P3_2 --> P5_5[P5-5]
+  P3_5b --> P5_5
+  P4_3a --> P5_5
+  P5_2 --> P5_5
+  P6_1a --> P6_4[P6-4]
+  P3_11 --> P6_4
+  P2_9b --> P6_4
+  P3_7 --> P6_4
+  P8_3 --> P8_6a[P8-6a]
+  P2_4 --> P8_6a
+  P3_7 --> P8_6a
+  P8_6a --> P8_2
+  P8_3 --> P8_5a[P8-5a]
+  P2_9b --> P8_5a
+  P3_11 --> P8_5a
+  P8_6a --> P8_5a
+  P8_4 --> P8_5a
+  P8_5a --> P8_5b[P8-5b]
+  P7_1b --> P8_5b
+  P6_2 --> P8_5b
+  P8_6a --> P8_5b
+  P8_6a --> P8_6b[P8-6b]
+  P8_5a --> P8_6b
+  P4_4 --> P8_6b
+  P5_4 --> P9_3[P9-3]
+  P6_4 --> P9_3
+  P3_11 --> P9_3
+  P2_9b --> P9_3
+  P8_5a --> P9_3
+  P9_2a --> P9_2b[P9-2b]
+  P9_3 --> P9_2b
+  P8_4 --> P9_2b
+  P8_5b --> P9_2b
+  P8_6b --> P9_2b
+  P6_4 --> P9_2b
+  P1_4 --> P9_2b
+  P5_5 --> P9_2b
+  P2_10b --> P9_2b
+  P8_5b --> P8_7[P8-7]
+  P8_6b --> P8_7
+  P6_4 --> P8_7
 ```
 
-The graph has exactly one edge per prerequisite in each packet's §2 (`docs/tasks/lint_packets.py` check `graph`, CONVENTIONS §0 rule 11): when a §2 changes, the graph changes in the same PR. `P8_3` stands for both sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3b; P4-5b needs P8-3a.
+The graph has exactly one edge per prerequisite in each packet's §2 (`docs/tasks/lint_packets.py` check `graph`, CONVENTIONS §0 rule 11): when a §2 changes, the graph changes in the same PR. `P8_3` stands for both sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3b; P4-5b needs P8-3a. Of the 2026-12-08 packets, P3-12 and P8-6a need only P8-3a (the edge is drawn from `P8_3`); P8-5a needs P8-3a and P8-3b (one `P8_3` edge; P8-3b creates `FindingsPanel`) and P8-4 (`PrPhasePanel`, review round 2); `P8_6a --> P8_2` records that P8-2's store-changed part moved to P8-6a (P8-2 is still in the lint script's `FROZEN` table, so its §2 is not compared with the graph; README open question 31).
 
 ## Parallelization
 
@@ -250,15 +350,19 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 6a | P2-8a | the three P2-8 sub-PRs are **sequential** (rows 6a → 6b → 6c): each edits the schema, the validator and fixture 14 on top of the previous one, so each starts only after the previous one is merged; they run beside waves 6–7 |
 | 6b | P2-8b | after P2-8a is merged |
 | 6c | P2-8c | after P2-8b is merged |
-| 7 | P3-7, P4-6a | P3-7 joins store, recovery and runtime in the desktop app; P4-6a starts with the real-agent spike and needs P3-5b (merged at `3584f3a`) for the `on_event` arm and `ClientOptions` |
-| 8 | P4-3a, P6-1b, P7-1a, P8-1, P3-9, P5-4, P6-3, P3-10b | P3-10b needs P3-7 for its `session_config` command |
-| 9 | P4-3b, P4-4, P6-2, P7-1b, P4-6b | |
-| 10 | P7-2a, P8-2 (partial), P4-5a | |
-| 11 | P7-2b, P8-3a | P8-3a also needs P3-9 and P2-8b |
-| 12 | P8-3b, P8-4, P9-2, P4-5b | P8-3b also needs P2-8c and P6-3. P4-5b and P8-3b both edit `crates/agentdock-orchestrator/src/tasks/mod.rs`: merge one, rebase the other; the second to merge also adds the end-to-end test `reviewer_denial_limit_through_hook` (P8-3 §6) |
-| 13 | P9-1 (workflow can land earlier; release after P8) | |
+| 7 | P3-7, P4-6a, P2-9a | P3-7 joins store, recovery and runtime in the desktop app; P4-6a starts with the real-agent spike and needs P3-5b (merged at `3584f3a`) for the `on_event` arm and `ClientOptions`; P2-9a is a contract packet and starts only after P2-8c is merged |
+| 8 | P4-3a, P6-1b, P7-1a, P8-1, P3-9, P5-4, P6-3, P3-10b, P1-4, P2-9b, P3-11 | P3-10b needs P3-7 for its `session_config` command |
+| 9 | P4-3b, P4-4, P6-2, P7-1b, P4-6b, P5-5, P6-4, P2-10a | P2-10a is a pure `agentdock-policy` module (no IPC) |
+| 10 | P7-2a, P4-5a | |
+| 11 | P7-2b, P8-3a | P8-3a also needs P3-9 and P2-8b; its step 0 renames #145's planner (P8-3 "Relationship to PR #145") |
+| 12 | P8-3b, P8-4, P9-2a, P4-5b, P8-6a, P3-12 | P8-3b also needs P2-8c and P6-3. P4-5b and P8-3b both edit `crates/agentdock-orchestrator/src/tasks/mod.rs`: merge one, rebase the other; the second to merge also adds the end-to-end test `reviewer_denial_limit_through_hook` (P8-3 §6). P8-6a and P3-12 also edit that file and P8-3a's `commands/tasks.rs`; adjacent-line conflicts only. P3-12 is experimental and never blocks the release |
+| 13 | P8-5a, P8-2 | P8-2 moved here from wave 10 because its store-changed part moved to P8-6a (2026-12-08). Both edit the desktop shell: whichever merges second keeps the other's bell wiring (`attention_list`, `InboxBadge` on the bell; P8-5a §1) |
+| 14 | P8-5b, P8-6b, P9-3, P2-10b | the first three edit `src/App.tsx` after P8-5a; P2-10b edits P8-5a's `TaskSidebar` / `CreateTaskForm`, P2-9b's form and list, and `approvals.rs` / `guarded.rs` after P7-2a (adjacent-line conflicts only) |
+| 15 | P9-2b | the owner runs the real-agent walkthrough on Windows |
+| 16 | P9-1 | the workflow can land earlier; the v0.1.0-alpha tag waits for P9-2b |
+| 17 | P8-7 | beta; after the alpha release |
 
-Critical path: P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P7-2b → P8-4 → P9-1. Strong-model capacity should go here first.
+Critical path (2026-12-08, revised 2026-12-09): P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P8-3a → P8-6a (or P8-3b, P8-4; same wave) → P8-5a → P8-6b (or P8-5b, P9-3, P2-10b; same wave) → P9-2b → P9-1 (tag). Strong-model capacity should go here first. Before 2026-12-08 the path ended P7-2a → P7-2b → P8-4 → P9-1; since review round 2 P8-5a mounts P8-3b's `FindingsPanel` and P8-4's `PrPhasePanel`, so P8-3b and P8-4 (wave 12) have no slack, and P7-2b (wave 11, before P8-4) is on the path too. Every wave-14 packet is needed by P9-2b in wave 15, so P2-10b has no slack either. The new alpha packets outside the path have slack (the wave table gives the earliest wave; this is the latest before a later packet waits): P1-4 and P5-5 are needed only by P9-2b (wave 15); P3-11 (wave 8) by P6-4 (wave 9), P9-2a (wave 12) and P8-5a (wave 13), so in practice by wave 12 as long as P6-4 keeps its own slack; P2-9b (wave 8) by P6-4 (wave 9) and P8-5a (wave 13); P6-4 (wave 9) by P9-3 (wave 14, its "Set up checks" step, review round 3); P2-10a (wave 9) by P2-10b (wave 14). P2-9a (wave 7) gates P2-9b → P8-5a, so a slipping contract PR can become critical.
 
 The 2026-12-03 additions do not lengthen it: each new packet has at least one wave of slack (P3-9 wave 8 → P8-3a wave 11; P6-3 wave 8 → P8-3b wave 12; P4-5b in wave 12 runs beside P8-4). Two can still become critical if they slip: the P2-8 contract sub-PRs are sequential and gate P8-3a (P2-8b) and P8-3b (P2-8c), and P3-9 gates P8-3a. Schedule them early, with strong-model capacity. The release (P9-1) now also waits for P3-10b, P4-5b, P4-6b, P5-4 and P6-3.
 
@@ -273,13 +377,18 @@ Files more than one packet changes (merge one, rebase the other; re-run the sear
 - **`AdapterError`** (`adapters.rs` line 205): P3-10a adds `ForbiddenMode`. `rg -n "AdapterError::" crates src-tauri`: every exhaustive `match` gets an arm (known: `src-tauri/src/commands.rs` 75–87 on main `bba2620`, `adapter_error`, which maps each variant to a stable IPC error code).
 - **`crates/agentdock-store/src/projector/apply.rs`**: P2-8 puts the five new event types in the "no projection row" arm; P3-10b and P6-3 move theirs into their own arms (`rg -n "EventBody::" crates/agentdock-store/src/projector/apply.rs`).
 - **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-3a (`ASK-QUESTION`), P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b, and the second of P4-5a / P8-3b for `REVIEWER-ASK-QUESTION`) add scenarios or `scripted` directives. `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: a new scenario needs the `Scenario` enum, `parse`, `dispatch`, `main.rs` when it exits early, and the `every_listed_scenario_parses` list.
-- **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12).
+- **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12); also P8-6a (`stop_turn`), P3-12 (`AdapterNotAllowed` check) and P8-5b (`draft_commit_message`). The file exists since #145; P8-3a step 0 renames #145's `TaskService` / `PhaseExit` first.
+- **P8-3a's task IPC** (`src-tauri/src/commands/tasks.rs`, `src-tauri/tests/fixtures/ipc/task_view.json` `error_codes`, `src/ipc/tasks.ts` `TASK_ERROR_CODES`): P8-6a (`task_stop_turn`, `no_live_turn`), P8-5b (`task_commit_draft`, `task_rerun_checks`, `draft_unparseable`, `draft_busy`), P3-12 (`adapter_not_allowed`) each add a command or code after P8-3a; `rg -n "TaskError::|TASK_ERROR_CODES" crates src-tauri src`.
+- **`src/App.tsx` after 2026-12-08**: P3-11 enables the Settings button (line 111 at `30ea8a1`) and opens its new `SettingsView`; P8-5a rewrites the desktop shell and keeps the Settings, environment, language and bell entries (P8-2 also edits the bell in wave 13: the later of the two keeps the other's bell wiring, and P8-5a's App test checks that `InboxBadge` is on the bell when P8-2 merged first); P8-5b, P8-6b and P9-3 (wave 14) add to it. Adjacent-line conflicts only; the later PR rebases.
+- **`src/components/SettingsView.tsx`** (created by P3-11): P6-4 (Checks), P9-2a (Dogfood), P8-5a (Projects) and P9-3 ("Show setup guide") each add one `SETTINGS_SECTIONS` entry or button. Adjacent-line conflicts only. Which component is mounted where: [ui-mount-map.md](ui-mount-map.md).
+- **`src-tauri/src/events.rs` and `src/hooks/useStoreChanges.ts`**: created by P8-6a (moved from P8-2); P8-2 modifies them.
+- **`AdapterConfig.account_kind`** (P3-12) and **`WorktreeError::SymlinkNotPermitted`** (P5-5): search-driven like the other `AdapterConfig` / error additions above. **Mock agent scenarios**: P3-12 `agy-like`, P5-5 `child-in-cwd`. **Store migration**: P2-9a (`projects.removed_at` and `projects.policy_tier`, next free number; `0006` at `30ea8a1`). **`KnownEventType`**: P2-9a adds three (37 → 40 at `30ea8a1`). **`decide` call sites**: P2-10b wraps both (`approvals.rs`, `guarded.rs`) in `tighten`; a later packet that adds a `decide` call adds the same wrapper.
 - **Crate manifests** (CONVENTIONS §0 rule 11; each packet's §3 `Crate deps used` line, `+` = added by that packet; the line is a planning reference, and a workspace path crate or a crate already in `Cargo.lock` that a packet missed is added under CONVENTIONS §0 rule 2's exception, within its conditions (allowed edges, no new `Cargo.lock` package or version, §2's per-crate limits), and listed in the PR). On main `bba2620` `crates/agentdock-orchestrator/Cargo.toml` has neither `agentdock-policy`, `agentdock-integrations` nor `serde`, `src-tauri/Cargo.toml` has neither `agentdock-orchestrator`, `agentdock-policy` nor `agentdock-integrations`, and `crates/agentdock-integrations/Cargo.toml` has no `serde`, `serde_json`, `tokio-util` or `dunce`. The packets that need one each add it **only if no earlier packet has** (the first to merge adds it; the others then change nothing in that manifest):
   - `agentdock-orchestrator` → `agentdock-policy`: P3-9, P4-3a (P4-5, P4-6b, P7-2a and P8-3 reach it through those prerequisites); → `agentdock-integrations`: P6-1b, P6-3, P7-2a (P8-3, P8-4 through P6-1); → `serde`: P3-9 (P8-3b, P8-4 through it); → `tokio-util`: P6-1b; → `tempfile`: P4-6b, P7-2b; → `rand`: P8-3b.
   - `src-tauri` → `agentdock-orchestrator`: P3-9, P4-3a, P6-2, P6-3 (P4-4, P4-5a, P7-2, P8-3, P8-4 through prerequisites); → `agentdock-policy`: P3-9; → `agentdock-integrations`: P5-4, P7-1a; → `tokio-util`: P6-2.
   - `agentdock-integrations` → `serde`: P6-1a, P7-1a (P5-4 through P6-1); → `serde_json`, `tokio-util`: P6-1a; → `dunce`: P5-3 (unless P5-2, #28, adds it first).
   - `agentdock-policy` → `agentdock-core`, `serde`, `serde_json`: P4-2 (#112 head `cdaa2b4` already has them, with `base64`) or P3-9, whichever merges first.
-- **Tauri command registration** (CONVENTIONS §0 rules 8 and 9): P3-9, P3-10b, P4-3a, P4-5a, P5-4, P6-3, P8-3a, P8-3b and P9-2 each add commands, and so do the original packets P6-2, P7-1b, P7-2, P8-1, P8-2 and P8-4 (their §3 already lists `build.rs` and the capability; they predate rule 8, so whoever picks one up also adds its commands to `COMMANDS` in `command_registration.rs`). Each of them edits `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` (`generate_handler!`), the module root `src-tauri/src/commands.rs` (P3-7, PR #116, keeps this file and adds `commands/startup.rs`; no packet creates `commands/mod.rs`, and older packets that name it mean `commands.rs`) and `src-tauri/tests/command_registration.rs`, which the first of them to merge creates (with every command already on main) and every later one extends. Conflicts are adjacent-line only. P4-6b adds no command: it extends P3-10b's `session_config`.
+- **Tauri command registration** (CONVENTIONS §0 rules 8 and 9): P3-9, P3-10b, P4-3a, P4-5a, P5-4, P6-3, P8-3a, P8-3b and P9-2 each add commands, and so do the original packets P6-2, P7-1b, P7-2, P8-1, P8-2 and P8-4 (their §3 already lists `build.rs` and the capability; they predate rule 8, so whoever picks one up also adds its commands to `COMMANDS` in `command_registration.rs`). Each of them edits `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` (`generate_handler!`), the module root `src-tauri/src/commands.rs` (P3-7, PR #116, keeps this file and adds `commands/startup.rs`; no packet creates `commands/mod.rs`, and older packets that name it mean `commands.rs`) and `src-tauri/tests/command_registration.rs`, which the first of them to merge creates (with every command already on main) and every later one extends. Conflicts are adjacent-line only. P4-6b adds no command: it extends P3-10b's `session_config`. The 2026-12-08 packets P1-4, P2-9b, P3-11, P6-4, P8-5b, P8-6a and P8-7 add commands the same way (`command_registration.rs` exists on main `30ea8a1`).
 - **`src/ipc/contract.ts` and `src/ipc/contract.test.ts`** (CONVENTIONS §0 rule 10 (a)): P3-10b, P4-4, P4-5a, P4-6b, P6-3, P8-3a and P8-3b mirror schema enums there (P4-5b extends P8-3a's notice, not these files); the first of them to merge creates both files, later ones add arrays and table rows. Each lists both files in its §3 (CONVENTIONS §0 rule 2: rule 10 wins). IPC-only value sets are not mirrored here; each has its own fixture under `src-tauri/tests/fixtures/ipc/` (P3-9 `trust_view.json`, P3-10b `session_config_view.json`, P4-4 `approval_values.json`, P5-4 `env_report.json`, P6-3 `acceptance_view.json`, P8-3a `task_view.json`, P8-3b `findings_view.json`). Conflicts are adjacent-line only.
 - **P3-5b's runtime, on main since `3584f3a`** (merged from `feat/p3-5b-session-runtime`; the line numbers below are at `3584f3a` and equal those first checked at `21ecf02`) already contains uses that harness packets change. **The harness sub-PR that changes the type updates them**:
   - `crates/agentdock-orchestrator/src/session_runtime.rs` `on_event`: an exhaustive `match ev` over `AcpEvent` (line 826 on main) → P4-6a's `AcpEvent::FsRequested` needs an arm (`rg -n "match ev|AcpEvent::" crates src-tauri`).
@@ -293,14 +402,14 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 
 | Gate | Meaning (summary of #51) | Proven by | Status |
 | --- | --- | --- | --- |
-| G1 | Reproducible build; install, start, close, reopen | P1-1, P1-2, P1-3, P3-7, P5-4, P9-1 | not started |
-| G2 | Real agents (Claude Code, Codex) through ACP: session, prompt, stream, cancel | P3-1..P3-6, P3-10, P8-3 | not started |
-| G3 | Event log persists; real state after interruption and reopen | P2-1..P2-8, P3-5, P3-7, P3-10, P5-3, P8-1, P8-2, P8-3 | not started |
-| G4 | Each task in its own worktree; two tasks in parallel without interference | P5-1, P5-2, P5-3, P8-3 | not started |
-| G5 | Git status/diff shown; commits; human confirmation before PR | P2-8c, P4-3, P4-4, P4-5, P5-1, P7-1, P7-2, P7-3, P8-3b, P8-4 | not started |
-| G6 | Controlled runner runs tests; PASS/FAIL/BLOCKED with logs; no agent self-reported PASS; real CI evidence | P6-1, P6-2, P6-3, P7-3, P8-3, P8-4 | not started |
-| G7 | Host policy and path escape: denied operations never run; no cross-task access | P2-5, P2-8, P3-9, P3-10, P4-1, P4-2, P4-3, P4-4, P4-5, P4-6, P5-3, P7-2 | not started |
-| G8 | 10 real tasks with the required mix; recovery without data loss; no orphan processes | P2-3, P2-4, P2-6, P3-2, P3-3, P6-1, P8-*, P9-2 | not started |
+| G1 | Reproducible build; install, start, close, reopen | P1-1, P1-2, P1-3, P1-4, P2-9, P3-7, P3-11, P5-4, P8-5, P9-1, P9-3 | not started |
+| G2 | Real agents (Claude Code, Codex) through ACP: session, prompt, stream, cancel | P3-1..P3-6, P3-10, P3-11, P8-3, P8-6 | not started |
+| G3 | Event log persists; real state after interruption and reopen | P2-1..P2-9, P3-5, P3-7, P3-10, P5-3, P8-1, P8-2, P8-3, P8-6 | not started |
+| G4 | Each task in its own worktree; two tasks in parallel without interference | P5-1, P5-2, P5-3, P5-5, P8-3 | not started |
+| G5 | Git status/diff shown; commits; human confirmation before PR | P2-8c, P4-3, P4-4, P4-5, P5-1, P7-1, P7-2, P7-3, P8-3b, P8-4, P8-5 | not started |
+| G6 | Controlled runner runs tests; PASS/FAIL/BLOCKED with logs; no agent self-reported PASS; real CI evidence | P6-1, P6-2, P6-3, P6-4, P7-3, P8-3, P8-4, P8-5 | not started |
+| G7 | Host policy and path escape: denied operations never run; no cross-task access | P2-5, P2-8, P2-9, P2-10, P3-9, P3-10, P4-1, P4-2, P4-3, P4-4, P4-5, P4-6, P5-3, P5-5, P7-2 | not started |
+| G8 | 10 real tasks with the required mix; recovery without data loss; no orphan processes | P2-3, P2-4, P2-6, P3-2, P3-3, P5-5, P6-1, P8-1..P8-6, P9-2 (P9-2b walkthrough first) | not started |
 | G9 | Release: traceable commit, release notes, known limits, installer checksum | P9-1 | not started |
 
 ## Not yet covered (alpha gaps, intentionally out of these packets)
@@ -321,7 +430,21 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 - Automatic resume after crash (alpha shows state; the user resumes).
 - "Mark all as read" in the Sentinel inbox.
 - `.gitattributes` for line endings in the repo itself.
-- Check settings screen and policy rule settings screen (alpha uses hand-written JSON in app data).
+- Policy rule settings screen (alpha uses hand-written `policy.json` in app data). The check settings screen is now P6-4 (2026-12-08).
+- Folder picker for "Add project" (needs `tauri-plugin-dialog`, not audited; P2-9b uses a path text field; open question 29).
+- ACP `authenticate` (alpha never calls it; P3-11 shows the agent's sign-in methods; open question 30).
+- Removing the unused `worktrees` directory that `bootstrap` creates in the data folder (task worktrees live next to each repository, WT-1, so the move to Local does not touch them; P1-4 does not copy the empty directory).
+- A GitHub CLI check (`gh` installed and signed in): the environment check (P5-4) has no `gh` probe; onboarding (P9-3) shows a fixed `gh auth login` hint and the P9-2b walkthrough signs in by hand (step 4). A missing or signed-out `gh` shows up only when the PR phase (P8-4) fails.
+- Antigravity (`agy acp`) is experimental (P3-12) and not part of any alpha gate or the P9-2b walkthrough; a personal-plan "user-only" mode for it is not planned for alpha.
+- Highlight-and-comment on a plan or diff (V1; see the V1 list).
+- A task summary page built by AgentDock from its own records (V1; the facts are already in the Inspector tabs and the PR panel in alpha).
+- Opening a task's folder in Explorer from an error (`reveal_path`): alpha has no opener plugin; P8-7 dropped it (review round 4).
+- `SessionSwitcher` and `ProgressRail` (on main, mounted only in the browser preview, `src/App.tsx` 295 and 306 at `30ea8a1`) stay out of the desktop shell in alpha: P8-6b's session tabs and P8-5a's task list replace them; V1 decides whether to remove or reuse them ([ui-mount-map.md](ui-mount-map.md)).
+- `adapters.json` edited by hand outside the app: P3-11's program / args confirmation (`adapter_launch_preview`, `shown_digests`) only guards saves through the Settings screen; a hand-edited entry is launched without a new confirmation (the file is in the user's own app data folder).
+- P2-10's manifest reads on Windows: the canonical-path check before and after opening a file narrows, but does not close, the window in which a parent directory is swapped for a junction (no handle-based `GetFinalPathNameByHandleW` check in alpha); the same limit as P4-1's TOCTOU line above. A wrong read can only change a tier **suggestion** the user still has to accept.
+- Error messages that name the next action for every code (P8-7, beta).
+- **Policy tier effects beyond stricter approvals** (P2-10): tier 0 pushing directly to the default branch and per-tier allowed target branches. Both need a new guarded operation kind (for example `default_branch_push`) in `execute_guarded` (P7-2a), a matching `OperationKind` / `PolicyClass` contract change, and tests that it is refused for tiers 1–4, refused without a user-created rule, and never replayed after a crash. In alpha every tier keeps P7-2a's push invariants.
+- A user-editable tier rule file and more detector ecosystems (Go, `pyproject.toml`, Maven); alpha ships the built-in table only (P2-10a).
 - **Cancel / close / recovery races verified during implementation** (tracked in one GitHub issue, see the line below; each packet's "Verified during implementation" paragraph lists them). The normal paths of P4-3 §5A are specified and must match the contract; these cases are confirmed by tests while implementing, and a race is only a blocking finding in a review if it causes a contract violation or two packets contradicting each other:
   - H0 steps 1–3 are not atomic (a new permission or `operation.started` between the steps; the user's next cancel succeeds): P8-3 `task_flow` and P4-3 adversarial tests.
   - A permission forwarded by P3-4 but not yet committed by P4-3 meets `cancel()`: P4-3 adversarial test, P3-4 `client_mock`.
@@ -368,6 +491,20 @@ Items 20–28 (harness borrowings, 2026-12-03) are **alpha defaults already adop
 27. **T28 narrowed to `user`** (P2-8c) — adopted as proposed: `transitions.json` currently allows `orchestrator`; no packet writes T28 as orchestrator; fixture 01 line 36 changes to `user`; `transitions_exhaustive.rs` is adjusted in P2-8c.
 28. **Attention for safety stops** (P2-8b) — adopted as proposed: `needs_reply / safety_stop` (instead of `needs_review / interruption_needs_decision`) for `denial_limit_reached` and `workspace_trust_required`.
 
+Items 29–39 (real-use alpha, 2026-12-08 and 2026-12-09) are defaults the packets adopt; the owner can change them.
+
+29. **Folder picker** (P2-9b, P9-2a): adding `tauri-plugin-dialog` needs a dependency audit; until then "Add project" is a path text field and the dogfood export path is typed or defaulted.
+30. **ACP `authenticate`** (P3-11): never called in alpha; the connection test lists the agent's sign-in methods and the user signs in with the agent's own CLI. Revisit after the owner's walkthrough (P9-2b step 4) shows whether Claude Code or Codex need it.
+31. **Stale `FROZEN` table in `lint_packets.py`**: it says P4-2 is "open implementation PR #112" (merged) and P8-2 is "open implementation PR #27" (#27 is a Node reference PR, ADR-0004), and it does not list packets merged since (for example P2-8, P3-9, P3-10, P4-3, P4-4, P5-2..P5-4, P6-1, P6-3, P7-1, P7-3, P8-1). This PR does not change the script; P8-2 and P3-8 only received dated notes. Owner to decide whether a follow-up PR updates the table (which would make lint check P8-2's §2 against the graph).
+32. **Demo data** (P8-5a): removed from the desktop (Tauri) path; kept only for the non-Tauri browser preview. Alternative: delete it entirely.
+33. **Antigravity account type** (P3-12): self-declared by the user; AgentDock cannot verify it. Undeclared counts as personal (fail closed). An unreadable agy version also fails closed.
+34. **Commit-message draft** (P8-5b): asked from the implementation session with an orchestrator prompt; the user always edits or confirms. Alternative: no agent draft at all.
+35. **"Needs you" grouping** (P8-5a): `failed` stays in "Needs you" until opened (P8-2's acknowledgement once merged, before that only within the current run).
+36. **Declaration file format** (P2-10a): `.agentdock/policy.json` (JSON, `schema_version` / `tier` / `reason`) was chosen over `.agentdock/policy.toml` (needs a TOML parser as a new direct dependency) and a fixed `AGENTS.md` section (free-form, agent-edited prose); see `docs/architecture/project-policy-file.md`. Owner to confirm.
+37. **Declaration changes and workspace trust** (P2-10a): the declaration is read only for a trusted root, but a later edit of `.agentdock/policy.json` does not revoke trust (P3-9's rule table does not list it); the change is visible only through its hash in the next assessment. Alternative: add it to P3-9's built-in trust rules so any edit asks for trust again.
+38. **Detector rule set** (P2-10a): the alpha table (static-site files, unless a language manifest or source file is present, and docs-only → 0; CI workflow files → 2, evidence only; payment / auth / exchange SDKs → 3; TLA+ files and Raft crates → 4; none → 2) is the packets' proposal; owner to confirm the lists. There is no tier-1 rule and no author-count signal in alpha: the P5-1 Git wrapper refuses `git log` (review round 2); counting authors needs a new read-only `log` shape with its own safety tests (V1 list). A global CLAUDE.md reference to the declaration format is the owner's decision and outside this repository.
+39. **Command Allow rules at tier 3–4** (P2-10b): `tighten` turns a policy `Approve` into `AskUser` only for `git_push`, `pr_write` and `external_write`; a user-created Allow rule for `command` still auto-approves at tier 3 and 4 in alpha (the rule is the user's own explicit choice, and commands run inside the task worktree). Alternative: tier 3–4 also ask for every command, which makes rules for commands useless there. Either way the tier only affects requests that reach AgentDock (ADR-0002 APR-11).
+
 ## Existing document issues
 
 Found while writing the packets; not fixed here (ADRs and contracts are not edited by packets).
@@ -388,7 +525,7 @@ Not written yet; listed so the scope is visible.
 - Worktree removal and branch cleanup with approval (#37; WT-5, WT-6).
 - `pr_update`, `pr_comment` and user-approved `pr_merge` execution (merge stays user-only).
 - Bypass-mode detection and indicator (#26, UX F8 / §9).
-- Policy rules settings screen and check settings screen.
+- Policy rules settings screen (the check settings screen moved to alpha as P6-4).
 - Event-stream subscription replacing all polling (generic; P8-2 covers the first part).
 - Transcript compaction, retention and export.
 - Session reattach (S20) and automatic resume policy.
@@ -398,5 +535,8 @@ Not written yet; listed so the scope is visible.
 - Nested job / CPU caps; Unix parent-death handling.
 - Code signing and auto-update; MSI / winget.
 - Remote or cached check execution (#47, #48).
-- Inline review comments (UX-66).
+- A task summary page from AgentDock's own records (checks, changes, approvals, acceptance; never the agent's self-report), item 4 of the Antigravity report's first five (review round 4).
+- Inline review comments (UX-66), including highlight-and-comment on an agent's plan or diff that is sent back to the agent as a prompt (interaction pattern seen in Antigravity's review flow; 2026-12-08).
+- A user-only mode for Antigravity on a personal plan (no orchestrator prompts; P3-12 non-goal).
 - Multi-repo / fork push support.
+- Policy tier V1: tier 0 direct push to the default branch and per-tier target branches as a new guarded operation (see "Not yet covered"); user-editable detector rules; a read-only `git log` shape in the P5-1 wrapper (with safety tests) and an author-count signal for tier 1 (README open question 38).

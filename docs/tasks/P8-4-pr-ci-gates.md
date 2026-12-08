@@ -4,6 +4,21 @@
 
 Issues: #10, #15 | Gate (#51): G5 (PR after human confirmation; merge stays authorized-only), G6 (real CI evidence, not agent claims), G8 | Model tier: **strong model implements, strong model reviews**
 
+### Relationship to PR #145 (added 2026-12-08)
+
+> **繁中摘要**：PR #145（main `30ea8a1`）已經完成本包的「純邏輯」部分：PR 發布條件（`publish_gate` 自由函式、`PublishBlocker` 8 種）、CI 快照比對（`diff_ci_checks`）、輪詢退避、CI 狀態與「每個 head 只送回一次」、事件批次規劃（`event_append.rs`，但 `src/` 裡沒有任何 `EventAppendSink` 實作）與 PR／CI 畫面的投影（`projection.rs`），並有 13 個 `ci_phase` 單元測試與 13 個 `pr_ci_flow` 整合測試（純規劃層）。**還沒做的**：真正寫入 store、`CiWatcher` 背景輪詢迴圈、`TaskService` 上的 async 方法（`publish_gate`、`accept_ci`、`ci_send_back`、`fail_pr`）、Tauri 指令 `commands/ci.rs`、`PrPhasePanel`，以及需要 store／session 的測試。本包接著做這些，**不重寫** #145 的判斷邏輯；store 層的測試放進新檔 `tests/pr_ci_store_flow.rs`，避免和既有測試名稱衝突。#145 的 `TaskService`／`PhaseExit` 會在 P8-3a 第 0 步改名為 `PhasePlanner`／`PlannedExit`。
+
+| Item of this packet | On main `30ea8a1` (#145) | Still to do here |
+| --- | --- | --- |
+| `PublishBlocker`, the gate rules (§1 T34 conditions) | `tasks/pr_phase.rs` 13–22 (`PublishBlocker`, 8 variants), 37 (`pub fn publish_gate(&PublishEvidence)`), 83 (`read_pr_for_publish`) | the async `TaskService::publish_gate(&TaskId)` of §4 = read `PublishEvidence` from projections and P7-3, call the free function, then write T34 through P8-3's transition helper |
+| `CiStatus`, `KnownCheck`, `CiEventPlan`, `diff_ci_checks`, `next_poll_delay`, `CI_POLL`, `CI_POLL_MAX` | `tasks/ci_phase.rs` (`diff_ci_checks` 224, `CiFlowState` 70, `read_ci_snapshot` 261; `CiEventPlan::Finish` carries a `CheckFinishState`) | nothing; use them as they are |
+| Repair once per head, repair limit, accept refusal, phase-exit plans | `tasks/phase_plan.rs` (#145's `tasks/phase_exit.rs`, renamed by P8-3a step 0; `PhasePlanner`, `PlannedExit`), `tasks/pr_ci_flow.rs` (`PrCiFlow`: `publish`, `observe_ci`, `accept`, `fail_operation`) | drive them from real events: the repair history comes from events (P8-3 "Relationship to PR #145"), not from the planner's memory. `PrCiFlow::observe_ci` (`pr_ci_flow.rs:97`) is used for the CI snapshot diff and the check plans only; **the repair / stop decision it returns is not used** (it is computed from the planner's in-memory history). On `Failure` `TaskService` (orchestrator; §5 step 3) builds `Vec<Round>` from the task's events (P8-3a) and calls `stop_reason` itself → T38 or T42 |
+| Phase view and actions for the UI | `tasks/projection.rs`: `PhaseInputs` (32), `PrCiPhaseView` (48), `PhaseActions` (81), `project_phase` (117), `accept_refusal` (162), `accept_event` (174) | `task_pr_status` returns `project_phase(..)` as it is (no second view type); `PrPhasePanel` shows buttons from `PhaseActions` only; `accept_ci` uses `accept_refusal` as its dry-run before stopping the watcher (§5 step 4), so the UI and the backend refuse for the same reason |
+| Event writing | `tasks/event_append.rs`: batches (`batch_for_*`), `trait EventAppendSink` (line 119), `execute_batch`; no implementation of the trait in `src/` | implement `EventAppendSink` over `Store::transact` in `crates/agentdock-orchestrator/src/tasks/store_sink.rs` (new); actor `integration` for `check.*{origin: ci}` and T34. **`execute_batch` is used only for `check.*` and T34**; T39, T42 and T36 end the task and always go through P8-3's `phase_exit` (which also closes sessions), never through `execute_batch` or a bare transition (§11) |
+| `CiWatcher`, async `accept_ci`, `ci_send_back`, `fail_pr` | none | all of §4's async API and §5 steps 3, 4, 4b |
+| `src-tauri/src/commands/ci.rs`, `PrPhasePanel` | none | as §3 |
+| Tests | `ci_phase` unit tests: 13 (§6's seven plus `finished_terminal_check_is_not_restarted`, `repeated_success_snapshot_yields_no_duplicate_plans`, `no_checks_is_not_acceptable`, `head_changed_stops_without_plans`, `failure_repairs_once_per_head`, `gh_outage_backs_off`); `tests/pr_ci_flow.rs`: 13 planner-level tests (some share names with §6, e.g. `ci_failure_sends_back_once_per_head`, `head_changed_outside_stops_polling`, `no_checks_cannot_complete`) | §6's store-level table goes into the new `tests/pr_ci_store_flow.rs`; the existing 13 + 13 stay and must keep passing |
+
 ## 1. Goal and non-goals
 
 Goals:
@@ -25,23 +40,27 @@ Non-goals: merge (`pr_merge`) — not in alpha; the UI shows "Merge on GitHub yo
 ## 2. Prerequisites and parallel work
 
 - Prerequisites: P8-3a (task phases, `stop_reason`), P7-2a/b, P7-3, P6-1b (check event writing helpers), P6-2 (Checks tab shows `origin: ci` rows).
-- Parallel: P8-2, P9-1.
+- Parallel: P8-3b, P8-6a, P9-2a, P4-5b (wave 12). P8-2 moved to wave 13 (after P8-6a) and is no longer parallel; P9-1's workflow can land earlier (README waves).
 
 ## 3. Files
 
 New:
 
-- `crates/agentdock-orchestrator/src/tasks/pr_phase.rs` (`publish_gate`, T34)
-- `crates/agentdock-orchestrator/src/tasks/ci_phase.rs` (`CiWatcher`, mapping, T38/T42, user acceptance T39)
-- `crates/agentdock-orchestrator/tests/pr_ci_flow.rs`
+- `crates/agentdock-orchestrator/src/tasks/ci_watcher.rs` (`CiWatcher`: the polling loop around #145's `ci_phase` functions; T38/T42 decisions handed to `TaskService`)
+- `crates/agentdock-orchestrator/src/tasks/store_sink.rs` (`EventAppendSink` over `Store::transact`)
+- `crates/agentdock-orchestrator/tests/pr_ci_store_flow.rs` (§6's store-level table)
 - `src-tauri/src/commands/ci.rs` (`task_accept_ci`, `task_ci_send_back`, `task_pr_status`, `task_fail_pr`)
 - `src/components/PrPhasePanel.tsx`, `src/components/PrPhasePanel.test.tsx`
 
-Modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (created by P8-3a, a prerequisite; start/stop the watcher on entering/leaving `ci`), `crates/agentdock-orchestrator/src/checks.rs` (created by P6-1b; shared `append_check_started/finished` helpers accepting `origin` and actor), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/App.tsx`, `src/i18n/messages.ts`.
+Modified (on main since #145, see "Relationship to PR #145"; logic reused, not rewritten): `crates/agentdock-orchestrator/src/tasks/pr_phase.rs` (only if the async gate needs a helper there), `crates/agentdock-orchestrator/src/tasks/ci_phase.rs` (only if the watcher needs a helper there), `crates/agentdock-orchestrator/tests/pr_ci_flow.rs` (unchanged unless P8-3a step 0's rename touched it).
+
+Modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (on main since #145; P8-3a, a prerequisite, adds `TaskService`; here: start/stop the watcher on entering/leaving `ci`, the async methods of §4), `crates/agentdock-orchestrator/src/checks.rs` (created by P6-1b; shared `append_check_started/finished` helpers accepting `origin` and actor), `src-tauri/src/commands.rs` (module root on main), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src/App.tsx`, `src/i18n/messages.ts`.
 
 Crate deps used: agentdock-orchestrator: agentdock-core, agentdock-integrations, agentdock-store, serde, thiserror, tokio; src-tauri: agentdock-orchestrator, serde, tauri
 
 ## 4. Public types and signatures
+
+Since #145 (`30ea8a1`) `PublishBlocker`, `CiStatus`, `KnownCheck`, `CiEventPlan`, `diff_ci_checks`, `CI_POLL` and `CI_POLL_MAX` exist in `tasks/pr_phase.rs` / `tasks/ci_phase.rs`; where they differ from the block below (8 blocker variants, `CiEventPlan::Finish` with `CheckFinishState`, the free function `publish_gate(&PublishEvidence) -> Result<(), Vec<PublishBlocker>>`), **main wins** and this block is the intent. What this packet adds are the `TaskService` methods (the async `publish_gate(&TaskId)` wraps the free function) and `CiWatcher` (in the new `tasks/ci_watcher.rs`, not `ci_phase.rs`).
 
 ```rust
 // crates/agentdock-orchestrator/src/tasks/pr_phase.rs
@@ -102,7 +121,7 @@ impl TaskService {
    3. Verdict → status as in §1. On `Failure`, compute the round, then return the decision to `TaskService`, which executes it outside the watcher's own task (so `phase_exit` can stop and join the watcher without joining itself): T42 (`phase_exit(Fail(Failure{code: "repair_limit", message}))`) or T38 + repair prompt (P8-3 prompt helper; if the implementation session is gone, relaunch it as in P8-3 step 5.3: close every old session that is not `closed` / `failed` first, then launch with `supersedes_session_id`) — only once per head (remember the head for which a repair was triggered).
 4. `accept_ci`: first dry-run `check_task_transition` for T39 with the current facts (a rejection such as `ci_checks_passed` returns the error at once and leaves the watcher running); then stop the watcher, then `phase_exit(Complete)` = §5A row H0 with T39 as the task transition (by `user`; the projector checks `ci_checks_passed`), then `shutdown(Succeeded)` of every live session of the task; task `completed`. The UI then shows the PR link and "Merge on GitHub yourself; AgentDock alpha does not merge".
 4b. `fail_pr`, checked **before** `phase_exit` so that a refusal writes nothing and aborts nothing: the task is in `pr`; the most recent of the task's `git_push` and `pr_create` operations (by sequence) ended `failed`; and **no operation of the task is `started` or `outcome_unknown`**, otherwise `Err(TaskError::Transition("operation_unreconciled"))`. A `recorded` operation cannot exist in `pr` (it would put the task in `awaiting_approval`); if one does, `phase_exit` abandons it (§5A row O2). Then `phase_exit(Fail(Failure{code: "operation_failed", message: reason}))` (T36, actor orchestrator): after the check above H0 step 1 has nothing to abort, and `no_open_operations` holds after H0 step 2.
-5. `PrPhasePanel`: push button (disabled with reasons from P7-2 errors), create-PR form (title/body, base, draft), blockers list from `publish_gate`, CI status (pending/success/failure/no checks/head changed/unavailable), "Accept" (enabled only on `Success`), "Send back", "Give up" (only in `pr` after a failed push or PR creation). All text as text nodes.
+5. `PrPhasePanel` (props `{ taskId, onChanged }`: the selected task from P8-5a; it loads `task_pr_status(taskId)` itself and refetches on `headSeq`; `onChanged` → refetch `tasks_list`): push button (disabled with reasons from P7-2 errors), create-PR form (title/body, base, draft), blockers list from `publish_gate`, CI status (pending/success/failure/no checks/head changed/unavailable), "Accept" (enabled only on `Success`), "Send back", "Give up" (only in `pr` after a failed push or PR creation). All text as text nodes.
 
 ## 6. Tests to write first
 
@@ -118,7 +137,9 @@ impl TaskService {
 | `cancel_maps_to_cancelled` | bucket cancel → `Finish{cancelled}` |
 | `same_name_different_workflow_distinct` | two checks named `build` in different workflows → two keys |
 
-`crates/agentdock-orchestrator/tests/pr_ci_flow.rs` (task driven to `pr` via P8-3 helpers, approvals resolved by a simulated user):
+(These seven are on main since #145, together with six more; see "Relationship to PR #145".)
+
+`crates/agentdock-orchestrator/tests/pr_ci_store_flow.rs` (new; the planner-level `tests/pr_ci_flow.rs` of #145 stays as it is; task driven to `pr` via P8-3 helpers, approvals resolved by a simulated user):
 
 | Test | Expected |
 | --- | --- |
@@ -139,6 +160,7 @@ impl TaskService {
 | `no_checks_cannot_complete` | `NoChecks` → `accept_ci` returns the projector rejection (`ci_checks_passed`) and the UI message; the watcher is still running afterwards |
 | `gh_outage_backs_off` | three consecutive `GhError`s → `Unavailable{3}`, next delay 240 s (fake clock) |
 | `restart_in_ci_marks_unknown_then_repolls` | crash with a running CI check → recovery `outcome_unknown`; resume (T44 → T08) → new `check.started` for the same key with a new id |
+| `repair_count_survives_restart` | two failed rounds recorded (one verifying failure in `verifying` and one CI failure), then the store is reopened and a new `TaskService` / `CiWatcher` built: the next CI failure counts as round 3 (rounds from `verifying` and `review` included), so with `max_repair_rounds: 3` it writes T42, not T38 |
 | `stale_ci_from_previous_round_ignored` | checks finished before the latest entry into `ci` do not count for `ci_checks_passed` (port of PR #29 line 164) |
 
 `src/components/PrPhasePanel.test.tsx`: blockers rendered as text; "Accept" disabled unless status is `success`; CI link rendered only for `https://github.com/` URLs; body textarea content never rendered as HTML.
@@ -146,12 +168,15 @@ impl TaskService {
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-orchestrator ci_phase::                             # 7 unit tests pass
-cargo test -p agentdock-orchestrator --test pr_ci_flow -- --test-threads=1  # 18 pass
+cargo test -p agentdock-orchestrator ci_phase::                             # 13 unit tests pass (on main since #145)
+cargo test -p agentdock-orchestrator --test pr_ci_flow                      # 13 planner-level tests pass (on main since #145)
+cargo test -p agentdock-orchestrator --test pr_ci_store_flow -- --test-threads=1  # 19 pass
+cargo test -p agentdock-orchestrator --test p8_event_append                  # on main since #145; must keep passing
+cargo test -p agentdock-orchestrator --test p8_projection                    # on main since #145; must keep passing
 npm test                                                                    # PrPhasePanel tests pass
 ```
 
-Windows-only (CI): `pr_ci_flow` runs in the `windows-latest` job as well.
+Windows-only (CI): `pr_ci_flow` and `pr_ci_store_flow` run in the `windows-latest` job as well.
 
 Manual (owner, with a test GitHub repository that has a CI workflow): run a task through review → push → PR → CI; make CI fail once and confirm the task returns to `running`; then green → Accept → `completed`; confirm on GitHub that the PR is still open and unmerged.
 
