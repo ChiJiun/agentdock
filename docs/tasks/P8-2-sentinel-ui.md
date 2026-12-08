@@ -22,17 +22,17 @@ Non-goals: bulk "Mark completed as reviewed" (blocked by attention.md Divergence
 ## 2. Prerequisites and parallel work
 
 - Prerequisites: P8-1b (`attention_list`), P3-7 (`AppState`), P1-2 (`isTauri()`), P4-4, P6-2, P7-1 (polling to replace; if one of them is not merged yet, skip its replacement and say so in the PR), P8-6a (store-changed emitter and hook; added 2026-12-08, see the note above).
-- Parallel: P8-3, P8-4 (backend only).
+- Parallel: P8-5a (wave 13). Since 2026-12-08 P8-2 runs after P8-3a and P8-6a (it needs P8-6a's emitter), so P8-3 and P8-4 are earlier waves, not parallel work.
 
 ## 3. Files
 
 New:
 
-- `src-tauri/src/events.rs` (store subscription → `store-changed`)
+- `src-tauri/src/events.rs` (store subscription → `store-changed`) — now modified, not new: created by P8-6a (see the 2026-12-08 note above)
 - `src-tauri/src/commands/acknowledge.rs` (`acknowledge_opened`)
 - `src-tauri/tests/acknowledge.rs`
 - `src/ipc/attention.ts`
-- `src/hooks/useStoreChanges.ts`
+- `src/hooks/useStoreChanges.ts` — now modified, not new: created by P8-6a (see the note above)
 - `src/components/InboxBadge.tsx`
 - `src/components/InboxBadge.test.tsx`
 - `src/components/MonitorInbox.attention.test.tsx`

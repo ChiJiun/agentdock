@@ -16,16 +16,16 @@ Goals:
 - Steps, each done-state derived from data (no new backend state):
   1. **Environment**: `environment_report` (P5-4, `src-tauri/src/commands/environment.rs` line 19) has no `blocking` item. Rendered with the existing `EnvironmentPanel`; "Check again" re-runs it. A blocking item shows its P5-4 text; nothing is installed.
   2. **Agent**: `adapters_list` has at least one adapter, **and** either at least one `adapterTest` report in this run reached `done` (P3-11) or `tasks_list` is non-empty (an adapter already ran a task, so after a restart the step stays done without a new test). Rendered with `AdapterSettings`; a report with `auth_required` shows P3-11's sign-in hint.
-  3. **Project**: `projects_list` (P2-9b) is non-empty. Rendered with `AddProjectForm`; below it a fixed text (en + zh-TW, no probe, not a done-condition): "Creating a pull request later needs the GitHub CLI signed in: run `gh auth login` in a terminal."; after success an optional "Set up checks" link opens P6-4's `CheckSettings` for that project (skippable; P8-3 blocks verification without a runnable check and says so later, README open question 25).
+  3. **Project**: `projects_list` (P2-9b) is non-empty. Rendered with `AddProjectForm`; below it a fixed text (en + zh-TW, no probe, not a done-condition): "Creating a pull request later needs the GitHub CLI signed in: run `gh auth login` in a terminal."; after success an optional "Set up checks" link opens Settings → Checks (P6-4's `CheckSettings` in P3-11's `SettingsView`) for that project (skippable; P8-3 blocks verification without a runnable check and says so later, README open question 25).
   4. **First task**: `tasks_list` is non-empty. Rendered with P8-5a's `CreateTaskForm`, preselecting the project of step 3 and the adapter of step 2.
 - A step can be opened in any order; the next undone step is highlighted. When all four are done the panel disappears for good (the derived state stays done as long as data exists).
-- "Skip for now" stores `agentdock.onboarding.skipped = true` in `localStorage` (UI preference only); "Show setup guide" in the settings menu clears it.
+- "Skip for now" stores `agentdock.onboarding.skipped = true` in `localStorage` (UI preference only); a "Show setup guide" button in P3-11's `SettingsView` (below the sections) clears it and closes Settings ([ui-mount-map.md](ui-mount-map.md)).
 
 Non-goals: installing Git, Node or agents; signing in to agents; creating a sample repository; telemetry; storing onboarding progress in the backend.
 
 ## 2. Prerequisites and parallel work
 
-- Prerequisites: P5-4 (`environment_report`, `EnvironmentPanel`), P3-11 (`AdapterSettings`, `adapterTest`), P2-9b (`AddProjectForm`, `projects_list`), P8-5a (`CreateTaskForm`, the desktop workspace).
+- Prerequisites: P5-4 (`environment_report`, `EnvironmentPanel`), P3-11 (`AdapterSettings`, `adapterTest`, `SettingsView`), P2-9b (`AddProjectForm`, `projects_list`), P6-4 (`CheckSettings` behind the "Set up checks" link; review round 2), P8-5a (`CreateTaskForm`, the desktop workspace).
 - Parallel: P8-5b, P8-6b (all three edit `src/App.tsx` after P8-5a; adjacent-line conflicts only).
 - Dependant: P9-2b (the walkthrough starts with this guide on a clean account).
 
@@ -36,9 +36,9 @@ New:
 - `src/components/Onboarding.tsx`, `src/components/Onboarding.test.tsx`
 - `src/lib/onboardingSteps.ts`, `src/lib/onboardingSteps.test.ts` (`onboardingSteps`, pure)
 
-Modified: `src/App.tsx` (render `Onboarding` in the desktop workspace when not done and not skipped; settings menu entry "Show setup guide"), `src/i18n/messages.ts`, `src/styles.css`.
+Modified: `src/App.tsx` (render `Onboarding` in the desktop workspace when not done and not skipped), `src/components/SettingsView.tsx` (created by P3-11; the "Show setup guide" button), `src/i18n/messages.ts`, `src/styles.css`.
 
-Uses (not modified): `src/components/EnvironmentPanel.tsx`, `src/ipc/environment.ts` (P5-4); `src/components/AdapterSettings.tsx`, `src/ipc/adapters.ts` (created by P3-11); `src/components/AddProjectForm.tsx`, `src/ipc/projects.ts` (created by P2-9b); `src/components/CheckSettings.tsx` (created by P6-4, optional link; if P6-4 is not merged the link is hidden); `src/components/CreateTaskForm.tsx` (created by P8-5a).
+Uses (not modified): `src/components/EnvironmentPanel.tsx`, `src/ipc/environment.ts` (P5-4); `src/components/AdapterSettings.tsx`, `src/ipc/adapters.ts` (created by P3-11); `src/components/AddProjectForm.tsx`, `src/ipc/projects.ts` (created by P2-9b); `src/components/CheckSettings.tsx` (created by P6-4, reached through the "Set up checks" link); `src/components/CreateTaskForm.tsx` (created by P8-5a).
 
 No Rust crate changes (frontend only), so there is no `Crate deps used` line.
 
@@ -58,11 +58,11 @@ export function nextStep(done: Record<OnboardingStep, boolean>): OnboardingStep 
 1. Write the §6 tests.
 2. `onboardingSteps` / `nextStep` (pure).
 3. `Onboarding`: loads the four inputs (environment report once, adapters, projects, tasks; refetch on `useStoreChanges` and after each embedded form's success callback), renders a step list with done marks as text ("Done" / "To do") and the selected step's embedded component.
-4. `App.tsx` wiring and the settings menu entry.
+4. `App.tsx` wiring and the "Show setup guide" button in `SettingsView`.
 
 ## 6. Tests to write first
 
-`src/lib/onboardingSteps.test.ts`: all zero → nothing done, next `environment`; blocking 0 and no adapters → next `agent`; an adapter without a successful test is not done; all done → `nextStep` `null`; restart case `{ blockingEnvItems: 0, adapters: 1, adaptersTestedOk: 0, projects: 1, tasks: 1 }` → all done (the guide does not reappear after a restart); `{ adapters: 1, adaptersTestedOk: 0, tasks: 0 }` → `agent` not done. `src/components/Onboarding.test.tsx` (IPC mocked): steps render in order; the embedded forms' success callbacks refresh the inputs; "Skip for now" hides the panel and writes the `localStorage` key; no IPC call with a side effect (`project_register`, `task_create`, `adapters_save`) happens without a click inside the embedded form.
+`src/lib/onboardingSteps.test.ts`: all zero → nothing done, next `environment`; blocking 0 and no adapters → next `agent`; an adapter without a successful test is not done; all done → `nextStep` `null`; restart case `{ blockingEnvItems: 0, adapters: 1, adaptersTestedOk: 0, projects: 1, tasks: 1 }` → all done (the guide does not reappear after a restart); `{ adapters: 1, adaptersTestedOk: 0, tasks: 0 }` → `agent` not done. `src/components/Onboarding.test.tsx` (IPC mocked): steps render in order; the embedded forms' success callbacks refresh the inputs; "Skip for now" hides the panel and writes the `localStorage` key; no IPC call with a side effect (`project_register`, `task_create`, `adapters_save`) happens without a click inside the embedded form; "Show setup guide" in `SettingsView` clears the key and the panel returns; "Set up checks" opens `SettingsView` on the Checks section.
 
 ## 7. Acceptance commands and expected results
 

@@ -6,7 +6,7 @@ Issues: #7, #51 | Gate (#51): G1 (a usable install), G3 (project state survives 
 
 Line numbers refer to main `30ea8a1` (2026-12-08) unless a line names another commit.
 
-Size (CONVENTIONS §0 rule 5): P2-9a is about 450 changed lines without the generated fixture (schema ~120, validator and mutations ~150, core ~80, store ~100). If it grows past that, split it into P2-9a1 (schema, validator, mutations, fixture 15, core payloads and envelope) and P2-9a2 (migration, projector, `recovery.rs`, `projects.rs`), merged in that order. P2-9b is about 350.
+Size (CONVENTIONS §0 rule 5): P2-9a is about 450 changed lines without the generated fixture (schema ~120, validator and mutations ~150, core ~80, store ~100). So it is **two PRs by default**: P2-9a1 (schema, validator, mutations, fixture 15, core payloads and envelope; ~270) and P2-9a2 (migration, projector, `recovery.rs`, `projects.rs`; ~180), merged in that order. P2-9b is about 350. P2-9b does not mount `ProjectList` or `AddProjectForm` in `App.tsx`; P8-5a does (sidebar "+" and Settings → Projects), see [ui-mount-map.md](ui-mount-map.md).
 
 **P2-9a is a contract packet.** CONVENTIONS §0 rule 4 ("do not edit ADRs or contracts") does not apply to it: like PR #108 and P2-8 it edits `docs/contracts/` and the "Enforcement boundary" section that ADR-0003 mirrors (the validator requires both copies to be identical). It changes nothing else in ADR-0003.
 
@@ -35,6 +35,7 @@ Non-goals: everything about how a tier is suggested, confirmed or enforced (P2-1
 - P2-9a prerequisites: P2-8c (the contract sub-PRs are sequential; P2-9a edits the same schema, validator and generator after them), P2-5 (projector and fixture conformance tests).
 - P2-9b prerequisites: P2-9a, P3-7 (`AppState`, command bodies `*_in`), P5-1 (`Git` wrapper).
 - Parallel: P1-4, P3-11, P5-5. P2-9a must not run at the same time as another contract packet.
+- Overlap with open PRs: #147 (P6-2) edits the command registration files (`src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/tests/command_registration.rs`), `src-tauri/src/state.rs`, `src-tauri/src/bootstrap.rs` and `src/i18n/messages.ts`, and adds a reader of `projects` (R4); P2-9b starts after #147 is merged and rebases on it.
 - Dependants: P6-4 (project picker), P8-5a (create task), P9-3 (onboarding), P2-10 (policy tier), P9-2b (walkthrough).
 
 ## 3. Files
@@ -57,7 +58,7 @@ P2-9a modified:
   - R1 event-type count → `rg -n "KnownEventType|ALL\.len\(\)|== 37|37 event|37 known" crates src-tauri` (known: `crates/agentdock-core/src/enums.rs` 583 and 589 assert 37 → 40; `crates/agentdock-core/tests/fixtures_payload.rs` 33, a comment).
   - R2 envelope routing → `rg -n "EnvelopeError::|MissingRouting|SystemRouting|MissingSession" crates src-tauri` (every exhaustive `match` gets the new variant).
   - R3 projector arms → `rg -n "EventBody::" crates/agentdock-store/src/projector/apply.rs` (the new bodies get their own arms).
-  - R4 readers of `projects` → `rg -n "FROM projects|INTO projects|projects \(" crates src-tauri` (known: `src-tauri/src/commands/trust.rs` 103 and `src-tauri/src/commands/changes.rs` 147 add `AND removed_at IS NULL`; test helpers that insert rows directly keep working because both new columns are nullable).
+  - R4 readers of `projects` → `rg -n "FROM projects|INTO projects|projects \(" crates src-tauri` (known: `src-tauri/src/commands/trust.rs` 103 and `src-tauri/src/commands/changes.rs` 147 add `AND removed_at IS NULL`; after #147 (P6-2) is merged also its `commands/checks.rs` under `src-tauri/src/` (`SELECT local_path FROM projects WHERE project_id = ?1`), same change; the `rg` finds it only if #147 merged first; test helpers that insert rows directly keep working because both new columns are nullable).
   - R5 fixture and mutation counts → `rg -n "14 fixtures|14 streams|fixtures_match|155 negative|negative mutations|fixtures\.len\(\), 14|all_14_fixtures" docs crates src-tauri` (known: contracts README 32, ADR-0003 24 and 156, `crates/agentdock-store/tests/contract_fixtures.rs` 13, 15 and 287, `crates/agentdock-store/tests/attention_fixtures.rs` 60 and 62; the test names `all_14_fixtures_*` are renamed).
   - R6 migration version → `rg -n "MIGRATIONS\[|user_version|supported, " crates src-tauri`.
   - R7 schema enum mirrors → `rg -n "EVENT_TYPES|event_types" src src-tauri` (none on `30ea8a1`).

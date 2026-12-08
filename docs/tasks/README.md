@@ -12,6 +12,7 @@ Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line nu
 4. Reviewers (Codex / Claude Code) use the packet's §12 checklist plus CONVENTIONS §6 invariants.
 5. If a packet contradicts an ADR or contract, the ADR/contract wins; write the contradiction in the PR.
 6. After editing any packet or this README, run `python -B -I docs/tasks/lint_packets.py`; it must report 0 violations (CONVENTIONS §0 rule 11). It is not in CI yet.
+7. A packet that creates or moves a UI component also updates [ui-mount-map.md](ui-mount-map.md): every component has a packet that mounts it (screen, condition, entry), or a named later phase and a line in "Not yet covered". The same file maps each P9-2b walkthrough step to its packet, component and IPC command (review round 3 of PR #148).
 
 ## Packet index
 
@@ -266,6 +267,7 @@ graph LR
   P2_2 --> P9_2a
   P2_4 --> P9_2a
   P3_7 --> P9_2a
+  P3_11 --> P9_2a
   P3_7 --> P1_4[P1-4]
   P1_2 --> P1_4
   P2_8c --> P2_9a[P2-9a]
@@ -292,6 +294,7 @@ graph LR
   P4_3a --> P5_5
   P5_2 --> P5_5
   P6_1a --> P6_4[P6-4]
+  P3_11 --> P6_4
   P2_9b --> P6_4
   P3_7 --> P6_4
   P8_3 --> P8_6a[P8-6a]
@@ -311,6 +314,7 @@ graph LR
   P8_5a --> P8_6b
   P4_4 --> P8_6b
   P5_4 --> P9_3[P9-3]
+  P6_4 --> P9_3
   P3_11 --> P9_3
   P2_9b --> P9_3
   P8_5a --> P9_3
@@ -357,7 +361,7 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 16 | P9-1 | the workflow can land earlier; the v0.1.0-alpha tag waits for P9-2b |
 | 17 | P8-7 | beta; after the alpha release |
 
-Critical path (2026-12-08, revised 2026-12-09): P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P8-3a → P8-6a (or P8-3b, P8-4; same wave) → P8-5a → P8-6b (or P8-5b, P9-3, P2-10b; same wave) → P9-2b → P9-1 (tag). Strong-model capacity should go here first. Before 2026-12-08 the path ended P7-2a → P7-2b → P8-4 → P9-1; since review round 2 P8-5a mounts P8-3b's `FindingsPanel` and P8-4's `PrPhasePanel`, so P8-3b and P8-4 (wave 12) have no slack, and P7-2b (wave 11, before P8-4) is on the path too. Every wave-14 packet is needed by P9-2b in wave 15, so P2-10b has no slack either. The new alpha packets outside the path have slack: P1-4, P2-9b and P3-11 (wave 8) are needed from wave 13; P5-5, P6-4 and P2-10a (wave 9) from wave 14. P2-9a (wave 7) gates P2-9b → P8-5a, so a slipping contract PR can become critical.
+Critical path (2026-12-08, revised 2026-12-09): P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P8-3a → P8-6a (or P8-3b, P8-4; same wave) → P8-5a → P8-6b (or P8-5b, P9-3, P2-10b; same wave) → P9-2b → P9-1 (tag). Strong-model capacity should go here first. Before 2026-12-08 the path ended P7-2a → P7-2b → P8-4 → P9-1; since review round 2 P8-5a mounts P8-3b's `FindingsPanel` and P8-4's `PrPhasePanel`, so P8-3b and P8-4 (wave 12) have no slack, and P7-2b (wave 11, before P8-4) is on the path too. Every wave-14 packet is needed by P9-2b in wave 15, so P2-10b has no slack either. The new alpha packets outside the path have slack (the wave table gives the earliest wave; this is the latest before a later packet waits): P1-4 and P5-5 are needed only by P9-2b (wave 15); P3-11 (wave 8) by P6-4 (wave 9), P9-2a (wave 12) and P8-5a (wave 13), so in practice by wave 12 as long as P6-4 keeps its own slack; P2-9b (wave 8) by P6-4 (wave 9) and P8-5a (wave 13); P6-4 (wave 9) by P9-3 (wave 14, its "Set up checks" step, review round 3); P2-10a (wave 9) by P2-10b (wave 14). P2-9a (wave 7) gates P2-9b → P8-5a, so a slipping contract PR can become critical.
 
 The 2026-12-03 additions do not lengthen it: each new packet has at least one wave of slack (P3-9 wave 8 → P8-3a wave 11; P6-3 wave 8 → P8-3b wave 12; P4-5b in wave 12 runs beside P8-4). Two can still become critical if they slip: the P2-8 contract sub-PRs are sequential and gate P8-3a (P2-8b) and P8-3b (P2-8c), and P3-9 gates P8-3a. Schedule them early, with strong-model capacity. The release (P9-1) now also waits for P3-10b, P4-5b, P4-6b, P5-4 and P6-3.
 
@@ -374,7 +378,8 @@ Files more than one packet changes (merge one, rebase the other; re-run the sear
 - **Mock agent** (`crates/agentdock-mock-agent/src/scenarios.rs`, `README.md`): P3-10a, P4-3a (`ASK-QUESTION`), P4-5a, P4-5b, P4-6a (and the second of P4-5b / P8-3b, and the second of P4-5a / P8-3b for `REVIEWER-ASK-QUESTION`) add scenarios or `scripted` directives. `rg -n "Scenario::|every_listed_scenario_parses" crates/agentdock-mock-agent`: a new scenario needs the `Scenario` enum, `parse`, `dispatch`, `main.rs` when it exits early, and the `every_listed_scenario_parses` list.
 - **`crates/agentdock-orchestrator/src/tasks/mod.rs`**: P4-5b and P8-3b (wave 12); also P8-6a (`stop_turn`), P3-12 (`AdapterNotAllowed` check) and P8-5b (`draft_commit_message`). The file exists since #145; P8-3a step 0 renames #145's `TaskService` / `PhaseExit` first.
 - **P8-3a's task IPC** (`src-tauri/src/commands/tasks.rs`, `src-tauri/tests/fixtures/ipc/task_view.json` `error_codes`, `src/ipc/tasks.ts` `TASK_ERROR_CODES`): P8-6a (`task_stop_turn`, `no_live_turn`), P8-5b (`task_commit_draft`, `task_rerun_checks`, `draft_unparseable`, `draft_busy`), P3-12 (`adapter_not_allowed`) each add a command or code after P8-3a; `rg -n "TaskError::|TASK_ERROR_CODES" crates src-tauri src`.
-- **`src/App.tsx` after 2026-12-08**: P8-5a rewrites the desktop shell; P8-5b, P8-6b and P9-3 (wave 14), P3-11 and P6-4 (settings entries) add to it. Adjacent-line conflicts only; the later PR rebases.
+- **`src/App.tsx` after 2026-12-08**: P3-11 enables the Settings button (line 111 at `30ea8a1`) and opens its new `SettingsView`; P8-5a rewrites the desktop shell and keeps the Settings, environment, language and bell entries; P8-5b, P8-6b and P9-3 (wave 14) add to it. Adjacent-line conflicts only; the later PR rebases.
+- **`src/components/SettingsView.tsx`** (created by P3-11): P6-4 (Checks), P9-2a (Dogfood), P8-5a (Projects) and P9-3 ("Show setup guide") each add one `SETTINGS_SECTIONS` entry or button. Adjacent-line conflicts only. Which component is mounted where: [ui-mount-map.md](ui-mount-map.md).
 - **`src-tauri/src/events.rs` and `src/hooks/useStoreChanges.ts`**: created by P8-6a (moved from P8-2); P8-2 modifies them.
 - **`AdapterConfig.account_kind`** (P3-12) and **`WorktreeError::SymlinkNotPermitted`** (P5-5): search-driven like the other `AdapterConfig` / error additions above. **Mock agent scenarios**: P3-12 `agy-like`, P5-5 `child-in-cwd`. **Store migration**: P2-9a (`projects.removed_at` and `projects.policy_tier`, next free number; `0006` at `30ea8a1`). **`KnownEventType`**: P2-9a adds three (37 → 40 at `30ea8a1`). **`decide` call sites**: P2-10b wraps both (`approvals.rs`, `guarded.rs`) in `tighten`; a later packet that adds a `decide` call adds the same wrapper.
 - **Crate manifests** (CONVENTIONS §0 rule 11; each packet's §3 `Crate deps used` line, `+` = added by that packet; the line is a planning reference, and a workspace path crate or a crate already in `Cargo.lock` that a packet missed is added under CONVENTIONS §0 rule 2's exception, within its conditions (allowed edges, no new `Cargo.lock` package or version, §2's per-crate limits), and listed in the PR). On main `bba2620` `crates/agentdock-orchestrator/Cargo.toml` has neither `agentdock-policy`, `agentdock-integrations` nor `serde`, `src-tauri/Cargo.toml` has neither `agentdock-orchestrator`, `agentdock-policy` nor `agentdock-integrations`, and `crates/agentdock-integrations/Cargo.toml` has no `serde`, `serde_json`, `tokio-util` or `dunce`. The packets that need one each add it **only if no earlier packet has** (the first to merge adds it; the others then change nothing in that manifest):
@@ -431,6 +436,9 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 - A GitHub CLI check (`gh` installed and signed in): the environment check (P5-4) has no `gh` probe; onboarding (P9-3) shows a fixed `gh auth login` hint and the P9-2b walkthrough signs in by hand (step 4). A missing or signed-out `gh` shows up only when the PR phase (P8-4) fails.
 - Antigravity (`agy acp`) is experimental (P3-12) and not part of any alpha gate or the P9-2b walkthrough; a personal-plan "user-only" mode for it is not planned for alpha.
 - Highlight-and-comment on a plan or diff (V1; see the V1 list).
+- `SessionSwitcher` and `ProgressRail` (on main, mounted only in the browser preview, `src/App.tsx` 295 and 306 at `30ea8a1`) stay out of the desktop shell in alpha: P8-6b's session tabs and P8-5a's task list replace them; V1 decides whether to remove or reuse them ([ui-mount-map.md](ui-mount-map.md)).
+- `adapters.json` edited by hand outside the app: P3-11's program / args confirmation (`adapter_launch_preview`, `shown_digests`) only guards saves through the Settings screen; a hand-edited entry is launched without a new confirmation (the file is in the user's own app data folder).
+- P2-10's manifest reads on Windows: the canonical-path check before and after opening a file narrows, but does not close, the window in which a parent directory is swapped for a junction (no handle-based `GetFinalPathNameByHandleW` check in alpha); the same limit as P4-1's TOCTOU line above. A wrong read can only change a tier **suggestion** the user still has to accept.
 - Error messages that name the next action for every code (P8-7, beta).
 - **Policy tier effects beyond stricter approvals** (P2-10): tier 0 pushing directly to the default branch and per-tier allowed target branches. Both need a new guarded operation kind (for example `default_branch_push`) in `execute_guarded` (P7-2a), a matching `OperationKind` / `PolicyClass` contract change, and tests that it is refused for tiers 1–4, refused without a user-created rule, and never replayed after a crash. In alpha every tier keeps P7-2a's push invariants.
 - A user-editable tier rule file and more detector ecosystems (Go, `pyproject.toml`, Maven); alpha ships the built-in table only (P2-10a).

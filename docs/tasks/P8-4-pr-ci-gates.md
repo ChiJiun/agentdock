@@ -12,8 +12,9 @@ Issues: #10, #15 | Gate (#51): G5 (PR after human confirmation; merge stays auth
 | --- | --- | --- |
 | `PublishBlocker`, the gate rules (§1 T34 conditions) | `tasks/pr_phase.rs` 13–22 (`PublishBlocker`, 8 variants), 37 (`pub fn publish_gate(&PublishEvidence)`), 83 (`read_pr_for_publish`) | the async `TaskService::publish_gate(&TaskId)` of §4 = read `PublishEvidence` from projections and P7-3, call the free function, then write T34 through P8-3's transition helper |
 | `CiStatus`, `KnownCheck`, `CiEventPlan`, `diff_ci_checks`, `next_poll_delay`, `CI_POLL`, `CI_POLL_MAX` | `tasks/ci_phase.rs` (`diff_ci_checks` 224, `CiFlowState` 70, `read_ci_snapshot` 261; `CiEventPlan::Finish` carries a `CheckFinishState`) | nothing; use them as they are |
-| Repair once per head, repair limit, accept refusal, phase-exit plans | `tasks/phase_plan.rs` (#145's `tasks/phase_exit.rs`, renamed by P8-3a step 0; `PhasePlanner`, `PlannedExit`), `tasks/pr_ci_flow.rs` (`PrCiFlow`: `publish`, `observe_ci`, `accept`, `fail_operation`) | drive them from real events: the repair history comes from events (P8-3 "Relationship to PR #145"), not from the planner's memory |
-| Event writing | `tasks/event_append.rs`: batches (`batch_for_*`), `trait EventAppendSink` (line 119), `execute_batch`; no implementation of the trait in `src/` | implement `EventAppendSink` over `Store::transact` in `crates/agentdock-orchestrator/src/tasks/store_sink.rs` (new); actor `integration` for `check.*{origin: ci}` and T34 |
+| Repair once per head, repair limit, accept refusal, phase-exit plans | `tasks/phase_plan.rs` (#145's `tasks/phase_exit.rs`, renamed by P8-3a step 0; `PhasePlanner`, `PlannedExit`), `tasks/pr_ci_flow.rs` (`PrCiFlow`: `publish`, `observe_ci`, `accept`, `fail_operation`) | drive them from real events: the repair history comes from events (P8-3 "Relationship to PR #145"), not from the planner's memory. `PrCiFlow::observe_ci` (`pr_ci_flow.rs:97`) is used for the CI snapshot diff and the check plans only; **the repair / stop decision it returns is not used** (it is computed from the planner's in-memory history). On `Failure` the command layer builds `Vec<Round>` from the task's events (P8-3a) and calls `stop_reason` itself → T38 or T42 |
+| Phase view and actions for the UI | `tasks/projection.rs`: `PhaseInputs` (32), `PrCiPhaseView` (48), `PhaseActions` (81), `project_phase` (117), `accept_refusal` (162), `accept_event` (174) | `task_pr_status` returns `project_phase(..)` as it is (no second view type); `PrPhasePanel` shows buttons from `PhaseActions` only; `accept_ci` uses `accept_refusal` as its dry-run before stopping the watcher (§5 step 4), so the UI and the backend refuse for the same reason |
+| Event writing | `tasks/event_append.rs`: batches (`batch_for_*`), `trait EventAppendSink` (line 119), `execute_batch`; no implementation of the trait in `src/` | implement `EventAppendSink` over `Store::transact` in `crates/agentdock-orchestrator/src/tasks/store_sink.rs` (new); actor `integration` for `check.*{origin: ci}` and T34. **`execute_batch` is used only for `check.*` and T34**; T39, T42 and T36 end the task and always go through P8-3's `phase_exit` (which also closes sessions), never through `execute_batch` or a bare transition (§11) |
 | `CiWatcher`, async `accept_ci`, `ci_send_back`, `fail_pr` | none | all of §4's async API and §5 steps 3, 4, 4b |
 | `src-tauri/src/commands/ci.rs`, `PrPhasePanel` | none | as §3 |
 | Tests | `ci_phase` unit tests: 13 (§6's seven plus `finished_terminal_check_is_not_restarted`, `repeated_success_snapshot_yields_no_duplicate_plans`, `no_checks_is_not_acceptable`, `head_changed_stops_without_plans`, `failure_repairs_once_per_head`, `gh_outage_backs_off`); `tests/pr_ci_flow.rs`: 13 planner-level tests (some share names with §6, e.g. `ci_failure_sends_back_once_per_head`, `head_changed_outside_stops_polling`, `no_checks_cannot_complete`) | §6's store-level table goes into the new `tests/pr_ci_store_flow.rs`; the existing 13 + 13 stay and must keep passing |
@@ -159,6 +160,7 @@ impl TaskService {
 | `no_checks_cannot_complete` | `NoChecks` → `accept_ci` returns the projector rejection (`ci_checks_passed`) and the UI message; the watcher is still running afterwards |
 | `gh_outage_backs_off` | three consecutive `GhError`s → `Unavailable{3}`, next delay 240 s (fake clock) |
 | `restart_in_ci_marks_unknown_then_repolls` | crash with a running CI check → recovery `outcome_unknown`; resume (T44 → T08) → new `check.started` for the same key with a new id |
+| `repair_count_survives_restart` | two failed rounds recorded (one verifying failure in `verifying` and one CI failure), then the store is reopened and a new `TaskService` / `CiWatcher` built: the next CI failure counts as round 3 (rounds from `verifying` and `review` included), so with `max_repair_rounds: 3` it writes T42, not T38 |
 | `stale_ci_from_previous_round_ignored` | checks finished before the latest entry into `ci` do not count for `ci_checks_passed` (port of PR #29 line 164) |
 
 `src/components/PrPhasePanel.test.tsx`: blockers rendered as text; "Accept" disabled unless status is `success`; CI link rendered only for `https://github.com/` URLs; body textarea content never rendered as HTML.
@@ -168,7 +170,9 @@ impl TaskService {
 ```bash
 cargo test -p agentdock-orchestrator ci_phase::                             # 13 unit tests pass (on main since #145)
 cargo test -p agentdock-orchestrator --test pr_ci_flow                      # 13 planner-level tests pass (on main since #145)
-cargo test -p agentdock-orchestrator --test pr_ci_store_flow -- --test-threads=1  # 18 pass
+cargo test -p agentdock-orchestrator --test pr_ci_store_flow -- --test-threads=1  # 19 pass
+cargo test -p agentdock-orchestrator --test p8_event_append                  # on main since #145; must keep passing
+cargo test -p agentdock-orchestrator --test p8_projection                    # on main since #145; must keep passing
 npm test                                                                    # PrPhasePanel tests pass
 ```
 

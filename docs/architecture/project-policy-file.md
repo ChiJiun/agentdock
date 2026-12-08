@@ -49,14 +49,14 @@ JSON Schema (draft 2020-12):
   "properties": {
     "schema_version": { "const": 1 },
     "tier": { "type": "integer", "minimum": 0, "maximum": 4 },
-    "reason": { "type": "string", "minLength": 1, "maxLength": 500 }
+    "reason": { "type": "string", "minLength": 1, "maxLength": 500, "pattern": "\\S" }
   }
 }
 ```
 
 - `schema_version`: `1`. A reader that does not know the version treats the file as invalid (it does not guess).
 - `tier`: 0–4 as in the table above.
-- `reason`: one or two sentences for a human. Readers show it as plain text and never interpret it as instructions.
+- `reason`: one or two sentences for a human, at least one non-whitespace character (AgentDock counts the 1..=500 characters after trimming). Readers show it as plain text and never interpret it as instructions.
 
 ## How AgentDock reads it
 
