@@ -10,9 +10,9 @@ use agentdock_core::{EventBody, EventId, Timestamp};
 use agentdock_store::Store;
 
 #[test]
-fn all_14_fixtures_replay_and_match_expected_states() {
+fn all_15_fixtures_replay_and_match_expected_states() {
     let fixtures = common::load_fixtures();
-    assert_eq!(fixtures.len(), 14);
+    assert_eq!(fixtures.len(), 15);
     for fx in fixtures {
         let name = &fx.name;
         let dir = common::temp_dir();
@@ -254,6 +254,7 @@ fn dump_projections(db: &std::path::Path) -> Dump {
     let conn = rusqlite::Connection::open(db).unwrap();
     let mut out = BTreeMap::new();
     for (table, key) in [
+        ("projects", "project_id"),
         ("tasks", "task_id"),
         ("sessions", "session_id"),
         ("turns", "turn_id"),
@@ -284,7 +285,7 @@ fn dump_projections(db: &std::path::Path) -> Dump {
 #[test]
 fn rebuild_matches_append_for_every_fixture() {
     let fixtures = common::load_fixtures();
-    assert_eq!(fixtures.len(), 14);
+    assert_eq!(fixtures.len(), 15);
     for fx in fixtures {
         let name = &fx.name;
         let dir = common::temp_dir();

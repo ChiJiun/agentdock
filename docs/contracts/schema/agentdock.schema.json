@@ -529,7 +529,9 @@
         "remote_origin": { "type": "string", "maxLength": 2048 },
         "environment_id": { "type": "string", "pattern": "^(local|wsl:[A-Za-z0-9._-]{1,64}|remote:[a-z0-9][a-z0-9-]{0,47})$" },
         "default_branch": { "type": "string", "maxLength": 256 },
-        "created_at": { "$ref": "#/$defs/Timestamp" }
+        "created_at": { "$ref": "#/$defs/Timestamp" },
+        "removed_at": { "description": "Set by project.removed: hidden from lists and new tasks; nothing on disk is deleted.", "$ref": "#/$defs/Timestamp" },
+        "policy_tier": { "description": "The tier of the latest user event (project.registered or project.policy_tier_changed); absent reads as 2.", "$ref": "#/$defs/PolicyTier" }
       }
     },
     "Task": {
@@ -706,7 +708,8 @@
         "operation.outcome_unknown", "operation.reconciled", "operation.abandoned",
         "check.started", "check.finished",
         "usage.reported",
-        "system.recovery_started", "system.recovery_completed"
+        "system.recovery_started", "system.recovery_completed",
+        "project.registered", "project.removed", "project.policy_tier_changed"
       ]
     },
     "Provenance": {
@@ -1124,6 +1127,82 @@
       ]
     },
     "EmptyPayload": { "type": "object", "additionalProperties": false, "properties": {} },
+    "PolicyTier": {
+      "description": "Project policy tier (P2-9, P2-10): 0 static site / notes, 1 personal tool, 2 team product (the default; also every project without a recorded tier), 3 money / permissions / personal data, 4 distributed / protocol core.",
+      "type": "integer", "minimum": 0, "maximum": 4
+    },
+    "TierEvidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["rule_id", "signal", "tier"],
+      "properties": {
+        "rule_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "signal": { "type": "string", "enum": ["file_name", "file_extension", "dir_has_files", "only_docs", "dependency", "declaration"] },
+        "tier": { "$ref": "#/$defs/PolicyTier" },
+        "path": { "description": "Repository-relative, '/'-separated.", "type": "string", "maxLength": 1024 },
+        "detail": { "description": "For example 'npm: stripe'.", "type": "string", "maxLength": 200 }
+      }
+    },
+    "DeclarationState": {
+      "description": "The project's tier declaration file as the user saw it. tier only when valid; sha256 required when valid, optional when invalid (present once the file was read), absent otherwise.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status"],
+      "properties": {
+        "status": { "type": "string", "enum": ["absent", "not_read_untrusted", "valid", "invalid", "too_large"] },
+        "tier": { "$ref": "#/$defs/PolicyTier" },
+        "sha256": { "$ref": "#/$defs/Sha256" }
+      },
+      "allOf": [
+        { "if": { "properties": { "status": { "const": "valid" } }, "required": ["status"] },
+          "then": { "required": ["tier", "sha256"] },
+          "else": { "not": { "required": ["tier"] } } },
+        { "if": { "properties": { "status": { "enum": ["absent", "not_read_untrusted", "too_large"] } }, "required": ["status"] },
+          "then": { "not": { "required": ["sha256"] } } }
+      ]
+    },
+    "TierBasis": {
+      "description": "What the user saw when the tier was chosen (P2-10).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["suggested_tier", "detector_tier", "rules_version", "evidence", "evidence_truncated", "listing_truncated", "declaration"],
+      "properties": {
+        "suggested_tier": { "$ref": "#/$defs/PolicyTier" },
+        "detector_tier": { "$ref": "#/$defs/PolicyTier" },
+        "rules_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "evidence": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/TierEvidence" } },
+        "evidence_truncated": { "type": "boolean" },
+        "listing_truncated": { "type": "boolean" },
+        "declaration": { "$ref": "#/$defs/DeclarationState" }
+      }
+    },
+    "ProjectRegisteredPayload": {
+      "description": "Actor user only. No policy_tier means tier 2; policy_tier and tier_basis come together.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "local_path", "environment_id"],
+      "properties": {
+        "name": { "description": "Redacted like other user text.", "type": "string", "minLength": 1, "maxLength": 200 },
+        "local_path": { "description": "Absolute, canonical repository root (P2-9b).", "type": "string", "minLength": 1, "maxLength": 4096 },
+        "remote_origin": { "description": "Without userinfo.", "type": "string", "maxLength": 2048 },
+        "environment_id": { "type": "string", "pattern": "^(local|wsl:[A-Za-z0-9._-]{1,64}|remote:[a-z0-9][a-z0-9-]{0,47})$" },
+        "default_branch": { "type": "string", "maxLength": 256 },
+        "policy_tier": { "$ref": "#/$defs/PolicyTier" },
+        "tier_basis": { "$ref": "#/$defs/TierBasis" }
+      },
+      "dependentRequired": { "policy_tier": ["tier_basis"], "tier_basis": ["policy_tier"] }
+    },
+    "ProjectPolicyTierChangedPayload": {
+      "description": "Actor user only (the store refuses every other actor). from is the project's current tier and differs from to.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "basis"],
+      "properties": {
+        "from": { "$ref": "#/$defs/PolicyTier" },
+        "to": { "$ref": "#/$defs/PolicyTier" },
+        "basis": { "$ref": "#/$defs/TierBasis" }
+      }
+    },
     "SessionArchivedPayload": {
       "description": "auto: a child session whose outcome is succeeded/cancelled, whose result was opened, and which the user never restored (the UI emits it only after the user navigated away). user: manual archive, only in a terminal state.",
       "type": "object",
@@ -1354,7 +1433,9 @@
       "allOf": [
         { "if": { "properties": { "type": { "enum": ["system.recovery_started", "system.recovery_completed"] } } },
           "then": { "not": { "anyOf": [ { "required": ["project_id"] }, { "required": ["task_id"] }, { "required": ["session_id"] } ] } },
-          "else": { "required": ["project_id", "task_id"] } },
+          "else": { "if": { "properties": { "type": { "enum": ["project.registered", "project.removed", "project.policy_tier_changed"] } } },
+                    "then": { "required": ["project_id"], "not": { "anyOf": [ { "required": ["task_id"] }, { "required": ["session_id"] } ] } },
+                    "else": { "required": ["project_id", "task_id"] } } },
         { "if": { "properties": { "type": { "enum": ["session.created", "session.capabilities_detected", "session.state_changed", "session.prompt_submitted", "session.message_delta", "session.tool_call", "session.plan_updated", "session.summary_recorded", "session.output_limited", "session.result_acknowledged", "session.archived", "session.unarchived", "session.config_reported", "session.client_method_handled", "session.denial_limit_reached", "session.review_verdict_recorded", "usage.reported"] } } },
           "then": { "required": ["session_id"] } },
         { "if": { "properties": { "provenance": { "const": "acp_replay" } } },
@@ -1398,7 +1479,10 @@
             { "if": { "properties": { "type": { "const": "task.deleted" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/TaskDeletedPayload" } } } },
             { "if": { "properties": { "type": { "const": "task.acceptance_recorded" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/TaskAcceptanceRecordedPayload" } } } },
             { "if": { "properties": { "type": { "const": "operation.abandoned" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/OperationAbandonedPayload" } } } },
-            { "if": { "properties": { "type": { "const": "system.recovery_completed" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/RecoveryCompletedPayload" } } } }
+            { "if": { "properties": { "type": { "const": "system.recovery_completed" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/RecoveryCompletedPayload" } } } },
+            { "if": { "properties": { "type": { "const": "project.registered" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/ProjectRegisteredPayload" } } } },
+            { "if": { "properties": { "type": { "const": "project.removed" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/EmptyPayload" } } } },
+            { "if": { "properties": { "type": { "const": "project.policy_tier_changed" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/ProjectPolicyTierChangedPayload" } } } }
           ] } }
       ]
     },

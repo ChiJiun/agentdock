@@ -28,6 +28,7 @@ pub mod approval;
 pub mod check;
 pub mod common;
 pub mod operation;
+pub mod project;
 pub mod session;
 pub mod system;
 pub mod task;
@@ -47,6 +48,7 @@ pub use operation::{
     OperationReconciledPayload, OperationRecordedPayload, OperationStartedPayload,
     OperationSucceededPayload,
 };
+pub use project::{EmptyPayload, ProjectPolicyTierChangedPayload, ProjectRegisteredPayload};
 pub use session::{
     SessionArchivedPayload, SessionCapabilitiesDetectedPayload, SessionClientMethodHandledPayload,
     SessionConfigReportedPayload, SessionCreatedPayload, SessionDenialLimitReachedPayload,
@@ -161,6 +163,9 @@ event_bodies! {
     UsageReported => UsageReportedPayload,
     SystemRecoveryStarted => RecoveryStartedPayload,
     SystemRecoveryCompleted => RecoveryCompletedPayload,
+    ProjectRegistered => ProjectRegisteredPayload,
+    ProjectRemoved => EmptyPayload,
+    ProjectPolicyTierChanged => ProjectPolicyTierChangedPayload,
 }
 
 impl EventBody {

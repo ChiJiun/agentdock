@@ -144,7 +144,8 @@ fn task_record(store: &Store, task: &TaskId) -> Result<TaskRecord, IpcError> {
     let repo: Option<String> = store
         .transact(|tx| {
             Ok(tx.sql().query_row(
-                "SELECT (SELECT local_path FROM projects WHERE project_id = ?1)",
+                "SELECT (SELECT local_path FROM projects WHERE project_id = ?1 \
+                 AND removed_at IS NULL)",
                 [row.project_id.as_str()],
                 |r| r.get(0),
             )?)
@@ -601,10 +602,21 @@ mod tests {
         use agentdock_core::payload::task::AutoResumePolicy;
         use agentdock_core::payload::TaskCreatedPayload;
         use agentdock_store::NewEvent;
-        let project = ProjectId::generate();
         let now = Timestamp::now();
-        store
+        // One live project per folder (P2-9a `projects_live_path`): later tasks of the same
+        // repo reuse its project.
+        let project = store
             .transact(|tx| {
+                let existing: Option<String> = tx.sql().query_row(
+                    "SELECT (SELECT project_id FROM projects WHERE local_path = ?1 \
+                     AND removed_at IS NULL)",
+                    [repo.to_str().unwrap()],
+                    |r| r.get(0),
+                )?;
+                if let Some(id) = existing {
+                    return Ok(ProjectId::parse(&id).unwrap());
+                }
+                let project = ProjectId::generate();
                 tx.sql().execute(
                     "INSERT INTO projects (project_id, name, local_path, environment_id, \
                      created_at) VALUES (?1, 'p', ?2, 'env_x', ?3)",
@@ -614,7 +626,7 @@ mod tests {
                         now.to_string().as_str(),
                     ],
                 )?;
-                Ok(())
+                Ok(project)
             })
             .unwrap();
         let body = EventBody::TaskCreated(TaskCreatedPayload {

@@ -43,6 +43,7 @@ struct Ids<'e> {
     at: String,
     task: Option<&'e str>,
     session: Option<&'e str>,
+    project: Option<&'e str>,
 }
 
 impl Ids<'_> {
@@ -53,6 +54,10 @@ impl Ids<'_> {
     fn session(&self) -> R<&str> {
         self.session
             .ok_or_else(|| Reject("event has no session_id".into()))
+    }
+    fn project(&self) -> R<&str> {
+        self.project
+            .ok_or_else(|| Reject("event has no project_id".into()))
     }
 }
 
@@ -75,6 +80,7 @@ pub(super) fn apply(
         at: ev.occurred_at.to_rfc3339_millis(),
         task: ev.task_id.as_ref().map(|t| t.as_str()),
         session: ev.session_id.as_ref().map(|s| s.as_str()),
+        project: ev.project_id.as_ref().map(|p| p.as_str()),
     };
     route(tx, &ids, body)?;
     lifecycle::before(tx, ev, body)?;
@@ -260,6 +266,38 @@ pub(super) fn apply(
             "UPDATE tasks SET acceptance_json = ?2 WHERE task_id = ?1",
             params![ids.task()?, json(&p.checklist)?],
             "task",
+        ),
+        // P2-9a: the project registry. `lifecycle` already checked the actor (user only), that
+        // the project is new / live and that a tier change starts from the current tier.
+        EventBody::ProjectRegistered(p) => {
+            tx.execute(
+                "INSERT INTO projects (project_id, name, local_path, remote_origin, \
+                 environment_id, default_branch, created_at, policy_tier) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    ids.project()?,
+                    p.name,
+                    p.local_path,
+                    p.remote_origin,
+                    p.environment_id,
+                    p.default_branch,
+                    ids.at,
+                    p.policy_tier.map(|t| t.as_u8()),
+                ],
+            )?;
+            Ok(())
+        }
+        EventBody::ProjectRemoved(_) => update_one(
+            tx,
+            "UPDATE projects SET removed_at = ?2 WHERE project_id = ?1 AND removed_at IS NULL",
+            params![ids.project()?, ids.at],
+            "project",
+        ),
+        EventBody::ProjectPolicyTierChanged(p) => update_one(
+            tx,
+            "UPDATE projects SET policy_tier = ?2 WHERE project_id = ?1 AND removed_at IS NULL",
+            params![ids.project()?, p.to.as_u8()],
+            "project",
         ),
         // Transcript, usage and recovery bookkeeping events have no projection row, nor has
         // P2-8a's `session.client_method_handled`, nor does P2-8c's review verdict.
