@@ -161,6 +161,14 @@ impl AcpConnection {
         cmd: &AgentCommand,
         t: AcpTimeouts,
     ) -> Result<(Self, InitializeInfo, mpsc::Receiver<AcpEvent>), AcpError> {
+        Self::start_with(cmd, t, StartExtras::default()).await
+    }
+
+    async fn start_with(
+        cmd: &AgentCommand,
+        t: AcpTimeouts,
+        extras: StartExtras,
+    ) -> Result<(Self, InitializeInfo, mpsc::Receiver<AcpEvent>), AcpError> {
         let mut process = AgentProcess::spawn(cmd)?;
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|_| ProcessError::Supervision("a Tokio runtime is required".into()))?;
@@ -176,7 +184,7 @@ impl AcpConnection {
 
         let (exit_tx, exit_rx) = watch::channel(None);
         let (proc_ctl_tx, proc_ctl_rx) = oneshot::channel();
-        runtime.spawn(supervise(process, exit_tx, proc_ctl_rx));
+        runtime.spawn(supervise(process, exit_tx, proc_ctl_rx, extras.stderr));
 
         let stats = Arc::new(Mutex::new(FramingStats::default()));
         let incoming = framed_lines(stdout, DEFAULT_MAX_LINE_BYTES, Arc::clone(&stats));
@@ -557,6 +565,49 @@ fn take<T>(m: &Mutex<Option<T>>) -> Option<T> {
     lock(m).take()
 }
 
+// ---- stderr capture for the adapter connection test (P3-11) --------------------------------
+
+/// Optional additions to [`AcpConnection::start`]; later options join this struct.
+#[derive(Default)]
+struct StartExtras {
+    stderr: Option<StderrSnapshot>,
+}
+
+/// The agent's stderr tail (`AgentProcess::stderr_tail`, ≤ 64 KiB, lossy UTF-8) taken when the
+/// process task shuts the tree down. Empty before that and when spawning failed. Not redacted:
+/// the caller redacts (P2-7) before showing or storing it.
+#[derive(Debug, Clone, Default)]
+pub struct StderrSnapshot(Arc<Mutex<String>>);
+
+impl StderrSnapshot {
+    pub fn get(&self) -> String {
+        lock(&self.0).clone()
+    }
+
+    fn set(&self, tail: String) {
+        *lock(&self.0) = tail;
+    }
+}
+
+impl AcpConnection {
+    /// [`start`](Self::start) that also captures the agent's stderr. The snapshot is filled
+    /// before a failed start returns, and by [`shutdown`](Self::shutdown) after a successful one.
+    pub async fn start_capturing_stderr(
+        cmd: &AgentCommand,
+        t: AcpTimeouts,
+    ) -> (
+        StderrSnapshot,
+        Result<(Self, InitializeInfo, mpsc::Receiver<AcpEvent>), AcpError>,
+    ) {
+        let stderr = StderrSnapshot::default();
+        let extras = StartExtras {
+            stderr: Some(stderr.clone()),
+        };
+        let result = Self::start_with(cmd, t, extras).await;
+        (stderr, result)
+    }
+}
+
 /// Owns the agent process: reports the direct child's exit on `exit_tx` and runs the orderly
 /// shutdown when asked. If the request side is dropped without asking (the connection was
 /// dropped), dropping the `AgentProcess` kills the tree.
@@ -564,6 +615,7 @@ async fn supervise(
     mut process: AgentProcess,
     exit_tx: watch::Sender<Option<Option<i32>>>,
     mut ctl: oneshot::Receiver<oneshot::Sender<ExitKind>>,
+    stderr: Option<StderrSnapshot>,
 ) {
     let mut exited = false;
     loop {
@@ -571,6 +623,9 @@ async fn supervise(
             request = &mut ctl => {
                 if let Ok(reply) = request {
                     let kind = process.shutdown(ShutdownTimeouts::default()).await;
+                    if let Some(stderr) = &stderr {
+                        stderr.set(process.stderr_tail());
+                    }
                     let _ = reply.send(kind);
                 }
                 return;
