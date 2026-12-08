@@ -15,6 +15,7 @@ import { StartupGate } from './components/StartupBanner';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { EnvironmentWarning } from './components/EnvironmentWarning';
 import { ChangesView } from './components/ChangesPanel';
+import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
 import { ApprovalsView } from './components/ApprovalCard';
 import { isTauri } from './ipc/commands';
 import { LanguageProvider, useT } from './i18n/context';
@@ -135,11 +136,14 @@ function Timeline({ entries, locale }: { entries: TimelineEntry[]; locale: impor
 
 type InspectorTab = 'changes' | 'checks' | 'context';
 
-function Inspector({ session, project, settings, onClose, taskId }: { session: Session; project: Project; settings: LanguageSettings; onClose: () => void; taskId?: string }) {
+function Inspector({ session, project, settings, onClose, taskId, taskState }: { session: Session; project: Project; settings: LanguageSettings; onClose: () => void; taskId?: string; taskState?: string }) {
   const tr = useT();
   const snapshot = languageSnapshot(settings, { projectId: project.id, sessionId: session.id });
   const [tab, setTab] = useState<InspectorTab>('changes');
   const tabOrder: InspectorTab[] = ['changes', 'checks', 'context'];
+  // Desktop only; polls while the Checks tab is shown (P6-2). Demo mode never calls the backend.
+  const polled = useChecksPolling(isTauri() ? taskId : undefined, isTauri() && tab === 'checks');
+  const failed = failedCount(polled.checks);
   function handleTabKeys(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
     const current = tabOrder.indexOf(tab);
@@ -156,7 +160,7 @@ function Inspector({ session, project, settings, onClose, taskId }: { session: S
   return <aside className="inspector">
     <div className="inspector-header"><strong>{tr('inspector.workspace')}</strong><button className="icon-button" onClick={onClose} aria-label={tr('inspector.close')}><PanelRightClose size={17}/></button></div>
     <div className="inspector-tabs" role="tablist" aria-label={tr('inspector.tabs')} onKeyDown={handleTabKeys}>
-      {([['changes', tr('inspector.changes')], ['checks', tr('inspector.checks')], ['context', tr('inspector.details')]] as const).map(([id, label]) => (
+      {([['changes', tr('inspector.changes')], ['checks', failed > 0 ? tr('inspector.checksFailed', { count: failed }) : tr('inspector.checks')], ['context', tr('inspector.details')]] as const).map(([id, label]) => (
         <button key={id} id={`inspector-tab-${id}`} role="tab" tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls="inspector-pane" onClick={() => setTab(id)}>{label}</button>
       ))}
     </div>
@@ -171,7 +175,8 @@ function Inspector({ session, project, settings, onClose, taskId }: { session: S
         <div className="diff-code"><div className="diff-line context">@@ -8,3 +8,5 @@</div><div className="diff-line removed">- on: [push]</div><div className="diff-line added">+ on:</div><div className="diff-line added">+   pull_request:</div><div className="diff-line added">+   push:</div><div className="diff-line context">    branches: [main]</div></div>
         <div className="changed-file"><FileCode2 size={15}/><span>tests/workflow.test.ts</span><span className="file-delta">+6 −1</span></div>
       </>}
-      {tab === 'checks' && <>
+      {tab === 'checks' && isTauri() && <ChecksTab taskId={taskId} taskState={taskState ?? ''} poll={polled}/>}
+      {tab === 'checks' && !isTauri() && <>
         <div className="evidence-callout"><CircleAlert size={15}/> {tr('inspector.simulatedResults')}</div>
         {['TypeScript · Typecheck', 'Unit tests', 'Build'].map((label, i) => <div className="check-item" key={label}><span>{i === 2 ? <Clock3 size={15}/> : <CircleCheck size={15}/>}</span><span>{label}</span><small>{tr(i === 2 ? 'inspector.notStarted' : 'inspector.samplePass')}</small></div>)}
       </>}
