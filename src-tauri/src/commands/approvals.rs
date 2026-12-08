@@ -57,15 +57,19 @@ pub struct ApprovalView {
     /// Redacted by the backend when it was requested; render as text, never as HTML. Written by
     /// the agent: a description, never the command (#135 review B1).
     pub title: String,
-    /// The input the classifier read (`rawInput`), redacted; absent when the backend has none.
+    /// ACP permissions: the input the classifier read (`rawInput`); host-policy approvals: the
+    /// operation's target. Redacted for display; absent when the backend has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     /// `command` was longer than the bound and was cut (its text ends with a marker).
     pub command_truncated: bool,
+    /// A redaction rule replaced part of `command`: the card warns (#149 review B1).
+    pub command_redacted: bool,
     /// `toolCall.locations[].path`, redacted.
     pub locations: Vec<String>,
-    /// What the user approves (for ACP permissions it binds `command` and `locations` too); sent
-    /// back unchanged with the decision.
+    /// What the user approves; sent back unchanged with the decision. For ACP permissions this is
+    /// **not** the `operation_fingerprint` of the stored event: a per-process keyed hash that also
+    /// binds the raw input, `command`, its flags and `locations`.
     pub operation_fingerprint: Sha256Hex,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
@@ -85,6 +89,7 @@ impl ApprovalView {
             title: p.title,
             command: p.command,
             command_truncated: p.command_truncated,
+            command_redacted: p.command_redacted,
             locations: p.locations,
             operation_fingerprint: p.operation_fingerprint,
             expires_at: p.expires_at,
@@ -285,6 +290,7 @@ mod tests {
             title: "<b>Run tests</b>".into(),
             command: None,
             command_truncated: false,
+            command_redacted: false,
             locations: vec![],
             operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
             expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
@@ -302,6 +308,7 @@ mod tests {
                 "operation_kind": "tool_call",
                 "title": "<b>Run tests</b>",
                 "command_truncated": false,
+                "command_redacted": false,
                 "locations": [],
                 "operation_fingerprint": fingerprint(),
                 "expires_at": "2026-12-04T02:10:00.000Z",

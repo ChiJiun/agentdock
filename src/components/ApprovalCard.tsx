@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, approvalResolve, approvalsPending, singleLine,
+  APPROVALS_POLL_MS, approvalResolve, approvalsPending, singleLine, visibleCommand,
   type ApprovalView, type Decision, type ResolveError,
 } from '../ipc/approvals';
 import type { ApprovalState } from '../ipc/contract';
@@ -72,6 +72,9 @@ function ApprovalActions({ disabled, onDecide }: { disabled: boolean; onDecide: 
   </div>;
 }
 
+/** The command box keeps its own left-to-right direction, isolated from the card (#149 review B2). Inline, so no stylesheet can drop it. */
+const ISOLATED = { direction: 'ltr', unicodeBidi: 'isolate' } as const;
+
 export interface ApprovalCardProps {
   approval: ApprovalView;
   /** Reports its own failures; the card only guards against a second click while it runs. */
@@ -83,9 +86,12 @@ export interface ApprovalCardProps {
  * One pending approval (UX-60): operation class, the full command wrapped (cut only past the
  * backend's bound, and then marked), scope, rule and whether only the user may approve. `title`
  * and `command` come from the agent: they are React text nodes only, never HTML. The command box
- * shows only `command` (CSS `pre-wrap` keeps its line breaks); the title is the agent's own,
- * unverified description, on one quoted line, and never stands in for the command (ADR-0002
- * PRL-8, #135 review B1).
+ * shows only `command` (CSS `pre-wrap` keeps its line breaks; every other invisible or
+ * direction-changing character is shown as `⟨U+XXXX⟩`, #149 review B2). An ACP title is the
+ * agent's own, unverified description, on one line in its own box (a quote inside it closes
+ * nothing), and never stands in for the command (ADR-0002 PRL-8, #135 review B1). A host-policy
+ * title is AgentDock's and its command box holds the operation's target. Warnings: part of the
+ * command redacted, invisible characters, cut at the bound.
  */
 export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProps) {
   const tr = useT();
@@ -115,15 +121,25 @@ export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProp
   const headingId = `approval-heading-${approval.approval_id}`;
   const heading = approval.classified_kind === undefined
     ? tr('approval.kind.none') : tr(`approval.kind.${approval.classified_kind}`);
-  const title = tr('approval.agentTitle', { title: singleLine(approval.title) });
+  const host = approval.source === 'host_policy';
+  const title = singleLine(approval.title);
+  const command = approval.command === undefined ? undefined : visibleCommand(approval.command);
   return <article className="approval-card" data-approval-id={approval.approval_id} aria-labelledby={headingId}>
     <h3 id={headingId} tabIndex={-1}>{heading}</h3>
-    <p className="approval-title" title={title}>{title}</p>
-    {approval.command !== undefined
-      ? <pre className="approval-command">{approval.command}</pre>
+    <p className={host ? 'approval-title approval-title-host' : 'approval-title'}>
+      <span className="approval-title-label">{tr(host ? 'approval.hostTitle' : 'approval.agentTitle')}</span>
+      {' '}
+      <span className="approval-title-text" title={host ? undefined : title}>{title}</span>
+    </p>
+    {command !== undefined
+      ? <pre className="approval-command" style={ISOLATED}>{command.text}</pre>
       : <p className="approval-no-command">{tr('approval.noCommand')}</p>}
-    {approval.command !== undefined && approval.command_truncated
-      && <p className="approval-truncated">{tr('approval.commandTruncated')}</p>}
+    {command !== undefined && approval.command_redacted
+      && <p className="approval-warning approval-redacted">{tr('approval.commandRedacted')}</p>}
+    {command?.hidden
+      && <p className="approval-warning approval-hidden-chars">{tr('approval.commandHiddenChars')}</p>}
+    {command !== undefined && approval.command_truncated
+      && <p className="approval-warning approval-truncated">{tr('approval.commandTruncated')}</p>}
     {approval.locations.length > 0 && <div className="approval-locations">
       <small>{tr('approval.locations')}</small>
       <ul>{approval.locations.map((location, i) => <li key={`${i}-${location}`}><code>{singleLine(location)}</code></li>)}</ul>
@@ -191,17 +207,16 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
         : label.current('approval.announce', { task: name });
       if (announceTimer.current !== undefined) clearTimeout(announceTimer.current);
       setAnnouncement('');
+      // Scheduled only while `task` is shown (checked above); leaving it clears the timer.
       announceTimer.current = setTimeout(() => {
         announceTimer.current = undefined;
-        if (active.current === task) setAnnouncement(text);
+        setAnnouncement(text);
       }, ANNOUNCE_DELAY_MS);
     }
   }, []);
 
   useEffect(() => {
     active.current = taskId;
-    if (announceTimer.current !== undefined) clearTimeout(announceTimer.current);
-    announceTimer.current = undefined;
     seen.current = new Set();
     seq.current = { started: 0, applied: 0 };
     setItems([]); setDone([]); setNotice(undefined); setAnnouncement(''); setOffscreen(new Set());

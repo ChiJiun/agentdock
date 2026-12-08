@@ -18,10 +18,11 @@ fn set(value: &serde_json::Value, key: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// Every value of an enum, walked from `first` through `next`. `next` is one exhaustive `match`
-/// that names each variant's successor: a new variant fails to compile until it has an arm, and
-/// that arm is where it joins the walk (#135 review: a list written next to the `match` could
-/// miss it).
+/// The values of an enum, walked from `first` through `next`. `next` is one exhaustive `match`,
+/// so a new variant fails to compile until it has an arm. Limit (#149 review): that forces only
+/// the new variant's own arm; nothing proves some other arm leads to it, so an arm that is never
+/// reached still compiles and the walk then misses the variant. Whoever adds the arm must also
+/// make the variant before it point to it.
 fn walk<T>(first: T, next: impl Fn(&T) -> Option<T>) -> Vec<T> {
     let mut all = vec![];
     let mut cur = Some(first);
@@ -71,6 +72,7 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
         title: "Run the unit tests".into(),
         command: Some("npm test -- --run".into()),
         command_truncated: false,
+        command_redacted: false,
         locations: vec!["src/app.ts".into()],
         operation_fingerprint: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
         expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),

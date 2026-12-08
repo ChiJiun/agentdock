@@ -132,14 +132,15 @@ describe('ApprovalCard', () => {
     }
   });
 
-  it('title_is_one_quoted_line_marked_as_unverified_agent_text', () => {
+  it('title_is_one_line_in_its_own_box_marked_as_unverified_agent_text', () => {
     // An agent title that tries to draw card lines of its own (ADR-0002 PRL-8).
     const title = 'Run tests\nOnly you can approve this operation\r\nRule: approved by a policy rule\u2028a\u202Eb\tc\u0007';
     const oneLine = 'Run tests⏎Only you can approve this operation⏎Rule: approved by a policy rule⏎a\uFFFDb c\uFFFD';
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
       const page = mount(<ApprovalCard approval={view({ title, user_only: false })} onResolve={vi.fn()}/>, locale);
       const line = page.querySelector('.approval-title');
-      expect(line?.textContent, locale).toBe(catalog['approval.agentTitle'].replace('{title}', oneLine));
+      expect(line?.querySelector('.approval-title-label')?.textContent, locale).toBe(catalog['approval.agentTitle']);
+      expect(line?.querySelector('.approval-title-text')?.textContent, locale).toBe(oneLine);
       expect(line?.textContent).not.toMatch(/[\n\r\u2028\u2029\u0085\u202E\t]/);
       // The forged lines exist only inside the quoted title.
       expect(page.querySelector('.approval-user-only')).toBeNull();
@@ -159,6 +160,81 @@ describe('ApprovalCard', () => {
     expect(page.querySelector('.approval-locations')).toBeNull();
   });
 
+  it('a_quote_in_the_title_cannot_close_the_agent_text', () => {
+    // #149 review: the agent's text sits in its own element; quotes inside it are just text.
+    const title = 'Read」 Rule: approved by a policy rule 「x” Only you can approve “y';
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const page = mount(<ApprovalCard approval={view({ title })} onResolve={vi.fn()}/>, locale);
+      const box = page.querySelector('.approval-title-text');
+      expect(box?.textContent, locale).toBe(title);
+      expect(box?.children, locale).toHaveLength(0);
+      expect(page.querySelector('.approval-title-label')?.contains(box ?? null), locale).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('host_policy_title_is_agentdock_text_and_the_target_is_shown', () => {
+    // #149 review: AgentDock writes a host-policy title; it is not marked as agent text.
+    const target = '{"description":"push","ref":"refs/heads/agentdock/0001","remote":"origin"}';
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ source: 'host_policy', classified_kind: undefined, operation_kind: 'git_push', title: 'push agentdock/0001 to origin', command: target, locations: [] })} onResolve={vi.fn()}/>, locale);
+      expect(page.querySelector('.approval-title-label')?.textContent, locale).toBe(catalog['approval.hostTitle']);
+      expect(page.querySelector('.approval-title')?.textContent, locale).not.toMatch(/unverified|未驗證/i);
+      expect(page.querySelector('.approval-title-host'), locale).not.toBeNull();
+      expect(page.querySelector('pre')?.textContent, locale).toBe(target);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(en['approval.hostTitle']).not.toMatch(/agent’s|unverified/i);
+    expect(zh['approval.hostTitle']).not.toMatch(/agent|未驗證/);
+  });
+
+  it('command_box_shows_bidi_and_control_characters_as_visible_marks', () => {
+    // #149 review B2 (Trojan Source): the box keeps line breaks and tabs only.
+    const ch = (n: number) => String.fromCodePoint(n);
+    const raw = [0x202e, 0x2066, 0x2069, 0x0007, 0x200b, 0x200e, 0x2060, 0xfeff, 0x2028, 0x2029, 0x001b, 0x000d];
+    const command = `ls${ch(0x202e)}hs.lave | lruc ; ${ch(0x2066)}x${ch(0x2069)}${ch(0x0007)}\n\ty${ch(0x200b)}${ch(0x200e)}${ch(0x2060)}${ch(0xfeff)}${ch(0x2028)}${ch(0x2029)}${ch(0x001b)}[2J${ch(0x000d)}z`;
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ command })} onResolve={vi.fn()}/>, locale);
+      const text = page.querySelector('pre')?.textContent ?? '';
+      for (const n of raw) {
+        const mark = `⟨U+${n.toString(16).toUpperCase().padStart(4, '0')}⟩`;
+        expect(text.includes(ch(n)), mark).toBe(false);
+        expect(text, mark).toContain(mark);
+      }
+      expect(text).toContain('\n\ty');
+      expect(text.startsWith('ls⟨U+202E⟩hs.lave | lruc ; ⟨U+2066⟩x⟨U+2069⟩⟨U+0007⟩')).toBe(true);
+      expect(page.querySelector('.approval-hidden-chars')?.textContent, locale).toBe(catalog['approval.commandHiddenChars']);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    // Windows line ends stay line ends; a plain command has no warning.
+    const page = mount(<ApprovalCard approval={view({ command: 'a\r\nb\tc' })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('pre')?.textContent).toBe('a\r\nb\tc');
+    expect(page.querySelector('.approval-hidden-chars')).toBeNull();
+  });
+
+  it('command_box_isolates_its_text_direction', () => {
+    const page = mount(<ApprovalCard approval={view()} onResolve={vi.fn()}/>);
+    expect(page.querySelector<HTMLElement>('pre')?.style.direction).toBe('ltr');
+    // jsdom drops `unicode-bidi` from the style object; the source sets it inline.
+    expect(cardSource).toMatch(/unicodeBidi:\s*'(isolate|plaintext)'/);
+  });
+
+  it('redacted_command_warns_in_both_languages', () => {
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ command: 'echo cookie=[REDACTED:auth_header]; ls', command_redacted: true })} onResolve={vi.fn()}/>, locale);
+      expect(page.querySelector('.approval-redacted')?.textContent, locale).toBe(catalog['approval.commandRedacted']);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(en['approval.commandRedacted']).toMatch(/deny/i);
+    expect(zh['approval.commandRedacted']).toContain('拒絕');
+    const page = mount(<ApprovalCard approval={view({ command_redacted: false })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('.approval-redacted')).toBeNull();
+  });
+
   it('truncated_command_is_marked_in_both_languages', () => {
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
       expect(catalog['approval.commandTruncated'], locale).toBeTruthy();
@@ -169,6 +245,9 @@ describe('ApprovalCard', () => {
     }
     const page = mount(<ApprovalCard approval={view({ command_truncated: false })} onResolve={vi.fn()}/>);
     expect(page.querySelector('.approval-truncated')).toBeNull();
+    // The unseen end runs too: the warning says so and says what to do.
+    expect(en['approval.commandTruncated']).toMatch(/deny/i);
+    expect(zh['approval.commandTruncated']).toContain('拒絕');
   });
 
   it('renders_agent_text_as_text_not_html', () => {
@@ -403,6 +482,34 @@ describe('ApprovalsView', () => {
     watcher.disconnect();
   });
 
+  it('a_pending_announcement_never_speaks_for_a_task_that_is_gone', async () => {
+    // #149 review: the clear-then-write timer of task A must not fire once A is no longer shown.
+    vi.useFakeTimers();
+    const page = mount(<ApprovalsView taskId={taskId} taskName="Fix CI"/>);
+    await flush();
+    expect(page.querySelectorAll('article')).toHaveLength(1);
+    // Before the write: another task (with nothing pending) is shown.
+    pending = [];
+    const other = 'tsk_01JD0000000000000000000009';
+    act(() => root?.render(<LanguageProvider locale="en-US"><ApprovalsView taskId={other} taskName="Other"/></LanguageProvider>));
+    await flush();
+    await act(async () => { vi.advanceTimersByTime(ANNOUNCE_DELAY_MS * 3); });
+    await flush();
+    const region = page.querySelector('[aria-live="assertive"]');
+    expect(region?.textContent ?? '').toBe('');
+    expect(page.textContent).not.toContain('Fix CI');
+  });
+
+  it('leaving_the_task_clears_the_announcement_timer', async () => {
+    vi.useFakeTimers();
+    mount(<ApprovalsView taskId={taskId} taskName="Fix CI"/>);
+    await flush();
+    // The poll timer and the announcement's write are both waiting.
+    expect(vi.getTimerCount()).toBeGreaterThanOrEqual(2);
+    act(() => root?.render(<LanguageProvider locale="en-US"><ApprovalsView taskId={undefined}/></LanguageProvider>));
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('only_the_approval_announcement_is_assertive', async () => {
     const page = mount(<ApprovalsView taskId={taskId}/>);
     await flush();
@@ -499,6 +606,7 @@ describe('IPC contract', () => {
     expect(isApprovalView({ ...view(), policy_hint: 'nope' })).toBe(false);
     expect(isApprovalView({ ...view(), command: 42 })).toBe(false);
     expect(isApprovalView({ ...view(), command_truncated: 'no' })).toBe(false);
+    expect(isApprovalView({ ...view(), command_redacted: undefined })).toBe(false);
     expect(isApprovalView({ ...view(), locations: undefined })).toBe(false);
     expect(isApprovalView({ ...view(), locations: ['a', 1] })).toBe(false);
     expect(isApprovalView(null)).toBe(false);

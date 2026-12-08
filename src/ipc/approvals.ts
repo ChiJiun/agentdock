@@ -32,15 +32,17 @@ export interface ApprovalView {
   source: ApprovalSource;
   classified_kind?: PolicyClass;     // acp_permission only
   operation_kind: string;            // "tool_call" or an OperationKind
-  /** Agent-written description, already redacted: unverified, shown on one quoted line, never as the command. */
+  /** Already redacted. ACP: written by the agent, unverified, shown on one line in its own box, never as the command. Host policy: AgentDock's description. */
   title: string;
-  /** The input the backend classified (`rawInput`), redacted; absent when the backend has none (never filled from `title`). */
+  /** ACP: the input the backend classified (`rawInput`); host policy: the operation's target. Redacted for display; absent when the backend has none (never filled from `title`). */
   command?: string;
   /** `command` was cut at the backend's bound. */
   command_truncated: boolean;
+  /** A redaction rule replaced part of `command`; the card warns. */
+  command_redacted: boolean;
   /** `toolCall.locations[].path`, redacted. */
   locations: string[];
-  /** Binds what the card shows (for ACP requests the command and locations too); sent back with the decision. */
+  /** Sent back with the decision. For ACP requests NOT the event's `operation_fingerprint`: a per-process keyed hash that also binds the raw input. */
   operation_fingerprint: string;     // 64 lowercase hex
   expires_at?: string;               // RFC 3339
   user_only: boolean;
@@ -65,6 +67,7 @@ export function isApprovalView(v: unknown): v is ApprovalView {
     isString(v.operation_kind) && isString(v.title) &&
     optional(v.command, isString) &&
     typeof v.command_truncated === 'boolean' &&
+    typeof v.command_redacted === 'boolean' &&
     Array.isArray(v.locations) && v.locations.every(isString) &&
     isString(v.operation_fingerprint) && FINGERPRINT.test(v.operation_fingerprint) &&
     optional(v.expires_at, isString) &&
@@ -83,6 +86,24 @@ export function singleLine(text: string): string {
     .replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎')
     .replace(/\t/g, ' ')
     .replace(/[\p{Cc}\p{Bidi_Control}]/gu, REPLACEMENT);
+}
+
+/** Control, format (bidi controls included) and line/paragraph separator characters; `\r\n` first so a Windows line end stays one. */
+const INVISIBLE = /\r\n|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu;
+
+/**
+ * The command box text (#149 review B2, Trojan Source): line breaks (`\n`, `\r\n`) and tabs stay;
+ * every other control, format or separator character becomes a visible `⟨U+XXXX⟩`, so nothing can
+ * reorder or hide what the box shows. `hidden` says whether any was replaced (the card warns).
+ */
+export function visibleCommand(text: string): { text: string; hidden: boolean } {
+  let hidden = false;
+  const out = text.replace(INVISIBLE, c => {
+    if (c === '\n' || c === '\t' || c === '\r\n') return c;
+    hidden = true;
+    return `⟨U+${(c.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}⟩`;
+  });
+  return { text: out, hidden };
 }
 
 function requireTauri(command: string) {
