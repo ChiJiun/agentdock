@@ -14,7 +14,7 @@ AgentDock `v0.1.0-alpha` is an early alpha. This list is meant to be honest, not
 ## Data location (may change)
 
 - The current location is the Tauri app data directory, which on Windows is under Roaming: `%APPDATA%\dev.agentdock.desktop` (the folder name is the provisional app identifier, which may also change). This is the behavior of the current implementation (P3-7).
-- Whether the data should move to Local (`%LOCALAPPDATA%`) is still waiting for an owner decision. A later alpha may change the location and the folder name; no automatic migration is promised.
+- The owner decided on 2026-12-08 that the data moves to Local (`%LOCALAPPDATA%\dev.agentdock.desktop`); task packet P1-4 implements it. Until P1-4 is merged the location above still applies. After it, the first start of a build that finds data only in the old Roaming folder asks once whether to copy it (worktrees stay where they are) or to start with empty data; the old folder is never moved or deleted by AgentDock. The folder name may still change with the identifier.
 
 ## Git and workflow
 

@@ -1,0 +1,168 @@
+# P8-5: Task workspace UI (a: real data instead of the demo, create-task form, "Needs you" inbox in the sidebar, inspector bound to the task; b: "Done → run checks" and the commit dialog with an agent-drafted message)
+
+> **繁中摘要**：目前桌面版的主畫面仍是 demo（`src/App.tsx` 第 193–196 行用 `demoProjects`／`demoSessions`，第 272–281 行送出訊息只寫進 demo 時間軸，第 298 行 `ApprovalsView taskId={undefined}`，第 305 行 `Inspector` 沒傳 taskId，第 306 行 `SessionSwitcher` 也是 demo 資料）。**P8-5a**：Tauri 模式下完全不顯示 demo（demo 只留給非 Tauri 的瀏覽器預覽）；側欄依專案列出 task，並有依狀態分組的「需要你」收件匣（借鏡 Antigravity 的互動模式：需要你／執行中／排隊中／已結束）；建立 task 的表單（選專案、選 agent、輸入目標）；Inspector 的 Changes、Checks、Approvals、驗收清單、Findings（P8-3b 的 `FindingsPanel`）都接上選取中 task 的 `taskId`；task 在 `pr`／`ci` 時主畫面上方顯示 P8-4 的 `PrPhasePanel`，review→PR→CI 那段才能在 UI 走完（2026-12-09 第 2 輪 review B2）。第 3 輪 review 起，P8-5a 也負責專案管理與設定入口：側欄頂端的**專案切換器**（列出 `projects_list`，切換後 task 清單跟著換，旁邊的「+」開 `AddProjectForm`，有專案時也能新增）；在 P3-11 的 Settings 畫面加「Projects」分頁，掛上 P2-9b 的 `ProjectList`（移除專案、P2-10b 的變更等級都從這裡進）；新的桌面外殼要保留 Settings、環境檢查、語言、通知鈴與 Inspector 這些入口。哪個元件由哪個包掛載，一律以 `docs/tasks/ui-mount-map.md` 為準。**P8-5b**：running 時的「完成 → 跑 checks」：worktree 有變更就先開 commit 對話框，可以請 agent 擬 commit message（只是草稿，一定由使用者確認或修改後才 commit，agent 的文字不會自動被用來 commit），確認後呼叫 P8-3a 的 `task_done`（commit → verifying → 自動跑 checks）；verifying 時提供「重跑 checks」。草稿 prompt 要求使用目前的 UI 語言（zh-TW 或 en-US），不翻譯。模型等級：a 一般模型實作＋強模型審查；b 一般模型實作＋強模型審查。
+
+Issues: #2, #10, #51 | Gate (#51): G1 (usable app), G5 (commit after human confirmation), G6 | Model tier: **a: S/R; b: S/R**
+
+Line numbers refer to main `30ea8a1` (2026-12-08).
+
+Size (CONVENTIONS §0 rule 5): P8-5a is about 550 changed lines since review round 3, so it is **two PRs by default**, merged in this order: PR 1 (desktop shell, sidebar with the project switcher and groups, Settings → Projects section, Inspector binding, `PrPhasePanel` placement, App tests; ~380) and PR 2 (`CreateTaskForm` and its tests; ~170). P8-5b about 300.
+
+Two PRs:
+
+- **P8-5a**: real-data shell, sidebar with the project switcher and the "Needs you" inbox, Settings → Projects, create-task form, inspector `taskId`.
+- **P8-5b**: "Done → run checks", commit dialog with an optional agent draft, "Re-run checks".
+
+## 1. Goal and non-goals
+
+Goals:
+
+- **No demo in the desktop app (P8-5a).** When `isTauri()` is true, `App.tsx` reads only IPC data: projects from `projects_list` (P2-9b), tasks from `tasks_list` (P8-3a `TaskView`, `docs/tasks/P8-3-orchestrator-local-phases.md` §4), adapters from `adapters_list` with the last P3-11 report. `demoProjects` / `demoSessions`, the demo `Timeline`, `submitMessage`'s demo path and the demo `SessionSwitcher` are used only when `isTauri()` is false (the browser preview). The "preview" banner and footer texts are shown only in that preview.
+- **Sidebar "Needs you" inbox (P8-5a)**, interaction pattern taken from Antigravity's agent manager (closed source; pattern only, no assets or text copied): within the selected project, tasks in four groups, fixed order, each with a count:
+  - **Needs you**: `awaiting_approval`; `interrupted` (any reason); any task whose `attention_reason` is set and is not `running_in_background` (e.g. `phase_decision_pending` after checks, a `mergeable` review waiting for "Proceed to PR", CI green waiting for "Accept", `safety_stop`); `failed` until the user opened it (P8-2's acknowledgement when merged; before that, until it was selected once in this run).
+  - **Running**: `preparing`, `running`, `verifying`, `review`, `pr`, `ci` without such attention.
+  - **Queued**: `queued`.
+  - **Done**: `completed`, `cancelled`, and acknowledged `failed`.
+  The grouping is one pure function `groupTasks(views)` over `TaskView.state` and `TaskView.attention_reason`, both mirrored from the schema (`TASK_STATES`, `ATTENTION_REASONS` in `src/ipc/contract.ts`, P8-3a). Refetch on `useStoreChanges` (P8-6a).
+- **Projects and entry points (P8-5a, review round 3; [ui-mount-map.md](ui-mount-map.md))**: the top of `TaskSidebar` is a **project switcher**: the live projects of `projects_list`, the selected one highlighted, a click selects it (the task list, `TierUpgradeNotice` of P2-10b and the create-task form follow the selection; the selection is kept in `localStorage` as a UI preference and falls back to the first live project). Next to it a **"+" button opens `AddProjectForm`** in a dialog at any time (not only when there is no project); after registration the new project is selected. A "Manage projects" link opens Settings → **Projects**, a section this packet adds to P3-11's `SettingsView` (`SETTINGS_SECTIONS` gains `'projects'`) rendering P2-9b's `ProjectList` (remove, and P2-10b's "Change tier" once that merges) and an "Add project" button. `DesktopWorkspace` keeps every entry point of the main-branch shell: the Settings button (sidebar footer, enabled, opens `SettingsView`), the environment button (`EnvironmentPanel`), the language button (`LanguageSettingsPanel`), the inbox bell (`MonitorInbox`, P8-2) and the Inspector toggle. **Bell before P8-2 (review round 4)**: in desktop mode `MonitorInbox` gets `items={[]}` (never `demoMonitorItems`), the bell shows no count and the inbox says "No notifications yet"; P8-2 later feeds it from `attention_list`. Whichever of P8-2 and P8-5a merges second keeps the other's bell wiring (`attention_list`, `InboxBadge` on the bell). The header's session-search button (`header.switchSessions`, `App.tsx` 289, opens the demo `SessionSwitcher`) is rendered in the preview only.
+- **Create task (P8-5a)**: "New task" opens `CreateTaskForm`: project (live projects only; none → link to "Add project", P2-9b), agent (configured adapters; each shows its last connection test result from P3-11 or "not tested"; an untested or failing adapter can still be chosen after a warning), objective (1..=20,000 chars, counter), "Create" → `taskCreate` (P8-3a `task_create`; T01 by `user`). The new task is selected; it appears under Queued / Running as the scheduler moves it.
+- **Inspector bound to the task (P8-5a)**: `Inspector` receives `taskId` of the selected task; `ChangesView` (line 166), `ApprovalsView` (line 298, today `taskId={undefined}`), the Checks tab (P6-2), `AcceptanceChecklist` (P6-3) and the Findings tab (`FindingsPanel`, P8-3b) all get it; `TaskActions` and `InterruptedTaskNotice` (P8-3a) are rendered in the task header. **`AcceptanceChecklist` data (review round 4 B1)**: `taskId` = the selected task; `checklist` = `TaskView.acceptance` (P8-3a §4; the task's `tasks.acceptance_json`, `null` → `undefined`); `canDefine` = `TaskView.state` is `queued`, `preparing` or `running` (the backend checks again, `acceptance_wrong_state`); `configuredChecks` is **not passed** in alpha (no prerequisite of P8-5a lists a project's check names; an unknown check name is refused by `acceptance_define` with `acceptance_unknown_check`, shown by code); `onChanged` = refetch `tasks_list`. Every prop of every component this packet mounts, and its source, is in [ui-mount-map.md](ui-mount-map.md) §1.
+- **Review → PR → CI exits (P8-5a, review round 2 B2)**: the "Needs you" cases `mergeable` review and CI green need their buttons on screen. When the selected task is in `review`, the Inspector opens the Findings tab (its "Proceed to PR / Accept without PR / Send back" buttons are P8-3b's); this also happens when the Inspector was closed: selecting a task in `review`, or the selected task entering `review`, opens the Inspector on Findings, and the task header shows "Review results", which does the same after the user closed it (review round 4); when it is in `pr` or `ci`, `PrPhasePanel` (P8-4: push, create PR, blockers, CI status, "Accept", "Send back", "Give up") is rendered between the task header and the main pane, with the selected `taskId`. Both components are used unchanged.
+- **Done → run checks (P8-5b)**: in `running` (implementation session idle), the header shows **"Done — run checks"**. If the Changes summary (P7-1) says the worktree is dirty, `CommitDialog` opens first; otherwise `taskDone(task, null)` directly (P8-3a `implementation_done`: T13 by `user` → `verifying` → checks run automatically).
+- **Commit dialog (P8-5b)**: shows the changed files (P7-1 summary, as text), a message field and **"Ask the agent for a draft"** → `task_commit_draft(task)` → `TaskService::draft_commit_message`, which sends the implementation session a fixed prompt (origin `orchestrator`) asking for a message only between `COMMIT-MESSAGE <nonce>` and `END <nonce>` lines and for no file changes; the draft is parsed from that turn's agent text (P8-6a's transcript reader) and returned as text: subject ≤ 72 chars, body ≤ 2,000 chars, otherwise `draft_unparseable`. The draft fills the field; **only "Commit and run checks" commits**, with exactly the text in the field (empty → refused). If the worktree changed during the draft turn (the agent edited files anyway), the dialog reloads the file list and says so before the user can commit.
+- **Re-run checks (P8-5b)**: in `verifying` with errored / cancelled results or the "no check runnable" block, "Re-run checks" → `task_rerun_checks` → P8-3a `rerun_checks`. This is the **only** re-run path for a task in desktop mode (review round 4): P6-2's `ChecksPanel` "Run again" (enabled only in `verifying`, P6-2 §5 step 5) is switched from `checks_run` to `task_rerun_checks`, so every re-run goes through the phase decision of P8-3a; `checks_run` stays registered and has no desktop caller.
+
+Non-goals: an issue picker in the form (P8-3a's `task_create` accepts an issue; the UI is V1); editing a task after creation; multiple agents per task; drag-and-drop; desktop notifications; the transcript and composer (P8-6b); the content of the findings and PR / CI panels (P8-3b, P8-4; this packet only places them); automatic commit message without the user's confirmation.
+
+## 2. Prerequisites and parallel work
+
+- P8-5a prerequisites: P8-3a (`tasks_list`, `task_create`, `TaskActions`, `InterruptedTaskNotice`), P8-3b (`FindingsPanel`), P8-4 (`PrPhasePanel`), P2-9b (`projects_list`, `AddProjectForm`, `ProjectList`), P3-11 (`adapterTest` reports, `src/ipc/adapters.ts`, `SettingsView`), P8-6a (`useStoreChanges`).
+- P8-5b prerequisites: P8-5a, P7-1b (Changes tab and summary), P6-2 (Checks tab), P8-6a (transcript reader for the draft turn).
+- Parallel: P3-12. P8-6b, P9-3, P8-5b and P2-10b all edit files of P8-5a after it: adjacent-line conflicts only; the later PR rebases.
+- Overlap with open PRs: #147 (P6-2) creates the Checks tab that P8-5a binds; P8-5a starts after #147 is merged.
+- Dependants: P8-6b, P9-3, P8-7, P9-2b, P2-10b.
+
+## 3. Files
+
+P8-5a new:
+
+- `src/lib/groupTasks.ts`, `src/lib/groupTasks.test.ts` (`groupTasks`, `TaskGroup`)
+- `src/components/TaskSidebar.tsx`, `src/components/TaskSidebar.test.tsx`
+- `src/components/CreateTaskForm.tsx`, `src/components/CreateTaskForm.test.tsx`
+
+P8-5a modified: `src/App.tsx` (lines 193–196, 272–281, 298, 301, 305, 306 and the shell: real data in Tauri mode, demo only in the preview; `PrPhasePanel` placement; the `Inspector` function at line 138 gains the Findings and Acceptance tabs if P8-3b / P6-3 have not added them, and opens Findings by default in `review`; lines 79 and 111, the disabled "Add project" and Settings buttons of the demo sidebar, stay as they are in the preview only), `src/components/SettingsView.tsx` (created by P3-11; the Projects section), `src/i18n/messages.ts`, `src/styles.css`. Uses (not modified): `src/components/FindingsPanel.tsx` (created by P8-3b), `src/components/PrPhasePanel.tsx` (created by P8-4), `src/components/ProjectList.tsx` and `src/components/AddProjectForm.tsx` (created by P2-9b), `src/components/AcceptanceChecklist.tsx`, `src/components/EnvironmentPanel.tsx`, `src/components/LanguageSettingsPanel.tsx`, `src/components/MonitorInbox.tsx` (main). Uses (not modified): `src/ipc/tasks.ts` (created by P8-3a; `TaskView.acceptance` for the Acceptance tab), `src/ipc/projects.ts` (created by P2-9b), `src/ipc/adapters.ts` (created by P3-11; `lastAdapterReports()` for the agent picker), `src/hooks/useStoreChanges.ts` (created by P8-6a).
+
+P8-5b new:
+
+- `src/components/CommitDialog.tsx`, `src/components/CommitDialog.test.tsx`
+- `crates/agentdock-orchestrator/src/tasks/commit_draft.rs` (`draft_commit_message`, the pure parser `parse_commit_draft`), `crates/agentdock-orchestrator/tests/commit_draft.rs`
+
+P8-5b modified: `crates/agentdock-orchestrator/src/tasks/mod.rs` (`pub mod commit_draft;`, `TaskService::draft_commit_message`), `crates/agentdock-orchestrator/src/tasks/prompts.rs` (created by P8-3a, a prerequisite of P8-5a; the commit-draft prompt template), `src-tauri/src/commands/tasks.rs` (created by P8-3a; `task_commit_draft`, `task_rerun_checks`, codes `draft_unparseable`, `draft_busy`), `src-tauri/tests/fixtures/ipc/task_view.json` (created by P8-3a; `error_codes`), `src/ipc/tasks.ts` (created by P8-3a; wrappers and `TASK_ERROR_CODES`), ripple for the two new codes (CONVENTIONS §0 rule 6): `rg -n "TaskError::|TASK_ERROR_CODES|error_codes" crates src-tauri src` (known: the three files just named; `npm run typecheck` is part of the acceptance), the registration of the two commands (CONVENTIONS §0 rule 8): `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-task-commit-draft`, `allow-task-rerun-checks`), `src-tauri/tests/command_registration.rs`; `src/App.tsx` (header button), `src/i18n/messages.ts`, `src/components/ChecksPanel.tsx` and `src/components/ChecksPanel.test.tsx` (created by P6-2, a prerequisite; "Run again" calls `task_rerun_checks`, §1).
+
+Crate deps used: agentdock-orchestrator: agentdock-core, agentdock-store, rand, serde, thiserror, tokio; src-tauri: agentdock-orchestrator, serde, tauri
+
+## 4. Public types and signatures
+
+```ts
+// src/lib/groupTasks.ts (P8-5a)
+import { type TaskView } from '../ipc/tasks';        // reuse of P8-3a's TaskView
+export const TASK_GROUPS = ['needs_you', 'running', 'queued', 'done'] as const;   // UI-only grouping, not IPC
+export type TaskGroup = typeof TASK_GROUPS[number];
+export function groupTasks(views: TaskView[], openedFailed: ReadonlySet<string>): Record<TaskGroup, TaskView[]>;
+
+// src/components/TaskSidebar.tsx (P8-5a); data from DesktopWorkspace (projects_list, tasks_list)
+export function TaskSidebar(props: { projects: ProjectView[]; selectedProjectId: string | null; tasks: TaskView[];
+  selectedTaskId: string | null; openedFailed: ReadonlySet<string>; onSelectProject: (id: string) => void;
+  onSelectTask: (id: string) => void; onAddProject: () => void; onManageProjects: () => void;
+  onNewTask: () => void; onOpenSettings: () => void }): JSX.Element;
+// src/components/CreateTaskForm.tsx (P8-5a); projects from projects_list, adapters from adapters_list,
+// test results from lastAdapterReports() (P3-11); onCreated receives the new task id (selected by the caller)
+export function CreateTaskForm(props: { projects: ProjectView[]; initialProjectId?: string; initialAdapterId?: string;
+  onCreated: (taskId: string) => void; onAddProject: () => void; onCancel?: () => void }): JSX.Element;
+```
+
+`ProjectView` is P2-9b's type from `src/ipc/projects.ts`, `TaskView` P8-3a's from `src/ipc/tasks.ts` (both reused, not redefined).
+
+```rust
+// crates/agentdock-orchestrator/src/tasks/commit_draft.rs (P8-5b)
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CommitDraft { pub subject: String, pub body: Option<String> }
+/// Pure. `text` = the agent text of the draft turn; exactly one block between the nonce lines, else None.
+pub fn parse_commit_draft(text: &str, nonce: &str) -> Option<CommitDraft>;
+// TaskService gains (adds a method to P8-3a's TaskService):
+//   pub async fn draft_commit_message(&self, task: &TaskId) -> Result<CommitDraft, TaskError>;
+//   errors: TaskError::Transition("draft_busy") when a turn is running, ("draft_unparseable") when parsing fails
+```
+
+```ts
+// src/ipc/tasks.ts gains (P8-5b; extends P8-3a's module)
+export async function taskCommitDraft(taskId: string): Promise<{ subject: string; body: string | null }>;
+export async function taskRerunChecks(taskId: string): Promise<void>;
+```
+
+## 5. Implementation steps
+
+### P8-5a
+
+1. Write the §6 tests.
+2. `groupTasks` exactly as §1; a table test over every value of `TASK_STATES` × a set of `ATTENTION_REASONS` values (taken from the arrays, never typed in the test).
+3. `App.tsx`: split the shell into `DesktopWorkspace` (Tauri) and the existing preview (non-Tauri). `DesktopWorkspace` loads projects and tasks, keeps the selected project and task, refetches on `headSeq`, and renders the top bar (environment, language, inbox bell, Inspector toggle), `TaskSidebar` (project switcher with "+" → `AddProjectForm` dialog and "Manage projects" → Settings → Projects; the groups; "New task"; the Settings button in the footer → `SettingsView`), the task header (`TaskActions`, `InterruptedTaskNotice`), `PrPhasePanel` with the selected `taskId` when the task is in `pr` or `ci`, the main pane placeholder that P8-6b fills, and `Inspector taskId={selected}` (tabs Changes, Checks, Acceptance, Findings; Findings selected when the task enters `review`, opening the Inspector if it is closed, plus the header button "Review results"; approvals are not an Inspector tab: `ApprovalsView taskId={selected}` stays in the main pane where line 298 puts it, and P8-6b moves that single placement into its `ApprovalDock`).
+4. `CreateTaskForm` as §1; errors by `TASK_ERROR_CODES` with messages.
+5. Empty states: no project → "Add a project to start" with `AddProjectForm`; no task → "Create your first task".
+6. `SettingsView` Projects section: `ProjectList` of all live projects and an "Add project" button (same dialog); after a removal the switcher drops the project and selects another one (or the empty state).
+
+### P8-5b
+
+1. Write the §6 tests.
+2. `draft_commit_message(task, locale)`: under the task lock check `running` and the implementation session idle (else `draft_busy`); nonce 16 hex chars (`rand`, as P8-3b); release the lock; send the template prompt (origin `orchestrator`), which asks for the draft in the UI language passed by the command (`zh-TW` or `en-US`, from `uiLocale`; `docs/architecture/language-policy.md`) and is not translated by AgentDock; wait for the turn's end (2 min timeout → `draft_unparseable`); read the turn's agent text with P8-6a's transcript reader; `parse_commit_draft`; redact (P2-7).
+3. `CommitDialog` (props `{ taskId, onClose, onCommitted }`; it loads `changes_summary(taskId)` itself; `onCommitted` → refetch `tasks_list`) as §1; "Commit and run checks" → `taskDone(task, message)`; errors shown by code.
+4. Header button and "Re-run checks" per §1.
+
+## 6. Tests to write first
+
+P8-5a — `src/lib/groupTasks.test.ts`: every `TASK_STATES` value lands in exactly one group; `awaiting_approval` and every `interrupted` → `needs_you`; `running` with `phase_decision_pending` → `needs_you`; `running` without attention → `running`; `failed` → `needs_you` until in `openedFailed`, then `done`. `TaskSidebar.test.tsx`: groups in fixed order with counts; titles rendered as text. `CreateTaskForm.test.tsx`: create disabled with an empty objective or no project; an adapter with a failed test shows the warning but can be chosen; submit sends `{ projectId, adapterId, objective }` exactly once. An `App` test: in Tauri mode (mocked `isTauri`), none of the demo project names appear; `ApprovalsView` and `ChangesView` receive the selected `taskId`; a task in `review` shows `FindingsPanel` with that `taskId`; a task in `pr` and one in `ci` show `PrPhasePanel` with that `taskId`; a task in `running` shows neither panel. Projects and entry points (review round 3): with two projects the switcher lists both and selecting the second shows only its tasks and passes its id to `CreateTaskForm`; with one project already registered the "+" button still opens `AddProjectForm`, and a successful registration selects the new project; "Manage projects" opens `SettingsView` on the Projects section with `ProjectList`; the Settings button is enabled (not `disabled`) in Tauri mode and opens `SettingsView`; the environment button, language button and bell are present in `DesktopWorkspace`; the Inspector Acceptance tab receives the selected `taskId`. Review round 4: a task whose `TaskView.acceptance` has two items shows both item descriptions in the Acceptance tab, and `canDefine` is false for a task in `verifying`; with the Inspector closed, selecting a task in `review` opens it on `FindingsPanel`, and "Review results" reopens it after it is closed; in Tauri mode the bell has no count and its inbox lists none of the demo monitor items, and the session-search button is absent; when P8-2 merged before this packet, `InboxBadge` is still rendered on the bell and the inbox is fed by `attention_list` (the test is written against whichever is on main when this PR opens).
+
+P8-5b — `crates/agentdock-orchestrator/tests/commit_draft.rs` and unit tests: `parse_commit_draft` table (one block → draft; two blocks, wrong nonce, subject > 72 chars, missing end line → `None`); `draft_never_commits` (mock `scripted` replies with a valid block → draft returned; `git status` unchanged, no commit, no `task.state_changed`); `draft_busy_while_turn_runs`. `ChecksPanel.test.tsx` (P8-5b addition): in `verifying`, "Run again" calls `task_rerun_checks` with the task id and never `checks_run`. `CommitDialog.test.tsx`: the draft only fills the field; "Commit and run checks" sends the field's text; empty field disables it; a changed file list after the draft shows the notice.
+
+## 7. Acceptance commands and expected results
+
+```bash
+npm run typecheck && npm test && npm run build                   # P8-5a and P8-5b UI tests pass
+cargo test -p agentdock-orchestrator --test commit_draft          # P8-5b
+cargo test -p agentdock-desktop --test command_registration       # P8-5b: task_commit_draft, task_rerun_checks
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Manual (owner, P9-2b steps 6, 8 and 9): create a task from the form, see it move Queued → Running → Needs you; press "Done — run checks", ask for a draft, edit it, commit, and see the checks run.
+
+## 8. Spec references and porting sources
+
+- P8-3 §1 (create, implementation done, verify), §4 (`TaskView`), §5 step 10–11 (UI exits), P8-3b step 6 (`FindingsPanel`); P8-4 step 5 (`PrPhasePanel`); P8-2 §1 (attention sections and acknowledgement); `docs/ux/states-and-indicators.md`; `docs/architecture/language-policy.md` (draft language).
+- Antigravity (Google, closed source; `docs/sources.md`): the agent manager's inbox grouped by what needs the user — interaction pattern only.
+- No porting source.
+
+## 9. Dependencies
+
+None new (`rand` is added to the orchestrator by P8-3b; if P8-5b merges first it adds it under CONVENTIONS §0 rule 2 (b), and says so in the PR).
+
+## 10. Model tier
+
+P8-5a: standard model implements, strong model reviews (no demo leak, correct task binding). P8-5b: standard model implements, strong model reviews (agent text never commits).
+
+## 11. Common mistakes and pitfalls
+
+- Leaving a demo array reachable in Tauri mode (it looks like real data).
+- Grouping by hard-coded state strings instead of the mirrored arrays.
+- Committing the agent's draft without the user's click, or with text other than the field's.
+- Sending the draft prompt while a turn runs.
+- Passing `taskId` to some inspector tabs and not others; leaving `FindingsPanel` or `PrPhasePanel` unmounted, so a `mergeable` review or a green CI has no button.
+- Offering "Add project" only in the empty state, or dropping an entry point of the old shell (Settings, environment, language, bell): the user could no longer add a second project or reach the settings. Check every row of [ui-mount-map.md](ui-mount-map.md) whose mounting packet is P8-5a.
+
+## 12. Reviewer checklist
+
+- [ ] In Tauri mode, is every visible item from IPC?
+- [ ] Does each task land in exactly one group, and does every "needs you" case have an exit in the task view (P8-3 §5 step 11)?
+- [ ] Is the draft only a draft (no commit, no transition)?
+- [ ] Do all inspector tabs receive the selected task id, and are `FindingsPanel` (review) and `PrPhasePanel` (pr / ci) reachable for the selected task?
+- [ ] Can the user switch projects, add a project when one exists, open Settings → Projects (`ProjectList`) and Settings at all from the main screen?
+- [ ] Is every row of `ui-mount-map.md` with mounting packet P8-5a done?
