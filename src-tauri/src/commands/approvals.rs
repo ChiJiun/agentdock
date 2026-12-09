@@ -43,8 +43,9 @@ impl From<Decision> for UserDecision {
     }
 }
 
-/// One pending approval as the approval card shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One pending approval as the approval card shows it. `Debug` prints sizes and flags only: the
+/// display form of `command` and `locations` may hold a secret.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovalView {
     pub approval_id: ApprovalId,
     pub task_id: TaskId,
@@ -70,6 +71,9 @@ pub struct ApprovalView {
     pub locations: Vec<String>,
     /// A redaction rule replaced part of a location; like `command_redacted`.
     pub locations_redacted: bool,
+    /// The card cannot show all of what runs (a length bound cut the command, its original or a
+    /// location): approving is `incomplete`, only denying is possible (#149 round 3 review).
+    pub incomplete: bool,
     /// What the user approves; sent back unchanged with the decision. For ACP permissions this is
     /// **not** the `operation_fingerprint` of the stored event: a per-process keyed hash that also
     /// binds the raw input, `command`, its flags and `locations`.
@@ -95,11 +99,35 @@ impl ApprovalView {
             command_redacted: p.command_redacted,
             locations: p.locations,
             locations_redacted: p.locations_redacted,
+            incomplete: p.incomplete,
             operation_fingerprint: p.operation_fingerprint,
             expires_at: p.expires_at,
             user_only: p.user_only,
             policy_hint: PolicyHint::AskUser,
         }
+    }
+}
+
+impl std::fmt::Debug for ApprovalView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalView")
+            .field("approval_id", &self.approval_id)
+            .field("task_id", &self.task_id)
+            .field("source", &self.source)
+            .field("classified_kind", &self.classified_kind)
+            .field("operation_kind", &self.operation_kind)
+            .field("title_chars", &self.title.len())
+            .field("command_chars", &self.command.as_ref().map(String::len))
+            .field("command_truncated", &self.command_truncated)
+            .field("command_redacted", &self.command_redacted)
+            .field("locations", &self.locations.len())
+            .field("locations_redacted", &self.locations_redacted)
+            .field("incomplete", &self.incomplete)
+            .field("operation_fingerprint", &self.operation_fingerprint)
+            .field("expires_at", &self.expires_at)
+            .field("user_only", &self.user_only)
+            .field("policy_hint", &self.policy_hint)
+            .finish()
     }
 }
 
@@ -112,6 +140,7 @@ pub fn approval_error_code(err: &ApprovalError) -> &'static str {
         ApprovalError::WrongTask => "wrong_task",
         ApprovalError::FingerprintMismatch => "fingerprint_mismatch",
         ApprovalError::RevealRequired => "reveal_required",
+        ApprovalError::Incomplete => "incomplete",
         ApprovalError::Rejected(_) => "rejected",
     }
 }
@@ -288,6 +317,7 @@ mod tests {
             ApprovalError::WrongTask,
             ApprovalError::FingerprintMismatch,
             ApprovalError::RevealRequired,
+            ApprovalError::Incomplete,
             ApprovalError::Rejected("x".into()),
         ];
         // A new variant fails to compile here until it is listed above.
@@ -299,6 +329,7 @@ mod tests {
                 | ApprovalError::WrongTask
                 | ApprovalError::FingerprintMismatch
                 | ApprovalError::RevealRequired
+                | ApprovalError::Incomplete
                 | ApprovalError::Rejected(_) => {}
             }
         }
@@ -350,6 +381,7 @@ mod tests {
             command_redacted: false,
             locations: vec![],
             locations_redacted: false,
+            incomplete: false,
             operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
             expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
             user_only: false,
@@ -369,12 +401,20 @@ mod tests {
                 "command_redacted": false,
                 "locations": [],
                 "locations_redacted": false,
+                "incomplete": false,
                 "operation_fingerprint": fingerprint(),
                 "expires_at": "2026-12-04T02:10:00.000Z",
                 "user_only": false,
                 "policy_hint": "ask_user"
             })
         );
+        // `Debug` never prints what the card shows.
+        let shown = ApprovalView {
+            command: Some("curl -H 'Authorization: Bearer s3cr3t' x".into()),
+            locations: vec!["src/s3cr3t".into()],
+            ..view
+        };
+        assert!(!format!("{shown:?}").contains("s3cr3t"), "{shown:?}");
     }
 
     /// The reveal shape; its `Debug` never prints the unredacted input.

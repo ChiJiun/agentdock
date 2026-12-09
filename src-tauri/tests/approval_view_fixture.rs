@@ -40,7 +40,8 @@ fn all_errors() -> Vec<ApprovalError> {
         ApprovalError::Expired => Some(ApprovalError::WrongTask),
         ApprovalError::WrongTask => Some(ApprovalError::FingerprintMismatch),
         ApprovalError::FingerprintMismatch => Some(ApprovalError::RevealRequired),
-        ApprovalError::RevealRequired => Some(ApprovalError::Rejected("x".into())),
+        ApprovalError::RevealRequired => Some(ApprovalError::Incomplete),
+        ApprovalError::Incomplete => Some(ApprovalError::Rejected("x".into())),
         ApprovalError::Rejected(_) => None,
     })
 }
@@ -76,6 +77,7 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
         command_redacted: false,
         locations: vec!["src/app.ts".into()],
         locations_redacted: false,
+        incomplete: false,
         operation_fingerprint: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
         expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
         user_only: false,

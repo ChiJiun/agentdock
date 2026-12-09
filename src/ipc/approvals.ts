@@ -17,7 +17,7 @@ export type { PolicyClass };
 export const POLICY_HINTS = ['ask_user', 'policy_denied', 'policy_approved'] as const;
 export type PolicyHint = typeof POLICY_HINTS[number];
 /** IPC-only: authority = `approval_error_code` in commands/approvals.rs; approval_values.json `resolve_errors`. */
-export const RESOLVE_ERRORS = ['not_found', 'not_pending', 'expired', 'wrong_task', 'fingerprint_mismatch', 'reveal_required', 'rejected'] as const;
+export const RESOLVE_ERRORS = ['not_found', 'not_pending', 'expired', 'wrong_task', 'fingerprint_mismatch', 'reveal_required', 'incomplete', 'rejected'] as const;
 export type ResolveError = typeof RESOLVE_ERRORS[number];
 /** IPC-only: authority = Rust `Decision` (the `decision` parameter); approval_values.json `decisions`. */
 export const DECISIONS = ['approve', 'deny'] as const;
@@ -44,6 +44,8 @@ export interface ApprovalView {
   locations: string[];
   /** Like `command_redacted`, for a location. */
   locations_redacted: boolean;
+  /** The card cannot show all of what runs (the command, its original or a location was cut): the backend refuses to approve (`incomplete`); only Deny. */
+  incomplete: boolean;
   /** Sent back with the decision. For ACP requests NOT the event's `operation_fingerprint`: a per-process keyed hash that also binds the raw input. */
   operation_fingerprint: string;     // 64 lowercase hex
   expires_at?: string;               // RFC 3339
@@ -72,6 +74,7 @@ export function isApprovalView(v: unknown): v is ApprovalView {
     typeof v.command_redacted === 'boolean' &&
     Array.isArray(v.locations) && v.locations.every(isString) &&
     typeof v.locations_redacted === 'boolean' &&
+    typeof v.incomplete === 'boolean' &&
     isString(v.operation_fingerprint) && FINGERPRINT.test(v.operation_fingerprint) &&
     optional(v.expires_at, isString) &&
     typeof v.user_only === 'boolean' &&
@@ -92,23 +95,37 @@ export function isApprovalReveal(v: unknown): v is ApprovalReveal {
 /**
  * Characters the command box and agent text show as a visible `⟨U+XXXX⟩` (#149 reviews): control,
  * format (bidi controls included), line/paragraph separators, default-ignorable characters
- * (variation selectors, Hangul fillers, …), the blank braille pattern and every space but U+0020.
+ * (variation selectors, Hangul fillers, …), private use (the redactor's reserved placeholders),
+ * U+FFFD (what the backend shows for them), the blank braille pattern and every space but U+0020.
  * `\r\n` first so a Windows line end stays one.
  */
-const INVISIBLE = /\r\n|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}⠀ᅟᅠㅤﾠ]|(?! )\p{Zs}/gu;
+const INVISIBLE = /\r\n|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Co}�⠀ᅟᅠㅤﾠ]|(?! )\p{Zs}/gu;
 /** Right-to-left scripts (Hebrew, Arabic, Syriac, Thaana, NKo, … and their presentation forms): they reorder text without any control character, so the card warns. */
 const RTL = /[֐-ࣿיִ-﷿ﹰ-﻾\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u;
 
 const mark = (c: string) => `⟨U+${(c.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}⟩`;
 
+/** The backend's own truncation marker: its `…` is not a look-alike the user must be warned about. */
+const CUT_MARKER = /…\[truncated [0-9]+ chars\]/g;
+
+/**
+ * Text that runs looks like other text (#149 round 3 review): a full-width or compatibility
+ * character (`＃`, `；`, `｜`, …) reads as the ASCII one it normalizes to under NFKC.
+ */
+const looksAlike = (text: string) => {
+  const rest = text.replace(CUT_MARKER, '');
+  return rest.normalize('NFKC') !== rest;
+};
+
 /**
  * The command box text (#149 review B2, Trojan Source): line breaks (`\n`, `\r\n`) and tabs stay;
  * every other {@link INVISIBLE} character becomes a visible `⟨U+XXXX⟩`, so nothing can hide in
- * what the box shows. `hidden` says whether any was replaced or the text holds right-to-left
- * characters (the card warns).
+ * what the box shows. `hidden` says whether any was replaced, the text holds right-to-left
+ * characters or (unless `lookAlike` is false: an agent title in Chinese has full-width
+ * punctuation) characters that NFKC changes. The card warns then.
  */
-export function visibleCommand(text: string): { text: string; hidden: boolean } {
-  let hidden = RTL.test(text);
+export function visibleCommand(text: string, lookAlike = true): { text: string; hidden: boolean } {
+  let hidden = RTL.test(text) || (lookAlike && looksAlike(text));
   const out = text.replace(INVISIBLE, c => {
     if (c === '\n' || c === '\t' || c === '\r\n') return c;
     hidden = true;
@@ -120,11 +137,15 @@ export function visibleCommand(text: string): { text: string; hidden: boolean } 
 /**
  * Agent text on one line (ADR-0002 PRL-8): every line break becomes ⏎, a tab a space, and every
  * other {@link INVISIBLE} character the same visible mark as in the command box, so it cannot
- * draw lines of its own on a card or hide anything.
+ * draw lines of its own on a card or hide anything. `hidden` as {@link visibleCommand}; line
+ * breaks and tabs do not count.
  */
-export function singleLine(text: string): string {
-  return visibleCommand(text.replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎').replace(/\t/g, ' ')).text;
+export function singleLine(text: string, lookAlike = true): { text: string; hidden: boolean } {
+  return visibleCommand(text.replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎').replace(/\t/g, ' '), lookAlike);
 }
+
+/** Text the agent sent that looks like a redaction or truncation marker of the backend. */
+export const LITERAL_MARKER = /\[REDACTED:|\[truncated /;
 
 function requireTauri(command: string) {
   if (!isTauri()) throw new Error(`${command} unavailable: not running inside Tauri`);
