@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use agentdock_core::redact::Redactor;
 use agentdock_integrations::git::write::{
-    commit_all, push_ref, remote_ref_sha, WriteError, MAX_COMMIT_MESSAGE_CHARS,
+    commit_all, first_parent, push_ref, remote_ref_sha, WriteError, MAX_COMMIT_MESSAGE_CHARS,
 };
 use agentdock_integrations::git::Git;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
@@ -494,4 +494,22 @@ async fn remote_is_mirror_reads_the_config() {
     for bad in ["https://example.invalid/x.git", "", "a b", "-c"] {
         assert!(f.git.remote_is_mirror(&f.wt, bad).await.is_err(), "{bad:?}");
     }
+}
+
+#[tokio::test]
+async fn first_parent_of_child_and_root() {
+    let f = fx().await;
+    let root = plain(&f.repo, &["rev-list", "--max-parents=0", "HEAD"]);
+    f.commit_file("child.txt", "child\n").await;
+    let child = plain(&f.repo, &["rev-parse", "HEAD"]);
+    let parent = plain(&f.repo, &["rev-parse", "HEAD^"]);
+    assert_eq!(
+        first_parent(&f.git, &f.wt, &child).await.unwrap(),
+        Some(parent)
+    );
+    assert_eq!(first_parent(&f.git, &f.wt, &root).await.unwrap(), None);
+    assert!(matches!(
+        first_parent(&f.git, &f.wt, "HEAD").await,
+        Err(WriteError::BadArgument)
+    ));
 }

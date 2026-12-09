@@ -48,7 +48,9 @@ P7-2b new:
 - `crates/agentdock-orchestrator/src/publish_pr.rs` (`PublishService::create_pr`, `reconcile` for `pr_create`)
 - `crates/agentdock-orchestrator/tests/publish_pr.rs`
 
-Modified: `crates/agentdock-integrations/src/git.rs` (or `git/mod.rs`), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/` (new `publish.rs`: `task_commit`, `task_push`, `task_create_pr`, `operation_reconcile`; update `build.rs` and `capabilities/default.json`).
+Modified: `crates/agentdock-integrations/src/git.rs` (or `git/mod.rs`), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/` (P7-2b, after P8-3a's per-project services: new `publish.rs`: `task_commit`, `task_push`, `task_create_pr`, `operation_reconcile`; update `build.rs` and `capabilities/default.json`).
+
+Open items found in the P7-2a reviews (pushed-this-round contract gap, what is left for P7-2b): README "Existing document issues".
 
 Modified (manifests, the `+` entries below, §9): `crates/agentdock-orchestrator/Cargo.toml`.
 
@@ -91,6 +93,9 @@ pub async fn remote_exists(git: &crate::git::Git, worktree: &ScopedPath, name: &
 // outside the caller allowlist).
 impl Git { pub async fn remote_is_mirror(&self, cwd: &ScopedPath, remote: &str) -> Result<bool, GitError>; }
 
+/// First parent of `sha` (None for a root commit); read-only (`commit`'s "did git commit run" check).
+pub async fn first_parent(git: &crate::git::Git, worktree: &ScopedPath, sha: &str) -> Result<Option<String>, WriteError>;
+
 /// git ls-remote --refs <remote> refs/heads/<branch>. Ok(None) = ref absent on the remote.
 pub async fn remote_ref_sha(git: &crate::git::Git, worktree: &ScopedPath, remote: &str, branch: &str)
     -> Result<Option<String>, crate::git::GitError>;
@@ -119,7 +124,7 @@ pub enum PublishError {
     #[error("already pushed")] AlreadyDone { remote_sha: String },
     #[error("operation is not in a reconcilable state")] NotReconcilable,
     #[error(transparent)] Write(#[from] agentdock_integrations::git::WriteError),
-    #[error(transparent)] Gh(#[from] agentdock_integrations::github::GhError),
+    #[error(transparent)] Gh(#[from] agentdock_integrations::github::GhError),   // P7-2b
     #[error(transparent)] Guard(#[from] crate::guarded::GuardError),
     #[error(transparent)] Store(#[from] agentdock_store::Error),
 }
@@ -155,7 +160,7 @@ impl PublishService {
    - `sha` must be 40/64 lowercase hex; `remote` must be a name from `git remote` (no URLs) → else `BadArgument`.
    - Command: `git push --porcelain --no-follow-tags --recurse-submodules=no <remote> <sha>:refs/heads/<branch>`, timeout 120 s (P5-1).
    - The porcelain output is read as step 5.7 describes: only the single line for `refs/heads/<branch>` with `!` and `[rejected]` / `[remote rejected]` is `Rejected`; any other outcome that is not a confirmed update is `Unconfirmed`.
-4. `PublishService::commit`: task in `running` or `pr`; re-probe `task_scope`; `status_counts`: HEAD must be on the plan's task branch (a detached HEAD or another branch → `WorktreeNotReady`, before anything is committed); `commit_all`; `status_counts` again for `dirty`; one transaction writes `task.checkpoint_recorded{phase: <current state>, through_seq, worktree{head_sha, branch, dirty}, open_operation_ids, pending_approval_ids}` (actor `orchestrator`). Once the commit exists (also when `commit_all` fails after `git commit` ran: HEAD moved), any failure is `CommittedWithoutCheckpoint{committed, reason}`.
+4. `PublishService::commit`: task in `running` or `pr`; re-probe `task_scope`; `status_counts`: HEAD must be on the plan's task branch (a detached HEAD or another branch → `WorktreeNotReady`, before anything is committed); `commit_all`; the commit must be on the plan's task branch (`Committed.branch`; otherwise `CommittedWithoutCheckpoint` with the real branch, no checkpoint); `status_counts` again for `dirty`; one transaction writes `task.checkpoint_recorded{phase: <current state>, through_seq, worktree{head_sha, branch, dirty}, open_operation_ids, pending_approval_ids}` (actor `orchestrator`); a failure to write it is `CommittedWithoutCheckpoint{committed, reason}`. When `commit_all` fails: `NothingToCommit`, `SensitiveFiles` and `BadMessage` are refusals before `git commit` ran and are returned as they are; a `Git(_)` error may come after `git commit` ran, so HEAD is read again: when it can be read, moved, and its parent is the HEAD from before (none for a first commit), the result is `CommittedWithoutCheckpoint` (`branch` is the real one, `HEAD` when detached; a heuristic: a commit made by someone else at that moment cannot be told apart); when HEAD cannot be read again, the `Git(_)` error is returned and the caller must treat `Write(Git(_))` from `commit` as "may have committed".
 5. `PublishService::push`:
    1. State must be `pr`.
    2. `task_scope`; `status_counts`: any staged/unstaged/untracked → `Dirty`; `upstream == NoRemote` or `origin` not listed by `git remote` → `NoRemote`; `remote.origin.mirror` true → `MirrorRemote` (git refuses a refspec push to a mirror remote: `fatal: --mirror can't be combined with refspecs`); all before any event.
@@ -168,7 +173,7 @@ impl PublishService {
    6. `execute_guarded(OperationRequest { kind: git_push, target: {description: "push <branch> to <remote>", remote, ref: "refs/heads/<branch>", expected_sha: head}, reconcile_strategy: remote_ref_compare, return_state: Some(pr), supersedes_operation_id })`.
    7. effect: `push_ref` →
       - `Ok` → `Succeeded { result: {"remote_sha": head} }`.
-      - `Err(Rejected)` (the porcelain output has exactly one ref line, for `refs/heads/<branch>`, with flag `!` and summary `[rejected]` or `[remote rejected]`: the remote refused the update), or the process could not be spawned → `Failed { effect: None, error }`. A `!` line with any other summary (e.g. `[remote failure]`: sent, no report), a line for any other ref, or no line for the branch is **not** a rejection and goes to the next bullet. The push always runs with `--no-follow-tags --recurse-submodules=no` so config cannot add other refs. These are the **only** cases that may claim "nothing happened" (Rule 5, `checkpoint-and-replay.md` line 104).
+      - `Err(Rejected)` (the porcelain output has exactly one ref line, for `refs/heads/<branch>`, with flag `!` and summary `[rejected]` or `[remote rejected]`: the remote refused the update), or a refusal before the push process started (argument checks, the wrapper's preflight refusals, git not found; `WriteError::push_not_applied`) → `Failed { effect: None, error }`. A `!` line with any other summary (e.g. `[remote failure]`: sent, no report), a line for any other ref, or no line for the branch is **not** a rejection and goes to the next bullet. The push always runs with `--no-follow-tags --recurse-submodules=no` so config cannot add other refs. These are the **only** cases that may claim "nothing happened" (Rule 5, `checkpoint-and-replay.md` line 104).
       - Any other `Err` (timeout, kill, network error, unparseable output) → `remote_ref_sha`: equals `head` → `Succeeded` (the push landed); anything else (different, absent, or the query fails) → `EffectOutcome::Unknown { error }` → `operation.outcome_unknown{cause: killed}`. Do **not** write `failed` here: a killed push may still land later.
       - Redact `error` and cut it to 240 chars.
 6. `reconcile` (kind `git_push`): `remote_ref_sha == expected_sha` → `applied`; readable and different or absent → `not_applied`; read failure → `undeterminable`. Write `operation.reconciled{finding, evidence: "remote ref = <sha or absent>"}`, actor `integration`. Only for operations in `outcome_unknown` (validator line 1063); other states → `NotReconcilable`. **Reconciliation never re-runs the push.**
@@ -209,8 +214,8 @@ impl PublishService {
 | `push_never_pushes_tags_with_follow_tags_config` | repo config `push.followTags=true` and an annotated tag on HEAD → after `push_ref` the bare repo has only `refs/heads/<branch>` |
 | `deleting_tracked_sensitive_file_is_allowed` | a tracked `.env` deleted → `commit_all` commits the deletion |
 | `renaming_tracked_file_to_sensitive_name_blocks` | tracked `notes.txt` renamed to `.env` → `SensitiveFiles([".env"])`, index restored, no commit |
-| `remote_is_mirror_reads_the_config` | unset / `false` → `false`; `yes` → `true`; a URL or an empty name → error |
-
+| `remote_is_mirror_reads_the_config` | unset / `false` → `false`; `yes` → `true`; a URL or an empty name → error (an exit other than 0 / 1, e.g. 128 for an unreadable value, is an error: unit test `mirror_value_trusts_only_exit_0_and_1` in `git.rs`, because writing such a value to the shared test global config breaks every fixture running alongside) |
+| `first_parent_of_child_and_root` | child → its parent; root commit → `None`; `HEAD` (not a full sha) → `BadArgument` |
 `crates/agentdock-orchestrator/tests/publish_push.rs` (temp store + repo + bare origin; task advanced to `pr` with fixture-01-style events, including one `passed` local check and the checkpoint written on entering verifying; approval simulated with P4-3 `resolve_by_user`):
 
 | Test | Expected |
@@ -232,7 +237,10 @@ impl PublishService {
 | `push_while_another_runs_is_in_progress` | second `push` while the first one's effect runs → `InProgress`, nothing written |
 | `push_without_origin_is_no_remote` | `origin` renamed → `NoRemote`, no events |
 | `push_to_mirror_remote_is_refused` | `remote.origin.mirror=true` → `MirrorRemote`, no events |
-| `commit_on_detached_head_refused` | detached HEAD in the task worktree → `WorktreeNotReady`, HEAD unchanged, no events (the P4-2 probe answers `Orphan` first; the step 4 branch check covers a switch after the probe and has no test) |
+| `commit_on_detached_head_refused` | detached HEAD in the task worktree → `WorktreeNotReady`, HEAD unchanged, no events (the P4-2 probe answers `Orphan` first) |
+| `commit_after_branch_switch_past_the_probe_refused` | test-only commit hook detaches HEAD after the probe → `WorktreeNotReady` from the step 4 branch check, HEAD unchanged, no events |
+| `commit_landing_on_another_branch_has_no_checkpoint` | hook switches to branch `other` right before `commit_all` → `CommittedWithoutCheckpoint{committed.branch: "other"}`, no checkpoint |
+| `refusal_before_git_commit_is_not_reported_as_committed` | hook makes another commit (HEAD moves), nothing to commit → `Write(NothingToCommit)`, not `CommittedWithoutCheckpoint` |
 
 `crates/agentdock-orchestrator/tests/publish_pr.rs` (P7-3's fake `gh` binary and script, installed with `fake_gh::install`; origin URL set to `https://github.com/o/r.git` via `git remote set-url` — no real push happens in these tests: seed the store with a `git_push` operation that `succeeded` in this round):
 
@@ -252,8 +260,8 @@ impl PublishService {
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 14 pass
-cargo test -p agentdock-orchestrator --test publish_push -- --test-threads=1     # 18 pass
+cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 15 pass
+cargo test -p agentdock-orchestrator --test publish_push -- --test-threads=1     # 21 pass
 cargo test -p agentdock-orchestrator --test publish_pr -- --test-threads=1       # 10 pass (P7-2b)
 ```
 
@@ -289,7 +297,7 @@ Strong model implements and reviews. This is AgentDock's first feature with irre
 
 - `git push origin HEAD`: the agent may move HEAD before the push; always push `<expected_sha>:refs/heads/<branch>`.
 - Adding `--force-with-lease` "for safety": it still rewrites remote history, a `destructive_command`; not in this packet.
-- Marking push failure as `failed{effect: none}`: after a timeout or network drop the push may have landed (or land later). Only a remote rejection or a spawn failure is `none`; everything else is `outcome_unknown` and goes through reconciliation.
+- Marking push failure as `failed{effect: none}`: after a timeout or network drop the push may have landed (or land later). Only a remote rejection (the single porcelain line for the task ref with `[rejected]` / `[remote rejected]`) or a refusal before the push process started is `none`; everything else is `outcome_unknown` and goes through reconciliation.
 - Committing during `pr` (allowed by `commit`) makes the next push fail with `UntestedCommit` by design: new content must go back through verifying.
 - "Pushing again to be safe" after a crash: violates Rule 4; only reconcile. A second push needs a new operation and a new approval.
 - PR body on the command line: Windows caps the command line at 32,767 chars and the text shows in process listings; use `--body-file`.

@@ -187,6 +187,33 @@ pub async fn commit_all(
     })
 }
 
+/// First parent of the commit `sha` (`None` for a root commit); read-only.
+pub async fn first_parent(
+    git: &Git,
+    worktree: &ScopedPath,
+    sha: &str,
+) -> Result<Option<String>, WriteError> {
+    if !is_full_sha(sha) {
+        return Err(WriteError::BadArgument);
+    }
+    let spec = format!("{sha}^");
+    let out = git
+        .run(
+            worktree,
+            &["rev-parse", "--verify", "--quiet", &spec],
+            TIMEOUT_DEFAULT,
+        )
+        .await?;
+    match out.status {
+        0 => Ok(Some(first_line(&out))),
+        1 => Ok(None),
+        status => Err(WriteError::Git(GitError::Failed {
+            status,
+            stderr: out.stderr,
+        })),
+    }
+}
+
 /// `^agentdock/task-[0-9a-f]{12}$` (P5-2's branch name).
 fn is_task_branch(branch: &str) -> bool {
     branch.strip_prefix(TASK_BRANCH_PREFIX).is_some_and(|slug| {

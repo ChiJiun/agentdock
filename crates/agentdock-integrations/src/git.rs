@@ -56,7 +56,9 @@
 //! `cherry-pick`, `revert`, `merge`, `bisect`, `submodule`, `checkout`, `fetch`, `clone`, `init`,
 //! `config`, `worktree remove|prune`, `branch -D`, ... is [`GitError::UnsupportedSubcommand`]
 //! before any process starts (a flag that is not listed for its subcommand is
-//! [`GitError::BadArgument`]). **Every guarantee below covers these subcommands only.** Why: the
+//! [`GitError::BadArgument`]). The one exception is the wrapper's own fixed read
+//! `config --type=bool --get remote.<name>.mirror` ([`Git::remote_is_mirror`], P7-2a), which
+//! runs after the same preflight; callers can never run `config`. **Every guarantee below covers these subcommands only.** Why: the
 //! earlier rounds kept finding another state of the repository (sequencer files, module
 //! directories, `.lfsconfig`) that makes some git subcommand run a program or open a network
 //! path; the sequencer and submodule machinery is where most of them lived, and P5 to P7 need
@@ -1863,15 +1865,7 @@ impl Git {
                 &mut || {},
             )
             .await?;
-        match out.status {
-            0 => Ok(String::from_utf8_lossy(&out.stdout).trim() == "true"),
-            // `git config --get`: 1 = the key is not set.
-            1 => Ok(false),
-            status => Err(GitError::Failed {
-                status,
-                stderr: out.stderr,
-            }),
-        }
+        mirror_value(out)
     }
 
     /// `read_only` is what [`validate_args`] returned for `args` (callers validate first; the
@@ -2652,6 +2646,19 @@ fn shown_name(s: &str) -> String {
 
 /// Checks NUL bytes, the global options (only [`SAFE_GLOBAL_FLAGS`]), the subcommand (only
 /// [`COMMANDS`]) and its flags. Returns whether the command is read-only.
+/// `git config --type=bool --get`: exit 0 = the value, 1 = the key is not set. Anything else (128
+/// for a value git cannot read as a bool) is an error, never "not a mirror".
+fn mirror_value(out: GitOutput) -> Result<bool, GitError> {
+    match out.status {
+        0 => Ok(String::from_utf8_lossy(&out.stdout).trim() == "true"),
+        1 => Ok(false),
+        status => Err(GitError::Failed {
+            status,
+            stderr: out.stderr,
+        }),
+    }
+}
+
 fn validate_args(args: &[&str]) -> Result<bool, GitError> {
     if args.iter().any(|a| a.contains('\0')) {
         return Err(GitError::BadArgument);
@@ -4602,6 +4609,24 @@ mod tests {
             "only in code: {only_code:?}; only in the document: {only_doc:?}"
         );
         assert!(!in_code.is_empty());
+    }
+
+    #[test]
+    fn mirror_value_trusts_only_exit_0_and_1() {
+        let out = |status: i32, stdout: &str| GitOutput {
+            status,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: "fatal: bad boolean config value".into(),
+        };
+        assert!(mirror_value(out(0, "true\n")).unwrap());
+        assert!(!mirror_value(out(0, "false\n")).unwrap());
+        assert!(!mirror_value(out(1, "")).unwrap());
+        for status in [128, 2, -1] {
+            assert!(
+                matches!(mirror_value(out(status, "true\n")), Err(GitError::Failed { status: s, .. }) if s == status),
+                "{status}"
+            );
+        }
     }
 
     #[test]

@@ -31,9 +31,10 @@ use agentdock_core::{
     EventEnvelope, GitSha, OperationId, OperationKind, OperationState, ProjectId,
     ReconcileStrategy, TaskId, TaskState, TaskTrigger, Timestamp,
 };
+use agentdock_integrations::git::write::WriteError;
 use agentdock_integrations::git::Git;
 use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
-use agentdock_orchestrator::publish::{EffectHook, EffectPoint};
+use agentdock_orchestrator::publish::{CommitPoint, EffectHook, EffectPoint};
 use agentdock_orchestrator::{
     ApprovalService, EffectOutcome, GuardError, OperationRequest, PublishError, PublishService,
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
@@ -921,6 +922,81 @@ async fn commit_on_detached_head_refused() {
         plain(&fx.plan.path, &["rev-parse", "HEAD"]),
         head,
         "no commit"
+    );
+    assert!(fx.new_events().is_empty());
+}
+
+/// `svc` with a commit hook that runs `args` (plain git, in the task worktree) at `at` only.
+fn commit_hook_running(fx: &Fx, at: CommitPoint, args: &'static [&'static str]) -> PublishService {
+    let wt = fx.plan.path.clone();
+    fx.service()
+        .with_commit_hook_for_tests(Arc::new(move |p: CommitPoint| {
+            if p == at {
+                plain(&wt, args);
+            }
+        }))
+}
+
+/// HEAD detached after the worktree probe passed (the probe alone would answer `Orphan`): the
+/// branch check before `git commit` refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_after_branch_switch_past_the_probe_refused() {
+    let fx = Fx::new("detached late").await;
+    let svc = commit_hook_running(
+        &fx,
+        CommitPoint::AfterProbe,
+        &["checkout", "-q", "--detach"],
+    );
+    let head = plain(&fx.plan.path, &["rev-parse", "HEAD"]);
+    fx.worktree_file("功能 file.txt", "feature\n");
+    let r = svc.commit(&fx.task, "功能：新增").await;
+    assert!(matches!(r, Err(PublishError::WorktreeNotReady)), "{r:?}");
+    assert_eq!(
+        plain(&fx.plan.path, &["rev-parse", "HEAD"]),
+        head,
+        "no commit"
+    );
+    assert!(fx.new_events().is_empty());
+}
+
+/// The commit landed on another branch (switched after the branch check): it exists, but it is
+/// not the task's, so no checkpoint is written and the real branch is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_landing_on_another_branch_has_no_checkpoint() {
+    let fx = Fx::new("other branch").await;
+    let svc = commit_hook_running(
+        &fx,
+        CommitPoint::BeforeCommit,
+        &["checkout", "-q", "-b", "other"],
+    );
+    fx.worktree_file("功能 file.txt", "feature\n");
+    match svc.commit(&fx.task, "功能：新增").await {
+        Err(PublishError::CommittedWithoutCheckpoint { committed, .. }) => {
+            assert_eq!(committed.branch, "other");
+            assert_eq!(
+                committed.head_sha,
+                plain(&fx.plan.path, &["rev-parse", "HEAD"])
+            );
+        }
+        other => panic!("expected CommittedWithoutCheckpoint, got {other:?}"),
+    }
+    assert!(fx.new_events().is_empty(), "no checkpoint");
+}
+
+/// `commit_all` refused before `git commit` ran (here: nothing to commit) while someone else
+/// moved HEAD: that is not "committed".
+#[tokio::test(flavor = "multi_thread")]
+async fn refusal_before_git_commit_is_not_reported_as_committed() {
+    let fx = Fx::new("moved head").await;
+    let svc = commit_hook_running(
+        &fx,
+        CommitPoint::BeforeCommit,
+        &["commit", "-q", "--allow-empty", "-m", "someone else"],
+    );
+    let r = svc.commit(&fx.task, "功能：新增").await;
+    assert!(
+        matches!(r, Err(PublishError::Write(WriteError::NothingToCommit))),
+        "{r:?}"
     );
     assert!(fx.new_events().is_empty());
 }
