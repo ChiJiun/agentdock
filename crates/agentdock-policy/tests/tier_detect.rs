@@ -24,8 +24,10 @@ fn write(root: &Path, rel: &str, content: &[u8]) {
     std::fs::write(path, content).unwrap();
 }
 
+/// Far enough that a loaded machine (antivirus scanning thousands of new files) never hits it;
+/// `deadline_returns_partial_truncated` covers the deadline itself.
 fn later() -> Instant {
-    Instant::now() + Duration::from_secs(120)
+    Instant::now() + Duration::from_secs(600)
 }
 
 fn facts_of(root: &Path) -> RepoFacts {
