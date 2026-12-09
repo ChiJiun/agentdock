@@ -48,6 +48,7 @@ pub fn run() {
             commands::acceptance::acceptance_reset,
             commands::approvals::approvals_pending,
             commands::approvals::approval_resolve,
+            commands::approvals::approval_reveal,
             commands::legacy_data::legacy_data_copy,
             commands::legacy_data::legacy_data_skip
         ])

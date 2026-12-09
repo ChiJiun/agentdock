@@ -27,6 +27,7 @@
     "allow-acceptance-reset",
     "allow-approvals-pending",
     "allow-approval-resolve",
+    "allow-approval-reveal",
     "allow-legacy-data-copy",
     "allow-legacy-data-skip"
   ]

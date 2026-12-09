@@ -9,6 +9,7 @@
     "auth_methods": [{ "id": "claude-login", "name": "Log in with Claude" }],
     "modes": ["default", "plan"],
     "current_mode": "default",
+    "current_mode_forbidden": false,
     "saved_mode": "acceptEdits",
     "saved_mode_status": "unavailable",
     "stderr_tail": null

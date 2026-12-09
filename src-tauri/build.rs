@@ -28,6 +28,7 @@ fn main() {
             "acceptance_reset",
             "approvals_pending",
             "approval_resolve",
+            "approval_reveal",
             "legacy_data_copy",
             "legacy_data_skip",
         ]));

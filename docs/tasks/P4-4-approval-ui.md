@@ -39,6 +39,8 @@ Modified: `src-tauri/src/commands/approvals.rs` (created by P4-3a; only if its `
 
 Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json
 
+Added by #149 (review rounds 1–4; scope exception approved by the coordinator, see the PR description): new `src-tauri/tests/fixtures/ipc/approval_reveal.json` (the `approval_reveal` result shared by Rust and TS); the `approval_reveal` command registered in `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` and `src-tauri/tests/command_registration.rs` (CONVENTIONS §0 rule 8); modified `crates/agentdock-core/src/redact.rs`, `canonical.rs` and `lib.rs` (display mode of the redactor and its exports; store mode unchanged), `crates/agentdock-orchestrator/src/approvals.rs` and `src/lib.rs` (`Shown`, `Revealed`, `ApprovalService::reveal`, `RevealRequired` and `Incomplete`), `crates/agentdock-orchestrator/tests/approvals_adversarial.rs` and `guarded_operations.rs`.
+
 ## 4. Public types and signatures
 
 ```ts
