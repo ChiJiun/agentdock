@@ -337,6 +337,13 @@ async fn approved_operation_runs_once() {
     let g = setup("approved", IN_PR, None);
     let h = g.spawn(g.push(SHA2), write_marker(g.marker.clone()));
     let p = g.decide(UserDecision::Approve).await;
+    // #149 review: the card shows the target the fingerprint binds; the title is AgentDock's.
+    assert_eq!(p.title, "push agentdock/0001 to origin");
+    let target = p.command.as_deref().unwrap();
+    assert!(
+        target.contains(r#""ref":"refs/heads/agentdock/0001""#) && target.contains(SHA2),
+        "{target}"
+    );
     assert_eq!(joined(h).await.unwrap(), json!({"remote_sha": SHA2}));
     assert_eq!(g.marker_writes(), 1);
     let evs = g.new_events();
