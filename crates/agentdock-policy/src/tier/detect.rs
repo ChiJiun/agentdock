@@ -1269,6 +1269,10 @@ mod tests {
         assert_eq!(names, ["a", "s", "d", "e", "f"]);
         assert!(complete);
 
+        // Only a whole line (a comment may follow) is a header.
+        assert!(cargo_names("[dependencies] x\nq = 1\n").0.is_empty());
+        assert_eq!(cargo_names("[dependencies] # c\nq = 1\n").0, ["q"]);
+
         for open in [
             "[dependencies]\na = [\n",
             "[dependencies]\na = '''\n",
