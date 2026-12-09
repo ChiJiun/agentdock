@@ -8,6 +8,11 @@ use crate::ids::Sha256Hex;
 pub mod rule {
     pub const REGISTERED_NAME: &str = "project.registered: name holds 1 to 200 characters";
     pub const REGISTERED_PATH: &str = "project.registered: local_path holds 1 to 4096 characters";
+    pub const REGISTERED_ENVIRONMENT: &str = "project.registered: environment_id is local, wsl:<1 to 64 of A-Z a-z 0-9 . _ -> or remote:<a-z 0-9, then up to 47 of a-z 0-9 ->";
+    pub const REGISTERED_REMOTE: &str =
+        "project.registered: remote_origin holds at most 2048 characters and no userinfo";
+    pub const REGISTERED_BRANCH: &str =
+        "project.registered: default_branch holds at most 256 characters";
     pub const REGISTERED_TIER_BASIS: &str =
         "project.registered: policy_tier and tier_basis are both present or both absent";
     pub const TIER_UNCHANGED: &str = "project.policy_tier_changed: from must differ from to";
@@ -206,11 +211,54 @@ impl PayloadRules for ProjectRegisteredPayload {
         if !chars_within(&self.local_path, 1, 4096) {
             return Err(rule::REGISTERED_PATH);
         }
+        if !environment_id_ok(&self.environment_id) {
+            return Err(rule::REGISTERED_ENVIRONMENT);
+        }
+        if let Some(remote) = &self.remote_origin {
+            if !chars_within(remote, 0, 2048) || has_userinfo(remote) {
+                return Err(rule::REGISTERED_REMOTE);
+            }
+        }
+        if let Some(branch) = &self.default_branch {
+            if !chars_within(branch, 0, 256) {
+                return Err(rule::REGISTERED_BRANCH);
+            }
+        }
         if self.policy_tier.is_some() != self.tier_basis.is_some() {
             return Err(rule::REGISTERED_TIER_BASIS);
         }
         self.tier_basis.as_ref().map_or(Ok(()), TierBasis::validate)
     }
+}
+
+/// Schema pattern `^(local|wsl:[A-Za-z0-9._-]{1,64}|remote:[a-z0-9][a-z0-9-]{0,47})$`.
+fn environment_id_ok(id: &str) -> bool {
+    if id == "local" {
+        return true;
+    }
+    if let Some(distro) = id.strip_prefix("wsl:") {
+        return (1..=64).contains(&distro.len())
+            && distro
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    }
+    if let Some(host) = id.strip_prefix("remote:") {
+        let lower_or_digit = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+        return (1..=48).contains(&host.len())
+            && host.bytes().next().is_some_and(lower_or_digit)
+            && host.bytes().all(|b| lower_or_digit(b) || b == b'-');
+    }
+    false
+}
+
+/// Schema `not` pattern `://[^/@]*@`: some `://` is followed by `@` before any `/`.
+fn has_userinfo(url: &str) -> bool {
+    url.match_indices("://").any(|(i, sep)| {
+        url[i + sep.len()..]
+            .chars()
+            .find(|c| matches!(c, '/' | '@'))
+            == Some('@')
+    })
 }
 
 /// The user changed the project's tier; the store accepts it from the user only.
@@ -297,6 +345,81 @@ mod tests {
         empty_name["name"] = json!("");
         let p: ProjectRegisteredPayload = serde_json::from_value(empty_name).unwrap();
         assert_eq!(p.validate(), Err(rule::REGISTERED_NAME));
+    }
+
+    #[test]
+    fn registered_environment_remote_and_branch_follow_the_schema() {
+        let check = |key: &str, value: serde_json::Value| {
+            let mut v = json!({"name": "a", "local_path": "C:\\src\\a", "environment_id": "local"});
+            v[key] = value;
+            serde_json::from_value::<ProjectRegisteredPayload>(v)
+                .unwrap()
+                .validate()
+        };
+        // environment_id: ^(local|wsl:[A-Za-z0-9._-]{1,64}|remote:[a-z0-9][a-z0-9-]{0,47})$
+        let wsl_max = format!("wsl:{}", "a".repeat(64));
+        let remote_max = format!("remote:a{}", "-".repeat(47));
+        for ok in [
+            "local",
+            "wsl:Ubuntu-22.04",
+            "wsl:a_b",
+            wsl_max.as_str(),
+            "remote:a",
+            remote_max.as_str(),
+        ] {
+            assert_eq!(check("environment_id", json!(ok)), Ok(()), "{ok}");
+        }
+        let wsl_long = format!("wsl:{}", "a".repeat(65));
+        let remote_long = format!("remote:a{}", "-".repeat(48));
+        for bad in [
+            "",
+            "Local",
+            "local ",
+            "wsl:",
+            "wsl:a b",
+            "wsl:ä",
+            wsl_long.as_str(),
+            "remote:",
+            "remote:-a",
+            "remote:A",
+            "remote:a_b",
+            remote_long.as_str(),
+            "ssh:a",
+        ] {
+            assert_eq!(
+                check("environment_id", json!(bad)),
+                Err(rule::REGISTERED_ENVIRONMENT),
+                "{bad}"
+            );
+        }
+        // remote_origin: at most 2048 characters and no userinfo (schema `not` pattern `://[^/@]*@`).
+        for ok in [
+            "https://github.com/acme/widget.git".to_owned(),
+            "git@github.com:acme/widget.git".to_owned(),
+            "https://github.com/acme/w@x.git".to_owned(),
+            format!("https://h/{}", "é".repeat(2038)),
+        ] {
+            assert_eq!(check("remote_origin", json!(ok)), Ok(()), "{ok}");
+        }
+        for bad in [
+            "https://user:token@github.com/acme/widget.git".to_owned(),
+            "https://token@github.com/acme/widget.git".to_owned(),
+            "ssh://git@github.com/acme/widget.git".to_owned(),
+            "x https://h/a then https://u@h/b".to_owned(),
+            format!("https://h/{}", "é".repeat(2039)),
+        ] {
+            assert_eq!(
+                check("remote_origin", json!(bad)),
+                Err(rule::REGISTERED_REMOTE),
+                "{bad}"
+            );
+        }
+        // default_branch: at most 256 characters.
+        assert_eq!(check("default_branch", json!("é".repeat(256))), Ok(()));
+        assert_eq!(
+            check("default_branch", json!("é".repeat(257))),
+            Err(rule::REGISTERED_BRANCH)
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! P4-6 §6 (P4-6b): `fs_guard` tables. Paths are workspace-relative, as `ClientFsService`
 //! passes them after `WorkspaceScope` allowed the absolute path. Every case runs on every
-//! platform: the guards compare the same way everywhere.
+//! platform: the guards compare the same way everywhere, except that `\` separates only on
+//! Windows (both rules are also tested on every platform in `fs_guard`'s unit tests).
 
 use agentdock_policy::{is_protected_write, is_secret_read};
 
@@ -44,11 +45,17 @@ fn secret_reads() {
         ".git/modules/sub/config",
         ".git/worktrees/w/config",
         "vendor/.git/modules/a/b/config.worktree",
-        // Case is ignored on every platform.
+        ".git/config.lock",
+        ".git/config.worktree.lock",
+        "mirror.git/config",
+        // Case is ignored on every platform, with full case folding.
         ".SSH/known_hosts",
         ".ENV",
         "Certs/Server.PEM",
         ".Git/Config",
+        ".\u{17f}sh/known_hosts",
+        ".\u{212a}ube/config",
+        "keys/\u{131}d_rsa",
         // Windows resolves these to the names above.
         ".env.",
         ".env ",
@@ -63,6 +70,9 @@ fn secret_reads() {
         ".env.sample:prod",
         ".env.example.",
         ".env.example ",
+        // Names with an ASCII control character.
+        "certs/a.pem\u{0}",
+        "notes\u{7f}.txt",
         // 8.3 short names may name any of the above.
         "ENV~1",
         "SSH~1/known_hosts",
@@ -79,6 +89,15 @@ fn secret_reads() {
     .chain(NOT_RELATIVE_FORMS.iter().copied())
     {
         assert!(is_secret_read(rel), "{rel:?} must be a secret read");
+    }
+    // Outside Windows `\` is a name character: `id_rsa\backup` is an `id_rsa*` file. On Windows
+    // the same strings are a directory `id_rsa` holding `backup`, which is not a secret.
+    for rel in [
+        "keys/id_rsa\\backup",
+        ".env.local\\x",
+        "keys/id_ed25519\\old",
+    ] {
+        assert_eq!(is_secret_read(rel), !cfg!(windows), "{rel:?}");
     }
 }
 

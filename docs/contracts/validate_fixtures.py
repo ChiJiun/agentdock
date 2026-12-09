@@ -206,6 +206,21 @@ class Validator:
         return errs
 
 
+LOCAL_PATH_NOT_CANONICAL = ("local_path is not an absolute canonical path "
+                            "(relative, trailing separator, or \\\\?\\ or \\\\.\\ prefix)")
+
+
+def looks_canonical_path(path):
+    """P2-9a V9 (store: lifecycle.rs `looks_canonical_path`), a cheap check only: the caller canonicalizes
+    (P2-9b) and the store compares bytes. Absolute (drive `X:\\` or `X:/`, UNC `\\\\server`, or POSIX `/`), no
+    trailing separator except on a root, no `\\\\?\\` or `\\\\.\\` prefix (either separator)."""
+    if re.match(r"^[\\/]{2}[?.][\\/]", path):
+        return False
+    root = path == "/" or re.fullmatch(r"[A-Za-z]:[\\/]", path) is not None
+    absolute = root or re.match(r"^([A-Za-z]:[\\/]|/|\\\\)", path) is not None
+    return absolute and (root or not path.endswith(("\\", "/")))
+
+
 def is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
@@ -428,6 +443,8 @@ class Replay:
         pid = ev["project_id"]
         if pid in self.projects:  # V1
             return self.err(ev, "project.registered at most once per project_id")
+        if not looks_canonical_path(p["local_path"]):  # V9
+            self.err(ev, LOCAL_PATH_NOT_CANONICAL)
         for other, q in self.projects.items():  # V4
             if not q["removed"] and q["path"] == p["local_path"]:
                 self.err(ev, f"local_path is already the path of live project {other}")
@@ -3119,6 +3136,37 @@ def _m_registered_tier_without_basis(ev):  # schema dependentRequired
     return ev
 
 
+def _m_project_event_with_task_id(ev):  # schema EventEnvelope: a project.* event names no task
+    ev[_find(ev, "project.registered")]["task_id"] = ev[_find(ev, "task.created")]["task_id"]
+    return ev
+
+
+def _m_project_event_tombstoned(ev):  # schema: only events of a deleted task are tombstoned
+    e = ev[_find(ev, "project.removed")]
+    e["tombstone"] = {"reason": "task_deleted", "at": e["recorded_at"]}
+    return ev
+
+
+def _m_declaration_valid_without_tier(ev):  # schema DeclarationState allOf clause 1
+    del ev[_find(ev, "project.policy_tier_changed")]["payload"]["basis"]["declaration"]["tier"]
+    return ev
+
+
+def _m_declaration_absent_with_sha(ev):  # schema DeclarationState allOf clause 2
+    ev[_find(ev, "project.registered", nth=1)]["payload"]["tier_basis"]["declaration"]["sha256"] = "a" * 64
+    return ev
+
+
+def _m_remote_origin_with_userinfo(ev):  # schema ProjectRegisteredPayload.remote_origin `not` pattern
+    ev[_find(ev, "project.registered")]["payload"]["remote_origin"] = "https://user:secret@github.com/example/x.git"
+    return ev
+
+
+def _m_registered_path_not_canonical(ev):  # V9
+    ev[_find(ev, "project.registered", nth=1)]["payload"]["local_path"] = "C:\\src\\notes\\"
+    return ev
+
+
 MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_gap, "cursor not gap-free"),
     ("01-happy-path-pr.jsonl", _m_illegal_transition, "illegal task transition"),
@@ -3338,6 +3386,16 @@ MUTATIONS = [
     ("15-project-registry.jsonl", _m_tier_change_from_mismatch, "from 1 is not the project's current tier 2"),
     ("15-project-registry.jsonl", _m_tier_change_to_same_tier, "project.policy_tier_changed: from must differ from to"),
     ("15-project-registry.jsonl", _m_registered_tier_without_basis, "$.payload: 'policy_tier' requires 'tier_basis'"),
+    ("15-project-registry.jsonl", _m_project_event_with_task_id,
+     '$: must not match {"anyOf": [{"required": ["task_id"]}, {"required": ["session_id"]}]}'),
+    ("15-project-registry.jsonl", _m_project_event_tombstoned, "$.type: must not match"),
+    ("15-project-registry.jsonl", _m_declaration_valid_without_tier,
+     "$.payload.basis.declaration: missing required 'tier'"),
+    ("15-project-registry.jsonl", _m_declaration_absent_with_sha,
+     '$.payload.tier_basis.declaration: must not match {"required": ["sha256"]}'),
+    ("15-project-registry.jsonl", _m_remote_origin_with_userinfo,
+     '$.payload.remote_origin: must not match {"pattern": "://[^/@]*@"}'),
+    ("15-project-registry.jsonl", _m_registered_path_not_canonical, LOCAL_PATH_NOT_CANONICAL),
 ]
 
 

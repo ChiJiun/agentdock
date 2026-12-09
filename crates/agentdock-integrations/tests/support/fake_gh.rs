@@ -7,19 +7,23 @@ use serde_json::Value;
 
 pub const FAKE_GH_BIN: &str = env!("CARGO_BIN_EXE_agentdock-test-fake-gh");
 
-/// Copies the fake binary into `dir` as `gh` (`gh.exe` on Windows) and writes `script` next to it.
+/// Installs the fake binary into `dir` as `gh` (`gh.exe` on Windows) and writes `script` next to
+/// it.
 pub fn install(dir: &Path, script: &Value) -> PathBuf {
     install_as(dir, "gh", script)
 }
 
-/// Like [`install`] with another file stem (`.exe` is added on Windows).
+/// Like [`install`] with another file stem (`.exe` is added on Windows). Through
+/// [`crate::exe::install_exe`] (a hard link on Unix, see there for ETXTBSY); the fake gh finds
+/// its script and log through the directory it was started from (`current_exe`), so every test
+/// still has its own.
 pub fn install_as(dir: &Path, stem: &str, script: &Value) -> PathBuf {
     let dest = dir.join(if cfg!(windows) {
         format!("{stem}.exe")
     } else {
         stem.to_string()
     });
-    std::fs::copy(FAKE_GH_BIN, &dest).unwrap();
+    crate::exe::install_exe(Path::new(FAKE_GH_BIN), &dest);
     write_script(dir, script);
     dest
 }

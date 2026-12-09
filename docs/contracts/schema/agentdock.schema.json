@@ -1183,8 +1183,8 @@
       "required": ["name", "local_path", "environment_id"],
       "properties": {
         "name": { "description": "Redacted like other user text.", "type": "string", "minLength": 1, "maxLength": 200 },
-        "local_path": { "description": "Absolute, canonical repository root (P2-9b).", "type": "string", "minLength": 1, "maxLength": 4096 },
-        "remote_origin": { "description": "Without userinfo.", "type": "string", "maxLength": 2048 },
+        "local_path": { "description": "Absolute, canonical repository root (P2-9b canonicalizes; the store compares bytes and refuses only a relative path, a trailing separator other than on a root and a \\\\?\\ or \\\\.\\ prefix).", "type": "string", "minLength": 1, "maxLength": 4096 },
+        "remote_origin": { "description": "Without userinfo: no 'user@' or 'user:password@' after '://'.", "type": "string", "maxLength": 2048, "not": { "pattern": "://[^/@]*@" } },
         "environment_id": { "type": "string", "pattern": "^(local|wsl:[A-Za-z0-9._-]{1,64}|remote:[a-z0-9][a-z0-9-]{0,47})$" },
         "default_branch": { "type": "string", "maxLength": 256 },
         "policy_tier": { "$ref": "#/$defs/PolicyTier" },
@@ -1441,7 +1441,7 @@
         { "if": { "properties": { "provenance": { "const": "acp_replay" } } },
           "then": { "properties": { "type": { "enum": ["session.message_delta", "session.tool_call", "session.plan_updated"] } } } },
         { "if": { "required": ["tombstone"] },
-          "then": { "properties": { "payload": { "$ref": "#/$defs/EmptyPayload" }, "type": { "not": { "enum": ["task.deleted", "system.recovery_started", "system.recovery_completed"] } } } },
+          "then": { "properties": { "payload": { "$ref": "#/$defs/EmptyPayload" }, "type": { "not": { "enum": ["task.deleted", "system.recovery_started", "system.recovery_completed", "project.registered", "project.removed", "project.policy_tier_changed"] } } } },
           "else": { "allOf": [
             { "if": { "properties": { "type": { "const": "task.created" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/TaskCreatedPayload" } } } },
             { "if": { "properties": { "type": { "const": "task.state_changed" } } }, "then": { "properties": { "payload": { "$ref": "#/$defs/TaskStateChangedPayload" } } } },

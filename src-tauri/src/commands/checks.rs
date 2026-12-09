@@ -629,4 +629,114 @@ mod tests {
             "the slot is free after the run"
         );
     }
+    /// P2-9a: a removed project's verifying task has no repository to run checks in
+    /// (`AND removed_at IS NULL`).
+    #[test]
+    fn task_repo_refuses_a_removed_project() {
+        use agentdock_core::payload::{
+            EmptyPayload, ProjectRegisteredPayload, TaskCreatedPayload, TaskStateChangedPayload,
+        };
+        use agentdock_core::{AuthorityId, TaskTrigger};
+        use agentdock_store::OpenOptions;
+        let dir = temp_dir("removed");
+        let store = Store::open(OpenOptions {
+            path: dir.join("events.db"),
+            authority: AuthorityId::local(),
+        })
+        .unwrap();
+        let (project, task) = (ProjectId::generate(), TaskId::generate());
+        let append = |task: Option<&TaskId>, kind: ActorKind, body: EventBody| {
+            let now = Timestamp::now();
+            let envelope = EventEnvelope::new_live(
+                AuthorityId::local(),
+                Some(project.clone()),
+                task.cloned(),
+                None,
+                Actor { kind, id: None },
+                &body,
+                Redaction {
+                    policy_version: 1,
+                    applied_rules: vec![],
+                },
+                now,
+                now,
+            );
+            store
+                .transact(|tx| tx.append(NewEvent { envelope }))
+                .unwrap();
+        };
+        let repo = dir.join("repo").to_string_lossy().into_owned();
+        append(
+            None,
+            ActorKind::User,
+            EventBody::ProjectRegistered(ProjectRegisteredPayload {
+                name: "p".into(),
+                local_path: repo.clone(),
+                remote_origin: None,
+                environment_id: "local".into(),
+                default_branch: None,
+                policy_tier: None,
+                tier_basis: None,
+            }),
+        );
+        append(
+            Some(&task),
+            ActorKind::User,
+            EventBody::TaskCreated(TaskCreatedPayload {
+                objective: "x".into(),
+                state: TaskState::Queued,
+                issue_url: None,
+                branch: None,
+                worktree_path: None,
+                auto_resume_policy: AutoResumePolicy {
+                    on_quota_reset: false,
+                    on_rate_limit: false,
+                },
+            }),
+        );
+        for (from, to, trigger) in [
+            (
+                TaskState::Queued,
+                TaskState::Preparing,
+                TaskTrigger::Scheduled,
+            ),
+            (
+                TaskState::Preparing,
+                TaskState::Running,
+                TaskTrigger::SessionReady,
+            ),
+            (
+                TaskState::Running,
+                TaskState::Verifying,
+                TaskTrigger::ImplementationDone,
+            ),
+        ] {
+            append(
+                Some(&task),
+                ActorKind::Orchestrator,
+                EventBody::TaskStateChanged(TaskStateChangedPayload {
+                    from,
+                    to,
+                    trigger,
+                    resume_phase: None,
+                    return_state: None,
+                    approval_id: None,
+                    interruption: None,
+                    failure: None,
+                    checkpoint_id: None,
+                    acceptance_ack: None,
+                }),
+            );
+        }
+        assert_eq!(task_repo(&store, &task).ok().unwrap(), repo);
+        append(
+            None,
+            ActorKind::User,
+            EventBody::ProjectRemoved(EmptyPayload {}),
+        );
+        let err = task_repo(&store, &task).err().unwrap();
+        assert_eq!(err.code, "worktree_not_ready");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

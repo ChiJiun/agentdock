@@ -768,4 +768,75 @@ mod tests {
             cfg!(windows)
         );
     }
+    /// P2-9a: a removed project's tasks have no repository to open (`AND removed_at IS NULL`).
+    #[test]
+    fn task_record_refuses_a_removed_project() {
+        use agentdock_core::payload::task::AutoResumePolicy;
+        use agentdock_core::payload::{EmptyPayload, ProjectRegisteredPayload, TaskCreatedPayload};
+        use agentdock_core::AuthorityId;
+        use agentdock_store::{NewEvent, OpenOptions};
+        let dir = temp_dir("removed");
+        let store = Store::open(OpenOptions {
+            path: dir.join("events.db"),
+            authority: AuthorityId::local(),
+        })
+        .unwrap();
+        let (project, task) = (ProjectId::generate(), TaskId::generate());
+        let append = |task: Option<&TaskId>, body: EventBody| {
+            let now = Timestamp::now();
+            let envelope = EventEnvelope::new_live(
+                AuthorityId::local(),
+                Some(project.clone()),
+                task.cloned(),
+                None,
+                Actor {
+                    kind: ActorKind::User,
+                    id: None,
+                },
+                &body,
+                Redaction {
+                    policy_version: 1,
+                    applied_rules: vec![],
+                },
+                now,
+                now,
+            );
+            store
+                .transact(|tx| tx.append(NewEvent { envelope }))
+                .unwrap();
+        };
+        let repo = dir.join("repo").to_string_lossy().into_owned();
+        append(
+            None,
+            EventBody::ProjectRegistered(ProjectRegisteredPayload {
+                name: "p".into(),
+                local_path: repo.clone(),
+                remote_origin: None,
+                environment_id: "local".into(),
+                default_branch: None,
+                policy_tier: None,
+                tier_basis: None,
+            }),
+        );
+        append(
+            Some(&task),
+            EventBody::TaskCreated(TaskCreatedPayload {
+                objective: "x".to_owned(),
+                state: TaskState::Queued,
+                issue_url: None,
+                branch: None,
+                worktree_path: None,
+                auto_resume_policy: AutoResumePolicy {
+                    on_quota_reset: false,
+                    on_rate_limit: false,
+                },
+            }),
+        );
+        assert_eq!(task_record(&store, &task).ok().unwrap().repo, repo);
+        append(None, EventBody::ProjectRemoved(EmptyPayload {}));
+        let err = task_record(&store, &task).err().unwrap();
+        assert_eq!(err.code, "worktree_not_ready");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
