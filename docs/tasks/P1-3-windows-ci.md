@@ -212,3 +212,5 @@ Standard model.
 - [ ] Does `rust-windows` run the full `cargo test --workspace` (so `#[cfg(windows)]` tests execute) and both smoke launches?
 - [ ] Does `rust-linux` build the whole workspace, including `agentdock-desktop`?
 - [ ] Is the license allow-list free of copyleft licenses, with private crates ignored?
+
+<!-- CI 分流驗證用，不合併 -->
