@@ -192,26 +192,26 @@ impl Redactor {
     /// avoid redacting common words). `home_dirs`: e.g. `["C:\\Users\\alice", "/home/alice"]`;
     /// Windows-form paths match case-insensitively and accept `\` or `/` as separator.
     pub fn new(known_secrets: &[String], home_dirs: &[PathBuf]) -> Self {
-        let mut secrets: Vec<String> = known_secrets
-            .iter()
-            .filter(|s| s.chars().count() >= MIN_KNOWN_SECRET_LEN)
-            .cloned()
-            .collect();
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-        secrets.dedup();
-
-        let known_ac = if secrets.is_empty() {
-            None
-        } else {
-            AhoCorasick::new(&secrets).ok()
-        };
-
+        let (known_ac, known_secrets) = build_known(known_secrets.iter());
         let (home_win, home_unix) = build_home_regexes(home_dirs);
         Self {
             known_ac,
-            known_secrets: secrets,
+            known_secrets,
             home_win,
             home_unix,
+        }
+    }
+
+    /// A copy that also scrubs `extra` (same length floor as [`Redactor::new`]). One redactor,
+    /// not two in sequence: all known secrets are matched together on the original text, so no
+    /// pattern rule of one pass can split a secret of the other.
+    pub fn with_extra_known_secrets(&self, extra: &[String]) -> Self {
+        let (known_ac, known_secrets) = build_known(self.known_secrets.iter().chain(extra));
+        Self {
+            known_ac,
+            known_secrets,
+            home_win: self.home_win.clone(),
+            home_unix: self.home_unix.clone(),
         }
     }
 
@@ -497,6 +497,23 @@ impl Redactor {
         *text = out;
         applied.insert(RedactionRule::KnownSecret);
     }
+}
+
+fn build_known<'a>(
+    secrets: impl Iterator<Item = &'a String>,
+) -> (Option<AhoCorasick>, Vec<String>) {
+    let mut secrets: Vec<String> = secrets
+        .filter(|s| s.chars().count() >= MIN_KNOWN_SECRET_LEN)
+        .cloned()
+        .collect();
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets.dedup();
+    let known_ac = if secrets.is_empty() {
+        None
+    } else {
+        AhoCorasick::new(&secrets).ok()
+    };
+    (known_ac, secrets)
 }
 
 fn naive_spans(text: &str, secrets: &[String]) -> Vec<(usize, usize)> {
@@ -1244,5 +1261,19 @@ mod tests {
     fn debug_does_not_leak_secrets() {
         let r = Redactor::new(&["sk-test-FAKE-0123456789".into()], &[]);
         assert!(!format!("{r:?}").contains("FAKE"));
+    }
+
+    #[test]
+    fn extra_known_secrets_join_the_original_ones_in_one_pass() {
+        let app = "XXabcdefgh12YYzzQQ";
+        let base = Redactor::new(&[app.into()], &[PathBuf::from("/home/alice")]);
+        let r = base.with_extra_known_secrets(&["abcdefgh12".into(), "short".into()]);
+        assert_eq!(
+            r.redact_text(&format!("e {app} e abcdefgh12 short /home/alice/x"))
+                .value,
+            "e [REDACTED:known_secret] e [REDACTED:known_secret] short ~/x"
+        );
+        // The original is unchanged.
+        assert_eq!(base.redact_text("abcdefgh12").value, "abcdefgh12");
     }
 }
