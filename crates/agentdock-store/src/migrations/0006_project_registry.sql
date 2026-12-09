@@ -7,5 +7,7 @@
 ALTER TABLE projects ADD COLUMN removed_at TEXT;
 ALTER TABLE projects ADD COLUMN policy_tier INTEGER CHECK (policy_tier BETWEEN 0 AND 4);
 
--- At most one live project per folder; a removed project frees its path.
+-- At most one live project per folder; a removed project frees its path. local_path is compared
+-- byte for byte (BINARY): the caller canonicalizes it (P2-9b); the projector only refuses the
+-- obvious non-canonical forms (lifecycle.rs `looks_canonical_path`).
 CREATE UNIQUE INDEX projects_live_path ON projects(local_path) WHERE removed_at IS NULL;
