@@ -7,6 +7,9 @@
 //!   never `+`, never `--force`, never another ref (`--no-follow-tags --recurse-submodules=no`
 //!   override `push.followTags` / `push.recurseSubmodules`), never a URL or path as the remote.
 //! * [`remote_ref_sha`] is the read-only probe reconciliation uses (`git ls-remote`).
+//! * [`range_sensitive_files`] and [`push_url_is_fetch_url`] are the read-only checks before a
+//!   push (P7-2b): no sensitive file anywhere in the pushed history, and git pushes to the one
+//!   URL `ls-remote` reads.
 
 use std::time::Duration;
 
@@ -103,12 +106,26 @@ fn first_line(out: &GitOutput) -> String {
 /// `diff --name-status -z`: `<status>\0<path>\0`, or `<R|C><score>\0<old>\0<new>\0` (the new
 /// path is the one in the commit). Returns `(status letter, path in the commit)`.
 fn staged_entries(out: &[u8]) -> Vec<(char, String)> {
+    name_status_entries(out, false)
+}
+
+/// `log --name-status -z --format=%H`: `<id>\0` per commit, then its entries as in
+/// [`staged_entries`] (the first status of a commit comes after a newline). Returns every
+/// `(status letter, path in that commit)` of every commit.
+fn log_entries(out: &[u8]) -> Vec<(char, String)> {
+    name_status_entries(out, true)
+}
+
+fn name_status_entries(out: &[u8], commit_ids: bool) -> Vec<(char, String)> {
     let mut fields = out
         .split(|b| *b == 0)
-        .filter(|f| !f.is_empty())
         .map(|f| String::from_utf8_lossy(f).into_owned());
     let mut entries = Vec::new();
-    while let Some(status) = fields.next() {
+    while let Some(field) = fields.next() {
+        let status = field.trim_start_matches('\n');
+        if status.is_empty() || (commit_ids && is_full_sha(status)) {
+            continue;
+        }
         let letter = status.chars().next().unwrap_or('?');
         let path = if matches!(letter, 'R' | 'C') {
             fields.next();
@@ -185,6 +202,76 @@ pub async fn commit_all(
         head_sha: first_line(&head),
         branch: first_line(&branch),
     })
+}
+
+/// Sensitive names ([`is_sensitive_path`]) added or modified by **any** commit of `base..sha`,
+/// also when a later commit removed them again: a push publishes the history, not only the last
+/// tree. Rename / copy: the new path; a deletion alone is not blocked (as in [`commit_all`]).
+pub async fn range_sensitive_files(
+    git: &Git,
+    worktree: &ScopedPath,
+    base: &str,
+    sha: &str,
+) -> Result<Vec<String>, WriteError> {
+    if !is_full_sha(base) || !is_full_sha(sha) {
+        return Err(WriteError::BadArgument);
+    }
+    let range = format!("{base}..{sha}");
+    let out = git
+        .run_ok(
+            worktree,
+            &[
+                "log",
+                "--name-status",
+                "-z",
+                "-M",
+                "--format=%H",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-show-signature",
+                "--diff-merges=first-parent",
+                "--no-color",
+                &range,
+            ],
+            TIMEOUT_DEFAULT,
+        )
+        .await?;
+    let mut names: Vec<String> = Vec::new();
+    for (status, name) in log_entries(&out.stdout) {
+        if status != 'D' && is_sensitive_path(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
+/// `true` when git pushes to exactly one URL and it is the fetch URL `ls-remote` reads (the
+/// effect fallback and `reconcile`): `remote get-url --push --all` (after `pushInsteadOf` /
+/// `insteadOf`) is one line equal to `remote get-url`. A `pushurl`, a `pushInsteadOf` rewrite or
+/// a second `url` makes them differ.
+pub async fn push_url_is_fetch_url(
+    git: &Git,
+    worktree: &ScopedPath,
+    remote: &str,
+) -> Result<bool, WriteError> {
+    check_remote(git, worktree, remote).await?;
+    let fetch = git
+        .run_ok(worktree, &["remote", "get-url", remote], TIMEOUT_DEFAULT)
+        .await?;
+    let push = git
+        .run_ok(
+            worktree,
+            &["remote", "get-url", "--push", "--all", remote],
+            TIMEOUT_DEFAULT,
+        )
+        .await?;
+    let push = String::from_utf8_lossy(&push.stdout);
+    let push: Vec<&str> = push
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    Ok(push == [first_line(&fetch).as_str()])
 }
 
 /// First parent of the commit `sha` (`None` for a root commit); read-only.
@@ -408,7 +495,7 @@ pub async fn remote_ref_sha(
 mod tests {
     use std::time::Duration;
 
-    use super::{push_argv, read_porcelain, staged_entries, PushReport, WriteError};
+    use super::{log_entries, push_argv, read_porcelain, staged_entries, PushReport, WriteError};
     use crate::git::GitError;
 
     const DST: &str = "refs/heads/agentdock/task-0123456789ab";
@@ -513,6 +600,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The layout git 2.45 prints (an empty commit, a merge, a rename, add then delete).
+    #[test]
+    fn log_entries_reads_every_commit() {
+        let (h1, h2, h3) = ("1".repeat(40), "2".repeat(40), "3".repeat(64));
+        let out = format!(
+            "{h1}\0{h2}\0\nA\0side.txt\0{h3}\0\nD\0.env\0R100\0a.txt\0b.txt\0{h1}\0\nA\0.env\0A\0a b/數.txt\0"
+        );
+        assert_eq!(
+            log_entries(out.as_bytes()),
+            [
+                ('A', "side.txt"),
+                ('D', ".env"),
+                ('R', "b.txt"),
+                ('A', ".env"),
+                ('A', "a b/數.txt")
+            ]
+            .map(|(s, p)| (s, p.to_owned()))
+        );
+        assert!(log_entries(b"").is_empty());
     }
 
     #[test]

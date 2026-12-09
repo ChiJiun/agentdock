@@ -127,6 +127,7 @@ Subcommands the wrapper accepts (`COMMANDS`; a flag not listed is `BadArgument`,
 - subcommand `cat-file`: `-e`; read-only
 - subcommand `check-ref-format`: `--branch`; read-only
 - subcommand `ls-remote`: `--refs`; read-only
+- subcommand `log`: `--name-status`, `-z`, `-M`, `--format=%H`, `--no-ext-diff`, `--no-textconv`, `--no-show-signature`, `--diff-merges=first-parent`, `--no-color`; read-only
 - subcommand `branch`: `--no-track`; writes
 - subcommand `update-ref`: `-d`; writes
 - subcommand `update-index`: `--add`, `--cacheinfo`; writes
@@ -137,10 +138,10 @@ Subcommands the wrapper accepts (`COMMANDS`; a flag not listed is `BadArgument`,
 - subcommand `worktree add`: `-b <value>`; writes
 - subcommand `worktree list`: `--porcelain`, `-z`; read-only
 - subcommand `remote (no verb)`: (no flags); read-only
-- subcommand `remote get-url`: (no flags); read-only
+- subcommand `remote get-url`: `--push`, `--all`; read-only
 - subcommand `remote set-url`: (no flags); writes
 
-Positional shapes (round 10): a positional argument must never turn a read into a write. `symbolic-ref` is exactly `--short HEAD`, `-q HEAD` or `-q --short HEAD`. `remote get-url` takes 1 operand and `set-url` 2. `branch [--no-track] <name> [<start>]` (1 to 2, no leading `-`), `update-ref [-d] ...` (2 to 3, or 1 to 2 with `-d`), `update-index --cacheinfo <spec>` (exactly 1), `add -A` or `add [--] <path>...`, `reset -q` or `reset -q -- <path>...`, `commit -m <message>` only, `push <remote> <refspec>` (exactly 2, refspec not starting with `+` or `:`), `worktree add` (1 to 2). Any other shape is `BadArgument`. Read-only commands without a shape (`rev-parse`, `status`, `diff`, ...) cannot write whatever their positionals are.
+Positional shapes (round 10): a positional argument must never turn a read into a write. `symbolic-ref` is exactly `--short HEAD`, `-q HEAD` or `-q --short HEAD`. `remote get-url` takes 1 operand and `set-url` 2. `branch [--no-track] <name> [<start>]` (1 to 2, no leading `-`), `update-ref [-d] ...` (2 to 3, or 1 to 2 with `-d`), `update-index --cacheinfo <spec>` (exactly 1), `add -A` or `add [--] <path>...`, `reset -q` or `reset -q -- <path>...`, `commit -m <message>` only, `push <remote> <refspec>` (exactly 2, refspec not starting with `+` or `:`), `worktree add` (1 to 2), `log` (P7-2b: all nine listed flags and exactly one `<sha>..<sha>` of full hex ids). Any other shape is `BadArgument`. Read-only commands without a shape (`rev-parse`, `status`, `diff`, ...) cannot write whatever their positionals are.
 
 Repo-level keys **allowed** in untrusted scopes (`ALLOWED_REPO_KEYS`), each with the type its value must have (section and variable case-insensitive, subsection `<n>` any; the unit test `the_task_doc_and_the_allowlist_agree_both_ways` fails if this list and the code diverge in either direction, types included). Value types: `Bool`, `Int`, `Enum`, `Name` (`[A-Za-z0-9][A-Za-z0-9._-]*`), `Ref` (ref/refspec characters, no leading `/` or `-`, no `//` or `::`), `Text` (no control characters, not UNC-like), `Color`, `Char` (one character or `auto`), `Url` (`https`, `ssh`, `git`, `git+ssh`, `ssh+git` in lower case, or scp form; user, host and numeric port checked part by part; `http://`, local paths, `file://`, `<helper>::...` and UNC refused). `[<n>.]` marks the only wildcard families (`color.*`, `advice.*`, `pager.<cmd>`), whose values still have a fixed type. `core.worktree` is special-cased (own work tree only). Every value that starts like a UNC path is refused whatever the key. Not accepted from the repository: `alias.*`, `filter.*`, `lfs.*` except the two listed, `credential.*`, `url.*`, `http.*` except `postBuffer`, `core.editor`, `core.sshCommand`, `core.hooksPath`, `core.pager`, `include*`, every tool `*.program|command|cmd|path`, and `user.signingkey`, `commit.gpgsign`, `tag.gpgsign`, `gpg.format`. `BLOCKED_REPO_KEYS` only labels a refusal.
 

@@ -86,6 +86,17 @@ pub async fn commit_all(git: &crate::git::Git, worktree: &ScopedPath, message: &
 pub async fn push_ref(git: &crate::git::Git, worktree: &ScopedPath, remote: &str, branch: &str, sha: &str)
     -> Result<(), WriteError>;
 
+/// Sensitive names (`is_sensitive_path`) added or modified by any commit of `base..sha`, also when a later commit
+/// removed them (the history is pushed as it is); rename / copy: the new path; deletions are not blocked.
+/// `git log --name-status -z -M --format=%H --no-ext-diff --no-textconv --no-show-signature --diff-merges=first-parent
+/// --no-color <base>..<sha>`; both ids full hex (else BadArgument).
+pub async fn range_sensitive_files(git: &crate::git::Git, worktree: &ScopedPath, base: &str, sha: &str)
+    -> Result<Vec<String>, WriteError>;
+
+/// `true` when git pushes to exactly one URL and it is the fetch URL `ls-remote` reads:
+/// `remote get-url --push --all <remote>` is one line equal to `remote get-url <remote>` (after insteadOf / pushInsteadOf).
+pub async fn push_url_is_fetch_url(git: &crate::git::Git, worktree: &ScopedPath, remote: &str) -> Result<bool, WriteError>;
+
 /// `git remote` lists `name` (read-only).
 pub async fn remote_exists(git: &crate::git::Git, worktree: &ScopedPath, name: &str) -> Result<bool, crate::git::GitError>;
 
@@ -114,6 +125,9 @@ pub enum PublishError {
     #[error("HEAD differs from the commit that passed local checks")] UntestedCommit,
     #[error("repository has no `origin` remote")] NoRemote,
     #[error("`origin` is a mirror remote (remote.origin.mirror); AgentDock pushes only the task branch")] MirrorRemote,
+    #[error("`origin` pushes to a different URL than it fetches from; AgentDock pushes only where it can check the result")] PushUrlDiffers,
+    #[error("the task has no recorded starting commit; the push range cannot be checked")] NoBase,
+    #[error("commits to be pushed contain sensitive files: {0:?}")] SensitiveFilesInRange(Vec<String>),
     #[error("remote is not a supported GitHub repository")] UnsupportedRemote,   // P7-2b
     #[error("text contains what looks like a secret; edit it before sending")] SecretInText,   // P7-2b
     #[error("no successful push in this PR round")] NotPushed,      // P7-2b
@@ -163,7 +177,7 @@ impl PublishService {
 4. `PublishService::commit`: task in `running` or `pr`; re-probe `task_scope`; `status_counts`: HEAD must be on the plan's task branch (a detached HEAD or another branch → `WorktreeNotReady`, before anything is committed); `commit_all`; the commit must be on the plan's task branch (`Committed.branch`; otherwise `CommittedWithoutCheckpoint` with the real branch, no checkpoint); `status_counts` again for `dirty`; one transaction writes `task.checkpoint_recorded{phase: <current state>, through_seq, worktree{head_sha, branch, dirty}, open_operation_ids, pending_approval_ids}` (actor `orchestrator`); a failure to write it is `CommittedWithoutCheckpoint{committed, reason}`. When `commit_all` fails: `NothingToCommit`, `SensitiveFiles` and `BadMessage` are refusals before `git commit` ran and are returned as they are; a `Git(_)` error may come after `git commit` ran, so HEAD is read again: when it can be read, moved, and its parent is the HEAD from before (none for a first commit), the result is `CommittedWithoutCheckpoint` (`branch` is the real one, `HEAD` when detached; a heuristic: a commit made by someone else at that moment cannot be told apart); when HEAD cannot be read again, the `Git(_)` error is returned and the caller must treat `Write(Git(_))` from `commit` as "may have committed".
 5. `PublishService::push`:
    1. State must be `pr`.
-   2. `task_scope`; `status_counts`: any staged/unstaged/untracked → `Dirty`; `upstream == NoRemote` or `origin` not listed by `git remote` → `NoRemote`; `remote.origin.mirror` true → `MirrorRemote` (git refuses a refspec push to a mirror remote: `fatal: --mirror can't be combined with refspecs`); all before any event.
+   2. `task_scope`; `status_counts`: any staged/unstaged/untracked → `Dirty`; `upstream == NoRemote` or `origin` not listed by `git remote` → `NoRemote`; `remote.origin.mirror` true → `MirrorRemote` (git refuses a refspec push to a mirror remote: `fatal: --mirror can't be combined with refspecs`); `push_url_is_fetch_url` false → `PushUrlDiffers` (git would push where `ls-remote` does not look, or to several URLs); the range base is the `head_sha` of the task's **first** `task.checkpoint_recorded` with a `worktree` (P8-3 writes it right after creating the worktree; the Changes tab uses the same rule) → none → `NoBase`; `range_sensitive_files(base, HEAD)` not empty → `SensitiveFilesInRange(names)` (every commit counts: a sensitive file added and deleted again is still pushed); all before any event.
    3. **Tested commit**: from the projection, find the `task.checkpoint_recorded` written right after the latest `→ verifying` transition (P8-3 writes it on entering verifying); it must have `worktree.dirty == false` and its `head_sha` must equal the current HEAD, and the `local_checks` fact must be `{started ≥ 1, all_passed}` → else `UntestedCommit`.
    4. Idempotency (Rule 5). First, across the whole task (any `idempotency_key`, since a push of an earlier HEAD may still land): a `git_push` in `recorded` / `started` → `InProgress`; one in `outcome_unknown` or `failed{effect ≠ none}` → `NeedsReconcile`. Then by the previous operation with the same `idempotency_key`:
       - `succeeded` or `reconciled_applied` → return `AlreadyDone { remote_sha }` with no new events (documented choice; the Tauri command maps it to success).
@@ -215,6 +229,8 @@ impl PublishService {
 | `deleting_tracked_sensitive_file_is_allowed` | a tracked `.env` deleted → `commit_all` commits the deletion |
 | `renaming_tracked_file_to_sensitive_name_blocks` | tracked `notes.txt` renamed to `.env` → `SensitiveFiles([".env"])`, index restored, no commit |
 | `remote_is_mirror_reads_the_config` | unset / `false` → `false`; `yes` → `true`; a URL or an empty name → error (an exit other than 0 / 1, e.g. 128 for an unreadable value, is an error: unit test `mirror_value_trusts_only_exit_0_and_1` in `git.rs`, because writing such a value to the shared test global config breaks every fixture running alongside) |
+| `range_sensitive_files_reads_every_commit` | `.env` added then deleted in the range → `[".env"]`; a range with only the deletion → `[]`; `a.txt` renamed to `.env` → `[".env"]`; empty range → `[]`; a non-sha id → `BadArgument` |
+| `push_url_must_be_the_fetch_url` | default → `true`; `pushurl` elsewhere → `false`; a second `url` → `false`; a URL as the remote → `BadArgument` |
 | `first_parent_of_child_and_root` | child → its parent; root commit → `None`; `HEAD` (not a full sha) → `BadArgument` |
 `crates/agentdock-orchestrator/tests/publish_push.rs` (temp store + repo + bare origin; task advanced to `pr` with fixture-01-style events, including one `passed` local check and the checkpoint written on entering verifying; approval simulated with P4-3 `resolve_by_user`):
 
@@ -237,6 +253,9 @@ impl PublishService {
 | `push_while_another_runs_is_in_progress` | second `push` while the first one's effect runs → `InProgress`, nothing written |
 | `push_without_origin_is_no_remote` | `origin` renamed → `NoRemote`, no events |
 | `push_to_mirror_remote_is_refused` | `remote.origin.mirror=true` → `MirrorRemote`, no events |
+| `push_with_sensitive_file_in_history_refused` | `.env` committed and deleted again after the starting checkpoint → `SensitiveFilesInRange([".env"])`, no events |
+| `push_url_differing_from_fetch_url_refused` | `remote set-url --push origin <other>` → `PushUrlDiffers`, no events |
+| `push_without_base_checkpoint_refused` | a task in `pr` with no checkpoint carrying a worktree → `NoBase`, no events |
 | `commit_on_detached_head_refused` | detached HEAD in the task worktree → `WorktreeNotReady`, HEAD unchanged, no events (the P4-2 probe answers `Orphan` first) |
 | `commit_after_branch_switch_past_the_probe_refused` | test-only commit hook detaches HEAD after the probe → `WorktreeNotReady` from the step 4 branch check, HEAD unchanged, no events |
 | `commit_landing_on_another_branch_has_no_checkpoint` | hook switches to branch `other` right before `commit_all` → `CommittedWithoutCheckpoint{committed.branch: "other"}`, no checkpoint |
@@ -260,8 +279,8 @@ impl PublishService {
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 15 pass
-cargo test -p agentdock-orchestrator --test publish_push -- --test-threads=1     # 21 pass
+cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 17 pass
+cargo test -p agentdock-orchestrator --test publish_push -- --test-threads=1     # 24 pass
 cargo test -p agentdock-orchestrator --test publish_pr -- --test-threads=1       # 10 pass (P7-2b)
 ```
 

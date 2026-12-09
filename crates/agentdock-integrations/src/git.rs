@@ -50,9 +50,9 @@
 //!
 //! The wrapper runs **only the subcommands P5 to P7 use**, each with an allowlist of flags
 //! (`COMMANDS`): `rev-parse`, `symbolic-ref`, `status`, `diff`, `show-ref`, `for-each-ref`,
-//! `cat-file`, `check-ref-format`, `ls-remote`, `branch --no-track`, `update-ref -d`,
+//! `cat-file`, `check-ref-format`, `ls-remote`, `log` (one fixed range read), `branch --no-track`, `update-ref -d`,
 //! `update-index --add --cacheinfo`, `add -A`, `reset -q [-- <paths>]`, `commit -m`, `push --porcelain`,
-//! `worktree add|list`, `remote [get-url|set-url]`. Everything else, `rebase`, `am`,
+//! `worktree add|list`, `remote [get-url [--push] [--all]|set-url]`. Everything else, `rebase`, `am`,
 //! `cherry-pick`, `revert`, `merge`, `bisect`, `submodule`, `checkout`, `fetch`, `clone`, `init`,
 //! `config`, `worktree remove|prune`, `branch -D`, ... is [`GitError::UnsupportedSubcommand`]
 //! before any process starts (a flag that is not listed for its subcommand is
@@ -2448,6 +2448,35 @@ fn worktree_add_shape(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> b
     no_dashes(dashes) && (1..=2).contains(&pos.len())
 }
 
+/// `log` runs only as P7-2b's push range read. All of these, always: a fixed format (`%G?` and
+/// friends would run gpg), no signature display (`log.showSignature`), no external diff or
+/// textconv program, merges diffed against their first parent.
+const LOG_FLAGS: &[&str] = &[
+    "--name-status",
+    "-z",
+    "-M",
+    "--format=%H",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-show-signature",
+    "--diff-merges=first-parent",
+    "--no-color",
+];
+
+/// 40 (SHA-1) or 64 (SHA-256) lower-case hex characters.
+fn full_hex_id(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// `log <LOG_FLAGS> <sha>..<sha>`: every fixed flag and exactly one two-dot range of full ids.
+fn log_shape(flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
+    no_dashes(dashes)
+        && LOG_FLAGS.iter().all(|f| flags.contains(f))
+        && matches!(pos, [range] if range
+            .split_once("..")
+            .is_some_and(|(a, b)| full_hex_id(a) && full_hex_id(b)))
+}
+
 fn one_positional(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> bool {
     no_dashes(dashes) && pos.len() == 1
 }
@@ -2557,6 +2586,12 @@ const COMMANDS: &[Cmd] = &[
         subs: &[],
     },
     Cmd {
+        name: "log",
+        bare_ok: false,
+        spec: shaped(spec(LOG_FLAGS, &[], &[], true), log_shape),
+        subs: &[],
+    },
+    Cmd {
         name: "branch",
         bare_ok: false,
         spec: shaped(spec(&["--no-track"], &[], &[], false), branch_shape),
@@ -2628,7 +2663,10 @@ const COMMANDS: &[Cmd] = &[
         bare_ok: true,
         spec: spec(&[], &[], &[], true),
         subs: &[
-            ("get-url", shaped(spec(&[], &[], &[], true), one_positional)),
+            (
+                "get-url",
+                shaped(spec(&["--push", "--all"], &[], &[], true), one_positional),
+            ),
             (
                 "set-url",
                 shaped(spec(&[], &[], &[], false), two_positionals),
@@ -4267,7 +4305,6 @@ mod tests {
             "mv",
             "apply",
             "filter-branch",
-            "log",
             "show",
             "ls-files",
             "REBASE",
@@ -4296,6 +4333,9 @@ mod tests {
             );
         }
         for bad in [
+            // P7-2b: `log` runs only as the fixed range read (`log_runs_only_the_fixed_range_read`)
+            vec!["log", "--continue"],
+            vec!["log", "-p"],
             vec!["diff", "--ext-diff"],
             vec!["diff", "--output=x"],
             vec!["diff", "--no-index"],
@@ -4373,6 +4413,40 @@ mod tests {
             panic!()
         };
         assert!(n.chars().count() <= 32 && !n.contains('\u{1b}'));
+    }
+
+    /// `log` runs only as the P7-2b range read: every fixed flag (no other format, signatures
+    /// never shown) and exactly one `<sha>..<sha>`.
+    #[test]
+    fn log_runs_only_the_fixed_range_read() {
+        let (a, b) = ("a".repeat(40), "b".repeat(64));
+        let range = format!("{a}..{b}");
+        let full = |extra: &[&str], pos: &[&str]| -> Vec<String> {
+            let mut v = vec!["log".to_owned()];
+            v.extend(LOG_FLAGS.iter().map(|s| (*s).to_owned()));
+            v.extend(extra.iter().map(|s| (*s).to_owned()));
+            v.extend(pos.iter().map(|s| (*s).to_owned()));
+            v
+        };
+        let run = |v: &[String]| validate_args(&v.iter().map(String::as_str).collect::<Vec<_>>());
+        assert!(run(&full(&[], &[&range])).unwrap(), "read-only");
+        let mut missing = full(&[], &[&range]);
+        missing.retain(|s| s != "--no-show-signature");
+        let bad = [
+            missing,
+            full(&["--format=%G?"], &[&range]),
+            full(&["--show-signature"], &[&range]),
+            full(&[], &[]),
+            full(&[], &[&range, &range]),
+            full(&[], &["HEAD..main"]),
+            full(&[], &[&format!("{a}...{b}")]),
+            full(&[], &[&a]),
+            full(&["--"], &[&range]),
+        ];
+        for v in bad {
+            assert!(matches!(run(&v), Err(GitError::BadArgument)), "{v:?}");
+        }
+        assert!(validate_args(&["remote", "get-url", "--push", "--all", "origin"]).unwrap());
     }
 
     /// Every call pins these variables; dropping one (for example `GIT_NO_LAZY_FETCH`, which keeps

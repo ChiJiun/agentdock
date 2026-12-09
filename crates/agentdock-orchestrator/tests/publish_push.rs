@@ -235,8 +235,13 @@ fn open_store(app_data: &Path) -> Store {
 }
 
 impl Fx {
-    /// Source repository with `origin`, the task worktree, the store and a task in `running`.
+    /// Source repository with `origin`, the task worktree, the store and a task in `running`,
+    /// with the checkpoint P8-3 writes right after creating the worktree (the push range base).
     async fn new(tag: &str) -> Fx {
+        Fx::create(tag, true).await
+    }
+
+    async fn create(tag: &str, with_base: bool) -> Fx {
         static N: AtomicU32 = AtomicU32::new(0);
         let home = home();
         let dir = TempDir::new(tag);
@@ -286,6 +291,25 @@ impl Fx {
             TaskState::Running,
             TaskTrigger::SessionReady,
         );
+        if with_base {
+            let start = plain(&fx.plan.path, &["rev-parse", "HEAD"]);
+            fx.append(
+                ActorKind::Orchestrator,
+                EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+                    checkpoint_id: CheckpointId::generate(),
+                    phase: TaskState::Running,
+                    through_seq: fx.head(),
+                    worktree: Some(CheckpointWorktree {
+                        head_sha: GitSha::parse(&start).unwrap(),
+                        branch: fx.plan.branch.clone(),
+                        dirty: false,
+                        diff_sha256: None,
+                    }),
+                    open_operation_ids: vec![],
+                    pending_approval_ids: vec![],
+                }),
+            );
+        }
         fx.mark = fx.head();
         fx
     }
@@ -907,6 +931,64 @@ async fn push_to_mirror_remote_is_refused() {
     assert!(matches!(r, Err(PublishError::MirrorRemote)), "{r:?}");
     assert!(fx.new_events().is_empty());
     assert_eq!(fx.bare_ref(), None);
+}
+
+/// A sensitive file committed and deleted again inside the push range (base = the task's first
+/// worktree checkpoint) is still in the pushed history: refused before any event.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_with_sensitive_file_in_history_refused() {
+    let mut fx = Fx::new("sensitive history").await;
+    let wt = fx.plan.path.clone();
+    fx.worktree_file(".env", "SECRET=1\n");
+    plain(&wt, &["add", "-A"]);
+    plain(&wt, &["commit", "-q", "-m", "oops"]);
+    plain(&wt, &["rm", "-q", ".env"]);
+    plain(&wt, &["commit", "-q", "-m", "remove again"]);
+    fx.advance_to_pr().await;
+    let r = fx.refused_push().await;
+    match r {
+        Err(PublishError::SensitiveFilesInRange(files)) => assert_eq!(files, vec![".env"]),
+        other => panic!("expected SensitiveFilesInRange, got {other:?}"),
+    }
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
+/// `origin` pushes somewhere else than `ls-remote` (the effect fallback and `reconcile`) reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_url_differing_from_fetch_url_refused() {
+    let mut fx = Fx::new("pushurl").await;
+    fx.advance_to_pr().await;
+    let other = format!("{HELPER_URL}elsewhere");
+    plain(&fx.src, &["remote", "set-url", "--push", "origin", &other]);
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::PushUrlDiffers)), "{r:?}");
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
+/// No checkpoint with a worktree at all (so no range base): refused before any event. Any later
+/// checkpoint with a worktree (also `commit`'s) becomes the base, so this needs a task that
+/// reached `pr` without one.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_without_base_checkpoint_refused() {
+    let mut fx = Fx::create("no base", false).await;
+    fx.move_to(
+        TaskState::Running,
+        TaskState::Verifying,
+        TaskTrigger::ImplementationDone,
+    );
+    fx.check(CheckFinishState::Passed);
+    fx.move_to(
+        TaskState::Verifying,
+        TaskState::Review,
+        TaskTrigger::ChecksPassed,
+    );
+    fx.move_to(TaskState::Review, TaskState::Pr, TaskTrigger::ReviewPassed);
+    fx.mark = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::NoBase)), "{r:?}");
+    assert!(fx.new_events().is_empty());
 }
 
 /// A detached HEAD (or another branch) in the task worktree: refused before `git commit` runs.

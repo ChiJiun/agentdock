@@ -8,6 +8,9 @@
 //!   task recorded when it last entered `verifying`, and every local check since then passed
 //!   (`local_checks` in the projection: at least one, all `passed`). Read from the store, never
 //!   from the caller.
+//! * Before any event, a push also needs: `origin` pushing to the one URL `ls-remote` reads,
+//!   and no sensitive file added or modified by any commit since the task's first worktree
+//!   checkpoint (P7-2b-1).
 //! * A push that failed in an unknown way is never retried: `outcome_unknown` (or a `failed` with
 //!   unknown effect) blocks a new push until [`PublishService::reconcile`] decided it; the probe
 //!   (`git ls-remote`) never pushes. A new attempt names the one it supersedes and needs a new
@@ -29,8 +32,8 @@ use agentdock_core::{
 };
 use agentdock_integrations::git::status::{status_counts, UpstreamState};
 use agentdock_integrations::git::write::{
-    commit_all, first_parent, push_ref_with_timeout, remote_exists, remote_ref_sha, Committed,
-    WriteError, PUSH_TIMEOUT,
+    commit_all, first_parent, push_ref_with_timeout, push_url_is_fetch_url, range_sensitive_files,
+    remote_exists, remote_ref_sha, Committed, WriteError, PUSH_TIMEOUT,
 };
 use agentdock_integrations::git::Git;
 use agentdock_integrations::worktree::WorktreeManager;
@@ -67,6 +70,17 @@ pub enum PublishError {
         "`origin` is a mirror remote (remote.origin.mirror); AgentDock pushes only the task branch"
     )]
     MirrorRemote,
+    /// git would push to another URL than the one `ls-remote` reads, or to several URLs
+    /// (`remote.origin.pushurl`, `pushInsteadOf`, a second `url`).
+    #[error("`origin` pushes to a different URL than it fetches from; AgentDock pushes only where it can check the result")]
+    PushUrlDiffers,
+    /// No `task.checkpoint_recorded` with a worktree: the push range cannot be checked.
+    #[error("the task has no recorded starting commit; the push range cannot be checked")]
+    NoBase,
+    /// Commits of the push range add or modify these sensitive files (also when a later commit
+    /// deleted them again).
+    #[error("commits to be pushed contain sensitive files: {0:?}")]
+    SensitiveFilesInRange(Vec<String>),
     #[error("a previous attempt has an unknown outcome; reconcile it first")]
     NeedsReconcile,
     /// A push of this task is recorded or started (its approval may still be open): finish or
@@ -316,11 +330,23 @@ impl PublishService {
         {
             return Err(PublishError::MirrorRemote);
         }
+        // `ls-remote` (the effect fallback, `reconcile`) reads the fetch URL: a push elsewhere,
+        // or to several URLs, could never be confirmed.
+        if !push_url_is_fetch_url(&self.git, &wt, REMOTE).await? {
+            return Err(PublishError::PushUrlDiffers);
+        }
         if counts.branch.as_deref() != Some(branch.as_str()) {
             return Err(PublishError::WorktreeNotReady);
         }
         let head = counts.head_sha.ok_or(PublishError::UntestedCommit)?;
         let sha = GitSha::parse(&head).map_err(|_| PublishError::UntestedCommit)?;
+        // `commit_all` checks only the commits it makes; the push publishes every commit since
+        // the task started (also the agent's own), including files deleted again later.
+        let base = self.base_sha(task).await?.ok_or(PublishError::NoBase)?;
+        let sensitive = range_sensitive_files(&self.git, &wt, &base, &head).await?;
+        if !sensitive.is_empty() {
+            return Err(PublishError::SensitiveFilesInRange(sensitive));
+        }
         let target = json!({
             "description": format!("push {branch} to {REMOTE}"),
             "remote": REMOTE,
@@ -474,6 +500,38 @@ impl PublishService {
     async fn row(&self, task: &TaskId) -> Result<TaskRow, PublishError> {
         let (store, id) = (Arc::clone(&self.store), task.clone());
         blocking(move || store.task(&id)?.ok_or(PublishError::NotFound)).await
+    }
+
+    /// `head_sha` of the task's **first** `task.checkpoint_recorded` with a `worktree` (P8-3
+    /// writes it right after creating the worktree; the Changes tab uses the same rule). The
+    /// projection keeps only the latest checkpoint, so the log is read.
+    async fn base_sha(&self, task: &TaskId) -> Result<Option<String>, PublishError> {
+        const PAGE: usize = 500;
+        let (store, id) = (Arc::clone(&self.store), task.clone());
+        blocking(move || {
+            let authority = store.authority().clone();
+            let mut after = 0;
+            loop {
+                let page = store.events_after(&authority, after, PAGE)?;
+                let found = page
+                    .iter()
+                    .filter(|e| e.task_id.as_ref() == Some(&id))
+                    .find_map(|e| match e.body() {
+                        Ok(EventBody::TaskCheckpointRecorded(p)) => {
+                            p.worktree.map(|w| w.head_sha.as_str().to_owned())
+                        }
+                        _ => None,
+                    });
+                if found.is_some() {
+                    return Ok(found);
+                }
+                match page.last() {
+                    Some(last) if page.len() == PAGE => after = last.seq,
+                    _ => return Ok(None),
+                }
+            }
+        })
+        .await
     }
 
     /// After a `commit_all` error that may come after `git commit` ran: the commit it made, if

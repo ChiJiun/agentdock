@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 
 use agentdock_core::redact::Redactor;
 use agentdock_integrations::git::write::{
-    commit_all, first_parent, push_ref, remote_ref_sha, WriteError, MAX_COMMIT_MESSAGE_CHARS,
+    commit_all, first_parent, push_ref, push_url_is_fetch_url, range_sensitive_files,
+    remote_ref_sha, WriteError, MAX_COMMIT_MESSAGE_CHARS,
 };
 use agentdock_integrations::git::Git;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
@@ -510,6 +511,76 @@ async fn first_parent_of_child_and_root() {
     assert_eq!(first_parent(&f.git, &f.wt, &root).await.unwrap(), None);
     assert!(matches!(
         first_parent(&f.git, &f.wt, "HEAD").await,
+        Err(WriteError::BadArgument)
+    ));
+}
+
+/// Every commit of `base..sha` counts, not only the final tree: a sensitive file added and then
+/// deleted again is still in the history a push publishes. Deletions alone are not blocked; a
+/// rename is checked by its new path.
+#[tokio::test]
+async fn range_sensitive_files_reads_every_commit() {
+    let f = fx().await;
+    let at = |r: &str| plain(&f.repo, &["rev-parse", r]);
+    let base = at("HEAD");
+    std::fs::write(f.repo.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::write(f.repo.join("a.txt"), "a\n").unwrap();
+    plain(&f.repo, &["add", "-A"]);
+    plain(&f.repo, &["commit", "-q", "-m", "add"]);
+    let with_env = at("HEAD");
+    plain(&f.repo, &["rm", "-q", ".env"]);
+    plain(&f.repo, &["commit", "-q", "-m", "remove"]);
+    let removed = at("HEAD");
+    let range = |a: &str, b: &str| {
+        let (git, wt, a, b) = (f.git.clone(), f.wt.clone(), a.to_owned(), b.to_owned());
+        async move { range_sensitive_files(&git, &wt, &a, &b).await }
+    };
+    assert_eq!(
+        range(&base, &removed).await.unwrap(),
+        vec![".env".to_owned()]
+    );
+    assert_eq!(
+        range(&with_env, &removed).await.unwrap(),
+        Vec::<String>::new()
+    );
+    plain(&f.repo, &["mv", "a.txt", ".env"]);
+    plain(&f.repo, &["commit", "-q", "-m", "rename"]);
+    let renamed = at("HEAD");
+    assert_eq!(
+        range(&removed, &renamed).await.unwrap(),
+        vec![".env".to_owned()]
+    );
+    assert_eq!(
+        range(&renamed, &renamed).await.unwrap(),
+        Vec::<String>::new()
+    );
+    for (a, b) in [("HEAD", renamed.as_str()), (base.as_str(), "x..y")] {
+        assert!(
+            matches!(range(a, b).await, Err(WriteError::BadArgument)),
+            "{a} {b}"
+        );
+    }
+}
+
+/// git pushes to every push URL (`pushurl`, or all `url` values, after `pushInsteadOf`), while
+/// `ls-remote` reads the first fetch URL: only one push URL equal to it is accepted.
+#[tokio::test]
+async fn push_url_must_be_the_fetch_url() {
+    let f = fx().await;
+    let same = || {
+        let (git, wt) = (f.git.clone(), f.wt.clone());
+        async move { push_url_is_fetch_url(&git, &wt, "origin").await.unwrap() }
+    };
+    assert!(same().await);
+    let other = format!("{HELPER_URL}elsewhere");
+    plain(&f.repo, &["remote", "set-url", "--push", "origin", &other]);
+    assert!(!same().await, "pushurl differs");
+    plain(&f.repo, &["config", "--unset", "remote.origin.pushurl"]);
+    assert!(same().await);
+    plain(&f.repo, &["remote", "set-url", "--add", "origin", &other]);
+    assert!(!same().await, "two URLs: git pushes to both");
+    assert!(matches!(
+        push_url_is_fetch_url(&f.git, &f.wt, "https://example.invalid/x.git").await,
         Err(WriteError::BadArgument)
     ));
 }
