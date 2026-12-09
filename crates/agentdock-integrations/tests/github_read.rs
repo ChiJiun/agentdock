@@ -3,6 +3,8 @@
 //! is built only from the list each test passes, with HOME, USERPROFILE, GH_CONFIG_DIR and
 //! XDG_CONFIG_HOME pointing into the test's temp directory (space and CJK in the name, WT-4).
 
+#[path = "support/exe.rs"]
+mod exe;
 #[path = "support/fake_gh.rs"]
 mod fake_gh;
 
@@ -782,4 +784,67 @@ async fn real_gh_lists_issues_of_this_repo() {
     };
     let list = open_issues(&gh, &cwd, &r, &host).await.unwrap();
     assert!(!list.items.is_empty());
+}
+
+/// Why `exe::install_exe` links instead of copying on Unix (CI flake on Linux: the first gh call of a
+/// random test failed with `Failed`). Linux refuses to exec a file that any process has open
+/// for writing (ETXTBSY). `std::fs::copy` opens the copy for writing in the test process; a
+/// child that another test thread forks in that window inherits the descriptor and keeps it
+/// until its own exec, so the copy cannot be started meanwhile. Here a separate `sh` copies the
+/// binary and then keeps it open for writing while it sleeps (so this process itself never
+/// holds a writable descriptor): `Gh` reports `Failed` (the spawn error is ETXTBSY), and the
+/// same file runs once that process is gone.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn fake_gh_copy_held_open_for_writing_cannot_start() {
+    let f =
+        fx(json!({ "rules": [api("repos/acme/widget", &json!({ "default_branch": "main" }))] }))
+            .await;
+    let copy = f.bin.join("gh-copy");
+    let ready = f.bin.join("holder.ready");
+    let mut holder = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"cp "$0" "$1" && exec 3>>"$1" && : > "$2" && exec sleep 60"#,
+            fake_gh::FAKE_GH_BIN,
+        ])
+        .arg(&copy)
+        .arg(&ready)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the holder never opened the copy"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let busy = std::process::Command::new(&copy)
+        .spawn()
+        .map(|mut c| c.kill());
+    let gh = Gh::discover(Some(&copy), &[]).await.unwrap();
+    let held = default_branch(&gh, &f.cwd, &repo(), &f.env).await;
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    assert_eq!(busy.unwrap_err().raw_os_error(), Some(26), "ETXTBSY");
+    assert_eq!(held.unwrap_err(), GhError::Failed);
+    assert_eq!(
+        default_branch(&gh, &f.cwd, &repo(), &f.env).await.unwrap(),
+        "main"
+    );
+}
+/// The installed fake gh is the built binary itself (same inode), so the test process never
+/// holds a writable descriptor to anything it executes.
+#[cfg(unix)]
+#[tokio::test]
+async fn fake_gh_install_links_the_built_binary() {
+    use std::os::unix::fs::MetadataExt;
+    let f = fx(json!({ "rules": [] })).await;
+    let installed = std::fs::metadata(f.bin.join("gh")).unwrap();
+    let built = std::fs::metadata(fake_gh::FAKE_GH_BIN).unwrap();
+    assert_eq!(
+        (installed.dev(), installed.ino()),
+        (built.dev(), built.ino())
+    );
 }
