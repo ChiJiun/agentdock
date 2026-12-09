@@ -4,13 +4,13 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agentdock_acp::adapters::{
     connection_test, launch_preview, AdapterReport, AuthMethodView, ModeStatus, ProbeFailure,
     ProbeStage, STDERR_TAIL_MAX_BYTES,
 };
-use agentdock_acp::{AdapterConfig, Launch};
+use agentdock_acp::{AdapterConfig, AdapterError, Launch};
 use agentdock_core::redact::Redactor;
 use common::{force_kill_image, gone_within, image_running, mock_agent, unique_mock_copy, TempDir};
 
@@ -33,19 +33,6 @@ async fn probe_with(cfg: &AdapterConfig, dir: &Path, timeout: Duration) -> Adapt
     connection_test(cfg, dir, timeout, &Redactor::new(&[], &[])).await
 }
 
-/// For a [`unique_mock_copy`]: on Linux, exec of a file another test thread's fork still holds
-/// open for writing fails with ETXTBSY (`spawn_failed`); retry that case only.
-async fn probe_copy(cfg: &AdapterConfig, dir: &Path, timeout: Duration) -> AdapterReport {
-    for _ in 0..5 {
-        let report = probe_with(cfg, dir, timeout).await;
-        if report.error_code != Some(ProbeFailure::SpawnFailed) {
-            return report;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    probe_with(cfg, dir, timeout).await
-}
-
 async fn probe(scenario: &str, mode: Option<&str>) -> AdapterReport {
     let dir = TempDir::new("probe");
     let cfg = cfg(mock_agent(), &["--scenario", scenario], mode);
@@ -56,7 +43,7 @@ async fn probe(scenario: &str, mode: Option<&str>) -> AdapterReport {
 async fn echo_reaches_done_without_prompt() {
     let dir = TempDir::new("probe-echo");
     let exe = unique_mock_copy(&dir, "probe-echo");
-    let report = probe_copy(&cfg(exe.clone(), &[], None), dir.path(), TIMEOUT).await;
+    let report = probe_with(&cfg(exe.clone(), &[], None), dir.path(), TIMEOUT).await;
     let gone = gone_within(Duration::from_secs(5), || image_running(&exe)).await;
     if !gone {
         force_kill_image(&exe);
@@ -65,33 +52,52 @@ async fn echo_reaches_done_without_prompt() {
     assert_eq!(report.error_code, None);
     assert_eq!(report.stderr_tail, None);
     assert!(gone, "agent still running after a successful probe");
+}
 
-    // `permission`: a prompt makes the mock ask for permission and wait for an answer the probe
-    // never gives, so an awaited prompt would run into the timeout instead of reaching `done`.
-    let started = Instant::now();
-    let report = tokio::time::timeout(Duration::from_secs(10), probe("permission", None))
-        .await
-        .expect("the probe waited for a turn");
-    assert_eq!(report.stage, ProbeStage::Done);
-    assert!(started.elapsed() < Duration::from_secs(10), "probe waited");
-
-    // `modes` with `--arg <file>`: the mock appends every set request to the file.
-    let dir = TempDir::new("probe-set");
-    let record = dir.path().join("set.log");
-    let record_arg = record.to_string_lossy().into_owned();
-    let cfg = cfg(
-        mock_agent(),
-        &["--scenario", "modes", "--arg", &record_arg],
-        Some("code"),
-    );
-    let report = probe_with(&cfg, dir.path(), TIMEOUT).await;
-    assert_eq!(report.stage, ProbeStage::Done);
-    assert!(!record.exists(), "the probe sent a set request");
-
-    // Secondary guard: the probe source never calls prompt or set_mode.
-    let source = include_str!("../src/adapters/probe.rs");
-    for call in [".prompt(", ".set_mode", ".cancel("] {
-        assert!(!source.contains(call), "probe.rs calls {call}");
+/// The mock records (`--record`) every request and notification it reads, whether or not the
+/// probe waited for an answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_receives_only_initialize_and_session_new() {
+    for (scenario, saved) in [
+        ("echo", None),
+        ("modes", Some("code")),
+        ("config-options", Some("code")),
+        ("auth-required", None),
+    ] {
+        let dir = TempDir::new("probe-record");
+        let record = dir.path().join("received.jsonl");
+        let record_arg = record.to_string_lossy().into_owned();
+        let mut c = cfg(
+            mock_agent(),
+            &["--scenario", scenario, "--record", &record_arg],
+            saved,
+        );
+        c.client_fs = true;
+        let report = probe_with(&c, dir.path(), TIMEOUT).await;
+        assert_ne!(report.stage, ProbeStage::Spawn, "{scenario}");
+        let received: Vec<serde_json::Value> = std::fs::read_to_string(&record)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let methods: Vec<&str> = received
+            .iter()
+            .filter_map(|m| m["method"].as_str())
+            .collect();
+        assert_eq!(methods[..2], ["initialize", "session/new"], "{scenario}");
+        for never in [
+            "session/prompt",
+            "authenticate",
+            "session/set_mode",
+            "session/set_config_option",
+        ] {
+            assert!(!methods.contains(&never), "{scenario}: sent {never}");
+        }
+        // Not even for an adapter with `client_fs`: the probe never offers file access.
+        let fs = &received[0]["params"]["clientCapabilities"]["fs"];
+        for capability in ["readTextFile", "writeTextFile"] {
+            assert_ne!(fs[capability], true, "{scenario}: advertised fs");
+        }
     }
 }
 
@@ -127,7 +133,16 @@ async fn saved_mode_statuses() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn auth_required_listed_verbatim() {
-    let report = probe("auth-required", None).await;
+    let dir = TempDir::new("probe-auth");
+    let exe = unique_mock_copy(&dir, "probe-auth");
+    let c = cfg(exe.clone(), &["--scenario", "auth-required"], None);
+    let report = probe_with(&c, dir.path(), TIMEOUT).await;
+    // The failure path ends the tree before it returns.
+    let gone = gone_within(Duration::from_secs(1), || image_running(&exe)).await;
+    if !gone {
+        force_kill_image(&exe);
+    }
+    assert!(gone, "agent still running after an auth_required probe");
     assert_eq!(report.stage, ProbeStage::Initialize);
     assert_eq!(report.error_code, Some(ProbeFailure::AuthRequired));
     assert_eq!(
@@ -145,7 +160,7 @@ async fn hang_init_times_out_and_kills() {
     let dir = TempDir::new("probe-hang");
     let exe = unique_mock_copy(&dir, "probe-hang");
     let cfg = cfg(exe.clone(), &["--scenario", "hang-init"], None);
-    let report = probe_copy(&cfg, dir.path(), Duration::from_secs(2)).await;
+    let report = probe_with(&cfg, dir.path(), Duration::from_secs(2)).await;
     let gone = gone_within(Duration::from_secs(5), || image_running(&exe)).await;
     if !gone {
         force_kill_image(&exe);
@@ -153,6 +168,47 @@ async fn hang_init_times_out_and_kills() {
     assert_eq!(report.error_code, Some(ProbeFailure::InitTimeout));
     assert_eq!(report.stage, ProbeStage::Spawn);
     assert!(gone, "mock still running after the probe returned");
+}
+
+/// `hang-session` answers `initialize`, starts a grandchild (same image) and never answers
+/// `session/new`: the probe reports `init_timeout` with stderr and ends both processes.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_new_timeout_is_init_timeout_and_ends_the_tree() {
+    let dir = TempDir::new("probe-hang-session");
+    let exe = unique_mock_copy(&dir, "probe-hang-session");
+    let c = cfg(exe.clone(), &["--scenario", "hang-session"], None);
+    let report = probe_with(&c, dir.path(), Duration::from_secs(5)).await;
+    let gone = gone_within(Duration::from_secs(5), || image_running(&exe)).await;
+    if !gone {
+        force_kill_image(&exe);
+    }
+    assert_eq!(report.error_code, Some(ProbeFailure::InitTimeout));
+    assert_eq!(report.stage, ProbeStage::Initialize);
+    let tail = report.stderr_tail.expect("stderr tail");
+    assert!(tail.contains("not answering session/new"), "{tail}");
+    assert!(gone, "agent or its grandchild still running");
+}
+
+/// A credential the agent gets through `auth_env_names` is redacted even when its name does
+/// not look secret and the app redactor does not know it.
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_env_values_are_redacted_from_stderr() {
+    let name = "P311_PROBE_CRED";
+    let value = "zq81-plain-credential-value-77";
+    std::env::set_var(name, value);
+    let dir = TempDir::new("probe-auth-env");
+    let mut c = cfg(
+        mock_agent(),
+        &["--scenario", "stderr-env", "--arg", name],
+        None,
+    );
+    c.auth_env_names = vec![name.into()];
+    let report = probe_with(&c, dir.path(), TIMEOUT).await;
+    std::env::remove_var(name);
+    assert_eq!(report.error_code, Some(ProbeFailure::Exited));
+    let tail = report.stderr_tail.expect("stderr tail");
+    assert!(tail.contains("mock stderr-env: "), "{tail}");
+    assert!(!tail.contains(value), "auth env value not redacted: {tail}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -237,4 +293,27 @@ fn launch_preview_is_exact() {
     c.label = "Other".into();
     c.permission_mode = Some("ask".into());
     assert_eq!(launch_preview(&c).unwrap().digest, p.digest);
+
+    // A Windows shim is refused by name before it is shown for confirmation (no file access).
+    for (shim, field) in [("claude.CMD", "program"), ("run.ps1", "program")] {
+        c.launch = Launch::Executable {
+            program: PathBuf::from(format!("{root}{sep}nowhere{sep}{shim}")),
+        };
+        let result = launch_preview(&c);
+        if cfg!(windows) {
+            assert_eq!(result.unwrap_err(), AdapterError::Shim { field }, "{shim}");
+        } else {
+            assert!(result.is_ok(), "{shim}");
+        }
+    }
+    c.launch = Launch::NodeScript {
+        node: PathBuf::from(format!("{root}{sep}n{sep}node.bat")),
+        script,
+    };
+    if cfg!(windows) {
+        assert_eq!(
+            launch_preview(&c).unwrap_err(),
+            AdapterError::Shim { field: "node" }
+        );
+    }
 }

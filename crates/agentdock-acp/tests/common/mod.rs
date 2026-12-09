@@ -87,7 +87,7 @@ pub fn command(program: PathBuf, scenario: &str, cwd: &Path) -> AgentCommand {
     }
 }
 
-/// A copy of the mock agent with a unique file name inside `dir`, for tests that must prove
+/// The mock agent under a unique file name inside `dir` (a hard link on Unix), for tests that must prove
 /// "no process of this run is left" without knowing a pid (`start` failed, so there is no
 /// connection to ask).
 pub fn unique_mock_copy(dir: &TempDir, tag: &str) -> PathBuf {
@@ -96,6 +96,14 @@ pub fn unique_mock_copy(dir: &TempDir, tag: &str) -> PathBuf {
         name.push_str(".exe");
     }
     let path = dir.path().join(name);
+    // Unix: a hard link, never a copy. `fs::copy` holds a write fd on the new file while it
+    // runs; a child another test thread forks meanwhile inherits that fd until it execs, and
+    // exec of a file open for writing fails with ETXTBSY (os error 26). A link opens nothing.
+    #[cfg(unix)]
+    std::fs::hard_link(mock_agent(), &path).expect("link mock agent");
+    // Elsewhere a copy: ETXTBSY is Linux-only, and a Windows hard link cannot cross volumes
+    // (target on D:, temp dir on C:).
+    #[cfg(not(unix))]
     std::fs::copy(mock_agent(), &path).expect("copy mock agent");
     path
 }
