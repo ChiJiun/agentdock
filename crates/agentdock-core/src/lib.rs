@@ -47,3 +47,5 @@ mod tests {
         assert_eq!(crate_version(), "0.1.0");
     }
 }
+
+// CI path-filter probe; not to be merged.
