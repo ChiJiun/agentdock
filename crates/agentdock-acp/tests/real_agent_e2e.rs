@@ -28,8 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentdock_acp::{
-    load_adapter_file, AcpConnection, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason,
-    PermissionDecision, PermissionKind, StopReason,
+    load_adapter_file, AcpConnection, AcpEvent, AcpSessionId, AcpTimeouts, ClientOptions,
+    CloseReason, FsResponse, PermissionDecision, PermissionKind, StopReason,
 };
 use common::{chunk_text, TempDir};
 use tokio::sync::mpsc::Receiver;
@@ -108,9 +108,10 @@ async fn launch(id: &str, tag: &str) -> Live {
     let repo = temp_repo(tag);
     let cwd = dunce::canonicalize(repo.path()).expect("canonical repo path");
     let command = config.to_command(cwd.clone());
-    let (conn, info, rx) = AcpConnection::start(&command, AcpTimeouts::default())
-        .await
-        .unwrap_or_else(|e| panic!("starting `{id}` failed: {e}. {}", login_hint(id)));
+    let (conn, info, rx) =
+        AcpConnection::start(&command, AcpTimeouts::default(), ClientOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("starting `{id}` failed: {e}. {}", login_hint(id)));
     assert_eq!(info.protocol_version, 1);
     // The facade does not call ACP `authenticate` (P3-4). An agent that insists on it before
     // `session/new` fails here; record that in the matrix instead of working around it.
@@ -167,6 +168,14 @@ async fn pump(
                     conn.respond_permission(ticket, decision)
                         .expect("answer permission");
                 }
+            }
+            // Never sent: these tests start with `ClientOptions::default()` (no fs advertised).
+            AcpEvent::FsRequested { ticket, .. } => {
+                let refused = FsResponse::Refused {
+                    code: -32603,
+                    message: "file operation failed",
+                };
+                conn.respond_fs(ticket, refused).expect("answer fs request");
             }
             AcpEvent::Closed { reason } => {
                 turn.closed = Some(reason);
@@ -410,9 +419,10 @@ async fn reports_config_snapshot(id: &str) {
     let repo = temp_repo("e2e-config");
     let cwd = dunce::canonicalize(repo.path()).expect("canonical repo path");
     let command = config.to_command(cwd.clone());
-    let (conn, info, _rx) = AcpConnection::start(&command, AcpTimeouts::default())
-        .await
-        .unwrap_or_else(|e| panic!("starting `{id}` failed: {e}. {}", login_hint(id)));
+    let (conn, info, _rx) =
+        AcpConnection::start(&command, AcpTimeouts::default(), ClientOptions::default())
+            .await
+            .unwrap_or_else(|e| panic!("starting `{id}` failed: {e}. {}", login_hint(id)));
     let session = conn
         .new_session_info(&cwd)
         .await

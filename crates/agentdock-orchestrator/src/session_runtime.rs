@@ -45,8 +45,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use agentdock_acp::{
-    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason, PermissionDecision,
-    PermissionOptionView, PermissionTicket, StopReason,
+    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, ClientOptions, CloseReason,
+    FsResponse, PermissionDecision, PermissionOptionView, PermissionTicket, StopReason,
 };
 use agentdock_core::output::{GovernorOutput, LimitAction, OutputGovernor, OutputLimits};
 use agentdock_core::payload::common::{
@@ -143,6 +143,9 @@ pub struct SessionConfig {
     /// `mode` config option) before the session is ready; a mode the agent does not offer fails
     /// the launch. `None`: AgentDock sets no mode (the agent's own default applies).
     pub permission_mode: Option<String>,
+    /// `AdapterConfig::client_fs` (P4-6a): passed to `AcpConnection::start`. Until P4-6b every
+    /// fs request is refused without being executed (see `on_event`).
+    pub client_fs: bool,
 }
 
 /// Who submitted a prompt; the actor of `session.prompt_submitted` and S05.
@@ -870,6 +873,21 @@ impl EventLoop {
                 ..
             } => {
                 self.on_permission(ticket, tool_call, options).await;
+                false
+            }
+            // Safety boundary: nothing executes ACP fs requests before P4-6b's
+            // `ClientFsService`; refused, never read or written, nothing recorded.
+            AcpEvent::FsRequested { ticket, .. } => {
+                let refused = FsResponse::Refused {
+                    code: -32603,
+                    message: "file operation failed",
+                };
+                let answered = self.shared.conn.respond_fs(ticket, refused);
+                tracing::warn!(
+                    session_id = %self.shared.ctx.session.as_str(),
+                    answered = answered.is_ok(),
+                    "ACP fs request refused: not handled before P4-6b, nothing executed or recorded"
+                );
                 false
             }
             AcpEvent::Closed { reason } => {
@@ -1879,7 +1897,11 @@ impl SessionRuntime {
         let started = tokio::select! {
             biased;
             () = aborted(&mut abort) => None,
-            r = AcpConnection::start(&cfg.command, cfg.timeouts) => Some(r),
+            r = AcpConnection::start(
+                &cfg.command,
+                cfg.timeouts,
+                ClientOptions { client_fs: cfg.client_fs },
+            ) => Some(r),
         };
         let (conn, info, rx) = match started {
             None => {

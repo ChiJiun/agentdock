@@ -10,7 +10,8 @@
 //! Before each projection update `lifecycle` applies the approval / operation / check lifecycle,
 //! actor and archive rules (P2-5b); after it `recovery_rules` checks the crash-recovery bracket
 //! (P2-6). Not here yet: the "waiting for the user" rules outside the bracket, which need derived
-//! attention (P8-1), and task deletion (no packet yet). `projects` has no event and stays empty.
+//! attention (P8-1), and task deletion (no packet yet). `projects` is filled by the `project.*`
+//! events (P2-9a); only the user writes them.
 
 mod apply;
 mod facts;

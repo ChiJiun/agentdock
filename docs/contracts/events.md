@@ -35,7 +35,7 @@ The UI never writes events. It calls typed Rust commands (`create_task`, `resolv
 | `authority_id` | The store that minted `seq`: `local`, or `remote:<name>` for a remote worker journal. |
 | `seq` | The cursor. See below. |
 | `occurred_at` / `recorded_at` | RFC 3339 UTC, millisecond precision. `occurred_at` ≤ `recorded_at`; `recorded_at` is non-decreasing in `seq` order. Ordering is by `seq`, never by timestamp. |
-| `project_id`, `task_id` | Required for every event except `system.*`. `system.*` events carry neither (nor a `session_id`); the schema rejects them there. |
+| `project_id`, `task_id` | Required for every event except `system.*` and `project.*`. `system.*` events carry neither (nor a `session_id`); `project.*` events carry `project_id` only (no `task_id`, no `session_id`, P2-9a); the schema rejects the others there. |
 | `session_id` | Required for `session.*` and `usage.*`; optional for `approval.*` (host-policy approvals are task-scoped). |
 | `type` | `<entity>.<past_tense_verb>`; closed enum per `schema_version`. |
 | `actor` | Who caused it (`user`, `orchestrator`, `policy`, `adapter`, `integration`, `recovery`). `recovery` ⇔ `provenance: recovery`. |
@@ -78,6 +78,9 @@ Retention class: **D** = durable (kept for the task's lifetime, never compacted)
 | `check.started` / `check.finished` | D | Local or CI checks; logs go to an artifact. A result is written by `orchestrator` or `integration`; `outcome_unknown` only by `recovery`. |
 | `usage.reported` | D | One `Usage` observation with its `source`. |
 | `system.recovery_started` / `system.recovery_completed` | D | Bracket crash recovery; both are written by the `recovery` actor, which writes nothing outside the bracket. |
+| `project.registered` | D | The user added a project (P2-9): `name`, `local_path` (absolute, canonical), `remote_origin?` (no userinfo), `environment_id` (`local` in alpha), `default_branch?`, and optionally `policy_tier` (`PolicyTier`, 0..4) together with `tier_basis` (`TierBasis`). Actor `user` only; at most once per `project_id`; among live projects `local_path` is unique. No `policy_tier` reads as tier 2. |
+| `project.removed` | D | The user removed a project: empty payload. It hides the project from lists and new tasks (no `task.created` for it afterwards), deletes nothing on disk, keeps its events and tasks, and is not reversible in alpha. Actor `user` only; at most once, after its `project.registered`. |
+| `project.policy_tier_changed` | D | The user changed a live project's tier: `from` (the current tier: the registered `policy_tier`, else 2, then the latest change), `to` (differs from `from`), `basis` (`TierBasis`: suggested and detector tier, `rules_version`, at most 32 evidence entries, truncation flags and the declaration file's `DeclarationState`). Actor `user` only: the store refuses every other actor on append. The effective tier is only ever the latest of these user events (or 2). |
 
 Mapping from ACP v1 (`session/update` variants and methods) is in [acp-capabilities.md](acp-capabilities.md#acp-v1-to-agentdock-event-mapping).
 

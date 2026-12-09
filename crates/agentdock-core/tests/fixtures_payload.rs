@@ -30,7 +30,7 @@ fn every_fixture_event_decodes_to_typed_body_and_reencodes() {
         assert_eq!(payload, env.payload, "{file}:{line_no}");
         typed_types.insert(env.event_type.as_str().to_owned());
     }
-    // The fixtures exercise all 37 known event types, so none of the typed payloads is untested.
+    // The fixtures exercise all 40 known event types, so none of the typed payloads is untested.
     let all: BTreeSet<String> = KnownEventType::ALL
         .iter()
         .map(|k| EventType::Known(*k).as_str().to_owned())

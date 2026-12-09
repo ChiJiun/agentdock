@@ -80,6 +80,7 @@ SUBSCHEMA_MAP_KEYS = {"properties", "$defs"}
 VALUE_KEYS = {
     "$schema", "$id", "$ref", "$comment", "title", "description", "type", "required", "enum", "const",
     "minimum", "maximum", "minLength", "maxLength", "pattern", "format", "minItems", "maxItems", "examples",
+    "dependentRequired",
 }
 SUPPORTED = SUBSCHEMA_KEYS | SUBSCHEMA_LIST_KEYS | SUBSCHEMA_MAP_KEYS | VALUE_KEYS
 
@@ -177,6 +178,9 @@ class Validator:
             for name in schema.get("required", []):
                 if name not in instance:
                     errs.append(f"{path}: missing required '{name}'")
+            for name, needs in schema.get("dependentRequired", {}).items():
+                if name in instance:
+                    errs += [f"{path}: '{name}' requires '{n}'" for n in needs if n not in instance]
             for name, value in instance.items():
                 if name in props:
                     errs += self.errors(value, props[name], f"{path}.{name}")
@@ -347,6 +351,7 @@ class Replay:
         self.denial_limited = set()  # sessions with a session.denial_limit_reached
         self.verdicts = {}  # reviewer session -> its session.review_verdict_recorded verdict
         self.checklists = {}  # task_id -> checklist of its latest task.acceptance_recorded
+        self.projects = {}  # project_id -> {"path", "removed", "tier"} (P2-9a)
 
     def err(self, ev, msg):
         self.errors.append(f"{self.name} seq={ev.get('seq')} {ev.get('type')}: {msg}")
@@ -413,6 +418,41 @@ class Replay:
             elif s["task_id"] != ev.get("task_id"):
                 self.err(ev, "session belongs to another task")
 
+    # -- projects (P2-9a; rules V1-V8 of the packet) -----------------------------------------------
+    def _project_actor(self, ev):  # V5
+        if ev["actor"]["kind"] != "user":
+            self.err(ev, f"{ev['type']} is written only by the user (actor is {ev['actor']['kind']})")
+
+    def project_registered(self, ev, p):
+        self._project_actor(ev)
+        pid = ev["project_id"]
+        if pid in self.projects:  # V1
+            return self.err(ev, "project.registered at most once per project_id")
+        for other, q in self.projects.items():  # V4
+            if not q["removed"] and q["path"] == p["local_path"]:
+                self.err(ev, f"local_path is already the path of live project {other}")
+        self.projects[pid] = {"path": p["local_path"], "removed": False, "tier": p.get("policy_tier", 2)}
+
+    def project_removed(self, ev, p):
+        self._project_actor(ev)
+        q = self.projects.get(ev["project_id"])
+        if q is None:  # V2
+            return self.err(ev, "project.removed needs an earlier project.registered of the same project_id")
+        if q["removed"]:  # V2
+            return self.err(ev, "project.removed at most once per project")
+        q["removed"] = True
+
+    def project_policy_tier_changed(self, ev, p):
+        self._project_actor(ev)
+        q = self.projects.get(ev["project_id"])
+        if q is None or q["removed"]:  # V6
+            return self.err(ev, "project.policy_tier_changed needs a registered project that is not removed")
+        if p["from"] == p["to"]:  # V8
+            self.err(ev, "project.policy_tier_changed: from must differ from to")
+        if p["from"] != q["tier"]:  # V7: the registered tier (else 2), then the latest earlier change
+            self.err(ev, f"from {p['from']} is not the project's current tier {q['tier']}")
+        q["tier"] = p["to"]
+
     # -- task -------------------------------------------------------------------------------
     def task_created(self, ev, p):
         tid = ev["task_id"]
@@ -421,6 +461,9 @@ class Replay:
         self.covered.add("T01")
         if ev["actor"]["kind"] != "user":
             self.err(ev, "T01 actor must be user")
+        project = self.projects.get(ev["project_id"])
+        if project is not None and project["removed"]:  # V3; a never-registered project is accepted
+            self.err(ev, f"task.created for project {ev['project_id']}, which was removed")
         self.tasks[tid] = {
             "state": "queued", "policy": dict(p["auto_resume_policy"]), "interruption": None, "resume_phase": None,
             "return_state": None, "approval_id": None, "entered_seq": ev["seq"], "ack_seq": 0,
@@ -1431,6 +1474,8 @@ class Replay:
             "check.started": self.check_started, "check.finished": self.check_finished,
             "usage.reported": self.usage,
             "system.recovery_started": self.recovery_started, "system.recovery_completed": self.recovery_completed,
+            "project.registered": self.project_registered, "project.removed": self.project_removed,
+            "project.policy_tier_changed": self.project_policy_tier_changed,
         }.get(t)
         if handler:
             handler(ev, p)
@@ -3018,6 +3063,62 @@ def _m_mergeable_after_denial(ev):
     return ev
 
 
+# -- P2-9a: project registry and the user-only policy tier (fixture 15) ------------------------------
+def _m_project_registered_twice(ev):  # V1
+    i = _find(ev, "project.registered")
+    ev.insert(i + 1, _clone(ev[i], 1, ev[i]["recorded_at"]))
+    return _renumber(ev)
+
+
+def _m_remove_unregistered_project(ev):  # V2
+    ev[_find(ev, "project.removed")]["project_id"] = "prj_ZZZZZZZZZZZZZZZZZZZZZZZZ01"
+    return ev
+
+
+def _m_task_in_removed_project(ev):  # V3
+    i = _find(ev, "project.removed")
+    task = _clone(ev[_find(ev, "task.created")], 1, ev[i]["recorded_at"])
+    task["project_id"], task["task_id"] = ev[i]["project_id"], "tsk_ZZZZZZZZZZZZZZZZZZZZZZZZ01"
+    ev.insert(i + 1, task)
+    return _renumber(ev)
+
+
+def _m_second_live_registration_same_path(ev):  # V4
+    first = ev[_find(ev, "project.registered")]["payload"]["local_path"]
+    ev[_find(ev, "project.registered", nth=1)]["payload"]["local_path"] = first
+    return ev
+
+
+def _m_tier_change_by_orchestrator(ev):  # V5
+    ev[_find(ev, "project.policy_tier_changed")]["actor"] = _ORCH
+    return ev
+
+
+def _m_tier_change_after_removal(ev):  # V6
+    i = _find(ev, "project.removed")
+    change = _clone(ev[_find(ev, "project.policy_tier_changed")], 1, ev[i]["recorded_at"])
+    change["project_id"] = ev[i]["project_id"]
+    change["payload"]["from"], change["payload"]["to"] = 1, 3  # the removed project's tier is 1
+    ev.insert(i + 1, change)
+    return _renumber(ev)
+
+
+def _m_tier_change_from_mismatch(ev):  # V7: the project's tier is 2 (registered without one)
+    ev[_find(ev, "project.policy_tier_changed")]["payload"]["from"] = 1
+    return ev
+
+
+def _m_tier_change_to_same_tier(ev):  # V8
+    p = ev[_find(ev, "project.policy_tier_changed")]["payload"]
+    p["to"] = p["from"]
+    return ev
+
+
+def _m_registered_tier_without_basis(ev):  # schema dependentRequired
+    del ev[_find(ev, "project.registered", nth=1)]["payload"]["tier_basis"]
+    return ev
+
+
 MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_gap, "cursor not gap-free"),
     ("01-happy-path-pr.jsonl", _m_illegal_transition, "illegal task transition"),
@@ -3222,6 +3323,21 @@ MUTATIONS = [
      "a reviewer session's session.denial_limit_reached must come before its session.review_verdict_recorded"),
     ("14-harness-additions.jsonl", _m_mergeable_after_denial,
      "after a session.denial_limit_reached the reviewer's verdict is only unparseable with error denial_limit"),
+    # P2-9a: project registry (V1-V8) and the user-only policy tier
+    ("15-project-registry.jsonl", _m_project_registered_twice, "project.registered at most once per project_id"),
+    ("15-project-registry.jsonl", _m_remove_unregistered_project,
+     "project.removed needs an earlier project.registered of the same project_id"),
+    ("15-project-registry.jsonl", _m_task_in_removed_project,
+     "task.created for project prj_01JDQ015000000000000000002, which was removed"),
+    ("15-project-registry.jsonl", _m_second_live_registration_same_path,
+     "local_path is already the path of live project prj_01JDQ015000000000000000001"),
+    ("15-project-registry.jsonl", _m_tier_change_by_orchestrator,
+     "project.policy_tier_changed is written only by the user (actor is orchestrator)"),
+    ("15-project-registry.jsonl", _m_tier_change_after_removal,
+     "project.policy_tier_changed needs a registered project that is not removed"),
+    ("15-project-registry.jsonl", _m_tier_change_from_mismatch, "from 1 is not the project's current tier 2"),
+    ("15-project-registry.jsonl", _m_tier_change_to_same_tier, "project.policy_tier_changed: from must differ from to"),
+    ("15-project-registry.jsonl", _m_registered_tier_without_basis, "$.payload: 'policy_tier' requires 'tier_basis'"),
 ]
 
 

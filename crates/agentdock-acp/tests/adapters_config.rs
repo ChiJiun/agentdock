@@ -49,6 +49,7 @@ fn adapter(id: &str, launch: Launch) -> AdapterConfig {
         auth_env_names: vec![],
         extra_env: vec![],
         permission_mode: None,
+        client_fs: false,
     }
 }
 
@@ -377,6 +378,8 @@ fn discover_finds_npm_global_installs() {
         }
     );
     assert_eq!(suggested.validate(), Ok(()));
+    // P4-6a: no template advertises ACP fs until a spike confirms the agent uses it.
+    assert!(!suggested.client_fs);
     // Discovery only suggests: it must not have written an adapter file anywhere near.
     assert!(!dir.path().join("adapters.json").exists());
 }
@@ -464,6 +467,30 @@ fn save_then_load_roundtrip() {
     };
     save_adapter_file(&target, &single).expect("overwrite");
     assert_eq!(load_adapter_file(&target).expect("reload"), single);
+}
+
+/// P4-6a: `client_fs` is `false` when the file does not name it, and `true` survives the round
+/// trip.
+#[test]
+fn client_fs_defaults_to_false_and_round_trips() {
+    let dir = TempDir::new("adapter-client-fs");
+    let target = dir.path().join("adapters.json");
+    let program = exe_in(dir.path());
+    let without = serde_json::json!({"version": 1, "adapters": [{
+        "id": "claude", "label": "Claude",
+        "launch": {"type": "executable", "program": program}}]});
+    std::fs::write(&target, without.to_string()).expect("write");
+    let loaded = load_adapter_file(&target).expect("load");
+    assert!(!loaded.adapters[0].client_fs);
+
+    let mut config = exe_adapter("claude", program);
+    config.client_fs = true;
+    let file = AdapterFile {
+        version: 1,
+        adapters: vec![config],
+    };
+    save_adapter_file(&target, &file).expect("save");
+    assert_eq!(load_adapter_file(&target).expect("load"), file);
 }
 
 // ---- P3-8: Gemini CLI and Grok Build ------------------------------------------------------

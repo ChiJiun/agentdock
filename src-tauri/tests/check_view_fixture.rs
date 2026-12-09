@@ -176,9 +176,10 @@ fn verifying_task(ready: &Ready) -> (ProjectId, TaskId) {
     ready
         .store
         .transact(|tx| {
+            // The path is the id: one live project per folder (P2-9a `projects_live_path`).
             tx.sql().execute(
                 "INSERT INTO projects (project_id, name, local_path, environment_id, \
-                 created_at) VALUES (?1, 'p', 'x', 'env_x', ?2)",
+                 created_at) VALUES (?1, 'p', ?1, 'env_x', ?2)",
                 [project.as_str(), now.to_string().as_str()],
             )?;
             Ok(())

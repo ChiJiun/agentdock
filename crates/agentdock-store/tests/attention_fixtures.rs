@@ -57,9 +57,9 @@ fn replay(store: &Store, name: &str, events: &[EventEnvelope]) {
 }
 
 #[test]
-fn all_14_fixtures_match_expected_attention() {
+fn all_15_fixtures_match_expected_attention() {
     let fixtures = common::load_fixtures();
-    assert_eq!(fixtures.len(), 14);
+    assert_eq!(fixtures.len(), 15);
     for fx in fixtures {
         let name = &fx.name;
         let dir = common::temp_dir();
