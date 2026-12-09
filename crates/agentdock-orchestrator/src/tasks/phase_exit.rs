@@ -1,0 +1,207 @@
+//! Every task end (P8-3 §5 P8-3a step 8): P4-3 §5A row H0, in its order. This module only
+//! names the calls; the events, their order and the session outcomes are P4-3's.
+
+use std::sync::Arc;
+
+use agentdock_core::payload::common::{Failure, Interruption};
+use agentdock_core::payload::task::TaskStateChangedPayload;
+use agentdock_core::{
+    ActorKind, InterruptionReason, SessionOutcome, TaskId, TaskState, TaskTrigger,
+};
+use agentdock_store::{TaskRow, Tx};
+
+use super::scheduler::failure;
+use super::{
+    blocking, change, lock, phase_left, run_tx, transition, PhaseExit, TaskError, TaskGuard,
+    TaskService,
+};
+use crate::approvals::CancelActor;
+
+/// The task transition H0 step 3 writes for `exit` in the task's current state, its actor and
+/// the session outcome of row H8. `Err` before anything was done when the state has no such
+/// transition.
+fn plan(
+    tx: &Tx<'_>,
+    row: &TaskRow,
+    exit: &PhaseExit,
+) -> Result<(TaskStateChangedPayload, ActorKind, SessionOutcome), TaskError> {
+    use TaskState as S;
+    let refuse = || {
+        TaskError::Transition(format!(
+            "{exit:?} is not possible while the task is {}",
+            row.state.as_str()
+        ))
+    };
+    let interrupted = |reason: InterruptionReason| -> Result<TaskStateChangedPayload, TaskError> {
+        let phase = phase_left(tx, row)?.ok_or_else(refuse)?;
+        let mut p = change(row.state, S::Interrupted, TaskTrigger::Interruption);
+        p.interruption = Some(Interruption {
+            reason,
+            phase,
+            detail: None,
+            retry_hint: None,
+            auto_resume_armed: false,
+            summary_id: None,
+            open_operation_ids: None,
+        });
+        Ok(p)
+    };
+    let (mut payload, actor, outcome) = match exit {
+        PhaseExit::Cancel => {
+            if !matches!(
+                row.state,
+                S::Queued
+                    | S::Preparing
+                    | S::Running
+                    | S::AwaitingApproval
+                    | S::Verifying
+                    | S::Review
+                    | S::Pr
+                    | S::Ci
+                    | S::Interrupted
+            ) {
+                return Err(refuse());
+            }
+            (
+                change(row.state, S::Cancelled, TaskTrigger::UserCancel),
+                ActorKind::User,
+                SessionOutcome::Cancelled,
+            )
+        }
+        PhaseExit::Pause => {
+            let actor = if row.state == S::Preparing {
+                ActorKind::Orchestrator
+            } else {
+                ActorKind::User
+            };
+            (
+                interrupted(InterruptionReason::UserPaused)?,
+                actor,
+                SessionOutcome::Abandoned,
+            )
+        }
+        PhaseExit::SafetyPause { reason, .. } => (
+            interrupted(*reason)?,
+            ActorKind::Orchestrator,
+            SessionOutcome::Abandoned,
+        ),
+        PhaseExit::Fail(f) => {
+            let trigger = match row.state {
+                S::Preparing => TaskTrigger::PreparationFailed,
+                S::Running => TaskTrigger::UnrecoverableError,
+                S::Verifying | S::Review | S::Ci => TaskTrigger::RepairLimitReached,
+                S::Pr => TaskTrigger::OperationFailed,
+                _ => return Err(refuse()),
+            };
+            let mut p = change(row.state, S::Failed, trigger);
+            p.failure = Some(f.clone());
+            (p, ActorKind::Orchestrator, SessionOutcome::Failed)
+        }
+        PhaseExit::Complete => {
+            if row.state != S::Ci {
+                return Err(refuse());
+            }
+            (
+                change(S::Ci, S::Completed, TaskTrigger::CiPassedAccepted),
+                ActorKind::User,
+                SessionOutcome::Succeeded,
+            )
+        }
+        PhaseExit::AcceptWithoutPr(ack) => {
+            if row.state != S::Review {
+                return Err(refuse());
+            }
+            let mut p = change(S::Review, S::Completed, TaskTrigger::AcceptedWithoutPr);
+            p.acceptance_ack = ack.clone();
+            (p, ActorKind::User, SessionOutcome::Succeeded)
+        }
+        PhaseExit::Abandon => {
+            if row.state != S::Interrupted {
+                return Err(refuse());
+            }
+            let mut p = change(S::Interrupted, S::Failed, TaskTrigger::Abandoned);
+            p.failure = Some(abandoned());
+            (p, ActorKind::User, SessionOutcome::Abandoned)
+        }
+    };
+    // Leaving `awaiting_approval` names the approval it waited for (transition table).
+    if let (S::AwaitingApproval, Some((approval, _))) = (row.state, &row.awaiting) {
+        payload.approval_id = Some(approval.clone());
+    }
+    Ok((payload, actor, outcome))
+}
+
+fn abandoned() -> Failure {
+    failure(
+        "abandoned_by_user",
+        "The user abandoned the interrupted task.",
+    )
+}
+
+impl TaskService {
+    /// Takes the task lock and runs [`TaskService::phase_exit_locked`]. Never called by a holder
+    /// of the lock.
+    pub(crate) async fn phase_exit(&self, task: &TaskId, exit: PhaseExit) -> Result<(), TaskError> {
+        let guard = self.lock_task(task).await;
+        self.phase_exit_locked(&guard, task, exit).await
+    }
+
+    /// P4-3 §5A row H0 under the task lock:
+    /// 0. `SafetyPause` only: a task no longer in `expected` is left alone.
+    /// 1. Flip the in-flight launch's abort; abort started operations (`Uninterruptible` before
+    ///    anything is written).
+    /// 2. Cancel the task's open approvals (`by` = the actor of step 3's transition).
+    /// 3. The task transition.
+    /// 4. Close the task's sessions with row H8's outcome (errors are logged, the transition
+    ///    stays).
+    pub(crate) async fn phase_exit_locked(
+        &self,
+        guard: &TaskGuard,
+        task: &TaskId,
+        exit: PhaseExit,
+    ) -> Result<(), TaskError> {
+        debug_assert_eq!(&guard.task, task);
+        let store = Arc::clone(&self.inner.deps.store);
+        let (id, planned) = (task.clone(), exit.clone());
+        let decided = blocking(move || {
+            run_tx(&store, |tx| {
+                let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
+                if let PhaseExit::SafetyPause { expected, .. } = &planned {
+                    if row.state != *expected {
+                        return Ok(None);
+                    }
+                }
+                plan(tx, &row, &planned).map(Some)
+            })
+        })
+        .await?;
+        let Some((payload, actor, outcome)) = decided else {
+            return Ok(());
+        };
+
+        if let Some((_, abort)) = lock(&self.inner.launch_aborts).get(task) {
+            abort.send_replace(true);
+        }
+        let approvals = &self.inner.deps.approvals;
+        approvals.abort_started_operations_for_task(task).await?;
+
+        let by = if actor == ActorKind::User {
+            CancelActor::User
+        } else {
+            CancelActor::Orchestrator
+        };
+        approvals.cancel_open_for_task(task, by).await?;
+
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        blocking(move || {
+            run_tx(&store, |tx| {
+                transition(tx, &store, &id, payload, actor, None)
+            })
+        })
+        .await?;
+
+        self.close_open_sessions(task, outcome).await;
+        self.kick();
+        Ok(())
+    }
+}
