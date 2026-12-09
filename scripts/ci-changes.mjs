@@ -1,7 +1,7 @@
 // Decides which CI jobs a change needs. Used by the `changes` job of rust.yml and frontend.yml.
 // Fails safe: any path not listed below, an empty file list, or an event other than
 // pull_request / schedule runs every job. Only paths known to be read by no test may skip.
-import { readFileSync, appendFileSync } from 'node:fs';
+import { readFileSync, appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const AREAS = ['frontend', 'rust', 'deny'];
@@ -9,7 +9,9 @@ export const AREAS = ['frontend', 'rust', 'deny'];
 // Files outside docs/contracts that tests read; keep in sync with ci-changes.test.mjs.
 export const DOCS_READ_BY_RUST = ['docs/tasks/P5-1-git-cli-wrapper.md'];
 
-const FRONTEND_ROOT_FILES = ['index.html', 'vite.config.ts', 'package.json', 'package-lock.json'];
+const FRONTEND_ROOT_FILES = ['index.html', 'vite.config.ts'];
+// The Rust jobs run `npm ci` and `npm run build` (generate_context! embeds dist), on Windows too.
+const NPM_FILES = ['package.json', 'package-lock.json'];
 const DEPENDENCY_FILES = ['Cargo.lock', 'deny.toml'];
 const RUST_ROOT_FILES = ['rust-toolchain.toml', 'clippy.toml'];
 
@@ -21,9 +23,10 @@ export function areasForPath(path) {
   }
   if (p.startsWith('docs/contracts/')) return ['frontend', 'rust'];
   if (DOCS_READ_BY_RUST.includes(p)) return ['rust'];
-  if (p.startsWith('docs/') || p.endsWith('.md')) return [];
+  if (p.startsWith('docs/') || (p.endsWith('.md') && !p.includes('/'))) return [];
   if (p.startsWith('src-tauri/')) return ['frontend', 'rust'];
   if (p.startsWith('crates/')) return ['rust'];
+  if (NPM_FILES.includes(p)) return ['frontend', 'rust'];
   if (p.startsWith('src/') || FRONTEND_ROOT_FILES.includes(p) || /^tsconfig(\.[^/]+)?\.json$/.test(p)) {
     return ['frontend'];
   }
@@ -42,7 +45,15 @@ export function classify(eventName, files) {
   return out;
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+const isMain = () => {
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+};
+
+if (isMain()) {
   const files = readFileSync(0, 'utf8').split('\n');
   const result = classify(process.env.GITHUB_EVENT_NAME ?? '', files);
   const lines = AREAS.map((a) => `${a}=${result[a]}`);

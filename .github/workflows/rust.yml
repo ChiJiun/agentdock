@@ -44,10 +44,11 @@ jobs:
             : > "$RUNNER_TEMP/changed.txt"
           fi
           node scripts/ci-changes.mjs < "$RUNNER_TEMP/changed.txt"
+          for k in frontend rust deny; do grep -Eq "^$k=(true|false)$" "$GITHUB_OUTPUT"; done
 
   rust-linux:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -78,7 +79,7 @@ jobs:
 
   rust-windows:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust == 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -105,7 +106,7 @@ jobs:
 
   cargo-deny:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.deny == 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.deny != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

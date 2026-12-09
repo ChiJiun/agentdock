@@ -39,10 +39,11 @@ jobs:
             : > "$RUNNER_TEMP/changed.txt"
           fi
           node scripts/ci-changes.mjs < "$RUNNER_TEMP/changed.txt"
+          for k in frontend rust deny; do grep -Eq "^$k=(true|false)$" "$GITHUB_OUTPUT"; done
 
   check:
     needs: changes
-    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.frontend == 'true') }}
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.frontend != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

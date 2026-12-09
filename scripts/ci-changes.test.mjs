@@ -1,7 +1,8 @@
 // node --test scripts/
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join, dirname, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
@@ -14,10 +15,16 @@ const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const on = (s) => Object.fromEntries(['frontend', 'rust', 'deny'].map((a) => [a, s.includes(a)]));
 const pr = (...files) => classify('pull_request', files);
 
-test('docs-only and markdown-only changes skip every job', () => {
-  assert.deepEqual(pr('docs/tasks/P8-3-orchestrator-local-phases.md', 'README.md'), on([]));
-  assert.deepEqual(pr('crates/agentdock-acp/README.md', 'src-tauri/NOTES.md'), on([]));
+test('docs-only and root markdown changes skip every job', () => {
+  assert.deepEqual(pr('docs/tasks/P8-3-orchestrator-local-phases.md', 'README.md', 'AGENTS.md'), on([]));
   assert.deepEqual(pr('docs/tasks/lint_packets.py'), on([]));
+});
+
+test('markdown inside a code area runs that area (it may be include_str!-ed or ?raw-imported)', () => {
+  assert.deepEqual(pr('crates/agentdock-acp/README.md'), on(['rust']));
+  assert.deepEqual(pr('src-tauri/NOTES.md'), on(['frontend', 'rust']));
+  assert.deepEqual(pr('src/components/help.md'), on(['frontend']));
+  assert.deepEqual(pr('examples/README.md'), on(['frontend', 'rust', 'deny']));
 });
 
 test('contract files and docs read by tests run the jobs that read them', () => {
@@ -29,8 +36,13 @@ test('contract files and docs read by tests run the jobs that read them', () => 
 
 test('frontend-only changes run only the frontend check', () => {
   assert.deepEqual(pr('src/components/ApprovalCard.tsx'), on(['frontend']));
-  assert.deepEqual(pr('package-lock.json', 'vite.config.ts', 'tsconfig.json', 'index.html'), on(['frontend']));
+  assert.deepEqual(pr('vite.config.ts', 'tsconfig.json', 'index.html'), on(['frontend']));
   assert.deepEqual(pr('tsconfig.node.json'), on(['frontend']));
+});
+
+test('npm manifests also run the Rust jobs, which run npm ci and npm run build on Windows', () => {
+  assert.deepEqual(pr('package-lock.json'), on(['frontend', 'rust']));
+  assert.deepEqual(pr('package.json'), on(['frontend', 'rust']));
 });
 
 test('rust changes run rust; src-tauri also runs the frontend check', () => {
@@ -83,10 +95,15 @@ function walk(dir, out = []) {
   return out;
 }
 
-// Guardrail: a new test that reads a file under docs/ must make that file run the job that
-// reads it. Literal paths are checked directly; a `.join("docs")` chain must be listed in
-// DOCS_READ_BY_RUST and named in KNOWN_JOIN_SITES.
-const KNOWN_JOIN_SITES = { 'crates/agentdock-integrations/src/git.rs': 'docs/tasks/P5-1-git-cli-wrapper.md' };
+// Guardrail: code or tests that read a file the classifier may skip (docs/**, root *.md) must make
+// that file run the job that reads it. Literal `../docs/...` and `../X.md` paths are checked
+// directly. Every other mention of a `docs` path segment (`join("docs")`, `"docs/`, `/docs"`)
+// must be one of the reviewed lines below, keyed by file and trimmed line.
+const KNOWN_DOCS_MENTIONS = {
+  'crates/agentdock-integrations/src/git.rs': ['.join("docs")'],
+  'crates/agentdock-policy/tests/classify_cases.rs': ['let deep = f.repo.join("docs").join("d1");'],
+};
+const KNOWN_DOCS_MENTION_TARGET = { 'crates/agentdock-integrations/src/git.rs': 'docs/tasks/P5-1-git-cli-wrapper.md' };
 
 test('every docs file read by code or tests runs the job that reads it', () => {
   const problems = [];
@@ -95,27 +112,39 @@ test('every docs file read by code or tests runs the job that reads it', () => {
       const rel = relative(REPO_ROOT, file).replace(/\\/g, '/');
       const area = rel.startsWith('src/') ? 'frontend' : 'rust';
       const text = readFileSync(file, 'utf8');
-      for (const m of text.matchAll(/(?:\.\.\/)+(docs\/[\w\-./]+)/g)) {
+      for (const m of text.matchAll(/(?:\.\.\/)+(docs\/[\w\-./]+|[\w\-.]+\.md)\b/g)) {
         const target = /\.[a-z]+$/.test(m[1]) ? m[1] : `${m[1].replace(/\/$/, '')}/_`;
         if (!areasForPath(target).includes(area)) problems.push(`${rel} reads ${m[1]}`);
       }
-      if (/join\("docs"\)/.test(text) && !/\.join\("docs"\)\s*\.join\("d1"\)/.test(text)) {
-        const known = KNOWN_JOIN_SITES[rel];
-        if (!known || !DOCS_READ_BY_RUST.includes(known)) problems.push(`${rel} joins "docs"`);
+      for (const line of text.split(/\r?\n/)) {
+        const t = line.trim();
+        if (t.startsWith('//') || t.startsWith('*') || t.startsWith('/*')) continue;
+        if (/(?:\.\.\/)+docs\//.test(t)) continue;
+        if (!/join\(\s*"docs[\/"]|"docs\/|\/docs"|Path::new\(\s*"docs/.test(t)) continue;
+        const known = KNOWN_DOCS_MENTIONS[rel] ?? [];
+        if (!known.includes(t)) problems.push(`${rel}: ${t}`);
+      }
+      const target = KNOWN_DOCS_MENTION_TARGET[rel];
+      if (target && !(areasForPath(target).includes(area) && DOCS_READ_BY_RUST.includes(target))) {
+        problems.push(`${rel} reads ${target}`);
       }
     }
   }
   assert.deepEqual(problems, []);
 });
 
-test('the CLI writes job outputs', () => {
-  const r = spawnSync(process.execPath, [SCRIPT], {
-    input: 'docs/a.md\nsrc/App.tsx\n',
-    env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: '' },
-    encoding: 'utf8',
-  });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.stdout, /^frontend=true$/m);
-  assert.match(r.stdout, /^rust=false$/m);
-  assert.match(r.stdout, /^deny=false$/m);
+test('the CLI writes every job output to GITHUB_OUTPUT', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-changes-'));
+  try {
+    const out = join(dir, 'output');
+    const r = spawnSync(process.execPath, [SCRIPT], {
+      input: 'docs/a.md\nsrc/App.tsx\n',
+      env: { ...process.env, GITHUB_EVENT_NAME: 'pull_request', GITHUB_OUTPUT: out },
+      encoding: 'utf8',
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(out, 'utf8'), 'frontend=true\nrust=false\ndeny=false\n');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
