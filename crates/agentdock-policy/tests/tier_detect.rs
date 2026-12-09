@@ -311,7 +311,7 @@ fn skipped_content_blocks_low_tiers() {
     let outside = tmp();
     write(repo.path(), "README.md", b"");
     write(outside.path(), "x.md", b"");
-    link_dir(outside.path(), &repo.path().join("docs"));
+    link_dir(outside.path(), &repo.path().join("site"));
     let got = facts_of(repo.path());
     assert_eq!(got.files, ["README.md"]);
     assert!(got.skipped_content);
@@ -326,7 +326,7 @@ fn skipped_content_blocks_low_tiers() {
     assert_eq!(detect(&got, &rules).tier, PolicyTier::Tier0);
 
     // The gate reads the flag, not only the listing.
-    let mut hidden = facts(&["mkdocs.yml", "docs/index.md"], false);
+    let mut hidden = facts(&["mkdocs.yml", "site/index.md"], false);
     assert_eq!(detect(&hidden, &rules).tier, PolicyTier::Tier0);
     hidden.skipped_content = true;
     let d = detect(&hidden, &rules);
@@ -716,7 +716,7 @@ fn strictest_rule_wins_all_evidence_listed() {
 #[test]
 fn every_matching_rule_contributes_evidence() {
     let repo = tmp();
-    write(repo.path(), "docs/mkdocs.yml", b"");
+    write(repo.path(), "site/mkdocs.yml", b"");
     write(repo.path(), "a.md", b"");
     write(repo.path(), ".github/workflows/ci.yml", b"");
     write(repo.path(), ".gitlab-ci.yml", b"");
@@ -749,13 +749,13 @@ fn static_site_with_manifest_not_tier0() {
     }
     let repo = tmp();
     write(repo.path(), "mkdocs.yml", b"");
-    write(repo.path(), "docs/index.md", b"");
+    write(repo.path(), "site/index.md", b"");
     let (tier, ids) = rule_ids(repo.path());
     assert_eq!(tier, PolicyTier::Tier0);
     assert!(ids.contains(&"builtin.static_site".to_string()));
 
     // A rule below tier 2 rests on what is absent; a truncated listing cannot show that.
-    let cut = facts(&["mkdocs.yml", "docs/index.md"], true);
+    let cut = facts(&["mkdocs.yml", "site/index.md"], true);
     let d = detect(&cut, &builtin_tier_rules());
     assert_eq!(d.tier, PolicyTier::Tier2);
     assert!(d.evidence.is_empty());
