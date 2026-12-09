@@ -448,9 +448,9 @@ async fn timeout_kills_whole_tree() {
     let exe = fake_gh::install_as(&f.bin, &stem, &script);
     let image = exe.file_name().unwrap().to_string_lossy().into_owned();
     let gh = Gh::discover(Some(&exe), &[]).await.unwrap();
-    // Positive control, and the first start of the freshly copied executable (an antivirus scan
-    // can take seconds on Windows): a call that is not timed out runs to the end and writes its
-    // marker.
+    // Positive control, and the first start of the freshly installed executable (on Windows a
+    // copy; an antivirus scan can take seconds there): a call that is not timed out runs to the
+    // end and writes its marker.
     assert_eq!(
         default_branch(&gh, &f.cwd, &repo(), &f.env).await.unwrap(),
         "main"
