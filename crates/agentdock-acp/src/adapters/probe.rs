@@ -14,7 +14,9 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{is_forbidden_permission_mode, AdapterConfig, MAX_PERMISSION_MODE_CHARS};
-use crate::client::{AcpConnection, AcpError, AcpTimeouts, InitializeInfo, NewSessionInfo};
+use crate::client::{
+    AcpConnection, AcpError, AcpTimeouts, ClientOptions, InitializeInfo, NewSessionInfo,
+};
 
 /// Overall limit of one connection test (P3-11 §1).
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -23,6 +25,9 @@ pub const STDERR_TAIL_MAX_BYTES: usize = 2 * 1024;
 /// Agent-provided names, versions and ids are cut to this many characters.
 pub const MAX_AGENT_TEXT_CHARS: usize = 200;
 const MAX_LISTED: usize = 32;
+/// The test sends no prompt, so it never advertises `fs` (whatever `client_fs` says): fs
+/// requests have no refusal path before P4-6b, and advertising widens what the agent may ask.
+const PROBE_CLIENT_OPTIONS: ClientOptions = ClientOptions { client_fs: false };
 /// ACP `auth_required` (JSON-RPC error code of `session/new`).
 const AUTH_REQUIRED_CODE: i64 = -32000;
 
@@ -128,7 +133,8 @@ pub async fn connection_test(
         ..AcpTimeouts::default()
     };
     let cmd = cfg.to_command(scratch_cwd.to_path_buf());
-    let (stderr, started) = AcpConnection::start_capturing_stderr(&cmd, timeouts).await;
+    let (stderr, started) =
+        AcpConnection::start_capturing_stderr(&cmd, timeouts, PROBE_CLIENT_OPTIONS).await;
     let failure = match started {
         Err(e) => Some(start_failure(&e)),
         Ok((conn, info, events)) => {
@@ -374,6 +380,11 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn probe_never_advertises_fs() {
+        assert_eq!(PROBE_CLIENT_OPTIONS, ClientOptions { client_fs: false });
     }
 
     #[test]
