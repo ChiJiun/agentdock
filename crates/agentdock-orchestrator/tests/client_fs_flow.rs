@@ -530,7 +530,15 @@ async fn event_persisted_before_answer() {
     assert_eq!(log_lines(&log), ["read=error -32603", "write=error -32603"]);
     assert!(handled(&env, &sid).is_empty());
     assert!(!out_of(&target).exists());
-    assert_eq!(calls.lock().unwrap().len(), 1, "the write was handled");
+    let calls = calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        [
+            FsHookPoint::BetweenReadOpens,
+            FsHookPoint::BeforeAppend(read_method())
+        ],
+        "the write was handled"
+    );
     rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
     assert_replays(&env.store);
 }
@@ -663,4 +671,79 @@ async fn path_swapped_before_rename_denied() {
     );
     assert_eq!(entries(&out), vec!["f.txt.out"]);
     assert!(!moved.join("f.txt.out").exists());
+}
+
+/// The file is replaced between the read's two opens: the opened handle is no longer the file
+/// the path names, so nothing is read (fs_guard caller duty 2).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_swapped_between_read_opens_denied() {
+    let env = Env::new("fs read swap");
+    let target = env.workdir.join("notes.txt");
+    std::fs::write(&target, "agentdock-p46b-swap-original").unwrap();
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let hook: FsHook = {
+        let (target, old, swaps) = (target.clone(), env.workdir.join("notes.old"), swaps.clone());
+        Arc::new(move |point| {
+            if point == FsHookPoint::BetweenReadOpens {
+                std::fs::rename(&target, &old).unwrap();
+                std::fs::write(&target, "replacement").unwrap();
+                swaps.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async { FsHookAction::Continue })
+        })
+    };
+    let cfg = fs_config(&env, &target);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, Some(hook)).await;
+    turn(&rt, "go").await.unwrap();
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+
+    assert_eq!(swaps.load(Ordering::SeqCst), 1);
+    let text = text_of(&env, &sid);
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(
+        &handled(&env, &sid)[0],
+        "fs_read_text_file",
+        "io_error",
+        "notes.txt",
+    );
+    let all = serde_json::to_string(&env.events()).unwrap();
+    assert!(!all.contains("agentdock-p46b-swap-original"));
+}
+
+/// A trust-rule location reached through a link (`custom -> docs/c`) protects the link target
+/// under its own name too (fs_guard caller duty 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linked_trust_rule_target_denied() {
+    let rule_config = |env: &Env, target: &Path| {
+        let mut cfg = fs_config(env, target);
+        cfg.agent_config_paths = vec!["custom/agent-rules".into()];
+        cfg
+    };
+    let rules_in = |env: &Env| {
+        let dir = env.workdir.join("docs").join("c").join("agent-rules");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("review.md"), "rules").unwrap();
+        dir
+    };
+    let env = Env::new("fs linked rule");
+    let dir = rules_in(&env);
+    let (p, text) = one_turn(&env, rule_config(&env, &dir.join("review.md"))).await;
+    assert_eq!(text, "read=ok write=ok", "{p:?}");
+
+    let env = Env::new("fs linked rule 2");
+    let dir = rules_in(&env);
+    dir_link(
+        &env.workdir.join("docs").join("c"),
+        &env.workdir.join("custom"),
+    );
+    let (p, text) = one_turn(&env, rule_config(&env, &dir.join("review.md"))).await;
+    assert_eq!(text, "read=ok write=error -32603");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "protected_path",
+        "docs/c/agent-rules/review.md.out",
+    );
+    assert_eq!(entries(&dir), vec!["review.md"]);
 }

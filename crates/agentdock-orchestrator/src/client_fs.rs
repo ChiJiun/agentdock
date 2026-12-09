@@ -69,6 +69,8 @@ pub enum FsHookPoint {
     BeforeAppend(ClientFsMethod),
     /// After a write's temp file is complete, before the re-check and the rename.
     BeforeRename,
+    /// After a read opened its file, before the re-check and the second open.
+    BetweenReadOpens,
 }
 
 /// What [`ClientFsService::handle`] does after a hook (tests only).
@@ -330,16 +332,40 @@ impl ClientFsService {
         }
         let outcome = match request {
             FsRequest::Read { line, limit, .. } => {
-                let (scope, raw, scoped) = (Arc::clone(&scope), raw.clone(), scoped.clone());
-                match run_blocking(move || read_text(&scope, &raw, &scoped, line, limit)).await {
-                    Some(Ok(content)) => Outcome::Read { content },
-                    Some(Err(reason)) => Outcome::Denied(reason),
-                    None => Outcome::Denied(FsDenyReason::IoError),
-                }
+                self.read(&scope, &raw, &scoped, line, limit).await
             }
             FsRequest::Write { content, .. } => self.write(&scope, &raw, &scoped, content).await,
         };
         (outcome, Some(rel))
+    }
+
+    /// The read of P4-6 §5 step 2.6, through the opened handle (fs_guard caller duty 2): a file
+    /// with another hard link is refused (another name may be a secret), and the opened file
+    /// must be the one `scoped` names after a fresh scope check. With a single link, `scoped` is
+    /// then its only name, and that name was judged.
+    async fn read(
+        &self,
+        scope: &Arc<WorkspaceScope>,
+        raw: &str,
+        scoped: &ScopedPath,
+        line: Option<u32>,
+        limit: Option<u32>,
+    ) -> Outcome {
+        let path = scoped.as_path().to_path_buf();
+        let file = match run_blocking(move || open_single_link(&path)).await {
+            Some(Ok(file)) => file,
+            Some(Err(reason)) => return Outcome::Denied(reason),
+            None => return Outcome::Denied(FsDenyReason::IoError),
+        };
+        if let Some(hook) = &self.hook {
+            hook(FsHookPoint::BetweenReadOpens).await;
+        }
+        let (scope, raw, scoped) = (Arc::clone(scope), raw.to_owned(), scoped.clone());
+        match run_blocking(move || read_opened(file, &scope, &raw, &scoped, line, limit)).await {
+            Some(Ok(content)) => Outcome::Read { content },
+            Some(Err(reason)) => Outcome::Denied(reason),
+            None => Outcome::Denied(FsDenyReason::IoError),
+        }
     }
 
     /// Temp file in the target's directory, re-check, rename (P4-6 §5 steps 2.6–2.7).
@@ -506,18 +532,9 @@ fn lexical_relative(raw: &str, cwd: &Path, roots: &[PathBuf]) -> Option<String> 
     Some(input.get(skip..)?.join("/"))
 }
 
-/// The read of P4-6 §5 step 2.6, through the opened handle (fs_guard caller duty 2): a file with
-/// another hard link is refused (another name may be a secret), and the opened file must be the
-/// one `scoped` names after a fresh scope check. With a single link, `scoped` is then its only
-/// name, and that name was judged.
-fn read_text(
-    scope: &WorkspaceScope,
-    raw: &str,
-    scoped: &ScopedPath,
-    line: Option<u32>,
-    limit: Option<u32>,
-) -> Result<String, FsDenyReason> {
-    let file = std::fs::File::open(scoped.as_path()).map_err(|_| FsDenyReason::IoError)?;
+/// A regular file at `path` with no other hard link ([`ClientFsService::read`]).
+fn open_single_link(path: &Path) -> Result<std::fs::File, FsDenyReason> {
+    let file = std::fs::File::open(path).map_err(|_| FsDenyReason::IoError)?;
     let meta = file.metadata().map_err(|_| FsDenyReason::IoError)?;
     if !meta.is_file() {
         return Err(FsDenyReason::IoError);
@@ -525,6 +542,18 @@ fn read_text(
     if link_count(&file).map_err(|_| FsDenyReason::IoError)? > 1 {
         return Err(FsDenyReason::SecretPath);
     }
+    Ok(file)
+}
+
+/// The rest of [`ClientFsService::read`]: re-check, confirm the identity, read.
+fn read_opened(
+    file: std::fs::File,
+    scope: &WorkspaceScope,
+    raw: &str,
+    scoped: &ScopedPath,
+    line: Option<u32>,
+    limit: Option<u32>,
+) -> Result<String, FsDenyReason> {
     match scope.check(raw, None, PathIntent::Read) {
         ScopeDecision::Allow(p) if &p == scoped => {}
         _ => return Err(FsDenyReason::OutsideScope),
@@ -533,6 +562,7 @@ fn read_text(
     if !matches!((file_id(&file), file_id(&named)), (Ok(a), Ok(b)) if a == b) {
         return Err(FsDenyReason::IoError);
     }
+    let meta = file.metadata().map_err(|_| FsDenyReason::IoError)?;
     if meta.len() > MAX_READ_BYTES {
         return Err(FsDenyReason::TooLarge);
     }
