@@ -230,6 +230,13 @@ impl AcpConnection {
                 futures::future::ready(Ok::<_, std::io::Error>(line))
             }
         });
+        // Boxed so `run_connection`'s closures do not carry the full adapter type: with it,
+        // their debug-info names hit the MSVC PDB limit (LNK4319) on the Windows CI runner.
+        let outgoing: std::pin::Pin<Box<dyn futures::Sink<String, Error = std::io::Error> + Send>> =
+            Box::pin(outgoing);
+        let incoming: std::pin::Pin<
+            Box<dyn futures::Stream<Item = std::io::Result<String>> + Send>,
+        > = Box::pin(incoming);
         let transport = agent_client_protocol::Lines::new(outgoing, incoming);
 
         let (cx_tx, cx_rx) = oneshot::channel::<ConnectionTo<Agent>>();
