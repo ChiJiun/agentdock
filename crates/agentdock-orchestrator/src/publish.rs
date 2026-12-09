@@ -1,0 +1,603 @@
+//! `PublishService` (P7-2a, issues #10 / #9 / #8): commit with a checkpoint, `git_push` through
+//! [`ApprovalService::execute_guarded`], and read-only push reconciliation
+//! (`docs/tasks/P7-2-commit-push-pr.md` §5 P7-2a; `checkpoint-and-replay.md` Rules 1–11).
+//!
+//! * Only the task's own branch (`agentdock/task-<12 hex>`, derived from the task id) is pushed,
+//!   to `origin`, as `<expected_sha>:refs/heads/<branch>`: fast-forward only (P7-2a `push_ref`).
+//! * **Only the tested commit is pushed**: HEAD must equal the clean `verifying` checkpoint the
+//!   task recorded when it last entered `verifying`, and every local check since then passed
+//!   (`local_checks` in the projection: at least one, all `passed`). Read from the store, never
+//!   from the caller.
+//! * A push that failed in an unknown way is never retried: `outcome_unknown` (or a `failed` with
+//!   unknown effect) blocks a new push until [`PublishService::reconcile`] decided it; the probe
+//!   (`git ls-remote`) never pushes. A new attempt names the one it supersedes and needs a new
+//!   approval.
+
+use std::future::Future;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentdock_core::payload::operation::{FailureEffect, OperationTarget, ReconcileFinding};
+use agentdock_core::payload::task::CheckpointWorktree;
+use agentdock_core::payload::{OperationReconciledPayload, TaskCheckpointRecordedPayload};
+use agentdock_core::redact::Redactor;
+use agentdock_core::{
+    ActorKind, ApprovalId, ApprovalReturnState, CheckpointId, EventBody, GitSha, OperationId,
+    OperationKind, OperationState, ReconcileStrategy, TaskId, TaskState,
+};
+use agentdock_integrations::git::status::{status_counts, UpstreamState};
+use agentdock_integrations::git::write::{
+    commit_all, push_ref_with_timeout, remote_exists, remote_ref_sha, Committed, WriteError,
+    PUSH_TIMEOUT,
+};
+use agentdock_integrations::git::Git;
+use agentdock_integrations::worktree::WorktreeManager;
+use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath};
+use agentdock_store::{Store, TaskRow, Tx};
+use serde_json::{json, Value};
+
+use crate::approvals::{run_tx, ApprovalError, ApprovalService, Writer};
+use crate::checks::RepoLookup;
+use crate::guarded::{EffectOutcome, GuardError, OperationRequest};
+
+/// Alpha pushes to `origin` of the task's repository only (§1 non-goals: no forks).
+const REMOTE: &str = "origin";
+/// Characters of a (redacted) push error kept in the result.
+const ERROR_CHARS: usize = 240;
+
+#[derive(Debug, thiserror::Error)]
+pub enum PublishError {
+    #[error("task is in {0}, expected {1}")]
+    WrongState(String, &'static str),
+    #[error("unknown task or operation")]
+    NotFound,
+    #[error("worktree not ready")]
+    WorktreeNotReady,
+    #[error("worktree has uncommitted changes")]
+    Dirty,
+    /// Content changed after the checks: go back to `running` and verify again.
+    #[error("HEAD differs from the commit that passed local checks")]
+    UntestedCommit,
+    #[error("repository has no remote")]
+    NoRemote,
+    #[error("a previous attempt has an unknown outcome; reconcile it first")]
+    NeedsReconcile,
+    /// A push of this task is recorded or started (its approval may still be open): finish or
+    /// decide that one; there is nothing to reconcile yet.
+    #[error("a push of this task is already waiting for approval or running")]
+    InProgress,
+    /// The commit exists in the worktree, but its checkpoint was not written (the task moved on,
+    /// or the store refused): the caller must not treat this as "nothing was committed".
+    #[error("committed {} but no checkpoint was recorded: {reason}", committed.head_sha)]
+    CommittedWithoutCheckpoint {
+        committed: Committed,
+        reason: String,
+    },
+    /// The same push already succeeded (or was reconciled applied); nothing was written.
+    #[error("already pushed")]
+    AlreadyDone { remote_sha: String },
+    #[error("operation is not in a reconcilable state")]
+    NotReconcilable,
+    #[error(transparent)]
+    Write(#[from] WriteError),
+    #[error(transparent)]
+    Guard(#[from] GuardError),
+    #[error(transparent)]
+    Store(#[from] agentdock_store::Error),
+}
+
+fn rejected(e: ApprovalError) -> PublishError {
+    PublishError::Guard(GuardError::Rejected(e.to_string()))
+}
+
+/// Where a test hook runs inside the push effect (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectPoint {
+    BeforePush,
+    AfterPush,
+}
+
+#[doc(hidden)]
+pub type EffectHook =
+    Arc<dyn Fn(EffectPoint) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+pub struct PublishService {
+    store: Arc<Store>,
+    approvals: Arc<ApprovalService>,
+    worktrees: Arc<WorktreeManager>,
+    git: Git,
+    redactor: Arc<Redactor>,
+    repo_of: RepoLookup,
+    push_timeout: Duration,
+    hook: Option<EffectHook>,
+}
+
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, PublishError> + Send + 'static,
+) -> Result<T, PublishError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| PublishError::Guard(GuardError::Rejected(format!("internal: {e}"))))?
+}
+
+/// See `checks::same_recorded_path` (WT-9: case-insensitive on Windows, `/` is a separator).
+fn same_recorded_path(recorded: &str, plan: &Path) -> bool {
+    if cfg!(windows) {
+        let fold = |s: &str| s.replace('/', "\\").to_lowercase();
+        fold(recorded) == fold(&plan.to_string_lossy())
+    } else {
+        Path::new(recorded) == plan
+    }
+}
+
+fn ids_in<T>(tx: &Tx<'_>, sql: &str, task: &TaskId, parse: impl Fn(&str) -> Option<T>) -> Vec<T> {
+    let Ok(mut stmt) = tx.sql().prepare(sql) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map([task.as_str()], |r| r.get::<_, String>(0));
+    rows.map(|it| it.flatten().filter_map(|s| parse(&s)).collect())
+        .unwrap_or_default()
+}
+
+impl PublishService {
+    pub fn new(
+        store: Arc<Store>,
+        approvals: Arc<ApprovalService>,
+        worktrees: Arc<WorktreeManager>,
+        git: Git,
+        redactor: Arc<Redactor>,
+        repo_of: RepoLookup,
+    ) -> Self {
+        Self {
+            store,
+            approvals,
+            worktrees,
+            git,
+            redactor,
+            repo_of,
+            push_timeout: PUSH_TIMEOUT,
+            hook: None,
+        }
+    }
+
+    /// Tests only: a tiny push timeout makes the wrapper kill git (`push_timeout_is_outcome_unknown`).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_push_timeout_for_tests(mut self, timeout: Duration) -> Self {
+        self.push_timeout = timeout;
+        self
+    }
+
+    /// Tests only: awaited before and after the push inside the effect (crash tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_effect_hook_for_tests(mut self, hook: EffectHook) -> Self {
+        self.hook = Some(hook);
+        self
+    }
+
+    /// Task in `running` (before verifying) or `pr`. `git add -A` + commit, then
+    /// `task.checkpoint_recorded{phase: <state>, worktree{head_sha, branch, dirty}}` with `dirty`
+    /// probed after the commit. A commit in `pr` makes the next push `UntestedCommit` by design.
+    /// Once the commit exists, a failure to record it is `CommittedWithoutCheckpoint`.
+    pub async fn commit(&self, task: &TaskId, message: &str) -> Result<Committed, PublishError> {
+        let row = self.row(task).await?;
+        if !matches!(row.state, TaskState::Running | TaskState::Pr) {
+            return Err(PublishError::WrongState(
+                row.state.as_str().into(),
+                "running or pr",
+            ));
+        }
+        let (_, wt) = self.worktree(&row).await?;
+        let committed = commit_all(&self.git, &wt, message).await?;
+        let recorded = async {
+            let counts = status_counts(&self.git, &wt)
+                .await
+                .map_err(WriteError::from)?;
+            let dirty = counts.staged + counts.unstaged + counts.untracked + counts.conflicted > 0;
+            self.checkpoint(&row, &committed.head_sha, &committed.branch, dirty)
+                .await
+        };
+        match recorded.await {
+            Ok(()) => Ok(committed),
+            Err(e) => Err(PublishError::CommittedWithoutCheckpoint {
+                committed,
+                reason: e.to_string(),
+            }),
+        }
+    }
+
+    /// Task in `pr`. Pushes the tested HEAD of the task branch to `origin` through
+    /// `execute_guarded` (fixture 01 events 38–44). Returns the remote sha.
+    pub async fn push(&self, task: &TaskId) -> Result<String, PublishError> {
+        let row = self.row(task).await?;
+        if row.state != TaskState::Pr {
+            return Err(PublishError::WrongState(row.state.as_str().into(), "pr"));
+        }
+        let (branch, wt) = self.worktree(&row).await?;
+        let counts = status_counts(&self.git, &wt)
+            .await
+            .map_err(WriteError::from)?;
+        if counts.staged + counts.unstaged + counts.untracked + counts.conflicted > 0 {
+            return Err(PublishError::Dirty);
+        }
+        // Checked before any event: without `origin` the push could only fail after approval.
+        if counts.upstream == UpstreamState::NoRemote
+            || !remote_exists(&self.git, &wt, REMOTE)
+                .await
+                .map_err(WriteError::from)?
+        {
+            return Err(PublishError::NoRemote);
+        }
+        if counts.branch.as_deref() != Some(branch.as_str()) {
+            return Err(PublishError::WorktreeNotReady);
+        }
+        let head = counts.head_sha.ok_or(PublishError::UntestedCommit)?;
+        let sha = GitSha::parse(&head).map_err(|_| PublishError::UntestedCommit)?;
+        let target = json!({
+            "description": format!("push {branch} to {REMOTE}"),
+            "remote": REMOTE,
+            "ref": format!("refs/heads/{branch}"),
+            "expected_sha": sha.as_str(),
+        });
+        let key = serde_json::from_value::<OperationTarget>(target.clone())
+            .map_err(|e| PublishError::Guard(GuardError::Rejected(e.to_string())))?
+            .idempotency_key(OperationKind::GitPush);
+
+        let (store, id, h) = (Arc::clone(&self.store), task.clone(), head.clone());
+        let supersedes =
+            blocking(move || store.transact(|tx| push_gate(tx, &id, &h, key.as_str()))?).await?;
+
+        // Rule 9 binds `operation.started` to the latest checkpoint: one before every push.
+        self.checkpoint(&row, &head, &branch, false).await?;
+        let req = OperationRequest {
+            task_id: task.clone(),
+            kind: OperationKind::GitPush,
+            target,
+            reconcile_strategy: ReconcileStrategy::RemoteRefCompare,
+            return_state: Some(ApprovalReturnState::Pr),
+            supersedes_operation_id: supersedes,
+        };
+        let (git, redactor, timeout, hook) = (
+            self.git.clone(),
+            Arc::clone(&self.redactor),
+            self.push_timeout,
+            self.hook.clone(),
+        );
+        let expected = head.clone();
+        let effect = move || async move {
+            if let Some(h) = &hook {
+                h(EffectPoint::BeforePush).await;
+            }
+            let pushed =
+                push_ref_with_timeout(&git, &wt, REMOTE, &branch, &expected, timeout).await;
+            if let Some(h) = &hook {
+                h(EffectPoint::AfterPush).await;
+            }
+            let clean = |e: &WriteError| -> String {
+                let red = redactor.redact_text(&e.to_string()).value;
+                red.chars().take(ERROR_CHARS).collect()
+            };
+            match pushed {
+                Ok(()) => EffectOutcome::Succeeded {
+                    result: json!({ "remote_sha": expected }),
+                },
+                // Rule 5: only a refusal before the push process ran, or by the remote, is
+                // "nothing happened".
+                Err(e) if e.push_not_applied() => EffectOutcome::Failed {
+                    effect: FailureEffect::None,
+                    error: clean(&e),
+                },
+                // Killed, timed out, network: it may have landed (or land later).
+                Err(e) => match remote_ref_sha(&git, &wt, REMOTE, &branch).await {
+                    Ok(Some(found)) if found == expected => EffectOutcome::Succeeded {
+                        result: json!({ "remote_sha": expected }),
+                    },
+                    _ => EffectOutcome::Unknown { error: clean(&e) },
+                },
+            }
+        };
+        self.approvals.execute_guarded(req, effect).await?;
+        Ok(head)
+    }
+
+    /// Read-only probe of a `git_push` in `outcome_unknown`: `git ls-remote` against
+    /// `expected_sha`, then `operation.reconciled{finding, evidence}` (actor integration). Never
+    /// pushes. A `failed{effect: unknown}` cannot be reconciled in the contract: `NeedsReconcile`.
+    pub async fn reconcile(
+        &self,
+        operation: &OperationId,
+    ) -> Result<ReconcileFinding, PublishError> {
+        let (store, id) = (Arc::clone(&self.store), operation.clone());
+        let (task, effect): (TaskId, Option<String>) = blocking(move || {
+            let (task, effect) = store.transact(|tx| {
+                Ok(tx.sql().query_row(
+                    "SELECT (SELECT task_id FROM operations WHERE operation_id = ?1), \
+                     (SELECT failure_effect FROM operations WHERE operation_id = ?1)",
+                    [id.as_str()],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                        ))
+                    },
+                )?)
+            })?;
+            let task = task.and_then(|t| TaskId::parse(&t).ok());
+            Ok((task.ok_or(PublishError::NotFound)?, effect))
+        })
+        .await?;
+        let (store, t) = (Arc::clone(&self.store), task.clone());
+        let ops = blocking(move || Ok(store.operations_of(&t)?)).await?;
+        let op = ops
+            .into_iter()
+            .find(|o| &o.id == operation)
+            .ok_or(PublishError::NotFound)?;
+        match op.state {
+            OperationState::OutcomeUnknown => {}
+            OperationState::Failed if effect.as_deref() != Some("none") => {
+                return Err(PublishError::NeedsReconcile)
+            }
+            _ => return Err(PublishError::NotReconcilable),
+        }
+        let row = self.row(&task).await?;
+        let (branch, wt) = self.worktree(&row).await?;
+        let pushed_ref = format!("refs/heads/{branch}");
+        let (Some(remote), Some(expected)) = (op.target.remote.as_deref(), &op.target.expected_sha)
+        else {
+            return Err(PublishError::NotReconcilable);
+        };
+        if op.kind != OperationKind::GitPush || op.target.r#ref.as_deref() != Some(&pushed_ref) {
+            return Err(PublishError::NotReconcilable);
+        }
+        let (finding, evidence) = match remote_ref_sha(&self.git, &wt, remote, &branch).await {
+            Ok(Some(sha)) if sha == expected.as_str() => {
+                (ReconcileFinding::Applied, format!("remote ref = {sha}"))
+            }
+            Ok(Some(sha)) => (ReconcileFinding::NotApplied, format!("remote ref = {sha}")),
+            Ok(None) => (ReconcileFinding::NotApplied, "remote ref = absent".into()),
+            Err(_) => (
+                ReconcileFinding::Undeterminable,
+                "remote ref could not be read".into(),
+            ),
+        };
+        let store = Arc::clone(&self.store);
+        let (project, op_id, f) = (row.project_id.clone(), op.id.clone(), finding);
+        blocking(move || {
+            run_tx(&store, |tx| {
+                let w = Writer {
+                    store: &store,
+                    project: &project,
+                    task: &task,
+                    adapter: None,
+                };
+                let body = EventBody::OperationReconciled(OperationReconciledPayload {
+                    operation_id: op_id.clone(),
+                    finding: f,
+                    evidence: Some(evidence.clone()),
+                });
+                w.append(tx, None, ActorKind::Integration, body, &Default::default())
+            })
+            .map_err(rejected)
+        })
+        .await?;
+        Ok(finding)
+    }
+
+    async fn row(&self, task: &TaskId) -> Result<TaskRow, PublishError> {
+        let (store, id) = (Arc::clone(&self.store), task.clone());
+        blocking(move || store.task(&id)?.ok_or(PublishError::NotFound)).await
+    }
+
+    /// The task's P5-2 plan derived again, matching what `task.created` recorded, probed `Ready`
+    /// right now (P5-3: never cached), and the worktree as a checked `Cwd`. Returns its branch.
+    async fn worktree(&self, row: &TaskRow) -> Result<(String, ScopedPath), PublishError> {
+        let not_ready = || PublishError::WorktreeNotReady;
+        let repo = (self.repo_of)(&row.project_id).ok_or_else(not_ready)?;
+        let plan = self
+            .worktrees
+            .plan(&repo, &row.id)
+            .await
+            .map_err(|_| not_ready())?;
+        let branch_ok = row.branch.as_deref().is_none_or(|b| b == plan.branch);
+        let path_ok = row
+            .worktree_path
+            .as_deref()
+            .is_none_or(|p| same_recorded_path(p, &plan.path));
+        if !branch_ok || !path_ok {
+            return Err(not_ready());
+        }
+        let scope = self
+            .worktrees
+            .task_scope(&plan)
+            .await
+            .map_err(|_| not_ready())?;
+        let path = plan.path.to_str().ok_or_else(not_ready)?;
+        match scope.check(path, None, PathIntent::Cwd) {
+            ScopeDecision::Allow(p) => Ok((plan.branch, p)),
+            _ => Err(not_ready()),
+        }
+    }
+
+    /// `task.checkpoint_recorded{phase: <state>, worktree{head, branch, dirty}}`, actor
+    /// orchestrator, only while the task is still in the state `row` was read in.
+    async fn checkpoint(
+        &self,
+        row: &TaskRow,
+        head: &str,
+        branch: &str,
+        dirty: bool,
+    ) -> Result<(), PublishError> {
+        let head = GitSha::parse(head).map_err(|_| PublishError::UntestedCommit)?;
+        let (store, row, branch) = (Arc::clone(&self.store), row.clone(), branch.to_owned());
+        blocking(move || {
+            let mut moved = None;
+            run_tx(&store, |tx| {
+                let now = tx
+                    .task(&row.id)
+                    .map_err(|e| ApprovalError::Rejected(e.to_string()))?
+                    .ok_or(ApprovalError::NotFound)?;
+                if now.state != row.state {
+                    moved = Some(now.state);
+                    return Ok(());
+                }
+                let open_operation_ids = ids_in(
+                    tx,
+                    "SELECT operation_id FROM operations WHERE task_id = ?1 \
+                     AND state IN ('recorded', 'started') ORDER BY recorded_seq",
+                    &row.id,
+                    |s| OperationId::parse(s).ok(),
+                );
+                let pending_approval_ids = ids_in(
+                    tx,
+                    "SELECT approval_id FROM approvals WHERE task_id = ?1 AND state = 'pending' \
+                     ORDER BY requested_seq",
+                    &row.id,
+                    |s| ApprovalId::parse(s).ok(),
+                );
+                let body = EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+                    checkpoint_id: CheckpointId::generate(),
+                    phase: now.state,
+                    through_seq: now.last_seq,
+                    worktree: Some(CheckpointWorktree {
+                        head_sha: head.clone(),
+                        branch: branch.clone(),
+                        dirty,
+                        diff_sha256: None,
+                    }),
+                    open_operation_ids,
+                    pending_approval_ids,
+                });
+                let w = Writer {
+                    store: &store,
+                    project: &now.project_id,
+                    task: &now.id,
+                    adapter: None,
+                };
+                w.append(tx, None, ActorKind::Orchestrator, body, &Default::default())
+            })
+            .map_err(rejected)?;
+            match moved {
+                Some(state) => Err(PublishError::WrongState(
+                    state.as_str().into(),
+                    "the state it was read in",
+                )),
+                None => Ok(()),
+            }
+        })
+        .await
+    }
+}
+
+/// Steps 3 and 4 of §5 P7-2a `push`, read in one transaction: the tested commit, then the
+/// previous attempt with the same idempotency key. `Ok(supersedes)`.
+fn push_gate(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    head: &str,
+    key: &str,
+) -> agentdock_store::Result<Result<Option<OperationId>, PublishError>> {
+    let sql = tx.sql();
+    let id = task.as_str();
+    // Tested commit: the first checkpoint after the task last entered `verifying` (P8-3 writes it
+    // on entering), which must be that phase's, clean and at HEAD; and the projection's
+    // `local_checks` since entering: at least one, all passed. An approval detour does not move
+    // `entered_verifying_seq` (projector `apply.rs`). The checks query must stay equal to the
+    // projector's `local_checks` fact (`agentdock-store` `projector/facts.rs`), which the store does
+    // not expose to this crate.
+    let since = "(SELECT entered_verifying_seq FROM tasks WHERE task_id = ?1)";
+    let mut stmt = sql.prepare(&format!(
+        "SELECT json_extract(envelope_json, '$.payload.phase'), \
+         json_extract(envelope_json, '$.payload.worktree.head_sha'), \
+         json_extract(envelope_json, '$.payload.worktree.dirty') \
+         FROM events WHERE task_id = ?1 AND type = 'task.checkpoint_recorded' AND seq > {since} \
+         ORDER BY seq LIMIT 1"
+    ))?;
+    let checkpoint = stmt
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        })?
+        .next()
+        .transpose()?;
+    let tested = matches!(
+        &checkpoint,
+        Some((Some(phase), Some(sha), Some(0)))
+            if phase == TaskState::Verifying.as_str() && sha == head
+    );
+    let mut stmt = sql.prepare(&format!(
+        "SELECT state FROM checks WHERE task_id = ?1 AND origin = 'local' AND started_seq > {since}"
+    ))?;
+    let checks = stmt
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !tested || checks.is_empty() || checks.iter().any(|s| s != "passed") {
+        return Ok(Err(PublishError::UntestedCommit));
+    }
+
+    // Any push of this task still open or undecided blocks a new one, whatever its key: a push of
+    // an earlier HEAD may still land.
+    let open: i64 = sql.query_row(
+        "SELECT COUNT(*) FROM operations WHERE task_id = ?1 AND kind = 'git_push' \
+         AND state IN ('recorded', 'started')",
+        [id],
+        |r| r.get(0),
+    )?;
+    if open > 0 {
+        return Ok(Err(PublishError::InProgress));
+    }
+    let undecided: i64 = sql.query_row(
+        "SELECT COUNT(*) FROM operations WHERE task_id = ?1 AND kind = 'git_push' \
+         AND (state = 'outcome_unknown' OR (state = 'failed' AND failure_effect <> 'none'))",
+        [id],
+        |r| r.get(0),
+    )?;
+    if undecided > 0 {
+        return Ok(Err(PublishError::NeedsReconcile));
+    }
+    let mut stmt = sql.prepare(
+        "SELECT operation_id, state, failure_effect FROM operations \
+         WHERE task_id = ?1 AND idempotency_key = ?2 ORDER BY recorded_seq DESC LIMIT 1",
+    )?;
+    let previous = stmt
+        .query_map([id, key], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        })?
+        .next()
+        .transpose()?;
+    let Some((op, state, effect)) = previous else {
+        return Ok(Ok(None));
+    };
+    let state = serde_json::from_value::<OperationState>(Value::String(state)).ok();
+    let supersede = || {
+        OperationId::parse(&op)
+            .map(Some)
+            .map_err(|_| PublishError::NeedsReconcile)
+    };
+    Ok(match state {
+        Some(OperationState::Succeeded | OperationState::ReconciledApplied) => {
+            Err(PublishError::AlreadyDone {
+                remote_sha: head.to_owned(),
+            })
+        }
+        Some(
+            OperationState::Abandoned
+            | OperationState::ReconciledNotApplied
+            | OperationState::ReconciledUndeterminable,
+        ) => supersede(),
+        Some(OperationState::Failed) if effect.as_deref() == Some("none") => supersede(),
+        Some(OperationState::Recorded | OperationState::Started) => Err(PublishError::InProgress),
+        // `outcome_unknown`, `failed{unknown}` (already refused above), unreadable state.
+        _ => Err(PublishError::NeedsReconcile),
+    })
+}
