@@ -66,4 +66,4 @@ gh pr checks <PR number> --repo ChiJiun/agentdock          # job list and state
 gh run view <run id> --repo ChiJiun/agentdock --log-failed  # failed step logs
 ```
 
-Jobs to expect on a PR: `check` (frontend), `rust-linux`, `rust-windows`, `cargo-deny`. The Tauri debug build and the two-launch smoke step in `rust-windows` are added after P1-2 merges.
+Jobs on a PR: `changes (frontend)` and `changes (rust)` always run and decide, from the changed paths, which of `check` (frontend), `rust-linux`, `rust-windows` and `cargo-deny` the PR needs (`scripts/ci-changes.mjs`; a docs-only PR skips all four). A job skipped this way is not evidence: a Windows-only item still needs a `rust-windows` run that executed the named test, and any PR touching `crates/**` or `src-tauri/**` runs it. The Tauri debug build and the two-launch smoke step in `rust-windows` are added after P1-2 merges.
