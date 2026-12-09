@@ -3,6 +3,7 @@
 
 pub mod bootstrap;
 pub mod commands;
+pub mod data_dir;
 mod smoke;
 pub mod state;
 
@@ -12,6 +13,10 @@ use tauri::{Emitter, Manager};
 
 use crate::bootstrap::{bootstrap, BootstrapInput};
 use crate::commands::startup::STARTUP_EVENT;
+use crate::data_dir::{
+    finish_interrupted_copy, has_database, legacy_state, resolve_data_dirs, take_copied_notice,
+    LegacyState,
+};
 use crate::state::{AppState, StartupStatus};
 
 /// Builds the Tauri app and runs it. On failure prints the error and exits with code 1.
@@ -43,7 +48,9 @@ pub fn run() {
             commands::acceptance::acceptance_reset,
             commands::approvals::approvals_pending,
             commands::approvals::approval_resolve,
-            commands::approvals::approval_reveal
+            commands::approvals::approval_reveal,
+            commands::legacy_data::legacy_data_copy,
+            commands::legacy_data::legacy_data_skip
         ])
         .setup(|app| {
             smoke::install(app);
@@ -59,30 +66,59 @@ pub fn run() {
 
 /// Runs `bootstrap` off the UI thread (the window shows "starting" meanwhile), then fills
 /// `AppState` once and emits `startup-status`. Never panics; a failure is reported, not retried.
+/// Data of an earlier build in the legacy folder (P1-4) stops here, before anything opens a store:
+/// the user decides through `legacy_data_copy` / `legacy_data_skip`.
 fn start(app: &tauri::AppHandle) {
     let handle = app.clone();
-    let data_dir = app.path().app_data_dir();
+    let dirs = resolve_data_dirs(app);
     let home_dirs: Vec<_> = app.path().home_dir().into_iter().collect();
     tauri::async_runtime::spawn(async move {
-        let result = match data_dir {
+        let mut notice = None;
+        let result = match dirs {
             Err(_) => Err(failed(
                 "startup_io",
                 "the app data directory could not be resolved",
             )),
-            Ok(data_dir) => tauri::async_runtime::spawn_blocking(move || {
+            Ok(dirs) => tauri::async_runtime::spawn_blocking(move || {
+                if let Err(e) = finish_interrupted_copy(&dirs) {
+                    eprintln!(
+                        "agentdock: could not finish an interrupted legacy copy: {}",
+                        e.code()
+                    );
+                }
+                if let LegacyState::Pending { legacy_dir } = legacy_state(&dirs) {
+                    return (
+                        Err(StartupStatus::LegacyData {
+                            legacy_found: has_database(&legacy_dir),
+                            legacy_dir: legacy_dir.display().to_string(),
+                            data_dir: dirs.data_dir.display().to_string(),
+                        }),
+                        None,
+                    );
+                }
+                let data_dir = dirs.data_dir;
                 // Non-UTF-8 entries cannot be secrets the redactor matches; skip them.
                 let host_env: Vec<(String, String)> = std::env::vars_os()
                     .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
                     .collect();
-                bootstrap(BootstrapInput {
-                    data_dir,
+                let ready = bootstrap(BootstrapInput {
+                    data_dir: data_dir.clone(),
                     host_env: &host_env,
                     home_dirs,
                     now: agentdock_core::time::Timestamp::now(),
                 })
-                .map(Arc::new)
+                .map(Arc::new);
+                let notice = ready
+                    .is_ok()
+                    .then(|| take_copied_notice(&data_dir))
+                    .flatten();
+                (ready, notice)
             })
             .await
+            .map(|(ready, shown)| {
+                notice = shown;
+                ready
+            })
             .unwrap_or_else(|_| Err(failed("startup_internal", "the startup task stopped"))),
         };
         // Approval expiry (P4-3a) runs only once startup succeeded (after recovery).
@@ -91,6 +127,9 @@ fn start(app: &tauri::AppHandle) {
         }
         // `try_state` instead of `state`: never panic (AppState is managed in `run`).
         if let Some(state) = handle.try_state::<AppState>() {
+            if let Some(old) = notice {
+                state.set_legacy_notice(old);
+            }
             state.set(result);
             let _ = handle.emit(STARTUP_EVENT, state.status());
         }

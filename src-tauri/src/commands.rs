@@ -7,6 +7,7 @@ pub mod attention;
 pub mod changes;
 pub mod checks;
 pub mod environment;
+pub mod legacy_data;
 pub mod session_config;
 pub mod startup;
 pub mod trust;
@@ -18,7 +19,6 @@ use agentdock_acp::adapters::discover::{discover, Candidate, DiscoverEnv};
 use agentdock_acp::adapters::launch_preview;
 use agentdock_acp::{load_adapter_file, save_adapter_file, AdapterError, AdapterFile};
 use serde::Serialize;
-use tauri::Manager;
 
 use crate::state::AppState;
 
@@ -105,11 +105,9 @@ fn adapter_error(err: AdapterError) -> IpcError {
 }
 
 fn adapter_file_path(app: &tauri::AppHandle) -> Result<PathBuf, IpcError> {
-    let dir = app.path().app_data_dir().map_err(|_| IpcError {
-        code: "app_data_unavailable".to_string(),
-        message: "the app data directory could not be resolved".to_string(),
-    })?;
-    Ok(dir.join(ADAPTER_FILE_NAME))
+    Ok(crate::data_dir::resolve_data_dirs(app)?
+        .data_dir
+        .join(ADAPTER_FILE_NAME))
 }
 
 fn list_adapters_at(path: &Path) -> Result<AdapterFile, IpcError> {
