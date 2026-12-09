@@ -35,6 +35,8 @@ const COMMANDS: &[&str] = &[
     "approvals_pending",
     "approval_resolve",
     "approval_reveal",
+    "legacy_data_copy",
+    "legacy_data_skip",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");
