@@ -537,7 +537,7 @@ fn task_in_live_project(tx: &Transaction<'_>, ev: &EventEnvelope) -> R<()> {
     })
 }
 
-/// validate_fixtures.py `project_registered` (V5, V1, V4).
+/// validate_fixtures.py `project_registered` (V5, V1, V9, V4).
 fn project_registered(
     tx: &Transaction<'_>,
     ev: &EventEnvelope,
@@ -547,6 +547,11 @@ fn project_registered(
     let project = ev_project(ev)?;
     ensure(project_state(tx, project)?.is_none(), || {
         "project.registered at most once per project_id".into()
+    })?;
+    ensure(looks_canonical_path(&p.local_path), || {
+        "local_path is not an absolute canonical path \
+         (relative, trailing separator, or \\\\?\\ or \\\\.\\ prefix)"
+            .into()
     })?;
     let other: Option<String> = tx
         .query_row(
@@ -561,6 +566,23 @@ fn project_registered(
         ))),
         None => Ok(()),
     }
+}
+
+/// validate_fixtures.py `looks_canonical_path` (V9). A cheap defence only: the caller
+/// canonicalizes (P2-9b) and the store compares `local_path` byte for byte (the live-path index,
+/// V4, `last_removed_tier`), so case, 8.3 short names, junctions and mixed separators are the
+/// caller's job. Refused: a relative path (absolute is `X:\` or `X:/`, `\\server`, or `/`), a
+/// trailing separator other than on a root, and a `\\?\` or `\\.\` prefix (either separator).
+fn looks_canonical_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let sep = |c: u8| c == b'\\' || c == b'/';
+    if b.len() >= 4 && sep(b[0]) && sep(b[1]) && matches!(b[2], b'?' | b'.') && sep(b[3]) {
+        return false;
+    }
+    let drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && sep(b[2]);
+    let root = path == "/" || (drive && b.len() == 3);
+    let absolute = drive || b.first() == Some(&b'/') || path.starts_with("\\\\");
+    absolute && (root || !b.last().copied().is_some_and(sep))
 }
 
 /// validate_fixtures.py `project_removed` (V5, V2).

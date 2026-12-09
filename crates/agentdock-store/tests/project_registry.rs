@@ -534,3 +534,184 @@ fn rebuild_matches_append_for_fixture_15() {
     store.rebuild_projections().unwrap();
     assert_eq!(dump_projects(&db), appended);
 }
+
+#[test]
+fn last_removed_tier_follows_append_order_not_occurred_at() {
+    // `occurred_at` is what the writer says; the later removal is the later event (seq), even
+    // when its `occurred_at` is earlier.
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    register(&store, PRJ_A, "C:\\src\\a", Some(3));
+    remove(&store, PRJ_A).unwrap();
+    register(&store, PRJ_B, "C:\\src\\a", Some(1));
+    let mut late = event("project.removed", ActorKind::User, PRJ_B, None, json!({}));
+    late.occurred_at = Timestamp::parse("2020-01-01T00:00:00.000Z").unwrap();
+    append(&store, late).unwrap();
+    assert_eq!(
+        store.last_removed_tier("C:\\src\\a").unwrap(),
+        Some(PolicyTier::Tier1)
+    );
+    store.rebuild_projections().unwrap();
+    assert_eq!(
+        store.last_removed_tier("C:\\src\\a").unwrap(),
+        Some(PolicyTier::Tier1)
+    );
+}
+
+#[test]
+fn registered_path_must_look_canonical() {
+    // Defence in depth only: the caller canonicalizes (P2-9b); the store compares bytes.
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    for bad in [
+        "src\\a",
+        "a",
+        ".\\a",
+        "C:src\\a",
+        "C:\\src\\a\\",
+        "C:/src/a/",
+        "/srv/a/",
+        "\\\\?\\C:\\src\\a",
+        "\\\\.\\C:\\src\\a",
+        "//?/C:/src/a",
+    ] {
+        let msg = rejected(append(
+            &store,
+            event(
+                "project.registered",
+                ActorKind::User,
+                PRJ_A,
+                None,
+                registered(bad, None),
+            ),
+        ));
+        assert!(msg.contains(LOCAL_PATH_NOT_CANONICAL), "{bad}: {msg}");
+    }
+    assert_eq!(head(&store), 0, "nothing committed");
+    for (i, good) in [
+        "C:\\src\\a",
+        "c:/src/a",
+        "/srv/a",
+        "\\\\server\\share\\a",
+        "C:\\",
+        "/",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("prj_01JDQ9000000000000000000{}", 10 + i);
+        append(
+            &store,
+            event(
+                "project.registered",
+                ActorKind::User,
+                &id,
+                None,
+                registered(good, None),
+            ),
+        )
+        .unwrap_or_else(|e| panic!("{good}: {e}"));
+    }
+}
+
+const LOCAL_PATH_NOT_CANONICAL: &str =
+    "local_path is not an absolute canonical path (relative, trailing separator, or \\\\?\\ or \\\\.\\ prefix)";
+
+/// Production code outside the projector never writes `projects` with SQL: rows come only from
+/// `project.*` events, so the user-only tier rule cannot be bypassed through `Tx::sql()`. Only
+/// writes are refused (`UPDATE projects`, `INSERT`/`REPLACE INTO projects`, `DELETE FROM
+/// projects`); reads (`SELECT ... FROM projects`, joins) are fine anywhere. Allowed: the
+/// projector (`apply.rs`) and `rebuild_projections` (`recovery.rs`, which empties the table).
+/// Scans every `.rs` file under `crates/*/src` and `src-tauri/src`; the `#[cfg(test)] mod`
+/// at the end of a file (and everything after it) is test code and is skipped.
+#[test]
+fn projects_are_written_only_by_the_projector() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let allowed = [
+        root.join("crates/agentdock-store/src/projector/apply.rs"),
+        root.join("crates/agentdock-store/src/recovery.rs"),
+    ]
+    .map(|p| p.canonicalize().unwrap());
+    let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(root.join("crates"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join("src"))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.push(root.join("src-tauri/src"));
+    let mut files = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                files.push(path);
+            }
+        }
+    }
+    assert!(files.len() > 50, "scanned only {} files", files.len());
+    let mut hits = Vec::new();
+    let mut allowed_hits = 0;
+    for path in files {
+        let text = std::fs::read_to_string(&path).unwrap();
+        for stmt in project_writes(non_test_code(&text)) {
+            if allowed.contains(&path.canonicalize().unwrap()) {
+                allowed_hits += 1;
+            } else {
+                hits.push(format!("{}: {stmt}", path.display()));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "SQL writes to projects outside the projector: {hits:#?}"
+    );
+    assert_eq!(
+        allowed_hits, 4,
+        "the projector's INSERT and two UPDATEs and the rebuild's DELETE are seen"
+    );
+}
+
+/// The text before a `#[cfg(test)]` that (after further attributes) opens an inline `mod ... {`
+/// (a `#[cfg(test)] mod x;` declaration is not the end of the production code).
+fn non_test_code(text: &str) -> &str {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut offset = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim() == "#[cfg(test)]" {
+            let next = lines[i + 1..]
+                .iter()
+                .map(|l| l.trim())
+                .find(|l| !l.starts_with("#["));
+            if next.is_some_and(|l| {
+                (l.starts_with("mod ") || l.starts_with("pub mod ")) && l.ends_with('{')
+            }) {
+                return &text[..offset];
+            }
+        }
+        offset += line.len();
+    }
+    text
+}
+
+/// `UPDATE projects`, `INTO projects` (INSERT, REPLACE) and `DELETE FROM projects`, case and
+/// whitespace insensitive; never a read.
+fn project_writes(code: &str) -> Vec<String> {
+    let words: Vec<String> = code
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    let mut hits: Vec<String> = words
+        .windows(2)
+        .filter(|w| (w[0] == "UPDATE" || w[0] == "INTO") && w[1] == "PROJECTS")
+        .map(|w| w.join(" "))
+        .collect();
+    hits.extend(
+        words
+            .windows(3)
+            .filter(|w| w[0] == "DELETE" && w[1] == "FROM" && w[2] == "PROJECTS")
+            .map(|w| w.join(" ")),
+    );
+    hits
+}
