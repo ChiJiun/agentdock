@@ -9,6 +9,7 @@
   "command_truncated": false,
   "command_redacted": false,
   "locations": ["src/app.ts"],
+  "locations_redacted": false,
   "operation_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "expires_at": "2026-12-04T02:10:00.000Z",
   "user_only": false,

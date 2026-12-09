@@ -32,6 +32,7 @@ const COMMANDS: &[&str] = &[
     "acceptance_reset",
     "approvals_pending",
     "approval_resolve",
+    "approval_reveal",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

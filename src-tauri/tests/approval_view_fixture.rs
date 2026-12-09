@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
 use agentdock_desktop::commands::approvals::{
-    approval_error_code, ApprovalView, Decision, PolicyHint,
+    approval_error_code, ApprovalRevealView, ApprovalView, Decision, PolicyHint,
 };
 use agentdock_orchestrator::ApprovalError;
 
@@ -39,7 +39,8 @@ fn all_errors() -> Vec<ApprovalError> {
         ApprovalError::NotPending => Some(ApprovalError::Expired),
         ApprovalError::Expired => Some(ApprovalError::WrongTask),
         ApprovalError::WrongTask => Some(ApprovalError::FingerprintMismatch),
-        ApprovalError::FingerprintMismatch => Some(ApprovalError::Rejected("x".into())),
+        ApprovalError::FingerprintMismatch => Some(ApprovalError::RevealRequired),
+        ApprovalError::RevealRequired => Some(ApprovalError::Rejected("x".into())),
         ApprovalError::Rejected(_) => None,
     })
 }
@@ -74,6 +75,7 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
         command_truncated: false,
         command_redacted: false,
         locations: vec!["src/app.ts".into()],
+        locations_redacted: false,
         operation_fingerprint: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
         expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
         user_only: false,
@@ -83,6 +85,21 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
         serde_json::to_value(&view).unwrap(),
         expected,
         "Rust ApprovalView drifted from the TS contract fixture"
+    );
+}
+
+#[test]
+fn approval_reveal_serializes_exactly_like_shared_fixture() {
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/ipc/approval_reveal.json")).unwrap();
+    let view = ApprovalRevealView {
+        command: Some("curl -H 'Cookie: sid=example-only' https://example.test".into()),
+        locations: vec!["src/app.ts".into()],
+    };
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        expected,
+        "Rust ApprovalRevealView drifted from the TS contract fixture"
     );
 }
 

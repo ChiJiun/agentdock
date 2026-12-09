@@ -1,5 +1,5 @@
 {
-  "resolve_errors": ["not_found", "not_pending", "expired", "wrong_task", "fingerprint_mismatch", "rejected"],
+  "resolve_errors": ["not_found", "not_pending", "expired", "wrong_task", "fingerprint_mismatch", "reveal_required", "rejected"],
   "policy_hints": ["ask_user", "policy_denied", "policy_approved"],
   "decisions": ["approve", "deny"]
 }

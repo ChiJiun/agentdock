@@ -63,10 +63,13 @@ pub struct ApprovalView {
     pub command: Option<String>,
     /// `command` was longer than the bound and was cut (its text ends with a marker).
     pub command_truncated: bool,
-    /// A redaction rule replaced part of `command`: the card warns (#149 review B1).
+    /// A redaction rule replaced part of `command`: approving needs `approval_reveal` first
+    /// (#149 round 2 review).
     pub command_redacted: bool,
-    /// `toolCall.locations[].path`, redacted.
+    /// `toolCall.locations[].path`, redacted for display.
     pub locations: Vec<String>,
+    /// A redaction rule replaced part of a location; like `command_redacted`.
+    pub locations_redacted: bool,
     /// What the user approves; sent back unchanged with the decision. For ACP permissions this is
     /// **not** the `operation_fingerprint` of the stored event: a per-process keyed hash that also
     /// binds the raw input, `command`, its flags and `locations`.
@@ -91,6 +94,7 @@ impl ApprovalView {
             command_truncated: p.command_truncated,
             command_redacted: p.command_redacted,
             locations: p.locations,
+            locations_redacted: p.locations_redacted,
             operation_fingerprint: p.operation_fingerprint,
             expires_at: p.expires_at,
             user_only: p.user_only,
@@ -107,7 +111,25 @@ pub fn approval_error_code(err: &ApprovalError) -> &'static str {
         ApprovalError::Expired => "expired",
         ApprovalError::WrongTask => "wrong_task",
         ApprovalError::FingerprintMismatch => "fingerprint_mismatch",
+        ApprovalError::RevealRequired => "reveal_required",
         ApprovalError::Rejected(_) => "rejected",
+    }
+}
+
+/// The original input of one approval card (`approval_reveal`). Unredacted: the frontend keeps it
+/// in component state only and drops it with the card; nothing here logs or stores it.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalRevealView {
+    /// Absent when the card has no command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub locations: Vec<String>,
+}
+
+impl std::fmt::Debug for ApprovalRevealView {
+    // Never print the unredacted input.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalRevealView").finish_non_exhaustive()
     }
 }
 
@@ -188,6 +210,39 @@ pub(crate) async fn approval_resolve_in(
         .map_err(approval_error)
 }
 
+/// The original input of a card that hid part of it (#149 round 2 review). The backend records
+/// the reveal; approving such a card without it is `reveal_required`. Same errors as
+/// `approval_resolve` for the ids.
+#[tauri::command]
+pub async fn approval_reveal(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+    approval_id: String,
+) -> Result<ApprovalRevealView, IpcError> {
+    approval_reveal_in(&state, task_id, approval_id).await
+}
+
+/// Body of `approval_reveal`.
+pub(crate) async fn approval_reveal_in(
+    state: &AppState,
+    task: String,
+    approval: String,
+) -> Result<ApprovalRevealView, IpcError> {
+    let ready = state.ready()?;
+    let task = task_id(&task)?;
+    let approval =
+        ApprovalId::parse(&approval).map_err(|_| approval_error(ApprovalError::NotFound))?;
+    let r = ready
+        .approvals
+        .reveal(&task, &approval)
+        .await
+        .map_err(approval_error)?;
+    Ok(ApprovalRevealView {
+        command: r.command,
+        locations: r.locations,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -232,6 +287,7 @@ mod tests {
             ApprovalError::Expired,
             ApprovalError::WrongTask,
             ApprovalError::FingerprintMismatch,
+            ApprovalError::RevealRequired,
             ApprovalError::Rejected("x".into()),
         ];
         // A new variant fails to compile here until it is listed above.
@@ -242,6 +298,7 @@ mod tests {
                 | ApprovalError::Expired
                 | ApprovalError::WrongTask
                 | ApprovalError::FingerprintMismatch
+                | ApprovalError::RevealRequired
                 | ApprovalError::Rejected(_) => {}
             }
         }
@@ -292,6 +349,7 @@ mod tests {
             command_truncated: false,
             command_redacted: false,
             locations: vec![],
+            locations_redacted: false,
             operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
             expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
             user_only: false,
@@ -310,6 +368,7 @@ mod tests {
                 "command_truncated": false,
                 "command_redacted": false,
                 "locations": [],
+                "locations_redacted": false,
                 "operation_fingerprint": fingerprint(),
                 "expires_at": "2026-12-04T02:10:00.000Z",
                 "user_only": false,
@@ -318,12 +377,44 @@ mod tests {
         );
     }
 
-    /// Both bodies refuse before Ready (`starting`) and write nothing.
+    /// The reveal shape; its `Debug` never prints the unredacted input.
+    #[test]
+    fn reveal_view_shape() {
+        let view = ApprovalRevealView {
+            command: Some("curl -H 'Cookie: s3cr3t' x".into()),
+            locations: vec!["src/s3cr3t".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "command": "curl -H 'Cookie: s3cr3t' x",
+                "locations": ["src/s3cr3t"]
+            })
+        );
+        assert!(!format!("{view:?}").contains("s3cr3t"));
+        let none = ApprovalRevealView {
+            command: None,
+            locations: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            serde_json::json!({"locations": []})
+        );
+    }
+
+    /// Every body refuses before Ready (`starting`) and writes nothing.
     #[test]
     fn approval_commands_are_refused_until_ready() {
         let state = AppState::default();
         let task = TaskId::generate().to_string();
         let err = block_on(approvals_pending_in(&state, task.clone())).unwrap_err();
+        assert_eq!(err.code, "starting");
+        let err = block_on(approval_reveal_in(
+            &state,
+            task.clone(),
+            ApprovalId::generate().to_string(),
+        ))
+        .unwrap_err();
         assert_eq!(err.code, "starting");
         let err = block_on(approval_resolve_in(
             &state,
@@ -360,6 +451,14 @@ mod tests {
         assert_eq!(code(&task, "apr_bad", &fingerprint()), "not_found");
         assert_eq!(code(&task, &approval, &fingerprint()), "not_found");
         assert_eq!(code(&task, &approval, "xyz"), "fingerprint_mismatch");
+        let reveal = |task: &str, approval: &str| {
+            block_on(approval_reveal_in(&state, task.into(), approval.into()))
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(reveal("not-a-task", &approval), "not_found");
+        assert_eq!(reveal(&task, "apr_bad"), "not_found");
+        assert_eq!(reveal(&task, &approval), "not_found");
         assert_eq!(
             block_on(approvals_pending_in(&state, "bad".into()))
                 .unwrap_err()

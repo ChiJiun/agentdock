@@ -40,7 +40,8 @@ pub fn run() {
             commands::acceptance::acceptance_confirm,
             commands::acceptance::acceptance_reset,
             commands::approvals::approvals_pending,
-            commands::approvals::approval_resolve
+            commands::approvals::approval_resolve,
+            commands::approvals::approval_reveal
         ])
         .setup(|app| {
             smoke::install(app);

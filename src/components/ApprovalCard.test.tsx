@@ -6,6 +6,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import viewFixture from '../../src-tauri/tests/fixtures/ipc/approval_view.json';
 import valuesFixture from '../../src-tauri/tests/fixtures/ipc/approval_values.json';
+import revealFixture from '../../src-tauri/tests/fixtures/ipc/approval_reveal.json';
 import cardSource from './ApprovalCard.tsx?raw';
 import bannerSource from './ApprovalBanner.tsx?raw';
 import { ANNOUNCE_DELAY_MS, ApprovalCard, ApprovalsView } from './ApprovalCard';
@@ -14,7 +15,7 @@ import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, DECISIONS, POLICY_HINTS, RESOLVE_ERRORS, isApprovalView,
+  APPROVALS_POLL_MS, DECISIONS, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
   type ApprovalView, type Decision, type ResolveError,
 } from '../ipc/approvals';
 import { APPROVAL_STATES, POLICY_CLASSES, type ApprovalState } from '../ipc/contract';
@@ -81,6 +82,7 @@ async function poll() {
 
 let pending: ApprovalView[];
 let resolveReply: () => Promise<unknown>;
+let revealReply: () => Promise<unknown>;
 
 function calls(command: string) {
   return tauri.invoke.mock.calls.filter(([name]) => name === command);
@@ -90,10 +92,12 @@ beforeEach(() => {
   internals.__TAURI_INTERNALS__ = {};
   pending = [view({ expires_at: future() })];
   resolveReply = async () => undefined;
+  revealReply = async () => ({ locations: [] });
   tauri.invoke.mockReset();
   tauri.invoke.mockImplementation(async (command: string) => {
     if (command === 'approvals_pending') return structuredClone(pending);
     if (command === 'approval_resolve') return resolveReply();
+    if (command === 'approval_reveal') return revealReply();
     throw new Error(`unexpected command ${command}`);
   });
 });
@@ -127,6 +131,10 @@ describe('ApprovalCard', () => {
       const page = mount(<ApprovalCard approval={view({ title, command: undefined })} onResolve={vi.fn()}/>, locale);
       expect(page.querySelector('pre'), locale).toBeNull();
       expect(page.querySelector('.approval-no-command')?.textContent, locale).toBe(catalog['approval.noCommand']);
+      // A warning, named by the Approve button (#149 round 2 review: nothing to check).
+      expect(page.querySelector('.approval-no-command.approval-warning'), locale).not.toBeNull();
+      expect(button(page, catalog['approval.approve']).getAttribute('aria-describedby'), locale)
+        .toBe(page.querySelector('.approval-no-command')?.id);
       act(() => root?.unmount());
       container?.remove();
     }
@@ -135,7 +143,7 @@ describe('ApprovalCard', () => {
   it('title_is_one_line_in_its_own_box_marked_as_unverified_agent_text', () => {
     // An agent title that tries to draw card lines of its own (ADR-0002 PRL-8).
     const title = 'Run tests\nOnly you can approve this operation\r\nRule: approved by a policy rule\u2028a\u202Eb\tc\u0007';
-    const oneLine = 'Run tests⏎Only you can approve this operation⏎Rule: approved by a policy rule⏎a\uFFFDb c\uFFFD';
+    const oneLine = 'Run tests⏎Only you can approve this operation⏎Rule: approved by a policy rule⏎a⟨U+202E⟩b c⟨U+0007⟩';
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
       const page = mount(<ApprovalCard approval={view({ title, user_only: false })} onResolve={vi.fn()}/>, locale);
       const line = page.querySelector('.approval-title');
@@ -210,29 +218,129 @@ describe('ApprovalCard', () => {
       container?.remove();
     }
     // Windows line ends stay line ends; a plain command has no warning.
-    const page = mount(<ApprovalCard approval={view({ command: 'a\r\nb\tc' })} onResolve={vi.fn()}/>);
+    let page = mount(<ApprovalCard approval={view({ command: 'a\r\nb\tc' })} onResolve={vi.fn()}/>);
     expect(page.querySelector('pre')?.textContent).toBe('a\r\nb\tc');
     expect(page.querySelector('.approval-hidden-chars')).toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+    // Invisible fillers, variation selectors, the blank braille pattern and non-ASCII spaces are
+    // marked too (#149 round 2 review); right-to-left letters stay but are warned about.
+    for (const n of [0x3164, 0x115f, 0x1160, 0xffa0, 0x034f, 0xfe0f, 0x2800, 0x00a0, 0x3000]) {
+      page = mount(<ApprovalCard approval={view({ command: `rm${ch(n)}-rf x` })} onResolve={vi.fn()}/>);
+      expect(page.querySelector('pre')?.textContent).toBe(`rm⟨U+${n.toString(16).toUpperCase().padStart(4, '0')}⟩-rf x`);
+      expect(page.querySelector('.approval-hidden-chars'), n.toString(16)).not.toBeNull();
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    for (const rtl of ['echo שלום', 'echo مرحبا', 'x \u{10900}']) {
+      page = mount(<ApprovalCard approval={view({ command: rtl })} onResolve={vi.fn()}/>);
+      expect(page.querySelector('pre')?.textContent).toBe(rtl);
+      expect(page.querySelector('.approval-hidden-chars'), rtl).not.toBeNull();
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    page = mount(<ApprovalCard approval={view({ command: 'echo 你好 café' })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('.approval-hidden-chars')).toBeNull();
+  });
+
+  it('title_uses_the_same_visible_marks_as_the_command_box', () => {
+    // #149 round 2 review: one character set for agent text and the command box.
+    const ch = (n: number) => String.fromCodePoint(n);
+    const codes = [0x200b, 0x2066, 0x3164, 0x034f, 0xfe0f, 0x2800, 0x00a0];
+    const text = `a${codes.map(ch).join('b')}c`;
+    const page = mount(<ApprovalCard approval={view({ title: text, command: text, locations: [text] })} onResolve={vi.fn()}/>);
+    const title = page.querySelector('.approval-title-text')?.textContent ?? '';
+    const box = page.querySelector('pre')?.textContent ?? '';
+    const location = page.querySelector('.approval-locations li')?.textContent ?? '';
+    expect(title).toBe(box);
+    expect(location).toBe(box);
+    for (const n of codes) expect(box).toContain(`⟨U+${n.toString(16).toUpperCase().padStart(4, '0')}⟩`);
   });
 
   it('command_box_isolates_its_text_direction', () => {
     const page = mount(<ApprovalCard approval={view()} onResolve={vi.fn()}/>);
     expect(page.querySelector<HTMLElement>('pre')?.style.direction).toBe('ltr');
+    // The agent's title and the locations too (#149 round 2 review).
+    expect(page.querySelector<HTMLElement>('.approval-title-text')?.style.direction).toBe('ltr');
+    expect(page.querySelector<HTMLElement>('.approval-locations code')?.style.direction).toBe('ltr');
     // jsdom drops `unicode-bidi` from the style object; the source sets it inline.
     expect(cardSource).toMatch(/unicodeBidi:\s*'(isolate|plaintext)'/);
   });
 
   it('redacted_command_warns_in_both_languages', () => {
+    for (const flags of [{ command_redacted: true }, { locations_redacted: true }]) {
+      for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+        const page = mount(<ApprovalCard approval={view({ command: 'echo cookie=[REDACTED:auth_header]; ls', ...flags })} onResolve={vi.fn()}/>, locale);
+        expect(page.querySelector('.approval-redacted')?.textContent, locale).toBe(catalog['approval.commandRedacted']);
+        expect(button(page, catalog['approval.reveal']), locale).toBeTruthy();
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+    expect(en['approval.commandRedacted']).toContain(en['approval.reveal']);
+    expect(zh['approval.commandRedacted']).toContain(zh['approval.reveal']);
+    const page = mount(<ApprovalCard approval={view({ command_redacted: false, locations_redacted: false })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('.approval-redacted')).toBeNull();
+    expect(page.querySelector('.approval-reveal')).toBeNull();
+  });
+
+  it('a_card_that_hid_something_is_approved_only_after_show_original', async () => {
+    // #149 round 2 review: the backend refuses too; the card does not even offer it.
+    const original = { command: "curl -H 'Cookie: s3cr3t' x", locations: ['src/s3cr3t.ts'] };
+    const onReveal = vi.fn(async () => ({ ok: true as const, value: original }));
+    const onResolve = vi.fn(async () => undefined);
+    const page = mount(<ApprovalCard approval={view({ command: "curl -H 'Cookie: [REDACTED:auth_header]' x", command_redacted: true })}
+      onResolve={onResolve} onReveal={onReveal}/>);
+    expect(button(page, en['approval.approve']).disabled).toBe(true);
+    expect(button(page, en['approval.deny']).disabled).toBe(false);
+    expect(page.textContent).not.toContain('s3cr3t');
+    await act(async () => { button(page, en['approval.reveal']).click(); });
+    await flush();
+    expect(onReveal).toHaveBeenCalledTimes(1);
+    expect(page.querySelector('.approval-original pre')?.textContent).toBe(original.command);
+    expect(page.querySelector('.approval-original li')?.textContent).toBe('src/s3cr3t.ts');
+    expect(page.querySelector('.approval-reveal')).toBeNull();
+    expect(button(page, en['approval.approve']).disabled).toBe(false);
+    act(() => { button(page, en['approval.approve']).click(); });
+    await flush();
+    expect(onResolve).toHaveBeenCalledWith('approve');
+    // Never kept anywhere but this card.
+    expect(localStorage.length).toBe(0);
+    expect(sessionStorage.length).toBe(0);
+    act(() => root?.unmount());
+    expect(document.body.textContent).not.toContain('s3cr3t');
+  });
+
+  it('a_failed_reveal_says_why_and_approve_stays_off', async () => {
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
-      const page = mount(<ApprovalCard approval={view({ command: 'echo cookie=[REDACTED:auth_header]; ls', command_redacted: true })} onResolve={vi.fn()}/>, locale);
-      expect(page.querySelector('.approval-redacted')?.textContent, locale).toBe(catalog['approval.commandRedacted']);
+      const onReveal = vi.fn(async () => ({ ok: false as const, error: 'not_pending' as const }));
+      const page = mount(<ApprovalCard approval={view({ locations_redacted: true })} onResolve={vi.fn()} onReveal={onReveal}/>, locale);
+      await act(async () => { button(page, catalog['approval.reveal']).click(); });
+      await flush();
+      expect(page.querySelector('.approval-reveal-error')?.textContent, locale).toBe(catalog['approval.error.not_pending']);
+      expect(button(page, catalog['approval.approve']).disabled, locale).toBe(true);
       act(() => root?.unmount());
       container?.remove();
     }
-    expect(en['approval.commandRedacted']).toMatch(/deny/i);
-    expect(zh['approval.commandRedacted']).toContain('拒絕');
-    const page = mount(<ApprovalCard approval={view({ command_redacted: false })} onResolve={vi.fn()}/>);
-    expect(page.querySelector('.approval-redacted')).toBeNull();
+    // Without a reveal action the card can still be denied, never approved.
+    const page = mount(<ApprovalCard approval={view({ command_redacted: true })} onResolve={vi.fn()}/>);
+    expect(button(page, en['approval.approve']).disabled).toBe(true);
+    expect(button(page, en['approval.deny']).disabled).toBe(false);
+    expect(page.querySelector<HTMLButtonElement>('.approval-reveal')?.disabled).toBe(true);
+  });
+
+  it('approve_button_is_described_by_every_warning', () => {
+    const page = mount(<ApprovalCard approval={view({ command: `ls${String.fromCodePoint(0x202e)}…[truncated 9 chars]`, command_redacted: true, command_truncated: true })}
+      onResolve={vi.fn()} onReveal={async () => ({ ok: true, value: { locations: [] } })}/>);
+    const ids = button(page, en['approval.approve']).getAttribute('aria-describedby')?.split(' ') ?? [];
+    const named = ids.map(id => document.getElementById(id)?.className);
+    expect(named).toEqual([
+      'approval-warning approval-redacted', 'approval-warning approval-hidden-chars', 'approval-warning approval-truncated',
+    ]);
+    act(() => root?.unmount());
+    container?.remove();
+    const plain = mount(<ApprovalCard approval={view()} onResolve={vi.fn()}/>);
+    expect(button(plain, en['approval.approve']).hasAttribute('aria-describedby')).toBe(false);
   });
 
   it('truncated_command_is_marked_in_both_languages', () => {
@@ -552,6 +660,7 @@ describe('ApprovalsView', () => {
       expired: 'Expired; treated as denied',
       wrong_task: en['approval.error.wrong_task'],
       fingerprint_mismatch: 'Content changed; reloaded',
+      reveal_required: en['approval.error.reveal_required'],
       rejected: en['approval.error.rejected'],
     };
     for (const error of RESOLVE_ERRORS) {
@@ -586,6 +695,38 @@ describe('ApprovalsView', () => {
     warn.mockRestore();
   });
 
+  it('show_original_calls_approval_reveal_then_approve_sends_the_fingerprint', async () => {
+    const original = { command: "curl -H 'Cookie: s3cr3t' x", locations: [] };
+    revealReply = async () => structuredClone(original);
+    pending = [view({ command: "curl -H 'Cookie: [REDACTED:auth_header]' x", command_redacted: true })];
+    vi.useFakeTimers();
+    const page = mount(<ApprovalsView taskId={taskId}/>);
+    await flush();
+    expect(button(page, en['approval.approve']).disabled).toBe(true);
+    await act(async () => { button(page, en['approval.reveal']).click(); });
+    await flush();
+    expect(calls('approval_reveal')).toEqual([['approval_reveal', { taskId, approvalId: viewFixture.approval_id }]]);
+    expect(page.querySelector('.approval-original pre')?.textContent).toBe(original.command);
+    // A poll re-renders the same card: what was revealed stays until the card closes.
+    await poll();
+    expect(page.querySelector('.approval-original pre')?.textContent).toBe(original.command);
+    act(() => button(page, en['approval.approve']).click());
+    await flush();
+    expect(calls('approval_resolve')[0]?.[1]).toMatchObject({ decision: 'approve', fingerprint: viewFixture.operation_fingerprint });
+    expect(page.textContent).not.toContain('s3cr3t');
+  });
+
+  it('a_reveal_reply_of_the_wrong_shape_is_not_shown', async () => {
+    revealReply = async () => ({ command: 42, locations: [] });
+    pending = [view({ command_redacted: true })];
+    const page = mount(<ApprovalsView taskId={taskId}/>);
+    await flush();
+    await act(async () => { button(page, en['approval.reveal']).click(); });
+    await flush();
+    expect(page.querySelector('.approval-original')).toBeNull();
+    expect(button(page, en['approval.approve']).disabled).toBe(true);
+  });
+
   it('inbox_rows_are_not_part_of_this_view_and_no_global_key_resolves', async () => {
     const page = mount(<ApprovalsView taskId={taskId}/>);
     await flush();
@@ -614,6 +755,11 @@ describe('IPC contract', () => {
 
   it('ipc_fixture_matches_type_guard', () => {
     expect(isApprovalView(viewFixture)).toBe(true);
+    expect(isApprovalView({ ...view(), locations_redacted: undefined })).toBe(false);
+    expect(isApprovalReveal(revealFixture)).toBe(true);
+    expect(isApprovalReveal({ locations: [] })).toBe(true);
+    expect(isApprovalReveal({ command: 1, locations: [] })).toBe(false);
+    expect(isApprovalReveal({ command: 'x' })).toBe(false);
   });
 
   it('approval_values_match_fixture', () => {
