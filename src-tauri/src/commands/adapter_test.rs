@@ -125,15 +125,20 @@ fn fresh_scratch_dir(data_dir: &Path, cfg: &AdapterConfig) -> Result<PathBuf, Ip
         |_| AdapterTestError::ScratchUnavailable.ipc("the test folder could not be prepared");
     let root = data_dir.join(ADAPTER_TEST_DIR);
     std::fs::create_dir_all(&root).map_err(unavailable)?;
-    // `cfg.id` passed validation: `[a-z][a-z0-9_-]*`, one plain path component.
-    let dir = root.join(&cfg.id);
+    let scope = WorkspaceScope::new(std::slice::from_ref(&root))
+        .map_err(|_| AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable"))?;
+    // Built from the canonical root: an 8.3 spelling of the data dir (`RUNNER~1`) would make
+    // the scope check ask instead of allow. `cfg.id` passed validation: one plain component.
+    let canonical_root = scope
+        .roots()
+        .first()
+        .ok_or_else(|| AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable"))?;
+    let dir = canonical_root.join(&cfg.id);
     match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(unavailable(e)),
         _ => {}
     }
     std::fs::create_dir(&dir).map_err(unavailable)?;
-    let scope = WorkspaceScope::new(std::slice::from_ref(&root))
-        .map_err(|_| AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable"))?;
     match scope.check(&dir.to_string_lossy(), None, PathIntent::Cwd) {
         ScopeDecision::Allow(scoped) => Ok(scoped.as_path().to_path_buf()),
         _ => Err(AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable")),
@@ -406,5 +411,50 @@ mod tests {
         assert_eq!(std::fs::read_dir(&again).unwrap().count(), 0);
         assert!(again.ends_with(Path::new(ADAPTER_TEST_DIR).join("claude")));
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// CI runners' temp dir is an 8.3 spelling (`RUNNER~1`); the scope check asks for such a
+    /// path, so the scratch dir must be built from the canonical root.
+    #[cfg(windows)]
+    #[test]
+    fn scratch_dir_works_under_an_8_3_data_dir() {
+        use std::os::windows::process::CommandExt;
+        let long = std::env::temp_dir().join(format!(
+            "agentdock scratch long name {}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&long).unwrap();
+        let cmd = Path::new(&std::env::var_os("SystemRoot").unwrap())
+            .join("System32")
+            .join("cmd.exe");
+        let out = std::process::Command::new(cmd)
+            .raw_arg(format!(
+                "/c for %I in (\"{}\") do @echo %~sI",
+                long.display()
+            ))
+            .output()
+            .unwrap();
+        let short = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let cfg = AdapterConfig {
+            id: "codex".into(),
+            label: "Codex".into(),
+            launch: Launch::Executable {
+                program: PathBuf::from("/x"),
+            },
+            args: vec![],
+            auth_env_names: vec![],
+            extra_env: vec![],
+            permission_mode: None,
+        };
+        let result = fresh_scratch_dir(Path::new(&short), &cfg);
+        let _ = std::fs::remove_dir_all(&long);
+        // Volumes without 8.3 names give the long path back; the test then proves nothing new.
+        assert!(
+            short.contains('~') || short == long.display().to_string(),
+            "{short}"
+        );
+        assert!(result
+            .unwrap()
+            .ends_with(Path::new(ADAPTER_TEST_DIR).join("codex")));
     }
 }
