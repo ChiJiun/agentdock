@@ -8,8 +8,11 @@
 //! File contents never go into an event or a log: an event carries the workspace-relative path
 //! and the byte count only.
 
+use std::future::Future;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use agentdock_acp::{AcpConnection, FsRequest, FsResponse, FsTicket};
@@ -46,6 +49,29 @@ const FAILED: &str = "file operation failed";
 #[doc(hidden)]
 pub const TEMP_PREFIX: &str = ".agentdock-write-";
 
+/// Where a test hook runs inside [`ClientFsService::handle`] (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsHookPoint {
+    /// After the decision (and the execution of an allowed request), before the record.
+    BeforeAppend(ClientFsMethod),
+    /// After a write's temp file is complete, before the re-check and the rename.
+    BeforeRename,
+}
+
+/// What [`ClientFsService::handle`] does after a hook (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsHookAction {
+    Continue,
+    /// At [`FsHookPoint::BeforeAppend`]: the append fails as a store failure (`Busy`).
+    FailAppend,
+}
+
+#[doc(hidden)]
+pub type FsHook =
+    Arc<dyn Fn(FsHookPoint) -> Pin<Box<dyn Future<Output = FsHookAction> + Send>> + Send + Sync>;
+
 /// One session's ACP fs handling. Built once per launch by `SessionRuntime`.
 pub struct ClientFsService {
     store: Arc<Store>,
@@ -54,6 +80,10 @@ pub struct ClientFsService {
     /// Workspace-relative paths of the session's effective trust rules ([`agent_config_paths`]).
     agent_config: Vec<String>,
     client_fs: bool,
+    /// Set by a store failure (P4-6 §5 step 4): every later request is answered `IoError`
+    /// without being executed or recorded.
+    store_failed: AtomicBool,
+    hook: Option<FsHook>,
 }
 
 /// The P3-9 trust-rule paths `is_protected_write` protects (P4-6 §4): every effective rule
@@ -94,7 +124,16 @@ impl ClientFsService {
             project,
             agent_config,
             client_fs,
+            store_failed: AtomicBool::new(false),
+            hook: None,
         }
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_hook_for_tests(mut self, hook: Option<FsHook>) -> Self {
+        self.hook = hook;
+        self
     }
 
     /// Decide → execute (only on Allow) → persist `session.client_method_handled` →
@@ -112,6 +151,10 @@ impl ClientFsService {
         ticket: FsTicket,
         request: FsRequest,
     ) {
+        if self.store_failed.load(Ordering::SeqCst) {
+            answer(conn, ticket, refused(FsDenyReason::IoError));
+            return;
+        }
         let method = match &request {
             FsRequest::Read { .. } => ClientFsMethod::FsReadTextFile,
             FsRequest::Write { .. } => ClientFsMethod::FsWriteTextFile,
@@ -157,7 +200,13 @@ impl ClientFsService {
             bytes,
             turn_id: turn_id.cloned(),
         };
-        let appended = {
+        let fail = match &self.hook {
+            Some(hook) => hook(FsHookPoint::BeforeAppend(method)).await == FsHookAction::FailAppend,
+            None => false,
+        };
+        let appended = if fail {
+            Err(agentdock_store::Error::Busy)
+        } else {
             let (store, project, task, session) = (
                 Arc::clone(&self.store),
                 self.project.clone(),
@@ -176,14 +225,32 @@ impl ClientFsService {
         match appended {
             Ok(()) => answer(conn, ticket, response),
             Err(e) => {
-                tracing::error!(
-                    session_id = %session_id.as_str(),
-                    error = store_error_kind(&e),
-                    written,
-                    path = %if written { shown } else { "" },
-                    "fs request could not be recorded"
-                );
-                answer(conn, ticket, refused(FsDenyReason::IoError));
+                let in_turn = self.in_turn(session_id).await == Some(true);
+                let race = matches!(e, agentdock_store::Error::Rejected(_)) && !in_turn;
+                if race {
+                    tracing::info!(
+                        session_id = %session_id.as_str(),
+                        "fs request answered refused: the turn ended before it was recorded"
+                    );
+                    if written {
+                        tracing::warn!(
+                            session_id = %session_id.as_str(),
+                            path = %shown,
+                            "file written through ACP fs without a record (turn ended meanwhile)"
+                        );
+                    }
+                    answer(conn, ticket, refused(FsDenyReason::IoError));
+                } else {
+                    self.store_failed.store(true, Ordering::SeqCst);
+                    tracing::error!(
+                        session_id = %session_id.as_str(),
+                        error = store_error_kind(&e),
+                        written,
+                        path = %if written { shown } else { "" },
+                        "fs request could not be recorded; later fs requests of this session are refused"
+                    );
+                    answer(conn, ticket, refused(FsDenyReason::IoError));
+                }
             }
         }
     }
@@ -264,6 +331,9 @@ impl ClientFsService {
             Some(Ok(temp)) => temp,
             _ => return Outcome::Denied(FsDenyReason::IoError),
         };
+        if let Some(hook) = &self.hook {
+            hook(FsHookPoint::BeforeRename).await;
+        }
         // Re-check with the raw input (a `\\?\` canonical form would be denied as a device path).
         let again = check(scope, raw, PathIntent::Write).await;
         match again {

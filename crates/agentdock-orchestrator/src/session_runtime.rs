@@ -77,7 +77,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
 use crate::acp_map::{self, Mapped};
 use crate::bound::{self, bound_within};
-use crate::client_fs::ClientFsService;
+use crate::client_fs::{ClientFsService, FsHook};
 use crate::config_snapshot;
 use crate::error::OrchestratorError;
 
@@ -1827,7 +1827,7 @@ impl SessionRuntime {
     ) -> Result<Self, OrchestratorError> {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let launched = Self::launch_inner(store, artifacts, cfg, handler, abort).await;
+            let launched = Self::launch_inner(store, artifacts, cfg, handler, abort, None).await;
             if let Err(Ok(rt)) = tx.send(launched) {
                 let _ = rt.shutdown(SessionOutcome::Cancelled).await;
             }
@@ -1836,12 +1836,26 @@ impl SessionRuntime {
             .map_err(|_| OrchestratorError::Internal("launch task failed".into()))?
     }
 
+    /// Tests only: [`Self::launch`] with a hook inside the session's `ClientFsService`.
+    #[doc(hidden)]
+    pub async fn launch_with_fs_hook_for_tests(
+        store: Arc<Store>,
+        artifacts: Arc<ArtifactStore>,
+        cfg: SessionConfig,
+        handler: Arc<dyn PermissionHandler>,
+        abort: watch::Receiver<bool>,
+        hook: FsHook,
+    ) -> Result<Self, OrchestratorError> {
+        Self::launch_inner(store, artifacts, cfg, handler, abort, Some(hook)).await
+    }
+
     async fn launch_inner(
         store: Arc<Store>,
         artifacts: Arc<ArtifactStore>,
         cfg: SessionConfig,
         handler: Arc<dyn PermissionHandler>,
         mut abort: watch::Receiver<bool>,
+        fs_hook: Option<FsHook>,
     ) -> Result<Self, OrchestratorError> {
         if *abort.borrow() {
             return Err(OrchestratorError::Aborted);
@@ -2111,7 +2125,8 @@ impl SessionRuntime {
             ctx.project.clone(),
             cfg.agent_config_paths.clone(),
             cfg.client_fs,
-        );
+        )
+        .with_hook_for_tests(fs_hook);
         let (unexpected, _) = watch::channel(None);
         let (loop_done, _) = watch::channel(false);
         let shared = Arc::new(Shared {

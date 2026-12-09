@@ -4,17 +4,22 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agentdock_core::{ActorKind, SessionId, SessionOutcome, SessionRole};
-use agentdock_orchestrator::client_fs::TEMP_PREFIX;
+use agentdock_core::payload::common::AcpStopReason;
+use agentdock_core::{
+    ActorKind, EventBody, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
+    SessionTrigger, TurnId,
+};
+use agentdock_orchestrator::client_fs::{FsHook, FsHookAction, FsHookPoint, TEMP_PREFIX};
 use agentdock_orchestrator::{
     OrchestratorError, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
 use common::*;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 const OUTSIDE: &str = "[outside workspace]";
 /// An fs request left unanswered must fail the test, not hang it.
@@ -27,13 +32,20 @@ fn fs_config(env: &Env, arg: &Path) -> SessionConfig {
     cfg
 }
 
-async fn launch(env: &Env, cfg: SessionConfig) -> SessionRuntime {
+async fn launch(env: &Env, cfg: SessionConfig, hook: Option<FsHook>) -> SessionRuntime {
     let handler: Arc<dyn PermissionHandler> = FakeHandler::new(Mode::Passive, &env.store);
     let (_abort_tx, abort) = watch::channel(false);
     let (store, artifacts) = (Arc::clone(&env.store), Arc::clone(&env.artifacts));
-    SessionRuntime::launch(store, artifacts, cfg, handler, abort)
-        .await
-        .expect("launch")
+    match hook {
+        Some(hook) => {
+            SessionRuntime::launch_with_fs_hook_for_tests(
+                store, artifacts, cfg, handler, abort, hook,
+            )
+            .await
+        }
+        None => SessionRuntime::launch(store, artifacts, cfg, handler, abort).await,
+    }
+    .expect("launch")
 }
 
 async fn turn(rt: &SessionRuntime, text: &str) -> Result<(), OrchestratorError> {
@@ -72,7 +84,7 @@ fn assert_denied(p: &Value, method: &str, reason: &str, path: &str) {
 /// One turn of `fs-client` for `arg`: the two recorded payloads and the agent's text.
 async fn one_turn(env: &Env, cfg: SessionConfig) -> (Vec<Value>, String) {
     let sid = cfg.session_id.clone();
-    let rt = launch(env, cfg).await;
+    let rt = launch(env, cfg, None).await;
     turn(&rt, "go").await.unwrap();
     rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
     assert_replays(&env.store);
@@ -251,13 +263,13 @@ async fn reviewer_write_denied() {
     std::fs::write(&target, "hello\n").unwrap();
     let parent_cfg = env.config(mock_agent(), "echo", &[]);
     let parent = parent_cfg.session_id.clone();
-    let coding = launch(&env, parent_cfg).await;
+    let coding = launch(&env, parent_cfg, None).await;
 
     let mut cfg = fs_config(&env, &target);
     cfg.role = SessionRole::Review;
     cfg.parent_session_id = Some(parent);
     let sid = cfg.session_id.clone();
-    let reviewer = launch(&env, cfg).await;
+    let reviewer = launch(&env, cfg, None).await;
     turn(&reviewer, "go").await.unwrap();
     reviewer.shutdown(SessionOutcome::Succeeded).await.unwrap();
     coding.shutdown(SessionOutcome::Cancelled).await.unwrap();
@@ -310,4 +322,199 @@ async fn windows_path_forms_denied() {
             .map(str::to_owned)
             .collect::<Vec<_>>()
     );
+}
+
+// ---- test hooks ------------------------------------------------------------------------------
+
+type Calls = Arc<Mutex<Vec<FsHookPoint>>>;
+
+fn fs_log(env: &Env) -> (PathBuf, String) {
+    let log = env.dir.path().join("fs log.txt");
+    let text = format!("go\nFS-LOG: {}", log.display());
+    (log, text)
+}
+
+fn log_lines(log: &Path) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .map(|s| s.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// The store write of the first record is held until the test lets it fail: the agent gets no
+/// answer while it is held, then `io_error`; the session's later fs request is refused without
+/// being executed or recorded (store failure, P4-6 §5 step 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn event_persisted_before_answer() {
+    let env = Env::new("fs persist first");
+    let target = env.workdir.join("input.txt");
+    std::fs::write(&target, "hello\n").unwrap();
+    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let calls: Calls = Arc::default();
+    let hook: FsHook = {
+        let (entered, release, calls) = (entered.clone(), release.clone(), calls.clone());
+        Arc::new(move |point| {
+            calls.lock().unwrap().push(point);
+            let (entered, release) = (entered.clone(), release.clone());
+            Box::pin(async move {
+                if matches!(point, FsHookPoint::BeforeAppend(_)) {
+                    entered.notify_one();
+                    release.notified().await;
+                    return FsHookAction::FailAppend;
+                }
+                FsHookAction::Continue
+            })
+        })
+    };
+    let cfg = fs_config(&env, &target);
+    let sid = cfg.session_id.clone();
+    let rt = Arc::new(launch(&env, cfg, Some(hook)).await);
+    let (log, text) = fs_log(&env);
+    let running = {
+        let rt = Arc::clone(&rt);
+        tokio::spawn(async move { turn(&rt, &text).await })
+    };
+    tokio::time::timeout(TURN_LIMIT, entered.notified())
+        .await
+        .expect("the record was never attempted");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(log_lines(&log).is_empty(), "answered before the record");
+    release.notify_one();
+    running.await.unwrap().unwrap();
+
+    assert_eq!(log_lines(&log), ["read=error -32603", "write=error -32603"]);
+    assert!(handled(&env, &sid).is_empty());
+    assert!(!out_of(&target).exists());
+    assert_eq!(calls.lock().unwrap().len(), 1, "the write was handled");
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+}
+
+/// S09 written by someone else between the decision and the record (the user's cancel landing
+/// first): the request is refused and not recorded, and the next turn's requests are handled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_turn_race_keeps_fs_running() {
+    let env = Env::new("fs race");
+    let target = env.workdir.join("input.txt");
+    std::fs::write(&target, "hello\n").unwrap();
+    let cfg = fs_config(&env, &target);
+    let sid = cfg.session_id.clone();
+    let fired = Arc::new(AtomicBool::new(false));
+    let hook: FsHook = {
+        let (store, project, task, sid, fired) = (
+            Arc::clone(&env.store),
+            env.project.clone(),
+            env.task.clone(),
+            sid.clone(),
+            Arc::clone(&fired),
+        );
+        Arc::new(move |point| {
+            if point == FsHookPoint::BeforeAppend(read_method())
+                && !fired.swap(true, Ordering::SeqCst)
+            {
+                let turn = running_turn(&store, &sid);
+                let mut s09 = session_change(
+                    SessionState::Active,
+                    SessionState::Idle,
+                    SessionTrigger::TurnEnded,
+                );
+                s09.turn_id = Some(turn);
+                s09.stop_reason = Some(AcpStopReason::Cancelled);
+                append_to(
+                    &store,
+                    &project,
+                    &task,
+                    Some(&sid),
+                    ActorKind::Adapter,
+                    vec![EventBody::SessionStateChanged(s09)],
+                )
+                .unwrap();
+            }
+            Box::pin(async { FsHookAction::Continue })
+        })
+    };
+    let rt = launch(&env, cfg, Some(hook)).await;
+    let (log, text) = fs_log(&env);
+    // The runtime finds the turn already ended when the agent's answer arrives.
+    let _ = turn(&rt, &text).await;
+    assert!(fired.load(Ordering::SeqCst));
+    assert_eq!(log_lines(&log), ["read=error -32603", "write=error -32603"]);
+    assert!(handled(&env, &sid).is_empty());
+    assert!(!out_of(&target).exists());
+
+    env.wait_state(&sid, SessionState::Idle, Duration::from_secs(10))
+        .await;
+    turn(&rt, &text).await.unwrap();
+    let p = handled(&env, &sid);
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert_eq!(p[0]["decision"], "allowed");
+    assert_eq!(p[1]["decision"], "allowed");
+    assert_eq!(
+        std::fs::read_to_string(out_of(&target)).unwrap(),
+        "mock-wrote"
+    );
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+}
+
+fn read_method() -> agentdock_core::payload::session::ClientFsMethod {
+    agentdock_core::payload::session::ClientFsMethod::FsReadTextFile
+}
+
+/// The turn of the session's last `prompt_submitted` transition.
+fn running_turn(store: &agentdock_store::Store, sid: &SessionId) -> TurnId {
+    let evs: Vec<EventEnvelope> = all_events(store);
+    let last = of_session(&evs, sid)
+        .into_iter()
+        .rev()
+        .find(|e| e.payload["trigger"] == "prompt_submitted")
+        .expect("a running turn");
+    serde_json::from_value(last.payload["turn_id"].clone()).unwrap()
+}
+
+/// Between the temp write and the rename, the target's parent is replaced by a link to a
+/// directory outside the worktree: the re-check refuses, nothing outside changes, and no
+/// AgentDock temp file is left where the agent's path now leads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_swapped_before_rename_denied() {
+    let env = Env::new("fs swap");
+    let sub = env.workdir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("f.txt");
+    std::fs::write(&target, "inside").unwrap();
+    let out = outside_dir(&env, "outside");
+    std::fs::write(out.join("f.txt.out"), "outside original").unwrap();
+    let moved = env.dir.path().join("moved sub");
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let hook: FsHook = {
+        let (sub, out, moved, swaps) = (sub.clone(), out.clone(), moved.clone(), swaps.clone());
+        Arc::new(move |point| {
+            if point == FsHookPoint::BeforeRename {
+                std::fs::rename(&sub, &moved).unwrap();
+                dir_link(&out, &sub);
+                swaps.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async { FsHookAction::Continue })
+        })
+    };
+    let cfg = fs_config(&env, &target);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, Some(hook)).await;
+    turn(&rt, "go").await.unwrap();
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+
+    assert_eq!(swaps.load(Ordering::SeqCst), 1);
+    let p = handled(&env, &sid);
+    assert_eq!(text_of(&env, &sid), "read=ok write=error -32603");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "outside_scope",
+        "sub/f.txt.out",
+    );
+    assert_eq!(
+        std::fs::read_to_string(out.join("f.txt.out")).unwrap(),
+        "outside original"
+    );
+    assert_eq!(entries(&out), vec!["f.txt.out"]);
+    assert!(!moved.join("f.txt.out").exists());
 }
