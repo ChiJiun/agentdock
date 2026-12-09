@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import viewFixture from '../../src-tauri/tests/fixtures/ipc/approval_view.json';
 import valuesFixture from '../../src-tauri/tests/fixtures/ipc/approval_values.json';
 import revealFixture from '../../src-tauri/tests/fixtures/ipc/approval_reveal.json';
+import markerFixture from '../../crates/agentdock-orchestrator/tests/fixtures/marker_lookalikes.json';
 import cardSource from './ApprovalCard.tsx?raw';
 import bannerSource from './ApprovalBanner.tsx?raw';
 import { ANNOUNCE_DELAY_MS, ApprovalCard, ApprovalsView, type RevealResult } from './ApprovalCard';
@@ -15,7 +16,8 @@ import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, DECISIONS, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
+  APPROVALS_POLL_MS, DECISIONS, MARKER_CONFUSABLES, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
+  looksLikeMarker,
   type ApprovalView, type Decision, type ResolveError,
 } from '../ipc/approvals';
 import { APPROVAL_STATES, POLICY_CLASSES, type ApprovalState } from '../ipc/contract';
@@ -370,6 +372,11 @@ describe('ApprovalCard', () => {
     expect(button(plain, en['approval.approve']).disabled).toBe(false);
     expect(en['approval.incomplete']).toMatch(/only be denied/);
     expect(zh['approval.incomplete']).toContain('只能拒絕');
+    // #149 round 4 review: the backend also sets `incomplete` for content or a location the card cannot show.
+    expect(en['approval.incomplete']).toMatch(/location/);
+    expect(en['approval.incomplete']).toMatch(/cannot show/);
+    expect(zh['approval.incomplete']).toContain('位置');
+    expect(zh['approval.incomplete']).toContain('無法在卡片上顯示');
   });
 
   it('title_and_locations_warn_about_hidden_and_look_alike_characters', () => {
@@ -402,16 +409,20 @@ describe('ApprovalCard', () => {
 
   it('a_literal_marker_in_the_original_is_called_out', async () => {
     // #149 round 3 review: the agent can write `[REDACTED:…]` itself; only the original tells.
+    // #149 round 4 review: a look-alike (Cyrillic А, full-width brackets, a zero-width space) is called out too.
+    const forged = ['cat [REDACTED:api_key]', 'cat [REDАCTED:api_key]', 'cat ［REDACTED：x］', 'echo a…[trun​cated 9 chars]'];
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
-      const original = { command: 'cat [REDACTED:api_key]', locations: [] };
-      const page = mount(<ApprovalCard approval={view({ command: 'cat [REDACTED:api_key]', command_redacted: true })} onResolve={vi.fn()}
-        onReveal={async () => ({ ok: true, value: original })}/>, locale);
-      expect(page.querySelector('.approval-literal-marker'), locale).toBeNull();
-      await act(async () => { button(page, catalog['approval.reveal']).click(); });
-      await flush();
-      expect(page.querySelector('.approval-literal-marker')?.textContent, locale).toBe(catalog['approval.literalMarker']);
-      act(() => root?.unmount());
-      container?.remove();
+      for (const text of forged) {
+        const original = { command: text, locations: [] };
+        const page = mount(<ApprovalCard approval={view({ command: text, command_redacted: true })} onResolve={vi.fn()}
+          onReveal={async () => ({ ok: true, value: original })}/>, locale);
+        expect(page.querySelector('.approval-literal-marker'), locale).toBeNull();
+        await act(async () => { button(page, catalog['approval.reveal']).click(); });
+        await flush();
+        expect(page.querySelector('.approval-literal-marker')?.textContent, `${locale} ${text}`).toBe(catalog['approval.literalMarker']);
+        act(() => root?.unmount());
+        container?.remove();
+      }
     }
   });
 
@@ -878,5 +889,15 @@ describe('IPC contract', () => {
     expect(RESOLVE_ERRORS.length).toBe(valuesFixture.resolve_errors.length);
     expect(POLICY_HINTS.length).toBe(valuesFixture.policy_hints.length);
     expect(DECISIONS.length).toBe(valuesFixture.decisions.length);
+  });
+
+  it('marker_look_alikes_match_the_backend_fixture', () => {
+    // #149 round 4 review: one look-alike table on both sides (as sets), and every shared case agrees.
+    const table = Object.entries(MARKER_CONFUSABLES);
+    expect(new Set(table.map(([from, to]) => `${from}${to}`)))
+      .toEqual(new Set(markerFixture.confusables.map(([from, to]) => `${from}${to}`)));
+    expect(table.length).toBe(markerFixture.confusables.length);
+    for (const text of markerFixture.looks_like_marker) expect(looksLikeMarker(text), JSON.stringify(text)).toBe(true);
+    for (const text of markerFixture.plain) expect(looksLikeMarker(text), JSON.stringify(text)).toBe(false);
   });
 });

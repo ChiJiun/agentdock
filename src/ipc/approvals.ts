@@ -44,7 +44,7 @@ export interface ApprovalView {
   locations: string[];
   /** Like `command_redacted`, for a location. */
   locations_redacted: boolean;
-  /** The card cannot show all of what runs (the command, its original or a location was cut): the backend refuses to approve (`incomplete`); only Deny. */
+  /** The card cannot show all of what runs (the command, its original or a location was cut, or the request carries content, a location or a number the card cannot show): the backend refuses to approve (`incomplete`); only Deny. */
   incomplete: boolean;
   /** Sent back with the decision. For ACP requests NOT the event's `operation_fingerprint`: a per-process keyed hash that also binds the raw input. */
   operation_fingerprint: string;     // 64 lowercase hex
@@ -144,8 +144,56 @@ export function singleLine(text: string, lookAlike = true): { text: string; hidd
   return visibleCommand(text.replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎').replace(/\t/g, ' '), lookAlike);
 }
 
-/** Text the agent sent that looks like a redaction or truncation marker of the backend. */
-export const LITERAL_MARKER = /\[REDACTED:|\[truncated /;
+/**
+ * Look-alike → the ASCII character it passes for. Mirror of `CONFUSABLES` in
+ * crates/agentdock-orchestrator/src/lookalike.rs; both equal marker_lookalikes.json `confusables` as sets.
+ */
+export const MARKER_CONFUSABLES: Readonly<Record<string, string>> = Object.fromEntries([
+  ['\u{0131}', 'i'], ['\u{0251}', 'a'], ['\u{0261}', 'g'], ['\u{0274}', 'n'], ['\u{0280}', 'r'], ['\u{1D00}', 'a'], ['\u{1D04}', 'c'], ['\u{1D05}', 'd'], ['\u{1D07}', 'e'], ['\u{1D1B}', 't'], ['\u{1D1C}', 'u'],
+  ['\u{1D2C}', 'a'], ['\u{1D30}', 'd'], ['\u{1D31}', 'e'], ['\u{1D3A}', 'n'], ['\u{1D3F}', 'r'], ['\u{1D40}', 't'], ['\u{1D41}', 'u'], ['\u{1D43}', 'a'], ['\u{1D48}', 'd'], ['\u{1D49}', 'e'], ['\u{1D57}', 't'], ['\u{1D58}', 'u'], ['\u{207F}', 'n'], ['\u{02B3}', 'r'], ['\u{1D9C}', 'c'], ['\u{2090}', 'a'], ['\u{2091}', 'e'], ['\u{209C}', 't'], ['\u{2099}', 'n'], ['\u{1D63}', 'r'], ['\u{1D64}', 'u'],
+  ['\u{2102}', 'c'], ['\u{212D}', 'c'], ['\u{2145}', 'd'], ['\u{2146}', 'd'], ['\u{2147}', 'e'], ['\u{212F}', 'e'], ['\u{2130}', 'e'], ['\u{211B}', 'r'], ['\u{211C}', 'r'], ['\u{211D}', 'r'], ['\u{2115}', 'n'], ['\u{2148}', 'i'], ['\u{2110}', 'i'], ['\u{2111}', 'i'], ['\u{2160}', 'i'], ['\u{2170}', 'i'], ['\u{216D}', 'c'], ['\u{217D}', 'c'], ['\u{216E}', 'd'], ['\u{217E}', 'd'], ['\u{216F}', 'm'], ['\u{217F}', 'm'],
+  ['\u{0410}', 'a'], ['\u{0430}', 'a'], ['\u{0412}', 'b'], ['\u{0432}', 'b'], ['\u{0415}', 'e'], ['\u{0435}', 'e'], ['\u{0401}', 'e'], ['\u{0451}', 'e'], ['\u{041A}', 'k'], ['\u{043A}', 'k'], ['\u{041C}', 'm'], ['\u{043C}', 'm'], ['\u{041D}', 'h'], ['\u{043D}', 'h'], ['\u{041E}', 'o'], ['\u{043E}', 'o'], ['\u{0420}', 'p'], ['\u{0440}', 'p'], ['\u{0421}', 'c'], ['\u{0441}', 'c'], ['\u{0422}', 't'], ['\u{0442}', 't'], ['\u{0423}', 'y'], ['\u{0443}', 'y'], ['\u{0425}', 'x'], ['\u{0445}', 'x'], ['\u{0405}', 's'], ['\u{0455}', 's'], ['\u{0406}', 'i'], ['\u{0456}', 'i'], ['\u{0408}', 'j'], ['\u{0458}', 'j'], ['\u{0500}', 'd'], ['\u{0501}', 'd'], ['\u{043F}', 'n'], ['\u{04BA}', 'h'], ['\u{04BB}', 'h'], ['\u{0433}', 'r'], ['\u{051B}', 'q'], ['\u{051D}', 'w'],
+  ['\u{0391}', 'a'], ['\u{03B1}', 'a'], ['\u{0392}', 'b'], ['\u{0395}', 'e'], ['\u{03B5}', 'e'], ['\u{0396}', 'z'], ['\u{0397}', 'h'], ['\u{0399}', 'i'], ['\u{03B9}', 'i'], ['\u{039A}', 'k'], ['\u{03BA}', 'k'], ['\u{039C}', 'm'], ['\u{039D}', 'n'], ['\u{03BD}', 'v'], ['\u{039F}', 'o'], ['\u{03BF}', 'o'], ['\u{03A1}', 'p'], ['\u{03C1}', 'p'], ['\u{03A4}', 't'], ['\u{03C4}', 't'], ['\u{03A5}', 'y'], ['\u{03C5}', 'u'], ['\u{03A7}', 'x'], ['\u{03C7}', 'x'], ['\u{03F2}', 'c'], ['\u{03F9}', 'c'], ['\u{03F3}', 'j'],
+  ['\u{0555}', 'o'], ['\u{0585}', 'o'], ['\u{0578}', 'n'], ['\u{054D}', 'u'], ['\u{057D}', 'u'], ['\u{0570}', 'h'],
+  ['\u{13AA}', 'a'], ['\u{13DF}', 'c'], ['\u{13A0}', 'd'], ['\u{13AC}', 'e'], ['\u{13A1}', 'r'], ['\u{13A2}', 't'], ['\u{13BB}', 'h'], ['\u{13E6}', 'k'], ['\u{13B7}', 'm'], ['\u{13E2}', 'p'], ['\u{13DA}', 's'], ['\u{13D9}', 'v'], ['\u{13B3}', 'w'], ['\u{13C3}', 'z'],
+  ['\u{A4EE}', 'a'], ['\u{A4DA}', 'c'], ['\u{A4D3}', 'd'], ['\u{A4F0}', 'e'], ['\u{A4E3}', 'r'], ['\u{A4D4}', 't'], ['\u{A4F4}', 'u'], ['\u{A4E0}', 'n'],
+  ['\u{2045}', '['], ['\u{2772}', '['], ['\u{27E6}', '['], ['\u{3010}', '['], ['\u{3014}', '['], ['\u{3016}', '['], ['\u{3018}', '['], ['\u{301A}', '['], ['\u{FE47}', '['], ['\u{FE5D}', '['], ['\u{298B}', '['],
+  ['\u{2236}', ':'], ['\u{02D0}', ':'], ['\u{A789}', ':'], ['\u{02F8}', ':'], ['\u{05C3}', ':'], ['\u{0589}', ':'], ['\u{16EC}', ':'], ['\u{FE30}', ':'], ['\u{FE55}', ':'], ['\u{FE13}', ':'], ['\u{0703}', ':'], ['\u{0704}', ':'],
+]);
+
+const IGNORED = /[\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}]/gu;
+const strip = (text: string) => text.replace(IGNORED, '');
+const confuse = (text: string) => Array.from(text, c => MARKER_CONFUSABLES[c] ?? c).join('');
+const ALPHABETIC = /\p{Alphabetic}/u;
+
+/** A bracket (or a look-alike of one) followed by a word mixing ASCII and other letters: a look-alike the table does not know. */
+function mixedWordAfterBracket(text: string): boolean {
+  const chars = Array.from(text);
+  return chars.some((c, i) => {
+    if (c !== '[' && MARKER_CONFUSABLES[c] !== '[') return false;
+    let ascii = false;
+    let other = false;
+    for (let j = i + 1; j < chars.length && ALPHABETIC.test(chars[j]); j++) {
+      if (/[A-Za-z]/.test(chars[j])) ascii = true; else other = true;
+    }
+    return ascii && other;
+  });
+}
+
+/**
+ * Text the agent sent that reads like a redaction or truncation marker of the backend (#149 rounds 3
+ * and 4): a reserved placeholder, or `[REDACTED`, `[truncated`, `REDACTED:` or `truncated <digit>`
+ * after removing invisible characters and combining marks, NFKC and the look-alike table. Display only:
+ * the backend (`lookalike.rs`) decides that approving needs a reveal; the card only explains it.
+ */
+export function looksLikeMarker(text: string): boolean {
+  if (/[]/u.test(text)) return true;
+  if (mixedWordAfterBracket(strip(strip(text).normalize('NFKC')))) return true;
+  const skeleton = strip(confuse(strip(confuse(strip(text)).normalize('NFKC'))))
+    .replace(/[A-Z]/g, c => c.toLowerCase());
+  return skeleton.includes('[redacted') || skeleton.includes('[truncated') || skeleton.includes('redacted:') ||
+    /truncated *[0-9]/.test(skeleton);
+}
 
 function requireTauri(command: string) {
   if (!isTauri()) throw new Error(`${command} unavailable: not running inside Tauri`);

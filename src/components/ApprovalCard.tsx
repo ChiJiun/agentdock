@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, LITERAL_MARKER, approvalResolve, approvalReveal, approvalsPending, singleLine, visibleCommand,
+  APPROVALS_POLL_MS, approvalResolve, approvalReveal, approvalsPending, looksLikeMarker, singleLine, visibleCommand,
   type ApprovalReveal, type ApprovalView, type Decision, type ResolveError,
 } from '../ipc/approvals';
 import type { ApprovalState } from '../ipc/contract';
@@ -188,7 +188,7 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   const hiddenChars = [title, command, originalCommand, ...locations, ...originalLocations]
     .some(v => v?.hidden === true);
   const literalMarker = original !== undefined &&
-    [original.command ?? '', ...original.locations].some(t => LITERAL_MARKER.test(t));
+    [original.command ?? '', ...original.locations].some(looksLikeMarker);
   const warn = (name: string) => `approval-${name}-${approval.approval_id}`;
   // [class suffix, text, shown]; each is also named by the Approve button (aria-describedby).
   const warnings = ([

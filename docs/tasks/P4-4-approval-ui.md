@@ -37,9 +37,15 @@ New:
 
 Modified: `src-tauri/src/commands/approvals.rs` (created by P4-3a; only if its `ApprovalView.policy_hint` is not already an enum: P4-4 makes it `enum PolicyHint { AskUser, PolicyDenied, PolicyApproved }` with `#[serde(rename_all = "snake_case")]`, no change on the wire, so the §6 Rust test can match it exhaustively), `src/i18n/messages.ts` (add the same keys to both `en` and `zh`; `zh` is typed `Record<MessageKey, string>`, so a missing key fails to compile), `src/App.tsx` (real data only when `isTauri()`; demo mode unchanged), `src/styles.css`.
 
-Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json
+New (added by #149, review rounds 1–4; scope exception approved by the coordinator, see that PR's description): `src-tauri/tests/fixtures/ipc/approval_reveal.json` (the `approval_reveal` result shared by Rust and TS).
 
-Added by #149 (review rounds 1–4; scope exception approved by the coordinator, see the PR description): new `src-tauri/tests/fixtures/ipc/approval_reveal.json` (the `approval_reveal` result shared by Rust and TS); the `approval_reveal` command registered in `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` and `src-tauri/tests/command_registration.rs` (CONVENTIONS §0 rule 8); modified `crates/agentdock-core/src/redact.rs`, `canonical.rs` and `lib.rs` (display mode of the redactor and its exports; store mode unchanged), `crates/agentdock-orchestrator/src/approvals.rs` and `src/lib.rs` (`Shown`, `Revealed`, `ApprovalService::reveal`, `RevealRequired` and `Incomplete`), `crates/agentdock-orchestrator/tests/approvals_adversarial.rs` and `guarded_operations.rs`.
+Modified (added by #149): the `approval_reveal` command registered in `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` and `src-tauri/tests/command_registration.rs` (CONVENTIONS §0 rule 8); `crates/agentdock-core/src/redact.rs`, `canonical.rs` and `lib.rs` (display mode of the redactor and its exports; store mode unchanged), `crates/agentdock-orchestrator/src/approvals.rs` and `src/lib.rs` (`Shown`, `Revealed`, `ApprovalService::reveal`, `RevealRequired` and `Incomplete`), `crates/agentdock-orchestrator/tests/approvals_adversarial.rs` and `guarded_operations.rs`.
+
+New (added by the #149 round 4 follow-up, branch `fix/p4-4-approval-gaps`): `crates/agentdock-orchestrator/src/lookalike.rs` (look-alike markers: simplified NFKC plus a confusables table) and `crates/agentdock-orchestrator/tests/fixtures/marker_lookalikes.json` (that table and its cases, read by the Rust and the TS test).
+
+Modified (same follow-up): `crates/agentdock-orchestrator/src/approvals.rs` and `src/lib.rs` (content, location format and number checks of `Shown`), `crates/agentdock-orchestrator/tests/guarded_operations.rs`, `src/ipc/approvals.ts` (`looksLikeMarker` replaces `LITERAL_MARKER`), `src/components/ApprovalCard.tsx`, `src/components/ApprovalCard.test.tsx`, `src/i18n/messages.ts` (`approval.incomplete` wording), `docs/tasks/P4-5-permission-options-and-denial-limit.md` (the shared approve gate).
+
+Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json; agentdock-orchestrator: agentdock-core, agentdock-store, serde_json, dev:tokio; agentdock-core: serde_json
 
 ## 4. Public types and signatures
 
