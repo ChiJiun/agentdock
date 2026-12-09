@@ -173,11 +173,7 @@ pub async fn connection_test(
         Some(failure) => {
             report.error_code = Some(failure);
             if failure.shows_stderr() {
-                let auth = auth_values(
-                    cfg.auth_env_names
-                        .iter()
-                        .filter_map(|name| std::env::var_os(name)),
-                );
+                let auth = auth_values(cfg.auth_env_names.iter().filter_map(std::env::var_os));
                 report.stderr_tail =
                     auth.and_then(|auth| report_stderr(&stderr.get(), &auth, redactor));
             }
