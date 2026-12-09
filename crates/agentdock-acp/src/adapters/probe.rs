@@ -22,6 +22,8 @@ use crate::client::{
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Largest `stderr_tail` in bytes.
 pub const STDERR_TAIL_MAX_BYTES: usize = 2 * 1024;
+/// How much of the end of stderr is redacted, far below `redact::MAX_TEXT_CHARS`.
+const STDERR_WINDOW_BYTES: usize = 8 * 1024;
 /// Agent-provided names, versions and ids are cut to this many characters.
 pub const MAX_AGENT_TEXT_CHARS: usize = 200;
 const MAX_LISTED: usize = 32;
@@ -95,11 +97,16 @@ pub struct AdapterReport {
     /// Reported mode ids (`modes` and the `configOptions` entry of category `mode`, the two
     /// places a task launch sets a mode from) minus `FORBIDDEN_PERMISSION_MODES`.
     pub modes: Vec<String>,
+    /// Reported verbatim (bounded), even when forbidden: never a default to preselect.
     pub current_mode: Option<String>,
+    /// `current_mode` is one of `FORBIDDEN_PERMISSION_MODES` (the agent starts in a mode that
+    /// skips permission requests; the UI warns "Policy not enforced").
+    pub current_mode_forbidden: bool,
     pub saved_mode: Option<String>,
+    /// Meaningful only when `stage` is `done`; earlier stages listed no modes.
     pub saved_mode_status: ModeStatus,
-    /// Redacted (P2-7), at most [`STDERR_TAIL_MAX_BYTES`]; only for the failures of
-    /// `ProbeFailure::shows_stderr`.
+    /// Redacted (P2-7, plus the values of `auth_env_names`), at most
+    /// [`STDERR_TAIL_MAX_BYTES`]; only for the failures of `ProbeFailure::shows_stderr`.
     pub stderr_tail: Option<String>,
 }
 
@@ -123,6 +130,7 @@ pub async fn connection_test(
         auth_methods: Vec::new(),
         modes: Vec::new(),
         current_mode: None,
+        current_mode_forbidden: false,
         saved_mode: cfg.permission_mode.clone(),
         saved_mode_status: ModeStatus::NotSet,
         stderr_tail: None,
@@ -143,7 +151,7 @@ pub async fn connection_test(
             let left = deadline.saturating_duration_since(Instant::now());
             let failure = match tokio::time::timeout(left, conn.new_session_info(scratch_cwd)).await
             {
-                Err(_) => Some(ProbeFailure::SessionFailed),
+                Err(_) => Some(ProbeFailure::InitTimeout),
                 Ok(Err(e)) => Some(session_failure(&e)),
                 Ok(Ok(session)) => {
                     report.stage = ProbeStage::NewSession;
@@ -163,13 +171,37 @@ pub async fn connection_test(
             report.error_code = Some(failure);
             let raw = stderr.get();
             if failure.shows_stderr() && !raw.is_empty() {
-                // Redact before cutting, so a cut never leaves half a secret unmatched.
-                let redacted = redactor.redact_text(&raw).value;
-                report.stderr_tail = Some(tail(&redacted, STDERR_TAIL_MAX_BYTES).to_owned());
+                let auth = Redactor::new(&auth_env_values(cfg), &[]);
+                report.stderr_tail = Some(stderr_for_report(&raw, &[&auth, redactor]));
             }
         }
     }
     report
+}
+
+/// The host values the agent receives through `auth_env_names`: secrets whatever their name.
+fn auth_env_values(cfg: &AdapterConfig) -> Vec<String> {
+    cfg.auth_env_names
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .collect()
+}
+
+/// The redacted end of `raw`, at most [`STDERR_TAIL_MAX_BYTES`]. Only the last
+/// [`STDERR_WINDOW_BYTES`] (from the next line start) are redacted: `redact_text` keeps the
+/// *start* of an over-long text, which would drop the final error. Redaction runs before the
+/// final cut, so a cut never leaves part of a secret unmatched.
+fn stderr_for_report(raw: &str, redactors: &[&Redactor]) -> String {
+    let mut window = tail(raw, STDERR_WINDOW_BYTES);
+    if window.len() < raw.len() {
+        if let Some(newline) = window.find('\n') {
+            window = &window[newline + 1..];
+        }
+    }
+    let redacted = redactors
+        .iter()
+        .fold(window.to_owned(), |text, r| r.redact_text(&text).value);
+    tail(&redacted, STDERR_TAIL_MAX_BYTES).to_owned()
 }
 
 fn start_failure(e: &AcpError) -> ProbeFailure {
@@ -189,7 +221,8 @@ fn session_failure(e: &AcpError) -> ProbeFailure {
             ProbeFailure::AuthRequired
         }
         AcpError::Closed => ProbeFailure::Exited,
-        AcpError::Agent { .. } | AcpError::Timeout(_) => ProbeFailure::SessionFailed,
+        AcpError::Timeout(_) => ProbeFailure::InitTimeout,
+        AcpError::Agent { .. } => ProbeFailure::SessionFailed,
         _ => ProbeFailure::ProtocolError,
     }
 }
@@ -231,6 +264,10 @@ fn read_session(report: &mut AdapterReport, info: &NewSessionInfo) {
         .clone()
         .or_else(option_current)
         .map(|m| bounded(&m));
+    report.current_mode_forbidden = report
+        .current_mode
+        .as_deref()
+        .is_some_and(is_forbidden_permission_mode);
 }
 
 /// Mode ids a task launch could set (same sources as P3-10b), forbidden ids and ids that could
@@ -345,6 +382,7 @@ mod tests {
             auth_methods: vec![],
             modes: vec![],
             current_mode: None,
+            current_mode_forbidden: false,
             saved_mode: None,
             saved_mode_status: ModeStatus::NotSet,
             stderr_tail: None,
@@ -414,5 +452,82 @@ mod tests {
             ProbeFailure::SessionFailed
         );
         assert_eq!(session_failure(&AcpError::Closed), ProbeFailure::Exited);
+        assert_eq!(
+            session_failure(&AcpError::Timeout("session/new")),
+            ProbeFailure::InitTimeout
+        );
+    }
+
+    #[test]
+    fn a_forbidden_current_mode_is_reported_and_flagged() {
+        for (current, forbidden) in [("bypassPermissions", true), ("default", false)] {
+            let mut session = info(&["default"], vec![]);
+            session.current_mode = Some(current.into());
+            let mut report = connection_report();
+            read_session(&mut report, &session);
+            assert_eq!(report.current_mode.as_deref(), Some(current));
+            assert_eq!(report.current_mode_forbidden, forbidden, "{current}");
+            assert_eq!(report.modes, vec!["default"]);
+        }
+    }
+
+    fn connection_report() -> AdapterReport {
+        AdapterReport {
+            adapter_id: "a".into(),
+            stage: ProbeStage::Initialize,
+            error_code: None,
+            agent_name: None,
+            agent_version: None,
+            protocol_version: None,
+            auth_methods: vec![],
+            modes: vec![],
+            current_mode: None,
+            current_mode_forbidden: false,
+            saved_mode: None,
+            saved_mode_status: ModeStatus::NotSet,
+            stderr_tail: None,
+        }
+    }
+
+    const SECRET: &str = "plain-cred-0123456789abcdef";
+
+    #[test]
+    fn stderr_is_redacted_before_the_tail_is_cut() {
+        let redactor = Redactor::new(&[SECRET.to_string()], &[]);
+        // The last STDERR_TAIL_MAX_BYTES start 10 bytes before the end of the secret.
+        let after = "y".repeat(STDERR_TAIL_MAX_BYTES - 10);
+        let raw = format!("{}\n{SECRET}{after}", "p".repeat(100));
+        let out = stderr_for_report(&raw, &[&redactor]);
+        assert!(out.len() <= STDERR_TAIL_MAX_BYTES && out.ends_with(&after));
+        assert!(!out.contains(&SECRET[SECRET.len() - 10..]), "{out}");
+    }
+
+    #[test]
+    fn a_full_64_kib_stderr_keeps_its_last_line() {
+        // Every 8-character secret grows to a longer marker: redacting all 64 KiB would pass
+        // `MAX_TEXT_CHARS`, and `redact_text` keeps the start.
+        let short = "abcdefgh";
+        let redactor = Redactor::new(&[short.to_string()], &[]);
+        let mut raw = format!("{short} ").repeat(64 * 1024 / 9);
+        raw.push_str("\nFINAL ERROR");
+        let out = stderr_for_report(&raw, &[&redactor]);
+        assert!(out.ends_with("FINAL ERROR"), "{}", tail(&out, 80));
+        assert!(!out.contains(short));
+        assert!(out.len() <= STDERR_TAIL_MAX_BYTES);
+    }
+
+    #[test]
+    fn every_redactor_applies() {
+        let first = Redactor::new(&[SECRET.to_string()], &[]);
+        let second = Redactor::new(&["second-secret-value".to_string()], &[]);
+        let out = stderr_for_report(
+            &format!("a {SECRET} b second-secret-value c"),
+            &[&first, &second],
+        );
+        assert!(
+            !out.contains(SECRET) && !out.contains("second-secret-value"),
+            "{out}"
+        );
+        assert!(out.starts_with("a ") && out.ends_with(" c"));
     }
 }

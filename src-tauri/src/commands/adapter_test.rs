@@ -115,33 +115,89 @@ pub(crate) async fn adapter_test_in(
         Ok((cfg, scratch))
     })
     .await?;
-    Ok(connection_test(&cfg, &scratch, PROBE_TIMEOUT, &ready.redactor).await)
+    let report = connection_test(&cfg, &scratch, PROBE_TIMEOUT, &ready.redactor).await;
+    // Best effort: what the agent wrote is not kept (the tree has ended; a failure is ignored).
+    let data_dir = ready.data_dir.clone();
+    let _ = when_ready(state, move || {
+        let (scope, root) = scratch_scope(&data_dir)?;
+        remove_scratch(&scope, &root.join(&cfg.id))
+    })
+    .await;
+    Ok(report)
+}
+
+fn unusable() -> IpcError {
+    AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable")
+}
+
+fn unavailable(_: std::io::Error) -> IpcError {
+    AdapterTestError::ScratchUnavailable.ipc("the test folder could not be prepared")
+}
+
+/// The scope is the canonical data dir (an 8.3 spelling such as `RUNNER~1` would make every
+/// check ask), so a linked `adapter-test` resolves outside it and is refused. Returns the scope
+/// and `<canonical data dir>/adapter-test`, created if missing and never a link.
+fn scratch_scope(data_dir: &Path) -> Result<(WorkspaceScope, PathBuf), IpcError> {
+    std::fs::create_dir_all(data_dir).map_err(unavailable)?;
+    let scope = WorkspaceScope::new(&[data_dir.to_path_buf()]).map_err(|_| unusable())?;
+    let root = scope
+        .roots()
+        .first()
+        .ok_or_else(unusable)?
+        .join(ADAPTER_TEST_DIR);
+    match std::fs::create_dir(&root) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(unavailable(e)),
+        _ => {}
+    }
+    if !is_plain_dir(&root) {
+        return Err(unusable());
+    }
+    Ok((scope, root))
+}
+
+/// A directory that is not a symlink, junction or other reparse point.
+fn is_plain_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+
+/// Deletes `dir` only if it is a plain directory and the scope allows deleting it.
+fn remove_scratch(scope: &WorkspaceScope, dir: &Path) -> Result<(), IpcError> {
+    match std::fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(unavailable(e)),
+        Ok(_) if !is_plain_dir(dir) => return Err(unusable()),
+        Ok(_) => {}
+    }
+    match scope.check(&dir.to_string_lossy(), None, PathIntent::Delete) {
+        ScopeDecision::Allow(scoped) => {
+            std::fs::remove_dir_all(scoped.as_path()).map_err(unavailable)
+        }
+        _ => Err(unusable()),
+    }
 }
 
 /// Removes and recreates `<data_dir>/adapter-test/<id>/` (always empty when the agent starts)
-/// and returns it after the `agentdock-policy` cwd scope check.
+/// and returns it after the `agentdock-policy` cwd scope check. `cfg.id` passed validation:
+/// one plain component.
 fn fresh_scratch_dir(data_dir: &Path, cfg: &AdapterConfig) -> Result<PathBuf, IpcError> {
-    let unavailable =
-        |_| AdapterTestError::ScratchUnavailable.ipc("the test folder could not be prepared");
-    let root = data_dir.join(ADAPTER_TEST_DIR);
-    std::fs::create_dir_all(&root).map_err(unavailable)?;
-    let scope = WorkspaceScope::new(std::slice::from_ref(&root))
-        .map_err(|_| AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable"))?;
-    // Built from the canonical root: an 8.3 spelling of the data dir (`RUNNER~1`) would make
-    // the scope check ask instead of allow. `cfg.id` passed validation: one plain component.
-    let canonical_root = scope
-        .roots()
-        .first()
-        .ok_or_else(|| AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable"))?;
-    let dir = canonical_root.join(&cfg.id);
-    match std::fs::remove_dir_all(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(unavailable(e)),
-        _ => {}
-    }
+    let (scope, root) = scratch_scope(data_dir)?;
+    let dir = root.join(&cfg.id);
+    remove_scratch(&scope, &dir)?;
     std::fs::create_dir(&dir).map_err(unavailable)?;
     match scope.check(&dir.to_string_lossy(), None, PathIntent::Cwd) {
         ScopeDecision::Allow(scoped) => Ok(scoped.as_path().to_path_buf()),
-        _ => Err(AdapterTestError::ScratchUnavailable.ipc("the test folder is not usable")),
+        _ => Err(unusable()),
     }
 }
 
@@ -275,6 +331,7 @@ mod tests {
             }],
             modes: vec!["default".into(), "plan".into()],
             current_mode: Some("default".into()),
+            current_mode_forbidden: false,
             saved_mode: Some("acceptEdits".into()),
             saved_mode_status: ModeStatus::Unavailable,
             stderr_tail: None,
@@ -414,6 +471,120 @@ mod tests {
         assert_eq!(std::fs::read_dir(&again).unwrap().count(), 0);
         assert!(again.ends_with(Path::new(ADAPTER_TEST_DIR).join("claude")));
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    fn plain_config(id: &str, program: PathBuf) -> AdapterConfig {
+        AdapterConfig {
+            id: id.into(),
+            label: id.into(),
+            launch: Launch::Executable { program },
+            args: vec![],
+            auth_env_names: vec![],
+            extra_env: vec![],
+            permission_mode: None,
+            client_fs: false,
+        }
+    }
+
+    /// `link` → `target`: a junction on Windows (no privilege needed), a symlink elsewhere.
+    fn link_dir(link: &Path, target: &Path) {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .arg("/c")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    /// Neither a linked `adapter-test` nor a linked `<id>` lets the scratch reset delete
+    /// anything outside the data dir.
+    #[test]
+    fn linked_scratch_folders_are_refused_and_their_targets_kept() {
+        let base =
+            std::env::temp_dir().join(format!("agentdock-scratch-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("codex")).unwrap();
+        std::fs::write(outside.join("codex").join("keep.txt"), "keep").unwrap();
+        std::fs::write(outside.join("keep.txt"), "keep").unwrap();
+        let cfg = plain_config("codex", PathBuf::from("/x"));
+
+        let data = base.join("data-a");
+        std::fs::create_dir_all(&data).unwrap();
+        link_dir(&data.join(ADAPTER_TEST_DIR), &outside);
+        let err = fresh_scratch_dir(&data, &cfg).unwrap_err();
+
+        let data_b = base.join("data-b");
+        std::fs::create_dir_all(data_b.join(ADAPTER_TEST_DIR)).unwrap();
+        link_dir(&data_b.join(ADAPTER_TEST_DIR).join("codex"), &outside);
+        let err_b = fresh_scratch_dir(&data_b, &cfg).unwrap_err();
+
+        let kept =
+            outside.join("codex").join("keep.txt").exists() && outside.join("keep.txt").exists();
+        // Remove the links before the targets so cleanup never walks through them.
+        for link in [
+            data.join(ADAPTER_TEST_DIR),
+            data_b.join(ADAPTER_TEST_DIR).join("codex"),
+        ] {
+            let _ = std::fs::remove_dir(&link).or_else(|_| std::fs::remove_file(&link));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(err.code, "scratch_unavailable");
+        assert_eq!(err_b.code, "scratch_unavailable");
+        assert!(kept, "a file outside the data dir was deleted");
+    }
+
+    fn ready_state(dir: &Path) -> AppState {
+        let state = AppState::default();
+        let boot = crate::bootstrap::bootstrap(crate::bootstrap::BootstrapInput {
+            data_dir: dir.join("app data"),
+            host_env: &[],
+            home_dirs: vec![],
+            now: agentdock_core::time::Timestamp::now(),
+        })
+        .unwrap();
+        state.set(Ok(std::sync::Arc::new(boot)));
+        state
+    }
+
+    /// The scratch dir does not outlive the test (here the empty "executable" cannot start).
+    #[test]
+    fn the_scratch_dir_is_removed_after_the_test() {
+        let base =
+            std::env::temp_dir().join(format!("agentdock-scratch-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = ready_state(&base);
+        let program = base.join(if cfg!(windows) { "agent.exe" } else { "agent" });
+        std::fs::write(&program, "").unwrap();
+        let path = base.join("adapters.json");
+        let file = agentdock_acp::AdapterFile {
+            version: 1,
+            adapters: vec![plain_config("cleanup", program)],
+        };
+        agentdock_acp::save_adapter_file(&path, &file).unwrap();
+        let report = tauri::async_runtime::block_on(adapter_test_in(
+            &state,
+            move || Ok(path),
+            "cleanup".into(),
+        ))
+        .unwrap();
+        let root = state.ready().unwrap().data_dir.join(ADAPTER_TEST_DIR);
+        let left = root.join("cleanup").exists();
+        let root_kept = root.is_dir();
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(report.error_code, Some(ProbeFailure::SpawnFailed));
+        assert!(!left, "scratch dir left behind");
+        assert!(root_kept);
     }
 
     /// CI runners' temp dir is an 8.3 spelling (`RUNNER~1`); the scope check asks for such a

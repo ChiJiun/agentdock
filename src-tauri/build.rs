@@ -28,6 +28,7 @@ fn main() {
             "acceptance_reset",
             "approvals_pending",
             "approval_resolve",
+            "approval_reveal",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }
