@@ -10,6 +10,12 @@
 //! npm's `.cmd` shim, which AgentDock never starts (P3-2 rejects it, CONVENTIONS §7).
 
 pub mod discover;
+pub mod probe;
+
+pub use probe::{
+    connection_test, AdapterReport, AuthMethodView, ModeStatus, ProbeFailure, ProbeStage,
+    PROBE_TIMEOUT, STDERR_TAIL_MAX_BYTES,
+};
 
 use std::path::{Component, Path, PathBuf};
 
@@ -177,6 +183,11 @@ pub struct AdapterConfig {
     /// [`FORBIDDEN_PERMISSION_MODES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// P4-6a: advertise ACP `fs.readTextFile` / `fs.writeTextFile` for this agent
+    /// (`ClientOptions::client_fs`). Default `false`; turn it on only for an agent a spike
+    /// showed to use ACP fs for its file tools (P4-6 §11).
+    #[serde(default)]
+    pub client_fs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +366,53 @@ impl AdapterConfig {
     }
 }
 
+/// What a task launch of a config runs, shown to the user before `adapters_save` (P3-11).
+/// Environment variable names only, never values.
+// IPC-only: tests/fixtures/ipc/launch_preview.json.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LaunchPreview {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd_rule: String,
+    /// `auth_env_names` (values from the host) then the `extra_env` names. The host allow-list
+    /// of `agentdock_process::env` is passed to every adapter and not listed.
+    pub env_names: Vec<String>,
+    /// `agentdock_core::canonical_sha256` of the other four fields.
+    pub digest: String,
+}
+
+/// The working directory rule shown in [`LaunchPreview::cwd_rule`].
+pub const LAUNCH_CWD_RULE: &str = "task worktree";
+
+/// Pure: the program and arguments [`AdapterConfig::to_command`] builds for `cfg` (after
+/// [`AdapterConfig::validate_static`]) and the digest `adapters_save` compares.
+pub fn launch_preview(cfg: &AdapterConfig) -> Result<LaunchPreview, AdapterError> {
+    cfg.validate_static()?;
+    let cmd = cfg.to_command(PathBuf::new());
+    let program = cmd.program.to_string_lossy().into_owned();
+    let env_names: Vec<String> = cfg
+        .auth_env_names
+        .iter()
+        .cloned()
+        .chain(cfg.extra_env.iter().map(|(name, _)| name.clone()))
+        .collect();
+    let shown = serde_json::json!({
+        "program": program,
+        "args": cmd.args,
+        "cwd_rule": LAUNCH_CWD_RULE,
+        "env_names": env_names,
+    });
+    let digest = agentdock_core::canonical_sha256(&shown)
+        .map_err(|_| AdapterError::Io("launch preview digest".into()))?;
+    Ok(LaunchPreview {
+        program,
+        args: cmd.args,
+        cwd_rule: LAUNCH_CWD_RULE.to_string(),
+        env_names,
+        digest: digest.as_str().to_string(),
+    })
+}
+
 /// The built-in mock adapter (P3-3 binary). Debug builds and tests only; it is never written
 /// to the adapter file, and its id is reserved so a user file cannot claim it.
 #[cfg(any(debug_assertions, test))]
@@ -367,6 +425,7 @@ pub fn builtin_mock(program: PathBuf) -> AdapterConfig {
         auth_env_names: Vec::new(),
         extra_env: Vec::new(),
         permission_mode: None,
+        client_fs: false,
     }
 }
 
@@ -572,6 +631,7 @@ mod tests {
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
             permission_mode: None,
+            client_fs: false,
         }
     }
 

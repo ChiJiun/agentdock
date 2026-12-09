@@ -7,6 +7,8 @@
     "allow-adapters-list",
     "allow-adapters-discover",
     "allow-adapters-save",
+    "allow-adapter-test",
+    "allow-adapter-launch-preview",
     "allow-startup-status",
     "allow-attention-list",
     "allow-workspace-trust-status",

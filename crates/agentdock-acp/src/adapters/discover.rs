@@ -61,6 +61,13 @@ struct Known {
 /// Grok Build (checked 2026-12-03): `https://docs.grok.com/build/cli/headless-scripting`
 /// (`grok agent stdio`, `grok login` or `XAI_API_KEY`), `https://docs.grok.com/build/overview`
 /// (Windows: PowerShell installer or WSL).
+///
+/// ACP client fs (P4-6a spike, 2026-12-09, Windows 11): every template suggests
+/// `client_fs: false`. With `fs.readTextFile` / `fs.writeTextFile` advertised,
+/// claude-agent-acp 0.107.0 read, edited and created files with its own Read / Edit / Write
+/// tools and sent no `fs/*` request. codex-acp 2.6.0 was not verified (the turn failed before
+/// any tool ran); its bundle defines the `fs/*` methods but no call to them was found.
+/// Gemini CLI and Grok Build were not tried.
 const KNOWN: &[Known] = &[
     Known {
         id: "claude",
@@ -196,6 +203,7 @@ pub fn discover(env: &DiscoverEnv) -> Vec<Candidate> {
                     .collect(),
                 extra_env: Vec::new(),
                 permission_mode: None,
+                client_fs: false,
             };
             if suggested.validate().is_ok() {
                 found += 1;

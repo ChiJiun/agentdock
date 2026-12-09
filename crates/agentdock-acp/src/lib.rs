@@ -20,9 +20,10 @@ pub use adapters::{
     load_adapter_file, save_adapter_file, AdapterConfig, AdapterError, AdapterFile, Launch,
 };
 pub use client::{
-    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, CloseReason, ConfigOptionView,
-    InitializeInfo, ModeView, NewSessionInfo, PermissionDecision, PermissionKind,
-    PermissionOptionView, PermissionTicket, StopReason, EVENT_CHANNEL_CAPACITY,
+    AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, ClientOptions, CloseReason,
+    ConfigOptionView, FsRequest, FsResponse, FsTicket, InitializeInfo, ModeView, NewSessionInfo,
+    PermissionDecision, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
+    EVENT_CHANNEL_CAPACITY, MAX_FS_WRITE_BYTES,
 };
 pub use framing::{
     framed_lines, line_sink, FrameError, FramingStats, LineFramer, DEFAULT_MAX_LINE_BYTES,

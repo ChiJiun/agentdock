@@ -320,6 +320,7 @@ impl Env {
             },
             supersedes_session_id: None,
             permission_mode: None,
+            client_fs: false,
         }
     }
 
