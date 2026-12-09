@@ -1,8 +1,9 @@
-//! P5-4 §6 environment-check tests. Fake programs are copies of the `agentdock-test-check`
+//! P5-4 §6 environment-check tests. Fake programs are installs of the `agentdock-test-check`
 //! helper with a `<name>.out` file next to them: when run they print that file and leave
 //! `<name>.ran`, so a test can tell whether a program was started. Every test holds one lock
-//! (they change the current directory and HOME-like variables, and a copied executable must not
-//! be started while another thread is still writing one).
+//! (they change the current directory and HOME-like variables). Fakes are installed with
+//! `exe::install_exe` (a hard link on Unix: a copy could not be started while another
+//! thread's child still holds it open for writing, ETXTBSY).
 
 // The lock must cover the whole test body; each test has its own single-threaded runtime.
 #![allow(clippy::await_holding_lock)]
@@ -11,6 +12,9 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+#[path = "support/exe.rs"]
+mod exe;
 
 use agentdock_integrations::checks::{CheckDef, CheckPlatform};
 use agentdock_integrations::env_check::{
@@ -72,7 +76,7 @@ impl Sandbox {
     fn fake(&self, rel: &str, out: &str) -> PathBuf {
         let path = self.root().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::copy(HELPER, &path).unwrap();
+        exe::install_exe(Path::new(HELPER), &path);
         std::fs::write(sidecar(&path, "out"), out).unwrap();
         path
     }
