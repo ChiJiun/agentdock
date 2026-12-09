@@ -100,13 +100,20 @@ impl Store {
     /// The tier of the most recently removed project with exactly this `local_path` (NULL →
     /// `Tier2`), if any. P2-10b uses it so that remove + register again cannot drop a tier
     /// without the lowering confirmation.
+    ///
+    /// `local_path` is compared byte for byte: the caller passes the same canonical form it
+    /// registers (P2-9b). "Most recent" is append order, never `removed_at` (the writer's
+    /// `occurred_at`, events.md orders by `seq` only): a path has at most one live project
+    /// (`projects_live_path`), so its projects were registered and removed one after another, and
+    /// the latest `rowid` (rows are inserted in `seq` order, also by `rebuild_projections`) is
+    /// the latest removal.
     pub fn last_removed_tier(&self, local_path: &str) -> Result<Option<PolicyTier>> {
         let guard = self.lock();
         let tier: Option<Option<i64>> = guard
             .conn
             .query_row(
                 "SELECT policy_tier FROM projects WHERE local_path = ?1 \
-                 AND removed_at IS NOT NULL ORDER BY removed_at DESC, rowid DESC LIMIT 1",
+                 AND removed_at IS NOT NULL ORDER BY rowid DESC LIMIT 1",
                 [local_path],
                 |r| r.get(0),
             )

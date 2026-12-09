@@ -8,6 +8,8 @@ fn main() {
             "adapters_list",
             "adapters_discover",
             "adapters_save",
+            "adapter_test",
+            "adapter_launch_preview",
             "startup_status",
             "attention_list",
             "workspace_trust_status",
