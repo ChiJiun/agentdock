@@ -12,20 +12,24 @@
 //! * [`rules`] (P4-3a): the user's rule file `<app data>/policy.json` and [`decide`], the pure
 //!   policy decision for a classified operation (user-only classes and `Ask` paths always go to
 //!   the user).
+//! * [`fs_guard`] (P4-6b): secret-file reads and protected-path writes an ACP client fs
+//!   request is refused for, on top of [`path_scope`].
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod classify;
+pub mod fs_guard;
 pub mod path_scope;
 pub mod rules;
 pub mod trust;
 
 pub use classify::{
     classify_command, classify_command_on, classify_permission, classify_permission_on,
-    classify_permission_with_path, Classification, Platform, PolicyClass, MAX_INPUT_BYTES,
-    MAX_UNWRAP_DEPTH,
+    classify_permission_with_path, is_policy_file, Classification, Platform, PolicyClass,
+    MAX_INPUT_BYTES, MAX_UNWRAP_DEPTH,
 };
+pub use fs_guard::{is_protected_write, is_secret_read};
 pub use path_scope::{
     AskReason, DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,
 };
