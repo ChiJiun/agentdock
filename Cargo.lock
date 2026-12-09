@@ -91,10 +91,12 @@ dependencies = [
  "agentdock-orchestrator",
  "agentdock-policy",
  "agentdock-store",
+ "junction",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "thiserror 2.0.21",
  "tokio-util",
 ]
 

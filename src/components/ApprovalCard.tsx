@@ -2,8 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, approvalResolve, approvalsPending,
-  type ApprovalView, type Decision, type ResolveError,
+  APPROVALS_POLL_MS, LITERAL_MARKER, approvalResolve, approvalReveal, approvalsPending, singleLine, visibleCommand,
+  type ApprovalReveal, type ApprovalView, type Decision, type ResolveError,
 } from '../ipc/approvals';
 import type { ApprovalState } from '../ipc/contract';
 import { ipcErrorCode } from '../ipc/trust';
@@ -36,6 +36,8 @@ const ERROR_LINES: Record<ResolveError, MessageKey> = {
   expired: 'approval.error.expired',
   wrong_task: 'approval.error.wrong_task',
   fingerprint_mismatch: 'approval.error.fingerprint_mismatch',
+  reveal_required: 'approval.error.reveal_required',
+  incomplete: 'approval.error.incomplete',
   rejected: 'approval.error.rejected',
 };
 
@@ -64,32 +66,92 @@ function useRemaining(expiresAt: string | undefined): number | undefined {
  * (`ApprovalOptions`); host-policy approvals keep these two. Buttons are plain `<button>`s: Tab and
  * Enter/Space work as for any button, and nothing here (or in the card) listens for keys (UX-61).
  */
-function ApprovalActions({ disabled, onDecide }: { disabled: boolean; onDecide: (d: Decision) => void }) {
+function ApprovalActions({ disabled, approveDisabled, describedBy, onDecide }: {
+  disabled: boolean;
+  /** Approve only (a card that cannot show everything, or hid something and was not revealed); Deny stays available. */
+  approveDisabled: boolean;
+  /** Ids of the warnings that apply to approving. */
+  describedBy: string | undefined;
+  onDecide: (d: Decision) => void;
+}) {
   const tr = useT();
   return <div className="approval-actions">
-    <button type="button" className="approval-approve" disabled={disabled} onClick={() => onDecide('approve')}>{tr('approval.approve')}</button>
+    <button type="button" className="approval-approve" disabled={disabled || approveDisabled} aria-describedby={describedBy} onClick={() => onDecide('approve')}>{tr('approval.approve')}</button>
     <button type="button" className="approval-deny" disabled={disabled} onClick={() => onDecide('deny')}>{tr('approval.deny')}</button>
   </div>;
 }
+
+/** Agent text and the command box keep their own left-to-right direction, isolated from the card (#149 reviews). Inline, so no stylesheet can drop it. */
+const ISOLATED = { direction: 'ltr', unicodeBidi: 'isolate' } as const;
+
+export type RevealResult = { ok: true; value: ApprovalReveal } | { ok: false; error: ResolveError };
 
 export interface ApprovalCardProps {
   approval: ApprovalView;
   /** Reports its own failures; the card only guards against a second click while it runs. */
   onResolve: (decision: Decision) => Promise<void>;
+  /** `approval_reveal` for this card. Without it a card that hid something cannot be approved. */
+  onReveal?: () => Promise<RevealResult>;
   resolved?: { outcome: Outcome };
 }
 
 /**
- * One pending approval (UX-60): operation class, the full command wrapped (never truncated), scope,
- * rule and whether only the user may approve. `title` and `command` come from the agent: they are
- * React text nodes only (CSS `pre-wrap` keeps the line breaks), never HTML (PRL-8).
+ * One pending approval (UX-60): operation class, the full command wrapped (cut only past the
+ * backend's bound, and then marked), scope, rule and whether only the user may approve. `title`
+ * and `command` come from the agent: they are React text nodes only, never HTML. The command box
+ * shows only `command` (CSS `pre-wrap` keeps its line breaks; every other invisible or
+ * direction-changing character is shown as `⟨U+XXXX⟩`, #149 review B2). An ACP title is the
+ * agent's own, unverified description, on one line in its own box (a quote inside it closes
+ * nothing), and never stands in for the command (ADR-0002 PRL-8, #135 review B1). A host-policy
+ * title is AgentDock's and its command box holds the operation's target. Warnings: the card
+ * cannot show everything, part of the command or a location redacted, invisible, right-to-left or
+ * look-alike characters in the command, the title or a location, literal marker text in the
+ * original, no command at all. A card that cannot show everything is only denied (#149 round 3
+ * review; the backend refuses otherwise). A card that hid anything is approved only after "Show
+ * original" fetched the unredacted input (#149 round 2 review; the backend refuses otherwise): it
+ * lives in this component's state only and is gone when the card closes. Deny never waits for a
+ * reveal.
  */
-export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProps) {
+export function ApprovalCard({ approval, onResolve, onReveal, resolved }: ApprovalCardProps) {
   const tr = useT();
   const remaining = useRemaining(approval.expires_at);
   const [submitting, setSubmitting] = useState(false);
   const busy = useRef(false);
+  const revealBusy = useRef(false);
   const expired = remaining !== undefined && remaining <= 0;
+  const [original, setOriginal] = useState<ApprovalReveal>();
+  const [revealing, setRevealing] = useState(false);
+  const [revealError, setRevealError] = useState<ResolveError>();
+  const originalRef = useRef<HTMLDivElement>(null);
+  const revealedNow = useRef(false);
+
+  const reveal = useCallback(async () => {
+    if (onReveal === undefined || revealBusy.current) return;
+    revealBusy.current = true;
+    setRevealing(true);
+    setRevealError(undefined);
+    try {
+      const result = await onReveal();
+      if (result.ok) {
+        revealedNow.current = true;
+        setOriginal(result.value);
+      } else {
+        setRevealError(result.error);
+      }
+    } catch {
+      setRevealError('rejected');
+    } finally {
+      revealBusy.current = false;
+      setRevealing(false);
+    }
+  }, [onReveal]);
+
+  // The original replaces the reveal button, which had the focus: it moves to the original.
+  useEffect(() => {
+    if (original === undefined || !revealedNow.current) return;
+    revealedNow.current = false;
+    originalRef.current?.focus();
+  }, [original]);
 
   const decide = useCallback(async (decision: Decision) => {
     if (busy.current) return;
@@ -112,14 +174,57 @@ export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProp
   const headingId = `approval-heading-${approval.approval_id}`;
   const heading = approval.classified_kind === undefined
     ? tr('approval.kind.none') : tr(`approval.kind.${approval.classified_kind}`);
-  const command = approval.command ?? approval.title;
+  const host = approval.source === 'host_policy';
+  // An agent title may be Chinese with full-width punctuation: only what runs is checked for look-alikes.
+  const title = singleLine(approval.title, host);
+  const command = approval.command === undefined ? undefined : visibleCommand(approval.command);
+  const locations = approval.locations.map(l => singleLine(l));
+  const originalCommand = original?.command === undefined ? undefined : visibleCommand(original.command);
+  const originalLocations = (original?.locations ?? []).map(l => singleLine(l));
+  const hidesSomething = approval.command_redacted || approval.locations_redacted;
+  const needsReveal = hidesSomething && original === undefined;
+  // The backend sets `incomplete` whenever it cut the command; `command_truncated` alone blocks too.
+  const incomplete = approval.incomplete || approval.command_truncated;
+  const hiddenChars = [title, command, originalCommand, ...locations, ...originalLocations]
+    .some(v => v?.hidden === true);
+  const literalMarker = original !== undefined &&
+    [original.command ?? '', ...original.locations].some(t => LITERAL_MARKER.test(t));
+  const warn = (name: string) => `approval-${name}-${approval.approval_id}`;
+  // [class suffix, text, shown]; each is also named by the Approve button (aria-describedby).
+  const warnings = ([
+    ['incomplete', 'approval.incomplete', incomplete],
+    ['no-command', host ? 'approval.noTarget' : 'approval.noCommand', command === undefined],
+    ['redacted', original === undefined ? 'approval.commandRedacted' : 'approval.revealedNotice', hidesSomething],
+    ['hidden-chars', 'approval.commandHiddenChars', hiddenChars],
+    ['literal-marker', 'approval.literalMarker', literalMarker],
+  ] satisfies [string, MessageKey, boolean][]).filter(([, , shown]) => shown);
+  const describedBy = warnings.length === 0 ? undefined : warnings.map(([name]) => warn(name)).join(' ');
+  const revealedLabel = `approval-revealed-${approval.approval_id}`;
   return <article className="approval-card" data-approval-id={approval.approval_id} aria-labelledby={headingId}>
     <h3 id={headingId} tabIndex={-1}>{heading}</h3>
-    {approval.command !== undefined && <p className="approval-title">{approval.title}</p>}
-    <pre className="approval-command">{command}</pre>
-    {approval.locations !== undefined && approval.locations.length > 0 && <div className="approval-locations">
+    <p className={host ? 'approval-title approval-title-host' : 'approval-title'}>
+      <span className="approval-title-label">{tr(host ? 'approval.hostTitle' : 'approval.agentTitle')}</span>
+      {' '}
+      <span className="approval-title-text" style={ISOLATED}>{title.text}</span>
+    </p>
+    {command !== undefined && <pre className="approval-command" style={ISOLATED} aria-describedby={describedBy}>{command.text}</pre>}
+    {warnings.map(([name, key]) => <p key={name} id={warn(name)} className={`approval-warning approval-${name}`}
+      aria-live={name === 'redacted' ? 'polite' : undefined}>{tr(key)}</p>)}
+    {locations.length > 0 && <div className="approval-locations">
       <small>{tr('approval.locations')}</small>
-      <ul>{approval.locations.map((location, i) => <li key={`${i}-${location}`}><code>{location}</code></li>)}</ul>
+      <ul>{locations.map((location, i) => <li key={`${i}-${location.text}`}><code style={ISOLATED}>{location.text}</code></li>)}</ul>
+    </div>}
+    {needsReveal && <p className="approval-reveal-row">
+      <button type="button" className="approval-reveal" disabled={revealing || submitting || onReveal === undefined}
+        aria-describedby={warn('redacted')} onClick={() => { void reveal(); }}>
+        {revealing ? tr('approval.revealing') : tr('approval.reveal')}
+      </button>
+      {revealError !== undefined && <span className="approval-reveal-error" role="status">{tr(ERROR_LINES[revealError])}</span>}
+    </p>}
+    {original !== undefined && <div className="approval-original" ref={originalRef} tabIndex={-1} role="region" aria-labelledby={revealedLabel}>
+      <small id={revealedLabel}>{tr('approval.revealed')}</small>
+      {originalCommand !== undefined && <pre className="approval-command approval-original-command" style={ISOLATED}>{originalCommand.text}</pre>}
+      {originalLocations.length > 0 && <ul>{originalLocations.map((location, i) => <li key={`${i}-${location.text}`}><code style={ISOLATED}>{location.text}</code></li>)}</ul>}
     </div>}
     <p className="approval-meta">
       <span>{tr('approval.scopeOnce')}</span>
@@ -127,11 +232,18 @@ export function ApprovalCard({ approval, onResolve, resolved }: ApprovalCardProp
       {remaining !== undefined && <span>{expired ? tr('approval.expired') : tr('approval.remaining', { time: clock(remaining) })}</span>}
     </p>
     {approval.user_only && <p className="approval-user-only">{tr('approval.userOnly')}</p>}
-    <ApprovalActions disabled={submitting || expired} onDecide={d => { void decide(d); }}/>
+    <ApprovalActions disabled={submitting || expired} approveDisabled={incomplete || needsReveal} describedBy={describedBy} onDecide={d => { void decide(d); }}/>
   </article>;
 }
 
 type Notice = { key: MessageKey; vars?: Record<string, string> };
+
+/**
+ * A new approval's announcement first empties the assertive region and writes the text this
+ * much later: the same text as the last announcement is still a change, so a screen reader
+ * announces it again (UX-52, #135 review B2).
+ */
+export const ANNOUNCE_DELAY_MS = 100;
 
 /**
  * A task's pending approvals (P4-4 §5): polls `approvals_pending` every {@link APPROVALS_POLL_MS}
@@ -150,6 +262,7 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
   const seen = useRef<ReadonlySet<string>>(new Set());
   const seq = useRef({ started: 0, applied: 0 });
   const active = useRef<string | undefined>(undefined);
+  const announceTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const nameRef = useRef(taskName);
   nameRef.current = taskName;
   const label = useRef(tr);
@@ -171,9 +284,16 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
     setItems(list);
     if (fresh.length > 0) {
       const name = nameRef.current ?? label.current('approval.thisTask');
-      setAnnouncement(list.length > 1
+      const text = list.length > 1
         ? label.current('approval.announceCount', { task: name, count: list.length })
-        : label.current('approval.announce', { task: name }));
+        : label.current('approval.announce', { task: name });
+      if (announceTimer.current !== undefined) clearTimeout(announceTimer.current);
+      setAnnouncement('');
+      // Scheduled only while `task` is shown (checked above); leaving it clears the timer.
+      announceTimer.current = setTimeout(() => {
+        announceTimer.current = undefined;
+        setAnnouncement(text);
+      }, ANNOUNCE_DELAY_MS);
     }
   }, []);
 
@@ -193,6 +313,8 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
       alive = false;
       active.current = undefined;
       if (timer !== undefined) clearTimeout(timer);
+      if (announceTimer.current !== undefined) clearTimeout(announceTimer.current);
+      announceTimer.current = undefined;
     };
   }, [taskId, load]);
 
@@ -263,7 +385,8 @@ export function ApprovalsView({ taskId, taskName }: { taskId: string | undefined
       visible={!observable || offscreen.size > 0}
       onShow={show}/>
     {notice && <p className="approval-notice" role="status">{tr(notice.key, notice.vars)}</p>}
-    {pending.map(a => <ApprovalCard key={a.approval_id} approval={a} onResolve={d => resolve(a, d)}/>)}
+    {pending.map(a => <ApprovalCard key={a.approval_id} approval={a} onResolve={d => resolve(a, d)}
+      onReveal={() => approvalReveal(taskId, a.approval_id)}/>)}
     {done.map(d => <ApprovalCard key={d.approval.approval_id} approval={d.approval} resolved={{ outcome: d.outcome }} onResolve={async () => undefined}/>)}
   </section>;
 }
