@@ -157,6 +157,7 @@ dependencies = [
  "dunce",
  "junction",
  "libc",
+ "nix",
  "serde",
  "serde_json",
  "tempfile",
