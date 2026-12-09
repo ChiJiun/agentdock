@@ -98,13 +98,16 @@ class Fx:
     def at(self, hours=0.0, minutes=0.0):
         return (self.t + timedelta(hours=hours, minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
-    def emit(self, etype, actor, payload, task=None, session=None, provenance=None, rules=(), advance=1.0, jump_to=None):
+    def emit(self, etype, actor, payload, task=None, session=None, provenance=None, rules=(), advance=1.0, jump_to=None,
+             project=None):
         if jump_to:
             self.t = datetime.strptime(jump_to, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
         else:
             self.t += timedelta(seconds=advance)
         ev = {"schema_version": 1, "id": self.id("evt"), "authority_id": "local", "seq": len(self.events) + 1,
               "occurred_at": self.now(), "recorded_at": self.now()}
+        if project:  # project.* events (P2-9a) name a project and no task
+            ev["project_id"] = project
         if task:
             ev["project_id"] = self.project
             ev["task_id"] = task
@@ -1363,6 +1366,38 @@ def f14():
               att("needs_review", "child_result_unviewed", x, rx)])
 
 
+def f15():
+    fx = Fx(15, "project-registry", "P2-9a: two projects registered by the user, the second with tier 1 and its basis; "
+            "the first (no tier, so 2) raised to 3 with a valid declaration file; one task of the first project runs "
+            "to completed; the second project is removed (nothing on disk is touched).")
+    a, b = fx.project, fx.id("prj")
+    fx.emit("project.registered", USER, {"name": "agentdock", "local_path": "C:\\src\\agentdock",
+                                         "remote_origin": "https://github.com/example/agentdock.git",
+                                         "environment_id": "local", "default_branch": "main"}, project=a)
+    fx.emit("project.registered", USER, {
+        "name": "notes", "local_path": "C:\\src\\notes", "environment_id": "local", "policy_tier": 1,
+        "tier_basis": {"suggested_tier": 1, "detector_tier": 1, "rules_version": "2026-12-08",
+                       "evidence": [{"rule_id": "personal_tool.single_crate", "signal": "file_name", "tier": 1,
+                                     "path": "Cargo.toml"}],
+                       "evidence_truncated": False, "listing_truncated": False,
+                       "declaration": {"status": "absent"}}}, project=b)
+    fx.emit("project.policy_tier_changed", USER, {
+        "from": 2, "to": 3,
+        "basis": {"suggested_tier": 3, "detector_tier": 3, "rules_version": "2026-12-08",
+                  "evidence": [{"rule_id": "money.payment_sdk", "signal": "dependency", "tier": 3,
+                                "path": "package.json", "detail": "npm: stripe"},
+                               {"rule_id": "declaration.file", "signal": "declaration", "tier": 3,
+                                "path": ".agentdock/policy.toml"}],
+                  "evidence_truncated": False, "listing_truncated": False,
+                  "declaration": {"status": "valid", "tier": 3, "sha256": sha({"tier": 3})}}}, project=a)
+    t = fx.task("Add a payment webhook (tier 3 project)")
+    s = fx.drive_to(t, "review")
+    fx.tr(t, "completed", "accepted_without_pr", USER)
+    fx.close(s, "succeeded")
+    fx.emit("project.removed", USER, {}, project=b)
+    fx.write({t: "completed"}, {s: "closed"}, [att("needs_review", "task_outcome_unviewed", t)])
+
+
 def samples():
     fx = Fx(99, "samples", "")
     prj, tsk, ses, child = fx.project, fx.id("tsk"), fx.id("ses"), fx.id("ses")
@@ -1425,6 +1460,6 @@ def samples():
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for fn in (f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12, f13, f14, samples):
+    for fn in (f01, f02, f03, f04, f05, f06, f07, f08, f09, f10, f11, f12, f13, f14, f15, samples):
         fn()
     print(f"wrote fixtures to {OUT}")

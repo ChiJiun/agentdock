@@ -31,6 +31,7 @@ mod error;
 mod migrate;
 mod open;
 mod projector;
+mod projects;
 mod read;
 mod recovery;
 #[cfg(any(test, feature = "fixture-replay"))]
@@ -52,6 +53,7 @@ pub use error::{Error, Result};
 pub use projector::{
     ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionConfigRow, SessionRow, TaskRow,
 };
+pub use projects::ProjectRow;
 pub use recovery::RecoveryReport;
 pub use subscribe::{StreamItem, Subscription, SUBSCRIBER_BUFFER};
 
@@ -121,6 +123,11 @@ pub static MIGRATIONS: &[Migration] = &[
     Migration {
         version: 5,
         sql: include_str!("migrations/0005_task_acceptance.sql"),
+    },
+    // P2-9a: projects.removed_at, projects.policy_tier and the live-path unique index.
+    Migration {
+        version: 6,
+        sql: include_str!("migrations/0006_project_registry.sql"),
     },
 ];
 

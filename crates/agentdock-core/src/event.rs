@@ -78,6 +78,8 @@ pub enum EnvelopeError {
     ClockOrder,
     #[error("system.* events must not carry project/task/session ids")]
     SystemRouting,
+    #[error("project events require project_id and forbid task_id and session_id")]
+    ProjectRouting,
     #[error("non-system events require project_id and task_id")]
     MissingRouting,
     #[error("session_id required for {0}")]
@@ -160,6 +162,11 @@ impl EventEnvelope {
         if name.starts_with("system.") {
             if self.project_id.is_some() || self.task_id.is_some() || self.session_id.is_some() {
                 return Err(EnvelopeError::SystemRouting);
+            }
+        } else if name.starts_with("project.") {
+            // P2-9a: a project event belongs to no task (schema EventEnvelope allOf clause 1).
+            if self.project_id.is_none() || self.task_id.is_some() || self.session_id.is_some() {
+                return Err(EnvelopeError::ProjectRouting);
             }
         } else {
             if self.project_id.is_none() || self.task_id.is_none() {
@@ -358,6 +365,24 @@ mod tests {
             check(json!({"type": "future.thing", "task_id": null})),
             Err(EnvelopeError::MissingRouting)
         );
+    }
+
+    #[test]
+    fn validate_project_events_route_to_a_project_only() {
+        let project = json!({"type": "project.registered", "task_id": null});
+        assert_eq!(check(project.clone()), Ok(()));
+        for ty in ["project.removed", "project.policy_tier_changed"] {
+            assert_eq!(check(json!({"type": ty, "task_id": null})), Ok(()), "{ty}");
+        }
+        let mut with_task = project.clone();
+        with_task["task_id"] = json!("tsk_01JDQ001000000000000000001");
+        assert_eq!(check(with_task), Err(EnvelopeError::ProjectRouting));
+        let mut with_session = project.clone();
+        with_session["session_id"] = json!(SES);
+        assert_eq!(check(with_session), Err(EnvelopeError::ProjectRouting));
+        let mut no_project = project;
+        no_project["project_id"] = Value::Null;
+        assert_eq!(check(no_project), Err(EnvelopeError::ProjectRouting));
     }
 
     #[test]

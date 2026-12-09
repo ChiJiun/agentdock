@@ -17,6 +17,7 @@ use agentdock_core::payload::common::*;
 use agentdock_core::payload::operation::{
     AbandonReason, FailureEffect, OutcomeUnknownCause, ReconcileFinding,
 };
+use agentdock_core::payload::project::{DeclarationStatus, TierSignalKind};
 use agentdock_core::payload::session::*;
 use agentdock_core::payload::task::{
     AcceptanceChange, AcceptanceStatus, TaskDeletedFinalState, Verification,
@@ -80,6 +81,8 @@ const ENUM_POINTERS: &[&str] = &[
     "/$defs/OperationReconciledPayload/properties/finding/enum",
     "/$defs/OperationAbandonedPayload/properties/reason/enum",
     "/$defs/CheckFinishedPayload/properties/state/enum",
+    "/$defs/TierEvidence/properties/signal/enum",
+    "/$defs/DeclarationState/properties/status/enum",
 ];
 
 /// Property enums no Rust enum mirrors, each with the reason.
@@ -105,6 +108,7 @@ const ALLOF_CLAUSES: &[(&str, usize)] = &[
     ("Interruption", 1),
     ("RetryHint", 1),
     ("Usage", 3),
+    ("DeclarationState", 2),
     ("OperationKindRules", 9),
     // Its only clause is a `$ref` to `OperationKindRules`, which `validate()` applies.
     ("OperationRecordedPayload", 1),
@@ -329,6 +333,14 @@ fn payload_enums_match_schema() {
     c.check(
         "/$defs/CheckFinishedPayload/properties/state/enum",
         CheckFinishState::ALL,
+    );
+    c.check(
+        "/$defs/TierEvidence/properties/signal/enum",
+        TierSignalKind::ALL,
+    );
+    c.check(
+        "/$defs/DeclarationState/properties/status/enum",
+        DeclarationStatus::ALL,
     );
     // `AcceptanceItem.verification` is a `oneOf` whose shapes differ by a `kind` `const`; the
     // enum walk does not see it. One Rust variant per shape (match keeps this exhaustive).

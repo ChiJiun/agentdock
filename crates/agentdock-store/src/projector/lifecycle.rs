@@ -14,6 +14,7 @@ use agentdock_core::payload::common::{
 use agentdock_core::payload::operation::{
     FailureEffect, OperationTarget, OutcomeUnknownCause, ReconcileFinding,
 };
+use agentdock_core::payload::project::PolicyTier;
 use agentdock_core::payload::session::{
     ArchivedBy, ClientFsDenyReason, ClientFsMethod, ConfigTrigger, OutputLimitAction,
     ReviewVerdict, ReviewVerdictError, UnarchivedBy,
@@ -31,6 +32,7 @@ use agentdock_core::{
 use rusqlite::{OptionalExtension, Transaction};
 
 use super::{name, recovery_rules, wire, Reject};
+use crate::projects::tier_column;
 
 type R<T> = std::result::Result<T, Reject>;
 
@@ -479,8 +481,120 @@ pub(super) fn before(tx: &Transaction<'_>, ev: &EventEnvelope, body: &EventBody)
         EventBody::OperationReconciled(p) => operation_reconciled(tx, ev, p),
         EventBody::OperationAbandoned(p) => operation_abandoned(tx, ev, p),
         EventBody::CheckFinished(p) => check_finished(tx, ev, p),
+        EventBody::TaskCreated(_) => task_in_live_project(tx, ev),
+        EventBody::ProjectRegistered(p) => project_registered(tx, ev, p),
+        EventBody::ProjectRemoved(_) => project_removed(tx, ev),
+        EventBody::ProjectPolicyTierChanged(p) => project_tier_changed(tx, ev, p),
         _ => Ok(()),
     }
+}
+
+// -- projects (P2-9a) -------------------------------------------------------------------------
+
+/// validate_fixtures.py `_project_actor` (V5): an allow-list of exactly `user`, so a new actor
+/// kind is refused without touching this rule.
+fn project_actor(ev: &EventEnvelope) -> R<()> {
+    let kind = actor(ev);
+    if kind == ActorKind::User {
+        return Ok(());
+    }
+    Err(Reject(format!(
+        "{} is written only by the user (actor is {})",
+        ev.event_type,
+        name(&kind)?
+    )))
+}
+
+fn ev_project(ev: &EventEnvelope) -> R<&str> {
+    ev.project_id
+        .as_ref()
+        .map(|p| p.as_str())
+        .ok_or_else(|| Reject("event has no project_id".into()))
+}
+
+/// `(removed, current tier)` of a project row; `None` for a project without a row.
+fn project_state(tx: &Transaction<'_>, project: &str) -> R<Option<(bool, PolicyTier)>> {
+    let row: Option<(bool, Option<i64>)> = tx
+        .query_row(
+            "SELECT removed_at IS NOT NULL, policy_tier FROM projects WHERE project_id = ?1",
+            [project],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        Some((removed, tier)) => Some((removed, tier_column(1, tier)?)),
+        None => None,
+    })
+}
+
+/// validate_fixtures.py `task_created` V3: no task in a removed project. A project without a
+/// row (fixtures 01–14, every task before P2-9b) is still accepted.
+fn task_in_live_project(tx: &Transaction<'_>, ev: &EventEnvelope) -> R<()> {
+    let project = ev_project(ev)?;
+    let removed = matches!(project_state(tx, project)?, Some((true, _)));
+    ensure(!removed, || {
+        format!("task.created for project {project}, which was removed")
+    })
+}
+
+/// validate_fixtures.py `project_registered` (V5, V1, V4).
+fn project_registered(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    p: &ProjectRegisteredPayload,
+) -> R<()> {
+    project_actor(ev)?;
+    let project = ev_project(ev)?;
+    ensure(project_state(tx, project)?.is_none(), || {
+        "project.registered at most once per project_id".into()
+    })?;
+    let other: Option<String> = tx
+        .query_row(
+            "SELECT project_id FROM projects WHERE local_path = ?1 AND removed_at IS NULL",
+            [&p.local_path],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match other {
+        Some(other) => Err(Reject(format!(
+            "local_path is already the path of live project {other}"
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// validate_fixtures.py `project_removed` (V5, V2).
+fn project_removed(tx: &Transaction<'_>, ev: &EventEnvelope) -> R<()> {
+    project_actor(ev)?;
+    match project_state(tx, ev_project(ev)?)? {
+        None => Err(Reject(
+            "project.removed needs an earlier project.registered of the same project_id".into(),
+        )),
+        Some((true, _)) => Err(Reject("project.removed at most once per project".into())),
+        Some((false, _)) => Ok(()),
+    }
+}
+
+/// validate_fixtures.py `project_policy_tier_changed` (V5, V6, V7; V8 `from != to` is a payload
+/// rule, `project::rule::TIER_UNCHANGED`, checked when the body is decoded).
+fn project_tier_changed(
+    tx: &Transaction<'_>,
+    ev: &EventEnvelope,
+    p: &ProjectPolicyTierChangedPayload,
+) -> R<()> {
+    project_actor(ev)?;
+    let Some((false, current)) = project_state(tx, ev_project(ev)?)? else {
+        return Err(Reject(
+            "project.policy_tier_changed needs a registered project that is not removed".into(),
+        ));
+    };
+    ensure(p.from == current, || {
+        format!(
+            "from {} is not the project's current tier {}",
+            p.from.as_u8(),
+            current.as_u8()
+        )
+    })
 }
 
 /// events.md line 42: history re-sent during `session/load`.
