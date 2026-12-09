@@ -128,6 +128,10 @@ pub enum AcpError {
     UnknownTicket,
     #[error("option {0} was not offered")]
     OptionNotOffered(String),
+    /// `respond_fs` got a response of the other kind (`WriteOk` to a read, `ReadOk` to a
+    /// write): a caller bug. The ticket is used up and the agent was answered `-32603`.
+    #[error("fs response does not match the request kind")]
+    FsResponseMismatch,
     #[error(transparent)]
     Process(#[from] ProcessError),
 }
@@ -431,7 +435,7 @@ impl AcpConnection {
     /// Answers one queued fs request. `Err(UnknownTicket)` when it is already answered or the
     /// connection is closed (every queued request was then answered `-32603`). A response of
     /// the other kind (`WriteOk` to a read, `ReadOk` to a write) is answered `-32603` "file
-    /// operation failed".
+    /// operation failed", uses up the ticket and returns `Err(FsResponseMismatch)`.
     pub fn respond_fs(&self, ticket: FsTicket, response: FsResponse) -> Result<(), AcpError> {
         self.life.fs.respond(ticket, response)
     }
@@ -997,29 +1001,37 @@ fn fs_refused(code: i32, message: &'static str) -> agent_client_protocol::Error 
 struct SdkRead(Responder<ReadTextFileResponse>);
 
 impl FsResponder for SdkRead {
-    fn respond(self: Box<Self>, response: FsResponse) {
-        // Fails only when the connection is gone; there is nobody left to answer then.
+    fn respond(self: Box<Self>, response: FsResponse) -> Result<(), AcpError> {
+        // The sends fail only when the connection is gone; nobody is left to answer then.
         let _ = match response {
             FsResponse::ReadOk { content } => self.0.respond(ReadTextFileResponse::new(content)),
             FsResponse::Refused { code, message } => {
                 self.0.respond_with_error(fs_refused(code, message))
             }
-            FsResponse::WriteOk => self.0.respond_with_error(fs_mismatch()),
+            FsResponse::WriteOk => {
+                let _ = self.0.respond_with_error(fs_mismatch());
+                return Err(AcpError::FsResponseMismatch);
+            }
         };
+        Ok(())
     }
 }
 
 struct SdkWrite(Responder<WriteTextFileResponse>);
 
 impl FsResponder for SdkWrite {
-    fn respond(self: Box<Self>, response: FsResponse) {
+    fn respond(self: Box<Self>, response: FsResponse) -> Result<(), AcpError> {
         let _ = match response {
             FsResponse::WriteOk => self.0.respond(WriteTextFileResponse::new()),
             FsResponse::Refused { code, message } => {
                 self.0.respond_with_error(fs_refused(code, message))
             }
-            FsResponse::ReadOk { .. } => self.0.respond_with_error(fs_mismatch()),
+            FsResponse::ReadOk { .. } => {
+                let _ = self.0.respond_with_error(fs_mismatch());
+                return Err(AcpError::FsResponseMismatch);
+            }
         };
+        Ok(())
     }
 }
 

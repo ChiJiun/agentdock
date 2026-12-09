@@ -718,14 +718,13 @@ fn fs_call(ctx: &Ctx, request: &Value, req_id: &str, name: &str, log: Option<&st
 }
 
 /// `fs/read_text_file` for `--arg`, then `fs/write_text_file` for `<arg>.out` with content
-/// `mock-wrote` (`WRITE-BYTES: <n>`: `n` bytes of `a` instead), then the text
+/// `mock-wrote` (`WRITE-BYTES: <n>`: `n` bytes of `a` instead; `WRITE-CHARS: <n> <c>`: `n`
+/// copies of the character `c`; both capped at [`MAX_MOCK_WRITE`] bytes), then the text
 /// `read=<label> write=<label>` and `end_turn`. The mock itself never touches either file.
 fn fs_client(ctx: &Ctx, id: &Value, text: &str) {
     let path = ctx.arg.clone().unwrap_or_default();
     let log = directive(text, "FS-LOG");
-    let content = directive(text, "WRITE-BYTES")
-        .and_then(|n| n.parse::<usize>().ok())
-        .map_or_else(|| "mock-wrote".to_owned(), |n| "a".repeat(n));
+    let content = write_content(text);
     let read = json!({"jsonrpc":"2.0","id":FS_READ_ID,"method":"fs/read_text_file",
         "params":{"sessionId":wire::SESSION_ID,"path":path}});
     let read = fs_call(ctx, &read, FS_READ_ID, "read", log);
@@ -734,6 +733,25 @@ fn fs_client(ctx: &Ctx, id: &Value, text: &str) {
     let write = fs_call(ctx, &write, FS_WRITE_ID, "write", log);
     send(&wire::text_chunk(&format!("read={read} write={write}")));
     end_turn(id);
+}
+
+/// Upper bound of a `fs-client` write, so a typo in a test cannot make the mock allocate
+/// gigabytes. Eight times the facade's 4 MiB cap.
+const MAX_MOCK_WRITE: usize = 32 * 1024 * 1024;
+
+fn write_content(text: &str) -> String {
+    if let Some(n) = directive(text, "WRITE-BYTES").and_then(|n| n.parse::<usize>().ok()) {
+        return "a".repeat(n.min(MAX_MOCK_WRITE));
+    }
+    let chars = directive(text, "WRITE-CHARS").and_then(|v| {
+        let (n, c) = v.split_once(' ')?;
+        let mut c = c.chars();
+        Some((n.parse::<usize>().ok()?, c.next()?))
+    });
+    match chars {
+        Some((n, c)) => c.to_string().repeat(n.min(MAX_MOCK_WRITE / c.len_utf8())),
+        None => "mock-wrote".to_owned(),
+    }
 }
 
 // ---- scripted ----------------------------------------------------------------------------
