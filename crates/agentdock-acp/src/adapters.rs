@@ -177,6 +177,11 @@ pub struct AdapterConfig {
     /// [`FORBIDDEN_PERMISSION_MODES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
+    /// P4-6a: advertise ACP `fs.readTextFile` / `fs.writeTextFile` for this agent
+    /// (`ClientOptions::client_fs`). Default `false`; turn it on only for an agent a spike
+    /// showed to use ACP fs for its file tools (P4-6 §11).
+    #[serde(default)]
+    pub client_fs: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +372,7 @@ pub fn builtin_mock(program: PathBuf) -> AdapterConfig {
         auth_env_names: Vec::new(),
         extra_env: Vec::new(),
         permission_mode: None,
+        client_fs: false,
     }
 }
 
@@ -572,6 +578,7 @@ mod tests {
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
             permission_mode: None,
+            client_fs: false,
         }
     }
 
