@@ -1516,6 +1516,8 @@ mod tests {
 
         assert_eq!(toml_unescape(r"a\u0062c\U00000064\\u0065"), r"abcd\\u0065");
         assert_eq!(toml_unescape(r"\u00zz\U1"), r"\u00zz\U1");
+        // `from_str_radix` alone would take a sign.
+        assert_eq!(toml_unescape(r"\u+041"), r"\u+041");
         let (names, complete) =
             manifest_names(Ecosystem::Cargo, b"[dependencies]\n\"\\u0071\" = 1\n");
         assert!(names.iter().any(|n| n == "q"), "{names:?}");
@@ -1525,6 +1527,8 @@ mod tests {
             pip_names("x-1.0.tar.gz\n../y_z-2-py3-none-any.whl\nC:\\w\\v-3.zip\n");
         assert_eq!(names, ["x", "y_z", "v"]);
         assert!(!complete);
+        // pip installs the project at a bare `.` path.
+        assert!(!pip_names(".[dev]\n").1);
     }
 
     #[test]
