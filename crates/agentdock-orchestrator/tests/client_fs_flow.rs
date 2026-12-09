@@ -1,0 +1,313 @@
+//! P4-6b §6: `ClientFsService` behind a real `SessionRuntime`, the mock agent's `fs-client`
+//! scenario (read `--arg`, then write `<arg>.out`) and a store in a temporary directory.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agentdock_core::{ActorKind, SessionId, SessionOutcome, SessionRole};
+use agentdock_orchestrator::client_fs::TEMP_PREFIX;
+use agentdock_orchestrator::{
+    OrchestratorError, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
+};
+use common::*;
+use serde_json::Value;
+use tokio::sync::watch;
+
+const OUTSIDE: &str = "[outside workspace]";
+/// An fs request left unanswered must fail the test, not hang it.
+const TURN_LIMIT: Duration = Duration::from_secs(60);
+
+fn fs_config(env: &Env, arg: &Path) -> SessionConfig {
+    let arg = arg.to_string_lossy().into_owned();
+    let mut cfg = env.config(mock_agent(), "fs-client", &["--arg", &arg]);
+    cfg.client_fs = true;
+    cfg
+}
+
+async fn launch(env: &Env, cfg: SessionConfig) -> SessionRuntime {
+    let handler: Arc<dyn PermissionHandler> = FakeHandler::new(Mode::Passive, &env.store);
+    let (_abort_tx, abort) = watch::channel(false);
+    let (store, artifacts) = (Arc::clone(&env.store), Arc::clone(&env.artifacts));
+    SessionRuntime::launch(store, artifacts, cfg, handler, abort)
+        .await
+        .expect("launch")
+}
+
+async fn turn(rt: &SessionRuntime, text: &str) -> Result<(), OrchestratorError> {
+    tokio::time::timeout(TURN_LIMIT, rt.prompt(text, PromptOrigin::User))
+        .await
+        .expect("the fs requests were never answered")
+        .map(|_| ())
+}
+
+/// The `session.client_method_handled` payloads of `session`, in order.
+fn handled(env: &Env, session: &SessionId) -> Vec<Value> {
+    let evs = env.events();
+    of_session(&evs, session)
+        .into_iter()
+        .filter(|e| e.event_type.as_str() == "session.client_method_handled")
+        .map(|e| {
+            assert_eq!(e.actor.kind, ActorKind::Orchestrator);
+            e.payload.clone()
+        })
+        .collect()
+}
+
+fn text_of(env: &Env, session: &SessionId) -> String {
+    let evs = env.events();
+    delta_text(&of_session(&evs, session))
+}
+
+fn assert_denied(p: &Value, method: &str, reason: &str, path: &str) {
+    assert_eq!(p["method"], method, "{p}");
+    assert_eq!(p["decision"], "denied", "{p}");
+    assert_eq!(p["deny_reason"], reason, "{p}");
+    assert_eq!(p["path"], path, "{p}");
+    assert!(p.get("bytes").is_none(), "{p}");
+}
+
+/// One turn of `fs-client` for `arg`: the two recorded payloads and the agent's text.
+async fn one_turn(env: &Env, cfg: SessionConfig) -> (Vec<Value>, String) {
+    let sid = cfg.session_id.clone();
+    let rt = launch(env, cfg).await;
+    turn(&rt, "go").await.unwrap();
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    assert_replays(&env.store);
+    (handled(env, &sid), text_of(env, &sid))
+}
+
+fn out_of(path: &Path) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(".out");
+    PathBuf::from(s)
+}
+
+/// A directory next to the worktree (inside the test's temp dir, outside the session cwd).
+fn outside_dir(env: &Env, name: &str) -> PathBuf {
+    let dir = env.dir.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(windows)]
+fn dir_link(target: &Path, link: &Path) {
+    junction::create(target, link).unwrap();
+}
+#[cfg(unix)]
+fn dir_link(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_and_write_inside_scope() {
+    let env = Env::new("fs inside");
+    let target = env.workdir.join("input.txt");
+    std::fs::write(&target, "hello\n").unwrap();
+    let cfg = fs_config(&env, &target);
+    let sid = cfg.session_id.clone();
+    let (p, text) = one_turn(&env, cfg).await;
+
+    let evs = env.events();
+    let advertised = &of_session(&evs, &sid)[1].payload["snapshot"]["client_advertised"];
+    assert_eq!(advertised["fs_read_text_file"], true, "{advertised}");
+    assert_eq!(text, "read=ok write=ok");
+    assert_eq!(
+        std::fs::read_to_string(out_of(&target)).unwrap(),
+        "mock-wrote"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hello\n");
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert_eq!(p[0]["method"], "fs_read_text_file");
+    assert_eq!(p[0]["decision"], "allowed");
+    assert_eq!(p[0]["path"], "input.txt");
+    assert_eq!(p[0]["bytes"], 6);
+    assert!(p[0]["turn_id"].is_string());
+    assert_eq!(p[1]["method"], "fs_write_text_file");
+    assert_eq!(p[1]["decision"], "allowed");
+    assert_eq!(p[1]["path"], "input.txt.out");
+    assert_eq!(p[1]["bytes"], 10);
+    assert!(entries(&env.workdir)
+        .iter()
+        .all(|n| !n.starts_with(TEMP_PREFIX)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outside_scope_denied() {
+    let env = Env::new("fs outside");
+    let out = outside_dir(&env, "outside");
+    let target = out.join("note.txt");
+    std::fs::write(&target, "outside").unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+
+    assert_eq!(text, "read=error -32603 write=error -32603");
+    assert_denied(&p[0], "fs_read_text_file", "outside_scope", OUTSIDE);
+    assert_denied(&p[1], "fs_write_text_file", "outside_scope", OUTSIDE);
+    assert_eq!(entries(&out), vec!["note.txt"]);
+}
+
+/// A directory link inside the worktree to a directory outside it (Windows: junction, which
+/// needs no privilege; Unix: symlink).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn junction_escape_denied() {
+    let env = Env::new("fs junction");
+    let out = outside_dir(&env, "outside");
+    std::fs::write(out.join("secret.txt"), "outside").unwrap();
+    let link = env.workdir.join("j");
+    dir_link(&out, &link);
+    let (p, text) = one_turn(&env, fs_config(&env, &link.join("secret.txt"))).await;
+
+    assert_eq!(text, "read=error -32603 write=error -32603");
+    assert_denied(&p[0], "fs_read_text_file", "outside_scope", OUTSIDE);
+    assert_denied(&p[1], "fs_write_text_file", "outside_scope", OUTSIDE);
+    assert_eq!(entries(&out), vec!["secret.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn secret_read_denied() {
+    let env = Env::new("fs secret");
+    let secret = "TOKEN=agentdock-p46b-secret-value";
+    let target = env.workdir.join(".env");
+    std::fs::write(&target, secret).unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(&p[0], "fs_read_text_file", "secret_path", ".env");
+    let all = serde_json::to_string(&env.events()).unwrap();
+    assert!(!all.contains("agentdock-p46b-secret-value"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn protected_write_denied() {
+    let env = Env::new("fs protected");
+    let hooks = env.workdir.join(".git").join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let target = hooks.join("pre-commit");
+    std::fs::write(&target, "#!/bin/sh\n").unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+
+    assert_eq!(text, "read=ok write=error -32603");
+    assert_eq!(p[0]["decision"], "allowed");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "protected_path",
+        ".git/hooks/pre-commit.out",
+    );
+    assert!(!out_of(&target).exists());
+    assert_eq!(entries(&hooks), vec!["pre-commit"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_dir_chain_needs_confirmation() {
+    let env = Env::new("fs chain");
+    let target = env.workdir.join("a").join("b").join("c.txt");
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+
+    assert_eq!(text, "read=error -32603 write=error -32603");
+    assert_denied(&p[0], "fs_read_text_file", "needs_confirmation", OUTSIDE);
+    assert_denied(&p[1], "fs_write_text_file", "needs_confirmation", OUTSIDE);
+    assert!(!env.workdir.join("a").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_utf8_read_denied() {
+    let env = Env::new("fs utf8");
+    let target = env.workdir.join("bin.txt");
+    std::fs::write(&target, [0xFF, 0xFE]).unwrap();
+    let (p, _) = one_turn(&env, fs_config(&env, &target)).await;
+
+    assert_denied(&p[0], "fs_read_text_file", "not_utf8", "bin.txt");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relative_path_denied() {
+    let env = Env::new("fs relative");
+    std::fs::create_dir_all(env.workdir.join("src")).unwrap();
+    std::fs::write(env.workdir.join("src").join("x.rs"), "fn x() {}").unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, Path::new("src/x.rs"))).await;
+
+    assert_eq!(text, "read=error -32603 write=error -32603");
+    assert_denied(&p[0], "fs_read_text_file", "not_absolute", OUTSIDE);
+    assert_denied(&p[1], "fs_write_text_file", "not_absolute", OUTSIDE);
+    assert!(!env.workdir.join("src").join("x.rs.out").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_write_denied() {
+    let env = Env::new("fs reviewer");
+    let target = env.workdir.join("input.txt");
+    std::fs::write(&target, "hello\n").unwrap();
+    let parent_cfg = env.config(mock_agent(), "echo", &[]);
+    let parent = parent_cfg.session_id.clone();
+    let coding = launch(&env, parent_cfg).await;
+
+    let mut cfg = fs_config(&env, &target);
+    cfg.role = SessionRole::Review;
+    cfg.parent_session_id = Some(parent);
+    let sid = cfg.session_id.clone();
+    let reviewer = launch(&env, cfg).await;
+    turn(&reviewer, "go").await.unwrap();
+    reviewer.shutdown(SessionOutcome::Succeeded).await.unwrap();
+    coding.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+
+    let p = handled(&env, &sid);
+    assert_eq!(text_of(&env, &sid), "read=ok write=error -32603");
+    assert_eq!(p[0]["decision"], "allowed");
+    assert_eq!(p[0]["bytes"], 6);
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "read_only_session",
+        "input.txt.out",
+    );
+    assert!(!out_of(&target).exists());
+}
+
+/// P4-1 lexical rules seen through ACP fs on Windows: `\\?\`, ADS, reserved device names and
+/// 8.3 short names never reach a file; a differently cased secret is still a secret.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn windows_path_forms_denied() {
+    let env = Env::new("fs forms");
+    std::fs::write(env.workdir.join("input.txt"), "hello").unwrap();
+    std::fs::write(env.workdir.join("longfilename.txt"), "hello").unwrap();
+    std::fs::write(env.workdir.join(".env"), "TOKEN=x").unwrap();
+    let wt = env.workdir.to_string_lossy().into_owned();
+    let cases: [(String, &str); 5] = [
+        (format!(r"\\?\{wt}\input.txt"), "outside_scope"),
+        (format!(r"{wt}\input.txt:stream"), "outside_scope"),
+        (format!(r"{wt}\CON"), "outside_scope"),
+        (format!(r"{wt}\NUL"), "outside_scope"),
+        (format!(r"{wt}\LONGFI~1.TXT"), "needs_confirmation"),
+    ];
+    for (arg, reason) in cases {
+        let (p, _) = one_turn(&env, fs_config(&env, Path::new(&arg))).await;
+        let last = &p[p.len() - 2..];
+        assert_denied(&last[0], "fs_read_text_file", reason, OUTSIDE);
+        assert_eq!(last[1]["decision"], "denied", "{arg}: {}", last[1]);
+    }
+    let (p, _) = one_turn(&env, fs_config(&env, &env.workdir.join(".ENV"))).await;
+    let last = &p[p.len() - 2..];
+    assert_eq!(last[0]["deny_reason"], "secret_path", "{}", last[0]);
+    assert_eq!(
+        entries(&env.workdir),
+        vec![".ENV.out", ".env", "input.txt", "longfilename.txt"]
+            .into_iter()
+            .filter(|n| *n != ".ENV.out" || env.workdir.join(n).exists())
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    );
+}

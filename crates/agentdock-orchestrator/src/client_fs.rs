@@ -1,0 +1,504 @@
+//! `ClientFsService` (P4-6b, `docs/tasks/P4-6-acp-client-fs.md` §5): executes or refuses one
+//! ACP client `fs/read_text_file` / `fs/write_text_file` request in Rust, inside the session's
+//! [`WorkspaceScope`], records `session.client_method_handled`, then answers the agent.
+//!
+//! Only requests the agent sends through ACP fs are covered; files the agent reads or writes with
+//! its own tools or shell never reach AgentDock (AGENTS.md: no hidden tool interception).
+//!
+//! File contents never go into an event or a log: an event carries the workspace-relative path
+//! and the byte count only.
+
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::Arc;
+
+use agentdock_acp::{AcpConnection, FsRequest, FsResponse, FsTicket};
+use agentdock_core::payload::session::{
+    ClientFsMethod, ClientMethodDecision, SessionClientMethodHandledPayload,
+};
+use agentdock_core::redact::{RedactionRule, Redactor, REDACTION_POLICY_VERSION};
+use agentdock_core::{
+    Actor, ActorKind, EventBody, EventEnvelope, ProjectId, Redaction, SessionId, SessionRole,
+    SessionState, TaskId, Timestamp, TurnId,
+};
+use agentdock_policy::path_scope::{
+    DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,
+};
+use agentdock_policy::trust::rules::TrustRules;
+use agentdock_policy::{is_protected_write, is_secret_read};
+use agentdock_store::{NewEvent, Store};
+
+use crate::bound::bound_within;
+
+/// P2-8a's payload enum (P4-6 §4): a new reason is a contract change first.
+pub use agentdock_core::payload::session::ClientFsDenyReason as FsDenyReason;
+
+/// `SessionClientMethodHandledPayload.path` `maxLength` (checked by
+/// `tests::path_limit_matches_the_schema`).
+const PATH_MAX_CHARS: usize = 4096;
+/// Recorded instead of a path that is not inside the scope (never the agent's string).
+const OUTSIDE: &str = "[outside workspace]";
+/// Largest file AgentDock reads for an agent (same cap as a write, P4-6a).
+const MAX_READ_BYTES: u64 = agentdock_acp::MAX_FS_WRITE_BYTES as u64;
+const REFUSED_CODE: i32 = -32603;
+const FAILED: &str = "file operation failed";
+/// Prefix of the temp file a write goes through, next to its target.
+#[doc(hidden)]
+pub const TEMP_PREFIX: &str = ".agentdock-write-";
+
+/// One session's ACP fs handling. Built once per launch by `SessionRuntime`.
+pub struct ClientFsService {
+    store: Arc<Store>,
+    redactor: Arc<Redactor>,
+    project: ProjectId,
+    /// Workspace-relative paths of the session's effective trust rules ([`agent_config_paths`]).
+    agent_config: Vec<String>,
+    client_fs: bool,
+}
+
+/// The P3-9 trust-rule paths `is_protected_write` protects (P4-6 §4): every effective rule
+/// except the built-in instruction rules.
+pub fn agent_config_paths(rules: &TrustRules) -> Vec<String> {
+    rules
+        .rules
+        .iter()
+        .filter(|r| !r.id.starts_with("builtin.instructions."))
+        .map(|r| r.path.clone())
+        .collect()
+}
+
+/// The outcome of the decision and, when allowed, of the execution.
+enum Outcome {
+    Read {
+        content: String,
+    },
+    Written {
+        bytes: u64,
+    },
+    Denied(FsDenyReason),
+    /// The session left its turn before an allowed request was executed: refused, not recorded.
+    NotInTurn,
+}
+
+impl ClientFsService {
+    pub fn new(
+        store: Arc<Store>,
+        redactor: Arc<Redactor>,
+        project: ProjectId,
+        agent_config: Vec<String>,
+        client_fs: bool,
+    ) -> Self {
+        Self {
+            store,
+            redactor,
+            project,
+            agent_config,
+            client_fs,
+        }
+    }
+
+    /// Decide → execute (only on Allow) → persist `session.client_method_handled` →
+    /// `respond_fs`. `scope` is `None` when the session's cwd vanished (`RootMissing`): every
+    /// request is then denied `IoError`. Never panics on agent input.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle(
+        &self,
+        task_id: &TaskId,
+        session_id: &SessionId,
+        role: SessionRole,
+        turn_id: Option<&TurnId>,
+        scope: Option<Arc<WorkspaceScope>>,
+        conn: &AcpConnection,
+        ticket: FsTicket,
+        request: FsRequest,
+    ) {
+        let method = match &request {
+            FsRequest::Read { .. } => ClientFsMethod::FsReadTextFile,
+            FsRequest::Write { .. } => ClientFsMethod::FsWriteTextFile,
+        };
+        let (outcome, rel) = self.decide_and_run(session_id, role, scope, request).await;
+        let (decision, deny_reason, bytes, response) = match outcome {
+            Outcome::NotInTurn => {
+                answer(conn, ticket, refused(FsDenyReason::IoError));
+                return;
+            }
+            Outcome::Read { content } => {
+                let bytes = content.len() as u64;
+                let r = FsResponse::ReadOk { content };
+                (ClientMethodDecision::Allowed, None, Some(bytes), r)
+            }
+            Outcome::Written { bytes } => (
+                ClientMethodDecision::Allowed,
+                None,
+                Some(bytes),
+                FsResponse::WriteOk,
+            ),
+            Outcome::Denied(reason) => (
+                ClientMethodDecision::Denied,
+                Some(reason),
+                None,
+                refused(reason),
+            ),
+        };
+        let written = method == ClientFsMethod::FsWriteTextFile && bytes.is_some();
+        let shown = rel.as_deref().unwrap_or(OUTSIDE);
+        let mut rules = std::collections::BTreeSet::new();
+        let red = self.redactor.redact_text(shown);
+        rules.extend(red.applied);
+        let (path, cut) = bound_within(&red.value, PATH_MAX_CHARS);
+        if cut {
+            rules.insert(RedactionRule::Truncated);
+        }
+        let payload = SessionClientMethodHandledPayload {
+            method,
+            decision,
+            deny_reason,
+            path,
+            bytes,
+            turn_id: turn_id.cloned(),
+        };
+        let appended = {
+            let (store, project, task, session) = (
+                Arc::clone(&self.store),
+                self.project.clone(),
+                task_id.clone(),
+                session_id.clone(),
+            );
+            let body = EventBody::SessionClientMethodHandled(payload);
+            let applied: Vec<String> = rules.iter().map(|r| r.as_str().to_owned()).collect();
+            run_blocking(move || {
+                let ev = envelope(&store, project, task, session, &body, applied);
+                store.transact(|tx| tx.append(ev).map(|_| ()))
+            })
+            .await
+            .unwrap_or_else(|| Err(agentdock_store::Error::Rejected("internal".into())))
+        };
+        match appended {
+            Ok(()) => answer(conn, ticket, response),
+            Err(e) => {
+                tracing::error!(
+                    session_id = %session_id.as_str(),
+                    error = store_error_kind(&e),
+                    written,
+                    path = %if written { shown } else { "" },
+                    "fs request could not be recorded"
+                );
+                answer(conn, ticket, refused(FsDenyReason::IoError));
+            }
+        }
+    }
+
+    /// The decision of P4-6 §5 step 2 and, when allowed, the read or write. Also returns the
+    /// workspace-relative path to record (`None`: outside the scope).
+    async fn decide_and_run(
+        &self,
+        session_id: &SessionId,
+        role: SessionRole,
+        scope: Option<Arc<WorkspaceScope>>,
+        request: FsRequest,
+    ) -> (Outcome, Option<String>) {
+        let (raw, intent) = match &request {
+            FsRequest::Read { path, .. } => (path.clone(), PathIntent::Read),
+            FsRequest::Write { path, .. } => (path.clone(), PathIntent::Write),
+        };
+        let is_write = intent == PathIntent::Write;
+        // Only for the recorded path: the decisions before the scope check never look at it.
+        let checked = match &scope {
+            Some(scope) => check(scope, &raw, intent).await,
+            None => ScopeDecision::Deny(DenyReason::RootMissing),
+        };
+        let rel = match (&scope, &checked) {
+            (Some(scope), ScopeDecision::Allow(p)) => relative(scope, p),
+            _ => None,
+        };
+        if role == SessionRole::Review && is_write {
+            return (Outcome::Denied(FsDenyReason::ReadOnlySession), rel);
+        }
+        if !self.client_fs {
+            return (Outcome::Denied(FsDenyReason::ClientFsDisabled), rel);
+        }
+        let Some(scope) = scope else {
+            return (Outcome::Denied(FsDenyReason::IoError), None);
+        };
+        let scoped = match checked {
+            ScopeDecision::Allow(p) => p,
+            other => return (Outcome::Denied(scope_reason(&other)), None),
+        };
+        let Some(rel) = rel else {
+            return (Outcome::Denied(FsDenyReason::OutsideScope), None);
+        };
+        if !is_write && is_secret_read(&rel) {
+            return (Outcome::Denied(FsDenyReason::SecretPath), Some(rel));
+        }
+        if is_write && is_protected_write(&rel, &self.agent_config) {
+            return (Outcome::Denied(FsDenyReason::ProtectedPath), Some(rel));
+        }
+        if self.in_turn(session_id).await != Some(true) {
+            return (Outcome::NotInTurn, Some(rel));
+        }
+        let outcome = match request {
+            FsRequest::Read { line, limit, .. } => {
+                let path = scoped.as_path().to_path_buf();
+                match run_blocking(move || read_text(&path, line, limit)).await {
+                    Some(Ok(content)) => Outcome::Read { content },
+                    Some(Err(reason)) => Outcome::Denied(reason),
+                    None => Outcome::Denied(FsDenyReason::IoError),
+                }
+            }
+            FsRequest::Write { content, .. } => self.write(&scope, &raw, &scoped, content).await,
+        };
+        (outcome, Some(rel))
+    }
+
+    /// Temp file in the target's directory, re-check, rename (P4-6 §5 steps 2.6–2.7).
+    async fn write(
+        &self,
+        scope: &Arc<WorkspaceScope>,
+        raw: &str,
+        scoped: &ScopedPath,
+        content: String,
+    ) -> Outcome {
+        let target = scoped.as_path().to_path_buf();
+        let bytes = content.len() as u64;
+        let temp = match run_blocking(move || write_temp(&target, &content)).await {
+            Some(Ok(temp)) => temp,
+            _ => return Outcome::Denied(FsDenyReason::IoError),
+        };
+        // Re-check with the raw input (a `\\?\` canonical form would be denied as a device path).
+        let again = check(scope, raw, PathIntent::Write).await;
+        match again {
+            ScopeDecision::Allow(p) if &p == scoped => {}
+            other => {
+                remove_temp(temp);
+                let reason = match other {
+                    ScopeDecision::Allow(_) => FsDenyReason::OutsideScope,
+                    other => scope_reason(&other),
+                };
+                return Outcome::Denied(reason);
+            }
+        }
+        let target = scoped.as_path().to_path_buf();
+        match run_blocking(move || temp.persist(&target).map_err(|e| e.error)).await {
+            Some(Ok(())) => Outcome::Written { bytes },
+            _ => Outcome::Denied(FsDenyReason::IoError),
+        }
+    }
+
+    /// `Some(true)` while the session is `active` / `awaiting_permission`; `None` when the
+    /// state cannot be read.
+    async fn in_turn(&self, session: &SessionId) -> Option<bool> {
+        let (store, session) = (Arc::clone(&self.store), session.clone());
+        let info = run_blocking(move || store.session_info(&session).ok().flatten()).await??;
+        Some(matches!(
+            info.state,
+            SessionState::Active | SessionState::AwaitingPermission
+        ))
+    }
+}
+
+/// `std::fs::remove_file` by path: when the directory was swapped meanwhile, the temp file moved
+/// with it and is out of reach (known gap, no handle-level delete).
+fn remove_temp(temp: tempfile::TempPath) {
+    if let Err(e) = temp.close() {
+        tracing::warn!(error = ?e.kind(), "temp file of a refused fs write was not removed");
+    }
+}
+
+/// `WorkspaceScope::check` touches the filesystem: off the async workers. A failed blocking task
+/// fails closed.
+async fn check(scope: &Arc<WorkspaceScope>, raw: &str, intent: PathIntent) -> ScopeDecision {
+    let (scope, raw) = (Arc::clone(scope), raw.to_owned());
+    run_blocking(move || scope.check(&raw, None, intent))
+        .await
+        .unwrap_or(ScopeDecision::Deny(DenyReason::ResolvesOutsideRoots))
+}
+
+fn scope_reason(decision: &ScopeDecision) -> FsDenyReason {
+    match decision {
+        ScopeDecision::Deny(DenyReason::NotAbsolute) => FsDenyReason::NotAbsolute,
+        ScopeDecision::Ask(_) => FsDenyReason::NeedsConfirmation,
+        _ => FsDenyReason::OutsideScope,
+    }
+}
+
+/// `scoped` relative to its root, `/`-separated; `None` when it is not below the root (fails
+/// closed).
+fn relative(scope: &WorkspaceScope, scoped: &ScopedPath) -> Option<String> {
+    let root = scope.roots().get(scoped.root_index())?;
+    let rel = scoped.as_path().strip_prefix(root).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    let rel = parts?.join("/");
+    (!rel.is_empty()).then_some(rel)
+}
+
+fn read_text(path: &Path, line: Option<u32>, limit: Option<u32>) -> Result<String, FsDenyReason> {
+    let file = std::fs::File::open(path).map_err(|_| FsDenyReason::IoError)?;
+    let meta = file.metadata().map_err(|_| FsDenyReason::IoError)?;
+    if !meta.is_file() {
+        return Err(FsDenyReason::IoError);
+    }
+    if meta.len() > MAX_READ_BYTES {
+        return Err(FsDenyReason::TooLarge);
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_READ_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| FsDenyReason::IoError)?;
+    if buf.len() as u64 > MAX_READ_BYTES {
+        return Err(FsDenyReason::TooLarge);
+    }
+    let text = String::from_utf8(buf).map_err(|_| FsDenyReason::NotUtf8)?;
+    Ok(lines(&text, line, limit))
+}
+
+/// ACP `line` (1-based) and `limit` (line count), on `\n` boundaries, line endings kept.
+fn lines(text: &str, line: Option<u32>, limit: Option<u32>) -> String {
+    if line.is_none() && limit.is_none() {
+        return text.to_owned();
+    }
+    let skip = line.map_or(0, |l| l.max(1) as usize - 1);
+    let rest = text.split_inclusive('\n').skip(skip);
+    match limit {
+        Some(n) => rest.take(n as usize).collect(),
+        None => rest.collect(),
+    }
+}
+
+/// The complete temp file next to `target`, with the permissions of an existing target.
+fn write_temp(target: &Path, content: &str) -> std::io::Result<tempfile::TempPath> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("no parent"))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(TEMP_PREFIX)
+        .tempfile_in(parent)?;
+    temp.write_all(content.as_bytes())?;
+    if let Ok(meta) = std::fs::metadata(target) {
+        temp.as_file().set_permissions(meta.permissions())?;
+    }
+    temp.as_file().sync_all()?;
+    Ok(temp.into_temp_path())
+}
+
+fn refused(reason: FsDenyReason) -> FsResponse {
+    use FsDenyReason as R;
+    let message = match reason {
+        R::ReadOnlySession => "this session is read-only",
+        R::NotAbsolute | R::OutsideScope => "path is outside the workspace",
+        R::NeedsConfirmation => "path needs your confirmation",
+        R::SecretPath => "AgentDock does not read this file",
+        R::ProtectedPath => "AgentDock does not write this path",
+        R::TooLarge => "file too large",
+        R::NotUtf8 => "file is not UTF-8 text",
+        R::IoError | R::ClientFsDisabled => FAILED,
+    };
+    FsResponse::Refused {
+        code: REFUSED_CODE,
+        message,
+    }
+}
+
+fn answer(conn: &AcpConnection, ticket: FsTicket, response: FsResponse) {
+    if let Err(e) = conn.respond_fs(ticket, response) {
+        tracing::warn!(error = %e, "fs request could not be answered");
+    }
+}
+
+fn store_error_kind(e: &agentdock_store::Error) -> &'static str {
+    use agentdock_store::Error as E;
+    match e {
+        E::Rejected(_) => "rejected",
+        E::Busy => "busy",
+        E::Sqlite(_) => "sqlite",
+        E::Io(_) => "io",
+        _ => "other",
+    }
+}
+
+fn envelope(
+    store: &Store,
+    project: ProjectId,
+    task: TaskId,
+    session: SessionId,
+    body: &EventBody,
+    applied_rules: Vec<String>,
+) -> NewEvent {
+    let now = Timestamp::now();
+    NewEvent {
+        envelope: EventEnvelope::new_live(
+            store.authority().clone(),
+            Some(project),
+            Some(task),
+            Some(session),
+            Actor {
+                kind: ActorKind::Orchestrator,
+                id: None,
+            },
+            body,
+            Redaction {
+                policy_version: REDACTION_POLICY_VERSION,
+                applied_rules,
+            },
+            now,
+            now,
+        ),
+    }
+}
+
+/// `None` when the blocking task panicked or was cancelled.
+async fn run_blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    tokio::task::spawn_blocking(f).await.ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_are_one_based_and_keep_endings() {
+        let text = "a\r\nb\nc";
+        assert_eq!(lines(text, None, None), text);
+        assert_eq!(lines(text, Some(2), None), "b\nc");
+        assert_eq!(lines(text, Some(1), Some(1)), "a\r\n");
+        assert_eq!(lines(text, Some(0), Some(2)), "a\r\nb\n");
+        assert_eq!(lines(text, Some(9), None), "");
+        assert_eq!(lines(text, None, Some(0)), "");
+    }
+
+    #[test]
+    fn path_limit_matches_the_schema() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/contracts/schema/agentdock.schema.json"
+        );
+        let schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let max = schema
+            .pointer("/$defs/SessionClientMethodHandledPayload/properties/path/maxLength")
+            .and_then(serde_json::Value::as_u64);
+        assert_eq!(max, Some(PATH_MAX_CHARS as u64));
+    }
+
+    #[test]
+    fn every_refusal_uses_a_fixed_message() {
+        use FsDenyReason as R;
+        for (r, want) in [
+            (R::ReadOnlySession, "this session is read-only"),
+            (R::NotAbsolute, "path is outside the workspace"),
+            (R::OutsideScope, "path is outside the workspace"),
+            (R::NeedsConfirmation, "path needs your confirmation"),
+            (R::ProtectedPath, "AgentDock does not write this path"),
+            (R::SecretPath, "AgentDock does not read this file"),
+            (R::TooLarge, "file too large"),
+            (R::NotUtf8, "file is not UTF-8 text"),
+            (R::IoError, "file operation failed"),
+            (R::ClientFsDisabled, "file operation failed"),
+        ] {
+            let FsResponse::Refused { code, message } = refused(r) else {
+                panic!("{r:?} not refused");
+            };
+            assert_eq!(code, REFUSED_CODE);
+            assert_eq!(message, want, "{r:?}");
+        }
+    }
+}

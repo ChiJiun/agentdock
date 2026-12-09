@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use agentdock_acp::{
     AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, ClientOptions, CloseReason,
-    FsResponse, PermissionDecision, PermissionOptionView, PermissionTicket, StopReason,
+    PermissionDecision, PermissionOptionView, PermissionTicket, StopReason,
 };
 use agentdock_core::output::{GovernorOutput, LimitAction, OutputGovernor, OutputLimits};
 use agentdock_core::payload::common::{
@@ -69,6 +69,7 @@ use agentdock_core::{
     SessionId, SessionOutcome, SessionRole, SessionState, SessionTrigger, TaskId, Timestamp,
     TurnId, UsageId,
 };
+use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_process::AgentCommand;
 use agentdock_store::{ArtifactStore, NewEvent, SessionInfo, Store, Tx};
 use serde_json::{Map, Value};
@@ -76,6 +77,7 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex};
 
 use crate::acp_map::{self, Mapped};
 use crate::bound::{self, bound_within};
+use crate::client_fs::ClientFsService;
 use crate::config_snapshot;
 use crate::error::OrchestratorError;
 
@@ -143,9 +145,15 @@ pub struct SessionConfig {
     /// `mode` config option) before the session is ready; a mode the agent does not offer fails
     /// the launch. `None`: AgentDock sets no mode (the agent's own default applies).
     pub permission_mode: Option<String>,
-    /// `AdapterConfig::client_fs` (P4-6a): passed to `AcpConnection::start`. Until P4-6b every
-    /// fs request is refused without being executed (see `on_event`).
+    /// `AdapterConfig::client_fs` (P4-6a): passed to `AcpConnection::start`; the requests are
+    /// handled by [`ClientFsService`] (P4-6b).
     pub client_fs: bool,
+    /// Workspace-relative paths an ACP fs write may never change, besides the fixed list of
+    /// `agentdock_policy::is_protected_write`: the effective P3-9 trust rules of this launch
+    /// ([`crate::client_fs::agent_config_paths`]). Resolved values, never a rules file the
+    /// runtime would read later. Empty: only the fixed list (agent config directories,
+    /// `is_policy_file`, `.gitmodules`) is protected.
+    pub agent_config_paths: Vec<String>,
 }
 
 /// Who submitted a prompt; the actor of `session.prompt_submitted` and S05.
@@ -597,6 +605,10 @@ struct Shared {
     conn: Arc<AcpConnection>,
     acp_session: AcpSessionId,
     handler: Arc<dyn PermissionHandler>,
+    role: SessionRole,
+    fs: Arc<ClientFsService>,
+    /// The session cwd (P4-6 §5 step 1b); `None` when it vanished before the launch finished.
+    fs_scope: Option<Arc<WorkspaceScope>>,
     /// Set by `shutdown` before its first final-state write (§5 step 9.3).
     closing: Arc<AtomicBool>,
     /// Set by `shutdown` first: from then on the event loop sends no `session/prompt` (a prompt
@@ -875,19 +887,28 @@ impl EventLoop {
                 self.on_permission(ticket, tool_call, options).await;
                 false
             }
-            // Safety boundary: nothing executes ACP fs requests before P4-6b's
-            // `ClientFsService`; refused, never read or written, nothing recorded.
-            AcpEvent::FsRequested { ticket, .. } => {
-                let refused = FsResponse::Refused {
-                    code: -32603,
-                    message: "file operation failed",
-                };
-                let answered = self.shared.conn.respond_fs(ticket, refused);
-                tracing::warn!(
-                    session_id = %self.shared.ctx.session.as_str(),
-                    answered = answered.is_ok(),
-                    "ACP fs request refused: not handled before P4-6b, nothing executed or recorded"
-                );
+            // Spawned, never awaited here: file I/O and the store write must not hold up the
+            // session's other updates.
+            AcpEvent::FsRequested {
+                ticket, request, ..
+            } => {
+                let shared = Arc::clone(&self.shared);
+                let turn = self.turn.clone();
+                tokio::spawn(async move {
+                    shared
+                        .fs
+                        .handle(
+                            &shared.ctx.task,
+                            &shared.ctx.session,
+                            shared.role,
+                            turn.as_ref(),
+                            shared.fs_scope.clone(),
+                            &shared.conn,
+                            ticket,
+                            request,
+                        )
+                        .await;
+                });
                 false
             }
             AcpEvent::Closed { reason } => {
@@ -2075,6 +2096,22 @@ impl SessionRuntime {
             }
         }
 
+        // P4-6 §5 step 1b: the scope of ACP fs requests is exactly the session cwd.
+        let fs_scope = {
+            let cwd = cfg.cwd.clone();
+            tokio::task::spawn_blocking(move || WorkspaceScope::new(&[cwd]).ok())
+                .await
+                .ok()
+                .flatten()
+                .map(Arc::new)
+        };
+        let fs = ClientFsService::new(
+            Arc::clone(&ctx.store),
+            Arc::clone(&ctx.redactor),
+            ctx.project.clone(),
+            cfg.agent_config_paths.clone(),
+            cfg.client_fs,
+        );
         let (unexpected, _) = watch::channel(None);
         let (loop_done, _) = watch::channel(false);
         let shared = Arc::new(Shared {
@@ -2082,6 +2119,9 @@ impl SessionRuntime {
             conn,
             acp_session,
             handler,
+            role: cfg.role,
+            fs: Arc::new(fs),
+            fs_scope,
             closing,
             stopping: Arc::new(AtomicBool::new(false)),
             current_turn: std::sync::Mutex::new(None),
