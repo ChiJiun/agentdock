@@ -3,7 +3,8 @@
 //! [`collect_facts`] lists file names with `read_dir` and reads named dependency manifests; it
 //! never executes, builds or installs anything from the repository and runs no Git command.
 //! Every directory goes through the P4-1 scope check before and after it is read (a directory
-//! swapped in between is discarded); links and junctions are never followed. Every limit
+//! swapped in between is discarded); links and junctions are never followed, and like skip dirs
+//! (other than `.git`) they set `skipped_content`. Every limit
 //! ([`MAX_LISTED_FILES`], [`MAX_VISITED_ENTRIES`] counted while a directory is read, [`MAX_DEPTH`],
 //! [`MAX_MANIFESTS`], [`MAX_MANIFEST_BYTES`]) and the deadline (checked before every `read_dir`,
 //! every manifest and every 1 000 entries) sets `listing_truncated` when hit. [`detect`] is pure:
@@ -27,8 +28,8 @@ pub const MAX_VISITED_ENTRIES: usize = 50_000;
 pub const MAX_DEPTH: usize = 12;
 pub const MAX_MANIFESTS: usize = 64;
 pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
-/// Same limit as the schema's `TierBasis.evidence` `maxItems`.
-pub const MAX_EVIDENCE: usize = MAX_TIER_EVIDENCE;
+/// One below the schema's `TierBasis.evidence` `maxItems`: one slot is left for the declaration.
+pub const MAX_EVIDENCE: usize = MAX_TIER_EVIDENCE - 1;
 const DEADLINE_EVERY: usize = 1_000;
 const DOC_EXTENSIONS: [&str; 8] = ["md", "rst", "txt", "adoc", "png", "jpg", "svg", "gif"];
 const NPM_SECTIONS: [&str; 4] = [
@@ -54,7 +55,8 @@ pub struct TierRules {
     pub rules: Vec<TierRule>,
 }
 
-/// Matches when any `when` signal matches and no `unless` signal does.
+/// Not IPC: rule-table value. Matches when any `when` signal matches and no `unless` signal
+/// does.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierRule {
@@ -129,6 +131,7 @@ impl Ecosystem {
     }
 }
 
+/// Not IPC: rule-table value.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalizedText {
@@ -171,6 +174,10 @@ pub struct RepoFacts {
     /// Repository-relative, `/`-separated, in walk order.
     pub files: Vec<String>,
     pub listing_truncated: bool,
+    /// A skip dir other than `.git`, a link, junction or other reparse point, or a special file
+    /// was left out; like a truncated listing it may hide code, so rules below tier 2 and
+    /// `only_docs` do not hold.
+    pub skipped_content: bool,
     /// `(ecosystem, manifest path, normalized name)`, only names some rule asks about; sorted.
     pub dependencies: Vec<(Ecosystem, String, String)>,
     pub stopped_by_deadline: bool,
@@ -184,28 +191,39 @@ pub fn collect_facts(
     rules: &TierRules,
     deadline: Instant,
 ) -> RepoFacts {
-    collect_facts_with(scope, root, rules, deadline, LIMITS, &mut |_| {})
+    let hooks = Hooks {
+        before_read_dir: &mut |_| {},
+        before_open: &mut |_| {},
+    };
+    collect_facts_with(scope, root, rules, deadline, LIMITS, hooks)
+}
+
+/// Test seams; no-ops outside tests. Each runs between a path check and the access it guards
+/// (a test swaps a directory or file there).
+struct Hooks<'a> {
+    before_read_dir: &'a mut dyn FnMut(&Path),
+    before_open: &'a mut dyn FnMut(&Path),
 }
 
 /// `limits` is [`LIMITS`] outside tests (small limits test the same boundaries quickly).
-/// `before_open` runs between a manifest's first path check and its open (a test swaps a
-/// directory there).
 fn collect_facts_with(
     scope: &WorkspaceScope,
     root: &Path,
     rules: &TierRules,
     deadline: Instant,
     limits: Limits,
-    before_open: &mut dyn FnMut(&Path),
+    hooks: Hooks<'_>,
 ) -> RepoFacts {
     let mut walk = Walk {
         scope,
         skip_dirs: &rules.skip_dirs,
         limits,
         deadline,
+        hooks,
         visited: 0,
         files: Vec::new(),
         truncated: false,
+        skipped: false,
         by_deadline: false,
         stopped: false,
     };
@@ -214,13 +232,14 @@ fn collect_facts_with(
         Ok(base) => {
             let base = plain(&base);
             walk.dir(&base, "", 0);
-            walk.manifests(&base, rules, before_open, &mut dependencies);
+            walk.manifests(&base, rules, &mut dependencies);
         }
         Err(_) => walk.truncated = true,
     }
     RepoFacts {
         files: walk.files,
         listing_truncated: walk.truncated,
+        skipped_content: walk.skipped,
         dependencies: dependencies.into_iter().collect(),
         stopped_by_deadline: walk.by_deadline,
     }
@@ -237,14 +256,16 @@ const LIMITS: Limits = Limits {
     visited: MAX_VISITED_ENTRIES,
 };
 
-struct Walk<'a> {
+struct Walk<'a, 'h> {
     scope: &'a WorkspaceScope,
     skip_dirs: &'a [String],
     limits: Limits,
     deadline: Instant,
+    hooks: Hooks<'h>,
     visited: usize,
     files: Vec<String>,
     truncated: bool,
+    skipped: bool,
     by_deadline: bool,
     stopped: bool,
 }
@@ -254,7 +275,7 @@ enum Kind {
     Dir,
 }
 
-impl Walk<'_> {
+impl Walk<'_, '_> {
     fn stop(&mut self) {
         self.stopped = true;
         self.truncated = true;
@@ -278,6 +299,7 @@ impl Walk<'_> {
             self.truncated = true;
             return;
         };
+        (self.hooks.before_read_dir)(path);
         let Some(entries) = self.read(&before) else {
             return;
         };
@@ -329,9 +351,12 @@ impl Walk<'_> {
                 continue;
             };
             match kind_of(&meta) {
-                Some(Kind::Dir) if self.skip_dirs.contains(&name) => {}
+                Some(Kind::Dir) if self.skip_dirs.iter().any(|d| d.eq_ignore_ascii_case(&name)) => {
+                    // `.git` holds the history of the listed files, not other content.
+                    self.skipped |= !name.eq_ignore_ascii_case(".git");
+                }
                 Some(kind) => entries.push((name, kind)),
-                None => {}
+                None => self.skipped = true,
             }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -342,16 +367,17 @@ impl Walk<'_> {
         &mut self,
         base: &Path,
         rules: &TierRules,
-        before_open: &mut dyn FnMut(&Path),
         out: &mut BTreeSet<(Ecosystem, String, String)>,
     ) {
         let wanted = wanted_names(rules);
-        let manifests: Vec<(Ecosystem, String)> = self
+        let mut manifests: Vec<(usize, String, Ecosystem)> = self
             .files
             .iter()
-            .filter_map(|f| Some((manifest_kind(f)?, f.clone())))
+            .filter_map(|f| Some((f.matches('/').count(), f.clone(), manifest_kind(f)?)))
             .collect();
-        for (i, (ecosystem, rel)) in manifests.into_iter().enumerate() {
+        // Shallow first, so the root manifests are within `MAX_MANIFESTS`.
+        manifests.sort();
+        for (i, (_, rel, ecosystem)) in manifests.into_iter().enumerate() {
             if i >= MAX_MANIFESTS {
                 self.truncated = true;
                 return;
@@ -362,7 +388,7 @@ impl Walk<'_> {
                 return;
             }
             let path = rel.split('/').fold(base.to_path_buf(), |p, c| p.join(c));
-            let Some(bytes) = read_manifest(self.scope, &path, before_open) else {
+            let Some(bytes) = read_manifest(self.scope, &path, &mut *self.hooks.before_open) else {
                 self.truncated = true;
                 continue;
             };
@@ -507,19 +533,28 @@ fn same_file(_: &Metadata, _: &Path) -> bool {
 }
 
 /// `(names, complete)`. Names found before a parse error are kept (more evidence, never less);
-/// `complete` is false for any error, so the listing is reported as truncated.
+/// `complete` is false for any error, so the listing is reported as truncated. The Cargo and
+/// pip scanners are not full parsers, so every name-shaped token of those files is added too:
+/// a form they miss still counts (extra names only make the suggestion stricter).
 fn manifest_names(ecosystem: Ecosystem, bytes: &[u8]) -> (Vec<String>, bool) {
-    match ecosystem {
-        Ecosystem::Npm => npm_names(bytes),
-        Ecosystem::Cargo => {
-            let (text, complete) = decode(bytes);
-            (cargo_names(&text), complete)
-        }
-        Ecosystem::Pip => {
-            let (text, complete) = decode(bytes);
-            (pip_names(&text), complete)
-        }
+    if ecosystem == Ecosystem::Npm {
+        return npm_names(bytes);
     }
+    let (text, decoded) = decode(bytes);
+    let (mut names, parsed) = if ecosystem == Ecosystem::Pip {
+        pip_names(&text)
+    } else {
+        cargo_names(&text)
+    };
+    let part = |c: char| {
+        c.is_alphanumeric() || c == '-' || c == '_' || (ecosystem == Ecosystem::Pip && c == '.')
+    };
+    names.extend(
+        text.split(|c: char| !part(c))
+            .filter(|t| !t.is_empty())
+            .map(str::to_string),
+    );
+    (names, decoded && parsed)
 }
 
 /// UTF-8 (optional BOM) or UTF-16 with a BOM (pip accepts it); lossy with `false` otherwise.
@@ -616,33 +651,35 @@ enum CargoSection {
     Table,
 }
 
-/// A line scanner, not a TOML parser (no TOML crate). It may report extra names (never fewer
-/// for the forms it knows); extra names only make the suggestion stricter.
-fn cargo_names(text: &str) -> Vec<String> {
+/// A line scanner, not a TOML parser (no TOML crate). Only a whole line `[name]` or `[[name]]`
+/// (optionally followed by a comment) outside any array, inline table or multi-line string is a
+/// section header, and keys are read only from lines that start outside them. `complete` is
+/// false when one of those is still open at the end or a bracket or quote does not pair up.
+fn cargo_names(text: &str) -> (Vec<String>, bool) {
     let mut names = Vec::new();
     let mut section = CargoSection::Other;
+    let mut open = TomlNesting::default();
     for line in text.lines().map(str::trim) {
-        if let Some(header) = line.strip_prefix('[') {
-            section = CargoSection::Other;
-            let inner = header
-                .rfind(']')
-                .and_then(|end| header.get(..end))
-                .map(str::trim)
-                .unwrap_or_default();
-            if header.starts_with('[') {
+        let top = open.top_level();
+        if top {
+            if let Some(header) = cargo_header(line) {
+                section = CargoSection::Other;
+                let Some(inner) = header else {
+                    continue;
+                };
+                if dependency_list(inner) {
+                    section = CargoSection::List;
+                } else if let Some(at) = inner.rfind("dependencies.") {
+                    if inner.get(..at + 12).is_some_and(dependency_list) {
+                        names.extend(inner.get(at + 13..).map(unquote));
+                        section = CargoSection::Table;
+                    }
+                }
                 continue;
             }
-            if dependency_list(inner) {
-                section = CargoSection::List;
-            } else if let Some(at) = inner.rfind("dependencies.") {
-                if inner.get(..at + 12).is_some_and(dependency_list) {
-                    names.extend(inner.get(at + 13..).map(unquote));
-                    section = CargoSection::Table;
-                }
-            }
-            continue;
         }
-        let Some(key) = leading_key(line) else {
+        open.scan(line);
+        let Some(key) = leading_key(line).filter(|_| top) else {
             continue;
         };
         match section {
@@ -654,7 +691,91 @@ fn cargo_names(text: &str) -> Vec<String> {
             CargoSection::Table | CargoSection::Other => {}
         }
     }
-    names
+    let complete = open.top_level() && !open.broken;
+    (names, complete)
+}
+
+/// `Some(Some(name))` for `[name]`, `Some(None)` for `[[name]]`, `None` for any other line.
+fn cargo_header(line: &str) -> Option<Option<&str>> {
+    let (body, close) = match line.strip_prefix("[[") {
+        Some(body) => (body, "]]"),
+        None => (line.strip_prefix('[')?, "]"),
+    };
+    let end = body.find(']')?;
+    let inner = body.get(..end)?.trim();
+    let rest = body.get(end..)?.strip_prefix(close)?.trim_start();
+    let header =
+        !inner.is_empty() && !inner.contains('[') && (rest.is_empty() || rest.starts_with('#'));
+    header.then_some((close == "]").then_some(inner))
+}
+
+/// Open arrays and inline tables, and an open multi-line string, across lines.
+#[derive(Default)]
+struct TomlNesting {
+    depth: usize,
+    multiline: Option<&'static str>,
+    broken: bool,
+}
+
+impl TomlNesting {
+    fn top_level(&self) -> bool {
+        self.depth == 0 && self.multiline.is_none()
+    }
+
+    fn scan(&mut self, line: &str) {
+        let mut rest = line;
+        loop {
+            if let Some(close) = self.multiline {
+                let Some(at) = rest.find(close) else {
+                    return;
+                };
+                rest = rest.get(at + close.len()..).unwrap_or_default();
+                self.multiline = None;
+            }
+            let Some(at) = rest.find(['"', '\'', '[', ']', '{', '}', '#']) else {
+                return;
+            };
+            let (Some(token), Some(after)) = (rest.get(at..), rest.get(at + 1..)) else {
+                return;
+            };
+            rest = after;
+            match token.as_bytes().first() {
+                Some(b'#') => return,
+                Some(b'[' | b'{') => self.depth += 1,
+                Some(b']' | b'}') => match self.depth.checked_sub(1) {
+                    Some(depth) => self.depth = depth,
+                    None => self.broken = true,
+                },
+                Some(&quote) => {
+                    let triple = if quote == b'"' { "\"\"\"" } else { "'''" };
+                    if token.starts_with(triple) {
+                        self.multiline = Some(triple);
+                        rest = token.get(3..).unwrap_or_default();
+                    } else if let Some(end) = string_end(after, quote) {
+                        rest = after.get(end + 1..).unwrap_or_default();
+                    } else {
+                        self.broken = true;
+                        return;
+                    }
+                }
+                None => return,
+            }
+        }
+    }
+}
+
+/// The index of the closing quote of a one-line string (`\` escapes only in `"` strings).
+fn string_end(body: &str, quote: u8) -> Option<usize> {
+    let mut escaped = false;
+    for (i, b) in body.bytes().enumerate() {
+        match b {
+            _ if escaped => escaped = false,
+            b'\\' if quote == b'"' => escaped = true,
+            _ if b == quote => return Some(i),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn dependency_list(inner: &str) -> bool {
@@ -705,17 +826,45 @@ fn package_rename(line: &str) -> Option<String> {
     None
 }
 
-/// The name before the first of `[<>=!~;@`, space or tab, skipping blank, comment and option
-/// lines.
-fn pip_names(text: &str) -> Vec<String> {
-    let stop = ['[', '<', '>', '=', '!', '~', ';', '@', ' ', '\t'];
-    text.lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with(['#', '-']))
-        .filter_map(|l| l.get(..l.find(stop).unwrap_or(l.len())))
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .collect()
+/// The line breaks of Python's `str.splitlines`, which pip uses.
+const PIP_LINE_BREAKS: [char; 10] = [
+    '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
+];
+/// Options that pull in requirements from elsewhere (not read).
+const PIP_NESTED: [&str; 6] = [
+    "-r",
+    "-c",
+    "-e",
+    "--requirement",
+    "--constraint",
+    "--editable",
+];
+
+/// The name before the first of `[<>=!~;@`, whitespace or a control character, skipping blank,
+/// comment and option lines; a line ending in `\` continues on the next. `complete` is false for
+/// a continuation and for nested requirement files and editable installs.
+fn pip_names(text: &str) -> (Vec<String>, bool) {
+    let stop = |c: char| "[<>=!~;@".contains(c) || c.is_whitespace() || c.is_control();
+    let mut names = Vec::new();
+    let mut complete = true;
+    let mut joined = String::new();
+    for part in text.replace("\r\n", "\n").split(PIP_LINE_BREAKS) {
+        if let Some(head) = part.strip_suffix('\\') {
+            complete = false;
+            joined.push_str(head);
+            continue;
+        }
+        joined.push_str(part);
+        let line = joined.trim();
+        if line.starts_with('-') {
+            complete &= !PIP_NESTED.iter().any(|o| line.starts_with(o));
+        } else if !line.starts_with('#') {
+            let name = line.get(..line.find(stop).unwrap_or(line.len()));
+            names.extend(name.filter(|n| !n.is_empty()).map(str::to_string));
+        }
+        joined.clear();
+    }
+    (names, complete)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -728,15 +877,15 @@ pub struct Detection {
 }
 
 /// Pure. No rule matched → tier 2. A rule's `unless` cancels that rule only. A rule whose tier
-/// is below the default (tier 2) needs a complete listing: it rests on what the repository does
-/// not contain, which a truncated listing cannot show. Evidence: one entry per matching `when`
+/// is below the default (tier 2) needs a complete listing with nothing skipped: it rests on what
+/// the repository does not contain, which a truncated listing or skipped content cannot show. Evidence: one entry per matching `when`
 /// signal (per `paths` / `names` entry), sorted by tier descending then rule id, at most
 /// [`MAX_EVIDENCE`].
 pub fn detect(facts: &RepoFacts, rules: &TierRules) -> Detection {
     let mut tier: Option<PolicyTier> = None;
     let mut evidence = Vec::new();
     for rule in &rules.rules {
-        if rule.tier < PolicyTier::Tier2 && facts.listing_truncated {
+        if rule.tier < PolicyTier::Tier2 && !complete_listing(facts) {
             continue;
         }
         if rule.unless.iter().any(|s| !hits(s, facts).is_empty()) {
@@ -802,7 +951,7 @@ fn hits(signal: &TierSignal, facts: &RepoFacts) -> Vec<(Option<String>, Option<S
                     .is_some_and(|e| DOC_EXTENSIONS.iter().any(|d| e.eq_ignore_ascii_case(d)))
             };
             let only =
-                !facts.listing_truncated && !facts.files.is_empty() && facts.files.iter().all(doc);
+                complete_listing(facts) && !facts.files.is_empty() && facts.files.iter().all(doc);
             if only {
                 vec![(None, None)]
             } else {
@@ -826,6 +975,10 @@ fn hits(signal: &TierSignal, facts: &RepoFacts) -> Vec<(Option<String>, Option<S
             })
             .collect(),
     }
+}
+
+fn complete_listing(facts: &RepoFacts) -> bool {
+    !facts.listing_truncated && !facts.skipped_content
 }
 
 fn basename(rel: &str) -> &str {
@@ -853,6 +1006,9 @@ fn clip(s: String, max: usize) -> String {
         s.chars().take(max).collect()
     }
 }
+
+#[cfg(all(test, unix))]
+mod fifo_tool;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -888,29 +1044,132 @@ mod tests {
         let a = repo.path().join("a");
         std::fs::create_dir(&a).unwrap();
         std::fs::write(a.join("package.json"), b"{}").unwrap();
-        std::fs::write(
-            outside.path().join("package.json"),
-            br#"{"dependencies": {"stripe": "1"}}"#,
-        )
-        .unwrap();
-        let scope = WorkspaceScope::new(&[repo.path().to_path_buf()]).unwrap();
-        let rules = builtin_tier_rules();
+        std::fs::write(outside.path().join("package.json"), PKG_STRIPE).unwrap();
         let mut swapped = false;
-        let facts = collect_facts_with(
-            &scope,
-            repo.path(),
-            &rules,
-            Instant::now() + Duration::from_secs(60),
-            LIMITS,
-            &mut |path: &Path| {
-                assert!(path.ends_with("a/package.json"));
-                std::fs::rename(&a, repo.path().join("a-old")).unwrap();
-                link_dir(outside.path(), &a);
-                swapped = true;
-            },
-        );
+        let facts = with_hooks(repo.path(), Instant::now() + Duration::from_secs(60), {
+            Hooks {
+                before_read_dir: &mut |_| {},
+                before_open: &mut |path: &Path| {
+                    assert!(path.ends_with("a/package.json"));
+                    std::fs::rename(&a, repo.path().join("a-old")).unwrap();
+                    link_dir(outside.path(), &a);
+                    swapped = true;
+                },
+            }
+        });
         assert!(swapped);
         assert_eq!(facts.files, ["a/package.json"]);
+        assert!(facts.dependencies.is_empty());
+        assert!(facts.listing_truncated);
+    }
+
+    fn with_hooks(root: &Path, deadline: Instant, hooks: Hooks<'_>) -> RepoFacts {
+        let scope = WorkspaceScope::new(&[root.to_path_buf()]).unwrap();
+        collect_facts_with(&scope, root, &builtin_tier_rules(), deadline, LIMITS, hooks)
+    }
+
+    /// A directory swapped for a link between its path check and `read_dir`: the check after
+    /// the read discards what was read through the link.
+    #[test]
+    fn dir_swapped_before_read_discarded() {
+        let repo = tmp();
+        let outside = tmp();
+        let a = repo.path().join("a");
+        touch(repo.path(), "a/x.md");
+        touch(outside.path(), "secret.tla");
+        let mut swapped = false;
+        let facts = with_hooks(repo.path(), Instant::now() + Duration::from_secs(60), {
+            Hooks {
+                before_read_dir: &mut |path: &Path| {
+                    if path.ends_with("a") {
+                        std::fs::rename(&a, repo.path().join("a-old")).unwrap();
+                        link_dir(outside.path(), &a);
+                        swapped = true;
+                    }
+                },
+                before_open: &mut |_| {},
+            }
+        });
+        assert!(swapped);
+        assert!(facts.files.is_empty(), "{:?}", facts.files);
+        assert!(facts.listing_truncated);
+    }
+
+    /// The deadline is checked before every manifest, not only before the first.
+    #[test]
+    fn manifest_loop_checks_deadline() {
+        let repo = tmp();
+        touch(repo.path(), "a/package.json");
+        put(repo.path(), "b/package.json", PKG_STRIPE);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut opened = Vec::new();
+        let facts = with_hooks(repo.path(), deadline, {
+            Hooks {
+                before_read_dir: &mut |_| {},
+                before_open: &mut |path: &Path| {
+                    opened.push(path.to_path_buf());
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left + Duration::from_millis(20));
+                },
+            }
+        });
+        assert_eq!(facts.files, ["a/package.json", "b/package.json"]);
+        assert_eq!(opened.len(), 1);
+        assert!(facts.dependencies.is_empty());
+        assert!(facts.stopped_by_deadline);
+        assert!(facts.listing_truncated);
+    }
+
+    /// The manifest is replaced by a FIFO between its path check and the open: the open does
+    /// not block (`O_NONBLOCK`) and the FIFO is not read.
+    #[cfg(unix)]
+    #[test]
+    fn manifest_swapped_for_fifo_does_not_block() {
+        let repo = tmp();
+        let spare = tmp();
+        touch(repo.path(), "package.json");
+        let fifo = spare.path().join("fifo");
+        fifo_tool::make(&fifo);
+        let root = repo.path().to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let target = root.join("package.json");
+            let facts = with_hooks(&root, Instant::now() + Duration::from_secs(60), {
+                Hooks {
+                    before_read_dir: &mut |_| {},
+                    before_open: &mut |_| std::fs::rename(&fifo, &target).unwrap(),
+                }
+            });
+            tx.send(facts).unwrap();
+        });
+        let facts = rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("open blocked");
+        assert_eq!(facts.files, ["package.json"]);
+        assert!(facts.dependencies.is_empty());
+        assert!(facts.listing_truncated);
+    }
+
+    /// The manifest is replaced by a symlink to a file outside the root between its path check
+    /// and the open: the open does not follow it (`O_NOFOLLOW`).
+    #[cfg(unix)]
+    #[test]
+    fn manifest_swapped_for_symlink_not_followed() {
+        let repo = tmp();
+        let outside = tmp();
+        touch(repo.path(), "package.json");
+        let target = outside.path().join("package.json");
+        std::fs::write(&target, PKG_STRIPE).unwrap();
+        let manifest = repo.path().join("package.json");
+        let facts = with_hooks(repo.path(), Instant::now() + Duration::from_secs(60), {
+            Hooks {
+                before_read_dir: &mut |_| {},
+                before_open: &mut |_| {
+                    std::fs::remove_file(&manifest).unwrap();
+                    std::os::unix::fs::symlink(&target, &manifest).unwrap();
+                },
+            }
+        });
         assert!(facts.dependencies.is_empty());
         assert!(facts.listing_truncated);
     }
@@ -919,20 +1178,23 @@ mod tests {
         let scope = WorkspaceScope::new(&[root.to_path_buf()]).unwrap();
         let limits = Limits { files, visited };
         let later = Instant::now() + Duration::from_secs(60);
-        collect_facts_with(
-            &scope,
-            root,
-            &builtin_tier_rules(),
-            later,
-            limits,
-            &mut |_| {},
-        )
+        let hooks = Hooks {
+            before_read_dir: &mut |_| {},
+            before_open: &mut |_| {},
+        };
+        collect_facts_with(&scope, root, &builtin_tier_rules(), later, limits, hooks)
+    }
+
+    const PKG_STRIPE: &[u8] = br#"{"dependencies": {"stripe": "1"}}"#;
+
+    fn put(root: &Path, rel: &str, content: &[u8]) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
     }
 
     fn touch(root: &Path, rel: &str) {
-        let path = root.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"").unwrap();
+        put(root, rel, b"");
     }
 
     /// The same boundaries as the full-size `tier_detect` tests, with small limits.
@@ -986,9 +1248,45 @@ mod tests {
 
     #[test]
     fn cargo_scanner_edge_cases() {
-        let names = cargo_names(
+        let (names, complete) = cargo_names(
             "[[bin]]\nraft = 1\n[dependencies] # c\n'q' = 1\nx = { package = \"openraft\" }\n[dependencies.\"r\"]\npackage = \"async_stripe\"\n[package.metadata]\nopenraft = 1\n",
         );
         assert_eq!(names, ["q", "openraft", "x", "r", "async_stripe"]);
+        assert!(complete);
+
+        // §6 `cargo_line_scanner`: a key under `[package]` is not a dependency (the token scan
+        // in `manifest_names` may still count it).
+        let (names, complete) = cargo_names(
+            "[package]\nraft = \"1\"\n[dependencies]\nopenraft = \"0.9\"\nserde = { version = \"1\", features = [\"raft\"] }\n[dependencies.raft]\nversion = \"0.7\"\n[features]\nopenraft = []\n",
+        );
+        assert_eq!(names, ["openraft", "serde", "raft"]);
+        assert!(complete);
+
+        // Lines inside an array or a multi-line string are neither headers nor keys.
+        let (names, complete) = cargo_names(
+            "[dependencies]\na = [\n[1],\nb = 1,\n]\ns = \"\"\"\n[package]\nc = 1\n\"\"\"\nd = 'x]'\ne = \"y\\\"[\"\nf = 1\n",
+        );
+        assert_eq!(names, ["a", "s", "d", "e", "f"]);
+        assert!(complete);
+
+        for open in [
+            "[dependencies]\na = [\n",
+            "[dependencies]\na = '''\n",
+            "[dependencies]\na = \"x\n",
+            "[dependencies]\na = ]\n",
+            "[dependencies\na = 1\n",
+        ] {
+            assert!(!cargo_names(open).1, "{open}");
+        }
+    }
+
+    #[test]
+    fn pip_scanner_edge_cases() {
+        let (names, complete) = pip_names("a\r\nb\\\r\nc\n# d\n--index-url x\ne\u{85}f\tg\n");
+        assert_eq!(names, ["a", "bc", "e", "f"]);
+        assert!(!complete);
+        let (names, complete) = pip_names("a\n--index-url x\n");
+        assert_eq!(names, ["a"]);
+        assert!(complete);
     }
 }

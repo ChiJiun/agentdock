@@ -4,9 +4,11 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use agentdock_core::payload::project::MAX_TIER_EVIDENCE;
 use agentdock_policy::tier::detect::{
     builtin_tier_rules, collect_facts, detect, rules_version, Ecosystem, RepoFacts, TierRules,
-    MAX_DEPTH, MAX_LISTED_FILES, MAX_MANIFESTS, MAX_MANIFEST_BYTES, MAX_VISITED_ENTRIES,
+    MAX_DEPTH, MAX_EVIDENCE, MAX_LISTED_FILES, MAX_MANIFESTS, MAX_MANIFEST_BYTES,
+    MAX_VISITED_ENTRIES,
 };
 use agentdock_policy::tier::{PolicyTier, TierSignalKind};
 use agentdock_policy::WorkspaceScope;
@@ -44,9 +46,20 @@ fn facts(files: &[&str], truncated: bool) -> RepoFacts {
     RepoFacts {
         files: files.iter().map(|f| f.to_string()).collect(),
         listing_truncated: truncated,
+        skipped_content: false,
         dependencies: Vec::new(),
         stopped_by_deadline: false,
     }
+}
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) {
+    junction::create(target, link).unwrap();
 }
 
 const PKG_STRIPE: &[u8] = br#"{"dependencies": {"stripe": "^14"}}"#;
@@ -213,6 +226,9 @@ fn only_docs_false_when_empty_or_truncated() {
         detect(&facts(&["a.md"], false), &strict).tier,
         PolicyTier::Tier3
     );
+    let mut hidden = facts(&["a.md"], false);
+    hidden.skipped_content = true;
+    assert_eq!(detect(&hidden, &strict).tier, PolicyTier::Tier2);
 }
 
 #[test]
@@ -231,6 +247,117 @@ fn manifest_count_limit() {
     let facts = facts_of(repo.path());
     assert_eq!(facts.dependencies.len(), 1);
     assert!(!facts.listing_truncated);
+}
+
+/// Manifests are taken by (depth, path): the root manifest is read even when the walk lists
+/// `MAX_MANIFESTS` deeper ones before it.
+#[test]
+fn root_manifest_read_first() {
+    let repo = tmp();
+    for i in 0..MAX_MANIFESTS {
+        write(repo.path(), &format!("a/p{i:02}/package.json"), b"{}");
+    }
+    write(repo.path(), "package.json", PKG_STRIPE);
+    let facts = facts_of(repo.path());
+    assert_eq!(facts.files.last().map(String::as_str), Some("package.json"));
+    assert_eq!(facts.dependencies.len(), 1);
+    assert_eq!(facts.dependencies[0].1, "package.json");
+    assert!(facts.listing_truncated);
+}
+
+/// Each directory's entries are processed in byte order of the name (upper case first),
+/// whatever order the OS returns.
+#[test]
+fn walk_order_is_byte_sorted() {
+    let repo = tmp();
+    for rel in [
+        "b.md", "C.md", "a.md", "sub/b.md", "sub/C.md", "sub/a.md", "B/x.md",
+    ] {
+        write(repo.path(), rel, b"");
+    }
+    assert_eq!(
+        facts_of(repo.path()).files,
+        ["B/x.md", "C.md", "a.md", "b.md", "sub/C.md", "sub/a.md", "sub/b.md"]
+    );
+}
+
+/// What the walk leaves out (a skip dir other than `.git`, a link or junction) may hide code, so
+/// rules below tier 2 and `only_docs` do not hold; the listing itself is not truncated.
+#[test]
+fn skipped_content_blocks_low_tiers() {
+    let rules = builtin_tier_rules();
+    let repo = tmp();
+    write(repo.path(), "README.md", b"");
+    write(repo.path(), "vendor/app.py", b"");
+    let got = facts_of(repo.path());
+    assert_eq!(got.files, ["README.md"]);
+    assert!(got.skipped_content);
+    assert!(!got.listing_truncated);
+    assert_eq!(rule_ids(repo.path()), (PolicyTier::Tier2, vec![]));
+
+    write(repo.path(), "mkdocs.yml", b"");
+    assert_eq!(rule_ids(repo.path()), (PolicyTier::Tier2, vec![]));
+
+    // Skip dirs compare ASCII case-insensitively.
+    let repo = tmp();
+    write(repo.path(), "README.md", b"");
+    write(repo.path(), "Node_Modules/x/index.js", b"");
+    let got = facts_of(repo.path());
+    assert_eq!(got.files, ["README.md"]);
+    assert!(got.skipped_content);
+
+    // A link or junction to a folder of documents is left out too.
+    let repo = tmp();
+    let outside = tmp();
+    write(repo.path(), "README.md", b"");
+    write(outside.path(), "x.md", b"");
+    link_dir(outside.path(), &repo.path().join("docs"));
+    let got = facts_of(repo.path());
+    assert_eq!(got.files, ["README.md"]);
+    assert!(got.skipped_content);
+    assert_eq!(detect(&got, &rules).tier, PolicyTier::Tier2);
+
+    // `.git` holds the history of the listed files, not other content.
+    let repo = tmp();
+    write(repo.path(), "README.md", b"");
+    write(repo.path(), ".git/hooks/pre-commit", b"");
+    let got = facts_of(repo.path());
+    assert!(!got.skipped_content);
+    assert_eq!(detect(&got, &rules).tier, PolicyTier::Tier0);
+
+    // The gate reads the flag, not only the listing.
+    let mut hidden = facts(&["mkdocs.yml", "docs/index.md"], false);
+    assert_eq!(detect(&hidden, &rules).tier, PolicyTier::Tier0);
+    hidden.skipped_content = true;
+    let d = detect(&hidden, &rules);
+    assert_eq!(d.tier, PolicyTier::Tier2);
+    assert!(d.evidence.is_empty());
+}
+
+/// A name that is not valid Unicode cannot be listed: the listing is truncated.
+#[test]
+fn non_utf8_file_name_truncates() {
+    let repo = tmp();
+    write(repo.path(), "README.md", b"");
+    #[cfg(windows)]
+    let name = {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Vec<u16> = [0xD800].into_iter().chain("x.md".encode_utf16()).collect();
+        std::ffi::OsString::from_wide(&wide)
+    };
+    #[cfg(unix)]
+    let name = {
+        use std::os::unix::ffi::OsStrExt;
+        std::ffi::OsStr::from_bytes(b"\xFFx.md").to_os_string()
+    };
+    std::fs::write(repo.path().join(name), b"").unwrap();
+    let facts = facts_of(repo.path());
+    assert_eq!(facts.files, ["README.md"]);
+    assert!(facts.listing_truncated);
+    assert_eq!(
+        detect(&facts, &builtin_tier_rules()).tier,
+        PolicyTier::Tier2
+    );
 }
 
 #[test]
@@ -350,6 +477,87 @@ fn hostile_manifests_fail_safe() {
         ),
         ("requirements.txt", b"stripe\n\xFF\n".to_vec(), true, true),
         ("requirements.txt", vec![0xFF, 0xFE, b's'], false, true),
+        // Cargo: a `[` line inside an array or a multi-line string is not a section header.
+        (
+            "Cargo.toml",
+            b"[dependencies]\na = [\n[1],\n]\nasync-stripe = \"1\"\n".to_vec(),
+            true,
+            false,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\na = \"\"\"\n[package]\n\"\"\"\nasync-stripe = \"1\"\n".to_vec(),
+            true,
+            false,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\nb = '''\n[package]\n'''\nasync_stripe = \"1\"\n".to_vec(),
+            true,
+            false,
+        ),
+        // Still open at the end of the file: incomplete.
+        (
+            "Cargo.toml",
+            b"[dependencies]\nasync-stripe = [\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\na = \"\"\"\n".to_vec(),
+            false,
+            true,
+        ),
+        // A form the scanner does not know (a multi-line inline table): the name still counts.
+        (
+            "Cargo.toml",
+            b"[dependencies]\npay = {\n  package = \"async-stripe\"\n}\n".to_vec(),
+            true,
+            false,
+        ),
+        // pip splits lines like Python's `str.splitlines`.
+        ("requirements.txt", b"flask\rstripe\n".to_vec(), true, false),
+        (
+            "requirements.txt",
+            b"flask\x0cstripe\n".to_vec(),
+            true,
+            false,
+        ),
+        (
+            "requirements.txt",
+            "flask\u{2028}stripe\n".as_bytes().to_vec(),
+            true,
+            false,
+        ),
+        // A continuation joins lines; nested files and editable installs are not read.
+        ("requirements.txt", b"stri\\\npe==7\n".to_vec(), true, true),
+        ("requirements.txt", b"-r base.txt\n".to_vec(), false, true),
+        (
+            "requirements.txt",
+            b"--requirement=b.txt\n".to_vec(),
+            false,
+            true,
+        ),
+        (
+            "requirements.txt",
+            b"-c c.txt\nflask\n".to_vec(),
+            false,
+            true,
+        ),
+        (
+            "requirements.txt",
+            b"-e git+https://x/y.git#egg=stripe\n".to_vec(),
+            true,
+            true,
+        ),
+        // Other options are harmless.
+        (
+            "requirements.txt",
+            b"--index-url https://x/simple\nstripe\n".to_vec(),
+            true,
+            false,
+        ),
     ];
     for (name, content, stripe, truncated) in cases {
         let repo = tmp();
@@ -424,9 +632,11 @@ fn symlink_not_followed() {
     );
 }
 
+/// A FIFO met by the walk is neither listed nor opened (`detect.rs` tests swap one in before
+/// the open).
 #[cfg(unix)]
 #[test]
-fn fifo_manifest_does_not_block() {
+fn fifo_in_walk_is_skipped() {
     let repo = tmp();
     let fifo = repo.path().join("package.json");
     // mkfifo through libc would need unsafe; the system `mkfifo` tool is not a repository file.
@@ -434,6 +644,7 @@ fn fifo_manifest_does_not_block() {
     assert!(status.unwrap().success());
     let facts = facts_of(repo.path());
     assert!(facts.files.is_empty());
+    assert!(facts.skipped_content);
 }
 
 #[cfg(windows)]
@@ -570,8 +781,9 @@ fn unless_cancels_rule() {
     assert_eq!(rules_version(&rules), "builtin-9");
 }
 
+/// Detection fills at most `MAX_TIER_EVIDENCE - 1` entries: one is left for the declaration.
 #[test]
-fn evidence_truncated_at_32() {
+fn evidence_truncated_leaves_declaration_slot() {
     let rules = table(
         r#"{"version": 1, "skip_dirs": [], "rules": [
             {"id": "t.b", "tier": 4, "when": [{"signal": "dir_has_files", "dir": "d"}],
@@ -589,10 +801,19 @@ fn evidence_truncated_at_32() {
     };
     let d = detect(&f, &rules);
     assert_eq!(d.tier, PolicyTier::Tier4);
-    assert_eq!(d.evidence.len(), 32);
+    assert_eq!(MAX_EVIDENCE, MAX_TIER_EVIDENCE - 1);
+    assert_eq!(d.evidence.len(), MAX_EVIDENCE);
     assert!(d.evidence_truncated);
     assert_eq!(d.evidence[0].rule_id, "t.b");
     assert_eq!(d.evidence[0].signal, TierSignalKind::DirHasFiles);
+    // Exactly `MAX_EVIDENCE` entries are not truncated.
+    let f = RepoFacts {
+        files: (0..MAX_EVIDENCE).map(|i| format!("f{i}")).collect(),
+        ..facts(&[], false)
+    };
+    let d = detect(&f, &rules);
+    assert_eq!(d.evidence.len(), MAX_EVIDENCE);
+    assert!(!d.evidence_truncated);
 }
 
 #[test]
