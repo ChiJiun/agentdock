@@ -297,7 +297,7 @@ async fn write_cap_counts_bytes_not_characters() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn response_of_the_wrong_kind_is_refused_and_reported() {
     let mut h = start(enabled()).await;
-    let prompt = h.prompt("go");
+    let prompt = h.prompt("FS-MESSAGES: on");
     let mut text = String::new();
     let (read, _) = wait_fs(&mut h.rx, &mut text).await;
     assert!(matches!(
@@ -319,6 +319,9 @@ async fn response_of_the_wrong_kind_is_refused_and_reported() {
     ));
     assert_eq!(finished(prompt).await, StopReason::EndTurn);
     text.push_str(&drain_now(&mut h.rx).0);
-    assert_eq!(text, "read=error -32603 write=error -32603");
+    assert_eq!(
+        text,
+        "read=error -32603 file operation failed write=error -32603 file operation failed"
+    );
     h.conn.shutdown().await;
 }
