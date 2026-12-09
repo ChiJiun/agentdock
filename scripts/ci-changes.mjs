@@ -1,3 +1,4 @@
+throw new Error('CI path-filter fail-safe probe; not to be merged');
 // Decides which CI jobs a change needs. Used by the `changes` job of rust.yml and frontend.yml.
 // Fails safe: any path not listed below, an empty file list, or an event other than
 // pull_request / schedule runs every job. Only paths known to be read by no test may skip.
