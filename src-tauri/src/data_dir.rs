@@ -5,7 +5,7 @@
 //! (its lock file is opened without `create`). Everything written goes into the new directory,
 //! and only entries this module put there itself are ever replaced or removed.
 
-use std::fs::{self, File, TryLockError};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -22,13 +22,29 @@ const STAGING_DIR: &str = ".legacy-import";
 /// Top-level names a copy renamed into the new directory (so a retry or "start empty" can remove
 /// them). A name is added only after its target place was found free, and before the rename.
 const IMPORT_LIST: &str = ".legacy-import.json";
-/// Not copied: the single-instance lock, git hook stubs rebuilt on demand, unused worktree root.
-const NOT_COPIED: [&str; 3] = [LOCK_FILE, "git-empty-hooks", WORKTREES_DIR];
+/// An empty file in the new directory; every decision holds its lock throughout, so two AgentDock
+/// processes never decide at the same time (review r2). It is kept afterwards.
+const DECISION_LOCK: &str = ".legacy-import.lock";
 /// The store's single-instance lock (`agentdock-store` `open.rs` `take_lock`).
 const LOCK_FILE: &str = "agentdock.sqlite3.lock";
 /// Temp files of [`write_atomic`] an interrupted write may leave behind.
 const TMP_LIST: &str = ".legacy-import.json.tmp";
 const TMP_MARKER: &str = "legacy-data.json.tmp";
+/// Never copied, and never removed through the import list: the single-instance lock, git hook
+/// stubs rebuilt on demand, the unused worktree root, and this module's own control files.
+const NOT_COPIED: [&str; 9] = [
+    LOCK_FILE,
+    "git-empty-hooks",
+    WORKTREES_DIR,
+    LEGACY_MARKER,
+    STAGING_DIR,
+    IMPORT_LIST,
+    DECISION_LOCK,
+    TMP_LIST,
+    TMP_MARKER,
+];
+/// Files SQLite pairs with the database; one the copy did not bring must not meet the copied one.
+const DB_COMPANIONS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDirs {
@@ -54,14 +70,38 @@ pub enum LegacyDataError {
     /// The `io::ErrorKind` name only, never a path or file content.
     #[error("copying failed: {0}")]
     Io(String),
-    /// The database is already in place; only saving the choice failed (retrying finishes it).
+    /// The database is already in place; only saving the choice failed (retrying or the next
+    /// start finishes it).
     #[error("the data was copied but the choice could not be saved: {0}")]
     MarkerFailed(String),
     #[error("the choice was already made")]
     AlreadyDecided,
+    #[error("another AgentDock window is applying a choice")]
+    InProgress,
+    /// The message is only the top-level name in the way (a plain file name, never a path); the
+    /// frontend shows it.
+    #[error("{0}")]
+    TargetNotEmpty(String),
+    /// The `io::ErrorKind` name only.
+    #[error("starting with empty data failed: {0}")]
+    SkipFailed(String),
 }
 
 impl LegacyDataError {
+    /// One value of every variant, in the order of `tests/fixtures/ipc/startup_states.json`.
+    #[doc(hidden)]
+    pub const ALL: [LegacyDataError; 9] = [
+        LegacyDataError::NothingToCopy,
+        LegacyDataError::TargetHasDatabase,
+        LegacyDataError::LegacyInUse,
+        LegacyDataError::Io(String::new()),
+        LegacyDataError::MarkerFailed(String::new()),
+        LegacyDataError::AlreadyDecided,
+        LegacyDataError::InProgress,
+        LegacyDataError::TargetNotEmpty(String::new()),
+        LegacyDataError::SkipFailed(String::new()),
+    ];
+
     /// Stable IPC code; `tests/fixtures/ipc/startup_states.json` lists every one.
     pub fn code(&self) -> &'static str {
         match self {
@@ -71,6 +111,9 @@ impl LegacyDataError {
             LegacyDataError::Io(_) => "copy_failed",
             LegacyDataError::MarkerFailed(_) => "marker_failed",
             LegacyDataError::AlreadyDecided => "already_decided",
+            LegacyDataError::InProgress => "in_progress",
+            LegacyDataError::TargetNotEmpty(_) => "target_not_empty",
+            LegacyDataError::SkipFailed(_) => "skip_failed",
         }
     }
 }
@@ -154,8 +197,8 @@ pub fn legacy_state(dirs: &DataDirs) -> LegacyState {
 }
 
 /// Copies into `<data_dir>/.legacy-import/`, then renames each top-level entry into place, the
-/// database files last, then writes the `copied` marker. Holds the legacy store's lock for the
-/// whole copy. Skips `worktrees`, `git-empty-hooks`, the lock and symlinks. Reads the legacy dir only.
+/// database files last, then writes the `copied` marker. Holds the decision lock and the legacy
+/// store's lock for the whole copy. Skips [`NOT_COPIED`] and symlinks. Reads the legacy dir only.
 pub fn copy_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
     copy_legacy_with(dirs, &mut |_| Ok(()))
 }
@@ -172,13 +215,14 @@ pub fn copy_legacy_with(
         .as_ref()
         .ok_or(LegacyDataError::NothingToCopy)?;
     let data = &dirs.data_dir;
+    let _decision = lock_decision(data)?;
     if data.join(LEGACY_MARKER).exists() {
         return Err(LegacyDataError::AlreadyDecided);
     }
     if data.join(DB_FILE_NAME).exists() {
         // Review r4 #23: our own copy already renamed the database (only the marker is missing).
-        if read_list(data).iter().any(|n| n == DB_FILE_NAME) {
-            return finish(data, legacy, before);
+        if copied_database_in_place(data) {
+            return finish(data, Some(legacy.as_path()), before);
         }
         return Err(LegacyDataError::TargetHasDatabase);
     }
@@ -188,8 +232,14 @@ pub fn copy_legacy_with(
     let _lock = lock_legacy(legacy)?;
     // A retry starts from scratch (§5 step 4): what an earlier run renamed into place goes first,
     // so nothing of it (a stale `-wal` above all) can outlive this run.
-    remove_listed(data, |_| true)?;
+    remove_listed(data)?;
     remove_path(&data.join(IMPORT_LIST))?;
+    for suffix in DB_COMPANIONS {
+        let name = format!("{DB_FILE_NAME}{suffix}");
+        if fs::symlink_metadata(data.join(&name)).is_ok() {
+            return Err(LegacyDataError::TargetNotEmpty(name));
+        }
+    }
     let staging = data.join(STAGING_DIR);
     remove_path(&staging)?;
     fs::create_dir_all(&staging)?;
@@ -200,8 +250,7 @@ pub fn copy_legacy_with(
             eprintln!("agentdock: legacy copy skipped an entry with a non-UTF-8 name");
             continue;
         };
-        if !NOT_COPIED.contains(&name.as_str()) && copy_entry(&entry.path(), &staging.join(&name))?
-        {
+        if is_plain_name(&name) && copy_entry(&entry.path(), &staging.join(&name))? {
             names.push(name);
         }
     }
@@ -214,7 +263,10 @@ pub fn copy_legacy_with(
         before(name)?;
         // Only a free place is taken (review r1 B1): the name is listed once nothing of the user's
         // is there, and before the rename, so a retry or "start empty" removes only our own copy.
-        clear_target(&data.join(name))?;
+        clear_target(&data.join(name)).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => LegacyDataError::TargetNotEmpty(name.clone()),
+            _ => e.into(),
+        })?;
         list.push(name.clone());
         write_atomic(
             &data.join(IMPORT_LIST),
@@ -222,7 +274,7 @@ pub fn copy_legacy_with(
         )?;
         fs::rename(staging.join(name), data.join(name))?;
     }
-    finish(data, legacy, before)
+    finish(data, Some(legacy.as_path()), before)
 }
 
 /// The database goes last (its `-wal`/`-shm` just before), so an interrupted copy has no database.
@@ -235,15 +287,21 @@ fn rename_rank(name: &str) -> u8 {
     }
 }
 
+/// The database in the new folder is the one a copy renamed there: the copy is complete except
+/// for the marker.
+fn copied_database_in_place(data: &Path) -> bool {
+    data.join(DB_FILE_NAME).exists() && read_list(data).iter().any(|n| n == DB_FILE_NAME)
+}
+
 /// The database is in place. Once the marker is written the copy is done; the cleanup after it
 /// is best effort (a leftover list or staging dir is harmless once the marker exists).
 fn finish(
     data: &Path,
-    legacy: &Path,
+    legacy: Option<&Path>,
     before: &mut dyn FnMut(&str) -> io::Result<()>,
 ) -> Result<(), LegacyDataError> {
     before(LEGACY_MARKER)
-        .and_then(|()| write_marker(data, Decision::Copied, Some(legacy)))
+        .and_then(|()| write_marker(data, Decision::Copied, legacy))
         .map_err(|e| LegacyDataError::MarkerFailed(format!("{:?}", e.kind())))?;
     for leftover in [IMPORT_LIST, STAGING_DIR, TMP_LIST, TMP_MARKER] {
         if remove_path(&data.join(leftover)).is_err() {
@@ -253,36 +311,84 @@ fn finish(
     Ok(())
 }
 
+/// Review r2 #4/#8: on start, a copy whose database is in place but whose marker was never
+/// written (`marker_failed` and then closed, or a crash in between) is finished: the `copied`
+/// marker is written and the list and staging dir are removed. `Ok(true)` when it did that.
+pub fn finish_interrupted_copy(dirs: &DataDirs) -> Result<bool, LegacyDataError> {
+    let data = &dirs.data_dir;
+    if data.join(LEGACY_MARKER).exists() || !copied_database_in_place(data) {
+        return Ok(false);
+    }
+    let _decision = lock_decision(data)?;
+    if data.join(LEGACY_MARKER).exists() || !copied_database_in_place(data) {
+        return Ok(false);
+    }
+    finish(data, dirs.legacy_dir.as_deref(), &mut |_| Ok(()))?;
+    Ok(true)
+}
+
 /// "Start with empty data": removes the staging dir and every entry listed in the import list
 /// (what an interrupted or failed copy renamed into place), then the list, then writes the
-/// `skipped` marker. Touches nothing it did not copy itself; never the legacy dir. A database
-/// that is in place is kept with its `-wal`/`-shm` (review r1: never delete a database in place).
+/// `skipped` marker. Touches nothing it did not copy itself; never the legacy dir. A database in
+/// place is never listed unless a copy put it there, and that means the copy is complete, so this
+/// refuses (review r2 #5) instead of deleting the rest of it.
 pub fn skip_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
     let data = &dirs.data_dir;
+    let _decision = lock_decision(data).map_err(as_skip)?;
     if data.join(LEGACY_MARKER).exists() {
         return Err(LegacyDataError::AlreadyDecided);
     }
-    remove_path(&data.join(STAGING_DIR))?;
-    let keep_db = data.join(DB_FILE_NAME).exists();
-    remove_listed(data, |name| !(keep_db && name.starts_with(DB_FILE_NAME)))?;
-    remove_path(&data.join(IMPORT_LIST))?;
-    write_marker(data, Decision::Skipped, dirs.legacy_dir.as_deref())?;
+    if copied_database_in_place(data) {
+        return Err(LegacyDataError::MarkerFailed(
+            "the copy is already complete".to_string(),
+        ));
+    }
+    let skip = || -> io::Result<()> {
+        remove_path(&data.join(STAGING_DIR))?;
+        remove_listed(data)?;
+        remove_path(&data.join(IMPORT_LIST))?;
+        write_marker(data, Decision::Skipped, dirs.legacy_dir.as_deref())
+    };
+    skip().map_err(|e| as_skip(e.into()))?;
     for tmp in [TMP_LIST, TMP_MARKER] {
         let _ = remove_path(&data.join(tmp));
     }
     Ok(())
 }
 
-/// Removes the listed entries `which` selects; a name that is not a plain file name is ignored.
-fn remove_listed(data: &Path, which: impl Fn(&str) -> bool) -> io::Result<()> {
+fn as_skip(e: LegacyDataError) -> LegacyDataError {
+    match e {
+        LegacyDataError::Io(kind) => LegacyDataError::SkipFailed(kind),
+        other => other,
+    }
+}
+
+/// Removes the listed entries; a name the copy would never list is ignored.
+fn remove_listed(data: &Path) -> io::Result<()> {
     for name in read_list(data) {
         if !is_plain_name(&name) {
-            eprintln!("agentdock: ignored a non-plain name in {IMPORT_LIST}");
-        } else if which(&name) {
+            eprintln!("agentdock: ignored a name in {IMPORT_LIST} the copy never lists");
+        } else {
             remove_path(&data.join(&name))?;
         }
     }
     Ok(())
+}
+
+/// The decision lock in the new directory (created there if needed, never in the legacy dir).
+/// Another process holding it → `InProgress`.
+fn lock_decision(data: &Path) -> Result<File, LegacyDataError> {
+    fs::create_dir_all(data)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(data.join(DECISION_LOCK))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(TryLockError::WouldBlock) => Err(LegacyDataError::InProgress),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 /// The legacy store's lock, opened read-only without `create`. A missing file means no lock-taking
@@ -342,12 +448,20 @@ fn remove_path(path: &Path) -> io::Result<()> {
     }
 }
 
+/// A single path component that names an entry of its own: Win32 turns a trailing `.` or space
+/// away (`...`, `. ` would name the folder itself, review r2 #2), a `:` names a stream or drive,
+/// and [`NOT_COPIED`] (in any case, as Windows compares) is never the copy's.
 fn is_plain_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
-    matches!(
+    let single = matches!(
         (parts.next(), parts.next()),
         (Some(std::path::Component::Normal(_)), None)
-    )
+    );
+    let stream_or_drive = cfg!(windows) && name.contains(':');
+    single
+        && !stream_or_drive
+        && !name.ends_with(['.', ' '])
+        && !NOT_COPIED.iter().any(|n| n.eq_ignore_ascii_case(name))
 }
 
 fn read_list(data: &Path) -> Vec<String> {

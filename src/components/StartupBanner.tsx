@@ -13,6 +13,9 @@ const legacyErrorKeys: Record<LegacyErrorCode, MessageKey> = {
   copy_failed: 'startup.legacy.error.copy_failed',
   marker_failed: 'startup.legacy.error.marker_failed',
   already_decided: 'startup.legacy.error.already_decided',
+  in_progress: 'startup.legacy.error.in_progress',
+  target_not_empty: 'startup.legacy.error.target_not_empty',
+  skip_failed: 'startup.legacy.error.skip_failed',
 };
 /** The buttons left after an error where the default (copy when old data exists, skip) is wrong. */
 const OFFERS: Partial<Record<LegacyErrorCode, { copy: boolean; skip: boolean }>> = {
@@ -20,32 +23,48 @@ const OFFERS: Partial<Record<LegacyErrorCode, { copy: boolean; skip: boolean }>>
   target_has_database: { copy: false, skip: true },
   marker_failed: { copy: true, skip: false },
   already_decided: { copy: false, skip: false },
+  in_progress: { copy: false, skip: false },
 };
 
-function errorCode(e: unknown): string {
-  return typeof e === 'object' && e !== null && typeof (e as { code?: unknown }).code === 'string'
-    ? (e as { code: string }).code : 'internal';
+type Kind = 'copy' | 'skip';
+interface Failure { code: string; message: string; pressed: Kind }
+
+function failure(e: unknown, pressed: Kind): Failure {
+  const o = typeof e === 'object' && e !== null ? e as { code?: unknown; message?: unknown } : {};
+  return {
+    code: typeof o.code === 'string' ? o.code : 'internal',
+    message: typeof o.message === 'string' ? o.message : '',
+    pressed,
+  };
 }
 
 /** The `legacy_data` exits (P1-4): copy the old data or start empty; both restart the app. */
 function LegacyDataPanel({ legacyDir, dataDir, found }: { legacyDir: string; dataDir: string; found: boolean }) {
   const tr = useT();
-  const [busy, setBusy] = useState<'copy' | 'skip' | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<Kind | null>(null);
+  const [error, setError] = useState<Failure | null>(null);
   const copyRef = useRef<HTMLButtonElement>(null);
   const skipRef = useRef<HTMLButtonElement>(null);
-  const known = error !== null && Object.prototype.hasOwnProperty.call(legacyErrorKeys, error);
-  const offer = (known ? OFFERS[error as LegacyErrorCode] : undefined) ?? { copy: found, skip: true };
-  // A removed button takes the focus with it; move it to the button that is left.
+  const alertRef = useRef<HTMLSpanElement>(null);
+  const code = error?.code;
+  const known = code !== undefined && Object.prototype.hasOwnProperty.call(legacyErrorKeys, code);
+  const offer = (known ? OFFERS[code as LegacyErrorCode] : undefined) ?? { copy: found, skip: true };
+  // Review r2 B1: the pressed button keeps the focus while it is there, so Enter retries and never
+  // turns into the other, irreversible choice; a removed one hands it to what is left.
   useEffect(() => {
-    if (error !== null) (skipRef.current ?? copyRef.current)?.focus();
+    if (error === null) return;
+    const pressed = error.pressed === 'copy' ? copyRef.current : skipRef.current;
+    (pressed ?? copyRef.current ?? skipRef.current ?? alertRef.current)?.focus();
   }, [error]);
-  const run = (kind: 'copy' | 'skip', call: () => Promise<void>) => {
+  const run = (kind: Kind, call: () => Promise<void>) => {
     setBusy(kind);
     setError(null);
     // On success the app restarts, so the buttons stay disabled.
-    call().catch((e: unknown) => { setError(errorCode(e)); setBusy(null); });
+    call().catch((e: unknown) => { setError(failure(e, kind)); setBusy(null); });
   };
+  const errorText = (f: Failure) => !known ? tr('startup.legacy.error.other', { code: f.code })
+    : f.code === 'target_not_empty' ? tr('startup.legacy.error.target_not_empty', { name: f.message })
+      : tr(legacyErrorKeys[f.code as LegacyErrorCode]);
   return <span>
     <strong>{tr('startup.legacy.title', { folder: dataDir })}</strong> {tr(found ? 'startup.legacy.found' : 'startup.legacy.unfinished', { path: legacyDir })}
     <br/>
@@ -55,7 +74,7 @@ function LegacyDataPanel({ legacyDir, dataDir, found }: { legacyDir: string; dat
     {offer.skip &&
       <button ref={skipRef} type="button" disabled={busy !== null} onClick={() => run('skip', legacyDataSkip)}>{tr('startup.legacy.skip')}</button>}
     {busy !== null && <><br/>{tr(busy === 'copy' ? 'startup.legacy.copying' : 'startup.legacy.skipping')}</>}
-    {error !== null && <><br/><span role="alert">{known ? tr(legacyErrorKeys[error as LegacyErrorCode]) : tr('startup.legacy.error.other', { code: error })}</span></>}
+    {error !== null && <><br/><span ref={alertRef} role="alert" tabIndex={-1}>{errorText(error)}</span></>}
   </span>;
 }
 

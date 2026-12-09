@@ -5,15 +5,19 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use agentdock_desktop::data_dir::{
-    copy_legacy, copy_legacy_with, dirs_from, legacy_state, skip_legacy, DataDirs, LegacyDataError,
-    LegacyState, LEGACY_MARKER,
+    copy_legacy, copy_legacy_with, dirs_from, finish_interrupted_copy, legacy_state, skip_legacy,
+    DataDirs, LegacyDataError, LegacyState, LEGACY_MARKER,
 };
 
 const DB: &str = "agentdock.sqlite3";
 const LOCK: &str = "agentdock.sqlite3.lock";
+/// The empty file both decisions hold a lock on (review r2: one decision across processes).
+const DECISION_LOCK: &str = ".legacy-import.lock";
 
 struct Fixture {
     root: PathBuf,
@@ -71,7 +75,7 @@ impl Drop for Fixture {
     }
 }
 
-/// Every entry below `dir` with its bytes (`None` for a directory).
+/// Every entry below `dir` with its bytes (`None` for a directory), except the empty decision lock.
 fn snapshot(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<String, Option<Vec<u8>>>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -84,7 +88,13 @@ fn snapshot(dir: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if path.is_dir() {
+            if rel == DECISION_LOCK {
+                assert_eq!(
+                    fs::read(&path).unwrap(),
+                    b"",
+                    "the decision lock stays empty"
+                );
+            } else if path.is_dir() {
                 out.insert(rel, None);
                 walk(base, &path, out);
             } else {
@@ -101,6 +111,7 @@ fn names(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = fs::read_dir(dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != DECISION_LOCK)
         .collect();
     v.sort();
     v
@@ -201,6 +212,7 @@ fn copy_moves_db_last_and_skips_worktrees() {
         "the legacy dir is never written"
     );
     assert_eq!(legacy_state(&fx.dirs), LegacyState::None);
+    assert!(!fx.legacy().join(DECISION_LOCK).exists());
 }
 
 #[test]
@@ -233,7 +245,10 @@ fn copy_refuses_when_legacy_locked() {
         copy_legacy(&fx.dirs),
         Err(LegacyDataError::LegacyInUse)
     ));
-    assert!(!fx.data().exists(), "nothing written to the new dir");
+    assert!(
+        snapshot(fx.data()).is_empty(),
+        "nothing written to the new dir"
+    );
     drop(held);
     assert_eq!(snapshot(fx.legacy()), before);
     copy_legacy(&fx.dirs).unwrap();
@@ -370,7 +385,10 @@ fn foreign_entries_survive_retry_and_skip() {
     fs::write(fx.data().join("artifacts").join("x"), b"mine too").unwrap();
     let before = snapshot(fx.data());
     for _ in 0..2 {
-        assert!(matches!(copy_legacy(&fx.dirs), Err(LegacyDataError::Io(_))));
+        assert!(matches!(
+            copy_legacy(&fx.dirs),
+            Err(LegacyDataError::TargetNotEmpty(name)) if name == "adapters.json"
+        ));
         let list = fs::read(fx.data().join(".legacy-import.json")).unwrap_or_default();
         assert!(!String::from_utf8_lossy(&list).contains("adapters.json"));
     }
@@ -417,10 +435,10 @@ fn a_saved_choice_is_final() {
     assert_eq!(snapshot(fx.data()), after_copy);
 }
 
-/// Review r1: "start empty" never deletes a database that is already in place, even one the copy
-/// renamed before saving the choice failed.
+/// Review r2 #5/#9: once the copied database is in place the copy is complete except for the
+/// marker; "start empty" refuses instead of deleting half of it, and the next start finishes it.
 #[test]
-fn skip_keeps_a_database_in_place() {
+fn a_complete_copy_is_finished_not_undone() {
     let fx = Fixture::new("skip-db").old_store();
     let fail_at_marker = |name: &str| {
         if name == LEGACY_MARKER {
@@ -430,12 +448,30 @@ fn skip_keeps_a_database_in_place() {
         }
     };
     assert!(copy_legacy_with(&fx.dirs, &mut { fail_at_marker }).is_err());
-    skip_legacy(&fx.dirs).unwrap();
-    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"old database");
-    assert!(fx.data().join("agentdock.sqlite3-wal").exists());
-    assert!(!fx.data().join("policy.json").exists());
+    let copied = snapshot(fx.data());
+    assert!(matches!(
+        skip_legacy(&fx.dirs),
+        Err(LegacyDataError::MarkerFailed(_))
+    ));
+    assert_eq!(snapshot(fx.data()), copied, "nothing of the copy removed");
+    assert!(finish_interrupted_copy(&fx.dirs).unwrap());
+    assert_eq!(decision(fx.data()), "copied");
+    assert!(!fx.data().join(".legacy-import.json").exists());
+    assert!(!fx.data().join(".legacy-import").exists());
+    assert!(fx.data().join("policy.json").exists());
+    assert_eq!(legacy_state(&fx.dirs), LegacyState::None);
+    assert!(!finish_interrupted_copy(&fx.dirs).unwrap());
 }
 
+/// Review r2 #4: a database the copy did not put there is never claimed as a finished copy.
+#[test]
+fn a_foreign_database_is_not_a_finished_copy() {
+    let fx = Fixture::new("own-db").old_store();
+    fs::create_dir_all(fx.data()).unwrap();
+    fs::write(fx.data().join(DB), b"mine").unwrap();
+    assert!(!finish_interrupted_copy(&fx.dirs).unwrap());
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+}
 /// Review r1: the same folder under another spelling or through a link, and nested folders, are
 /// never a legacy folder (a nested copy would read its own output).
 #[test]
@@ -492,4 +528,187 @@ fn symlinked_legacy_db_is_not_pending() {
         Err(LegacyDataError::NothingToCopy)
     ));
     assert!(!fx.data().join(LEGACY_MARKER).exists());
+}
+
+/// Review r2 #2: names Win32 turns into the folder itself (`...`, `. `), names with a trailing dot
+/// or space, and names the copy never lists are ignored, so "start empty" cannot remove the new
+/// folder or anything of the user's.
+#[test]
+fn odd_names_in_the_list_are_ignored() {
+    let fx = Fixture::new("odd-names").old_store();
+    fs::create_dir_all(fx.data().join("worktrees").join("t1")).unwrap();
+    fs::write(fx.data().join("worktrees").join("t1").join("x"), b"keep").unwrap();
+    fs::write(fx.data().join("a"), b"keep").unwrap();
+    let list = serde_json::json!([
+        "...",
+        ". ",
+        ".. ",
+        " ",
+        "",
+        "a.",
+        "a ",
+        "WORKTREES",
+        "worktrees",
+        ".legacy-import.lock"
+    ]);
+    fs::write(fx.data().join(".legacy-import.json"), list.to_string()).unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join("a")).unwrap(), b"keep");
+    assert_eq!(
+        fs::read(fx.data().join("worktrees").join("t1").join("x")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// Review r2 #3: files named like AgentDock's own control files in the old folder stay behind; a
+/// copy that fails before the database therefore leaves no marker.
+#[test]
+fn control_files_in_the_old_folder_are_not_copied() {
+    let fx = Fixture::new("control").old_store();
+    fs::write(
+        fx.legacy().join(LEGACY_MARKER),
+        b"{\"decision\":\"skipped\",\"decided_at\":\"x\"}",
+    )
+    .unwrap();
+    fs::write(
+        fx.legacy().join(".legacy-import.json"),
+        b"[\"policy.json\"]",
+    )
+    .unwrap();
+    fs::write(fx.legacy().join(DECISION_LOCK), b"").unwrap();
+    assert!(copy_legacy_with(&fx.dirs, &mut fail_at_database).is_err());
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+    assert!(matches!(
+        legacy_state(&fx.dirs),
+        LegacyState::Pending { .. }
+    ));
+    copy_legacy(&fx.dirs).unwrap();
+    assert_eq!(decision(fx.data()), "copied");
+    assert!(!fx.data().join(".legacy-import.json").exists());
+}
+
+/// Review r2 #6: a `-wal`/`-shm` the copy did not bring stops it before anything is renamed, so
+/// the copied database never meets someone else's log.
+#[test]
+fn a_foreign_wal_blocks_the_copy() {
+    let fx = Fixture::new("foreign-wal").old_store();
+    fs::remove_file(fx.legacy().join("agentdock.sqlite3-wal")).unwrap();
+    fs::create_dir_all(fx.data()).unwrap();
+    fs::write(fx.data().join("agentdock.sqlite3-shm"), b"not ours").unwrap();
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::TargetNotEmpty(name)) if name == "agentdock.sqlite3-shm"
+    ));
+    assert_eq!(names(fx.data()), ["agentdock.sqlite3-shm"]);
+}
+
+/// Review r2 #12: a failing "start empty" has its own code, not the copy's.
+#[test]
+fn a_failed_skip_has_its_own_code() {
+    let fx = Fixture::new("skip-fail").old_store();
+    let blocker = fx.root.join("a file");
+    fs::write(&blocker, b"x").unwrap();
+    let dirs = DataDirs {
+        data_dir: blocker.join("dev.agentdock.desktop"),
+        legacy_dir: fx.dirs.legacy_dir.clone(),
+    };
+    assert_eq!(skip_legacy(&dirs).unwrap_err().code(), "skip_failed");
+    assert_eq!(copy_legacy(&dirs).unwrap_err().code(), "copy_failed");
+    // Failing later, while writing the marker (its temp path is taken by a directory).
+    fs::create_dir_all(fx.data().join("legacy-data.json.tmp").join("x")).unwrap();
+    assert_eq!(skip_legacy(&fx.dirs).unwrap_err().code(), "skip_failed");
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+}
+
+const CHILD_ENV: &str = "AGENTDOCK_TEST_P1_4_CHILD";
+
+fn wait_for(path: &Path) -> io::Result<()> {
+    let start = Instant::now();
+    while !path.exists() {
+        if start.elapsed() > Duration::from_secs(120) {
+            return Err(io::Error::other(format!(
+                "timed out waiting for {}",
+                path.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+
+/// Review r2 #1/#7/#14: while another process is in the middle of a copy, neither decision runs
+/// here; afterwards the choice is final. The other process is this test binary started again
+/// (`child_copies_and_waits_before_the_database`).
+#[test]
+fn two_processes_never_interleave() {
+    let fx = Fixture::new("two-proc").old_store();
+    let (ready, go) = (fx.root.join("ready"), fx.root.join("go"));
+    let spec = serde_json::json!({
+        "data": fx.data(), "legacy": fx.legacy(), "ready": ready, "go": go,
+    });
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "child_copies_and_waits_before_the_database",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, spec.to_string())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if let Err(e) = wait_for(&ready) {
+        let _ = child.kill();
+        panic!("{e}");
+    }
+    assert!(matches!(
+        skip_legacy(&fx.dirs),
+        Err(LegacyDataError::InProgress)
+    ));
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::InProgress)
+    ));
+    fs::write(&go, b"").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(decision(fx.data()), "copied");
+    assert_eq!(
+        fs::read(fx.data().join("policy.json")).unwrap(),
+        b"{\"rules\":[\"allow\"]}"
+    );
+    assert!(fx.data().join("artifacts").join("a").exists());
+    assert!(matches!(
+        skip_legacy(&fx.dirs),
+        Err(LegacyDataError::AlreadyDecided)
+    ));
+}
+
+/// The second process of `two_processes_never_interleave`; does nothing unless started by it.
+#[test]
+#[ignore = "started as a child process by two_processes_never_interleave"]
+fn child_copies_and_waits_before_the_database() {
+    let spec: serde_json::Value =
+        serde_json::from_str(&std::env::var(CHILD_ENV).expect(CHILD_ENV)).unwrap();
+    let path = |k: &str| PathBuf::from(spec[k].as_str().unwrap());
+    let dirs = DataDirs {
+        data_dir: path("data"),
+        legacy_dir: Some(path("legacy")),
+    };
+    let (ready, go) = (path("ready"), path("go"));
+    copy_legacy_with(&dirs, &mut |name: &str| {
+        if name == DB {
+            fs::write(&ready, b"")?;
+            wait_for(&go)?;
+        }
+        Ok(())
+    })
+    .unwrap();
 }

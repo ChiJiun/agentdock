@@ -14,7 +14,8 @@ use tauri::{Emitter, Manager};
 use crate::bootstrap::{bootstrap, BootstrapInput};
 use crate::commands::startup::STARTUP_EVENT;
 use crate::data_dir::{
-    has_database, legacy_state, resolve_data_dirs, take_copied_notice, LegacyState,
+    finish_interrupted_copy, has_database, legacy_state, resolve_data_dirs, take_copied_notice,
+    LegacyState,
 };
 use crate::state::{AppState, StartupStatus};
 
@@ -76,6 +77,12 @@ fn start(app: &tauri::AppHandle) {
                 "the app data directory could not be resolved",
             )),
             Ok(dirs) => tauri::async_runtime::spawn_blocking(move || {
+                if let Err(e) = finish_interrupted_copy(&dirs) {
+                    eprintln!(
+                        "agentdock: could not finish an interrupted legacy copy: {}",
+                        e.code()
+                    );
+                }
                 if let LegacyState::Pending { legacy_dir } = legacy_state(&dirs) {
                     return (
                         Err(StartupStatus::LegacyData {

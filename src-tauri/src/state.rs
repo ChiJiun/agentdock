@@ -209,9 +209,9 @@ mod tests {
     }
 
     /// CONVENTIONS §0 rule 10 (a): the `state` tags and legacy error codes equal the shared fixture
-    /// the TS tests also read. `tag` and `LegacyDataError::code` are exhaustive `match`es (a new
-    /// variant fails to compile there), but the two sample lists below are written by hand: a new
-    /// variant must be added to them as well.
+    /// the TS tests also read. Each sample list is paired with an exhaustive `match` giving every
+    /// variant its position in that list: a new variant fails to compile there (next to the list
+    /// it must join), and a list out of step with the positions fails the test.
     #[test]
     fn startup_states_match_fixture() {
         use crate::data_dir::LegacyDataError;
@@ -223,6 +223,12 @@ mod tests {
             StartupStatus::Ready { .. } => "ready",
             StartupStatus::Failed { .. } => "failed",
             StartupStatus::LegacyData { .. } => "legacy_data",
+        };
+        let state_position = |s: &StartupStatus| match s {
+            StartupStatus::Starting => 0,
+            StartupStatus::Ready { .. } => 1,
+            StartupStatus::Failed { .. } => 2,
+            StartupStatus::LegacyData { .. } => 3,
         };
         let samples = [
             StartupStatus::Starting,
@@ -237,22 +243,30 @@ mod tests {
                 legacy_found: true,
             },
         ];
-        for s in &samples {
+        for (i, s) in samples.iter().enumerate() {
             assert_eq!(serde_json::to_value(s).unwrap()["state"], tag(s));
+            assert_eq!(state_position(s), i);
         }
         let states: Vec<&str> = samples.iter().map(tag).collect();
         assert_eq!(fixture["states"], serde_json::json!(states));
-        let codes: Vec<&str> = [
-            LegacyDataError::NothingToCopy,
-            LegacyDataError::TargetHasDatabase,
-            LegacyDataError::LegacyInUse,
-            LegacyDataError::Io(String::new()),
-            LegacyDataError::MarkerFailed(String::new()),
-            LegacyDataError::AlreadyDecided,
-        ]
-        .iter()
-        .map(LegacyDataError::code)
-        .collect();
+        let error_position = |e: &LegacyDataError| match e {
+            LegacyDataError::NothingToCopy => 0,
+            LegacyDataError::TargetHasDatabase => 1,
+            LegacyDataError::LegacyInUse => 2,
+            LegacyDataError::Io(_) => 3,
+            LegacyDataError::MarkerFailed(_) => 4,
+            LegacyDataError::AlreadyDecided => 5,
+            LegacyDataError::InProgress => 6,
+            LegacyDataError::TargetNotEmpty(_) => 7,
+            LegacyDataError::SkipFailed(_) => 8,
+        };
+        for (i, e) in LegacyDataError::ALL.iter().enumerate() {
+            assert_eq!(error_position(e), i);
+        }
+        let codes: Vec<&str> = LegacyDataError::ALL
+            .iter()
+            .map(LegacyDataError::code)
+            .collect();
         assert_eq!(fixture["legacy_error_codes"], serde_json::json!(codes));
     }
 }

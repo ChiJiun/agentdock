@@ -1,4 +1,4 @@
 {
   "states": ["starting", "ready", "failed", "legacy_data"],
-  "legacy_error_codes": ["nothing_to_copy", "target_has_database", "legacy_in_use", "copy_failed", "marker_failed", "already_decided"]
+  "legacy_error_codes": ["nothing_to_copy", "target_has_database", "legacy_in_use", "copy_failed", "marker_failed", "already_decided", "in_progress", "target_not_empty", "skip_failed"]
 }

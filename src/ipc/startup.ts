@@ -14,6 +14,7 @@ export type StartupStatus =
 export const STARTUP_STATES = ['starting', 'ready', 'failed', 'legacy_data'] as const satisfies readonly StartupStatus['state'][];
 export const LEGACY_ERROR_CODES = [
   'nothing_to_copy', 'target_has_database', 'legacy_in_use', 'copy_failed', 'marker_failed', 'already_decided',
+  'in_progress', 'target_not_empty', 'skip_failed',
 ] as const;
 export type LegacyErrorCode = typeof LEGACY_ERROR_CODES[number];
 
