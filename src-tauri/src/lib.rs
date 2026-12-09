@@ -23,6 +23,8 @@ pub fn run() {
             commands::adapters_list,
             commands::adapters_discover,
             commands::adapters_save,
+            commands::adapter_test::adapter_test,
+            commands::adapter_test::adapter_launch_preview,
             commands::startup::startup_status,
             commands::attention::attention_list,
             commands::trust::workspace_trust_status,

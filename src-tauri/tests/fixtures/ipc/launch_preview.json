@@ -1,0 +1,15 @@
+{
+  "preview": {
+    "program": "/opt/codex-acp",
+    "args": ["--acp"],
+    "cwd_rule": "task worktree",
+    "env_names": ["OPENAI_API_KEY", "NO_COLOR"],
+    "digest": "1efe95c81472b02c79b96bc34aa912c1ac93c209a00b91175616d71880f02ecf"
+  },
+  "error_codes": [
+    "adapter_bad_id", "adapter_duplicate_id", "adapter_too_many", "adapter_bad_version", "adapter_bad_path",
+    "adapter_shim", "adapter_bad_script", "adapter_bad_arg", "adapter_forbidden_env", "adapter_forbidden_mode",
+    "adapter_io", "starting", "startup_failed", "internal", "app_data_unavailable", "adapter_not_found",
+    "test_running", "scratch_unavailable", "launch_preview_changed"
+  ]
+}

@@ -462,3 +462,36 @@ async fn deleting_tracked_sensitive_file_is_allowed() {
         "the deletion was committed"
     );
 }
+
+#[tokio::test]
+async fn renaming_tracked_file_to_sensitive_name_blocks() {
+    let f = fx().await;
+    f.commit_file("notes.txt", "plain notes\n").await;
+    let head = plain(&f.repo, &["rev-parse", "HEAD"]);
+    // `add -A` stages it as a rename (R100 notes.txt -> .env): the new path is what the commit
+    // would contain.
+    std::fs::rename(f.repo.join("notes.txt"), f.repo.join(".env")).unwrap();
+    match commit_all(&f.git, &f.wt, "rename").await {
+        Err(WriteError::SensitiveFiles(files)) => assert_eq!(files, vec![".env".to_owned()]),
+        other => panic!("expected SensitiveFiles, got {other:?}"),
+    }
+    assert_eq!(f.staged(), "", "the index was restored");
+    assert!(
+        f.repo.join(".env").is_file(),
+        "the working tree is untouched"
+    );
+    assert_eq!(plain(&f.repo, &["rev-parse", "HEAD"]), head, "no commit");
+}
+
+#[tokio::test]
+async fn remote_is_mirror_reads_the_config() {
+    let f = fx().await;
+    assert!(!f.git.remote_is_mirror(&f.wt, "origin").await.unwrap());
+    plain(&f.repo, &["config", "remote.origin.mirror", "yes"]);
+    assert!(f.git.remote_is_mirror(&f.wt, "origin").await.unwrap());
+    plain(&f.repo, &["config", "remote.origin.mirror", "false"]);
+    assert!(!f.git.remote_is_mirror(&f.wt, "origin").await.unwrap());
+    for bad in ["https://example.invalid/x.git", "", "a b", "-c"] {
+        assert!(f.git.remote_is_mirror(&f.wt, bad).await.is_err(), "{bad:?}");
+    }
+}

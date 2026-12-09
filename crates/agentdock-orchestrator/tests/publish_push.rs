@@ -895,6 +895,36 @@ async fn push_without_origin_is_no_remote() {
     assert_eq!(fx.bare_ref(), None);
 }
 
+/// `remote.origin.mirror=true` turns every refspec push into a fatal error: refused before any
+/// event, so no approval is asked for a push that cannot run.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_to_mirror_remote_is_refused() {
+    let mut fx = Fx::new("mirror").await;
+    fx.advance_to_pr().await;
+    plain(&fx.src, &["config", "remote.origin.mirror", "true"]);
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::MirrorRemote)), "{r:?}");
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
+/// A detached HEAD (or another branch) in the task worktree: refused before `git commit` runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_on_detached_head_refused() {
+    let fx = Fx::new("detached").await;
+    plain(&fx.plan.path, &["checkout", "-q", "--detach"]);
+    let head = plain(&fx.plan.path, &["rev-parse", "HEAD"]);
+    fx.worktree_file("功能 file.txt", "feature\n");
+    let r = fx.svc.commit(&fx.task, "功能：新增").await;
+    assert!(matches!(r, Err(PublishError::WorktreeNotReady)), "{r:?}");
+    assert_eq!(
+        plain(&fx.plan.path, &["rev-parse", "HEAD"]),
+        head,
+        "no commit"
+    );
+    assert!(fx.new_events().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn push_error_text_redacted() {
     let mut fx = Fx::new("redacted").await;
@@ -909,15 +939,17 @@ async fn push_error_text_redacted() {
         ],
     );
     let r = fx.approved_push(fx.service()).await;
-    // A network failure may have landed: §5 P7-2a step 7 writes `outcome_unknown`, not `failed`.
+    // A network failure may have landed: §5 P7-2a step 7 writes `outcome_unknown`, never
+    // `failed` (a `failed{none}` would let the next push supersede it unreconciled).
     let err = r.unwrap_err();
     assert!(!err.to_string().contains(TOKEN), "{err}");
-    let evs = fx.new_events();
     assert!(
-        !of_type(&evs, "operation.outcome_unknown").is_empty()
-            || !of_type(&evs, "operation.failed").is_empty(),
-        "the push ended"
+        matches!(err, PublishError::Guard(GuardError::OutcomeUnknown)),
+        "{err:?}"
     );
+    let evs = fx.new_events();
+    assert_eq!(of_type(&evs, "operation.outcome_unknown").len(), 1);
+    assert!(of_type(&evs, "operation.failed").is_empty(), "never failed");
     for e in all_events(&fx.store) {
         let text = serde_json::to_string(&e).unwrap();
         assert!(!text.contains(TOKEN), "token in {}", ty(&e));

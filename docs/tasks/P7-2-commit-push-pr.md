@@ -13,7 +13,7 @@ Two PRs:
 
 Goals:
 
-- `commit_all`: in the task worktree, `git add -A` + `git commit`, with a commit message the user confirmed or edited in the UI. If sensitive files (P7-1 `is_sensitive_path`) are staged, refuse and reset the index (index only; the working tree is untouched). After the commit, write `task.checkpoint_recorded` (with `worktree{head_sha, branch, dirty:false}`).
+- `commit_all`: in the task worktree, `git add -A` + `git commit`, with a commit message the user confirmed or edited in the UI. If sensitive files (P7-1 `is_sensitive_path`) are staged, refuse and reset the index (index only; the working tree is untouched). After the commit, write `task.checkpoint_recorded` (with `worktree{head_sha, branch, dirty}`, `dirty` probed with `status_counts` after the commit).
 - `push`: pushes only the task's own branch (`agentdock/task-*`, P5-2), fast-forward only (no `+` in the refspec, no `--force`), in contract order through `execute_guarded`: `operation.recorded` → `approval.requested(host_policy)` → T33 → user approval → T18 → `operation.started` → push → `operation.succeeded` / `failed` (fixture 01 events 38–44).
 - **Only the tested commit may be pushed**: HEAD must equal the `head_sha` of the checkpoint recorded when the task last entered `verifying`, and every local check after that must have passed; otherwise refuse with "content changed after checks; go back to running and verify again" (matches PR #29: "reviewed commit, PR head and CI commit must be the tested commit").
 - `create_pr`: after a successful push, create a PR through `execute_guarded`. The effect first looks up an open PR for the head branch and returns it if found (a retry after a crash never opens a second PR).
@@ -69,7 +69,8 @@ pub enum WriteError {
     #[error("invalid commit message")] BadMessage,
     #[error("branch {0} is not an AgentDock task branch")] NotTaskBranch(String),
     #[error("invalid remote or sha")] BadArgument,
-    #[error("push rejected by remote (non-fast-forward or protected)")] Rejected,
+    #[error("push rejected by remote (non-fast-forward or protected)")] Rejected,   // §5 step 7: the only push result that is "nothing happened"
+    #[error("push outcome not confirmed: {0}")] Unconfirmed(String),                 // may have landed: ls-remote decides
     #[error(transparent)] Git(#[from] crate::git::GitError),
 }
 
@@ -78,9 +79,17 @@ pub struct Committed { pub head_sha: String, pub branch: String }
 /// git add -A; check staged names; git commit -m <message>. Uses the user's own user.name/user.email.
 pub async fn commit_all(git: &crate::git::Git, worktree: &ScopedPath, message: &str) -> Result<Committed, WriteError>;
 
-/// git push --porcelain <remote> <sha>:refs/heads/<branch>. Never force, never other refs.
+/// git push --porcelain --no-follow-tags --recurse-submodules=no <remote> <sha>:refs/heads/<branch>.
+/// Never force, never other refs (the two flags override push.followTags / push.recurseSubmodules).
 pub async fn push_ref(git: &crate::git::Git, worktree: &ScopedPath, remote: &str, branch: &str, sha: &str)
     -> Result<(), WriteError>;
+
+/// `git remote` lists `name` (read-only).
+pub async fn remote_exists(git: &crate::git::Git, worktree: &ScopedPath, name: &str) -> Result<bool, crate::git::GitError>;
+
+// crates/agentdock-integrations/src/git.rs: internal fixed read of remote.<remote>.mirror (`config` stays
+// outside the caller allowlist).
+impl Git { pub async fn remote_is_mirror(&self, cwd: &ScopedPath, remote: &str) -> Result<bool, GitError>; }
 
 /// git ls-remote --refs <remote> refs/heads/<branch>. Ok(None) = ref absent on the remote.
 pub async fn remote_ref_sha(git: &crate::git::Git, worktree: &ScopedPath, remote: &str, branch: &str)
@@ -94,14 +103,19 @@ pub struct PublishService { /* Arc<Store>, Arc<ApprovalService>, Arc<WorktreeMan
 #[derive(Debug, thiserror::Error)]
 pub enum PublishError {
     #[error("task is in {0}, expected {1}")] WrongState(String, &'static str),
-    #[error("worktree not ready")] WorktreeNotReady,
+    #[error("unknown task or operation")] NotFound,
+    #[error("worktree not ready")] WorktreeNotReady,                // also: HEAD is not the task branch (commit, push)
     #[error("worktree has uncommitted changes")] Dirty,
     #[error("HEAD differs from the commit that passed local checks")] UntestedCommit,
-    #[error("repository has no remote")] NoRemote,
-    #[error("remote is not a supported GitHub repository")] UnsupportedRemote,
-    #[error("text contains what looks like a secret; edit it before sending")] SecretInText,
-    #[error("no successful push in this PR round")] NotPushed,
+    #[error("repository has no `origin` remote")] NoRemote,
+    #[error("`origin` is a mirror remote (remote.origin.mirror); AgentDock pushes only the task branch")] MirrorRemote,
+    #[error("remote is not a supported GitHub repository")] UnsupportedRemote,   // P7-2b
+    #[error("text contains what looks like a secret; edit it before sending")] SecretInText,   // P7-2b
+    #[error("no successful push in this PR round")] NotPushed,      // P7-2b
     #[error("a previous attempt has an unknown outcome; reconcile it first")] NeedsReconcile,
+    #[error("a push of this task is already waiting for approval or running")] InProgress,
+    #[error("committed {} but no checkpoint was recorded: {reason}", committed.head_sha)]
+    CommittedWithoutCheckpoint { committed: agentdock_integrations::git::Committed, reason: String },   // the commit exists
     #[error("already pushed")] AlreadyDone { remote_sha: String },
     #[error("operation is not in a reconcilable state")] NotReconcilable,
     #[error(transparent)] Write(#[from] agentdock_integrations::git::WriteError),
@@ -132,19 +146,19 @@ impl PublishService {
 1. Write the §6 tests.
 2. `commit_all`:
    1. Message: after trimming trailing whitespace, 1..=8,000 chars, no NUL → else `BadMessage`.
-   2. `git add -A`; `git diff --cached --name-only -z` for the staged list; empty → `NothingToCommit`.
-   3. Any staged `is_sensitive_path` file → `git reset -q` (index only) → `SensitiveFiles(list)`.
+   2. `git add -A`; `git diff --cached --name-status -z` for the staged list; empty → `NothingToCommit`.
+   3. Any staged `is_sensitive_path` file → `git reset -q` (index only) → `SensitiveFiles(list)`. A deletion (`D`) is not blocked (it removes the file from the next commit); for a rename or copy (`R` / `C`) the new path is checked.
    4. `git commit -m <message>` (hooks are already disabled by P5-1; do not change `user.*` or disable the user's commit-signing config).
    5. `rev-parse HEAD` and `symbolic-ref --short HEAD` → `Committed`.
 3. `push_ref`:
    - `branch` must match `^agentdock/task-[0-9a-f]{12}$` → else `NotTaskBranch` (blocks `main`, `refs/heads/main`, `+x` and the like).
    - `sha` must be 40/64 lowercase hex; `remote` must be a name from `git remote` (no URLs) → else `BadArgument`.
-   - Command: `git push --porcelain <remote> <sha>:refs/heads/<branch>`, timeout 120 s (P5-1).
-   - In porcelain output, the ref line starting with `!` → `Rejected`.
-4. `PublishService::commit`: task in `running` or `pr`; re-probe `task_scope`; `commit_all`; one transaction writes `task.checkpoint_recorded{phase: <current state>, through_seq, worktree{head_sha, branch, dirty: false}, open_operation_ids, pending_approval_ids}` (actor `orchestrator`).
+   - Command: `git push --porcelain --no-follow-tags --recurse-submodules=no <remote> <sha>:refs/heads/<branch>`, timeout 120 s (P5-1).
+   - The porcelain output is read as step 5.7 describes: only the single line for `refs/heads/<branch>` with `!` and `[rejected]` / `[remote rejected]` is `Rejected`; any other outcome that is not a confirmed update is `Unconfirmed`.
+4. `PublishService::commit`: task in `running` or `pr`; re-probe `task_scope`; `status_counts`: HEAD must be on the plan's task branch (a detached HEAD or another branch → `WorktreeNotReady`, before anything is committed); `commit_all`; `status_counts` again for `dirty`; one transaction writes `task.checkpoint_recorded{phase: <current state>, through_seq, worktree{head_sha, branch, dirty}, open_operation_ids, pending_approval_ids}` (actor `orchestrator`). Once the commit exists (also when `commit_all` fails after `git commit` ran: HEAD moved), any failure is `CommittedWithoutCheckpoint{committed, reason}`.
 5. `PublishService::push`:
    1. State must be `pr`.
-   2. `task_scope`; `status_counts`: any staged/unstaged/untracked → `Dirty`; `upstream == NoRemote` → `NoRemote`.
+   2. `task_scope`; `status_counts`: any staged/unstaged/untracked → `Dirty`; `upstream == NoRemote` or `origin` not listed by `git remote` → `NoRemote`; `remote.origin.mirror` true → `MirrorRemote` (git refuses a refspec push to a mirror remote: `fatal: --mirror can't be combined with refspecs`); all before any event.
    3. **Tested commit**: from the projection, find the `task.checkpoint_recorded` written right after the latest `→ verifying` transition (P8-3 writes it on entering verifying); it must have `worktree.dirty == false` and its `head_sha` must equal the current HEAD, and the `local_checks` fact must be `{started ≥ 1, all_passed}` → else `UntestedCommit`.
    4. Idempotency (Rule 5). First, across the whole task (any `idempotency_key`, since a push of an earlier HEAD may still land): a `git_push` in `recorded` / `started` → `InProgress`; one in `outcome_unknown` or `failed{effect ≠ none}` → `NeedsReconcile`. Then by the previous operation with the same `idempotency_key`:
       - `succeeded` or `reconciled_applied` → return `AlreadyDone { remote_sha }` with no new events (documented choice; the Tauri command maps it to success).
@@ -192,6 +206,10 @@ impl PublishService {
 | `push_refuses_non_task_branch` | `main`, `refs/heads/main`, `+agentdock/task-aaaaaaaaaaaa`, `agentdock/task-AAAAAAAAAAAA` → `NotTaskBranch`, git not run |
 | `push_refuses_url_remote` | `remote = "https://example.invalid/x.git"` → `BadArgument`, git not run |
 | `remote_ref_sha_absent_and_present` | before push `None`; after push `Some(sha)` |
+| `push_never_pushes_tags_with_follow_tags_config` | repo config `push.followTags=true` and an annotated tag on HEAD → after `push_ref` the bare repo has only `refs/heads/<branch>` |
+| `deleting_tracked_sensitive_file_is_allowed` | a tracked `.env` deleted → `commit_all` commits the deletion |
+| `renaming_tracked_file_to_sensitive_name_blocks` | tracked `notes.txt` renamed to `.env` → `SensitiveFiles([".env"])`, index restored, no commit |
+| `remote_is_mirror_reads_the_config` | unset / `false` → `false`; `yes` → `true`; a URL or an empty name → error |
 
 `crates/agentdock-orchestrator/tests/publish_push.rs` (temp store + repo + bare origin; task advanced to `pr` with fixture-01-style events, including one `passed` local check and the checkpoint written on entering verifying; approval simulated with P4-3 `resolve_by_user`):
 
@@ -209,7 +227,12 @@ impl PublishService {
 | `new_push_blocked_while_outcome_unknown` | `push` while a push is `outcome_unknown` → `NeedsReconcile` |
 | `superseding_push_after_not_applied` | `push` after `not_applied` → new `operation.recorded` with `supersedes_operation_id`, and a new approval is required |
 | `push_timeout_is_outcome_unknown` | push to the local bare origin with a 1 ms push timeout (test-only constructor on `PublishService`) so git is killed → `operation.outcome_unknown{killed}`, never `operation.failed`; a later `reconcile` decides |
-| `push_error_text_redacted` | origin URL `https://user:ghp_000…@127.0.0.1:1/x.git`, push fails → `operation.failed.error` has no token |
+| `push_error_text_redacted` | origin URL `https://user:ghp_000…@127.0.0.1:1/x.git`, push fails → `operation.outcome_unknown` (never `operation.failed`: a network failure may have landed) and no event or error text has the token |
+| `undecided_push_of_other_head_blocks` | a `git_push` of another HEAD (other key): while it is `started` → `InProgress`; once `outcome_unknown` → `NeedsReconcile`; nothing written |
+| `push_while_another_runs_is_in_progress` | second `push` while the first one's effect runs → `InProgress`, nothing written |
+| `push_without_origin_is_no_remote` | `origin` renamed → `NoRemote`, no events |
+| `push_to_mirror_remote_is_refused` | `remote.origin.mirror=true` → `MirrorRemote`, no events |
+| `commit_on_detached_head_refused` | detached HEAD in the task worktree → `WorktreeNotReady`, HEAD unchanged, no events (the P4-2 probe answers `Orphan` first; the step 4 branch check covers a switch after the probe and has no test) |
 
 `crates/agentdock-orchestrator/tests/publish_pr.rs` (P7-3's fake `gh` binary and script, installed with `fake_gh::install`; origin URL set to `https://github.com/o/r.git` via `git remote set-url` — no real push happens in these tests: seed the store with a `git_push` operation that `succeeded` in this round):
 
@@ -229,8 +252,8 @@ impl PublishService {
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 10 pass
-cargo test -p agentdock-orchestrator --test publish_push -- --test-threads=1     # 13 pass
+cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 14 pass
+cargo test -p agentdock-orchestrator --test publish_push -- --test-threads=1     # 18 pass
 cargo test -p agentdock-orchestrator --test publish_pr -- --test-threads=1       # 10 pass (P7-2b)
 ```
 
@@ -279,6 +302,6 @@ Strong model implements and reviews. This is AgentDock's first feature with irre
 - [ ] Is the pushed refspec always `<expected_sha>:refs/heads/agentdock/task-<12 hex>`, never forced, never another ref?
 - [ ] Is "only the tested commit" enforced from projection facts, not from the frontend?
 - [ ] Does every push/PR go through `execute_guarded`, with the effect only after `operation.started`?
-- [ ] Is `failed{effect: none}` written only for a remote rejection (`!`) or a spawn failure, and every timeout/kill written as `outcome_unknown`?
+- [ ] Is `failed{effect: none}` written only for a remote rejection (the single porcelain line for `refs/heads/<branch>` with `!` and `[rejected]` / `[remote rejected]`) or a refusal before the push process started, and every timeout/kill, `[remote failure]`, other-ref line or missing line written as `outcome_unknown` (after `ls-remote`)?
 - [ ] Is reconciliation read-only, and are repeat requests idempotent (`AlreadyDone`, `NeedsReconcile`, `supersedes_operation_id`)?
 - [ ] Does P7-2b use only `GhRequest::PrCreate` (closed enum), pass the body by file, and refuse redaction-altered text?

@@ -278,6 +278,19 @@ fn read_porcelain(stdout: &str, status: i32, dst: &str) -> PushReport {
     }
 }
 
+/// The push argv: `--no-follow-tags` / `--recurse-submodules=no` switch off `push.followTags` /
+/// `push.recurseSubmodules` (global or repo config), which would push refs beyond `refspec`.
+fn push_argv<'a>(remote: &'a str, refspec: &'a str) -> [&'a str; 6] {
+    [
+        "push",
+        "--porcelain",
+        "--no-follow-tags",
+        "--recurse-submodules=no",
+        remote,
+        refspec,
+    ]
+}
+
 /// `git push --porcelain <remote> <sha>:refs/heads/<branch>`. Never force, never another ref.
 pub async fn push_ref(
     git: &Git,
@@ -309,18 +322,7 @@ pub async fn push_ref_with_timeout(
     let dst = format!("refs/heads/{branch}");
     let refspec = format!("{sha}:{dst}");
     let out = git
-        .run(
-            worktree,
-            &[
-                "push",
-                "--porcelain",
-                "--no-follow-tags",
-                "--recurse-submodules=no",
-                remote,
-                &refspec,
-            ],
-            timeout,
-        )
+        .run(worktree, &push_argv(remote, &refspec), timeout)
         .await?;
     match read_porcelain(&String::from_utf8_lossy(&out.stdout), out.status, &dst) {
         PushReport::Updated => Ok(()),
@@ -377,7 +379,10 @@ pub async fn remote_ref_sha(
 
 #[cfg(test)]
 mod tests {
-    use super::{read_porcelain, staged_entries, PushReport};
+    use std::time::Duration;
+
+    use super::{push_argv, read_porcelain, staged_entries, PushReport, WriteError};
+    use crate::git::GitError;
 
     const DST: &str = "refs/heads/agentdock/task-0123456789ab";
     const SHA: &str = "1111111111111111111111111111111111111111";
@@ -464,6 +469,51 @@ mod tests {
                 PushReport::Unconfirmed(_)
             ));
         }
+    }
+
+    #[test]
+    fn porcelain_duplicate_ref_line_is_unconfirmed() {
+        let ok = line(" ", DST, "[new branch]");
+        let rejected = line("!", DST, "[rejected] (non-fast-forward)");
+        for out in [format!("{ok}{rejected}"), format!("{rejected}{rejected}")] {
+            for status in [0, 1] {
+                assert!(
+                    matches!(
+                        read_porcelain(&out, status, DST),
+                        PushReport::Unconfirmed(_)
+                    ),
+                    "{out} (exit {status})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn push_argv_switches_off_extra_refs() {
+        assert_eq!(
+            push_argv("origin", "a:refs/heads/b"),
+            [
+                "push",
+                "--porcelain",
+                "--no-follow-tags",
+                "--recurse-submodules=no",
+                "origin",
+                "a:refs/heads/b",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_certain_refusals_claim_nothing_happened() {
+        assert!(WriteError::Rejected.push_not_applied());
+        assert!(WriteError::BadArgument.push_not_applied());
+        assert!(!WriteError::Unconfirmed("no status line".into()).push_not_applied());
+        assert!(!WriteError::Git(GitError::Timeout(Duration::from_secs(1))).push_not_applied());
+        assert!(!WriteError::Git(GitError::Failed {
+            status: 128,
+            stderr: "fatal".into()
+        })
+        .push_not_applied());
     }
 
     #[test]

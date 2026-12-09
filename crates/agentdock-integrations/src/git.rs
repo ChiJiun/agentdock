@@ -1792,10 +1792,12 @@ impl Git {
         timeout: Duration,
         keep: usize,
     ) -> Result<(GitOutput, bool), GitError> {
+        let read_only = validate_args(args)?;
         let mut out = self
             .run_mode(
                 cwd,
                 args,
+                read_only,
                 timeout,
                 keep,
                 MAX_STDERR,
@@ -1820,9 +1822,11 @@ impl Git {
         max_stderr: usize,
         after_preflight: &mut (dyn FnMut() + Send),
     ) -> Result<GitOutput, GitError> {
+        let read_only = validate_args(args)?;
         self.run_mode(
             cwd,
             args,
+            read_only,
             timeout,
             max_stdout,
             max_stderr,
@@ -1832,18 +1836,58 @@ impl Git {
         .await
     }
 
+    /// `true` when `remote.<remote>.mirror` is true in any scope (P7-2a: git refuses a refspec
+    /// push to a mirror remote, `fatal: --mirror can't be combined with refspecs`). A fixed,
+    /// read-only internal command after the same preflight: `config` stays outside the caller
+    /// allowlist ([`COMMANDS`]). `remote` must be a plain remote name.
+    pub async fn remote_is_mirror(&self, cwd: &ScopedPath, remote: &str) -> Result<bool, GitError> {
+        let plain_name = !remote.is_empty()
+            && remote.len() <= 128
+            && remote.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && remote
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+        if !plain_name {
+            return Err(GitError::BadArgument);
+        }
+        let key = format!("remote.{remote}.mirror");
+        let out = self
+            .run_mode(
+                cwd,
+                &["config", "--type=bool", "--get", &key],
+                true,
+                TIMEOUT_DEFAULT,
+                MAX_STDOUT,
+                MAX_STDERR,
+                StdoutMode::Keep,
+                &mut || {},
+            )
+            .await?;
+        match out.status {
+            0 => Ok(String::from_utf8_lossy(&out.stdout).trim() == "true"),
+            // `git config --get`: 1 = the key is not set.
+            1 => Ok(false),
+            status => Err(GitError::Failed {
+                status,
+                stderr: out.stderr,
+            }),
+        }
+    }
+
+    /// `read_only` is what [`validate_args`] returned for `args` (callers validate first; the
+    /// wrapper's own fixed reads skip the allowlist).
     #[allow(clippy::too_many_arguments)]
     async fn run_mode(
         &self,
         cwd: &ScopedPath,
         args: &[&str],
+        read_only: bool,
         timeout: Duration,
         max_stdout: usize,
         max_stderr: usize,
         mode: StdoutMode,
         after_preflight: &mut (dyn FnMut() + Send),
     ) -> Result<GitOutput, GitError> {
-        let read_only = validate_args(args)?;
         let budget = timeout.min(TIMEOUT_DEFAULT);
         let mut prepared = self.preflight(cwd.as_path(), budget).await?;
         // The preflight can take seconds (an agent can add module directories to stretch it), so
