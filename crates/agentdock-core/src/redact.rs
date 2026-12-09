@@ -164,6 +164,10 @@ static MARKERS: LazyLock<Regex> = LazyLock::new(|| {
 ///
 /// Every externally sourced text must pass through this before it is written to an event.
 /// See the module documentation for the single-chunk limit and the "best effort" caveat.
+///
+/// Invariant: never apply two redactors in sequence. The first one's pattern rules can split a
+/// known secret of the second and leave its ends visible (#164 review B1); to add known secrets,
+/// build one redactor with [`Redactor::with_extra_known_secrets`].
 pub struct Redactor {
     known_ac: Option<AhoCorasick>,
     /// Used only if the combined known-secret regex could not be built (fail closed).
