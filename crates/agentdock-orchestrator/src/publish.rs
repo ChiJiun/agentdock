@@ -60,8 +60,13 @@ pub enum PublishError {
     /// Content changed after the checks: go back to `running` and verify again.
     #[error("HEAD differs from the commit that passed local checks")]
     UntestedCommit,
-    #[error("repository has no remote")]
+    #[error("repository has no `origin` remote")]
     NoRemote,
+    /// `remote.origin.mirror` is true: git refuses a push of one refspec to it.
+    #[error(
+        "`origin` is a mirror remote (remote.origin.mirror); AgentDock pushes only the task branch"
+    )]
+    MirrorRemote,
     #[error("a previous attempt has an unknown outcome; reconcile it first")]
     NeedsReconcile,
     /// A push of this task is recorded or started (its approval may still be open): finish or
@@ -182,7 +187,11 @@ impl PublishService {
     /// Task in `running` (before verifying) or `pr`. `git add -A` + commit, then
     /// `task.checkpoint_recorded{phase: <state>, worktree{head_sha, branch, dirty}}` with `dirty`
     /// probed after the commit. A commit in `pr` makes the next push `UntestedCommit` by design.
-    /// Once the commit exists, a failure to record it is `CommittedWithoutCheckpoint`.
+    /// HEAD must be on the task branch (a detached HEAD would get the commit with no branch to
+    /// push): `WorktreeNotReady` before anything is committed. The worktree probe already refuses
+    /// it (`Orphan`); the check here covers a switch after the probe. Once the commit exists (also when
+    /// `commit_all` fails after `git commit` ran: HEAD moved), any failure is
+    /// `CommittedWithoutCheckpoint`.
     pub async fn commit(&self, task: &TaskId, message: &str) -> Result<Committed, PublishError> {
         let row = self.row(task).await?;
         if !matches!(row.state, TaskState::Running | TaskState::Pr) {
@@ -191,8 +200,36 @@ impl PublishService {
                 "running or pr",
             ));
         }
-        let (_, wt) = self.worktree(&row).await?;
-        let committed = commit_all(&self.git, &wt, message).await?;
+        let (branch, wt) = self.worktree(&row).await?;
+        let before = status_counts(&self.git, &wt)
+            .await
+            .map_err(WriteError::from)?;
+        if before.branch.as_deref() != Some(branch.as_str()) {
+            return Err(PublishError::WorktreeNotReady);
+        }
+        let committed = match commit_all(&self.git, &wt, message).await {
+            Ok(c) => c,
+            Err(e) => {
+                // An error after `git commit` ran (reading HEAD back, a config change detected
+                // while it ran) leaves a commit behind: report it as such. When HEAD cannot be
+                // read again either, the plain error is all that is known.
+                if let Ok(after) = status_counts(&self.git, &wt).await {
+                    if let Some(head_sha) = after
+                        .head_sha
+                        .filter(|h| Some(h) != before.head_sha.as_ref())
+                    {
+                        return Err(PublishError::CommittedWithoutCheckpoint {
+                            committed: Committed {
+                                head_sha,
+                                branch: after.branch.unwrap_or(branch),
+                            },
+                            reason: e.to_string(),
+                        });
+                    }
+                }
+                return Err(e.into());
+            }
+        };
         let recorded = async {
             let counts = status_counts(&self.git, &wt)
                 .await
@@ -231,6 +268,16 @@ impl PublishService {
                 .map_err(WriteError::from)?
         {
             return Err(PublishError::NoRemote);
+        }
+        // A mirror remote refuses every refspec push (`fatal`, no ref line): without this check
+        // each attempt would end `outcome_unknown` after an approval, and again after the next.
+        if self
+            .git
+            .remote_is_mirror(&wt, REMOTE)
+            .await
+            .map_err(WriteError::from)?
+        {
+            return Err(PublishError::MirrorRemote);
         }
         if counts.branch.as_deref() != Some(branch.as_str()) {
             return Err(PublishError::WorktreeNotReady);
