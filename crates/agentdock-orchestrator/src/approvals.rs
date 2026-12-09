@@ -2698,6 +2698,9 @@ mod tests {
             r#"{"command": "kill", "pid": -9223372036854775809}"#,
             r#"{"command": "x", "n": [1, {"deep": 123456789012345678901234567890}]}"#,
             r#"{"command": "x", "n": 9007199254740993.0}"#,
+            // Exactly 2^53: the boundary itself is not exact any more.
+            r#"{"command": "x", "n": 9007199254740992.0}"#,
+            r#"{"command": "x", "n": -9007199254740992.0}"#,
             r#"{"command": "x", "n": 1e300}"#,
         ] {
             assert!(
@@ -2710,6 +2713,7 @@ mod tests {
             r#"{"command": "kill", "pid": -9223372036854775808}"#,
             r#"{"command": "sleep", "seconds": 1.5}"#,
             r#"{"command": "x", "n": 1e3}"#,
+            r#"{"command": "x", "n": 9007199254740991.0}"#,
         ] {
             assert!(
                 !shown(serde_json::json!({"rawInput": parse(raw)})).incomplete,
@@ -2787,7 +2791,7 @@ mod tests {
             .cancel_open_for_task(&task, CancelActor::User)
             .await
             .unwrap();
-        assert_eq!(cancelled, [card.approval_id.clone()]);
+        assert_eq!(cancelled, std::slice::from_ref(&card.approval_id));
         assert!(!lock(&svc.revealed).contains(&card.approval_id));
         assert!(matches!(
             run.await.unwrap(),
