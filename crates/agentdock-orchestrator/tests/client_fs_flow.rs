@@ -200,6 +200,79 @@ async fn secret_read_denied() {
     assert!(!all.contains("agentdock-p46b-secret-value"));
 }
 
+/// `.ssh` inside the workspace is a link to an ordinary directory: the canonical path is not a
+/// secret, the path the agent named is (fs_guard: both relative forms are judged).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_alias_to_secret_denied() {
+    let env = Env::new("fs alias");
+    let plain = env.workdir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("known_hosts"), "agentdock-p46b-alias-value").unwrap();
+    dir_link(&plain, &env.workdir.join(".ssh"));
+
+    // The same file by its canonical path is readable: the refusal below comes from the alias.
+    let (p, text) = one_turn(&env, fs_config(&env, &plain.join("known_hosts"))).await;
+    assert_eq!(text, "read=ok write=ok", "{p:?}");
+
+    let env = Env::new("fs alias 2");
+    let plain = env.workdir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("known_hosts"), "agentdock-p46b-alias-value").unwrap();
+    dir_link(&plain, &env.workdir.join(".ssh"));
+    let alias = env.workdir.join(".ssh").join("known_hosts");
+    let (p, text) = one_turn(&env, fs_config(&env, &alias)).await;
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(
+        &p[0],
+        "fs_read_text_file",
+        "secret_path",
+        "plain/known_hosts",
+    );
+    let all = serde_json::to_string(&env.events()).unwrap();
+    assert!(!all.contains("agentdock-p46b-alias-value"));
+}
+
+/// The same for a write: `.claude` is a link to an ordinary directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_alias_to_protected_dir_denied() {
+    let env = Env::new("fs alias write");
+    let plain = env.workdir.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("notes.txt"), "notes").unwrap();
+    dir_link(&plain, &env.workdir.join(".claude"));
+    let alias = env.workdir.join(".claude").join("notes.txt");
+    let (p, text) = one_turn(&env, fs_config(&env, &alias)).await;
+
+    assert_eq!(text, "read=ok write=error -32603");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "protected_path",
+        "plain/notes.txt.out",
+    );
+    assert_eq!(entries(&plain), vec!["notes.txt"]);
+}
+
+/// A second hard link can name a secret file under an ordinary name; a path cannot tell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hard_linked_read_denied() {
+    let env = Env::new("fs hard link");
+    let target = env.workdir.join("notes.txt");
+    std::fs::write(&target, "agentdock-p46b-hardlink-value").unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+    assert_eq!(text, "read=ok write=ok", "{p:?}");
+
+    let env = Env::new("fs hard link 2");
+    let target = env.workdir.join("notes.txt");
+    std::fs::write(&target, "agentdock-p46b-hardlink-value").unwrap();
+    std::fs::hard_link(&target, env.workdir.join("id_rsa")).unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(&p[0], "fs_read_text_file", "secret_path", "notes.txt");
+    let all = serde_json::to_string(&env.events()).unwrap();
+    assert!(!all.contains("agentdock-p46b-hardlink-value"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protected_write_denied() {
     let env = Env::new("fs protected");

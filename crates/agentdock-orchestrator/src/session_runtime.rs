@@ -2123,6 +2123,7 @@ impl SessionRuntime {
             Arc::clone(&ctx.store),
             Arc::clone(&ctx.redactor),
             ctx.project.clone(),
+            cfg.cwd.clone(),
             cfg.agent_config_paths.clone(),
             cfg.client_fs,
         )

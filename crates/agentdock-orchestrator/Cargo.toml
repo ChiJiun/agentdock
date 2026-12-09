@@ -46,6 +46,12 @@ tokio = { version = "1.54.1", default-features = false, features = ["macros", "r
 # P6-1b check_events: canonical temp paths (same version agentdock-integrations uses).
 dunce = "1.0.5"
 
+[target.'cfg(windows)'.dependencies]
+# P4-6b: the link count of a file opened for an ACP fs read (`GetFileInformationByHandle` behind a
+# safe API: std's is unstable and this crate forbids `unsafe`). Already in Cargo.lock, same version
+# (walkdir, same-file).
+winapi-util = "0.1.11"
+
 [target.'cfg(windows)'.dev-dependencies]
 # P6-1b check_events: junction for the relocated-worktree test (same version P5-3 uses).
 junction = { version = "1.4.2", default-features = false }

@@ -10,7 +10,7 @@
 
 use std::future::Future;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,7 @@ use agentdock_core::{
     Actor, ActorKind, EventBody, EventEnvelope, ProjectId, Redaction, SessionId, SessionRole,
     SessionState, TaskId, Timestamp, TurnId,
 };
+use agentdock_policy::path_scope::lexical::{lexical_check, LexicalResult};
 use agentdock_policy::path_scope::{
     DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,
 };
@@ -77,6 +78,9 @@ pub struct ClientFsService {
     store: Arc<Store>,
     redactor: Arc<Redactor>,
     project: ProjectId,
+    /// The session cwd as configured (the scope's root may be its canonical form): an agent
+    /// names files below the path it was given.
+    cwd: PathBuf,
     /// Workspace-relative paths of the session's effective trust rules ([`agent_config_paths`]).
     agent_config: Vec<String>,
     client_fs: bool,
@@ -115,6 +119,7 @@ impl ClientFsService {
         store: Arc<Store>,
         redactor: Arc<Redactor>,
         project: ProjectId,
+        cwd: PathBuf,
         agent_config: Vec<String>,
         client_fs: bool,
     ) -> Self {
@@ -122,6 +127,7 @@ impl ClientFsService {
             store,
             redactor,
             project,
+            cwd,
             agent_config,
             client_fs,
             store_failed: AtomicBool::new(false),
@@ -294,10 +300,16 @@ impl ClientFsService {
         let Some(rel) = rel else {
             return (Outcome::Denied(FsDenyReason::OutsideScope), None);
         };
-        if !is_write && is_secret_read(&rel) {
+        // fs_guard contract: a link inside the workspace gives a file two relative forms, and
+        // both are judged. No lexical form (unparsable input) is "" and fails closed.
+        let named = lexical_relative(&raw, &self.cwd, scope.roots()).unwrap_or_default();
+        if !is_write && (is_secret_read(&rel) || is_secret_read(&named)) {
             return (Outcome::Denied(FsDenyReason::SecretPath), Some(rel));
         }
-        if is_write && is_protected_write(&rel, &self.agent_config) {
+        if is_write
+            && (is_protected_write(&rel, &self.agent_config)
+                || is_protected_write(&named, &self.agent_config))
+        {
             return (Outcome::Denied(FsDenyReason::ProtectedPath), Some(rel));
         }
         if self.in_turn(session_id).await != Some(true) {
@@ -401,11 +413,43 @@ fn relative(scope: &WorkspaceScope, scoped: &ScopedPath) -> Option<String> {
     (!rel.is_empty()).then_some(rel)
 }
 
+/// `raw` relative to the root it names as written (before any link is followed),
+/// `/`-separated. An input below no root as written (it reaches the scope through a link
+/// outside it) keeps every component after its drive or `/`. `None` when `raw` does not parse.
+fn lexical_relative(raw: &str, cwd: &Path, roots: &[PathBuf]) -> Option<String> {
+    let LexicalResult::Ok(input) = lexical_check(raw, cfg!(windows)) else {
+        return None;
+    };
+    let fold = |c: &String| {
+        if cfg!(windows) {
+            c.to_lowercase()
+        } else {
+            c.clone()
+        }
+    };
+    let keys: Vec<String> = input.iter().map(fold).collect();
+    let skip = std::iter::once(cwd)
+        .chain(roots.iter().map(PathBuf::as_path))
+        .filter_map(|root| match lexical_check(root.to_str()?, cfg!(windows)) {
+            LexicalResult::Ok(c) => Some(c.iter().map(fold).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .filter(|root| keys.starts_with(root))
+        .map(|root| root.len())
+        .max()
+        .unwrap_or(1);
+    Some(input.get(skip..)?.join("/"))
+}
+
 fn read_text(path: &Path, line: Option<u32>, limit: Option<u32>) -> Result<String, FsDenyReason> {
     let file = std::fs::File::open(path).map_err(|_| FsDenyReason::IoError)?;
     let meta = file.metadata().map_err(|_| FsDenyReason::IoError)?;
     if !meta.is_file() {
         return Err(FsDenyReason::IoError);
+    }
+    // fs_guard contract: another hard link may name this file as a secret; a path cannot tell.
+    if link_count(&file).map_err(|_| FsDenyReason::IoError)? > 1 {
+        return Err(FsDenyReason::SecretPath);
     }
     if meta.len() > MAX_READ_BYTES {
         return Err(FsDenyReason::TooLarge);
@@ -419,6 +463,23 @@ fn read_text(path: &Path, line: Option<u32>, limit: Option<u32>) -> Result<Strin
     }
     let text = String::from_utf8(buf).map_err(|_| FsDenyReason::NotUtf8)?;
     Ok(lines(&text, line, limit))
+}
+
+#[cfg(unix)]
+fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(file.metadata()?.nlink())
+}
+
+/// `GetFileInformationByHandle` on the open handle (std's `number_of_links` is unstable).
+#[cfg(windows)]
+fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
+    Ok(winapi_util::file::information(file)?.number_of_links())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn link_count(_: &std::fs::File) -> std::io::Result<u64> {
+    Err(std::io::Error::other("link count unavailable"))
 }
 
 /// ACP `line` (1-based) and `limit` (line count), on `\n` boundaries, line endings kept.
@@ -533,6 +594,34 @@ mod tests {
         assert_eq!(lines(text, Some(0), Some(2)), "a\r\nb\n");
         assert_eq!(lines(text, Some(9), None), "");
         assert_eq!(lines(text, None, Some(0)), "");
+    }
+
+    #[test]
+    fn lexical_relative_strips_the_root_as_written() {
+        let (cwd, canonical, sep) = if cfg!(windows) {
+            (r"C:\link\ws", r"D:\real\ws", '\\')
+        } else {
+            ("/link/ws", "/real/ws", '/')
+        };
+        let roots = [PathBuf::from(canonical)];
+        let rel = |raw: String| lexical_relative(&raw, Path::new(cwd), &roots);
+        let below =
+            |root: &str, rest: &str| format!("{root}{sep}{}", rest.replace('/', &sep.to_string()));
+        assert_eq!(rel(below(cwd, ".ssh/x")).as_deref(), Some(".ssh/x"));
+        assert_eq!(rel(below(canonical, "a/b")).as_deref(), Some("a/b"));
+        assert_eq!(rel(below(cwd, "a/../.env")).as_deref(), Some(".env"));
+        // Below no root as written: every component is judged.
+        let other = if cfg!(windows) { r"E:\other" } else { "/other" };
+        assert_eq!(rel(below(other, ".ssh/x")).as_deref(), Some("other/.ssh/x"));
+        // The root itself is "", which the guards refuse.
+        assert_eq!(rel(cwd.to_owned()).as_deref(), Some(""));
+        assert_eq!(rel("a\0b".to_owned()), None);
+        if cfg!(windows) {
+            assert_eq!(
+                rel(r"c:\LINK\WS\.SSH\x".to_owned()).as_deref(),
+                Some(".SSH/x")
+            );
+        }
     }
 
     #[test]
