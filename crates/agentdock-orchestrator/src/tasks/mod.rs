@@ -1,14 +1,14 @@
 //! Task phase integration (P8-3/P8-4 skeleton).
 //!
 //! This slice joins the pure PR/CI decision layer to checked task phase-exit
-//! plans. `TaskService` owns repair/stop decisions and every transition plan is
+//! plans. `PhasePlanner` owns repair/stop decisions and every transition plan is
 //! validated by `check_task_transition`; `CiFlowState` owns check diffing and
 //! poll backoff. Event append persistence, watcher ownership, Tauri/UI, and
 //! session shutdown remain outside this backend tranche.
 
 pub mod ci_phase;
 pub mod event_append;
-pub mod phase_exit;
+pub mod phase_plan;
 pub mod pr_ci_flow;
 pub mod pr_phase;
 pub mod projection;
@@ -23,8 +23,8 @@ pub use event_append::{
     batch_for_publish_outcome, execute_batch, AdapterError, AppendBatch, AppendDisposition,
     AppendExecution, EventAppendContext, EventAppendSink, NoEventReason,
 };
-pub use phase_exit::{
-    CiObservationKind, PhaseError, PhaseExit, PhaseOutcome, PhasePlan, StayReason, TaskService,
+pub use phase_plan::{
+    CiObservationKind, PhaseError, PhaseOutcome, PhasePlan, PhasePlanner, PlannedExit, StayReason,
 };
 pub use pr_ci_flow::{CiIntegrationOutcome, PrCiFlow, PublishOutcome};
 pub use pr_phase::{publish_gate, read_pr_for_publish, PublishBlocker, PublishEvidence};

@@ -2,7 +2,7 @@
 //!
 //! This skeleton is deliberately pure: it turns P8-4 decisions into checked
 //! task transition plans, but it does not append events, stop watchers, or
-//! close sessions. The full `TaskService` will execute a returned plan through
+//! close sessions. The full `PhasePlanner` will execute a returned plan through
 //! the store transaction and P4-3 §5A row H0. Keeping the planner pure makes
 //! forbidden transitions, head changes, `NoChecks`, and one-repair-per-head
 //! testable before the Tauri/UI layer exists.
@@ -29,7 +29,7 @@ pub enum CiObservationKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PhaseExit {
+pub enum PlannedExit {
     /// T34: PR evidence is bound to the tested head; enter CI.
     Publish,
     /// T39 only: user acceptance after CI evidence passes.
@@ -48,7 +48,7 @@ pub struct PhasePlan {
     pub actor: ActorKind,
     pub trigger: TaskTrigger,
     pub payload: TaskStateChangedPayload,
-    pub exit: PhaseExit,
+    pub exit: PlannedExit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,23 +91,23 @@ struct CheckedPlanRequest {
     to: TaskState,
     actor: ActorKind,
     trigger: TaskTrigger,
-    exit: PhaseExit,
+    exit: PlannedExit,
 }
 
-/// Small `TaskService` skeleton for PR/CI phase decisions.
+/// Small `PhasePlanner` skeleton for PR/CI phase decisions.
 ///
 /// It owns only the in-memory repair ledger needed by P8-4. Durable facts are
 /// still supplied by the caller through [`TaskFacts`], and every returned
 /// transition is checked against the contract transition table.
 #[derive(Debug, Clone)]
-pub struct TaskService {
+pub struct PhasePlanner {
     max_repair_rounds: u8,
     repair_triggered_for_head: Option<String>,
     repair_history: Vec<Round>,
     stopped_head: Option<(String, String)>,
 }
 
-impl TaskService {
+impl PhasePlanner {
     pub fn new(max_repair_rounds: u8) -> Self {
         Self {
             max_repair_rounds: max_repair_rounds.clamp(1, 10),
@@ -145,7 +145,7 @@ impl TaskService {
                 to: TaskState::Ci,
                 actor: ActorKind::Integration,
                 trigger: TaskTrigger::PrPublished,
-                exit: PhaseExit::Publish,
+                exit: PlannedExit::Publish,
             },
             facts,
             now,
@@ -220,7 +220,7 @@ impl TaskService {
                 });
             }
         }
-        self.phase_exit_plan(state, PhaseExit::Complete, facts, now)
+        self.phase_exit_plan(state, PlannedExit::Complete, facts, now)
     }
 
     /// Rolls back the repair ledger entry for `head`.
@@ -239,40 +239,40 @@ impl TaskService {
     pub fn phase_exit_plan(
         &self,
         state: TaskState,
-        exit: PhaseExit,
+        exit: PlannedExit,
         facts: &TaskFacts,
         now: Timestamp,
     ) -> Result<PhasePlan, PhaseError> {
-        if matches!(exit, PhaseExit::Complete) {
+        if matches!(exit, PlannedExit::Complete) {
             self.ensure_not_stopped()?;
         }
         let (to, actor, trigger) = match (&exit, state) {
-            (PhaseExit::Complete, TaskState::Ci) => (
+            (PlannedExit::Complete, TaskState::Ci) => (
                 TaskState::Completed,
                 ActorKind::User,
                 TaskTrigger::CiPassedAccepted,
             ),
-            (PhaseExit::Repair { .. }, TaskState::Ci) => (
+            (PlannedExit::Repair { .. }, TaskState::Ci) => (
                 TaskState::Running,
                 ActorKind::Orchestrator,
                 TaskTrigger::CiFailed,
             ),
-            (PhaseExit::Fail(failure), TaskState::Pr) if failure.code == "operation_failed" => (
+            (PlannedExit::Fail(failure), TaskState::Pr) if failure.code == "operation_failed" => (
                 TaskState::Failed,
                 ActorKind::Orchestrator,
                 TaskTrigger::OperationFailed,
             ),
-            (PhaseExit::Fail(failure), TaskState::Ci) if failure.code == "repair_limit" => (
+            (PlannedExit::Fail(failure), TaskState::Ci) if failure.code == "repair_limit" => (
                 TaskState::Failed,
                 ActorKind::Orchestrator,
                 TaskTrigger::RepairLimitReached,
             ),
             _ => {
                 let attempted_to = match exit {
-                    PhaseExit::Publish => TaskState::Ci,
-                    PhaseExit::Complete => TaskState::Completed,
-                    PhaseExit::Repair { .. } => TaskState::Running,
-                    PhaseExit::Fail(_) => TaskState::Failed,
+                    PlannedExit::Publish => TaskState::Ci,
+                    PlannedExit::Complete => TaskState::Completed,
+                    PlannedExit::Repair { .. } => TaskState::Running,
+                    PlannedExit::Fail(_) => TaskState::Failed,
                 };
                 return Err(self.forbidden(state, attempted_to, facts, now));
             }
@@ -319,7 +319,7 @@ impl TaskService {
             };
             self.phase_exit_plan(
                 state,
-                PhaseExit::Fail(Failure {
+                PlannedExit::Fail(Failure {
                     code: "repair_limit".to_owned(),
                     message: Some(message.to_owned()),
                 }),
@@ -327,7 +327,7 @@ impl TaskService {
                 now,
             )?
         } else {
-            self.phase_exit_plan(state, PhaseExit::Repair { failed }, facts, now)?
+            self.phase_exit_plan(state, PlannedExit::Repair { failed }, facts, now)?
         };
         self.repair_triggered_for_head = Some(head);
         self.repair_history = candidate;
@@ -393,7 +393,7 @@ impl TaskService {
             from,
             to,
             TaskTrigger::CiFailed,
-            &PhaseExit::Repair { failed: Vec::new() },
+            &PlannedExit::Repair { failed: Vec::new() },
         );
         let table = match try_table() {
             Ok(table) => table,
@@ -424,7 +424,7 @@ fn payload_for(
     from: TaskState,
     to: TaskState,
     trigger: TaskTrigger,
-    exit: &PhaseExit,
+    exit: &PlannedExit,
 ) -> TaskStateChangedPayload {
     TaskStateChangedPayload {
         from,
@@ -435,8 +435,8 @@ fn payload_for(
         approval_id: None,
         interruption: None,
         failure: match exit {
-            PhaseExit::Fail(failure) => Some(failure.clone()),
-            PhaseExit::Publish | PhaseExit::Complete | PhaseExit::Repair { .. } => None,
+            PlannedExit::Fail(failure) => Some(failure.clone()),
+            PlannedExit::Publish | PlannedExit::Complete | PlannedExit::Repair { .. } => None,
         },
         checkpoint_id: None,
         acceptance_ack: None,
@@ -473,7 +473,7 @@ mod tests {
 
     #[test]
     fn publish_ready_plans_t34_as_integration() {
-        let service = TaskService::new(3);
+        let service = PhasePlanner::new(3);
         let plan = transition(
             service
                 .plan_pr_published(TaskState::Pr, true, &facts(), now())
@@ -486,19 +486,19 @@ mod tests {
 
     #[test]
     fn forbidden_transitions_are_rejected() {
-        let service = TaskService::new(3);
+        let service = PhasePlanner::new(3);
         assert!(matches!(
             service.plan_pr_published(TaskState::Ci, true, &facts(), now()),
             Err(PhaseError::Transition(_))
         ));
         assert!(matches!(
-            service.phase_exit_plan(TaskState::Pr, PhaseExit::Complete, &facts(), now()),
+            service.phase_exit_plan(TaskState::Pr, PlannedExit::Complete, &facts(), now()),
             Err(PhaseError::Transition(_))
         ));
         assert!(matches!(
             service.phase_exit_plan(
                 TaskState::Pr,
-                PhaseExit::Repair {
+                PlannedExit::Repair {
                     failed: vec!["rust".into()]
                 },
                 &facts(),
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn head_changed_stops_and_blocks_later_accept() {
-        let mut service = TaskService::new(3);
+        let mut service = PhasePlanner::new(3);
         let outcome = service
             .plan_ci_observation(
                 TaskState::Ci,
@@ -544,7 +544,7 @@ mod tests {
 
     #[test]
     fn stopped_head_blocks_accept_with_retained_success() {
-        let mut service = TaskService::new(3);
+        let mut service = PhasePlanner::new(3);
         let _ = service
             .plan_ci_observation(
                 TaskState::Ci,
@@ -565,7 +565,7 @@ mod tests {
             })
         );
         assert_eq!(
-            service.phase_exit_plan(TaskState::Ci, PhaseExit::Complete, &facts(), now()),
+            service.phase_exit_plan(TaskState::Ci, PlannedExit::Complete, &facts(), now()),
             Err(PhaseError::HeadChanged {
                 expected: "aaaa".into(),
                 found: "bbbb".into(),
@@ -575,7 +575,7 @@ mod tests {
 
     #[test]
     fn begin_round_clears_head_changed_stop() {
-        let mut service = TaskService::new(3);
+        let mut service = PhasePlanner::new(3);
         let _ = service
             .plan_ci_observation(
                 TaskState::Ci,
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn no_checks_cannot_accept() {
-        let service = TaskService::new(3);
+        let service = PhasePlanner::new(3);
         assert_eq!(
             service.plan_accept_ci(TaskState::Ci, &CiObservationKind::NoChecks, &facts(), now()),
             Err(PhaseError::NoChecks)
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn accept_refuses_pending_failure_and_unavailable() {
-        let service = TaskService::new(3);
+        let service = PhasePlanner::new(3);
         assert_eq!(
             service.plan_accept_ci(TaskState::Ci, &CiObservationKind::Pending, &facts(), now()),
             Err(PhaseError::CiPending)
@@ -646,7 +646,7 @@ mod tests {
 
     #[test]
     fn rolled_back_repair_can_be_planned_again() {
-        let mut service = TaskService::new(3);
+        let mut service = PhasePlanner::new(3);
         let failure = || CiObservationKind::Failure {
             failed: vec!["rust-linux".into()],
         };
@@ -669,7 +669,7 @@ mod tests {
 
     #[test]
     fn ci_success_waits_for_user_then_accept_plans_t39() {
-        let mut service = TaskService::new(3);
+        let mut service = PhasePlanner::new(3);
         assert_eq!(
             service
                 .plan_ci_observation(
@@ -694,7 +694,7 @@ mod tests {
 
     #[test]
     fn ci_failure_repairs_once_per_head() {
-        let mut service = TaskService::new(3);
+        let mut service = PhasePlanner::new(3);
         let first = transition(
             service
                 .plan_ci_observation(
@@ -730,7 +730,7 @@ mod tests {
 
     #[test]
     fn same_failure_on_new_head_reaches_repair_limit() {
-        let mut service = TaskService::new(3);
+        let mut service = PhasePlanner::new(3);
         let _ = service
             .plan_ci_observation(
                 TaskState::Ci,
