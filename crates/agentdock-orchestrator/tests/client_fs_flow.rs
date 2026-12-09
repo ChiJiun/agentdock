@@ -239,8 +239,11 @@ async fn link_alias_to_protected_dir_denied() {
     let plain = env.workdir.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(plain.join("notes.txt"), "notes").unwrap();
-    dir_link(&plain, &env.workdir.join(".claude"));
-    let alias = env.workdir.join(".claude").join("notes.txt");
+    // Nested, so only the name as written protects it (a root-level link also protects its
+    // target: `linked_protected_dir_target_denied`).
+    std::fs::create_dir_all(env.workdir.join("pkg")).unwrap();
+    dir_link(&plain, &env.workdir.join("pkg").join(".claude"));
+    let alias = env.workdir.join("pkg").join(".claude").join("notes.txt");
     let (p, text) = one_turn(&env, fs_config(&env, &alias)).await;
 
     assert_eq!(text, "read=ok write=error -32603");
@@ -251,6 +254,76 @@ async fn link_alias_to_protected_dir_denied() {
         "plain/notes.txt.out",
     );
     assert_eq!(entries(&plain), vec!["notes.txt"]);
+}
+
+/// `.claude` is a link to `docs/cfg`: writing the target under its own name changes the agent
+/// configuration all the same (fs_guard caller duty 4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn linked_protected_dir_target_denied() {
+    let env = Env::new("fs linked target");
+    let cfg_dir = env.workdir.join("docs").join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("notes.txt"), "notes").unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &cfg_dir.join("notes.txt"))).await;
+    assert_eq!(text, "read=ok write=ok", "{p:?}");
+
+    let env = Env::new("fs linked target 2");
+    let cfg_dir = env.workdir.join("docs").join("cfg");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(cfg_dir.join("notes.txt"), "notes").unwrap();
+    dir_link(&cfg_dir, &env.workdir.join(".claude"));
+    let (p, text) = one_turn(&env, fs_config(&env, &cfg_dir.join("notes.txt"))).await;
+    assert_eq!(text, "read=ok write=error -32603");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "protected_path",
+        "docs/cfg/notes.txt.out",
+    );
+    assert_eq!(entries(&cfg_dir), vec!["notes.txt"]);
+}
+
+/// The path the agent names reaches the workspace through a link outside it: its lexical form
+/// cannot be judged, so the request is refused (fs_guard caller duty 1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn path_through_outside_link_denied() {
+    let env = Env::new("fs outside link");
+    let target = env.workdir.join("notes.txt");
+    std::fs::write(&target, "notes").unwrap();
+    let out = outside_dir(&env, "elsewhere");
+    let link = out.join("ws");
+    dir_link(&env.workdir, &link);
+    let (p, text) = one_turn(&env, fs_config(&env, &link.join("notes.txt"))).await;
+
+    assert_eq!(text, "read=error -32603 write=error -32603");
+    assert_denied(&p[0], "fs_read_text_file", "secret_path", "notes.txt");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "protected_path",
+        "notes.txt.out",
+    );
+    assert!(!out_of(&target).exists());
+}
+
+/// Writing a file that has another hard link is refused (fs_guard caller duty 3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hard_linked_write_target_denied() {
+    let env = Env::new("fs hard link write");
+    let target = env.workdir.join("notes.txt");
+    std::fs::write(&target, "notes").unwrap();
+    std::fs::write(out_of(&target), "before").unwrap();
+    std::fs::hard_link(out_of(&target), env.workdir.join("other.txt")).unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+
+    assert_eq!(text, "read=ok write=error -32603");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "protected_path",
+        "notes.txt.out",
+    );
+    assert_eq!(std::fs::read_to_string(out_of(&target)).unwrap(), "before");
 }
 
 /// A second hard link can name a secret file under an ordinary name; a path cannot tell.

@@ -46,6 +46,17 @@ const OUTSIDE: &str = "[outside workspace]";
 const MAX_READ_BYTES: u64 = agentdock_acp::MAX_FS_WRITE_BYTES as u64;
 const REFUSED_CODE: i32 = -32603;
 const FAILED: &str = "file operation failed";
+/// Protected names at the workspace root whose link target is protected too
+/// ([`ClientFsService::under_linked_protection`]).
+const LINKED_LOCATIONS: &[&str] = &[
+    ".claude",
+    ".gemini",
+    ".codex",
+    ".grok",
+    ".git",
+    ".github",
+    ".gitmodules",
+];
 /// Prefix of the temp file a write goes through, next to its target.
 #[doc(hidden)]
 pub const TEMP_PREFIX: &str = ".agentdock-write-";
@@ -300,15 +311,17 @@ impl ClientFsService {
         let Some(rel) = rel else {
             return (Outcome::Denied(FsDenyReason::OutsideScope), None);
         };
-        // fs_guard contract: a link inside the workspace gives a file two relative forms, and
-        // both are judged. No lexical form (unparsable input) is "" and fails closed.
+        // fs_guard caller duty 1: a link inside the workspace gives a file two relative forms,
+        // and both are judged. No lexical form (no root prefix, not UTF-8) is "", which the
+        // guards refuse.
         let named = lexical_relative(&raw, &self.cwd, scope.roots()).unwrap_or_default();
         if !is_write && (is_secret_read(&rel) || is_secret_read(&named)) {
             return (Outcome::Denied(FsDenyReason::SecretPath), Some(rel));
         }
         if is_write
             && (is_protected_write(&rel, &self.agent_config)
-                || is_protected_write(&named, &self.agent_config))
+                || is_protected_write(&named, &self.agent_config)
+                || self.under_linked_protection(&scope, &scoped).await)
         {
             return (Outcome::Denied(FsDenyReason::ProtectedPath), Some(rel));
         }
@@ -317,8 +330,8 @@ impl ClientFsService {
         }
         let outcome = match request {
             FsRequest::Read { line, limit, .. } => {
-                let path = scoped.as_path().to_path_buf();
-                match run_blocking(move || read_text(&path, line, limit)).await {
+                let (scope, raw, scoped) = (Arc::clone(&scope), raw.clone(), scoped.clone());
+                match run_blocking(move || read_text(&scope, &raw, &scoped, line, limit)).await {
                     Some(Ok(content)) => Outcome::Read { content },
                     Some(Err(reason)) => Outcome::Denied(reason),
                     None => Outcome::Denied(FsDenyReason::IoError),
@@ -337,6 +350,14 @@ impl ClientFsService {
         scoped: &ScopedPath,
         content: String,
     ) -> Outcome {
+        // fs_guard caller duty 3: the rename below replaces the name only; still, a target with
+        // another hard link is not rewritten for an agent.
+        let existing = scoped.as_path().to_path_buf();
+        match run_blocking(move || existing_links(&existing)).await {
+            Some(Ok(links)) if links <= 1 => {}
+            Some(Ok(_)) => return Outcome::Denied(FsDenyReason::ProtectedPath),
+            _ => return Outcome::Denied(FsDenyReason::IoError),
+        }
         let target = scoped.as_path().to_path_buf();
         let bytes = content.len() as u64;
         let temp = match run_blocking(move || write_temp(&target, &content)).await {
@@ -364,6 +385,50 @@ impl ClientFsService {
             Some(Ok(())) => Outcome::Written { bytes },
             _ => Outcome::Denied(FsDenyReason::IoError),
         }
+    }
+
+    /// fs_guard caller duty 4: a protected location at the workspace root ([`LINKED_LOCATIONS`]
+    /// and the trust-rule paths) that is or goes through a link protects its target too, so the
+    /// target cannot be written under its own name (`docs/cfg/x` for `.claude -> docs/cfg`).
+    /// A write through the protected name itself is already refused by the name.
+    async fn under_linked_protection(
+        &self,
+        scope: &Arc<WorkspaceScope>,
+        scoped: &ScopedPath,
+    ) -> bool {
+        let Some(root) = scope.roots().get(scoped.root_index()).cloned() else {
+            return true;
+        };
+        let names: Vec<String> = LINKED_LOCATIONS
+            .iter()
+            .map(|n| (*n).to_owned())
+            .chain(
+                self.agent_config
+                    .iter()
+                    .map(|r| r.trim_start_matches(['/', '\\']).to_owned()),
+            )
+            .filter(|n| !n.is_empty())
+            .collect();
+        let (scope, target) = (Arc::clone(scope), scoped.as_path().to_path_buf());
+        run_blocking(move || {
+            names.iter().any(|name| {
+                let location = root.join(name);
+                if std::fs::symlink_metadata(&location).is_err() {
+                    return false;
+                }
+                let Some(raw) = location.to_str() else {
+                    return true;
+                };
+                match scope.check(raw, None, PathIntent::Read) {
+                    ScopeDecision::Allow(p) => {
+                        p.as_path() != location && target.starts_with(p.as_path())
+                    }
+                    _ => false,
+                }
+            })
+        })
+        .await
+        .unwrap_or(true)
     }
 
     /// `Some(true)` while the session is `active` / `awaiting_permission`; `None` when the
@@ -414,15 +479,16 @@ fn relative(scope: &WorkspaceScope, scoped: &ScopedPath) -> Option<String> {
 }
 
 /// `raw` relative to the root it names as written (before any link is followed),
-/// `/`-separated. An input below no root as written (it reaches the scope through a link
-/// outside it) keeps every component after its drive or `/`. `None` when `raw` does not parse.
+/// `/`-separated: P4-1's lexical components minus those of the session cwd as configured or of
+/// a canonical root (case-folded on Windows). `None` (refused by the caller) when `raw` does not
+/// parse or is below no root as written (it reaches the scope through a link outside it).
 fn lexical_relative(raw: &str, cwd: &Path, roots: &[PathBuf]) -> Option<String> {
     let LexicalResult::Ok(input) = lexical_check(raw, cfg!(windows)) else {
         return None;
     };
     let fold = |c: &String| {
         if cfg!(windows) {
-            c.to_lowercase()
+            c.to_uppercase().to_lowercase()
         } else {
             c.clone()
         }
@@ -436,20 +502,36 @@ fn lexical_relative(raw: &str, cwd: &Path, roots: &[PathBuf]) -> Option<String> 
         })
         .filter(|root| keys.starts_with(root))
         .map(|root| root.len())
-        .max()
-        .unwrap_or(1);
+        .max()?;
     Some(input.get(skip..)?.join("/"))
 }
 
-fn read_text(path: &Path, line: Option<u32>, limit: Option<u32>) -> Result<String, FsDenyReason> {
-    let file = std::fs::File::open(path).map_err(|_| FsDenyReason::IoError)?;
+/// The read of P4-6 §5 step 2.6, through the opened handle (fs_guard caller duty 2): a file with
+/// another hard link is refused (another name may be a secret), and the opened file must be the
+/// one `scoped` names after a fresh scope check. With a single link, `scoped` is then its only
+/// name, and that name was judged.
+fn read_text(
+    scope: &WorkspaceScope,
+    raw: &str,
+    scoped: &ScopedPath,
+    line: Option<u32>,
+    limit: Option<u32>,
+) -> Result<String, FsDenyReason> {
+    let file = std::fs::File::open(scoped.as_path()).map_err(|_| FsDenyReason::IoError)?;
     let meta = file.metadata().map_err(|_| FsDenyReason::IoError)?;
     if !meta.is_file() {
         return Err(FsDenyReason::IoError);
     }
-    // fs_guard contract: another hard link may name this file as a secret; a path cannot tell.
     if link_count(&file).map_err(|_| FsDenyReason::IoError)? > 1 {
         return Err(FsDenyReason::SecretPath);
+    }
+    match scope.check(raw, None, PathIntent::Read) {
+        ScopeDecision::Allow(p) if &p == scoped => {}
+        _ => return Err(FsDenyReason::OutsideScope),
+    }
+    let named = std::fs::File::open(scoped.as_path()).map_err(|_| FsDenyReason::IoError)?;
+    if !matches!((file_id(&file), file_id(&named)), (Ok(a), Ok(b)) if a == b) {
+        return Err(FsDenyReason::IoError);
     }
     if meta.len() > MAX_READ_BYTES {
         return Err(FsDenyReason::TooLarge);
@@ -465,10 +547,27 @@ fn read_text(path: &Path, line: Option<u32>, limit: Option<u32>) -> Result<Strin
     Ok(lines(&text, line, limit))
 }
 
+/// Hard links of the file at `path`; 0 when there is none.
+fn existing_links(path: &Path) -> std::io::Result<u64> {
+    match std::fs::File::open(path) {
+        Ok(file) => link_count(&file),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(unix)]
 fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
     use std::os::unix::fs::MetadataExt;
     Ok(file.metadata()?.nlink())
+}
+
+/// `(device, inode)` of an open file.
+#[cfg(unix)]
+fn file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata()?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 /// `GetFileInformationByHandle` on the open handle (std's `number_of_links` is unstable).
@@ -477,9 +576,21 @@ fn link_count(file: &std::fs::File) -> std::io::Result<u64> {
     Ok(winapi_util::file::information(file)?.number_of_links())
 }
 
+/// `(volume serial, file index)` of an open file.
+#[cfg(windows)]
+fn file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    let info = winapi_util::file::information(file)?;
+    Ok((info.volume_serial_number(), info.file_index()))
+}
+
 #[cfg(not(any(unix, windows)))]
 fn link_count(_: &std::fs::File) -> std::io::Result<u64> {
     Err(std::io::Error::other("link count unavailable"))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_id(_: &std::fs::File) -> std::io::Result<(u64, u64)> {
+    Err(std::io::Error::other("file id unavailable"))
 }
 
 /// ACP `line` (1-based) and `limit` (line count), on `\n` boundaries, line endings kept.
@@ -610,9 +721,9 @@ mod tests {
         assert_eq!(rel(below(cwd, ".ssh/x")).as_deref(), Some(".ssh/x"));
         assert_eq!(rel(below(canonical, "a/b")).as_deref(), Some("a/b"));
         assert_eq!(rel(below(cwd, "a/../.env")).as_deref(), Some(".env"));
-        // Below no root as written: every component is judged.
+        // Below no root as written (reached through a link outside the scope): refused.
         let other = if cfg!(windows) { r"E:\other" } else { "/other" };
-        assert_eq!(rel(below(other, ".ssh/x")).as_deref(), Some("other/.ssh/x"));
+        assert_eq!(rel(below(other, ".ssh/x")), None);
         // The root itself is "", which the guards refuse.
         assert_eq!(rel(cwd.to_owned()).as_deref(), Some(""));
         assert_eq!(rel("a\0b".to_owned()), None);
