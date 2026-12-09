@@ -32,6 +32,19 @@ async fn probe_with(cfg: &AdapterConfig, dir: &Path, timeout: Duration) -> Adapt
     connection_test(cfg, dir, timeout, &Redactor::new(&[], &[])).await
 }
 
+/// For a [`unique_mock_copy`]: on Linux, exec of a file another test thread's fork still holds
+/// open for writing fails with ETXTBSY (`spawn_failed`); retry that case only.
+async fn probe_copy(cfg: &AdapterConfig, dir: &Path, timeout: Duration) -> AdapterReport {
+    for _ in 0..5 {
+        let report = probe_with(cfg, dir, timeout).await;
+        if report.error_code != Some(ProbeFailure::SpawnFailed) {
+            return report;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    probe_with(cfg, dir, timeout).await
+}
+
 async fn probe(scenario: &str, mode: Option<&str>) -> AdapterReport {
     let dir = TempDir::new("probe");
     let cfg = cfg(mock_agent(), &["--scenario", scenario], mode);
@@ -42,7 +55,7 @@ async fn probe(scenario: &str, mode: Option<&str>) -> AdapterReport {
 async fn echo_reaches_done_without_prompt() {
     let dir = TempDir::new("probe-echo");
     let exe = unique_mock_copy(&dir, "probe-echo");
-    let report = probe_with(&cfg(exe.clone(), &[], None), dir.path(), TIMEOUT).await;
+    let report = probe_copy(&cfg(exe.clone(), &[], None), dir.path(), TIMEOUT).await;
     let gone = gone_within(Duration::from_secs(5), || image_running(&exe)).await;
     if !gone {
         force_kill_image(&exe);
@@ -131,7 +144,7 @@ async fn hang_init_times_out_and_kills() {
     let dir = TempDir::new("probe-hang");
     let exe = unique_mock_copy(&dir, "probe-hang");
     let cfg = cfg(exe.clone(), &["--scenario", "hang-init"], None);
-    let report = probe_with(&cfg, dir.path(), Duration::from_secs(2)).await;
+    let report = probe_copy(&cfg, dir.path(), Duration::from_secs(2)).await;
     let gone = gone_within(Duration::from_secs(5), || image_running(&exe)).await;
     if !gone {
         force_kill_image(&exe);
