@@ -153,6 +153,7 @@ dependencies = [
  "base64 0.23.1",
  "dunce",
  "junction",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
