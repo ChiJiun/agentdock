@@ -1,6 +1,7 @@
 //! Typed IPC commands. The frontend only reaches Rust through these (docs/architecture.md line 28).
 
 pub mod acceptance;
+pub mod adapter_test;
 pub mod approvals;
 pub mod attention;
 pub mod changes;
@@ -10,9 +11,11 @@ pub mod session_config;
 pub mod startup;
 pub mod trust;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use agentdock_acp::adapters::discover::{discover, Candidate, DiscoverEnv};
+use agentdock_acp::adapters::launch_preview;
 use agentdock_acp::{load_adapter_file, save_adapter_file, AdapterError, AdapterFile};
 use serde::Serialize;
 use tauri::Manager;
@@ -177,15 +180,22 @@ pub(crate) async fn adapters_discover_in(
     when_ready(state, move || Ok(find())).await
 }
 
+/// Error code of `adapters_save` when a new or changed adapter's launch is not the one the user
+/// was shown (P3-11).
+pub const LAUNCH_PREVIEW_CHANGED: &str = "launch_preview_changed";
+
 /// Validates `file` in Rust (paths, shims, `extra_env` denylist, limits) and writes it
-/// atomically. The frontend never chooses the file path.
+/// atomically. The frontend never chooses the file path. `shown_digests` (adapter id →
+/// `adapter_launch_preview` digest) must cover every adapter that is new or changed against
+/// the file on disk (P3-11).
 #[tauri::command]
 pub async fn adapters_save(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     file: AdapterFile,
+    shown_digests: BTreeMap<String, String>,
 ) -> Result<(), IpcError> {
-    adapters_save_in(&state, adapter_file_source(app), file).await
+    adapters_save_in(&state, adapter_file_source(app), file, shown_digests).await
 }
 
 /// Body of `adapters_save`; `path` is only called (and the file only written) once Ready.
@@ -193,8 +203,42 @@ pub(crate) async fn adapters_save_in(
     state: &AppState,
     path: impl FnOnce() -> Result<PathBuf, IpcError> + Send + 'static,
     file: AdapterFile,
+    shown_digests: BTreeMap<String, String>,
 ) -> Result<(), IpcError> {
-    when_ready(state, move || save_adapters_at(&path()?, &file)).await
+    when_ready(state, move || {
+        let path = path()?;
+        check_shown(&path, &file, &shown_digests)?;
+        save_adapters_at(&path, &file)
+    })
+    .await
+}
+
+/// Every adapter of `file` that is not on disk unchanged must have the digest of its current
+/// launch preview in `shown`, so nothing AgentDock saves runs other than shown. A file on disk
+/// that cannot be read counts as empty (every adapter needs a digest).
+fn check_shown(
+    path: &Path,
+    file: &AdapterFile,
+    shown: &BTreeMap<String, String>,
+) -> Result<(), IpcError> {
+    let on_disk = load_adapter_file(path).unwrap_or_else(|_| AdapterFile::empty());
+    for cfg in file
+        .adapters
+        .iter()
+        .filter(|c| !on_disk.adapters.contains(c))
+    {
+        let preview = launch_preview(cfg).map_err(adapter_error)?;
+        if shown.get(&cfg.id) != Some(&preview.digest) {
+            return Err(IpcError {
+                code: LAUNCH_PREVIEW_CHANGED.to_string(),
+                message: format!(
+                    "the launch of adapter {} is not the one that was shown; review it again",
+                    cfg.id
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -261,6 +305,43 @@ mod tests {
                 client_fs: false,
             }],
         }
+    }
+
+    /// The digests the frontend sends after showing every adapter's launch preview.
+    fn shown(file: &AdapterFile) -> BTreeMap<String, String> {
+        file.adapters
+            .iter()
+            .map(|c| (c.id.clone(), launch_preview(c).unwrap().digest))
+            .collect()
+    }
+
+    #[test]
+    fn save_requires_shown_digest() {
+        let dir = temp_dir("digest");
+        let target = dir.join(ADAPTER_FILE_NAME);
+        let file = one_adapter(&dir);
+        let mut other = file.clone();
+        other.adapters[0].args = vec!["--other".into()];
+        for digests in [BTreeMap::new(), shown(&other)] {
+            let err = check_shown(&target, &file, &digests).unwrap_err();
+            assert_eq!(err.code, LAUNCH_PREVIEW_CHANGED);
+        }
+        check_shown(&target, &file, &shown(&file)).unwrap();
+        save_adapters_at(&target, &file).unwrap();
+        let written = std::fs::read(&target).unwrap();
+        // Unchanged adapters need no digest; a changed one does, and nothing is written.
+        check_shown(&target, &file, &BTreeMap::new()).unwrap();
+        let err = check_shown(&target, &other, &shown(&file)).unwrap_err();
+        assert_eq!(err.code, LAUNCH_PREVIEW_CHANGED);
+        let state = ready_state(&dir);
+        let (_, path) = tracked(&target);
+        let err =
+            tauri::async_runtime::block_on(adapters_save_in(&state, path, other, shown(&file)))
+                .unwrap_err();
+        assert_eq!(err.code, LAUNCH_PREVIEW_CHANGED);
+        assert_eq!(std::fs::read(&target).unwrap(), written, "file unchanged");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn failed_state() -> AppState {
@@ -330,7 +411,9 @@ mod tests {
             assert!(!ran.load(Ordering::SeqCst), "discover ran before Ready");
 
             let (used, path) = tracked(&target);
-            let err = block_on(adapters_save_in(&state, path, one_adapter(&dir))).unwrap_err();
+            let file = one_adapter(&dir);
+            let err =
+                block_on(adapters_save_in(&state, path, file.clone(), shown(&file))).unwrap_err();
             assert_eq!(err.code, code);
             assert!(!used.load(Ordering::SeqCst), "save ran before Ready");
             assert!(!target.exists(), "nothing written before Ready");
@@ -339,7 +422,8 @@ mod tests {
         let ready = ready_state(&dir);
         assert_eq!(app_info_in(&ready).unwrap(), current_app_info());
         let (_, path) = tracked(&target);
-        block_on(adapters_save_in(&ready, path, one_adapter(&dir))).unwrap();
+        let file = one_adapter(&dir);
+        block_on(adapters_save_in(&ready, path, file.clone(), shown(&file))).unwrap();
         assert!(target.exists());
         let (_, path) = tracked(&target);
         assert_eq!(
