@@ -1,5 +1,6 @@
 //! P4-6 §6 (P4-6b): `fs_guard` tables. Paths are workspace-relative, as `ClientFsService`
-//! passes them after `WorkspaceScope` allowed the absolute path.
+//! passes them after `WorkspaceScope` allowed the absolute path. Every case runs on every
+//! platform: the guards compare the same way everywhere.
 
 use agentdock_policy::{is_protected_write, is_secret_read};
 
@@ -8,9 +9,12 @@ fn agent_config() -> Vec<String> {
     vec!["custom/agent-rules".to_owned(), "AGENT_SETUP.md".to_owned()]
 }
 
+/// Inputs no caller should pass (not a canonical relative form): both guards refuse them.
+const NOT_RELATIVE_FORMS: &[&str] = &["", ".", "/", "..", "/etc/x", "\\x", "C:/x", "c:x", " /x"];
+
 #[test]
 fn secret_reads() {
-    let mut cases = vec![
+    for rel in [
         ".env",
         "config/.env.local",
         ".env.production",
@@ -35,26 +39,46 @@ fn secret_reads() {
         "vendor/lib/.git/config",
         ".docker/config.json",
         ".kube/config",
+        // Any `config` / `config.worktree` below a `.git` directory.
+        ".git/config.worktree",
+        ".git/modules/sub/config",
+        ".git/worktrees/w/config",
+        "vendor/.git/modules/a/b/config.worktree",
+        // Case is ignored on every platform.
+        ".SSH/known_hosts",
+        ".ENV",
+        "Certs/Server.PEM",
+        ".Git/Config",
         // Windows resolves these to the names above.
         ".env.",
         ".env ",
         ".env::$DATA",
         ".env:secret",
         "config\\.env.local",
+        // Elsewhere ':' and a trailing dot or space are ordinary name characters: the names as
+        // they are must still be judged (normalizing never allows more).
+        "certs/a:b.pem",
+        "certs/Apple Development: X.p12",
+        "keys/prod:server.pem",
+        ".env.sample:prod",
+        ".env.example.",
+        ".env.example ",
         // 8.3 short names may name any of the above.
         "ENV~1",
         "SSH~1/known_hosts",
-    ];
-    if cfg!(windows) {
-        cases.extend([
-            ".SSH/known_hosts",
-            ".ENV",
-            "Certs/Server.PEM",
-            ".Git/Config",
-        ]);
-    }
-    for rel in cases {
-        assert!(is_secret_read(rel), "{rel} must be a secret read");
+        "AGENT~~1/x",
+        "A~B~1.DIR/x",
+        // Known false refusal (fail closed): any 8.3-shaped name, also an ordinary one.
+        "notes/ab~1.txt",
+        // `..` is never resolved here.
+        ".git/x/../config",
+        "a/../.env",
+        "x/...",
+    ]
+    .into_iter()
+    .chain(NOT_RELATIVE_FORMS.iter().copied())
+    {
+        assert!(is_secret_read(rel), "{rel:?} must be a secret read");
     }
 }
 
@@ -64,21 +88,26 @@ fn example_env_not_secret() {
         ".env.example",
         ".env.sample",
         "config/.env.example",
+        ".ENV.Example",
         "src/main.rs",
         "docs/env.md",
         ".environment/notes.md",
         "keys/README.md",
         ".git/HEAD",
+        ".git/description",
         "config/settings.json",
+        "src/config.rs",
         "id_notes.txt",
+        "notes/backup~old.txt",
+        "./src/main.rs",
     ] {
-        assert!(!is_secret_read(rel), "{rel} is not a secret read");
+        assert!(!is_secret_read(rel), "{rel:?} is not a secret read");
     }
 }
 
 #[test]
 fn protected_writes() {
-    let mut cases = vec![
+    for rel in [
         ".git",
         ".git/hooks/pre-commit",
         "sub/.git",
@@ -101,30 +130,38 @@ fn protected_writes() {
         "tools/policy.json",
         "src/.GitHub/x.yml",
         ".vscode/tasks.json",
+        // Case is ignored on every platform.
+        ".GIT/hooks/x",
+        "Sub/.Git/config",
+        ".Claude/agents/a.md",
+        "Custom/Agent-Rules/x.md",
         // Windows resolves these to the names above.
         ".claude./settings.json",
         ".gitmodules::$DATA",
         ".claude\\settings.json",
+        ".claude:x/settings.json",
         // 8.3 short names may name any of the above.
         "CLAUDE~1/settings.json",
         "GEMINI~1/x.json",
+        "AGENT~~1/x",
+        "A~B~1.DIR/x",
+        // Known false refusal (fail closed): any 8.3-shaped name, also an ordinary one.
+        "notes/ab~1.txt",
         // User trust rules (P3-9): a directory covers its tree, a file itself.
         "custom/agent-rules",
         "custom/agent-rules/review.md",
         "AGENT_SETUP.md",
-    ];
-    if cfg!(windows) {
-        cases.extend([
-            ".GIT/hooks/x",
-            "Sub/.Git/config",
-            ".Claude/agents/a.md",
-            "Custom/Agent-Rules/x.md",
-        ]);
-    }
-    for rel in cases {
+        // `..` is never resolved here.
+        "custom/x/../agent-rules/a.md",
+        "src/../.git/hooks/x",
+        "x/...",
+    ]
+    .into_iter()
+    .chain(NOT_RELATIVE_FORMS.iter().copied())
+    {
         assert!(
             is_protected_write(rel, &agent_config()),
-            "{rel} must be a protected write"
+            "{rel:?} must be a protected write"
         );
     }
     // Without any trust rule the fixed lists still protect (the safe default).
@@ -152,10 +189,12 @@ fn ordinary_paths_not_protected() {
         "custom/agent-rules-notes.md",
         "docs/AGENT_SETUP.md.bak",
         "notes/backup~old.txt",
+        "notes/a~b.txt",
+        "./src/main.rs",
     ] {
         assert!(
             !is_protected_write(rel, &agent_config()),
-            "{rel} is not a protected write"
+            "{rel:?} is not a protected write"
         );
     }
 }

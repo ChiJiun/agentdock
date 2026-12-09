@@ -1097,6 +1097,14 @@ impl FsResponder for SdkWrite {
 mod tests {
     use super::*;
 
+    /// A response of the wrong kind reaches the agent as this error (P4-6 §4 fixed strings).
+    #[test]
+    fn fs_mismatch_is_internal_error_file_operation_failed() {
+        let err = serde_json::to_value(fs_mismatch()).unwrap();
+        assert_eq!(err["code"], -32603, "{err}");
+        assert_eq!(err["message"], "file operation failed", "{err}");
+    }
+
     fn option(id: &str, category: Option<&str>, values: &[&str]) -> ConfigOptionView {
         ConfigOptionView {
             id: id.into(),
