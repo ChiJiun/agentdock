@@ -346,6 +346,7 @@ mod tests {
             auth_env_names: vec!["OPENAI_API_KEY".into()],
             extra_env: vec![("NO_COLOR".into(), "1".into())],
             permission_mode: None,
+            client_fs: false,
         };
         let f = fixture("preview");
         assert_eq!(
@@ -370,6 +371,7 @@ mod tests {
             auth_env_names: vec![],
             extra_env: vec![],
             permission_mode: None,
+            client_fs: false,
         };
         let err = block_on(adapter_launch_preview_in(&state, config)).unwrap_err();
         assert_eq!(err.code, "starting");
@@ -404,6 +406,7 @@ mod tests {
             auth_env_names: vec![],
             extra_env: vec![],
             permission_mode: None,
+            client_fs: false,
         };
         let dir = fresh_scratch_dir(&data, &cfg).unwrap();
         std::fs::write(dir.join("CLAUDE.md"), "left over").unwrap();
@@ -445,6 +448,7 @@ mod tests {
             auth_env_names: vec![],
             extra_env: vec![],
             permission_mode: None,
+            client_fs: false,
         };
         let result = fresh_scratch_dir(Path::new(&short), &cfg);
         let _ = std::fs::remove_dir_all(&long);

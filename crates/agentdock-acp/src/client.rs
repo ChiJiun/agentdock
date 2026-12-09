@@ -176,12 +176,13 @@ impl AcpConnection {
         t: AcpTimeouts,
         opts: ClientOptions,
     ) -> Result<(Self, InitializeInfo, mpsc::Receiver<AcpEvent>), AcpError> {
-        Self::start_with(cmd, t, StartExtras::default()).await
+        Self::start_with(cmd, t, opts, StartExtras::default()).await
     }
 
     async fn start_with(
         cmd: &AgentCommand,
         t: AcpTimeouts,
+        opts: ClientOptions,
         extras: StartExtras,
     ) -> Result<(Self, InitializeInfo, mpsc::Receiver<AcpEvent>), AcpError> {
         let mut process = AgentProcess::spawn(cmd)?;
@@ -633,6 +634,7 @@ impl AcpConnection {
     pub async fn start_capturing_stderr(
         cmd: &AgentCommand,
         t: AcpTimeouts,
+        opts: ClientOptions,
     ) -> (
         StderrSnapshot,
         Result<(Self, InitializeInfo, mpsc::Receiver<AcpEvent>), AcpError>,
@@ -641,7 +643,7 @@ impl AcpConnection {
         let extras = StartExtras {
             stderr: Some(stderr.clone()),
         };
-        let result = Self::start_with(cmd, t, extras).await;
+        let result = Self::start_with(cmd, t, opts, extras).await;
         (stderr, result)
     }
 }
