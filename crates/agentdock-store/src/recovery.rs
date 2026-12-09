@@ -265,9 +265,9 @@ impl Store {
     /// Public only for the store's own tests (`rebuild_matches_append_for_every_fixture`,
     /// CONVENTIONS §0 rule 7); not product API. Preconditions: it takes the store mutex itself,
     /// so never call it while holding it (for example inside [`Store::transact`]); it deletes
-    /// every projection row (`tasks`, `sessions`, `turns`, `approvals`, `operations`, `checks`)
-    /// and the `recovery_open` bracket in `meta`, then rebuilds them from the events; on any
-    /// refusal everything is rolled back and the previous projections stay.
+    /// every projection row (`projects`, `tasks`, `sessions`, `turns`, `approvals`, `operations`,
+    /// `checks`) and the `recovery_open` bracket in `meta`, then rebuilds them from the events;
+    /// on any refusal everything is rolled back and the previous projections stay.
     #[doc(hidden)]
     pub fn rebuild_projections(&self) -> Result<()> {
         let mut guard = self.lock();
@@ -277,7 +277,7 @@ impl Store {
             .map_err(busy_or)?;
         tx.execute_batch(
             "DELETE FROM checks; DELETE FROM operations; DELETE FROM approvals; \
-             DELETE FROM turns; DELETE FROM sessions; DELETE FROM tasks; \
+             DELETE FROM turns; DELETE FROM sessions; DELETE FROM tasks; DELETE FROM projects; \
              DELETE FROM meta WHERE key = 'recovery_open';",
         )?;
         let events: Vec<String> = {

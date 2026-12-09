@@ -100,7 +100,8 @@ fn locate(store: &Store, project_id: &str, task_id: Option<&str>) -> Result<Loca
     let root: Option<String> = store
         .transact(|tx| {
             Ok(tx.sql().query_row(
-                "SELECT (SELECT local_path FROM projects WHERE project_id = ?1)",
+                "SELECT (SELECT local_path FROM projects WHERE project_id = ?1 \
+                 AND removed_at IS NULL)",
                 [project.as_str()],
                 |row| row.get(0),
             )?)
@@ -506,6 +507,63 @@ mod tests {
         let err = block_on(workspace_trust_revoke_in(&state, project)).unwrap_err();
         assert_eq!(err.code, "not_found");
         drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// P2-9a: a removed project has no folder to scan (its row stays, `removed_at` set).
+    #[test]
+    fn trust_removed_project_is_not_found() {
+        use agentdock_core::payload::{EmptyPayload, ProjectRegisteredPayload};
+        use agentdock_core::{
+            Actor, ActorKind, AuthorityId, EventBody, EventEnvelope, ProjectId, Redaction,
+            Timestamp,
+        };
+        use agentdock_store::{NewEvent, OpenOptions};
+        let dir = temp_dir("removed");
+        let store = Store::open(OpenOptions {
+            path: dir.join("events.db"),
+            authority: AuthorityId::local(),
+        })
+        .unwrap();
+        let project = ProjectId::generate();
+        let append = |body: EventBody| {
+            let now = Timestamp::now();
+            let envelope = EventEnvelope::new_live(
+                AuthorityId::local(),
+                Some(project.clone()),
+                None,
+                None,
+                Actor {
+                    kind: ActorKind::User,
+                    id: None,
+                },
+                &body,
+                Redaction {
+                    policy_version: 1,
+                    applied_rules: vec![],
+                },
+                now,
+                now,
+            );
+            store
+                .transact(|tx| tx.append(NewEvent { envelope }))
+                .unwrap();
+        };
+        append(EventBody::ProjectRegistered(ProjectRegisteredPayload {
+            name: "p".into(),
+            local_path: dir.join("repo").to_string_lossy().into_owned(),
+            remote_origin: None,
+            environment_id: "local".into(),
+            default_branch: None,
+            policy_tier: None,
+            tier_basis: None,
+        }));
+        let at = locate(&store, project.as_str(), None).ok().unwrap();
+        assert_eq!(at.project_root, dir.join("repo"));
+        append(EventBody::ProjectRemoved(EmptyPayload {}));
+        let err = locate(&store, project.as_str(), None).err().unwrap();
+        assert_eq!(err.code, "not_found");
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

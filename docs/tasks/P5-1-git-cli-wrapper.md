@@ -133,7 +133,7 @@ Subcommands the wrapper accepts (`COMMANDS`; a flag not listed is `BadArgument`,
 - subcommand `add`: `-A`; writes
 - subcommand `reset`: `-q`; writes
 - subcommand `commit`: `-m <value>`; writes
-- subcommand `push`: `--porcelain`; writes
+- subcommand `push`: `--porcelain`, `--no-follow-tags`, `--recurse-submodules=no`; writes
 - subcommand `worktree add`: `-b <value>`; writes
 - subcommand `worktree list`: `--porcelain`, `-z`; read-only
 - subcommand `remote (no verb)`: (no flags); read-only

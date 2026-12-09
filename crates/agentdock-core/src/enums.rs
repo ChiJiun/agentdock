@@ -436,6 +436,9 @@ known_event_types! {
     UsageReported => "usage.reported",
     SystemRecoveryStarted => "system.recovery_started",
     SystemRecoveryCompleted => "system.recovery_completed",
+    ProjectRegistered => "project.registered",
+    ProjectRemoved => "project.removed",
+    ProjectPolicyTierChanged => "project.policy_tier_changed",
 }
 
 /// Event type as stored. Unknown names are preserved and never rejected on read, so a newer
@@ -580,13 +583,13 @@ mod tests {
             CheckOrigin,
         );
 
-        // EventType: known names vs schema, and exactly 37 of them.
+        // EventType: known names vs schema, and exactly 40 of them.
         let known: BTreeSet<String> = KnownEventType::ALL
             .iter()
             .map(|k| k.as_str().to_owned())
             .collect();
         assert_eq!(known, schema_set(&schema, "EventType"));
-        assert_eq!(KnownEventType::ALL.len(), 37);
+        assert_eq!(KnownEventType::ALL.len(), 40);
         checked.insert("EventType".to_owned());
 
         // Schema enums that belong to payloads are P2-2. They are listed so that a newly added

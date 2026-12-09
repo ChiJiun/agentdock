@@ -285,7 +285,8 @@ fn task_repo(store: &Store, task: &TaskId) -> Result<String, IpcError> {
     let repo: Option<String> = store
         .transact(|tx| {
             Ok(tx.sql().query_row(
-                "SELECT (SELECT local_path FROM projects WHERE project_id = ?1)",
+                "SELECT (SELECT local_path FROM projects WHERE project_id = ?1 \
+                 AND removed_at IS NULL)",
                 [row.project_id.as_str()],
                 |r| r.get(0),
             )?)
