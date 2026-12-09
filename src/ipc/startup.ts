@@ -7,12 +7,14 @@ export type StartupStatus =
   | { state: 'starting' }
   | { state: 'ready'; recovered_items: number; legacy_copied_from?: string }
   | { state: 'failed'; code: string; message: string; backup?: string; data_dir?: string }
-  | { state: 'legacy_data'; legacy_dir: string; data_dir: string };
+  | { state: 'legacy_data'; legacy_dir: string; data_dir: string; legacy_found: boolean };
 
 // IPC-only value lists (P1-4), checked against src-tauri/tests/fixtures/ipc/startup_states.json
 // (`states` / `legacy_error_codes`) by the StartupBanner tests.
-export const STARTUP_STATES = ['starting', 'ready', 'failed', 'legacy_data'] as const;
-export const LEGACY_ERROR_CODES = ['nothing_to_copy', 'target_has_database', 'legacy_in_use', 'copy_failed'] as const;
+export const STARTUP_STATES = ['starting', 'ready', 'failed', 'legacy_data'] as const satisfies readonly StartupStatus['state'][];
+export const LEGACY_ERROR_CODES = [
+  'nothing_to_copy', 'target_has_database', 'legacy_in_use', 'copy_failed', 'marker_failed', 'already_decided',
+] as const;
 export type LegacyErrorCode = typeof LEGACY_ERROR_CODES[number];
 
 /** Event the Rust bootstrap emits once startup finished (ready or failed). */
@@ -32,7 +34,7 @@ export function isStartupStatus(v: unknown): v is StartupStatus {
         (o.backup === undefined || typeof o.backup === 'string') &&
         (o.data_dir === undefined || typeof o.data_dir === 'string');
     case 'legacy_data':
-      return typeof o.legacy_dir === 'string' && typeof o.data_dir === 'string';
+      return typeof o.legacy_dir === 'string' && typeof o.data_dir === 'string' && typeof o.legacy_found === 'boolean';
     default:
       return false;
   }

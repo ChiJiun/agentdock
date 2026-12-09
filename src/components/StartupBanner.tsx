@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { CircleAlert, Clock3 } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
@@ -11,9 +11,16 @@ const legacyErrorKeys: Record<LegacyErrorCode, MessageKey> = {
   target_has_database: 'startup.legacy.error.target_has_database',
   legacy_in_use: 'startup.legacy.error.legacy_in_use',
   copy_failed: 'startup.legacy.error.copy_failed',
+  marker_failed: 'startup.legacy.error.marker_failed',
+  already_decided: 'startup.legacy.error.already_decided',
 };
-/** After these errors copying again cannot succeed; only "Start with empty data" is offered. */
-const SKIP_ONLY: readonly string[] = ['nothing_to_copy', 'target_has_database'];
+/** The buttons left after an error where the default (copy when old data exists, skip) is wrong. */
+const OFFERS: Partial<Record<LegacyErrorCode, { copy: boolean; skip: boolean }>> = {
+  nothing_to_copy: { copy: false, skip: true },
+  target_has_database: { copy: false, skip: true },
+  marker_failed: { copy: true, skip: false },
+  already_decided: { copy: false, skip: false },
+};
 
 function errorCode(e: unknown): string {
   return typeof e === 'object' && e !== null && typeof (e as { code?: unknown }).code === 'string'
@@ -21,24 +28,32 @@ function errorCode(e: unknown): string {
 }
 
 /** The `legacy_data` exits (P1-4): copy the old data or start empty; both restart the app. */
-function LegacyDataPanel({ legacyDir, dataDir }: { legacyDir: string; dataDir: string }) {
+function LegacyDataPanel({ legacyDir, dataDir, found }: { legacyDir: string; dataDir: string; found: boolean }) {
   const tr = useT();
   const [busy, setBusy] = useState<'copy' | 'skip' | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const copyRef = useRef<HTMLButtonElement>(null);
+  const skipRef = useRef<HTMLButtonElement>(null);
+  const known = error !== null && Object.prototype.hasOwnProperty.call(legacyErrorKeys, error);
+  const offer = (known ? OFFERS[error as LegacyErrorCode] : undefined) ?? { copy: found, skip: true };
+  // A removed button takes the focus with it; move it to the button that is left.
+  useEffect(() => {
+    if (error !== null) (skipRef.current ?? copyRef.current)?.focus();
+  }, [error]);
   const run = (kind: 'copy' | 'skip', call: () => Promise<void>) => {
     setBusy(kind);
     setError(null);
     // On success the app restarts, so the buttons stay disabled.
     call().catch((e: unknown) => { setError(errorCode(e)); setBusy(null); });
   };
-  const known = error !== null && Object.prototype.hasOwnProperty.call(legacyErrorKeys, error);
   return <span>
-    <strong>{tr('startup.legacy.title', { folder: dataDir })}</strong> {tr('startup.legacy.found', { path: legacyDir })}
+    <strong>{tr('startup.legacy.title', { folder: dataDir })}</strong> {tr(found ? 'startup.legacy.found' : 'startup.legacy.unfinished', { path: legacyDir })}
     <br/>
-    {(error === null || !SKIP_ONLY.includes(error)) &&
-      <button type="button" disabled={busy !== null} onClick={() => run('copy', legacyDataCopy)}>{tr('startup.legacy.copy')}</button>}
+    {offer.copy &&
+      <button ref={copyRef} type="button" disabled={busy !== null} onClick={() => run('copy', legacyDataCopy)}>{tr('startup.legacy.copy')}</button>}
     {' '}
-    <button type="button" disabled={busy !== null} onClick={() => run('skip', legacyDataSkip)}>{tr('startup.legacy.skip')}</button>
+    {offer.skip &&
+      <button ref={skipRef} type="button" disabled={busy !== null} onClick={() => run('skip', legacyDataSkip)}>{tr('startup.legacy.skip')}</button>}
     {busy !== null && <><br/>{tr(busy === 'copy' ? 'startup.legacy.copying' : 'startup.legacy.skipping')}</>}
     {error !== null && <><br/><span role="alert">{known ? tr(legacyErrorKeys[error as LegacyErrorCode]) : tr('startup.legacy.error.other', { code: error })}</span></>}
   </span>;
@@ -72,7 +87,7 @@ export function StartupBanner({ status, children }: { status: StartupStatus; chi
     </span></div>;
   } else if (status.state === 'legacy_data') {
     banner = <div className="preview-banner" role="status" data-startup-banner><CircleAlert size={15}/>
-      <LegacyDataPanel legacyDir={status.legacy_dir} dataDir={status.data_dir}/></div>;
+      <LegacyDataPanel legacyDir={status.legacy_dir} dataDir={status.data_dir} found={status.legacy_found}/></div>;
   } else if (status.state === 'failed') {
     const key = Object.prototype.hasOwnProperty.call(failureKeys, status.code) ? failureKeys[status.code]! : 'startup.failed.other';
     banner = <div className="preview-banner" role="alert" data-startup-banner><CircleAlert size={15}/><span>

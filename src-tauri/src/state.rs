@@ -73,6 +73,9 @@ pub enum StartupStatus {
     LegacyData {
         legacy_dir: String,
         data_dir: String,
+        /// `false` when only an unfinished earlier copy keeps the prompt (the old database is
+        /// gone): then only "Start with empty data" can succeed.
+        legacy_found: bool,
     },
 }
 
@@ -206,7 +209,9 @@ mod tests {
     }
 
     /// CONVENTIONS §0 rule 10 (a): the `state` tags and legacy error codes equal the shared fixture
-    /// the TS tests also read. Both maps are exhaustive `match`es: a new variant fails to compile.
+    /// the TS tests also read. `tag` and `LegacyDataError::code` are exhaustive `match`es (a new
+    /// variant fails to compile there), but the two sample lists below are written by hand: a new
+    /// variant must be added to them as well.
     #[test]
     fn startup_states_match_fixture() {
         use crate::data_dir::LegacyDataError;
@@ -229,6 +234,7 @@ mod tests {
             StartupStatus::LegacyData {
                 legacy_dir: "old".into(),
                 data_dir: "new".into(),
+                legacy_found: true,
             },
         ];
         for s in &samples {
@@ -241,6 +247,8 @@ mod tests {
             LegacyDataError::TargetHasDatabase,
             LegacyDataError::LegacyInUse,
             LegacyDataError::Io(String::new()),
+            LegacyDataError::MarkerFailed(String::new()),
+            LegacyDataError::AlreadyDecided,
         ]
         .iter()
         .map(LegacyDataError::code)

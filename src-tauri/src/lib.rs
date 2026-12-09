@@ -13,7 +13,9 @@ use tauri::{Emitter, Manager};
 
 use crate::bootstrap::{bootstrap, BootstrapInput};
 use crate::commands::startup::STARTUP_EVENT;
-use crate::data_dir::{legacy_state, resolve_data_dirs, take_copied_notice, LegacyState};
+use crate::data_dir::{
+    has_database, legacy_state, resolve_data_dirs, take_copied_notice, LegacyState,
+};
 use crate::state::{AppState, StartupStatus};
 
 /// Builds the Tauri app and runs it. On failure prints the error and exits with code 1.
@@ -77,6 +79,7 @@ fn start(app: &tauri::AppHandle) {
                 if let LegacyState::Pending { legacy_dir } = legacy_state(&dirs) {
                     return (
                         Err(StartupStatus::LegacyData {
+                            legacy_found: has_database(&legacy_dir),
                             legacy_dir: legacy_dir.display().to_string(),
                             data_dir: dirs.data_dir.display().to_string(),
                         }),

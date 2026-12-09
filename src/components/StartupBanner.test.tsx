@@ -109,6 +109,7 @@ describe('legacy_data (P1-4)', () => {
     state: 'legacy_data',
     legacy_dir: 'C:\\Users\\x\\AppData\\Roaming\\<i>dev</i>',
     data_dir: 'C:\\Users\\x\\AppData\\Local\\dev.agentdock.desktop',
+    legacy_found: true,
   };
   const buttons = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>('[data-startup-banner] button')];
   afterEach(() => tauri.invoke.mockReset());
@@ -118,6 +119,7 @@ describe('legacy_data (P1-4)', () => {
     expect(new Set(LEGACY_ERROR_CODES)).toEqual(new Set(fixture.legacy_error_codes));
     expect(isStartupStatus(legacy)).toBe(true);
     expect(isStartupStatus({ state: 'legacy_data', legacy_dir: 'a' })).toBe(false);
+    expect(isStartupStatus({ state: 'legacy_data', legacy_dir: 'a', data_dir: 'b' })).toBe(false);
   });
 
   it('shows both paths as text and both buttons; the workspace is inert', () => {
@@ -140,16 +142,27 @@ describe('legacy_data (P1-4)', () => {
     expect(buttons(page).every(b => b.disabled)).toBe(true);
   });
 
-  it.each(fixture.legacy_error_codes)('error %s has a message; copy is offered only when it can succeed', async code => {
+  const COPY = 'Copy old data and restart';
+  const SKIP = 'Start with empty data';
+  const left: Record<string, string[]> = {
+    nothing_to_copy: [SKIP], target_has_database: [SKIP], marker_failed: [COPY], already_decided: [],
+  };
+  it.each(fixture.legacy_error_codes)('error %s has a message and leaves only the buttons that can succeed', async code => {
     tauri.invoke.mockRejectedValue({ code, message: 'm' });
     const page = render(legacy);
     await act(async () => buttons(page)[0]!.click());
     const alert = page.querySelector('[data-startup-banner] [role="alert"]')!.textContent!;
     expect(alert).not.toContain('error code');
-    const labels = buttons(page).map(b => b.textContent);
-    expect(labels).toEqual(code === 'nothing_to_copy' || code === 'target_has_database'
-      ? ['Start with empty data'] : ['Copy old data and restart', 'Start with empty data']);
+    expect(buttons(page).map(b => b.textContent)).toEqual(left[code] ?? [COPY, SKIP]);
     expect(buttons(page).some(b => b.disabled)).toBe(false);
+    // The focus never falls back to the page when the pressed button is gone.
+    if (buttons(page).length > 0) expect(buttons(page)).toContain(document.activeElement);
+  });
+
+  it('an unfinished copy without old data offers only the clean-up', () => {
+    const page = render({ ...legacy, legacy_found: false } as StartupStatus);
+    expect(buttons(page).map(b => b.textContent)).toEqual([SKIP]);
+    expect(page.textContent).toContain('did not finish');
   });
 
   it('a copied start names the old folder once', () => {

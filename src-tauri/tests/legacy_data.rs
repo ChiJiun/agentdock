@@ -308,7 +308,7 @@ fn marker_failure_after_db_rename_finishes_on_retry() {
             Ok(())
         }
     });
-    assert!(matches!(result, Err(LegacyDataError::Io(_))));
+    assert!(matches!(result, Err(LegacyDataError::MarkerFailed(_))));
     assert!(fx.data().join(DB).exists());
     copy_legacy(&fx.dirs).unwrap();
     assert_eq!(decision(fx.data()), "copied");
@@ -358,4 +358,138 @@ fn leftovers_keep_the_prompt_when_old_folder_is_gone() {
     skip_legacy(&fx.dirs).unwrap();
     assert_eq!(names(fx.data()), [LEGACY_MARKER]);
     assert_eq!(legacy_state(&fx.dirs), LegacyState::None);
+}
+
+/// Review r1 B1/B3/B4: a non-empty entry the copy did not put in the new folder is never listed,
+/// so neither a retry nor "start empty" overwrites or deletes it.
+#[test]
+fn foreign_entries_survive_retry_and_skip() {
+    let fx = Fixture::new("foreign").old_store();
+    fs::create_dir_all(fx.data().join("artifacts")).unwrap();
+    fs::write(fx.data().join("adapters.json"), b"mine").unwrap();
+    fs::write(fx.data().join("artifacts").join("x"), b"mine too").unwrap();
+    let before = snapshot(fx.data());
+    for _ in 0..2 {
+        assert!(matches!(copy_legacy(&fx.dirs), Err(LegacyDataError::Io(_))));
+        let list = fs::read(fx.data().join(".legacy-import.json")).unwrap_or_default();
+        assert!(!String::from_utf8_lossy(&list).contains("adapters.json"));
+    }
+    skip_legacy(&fx.dirs).unwrap();
+    let mut after = snapshot(fx.data());
+    after.remove(LEGACY_MARKER);
+    assert_eq!(after, before);
+}
+
+/// Review r1 B2: a retry removes what the earlier run renamed into place, so a `-wal` the old
+/// folder no longer has never meets the newly copied database.
+#[test]
+fn retry_removes_what_the_old_folder_no_longer_has() {
+    let fx = Fixture::new("stale-wal").old_store();
+    let fail_at_db_only = |name: &str| {
+        if name == DB {
+            Err(io::Error::other("injected"))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(copy_legacy_with(&fx.dirs, &mut { fail_at_db_only }).is_err());
+    assert!(fx.data().join("agentdock.sqlite3-wal").exists());
+    fs::remove_file(fx.legacy().join("agentdock.sqlite3-wal")).unwrap();
+    copy_legacy(&fx.dirs).unwrap();
+    assert!(!fx.data().join("agentdock.sqlite3-wal").exists());
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"old database");
+}
+
+/// Review r1: once a choice is saved, both actions refuse instead of running again.
+#[test]
+fn a_saved_choice_is_final() {
+    let fx = Fixture::new("decided").old_store();
+    copy_legacy(&fx.dirs).unwrap();
+    let after_copy = snapshot(fx.data());
+    assert!(matches!(
+        skip_legacy(&fx.dirs),
+        Err(LegacyDataError::AlreadyDecided)
+    ));
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::AlreadyDecided)
+    ));
+    assert_eq!(snapshot(fx.data()), after_copy);
+}
+
+/// Review r1: "start empty" never deletes a database that is already in place, even one the copy
+/// renamed before saving the choice failed.
+#[test]
+fn skip_keeps_a_database_in_place() {
+    let fx = Fixture::new("skip-db").old_store();
+    let fail_at_marker = |name: &str| {
+        if name == LEGACY_MARKER {
+            Err(io::Error::other("injected"))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(copy_legacy_with(&fx.dirs, &mut { fail_at_marker }).is_err());
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"old database");
+    assert!(fx.data().join("agentdock.sqlite3-wal").exists());
+    assert!(!fx.data().join("policy.json").exists());
+}
+
+/// Review r1: the same folder under another spelling or through a link, and nested folders, are
+/// never a legacy folder (a nested copy would read its own output).
+#[test]
+fn aliased_or_nested_dirs_are_not_legacy() {
+    let fx = Fixture::new("alias");
+    let real = fx.legacy().to_path_buf();
+    let inner = real.join("inner 內層");
+    assert_eq!(
+        dirs_from(real.clone(), Some(inner.clone())).legacy_dir,
+        None
+    );
+    assert_eq!(dirs_from(inner, Some(real.clone())).legacy_dir, None);
+    let link = fx.root.join("link 連結");
+    #[cfg(windows)]
+    junction::create(&real, &link).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(dirs_from(real.clone(), Some(link)).legacy_dir, None);
+    #[cfg(windows)]
+    {
+        let upper = PathBuf::from(real.to_string_lossy().to_uppercase());
+        assert_eq!(dirs_from(real.clone(), Some(upper)).legacy_dir, None);
+    }
+}
+
+/// Review r1: names in the import list that are not plain file names are never followed.
+#[test]
+fn skip_never_leaves_the_new_folder() {
+    let fx = Fixture::new("escape").old_store();
+    fs::create_dir_all(fx.data()).unwrap();
+    let outside = fx.root.join("outside.txt");
+    let sibling = fx.data().parent().unwrap().join("x");
+    fs::write(&outside, b"keep").unwrap();
+    fs::write(&sibling, b"keep").unwrap();
+    let list = serde_json::json!(["..\\x", "../x", outside.to_string_lossy(), "C:x", ".."]);
+    fs::write(fx.data().join(".legacy-import.json"), list.to_string()).unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(&outside).unwrap(), b"keep");
+    assert_eq!(fs::read(&sibling).unwrap(), b"keep");
+    assert!(fx.legacy().join(DB).exists());
+}
+
+/// Review r1: a symlinked old database is never copied, so it does not prompt either.
+#[cfg(unix)]
+#[test]
+fn symlinked_legacy_db_is_not_pending() {
+    let fx = Fixture::new("db-link");
+    let real = fx.root.join("real.sqlite3");
+    fs::write(&real, b"db").unwrap();
+    std::os::unix::fs::symlink(&real, fx.legacy().join(DB)).unwrap();
+    assert_eq!(legacy_state(&fx.dirs), LegacyState::None);
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::NothingToCopy)
+    ));
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
 }

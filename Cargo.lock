@@ -90,6 +90,7 @@ dependencies = [
  "agentdock-orchestrator",
  "agentdock-policy",
  "agentdock-store",
+ "junction",
  "serde",
  "serde_json",
  "tauri",
