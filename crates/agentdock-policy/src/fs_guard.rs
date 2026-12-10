@@ -23,6 +23,14 @@
 //! 2. **One normal form.** Every other component is compared after full case folding
 //!    (`to_uppercase().to_lowercase()`, so `ſ`, `K` (Kelvin) and `ı` fold like `s`, `k`, `i`).
 //!
+//! **Folding only ever makes a rule match more.** A name that matches a rule after folding is
+//! refused, because on a case-insensitive file system it is the same file. An exemption from a
+//! rule (`.env.example` and `.env.sample` from `.env.*`, the only one) is the opposite direction:
+//! it holds for the component exactly as written, never for a folded spelling, because on a
+//! case-sensitive file system `.env.EXAMPLE` is another file that matches `.env.*`. On Windows,
+//! `.ENV.Example` naming the exempt file is a known false refusal. Any new exemption must compare
+//! as written too.
+//!
 //! Protected configuration itself is P4-2's [`is_policy_file`], never re-listed here, so a shell
 //! write and an ACP write are refused for the same paths.
 //!
@@ -35,15 +43,27 @@
 //!    P4-1's [`lexical_check`] minus the components of the root the input names as written (the
 //!    session cwd as configured, or its canonical form). Refuse when either returns `true`, and
 //!    refuse when either form cannot be derived (no root prefix, not UTF-8).
-//! 2. **Read through the handle.** After opening a file for a read, refuse when its link count is
-//!    above one (another hard link may name it as a secret), and make sure the opened file is the
-//!    file the canonical path names (the path judged above is then its only name).
+//! 2. **Read through the handle.** After opening the [`ScopedPath`] for a read: refuse when the
+//!    handle's link count is above one (another hard link may name the file as a secret); check
+//!    the agent's input again, which must still resolve to the same [`ScopedPath`]; open that
+//!    path a second time and refuse unless both handles are the same file (volume serial and file
+//!    index on Windows, device and inode on Unix); read from the first handle. A link swapped in
+//!    before the first open and left in place is seen by the second check; one undone before the
+//!    second open is seen by the identity comparison. Known gap: a swap undone before the second
+//!    check and made again before the second open passes. Judging the handle's own final path
+//!    (`GetFinalPathNameByHandleW`, `/proc/self/fd`, `F_GETPATH`) closes it, and is not done.
 //! 3. **Write by replacing.** Write an existing file through a temp file and a rename, never by
 //!    opening it in place (in place, a hard link would carry the change to another name); refuse
 //!    when the existing target has more than one link.
-//! 4. **Refuse writes through linked protected names.** When a component on the path with a
-//!    protected name (`.claude`, `.gemini`, `.codex`, `.grok`, `.git`, `.github`, or a trust-rule
-//!    path) is a symlink or junction (`symlink_metadata`), refuse the write.
+//! 4. **Protect the targets of linked protected locations.** A write through a protected name
+//!    (`.claude/x`) is refused by the name; a write to where that name leads (`.claude ->
+//!    tools/cfg`, then `tools/cfg/x`) is not, so: for each protected location at the workspace
+//!    root (`.claude`, `.gemini`, `.codex`, `.grok`, `.git`, `.github`, `.gitmodules`) and each
+//!    trust-rule path, when it exists, resolve it through the scope; when the result differs from
+//!    the location as named (the location is, or goes through, a symlink or junction), refuse a
+//!    write whose canonical target is at or below the result. Known gaps: links deeper in the tree
+//!    (`pkg/.claude -> x`), and the other root-level names of [`is_policy_file`] (`.vscode`,
+//!    `.cargo`).
 //!
 //! [`WorkspaceScope`]: crate::path_scope::WorkspaceScope
 //! [`ScopedPath`]: crate::path_scope::ScopedPath
@@ -108,12 +128,15 @@ fn secret_read(rel: &str, windows: bool) -> bool {
         .windows(2)
         .any(|w| SECRET_PAIRS.contains(&(w[0].as_str(), w[1].as_str())));
     let git = dirs.iter().any(|c| c.ends_with(".git")) && GIT_CONFIG_FILES.contains(&name);
-    in_dir || gh || pair || git || is_secret_name(name)
+    in_dir || gh || pair || git || is_secret_name(name, last_as_written(rel, windows))
 }
 
-fn is_secret_name(name: &str) -> bool {
-    let env = name == ".env"
-        || (name.starts_with(".env.") && name != ".env.example" && name != ".env.sample");
+/// Names exempt from `.env.*`, compared as written (see the module docs).
+const EXEMPT_ENV_NAMES: &[&str] = &[".env.example", ".env.sample"];
+
+/// `name` is folded; `written` is the same component as written, for the exemptions.
+fn is_secret_name(name: &str, written: &str) -> bool {
+    let env = name == ".env" || (name.starts_with(".env.") && !EXEMPT_ENV_NAMES.contains(&written));
     let key = [".pem", ".key", ".p12", ".pfx"]
         .iter()
         .any(|ext| name.ends_with(ext));
@@ -141,17 +164,31 @@ fn protected_write(rel: &str, agent_config: &[String], windows: bool) -> bool {
     config_dir || modules || rule
 }
 
+fn separators(windows: bool) -> &'static [char] {
+    if windows {
+        &['/', '\\']
+    } else {
+        &['/']
+    }
+}
+
+/// Components of `rel` as written, without the skipped ones.
+fn written(rel: &str, windows: bool) -> impl Iterator<Item = &str> {
+    rel.split(separators(windows))
+        .filter(|c| !c.is_empty() && *c != ".")
+}
+
+fn last_as_written(rel: &str, windows: bool) -> &str {
+    written(rel, windows).last().unwrap_or_default()
+}
+
 /// Folded components of `rel`; `None` when the module docs say `rel` is refused.
 fn parts(rel: &str, windows: bool) -> Option<Vec<String>> {
-    let separators: &[char] = if windows { &['/', '\\'] } else { &['/'] };
-    if rel.starts_with(separators) {
+    if rel.starts_with(separators(windows)) {
         return None;
     }
     let mut parts = Vec::new();
-    for c in rel.split(separators) {
-        if c.is_empty() || c == "." {
-            continue;
-        }
+    for c in written(rel, windows) {
         if c == ".." || is_suspicious(c) {
             return None;
         }
@@ -368,6 +405,31 @@ mod tests {
                     !protected_write(rel, &agent_config(), windows),
                     "{rel:?} (windows={windows})"
                 );
+            }
+        }
+    }
+
+    /// An exemption is never widened by folding: every spelling of an exempt name other than the
+    /// exact one is judged by the rule it is exempt from.
+    #[test]
+    fn exemptions_hold_for_the_exact_name_only() {
+        for windows in [false, true] {
+            for exempt in EXEMPT_ENV_NAMES {
+                for path in [exempt.to_string(), format!("a/b/{exempt}")] {
+                    assert!(!secret_read(&path, windows), "{path:?} (windows={windows})");
+                    for v in variants(&path, windows, false) {
+                        // Exact: the same components as written (skipped ones aside).
+                        let exact = written(&v, windows).eq(written(&path, windows));
+                        assert_eq!(
+                            secret_read(&v, windows),
+                            !exact,
+                            "{v:?} (windows={windows})"
+                        );
+                    }
+                }
+            }
+            for v in [".env.EXAMPLE", ".env.\u{17f}ample", "a/.ENV.Example"] {
+                assert!(secret_read(v, windows), "{v:?} (windows={windows})");
             }
         }
     }

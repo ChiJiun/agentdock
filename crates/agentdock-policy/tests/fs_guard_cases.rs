@@ -70,6 +70,12 @@ fn secret_reads() {
         ".env.sample:prod",
         ".env.example.",
         ".env.example ",
+        // The exemption holds for the exact lowercase names only: elsewhere these are other
+        // files matching `.env.*` (on Windows, a known false refusal).
+        ".ENV.Example",
+        ".env.EXAMPLE",
+        ".env.Sample",
+        ".env.\u{17f}ample",
         // Names with an ASCII control character.
         "certs/a.pem\u{0}",
         "notes\u{7f}.txt",
@@ -107,7 +113,6 @@ fn example_env_not_secret() {
         ".env.example",
         ".env.sample",
         "config/.env.example",
-        ".ENV.Example",
         "src/main.rs",
         "docs/env.md",
         ".environment/notes.md",
