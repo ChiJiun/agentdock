@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use super::common::{AcknowledgementMethod, Failure, Interruption};
 use super::PayloadRules;
 use crate::enums::{ApprovalReturnState, ResumePhase, TaskState, TaskTrigger};
-use crate::ids::{ApprovalId, CheckId, CheckpointId, GitSha, OperationId, Sha256Hex};
+use crate::ids::{AdapterId, ApprovalId, CheckId, CheckpointId, GitSha, OperationId, Sha256Hex};
 use crate::time::Timestamp;
 
 pub mod rule {
@@ -66,6 +66,9 @@ pub struct TaskCreatedPayload {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worktree_path: Option<String>,
+    /// Absent in events written before the field existed (#169); replay must keep reading them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_id: Option<AdapterId>,
     pub auto_resume_policy: AutoResumePolicy,
 }
 
