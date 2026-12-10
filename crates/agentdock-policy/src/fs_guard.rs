@@ -431,6 +431,19 @@ mod tests {
             for v in [".env.EXAMPLE", ".env.\u{17f}ample", "a/.ENV.Example"] {
                 assert!(secret_read(v, windows), "{v:?} (windows={windows})");
             }
+            for v in [
+                ".env.example.local",
+                ".env.examples",
+                ".env.sample2",
+                ".env.example_bak",
+                "a/.env.sample.old",
+                ".env.local.env.example",
+                "a/.env.prod.env.sample",
+            ] {
+                assert!(secret_read(v, windows), "{v:?} (windows={windows})");
+            }
+            // Not `.env` or `.env.*` (no leading `.env.`), and no other secret rule matches it.
+            assert!(!secret_read("x.env.example", windows), "windows={windows}");
         }
     }
 
