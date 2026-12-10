@@ -11,6 +11,7 @@ mod wire;
 
 use std::cell::Cell;
 use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
 use std::process::exit;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
@@ -84,11 +85,12 @@ struct Config {
     scenario: Scenario,
     arg: Option<String>,
     nonce: Option<String>,
+    record: Option<PathBuf>,
 }
 
 fn usage_exit(message: &str) -> ! {
     eprintln!("{message}");
-    eprintln!("usage: agentdock-mock-agent [--scenario <name>] [--arg <text>] [--nonce <hex>]");
+    eprintln!("usage: agentdock-mock-agent [--scenario <name>] [--arg <text>] [--nonce <hex>] [--record <file>]");
     exit(2);
 }
 
@@ -96,6 +98,7 @@ fn parse_args() -> Config {
     let mut scenario_name = String::from("echo");
     let mut arg = None;
     let mut nonce = None;
+    let mut record = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let flag = flag.to_string_lossy().into_owned();
@@ -107,6 +110,7 @@ fn parse_args() -> Config {
             "--scenario" => scenario_name = value("--scenario"),
             "--arg" => arg = Some(value("--arg")),
             "--nonce" => nonce = Some(value("--nonce")),
+            "--record" => record = Some(PathBuf::from(value("--record"))),
             other => usage_exit(&format!("unknown argument {other}")),
         }
     }
@@ -115,6 +119,7 @@ fn parse_args() -> Config {
             scenario,
             arg,
             nonce,
+            record,
         },
         None => {
             eprintln!("unknown scenario");
@@ -125,13 +130,18 @@ fn parse_args() -> Config {
 
 /// One thread reads stdin: each `\n`-separated segment that parses as JSON is forwarded, the
 /// rest is ignored (the mock does not test its own parser). EOF is forwarded once.
-fn spawn_reader() -> Receiver<Msg> {
+/// `--record`: every message with a `method` is appended to the file as one JSON line before it
+/// is forwarded, so a test sees what arrived even if the scenario never handles it.
+fn spawn_reader(record: Option<PathBuf>) -> Receiver<Msg> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
         for segment in BufReader::new(stdin.lock()).split(b'\n') {
             let Ok(bytes) = segment else { break };
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let (Some(path), Some(_)) = (&record, v.get("method")) {
+                    record_line(path, &v);
+                }
                 if tx.send(Msg::Json(v)).is_err() {
                     return;
                 }
@@ -142,10 +152,27 @@ fn spawn_reader() -> Receiver<Msg> {
     rx
 }
 
+/// A file that cannot be written ends the mock with exit code 3.
+fn record_line(path: &std::path::Path, v: &Value) {
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| writeln!(f, "{v}").and_then(|()| f.flush()));
+    if written.is_err() {
+        exit(3);
+    }
+}
+
 fn main() {
     let cfg = parse_args();
     match cfg.scenario {
         Scenario::ExitEarly => exit(3),
+        Scenario::StderrEnv => {
+            let value = cfg.arg.as_deref().and_then(|name| std::env::var(name).ok());
+            eprintln!("mock stderr-env: {}", value.unwrap_or_default());
+            exit(3);
+        }
         // Never reads stdin: it must survive the client closing it.
         Scenario::SleepForever => {
             sleep_bounded();
@@ -158,7 +185,7 @@ fn main() {
         arg: cfg.arg,
         nonce: cfg.nonce,
         stray_cancel: Cell::new(false),
-        rx: spawn_reader(),
+        rx: spawn_reader(cfg.record),
     };
     while let Msg::Json(msg) = ctx.recv() {
         scenarios::dispatch(&ctx, &msg);

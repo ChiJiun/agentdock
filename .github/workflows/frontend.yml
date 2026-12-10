@@ -1,5 +1,8 @@
 name: Frontend
 
+# `check` is the required check of the "Protect main" ruleset. The `changes` job decides whether
+# a pull request needs it (scripts/ci-changes.mjs); a skipped `check` counts as passing, and if
+# `changes` fails, `check` runs.
 on:
   pull_request:
   push:
@@ -13,7 +16,34 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    name: changes (frontend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      frontend: ${{ steps.classify.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - run: node --test scripts/ci-changes.test.mjs
+      - id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          else
+            : > "$RUNNER_TEMP/changed.txt"
+          fi
+          node scripts/ci-changes.mjs < "$RUNNER_TEMP/changed.txt"
+          for k in frontend rust deny; do grep -Eq "^$k=(true|false)$" "$GITHUB_OUTPUT"; done
+
   check:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.frontend != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

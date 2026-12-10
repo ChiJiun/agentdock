@@ -44,6 +44,8 @@ pub enum Scenario {
     ConfigOptionsLocked,
     NoModes,
     FsClient,
+    HangSession,
+    StderrEnv,
 }
 
 impl Scenario {
@@ -76,6 +78,8 @@ impl Scenario {
             "config-options-locked" => Self::ConfigOptionsLocked,
             "no-modes" => Self::NoModes,
             "fs-client" => Self::FsClient,
+            "hang-session" => Self::HangSession,
+            "stderr-env" => Self::StderrEnv,
             _ => return None,
         })
     }
@@ -121,6 +125,11 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             }
             Scenario::ConfigOptions | Scenario::ConfigOptionsLocked => {
                 send(&wire::result(id, config_session_result(None)));
+            }
+            // Never answered; the grandchild lets a test prove the client ends the whole tree.
+            Scenario::HangSession => {
+                spawn_grandchild(false);
+                eprintln!("mock hang-session: not answering session/new");
             }
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
             _ => send(&wire::result(id, wire::new_session_result())),
@@ -219,7 +228,9 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         | Scenario::ExitEarly
         | Scenario::SleepForever
         | Scenario::AuthRequired
-        | Scenario::NoModes => echo(id, text),
+        | Scenario::NoModes
+        | Scenario::HangSession
+        | Scenario::StderrEnv => echo(id, text),
     }
 }
 
@@ -1146,6 +1157,8 @@ mod tests {
             "config-options-locked",
             "no-modes",
             "fs-client",
+            "hang-session",
+            "stderr-env",
         ] {
             assert!(Scenario::parse(name).is_some(), "{name}");
         }
