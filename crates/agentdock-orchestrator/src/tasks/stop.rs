@@ -7,6 +7,8 @@ use std::collections::BTreeSet;
 
 use agentdock_core::TaskState;
 
+/// One failed round: `phase` is `Verifying` (P8-3a), `Review` (P8-3b) or `Ci` (P8-4);
+/// `failing` = the names of the failing checks or the blocking findings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Round {
     pub phase: TaskState,
