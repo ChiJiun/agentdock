@@ -39,9 +39,14 @@ describe('transcript IPC (P8-6a)', () => {
       expect(SESSION_ROLES).toContain(view.role);
       expect(SESSION_STATES).toContain(view.state);
     }
+    expect(JSON.stringify([...fixture.sessions, ...fixture.single])).not.toContain('null');
     expect(fixture.single.filter(v => v.live)).toHaveLength(1);
     expect(fixture.sessions.filter(v => v.live).map(v => v.role)).toEqual(['repair']);
-    expect(isTaskSessionView({ ...fixture.single[0], role: 'boss' })).toBe(false);
+    for (const bad of [
+      { role: 'boss' }, { state: 'zombie' }, { supersedes_session_id: null }, { outcome: null }, { outcome: 3 },
+    ]) {
+      expect(isTaskSessionView({ ...fixture.single[0], ...bad })).toBe(false);
+    }
   });
 
   it('every_error_code_has_both_languages', () => {

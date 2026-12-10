@@ -33,8 +33,8 @@ export interface TaskSessionView {
   role: SessionRole;
   state: SessionState;
   adapter_id: string;
-  supersedes_session_id: string | null;
-  outcome: string | null;
+  supersedes_session_id?: string;
+  outcome?: string;
   live: boolean;
 }
 
@@ -45,6 +45,7 @@ export function transcriptErrorKey(code: TranscriptErrorCode): MessageKey {
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 const isSeq = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 const includes = (list: readonly string[], v: unknown) => typeof v === 'string' && list.includes(v);
+const optionalString = (v: unknown) => v === undefined || typeof v === 'string';
 
 function isItem(v: unknown): v is TranscriptItem {
   if (!isObject(v) || !includes(TRANSCRIPT_ITEM_KINDS, v.kind)) return false;
@@ -61,7 +62,8 @@ export function isTranscriptPage(v: unknown): v is TranscriptPage {
 
 export function isTaskSessionView(v: unknown): v is TaskSessionView {
   return isObject(v) && typeof v.session_id === 'string' && includes(SESSION_ROLES, v.role) &&
-    includes(SESSION_STATES, v.state) && typeof v.adapter_id === 'string' && typeof v.live === 'boolean';
+    includes(SESSION_STATES, v.state) && typeof v.adapter_id === 'string' && typeof v.live === 'boolean' &&
+    optionalString(v.supersedes_session_id) && optionalString(v.outcome);
 }
 
 function requireTauri(command: string) {
