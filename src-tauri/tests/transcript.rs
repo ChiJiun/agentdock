@@ -7,8 +7,8 @@ use agentdock_core::{
     AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
 };
 use agentdock_desktop::commands::transcript::{
-    build_items, session_views, task_sessions_of, transcript_page_of, Delivery, TranscriptError,
-    TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
+    build_items, session_views, task_sessions_of, transcript_page_of, Delivery, NoticeCode,
+    TranscriptError, TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
 };
 use agentdock_store::{NewEvent, OpenOptions, Store, TaskSessionRow};
 use serde_json::{json, Value};
@@ -106,19 +106,31 @@ fn nothing_more() -> Vec<EventEnvelope> {
 
 /// The fixture page: one item of every kind and every delivery value.
 fn sample_page() -> TranscriptPage {
+    let approval = json!({"approval_id": "apr_01JDQ001000000000000000001",
+        "source": "acp_permission", "operation_kind": "tool_call", "classified_kind": "command",
+        "operation_fingerprint": "ad26caec3535bc60c9214d0778ac9cc0f749a9efa00b832028d04e74d1d66a45",
+        "title": "Run cargo test", "scope": "once", "return_state": "running",
+        "acp": {"tool_call_id": "call-1", "options": [{"option_id": "allow", "kind": "allow_once"}]}});
+    let plan = json!({"entries": [{"content": "Add tests", "priority": "high",
+        "status": "pending"}]});
+    let limited = json!({"turn_id": T2, "limit": "max_turn_bytes", "action": "truncated"});
     let events = vec![
         prompt(1, T1),
-        delta(2, Some(T1), "agent_message", "Token [REDACTED:api_key] "),
-        delta(3, Some(T1), "agent_message", "is not logged."),
-        turn_ended(4, T1),
-        prompt(5, T2),
-        turn_ended(6, T2),
-        prompt(7, T3),
+        ev(2, S1, "session.plan_updated", plan),
+        delta(3, Some(T1), "agent_message", "Token [REDACTED:api_key] "),
+        delta(4, Some(T1), "agent_message", "is not logged."),
+        tool(5, T1),
+        ev(6, S1, "approval.requested", approval),
+        turn_ended(7, T1),
+        prompt(8, T2),
+        ev(9, S1, "session.output_limited", limited),
+        turn_ended(10, T2),
+        prompt(11, T3),
     ];
     TranscriptPage {
         items: build_items(&events, nothing_more),
         first_seq: 1,
-        last_seq: 7,
+        last_seq: 11,
         has_earlier: false,
         turn_running: true,
     }
@@ -201,6 +213,10 @@ fn transcript_enums_match_fixture() {
     let kind = |i: &TranscriptItem| match i {
         TranscriptItem::UserPrompt { .. } => "user_prompt",
         TranscriptItem::AgentText { .. } => "agent_text",
+        TranscriptItem::ToolCall { .. } => "tool_call",
+        TranscriptItem::Plan { .. } => "plan",
+        TranscriptItem::Notice { .. } => "notice",
+        TranscriptItem::Approval { .. } => "approval",
     };
     let page = sample_page();
     let kinds: BTreeSet<&str> = page.items.iter().map(kind).collect();
@@ -210,7 +226,7 @@ fn transcript_enums_match_fixture() {
         want.iter().copied().collect(),
         "the page has every kind"
     );
-    assert_eq!(want.len(), 2, "one per TranscriptItem variant");
+    assert_eq!(want.len(), 6, "one per TranscriptItem variant");
     let delivery = |d: Delivery| match d {
         Delivery::Sent | Delivery::AgentResponded | Delivery::NoResponse => {
             serde_json::to_value(d).unwrap()
@@ -224,6 +240,22 @@ fn transcript_enums_match_fixture() {
     assert_eq!(
         all.map(delivery).to_vec(),
         fixture["deliveries"].as_array().unwrap().clone()
+    );
+    let notice = |c: NoticeCode| match c {
+        NoticeCode::OutputLimited
+        | NoticeCode::SessionClosed
+        | NoticeCode::SessionFailed
+        | NoticeCode::SessionDisconnected => serde_json::to_value(c).unwrap(),
+    };
+    let all = [
+        NoticeCode::OutputLimited,
+        NoticeCode::SessionClosed,
+        NoticeCode::SessionFailed,
+        NoticeCode::SessionDisconnected,
+    ];
+    assert_eq!(
+        all.map(notice).to_vec(),
+        fixture["notice_codes"].as_array().unwrap().clone()
     );
 }
 
@@ -306,6 +338,80 @@ fn delivery_looks_past_the_page_once() {
         panic!("a settled page reads nothing more")
     });
     assert_eq!(deliveries(&settled), [Delivery::NoResponse]);
+}
+
+#[test]
+fn tool_output_only_as_reference() {
+    let items = build_items(&[tool(1, T1)], nothing_more);
+    let json = serde_json::to_string(&items).unwrap();
+    assert!(!json.contains("sha256/aa/"), "no artifact path: {json}");
+    assert!(!json.contains("\"path\""));
+    let TranscriptItem::ToolCall {
+        artifacts,
+        locations,
+        ..
+    } = &items[0]
+    else {
+        panic!("{items:?}")
+    };
+    assert_eq!(
+        serde_json::to_value(artifacts).unwrap(),
+        json!([{"sha256": SHA, "bytes": 12288}])
+    );
+    assert_eq!(locations, &["src/lib.rs"]);
+}
+
+#[test]
+fn tool_call_updates_merge_into_one_item() {
+    let update = json!({"turn_id": T1, "tool_call_id": "call-1", "status": "failed"});
+    let other = json!({"turn_id": T1, "tool_call_id": "call-2", "status": "pending"});
+    let events = [
+        tool(1, T1),
+        ev(2, S1, "session.tool_call", update),
+        ev(3, S1, "session.tool_call", other),
+    ];
+    let items = build_items(&events, nothing_more);
+    let calls: Vec<(String, Value, Option<String>)> = items
+        .iter()
+        .filter_map(|i| match i {
+            TranscriptItem::ToolCall {
+                tool_call_id,
+                status,
+                title,
+                ..
+            } => Some((
+                tool_call_id.clone(),
+                serde_json::to_value(status).unwrap(),
+                title.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("call-1".into(), json!("failed"), Some("Run tests".into())),
+            ("call-2".into(), json!("pending"), None),
+        ],
+        "an update keeps the first item and its earlier fields"
+    );
+}
+
+#[test]
+fn session_end_is_a_notice() {
+    let failed = json!({"from": "active", "to": "failed", "trigger": "process_exited",
+        "outcome": "failed",
+        "error": {"code": "adapter_crashed", "message": "agent exited with code 3"}});
+    let items = build_items(
+        &[prompt(1, T1), ev(2, S1, "session.state_changed", failed)],
+        nothing_more,
+    );
+    assert_eq!(deliveries(&items), [Delivery::NoResponse]);
+    assert_eq!(
+        serde_json::to_value(&items[1]).unwrap(),
+        json!({"kind": "notice", "seq": 2, "code": "session_failed",
+            "text": "agent exited with code 3"})
+    );
 }
 
 #[test]

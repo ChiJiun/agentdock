@@ -1,12 +1,13 @@
 //! `task_sessions` and `transcript_page` (P8-6a): read-only views of a task's sessions and of one
 //! session's events. Text is returned as stored; it was redacted before it was written (P2-7).
+//! Raw tool I/O stays an artifact: only its `sha256` and size reach the frontend.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use agentdock_core::payload::session::{MessageChannel, PromptOrigin};
+use agentdock_core::payload::session::{MessageChannel, PromptOrigin, ToolKind, ToolStatus};
 use agentdock_core::{
-    AdapterId, EventBody, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
-    TaskId, TurnId,
+    AdapterId, ApprovalId, EventBody, EventEnvelope, SessionId, SessionOutcome, SessionRole,
+    SessionState, Sha256Hex, TaskId, TurnId,
 };
 use agentdock_store::{Store, TaskSessionRow};
 use serde::Serialize;
@@ -138,6 +139,22 @@ pub enum Delivery {
     NoResponse,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeCode {
+    OutputLimited,
+    SessionClosed,
+    SessionFailed,
+    SessionDisconnected,
+}
+
+/// IPC-only; not core's `ArtifactRef` (no path is sent to the frontend).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArtifactLink {
+    pub sha256: Sha256Hex,
+    pub bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TranscriptItem {
@@ -154,6 +171,30 @@ pub enum TranscriptItem {
         turn_id: Option<TurnId>,
         channel: MessageChannel,
         text: String,
+    },
+    ToolCall {
+        seq: u64,
+        tool_call_id: String,
+        title: Option<String>,
+        /// Not `kind`: that key is the item tag.
+        tool_kind: Option<ToolKind>,
+        status: ToolStatus,
+        locations: Vec<String>,
+        approval_id: Option<ApprovalId>,
+        artifacts: Vec<ArtifactLink>,
+    },
+    Plan {
+        seq: u64,
+        entries: Vec<String>,
+    },
+    Notice {
+        seq: u64,
+        code: NoticeCode,
+        text: String,
+    },
+    Approval {
+        seq: u64,
+        approval_id: ApprovalId,
     },
 }
 
@@ -252,6 +293,7 @@ pub fn build_items(
 ) -> Vec<TranscriptItem> {
     let bodies = decoded(page);
     let mut items: Vec<TranscriptItem> = Vec::new();
+    let mut tools: HashMap<String, usize> = HashMap::new();
     for (seq, body) in &bodies {
         let seq = *seq;
         match body {
@@ -286,6 +328,76 @@ pub fn build_items(
                     text: bounded("", add),
                 });
             }
+            EventBody::SessionToolCall(p) => {
+                let link = p.raw_io.as_ref().map(|r| ArtifactLink {
+                    sha256: r.sha256.clone(),
+                    bytes: r.bytes,
+                });
+                if let Some(TranscriptItem::ToolCall {
+                    title,
+                    tool_kind,
+                    status,
+                    locations,
+                    approval_id,
+                    artifacts,
+                    ..
+                }) = tools.get(&p.tool_call_id).and_then(|&i| items.get_mut(i))
+                {
+                    *status = p.status;
+                    *title = p.title.clone().or(title.take());
+                    *tool_kind = p.kind.or(*tool_kind);
+                    *approval_id = p.approval_id.clone().or(approval_id.take());
+                    if let Some(l) = &p.locations {
+                        *locations = l.clone();
+                    }
+                    if let Some(l) = link.filter(|l| !artifacts.contains(l)) {
+                        artifacts.push(l);
+                    }
+                    continue;
+                }
+                tools.insert(p.tool_call_id.clone(), items.len());
+                items.push(TranscriptItem::ToolCall {
+                    seq,
+                    tool_call_id: p.tool_call_id.clone(),
+                    title: p.title.clone(),
+                    tool_kind: p.kind,
+                    status: p.status,
+                    locations: p.locations.clone().unwrap_or_default(),
+                    approval_id: p.approval_id.clone(),
+                    artifacts: link.into_iter().collect(),
+                });
+            }
+            EventBody::SessionPlanUpdated(p) => items.push(TranscriptItem::Plan {
+                seq,
+                entries: p.entries.iter().map(|e| bounded("", &e.content)).collect(),
+            }),
+            EventBody::SessionOutputLimited(p) => items.push(TranscriptItem::Notice {
+                seq,
+                code: NoticeCode::OutputLimited,
+                text: format!("{}: {}", wire_name(&p.limit), wire_name(&p.action)),
+            }),
+            EventBody::SessionStateChanged(p) => {
+                let code = match p.to {
+                    SessionState::Closed => NoticeCode::SessionClosed,
+                    SessionState::Failed => NoticeCode::SessionFailed,
+                    SessionState::Disconnected => NoticeCode::SessionDisconnected,
+                    _ => continue,
+                };
+                let reason = match (&p.error, &p.outcome) {
+                    (Some(e), _) => e.message.clone().unwrap_or_else(|| e.code.clone()),
+                    (None, Some(o)) => wire_name(o),
+                    (None, None) => String::new(),
+                };
+                items.push(TranscriptItem::Notice {
+                    seq,
+                    code,
+                    text: bounded("", &reason),
+                });
+            }
+            EventBody::ApprovalRequested(p) => items.push(TranscriptItem::Approval {
+                seq,
+                approval_id: p.approval_id.clone(),
+            }),
             _ => {}
         }
     }
@@ -372,4 +484,11 @@ fn bounded(head: &str, add: &str) -> String {
         text.push_str(SHORTENED);
     }
     text
+}
+
+fn wire_name<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
 }

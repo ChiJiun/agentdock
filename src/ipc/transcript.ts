@@ -5,22 +5,33 @@ import type { MessageKey } from '../i18n/messages';
 
 /**
  * IPC-only values of `src-tauri/src/commands/transcript.rs` (`TranscriptItem`, `Delivery`,
- * `TranscriptError`); mirrored by `transcript_page.json`.
+ * `NoticeCode`, `TranscriptError`); mirrored by `transcript_page.json`.
  */
-export const TRANSCRIPT_ITEM_KINDS = ['user_prompt', 'agent_text'] as const;
+export const TRANSCRIPT_ITEM_KINDS = ['user_prompt', 'agent_text', 'tool_call', 'plan', 'notice', 'approval'] as const;
 export const DELIVERIES = ['sent', 'agent_responded', 'no_response'] as const;
+export const NOTICE_CODES = ['output_limited', 'session_closed', 'session_failed', 'session_disconnected'] as const;
 export const TRANSCRIPT_ERROR_CODES = [
   'starting', 'startup_failed', 'internal', 'not_found', 'bad_cursor', 'unknown_task', 'store_error',
 ] as const;
 export type Delivery = typeof DELIVERIES[number];
+export type NoticeCode = typeof NOTICE_CODES[number];
 export type TranscriptErrorCode = typeof TRANSCRIPT_ERROR_CODES[number];
 
 /** At most this many events per page (`MAX_PAGE_EVENTS`). */
 export const MAX_PAGE_EVENTS = 500;
 
+export interface ArtifactLink { sha256: string; bytes: number }
+
 export type TranscriptItem =
   | { kind: 'user_prompt'; seq: number; turn_id: string; origin: string; text: string; delivery: Delivery }
-  | { kind: 'agent_text'; first_seq: number; last_seq: number; turn_id: string | null; channel: string; text: string };
+  | { kind: 'agent_text'; first_seq: number; last_seq: number; turn_id: string | null; channel: string; text: string }
+  | {
+    kind: 'tool_call'; seq: number; tool_call_id: string; title: string | null; tool_kind: string | null;
+    status: string; locations: string[]; approval_id: string | null; artifacts: ArtifactLink[];
+  }
+  | { kind: 'plan'; seq: number; entries: string[] }
+  | { kind: 'notice'; seq: number; code: NoticeCode; text: string }
+  | { kind: 'approval'; seq: number; approval_id: string };
 
 export interface TranscriptPage {
   items: TranscriptItem[];
@@ -52,7 +63,11 @@ function isItem(v: unknown): v is TranscriptItem {
   if (!isObject(v) || !includes(TRANSCRIPT_ITEM_KINDS, v.kind)) return false;
   switch (v.kind) {
     case 'user_prompt': return isSeq(v.seq) && typeof v.text === 'string' && includes(DELIVERIES, v.delivery);
-    default: return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string';
+    case 'agent_text': return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string';
+    case 'tool_call': return isSeq(v.seq) && Array.isArray(v.artifacts) && Array.isArray(v.locations);
+    case 'plan': return isSeq(v.seq) && Array.isArray(v.entries);
+    case 'notice': return isSeq(v.seq) && includes(NOTICE_CODES, v.code) && typeof v.text === 'string';
+    default: return isSeq(v.seq) && typeof v.approval_id === 'string';
   }
 }
 
