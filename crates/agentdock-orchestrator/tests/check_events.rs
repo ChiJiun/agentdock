@@ -2,8 +2,9 @@
 //! `check.finished` (on every path), stores the redacted log as an artifact and feeds
 //! `local_checks_passed`. Each test has its own store, source repository and P5-2 task worktree
 //! in a temporary directory with a space and CJK characters; the task is advanced to `verifying`
-//! first unless the test says otherwise. Every process a test starts is a uniquely named copy of
-//! `agentdock-test-check` (P6-1a), so the test can prove none is left and kill it if one is.
+//! first unless the test says otherwise. Every process a test starts is a uniquely named install
+//! (`common::install_exe`) of `agentdock-test-check` (P6-1a), so the test can prove none is left
+//! and kill it if one is.
 
 mod common;
 
@@ -27,7 +28,7 @@ use agentdock_orchestrator::checks::{CheckService, CheckServiceError};
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_store::{ArtifactStore, OpenOptions, Store};
 use common::{all_events, append_to, assert_replays, force_kill_image, image_running, task_change};
-use common::{gone_within, TempDir};
+use common::{gone_within, install_exe, TempDir};
 use tokio_util::sync::CancellationToken;
 
 const SECRET: &str = "ghp_000000000000000000000000000000000000";
@@ -246,11 +247,11 @@ impl Fx {
         let artifacts_root = app_data.join("artifacts");
         let artifacts = Arc::new(ArtifactStore::open(&artifacts_root).unwrap());
 
-        let mut exe = base.join(format!("agentdock-test-check-{tag}-{}", std::process::id()));
-        if cfg!(windows) {
-            exe.set_extension("exe");
-        }
-        std::fs::copy(check_helper(), &exe).unwrap();
+        let exe = install_exe(
+            &dir,
+            &check_helper(),
+            &format!("agentdock-test-check-{tag}-{}", std::process::id()),
+        );
 
         let project = ProjectId::generate();
         let checks_file = app_data.join("checks.json");
@@ -881,4 +882,26 @@ async fn cancel_while_waiting_for_a_slot_spawns_nothing() {
         .collect();
     assert_eq!(types, ["check.started", "check.finished"]);
     fx.assert_no_helper_left().await;
+}
+
+/// The fixture's helper lives under `CARGO_TARGET_TMPDIR`, on Unix as a hard link of the built
+/// binary (ETXTBSY, see `common::install_exe`).
+#[tokio::test]
+async fn helper_is_installed_under_the_target_tmpdir() {
+    let fx = Fx::new("install", |exe| vec![def(exe, &["exit", "0"])]).await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let installed = std::fs::metadata(&fx.exe).unwrap();
+        let built = std::fs::metadata(check_helper()).unwrap();
+        assert_eq!(
+            (installed.dev(), installed.ino()),
+            (built.dev(), built.ino())
+        );
+    }
+    assert!(
+        fx.exe.starts_with(env!("CARGO_TARGET_TMPDIR")),
+        "{}",
+        fx.exe.display()
+    );
 }
