@@ -128,7 +128,8 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             }
             // Never answered; the grandchild lets a test prove the client ends the whole tree.
             Scenario::HangSession => {
-                spawn_grandchild(false);
+                let pid = spawn_grandchild(false);
+                eprintln!("mock hang-session: grandchild {pid}");
                 eprintln!("mock hang-session: not answering session/new");
             }
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
@@ -681,31 +682,39 @@ fn spawn_grandchild(inherit_stdout: bool) -> u32 {
 const FS_READ_ID: &str = "mock-fs-1";
 const FS_WRITE_ID: &str = "mock-fs-2";
 
-/// `ok`, or `error <code>` for an error response (or an unrecognizable shape: `error none`).
-fn fs_answer_label(msg: &Value) -> String {
+/// `ok`, or `error <code>` for an error response (or an unrecognizable shape: `error none`);
+/// with `messages`, `error <code> <message>`.
+fn fs_answer_label(msg: &Value, messages: bool) -> String {
     if msg.get("result").is_some() {
         return "ok".to_owned();
     }
-    let code = msg
-        .get("error")
-        .and_then(|e| e.get("code"))
-        .and_then(Value::as_i64);
-    match code {
-        Some(code) => format!("error {code}"),
-        None => "error none".to_owned(),
+    let error = msg.get("error");
+    let code = error.and_then(|e| e.get("code")).and_then(Value::as_i64);
+    let message = error.and_then(|e| e.get("message")).and_then(Value::as_str);
+    match (code, messages) {
+        (Some(code), true) => format!("error {code} {}", message.unwrap_or("none")),
+        (Some(code), false) => format!("error {code}"),
+        (None, _) => "error none".to_owned(),
     }
 }
 
 /// Sends one client request and waits for its answer; other requests are answered `-32601`.
 /// With `FS-LOG: <path>` the line `<name>=<label>` is appended to the file the moment the
 /// answer arrives. EOF ends the process; `session/cancel` is ignored.
-fn fs_call(ctx: &Ctx, request: &Value, req_id: &str, name: &str, log: Option<&str>) -> String {
+fn fs_call(
+    ctx: &Ctx,
+    request: &Value,
+    req_id: &str,
+    name: &str,
+    log: Option<&str>,
+    messages: bool,
+) -> String {
     send(request);
     loop {
         match ctx.recv() {
             Msg::Eof => exit(0),
             Msg::Json(m) if m.get("method").is_none() && m["id"] == req_id => {
-                let label = fs_answer_label(&m);
+                let label = fs_answer_label(&m, messages);
                 if let Some(path) = log {
                     let line = format!("{name}={label}");
                     let written = std::fs::OpenOptions::new()
@@ -729,22 +738,42 @@ fn fs_call(ctx: &Ctx, request: &Value, req_id: &str, name: &str, log: Option<&st
 }
 
 /// `fs/read_text_file` for `--arg`, then `fs/write_text_file` for `<arg>.out` with content
-/// `mock-wrote` (`WRITE-BYTES: <n>`: `n` bytes of `a` instead), then the text
-/// `read=<label> write=<label>` and `end_turn`. The mock itself never touches either file.
+/// `mock-wrote` (`WRITE-BYTES: <n>`: `n` bytes of `a` instead; `WRITE-CHARS: <n> <c>`: `n`
+/// copies of the character `c`; both capped at [`MAX_MOCK_WRITE`] bytes), then the text
+/// `read=<label> write=<label>` and `end_turn` (`FS-MESSAGES: on`: the labels carry the error
+/// message). The mock itself never touches either file.
 fn fs_client(ctx: &Ctx, id: &Value, text: &str) {
     let path = ctx.arg.clone().unwrap_or_default();
     let log = directive(text, "FS-LOG");
-    let content = directive(text, "WRITE-BYTES")
-        .and_then(|n| n.parse::<usize>().ok())
-        .map_or_else(|| "mock-wrote".to_owned(), |n| "a".repeat(n));
+    let messages = directive(text, "FS-MESSAGES") == Some("on");
+    let content = write_content(text);
     let read = json!({"jsonrpc":"2.0","id":FS_READ_ID,"method":"fs/read_text_file",
         "params":{"sessionId":wire::SESSION_ID,"path":path}});
-    let read = fs_call(ctx, &read, FS_READ_ID, "read", log);
+    let read = fs_call(ctx, &read, FS_READ_ID, "read", log, messages);
     let write = json!({"jsonrpc":"2.0","id":FS_WRITE_ID,"method":"fs/write_text_file",
         "params":{"sessionId":wire::SESSION_ID,"path":format!("{path}.out"),"content":content}});
-    let write = fs_call(ctx, &write, FS_WRITE_ID, "write", log);
+    let write = fs_call(ctx, &write, FS_WRITE_ID, "write", log, messages);
     send(&wire::text_chunk(&format!("read={read} write={write}")));
     end_turn(id);
+}
+
+/// Upper bound of a `fs-client` write, so a typo in a test cannot make the mock allocate
+/// gigabytes. Eight times the facade's 4 MiB cap.
+const MAX_MOCK_WRITE: usize = 32 * 1024 * 1024;
+
+fn write_content(text: &str) -> String {
+    if let Some(n) = directive(text, "WRITE-BYTES").and_then(|n| n.parse::<usize>().ok()) {
+        return "a".repeat(n.min(MAX_MOCK_WRITE));
+    }
+    let chars = directive(text, "WRITE-CHARS").and_then(|v| {
+        let (n, c) = v.split_once(' ')?;
+        let mut c = c.chars();
+        Some((n.parse::<usize>().ok()?, c.next()?))
+    });
+    match chars {
+        Some((n, c)) => c.to_string().repeat(n.min(MAX_MOCK_WRITE / c.len_utf8())),
+        None => "mock-wrote".to_owned(),
+    }
 }
 
 // ---- scripted ----------------------------------------------------------------------------
@@ -963,6 +992,29 @@ mod tests {
     use super::*;
     use crate::wire::SESSION_ID;
     use serde_json::json;
+
+    #[test]
+    fn write_content_is_capped() {
+        assert_eq!(
+            write_content("WRITE-BYTES: 999999999").len(),
+            MAX_MOCK_WRITE
+        );
+        assert_eq!(write_content("WRITE-BYTES: 3"), "aaa");
+        let wide = write_content("WRITE-CHARS: 999999999 \u{3042}");
+        assert!(wide.len() <= MAX_MOCK_WRITE && wide.len() > MAX_MOCK_WRITE - 3);
+        assert_eq!(write_content("go"), "mock-wrote");
+    }
+
+    #[test]
+    fn fs_labels_carry_messages_on_request() {
+        let error = json!({"error": {"code": -32603, "message": "file operation failed"}});
+        assert_eq!(fs_answer_label(&error, false), "error -32603");
+        assert_eq!(
+            fs_answer_label(&error, true),
+            "error -32603 file operation failed"
+        );
+        assert_eq!(fs_answer_label(&json!({"result": {}}), true), "ok");
+    }
 
     #[test]
     fn directive_matches_whole_line_prefix_case_sensitively() {

@@ -1655,7 +1655,9 @@ fn launch_code(e: &AcpError) -> &'static str {
         AcpError::Agent { .. } => "agent_error",
         AcpError::Closed => "connection_closed",
         AcpError::Process(_) => "spawn_failed",
-        AcpError::UnknownTicket | AcpError::OptionNotOffered(_) => "launch_failed",
+        AcpError::UnknownTicket | AcpError::OptionNotOffered(_) | AcpError::FsResponseMismatch => {
+            "launch_failed"
+        }
     }
 }
 

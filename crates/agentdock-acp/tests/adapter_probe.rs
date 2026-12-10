@@ -12,7 +12,10 @@ use agentdock_acp::adapters::{
 };
 use agentdock_acp::{AdapterConfig, AdapterError, Launch};
 use agentdock_core::redact::Redactor;
-use common::{force_kill_image, gone_within, image_running, mock_agent, unique_mock_copy, TempDir};
+use common::{
+    force_kill, force_kill_image, gone_within, image_running, mock_agent, process_alive,
+    unique_mock_copy, TempDir,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -84,15 +87,8 @@ async fn the_agent_receives_only_initialize_and_session_new() {
             .iter()
             .filter_map(|m| m["method"].as_str())
             .collect();
-        assert_eq!(methods[..2], ["initialize", "session/new"], "{scenario}");
-        for never in [
-            "session/prompt",
-            "authenticate",
-            "session/set_mode",
-            "session/set_config_option",
-        ] {
-            assert!(!methods.contains(&never), "{scenario}: sent {never}");
-        }
+        // Nothing else: no `session/prompt`, `authenticate`, `session/set_mode`, ...
+        assert_eq!(methods, ["initialize", "session/new"], "{scenario}");
         // Not even for an adapter with `client_fs`: the probe never offers file access.
         let fs = &received[0]["params"]["clientCapabilities"]["fs"];
         for capability in ["readTextFile", "writeTextFile"] {
@@ -186,7 +182,19 @@ async fn session_new_timeout_is_init_timeout_and_ends_the_tree() {
     assert_eq!(report.stage, ProbeStage::Initialize);
     let tail = report.stderr_tail.expect("stderr tail");
     assert!(tail.contains("not answering session/new"), "{tail}");
-    assert!(gone, "agent or its grandchild still running");
+    let grandchild: u32 = tail
+        .split("mock hang-session: grandchild ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|pid| pid.parse().ok())
+        .unwrap_or_else(|| panic!("no grandchild pid in {tail}"));
+    assert_ne!(grandchild, 0, "the grandchild did not start");
+    let grandchild_gone = gone_within(Duration::from_secs(5), || process_alive(grandchild)).await;
+    if !grandchild_gone {
+        force_kill(grandchild);
+    }
+    assert!(gone, "agent still running");
+    assert!(grandchild_gone, "grandchild {grandchild} still running");
 }
 
 /// A credential the agent gets through `auth_env_names` is redacted even when its name does
@@ -206,9 +214,40 @@ async fn auth_env_values_are_redacted_from_stderr() {
     let report = probe_with(&c, dir.path(), TIMEOUT).await;
     std::env::remove_var(name);
     assert_eq!(report.error_code, Some(ProbeFailure::Exited));
+    assert!(!report.stderr_withheld);
     let tail = report.stderr_tail.expect("stderr tail");
-    assert!(tail.contains("mock stderr-env: "), "{tail}");
+    assert!(
+        tail.contains("mock stderr-env: [REDACTED:known_secret]"),
+        "{tail}"
+    );
     assert!(!tail.contains(value), "auth env value not redacted: {tail}");
+}
+
+/// A value too short to redact withholds the whole stderr tail rather than show it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_auth_env_value_withholds_stderr() {
+    let name = "P311_PROBE_SHORT";
+    std::env::set_var(name, "zq81-77");
+    let dir = TempDir::new("probe-auth-short");
+    let mut c = cfg(
+        mock_agent(),
+        &["--scenario", "stderr-env", "--arg", name],
+        None,
+    );
+    c.auth_env_names = vec![name.into()];
+    let report = probe_with(&c, dir.path(), TIMEOUT).await;
+    let mut echo = cfg(mock_agent(), &["--scenario", "echo"], None);
+    echo.auth_env_names = vec![name.into()];
+    let done = probe_with(&echo, dir.path(), TIMEOUT).await;
+    std::env::remove_var(name);
+    assert_eq!(report.error_code, Some(ProbeFailure::Exited));
+    assert_eq!(report.stderr_tail, None);
+    assert!(report.stderr_withheld);
+    assert_eq!(done.stage, ProbeStage::Done);
+    assert!(
+        !done.stderr_withheld,
+        "a report without stderr withholds nothing"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -306,14 +345,26 @@ fn launch_preview_is_exact() {
             assert!(result.is_ok(), "{shim}");
         }
     }
-    c.launch = Launch::NodeScript {
-        node: PathBuf::from(format!("{root}{sep}n{sep}node.bat")),
-        script,
-    };
-    if cfg!(windows) {
-        assert_eq!(
-            launch_preview(&c).unwrap_err(),
-            AdapterError::Shim { field: "node" }
-        );
+    // Trailing dots and an alternate data stream still name the shim Windows runs.
+    for (node_name, script_name, field) in [
+        ("node.bat", "index.js", "node"),
+        ("node", "x.CMD", "script"),
+        ("node", "x.cmd.", "script"),
+        ("node", "x.cmd:ads", "script"),
+    ] {
+        c.launch = Launch::NodeScript {
+            node: PathBuf::from(format!("{root}{sep}n{sep}{node_name}")),
+            script: PathBuf::from(format!("{root}{sep}n{sep}{script_name}")),
+        };
+        let result = launch_preview(&c);
+        if cfg!(windows) {
+            assert_eq!(
+                result.unwrap_err(),
+                AdapterError::Shim { field },
+                "{script_name}"
+            );
+        } else {
+            assert!(result.is_ok(), "{script_name}");
+        }
     }
 }
