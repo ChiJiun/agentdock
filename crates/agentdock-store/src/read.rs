@@ -99,12 +99,13 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// The task's sessions from the `sessions` projection, ordered by `launch_seq`.
+    /// The task's sessions from the `sessions` projection, in creation order: `rowid` follows the
+    /// `seq` of `session.created`, while a reattach rewrites `launch_seq`.
     pub fn task_sessions(&self, task: &TaskId) -> Result<Vec<TaskSessionRow>> {
         let guard = self.lock();
         let mut stmt = guard.conn.prepare(
             "SELECT session_id, role, state, adapter_id, launch_seq, supersedes_session_id, \
-             outcome FROM sessions WHERE task_id = ?1 ORDER BY launch_seq",
+             outcome FROM sessions WHERE task_id = ?1 ORDER BY rowid",
         )?;
         let rows = stmt.query_map([task.as_str()], task_session_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

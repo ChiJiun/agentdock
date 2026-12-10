@@ -24,10 +24,10 @@ export interface ArtifactLink { sha256: string; bytes: number }
 
 export type TranscriptItem =
   | { kind: 'user_prompt'; seq: number; turn_id: string; origin: string; text: string; delivery: Delivery }
-  | { kind: 'agent_text'; first_seq: number; last_seq: number; turn_id: string | null; channel: string; text: string }
+  | { kind: 'agent_text'; first_seq: number; last_seq: number; turn_id?: string; channel: string; text: string }
   | {
-    kind: 'tool_call'; seq: number; tool_call_id: string; title: string | null; tool_kind: string | null;
-    status: string; locations: string[]; approval_id: string | null; artifacts: ArtifactLink[];
+    kind: 'tool_call'; seq: number; tool_call_id: string; title?: string; tool_kind?: string;
+    status: string; locations: string[]; approval_id?: string; artifacts: ArtifactLink[];
   }
   | { kind: 'plan'; seq: number; entries: string[] }
   | { kind: 'notice'; seq: number; code: NoticeCode; text: string }
@@ -46,8 +46,8 @@ export interface TaskSessionView {
   role: SessionRole;
   state: SessionState;
   adapter_id: string;
-  supersedes_session_id: string | null;
-  outcome: string | null;
+  supersedes_session_id?: string;
+  outcome?: string;
   live: boolean;
 }
 
@@ -58,13 +58,16 @@ export function transcriptErrorKey(code: TranscriptErrorCode): MessageKey {
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
 const isSeq = (v: unknown) => typeof v === 'number' && Number.isInteger(v) && v >= 0;
 const includes = (list: readonly string[], v: unknown) => typeof v === 'string' && list.includes(v);
+const optionalString = (v: unknown) => v === undefined || typeof v === 'string';
 
 function isItem(v: unknown): v is TranscriptItem {
   if (!isObject(v) || !includes(TRANSCRIPT_ITEM_KINDS, v.kind)) return false;
   switch (v.kind) {
     case 'user_prompt': return isSeq(v.seq) && typeof v.text === 'string' && includes(DELIVERIES, v.delivery);
-    case 'agent_text': return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string';
-    case 'tool_call': return isSeq(v.seq) && Array.isArray(v.artifacts) && Array.isArray(v.locations);
+    case 'agent_text': return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string' &&
+      optionalString(v.turn_id);
+    case 'tool_call': return isSeq(v.seq) && Array.isArray(v.artifacts) && Array.isArray(v.locations) &&
+      optionalString(v.title) && optionalString(v.tool_kind) && optionalString(v.approval_id);
     case 'plan': return isSeq(v.seq) && Array.isArray(v.entries);
     case 'notice': return isSeq(v.seq) && includes(NOTICE_CODES, v.code) && typeof v.text === 'string';
     default: return isSeq(v.seq) && typeof v.approval_id === 'string';
@@ -78,7 +81,8 @@ export function isTranscriptPage(v: unknown): v is TranscriptPage {
 
 export function isTaskSessionView(v: unknown): v is TaskSessionView {
   return isObject(v) && typeof v.session_id === 'string' && includes(SESSION_ROLES, v.role) &&
-    includes(SESSION_STATES, v.state) && typeof v.adapter_id === 'string' && typeof v.live === 'boolean';
+    includes(SESSION_STATES, v.state) && typeof v.adapter_id === 'string' && typeof v.live === 'boolean' &&
+    optionalString(v.supersedes_session_id) && optionalString(v.outcome);
 }
 
 function requireTauri(command: string) {
