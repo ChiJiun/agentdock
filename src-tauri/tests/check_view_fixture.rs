@@ -196,6 +196,7 @@ fn verifying_task(ready: &Ready) -> (ProjectId, TaskId) {
             issue_url: None,
             branch: None,
             worktree_path: None,
+            adapter_id: None,
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
