@@ -86,31 +86,95 @@ impl TempDir {
     pub fn path(&self) -> &Path {
         &self.0
     }
+
+    /// Where [`install_exe`] puts executables for this directory: a directory of the same
+    /// (unique) name under `CARGO_TARGET_TMPDIR`, removed together with this one.
+    pub fn exe_dir(&self) -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(self.0.file_name().unwrap())
+    }
 }
 
 impl Drop for TempDir {
     /// On Windows a file still open elsewhere (the store of a session task that is still ending,
-    /// an agent process that is still exiting) cannot be removed: retry for up to about 2 s.
+    /// an agent process that is still exiting) cannot be removed: retry for up to about 2 s each.
     fn drop(&mut self) {
-        for _ in 0..40 {
-            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                return;
+        for dir in [self.0.clone(), self.exe_dir()] {
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
             }
-            std::thread::sleep(Duration::from_millis(50));
         }
     }
 }
 
-/// A copy of the mock agent with a unique file name, so a test can prove that no process of
-/// this run is left (the connection exposes no pid).
-pub fn unique_mock_copy(dir: &TempDir, tag: &str) -> PathBuf {
-    let mut name = format!("agentdock-mock-agent-{tag}-{}", std::process::id());
+/// Makes the built `src` runnable as `name` (plus `.exe` on Windows) in [`TempDir::exe_dir`].
+///
+/// Unix: a hard link, never a copy, and no fallback to one (a failed link, e.g. across file
+/// systems, panics). Copying opens the file for writing in the test process; a child that another
+/// test thread forks meanwhile keeps that descriptor until its own exec, and Linux refuses to exec
+/// a file open for writing (ETXTBSY), so the copy's first start fails at random (#163;
+/// agentdock-integrations `github_read.rs` shows the mechanism). `CARGO_TARGET_TMPDIR` is inside
+/// the target directory `src` was built in. Windows: a copy (std handles are not inheritable).
+pub fn install_exe(dir: &TempDir, src: &Path, name: &str) -> PathBuf {
+    let bin = dir.exe_dir();
+    std::fs::create_dir_all(&bin).expect("create exe dir");
+    let mut name = name.to_owned();
     if cfg!(windows) {
         name.push_str(".exe");
     }
-    let path = dir.path().join(name);
-    std::fs::copy(mock_agent(), &path).expect("copy mock agent");
+    let path = bin.join(name);
+    #[cfg(unix)]
+    std::fs::hard_link(src, &path).unwrap_or_else(|e| {
+        panic!(
+            "hard link {} -> {}: {e} (must be on the target directory's file system)",
+            src.display(),
+            path.display()
+        )
+    });
+    #[cfg(not(unix))]
+    std::fs::copy(src, &path)
+        .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", src.display(), path.display()));
     path
+}
+
+/// The mock agent under a unique file name ([`install_exe`]), so a test can prove that no
+/// process of this run is left (the connection exposes no pid).
+pub fn unique_mock_copy(dir: &TempDir, tag: &str) -> PathBuf {
+    install_exe(
+        dir,
+        &mock_agent(),
+        &format!("agentdock-mock-agent-{tag}-{}", std::process::id()),
+    )
+}
+
+/// Writes `body` to `path` (created or replaced) as an executable script that git runs later.
+/// Unix: a `sh` child writes it from stdin and sets mode 755, so this process holds only the
+/// pipe, never a writable descriptor to the script (ETXTBSY, see [`install_exe`]; a link cannot
+/// help because the test writes this file itself). Other platforms: `fs::write`.
+pub fn write_exec_script(path: &Path, body: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "writing {}: {status}", path.display());
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, body).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }
 
 #[cfg(windows)]

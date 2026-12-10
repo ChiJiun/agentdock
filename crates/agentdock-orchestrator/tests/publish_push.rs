@@ -41,7 +41,7 @@ use agentdock_orchestrator::{
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
-use common::{all_events, append_to, assert_replays, task_change, TempDir};
+use common::{all_events, append_to, assert_replays, task_change, write_exec_script, TempDir};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -124,9 +124,9 @@ fn home() -> Arc<Home> {
     )
     .unwrap();
     let helper = bin.join("git-remote-agentdocktest");
-    std::fs::write(
+    write_exec_script(
         &helper,
-        format!(
+        &format!(
             "#!/bin/sh\ndir=$(cat \"{}/$2\") || exit 1\n\
              unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
              export GIT_DIR=\"$dir\"\n\
@@ -137,13 +137,7 @@ fn home() -> Arc<Home> {
              \x20   *) exit 1 ;;\n  esac\ndone\n",
             fwd(&bin.join("remotes"))
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
         std::env::set_var(key, &dir);
     }

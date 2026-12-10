@@ -11,6 +11,9 @@ use agentdock_core::redact::Redactor;
 use agentdock_integrations::git::{Git, GitError, UntrustedReason, TIMEOUT_DEFAULT};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 
+#[path = "support/exe.rs"]
+mod exe;
+
 const MARKER_BIN: &str = env!("CARGO_BIN_EXE_agentdock-test-marker");
 
 struct Env {
@@ -127,6 +130,26 @@ async fn discover_finds_git_and_checks_version() {
     assert!(env.git.version() >= (2, 36, 0));
 }
 
+/// `exe::write_exec_script` creates, then replaces, a script holding exactly the body; on Unix it
+/// has mode 755 and runs at once.
+#[test]
+fn write_exec_script_creates_and_replaces_an_executable_script() {
+    let tmp = temp_dir();
+    let path = tmp.path().join("hook 腳本");
+    for code in [3, 5] {
+        let body = format!("#!/bin/sh\nexit {code}\n");
+        exe::write_exec_script(&path, &body);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755);
+            assert_eq!(Command::new(&path).status().unwrap().code(), Some(code));
+        }
+    }
+}
+
 #[tokio::test]
 async fn fsmonitor_in_repo_config_is_not_executed() {
     let env = setup().await;
@@ -178,12 +201,7 @@ async fn repo_hooks_are_not_executed() {
             fwd(m)
         );
         std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-        std::fs::write(&hook, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        exe::write_exec_script(&hook, &body);
     };
 
     write_hook(&guarded);
@@ -580,12 +598,7 @@ async fn local_hooks_path_and_pager_are_refused_and_nothing_runs() {
     let hook = hooks.join("pre-commit");
     let write_hook = |m: &Path| {
         let body = format!("#!/bin/sh\n{}\n", marker_cmd(m));
-        std::fs::write(&hook, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        exe::write_exec_script(&hook, &body);
     };
     // Their value is an arbitrary path / command, so since round 6 the keys are refused (the
     // `-c core.hooksPath` override of `safe_config` stays as the second layer for other scopes).
@@ -770,20 +783,14 @@ fn bare_remote_with_hook(env: &Env, marker: &Path) -> PathBuf {
         .success());
     let hook = bare.join("hooks").join("pre-receive");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(
+    exe::write_exec_script(
         &hook,
-        format!(
+        &format!(
             "#!/bin/sh\n\"{}\" \"{}\"\n",
             fwd(Path::new(MARKER_BIN)),
             fwd(marker)
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     assert!(plain_git(env.cwd.as_path())
         .args(IDENT)
         .args(["commit", "--allow-empty", "-q", "-m", "first"])
@@ -802,15 +809,14 @@ async fn push_to_a_local_remote_is_refused_and_its_hook_does_not_run() {
 
     // Control: plain git pushing to the local path runs the other repository's hook.
     let control_marker = env.root.join("pre-receive-control.marker");
-    std::fs::write(
-        bare.join("hooks").join("pre-receive"),
-        format!(
+    exe::write_exec_script(
+        &bare.join("hooks").join("pre-receive"),
+        &format!(
             "#!/bin/sh\n\"{}\" \"{}\"\n",
             fwd(Path::new(MARKER_BIN)),
             fwd(&control_marker)
         ),
-    )
-    .unwrap();
+    );
     assert!(plain_git(env.cwd.as_path())
         .args(["push", &bare_path, "main"])
         .output()

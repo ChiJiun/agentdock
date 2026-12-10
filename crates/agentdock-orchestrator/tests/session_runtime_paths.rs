@@ -1131,3 +1131,30 @@ async fn budget_between_turns_is_not_reset_by_idle_time() {
     assert_eq!(limited[0].payload["limit"], "max_turn_bytes");
     assert_replays(&env.store);
 }
+
+/// A [`unique_mock_copy`] lives under `CARGO_TARGET_TMPDIR` (the target directory's volume), on
+/// Unix as a hard link of the built binary (ETXTBSY, see `common::install_exe`), and goes away
+/// with its `TempDir`.
+#[test]
+fn unique_mock_copy_is_installed_under_the_target_tmpdir_and_removed_with_its_dir() {
+    let dir = TempDir::new("install");
+    let exe = unique_mock_copy(&dir, "install");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let installed = std::fs::metadata(&exe).unwrap();
+        let built = std::fs::metadata(mock_agent()).unwrap();
+        assert_eq!(
+            (installed.dev(), installed.ino()),
+            (built.dev(), built.ino())
+        );
+    }
+    assert!(
+        exe.starts_with(env!("CARGO_TARGET_TMPDIR")),
+        "{}",
+        exe.display()
+    );
+    drop(dir);
+    assert!(!exe.exists());
+    assert!(!exe.parent().unwrap().exists());
+}
