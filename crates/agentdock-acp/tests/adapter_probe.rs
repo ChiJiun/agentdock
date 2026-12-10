@@ -244,7 +244,10 @@ async fn a_short_auth_env_value_withholds_stderr() {
     assert_eq!(report.stderr_tail, None);
     assert!(report.stderr_withheld);
     assert_eq!(done.stage, ProbeStage::Done);
-    assert!(!done.stderr_withheld, "a report without stderr withholds nothing");
+    assert!(
+        !done.stderr_withheld,
+        "a report without stderr withholds nothing"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
