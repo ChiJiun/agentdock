@@ -32,6 +32,7 @@
     "allow-legacy-data-skip",
     "allow-tasks-list",
     "allow-task-create",
+    "allow-task-done",
     "allow-task-prompt",
     "allow-task-pause",
     "allow-task-cancel",

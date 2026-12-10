@@ -39,6 +39,7 @@ const COMMANDS: &[&str] = &[
     "legacy_data_skip",
     "tasks_list",
     "task_create",
+    "task_done",
     "task_prompt",
     "task_pause",
     "task_cancel",

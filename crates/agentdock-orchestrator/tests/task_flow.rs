@@ -20,11 +20,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use agentdock_acp::{AdapterConfig, Launch};
+use agentdock_core::attention::{derive_attention, AttentionReason};
 use agentdock_core::redact::Redactor;
 use agentdock_core::{
     AdapterId, AuthorityId, EventEnvelope, ProjectId, SessionId, SessionRole, SessionState, TaskId,
     TaskState, Timestamp,
 };
+use agentdock_integrations::checks::CheckPlatform;
 use agentdock_integrations::git::Git;
 use agentdock_integrations::github::read::IssueRow;
 use agentdock_integrations::worktree::WorktreeManager;
@@ -288,6 +290,7 @@ impl Fx {
         let services = Arc::new(ProjectServices {
             repo,
             worktrees: self.mgr.clone(),
+            git: self.git.clone(),
             checks: CheckService::new(
                 self.store.clone(),
                 self.artifacts.clone(),
@@ -1825,4 +1828,312 @@ fn cancel_crashed_task_writes_t46() {
         assert!(t46.seq < s21.seq);
         assert_replays(&fx.store);
     });
+}
+
+// ---- a2-1: implementation done and verify ------------------------------------------------------
+
+/// `agentdock-test-check` (P6-1a), built once per test process.
+fn check_helper() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-q", "-p", "agentdock-integrations"])
+            .args(["--bin", "agentdock-test-check"])
+            .current_dir(&root)
+            .status()
+            .expect("run cargo build --bin agentdock-test-check");
+        assert!(status.success(), "building agentdock-test-check failed");
+        let target = match std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
+            Some(dir) if dir.is_absolute() => dir,
+            Some(dir) => root.join(dir),
+            None => root.join("target"),
+        };
+        let mut path = target.join("debug").join("agentdock-test-check");
+        if cfg!(windows) {
+            path.set_extension("exe");
+        }
+        assert!(path.is_file(), "helper not found at {}", path.display());
+        path
+    })
+    .clone()
+}
+
+/// One check of `checks.json` running `agentdock-test-check <args>`.
+fn check_def(name: &str, args: &[&str]) -> serde_json::Value {
+    serde_json::json!({ "name": name, "program": check_helper(), "args": args, "timeout_secs": 120 })
+}
+
+/// A platform this test does not run on.
+fn other_platform() -> CheckPlatform {
+    match CheckPlatform::current() {
+        CheckPlatform::Windows => CheckPlatform::Linux,
+        CheckPlatform::Linux | CheckPlatform::Macos => CheckPlatform::Windows,
+    }
+}
+
+/// A hook that signals `reached` on every call.
+fn signal() -> (Arc<Notify>, agentdock_orchestrator::tasks::TestHookFn) {
+    let reached = Arc::new(Notify::new());
+    let r = reached.clone();
+    let hook: agentdock_orchestrator::tasks::TestHookFn = Arc::new(move || {
+        r.notify_one();
+        Box::pin(async {})
+    });
+    (reached, hook)
+}
+
+fn verify_hook(hook: agentdock_orchestrator::tasks::TestHookFn) -> Opts {
+    Opts {
+        hooks: TaskTestHooks {
+            verify_before_lock: Some(hook),
+            ..TaskTestHooks::default()
+        },
+        ..Opts::default()
+    }
+}
+
+impl Fx {
+    /// `<app data>/checks.json` with `defs` for the project.
+    fn write_checks(&self, defs: &[serde_json::Value]) {
+        let file = serde_json::json!({ "version": 1, "projects": { self.project.as_str(): defs } });
+        std::fs::write(self.app_data.join("checks.json"), file.to_string()).unwrap();
+    }
+
+    /// A check service over the same store and repository, outside the task service (the
+    /// "user ran checks" stand-in of `stale_check_run_never_writes_for_a_newer_round`).
+    fn direct_checks(&self) -> CheckService {
+        let (owner, repo) = (
+            self.project.clone(),
+            self.src.to_string_lossy().into_owned(),
+        );
+        CheckService::new(
+            self.store.clone(),
+            self.artifacts.clone(),
+            self.redactor.clone(),
+            self.mgr.clone(),
+            self.git.clone(),
+            self.app_data.join("checks.json"),
+            Arc::new(move |p: &ProjectId| (*p == owner).then(|| repo.clone())),
+        )
+    }
+
+    /// Waits until the task has no check run registered (its result was decided).
+    async fn wait_run_decided(&self, reached: &Notify, task: &TaskId) {
+        tokio::time::timeout(LONG, reached.notified())
+            .await
+            .expect("run_all returned");
+        let deadline = Instant::now() + LONG;
+        while self.svc().cancel_checks(task) {
+            assert!(Instant::now() < deadline, "the check run never ended");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn finished_checks(&self, task: &TaskId) -> Vec<String> {
+        self.task_events(task)
+            .iter()
+            .filter(|e| e.event_type.as_str() == "check.finished")
+            .map(|e| e.payload["state"].as_str().unwrap_or("").to_owned())
+            .collect()
+    }
+
+    fn phase_decision_pending(&self, task: &TaskId) -> bool {
+        let input = self.store.attention_input().unwrap();
+        derive_attention(&input, true)
+            .iter()
+            .any(|i| &i.task_id == task && i.reason == AttentionReason::PhaseDecisionPending)
+    }
+}
+
+/// §6 `happy_path_to_review`, plus the commit message rule: a dirty worktree needs the user's
+/// message (none or blank → `CommitMessageRequired`, nothing written).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn happy_path_to_review() {
+    let fx = Fx::new("happy-path").await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    // The commit's author (the test isolates git from the user's global config).
+    git_ok(&fx.src, &["config", "user.name", "t"]);
+    git_ok(&fx.src, &["config", "user.email", "t@example.invalid"]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    std::fs::write(fx.worktree_of(&task).join("done.txt"), "done\n").unwrap();
+    for message in [None, Some(""), Some("  \n")] {
+        let refused = fx.svc().implementation_done(&task, message).await;
+        assert!(
+            matches!(refused, Err(TaskError::CommitMessageRequired)),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert!(task_change_to(&fx.task_events(&task), "verifying").is_none());
+
+    fx.svc()
+        .implementation_done(&task, Some("Add done.txt"))
+        .await
+        .unwrap();
+    fx.wait_task(&task, TaskState::Review).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        task_changes(&evs)[2..],
+        [
+            tc("running", "verifying", "implementation_done", "user"),
+            tc("verifying", "review", "checks_passed", "orchestrator"),
+        ]
+    );
+    let checkpoints: Vec<&EventEnvelope> = evs
+        .iter()
+        .filter(|e| e.event_type.as_str() == "task.checkpoint_recorded")
+        .collect();
+    let phases: Vec<&str> = checkpoints
+        .iter()
+        .map(|e| e.payload["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(phases, ["preparing", "running", "verifying"]);
+    let (base, commit, tested) = (checkpoints[0], checkpoints[1], checkpoints[2]);
+    assert_ne!(
+        commit.payload["worktree"]["head_sha"],
+        base.payload["worktree"]["head_sha"]
+    );
+    assert_eq!(
+        tested.payload["worktree"]["head_sha"],
+        commit.payload["worktree"]["head_sha"]
+    );
+    assert_eq!(tested.payload["worktree"]["dirty"], false);
+    let t13 = task_change_to(&evs, "verifying").unwrap();
+    let started = find(&evs, |e| e.event_type.as_str() == "check.started").unwrap();
+    let t23 = task_change_to(&evs, "review").unwrap();
+    assert!(t13.seq < tested.seq && tested.seq < started.seq && started.seq < t23.seq);
+    assert_eq!(fx.finished_checks(&task), ["passed"]);
+    let again = fx.svc().implementation_done(&task, Some("x")).await;
+    assert!(matches!(again, Err(TaskError::Transition(_))), "{again:?}");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §6 `only_other_platform_checks_blocks_in_verifying`; then "Run checks again" with a check
+/// that runs here reaches `review`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_other_platform_checks_blocks_in_verifying() {
+    let (reached, hook) = signal();
+    let fx = Fx::with("other-platform", verify_hook(hook)).await;
+    let mut def = check_def("unit", &["exit", "0"]);
+    def["platforms"] = serde_json::to_value([other_platform()]).unwrap();
+    fx.write_checks(&[def]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    let evs = fx.task_events(&task);
+    assert!(!evs
+        .iter()
+        .any(|e| e.event_type.as_str().starts_with("check.")));
+    assert!(task_change_to(&evs, "review").is_none());
+    assert!(fx.phase_decision_pending(&task));
+
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Review).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §6 `errored_check_waits_for_user`: a missing program → `errored`, the task stays `verifying`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn errored_check_waits_for_user() {
+    let (reached, hook) = signal();
+    let fx = Fx::with("errored-check", verify_hook(hook)).await;
+    let mut def = check_def("unit", &[]);
+    def["program"] = serde_json::json!(fx.app_data.join("no such program.exe"));
+    fx.write_checks(&[def]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.finished_checks(&task), ["errored"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(fx.phase_decision_pending(&task));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// One run per task (a second is refused with `ChecksRunning`), and a pause or a cancel stops the
+/// run's check (`cancelled`, not the 30 s sleep's `passed`) and writes no T23.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn phase_exit_cancels_running_checks() {
+    let fx = Fx::new("exit-cancels-checks").await;
+    fx.write_checks(&[check_def("slow", &["sleep", "30"])]);
+    for pause in [true, false] {
+        let (task, _) = fx.running_idle("SAY: ok").await;
+        fx.svc().implementation_done(&task, None).await.unwrap();
+        fx.wait_events(&task, "check.started", |evs| {
+            evs.iter().any(|e| e.event_type.as_str() == "check.started")
+        })
+        .await;
+        let second = fx.svc().rerun_checks(&task).await;
+        assert!(
+            matches!(second, Err(TaskError::ChecksRunning)),
+            "{second:?}"
+        );
+        if pause {
+            fx.svc().pause(&task).await.unwrap();
+        } else {
+            fx.svc().cancel(&task).await.unwrap();
+        }
+        fx.wait_events(&task, "check.finished", |evs| {
+            evs.iter()
+                .any(|e| e.event_type.as_str() == "check.finished")
+        })
+        .await;
+        assert_eq!(fx.finished_checks(&task), ["cancelled"]);
+        let want = if pause {
+            TaskState::Interrupted
+        } else {
+            TaskState::Cancelled
+        };
+        assert_eq!(fx.state(&task), want);
+        assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+        if pause {
+            fx.svc().cancel(&task).await.unwrap();
+        }
+    }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Review-patterns 10: a run whose checks passed but which a pause and resume overtook never
+/// writes T23 for the newer `verifying` round, even when that round's own checks passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_check_run_never_writes_for_a_newer_round() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("stale-check-run", verify_hook(hook)).await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the first run's checks ended");
+    assert_eq!(fx.finished_checks(&task), ["passed"]);
+    fx.svc().pause(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Verifying).await;
+    let token = tokio_util::sync::CancellationToken::new();
+    let newer = fx
+        .direct_checks()
+        .run_all(&task, false, token)
+        .await
+        .unwrap();
+    assert_eq!(newer.len(), 1);
+    release.notify_one();
+    let deadline = Instant::now() + LONG;
+    while fx.svc().cancel_checks(&task) {
+        assert!(Instant::now() < deadline, "the stale run never ended");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
 }
