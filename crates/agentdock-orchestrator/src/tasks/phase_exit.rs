@@ -164,7 +164,11 @@ impl TaskService {
         debug_assert_eq!(&guard.task, task);
         let launch = match &exit {
             PhaseExit::Fail { launch, .. } | PhaseExit::SafetyPause { launch, .. } => *launch,
-            _ => None,
+            PhaseExit::Cancel
+            | PhaseExit::Pause
+            | PhaseExit::Complete
+            | PhaseExit::AcceptWithoutPr(_)
+            | PhaseExit::Abandon => None,
         };
         if launch.is_some_and(|generation| !self.is_current_launch(guard, generation)) {
             return Ok(());
