@@ -12,12 +12,12 @@
     "turn_running": true
   },
   "sessions": [
-    { "session_id": "ses_01JDQ006000000000000000001", "role": "primary", "state": "closed", "adapter_id": "claude-code", "supersedes_session_id": null, "outcome": "superseded", "live": false },
-    { "session_id": "ses_01JDQ006000000000000000002", "role": "repair", "state": "idle", "adapter_id": "claude-code", "supersedes_session_id": "ses_01JDQ006000000000000000001", "outcome": null, "live": true },
-    { "session_id": "ses_01JDQ006000000000000000003", "role": "review", "state": "active", "adapter_id": "claude-code", "supersedes_session_id": null, "outcome": null, "live": false }
+    { "session_id": "ses_01JDQ006000000000000000001", "role": "primary", "state": "closed", "adapter_id": "claude-code", "outcome": "superseded", "live": false },
+    { "session_id": "ses_01JDQ006000000000000000002", "role": "repair", "state": "idle", "adapter_id": "claude-code", "supersedes_session_id": "ses_01JDQ006000000000000000001", "live": true },
+    { "session_id": "ses_01JDQ006000000000000000003", "role": "review", "state": "active", "adapter_id": "claude-code", "live": false }
   ],
   "single": [
-    { "session_id": "ses_01JDQ006000000000000000001", "role": "primary", "state": "idle", "adapter_id": "claude-code", "supersedes_session_id": null, "outcome": null, "live": true }
+    { "session_id": "ses_01JDQ006000000000000000001", "role": "primary", "state": "idle", "adapter_id": "claude-code", "live": true }
   ],
   "item_kinds": ["user_prompt", "agent_text"],
   "deliveries": ["sent", "agent_responded", "no_response"],

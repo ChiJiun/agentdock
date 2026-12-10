@@ -20,7 +20,9 @@ pub struct TaskSessionView {
     pub role: SessionRole,
     pub state: SessionState,
     pub adapter_id: AdapterId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supersedes_session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<SessionOutcome>,
     pub live: bool,
 }
@@ -151,6 +153,7 @@ pub enum TranscriptItem {
     AgentText {
         first_seq: u64,
         last_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<TurnId>,
         channel: MessageChannel,
         text: String,
@@ -372,4 +375,35 @@ fn bounded(head: &str, add: &str) -> String {
         text.push_str(SHORTENED);
     }
     text
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::state::StartupStatus;
+
+    #[test]
+    fn gate_and_join_codes_are_the_listed_ones() {
+        let state = AppState::default();
+        let code = |s: &AppState| s.ready().err().map(|e| e.code);
+        assert_eq!(
+            code(&state).as_deref(),
+            Some(TranscriptError::Starting.code())
+        );
+        state.set(Err(StartupStatus::Failed {
+            code: "database_corrupt".to_string(),
+            message: "m".to_string(),
+            backup: None,
+            data_dir: None,
+        }));
+        assert_eq!(
+            code(&state).as_deref(),
+            Some(TranscriptError::StartupFailed.code())
+        );
+        assert_eq!(
+            super::super::join_error(tauri::Error::FailedToReceiveMessage).code,
+            TranscriptError::Internal.code()
+        );
+    }
 }
