@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use agentdock_desktop::data_dir::{
     copy_legacy, copy_legacy_with, dirs_from, finish_interrupted_copy,
-    finish_interrupted_copy_with, legacy_state, skip_legacy, DataDirs, LegacyDataError,
-    LegacyState, LEGACY_MARKER,
+    finish_interrupted_copy_with, legacy_state, skip_legacy, skip_legacy_with, DataDirs,
+    LegacyDataError, LegacyState, LEGACY_MARKER,
 };
 
 const DB: &str = "agentdock.sqlite3";
@@ -540,6 +540,83 @@ fn skip_keeps_a_database_that_appeared_after_a_failed_rename() {
     assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
     assert!(!fx.data().join("policy.json").exists());
     assert!(!fx.data().join("agentdock.sqlite3-wal").exists());
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// A copy whose database rename failed (the list names the database, its `-wal` and `-shm`, which
+/// are in place), then a database that is not the copy's.
+fn kept_database_after_a_failed_rename(tag: &str) -> Fixture {
+    let fx = Fixture::new(tag).old_store();
+    fs::write(fx.legacy().join("agentdock.sqlite3-shm"), b"old shm").unwrap();
+    let staged = fx.data().join(".legacy-import").join(DB);
+    assert!(copy_legacy_with(&fx.dirs, &mut |name: &str| {
+        if name == DB {
+            fs::remove_file(&staged)?;
+        }
+        Ok(())
+    })
+    .is_err());
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    fx
+}
+
+/// #174 review r1 follow-up: next to a kept database, the listed `-wal`/`-shm` are neither
+/// deleted (they may be its own) nor left in place (SQLite would apply them to it): they are set
+/// aside under a name SQLite never reads, and a name already taken is never overwritten.
+#[test]
+fn skip_sets_aside_the_companions_of_a_kept_database() {
+    let fx = kept_database_after_a_failed_rename("set-aside");
+    fs::write(
+        fx.data().join("agentdock.sqlite3-wal.agentdock-skipped"),
+        b"earlier",
+    )
+    .unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
+    assert!(fs::symlink_metadata(fx.data().join("agentdock.sqlite3-wal")).is_err());
+    assert!(fs::symlink_metadata(fx.data().join("agentdock.sqlite3-shm")).is_err());
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped")).unwrap(),
+        b"earlier"
+    );
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped-1")).unwrap(),
+        b"old wal"
+    );
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-shm.agentdock-skipped")).unwrap(),
+        b"old shm"
+    );
+    assert!(!fx.data().join("policy.json").exists());
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// #174 review r1 follow-up: when setting a `-wal` aside fails (here a directory takes the new
+/// name just before the rename), "start empty" reports it and deletes nothing of it; once the way
+/// is clear it succeeds.
+#[test]
+fn a_failed_set_aside_deletes_nothing() {
+    let fx = kept_database_after_a_failed_rename("set-aside-fail");
+    let data = fx.data().to_path_buf();
+    let result = skip_legacy_with(&fx.dirs, &mut |target: &str| {
+        if target.starts_with("agentdock.sqlite3-wal") {
+            fs::create_dir(data.join(target))?;
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(LegacyDataError::SkipFailed(_))));
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal")).unwrap(),
+        b"old wal"
+    );
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+    fs::remove_dir(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped")).unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped")).unwrap(),
+        b"old wal"
+    );
     assert_eq!(decision(fx.data()), "skipped");
 }
 

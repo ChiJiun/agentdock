@@ -51,6 +51,8 @@ const NOT_COPIED: [&str; 10] = [
 const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 /// Files SQLite pairs with the database; one the copy did not bring must not meet the copied one.
 const DB_COMPANIONS: [&str; 3] = ["-wal", "-shm", "-journal"];
+/// Added to a listed companion set aside next to a kept database (see `set_aside`).
+const SET_ASIDE: &str = ".agentdock-skipped";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDirs {
@@ -242,7 +244,7 @@ pub fn copy_legacy_with(
     // A retry starts from scratch (§5 step 4): what an earlier run renamed into place goes first,
     // so nothing of it (a stale `-wal` above all) can outlive this run.
     remove_path(&data.join(DB_PLACED))?;
-    remove_listed(data, false)?;
+    remove_listed(data, false, &mut |_| Ok(()))?;
     remove_path(&data.join(IMPORT_LIST))?;
     for suffix in DB_COMPANIONS {
         let name = format!("{DB_FILE_NAME}{suffix}");
@@ -367,8 +369,18 @@ pub fn finish_interrupted_copy_with(
 /// the database before its rename, so only [`DB_PLACED`] tells a database in place is the copy's:
 /// then the copy is complete and this refuses (review r2 #5) instead of deleting the rest of it.
 /// A database without it is not the copy's and is kept, even when listed (§5 `TargetHasDatabase`,
-/// #174 review r1 B1).
+/// #174 review r1 B1); its listed `-wal`/`-shm`/`-journal` are set aside, not removed.
 pub fn skip_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
+    skip_legacy_with(dirs, &mut |_| Ok(()))
+}
+
+/// [`skip_legacy`] with `before` called with the new name before each set-aside rename (see
+/// [`set_aside`]); an error from it aborts there (fault injection in tests).
+#[doc(hidden)]
+pub fn skip_legacy_with(
+    dirs: &DataDirs,
+    before: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> Result<(), LegacyDataError> {
     let data = &dirs.data_dir;
     let _decision = lock_decision(data).map_err(as_skip)?;
     if data.join(LEGACY_MARKER).exists() {
@@ -380,10 +392,10 @@ pub fn skip_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
         ));
     }
     let keep_database = fs::symlink_metadata(data.join(DB_FILE_NAME)).is_ok();
-    let skip = || -> io::Result<()> {
+    let mut skip = || -> io::Result<()> {
         remove_path(&data.join(DB_PLACED))?;
         remove_path(&data.join(STAGING_DIR))?;
-        remove_listed(data, keep_database)?;
+        remove_listed(data, keep_database, before)?;
         remove_path(&data.join(IMPORT_LIST))?;
         write_marker(data, Decision::Skipped, dirs.legacy_dir.as_deref())
     };
@@ -401,17 +413,58 @@ fn as_skip(e: LegacyDataError) -> LegacyDataError {
     }
 }
 
-/// Removes the listed entries; a name the copy would never list is ignored, and so is the
-/// database when `keep_database`.
-fn remove_listed(data: &Path, keep_database: bool) -> io::Result<()> {
+/// Removes the listed entries; a name the copy would never list is ignored. When
+/// `keep_database`, the database is left alone and its listed `-wal`/`-shm`/`-journal` are set
+/// aside (#174 review r1): deleting them could lose the kept database's own data, leaving them
+/// would let SQLite apply them to it.
+fn remove_listed(
+    data: &Path,
+    keep_database: bool,
+    before: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
     for name in read_list(data) {
+        let companion = DB_COMPANIONS
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(&format!("{DB_FILE_NAME}{s}")));
         if !is_plain_name(&name) {
             eprintln!("agentdock: ignored a name in {IMPORT_LIST} the copy never lists");
+        } else if keep_database && companion {
+            set_aside(data, &name, before)?;
         } else if !(keep_database && name.eq_ignore_ascii_case(DB_FILE_NAME)) {
             remove_path(&data.join(&name))?;
         }
     }
     Ok(())
+}
+
+/// Renames `name` to the first free `<name>.agentdock-skipped[-N]`, a name SQLite never reads;
+/// a taken name is never overwritten. `before` gets the new name first. A failed rename leaves
+/// the file where it was and is returned; nothing is deleted.
+fn set_aside(
+    data: &Path,
+    name: &str,
+    before: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let from = data.join(name);
+    match fs::symlink_metadata(&from) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let mut n = 0u32;
+    let target = loop {
+        let candidate = match n {
+            0 => format!("{name}{SET_ASIDE}"),
+            _ => format!("{name}{SET_ASIDE}-{n}"),
+        };
+        match fs::symlink_metadata(data.join(&candidate)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+            Err(e) => return Err(e),
+            Ok(_) => n += 1,
+        }
+    };
+    before(&target)?;
+    fs::rename(&from, data.join(&target))
 }
 
 /// The decision lock in the new directory (created there if needed, never in the legacy dir).
