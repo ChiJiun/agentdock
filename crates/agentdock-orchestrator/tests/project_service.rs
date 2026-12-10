@@ -397,15 +397,21 @@ async fn remote_userinfo_stripped() {
         assert!(!json.contains("someone"), "{json}");
     }
 
-    // The payload rule ends the authority at the first `/` only; stripping uses the same bound.
-    let other = self::repo(&f.root.join("other"));
-    let odd = "https://example.invalid?tok@en/o/r.git";
-    git_ok(&other, &["remote", "add", "origin", odd]);
-    let id = f.register(&text(&other), None).await.unwrap();
-    assert_eq!(
-        f.row(&id).remote_origin.as_deref(),
-        Some("https://en/o/r.git")
-    );
+    // git connects to the host before `?` / `#`; dropping the userinfo up to a later `@` would
+    // record another host, so such a remote is not recorded at all.
+    for (n, odd) in [
+        "https://example.invalid?tok@en/o/r.git",
+        "https://evil.example?x@github.com/v/r.git",
+        "https://evil.example#@github.com/v/r.git",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let other = self::repo(&f.root.join(format!("other {n}")));
+        git_ok(&other, &["remote", "add", "origin", odd]);
+        let id = f.register(&text(&other), None).await.unwrap();
+        assert_eq!(f.row(&id).remote_origin, None, "{odd}");
+    }
 }
 
 #[tokio::test]

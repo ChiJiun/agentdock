@@ -219,7 +219,8 @@ impl ProjectService {
         .await?
     }
 
-    /// `git remote get-url origin` without userinfo, redacted; `None` without an `origin`.
+    /// `git remote get-url origin` without userinfo, redacted; `None` without an `origin` or when
+    /// the userinfo cannot be removed without changing the host ([`strip_userinfo`]).
     async fn remote_origin(
         &self,
         git: &Git,
@@ -228,10 +229,10 @@ impl ProjectService {
         let out = git
             .run(repo, &["remote", "get-url", "origin"], TIMEOUT_DEFAULT)
             .await?;
-        let Some(url) = first_line(out.status, out.stdout) else {
+        let Some(url) = first_line(out.status, out.stdout).and_then(|u| strip_userinfo(&u)) else {
             return Ok(None);
         };
-        let redacted = self.redactor.redact_text(&strip_userinfo(&url));
+        let redacted = self.redactor.redact_text(&url);
         Ok((redacted.value.chars().count() <= MAX_REMOTE_CHARS).then_some(redacted))
     }
 }

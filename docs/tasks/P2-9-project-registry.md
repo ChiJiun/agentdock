@@ -10,6 +10,8 @@ Size (CONVENTIONS §0 rule 5): P2-9a is about 450 changed lines without the gene
 
 **P2-9a is a contract packet.** CONVENTIONS §0 rule 4 ("do not edit ADRs or contracts") does not apply to it: like PR #108 and P2-8 it edits `docs/contracts/` and the "Enforcement boundary" section that ADR-0003 mirrors (the validator requires both copies to be identical). It changes nothing else in ADR-0003.
 
+**P2-9b's V3 retry rule is a contract change.** CONVENTIONS §0 rule 4 does not apply to it either (decided by the coordinator, 2026-12-10, review round 1 of #180): `failed` has one exit, the T47 retry, and no cancel, so `project.removed` (which accepts `failed` tasks) can only be backed by refusing that retry in the store. The change is limited to that rule: the store check, the `validate_fixtures.py` rule and its mutation `retry_in_removed_project`, `events.md`, and the contracts README and ADR-0003 Enforcement boundary row and counts.
+
 Two PRs:
 
 - **P2-9a**: contract (schema, validator rules and mutations, fixture 15, `events.md`), core payloads and envelope routing, store migration and projector, including the tier columns and the user-only tier event.

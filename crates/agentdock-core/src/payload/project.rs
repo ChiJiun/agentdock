@@ -262,19 +262,24 @@ fn has_userinfo(url: &str) -> bool {
 }
 
 /// Drops everything up to the last `@` before the first `/` after each `://`: the authority bound
-/// of [`has_userinfo`] (not RFC 3986's, which also ends at `?` and `#`), so the result always
-/// passes the `remote_origin` rule.
-pub fn strip_userinfo(url: &str) -> String {
+/// of [`has_userinfo`], so the result always passes the `remote_origin` rule. `None` when that `@`
+/// lies past RFC 3986's authority (which also ends at `?` and `#`): git connects to the host
+/// before it, so the stripped URL would name another host.
+pub fn strip_userinfo(url: &str) -> Option<String> {
     let mut out = String::with_capacity(url.len());
     let mut rest = url;
     while let Some(i) = rest.find("://") {
         let (head, tail) = rest.split_at(i + 3);
         out.push_str(head);
         let authority = &tail[..tail.find('/').unwrap_or(tail.len())];
-        rest = authority.rfind('@').map_or(tail, |at| &tail[at + 1..]);
+        rest = match authority.rfind('@') {
+            None => tail,
+            Some(at) if at < tail.find(['/', '?', '#']).unwrap_or(tail.len()) => &tail[at + 1..],
+            Some(_) => return None,
+        };
     }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// The user changed the project's tier; the store accepts it from the user only.
@@ -318,19 +323,21 @@ mod tests {
         for (url, want) in [
             (
                 "https://u:p@example.invalid/o/r.git",
-                "https://example.invalid/o/r.git",
+                Some("https://example.invalid/o/r.git"),
             ),
-            (
-                "https://example.invalid?tok@en/o/r.git",
-                "https://en/o/r.git",
-            ),
-            ("https://a@b@c/x", "https://c/x"),
-            ("ssh://git@h/x?y@z", "ssh://h/x?y@z"),
-            ("x::https://a@b://c@d/e", "x::https://b://d/e"),
-            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
-            ("https://h/o@r", "https://h/o@r"),
+            ("https://example.invalid?tok@en/o/r.git", None),
+            ("https://evil.example?x@github.com/v/r.git", None),
+            ("https://evil.example#@github.com/v/r.git", None),
+            ("https://u@evil.example?x@github.com/v", None),
+            ("https://u@h?x/p", Some("https://h?x/p")),
+            ("https://h?x/p", Some("https://h?x/p")),
+            ("https://a@b@c/x", Some("https://c/x")),
+            ("ssh://git@h/x?y@z", Some("ssh://h/x?y@z")),
+            ("x::https://a@b://c@d/e", Some("x::https://b://d/e")),
+            ("git@github.com:o/r.git", Some("git@github.com:o/r.git")),
+            ("https://h/o@r", Some("https://h/o@r")),
         ] {
-            assert_eq!(strip_userinfo(url), want, "{url}");
+            assert_eq!(strip_userinfo(url).as_deref(), want, "{url}");
         }
     }
 
@@ -342,9 +349,11 @@ mod tests {
         )) {
             let url: String = chars.into_iter().collect();
             let out = strip_userinfo(&url);
-            proptest::prop_assert!(!has_userinfo(&out), "{url:?} -> {out:?}");
+            if let Some(out) = &out {
+                proptest::prop_assert!(!has_userinfo(out), "{url:?} -> {out:?}");
+            }
             if !has_userinfo(&url) {
-                proptest::prop_assert_eq!(out, url);
+                proptest::prop_assert_eq!(out, Some(url));
             }
         }
     }
