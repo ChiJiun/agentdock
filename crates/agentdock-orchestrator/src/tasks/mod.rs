@@ -26,6 +26,7 @@ pub mod projection;
 pub mod prompts;
 mod scheduler;
 pub mod stop;
+mod verify;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -131,6 +132,12 @@ pub enum TaskError {
     /// `create`: the adapter is not configured.
     #[error("the adapter is not configured")]
     AdapterUnavailable,
+    /// `implementation_done`: the worktree has changes and no (or a blank) commit message.
+    #[error("the worktree has changes; a commit message is required")]
+    CommitMessageRequired,
+    /// A check run of the task is already in progress (one run per task).
+    #[error("checks of this task are already running")]
+    ChecksRunning,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     #[error(transparent)]
@@ -230,6 +237,8 @@ pub struct TaskTestHooks {
     pub after_prepare: Option<TestHookFn>,
     /// Awaited in `phase_exit` after step 0 chose the transition and before step 1.
     pub phase_exit_after_plan: Option<TestHookFn>,
+    /// Awaited after a check run's `run_all` returned and before its result takes the task lock.
+    pub verify_before_lock: Option<TestHookFn>,
 }
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
@@ -245,6 +254,8 @@ pub struct ProjectServices {
     /// The repository (a path inside an approved source root) the task worktrees come from.
     pub repo: String,
     pub worktrees: Arc<WorktreeManager>,
+    /// Reads the worktree's HEAD and changes before T13.
+    pub git: agentdock_integrations::git::Git,
     pub checks: CheckService,
     pub publish: Arc<PublishService>,
 }
@@ -285,6 +296,8 @@ pub(crate) struct Inner {
     pub(crate) prep_locks: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) launch_aborts: Mutex<HashMap<TaskId, LaunchAbort>>,
     pub(crate) launch_generation: AtomicU64,
+    /// The check run in progress per task (`verify`): one at a time, cancelled by phase exits.
+    pub(crate) check_runs: Mutex<HashMap<TaskId, verify::CheckRun>>,
     /// What the user chose at creation that `task.created` does not carry (after a restart the
     /// adapter of the task's latest session is used, and the issue title is not known).
     pub(crate) meta: Mutex<HashMap<TaskId, TaskMeta>>,
@@ -448,6 +461,7 @@ impl TaskService {
                 prep_locks: Mutex::new(HashMap::new()),
                 launch_aborts: Mutex::new(HashMap::new()),
                 launch_generation: AtomicU64::new(0),
+                check_runs: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),

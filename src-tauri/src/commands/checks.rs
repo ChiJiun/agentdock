@@ -13,8 +13,9 @@
 //! Deviation from the packet text: one `CheckService` owns a single `WorktreeManager`, whose root
 //! and source scope belong to one repository (the same per-repository manager `changes.rs`
 //! builds), so `Ready` cannot hold one service at startup. [`ChecksRuntime`] builds the service
-//! of a repository on first use and keeps it (so the per-service limits keep working), and holds
-//! the cancellation tokens.
+//! of a repository on first use and keeps it (so the per-service limits keep working). Since
+//! P8-3a a2-1 "run again" and "cancel" go through the task service, which owns the one run per
+//! task and its cancellation.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
@@ -25,10 +26,10 @@ use agentdock_core::{CheckId, EventBody, EventEnvelope, TaskId, TaskState};
 use agentdock_integrations::git::{Git, GitError};
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::{CheckService, CheckServiceError};
+use agentdock_orchestrator::TaskError;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Store;
 use serde::Serialize;
-use tokio_util::sync::CancellationToken;
 
 use super::{when_ready, IpcError};
 use crate::state::{AppState, Ready};
@@ -69,54 +70,17 @@ pub struct CheckLog {
     pub truncated: bool,
 }
 
-/// The services and cancellation tokens the commands share (a field of [`Ready`]).
+/// The per-repository services the commands share (a field of [`Ready`]).
 #[derive(Default)]
 pub struct ChecksRuntime {
     /// One entry per repository (the key is the project's `local_path`). The task service
     /// (`commands::tasks`) uses the same entry, so checks run by the Checks tab and by a task
     /// share one `CheckService` and one `WorktreeManager`.
     services: Mutex<HashMap<String, RepoServices>>,
-    /// The run of a task in progress. Its presence is also the "one run per task" guard.
-    tokens: Mutex<HashMap<TaskId, CancellationToken>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl ChecksRuntime {
-    /// Takes the task's slot, or `None` when a run of this task is already in progress.
-    fn begin(&self, task: &TaskId) -> Option<CancellationToken> {
-        let mut tokens = lock(&self.tokens);
-        if tokens.contains_key(task) {
-            return None;
-        }
-        let token = CancellationToken::new();
-        tokens.insert(task.clone(), token.clone());
-        Some(token)
-    }
-
-    fn end(&self, task: &TaskId) {
-        lock(&self.tokens).remove(task);
-    }
-
-    fn cancel(&self, task: &TaskId) {
-        if let Some(token) = lock(&self.tokens).get(task) {
-            token.cancel();
-        }
-    }
-}
-
-/// Removes the task's slot when the background run ends (also on panic).
-struct Slot {
-    ready: Arc<Ready>,
-    task: TaskId,
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.ready.checks.end(&self.task);
-    }
 }
 
 /// The stable IPC code of every `CheckServiceError` variant (exhaustive: a new variant fails to
@@ -242,7 +206,7 @@ pub(crate) async fn check_log_in(
 /// Body of `checks_cancel`.
 pub(crate) async fn checks_cancel_in(state: &AppState, task: String) -> Result<(), IpcError> {
     let ready = state.ready()?;
-    ready.checks.cancel(&task_id(&task)?);
+    ready.tasks.cancel_checks(&task_id(&task)?);
     Ok(())
 }
 
@@ -258,21 +222,38 @@ pub(crate) async fn checks_run_in(
     // `check.started`.
     let store = Arc::clone(&ready.store);
     let id = task.clone();
-    let repo = when_ready(state, move || task_repo(&store, &id)).await?;
-    let Some(token) = ready.checks.begin(&task) else {
-        return Err(service_error(&CheckServiceError::Busy));
-    };
-    let slot = Slot {
-        ready: Arc::clone(&ready),
-        task: task.clone(),
-    };
-    let service = service_for(&ready, &repo, path_dirs).await?;
-    tauri::async_runtime::spawn(async move {
-        let _slot = slot;
-        // Nothing is written when the run is refused; the tab then simply shows no new row.
-        let _ = service.run_all(&task, true, token).await;
-    });
-    Ok(())
+    when_ready(state, move || task_repo(&store, &id)).await?;
+    // P8-3a a2-1: the run goes through the task service, which allows one run per task and
+    // moves the task to `review` when every check passed.
+    super::tasks::ensure_task_project(&ready, &task, path_dirs).await?;
+    ready
+        .tasks
+        .rerun_checks(&task)
+        .await
+        .map_err(|e| rerun_error(&e))
+}
+
+/// The Checks tab's codes for a refused run (`conflict`: not `verifying`, or a run is on).
+fn rerun_error(e: &TaskError) -> IpcError {
+    match e {
+        TaskError::Transition(_) => service_error(&CheckServiceError::WrongState),
+        TaskError::ChecksRunning => service_error(&CheckServiceError::Busy),
+        TaskError::NotFound => not_found(),
+        TaskError::ProjectUnavailable => {
+            error("worktree_not_ready", "the task's project has no repository")
+        }
+        TaskError::Checks(e) => service_error(e),
+        TaskError::BadObjective
+        | TaskError::AdapterUnavailable
+        | TaskError::CommitMessageRequired
+        | TaskError::Uninterruptible
+        | TaskError::Worktree(_)
+        | TaskError::Session(_)
+        | TaskError::Publish(_)
+        | TaskError::Store(_)
+        | TaskError::Approval(_)
+        | TaskError::Guard(_) => error("internal", "the check run failed"),
+    }
 }
 
 /// `Ok(repo)` for a `verifying` task; `not_found` / `conflict` otherwise.
@@ -303,15 +284,6 @@ pub(crate) struct RepoServices {
     pub(crate) git: Git,
     pub(crate) worktrees: Arc<WorktreeManager>,
     pub(crate) checks: CheckService,
-}
-
-/// The check service of `repo`, built on first use.
-async fn service_for(
-    ready: &Arc<Ready>,
-    repo: &str,
-    path_dirs: &[PathBuf],
-) -> Result<CheckService, IpcError> {
-    Ok(repo_services(ready, repo, path_dirs).await?.checks)
 }
 
 /// The services of `repo`, built on first use.
@@ -628,8 +600,8 @@ mod tests {
         assert_eq!(err.code, "conflict");
         assert_eq!(err.message, "task is not verifying");
         assert!(
-            ready.checks.begin(&queued).is_some(),
-            "the refused run left the task's slot taken"
+            !ready.tasks.cancel_checks(&queued),
+            "the refused run left a run of the task registered"
         );
         // A cancel for a task without a run is not an error.
         block_on(checks_cancel_in(&state, unknown)).unwrap();
@@ -638,23 +610,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    /// One run per task; a cancel reaches only the token of its own task.
-    #[test]
-    fn slot_is_one_per_task_and_cancel_is_per_task() {
-        let runtime = ChecksRuntime::default();
-        let (a, b) = (TaskId::generate(), TaskId::generate());
-        let token_a = runtime.begin(&a).unwrap();
-        let token_b = runtime.begin(&b).unwrap();
-        assert!(runtime.begin(&a).is_none(), "a second run of the same task");
-        runtime.cancel(&a);
-        assert!(token_a.is_cancelled());
-        assert!(!token_b.is_cancelled());
-        runtime.end(&a);
-        assert!(
-            runtime.begin(&a).is_some(),
-            "the slot is free after the run"
-        );
-    }
     /// P2-9a: a removed project's verifying task has no repository to run checks in
     /// (`AND removed_at IS NULL`).
     #[test]
