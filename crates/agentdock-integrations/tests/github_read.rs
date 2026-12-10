@@ -800,18 +800,28 @@ async fn fake_gh_copy_held_open_for_writing_cannot_start() {
     let f =
         fx(json!({ "rules": [api("repos/acme/widget", &json!({ "default_branch": "main" }))] }))
             .await;
+    /// Kills and reaps the holder however the test ends, a failed assertion included.
+    struct Holder(std::process::Child);
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
     let copy = f.bin.join("gh-copy");
     let ready = f.bin.join("holder.ready");
-    let mut holder = std::process::Command::new("sh")
-        .args([
-            "-c",
-            r#"cp "$0" "$1" && exec 3>>"$1" && : > "$2" && exec sleep 60"#,
-            fake_gh::FAKE_GH_BIN,
-        ])
-        .arg(&copy)
-        .arg(&ready)
-        .spawn()
-        .unwrap();
+    let holder = Holder(
+        std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"cp "$0" "$1" && exec 3>>"$1" && : > "$2" && exec sleep 60"#,
+                fake_gh::FAKE_GH_BIN,
+            ])
+            .arg(&copy)
+            .arg(&ready)
+            .spawn()
+            .unwrap(),
+    );
     let deadline = Instant::now() + Duration::from_secs(30);
     while !ready.exists() {
         assert!(
@@ -825,8 +835,7 @@ async fn fake_gh_copy_held_open_for_writing_cannot_start() {
         .map(|mut c| c.kill());
     let gh = Gh::discover(Some(&copy), &[]).await.unwrap();
     let held = default_branch(&gh, &f.cwd, &repo(), &f.env).await;
-    holder.kill().unwrap();
-    holder.wait().unwrap();
+    drop(holder);
     assert_eq!(busy.unwrap_err().raw_os_error(), Some(26), "ETXTBSY");
     assert_eq!(held.unwrap_err(), GhError::Failed);
     assert_eq!(
@@ -834,6 +843,7 @@ async fn fake_gh_copy_held_open_for_writing_cannot_start() {
         "main"
     );
 }
+
 /// The installed fake gh is the built binary itself (same inode), so the test process never
 /// holds a writable descriptor to anything it executes.
 #[cfg(unix)]

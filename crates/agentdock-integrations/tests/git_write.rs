@@ -23,6 +23,9 @@ use agentdock_integrations::git::write::{
 use agentdock_integrations::git::Git;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 
+#[path = "support/exe.rs"]
+mod exe;
+
 const BRANCH: &str = "agentdock/task-0123456789ab";
 const HELPER_URL: &str = "https://agentdock.invalid/";
 
@@ -84,9 +87,9 @@ fn home() -> Arc<Home> {
         )
         .unwrap();
         let helper = bin.join("git-remote-agentdocktest");
-        std::fs::write(
+        exe::write_exec_script(
             &helper,
-            format!(
+            &format!(
                 "#!/bin/sh\ndir=$(cat \"{}/$2\") || exit 1\n\
                  unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
                  export GIT_DIR=\"$dir\"\n\
@@ -97,13 +100,7 @@ fn home() -> Arc<Home> {
                  \x20   *) exit 1 ;;\n  esac\ndone\n",
                 fwd(&bin.join("remotes"))
             ),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        );
         for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
             std::env::set_var(key, &dir);
         }
