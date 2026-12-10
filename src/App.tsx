@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type Ref } from 'react';
 import {
   ArrowUpRight, Bell, Bot, Check, CheckCheck, Globe2,
   ChevronDown, ChevronRight, CircleAlert, CircleCheck, Clock3, Command, Cpu, FileCode2,
@@ -17,6 +17,7 @@ import { EnvironmentWarning } from './components/EnvironmentWarning';
 import { ChangesView } from './components/ChangesPanel';
 import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
 import { ApprovalsView } from './components/ApprovalCard';
+import { SettingsView } from './components/SettingsView';
 import { isTauri } from './ipc/commands';
 import { LanguageProvider, useT } from './i18n/context';
 import { t, type MessageKey } from './i18n/messages';
@@ -49,7 +50,7 @@ function AgentMark({ agent }: { agent: AgentName }) {
 }
 
 function SessionSidebar({
-  projects, sessions, activeProjectId, activeSessionId, onProject, onSession, onNew, collapsed, onCollapse, locale,
+  projects, sessions, activeProjectId, activeSessionId, onProject, onSession, onNew, collapsed, onCollapse, locale, onSettings, settingsRef,
 }: {
   projects: Project[];
   sessions: Session[];
@@ -61,6 +62,9 @@ function SessionSidebar({
   collapsed: boolean;
   onCollapse: () => void;
   locale: import('./i18n/language').Locale;
+  /** Desktop only; absent in the browser preview, where the button stays disabled. */
+  onSettings?: () => void;
+  settingsRef?: Ref<HTMLButtonElement>;
 }) {
   const tr = useT();
   return (
@@ -109,7 +113,7 @@ function SessionSidebar({
         </div>
         <div className="sidebar-bottom">
           <div className="preview-caption"><span className="preview-dot"/> {tr('nav.localPrototype')} <span className="preview-version">v0.1</span></div>
-          <button className="settings-link" type="button" disabled title={tr('nav.settings')}><Settings2 size={16}/> {tr('nav.settings')}</button>
+          <button ref={settingsRef} className="settings-link" type="button" disabled={!onSettings} title={tr(onSettings ? 'nav.settings' : 'nav.settingsPreview')} onClick={onSettings}><Settings2 size={16}/> {tr('nav.settings')}</button>
         </div>
       </>}
     </aside>
@@ -213,6 +217,12 @@ export default function App() {
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [envOpen, setEnvOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const settingsButtonRef = useRef<HTMLButtonElement>(null);
+  const closeSettings = useCallback(() => {
+    setSettingsOpen(false);
+    settingsButtonRef.current?.focus();
+  }, []);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
   const env = useEnvironmentReport(isTauri());
   const [dismissed, setDismissed] = useState<Set<string>>(() => new Set());
@@ -287,7 +297,7 @@ export default function App() {
 
   const desktop = isTauri();
   const shell = <div className="app-shell" style={desktop ? { height: 'auto', flex: 1 } : undefined}>
-    <SessionSidebar projects={projects} sessions={filteredSessions} activeProjectId={activeProjectId} activeSessionId={active?.id ?? ''} onProject={chooseProject} onSession={setActiveSessionId} onNew={createSession} collapsed={sidebarCollapsed} locale={uiLocale} onCollapse={() => setSidebarCollapsed(v => !v)}/>
+    <SessionSidebar projects={projects} sessions={filteredSessions} activeProjectId={activeProjectId} activeSessionId={active?.id ?? ''} onProject={chooseProject} onSession={setActiveSessionId} onNew={createSession} collapsed={sidebarCollapsed} locale={uiLocale} onCollapse={() => setSidebarCollapsed(v => !v)} onSettings={desktop ? () => { setMonitorOpen(false); setSwitcherOpen(false); setLanguageOpen(false); setEnvOpen(false); setSettingsOpen(true); } : undefined} settingsRef={settingsButtonRef}/>
     <main className="main">
       <header className="topbar">
         <div className="breadcrumbs"><FolderGit2 size={15}/><span>{project.name}</span><ChevronRight size={13}/><strong>{active ? displayDemoText(active.title, uiLocale) : tr('session.noSelected')}</strong></div>
@@ -308,6 +318,7 @@ export default function App() {
       <div className="bottom-bar"><span><span className="connection-dot"/> {tr('footer.preview')}</span><span><Cpu size={13}/> {tr('footer.disconnected')} <span className="bottom-divider"/> <Command size={13}/> AgentDock 0.1</span></div>
     </main>
     {showInspector && active && <Inspector session={active} project={project} settings={settings} onClose={() => setShowInspector(false)}/>}
+    {settingsOpen && desktop && <SettingsView onClose={closeSettings}/>}
     {switcherOpen && <SessionSwitcher sessions={sessions.map(session => ({ ...session, title: displayDemoText(session.title, uiLocale) }))} projects={projects} onSelect={session => { setActiveProjectId(session.projectId); setActiveSessionId(session.id); setSwitcherOpen(false); }} onClose={() => setSwitcherOpen(false)}/>}
     {notice && <div className="toast" role="status"><CircleCheck size={16}/>{notice}<button onClick={() => setNotice('')} aria-label={tr('toast.dismiss')}><X size={14}/></button></div>}
     <div className="visually-hidden" aria-live="polite">{active?.status ? tr(`status.${active.status}`) : tr('main.noSessions')}</div>
