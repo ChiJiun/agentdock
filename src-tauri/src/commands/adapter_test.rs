@@ -340,6 +340,7 @@ mod tests {
             saved_mode: Some("acceptEdits".into()),
             saved_mode_status: ModeStatus::Unavailable,
             stderr_tail: None,
+            stderr_withheld: false,
         }
     }
 

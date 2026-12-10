@@ -111,6 +111,9 @@ pub struct AdapterReport {
     /// when an `auth_env_names` value is shorter than `MIN_KNOWN_SECRET_LEN` (8) characters or not
     /// UTF-8, since such a value could not be redacted.
     pub stderr_tail: Option<String>,
+    /// The failure shows stderr but it was withheld for that reason, so the UI never says the
+    /// agent printed nothing when it did (`stderr_tail` is then `None`).
+    pub stderr_withheld: bool,
 }
 
 /// Starts `cfg` with `scratch_cwd` as its working directory (the caller creates it empty and
@@ -137,6 +140,7 @@ pub async fn connection_test(
         saved_mode: cfg.permission_mode.clone(),
         saved_mode_status: ModeStatus::NotSet,
         stderr_tail: None,
+        stderr_withheld: false,
     };
     let timeouts = AcpTimeouts {
         initialize: timeout,
@@ -174,6 +178,7 @@ pub async fn connection_test(
             report.error_code = Some(failure);
             if failure.shows_stderr() {
                 let auth = auth_values(cfg.auth_env_names.iter().filter_map(std::env::var_os));
+                report.stderr_withheld = auth.is_none();
                 report.stderr_tail =
                     auth.and_then(|auth| report_stderr(&stderr.get(), &auth, redactor));
             }
@@ -419,6 +424,7 @@ mod tests {
             saved_mode: None,
             saved_mode_status: ModeStatus::NotSet,
             stderr_tail: None,
+            stderr_withheld: false,
         };
         let long = "v".repeat(MAX_AGENT_TEXT_CHARS + 5);
         let info = InitializeInfo {
@@ -519,6 +525,7 @@ mod tests {
             saved_mode: None,
             saved_mode_status: ModeStatus::NotSet,
             stderr_tail: None,
+            stderr_withheld: false,
         }
     }
 

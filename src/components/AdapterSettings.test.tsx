@@ -1,0 +1,418 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.json';
+import previewFixture from '../../src-tauri/tests/fixtures/ipc/launch_preview.json';
+import { AdapterSettings, ADAPTER_ERRORS, REPORT_ERRORS } from './AdapterSettings';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { catalogs } from '../i18n/messages';
+import {
+  MODE_STATUSES, PROBE_STAGES, isAdapterReportView, isLaunchPreview, lastAdapterReports,
+  type AdapterConfig, type AdapterReportView, type Candidate,
+} from '../ipc/adapters';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const internals = window as unknown as Record<string, unknown>;
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+
+const claude: AdapterConfig = {
+  id: 'claude',
+  label: 'Claude Code',
+  launch: { type: 'node_script', node: 'C:\\nodejs\\node.exe', script: 'C:\\npm\\node_modules\\@agentclientprotocol\\claude-agent-acp\\dist\\index.js' },
+  args: [],
+  auth_env_names: [],
+  extra_env: [],
+  permission_mode: 'acceptEdits',
+  client_fs: false,
+};
+
+const detected: Candidate = {
+  suggested: {
+    id: 'codex', label: 'Codex', launch: { type: 'executable', program: 'C:\\npm\\codex-acp.exe' },
+    args: ['--acp'], auth_env_names: ['OPENAI_API_KEY'], extra_env: [], client_fs: false,
+  },
+  source: 'npm global (codex-acp 0.3.1)',
+};
+
+/** The shared Rust fixture, checked by the type guard before any test uses it. */
+function report(overrides: Partial<AdapterReportView> = {}): AdapterReportView {
+  const value: unknown = { ...structuredClone(reportFixture.report), ...overrides };
+  if (!isAdapterReportView(value)) throw new Error('adapter_report.json does not match AdapterReportView');
+  return value;
+}
+
+const preview = previewFixture.preview;
+
+type Handler = (args: Record<string, unknown> | undefined) => unknown;
+
+function backend(over: Record<string, Handler> = {}) {
+  const handlers: Record<string, Handler> = {
+    adapters_list: () => ({ version: 1, adapters: [structuredClone(claude)] }),
+    adapters_discover: () => [],
+    adapter_test: () => report(),
+    adapter_launch_preview: () => preview,
+    adapters_save: () => undefined,
+    ...over,
+  };
+  tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    const handler = handlers[command];
+    if (!handler) throw { code: 'internal', message: `unmocked ${command}` };
+    return handler(args);
+  });
+}
+
+function calls(command: string): (Record<string, unknown> | undefined)[] {
+  return tauri.invoke.mock.calls.filter(c => c[0] === command).map(c => c[1] as Record<string, unknown> | undefined);
+}
+
+async function render(locale: Locale = 'en-US', onReport?: (r: AdapterReportView) => void) {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<LanguageProvider locale={locale}><AdapterSettings onReport={onReport}/></LanguageProvider>);
+  });
+  return container;
+}
+
+function button(parent: HTMLElement, label: string): HTMLButtonElement {
+  const found = [...parent.querySelectorAll('button')].find(b => b.textContent?.trim() === label);
+  if (!found) throw new Error(`no button "${label}" in: ${parent.textContent}`);
+  return found;
+}
+
+function row(page: HTMLElement, id = 'claude'): HTMLElement {
+  const found = page.querySelector<HTMLElement>(`[data-adapter-id="${id}"]`);
+  if (!found) throw new Error(`no row ${id}`);
+  return found;
+}
+
+function candidate(page: HTMLElement, id: string): HTMLElement {
+  const found = page.querySelector<HTMLElement>(`[data-candidate-id="${id}"]`);
+  if (!found) throw new Error(`no detected ${id}`);
+  return found;
+}
+
+async function click(el: HTMLElement) {
+  await act(async () => el.click());
+}
+
+async function type(input: HTMLInputElement | HTMLTextAreaElement, value: string) {
+  await act(async () => {
+    const proto = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value')!.set!.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function testConnection(page: HTMLElement, id = 'claude') {
+  await click(button(row(page, id), 'Test connection'));
+}
+
+const en = catalogs['en-US'];
+const zh = catalogs['zh-TW'];
+
+beforeEach(() => {
+  internals.__TAURI_INTERNALS__ = {};
+  backend();
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  tauri.invoke.mockReset();
+  delete internals.__TAURI_INTERNALS__;
+});
+
+describe('adapters IPC contract', () => {
+  it('value lists and shapes match the shared fixtures', () => {
+    expect([...PROBE_STAGES]).toEqual(reportFixture.stages);
+    expect([...MODE_STATUSES]).toEqual(reportFixture.mode_statuses);
+    expect(Object.keys(REPORT_ERRORS).sort()).toEqual([...reportFixture.report_error_codes].sort());
+    expect(Object.keys(ADAPTER_ERRORS).sort()).toEqual([...reportFixture.error_codes].sort());
+    expect(Object.keys(ADAPTER_ERRORS).sort()).toEqual([...previewFixture.error_codes].sort());
+    expect(isAdapterReportView(reportFixture.report)).toBe(true);
+    expect(isLaunchPreview(preview)).toBe(true);
+    const { stderr_withheld: _, ...withoutWithheld } = reportFixture.report;
+    expect(isAdapterReportView(withoutWithheld)).toBe(false);
+    expect(isAdapterReportView({ ...reportFixture.report, stage: 'connected' })).toBe(false);
+  });
+
+  it('every error code has its own text in both languages', () => {
+    for (const map of [ADAPTER_ERRORS, REPORT_ERRORS] as const) {
+      const keys = Object.values(map);
+      expect(new Set(keys).size).toBe(keys.length);
+      for (const catalog of [en, zh]) {
+        const texts = keys.map(k => catalog[k]);
+        expect(texts.every(t => t.trim() !== '')).toBe(true);
+        expect(new Set(texts).size).toBe(texts.length);
+      }
+    }
+  });
+});
+
+describe('AdapterSettings', () => {
+  it('test connection reports once and keeps the last report in memory', async () => {
+    const onReport = vi.fn();
+    const page = await render('en-US', onReport);
+    await testConnection(page);
+    expect(calls('adapter_test')).toEqual([{ adapterId: 'claude' }]);
+    expect(onReport).toHaveBeenCalledTimes(1);
+    expect(onReport).toHaveBeenCalledWith(report());
+    expect(lastAdapterReports().get('claude')).toEqual(report());
+    expect(row(page).textContent).toContain('Connected');
+    expect(row(page).textContent).toContain('claude-agent-acp');
+    expect(row(page).textContent).toContain('Version: not reported');
+  });
+
+  it('a test that only reached initialize never says connected', async () => {
+    backend({ adapter_test: () => report({ stage: 'initialize', error_code: 'session_failed', saved_mode_status: 'not_set', modes: [] }) });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).textContent).not.toContain('Connected');
+    expect(row(page).textContent).toContain(en['adapters.failure.session_failed']);
+  });
+
+  it('the mode selector lists exactly the reported modes plus "Do not set a mode" and preselects nothing', async () => {
+    const page = await render();
+    const radios = () => [...row(page).querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    expect(radios().length).toBe(0);
+    expect(row(page).textContent).toContain(en['adapters.mode.disabled']);
+    await testConnection(page);
+    const labels = radios().map(r => r.closest('label')?.textContent?.trim());
+    expect(labels).toEqual(['default', 'plan', 'Do not set a mode']);
+    expect(radios().some(r => r.checked)).toBe(false);
+    expect(row(page).textContent).toContain('The agent starts in: default');
+    expect(row(page).textContent).not.toContain('Policy not enforced');
+  });
+
+  it('a forbidden current mode shows "Policy not enforced" and is neither listed nor preselected', async () => {
+    backend({ adapter_test: () => report({ current_mode: 'bypassPermissions', current_mode_forbidden: true, saved_mode: null, saved_mode_status: 'not_set' }) });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).textContent).toContain('Policy not enforced');
+    const radios = [...row(page).querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    expect(radios.map(r => r.value)).not.toContain('bypassPermissions');
+    expect(radios.some(r => r.checked)).toBe(false);
+  });
+
+  it('an unavailable saved mode warns, and its proposal saves permission_mode null only after confirmation', async () => {
+    let stored: AdapterConfig[] = [structuredClone(claude)];
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored) }),
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; },
+    });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).textContent).toContain(en['adapters.mode.unavailable'].replace('{mode}', 'acceptEdits'));
+    await click(button(row(page), en['adapters.mode.propose']));
+    expect(calls('adapters_save')).toEqual([]);
+    const shown = page.querySelector<HTMLElement>('[data-launch-preview]');
+    expect(shown?.textContent).toContain(preview.program);
+    await click(button(shown!, 'Save and allow this launch'));
+    const saved = calls('adapters_save');
+    expect(saved.length).toBe(1);
+    const file = saved[0]!.file as { adapters: AdapterConfig[] };
+    expect(file.adapters[0]!.permission_mode).toBeNull();
+    expect(saved[0]!.shownDigests).toEqual({ claude: preview.digest });
+    // The report predates the save: it no longer describes the saved mode.
+    expect(row(page).textContent).toContain('Saved mode: none');
+    expect(row(page).textContent).not.toContain(en['adapters.mode.unavailable'].replace('{mode}', 'acceptEdits'));
+  });
+
+  it('a forbidden saved mode warns with its own text', async () => {
+    backend({
+      adapters_list: () => ({ version: 1, adapters: [{ ...claude, permission_mode: 'bypassPermissions' }] }),
+      adapter_test: () => report({ saved_mode: 'bypassPermissions', saved_mode_status: 'forbidden' }),
+    });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).textContent).toContain(en['adapters.mode.forbidden'].replace('{mode}', 'bypassPermissions'));
+    expect(button(row(page), en['adapters.mode.propose'])).toBeTruthy();
+  });
+
+  it('choosing a mode saves nothing until "Save mode" and the launch confirmation', async () => {
+    const page = await render();
+    await testConnection(page);
+    const plan = row(page).querySelector<HTMLInputElement>('input[type="radio"][value="plan"]')!;
+    await click(plan);
+    expect(calls('adapter_launch_preview')).toEqual([]);
+    await click(button(row(page), 'Save mode'));
+    expect(calls('adapters_save')).toEqual([]);
+    expect((calls('adapter_launch_preview')[0]!.config as AdapterConfig).permission_mode).toBe('plan');
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Cancel'));
+    expect(page.querySelector('[data-launch-preview]')).toBeNull();
+    expect(calls('adapters_save')).toEqual([]);
+  });
+
+  it('auth_required lists each method as text with the terminal hint and no mode warning', async () => {
+    backend({
+      adapter_test: () => report({
+        stage: 'initialize', error_code: 'auth_required', modes: [], current_mode: null,
+        auth_methods: [{ id: 'claude-login', name: '<b>Log in with Claude</b>' }, { id: 'api-key', name: null }],
+        saved_mode_status: 'unavailable',
+      }),
+    });
+    const page = await render();
+    await testConnection(page);
+    const text = row(page).textContent ?? '';
+    expect(text).toContain('<b>Log in with Claude</b>');
+    expect(row(page).querySelector('b')).toBeNull();
+    expect(text).toContain('api-key');
+    expect(text).toContain(en['adapters.report.authHint']);
+    expect(text).not.toContain(en['adapters.mode.unavailable'].replace('{mode}', 'acceptEdits'));
+    expect(row(page).querySelectorAll('input[type="radio"]').length).toBe(0);
+  });
+
+  it('init_timeout at stage initialize says session/new did not answer', async () => {
+    backend({ adapter_test: () => report({ stage: 'initialize', error_code: 'init_timeout', modes: [], stderr_tail: 'waiting' }) });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).textContent).toContain(en['adapters.failure.sessionTimeout']);
+    expect(row(page).textContent).not.toContain(en['adapters.failure.init_timeout']);
+  });
+
+  it('stderr_tail renders as text under "The agent printed:"', async () => {
+    backend({ adapter_test: () => report({ stage: 'spawn', error_code: 'exited', modes: [], stderr_tail: '<img src=x onerror=alert(1)> node: bad option' }) });
+    const page = await render();
+    await testConnection(page);
+    const pre = row(page).querySelector('pre');
+    expect(pre?.textContent).toBe('<img src=x onerror=alert(1)> node: bad option');
+    expect(row(page).querySelector('img')).toBeNull();
+    expect(row(page).textContent).toContain('The agent printed:');
+  });
+
+  it('withheld stderr is never described as the agent printing nothing', async () => {
+    backend({ adapter_test: () => report({ stage: 'spawn', error_code: 'exited', modes: [], stderr_tail: null, stderr_withheld: true }) });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).textContent).toContain(en['adapters.report.stderrWithheld']);
+    expect(row(page).textContent).not.toContain(en['adapters.report.stderrNone']);
+
+    backend({ adapter_test: () => report({ stage: 'spawn', error_code: 'exited', modes: [], stderr_tail: null, stderr_withheld: false }) });
+    await testConnection(page);
+    expect(row(page).textContent).toContain(en['adapters.report.stderrNone']);
+    expect(row(page).textContent).not.toContain(en['adapters.report.stderrWithheld']);
+  });
+
+  it('scratch_unavailable names the folder of this adapter in both languages', async () => {
+    backend({ adapter_test: () => { throw { code: 'scratch_unavailable', message: 'the test folder is not usable (delete adapter-test/claude in the app data folder and retry)' }; } });
+    let page = await render();
+    await testConnection(page);
+    expect(row(page).querySelector('[role="alert"]')?.textContent).toBe(en['adapters.error.scratch_unavailable'].replace('{id}', 'claude'));
+    act(() => root?.unmount());
+    page = await render('zh-TW');
+    await click(button(row(page), zh['adapters.test']));
+    expect(row(page).querySelector('[role="alert"]')?.textContent).toBe(zh['adapters.error.scratch_unavailable'].replace('{id}', 'claude'));
+  });
+
+  it('detected agents show the launch preview (program and every argument) before saving with its digest', async () => {
+    backend({ adapters_discover: () => [detected] });
+    const page = await render();
+    await click(button(candidate(page, 'codex'), 'Add'));
+    expect(calls('adapter_launch_preview')).toEqual([{ config: detected.suggested }]);
+    expect(calls('adapters_save')).toEqual([]);
+    const shown = page.querySelector<HTMLElement>('[data-launch-preview]')!;
+    expect(shown.textContent).toContain(preview.program);
+    for (const arg of preview.args) expect([...shown.querySelectorAll('li')].map(li => li.textContent)).toContain(arg);
+    for (const name of preview.env_names) expect(shown.textContent).toContain(name);
+    expect(shown.textContent).toContain("The task's worktree");
+    await click(button(shown, 'Save and allow this launch'));
+    const saved = calls('adapters_save')[0]!;
+    expect((saved.file as { adapters: AdapterConfig[] }).adapters.map(a => a.id)).toEqual(['claude', 'codex']);
+    expect(saved.shownDigests).toEqual({ codex: preview.digest });
+  });
+
+  it('maps cwd_rule to zh-TW', async () => {
+    backend({ adapters_discover: () => [detected] });
+    const page = await render('zh-TW');
+    await click(button(candidate(page, 'codex'), zh['adapters.detected.add']));
+    expect(page.querySelector('[data-launch-preview]')?.textContent).toContain(zh['adapters.cwd.taskWorktree']);
+  });
+
+  it('launch_preview_changed on save is explained and the confirmation is dropped', async () => {
+    backend({ adapters_discover: () => [detected], adapters_save: () => { throw { code: 'launch_preview_changed', message: 'x' }; } });
+    const page = await render();
+    await click(button(candidate(page, 'codex'), 'Add'));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(page.querySelector('[data-launch-preview]')).toBeNull();
+    expect(page.textContent).toContain(en['adapters.error.launch_preview_changed']);
+  });
+
+  it('an empty detected list shows the help text, "Add manually" and "Search again"', async () => {
+    const page = await render();
+    expect(page.textContent).toContain('@agentclientprotocol/claude-agent-acp');
+    expect(page.textContent).toContain('@agentclientprotocol/codex-acp');
+    expect(page.textContent).toContain('Node.js 22');
+    await click(button(page, 'Search again'));
+    expect(calls('adapters_discover').length).toBe(2);
+    expect(button(page, 'Add manually')).toBeTruthy();
+  });
+
+  it('the manual node_script form builds the config and goes through the same preview', async () => {
+    const page = await render();
+    await click(button(page, 'Add manually'));
+    const form = page.querySelector<HTMLFormElement>('form[data-manual-adapter]')!;
+    const field = (name: string) => form.querySelector<HTMLInputElement>(`[name="${name}"]`)!;
+    await type(field('id'), 'gemini');
+    await type(field('label'), 'Gemini CLI');
+    await click(form.querySelector<HTMLInputElement>('input[name="kind"][value="node_script"]')!);
+    await type(field('node'), 'C:\\nodejs\\node.exe');
+    await type(field('script'), 'C:\\npm\\node_modules\\@google\\gemini-cli\\dist\\index.js');
+    await type(form.querySelector<HTMLTextAreaElement>('textarea[name="args"]')!, '--experimental-acp\n\n  --debug  \n');
+    await click(button(form, 'Review launch'));
+    expect(calls('adapter_launch_preview')).toEqual([{
+      config: {
+        id: 'gemini', label: 'Gemini CLI',
+        launch: { type: 'node_script', node: 'C:\\nodejs\\node.exe', script: 'C:\\npm\\node_modules\\@google\\gemini-cli\\dist\\index.js' },
+        args: ['--experimental-acp', '--debug'], auth_env_names: [], extra_env: [], client_fs: false,
+      },
+    }]);
+    expect(page.querySelector('[data-launch-preview]')).not.toBeNull();
+    expect(calls('adapters_save')).toEqual([]);
+  });
+
+  it('a .cmd shim is refused with the existing text and the detected Node script can replace it', async () => {
+    const shim: AdapterConfig = { ...claude, launch: { type: 'executable', program: 'C:\\npm\\claude-agent-acp.cmd' } };
+    const node: Candidate = { suggested: { ...claude, permission_mode: undefined }, source: 'npm global' };
+    backend({
+      adapters_list: () => ({ version: 1, adapters: [shim] }),
+      adapters_discover: () => [node],
+      adapter_test: () => { throw { code: 'adapter_shim', message: 'program cannot be a .cmd/.bat/.ps1 shim' }; },
+    });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).querySelector('[role="alert"]')?.textContent).toBe(en['adapters.error.adapter_shim']);
+    await click(button(row(page), 'Use the detected Node script'));
+    const config = calls('adapter_launch_preview')[0]!.config as AdapterConfig;
+    expect(config.launch).toEqual(claude.launch);
+    expect(config.permission_mode).toBe('acceptEdits');
+  });
+
+  it('the preview panel takes focus and the test result is announced', async () => {
+    backend({ adapters_discover: () => [detected] });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).querySelector('[role="status"]')?.textContent).toContain('Connected');
+    await click(button(candidate(page, 'codex'), 'Add'));
+    const shown = page.querySelector<HTMLElement>('[data-launch-preview]')!;
+    expect(shown.getAttribute('role')).toBe('group');
+    expect(shown.contains(document.activeElement)).toBe(true);
+  });
+
+  it('demo mode calls no IPC and says agents are set up in the desktop app', async () => {
+    delete internals.__TAURI_INTERNALS__;
+    const page = await render();
+    expect(tauri.invoke).not.toHaveBeenCalled();
+    expect(page.textContent).toContain(en['adapters.desktopOnly']);
+  });
+});

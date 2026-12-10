@@ -1,0 +1,349 @@
+import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { CircleAlert, CircleCheck, LoaderCircle, ShieldOff } from 'lucide-react';
+import { useT } from '../i18n/context';
+import type { MessageKey } from '../i18n/messages';
+import { isTauri } from '../ipc/commands';
+import { ipcErrorCode } from '../ipc/trust';
+import {
+  adapterLaunchPreview, adaptersDiscover, adaptersList, adaptersSave, adapterTest, lastAdapterReports,
+  type AdapterConfig, type AdapterFile, type AdapterReportView, type Candidate, type Launch, type LaunchPreview,
+  type ReportErrorCode,
+} from '../ipc/adapters';
+
+/**
+ * IPC-only: the `adapter_*` codes of `adapter_error` and the codes of `AdapterTestError` in
+ * src-tauri/src/commands; the fixtures' `error_codes` list the same set (a test compares them).
+ */
+export const ADAPTER_ERRORS: Record<string, MessageKey> = {
+  adapter_bad_id: 'adapters.error.adapter_bad_id',
+  adapter_duplicate_id: 'adapters.error.adapter_duplicate_id',
+  adapter_too_many: 'adapters.error.adapter_too_many',
+  adapter_bad_version: 'adapters.error.adapter_bad_version',
+  adapter_bad_path: 'adapters.error.adapter_bad_path',
+  adapter_shim: 'adapters.error.adapter_shim',
+  adapter_bad_script: 'adapters.error.adapter_bad_script',
+  adapter_bad_arg: 'adapters.error.adapter_bad_arg',
+  adapter_forbidden_env: 'adapters.error.adapter_forbidden_env',
+  adapter_forbidden_mode: 'adapters.error.adapter_forbidden_mode',
+  adapter_io: 'adapters.error.adapter_io',
+  starting: 'adapters.error.starting',
+  startup_failed: 'adapters.error.startup_failed',
+  internal: 'adapters.error.internal',
+  app_data_unavailable: 'adapters.error.app_data_unavailable',
+  adapter_not_found: 'adapters.error.adapter_not_found',
+  test_running: 'adapters.error.test_running',
+  scratch_unavailable: 'adapters.error.scratch_unavailable',
+  launch_preview_changed: 'adapters.error.launch_preview_changed',
+};
+
+export const REPORT_ERRORS: Record<ReportErrorCode, MessageKey> = {
+  spawn_failed: 'adapters.failure.spawn_failed',
+  init_timeout: 'adapters.failure.init_timeout',
+  protocol_error: 'adapters.failure.protocol_error',
+  auth_required: 'adapters.failure.auth_required',
+  exited: 'adapters.failure.exited',
+  session_failed: 'adapters.failure.session_failed',
+};
+
+/** The failures whose report carries stderr (`ProbeFailure::shows_stderr`). */
+const SHOWS_STDERR: readonly ReportErrorCode[] = ['spawn_failed', 'exited', 'init_timeout', 'protocol_error'];
+
+/** UI-only: the `cwd_rule` values of `LaunchPreview`; an unknown rule is shown verbatim. */
+const CWD_RULES: Record<string, MessageKey> = { 'task worktree': 'adapters.cwd.taskWorktree' };
+
+/** Radio value of "Do not set a mode": a mode id is never empty (P3-10 validation). */
+const NO_MODE = '';
+
+type Failure = { code?: string; message: string };
+type Pending = { file: AdapterFile; previews: { config: AdapterConfig; preview: LaunchPreview }[] };
+
+function toFailure(err: unknown): Failure {
+  const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
+    ? (err as { message: string }).message : String(err);
+  return { code: ipcErrorCode(err), message };
+}
+
+function useFailureText() {
+  const tr = useT();
+  return (f: Failure, id = '') => {
+    const key = f.code !== undefined && Object.hasOwn(ADAPTER_ERRORS, f.code) ? ADAPTER_ERRORS[f.code] : undefined;
+    return key ? tr(key, { id }) : tr('adapters.error.unknown', { message: f.message });
+  };
+}
+
+const sameConfig = (a: AdapterConfig, b: AdapterConfig) =>
+  JSON.stringify({ ...a, permission_mode: a.permission_mode ?? null }) === JSON.stringify({ ...b, permission_mode: b.permission_mode ?? null });
+
+const launchText = (launch: Launch) => launch.type === 'executable' ? launch.program : `${launch.node} ${launch.script}`;
+
+/**
+ * Settings → Agents (P3-11): configured adapters with the connection test, the permission mode
+ * chosen only among the modes the agent reported, the detected agents and a manual form. Every
+ * save first shows what the launch would run and sends that preview's digest (checked in Rust).
+ * Agent-provided strings are rendered as text nodes only.
+ */
+export function AdapterSettings({ onReport }: { onReport?: (report: AdapterReportView) => void }): ReactElement {
+  const tr = useT();
+  const failureText = useFailureText();
+  const desktop = isTauri();
+  const [file, setFile] = useState<AdapterFile>();
+  const [loadFailure, setLoadFailure] = useState<Failure>();
+  const [candidates, setCandidates] = useState<Candidate[]>();
+  const [discoverFailure, setDiscoverFailure] = useState<Failure>();
+  const [reports, setReports] = useState<Record<string, AdapterReportView>>(() => Object.fromEntries(lastAdapterReports()));
+  const [testing, setTesting] = useState<Record<string, boolean>>({});
+  const [rowFailures, setRowFailures] = useState<Record<string, Failure>>({});
+  const [choices, setChoices] = useState<Record<string, string>>({});
+  const [pending, setPending] = useState<Pending>();
+  const [saving, setSaving] = useState(false);
+  const [saveFailure, setSaveFailure] = useState<Failure>();
+  const [saved, setSaved] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const previewHeading = useRef<HTMLHeadingElement>(null);
+  const returnFocus = useRef<HTMLElement | null>(null);
+
+  const load = useCallback(() => {
+    adaptersList().then(next => { setFile(next); setLoadFailure(undefined); }, (err: unknown) => setLoadFailure(toFailure(err)));
+  }, []);
+  const discover = useCallback(() => {
+    setCandidates(undefined);
+    adaptersDiscover().then(found => { setCandidates(found); setDiscoverFailure(undefined); },
+      (err: unknown) => { setCandidates([]); setDiscoverFailure(toFailure(err)); });
+  }, []);
+  useEffect(() => {
+    if (!desktop) return;
+    load();
+    discover();
+  }, [desktop, load, discover]);
+  useEffect(() => { if (pending) previewHeading.current?.focus(); }, [pending]);
+
+  if (!desktop) {
+    return <section className="adapter-settings" data-adapter-settings><p>{tr('adapters.desktopOnly')}</p></section>;
+  }
+
+  async function test(id: string) {
+    setTesting(old => ({ ...old, [id]: true }));
+    setRowFailures(old => { const { [id]: _, ...rest } = old; return rest; });
+    try {
+      const report = await adapterTest(id);
+      setReports(old => ({ ...old, [id]: report }));
+      setChoices(old => { const { [id]: _, ...rest } = old; return rest; });
+      onReport?.(report);
+    } catch (err) {
+      setRowFailures(old => ({ ...old, [id]: toFailure(err) }));
+    } finally {
+      setTesting(old => ({ ...old, [id]: false }));
+    }
+  }
+
+  /** Shows the launch of every new or changed adapter of `next`; nothing is written yet. */
+  async function propose(next: AdapterFile) {
+    if (!file) return;
+    returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setSaveFailure(undefined);
+    setSaved(false);
+    const changed = next.adapters.filter(c => !file.adapters.some(o => sameConfig(o, c)));
+    try {
+      const previews = await Promise.all(changed.map(async config => ({ config, preview: await adapterLaunchPreview(config) })));
+      setPending({ file: next, previews });
+    } catch (err) {
+      setSaveFailure(toFailure(err));
+    }
+  }
+
+  function closePreview() {
+    setPending(undefined);
+    const target = returnFocus.current;
+    if (target?.isConnected) target.focus();
+  }
+
+  async function confirm() {
+    if (!pending) return;
+    setSaving(true);
+    try {
+      await adaptersSave(pending.file, Object.fromEntries(pending.previews.map(p => [p.config.id, p.preview.digest])));
+      setSaved(true);
+      setManualOpen(false);
+      load();
+    } catch (err) {
+      setSaveFailure(toFailure(err));
+    } finally {
+      setSaving(false);
+      closePreview();
+    }
+  }
+
+  const replace = (config: AdapterConfig): AdapterFile =>
+    ({ ...file!, adapters: file!.adapters.map(a => (a.id === config.id ? config : a)) });
+
+  return <section className="adapter-settings" data-adapter-settings>
+    {saveFailure && <p className="adapter-error" role="alert">{failureText(saveFailure)}</p>}
+    {saved && <p className="adapter-saved" role="status">{tr('adapters.saved')}</p>}
+    {pending && <div className="launch-preview" role="group" aria-labelledby="launch-preview-title" data-launch-preview>
+      <h5 id="launch-preview-title" tabIndex={-1} ref={previewHeading}>{tr('adapters.preview.title')}</h5>
+      {pending.previews.map(({ config, preview }) => <div key={config.id} className="launch-preview-item">
+        <strong>{config.label}</strong>
+        <p>{tr('adapters.preview.program')} <code>{preview.program}</code></p>
+        <p>{tr('adapters.preview.args')}</p>
+        {preview.args.length === 0 ? <p><small>{tr('adapters.preview.none')}</small></p>
+          : <ol className="launch-preview-args">{preview.args.map((arg, i) => <li key={i}><code>{arg}</code></li>)}</ol>}
+        <p>{tr('adapters.preview.cwd')} {Object.hasOwn(CWD_RULES, preview.cwd_rule) ? tr(CWD_RULES[preview.cwd_rule]!) : preview.cwd_rule}</p>
+        <p>{tr('adapters.preview.env')} {preview.env_names.length === 0 ? tr('adapters.preview.none') : preview.env_names.join(', ')}</p>
+      </div>)}
+      <div className="adapter-actions">
+        <button type="button" className="primary-button" disabled={saving} onClick={() => void confirm()}>{tr('adapters.preview.confirm')}</button>
+        <button type="button" disabled={saving} onClick={closePreview}>{tr('adapters.preview.cancel')}</button>
+      </div>
+    </div>}
+
+    <h4>{tr('adapters.configured')}</h4>
+    {loadFailure && <p className="adapter-error" role="alert">{failureText(loadFailure)}</p>}
+    {!file && !loadFailure && <p>{tr('adapters.loading')}</p>}
+    {file && file.adapters.length === 0 && <p>{tr('adapters.none')}</p>}
+    {file && file.adapters.length > 0 && <ul className="adapter-list">
+      {file.adapters.map(cfg => {
+        const report = reports[cfg.id];
+        const failure = rowFailures[cfg.id];
+        const nodeScript = failure?.code === 'adapter_shim'
+          ? candidates?.find(c => c.suggested.id === cfg.id && c.suggested.launch.type === 'node_script') : undefined;
+        const busy = testing[cfg.id] === true;
+        return <li key={cfg.id} className="adapter-row" data-adapter-id={cfg.id}>
+          <div className="adapter-row-head">
+            <strong>{cfg.label}</strong> <small>{cfg.id}</small>
+            <small className="adapter-saved-mode">{cfg.permission_mode ? tr('adapters.mode.saved', { mode: cfg.permission_mode }) : tr('adapters.mode.savedNone')}</small>
+          </div>
+          <code className="adapter-launch">{launchText(cfg.launch)}</code>
+          <p className="adapter-status" role="status">
+            {busy ? <><LoaderCircle size={14} className="spin" aria-hidden="true"/> {tr('adapters.testing')}</>
+              : !report ? tr('adapters.status.untested')
+              : report.stage === 'done' ? <><CircleCheck size={14} aria-hidden="true"/> {tr('adapters.status.connected')}</>
+              : <><CircleAlert size={14} aria-hidden="true"/> {tr('adapters.status.failed')}</>}
+          </p>
+          <div className="adapter-actions">
+            <button type="button" aria-busy={busy} disabled={busy} onClick={() => void test(cfg.id)}>{tr('adapters.test')}</button>
+            {nodeScript && <button type="button" onClick={() => void propose(replace({ ...cfg, launch: nodeScript.suggested.launch }))}>{tr('adapters.useNodeScript')}</button>}
+          </div>
+          {failure && <p className="adapter-error" role="alert">{failureText(failure, cfg.id)}</p>}
+          {report && <ReportDetails report={report} config={cfg} onPropose={() => void propose(replace({ ...cfg, permission_mode: null }))}/>}
+          {report?.stage === 'done'
+            ? <fieldset className="adapter-modes">
+              <legend>{tr('adapters.mode.legend')}</legend>
+              {[...report.modes, NO_MODE].map(mode => <label key={mode}>
+                <input type="radio" name={`mode-${cfg.id}`} value={mode} checked={choices[cfg.id] === mode}
+                  onChange={() => setChoices(old => ({ ...old, [cfg.id]: mode }))}/>
+                {mode === NO_MODE ? tr('adapters.mode.none') : mode}
+              </label>)}
+              <button type="button" disabled={choices[cfg.id] === undefined || choices[cfg.id] === (cfg.permission_mode ?? NO_MODE)}
+                onClick={() => void propose(replace({ ...cfg, permission_mode: choices[cfg.id] === NO_MODE ? null : choices[cfg.id] }))}>{tr('adapters.mode.save')}</button>
+            </fieldset>
+            : <p><small>{tr('adapters.mode.disabled')}</small></p>}
+        </li>;
+      })}
+    </ul>}
+
+    <h4>{tr('adapters.detected')}</h4>
+    {candidates === undefined && <p>{tr('adapters.detected.loading')}</p>}
+    {discoverFailure && <p className="adapter-error" role="alert">{failureText(discoverFailure)}</p>}
+    {candidates?.length === 0 && <p className="adapter-help">{tr('adapters.nothingDetected')}</p>}
+    {candidates !== undefined && candidates.length > 0 && <ul className="adapter-list">
+      {candidates.map(c => {
+        const added = file?.adapters.some(a => a.id === c.suggested.id) === true;
+        return <li key={c.suggested.id} className="adapter-row" data-candidate-id={c.suggested.id}>
+          <div className="adapter-row-head"><strong>{c.suggested.label}</strong> <small>{c.source}</small></div>
+          <code className="adapter-launch">{launchText(c.suggested.launch)}</code>
+          <div className="adapter-actions">
+            <button type="button" disabled={added || !file} onClick={() => void propose({ ...file!, adapters: [...file!.adapters, c.suggested] })}>
+              {added ? tr('adapters.detected.added') : tr('adapters.detected.add')}
+            </button>
+          </div>
+        </li>;
+      })}
+    </ul>}
+    <div className="adapter-actions">
+      <button type="button" onClick={discover}>{tr('adapters.searchAgain')}</button>
+      <button type="button" aria-expanded={manualOpen} disabled={!file} onClick={() => setManualOpen(v => !v)}>{tr('adapters.addManually')}</button>
+    </div>
+    {manualOpen && file && <ManualForm onReview={config => void propose({ ...file, adapters: [...file.adapters, config] })} onCancel={() => setManualOpen(false)}/>}
+  </section>;
+}
+
+function ReportDetails({ report, config, onPropose }: { report: AdapterReportView; config: AdapterConfig; onPropose: () => void }) {
+  const tr = useT();
+  const code = report.error_code;
+  const notReported = tr('adapters.report.notReported');
+  // A report from before the last save says nothing about the mode saved now.
+  const current = (report.saved_mode ?? null) === (config.permission_mode ?? null);
+  const modeWarning = report.stage === 'done' && current && report.saved_mode !== null
+    && (report.saved_mode_status === 'unavailable' || report.saved_mode_status === 'forbidden')
+    ? tr(report.saved_mode_status === 'unavailable' ? 'adapters.mode.unavailable' : 'adapters.mode.forbidden', { mode: report.saved_mode })
+    : undefined;
+  return <div className="adapter-report" data-adapter-report>
+    <ul className="adapter-facts">
+      <li>{tr('adapters.report.agent', { value: report.agent_name ?? notReported })}</li>
+      <li>{tr('adapters.report.version', { value: report.agent_version ?? notReported })}</li>
+      <li>{tr('adapters.report.protocol', { value: report.protocol_version ?? notReported })}</li>
+      <li>{tr('adapters.report.stage', { value: tr(`adapters.stage.${report.stage}`) })}</li>
+    </ul>
+    {code !== null && <p className="adapter-error">
+      {tr(code === 'init_timeout' && report.stage === 'initialize' ? 'adapters.failure.sessionTimeout' : REPORT_ERRORS[code])}
+    </p>}
+    {code === 'auth_required' && <>
+      <p>{tr('adapters.report.signIn')}</p>
+      <ul className="adapter-auth">{report.auth_methods.map(m => <li key={m.id}>{m.name ?? m.id}</li>)}</ul>
+      <p>{tr('adapters.report.authHint')}</p>
+    </>}
+    {code !== null && SHOWS_STDERR.includes(code) && (report.stderr_tail !== null
+      ? <><p>{tr('adapters.report.stderr')}</p><pre className="adapter-stderr">{report.stderr_tail}</pre></>
+      : <p><small>{tr(report.stderr_withheld ? 'adapters.report.stderrWithheld' : 'adapters.report.stderrNone')}</small></p>)}
+    {report.stage === 'done' && <p>{report.modes.length === 0 ? tr('adapters.report.noModes') : tr('adapters.report.modes', { list: report.modes.join(', ') })}</p>}
+    {report.current_mode !== null && <p>{tr('adapters.report.currentMode', { mode: report.current_mode })}</p>}
+    {report.current_mode_forbidden && <p className="policy-not-enforced">
+      <ShieldOff size={14} aria-hidden="true"/> <strong>{tr('adapters.report.policyNotEnforced')}</strong> {tr('adapters.report.policyNotEnforcedDetail')}
+    </p>}
+    {modeWarning && <div className="adapter-warning">
+      <p><CircleAlert size={14} aria-hidden="true"/> {modeWarning}</p>
+      <button type="button" onClick={onPropose}>{tr('adapters.mode.propose')}</button>
+    </div>}
+  </div>;
+}
+
+function ManualForm({ onReview, onCancel }: { onReview: (config: AdapterConfig) => void; onCancel: () => void }) {
+  const tr = useT();
+  const [id, setId] = useState('');
+  const [label, setLabel] = useState('');
+  const [kind, setKind] = useState<Launch['type']>('executable');
+  const [program, setProgram] = useState('');
+  const [node, setNode] = useState('');
+  const [script, setScript] = useState('');
+  const [args, setArgs] = useState('');
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    onReview({
+      id: id.trim(), label: label.trim(),
+      launch: kind === 'executable' ? { type: 'executable', program: program.trim() } : { type: 'node_script', node: node.trim(), script: script.trim() },
+      args: args.split(/\r?\n/u).map(a => a.trim()).filter(a => a !== ''),
+      auth_env_names: [], extra_env: [], client_fs: false,
+    });
+  }
+  const text = (name: string, key: MessageKey, value: string, set: (v: string) => void) =>
+    <label className="adapter-field">{tr(key)}<input name={name} value={value} required spellCheck={false} onChange={e => set(e.target.value)}/></label>;
+  return <form className="adapter-manual" data-manual-adapter onSubmit={submit} aria-labelledby="adapter-manual-title">
+    <h5 id="adapter-manual-title">{tr('adapters.manual.title')}</h5>
+    {text('id', 'adapters.manual.id', id, setId)}
+    {text('label', 'adapters.manual.label', label, setLabel)}
+    <fieldset>
+      <legend>{tr('adapters.manual.kind')}</legend>
+      <label><input type="radio" name="kind" value="executable" checked={kind === 'executable'} onChange={() => setKind('executable')}/>{tr('adapters.manual.executable')}</label>
+      <label><input type="radio" name="kind" value="node_script" checked={kind === 'node_script'} onChange={() => setKind('node_script')}/>{tr('adapters.manual.nodeScript')}</label>
+    </fieldset>
+    {kind === 'executable' ? text('program', 'adapters.manual.program', program, setProgram) : <>
+      {text('node', 'adapters.manual.node', node, setNode)}
+      {text('script', 'adapters.manual.script', script, setScript)}
+    </>}
+    <label className="adapter-field">{tr('adapters.manual.args')}<textarea name="args" rows={3} value={args} spellCheck={false} onChange={e => setArgs(e.target.value)}/></label>
+    <div className="adapter-actions">
+      <button type="submit">{tr('adapters.manual.review')}</button>
+      <button type="button" onClick={onCancel}>{tr('adapters.manual.cancel')}</button>
+    </div>
+  </form>;
+}

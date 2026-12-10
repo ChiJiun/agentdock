@@ -1555,3 +1555,43 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .approval-card-resolved { border-color: #3a4440; padding: 8px 14px; }
 .approval-resolved, .approval-notice { margin: 0; font-size: 12px; color: #a5b6aa; }
 .approval-notice { color: #f0dcae; }
+/* Settings view (P3-11) */
+.settings-overlay { position: fixed; inset: 0; z-index: 65; display: flex; justify-content: center; align-items: stretch; padding: 4vh 3vw; background: #030806b9; }
+.settings-page { display: flex; flex-direction: column; width: min(980px, 100%); background: #1b2221; border: 1px solid #526257; border-radius: 12px; box-shadow: 0 25px 80px #000b; overflow: hidden; }
+.settings-header { display: flex; align-items: center; justify-content: space-between; padding: 12px 16px; border-bottom: 1px solid #3a463e; }
+.settings-header h2 { margin: 0; font-size: 16px; }
+.settings-body { display: flex; flex: 1; min-height: 0; }
+.settings-nav { display: flex; flex-direction: column; gap: 4px; width: 180px; padding: 12px; border-right: 1px solid #3a463e; }
+.settings-nav button { text-align: left; padding: 7px 10px; border: 0; border-radius: 6px; background: transparent; color: inherit; }
+.settings-nav button[aria-current="page"] { background: #2a3531; font-weight: 650; }
+.settings-section { flex: 1; min-width: 0; padding: 12px 20px 20px; overflow: auto; }
+.settings-section h3 { margin: 4px 0 12px; font-size: 15px; }
+.adapter-settings h4 { margin: 18px 0 8px; font-size: 13px; color: #c9d6cb; }
+.adapter-settings h5 { margin: 0 0 8px; font-size: 13px; }
+.adapter-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.adapter-row { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid #3a463e; border-radius: 8px; }
+.adapter-row-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.adapter-row-head small, .adapter-help, .adapter-row p small { color: #a5b6aa; }
+.adapter-saved-mode { margin-left: auto; }
+.adapter-launch, .launch-preview code, .adapter-stderr { font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.adapter-status { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; }
+.adapter-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.adapter-actions button, .adapter-warning button, .adapter-modes button { border: 1px solid #5f6d63; border-radius: 6px; background: transparent; color: inherit; padding: 5px 12px; }
+.adapter-actions .primary-button { padding: 6px 14px; background: #b7d1a5; color: #203022; border: 0; }
+.adapter-error { margin: 0; padding: 6px 10px; border: 1px solid #8a5a4a; border-radius: 6px; color: #f0c9b8; font-size: 12px; }
+.adapter-saved { margin: 0 0 8px; font-size: 12px; color: #b4d6a5; }
+.adapter-report p, .adapter-facts { margin: 4px 0; font-size: 12px; }
+.adapter-facts, .adapter-auth { padding-left: 18px; }
+.adapter-stderr { max-height: 200px; overflow: auto; margin: 4px 0; padding: 8px; background: #111615; border-radius: 6px; white-space: pre-wrap; }
+.policy-not-enforced { display: flex; align-items: flex-start; gap: 6px; padding: 6px 10px; border: 1px dashed #d07a6a; border-radius: 6px; color: #f0c9b8; }
+.adapter-warning { padding: 6px 10px; border: 1px solid #c9a35a; border-radius: 6px; color: #f0dcae; }
+.adapter-modes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 4px 0 0; padding: 8px 10px; border: 1px solid #3a463e; border-radius: 6px; font-size: 12px; }
+.adapter-modes legend { padding: 0 4px; }
+.adapter-modes label { display: inline-flex; align-items: center; gap: 4px; }
+.launch-preview { margin: 0 0 12px; padding: 12px; border: 1px solid #b4d6a5; border-radius: 8px; background: #1f2a24; }
+.launch-preview p { margin: 4px 0; font-size: 12px; }
+.launch-preview-args { margin: 2px 0 6px; padding-left: 22px; font-size: 12px; }
+.adapter-manual { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; padding: 12px; border: 1px solid #3a463e; border-radius: 8px; }
+.adapter-manual fieldset { display: flex; gap: 14px; border: 1px solid #3a463e; border-radius: 6px; font-size: 12px; }
+.adapter-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.adapter-field input, .adapter-field textarea { padding: 6px 8px; border: 1px solid #526257; border-radius: 6px; background: #111615; color: inherit; font-family: "Cascadia Mono", Consolas, monospace; }
