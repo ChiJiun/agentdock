@@ -10,6 +10,18 @@ Three sub-PRs:
 - **P8-3c** (added 2026-12-10, owner decision "core preview first"; README "Core preview slice"): `review_accept_without_pr` → T29 and "Complete without PR" in `TaskActions`, so a task that reaches `review` before any reviewer exists can end without a PR. It creates the review IPC module that P8-3b extends. Lands before P8-3b.
 - **P8-3b**: review phase — fresh read-only reviewer child session, verdict parsing, findings, stop conditions, user-confirmed move to `pr`.
 
+### P8-3a sub-PR names (added 2026-12-10)
+
+P8-3a is larger than one PR (CONVENTIONS §0 rule 5), so it lands as the sub-PRs below. Other packets and README "Core preview slice" refer to them by these names. This table only names and orders them; the specification is P8-3a's §1–§7, unchanged.
+
+| Sub-PR | Scope | After |
+| --- | --- | --- |
+| a1 (#169) | scheduling, prepare, `phase_exit`, the unexpected-close watcher | — |
+| a2-1 | `implementation_done` (commit when dirty, message only from the user) → T13 → verifying checkpoint → `run_all` → T23; no runnable check → BLOCKED in `verifying`; `task_done`, `rerun_checks` | a1 |
+| a2-2 | repair: T22 prompt with the redacted last 8 KiB of each log; a relaunch closes the old session first and then passes the trust gate; T25 | a2-1 |
+| a3-1 | `task_create`, `task_prompt`, `task_pause`, `task_cancel`, `task_resume`, `task_retry`, `tasks_list`; `TaskView` and `task_view.json`; `Ready.tasks`; bootstrap (project lookup, adapters, one shared `CheckService`); the 1 s tick; `src/ipc/tasks.ts`; the `TASK_STATES` and related mirrors | a1 (parallel with a2-1) |
+| a3-2 | `TaskActions`, `InterruptedTaskNotice` (opens `WorkspaceTrustDialog`) | a3-1 |
+
 ### Relationship to PR #145 (added 2026-12-08)
 
 > **繁中摘要**：PR #145（main `30ea8a1`）已在 `crates/agentdock-orchestrator/src/tasks/` 建立 P8-4 的純邏輯部分，其中 `phase_exit.rs` 裡有一個**同名但不同的** `TaskService`（只做 PR／CI 階段的轉移規劃、修復紀錄放在記憶體、不寫 store）與 `PhaseExit`（`Publish`／`Complete`／`Fail`／`Repair`）。為了讓本包 §4 的 `TaskService`（持有 Store、session、task 鎖）與 `phase_exit`（P4-3 §5A H0 執行器）照原規劃存在，P8-3a 第 0 步先做機械式改名：檔案改成 `tasks/phase_plan.rs`、`TaskService` 改成 `PhasePlanner`、`PhaseExit` 改成 `PlannedExit`，其他名稱不變。`stop.rs` 已完成且與 §4 一致，直接沿用。修復次數改由事件推導，不依賴記憶體中的紀錄（重啟後不會歸零）。
