@@ -517,6 +517,75 @@ fn a_database_a_start_created_is_not_the_copy() {
     assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
 }
 
+/// #174 review r1 B1: the list names the database before its rename, so after a failed rename a
+/// database that appeared later is listed too. "Start with empty data" keeps it (§5
+/// `TargetHasDatabase`) and removes only what the copy renamed into place.
+#[test]
+fn skip_keeps_a_database_that_appeared_after_a_failed_rename() {
+    let fx = Fixture::new("fresh-db-skip").old_store();
+    let staged = fx.data().join(".legacy-import").join(DB);
+    let result = copy_legacy_with(&fx.dirs, &mut |name: &str| {
+        if name == DB {
+            fs::remove_file(&staged)?;
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().code(), "copy_failed");
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::TargetHasDatabase)
+    ));
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
+    assert!(!fx.data().join("policy.json").exists());
+    assert!(!fx.data().join("agentdock.sqlite3-wal").exists());
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// #174 review r1: the database was renamed into place but its note could not be written. The
+/// error says the data is there (`marker_failed`, not `copy_failed`), and "start empty" keeps it.
+/// A directory in the note's place makes writing the note fail; it is then removed, as a failed
+/// write leaves no note.
+#[test]
+fn a_failed_placed_note_is_not_a_failed_copy() {
+    let fx = Fixture::new("note-fail").old_store();
+    let note = fx.data().join(".legacy-import.db-placed");
+    let result = copy_legacy_with(&fx.dirs, &mut |name: &str| {
+        if name == DB {
+            fs::create_dir(&note)?;
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(LegacyDataError::MarkerFailed(_))));
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"old database");
+    fs::remove_dir(&note).unwrap();
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::TargetHasDatabase)
+    ));
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"old database");
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// #174 review r1: a note left after the database was removed by hand is cleared by the next
+/// start, so a database a later start creates (no old folder resolved) is never marked copied.
+#[test]
+fn a_stale_placed_note_is_cleared_on_start() {
+    let fx = Fixture::new("stale-note-start").old_store();
+    assert!(copy_legacy_with(&fx.dirs, &mut fail_at_marker).is_err());
+    fs::remove_file(fx.data().join(DB)).unwrap();
+    let no_legacy = DataDirs {
+        data_dir: fx.data().to_path_buf(),
+        legacy_dir: None,
+    };
+    assert!(!finish_interrupted_copy(&no_legacy).unwrap());
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    assert!(!finish_interrupted_copy(&no_legacy).unwrap());
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+}
+
 /// Review r3 #7: the note that the copy's database is in place goes with that database: a retry
 /// or "start empty" after the database was removed by hand clears it, so it never vouches for a
 /// database created later.
@@ -592,6 +661,11 @@ fn device_names_are_never_the_copys() {
         "CONIN$",
         "conout$.x",
         "aux .txt",
+        "COM0",
+        "lpt0.x",
+        "con.a.b",
+        "COM¹",
+        "lpt³.txt",
     ];
     for name in devices {
         fs::write(verbatim(fx.data(), name), b"keep").unwrap();

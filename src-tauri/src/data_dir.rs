@@ -77,7 +77,8 @@ pub enum LegacyDataError {
     #[error("copying failed: {0}")]
     Io(String),
     /// The database is already in place; only saving the choice failed (retrying or the next
-    /// start finishes it).
+    /// start finishes it, unless [`DB_PLACED`] was what failed: the next start then uses the
+    /// database without a marker, and a retry reports `TargetHasDatabase`).
     #[error("the data was copied but the choice could not be saved: {0}")]
     MarkerFailed(String),
     #[error("the choice was already made")]
@@ -241,7 +242,7 @@ pub fn copy_legacy_with(
     // A retry starts from scratch (§5 step 4): what an earlier run renamed into place goes first,
     // so nothing of it (a stale `-wal` above all) can outlive this run.
     remove_path(&data.join(DB_PLACED))?;
-    remove_listed(data)?;
+    remove_listed(data, false)?;
     remove_path(&data.join(IMPORT_LIST))?;
     for suffix in DB_COMPANIONS {
         let name = format!("{DB_FILE_NAME}{suffix}");
@@ -283,7 +284,9 @@ pub fn copy_legacy_with(
         )?;
         fs::rename(staging.join(name), data.join(name))?;
         if name == DB_FILE_NAME {
-            File::create(data.join(DB_PLACED))?.sync_all()?;
+            File::create(data.join(DB_PLACED))
+                .and_then(|note| note.sync_all())
+                .map_err(|e| LegacyDataError::MarkerFailed(format!("{:?}", e.kind())))?;
         }
     }
     finish(data, Some(legacy.as_path()), before)
@@ -337,12 +340,21 @@ pub fn finish_interrupted_copy_with(
     between: &mut dyn FnMut(),
 ) -> Result<bool, LegacyDataError> {
     let data = &dirs.data_dir;
-    if data.join(LEGACY_MARKER).exists() || !copied_database_in_place(data) {
+    if data.join(LEGACY_MARKER).exists() || !data.join(DB_PLACED).exists() {
         return Ok(false);
     }
     between();
     let _decision = lock_decision(data)?;
-    if data.join(LEGACY_MARKER).exists() || !copied_database_in_place(data) {
+    if data.join(LEGACY_MARKER).exists() {
+        return Ok(false);
+    }
+    // #174 review r1: the note outlived its database (removed by hand); a database a later start
+    // creates, even with no old folder resolved, must not find it.
+    if !data.join(DB_FILE_NAME).exists() {
+        remove_path(&data.join(DB_PLACED))?;
+        return Ok(false);
+    }
+    if !copied_database_in_place(data) {
         return Ok(false);
     }
     finish(data, dirs.legacy_dir.as_deref(), &mut |_| Ok(()))?;
@@ -351,9 +363,11 @@ pub fn finish_interrupted_copy_with(
 
 /// "Start with empty data": removes the staging dir and every entry listed in the import list
 /// (what an interrupted or failed copy renamed into place), then the list, then writes the
-/// `skipped` marker. Touches nothing it did not copy itself; never the legacy dir. A database in
-/// place is never listed unless a copy put it there, and that means the copy is complete, so this
-/// refuses (review r2 #5) instead of deleting the rest of it.
+/// `skipped` marker. Touches nothing it did not copy itself; never the legacy dir. The list names
+/// the database before its rename, so only [`DB_PLACED`] tells a database in place is the copy's:
+/// then the copy is complete and this refuses (review r2 #5) instead of deleting the rest of it.
+/// A database without it is not the copy's and is kept, even when listed (§5 `TargetHasDatabase`,
+/// #174 review r1 B1).
 pub fn skip_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
     let data = &dirs.data_dir;
     let _decision = lock_decision(data).map_err(as_skip)?;
@@ -365,10 +379,11 @@ pub fn skip_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
             "the copy is already complete".to_string(),
         ));
     }
+    let keep_database = fs::symlink_metadata(data.join(DB_FILE_NAME)).is_ok();
     let skip = || -> io::Result<()> {
         remove_path(&data.join(DB_PLACED))?;
         remove_path(&data.join(STAGING_DIR))?;
-        remove_listed(data)?;
+        remove_listed(data, keep_database)?;
         remove_path(&data.join(IMPORT_LIST))?;
         write_marker(data, Decision::Skipped, dirs.legacy_dir.as_deref())
     };
@@ -386,12 +401,13 @@ fn as_skip(e: LegacyDataError) -> LegacyDataError {
     }
 }
 
-/// Removes the listed entries; a name the copy would never list is ignored.
-fn remove_listed(data: &Path) -> io::Result<()> {
+/// Removes the listed entries; a name the copy would never list is ignored, and so is the
+/// database when `keep_database`.
+fn remove_listed(data: &Path, keep_database: bool) -> io::Result<()> {
     for name in read_list(data) {
         if !is_plain_name(&name) {
             eprintln!("agentdock: ignored a name in {IMPORT_LIST} the copy never lists");
-        } else {
+        } else if !(keep_database && name.eq_ignore_ascii_case(DB_FILE_NAME)) {
             remove_path(&data.join(&name))?;
         }
     }
@@ -489,15 +505,20 @@ fn is_plain_name(name: &str) -> bool {
 }
 
 /// Review r3 #9: Win32 opens a device for these (`NUL`, `con.txt`, `COM1`, `aux .txt`), so
-/// removing one through the list fails every time.
+/// removing one through the list fails every time. `COM`/`LPT` also take `¹`, `²`, `³`, which
+/// Win32 counts as digits.
 fn is_device_name(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
     let numbered = match (base.get(..3), base.get(3..)) {
         (Some(prefix), Some(n)) => {
+            let mut digit = n.chars();
             ["COM", "LPT"]
                 .iter()
                 .any(|p| p.eq_ignore_ascii_case(prefix))
-                && matches!(n.as_bytes(), [d] if d.is_ascii_digit())
+                && matches!(
+                    (digit.next(), digit.next()),
+                    (Some(d), None) if d.is_ascii_digit() || matches!(d, '¹' | '²' | '³')
+                )
         }
         _ => false,
     };
@@ -568,4 +589,42 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_device_name;
+
+    #[test]
+    fn device_names_follow_win32() {
+        for name in [
+            "NUL",
+            "con.txt",
+            "con.a.b",
+            "Com1",
+            "COM0",
+            "lpt0.x",
+            "lpt9.log",
+            "COM¹",
+            "Com²",
+            "lpt³.txt",
+            "CONIN$",
+            "conout$.x",
+            "aux .txt",
+        ] {
+            assert!(is_device_name(name), "{name}");
+        }
+        for name in [
+            "console.json",
+            "COM10",
+            "comx",
+            "lpt",
+            "COM¹0",
+            "COM¹¹",
+            "nul_",
+            "x.con",
+        ] {
+            assert!(!is_device_name(name), "{name}");
+        }
+    }
 }
