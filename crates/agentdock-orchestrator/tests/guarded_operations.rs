@@ -16,10 +16,16 @@ use agentdock_core::{
     ActorKind, ApprovalReturnState, ApprovalState, AuthorityId, EventEnvelope, OperationKind,
     OperationState, ReconcileStrategy, TaskId, TaskState, Timestamp,
 };
+use agentdock_orchestrator::card_text::flatten;
 use agentdock_orchestrator::{
     timestamp_after, ApprovalService, Clock, EffectOutcome, GuardError, OperationRequest,
     PendingApproval, UserDecision, DEFAULT_ACP_TTL,
 };
+
+/// The card's command with its markers written out (`card_text::flatten`).
+fn shown_text(p: &PendingApproval) -> Option<String> {
+    p.command.as_deref().map(flatten)
+}
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
 use common::{all_events, assert_replays, gone_within, image_running, unique_mock_copy, TempDir};
@@ -339,7 +345,7 @@ async fn approved_operation_runs_once() {
     let p = g.decide(UserDecision::Approve).await;
     // #149 review: the card shows the target the fingerprint binds; the title is AgentDock's.
     assert_eq!(p.title, "push agentdock/0001 to origin");
-    let target = p.command.as_deref().unwrap();
+    let target = shown_text(&p).unwrap();
     assert!(
         target.contains(r#""ref":"refs/heads/agentdock/0001""#) && target.contains(SHA2),
         "{target}"

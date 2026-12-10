@@ -26,6 +26,16 @@ export type Decision = typeof DECISIONS[number];
 /** P4-4 §5: poll while a task is shown (P8-2 replaces this with the event subscription). */
 export const APPROVALS_POLL_MS = 1000;
 
+/**
+ * IPC-only: authority = Rust `Segment` (crates/agentdock-orchestrator/src/card_text.rs); approval_values.json
+ * `segments` holds one of each. Text is the input's own and is always shown as text; `redacted` and `truncated`
+ * are markers AgentDock wrote and are shown as elements no text can imitate (#176 round 2 review).
+ */
+export type Segment =
+  | { kind: 'text'; text: string }
+  | { kind: 'redacted'; rule: string }
+  | { kind: 'truncated'; omitted: number };
+
 export interface ApprovalView {
   approval_id: string;          // apr_ + 26 Crockford chars
   task_id: string;
@@ -34,16 +44,18 @@ export interface ApprovalView {
   operation_kind: string;            // "tool_call" or an OperationKind
   /** Already redacted. ACP: written by the agent, unverified, shown on one line in its own box, never as the command. Host policy: AgentDock's description. */
   title: string;
-  /** ACP: the input the backend classified (`rawInput`); host policy: the operation's target. Redacted for display; absent when the backend has none (never filled from `title`). */
-  command?: string;
+  /** ACP: the input the backend classified (`rawInput`); host policy: the operation's target. Redacted for display, as segments; absent when the backend has none (never filled from `title`). */
+  command?: Segment[];
   /** `command` was cut at the backend's bound. */
   command_truncated: boolean;
   /** A redaction rule replaced part of `command`: the backend refuses to approve (`reveal_required`) until `approval_reveal` ran. */
   command_redacted: boolean;
-  /** `toolCall.locations[].path`, redacted for display. */
-  locations: string[];
+  /** `toolCall.locations[].path`, redacted for display, as segments. */
+  locations: Segment[][];
   /** Like `command_redacted`, for a location. */
   locations_redacted: boolean;
+  /** Text of `command` or a location looks like a marker (lookalike.rs): the card warns; approving is not refused for it. */
+  marker_lookalike: boolean;
   /** The card cannot show all of what runs (the command, its original or a location was cut, or the request carries content, a location or a number the card cannot show): the backend refuses to approve (`incomplete`); only Deny. */
   incomplete: boolean;
   /** Sent back with the decision. For ACP requests NOT the event's `operation_fingerprint`: a per-process keyed hash that also binds the raw input. */
@@ -62,6 +74,18 @@ const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const FINGERPRINT = /^[0-9a-f]{64}$/;
 const oneOf = (list: readonly unknown[]) => (v: unknown) => list.includes(v);
 
+export function isSegment(v: unknown): v is Segment {
+  if (!isObj(v)) return false;
+  switch (v.kind) {
+    case 'text': return isString(v.text);
+    case 'redacted': return isString(v.rule);
+    case 'truncated': return Number.isSafeInteger(v.omitted) && (v.omitted as number) >= 0;
+    default: return false;
+  }
+}
+
+const isSegments = (v: unknown): v is Segment[] => Array.isArray(v) && v.every(isSegment);
+
 export function isApprovalView(v: unknown): v is ApprovalView {
   return isObj(v) &&
     isString(v.approval_id) && ID.test(v.approval_id) &&
@@ -69,11 +93,12 @@ export function isApprovalView(v: unknown): v is ApprovalView {
     oneOf(APPROVAL_SOURCES)(v.source) &&
     optional(v.classified_kind, oneOf(POLICY_CLASSES)) &&
     isString(v.operation_kind) && isString(v.title) &&
-    optional(v.command, isString) &&
+    optional(v.command, isSegments) &&
     typeof v.command_truncated === 'boolean' &&
     typeof v.command_redacted === 'boolean' &&
-    Array.isArray(v.locations) && v.locations.every(isString) &&
+    Array.isArray(v.locations) && v.locations.every(isSegments) &&
     typeof v.locations_redacted === 'boolean' &&
+    typeof v.marker_lookalike === 'boolean' &&
     typeof v.incomplete === 'boolean' &&
     isString(v.operation_fingerprint) && FINGERPRINT.test(v.operation_fingerprint) &&
     optional(v.expires_at, isString) &&
@@ -216,8 +241,9 @@ function spells(glyphs: Glyph[], word: string): boolean {
 /**
  * Text the agent sent that reads like a redaction or truncation marker of the backend: a reserved placeholder,
  * or `redacted` / `truncated` (or either reversed) spelt with look-alikes, marks or punctuation between the letters
- * (#149 round 4, #176 round 1; the rules are in lookalike.rs). The same algorithm as the backend, which decides
- * that approving needs a reveal; here it only explains the card (marker_lookalikes.json keeps both equal).
+ * (#149 round 4, #176 round 1; the rules are in lookalike.rs). The same algorithm as the backend, which sends its
+ * result as `marker_lookalike`; here it explains the revealed original. A warning only: approving reads the backend's
+ * marker segments (#176 round 2), so marker_lookalikes.json keeps both sides equal, not complete.
  */
 export function looksLikeMarker(text: string): boolean {
   if (/[\u{E000}\u{E001}]/u.test(text)) return true;

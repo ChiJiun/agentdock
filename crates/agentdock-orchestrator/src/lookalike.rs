@@ -1,7 +1,8 @@
-//! Text an approval card could not tell from one of the redactor's markers (#149 round 4, #176
-//! round 1 reviews): `[REDACTED:…]`, `…[truncated N chars]` or a reserved placeholder, written by
-//! the agent with look-alike characters. A card whose input holds such text needs a reveal before
-//! approving.
+//! Text that looks like one of the redactor's markers (#149 round 4, #176 round 1 reviews):
+//! `[REDACTED:…]`, `…[truncated N chars]` or a reserved placeholder, written by the agent with
+//! look-alike characters. The card only warns about it: since #176 round 2 a real marker reaches
+//! the card as a segment ([`crate::card_text`]) that no text can imitate, and approving reads the
+//! segments, so this check can miss text without letting it pass as a marker.
 //!
 //! No list of look-alikes decides it: every list left some out (#176 round 1). The input is
 //! searched for `redacted` or `truncated` (or either reversed) letter by letter, brackets and
@@ -15,9 +16,9 @@
 //! A match needs [`CREDIT`] letters that read as the word: an ASCII letter, a non-ASCII letter
 //! outside the [`CJK`] scripts, or a [`CONFUSABLES`] entry for that letter. So a word of any
 //! script but CJK counts without a table; only CJK text, which would otherwise flag every Chinese
-//! sentence, and symbols need one. Flagging too much costs one click; missing one would let a
-//! forged marker pass as AgentDock's (`tests/fixtures/marker_lookalikes.json`, shared with
-//! `src/ipc/approvals.ts`, which mirrors this algorithm).
+//! sentence, and symbols need one (`tests/fixtures/marker_lookalikes.json`, shared with
+//! `src/ipc/approvals.ts`, which mirrors this algorithm; its `undecided` cases are symbols with
+//! no entry, which this misses, and both sides must agree on them).
 
 /// The words searched, reversed too (a right-to-left override shows them the other way round).
 const WORDS: [&str; 4] = ["redacted", "truncated", "detcader", "detacnurt"];
@@ -232,13 +233,29 @@ mod tests {
     }
 
     #[test]
-    fn every_shared_look_alike_needs_a_reveal() {
+    fn every_shared_look_alike_is_flagged() {
         let missed: Vec<String> = strings(&fixture()["looks_like_marker"])
             .into_iter()
             .chain(strings(&fixture()["accepted_false_positives"]))
             .filter(|t| !looks_like_marker(t))
             .collect();
         assert!(missed.is_empty(), "{missed:?}");
+    }
+
+    /// #176 round 2 review: what this returns for the cases it may miss is recorded in the
+    /// fixture, so the TS mirror returns the same.
+    #[test]
+    fn undecided_cases_match_the_recorded_value() {
+        let differ: Vec<String> = fixture()["undecided"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|pair| {
+                let text = pair[0].as_str().unwrap();
+                (looks_like_marker(text) != pair[1].as_bool().unwrap()).then(|| text.to_owned())
+            })
+            .collect();
+        assert!(differ.is_empty(), "{differ:?}");
     }
 
     #[test]

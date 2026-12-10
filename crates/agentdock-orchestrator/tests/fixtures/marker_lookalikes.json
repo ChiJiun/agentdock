@@ -1,5 +1,5 @@
 {
-  "about": "Shared by crates/agentdock-orchestrator/src/lookalike.rs and src/ipc/approvals.ts (#149 round 4, #176 round 1 reviews). confusables: CJK characters and symbols that read as a letter of 'redacted' or 'truncated' (the only characters a table is needed for; a non-ASCII letter of any other script counts without one); cjk_ranges: the hex code point ranges whose letters count only through that table. Both sides assert both equal theirs as sets. Every looks_like_marker string must need a reveal on both sides; so must every accepted_false_positives string (flagged although it is no marker: the cost of never missing one); no plain string may.",
+  "about": "Shared by crates/agentdock-orchestrator/src/lookalike.rs and src/ipc/approvals.ts (#149 round 4, #176 round 1 reviews). confusables: CJK characters and symbols that read as a letter of 'redacted' or 'truncated' (the only characters a table is needed for; a non-ASCII letter of any other script counts without one); cjk_ranges: the hex code point ranges whose letters count only through that table. Both sides assert both equal theirs as sets. Since #176 round 2 the check is a warning only: the approve gate reads the marker segments of card_text.rs, never text. Every looks_like_marker string must be flagged on both sides; so must every accepted_false_positives string (flagged although it is no marker); no plain string may. undecided: [text, flagged] pairs the check may miss (#176 round 2 review); both sides must return the recorded value, so they agree.",
   "confusables": [
     ["\u5c3a", "r"],
     ["\u4e47", "e"],
@@ -113,7 +113,8 @@
     "R E D A C T E D",
     "\u202e]x:DETCADER[",
     "Redacted",
-    "grep -ri truncated logs"
+    "grep -ri truncated logs",
+    "\u202e]srahc 9 detacnurt[\u2026"
   ],
   "accepted_false_positives": [
     "[\u041f\u0440\u0438\u043c\u0435\u0440] \u0442\u0435\u043a\u0441\u0442",
@@ -154,5 +155,28 @@
     "echo caf\u00e9 r\u00e9sum\u00e9 na\u00efve",
     "cat [\ufb01le",
     "{\"command\":\"ls\",\"cwd\":\"D:\\\\\u5c08\u6848\"}"
+  ],
+  "undecided": [
+    ["cat [\ud83c\uddf7\ud83c\uddea\ud83c\udde9\ud83c\udde6\ud83c\udde8\ud83c\uddf9\ud83c\uddea\ud83c\udde9:api_key]", false],
+    ["cat [RED\ud83c\udde6\ud83c\udde8\ud83c\uddf9\ud83c\uddea\ud83c\udde9:api_key]", false],
+    ["echo a\u2026[\ud83c\uddf9\ud83c\uddf7\ud83c\uddfa\ud83c\uddf3\ud83c\udde8\ud83c\udde6\ud83c\uddf9\ud83c\uddea\ud83c\udde9 9 chars]", false],
+    ["echo a\u2026[tru\ud83c\uddf3\ud83c\udde8\ud83c\udde6\ud83c\uddf9\ud83c\uddea\ud83c\udde9 9 chars]", false],
+    ["cat [RE\u20ab\u20b3\u20b5\u20aeE\u20ab:api_key]", false],
+    ["[\u211e\u20ac\u20ab\u20b3\u20b5\u20ae\u20ac\u20ab:x]", false],
+    ["[\u211f\u220a\u25d7\u25b3\u00a9\u22ba\u220a\u25d7:x]", false],
+    ["[\u00ae\u5f50\u25d7\u25b3\u00a9\u4e01\u5f50\u25d7:x]", false],
+    ["cat [\u24ad\u24a0\u249f\u249c\u249e\u24af\u24a0\u249f:api_key]", false],
+    ["cat [RE\u3372CTED:api_key]", false],
+    ["[\u5c3a\u5f50\u2f11\u53b6\u531a\u4e03\u5f50\u2f11:x]", false],
+    ["[\u5c3a\u5f50\u529b\u53b6\u531a\u4e03\u5f50\u529b:x]", false],
+    ["[\u211d\u22f5\u2145\u2a5c\u228f\u27d9\u22f5\u2145:x]", false],
+    ["[R\u220aD\u2a5c\u228f\u4e01\u220aD:api_key]", false],
+    ["a\u2026[\u4e01R\u22c3\u22c2\u228fA\u4e01\u220aD 9 chars]", false],
+    ["cat [RED\u20b3\u20b5\u20ae\u212e\u2202:api_key]", false],
+    ["cat [RED\u20b3\u20b5\u4e01\u220a\u2202:api_key]", false],
+    ["cat [\u00ae\u220a\u2202\u20b3\u20b5\u20ae\u220a\u2202:api_key]", false],
+    ["cat [R\u212e\u2202\u20b3\u00a9\u20ae\u212e\u2202:api_key]", false],
+    ["echo a\u2026[tru\u20a6\u20b5\u20b3\u20ae\u220a\u2202 9 chars]", false],
+    ["echo a\u2026[TRU\u22c2\u20b5\u20b3\u20ae\u212e\u2202 9 chars]", false]
   ]
 }

@@ -41,9 +41,11 @@ New (added by #149, review rounds 1–4; scope exception approved by the coordin
 
 Modified (added by #149): the `approval_reveal` command registered in `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs` and `src-tauri/tests/command_registration.rs` (CONVENTIONS §0 rule 8); `crates/agentdock-core/src/redact.rs`, `canonical.rs` and `lib.rs` (display mode of the redactor and its exports; store mode unchanged), `crates/agentdock-orchestrator/src/approvals.rs` and `src/lib.rs` (`Shown`, `Revealed`, `ApprovalService::reveal`, `RevealRequired` and `Incomplete`), `crates/agentdock-orchestrator/tests/approvals_adversarial.rs` and `guarded_operations.rs`.
 
-New (added by the #149 round 4 follow-up, branch `fix/p4-4-approval-gaps`): `crates/agentdock-orchestrator/src/lookalike.rs` (look-alike markers: `redacted` / `truncated` searched letter by letter with any non-ASCII character as a wildcard and a credit threshold, so no look-alike list decides it; #176 round 1 review) and `crates/agentdock-orchestrator/tests/fixtures/marker_lookalikes.json` (the CJK table, the CJK ranges and the cases, read by the Rust and the TS test).
+New (added by the #149 round 4 follow-up, branch `fix/p4-4-approval-gaps`): `crates/agentdock-orchestrator/src/lookalike.rs` (look-alike markers, a warning only since #176 round 2: `redacted` / `truncated` searched letter by letter with any non-ASCII character as a wildcard and a credit threshold, so no look-alike list decides it; #176 round 1 review) and `crates/agentdock-orchestrator/tests/fixtures/marker_lookalikes.json` (the CJK table, the CJK ranges and the cases, read by the Rust and the TS test).
 
 Modified (same follow-up): `crates/agentdock-orchestrator/src/approvals.rs` and `src/lib.rs` (content, location format and number checks of `Shown`), `crates/agentdock-orchestrator/tests/guarded_operations.rs`, `src/ipc/approvals.ts` (`looksLikeMarker` replaces `LITERAL_MARKER`), `src/components/ApprovalCard.tsx`, `src/components/ApprovalCard.test.tsx`, `src/i18n/messages.ts` (`approval.incomplete` wording), `docs/tasks/P4-5-permission-options-and-denial-limit.md` (the shared approve gate).
+
+New (added by the #176 round 2 follow-up; owner decision 2026-12-10, after the same kind of finding was returned a third time: markers become structure instead of text): `crates/agentdock-orchestrator/src/card_text.rs` (`Segment`: the card's command and locations as text and marker segments; input that spells a marker is escaped before the redactor runs, so every marker segment is one AgentDock wrote). Modified: `crates/agentdock-orchestrator/src/approvals.rs` (`Shown` keeps segments; the approve gate reads them, `lookalike.rs` only sets the `marker_lookalike` warning), `lookalike.rs` and `marker_lookalikes.json` (warning only; `undecided` cases both sides must agree on), `crates/agentdock-orchestrator/tests/approvals_adversarial.rs`, `src-tauri/src/commands/approvals.rs` (`ApprovalView.command` / `locations` are segments, plus `marker_lookalike`), `src-tauri/tests/approval_view_fixture.rs`, `approval_view.json` and `approval_values.json` (`segments`: one of each kind), `src/ipc/approvals.ts`, `src/components/ApprovalCard.tsx` (a marker segment is an element with a border, an icon and an accessible name; text is never parsed into one), `ApprovalCard.test.tsx`, `src/i18n/messages.ts` and `src/styles.css`. No ADR or contract changes (CONVENTIONS §0 rule 4).
 
 Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json; agentdock-orchestrator: agentdock-core, agentdock-store, serde_json, dev:tokio; agentdock-core: serde_json
 
@@ -67,8 +69,8 @@ export interface ApprovalView {
   classified_kind?: PolicyClass;     // acp_permission only
   operation_kind: string;            // "tool_call" or an OperationKind
   title: string;                     // already redacted by the backend; render as text, never as HTML
-  command?: string;                  // full command (redacted) when known
-  locations: string[];
+  command?: Segment[];               // full command (redacted) when known; #176 round 2: text and marker segments
+  locations: Segment[][];           // the flags (command_truncated, command_redacted, …, marker_lookalike, incomplete) are in approvals.ts
   operation_fingerprint: string;     // 64 lowercase hex
   expires_at?: string;               // RFC 3339
   user_only: boolean;

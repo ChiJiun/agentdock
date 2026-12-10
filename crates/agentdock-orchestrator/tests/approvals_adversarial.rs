@@ -21,11 +21,17 @@ use agentdock_core::{
     SessionOutcome, SessionRole, SessionState, Sha256Hex, TaskId, TaskState, TaskTrigger,
     Timestamp, TurnId,
 };
+use agentdock_orchestrator::card_text::flatten;
 use agentdock_orchestrator::{
     timestamp_after, ApprovalError, ApprovalService, BoxFut, CancelActor, Clock, OrchestratorError,
     PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, Revealed, SessionConfig,
     SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
 };
+
+/// The card's command with its markers written out (`card_text::flatten`).
+fn shown_text(p: &PendingApproval) -> Option<String> {
+    p.command.as_deref().map(flatten)
+}
 use agentdock_policy::{
     PolicyClass, PolicyFile, PolicyFileError, PolicyRule, PolicyStatus, RuleDecision,
 };
@@ -896,7 +902,7 @@ async fn same_title_other_command_is_fingerprint_mismatch() {
         )
         .await;
         let p = pending(&h).await;
-        assert_eq!(p.command.as_deref(), Some("cat a.txt"));
+        assert_eq!(shown_text(&p).as_deref(), Some("cat a.txt"));
         h.svc
             .resolve_by_user(
                 &h.env.task,
@@ -923,7 +929,7 @@ async fn same_title_other_command_is_fingerprint_mismatch() {
     .await;
     let p = pending(&h).await;
     assert_eq!(p.title, "Read");
-    assert_eq!(p.command.as_deref(), Some("cat b.txt"));
+    assert_eq!(shown_text(&p).as_deref(), Some("cat b.txt"));
     assert!(!p.command_truncated);
     assert!(!p.command_redacted);
     // The other card's fingerprint, and the title-only fingerprint of the stored event.
@@ -1070,7 +1076,7 @@ async fn redaction_never_hides_what_runs() {
     let mut prints = vec![];
     for (i, &(command, runs)) in cases.iter().enumerate() {
         let (p, revealed) = approve_card(&format!("hide {i}"), call(command)).await;
-        let shown = p.command.as_deref().unwrap();
+        let shown = shown_text(&p).unwrap();
         for run in runs {
             assert!(shown.contains(run), "{command:?} shown as {shown:?}");
         }
@@ -1088,7 +1094,7 @@ async fn redaction_never_hides_what_runs() {
     }
     let (ls, _) = approve_card("hide ls", call("echo cookie=1; ls")).await;
     assert_eq!(
-        ls.command.as_deref(),
+        shown_text(&ls).as_deref(),
         Some("echo cookie=[REDACTED:auth_header]; ls")
     );
     prints.push(ls.operation_fingerprint);
@@ -1102,7 +1108,7 @@ async fn redaction_never_hides_what_runs() {
     )
     .await;
     assert!(loc.locations_redacted && !loc.command_redacted);
-    assert!(!loc.locations[0].contains(&token));
+    assert!(!flatten(&loc.locations[0]).contains(&token));
     assert_eq!(revealed.unwrap().locations, [format!("src/{token}/x")]);
     prints.push(loc.operation_fingerprint);
     let distinct: std::collections::HashSet<&str> = prints.iter().map(Sha256Hex::as_str).collect();
@@ -1296,7 +1302,7 @@ async fn title_spoofing_does_not_change_class() {
     let p = pending(&h).await;
     assert_eq!(p.classified_kind, Some(WireClass::ForcePush));
     assert_eq!(p.title, "Read README");
-    assert_eq!(p.command.as_deref(), Some("git push --force"));
+    assert_eq!(shown_text(&p).as_deref(), Some("git push --force"));
     tokio::time::sleep(QUIET).await;
     assert!(
         of_type(&h.env.events(), "approval.resolved").is_empty(),

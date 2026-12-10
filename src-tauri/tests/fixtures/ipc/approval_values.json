@@ -1,5 +1,10 @@
 {
   "resolve_errors": ["not_found", "not_pending", "expired", "wrong_task", "fingerprint_mismatch", "reveal_required", "incomplete", "rejected"],
   "policy_hints": ["ask_user", "policy_denied", "policy_approved"],
-  "decisions": ["approve", "deny"]
+  "decisions": ["approve", "deny"],
+  "segments": [
+    { "kind": "text", "text": "curl -H 'Cookie: " },
+    { "kind": "redacted", "rule": "auth_header" },
+    { "kind": "truncated", "omitted": 9 }
+  ]
 }
