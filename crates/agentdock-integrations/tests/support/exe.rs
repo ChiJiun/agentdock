@@ -1,4 +1,6 @@
-//! Test helper: puts a cargo-built helper executable under another name so a test can run it.
+//! Test helpers for files a test executes: a cargo-built helper under another name, and a
+//! script (hook, remote helper) that git runs.
+#![allow(dead_code)]
 
 use std::path::Path;
 
@@ -24,4 +26,32 @@ pub fn install_exe(src: &Path, dest: &Path) {
     #[cfg(not(unix))]
     std::fs::copy(src, dest)
         .unwrap_or_else(|e| panic!("copy {} -> {}: {e}", src.display(), dest.display()));
+}
+
+/// Writes `body` to `path` (created or replaced) as an executable script that a test later has
+/// git run. Unix: a `sh` child writes it from stdin and sets mode 755, so the test process only
+/// ever holds the pipe, never a writable descriptor to the script (ETXTBSY, see [`install_exe`];
+/// a link cannot help because the test writes this file itself). Other platforms: `fs::write`.
+pub fn write_exec_script(path: &Path, body: &str) {
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .args(["-c", r#"cat > "$0" && chmod 755 "$0""#])
+            .arg(path)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "writing {}: {status}", path.display());
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, body).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
 }

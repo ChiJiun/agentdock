@@ -128,7 +128,8 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             }
             // Never answered; the grandchild lets a test prove the client ends the whole tree.
             Scenario::HangSession => {
-                spawn_grandchild(false);
+                let pid = spawn_grandchild(false);
+                eprintln!("mock hang-session: grandchild {pid}");
                 eprintln!("mock hang-session: not answering session/new");
             }
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
