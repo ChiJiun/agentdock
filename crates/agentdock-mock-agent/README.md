@@ -11,7 +11,7 @@ agentdock-mock-agent [--scenario <name>] [--arg <text>] [--nonce <hex>] [--recor
 - `--record <file>` (any scenario): every received message that has a `method` is appended to `<file>` as one JSON line the moment it is read, before the scenario handles it (a file that cannot be written ends the mock with exit code 3). Tests use it to prove what the client did or did not send (P3-11: no `session/prompt`, `authenticate`, `session/set_mode`).
 
 - Default scenario: `echo`. An unknown scenario prints `unknown scenario` to stderr and exits with code 2 (so do unknown arguments).
-- `--arg` is read only by `permission-fault`, `scripted`, `fs-client` and the four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`, `config-options-locked`, see below); `--nonce` only by `scripted`. Every other scenario ignores them.
+- `--arg` is read only by `permission-fault`, `scripted`, `fs-client`, `stderr-env` and the four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`, `config-options-locked`, see below); `--nonce` only by `scripted`. Every other scenario ignores them.
 - Wire format: field names are camelCase (`sessionId`, `stopReason`, `toolCallId`, `sessionUpdate`), enum values are snake_case (`agent_message_chunk`, `allow_once`, `end_turn`). Names were checked against `agent-client-protocol-schema` 1.21.2.
 - Every sleep is bounded (600 s). A write to a closed stdout pipe ends the process with exit code 0.
 - Requests the scenario does not handle are answered with JSON-RPC error `-32601` (for example `session/set_mode` outside `modes` and `modes-locked`, `session/set_config_option` outside `config-options` and `config-options-locked`). Lines that do not parse as JSON are ignored. EOF on stdin ends the process (exit 0), except `stubborn`.
@@ -30,7 +30,7 @@ Each row lists only what differs from `echo`.
 | `wrong-version` | `initialize` answers `protocolVersion: 2` | protocol version refusal (ADR-0002 S3) |
 | `exit-early` | `exit(3)` immediately | startup failure |
 | `stderr-env` | `--arg <NAME>`: prints `mock stderr-env: <value of env NAME>` to stderr, then `exit(3)` | P3-11 stderr redaction |
-| `hang-session` | on `session/new`: starts itself with `--scenario sleep-forever` as a grandchild (stdio null), prints `mock hang-session: not answering session/new` to stderr, never answers | P3-11 `session/new` timeout, process tree |
+| `hang-session` | on `session/new`: starts itself with `--scenario sleep-forever` as a grandchild (stdio null), prints `mock hang-session: grandchild <pid>` (`0` if it could not start) and `mock hang-session: not answering session/new` to stderr, never answers | P3-11 `session/new` timeout, process tree |
 | `exit-mid-turn` | on prompt: one text chunk, then `exit(4)` without answering | X-5: pending requests get connection closed |
 | `early-update` | sends a text chunk right after answering `session/new`; prompts follow the `scripted` directives (none → `echo`) | P3-5 |
 | `bad-bytes` | on prompt: a line of invalid UTF-8 (`FF FE C3 28 0A`), a line `this is not json`, text `still connected after bad bytes`, `end_turn` | P3-1 / P3-4 |

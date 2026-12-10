@@ -31,8 +31,8 @@ pub enum Msg {
 /// Parsed command line plus the channel fed by the stdin reader thread.
 pub struct Ctx {
     pub scenario: Scenario,
-    /// `--arg`, read only by `permission-fault`, `scripted`, `fs-client` and the four scenarios
-    /// that handle set requests (`modes`, `modes-locked`, `config-options`,
+    /// `--arg`, read only by `permission-fault`, `scripted`, `fs-client`, `stderr-env` and the
+    /// four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`,
     /// `config-options-locked`).
     pub arg: Option<String>,
     /// `--nonce`, read only by `scripted`.
