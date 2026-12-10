@@ -221,6 +221,7 @@ pub async fn range_sensitive_files(
         .run_ok(
             worktree,
             &[
+                "--no-replace-objects",
                 "log",
                 "--name-status",
                 "-z",

@@ -559,6 +559,38 @@ async fn range_sensitive_files_reads_every_commit() {
     }
 }
 
+/// The range is read as `push` sends it. pack-objects ignores `refs/replace/*`, so a replacement
+/// commit without the `.env` must not hide the real one from `log`; a `.git/info/grafts` that cuts
+/// the leaking commit out of the range must not either.
+#[tokio::test]
+async fn range_sensitive_files_ignores_replace_refs_and_grafts() {
+    let f = fx().await;
+    let at = |r: &str| plain(&f.repo, &["rev-parse", r]);
+    let base = at("HEAD");
+    std::fs::write(f.repo.join(".env"), "SECRET=1\n").unwrap();
+    plain(&f.repo, &["add", ".env"]);
+    plain(&f.repo, &["commit", "-q", "-m", "leak"]);
+    let leak = at("HEAD");
+    std::fs::write(f.repo.join("b.txt"), "b\n").unwrap();
+    plain(&f.repo, &["rm", "-q", ".env"]);
+    plain(&f.repo, &["add", "b.txt"]);
+    plain(&f.repo, &["commit", "-q", "-m", "tip"]);
+    let tip = at("HEAD");
+    let tree = at(&format!("{tip}^{{tree}}"));
+    let fake = plain(&f.repo, &["commit-tree", &tree, "-p", &base, "-m", "leak"]);
+    let range = || {
+        let (git, wt, a, b) = (f.git.clone(), f.wt.clone(), base.clone(), tip.clone());
+        async move { range_sensitive_files(&git, &wt, &a, &b).await }
+    };
+    plain(&f.repo, &["replace", &leak, &fake]);
+    assert_eq!(range().await.unwrap(), vec![".env".to_owned()], "replace");
+    plain(&f.repo, &["replace", "-d", &leak]);
+    let info = f.repo.join(".git").join("info");
+    std::fs::create_dir_all(&info).unwrap();
+    std::fs::write(info.join("grafts"), format!("{tip} {base}\n")).unwrap();
+    assert_eq!(range().await.unwrap(), vec![".env".to_owned()], "grafts");
+}
+
 /// git pushes to every push URL (`pushurl`, or all `url` values, after `pushInsteadOf`), while
 /// `ls-remote` reads the first fetch URL: only one push URL equal to it is accepted.
 #[tokio::test]

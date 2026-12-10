@@ -301,7 +301,7 @@ Unit tests (`git.rs`):
 | `a_link_inside_the_git_dir_is_refused` (round 10) | junction (Windows, `mklink /J`) or symlink in `.git`: `UnsafeRepoLayout` |
 | `a_nested_dot_git_in_another_case_is_scanned_too` (round 10, Windows) | `.GIT` gitfile naming a UNC path in an untracked directory: `UnsafeRepoLayout` |
 | `a_nested_git_in_a_populated_submodule_is_refused` (round 10) | untracked directory with a UNC gitfile inside a populated submodule: `UnsafeRepoLayout` |
-| unit: `every_command_gets_the_pinned_environment` (round 10) | `GIT_NO_LAZY_FETCH=1`, `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`; removing one fails |
+| unit: `every_command_gets_the_pinned_environment` (round 10) | `GIT_NO_LAZY_FETCH=1`, `GIT_LFS_SKIP_SMUDGE=1`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_GRAFT_FILE=<git exe>/grafts` (P7-2b: history as `push` sends it); removing one fails |
 | unit: `the_nested_git_scan_stops_quietly_at_its_bound` (round 10) | beyond the directory bound or the time bound the scan is quiet; a planted `.git` inside the bound is refused |
 | `commit_without_message_is_refused_so_no_editor_opens` | `commit` without `-m` is `BadArgument` before git starts (round 10; it used to be a non-zero exit) |
 | `timeout_kills_the_whole_process_tree` (unit test in `git.rs`, below the allowlist: `daemon` is not a supported subcommand) | `git daemon` (spawns a grandchild) with a timeout → `Timeout`, the call returns, the listening port is closed afterwards |

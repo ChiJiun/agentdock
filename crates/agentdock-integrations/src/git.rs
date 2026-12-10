@@ -88,8 +88,9 @@
 //!   options in `args` are limited to [`SAFE_GLOBAL_FLAGS`], so a caller cannot override
 //!   [`safe_config`] with `-c`, `--git-dir`, `--exec-path` and the like.
 //! * The child starts from an empty environment: [`agentdock_process::env::ENV_ALLOWLIST`] plus
-//!   `XDG_CONFIG_HOME`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_EDITOR=false` and
-//!   `GIT_SEQUENCE_EDITOR=false`. Inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and every
+//!   `XDG_CONFIG_HOME`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_EDITOR=false`,
+//!   `GIT_SEQUENCE_EDITOR=false`, `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=<exe>/grafts`
+//!   (a path that never exists: every call sees the history `push` sends). Inherited `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and every
 //!   other `GIT_*` name are never passed; the only repository variables are the ones AgentDock
 //!   sets itself (see "Repository selection").
 //! * **Repository selection (no git discovery)**: before any git process is started for a
@@ -2845,6 +2846,11 @@ fn base_command(exe: &Path) -> Command {
     cmd.env("PAGER", OsString::from("cat"));
     // Second layer for git-lfs (a hook or a `git-lfs` started some other way must not download).
     cmd.env("GIT_LFS_SKIP_SMUDGE", OsString::from("1"));
+    // History as `push` sends it: pack-objects ignores `refs/replace/*`, so a replacement must not
+    // hide a commit from `log`; grafts are read from a path below the executable (a file), which
+    // never exists.
+    cmd.env("GIT_NO_REPLACE_OBJECTS", OsString::from("1"));
+    cmd.env("GIT_GRAFT_FILE", exe.join("grafts"));
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4466,6 +4472,7 @@ mod tests {
             ("GCM_INTERACTIVE", "never"),
             ("GIT_EDITOR", "false"),
             ("GIT_SEQUENCE_EDITOR", "false"),
+            ("GIT_NO_REPLACE_OBJECTS", "1"),
         ] {
             assert_eq!(
                 envs.get(std::ffi::OsStr::new(k)),
@@ -4473,6 +4480,10 @@ mod tests {
                 "{k}"
             );
         }
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_GRAFT_FILE")),
+            Some(&Some(Path::new("git").join("grafts").into_os_string()))
+        );
     }
 
     /// The nested `.git` scan has a bound (directories); beyond it the scan stops quietly (a huge
