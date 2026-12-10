@@ -8,6 +8,7 @@ import acceptance from '../../src-tauri/tests/fixtures/ipc/acceptance_view.json'
 import {
   TASK_ERROR_CODES, isTaskView, taskCancel, taskCreate, taskPause, taskPrompt, taskResume, taskRetry, tasksList,
 } from './tasks';
+import { catalogs } from '../i18n/messages';
 
 const internals = window as unknown as Record<string, unknown>;
 
@@ -22,6 +23,15 @@ describe('tasks IPC (P8-3a a3-1)', () => {
 
   it('error_codes_equal_fixture', () => {
     expect([...TASK_ERROR_CODES]).toEqual(fixture.error_codes);
+  });
+
+  it('every_error_code_has_en_and_zh_text', () => {
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const table = catalogs[locale] as Readonly<Record<string, string>>;
+      for (const code of [...TASK_ERROR_CODES, 'starting', 'startup_failed']) {
+        expect(table[`tasks.error.${code}`], `${locale} ${code}`).toMatch(/\S/);
+      }
+    }
   });
 
   it('fixture_view_matches_type_guard', () => {
