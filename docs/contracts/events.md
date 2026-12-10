@@ -51,7 +51,7 @@ Retention class: **D** = durable (kept for the task's lifetime, never compacted)
 
 | Type | Class | Notes |
 | --- | --- | --- |
-| `task.created` | D | First state `queued` (T01). |
+| `task.created` | D | First state `queued` (T01). Optional `adapter_id`: the adapter the user chose, so a restart relaunches the same one; events written before the field existed have none. |
 | `task.state_changed` | D | `from`, `to`, `trigger`; `interruption` iff `to=interrupted`; `failure` iff `to=failed`; `return_state` + `approval_id` when entering `awaiting_approval`; `resume_phase` on resume paths (`T44` and `T05`–`T08`); never on a retry (`T47`), which restarts from `running`. `acceptance_ack{unverified_item_ids}` only on `T28` / `T29`, and required there, equal as a set to the items of the task's latest checklist that are not `passed`, whenever there is one: the user moves the task on knowing those items are unverified. `T28` (`review → pr`) is written by the user only. |
 | `task.checkpoint_recorded` | D | See [checkpoint-and-replay.md](checkpoint-and-replay.md#checkpoints). |
 | `task.outcome_acknowledged` | D | User viewed a `completed`/`cancelled`/`failed`/`interrupted` result; `method` = `opened`, `marked_reviewed` or `bulk_marked_reviewed` (bulk only for `completed`/`cancelled`, UX section 4). Drives attention. |
