@@ -16,6 +16,7 @@ use agentdock_core::{
 };
 use agentdock_integrations::git::GitError;
 use agentdock_orchestrator::projects::{ProjectError, ProjectService, RegisterProject};
+use agentdock_policy::path_scope::lexical::{lexical_check, LexicalResult};
 use agentdock_store::{OpenOptions, ProjectRow, Store};
 use common::{all_events, append_to, assert_replays, task_change, TempDir};
 
@@ -214,11 +215,76 @@ async fn missing_folder() {
     assert!(all_events(&f.store).is_empty());
 }
 
+/// UNC and device inputs must be refused by the lexical rules before `canonicalize` opens them
+/// (SMB connection with NTLM credentials, named pipes). None of these needs the network here.
+#[tokio::test]
+async fn unc_and_device_paths_refused_before_filesystem() {
+    let f = fx("unc");
+    for input in [
+        r"\\server\share\x",
+        "//server/share/x",
+        r"\\?\UNC\server\share",
+        r"\\.\pipe\x",
+    ] {
+        assert!(
+            matches!(lexical_check(input, true), LexicalResult::Deny(_)),
+            "{input}"
+        );
+        let got = f.register(input, None).await;
+        assert!(
+            matches!(got, Err(ProjectError::NotFound)),
+            "{input:?}: {got:?}"
+        );
+    }
+
+    // Inputs `canonicalize` resolves to a real repository but the lexical rules refuse: only a
+    // lexical check that runs first turns them into `NotFound`.
+    let repo = text(&repo(&f.root.join("repo")));
+    let mut refused = vec![if cfg!(windows) {
+        format!(r"{}\..\{}", &repo[..2], &repo[3..])
+    } else {
+        format!("/..{repo}")
+    }];
+    if cfg!(windows) {
+        refused.push(format!(r"\\?\{repo}"));
+    }
+    for input in &refused {
+        assert_eq!(
+            dunce::canonicalize(input).unwrap(),
+            Path::new(&repo),
+            "{input}"
+        );
+        assert!(
+            matches!(lexical_check(input, cfg!(windows)), LexicalResult::Deny(_)),
+            "{input}"
+        );
+        let got = f.register(input, None).await;
+        assert!(
+            matches!(got, Err(ProjectError::NotFound)),
+            "{input:?}: {got:?}"
+        );
+    }
+    assert!(all_events(&f.store).is_empty());
+    f.register(&repo, None).await.unwrap();
+}
+
 #[tokio::test]
 async fn bad_name_refused() {
     let f = fx("bad-name");
     let repo = text(&repo(&f.root.join("repo")));
-    for name in ["", "   ", &"n".repeat(201)] {
+    for name in [
+        "",
+        "   ",
+        &"n".repeat(201),
+        "a\u{7}b",
+        "a\nb",
+        "x\u{202E}gpj.exe",
+        "\u{2066}x\u{2069}",
+        "x\u{200F}",
+        "x\u{200E}",
+        "x\u{061C}",
+        "x\u{7F}",
+    ] {
         let got = f.register(&repo, Some(name)).await;
         assert!(
             matches!(got, Err(ProjectError::BadName)),
@@ -227,6 +293,53 @@ async fn bad_name_refused() {
     }
     let id = f.register(&repo, Some(&"名".repeat(200))).await.unwrap();
     assert_eq!(f.row(&id).name, "名".repeat(200));
+}
+
+#[tokio::test]
+async fn bidi_folder_name_needs_a_name() {
+    let f = fx("bidi-folder");
+    let repo = text(&repo(&f.root.join("repo\u{202E}txt.exe")));
+    let got = f.register(&repo, None).await;
+    assert!(matches!(got, Err(ProjectError::BadName)), "{got:?}");
+    let id = f.register(&repo, Some("repo")).await.unwrap();
+    assert_eq!(f.row(&id).name, "repo");
+}
+
+#[tokio::test]
+async fn bare_and_git_dir_shaped_are_not_repo_root() {
+    let f = fx("bare");
+    let bare = f.root.join("bare.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git_ok(&bare, &["init", "-q", "--bare", "-b", "main"]);
+    let shaped = f.root.join("shaped");
+    std::fs::create_dir_all(&shaped).unwrap();
+    std::fs::write(shaped.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    for dir in [&bare, &shaped] {
+        let got = f.register(&text(dir), None).await;
+        assert!(
+            matches!(got, Err(ProjectError::NotRepoRoot)),
+            "{dir:?}: {got:?}"
+        );
+    }
+    assert!(all_events(&f.store).is_empty());
+}
+
+/// A linked worktree (the shape of AgentDock's own task worktrees, `<repo>.worktrees/<task>`) is
+/// not a project of its own.
+#[tokio::test]
+async fn linked_worktree_is_not_repo_root() {
+    let f = fx("linked");
+    let repo = repo(&f.root.join("repo"));
+    let linked = f.root.join("repo.worktrees").join("t1");
+    git_ok(
+        &repo,
+        &["worktree", "add", "-q", "-b", "t1", &text(&linked)],
+    );
+    assert!(linked.join(".git").is_file());
+    let got = f.register(&text(&linked), None).await;
+    assert!(matches!(got, Err(ProjectError::NotRepoRoot)), "{got:?}");
+    assert!(all_events(&f.store).is_empty());
+    f.register(&text(&repo), None).await.unwrap();
 }
 
 #[tokio::test]
@@ -283,6 +396,16 @@ async fn remote_userinfo_stripped() {
         assert!(!json.contains(token), "{json}");
         assert!(!json.contains("someone"), "{json}");
     }
+
+    // The payload rule ends the authority at the first `/` only; stripping uses the same bound.
+    let other = self::repo(&f.root.join("other"));
+    let odd = "https://example.invalid?tok@en/o/r.git";
+    git_ok(&other, &["remote", "add", "origin", odd]);
+    let id = f.register(&text(&other), None).await.unwrap();
+    assert_eq!(
+        f.row(&id).remote_origin.as_deref(),
+        Some("https://en/o/r.git")
+    );
 }
 
 #[tokio::test]

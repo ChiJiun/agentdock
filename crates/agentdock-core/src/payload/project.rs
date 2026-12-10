@@ -261,6 +261,22 @@ fn has_userinfo(url: &str) -> bool {
     })
 }
 
+/// Drops everything up to the last `@` before the first `/` after each `://`: the authority bound
+/// of [`has_userinfo`] (not RFC 3986's, which also ends at `?` and `#`), so the result always
+/// passes the `remote_origin` rule.
+pub fn strip_userinfo(url: &str) -> String {
+    let mut out = String::with_capacity(url.len());
+    let mut rest = url;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let authority = &tail[..tail.find('/').unwrap_or(tail.len())];
+        rest = authority.rfind('@').map_or(tail, |at| &tail[at + 1..]);
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The user changed the project's tier; the store accepts it from the user only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectPolicyTierChangedPayload {
@@ -295,6 +311,42 @@ mod tests {
                              "path": "package.json", "detail": "npm: stripe"}],
                "evidence_truncated": false, "listing_truncated": false,
                "declaration": {"status": "absent"}})
+    }
+
+    #[test]
+    fn strip_userinfo_examples() {
+        for (url, want) in [
+            (
+                "https://u:p@example.invalid/o/r.git",
+                "https://example.invalid/o/r.git",
+            ),
+            (
+                "https://example.invalid?tok@en/o/r.git",
+                "https://en/o/r.git",
+            ),
+            ("https://a@b@c/x", "https://c/x"),
+            ("ssh://git@h/x?y@z", "ssh://h/x?y@z"),
+            ("x::https://a@b://c@d/e", "x::https://b://d/e"),
+            ("git@github.com:o/r.git", "git@github.com:o/r.git"),
+            ("https://h/o@r", "https://h/o@r"),
+        ] {
+            assert_eq!(strip_userinfo(url), want, "{url}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn stripped_remote_never_has_userinfo(chars in proptest::collection::vec(
+            proptest::sample::select(vec!['a', ':', '/', '@', '?', '#']),
+            0..24,
+        )) {
+            let url: String = chars.into_iter().collect();
+            let out = strip_userinfo(&url);
+            proptest::prop_assert!(!has_userinfo(&out), "{url:?} -> {out:?}");
+            if !has_userinfo(&url) {
+                proptest::prop_assert_eq!(out, url);
+            }
+        }
     }
 
     #[test]

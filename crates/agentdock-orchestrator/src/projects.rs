@@ -10,12 +10,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentdock_core::payload::project::{EmptyPayload, ProjectRegisteredPayload};
+use agentdock_core::payload::project::{strip_userinfo, EmptyPayload, ProjectRegisteredPayload};
 use agentdock_core::redact::{Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
     Actor, ActorKind, EventBody, EventEnvelope, ProjectId, Redaction, TaskState, Timestamp,
 };
 use agentdock_integrations::git::{Git, GitError, TIMEOUT_DEFAULT};
+use agentdock_policy::path_scope::lexical::{lexical_check, LexicalResult};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 use agentdock_store::{NewEvent, ProjectRow, Store, Tx};
 
@@ -84,6 +85,11 @@ impl ProjectService {
         if typed.is_empty() || typed.len() > MAX_PATH_BYTES {
             return Err(ProjectError::NotFound);
         }
+        // Safety boundary: `canonicalize` opens a UNC or device path (SMB with NTLM credentials,
+        // named pipes) before any later check could refuse it.
+        if matches!(lexical_check(typed, cfg!(windows)), LexicalResult::Deny(_)) {
+            return Err(ProjectError::NotFound);
+        }
         let (folder, scoped) = canonical_dir(typed).ok_or(ProjectError::NotFound)?;
         let local_path = folder.to_str().ok_or(ProjectError::NotFound)?.to_owned();
         if local_path.len() > MAX_PATH_BYTES {
@@ -98,7 +104,9 @@ impl ProjectService {
                 .to_owned(),
         };
         let name = self.redactor.redact_text(&name);
-        if !(1..=MAX_NAME_CHARS).contains(&name.value.chars().count()) {
+        if !(1..=MAX_NAME_CHARS).contains(&name.value.chars().count())
+            || name.value.chars().any(hidden_char)
+        {
             return Err(ProjectError::BadName);
         }
         let data_dir = canonical_dir(&self.data_dir.to_string_lossy())
@@ -116,7 +124,8 @@ impl ProjectService {
         .await?;
         let top = git
             .run(&scoped, &["rev-parse", "--show-toplevel"], TIMEOUT_DEFAULT)
-            .await?;
+            .await
+            .map_err(not_repo_root)?;
         let top = (top.status == 0)
             .then(|| String::from_utf8(top.stdout).ok())
             .flatten()
@@ -125,8 +134,16 @@ impl ProjectService {
         if top.as_deref() != Some(folder.as_path()) {
             return Err(ProjectError::NotRepoRoot);
         }
-        let remote = self.remote_origin(&git, &scoped).await?;
-        let default_branch = default_branch(&git, &scoped).await?;
+        // A gitfile `.git` is a linked worktree or a submodule (the P5-1 wrapper accepts both
+        // shapes): part of another repository, not a project of its own.
+        if !std::fs::symlink_metadata(folder.join(".git")).is_ok_and(|m| m.is_dir()) {
+            return Err(ProjectError::NotRepoRoot);
+        }
+        let remote = self
+            .remote_origin(&git, &scoped)
+            .await
+            .map_err(not_repo_root)?;
+        let default_branch = default_branch(&git, &scoped).await.map_err(not_repo_root)?;
 
         let mut rules = name.applied;
         let remote_origin = remote.map(|r| {
@@ -240,18 +257,21 @@ fn first_line(status: i32, stdout: Vec<u8>) -> Option<String> {
     (!line.is_empty() && !line.contains('\n')).then(|| line.to_owned())
 }
 
-/// Removes `user[:password]@` after every `scheme://` (the authority ends at the first `/`, `?` or
-/// `#`); the payload validator rejects a remote that still has one.
-fn strip_userinfo(url: &str) -> String {
-    let Some(i) = url.find("://") else {
-        return url.to_owned();
-    };
-    let (head, rest) = url.split_at(i + 3);
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    match rest[..end].rfind('@') {
-        Some(at) => format!("{head}{}", strip_userinfo(&rest[at + 1..])),
-        None => format!("{head}{}", strip_userinfo(rest)),
+/// The P5-1 wrapper refuses bare repositories and git-dir-shaped folders as unsafe layouts.
+fn not_repo_root(e: GitError) -> ProjectError {
+    match e {
+        GitError::UnsafeRepoLayout(_) => ProjectError::NotRepoRoot,
+        e => ProjectError::Git(e),
     }
+}
+
+/// Cc and Bidi_Control characters: they can make a name display as something else.
+fn hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+        )
 }
 
 /// `input` resolved like a [`WorkspaceScope`] root (absolute, existing directory,
