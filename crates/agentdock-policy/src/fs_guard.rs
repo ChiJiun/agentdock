@@ -398,7 +398,7 @@ mod tests {
                 "src/main.rs",
                 ".env.example",
                 "notes/a~b.txt",
-                "docs/env.md",
+                "notes/env.md",
             ] {
                 assert!(!secret_read(rel, windows), "{rel:?} (windows={windows})");
                 assert!(
