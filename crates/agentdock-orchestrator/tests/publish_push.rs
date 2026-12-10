@@ -263,6 +263,7 @@ impl Fx {
             issue_url: None,
             branch: Some(fx.plan.branch.clone()),
             worktree_path: Some(fx.plan.path.to_string_lossy().into_owned()),
+            adapter_id: None,
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
