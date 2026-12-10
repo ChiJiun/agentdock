@@ -4,6 +4,7 @@
 pub mod bootstrap;
 pub mod commands;
 pub mod data_dir;
+pub mod events;
 mod smoke;
 pub mod state;
 
@@ -131,6 +132,7 @@ fn start(app: &tauri::AppHandle) {
         // Approval expiry (P4-3a) runs only once startup succeeded (after recovery).
         if let Ok(ready) = &result {
             tauri::async_runtime::spawn(Arc::clone(&ready.approvals).run_expiry_loop());
+            events::spawn_store_change_emitter(handle.clone(), Arc::clone(&ready.store));
             // Project services, then the 1 s task scheduler (P8-3a), also only after recovery.
             tauri::async_runtime::spawn(commands::tasks::warm_projects_then_tick(Arc::clone(
                 ready,
