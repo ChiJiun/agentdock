@@ -4,6 +4,7 @@
 pub mod bootstrap;
 pub mod commands;
 pub mod data_dir;
+pub mod events;
 mod smoke;
 pub mod state;
 
@@ -124,6 +125,7 @@ fn start(app: &tauri::AppHandle) {
         // Approval expiry (P4-3a) runs only once startup succeeded (after recovery).
         if let Ok(ready) = &result {
             tauri::async_runtime::spawn(Arc::clone(&ready.approvals).run_expiry_loop());
+            events::spawn_store_change_emitter(handle.clone(), Arc::clone(&ready.store));
         }
         // `try_state` instead of `state`: never panic (AppState is managed in `run`).
         if let Some(state) = handle.try_state::<AppState>() {
