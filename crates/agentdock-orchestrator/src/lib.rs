@@ -53,4 +53,7 @@ pub use publish::{PublishError, PublishService};
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
+pub use tasks::{
+    NewTask, ProjectServices, TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks,
+};
 pub use trust_gate::{TrustError, TrustGate, TrustReport};

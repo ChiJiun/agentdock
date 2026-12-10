@@ -153,6 +153,9 @@ pub struct SessionConfig {
 pub enum PromptOrigin {
     User,
     Orchestrator,
+    /// The first prompt of a session that replaces an earlier one (actor `orchestrator`,
+    /// `origin: handoff`).
+    Handoff,
 }
 
 /// The session transitions a connection close can write here (§5A rows A1, A3).
@@ -2171,6 +2174,7 @@ fn write_prompt_submitted(
     let (actor, wire) = match origin {
         PromptOrigin::User => (ActorKind::User, WireOrigin::User),
         PromptOrigin::Orchestrator => (ActorKind::Orchestrator, WireOrigin::Orchestrator),
+        PromptOrigin::Handoff => (ActorKind::Orchestrator, WireOrigin::Handoff),
     };
     let red = ctx.redactor.redact_text(text);
     ctx.store.transact(|tx| {
