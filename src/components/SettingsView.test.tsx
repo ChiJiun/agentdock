@@ -101,4 +101,32 @@ describe('SettingsView', () => {
     expect(container!.querySelector('[data-settings-view]')).toBeNull();
     expect(document.activeElement).toBe(settingsButton(container!));
   });
+
+  it('Tab stays inside the dialog and Escape closes it from anywhere in the window', async () => {
+    desktop();
+    const onClose = vi.fn();
+    await mount(<LanguageProvider locale="en-US"><SettingsView onClose={onClose}/></LanguageProvider>);
+    const dialog = container!.querySelector<HTMLElement>('[role="dialog"]')!;
+    const enabled = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled])')];
+    const first = enabled[0]!;
+    const last = enabled[enabled.length - 1]!;
+    last.focus();
+    await act(async () => last.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })));
+    expect(document.activeElement).toBe(first);
+    await act(async () => first.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })));
+    expect(document.activeElement).toBe(last);
+    document.body.focus();
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Ctrl+K does not open the session switcher over Settings', async () => {
+    vi.stubGlobal('requestAnimationFrame', () => 1);
+    desktop();
+    await mount(<App/>);
+    await act(async () => settingsButton(container!).click());
+    await act(async () => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', ctrlKey: true })));
+    expect(container!.querySelector('.switcher')).toBeNull();
+    expect(container!.querySelector('[data-settings-view]')).not.toBeNull();
+  });
 });
