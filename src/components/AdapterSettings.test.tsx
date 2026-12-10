@@ -7,7 +7,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.json';
 import previewFixture from '../../src-tauri/tests/fixtures/ipc/launch_preview.json';
-import { AdapterSettings, ADAPTER_ERRORS, REPORT_ERRORS } from './AdapterSettings';
+import { AdapterSettings, ADAPTER_ERRORS, REPORT_ERRORS, planSave } from './AdapterSettings';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
@@ -169,7 +169,7 @@ describe('AdapterSettings', () => {
     expect(onReport).toHaveBeenCalledTimes(1);
     expect(onReport).toHaveBeenCalledWith(report());
     expect(lastAdapterReports().get('claude')).toEqual(report());
-    expect(row(page).textContent).toContain('Connected');
+    expect(row(page).textContent).toContain('Connection test passed');
     expect(row(page).textContent).toContain('claude-agent-acp');
     expect(row(page).textContent).toContain('Version: not reported');
   });
@@ -178,7 +178,7 @@ describe('AdapterSettings', () => {
     backend({ adapter_test: () => report({ stage: 'initialize', error_code: 'session_failed', saved_mode_status: 'not_set', modes: [] }) });
     const page = await render();
     await testConnection(page);
-    expect(row(page).textContent).not.toContain('Connected');
+    expect(row(page).textContent).not.toContain('Connection test passed');
     expect(row(page).textContent).toContain(en['adapters.failure.session_failed']);
   });
 
@@ -304,15 +304,19 @@ describe('AdapterSettings', () => {
     expect(row(page).textContent).not.toContain(en['adapters.report.stderrWithheld']);
   });
 
-  it('scratch_unavailable names the folder of this adapter in both languages', async () => {
-    backend({ adapter_test: () => { throw { code: 'scratch_unavailable', message: 'the test folder is not usable (delete adapter-test/claude in the app data folder and retry)' }; } });
+  it('scratch_unavailable never asks to delete the adapter folder (it may be a link) in both languages', async () => {
+    backend({ adapter_test: () => { throw { code: 'scratch_unavailable', message: 'the test folder is not usable' }; } });
     let page = await render();
     await testConnection(page);
-    expect(row(page).querySelector('[role="alert"]')?.textContent).toBe(en['adapters.error.scratch_unavailable'].replace('{id}', 'claude'));
+    expect(row(page).querySelector('[role="alert"]')?.textContent).toBe(en['adapters.error.scratch_unavailable']);
     act(() => root?.unmount());
     page = await render('zh-TW');
     await click(button(row(page), zh['adapters.test']));
-    expect(row(page).querySelector('[role="alert"]')?.textContent).toBe(zh['adapters.error.scratch_unavailable'].replace('{id}', 'claude'));
+    expect(row(page).querySelector('[role="alert"]')?.textContent).toBe(zh['adapters.error.scratch_unavailable']);
+    for (const catalog of [en, zh]) {
+      expect(catalog['adapters.error.scratch_unavailable']).not.toContain('{id}');
+      expect(catalog['adapters.error.scratch_unavailable']).toContain('adapter-test');
+    }
   });
 
   it('detected agents show the launch preview (program and every argument) before saving with its digest', async () => {
@@ -402,11 +406,109 @@ describe('AdapterSettings', () => {
     backend({ adapters_discover: () => [detected] });
     const page = await render();
     await testConnection(page);
-    expect(row(page).querySelector('[role="status"]')?.textContent).toContain('Connected');
+    expect(row(page).querySelector('[role="status"]')?.textContent).toContain('Connection test passed');
     await click(button(candidate(page, 'codex'), 'Add'));
     const shown = page.querySelector<HTMLElement>('[data-launch-preview]')!;
     expect(shown.getAttribute('role')).toBe('group');
     expect(shown.contains(document.activeElement)).toBe(true);
+  });
+
+  it('a proposal starts from the file on disk, so an adapter added elsewhere is kept', async () => {
+    let stored: AdapterConfig[] = [structuredClone(claude)];
+    backend({ adapters_discover: () => [detected], adapters_list: () => ({ version: 1, adapters: structuredClone(stored) }) });
+    const page = await render();
+    stored = [...stored, { ...detected.suggested, id: 'gemini', label: 'Gemini' }];
+    await click(button(candidate(page, 'codex'), 'Add'));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    const saved = calls('adapters_save')[0]!;
+    expect((saved.file as { adapters: AdapterConfig[] }).adapters.map(a => a.id)).toEqual(['claude', 'gemini', 'codex']);
+    expect(saved.shownDigests).toEqual({ codex: preview.digest });
+  });
+
+  it('a failed save reloads the list and moves focus to the error', async () => {
+    let stored: AdapterConfig[] = [structuredClone(claude)];
+    backend({
+      adapters_discover: () => [detected],
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored) }),
+      adapters_save: () => { stored = [...stored, { ...detected.suggested, id: 'gemini', label: 'Gemini' }]; throw { code: 'launch_preview_changed', message: 'x' }; },
+    });
+    const page = await render();
+    await click(button(candidate(page, 'codex'), 'Add'));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(page.querySelector('[data-adapter-id="gemini"]')).not.toBeNull();
+    expect(document.activeElement?.textContent).toBe(en['adapters.error.launch_preview_changed']);
+  });
+
+  it('a successful save moves focus to the "Saved" message', async () => {
+    backend({ adapters_discover: () => [detected] });
+    const page = await render();
+    await click(button(candidate(page, 'codex'), 'Add'));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(document.activeElement?.getAttribute('role')).toBe('status');
+    expect(document.activeElement?.textContent).toBe(en['adapters.saved']);
+  });
+
+  it('while a save runs every proposal entry is disabled', async () => {
+    let finish: () => void = () => undefined;
+    backend({ adapters_discover: () => [detected], adapters_save: () => new Promise<void>(resolve => { finish = resolve; }) });
+    const page = await render();
+    await testConnection(page);
+    await click(row(page).querySelector<HTMLInputElement>('input[type="radio"][value="plan"]')!);
+    await click(button(page, 'Add manually'));
+    await click(button(candidate(page, 'codex'), 'Add'));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(button(candidate(page, 'codex'), 'Add').disabled).toBe(true);
+    expect(button(row(page), 'Save mode').disabled).toBe(true);
+    expect(button(page.querySelector<HTMLElement>('form[data-manual-adapter]')!, 'Review launch').disabled).toBe(true);
+    await act(async () => finish());
+  });
+
+  it('a save that changes the launch drops the old report and row error; nothing new shows no preview', async () => {
+    const shim: AdapterConfig = { ...claude, launch: { type: 'executable', program: 'C:\\npm\\claude-agent-acp.cmd' } };
+    let stored: AdapterConfig[] = [shim];
+    let tests = 0;
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored) }),
+      adapters_discover: () => [{ suggested: { ...claude, permission_mode: undefined }, source: 'npm global' }],
+      adapter_test: () => { tests += 1; if (tests === 1) return report(); throw { code: 'adapter_shim', message: 'shim' }; },
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; },
+    });
+    const page = await render();
+    await testConnection(page);
+    await testConnection(page);
+    expect(row(page).textContent).toContain('Connection test passed');
+    await click(button(row(page), 'Use the detected Node script'));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(row(page).textContent).toContain(en['adapters.status.untested']);
+    expect(row(page).querySelector('[role="alert"]')).toBeNull();
+    expect(lastAdapterReports().has('claude')).toBe(false);
+
+    await testConnection(page);
+    stored = [{ ...stored[0]!, launch: claude.launch }];
+    await click(button(row(page), 'Use the detected Node script'));
+    expect(page.querySelector('[data-launch-preview]')).toBeNull();
+    expect(page.textContent).toContain(en['adapters.noChanges']);
+  });
+
+  it('a failed discovery never says no agent was found', async () => {
+    backend({ adapters_discover: () => { throw { code: 'internal', message: 'boom' }; } });
+    const page = await render();
+    expect(page.textContent).not.toContain(en['adapters.nothingDetected']);
+    expect(page.textContent).not.toContain(en['adapters.detected.loading']);
+    expect(button(page, 'Search again')).toBeTruthy();
+  });
+
+  it('any stderr the report carries is shown, whatever the failure code', async () => {
+    backend({ adapter_test: () => report({ stage: 'initialize', error_code: 'session_failed', modes: [], stderr_tail: 'boom' }) });
+    const page = await render();
+    await testConnection(page);
+    expect(row(page).querySelector('pre')?.textContent).toBe('boom');
+  });
+
+  it('planSave lists the adapters a save would remove', () => {
+    const current = { version: 1, adapters: [claude, detected.suggested] };
+    const next = { version: 1, adapters: [{ ...claude, permission_mode: 'plan' }] };
+    expect(planSave(current, next)).toEqual({ changed: [next.adapters[0]], removed: ['codex'] });
   });
 
   it('demo mode calls no IPC and says agents are set up in the desktop app', async () => {
