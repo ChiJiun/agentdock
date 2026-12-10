@@ -18,12 +18,30 @@ export function SettingsView({ initialSection, onClose }: { initialSection?: str
   const [section, setSection] = useState<SettingsSection>(isSection(initialSection) ? initialSection : 'agents');
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), []);
-  function keys(event: ReactKeyboardEvent<HTMLDivElement>) {
-    if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
-    event.stopPropagation();
-    onClose();
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.isComposing || event.keyCode === 229) return;
+      event.preventDefault();
+      onClose();
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [onClose]);
+  /** Same Tab cycling as SessionSwitcher's trapFocus: the page behind the overlay is not reachable. */
+  function trapFocus(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key !== 'Tab') return;
+    const dialog = event.currentTarget;
+    const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+    if (!focusable.length) { event.preventDefault(); return; }
+    const first = focusable[0]!;
+    const last = focusable[focusable.length - 1]!;
+    if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+      event.preventDefault(); last.focus();
+    } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+      event.preventDefault(); first.focus();
+    }
   }
-  return <div className="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="settings-title" data-settings-view onKeyDown={keys}>
+  return <div className="settings-overlay" role="dialog" aria-modal="true" aria-labelledby="settings-title" data-settings-view onKeyDown={trapFocus}>
     <div className="settings-page">
       <header className="settings-header">
         <h2 id="settings-title" tabIndex={-1} ref={heading}>{tr('settings.title')}</h2>
