@@ -16,7 +16,7 @@ import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, DECISIONS, MARKER_CONFUSABLES, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
+  APPROVALS_POLL_MS, DECISIONS, MARKER_CJK, MARKER_CONFUSABLES, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
   looksLikeMarker,
   type ApprovalView, type Decision, type ResolveError,
 } from '../ipc/approvals';
@@ -892,12 +892,18 @@ describe('IPC contract', () => {
   });
 
   it('marker_look_alikes_match_the_backend_fixture', () => {
-    // #149 round 4 review: one look-alike table on both sides (as sets), and every shared case agrees.
+    // #149 round 4, #176 round 1 reviews: the same algorithm on both sides, so every shared case agrees, and one
+    // table and one set of CJK ranges (as sets).
+    const missed = [...markerFixture.looks_like_marker, ...markerFixture.accepted_false_positives]
+      .filter(text => !looksLikeMarker(text));
+    expect(missed).toEqual([]);
+    expect(markerFixture.plain.filter(looksLikeMarker)).toEqual([]);
     const table = Object.entries(MARKER_CONFUSABLES);
     expect(new Set(table.map(([from, to]) => `${from}${to}`)))
       .toEqual(new Set(markerFixture.confusables.map(([from, to]) => `${from}${to}`)));
     expect(table.length).toBe(markerFixture.confusables.length);
-    for (const text of markerFixture.looks_like_marker) expect(looksLikeMarker(text), JSON.stringify(text)).toBe(true);
-    for (const text of markerFixture.plain) expect(looksLikeMarker(text), JSON.stringify(text)).toBe(false);
+    expect(new Set(MARKER_CJK.map(([lo, hi]) => `${lo}-${hi}`)))
+      .toEqual(new Set(markerFixture.cjk_ranges.map(([lo, hi]) => `${parseInt(lo, 16)}-${parseInt(hi, 16)}`)));
+    expect(MARKER_CJK.length).toBe(markerFixture.cjk_ranges.length);
   });
 });

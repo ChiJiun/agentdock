@@ -1,306 +1,167 @@
-//! Text an approval card could not tell from one of the redactor's markers (#149 round 4 review):
-//! `[REDACTED:…]`, `…[truncated N chars]` or a reserved placeholder, written by the agent with
-//! look-alike characters. A card whose input holds such text needs a reveal before approving.
+//! Text an approval card could not tell from one of the redactor's markers (#149 round 4, #176
+//! round 1 reviews): `[REDACTED:…]`, `…[truncated N chars]` or a reserved placeholder, written by
+//! the agent with look-alike characters. A card whose input holds such text needs a reveal before
+//! approving.
 //!
-//! The comparison form is a simplified NFKC plus a small confusables table (no Unicode
-//! normalization crate is in `Cargo.lock`): default-ignorable characters and combining marks are
-//! removed, the compatibility ranges that can spell the marker letters (full-width forms,
-//! mathematical alphanumerics, circled and squared letters, spaces) are folded to ASCII, then
-//! [`CONFUSABLES`] maps Latin, Cyrillic, Greek, Armenian, Cherokee and Lisu look-alikes. A
-//! bracket followed by a word that mixes ASCII and other letters counts too, so a look-alike
-//! missing from the table still needs a reveal. Flagging too much costs one click; missing one
-//! would let a forged marker pass as AgentDock's (`tests/fixtures/marker_lookalikes.json`, shared
-//! with `src/ipc/approvals.ts`).
+//! No list of look-alikes decides it: every list left some out (#176 round 1). The input is
+//! searched for `redacted` or `truncated` (or either reversed) letter by letter, brackets and
+//! colons ignored:
+//! - an ASCII letter must be that letter, unless a non-ASCII character follows it (a combining
+//!   mark may turn it into another);
+//! - any other ASCII character may be skipped;
+//! - any non-ASCII character may stand for any letter, or be skipped (marks, format controls,
+//!   spaces and punctuation of any script).
+//!
+//! A match needs [`CREDIT`] letters that read as the word: an ASCII letter, a non-ASCII letter
+//! outside the [`CJK`] scripts, or a [`CONFUSABLES`] entry for that letter. So a word of any
+//! script but CJK counts without a table; only CJK text, which would otherwise flag every Chinese
+//! sentence, and symbols need one. Flagging too much costs one click; missing one would let a
+//! forged marker pass as AgentDock's (`tests/fixtures/marker_lookalikes.json`, shared with
+//! `src/ipc/approvals.ts`, which mirrors this algorithm).
 
-use std::collections::HashMap;
-use std::sync::LazyLock;
+/// The words searched, reversed too (a right-to-left override shows them the other way round).
+const WORDS: [&str; 4] = ["redacted", "truncated", "detcader", "detacnurt"];
 
-/// Look-alike → the ASCII character it passes for (lower case). Mirrored by `MARKER_CONFUSABLES`
-/// in `src/ipc/approvals.ts`; both equal the fixture's `confusables` as sets.
+/// Letters of a match that must read as the word (see the module doc).
+pub(crate) const CREDIT: u8 = 4;
+
+/// CJK characters and symbols → the letter of [`WORDS`] they pass for. Only for characters that
+/// earn no credit otherwise (CJK letters, symbols); mirrored by `MARKER_CONFUSABLES` in
+/// `src/ipc/approvals.ts`, both equal to the fixture's `confusables` as sets.
 pub(crate) const CONFUSABLES: &[(char, char)] = &[
-    // Latin small capitals, IPA and dotless i
-    ('\u{0131}', 'i'),
-    ('\u{0251}', 'a'),
-    ('\u{0261}', 'g'),
-    ('\u{0274}', 'n'),
-    ('\u{0280}', 'r'),
-    ('\u{1D00}', 'a'),
-    ('\u{1D04}', 'c'),
-    ('\u{1D05}', 'd'),
-    ('\u{1D07}', 'e'),
-    ('\u{1D1B}', 't'),
-    ('\u{1D1C}', 'u'),
-    // modifier and subscript letters
-    ('\u{1D2C}', 'a'),
-    ('\u{1D30}', 'd'),
-    ('\u{1D31}', 'e'),
-    ('\u{1D3A}', 'n'),
-    ('\u{1D3F}', 'r'),
-    ('\u{1D40}', 't'),
-    ('\u{1D41}', 'u'),
-    ('\u{1D43}', 'a'),
-    ('\u{1D48}', 'd'),
-    ('\u{1D49}', 'e'),
-    ('\u{1D57}', 't'),
-    ('\u{1D58}', 'u'),
-    ('\u{207F}', 'n'),
-    ('\u{02B3}', 'r'),
-    ('\u{1D9C}', 'c'),
-    ('\u{2090}', 'a'),
-    ('\u{2091}', 'e'),
-    ('\u{209C}', 't'),
-    ('\u{2099}', 'n'),
-    ('\u{1D63}', 'r'),
-    ('\u{1D64}', 'u'),
-    // letterlike symbols and Roman numerals
-    ('\u{2102}', 'c'),
-    ('\u{212D}', 'c'),
-    ('\u{2145}', 'd'),
-    ('\u{2146}', 'd'),
-    ('\u{2147}', 'e'),
-    ('\u{212F}', 'e'),
-    ('\u{2130}', 'e'),
-    ('\u{211B}', 'r'),
-    ('\u{211C}', 'r'),
-    ('\u{211D}', 'r'),
-    ('\u{2115}', 'n'),
-    ('\u{2148}', 'i'),
-    ('\u{2110}', 'i'),
-    ('\u{2111}', 'i'),
-    ('\u{2160}', 'i'),
-    ('\u{2170}', 'i'),
-    ('\u{216D}', 'c'),
-    ('\u{217D}', 'c'),
-    ('\u{216E}', 'd'),
-    ('\u{217E}', 'd'),
-    ('\u{216F}', 'm'),
-    ('\u{217F}', 'm'),
-    // Cyrillic
-    ('\u{0410}', 'a'),
-    ('\u{0430}', 'a'),
-    ('\u{0412}', 'b'),
-    ('\u{0432}', 'b'),
-    ('\u{0415}', 'e'),
-    ('\u{0435}', 'e'),
-    ('\u{0401}', 'e'),
-    ('\u{0451}', 'e'),
-    ('\u{041A}', 'k'),
-    ('\u{043A}', 'k'),
-    ('\u{041C}', 'm'),
-    ('\u{043C}', 'm'),
-    ('\u{041D}', 'h'),
-    ('\u{043D}', 'h'),
-    ('\u{041E}', 'o'),
-    ('\u{043E}', 'o'),
-    ('\u{0420}', 'p'),
-    ('\u{0440}', 'p'),
-    ('\u{0421}', 'c'),
-    ('\u{0441}', 'c'),
-    ('\u{0422}', 't'),
-    ('\u{0442}', 't'),
-    ('\u{0423}', 'y'),
-    ('\u{0443}', 'y'),
-    ('\u{0425}', 'x'),
-    ('\u{0445}', 'x'),
-    ('\u{0405}', 's'),
-    ('\u{0455}', 's'),
-    ('\u{0406}', 'i'),
-    ('\u{0456}', 'i'),
-    ('\u{0408}', 'j'),
-    ('\u{0458}', 'j'),
-    ('\u{0500}', 'd'),
-    ('\u{0501}', 'd'),
-    ('\u{043F}', 'n'),
-    ('\u{04BA}', 'h'),
-    ('\u{04BB}', 'h'),
-    ('\u{0433}', 'r'),
-    ('\u{051B}', 'q'),
-    ('\u{051D}', 'w'),
-    // Greek
-    ('\u{0391}', 'a'),
-    ('\u{03B1}', 'a'),
-    ('\u{0392}', 'b'),
-    ('\u{0395}', 'e'),
-    ('\u{03B5}', 'e'),
-    ('\u{0396}', 'z'),
-    ('\u{0397}', 'h'),
-    ('\u{0399}', 'i'),
-    ('\u{03B9}', 'i'),
-    ('\u{039A}', 'k'),
-    ('\u{03BA}', 'k'),
-    ('\u{039C}', 'm'),
-    ('\u{039D}', 'n'),
-    ('\u{03BD}', 'v'),
-    ('\u{039F}', 'o'),
-    ('\u{03BF}', 'o'),
-    ('\u{03A1}', 'p'),
-    ('\u{03C1}', 'p'),
-    ('\u{03A4}', 't'),
-    ('\u{03C4}', 't'),
-    ('\u{03A5}', 'y'),
-    ('\u{03C5}', 'u'),
-    ('\u{03A7}', 'x'),
-    ('\u{03C7}', 'x'),
-    ('\u{03F2}', 'c'),
-    ('\u{03F9}', 'c'),
-    ('\u{03F3}', 'j'),
-    // Armenian
-    ('\u{0555}', 'o'),
-    ('\u{0585}', 'o'),
-    ('\u{0578}', 'n'),
-    ('\u{054D}', 'u'),
-    ('\u{057D}', 'u'),
-    ('\u{0570}', 'h'),
-    // Cherokee
-    ('\u{13AA}', 'a'),
-    ('\u{13DF}', 'c'),
-    ('\u{13A0}', 'd'),
-    ('\u{13AC}', 'e'),
-    ('\u{13A1}', 'r'),
-    ('\u{13A2}', 't'),
-    ('\u{13BB}', 'h'),
-    ('\u{13E6}', 'k'),
-    ('\u{13B7}', 'm'),
-    ('\u{13E2}', 'p'),
-    ('\u{13DA}', 's'),
-    ('\u{13D9}', 'v'),
-    ('\u{13B3}', 'w'),
-    ('\u{13C3}', 'z'),
-    // Lisu
-    ('\u{A4EE}', 'a'),
-    ('\u{A4DA}', 'c'),
-    ('\u{A4D3}', 'd'),
-    ('\u{A4F0}', 'e'),
-    ('\u{A4E3}', 'r'),
-    ('\u{A4D4}', 't'),
-    ('\u{A4F4}', 'u'),
-    ('\u{A4E0}', 'n'),
-    // left square bracket look-alikes
-    ('\u{2045}', '['),
-    ('\u{2772}', '['),
-    ('\u{27E6}', '['),
-    ('\u{3010}', '['),
-    ('\u{3014}', '['),
-    ('\u{3016}', '['),
-    ('\u{3018}', '['),
-    ('\u{301A}', '['),
-    ('\u{FE47}', '['),
-    ('\u{FE5D}', '['),
-    ('\u{298B}', '['),
-    // colon look-alikes
-    ('\u{2236}', ':'),
-    ('\u{02D0}', ':'),
-    ('\u{A789}', ':'),
-    ('\u{02F8}', ':'),
-    ('\u{05C3}', ':'),
-    ('\u{0589}', ':'),
-    ('\u{16EC}', ':'),
-    ('\u{FE30}', ':'),
-    ('\u{FE55}', ':'),
-    ('\u{FE13}', ':'),
-    ('\u{0703}', ':'),
-    ('\u{0704}', ':'),
+    ('\u{5C3A}', 'r'),
+    ('\u{4E47}', 'e'),
+    ('\u{30E8}', 'e'),
+    ('\u{314C}', 'e'),
+    ('\u{22FF}', 'e'),
+    ('\u{2208}', 'e'),
+    ('\u{20AC}', 'e'),
+    ('\u{5200}', 'd'),
+    ('\u{5342}', 'a'),
+    ('\u{4E39}', 'a'),
+    ('\u{30E0}', 'a'),
+    ('\u{2206}', 'a'),
+    ('\u{237A}', 'a'),
+    ('\u{531A}', 'c'),
+    ('\u{3108}', 'c'),
+    ('\u{3137}', 'c'),
+    ('\u{2282}', 'c'),
+    ('\u{2201}', 'c'),
+    ('\u{00A2}', 'c'),
+    ('\u{3112}', 't'),
+    ('\u{4E05}', 't'),
+    ('\u{4E03}', 't'),
+    ('\u{22A4}', 't'),
+    ('\u{252C}', 't'),
+    ('\u{2020}', 't'),
+    ('\u{51F5}', 'u'),
+    ('\u{3129}', 'u'),
+    ('\u{222A}', 'u'),
+    ('\u{2294}', 'u'),
+    ('\u{51E0}', 'n'),
+    ('\u{5182}', 'n'),
+    ('\u{2229}', 'n'),
+    ('\u{2293}', 'n'),
 ];
 
-static TABLE: LazyLock<HashMap<char, char>> =
-    LazyLock::new(|| CONFUSABLES.iter().copied().collect());
+/// Hangul, CJK symbols, kana, Bopomofo and ideographs: their letters earn credit only through
+/// [`CONFUSABLES`]. A range left out only flags more. Mirrored by `MARKER_CJK` in
+/// `src/ipc/approvals.ts`, both equal to the fixture's `cjk_ranges`.
+pub(crate) const CJK: &[(u32, u32)] = &[
+    (0x1100, 0x11FF),
+    (0x3000, 0x9FFF),
+    (0xA960, 0xA97F),
+    (0xAC00, 0xD7FF),
+    (0xF900, 0xFAFF),
+    (0xFF66, 0xFFDC),
+    (0x1B000, 0x1B2FF),
+    (0x20000, 0x3FFFF),
+];
 
 /// Whether `raw` could read as one of the redactor's markers on a card.
 pub(crate) fn looks_like_marker(raw: &str) -> bool {
     if raw.contains(['\u{E000}', '\u{E001}']) {
         return true;
     }
-    let folded: String = raw.chars().filter(|&c| !ignored(c)).map(compat).collect();
-    if mixed_word_after_bracket(&folded) {
-        return true;
+    let chars: Vec<char> = raw.chars().collect();
+    let glyphs: Vec<Glyph> = (0..chars.len()).map(|i| Glyph::of(&chars, i)).collect();
+    WORDS.iter().any(|w| spells(&glyphs, w.as_bytes()))
+}
+
+#[derive(Clone, Copy)]
+enum Glyph {
+    /// An ASCII letter (lower case) followed by an ASCII character or nothing.
+    Letter(u8),
+    /// An ASCII letter followed by a non-ASCII character.
+    Marked(u8),
+    /// Any other ASCII character.
+    Skip,
+    /// A non-ASCII character: whether it reads as any letter, and as which letter by the table.
+    Other { letter: bool, reads: Option<u8> },
+}
+
+impl Glyph {
+    fn of(chars: &[char], i: usize) -> Self {
+        let c = chars[i];
+        if c.is_ascii_alphabetic() {
+            let lower = c.to_ascii_lowercase() as u8;
+            return match chars.get(i + 1) {
+                Some(next) if !next.is_ascii() => Glyph::Marked(lower),
+                _ => Glyph::Letter(lower),
+            };
+        }
+        if c.is_ascii() {
+            return Glyph::Skip;
+        }
+        let cjk = CJK
+            .iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&u32::from(c)));
+        Glyph::Other {
+            letter: c.is_alphabetic() && !cjk,
+            reads: CONFUSABLES
+                .iter()
+                .find(|&&(from, _)| from == c)
+                .map(|&(_, to)| to as u8),
+        }
     }
-    let skeleton: String = folded
-        .chars()
-        .map(|c| confusable(c).unwrap_or(c).to_ascii_lowercase())
-        .collect();
-    skeleton.contains("[redacted")
-        || skeleton.contains("[truncated")
-        || skeleton.contains("redacted:")
-        || skeleton.match_indices("truncated").any(|(i, w)| {
-            skeleton[i + w.len()..]
-                .trim_start_matches(' ')
-                .starts_with(|c: char| c.is_ascii_digit())
-        })
-}
 
-fn confusable(c: char) -> Option<char> {
-    if c.is_ascii() {
-        None
-    } else {
-        TABLE.get(&c).copied()
+    /// The credit of this glyph standing for `letter`; `None`: it cannot.
+    fn credit(self, letter: u8) -> Option<u8> {
+        match self {
+            Glyph::Letter(l) => (l == letter).then_some(1),
+            Glyph::Marked(l) => Some(u8::from(l == letter)),
+            Glyph::Skip => None,
+            Glyph::Other { letter: any, reads } => Some(u8::from(any || reads == Some(letter))),
+        }
+    }
+
+    fn skippable(self) -> bool {
+        matches!(self, Glyph::Skip | Glyph::Other { .. })
     }
 }
 
-/// Default-ignorable code points (zero-width, bidi and other format controls, variation
-/// selectors, fillers, tags) and combining marks: invisible, or only a mark on a letter.
-fn ignored(c: char) -> bool {
-    matches!(
-        u32::from(c),
-        0x00AD
-            | 0x034F
-            | 0x061C
-            | 0x115F..=0x1160
-            | 0x17B4..=0x17B5
-            | 0x180B..=0x180F
-            | 0x200B..=0x200F
-            | 0x202A..=0x202E
-            | 0x2060..=0x206F
-            | 0x3164
-            | 0xFE00..=0xFE0F
-            | 0xFEFF
-            | 0xFFA0
-            | 0xFFF0..=0xFFF8
-            | 0x1BCA0..=0x1BCA3
-            | 0x1D173..=0x1D17A
-            | 0xE0000..=0xE0FFF
-            | 0x0300..=0x036F
-            | 0x0483..=0x0489
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
-}
-
-/// The NFKC mapping of the compatibility ranges that spell ASCII letters, digits, brackets and
-/// colons: full-width forms, mathematical alphanumerics, circled and squared letters, spaces.
-fn compat(c: char) -> char {
-    let cp = u32::from(c);
-    let letter = |i: u32| if i < 26 { 0x41 + i } else { 0x61 + i - 26 };
-    let mapped = match cp {
-        0xFF01..=0xFF5E => cp - 0xFEE0,
-        0x1D400..=0x1D6A3 => letter((cp - 0x1D400) % 52),
-        0x1D7CE..=0x1D7FF => 0x30 + (cp - 0x1D7CE) % 10,
-        0x24B6..=0x24CF => 0x41 + cp - 0x24B6,
-        0x24D0..=0x24E9 => 0x61 + cp - 0x24D0,
-        0x1F130..=0x1F149 => 0x41 + cp - 0x1F130,
-        0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000 => 0x20,
-        _ => cp,
-    };
-    char::from_u32(mapped).unwrap_or(c)
-}
-
-/// A bracket (or a look-alike of one) followed by a word mixing ASCII and other letters: a
-/// look-alike the table does not know.
-fn mixed_word_after_bracket(text: &str) -> bool {
-    text.split(|c: char| c == '[' || confusable(c) == Some('['))
-        .skip(1)
-        .any(|rest| {
-            let (mut ascii, mut other) = (false, false);
-            for c in rest.chars().take_while(|c| c.is_alphabetic()) {
-                if c.is_ascii() {
-                    ascii = true;
-                } else {
-                    other = true;
-                }
+/// Whether `glyphs` hold `word` (see the module doc) with at least [`CREDIT`] credit.
+fn spells(glyphs: &[Glyph], word: &[u8]) -> bool {
+    // best[j]: the most credit of a match of word[..j] that ends at the current glyph.
+    let mut best = [None::<u8>; 10];
+    let n = word.len();
+    for &g in glyphs {
+        let mut next = [None::<u8>; 10];
+        if g.skippable() {
+            next[1..n].copy_from_slice(&best[1..n]);
+        }
+        for j in 0..n {
+            let have = if j == 0 { Some(0) } else { best[j] };
+            if let (Some(have), Some(k)) = (have, g.credit(word[j])) {
+                next[j + 1] = next[j + 1].max(Some(have + k));
             }
-            ascii && other
-        })
+        }
+        if next[n].is_some_and(|c| c >= CREDIT) {
+            return true;
+        }
+        best = next;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -322,9 +183,15 @@ mod tests {
             .collect()
     }
 
+    fn cjk(c: char) -> bool {
+        CJK.iter()
+            .any(|&(lo, hi)| (lo..=hi).contains(&u32::from(c)))
+    }
+
     #[test]
-    fn confusables_equal_the_shared_fixture() {
-        let fixture: BTreeSet<(char, char)> = fixture()["confusables"]
+    fn table_and_ranges_equal_the_shared_fixture() {
+        let fixture = fixture();
+        let pairs: BTreeSet<(char, char)> = fixture["confusables"]
             .as_array()
             .unwrap()
             .iter()
@@ -339,46 +206,79 @@ mod tests {
             .collect();
         let table: BTreeSet<(char, char)> = CONFUSABLES.iter().copied().collect();
         assert_eq!(table.len(), CONFUSABLES.len(), "no look-alike twice");
-        assert_eq!(table, fixture);
+        assert_eq!(table, pairs);
+        let ranges: BTreeSet<(u32, u32)> = fixture["cjk_ranges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                let hex = |i: usize| u32::from_str_radix(r[i].as_str().unwrap(), 16).unwrap();
+                (hex(0), hex(1))
+            })
+            .collect();
+        assert_eq!(ranges, CJK.iter().copied().collect::<BTreeSet<_>>());
+        assert_eq!(ranges.len(), CJK.len());
         for &(from, to) in CONFUSABLES {
-            assert!(!from.is_ascii() && to.is_ascii(), "{from:?} → {to:?}");
-            assert!(!to.is_ascii_uppercase(), "{from:?} maps to lower case");
+            assert!(
+                WORDS[0].contains(to) || WORDS[1].contains(to),
+                "{from:?} → {to:?}"
+            );
+            // A letter outside the CJK ranges earns credit anyway: the entry would be dead.
+            assert!(
+                !from.is_alphabetic() || cjk(from),
+                "{from:?} needs no entry"
+            );
         }
     }
 
     #[test]
     fn every_shared_look_alike_needs_a_reveal() {
-        for text in strings(&fixture()["looks_like_marker"]) {
-            assert!(looks_like_marker(&text), "{text:?}");
-        }
+        let missed: Vec<String> = strings(&fixture()["looks_like_marker"])
+            .into_iter()
+            .chain(strings(&fixture()["accepted_false_positives"]))
+            .filter(|t| !looks_like_marker(t))
+            .collect();
+        assert!(missed.is_empty(), "{missed:?}");
     }
 
     #[test]
     fn plain_text_does_not() {
-        for text in strings(&fixture()["plain"]) {
-            assert!(!looks_like_marker(&text), "{text:?}");
-        }
+        let flagged: Vec<String> = strings(&fixture()["plain"])
+            .into_iter()
+            .filter(|t| looks_like_marker(t))
+            .collect();
+        assert!(flagged.is_empty(), "{flagged:?}");
     }
 
-    /// Every entry of the table on its own spells a marker: no entry is dead.
+    /// Each entry is the one letter that lifts a match to [`CREDIT`]: three ASCII letters of the
+    /// word, the entry, and a CJK character with no entry (口) for the rest.
     #[test]
-    fn each_table_entry_is_used() {
+    fn each_table_entry_earns_the_missing_credit() {
+        assert_eq!(CREDIT, 4, "the texts below hold three other letters");
         for &(from, to) in CONFUSABLES {
-            let text = match to {
-                '[' => format!("{from}REDACTED x"),
-                ':' => format!("REDACTED{from} x"),
-                letter => {
-                    let word = ["redacted", "truncated"]
-                        .into_iter()
-                        .find(|w| w.contains(letter));
-                    match word {
-                        Some(w) => format!("[{}", w.replacen(letter, &from.to_string(), 1)),
-                        // A letter of neither word: only the mixed-word rule sees it.
-                        None => format!("[RE{from}DACTED"),
-                    }
-                }
+            let word = WORDS[..2].iter().find(|w| w.contains(to)).unwrap();
+            let at = word.find(to).unwrap();
+            let text = |c: char| -> String {
+                let mut ascii = 0;
+                word.chars()
+                    .enumerate()
+                    .map(|(i, l)| match i {
+                        _ if i == at => c,
+                        _ if ascii < 3 => {
+                            ascii += 1;
+                            l
+                        }
+                        _ => '\u{53E3}',
+                    })
+                    .collect()
             };
-            assert!(looks_like_marker(&text), "{from:?} in {text:?}");
+            assert!(
+                looks_like_marker(&text(from)),
+                "{from:?} in {:?}",
+                text(from)
+            );
+            let without = text('\u{53E3}');
+            assert!(!looks_like_marker(&without), "{without:?}");
         }
     }
 }

@@ -144,55 +144,86 @@ export function singleLine(text: string, lookAlike = true): { text: string; hidd
   return visibleCommand(text.replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎').replace(/\t/g, ' '), lookAlike);
 }
 
+// not IPC: look-alike table and CJK ranges shared with lookalike.rs through marker_lookalikes.json
 /**
- * Look-alike → the ASCII character it passes for. Mirror of `CONFUSABLES` in
- * crates/agentdock-orchestrator/src/lookalike.rs; both equal marker_lookalikes.json `confusables` as sets.
+ * CJK characters and symbols → the letter of `redacted` / `truncated` they pass for. Mirror of `CONFUSABLES`
+ * in crates/agentdock-orchestrator/src/lookalike.rs; both equal marker_lookalikes.json `confusables` as sets.
  */
 export const MARKER_CONFUSABLES: Readonly<Record<string, string>> = Object.fromEntries([
-  ['\u{0131}', 'i'], ['\u{0251}', 'a'], ['\u{0261}', 'g'], ['\u{0274}', 'n'], ['\u{0280}', 'r'], ['\u{1D00}', 'a'], ['\u{1D04}', 'c'], ['\u{1D05}', 'd'], ['\u{1D07}', 'e'], ['\u{1D1B}', 't'], ['\u{1D1C}', 'u'],
-  ['\u{1D2C}', 'a'], ['\u{1D30}', 'd'], ['\u{1D31}', 'e'], ['\u{1D3A}', 'n'], ['\u{1D3F}', 'r'], ['\u{1D40}', 't'], ['\u{1D41}', 'u'], ['\u{1D43}', 'a'], ['\u{1D48}', 'd'], ['\u{1D49}', 'e'], ['\u{1D57}', 't'], ['\u{1D58}', 'u'], ['\u{207F}', 'n'], ['\u{02B3}', 'r'], ['\u{1D9C}', 'c'], ['\u{2090}', 'a'], ['\u{2091}', 'e'], ['\u{209C}', 't'], ['\u{2099}', 'n'], ['\u{1D63}', 'r'], ['\u{1D64}', 'u'],
-  ['\u{2102}', 'c'], ['\u{212D}', 'c'], ['\u{2145}', 'd'], ['\u{2146}', 'd'], ['\u{2147}', 'e'], ['\u{212F}', 'e'], ['\u{2130}', 'e'], ['\u{211B}', 'r'], ['\u{211C}', 'r'], ['\u{211D}', 'r'], ['\u{2115}', 'n'], ['\u{2148}', 'i'], ['\u{2110}', 'i'], ['\u{2111}', 'i'], ['\u{2160}', 'i'], ['\u{2170}', 'i'], ['\u{216D}', 'c'], ['\u{217D}', 'c'], ['\u{216E}', 'd'], ['\u{217E}', 'd'], ['\u{216F}', 'm'], ['\u{217F}', 'm'],
-  ['\u{0410}', 'a'], ['\u{0430}', 'a'], ['\u{0412}', 'b'], ['\u{0432}', 'b'], ['\u{0415}', 'e'], ['\u{0435}', 'e'], ['\u{0401}', 'e'], ['\u{0451}', 'e'], ['\u{041A}', 'k'], ['\u{043A}', 'k'], ['\u{041C}', 'm'], ['\u{043C}', 'm'], ['\u{041D}', 'h'], ['\u{043D}', 'h'], ['\u{041E}', 'o'], ['\u{043E}', 'o'], ['\u{0420}', 'p'], ['\u{0440}', 'p'], ['\u{0421}', 'c'], ['\u{0441}', 'c'], ['\u{0422}', 't'], ['\u{0442}', 't'], ['\u{0423}', 'y'], ['\u{0443}', 'y'], ['\u{0425}', 'x'], ['\u{0445}', 'x'], ['\u{0405}', 's'], ['\u{0455}', 's'], ['\u{0406}', 'i'], ['\u{0456}', 'i'], ['\u{0408}', 'j'], ['\u{0458}', 'j'], ['\u{0500}', 'd'], ['\u{0501}', 'd'], ['\u{043F}', 'n'], ['\u{04BA}', 'h'], ['\u{04BB}', 'h'], ['\u{0433}', 'r'], ['\u{051B}', 'q'], ['\u{051D}', 'w'],
-  ['\u{0391}', 'a'], ['\u{03B1}', 'a'], ['\u{0392}', 'b'], ['\u{0395}', 'e'], ['\u{03B5}', 'e'], ['\u{0396}', 'z'], ['\u{0397}', 'h'], ['\u{0399}', 'i'], ['\u{03B9}', 'i'], ['\u{039A}', 'k'], ['\u{03BA}', 'k'], ['\u{039C}', 'm'], ['\u{039D}', 'n'], ['\u{03BD}', 'v'], ['\u{039F}', 'o'], ['\u{03BF}', 'o'], ['\u{03A1}', 'p'], ['\u{03C1}', 'p'], ['\u{03A4}', 't'], ['\u{03C4}', 't'], ['\u{03A5}', 'y'], ['\u{03C5}', 'u'], ['\u{03A7}', 'x'], ['\u{03C7}', 'x'], ['\u{03F2}', 'c'], ['\u{03F9}', 'c'], ['\u{03F3}', 'j'],
-  ['\u{0555}', 'o'], ['\u{0585}', 'o'], ['\u{0578}', 'n'], ['\u{054D}', 'u'], ['\u{057D}', 'u'], ['\u{0570}', 'h'],
-  ['\u{13AA}', 'a'], ['\u{13DF}', 'c'], ['\u{13A0}', 'd'], ['\u{13AC}', 'e'], ['\u{13A1}', 'r'], ['\u{13A2}', 't'], ['\u{13BB}', 'h'], ['\u{13E6}', 'k'], ['\u{13B7}', 'm'], ['\u{13E2}', 'p'], ['\u{13DA}', 's'], ['\u{13D9}', 'v'], ['\u{13B3}', 'w'], ['\u{13C3}', 'z'],
-  ['\u{A4EE}', 'a'], ['\u{A4DA}', 'c'], ['\u{A4D3}', 'd'], ['\u{A4F0}', 'e'], ['\u{A4E3}', 'r'], ['\u{A4D4}', 't'], ['\u{A4F4}', 'u'], ['\u{A4E0}', 'n'],
-  ['\u{2045}', '['], ['\u{2772}', '['], ['\u{27E6}', '['], ['\u{3010}', '['], ['\u{3014}', '['], ['\u{3016}', '['], ['\u{3018}', '['], ['\u{301A}', '['], ['\u{FE47}', '['], ['\u{FE5D}', '['], ['\u{298B}', '['],
-  ['\u{2236}', ':'], ['\u{02D0}', ':'], ['\u{A789}', ':'], ['\u{02F8}', ':'], ['\u{05C3}', ':'], ['\u{0589}', ':'], ['\u{16EC}', ':'], ['\u{FE30}', ':'], ['\u{FE55}', ':'], ['\u{FE13}', ':'], ['\u{0703}', ':'], ['\u{0704}', ':'],
+  ['\u{5C3A}', 'r'],
+  ['\u{4E47}', 'e'], ['\u{30E8}', 'e'], ['\u{314C}', 'e'], ['\u{22FF}', 'e'], ['\u{2208}', 'e'], ['\u{20AC}', 'e'],
+  ['\u{5200}', 'd'],
+  ['\u{5342}', 'a'], ['\u{4E39}', 'a'], ['\u{30E0}', 'a'], ['\u{2206}', 'a'], ['\u{237A}', 'a'],
+  ['\u{531A}', 'c'], ['\u{3108}', 'c'], ['\u{3137}', 'c'], ['\u{2282}', 'c'], ['\u{2201}', 'c'], ['\u{00A2}', 'c'],
+  ['\u{3112}', 't'], ['\u{4E05}', 't'], ['\u{4E03}', 't'], ['\u{22A4}', 't'], ['\u{252C}', 't'], ['\u{2020}', 't'],
+  ['\u{51F5}', 'u'], ['\u{3129}', 'u'], ['\u{222A}', 'u'], ['\u{2294}', 'u'],
+  ['\u{51E0}', 'n'], ['\u{5182}', 'n'], ['\u{2229}', 'n'], ['\u{2293}', 'n'],
 ]);
 
-const IGNORED = /[\p{Default_Ignorable_Code_Point}\p{Mn}\p{Me}]/gu;
-const strip = (text: string) => text.replace(IGNORED, '');
-const confuse = (text: string) => Array.from(text, c => MARKER_CONFUSABLES[c] ?? c).join('');
-const ALPHABETIC = /\p{Alphabetic}/u;
+/** Code point ranges whose letters earn credit only through the table. Mirror of `CJK` in lookalike.rs. */
+export const MARKER_CJK: ReadonlyArray<readonly [number, number]> = [
+  [0x1100, 0x11FF], [0x3000, 0x9FFF], [0xA960, 0xA97F], [0xAC00, 0xD7FF], [0xF900, 0xFAFF],
+  [0xFF66, 0xFFDC], [0x1B000, 0x1B2FF], [0x20000, 0x3FFFF],
+];
 
-/** A bracket (or a look-alike of one) followed by a word mixing ASCII and other letters: a look-alike the table does not know. */
-function mixedWordAfterBracket(text: string): boolean {
-  const chars = Array.from(text);
-  return chars.some((c, i) => {
-    if (c !== '[' && MARKER_CONFUSABLES[c] !== '[') return false;
-    let ascii = false;
-    let other = false;
-    for (let j = i + 1; j < chars.length && ALPHABETIC.test(chars[j]); j++) {
-      if (/[A-Za-z]/.test(chars[j])) ascii = true; else other = true;
+const MARKER_WORDS = ['redacted', 'truncated', 'detcader', 'detacnurt'];
+export const MARKER_CREDIT = 4;
+const ALPHABETIC = /^\p{Alphabetic}$/u;
+const ASCII_LETTER = /^[A-Za-z]$/;
+const isAscii = (c: string) => c.codePointAt(0)! < 0x80;
+
+/** How a character may stand for a letter of a marker word: lookalike.rs `Glyph`, same rules. */
+type Glyph = { kind: 'letter' | 'marked'; letter: string } | { kind: 'skip' } | { kind: 'other'; letter: boolean; reads?: string };
+
+function glyphOf(chars: string[], i: number): Glyph {
+  const c = chars[i];
+  if (ASCII_LETTER.test(c)) {
+    const next = chars[i + 1];
+    return { kind: next !== undefined && !isAscii(next) ? 'marked' : 'letter', letter: c.toLowerCase() };
+  }
+  if (isAscii(c)) return { kind: 'skip' };
+  const cp = c.codePointAt(0)!;
+  const cjk = MARKER_CJK.some(([lo, hi]) => cp >= lo && cp <= hi);
+  return { kind: 'other', letter: ALPHABETIC.test(c) && !cjk, reads: MARKER_CONFUSABLES[c] };
+}
+
+function credit(g: Glyph, letter: string): number | undefined {
+  switch (g.kind) {
+    case 'letter': return g.letter === letter ? 1 : undefined;
+    case 'marked': return g.letter === letter ? 1 : 0;
+    case 'skip': return undefined;
+    case 'other': return g.letter || g.reads === letter ? 1 : 0;
+  }
+}
+
+function spells(glyphs: Glyph[], word: string): boolean {
+  const n = word.length;
+  let best: (number | undefined)[] = new Array(n + 1).fill(undefined);
+  for (const g of glyphs) {
+    const next: (number | undefined)[] = new Array(n + 1).fill(undefined);
+    if (g.kind === 'skip' || g.kind === 'other') for (let j = 1; j < n; j++) next[j] = best[j];
+    for (let j = 0; j < n; j++) {
+      const have = j === 0 ? 0 : best[j];
+      const k = credit(g, word[j]);
+      if (have !== undefined && k !== undefined && (next[j + 1] === undefined || next[j + 1]! < have + k)) next[j + 1] = have + k;
     }
-    return ascii && other;
-  });
+    if ((next[n] ?? -1) >= MARKER_CREDIT) return true;
+    best = next;
+  }
+  return false;
 }
 
 /**
- * Text the agent sent that reads like a redaction or truncation marker of the backend (#149 rounds 3
- * and 4): a reserved placeholder, or `[REDACTED`, `[truncated`, `REDACTED:` or `truncated <digit>`
- * after removing invisible characters and combining marks, NFKC and the look-alike table. Display only:
- * the backend (`lookalike.rs`) decides that approving needs a reveal; the card only explains it.
+ * Text the agent sent that reads like a redaction or truncation marker of the backend: a reserved placeholder,
+ * or `redacted` / `truncated` (or either reversed) spelt with look-alikes, marks or punctuation between the letters
+ * (#149 round 4, #176 round 1; the rules are in lookalike.rs). The same algorithm as the backend, which decides
+ * that approving needs a reveal; here it only explains the card (marker_lookalikes.json keeps both equal).
  */
 export function looksLikeMarker(text: string): boolean {
-  if (/[]/u.test(text)) return true;
-  if (mixedWordAfterBracket(strip(strip(text).normalize('NFKC')))) return true;
-  const skeleton = strip(confuse(strip(confuse(strip(text)).normalize('NFKC'))))
-    .replace(/[A-Z]/g, c => c.toLowerCase());
-  return skeleton.includes('[redacted') || skeleton.includes('[truncated') || skeleton.includes('redacted:') ||
-    /truncated *[0-9]/.test(skeleton);
+  if (/[\u{E000}\u{E001}]/u.test(text)) return true;
+  const chars = Array.from(text);
+  const glyphs = chars.map((_, i) => glyphOf(chars, i));
+  return MARKER_WORDS.some(word => spells(glyphs, word));
 }
 
 function requireTauri(command: string) {

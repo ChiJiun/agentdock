@@ -357,7 +357,8 @@ impl Shown {
             (None, None) => None,
         };
         let (paths, readable) = location_paths(tool_call.get("locations"));
-        let content_shown = content_is_shown(tool_call.get("content"), raw.is_some());
+        let content_shown =
+            content_is_shown(tool_call.get("content"), raw.is_some_and(holds_input));
         let raw_call = serde_json::json!(["agentdock.approval_input.v2", tool_call]);
         Self::new(
             input,
@@ -462,6 +463,16 @@ fn content_is_shown(content: Option<&Value>, has_input: bool) -> bool {
     }
 }
 
+/// A `rawInput` the card can show instead of the content: a non-empty object or string. `{}`, `[]`,
+/// `""`, a boolean or a number shows nothing of it (#176 round 1 review).
+fn holds_input(raw: &Value) -> bool {
+    match raw {
+        Value::Object(map) => !map.is_empty(),
+        Value::String(text) => !text.is_empty(),
+        _ => false,
+    }
+}
+
 fn renderable_content(item: &Value) -> bool {
     let text = |v: &Value, key: &str| v.get(key).is_some_and(Value::is_string);
     match item.get("type").and_then(Value::as_str) {
@@ -481,14 +492,16 @@ fn renderable_content(item: &Value) -> bool {
 }
 
 /// serde holds an integer beyond i64/u64 as a float, which the card shows as another number;
-/// from 2^53 on a float may not be the integer the agent sent (#149 round 4 review).
+/// from 2^53 on a float may not be the integer the agent sent (#149 round 4 review). A float zero
+/// may be a non-zero number that underflowed (`1e-400`) or `-0`; serde keeps no text to tell them
+/// from `0.0`, so every float zero counts (#176 round 1 review).
 fn has_inexact_number(value: &Value) -> bool {
     const EXACT: f64 = 9_007_199_254_740_992.0;
     let mut todo = vec![value];
     while let Some(v) = todo.pop() {
         match v {
             Value::Number(n) if n.is_f64() => {
-                if n.as_f64().is_none_or(|x| x.abs() >= EXACT) {
+                if n.as_f64().is_none_or(|x| x == 0.0 || x.abs() >= EXACT) {
                     return true;
                 }
             }
@@ -2609,6 +2622,24 @@ mod tests {
             let s = Shown::of_target(Some(&target), &Redactor::new(&[], &[]));
             assert!(s.hides(), "{text:?}");
         }
+        // #176 round 1 review: every shared look-alike, through the card and its gate.
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/marker_lookalikes.json")).unwrap();
+        let rec = record(ApprovalSource::AcpPermission);
+        for text in fixture["looks_like_marker"].as_array().unwrap() {
+            let card = shown(serde_json::json!({"rawInput": {"command": text}}));
+            let fp = rec.card_fingerprint(Some(&card));
+            assert_eq!(
+                check_card(&rec, Some(&card), Outcome::Approved, &fp, false),
+                Err(ApprovalError::RevealRequired),
+                "{text}"
+            );
+            assert_eq!(
+                check_card(&rec, Some(&card), Outcome::Approved, &fp, true),
+                Ok(()),
+                "{text}"
+            );
+        }
     }
 
     /// #149 round 4 review (notes 2, 9, 13): a card that cannot show the whole request is only
@@ -2630,6 +2661,13 @@ mod tests {
             serde_json::json!({"rawInput": null, "content": [terminal.clone()]}),
             serde_json::json!({"content": {"type": "diff"}}),
             serde_json::json!({"content": "rm -rf ~"}),
+            // #176 round 1 review: a rawInput that holds nothing is no rawInput.
+            serde_json::json!({"rawInput": {}, "content": [diff.clone()]}),
+            serde_json::json!({"rawInput": [], "content": [terminal.clone()]}),
+            serde_json::json!({"rawInput": [1], "content": [diff.clone()]}),
+            serde_json::json!({"rawInput": "", "content": [diff.clone()]}),
+            serde_json::json!({"rawInput": false, "content": [text.clone()]}),
+            serde_json::json!({"rawInput": 0, "content": [diff.clone()]}),
             // Content the card cannot render, with rawInput too.
             serde_json::json!({"rawInput": ls, "content": [{"type": "content", "content":
                 {"type": "image", "data": "AA==", "mimeType": "image/png"}}]}),
@@ -2678,6 +2716,8 @@ mod tests {
             serde_json::json!({"rawInput": ls, "content": []}),
             serde_json::json!({"rawInput": ls, "content": null}),
             serde_json::json!({"content": []}),
+            serde_json::json!({"rawInput": {}, "content": []}),
+            serde_json::json!({"rawInput": "ls", "content": [diff.clone()]}),
             serde_json::json!({"title": "Read"}),
             serde_json::json!({"rawInput": ls, "locations": [{"path": "a", "line": 4},
                 {"path": "b", "line": null}, {"path": "c", "_meta": {"x": 1}}]}),
@@ -2702,6 +2742,13 @@ mod tests {
             r#"{"command": "x", "n": 9007199254740992.0}"#,
             r#"{"command": "x", "n": -9007199254740992.0}"#,
             r#"{"command": "x", "n": 1e300}"#,
+            // #176 round 1 review: a float zero may be a non-zero input that underflowed
+            // (1e-400) or a negative zero; serde keeps no text to tell them from 0.0.
+            r#"{"command": "x", "n": 1e-400}"#,
+            r#"{"command": "x", "n": -1e-400}"#,
+            r#"{"command": "x", "n": -0}"#,
+            r#"{"command": "x", "n": -0.0}"#,
+            r#"{"command": "x", "n": 0.0}"#,
         ] {
             assert!(
                 shown(serde_json::json!({"rawInput": parse(raw)})).incomplete,
@@ -2714,6 +2761,8 @@ mod tests {
             r#"{"command": "sleep", "seconds": 1.5}"#,
             r#"{"command": "x", "n": 1e3}"#,
             r#"{"command": "x", "n": 9007199254740991.0}"#,
+            r#"{"command": "x", "n": 0}"#,
+            r#"{"command": "x", "n": 5e-324}"#,
         ] {
             assert!(
                 !shown(serde_json::json!({"rawInput": parse(raw)})).incomplete,
