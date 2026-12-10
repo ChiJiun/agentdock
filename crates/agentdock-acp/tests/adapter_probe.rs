@@ -214,6 +214,7 @@ async fn auth_env_values_are_redacted_from_stderr() {
     let report = probe_with(&c, dir.path(), TIMEOUT).await;
     std::env::remove_var(name);
     assert_eq!(report.error_code, Some(ProbeFailure::Exited));
+    assert!(!report.stderr_withheld);
     let tail = report.stderr_tail.expect("stderr tail");
     assert!(
         tail.contains("mock stderr-env: [REDACTED:known_secret]"),
@@ -235,9 +236,15 @@ async fn a_short_auth_env_value_withholds_stderr() {
     );
     c.auth_env_names = vec![name.into()];
     let report = probe_with(&c, dir.path(), TIMEOUT).await;
+    let mut echo = cfg(mock_agent(), &["--scenario", "echo"], None);
+    echo.auth_env_names = vec![name.into()];
+    let done = probe_with(&echo, dir.path(), TIMEOUT).await;
     std::env::remove_var(name);
     assert_eq!(report.error_code, Some(ProbeFailure::Exited));
     assert_eq!(report.stderr_tail, None);
+    assert!(report.stderr_withheld);
+    assert_eq!(done.stage, ProbeStage::Done);
+    assert!(!done.stderr_withheld, "a report without stderr withholds nothing");
 }
 
 #[tokio::test(flavor = "multi_thread")]
