@@ -260,9 +260,12 @@ mod tests {
             LegacyDataError::TargetNotEmpty(_) => 7,
             LegacyDataError::SkipFailed(_) => 8,
         };
-        for (i, e) in LegacyDataError::ALL.iter().enumerate() {
-            assert_eq!(error_position(e), i);
-        }
+        let positions: Vec<usize> = LegacyDataError::ALL.iter().map(error_position).collect();
+        assert_eq!(
+            positions,
+            (0..LegacyDataError::ALL.len()).collect::<Vec<_>>(),
+            "ALL holds each variant once, in the order error_position gives"
+        );
         let codes: Vec<&str> = LegacyDataError::ALL
             .iter()
             .map(LegacyDataError::code)
