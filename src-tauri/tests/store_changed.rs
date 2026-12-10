@@ -80,6 +80,15 @@ fn heads(seen: &Seen) -> Vec<u64> {
     seen.lock().unwrap().iter().map(|e| e.1).collect()
 }
 
+/// Polls until `head` was emitted; fails after 5 s instead of sleeping a fixed time.
+fn wait_for_head(seen: &Seen, head: u64) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !heads(seen).contains(&head) {
+        assert!(Instant::now() < deadline, "{head} never emitted: {seen:?}");
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn emitter_coalesces() {
     let temp = Temp::new("coalesce");
@@ -88,7 +97,7 @@ fn emitter_coalesces() {
     for _ in 0..50 {
         append(&store, 1);
     }
-    std::thread::sleep(EMIT_WINDOW * 4);
+    wait_for_head(&seen, 50);
     task.abort();
     let seen = seen.lock().unwrap().clone();
     assert_eq!(
@@ -96,10 +105,14 @@ fn emitter_coalesces() {
         Some(50),
         "the last change is always emitted"
     );
+    assert!(
+        seen.len() >= 2,
+        "the first change goes out at once, the rest later: {seen:?}"
+    );
     for pair in seen.windows(2) {
         let gap = pair[1].0 - pair[0].0;
         assert!(
-            gap >= Duration::from_millis(95),
+            gap >= EMIT_WINDOW - Duration::from_millis(5),
             "{gap:?} between emits: {seen:?}"
         );
         assert!(pair[0].1 < pair[1].1);
@@ -113,15 +126,14 @@ fn emitter_lagged_emits_once_and_resubscribes() {
     let sub = store.subscribe();
     append(&store, SUBSCRIBER_BUFFER + 100);
     let (seen, task) = start(&store, sub);
-    std::thread::sleep(EMIT_WINDOW * 3);
     let head = (SUBSCRIBER_BUFFER + 100) as u64;
-    assert_eq!(heads(&seen), [head]);
+    wait_for_head(&seen, head);
     append(&store, 1);
-    std::thread::sleep(EMIT_WINDOW * 3);
+    wait_for_head(&seen, head + 1);
     task.abort();
     assert_eq!(
         heads(&seen),
         [head, head + 1],
-        "still subscribed after the lag"
+        "one emit for the lag, then still subscribed"
     );
 }
