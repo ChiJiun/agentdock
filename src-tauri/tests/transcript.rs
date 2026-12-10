@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use agentdock_core::{AdapterId, SessionId, SessionOutcome, SessionRole, SessionState};
 use agentdock_desktop::commands::transcript::{session_views, task_sessions_of, TranscriptError};
-use agentdock_store::{OpenOptions, Store, TaskSessionRow};
-use serde_json::Value;
+use agentdock_store::{NewEvent, OpenOptions, Store, TaskSessionRow};
+use serde_json::{json, Value};
 
 struct Temp(PathBuf);
 
@@ -119,33 +119,83 @@ fn single_primary_session_is_live() {
         (SessionRole::Repair, SessionState::Failed, Some(0)),
     ]));
     assert!(failed_repair.iter().all(|v| !v.live));
+    // Two open candidates (none replaced): only the newest one is live.
+    let two_open = session_views(sample_rows(&[
+        (SessionRole::Primary, SessionState::Idle, None),
+        (SessionRole::Repair, SessionState::Idle, None),
+    ]));
+    let live: Vec<bool> = two_open.iter().map(|v| v.live).collect();
+    assert_eq!(live, [false, true]);
 }
 
-fn replay(temp: &Temp, name: &str) -> Store {
-    let store = Store::open(temp.opts()).unwrap();
+fn fixture_lines(name: &str) -> Vec<Value> {
     let path = format!(
         "{}/../docs/contracts/fixtures/{name}.jsonl",
         env!("CARGO_MANIFEST_DIR")
     );
-    for line in std::fs::read_to_string(path).unwrap().lines() {
-        if !line.trim().is_empty() {
-            store
-                .replay_fixture_event(serde_json::from_str(line).unwrap())
-                .unwrap();
-        }
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn replay(temp: &Temp, name: &str) -> Store {
+    let store = Store::open(temp.opts()).unwrap();
+    for line in fixture_lines(name) {
+        store
+            .replay_fixture_event(serde_json::from_value(line).unwrap())
+            .unwrap();
     }
     store
+}
+
+/// Appends `event` through the store's normal path (the store assigns `seq`).
+fn append(store: &Store, mut event: Value) {
+    event["seq"] = json!(0);
+    event["id"] = json!(agentdock_core::EventId::generate().as_str());
+    store
+        .transact(|tx| {
+            tx.append(NewEvent {
+                envelope: serde_json::from_value(event.clone()).unwrap(),
+            })
+        })
+        .unwrap();
+}
+
+/// A `session.created` of a review session in contract fixture `nn` (ids `…{nn}…01`).
+fn review_created(nn: &str, session: &str, parent: &str) -> Value {
+    json!({
+        "schema_version": 1, "id": "", "authority_id": "local", "seq": 0,
+        "occurred_at": "2026-11-17T09:00:00.000Z", "recorded_at": "2026-11-17T09:00:00.000Z",
+        "project_id": format!("prj_01JDQ{nn}000000000000000001"),
+        "task_id": format!("tsk_01JDQ{nn}000000000000000001"),
+        "session_id": session, "type": "session.created", "actor": {"kind": "orchestrator"},
+        "provenance": "live", "redaction": {"policy_version": 1, "applied_rules": []},
+        "payload": {"role": "review", "adapter_id": "codex", "launch_method": "new",
+            "parent_session_id": parent},
+    })
 }
 
 #[test]
 fn task_sessions_after_repair_relaunch() {
     let temp = Temp::new("repair");
     let store = replay(&temp, "06-crash-unknown-push");
+    let repair = "ses_01JDQ006000000000000000002";
+    append(
+        &store,
+        review_created("006", "ses_01JDQ006000000000000000003", repair),
+    );
     let views = task_sessions_of(&store, "tsk_01JDQ006000000000000000001").unwrap();
     let live: Vec<(SessionRole, bool)> = views.iter().map(|v| (v.role, v.live)).collect();
     assert_eq!(
         live,
-        [(SessionRole::Primary, false), (SessionRole::Repair, true)]
+        [
+            (SessionRole::Primary, false),
+            (SessionRole::Repair, true),
+            (SessionRole::Review, false)
+        ]
     );
     // Read from the `sessions` projection, in launch order.
     assert_eq!(views[0].state, SessionState::Closed);
@@ -161,4 +211,40 @@ fn task_sessions_after_repair_relaunch() {
             "unknown_task"
         );
     }
+}
+
+#[test]
+fn reattach_keeps_session_order() {
+    let temp = Temp::new("reattach");
+    let store = Store::open(temp.opts()).unwrap();
+    let lines = fixture_lines("04-disconnect-resume-reattach");
+    let primary = "ses_01JDQ004000000000000000001";
+    // Up to seq 14 the primary is disconnected; a review session starts, then the primary
+    // reattaches (fixture seq 15-17).
+    for line in &lines[..14] {
+        store
+            .replay_fixture_event(serde_json::from_value(line.clone()).unwrap())
+            .unwrap();
+    }
+    append(
+        &store,
+        review_created("004", "ses_01JDQ004000000000000000002", primary),
+    );
+    for line in &lines[14..17] {
+        append(&store, line.clone());
+    }
+    let task = agentdock_core::TaskId::parse("tsk_01JDQ004000000000000000001").unwrap();
+    let rows = store.task_sessions(&task).unwrap();
+    assert!(
+        rows[0].launch_seq > rows[1].launch_seq,
+        "precondition: the reattach moved the primary's launch_seq past the review's"
+    );
+    let order: Vec<(SessionRole, bool)> = session_views(rows)
+        .iter()
+        .map(|v| (v.role, v.live))
+        .collect();
+    assert_eq!(
+        order,
+        [(SessionRole::Primary, true), (SessionRole::Review, false)]
+    );
 }
