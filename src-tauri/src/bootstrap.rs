@@ -11,6 +11,7 @@ use std::sync::Arc;
 use agentdock_core::redact::Redactor;
 use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
+use agentdock_orchestrator::projects::ProjectService;
 use agentdock_orchestrator::{
     AcceptanceService, ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL,
 };
@@ -117,6 +118,13 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         DEFAULT_ACP_TTL,
     )
     .with_redactor(Arc::clone(&redactor));
+    // Git is looked for on each registration, in the PATH AgentDock started with.
+    let projects = ProjectService::new(
+        Arc::clone(&store),
+        Arc::clone(&redactor),
+        data_dir.clone(),
+        host_path_dirs(input.host_env),
+    );
 
     // Later packets construct their services here. Construction must not write events.
     Ok(Ready {
@@ -129,7 +137,23 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         acceptance: Arc::new(acceptance),
         approvals: Arc::new(approvals),
         checks: crate::commands::checks::ChecksRuntime::default(),
+        projects: Arc::new(projects),
     })
+}
+
+fn host_path_dirs(host_env: &[(String, String)]) -> Vec<PathBuf> {
+    let is_path = |name: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case("PATH")
+        } else {
+            name == "PATH"
+        }
+    };
+    host_env
+        .iter()
+        .find(|(name, _)| is_path(name))
+        .map(|(_, value)| std::env::split_paths(value).collect())
+        .unwrap_or_default()
 }
 
 /// Names whose values are treated as known secrets (ASCII case-insensitive), values >= 8 chars

@@ -29,6 +29,9 @@
     "allow-approval-resolve",
     "allow-approval-reveal",
     "allow-legacy-data-copy",
-    "allow-legacy-data-skip"
+    "allow-legacy-data-skip",
+    "allow-projects-list",
+    "allow-project-register",
+    "allow-project-remove"
   ]
 }

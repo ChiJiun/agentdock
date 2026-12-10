@@ -31,6 +31,9 @@ fn main() {
             "approval_reveal",
             "legacy_data_copy",
             "legacy_data_skip",
+            "projects_list",
+            "project_register",
+            "project_remove",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }
