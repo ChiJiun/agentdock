@@ -487,6 +487,7 @@ impl TaskService {
             issue_url,
             branch: Some(plan.branch.clone()),
             worktree_path: Some(plan.path.to_string_lossy().into_owned()),
+            adapter_id: Some(t.adapter_id.clone()),
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
