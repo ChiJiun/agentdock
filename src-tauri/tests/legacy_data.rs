@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use agentdock_desktop::data_dir::{
-    copy_legacy, copy_legacy_with, dirs_from, finish_interrupted_copy, legacy_state, skip_legacy,
-    DataDirs, LegacyDataError, LegacyState, LEGACY_MARKER,
+    copy_legacy, copy_legacy_with, dirs_from, finish_interrupted_copy,
+    finish_interrupted_copy_with, legacy_state, skip_legacy, skip_legacy_with, DataDirs,
+    LegacyDataError, LegacyState, LEGACY_MARKER,
 };
 
 const DB: &str = "agentdock.sqlite3";
@@ -125,6 +126,14 @@ fn decision(dir: &Path) -> String {
 
 fn fail_at_database(name: &str) -> io::Result<()> {
     if name.starts_with(DB) {
+        Err(io::Error::other("injected"))
+    } else {
+        Ok(())
+    }
+}
+
+fn fail_at_marker(name: &str) -> io::Result<()> {
+    if name == LEGACY_MARKER {
         Err(io::Error::other("injected"))
     } else {
         Ok(())
@@ -472,6 +481,318 @@ fn a_foreign_database_is_not_a_finished_copy() {
     assert!(!finish_interrupted_copy(&fx.dirs).unwrap());
     assert!(!fx.data().join(LEGACY_MARKER).exists());
 }
+
+/// Review r3 #7/#16: only a database the copy renamed into place counts as a finished copy. Here
+/// the database was listed but its rename failed (its staged file is gone); a start that could
+/// not resolve the old folder then created a fresh one.
+#[test]
+fn a_database_a_start_created_is_not_the_copy() {
+    let fx = Fixture::new("fresh-db").old_store();
+    let staged = fx.data().join(".legacy-import").join(DB);
+    let result = copy_legacy_with(&fx.dirs, &mut |name: &str| {
+        if name == DB {
+            fs::remove_file(&staged)?;
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().code(), "copy_failed");
+    let list = fs::read_to_string(fx.data().join(".legacy-import.json")).unwrap();
+    assert!(
+        list.contains(&format!("\"{DB}\"")),
+        "the database was listed"
+    );
+    let no_legacy = DataDirs {
+        data_dir: fx.data().to_path_buf(),
+        legacy_dir: None,
+    };
+    assert_eq!(legacy_state(&no_legacy), LegacyState::None);
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    assert!(!finish_interrupted_copy(&no_legacy).unwrap());
+    assert!(!finish_interrupted_copy(&fx.dirs).unwrap());
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::TargetHasDatabase)
+    ));
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
+}
+
+/// #174 review r1 B1: the list names the database before its rename, so after a failed rename a
+/// database that appeared later is listed too. "Start with empty data" keeps it (§5
+/// `TargetHasDatabase`) and removes only what the copy renamed into place.
+#[test]
+fn skip_keeps_a_database_that_appeared_after_a_failed_rename() {
+    let fx = Fixture::new("fresh-db-skip").old_store();
+    let staged = fx.data().join(".legacy-import").join(DB);
+    let result = copy_legacy_with(&fx.dirs, &mut |name: &str| {
+        if name == DB {
+            fs::remove_file(&staged)?;
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().code(), "copy_failed");
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::TargetHasDatabase)
+    ));
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
+    assert!(!fx.data().join("policy.json").exists());
+    assert!(!fx.data().join("agentdock.sqlite3-wal").exists());
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// A copy whose database rename failed (the list names the database, its `-wal` and `-shm`, which
+/// are in place), then a database that is not the copy's.
+fn kept_database_after_a_failed_rename(tag: &str) -> Fixture {
+    let fx = Fixture::new(tag).old_store();
+    fs::write(fx.legacy().join("agentdock.sqlite3-shm"), b"old shm").unwrap();
+    let staged = fx.data().join(".legacy-import").join(DB);
+    assert!(copy_legacy_with(&fx.dirs, &mut |name: &str| {
+        if name == DB {
+            fs::remove_file(&staged)?;
+        }
+        Ok(())
+    })
+    .is_err());
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    fx
+}
+
+/// #174 review r1 follow-up: next to a kept database, the listed `-wal`/`-shm` are neither
+/// deleted (they may be its own) nor left in place (SQLite would apply them to it): they are set
+/// aside under a name SQLite never reads, and a name already taken is never overwritten.
+#[test]
+fn skip_sets_aside_the_companions_of_a_kept_database() {
+    let fx = kept_database_after_a_failed_rename("set-aside");
+    fs::write(
+        fx.data().join("agentdock.sqlite3-wal.agentdock-skipped"),
+        b"earlier",
+    )
+    .unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
+    assert!(fs::symlink_metadata(fx.data().join("agentdock.sqlite3-wal")).is_err());
+    assert!(fs::symlink_metadata(fx.data().join("agentdock.sqlite3-shm")).is_err());
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped")).unwrap(),
+        b"earlier"
+    );
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped-1")).unwrap(),
+        b"old wal"
+    );
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-shm.agentdock-skipped")).unwrap(),
+        b"old shm"
+    );
+    assert!(!fx.data().join("policy.json").exists());
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// #174 review r1 follow-up: when setting a `-wal` aside fails (here a directory takes the new
+/// name just before the rename), "start empty" reports it and deletes nothing of it; once the way
+/// is clear it succeeds.
+#[test]
+fn a_failed_set_aside_deletes_nothing() {
+    let fx = kept_database_after_a_failed_rename("set-aside-fail");
+    let data = fx.data().to_path_buf();
+    let result = skip_legacy_with(&fx.dirs, &mut |target: &str| {
+        if target.starts_with("agentdock.sqlite3-wal") {
+            fs::create_dir(data.join(target))?;
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(LegacyDataError::SkipFailed(_))));
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal")).unwrap(),
+        b"old wal"
+    );
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"fresh");
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+    fs::remove_dir(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped")).unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(
+        fs::read(fx.data().join("agentdock.sqlite3-wal.agentdock-skipped")).unwrap(),
+        b"old wal"
+    );
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// #174 review r1: the database was renamed into place but its note could not be written. The
+/// error says the data is there (`marker_failed`, not `copy_failed`), and "start empty" keeps it.
+/// A directory in the note's place makes writing the note fail; it is then removed, as a failed
+/// write leaves no note.
+#[test]
+fn a_failed_placed_note_is_not_a_failed_copy() {
+    let fx = Fixture::new("note-fail").old_store();
+    let note = fx.data().join(".legacy-import.db-placed");
+    let result = copy_legacy_with(&fx.dirs, &mut |name: &str| {
+        if name == DB {
+            fs::create_dir(&note)?;
+        }
+        Ok(())
+    });
+    assert!(matches!(result, Err(LegacyDataError::MarkerFailed(_))));
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"old database");
+    fs::remove_dir(&note).unwrap();
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::TargetHasDatabase)
+    ));
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(fs::read(fx.data().join(DB)).unwrap(), b"old database");
+    assert_eq!(decision(fx.data()), "skipped");
+}
+
+/// #174 review r1: a note left after the database was removed by hand is cleared by the next
+/// start, so a database a later start creates (no old folder resolved) is never marked copied.
+#[test]
+fn a_stale_placed_note_is_cleared_on_start() {
+    let fx = Fixture::new("stale-note-start").old_store();
+    assert!(copy_legacy_with(&fx.dirs, &mut fail_at_marker).is_err());
+    fs::remove_file(fx.data().join(DB)).unwrap();
+    let no_legacy = DataDirs {
+        data_dir: fx.data().to_path_buf(),
+        legacy_dir: None,
+    };
+    assert!(!finish_interrupted_copy(&no_legacy).unwrap());
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    assert!(!finish_interrupted_copy(&no_legacy).unwrap());
+    assert!(!fx.data().join(LEGACY_MARKER).exists());
+}
+
+/// Review r3 #7: the note that the copy's database is in place goes with that database: a retry
+/// or "start empty" after the database was removed by hand clears it, so it never vouches for a
+/// database created later.
+#[test]
+fn a_stale_placed_note_is_cleared() {
+    let fx = Fixture::new("stale-note").old_store();
+    assert!(copy_legacy_with(&fx.dirs, &mut fail_at_marker).is_err());
+    fs::remove_file(fx.data().join(DB)).unwrap();
+    assert!(copy_legacy_with(&fx.dirs, &mut fail_at_database).is_err());
+    fs::write(fx.data().join(DB), b"fresh").unwrap();
+    assert!(!finish_interrupted_copy(&fx.dirs).unwrap());
+    let fx = Fixture::new("stale-note-skip").old_store();
+    assert!(copy_legacy_with(&fx.dirs, &mut fail_at_marker).is_err());
+    fs::remove_file(fx.data().join(DB)).unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    assert_eq!(names(fx.data()), [LEGACY_MARKER]);
+}
+
+/// Review r3 #1: the saved choice is read only under the decision lock, so while another process
+/// still holds it (here a second handle in this process) both actions report `InProgress`.
+#[test]
+fn the_saved_choice_is_read_under_the_lock() {
+    let fx = Fixture::new("lock-first").old_store();
+    copy_legacy(&fx.dirs).unwrap();
+    let held = fs::OpenOptions::new()
+        .write(true)
+        .open(fx.data().join(DECISION_LOCK))
+        .unwrap();
+    held.try_lock().unwrap();
+    assert!(matches!(
+        skip_legacy(&fx.dirs),
+        Err(LegacyDataError::InProgress)
+    ));
+    assert!(matches!(
+        copy_legacy(&fx.dirs),
+        Err(LegacyDataError::InProgress)
+    ));
+    drop(held);
+    assert!(matches!(
+        skip_legacy(&fx.dirs),
+        Err(LegacyDataError::AlreadyDecided)
+    ));
+}
+
+/// Review r3 #1: the start-up finish checks again once it holds the lock, so a decision made
+/// between its first check and the lock is never written over.
+#[test]
+fn finishing_on_start_checks_again_under_the_lock() {
+    let fx = Fixture::new("recheck").old_store();
+    assert!(copy_legacy_with(&fx.dirs, &mut fail_at_marker).is_err());
+    let finished = finish_interrupted_copy_with(&fx.dirs, &mut || {
+        copy_legacy(&fx.dirs).unwrap();
+    })
+    .unwrap();
+    assert!(!finished);
+    assert_eq!(decision(fx.data()), "copied");
+}
+
+/// Review r3 #9: Windows device names (`NUL`, `con.txt`, `COM1`, `CONIN$`, ...) are never the
+/// copy's: neither copied from the old folder nor removed through the list. The files are made
+/// through verbatim paths, the only way to name them.
+#[cfg(windows)]
+#[test]
+fn device_names_are_never_the_copys() {
+    let fx = Fixture::new("devices").old_store();
+    fs::create_dir_all(fx.data()).unwrap();
+    let verbatim = |dir: &Path, name: &str| PathBuf::from(format!(r"\\?\{}\{name}", dir.display()));
+    let devices = [
+        "NUL",
+        "con.txt",
+        "Com1",
+        "lpt9.log",
+        "CONIN$",
+        "conout$.x",
+        "aux .txt",
+        "COM0",
+        "lpt0.x",
+        "con.a.b",
+        "COM¹",
+        "lpt³.txt",
+    ];
+    for name in devices {
+        fs::write(verbatim(fx.data(), name), b"keep").unwrap();
+        fs::write(verbatim(fx.legacy(), name), b"old").unwrap();
+    }
+    fs::write(
+        fx.data().join(".legacy-import.json"),
+        serde_json::json!(devices).to_string(),
+    )
+    .unwrap();
+    skip_legacy(&fx.dirs).unwrap();
+    for name in devices {
+        assert_eq!(
+            fs::read(verbatim(fx.data(), name)).unwrap(),
+            b"keep",
+            "{name}"
+        );
+    }
+    let fx = Fixture::new("devices-copy").old_store();
+    for name in devices {
+        fs::write(verbatim(fx.legacy(), name), b"old").unwrap();
+    }
+    copy_legacy(&fx.dirs).unwrap();
+    for name in devices {
+        assert!(
+            fs::symlink_metadata(verbatim(fx.data(), name)).is_err(),
+            "{name}"
+        );
+    }
+}
+
+/// Review r3 #2: a junction in the old folder (top level or deeper) is not followed: the copy has
+/// no entry for it, and what it points to is untouched. Junctions need no extra rights.
+#[cfg(windows)]
+#[test]
+fn junctions_in_the_old_folder_are_not_followed() {
+    let fx = Fixture::new("junction").old_store();
+    let outside = fx.root.join("outside 外部");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), b"keep").unwrap();
+    junction::create(&outside, fx.legacy().join("top-link")).unwrap();
+    junction::create(&outside, fx.legacy().join("artifacts").join("deep-link")).unwrap();
+    copy_legacy(&fx.dirs).unwrap();
+    assert!(fs::symlink_metadata(fx.data().join("top-link")).is_err());
+    assert!(fs::symlink_metadata(fx.data().join("artifacts").join("deep-link")).is_err());
+    assert!(fx.data().join("artifacts").join("a").exists());
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    assert_eq!(names(&outside), ["keep.txt"]);
+}
+
 /// Review r1: the same folder under another spelling or through a link, and nested folders, are
 /// never a legacy folder (a nested copy would read its own output).
 #[test]
@@ -549,7 +870,9 @@ fn odd_names_in_the_list_are_ignored() {
         "a ",
         "WORKTREES",
         "worktrees",
-        ".legacy-import.lock"
+        ".legacy-import.lock",
+        "NUL",
+        "con.txt"
     ]);
     fs::write(fx.data().join(".legacy-import.json"), list.to_string()).unwrap();
     skip_legacy(&fx.dirs).unwrap();
@@ -577,8 +900,10 @@ fn control_files_in_the_old_folder_are_not_copied() {
     )
     .unwrap();
     fs::write(fx.legacy().join(DECISION_LOCK), b"").unwrap();
+    fs::write(fx.legacy().join(".legacy-import.db-placed"), b"").unwrap();
     assert!(copy_legacy_with(&fx.dirs, &mut fail_at_database).is_err());
     assert!(!fx.data().join(LEGACY_MARKER).exists());
+    assert!(!fx.data().join(".legacy-import.db-placed").exists());
     assert!(matches!(
         legacy_state(&fx.dirs),
         LegacyState::Pending { .. }
@@ -647,7 +972,7 @@ fn two_processes_never_interleave() {
     let spec = serde_json::json!({
         "data": fx.data(), "legacy": fx.legacy(), "ready": ready, "go": go,
     });
-    let mut child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
             "child_copies_and_waits_before_the_database",
@@ -659,10 +984,11 @@ fn two_processes_never_interleave() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    if let Err(e) = wait_for(&ready) {
-        let _ = child.kill();
-        panic!("{e}");
-    }
+    let mut guard = ChildGuard {
+        child: Some(child),
+        go: go.clone(),
+    };
+    wait_for(&ready).unwrap();
     assert!(matches!(
         skip_legacy(&fx.dirs),
         Err(LegacyDataError::InProgress)
@@ -672,7 +998,7 @@ fn two_processes_never_interleave() {
         Err(LegacyDataError::InProgress)
     ));
     fs::write(&go, b"").unwrap();
-    let out = child.wait_with_output().unwrap();
+    let out = guard.child.take().unwrap().wait_with_output().unwrap();
     assert!(
         out.status.success(),
         "{}{}",
@@ -691,12 +1017,32 @@ fn two_processes_never_interleave() {
     ));
 }
 
-/// The second process of `two_processes_never_interleave`; does nothing unless started by it.
+/// Review r3 #5/#10: if the parent fails before letting the child go, the child is released and
+/// stopped instead of holding the decision lock until its wait times out.
+struct ChildGuard {
+    child: Option<std::process::Child>,
+    go: PathBuf,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = fs::write(&self.go, b"");
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// The second process of `two_processes_never_interleave`; does nothing unless started by it
+/// (so `--include-ignored` passes it too).
 #[test]
 #[ignore = "started as a child process by two_processes_never_interleave"]
 fn child_copies_and_waits_before_the_database() {
-    let spec: serde_json::Value =
-        serde_json::from_str(&std::env::var(CHILD_ENV).expect(CHILD_ENV)).unwrap();
+    let Ok(spec) = std::env::var(CHILD_ENV) else {
+        return;
+    };
+    let spec: serde_json::Value = serde_json::from_str(&spec).unwrap();
     let path = |k: &str| PathBuf::from(spec[k].as_str().unwrap());
     let dirs = DataDirs {
         data_dir: path("data"),
