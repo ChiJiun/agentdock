@@ -237,7 +237,7 @@ export default function App() {
 
   useEffect(() => {
     const keyHandler = (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
+      if (!settingsOpen && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'k') {
         event.preventDefault();
         setMonitorOpen(false);
         setLanguageOpen(false);
@@ -246,7 +246,7 @@ export default function App() {
     };
     window.addEventListener('keydown', keyHandler);
     return () => window.removeEventListener('keydown', keyHandler);
-  }, []);
+  }, [settingsOpen]);
 
   function jumpToMonitorItem(item: MonitorItem) {
     setActiveProjectId(item.projectId);
