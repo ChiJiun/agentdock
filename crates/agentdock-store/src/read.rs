@@ -23,6 +23,11 @@ pub struct TaskSessionRow {
     pub outcome: Option<SessionOutcome>,
 }
 
+const SESSION_AFTER_SQL: &str = "SELECT envelope_json FROM events INDEXED BY events_session \
+     WHERE authority_id = ?1 AND session_id = ?2 AND seq > ?3 ORDER BY seq LIMIT ?4";
+const SESSION_BEFORE_SQL: &str = "SELECT envelope_json FROM events INDEXED BY events_session \
+     WHERE authority_id = ?1 AND session_id = ?2 AND seq < ?3 ORDER BY seq DESC LIMIT ?4";
+
 impl Store {
     /// Events of `authority` with `seq > after_seq`, in `seq` order, at most `limit`.
     pub fn events_after(
@@ -43,6 +48,54 @@ impl Store {
             serde_json::from_str::<EventEnvelope>(&json)
                 .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
         })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Events of `session` with `seq > after_seq`, in `seq` order, at most `limit` (index
+    /// `events_session`).
+    pub fn session_events_after(
+        &self,
+        authority: &AuthorityId,
+        session: &SessionId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        self.session_events(SESSION_AFTER_SQL, authority, session, after_seq, limit)
+    }
+
+    /// The `limit` events of `session` just before `before_seq`, in ascending `seq` order.
+    pub fn session_events_before(
+        &self,
+        authority: &AuthorityId,
+        session: &SessionId,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        let mut events =
+            self.session_events(SESSION_BEFORE_SQL, authority, session, before_seq, limit)?;
+        events.reverse();
+        Ok(events)
+    }
+
+    fn session_events(
+        &self,
+        sql: &str,
+        authority: &AuthorityId,
+        session: &SessionId,
+        cursor: u64,
+        limit: usize,
+    ) -> Result<Vec<EventEnvelope>> {
+        let guard = self.lock();
+        let mut stmt = guard.conn.prepare(sql)?;
+        let cursor = i64::try_from(cursor).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(
+            params![authority.as_str(), session.as_str(), cursor, limit],
+            |row| {
+                let json: String = row.get(0)?;
+                serde_json::from_str::<EventEnvelope>(&json).map_err(|e| text_error(0, e))
+            },
+        )?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
@@ -118,4 +171,40 @@ pub(crate) fn last_recorded_at(
             .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))
     })
     .transpose()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::{NoopProjector, OpenOptions, MIGRATIONS};
+
+    #[test]
+    fn session_filter_uses_index() {
+        let dir = tempfile::Builder::new()
+            .prefix("agent dock 測試-")
+            .tempdir()
+            .unwrap();
+        let opts = OpenOptions {
+            path: dir.path().join("store.db"),
+            authority: AuthorityId::local(),
+        };
+        let store = Store::open_with(opts, Box::new(NoopProjector), MIGRATIONS).unwrap();
+        let guard = store.lock();
+        for sql in [SESSION_AFTER_SQL, SESSION_BEFORE_SQL] {
+            let mut stmt = guard
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let plan: Vec<String> = stmt
+                .query_map(params!["local", "ses_x", 0, 1], |r| r.get(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert!(
+                plan.iter().any(|p| p.contains("INDEX events_session")),
+                "{sql}: {plan:?}"
+            );
+        }
+    }
 }
