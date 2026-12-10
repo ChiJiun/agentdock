@@ -653,7 +653,7 @@ pub(crate) fn join(prefix: Option<&str>, raw: &str) -> String {
 /// reads them for every build below their directory). The list is not complete: other files
 /// that later commands read (for example `Directory.Build.props`, `Makefile`, `package.json`
 /// scripts) are workspace code, which `command` already covers.
-pub(crate) fn is_policy_file(path: &str) -> bool {
+pub fn is_policy_file(path: &str) -> bool {
     let lower = path.to_lowercase();
     let parts: Vec<&str> = lower
         .split(['/', '\\'])
