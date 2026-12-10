@@ -1,58 +1,79 @@
 import { describe, expect, it } from 'vitest';
 import registration from '../src-tauri/tests/command_registration.rs?raw';
 import { catalogs } from './i18n/messages';
+import {
+  componentExports, errorCodeLists, expectedTextKeys, reachedDeclarations, scanInvokes, type Sources,
+} from './wiringScan';
 
 // Static wiring checks (review pattern 2 "UI wiring broken" and 5 "cross-layer contract drift").
-// Every set below is scanned from the source; the hand-written tables only hold exceptions, each
-// with its reason, and an exception that no longer applies fails as stale.
+// Every set below is scanned from the source with the TypeScript parser (src/wiringScan.ts); the
+// hand-written tables only hold exceptions, each with its reason, and an exception that no longer
+// applies fails as stale. Any package may edit these tables (CONVENTIONS §0 rule 12).
 
-const SOURCES = import.meta.glob<string>(['./**/*.{ts,tsx}', '!./**/*.test.{ts,tsx}'], {
+const SOURCES: Sources = import.meta.glob<string>(['./**/*.{ts,tsx}', '!./**/*.test.{ts,tsx}'], {
   query: '?raw', import: 'default', eager: true,
 });
 const FIXTURES = import.meta.glob<unknown>('../src-tauri/tests/fixtures/ipc/*.json', { import: 'default', eager: true });
 
 const REGISTRATION = 'src-tauri/tests/command_registration.rs';
 const show = (key: string) => `src/${key.slice(2)}`;
-const ipcModules = () => Object.keys(SOURCES).filter(k => /^\.\/ipc\/[^/]+\.ts$/.test(k));
-const moduleName = (key: string) => key.replace(/^.*\/([^/]+)\.tsx?$/, '$1');
-const stripComments = (s: string) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|\s)\/\/.*$/gm, '$1');
+const RULE = 'Any package may edit this table (CONVENTIONS §0 rule 12).';
 
 // ---- (a) invoke('<cmd>') <-> COMMANDS ------------------------------------------------------------
 
 /** Registered commands that no frontend module invokes yet. Each entry: why, and who wires it. */
 const NOT_YET_INVOKED: Record<string, string> = {
   attention_list: 'P8-1 backend command; the inbox switches from demo data to it in P8-2 (ui-mount-map: MonitorInbox).',
-  workspace_trust_revoke: 'P3-9 backend command; no packet has a "revoke trust" UI yet (deferred, ui-mount-map has no entry).',
+  workspace_trust_revoke: 'P3-9 backend command; no packet plans a "revoke trust" UI and no deferral is recorded (owner to decide).',
 };
 
 function backendCommands(): string[] {
-  const body = /const COMMANDS: &\[&str\] = &\[([\s\S]*?)\];/.exec(stripComments(registration));
+  const body = /const COMMANDS: &\[&str\] = &\[([\s\S]*?)\];/.exec(registration);
   if (!body) throw new Error(`const COMMANDS not found in ${REGISTRATION}`);
-  return [...body[1].matchAll(/"([^"]+)"/g)].map(m => m[1]);
+  return [...body[1].matchAll(/^\s*"([^"]+)",/gm)].map(m => m[1]);
 }
-
-const INVOKE_CALL = /\binvoke\s*(?:<[^>()]*>)?\s*\(/g;
-const INVOKE_LITERAL = /\binvoke\s*(?:<[^>()]*>)?\s*\(\s*(['"])([^'"]+)\1/g;
 
 function frontendInvokes() {
   const invoked = new Map<string, string[]>();
   const problems: string[] = [];
-  for (const [key, raw] of Object.entries(SOURCES)) {
-    const src = stripComments(raw);
-    const imports = /import\s*{[^}]*\binvoke\b[^}]*}\s*from\s*['"]@tauri-apps\/api\/core['"]/.exec(src);
-    if (imports && /\binvoke\s+as\b/.test(imports[0])) {
-      problems.push(`${show(key)} renames invoke; import it as \`invoke\` so this check can see its calls.`);
-    }
-    const calls = [...src.matchAll(INVOKE_CALL)].length;
-    const literals = [...src.matchAll(INVOKE_LITERAL)].map(m => m[2]);
-    if (calls !== literals.length) {
-      problems.push(`${show(key)} calls invoke() with a non-literal command name; write invoke('<command>') so this check can see it.`);
-    }
-    if (imports && calls === 0) problems.push(`${show(key)} imports invoke but this check found no invoke('<command>') call.`);
-    for (const cmd of literals) invoked.set(cmd, [...(invoked.get(cmd) ?? []), show(key)]);
+  for (const [key, text] of Object.entries(SOURCES)) {
+    const scan = scanInvokes(key, text);
+    problems.push(...scan.problems.map(p => `${show(key)}: ${p}`));
+    for (const cmd of scan.commands) invoked.set(cmd, [...(invoked.get(cmd) ?? []), show(key)]);
   }
   return { invoked, problems };
 }
+
+describe('scanInvokes (negative cases from review round 1)', () => {
+  const head = "import { invoke } from '@tauri-apps/api/core';\n";
+  const cases: [string, string, string[]][] = [
+    ['nested generic', `${head}invoke<Record<string, string>>('nested');`, ['nested']],
+    ['generic with parentheses', `${head}invoke<() => void>('fn_type');`, ['fn_type']],
+    ['"/*" inside a string', `${head}const G = 'docs/*.md';\ninvoke('glob');\n/** doc */`, ['glob']],
+    ['" //" inside a string', `${head}const x = [' //', invoke('slashes')];`, ['slashes']],
+    ['multi-line call', `${head}invoke(\n  'multi',\n  {},\n);`, ['multi']],
+    ['aliased import', "import { invoke as call } from '@tauri-apps/api/core';\ncall('aliased');", ['aliased']],
+    ['namespace call', "import * as core from '@tauri-apps/api/core';\ncore.invoke('ns_call');", ['ns_call']],
+    ['other @tauri-apps/api subpath', "import { listen } from '@tauri-apps/api/event';\nlisten('x', () => {});", []],
+  ];
+  for (const [name, text, want] of cases) {
+    it(`finds the command: ${name}`, () => expect(scanInvokes('x.ts', text)).toEqual({ commands: want, problems: [] }));
+  }
+  const failClosed: [string, string][] = [
+    ['namespace member assigned to a variable', "import * as core from '@tauri-apps/api/core';\nconst call = core.invoke;\ncall('ns');"],
+    ['invoke assigned to a variable', `${head}const call = invoke;\ncall('v');`],
+    ['non-literal command', `${head}const n = 'app_info';\ninvoke(n);`],
+    ['template with substitution', `${head}const n = 'x';\ninvoke(\`a_\${n}\`);`],
+    ['element access on the namespace', "import * as core from '@tauri-apps/api/core';\ncore['invoke']('x');"],
+    ['destructured namespace', "import * as core from '@tauri-apps/api/core';\nconst { invoke: c } = core;\nc('x');"],
+    ['re-export', "export { invoke } from '@tauri-apps/api/core';"],
+    ['import from @tauri-apps/api', "import { core } from '@tauri-apps/api';\ncore.invoke('x');"],
+    ['dynamic import', "const m = await import('@tauri-apps/api/core');\nm.invoke('x');"],
+  ];
+  for (const [name, text] of failClosed) {
+    it(`reports a problem: ${name}`, () => expect(scanInvokes('x.ts', text).problems).not.toEqual([]));
+  }
+});
 
 describe('frontend invoke() and backend COMMANDS', () => {
   const commands = backendCommands();
@@ -64,7 +85,7 @@ describe('frontend invoke() and backend COMMANDS', () => {
     expect(new Set(commands).size).toBe(commands.length);
   });
 
-  it('every invoke() names a literal command', () => {
+  it('every use of invoke is a direct call with a literal command', () => {
     expect(problems).toEqual([]);
   });
 
@@ -79,7 +100,7 @@ describe('frontend invoke() and backend COMMANDS', () => {
   it('every registered command is invoked, or listed in NOT_YET_INVOKED with a reason', () => {
     const unused = commands.filter(c => !invoked.has(c) && !(c in NOT_YET_INVOKED)).map(c =>
       `'${c}' is registered in ${REGISTRATION} but no src/ module calls invoke('${c}'). Add the src/ipc wrapper and `
-      + 'mount the UI that calls it, or add it to NOT_YET_INVOKED in src/wiring.test.ts with the packet that will.');
+      + `mount the UI that calls it, or add it to NOT_YET_INVOKED in src/wiring.test.ts with the packet that will. ${RULE}`);
     const stale = Object.keys(NOT_YET_INVOKED).filter(c => invoked.has(c) || !commands.includes(c)).map(c =>
       `NOT_YET_INVOKED lists '${c}', which is ${invoked.has(c) ? 'now invoked' : 'not registered'}: remove the entry.`);
     expect([...unused, ...stale]).toEqual([]);
@@ -88,11 +109,7 @@ describe('frontend invoke() and backend COMMANDS', () => {
 
 // ---- (b) IPC error codes -> message keys ---------------------------------------------------------
 
-/**
- * Key prefix of an error-code list whose keys do not follow `<module>.[<qualifier>.]error.<code>`
- * (module = the src/ipc file, qualifier = the list name minus the module name and `ERROR_CODES` /
- * `ERRORS`). Keyed by `<module>:<qualifier>`.
- */
+/** Prefix of a list whose keys do not follow `<module>.[<qualifier>.]error.<code>`; key `<module>:<qualifier>`. */
 const PREFIX_EXCEPTIONS: Record<string, string> = {
   'adapters:report': 'adapters.failure.', // P3-11: connection-test failures, shown as "failure" text
   'approvals:resolve': 'approval.error.', // P4-4: the approval.* namespace is singular
@@ -113,62 +130,60 @@ const KNOWN_MISSING_TEXT: Record<string, { codes: string[]; why: string }> = {
   'acceptance.error.': {
     codes: ['not_found', 'acceptance_wrong_state', 'acceptance_invalid', 'acceptance_unknown_check',
       'acceptance_no_such_item', 'acceptance_store_error'],
-    why: 'existing on main (P6-3): AcceptanceChecklist shows the generic acceptance.error with the raw message',
+    why: 'existing on main (P6-3): AcceptanceChecklist shows the generic acceptance.error with the raw message; no packet owns the texts',
   },
   'sessionConfig.error.': {
     codes: ['starting', 'startup_failed', 'internal', 'invalid_session_id', 'session_not_found', 'store_error'],
-    why: 'existing on main (P3-10b): no component calls session_config yet; its caller (P8-6b TaskSessionTabs) adds the texts',
+    why: 'existing on main (P3-10b): no component calls session_config yet and no packet owns these texts (owner to assign)',
   },
 };
 
-type CodeList = { source: string; module: string; qualifier: string; codes: string[] };
-
-const norm = (s: string) => s.toLowerCase().replace(/_/g, '');
-const camel = (snake: string) => snake.toLowerCase().replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
-const qualifierOf = (module: string, prefix: string | undefined) =>
-  prefix === undefined || norm(prefix) === norm(module) ? '' : camel(prefix);
-
-function errorCodeLists(): { lists: CodeList[]; problems: string[] } {
-  const lists: CodeList[] = [];
-  const problems: string[] = [];
-  for (const key of ipcModules()) {
-    const module = moduleName(key);
-    const src = stripComments(SOURCES[key]);
-    for (const m of src.matchAll(/export const (?:(\w+?)_)?(?:ERROR_CODES|ERRORS)\s*=\s*\[([^\]]*)\]/g)) {
-      const codes = [...m[2].matchAll(/['"]([^'"]+)['"]/g)].map(c => c[1]);
-      lists.push({ source: `${show(key)} ${m[0].split('=')[0].replace('export const ', '').trim()}`,
-        module, qualifier: qualifierOf(module, m[1]), codes });
-    }
-  }
-  for (const [path, json] of Object.entries(FIXTURES)) {
-    const file = path.split('/').pop()!;
-    for (const [field, value] of Object.entries(json as Record<string, unknown>)) {
-      const m = /^(?:(\w+?)_)?(?:error_codes|errors)$/.exec(field);
-      if (!m || !Array.isArray(value)) continue;
-      const owners = ipcModules().filter(k => SOURCES[k].includes(file));
-      if (owners.length !== 1) {
-        problems.push(`src-tauri/tests/fixtures/ipc/${file} \`${field}\` is mirrored by ${owners.length} src/ipc modules `
-          + `(${owners.map(show).join(', ') || 'none'}); name the fixture in exactly one src/ipc module.`);
-        continue;
+function missingText(expected: Map<string, string[]>, locales: Record<string, Readonly<Record<string, string>>>,
+  knownMissing: Set<string>): string[] {
+  const missing: string[] = [];
+  for (const [key, sources] of expected) {
+    if (knownMissing.has(key)) continue;
+    const shown = KEY_ALIASES[key] ?? key;
+    for (const [locale, catalog] of Object.entries(locales)) {
+      if (!Object.hasOwn(catalog, shown)) {
+        missing.push(`${locale} has no '${shown}' for the code in ${sources.join(', ')}. Add '${shown}' to both en and zh `
+          + 'in src/i18n/messages.ts and show it for that code (or, for text kept under another key, add KEY_ALIASES / '
+          + `PREFIX_EXCEPTIONS in src/wiring.test.ts with the component that shows it). ${RULE}`);
       }
-      const module = moduleName(owners[0]);
-      lists.push({ source: `fixtures/ipc/${file} ${field}`, module, qualifier: qualifierOf(module, m[1]),
-        codes: (value as unknown[]).map(String) });
     }
   }
-  return { lists, problems };
+  return missing;
 }
 
-const prefixOf = (l: CodeList) =>
-  PREFIX_EXCEPTIONS[`${l.module}:${l.qualifier}`] ?? `${l.module}.${l.qualifier ? `${l.qualifier}.` : ''}error.`;
+describe('error-code key derivation', () => {
+  it('a plural module with a singular list name asks only for <module>.error.<code> (P2-9b, P8-3a)', () => {
+    const { lists, problems } = errorCodeLists(
+      { './ipc/projects.ts': "// project_view.json\nexport const PROJECT_ERROR_CODES = ['duplicate_path'] as const;" },
+      { '../src-tauri/tests/fixtures/ipc/project_view.json': { error_codes: ['duplicate_path'] } });
+    expect(problems).toEqual([]);
+    const expected = expectedTextKeys(lists, PREFIX_EXCEPTIONS);
+    expect([...expected.keys()]).toEqual(['projects.error.duplicate_path']);
+    expect(missingText(expected, { 'en-US': {}, 'zh-TW': {} }, new Set())).toHaveLength(2);
+  });
+
+  it('reads annotated, frozen and parenthesised lists, and fails closed on anything else', () => {
+    const { lists, problems } = errorCodeLists({
+      './ipc/tasks.ts': [
+        "export const TASK_ERROR_CODES: readonly string[] = ['a'];",
+        "export const RUN_ERRORS = Object.freeze(['b'] as const);",
+        "export const LATE_ERROR_CODES = (['c']) satisfies readonly string[];",
+        'export const BAD_ERROR_CODES = [...TASK_ERROR_CODES];',
+        "const COMPUTED_ERRORS = ['d', String(1)];",
+      ].join('\n'),
+    }, {});
+    expect([...expectedTextKeys(lists, {}).keys()]).toEqual(['tasks.error.a', 'tasks.run.error.b', 'tasks.late.error.c']);
+    expect(problems).toHaveLength(2);
+  });
+});
 
 describe('every IPC error code has text in en-US and zh-TW', () => {
-  const { lists, problems } = errorCodeLists();
-  const expected = new Map<string, string[]>();
-  for (const l of lists) for (const code of l.codes) {
-    const key = prefixOf(l) + code;
-    expected.set(key, [...(expected.get(key) ?? []), l.source]);
-  }
+  const { lists, problems } = errorCodeLists(SOURCES, FIXTURES as Record<string, unknown>);
+  const expected = expectedTextKeys(lists, PREFIX_EXCEPTIONS);
   const knownMissing = new Set(Object.entries(KNOWN_MISSING_TEXT).flatMap(([p, e]) => e.codes.map(c => p + c)));
 
   it('finds the error-code lists of the IPC modules and fixtures', () => {
@@ -178,24 +193,13 @@ describe('every IPC error code has text in en-US and zh-TW', () => {
   });
 
   it('each code has a message key in both catalogs', () => {
-    const missing: string[] = [];
-    for (const [key, sources] of expected) {
-      if (knownMissing.has(key)) continue;
-      const shown = KEY_ALIASES[key] ?? key;
-      for (const locale of ['en-US', 'zh-TW'] as const) {
-        if (!Object.hasOwn(catalogs[locale], shown)) {
-          missing.push(`${locale} has no '${shown}' for the code in ${sources.join(', ')}. Add '${shown}' to both en and zh `
-            + 'in src/i18n/messages.ts and show it for that code (or, for text kept under another key, add KEY_ALIASES / '
-            + 'PREFIX_EXCEPTIONS in src/wiring.test.ts with the component that shows it).');
-        }
-      }
-    }
-    expect(missing).toEqual([]);
+    expect(missingText(expected, catalogs, knownMissing)).toEqual([]);
   });
 
   it('the exception tables hold no stale entry', () => {
+    const hasText = (k: string) => Object.hasOwn(catalogs['en-US'], k) && Object.hasOwn(catalogs['zh-TW'], k);
     const stale = [
-      ...[...knownMissing].filter(k => !expected.has(k) || (Object.hasOwn(catalogs['en-US'], k) && Object.hasOwn(catalogs['zh-TW'], k)))
+      ...[...knownMissing].filter(k => !expected.has(k) || hasText(k))
         .map(k => `KNOWN_MISSING_TEXT lists '${k}', which ${expected.has(k) ? 'now has text' : 'is no longer an IPC code'}: remove it.`),
       ...Object.keys(KEY_ALIASES).filter(k => !expected.has(k)).map(k => `KEY_ALIASES lists '${k}', which is no longer an IPC code.`),
       ...Object.keys(PREFIX_EXCEPTIONS).filter(k => !lists.some(l => `${l.module}:${l.qualifier}` === k))
@@ -205,71 +209,63 @@ describe('every IPC error code has text in en-US and zh-TW', () => {
   });
 });
 
-// ---- (c) components are mounted from src/main.tsx -------------------------------------------------
+// ---- (c) components are reached from src/main.tsx -------------------------------------------------
 
-/** Components no file reachable from src/main.tsx renders. Each entry: why, and who mounts it. */
+/**
+ * Exported components (`File:Name`) that no declaration reached from src/main.tsx uses. Each entry:
+ * why, and who mounts it. The check follows imports and references, not run-time conditions: a
+ * component rendered only in the browser-preview branch of App.tsx counts as reached.
+ */
 const NOT_MOUNTED: Record<string, string> = {
-  AcceptanceChecklist: 'existing on main (P6-3); P8-5c mounts it in the Inspector "Acceptance" tab (ui-mount-map).',
-  SessionConfigBadge: 'existing on main (P3-10b); P8-6b mounts it inside TaskSessionTabs (ui-mount-map).',
-  WorkspaceTrustDialog: 'existing on main (P3-9); P8-3a opens it from InterruptedTaskNotice (ui-mount-map).',
+  'AcceptanceChecklist:AcceptanceChecklist': 'existing on main (P6-3); P8-5c mounts it in the Inspector "Acceptance" tab (ui-mount-map).',
+  'SessionConfigBadge:SessionConfigBadge': 'existing on main (P3-10b); P8-6b mounts it inside TaskSessionTabs (ui-mount-map).',
+  'WorkspaceTrustDialog:WorkspaceTrustDialog': 'existing on main (P3-9); P8-3a opens it from InterruptedTaskNotice (ui-mount-map).',
 };
 
-function resolveImport(from: string, spec: string): string | undefined {
-  const parts = from.split('/').slice(0, -1);
-  for (const seg of spec.split('/')) {
-    if (seg === '..') parts.pop();
-    else if (seg !== '.') parts.push(seg);
-  }
-  const base = parts.join('/').replace(/\.(tsx?|jsx?)$/, '');
-  return [`${base}.ts`, `${base}.tsx`, `${base}/index.ts`, `${base}/index.tsx`].find(k => k in SOURCES);
-}
-
-function reachableFromMain(): Set<string> {
-  const seen = new Set<string>();
-  const queue = ['./main.tsx'];
-  while (queue.length > 0) {
-    const file = queue.pop()!;
-    if (seen.has(file)) continue;
-    seen.add(file);
-    const src = stripComments(SOURCES[file]);
-    const specs = [
-      ...[...src.matchAll(/\b(?:import|export)\s+([^'";]*?)\s*from\s*['"](\.[^'"]+)['"]/g)]
-        .filter(m => !/^type\s/.test(m[1])).map(m => m[2]),
-      ...[...src.matchAll(/\bimport\(\s*['"](\.[^'"]+)['"]\s*\)/g)].map(m => m[1]),
-    ];
-    for (const spec of specs) {
-      const target = resolveImport(file, spec);
-      if (target) queue.push(target);
-    }
-  }
-  return seen;
-}
-
-const exportedComponents = (src: string) =>
-  [...src.matchAll(/export\s+(?:default\s+)?(?:function|const)\s+([A-Z]\w*)/g)].map(m => m[1]);
+describe('reachedDeclarations (negative cases from review round 1)', () => {
+  const app = "import { Shown } from './components/Shown';\nexport default function App() { return <Shown/>; }";
+  const run = (extra: Sources) => {
+    const sources: Sources = { './main.tsx': "import App from './App';\nrender(<App/>);", './App.tsx': app,
+      './components/Shown.tsx': 'export function Shown() { return <div/>; }', ...extra };
+    const reached = reachedDeclarations(sources, './main.tsx');
+    return Object.keys(sources).flatMap(f => componentExports(f, sources[f]).map(n => `${f}:${n}`)).filter(k => !reached.has(k));
+  };
+  it('reaches what is rendered', () => expect(run({})).toEqual([]));
+  it('a second, unrendered export of a mounted file', () =>
+    expect(run({ './components/Shown.tsx': 'export function Shown() { return <div/>; }\nexport function Ghost() { return null; }' }))
+      .toEqual(['./components/Shown.tsx:Ghost']));
+  it('a name that only appears in a string', () =>
+    expect(run({ './components/Ghost.tsx': 'export function Ghost() { return null; }',
+      './App.tsx': `${app}\nconst note = 'render <Ghost /> later';` })).toEqual(['./components/Ghost.tsx:Ghost']));
+  it('a local component with the same name', () =>
+    expect(run({ './components/Inspector.tsx': 'export function Inspector() { return null; }',
+      './App.tsx': `${app}\nfunction Inspector() { return null; }\nexport const X = () => <Inspector/>;` }))
+      .toEqual(['./components/Inspector.tsx:Inspector']));
+  it('`export { A, B as C }`, aliased imports and helpers reached through a mounted component', () =>
+    expect(run({ './components/Braces.tsx': 'function Braces() { return <Row/>; }\nfunction Row() { return null; }\nexport { Braces, Row as Line };',
+      './App.tsx': "import { Braces as B } from './components/Braces';\nexport default function App() { return <B/>; }",
+      './components/Shown.tsx': '' })).toEqual([]));
+});
 
 describe('every component is mounted in the App tree', () => {
-  const reachable = reachableFromMain();
-  const components = Object.keys(SOURCES).filter(k => /^\.\/components\/.+\.tsx$/.test(k));
+  const reached = reachedDeclarations(SOURCES, './main.tsx');
+  const components = Object.keys(SOURCES).filter(k => /^\.\/components\/.+\.tsx$/.test(k))
+    .flatMap(f => componentExports(f, SOURCES[f]).map(n => ({ file: f, name: n, id: `${f.slice(13, -4)}:${n}` })));
 
   it('scans the App tree', () => {
-    expect(reachable.has('./App.tsx')).toBe(true);
-    expect(components.length).toBeGreaterThan(10);
+    expect(reached.has('./App.tsx:App')).toBe(true);
+    expect(components.length).toBeGreaterThan(15);
   });
 
-  it('each component is rendered by a file reachable from src/main.tsx, or listed in NOT_MOUNTED', () => {
-    const unmounted = components.filter(file => {
-      const names = exportedComponents(SOURCES[file]);
-      return !names.some(name => [...reachable].some(r => r !== file
-        && new RegExp(`<${name}[\\s/>]`).test(stripComments(SOURCES[r]))));
-    });
+  it('each exported component is used by a declaration reached from src/main.tsx, or listed in NOT_MOUNTED', () => {
+    const unmounted = components.filter(c => !reached.has(`${c.file}:${c.name}`));
     const problems = [
-      ...unmounted.filter(f => !(moduleName(f) in NOT_MOUNTED)).map(f =>
-        `${show(f)} is not mounted: no file reachable from src/main.tsx imports it and renders one of its exported components. `
-        + 'Mount it (and record the mount point in docs/tasks/ui-mount-map.md), or add it to NOT_MOUNTED in '
-        + 'src/wiring.test.ts with the packet that will mount it.'),
-      ...Object.keys(NOT_MOUNTED).filter(n => !unmounted.some(f => moduleName(f) === n)).map(n =>
-        `NOT_MOUNTED lists '${n}', which is ${components.some(f => moduleName(f) === n) ? 'now mounted' : 'not a component file'}: remove it.`),
+      ...unmounted.filter(c => !(c.id in NOT_MOUNTED)).map(c =>
+        `${show(c.file)} exports ${c.name}, which nothing reached from src/main.tsx renders or uses. Mount it (and record `
+        + `the mount point in docs/tasks/ui-mount-map.md), or add '${c.id}' to NOT_MOUNTED in src/wiring.test.ts with `
+        + `the packet that will mount it. ${RULE}`),
+      ...Object.keys(NOT_MOUNTED).filter(id => !unmounted.some(c => c.id === id)).map(id =>
+        `NOT_MOUNTED lists '${id}', which is ${components.some(c => c.id === id) ? 'now mounted' : 'not an exported component'}: remove it.`),
     ];
     expect(problems).toEqual([]);
   });
