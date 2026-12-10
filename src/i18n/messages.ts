@@ -500,6 +500,8 @@ const en = {
   'transcript.error.starting': 'AgentDock is still starting.',
   'transcript.error.startup_failed': 'AgentDock failed to start; the conversation is unavailable.',
   'transcript.error.internal': 'The conversation could not be read.',
+  'transcript.error.not_found': 'This session no longer exists.',
+  'transcript.error.bad_cursor': 'The conversation page request was not valid.',
   'transcript.error.unknown_task': 'This task no longer exists.',
   'transcript.error.store_error': 'The event store could not be read.',
 } as const;
@@ -1005,6 +1007,8 @@ const zh: Record<MessageKey, string> = {
   'transcript.error.starting': 'AgentDock 仍在啟動中。',
   'transcript.error.startup_failed': 'AgentDock 啟動失敗，無法顯示對話。',
   'transcript.error.internal': '無法讀取對話。',
+  'transcript.error.not_found': '這個工作階段已不存在。',
+  'transcript.error.bad_cursor': '對話分頁的請求無效。',
   'transcript.error.unknown_task': '這個任務已不存在。',
   'transcript.error.store_error': '無法讀取事件紀錄。',
 };

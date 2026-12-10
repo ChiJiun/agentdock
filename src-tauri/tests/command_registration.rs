@@ -38,6 +38,7 @@ const COMMANDS: &[&str] = &[
     "legacy_data_copy",
     "legacy_data_skip",
     "task_sessions",
+    "transcript_page",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

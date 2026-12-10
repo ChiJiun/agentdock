@@ -32,6 +32,7 @@ fn main() {
             "legacy_data_copy",
             "legacy_data_skip",
             "task_sessions",
+            "transcript_page",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }
