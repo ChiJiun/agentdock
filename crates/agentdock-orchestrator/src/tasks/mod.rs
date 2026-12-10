@@ -31,7 +31,7 @@ mod verify;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentdock_acp::AdapterConfig;
@@ -76,6 +76,11 @@ pub use stop::{stop_reason, RepairStopReason, Round};
 
 /// Longest objective and user prompt, in characters (§1 "Create").
 pub const MAX_OBJECTIVE_CHARS: usize = 20_000;
+
+/// An objective or a prompt: 1..=[`MAX_OBJECTIVE_CHARS`] characters, not only whitespace.
+fn valid_text(text: &str) -> bool {
+    text.chars().count() <= MAX_OBJECTIVE_CHARS && !text.trim().is_empty()
+}
 
 /// User settings of the scheduler and the repair loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -298,6 +303,8 @@ pub(crate) struct Inner {
     pub(crate) meta: Mutex<HashMap<TaskId, TaskMeta>>,
     /// Serializes `tick`, so two ticks never fill the same free slot.
     pub(crate) tick_lock: tokio::sync::Mutex<()>,
+    /// `hold_scheduling` … `release_scheduling`: `tick` schedules nothing (review #189).
+    pub(crate) scheduling_held: AtomicBool,
     pub(crate) hooks: TaskTestHooks,
 }
 
@@ -457,6 +464,7 @@ impl TaskService {
                 check_runs: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
+                scheduling_held: AtomicBool::new(false),
                 hooks: TaskTestHooks::default(),
             }),
         }
@@ -476,16 +484,23 @@ impl TaskService {
         self.inner.settings
     }
 
-    /// T01 (user): validates, plans the worktree (no Git write) and appends
-    /// `task.created{state: queued, branch, worktree_path, issue_url}`. Then asks the scheduler.
-    pub async fn create(&self, t: NewTask) -> Result<TaskId, TaskError> {
-        let chars = t.objective.chars().count();
-        if chars == 0 || chars > MAX_OBJECTIVE_CHARS || t.objective.trim().is_empty() {
+    /// `create`'s checks that need no project: the objective (1..=[`MAX_OBJECTIVE_CHARS`]
+    /// characters, not only whitespace), then the adapter. The IPC layer runs them before it
+    /// builds the project's services, so their codes come first.
+    pub fn validate(&self, t: &NewTask) -> Result<(), TaskError> {
+        if !valid_text(&t.objective) {
             return Err(TaskError::BadObjective);
         }
         if (self.inner.deps.adapters)(&t.adapter_id).is_none() {
             return Err(TaskError::AdapterUnavailable);
         }
+        Ok(())
+    }
+
+    /// T01 (user): validates, plans the worktree (no Git write) and appends
+    /// `task.created{state: queued, branch, worktree_path, issue_url}`. Then asks the scheduler.
+    pub async fn create(&self, t: NewTask) -> Result<TaskId, TaskError> {
+        self.validate(&t)?;
         let project =
             (self.inner.deps.projects)(&t.project_id).ok_or(TaskError::ProjectUnavailable)?;
         let task = TaskId::generate();
@@ -501,6 +516,7 @@ impl TaskService {
             issue_url,
             branch: Some(plan.branch.clone()),
             worktree_path: Some(plan.path.to_string_lossy().into_owned()),
+            adapter_id: Some(t.adapter_id.clone()),
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
@@ -531,8 +547,7 @@ impl TaskService {
     /// A user prompt to the task's live implementation session (`origin: user`). Returns once
     /// the prompt was handed over; the turn runs in the background.
     pub async fn prompt(&self, task: &TaskId, text: &str) -> Result<(), TaskError> {
-        let chars = text.chars().count();
-        if chars == 0 || chars > MAX_OBJECTIVE_CHARS {
+        if !valid_text(text) {
             return Err(TaskError::BadObjective);
         }
         let row = self.row(task).await?;

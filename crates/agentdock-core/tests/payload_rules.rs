@@ -362,6 +362,44 @@ fn task_created_must_be_queued() {
     assert_eq!(outcome(&env), Err(task::rule::CREATED_STATE));
 }
 
+fn created_adapter(env: &Value) -> Option<String> {
+    let env: EventEnvelope = serde_json::from_value(env.clone()).unwrap();
+    match decode_body(&env).unwrap() {
+        EventBody::TaskCreated(p) => p.adapter_id.map(|a| a.as_str().to_owned()),
+        other => panic!("expected task.created, got {other:?}"),
+    }
+}
+
+#[test]
+fn task_created_adapter_id_is_optional_and_shape_checked() {
+    let mut env = fixture("task.created", |p| p.get("adapter_id").is_some());
+    assert_eq!(created_adapter(&env).as_deref(), Some("claude-code"));
+    for ok in ["codex", "a", "codex_acp.v1", &"a".repeat(64)] {
+        env["payload"]["adapter_id"] = json!(ok);
+        assert_eq!(created_adapter(&env).as_deref(), Some(ok));
+    }
+    env["payload"].as_object_mut().unwrap().remove("adapter_id");
+    assert_eq!(created_adapter(&env), None);
+    let legacy = fixture("task.created", |p| p.get("adapter_id").is_none());
+    assert_eq!(created_adapter(&legacy), None);
+
+    for bad in [
+        json!(""),
+        json!("Claude Code"),
+        json!("-claude"),
+        json!("a".repeat(65)),
+        json!(7),
+        json!(["claude-code"]),
+    ] {
+        env["payload"]["adapter_id"] = bad.clone();
+        let typed: EventEnvelope = serde_json::from_value(env.clone()).unwrap();
+        assert!(
+            matches!(decode_body(&typed), Err(BodyError::Shape { .. })),
+            "{bad}"
+        );
+    }
+}
+
 #[test]
 fn state_changed_conditional_requirements() {
     let awaiting =

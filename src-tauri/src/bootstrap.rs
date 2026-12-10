@@ -133,6 +133,8 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         },
         TaskSettings::default(),
     );
+    // Released by `commands::tasks::warm_projects` once every project's services exist.
+    tasks.hold_scheduling();
 
     // Later packets construct their services here. Construction must not write events.
     Ok(Ready {

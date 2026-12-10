@@ -3,7 +3,7 @@
   "identifier": "default",
   "description": "Main window: core defaults plus AgentDock typed commands only",
   "windows": ["main"],
-  "permissions": ["core:default", "allow-app-info",
+  "permissions": ["core:default", "core:event:allow-listen", "allow-app-info",
     "allow-adapters-list",
     "allow-adapters-discover",
     "allow-adapters-save",
