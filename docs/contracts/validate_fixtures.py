@@ -1907,6 +1907,11 @@ def _m_raw_io_inline(ev):
     return ev
 
 
+def _m_task_created_bad_adapter_id(ev):  # schema TaskCreatedPayload.adapter_id is an AdapterId
+    ev[_find(ev, "task.created")]["payload"]["adapter_id"] = "Claude Code"
+    return ev
+
+
 def _m_acp_fingerprint(ev):
     i = _find(ev, "approval.requested", lambda e: e["payload"]["source"] == "acp_permission")
     ev[i]["payload"]["operation_fingerprint"] = "0" * 64
@@ -3178,6 +3183,8 @@ MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_act_before_approval_persisted, "must be persisted before"),
     ("01-happy-path-pr.jsonl", _m_verify_with_failed_check, "local check cargo test is failed"),
     ("01-happy-path-pr.jsonl", _m_raw_io_inline, "payload.rawInput: not allowed"),
+    ("01-happy-path-pr.jsonl", _m_task_created_bad_adapter_id,
+     "$.payload.adapter_id: 'Claude Code' does not match ^[a-z0-9][a-z0-9_.-]{0,63}$"),
     ("01-happy-path-pr.jsonl", _m_acp_fingerprint, "ACP operation_fingerprint is not sha256"),
     ("01-happy-path-pr.jsonl", _m_e2b_supersede_recorded_op, "(recorded); non-repeatable work must not be redone"),
     ("01-happy-path-pr.jsonl", _m_e7_trailing_newline_id, "\\n' does not match ^tsk_"),

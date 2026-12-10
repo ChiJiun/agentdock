@@ -308,6 +308,7 @@ impl Fx {
                 opts.recorded_path
                     .unwrap_or_else(|| fx.plan.path.to_string_lossy().into_owned()),
             ),
+            adapter_id: None,
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
