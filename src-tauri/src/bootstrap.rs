@@ -38,7 +38,7 @@ pub const POLICY_FILE_NAME: &str = "policy.json";
 const MIN_SECRET_LEN: usize = 8;
 
 pub struct BootstrapInput<'a> {
-    /// `app.path().app_data_dir()` in production.
+    /// `resolve_data_dirs(app).data_dir` (`app_local_data_dir()`, P1-4) in production.
     pub data_dir: PathBuf,
     /// `std::env::vars_os()` (UTF-8 entries) in production.
     pub host_env: &'a [(String, String)],

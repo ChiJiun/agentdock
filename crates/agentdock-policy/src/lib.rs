@@ -12,6 +12,7 @@
 //! * [`rules`] (P4-3a): the user's rule file `<app data>/policy.json` and [`decide`], the pure
 //!   policy decision for a classified operation (user-only classes and `Ask` paths always go to
 //!   the user).
+//! * [`tier`] (P2-10a): the project policy tier detector (read-only, bounded, no process).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -19,6 +20,7 @@
 pub mod classify;
 pub mod path_scope;
 pub mod rules;
+pub mod tier;
 pub mod trust;
 
 pub use classify::{
