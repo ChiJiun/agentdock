@@ -142,9 +142,17 @@ pub(crate) async fn ensure_project(
     Ok(())
 }
 
-/// Startup: the services of every registered project, then the scheduler loop. Runs after
-/// recovery (only once `Ready` exists), so queued tasks are scheduled with their project found.
+/// Startup, after recovery (only once `Ready` exists): [`warm_projects`], then the scheduler
+/// loop.
 pub(crate) async fn warm_projects_then_tick(ready: Arc<Ready>) {
+    warm_projects(&ready).await;
+    ready.tasks.clone().run_scheduler(TICK_INTERVAL).await;
+}
+
+/// Builds the services of every registered project, then releases the scheduling that
+/// `bootstrap` holds: until then no `tick` (a command's kick included) schedules a queued task,
+/// so none fails with `project_unavailable` only because its project is not built yet.
+pub(crate) async fn warm_projects(ready: &Arc<Ready>) {
     let store = Arc::clone(&ready.store);
     let projects = tauri::async_runtime::spawn_blocking(move || store.projects())
         .await
@@ -155,9 +163,9 @@ pub(crate) async fn warm_projects_then_tick(ready: Arc<Ready>) {
     for row in projects.iter().filter(|r| r.removed_at.is_none()) {
         // A project whose services cannot be built (no Git) is built again by `task_resume`
         // / `task_retry`; a queued task of it fails preparation with `project_unavailable`.
-        let _ = ensure_project(&ready, &row.project_id, &dirs).await;
+        let _ = ensure_project(ready, &row.project_id, &dirs).await;
     }
-    ready.tasks.clone().run_scheduler(TICK_INTERVAL).await;
+    ready.tasks.release_scheduling();
 }
 
 /// The IPC code of every `TaskError` (exhaustive: a new variant fails to compile here).
@@ -211,14 +219,36 @@ fn internal() -> IpcError {
     }
 }
 
-/// The objective's first non-empty line, at most [`TITLE_MAX_CHARS`] characters.
+/// Bidirectional controls and zero-width characters: in a title they could reorder or hide what
+/// the user reads (review #189).
+fn hidden_in_title(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// The objective's first line that is not empty once bidirectional controls and zero-width
+/// characters are removed (other control characters become spaces), at most
+/// [`TITLE_MAX_CHARS`] characters.
 pub fn title_of(objective: &str) -> String {
-    let line = objective
-        .lines()
-        .map(str::trim)
+    objective
+        .split(['\n', '\r', '\u{2028}', '\u{2029}'])
+        .map(|line| {
+            let kept: String = line
+                .chars()
+                .filter(|c| !hidden_in_title(*c))
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            kept.trim().to_owned()
+        })
         .find(|l| !l.is_empty())
-        .unwrap_or_default();
-    line.chars().take(TITLE_MAX_CHARS).collect()
+        .map(|l| l.chars().take(TITLE_MAX_CHARS).collect())
+        .unwrap_or_default()
 }
 
 pub fn task_view(row: TaskRow, attention: &[AttentionItem]) -> TaskView {
@@ -299,17 +329,15 @@ pub(crate) async fn task_create_in(
         ProjectId::parse(project_id).map_err(|_| task_error(&TaskError::ProjectUnavailable))?;
     let adapter =
         AdapterId::parse(adapter_id).map_err(|_| task_error(&TaskError::AdapterUnavailable))?;
+    let new = NewTask {
+        project_id: project.clone(),
+        objective,
+        adapter_id: adapter,
+        issue: None,
+    };
+    ready.tasks.validate(&new).map_err(|e| task_error(&e))?;
     ensure_project(&ready, &project, path_dirs).await?;
-    ready
-        .tasks
-        .create(NewTask {
-            project_id: project,
-            objective,
-            adapter_id: adapter,
-            issue: None,
-        })
-        .await
-        .map_err(|e| task_error(&e))
+    ready.tasks.create(new).await.map_err(|e| task_error(&e))
 }
 
 /// A user prompt to the task's live implementation session.
@@ -566,6 +594,19 @@ mod tests {
         assert_eq!(title_of(&long).chars().count(), TITLE_MAX_CHARS);
     }
 
+    /// Review #189: no bidirectional control or zero-width character reaches the title, a line
+    /// of only those is skipped, U+2028 ends a line and other control characters become spaces.
+    #[test]
+    fn title_drops_hidden_characters() {
+        assert_eq!(
+            title_of("\u{200B}\u{202E}\u{2066}\nFix\u{202E}cod.exe"),
+            "Fixcod.exe"
+        );
+        assert_eq!(title_of("First\u{2028}second"), "First");
+        assert_eq!(title_of("a\tb\u{7}c\u{FEFF}"), "a b c");
+        assert_eq!(title_of("\u{200D}\u{2069}"), "");
+    }
+
     #[test]
     fn commands_wait_for_startup() {
         let state = AppState::default();
@@ -746,6 +787,156 @@ mod tests {
         let ready = state.ready().unwrap();
         let lookup = project_lookup(Arc::clone(&ready.store), Arc::clone(&ready.projects));
         assert!(lookup(&ProjectId::generate()).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn git_repo(dir: &std::path::Path) -> PathBuf {
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git_ok(&repo, &["add", "a.txt"]);
+        git_ok(&repo, &["commit", "-q", "-m", "init"]);
+        repo
+    }
+
+    /// A `task.created{state: queued}` of `project` (fixture 14's first event, new ids), as a
+    /// queued task left over from before a restart.
+    fn append_queued_task(store: &Store, project: &ProjectId) -> TaskId {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../docs/contracts/fixtures/14-harness-additions.jsonl");
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut v: serde_json::Value = text
+            .lines()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .find(|v| v["type"] == "task.created")
+            .unwrap();
+        let task = TaskId::generate();
+        v["seq"] = 0.into();
+        v["id"] = agentdock_core::EventId::generate().as_str().into();
+        v["project_id"] = project.as_str().into();
+        v["task_id"] = task.as_str().into();
+        let envelope: EventEnvelope = serde_json::from_value(v).unwrap();
+        store
+            .transact(|tx| tx.append(NewEvent { envelope }))
+            .unwrap();
+        task
+    }
+
+    /// Review #189: until the startup warm-up has built the project services, no tick (a
+    /// command's kick included) schedules a queued task, so a registered project that is only
+    /// not built yet never fails it with `project_unavailable`. The warm-up builds every
+    /// registered project except a removed one.
+    #[test]
+    fn queued_task_waits_for_the_startup_warm_up() {
+        let dir = temp_dir("warm");
+        let repo = git_repo(&dir);
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let (project, removed) = (ProjectId::generate(), ProjectId::generate());
+        project_event(
+            &ready.store,
+            "project.registered",
+            &project,
+            repo.to_str().unwrap(),
+        );
+        let other = dir.join("removed repo");
+        project_event(
+            &ready.store,
+            "project.registered",
+            &removed,
+            other.to_str().unwrap(),
+        );
+        project_event(&ready.store, "project.removed", &removed, "");
+        let task = append_queued_task(&ready.store, &project);
+        let state_of = |t: &TaskId| ready.store.task(t).unwrap().unwrap().state;
+
+        block_on(ready.tasks.tick()).unwrap();
+        assert_eq!(
+            state_of(&task),
+            TaskState::Queued,
+            "held before the warm-up"
+        );
+
+        block_on(warm_projects(&ready));
+        assert!(ready.projects.get(&project).is_some());
+        assert!(
+            ready.projects.get(&removed).is_none(),
+            "a removed project is not built"
+        );
+        block_on(ready.tasks.tick()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        while matches!(state_of(&task), TaskState::Queued | TaskState::Preparing) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preparation never ended"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // The preparation found the project (it then stops on the missing adapter or trust).
+        let events: Vec<serde_json::Value> = ready
+            .store
+            .events_after(&agentdock_core::AuthorityId::local(), 0, 1_000_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.task_id.as_ref() == Some(&task))
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect();
+        let text = serde_json::Value::from(events).to_string();
+        assert!(
+            text.contains("preparation_failed") || text.contains("workspace_trust"),
+            "{text}"
+        );
+        assert!(!text.contains("project_unavailable"), "{text}");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review #189: `task_create` checks the objective and the adapter before it builds the
+    /// project's services, so their codes come before the project's.
+    #[test]
+    fn create_checks_the_objective_before_the_project() {
+        let dir = temp_dir("order");
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let project = ProjectId::generate();
+        let missing = dir.join("no repo here");
+        project_event(
+            &ready.store,
+            "project.registered",
+            &project,
+            missing.to_str().unwrap(),
+        );
+        let err = block_on(task_create_in(
+            &state,
+            project.as_str(),
+            "claude",
+            "   ".into(),
+            &host_path_dirs(),
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, "bad_objective");
+        let err = block_on(task_create_in(
+            &state,
+            project.as_str(),
+            "claude",
+            "x".into(),
+            &host_path_dirs(),
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, "adapter_unavailable");
+        assert!(ready.store.tasks().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prompt follows the objective's rule: whitespace only is refused before anything else.
+    #[test]
+    fn blank_prompt_is_refused() {
+        let dir = temp_dir("prompt");
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let err = block_on(ready.tasks.prompt(&TaskId::generate(), " \n\t")).unwrap_err();
+        assert!(matches!(err, TaskError::BadObjective), "{err:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
