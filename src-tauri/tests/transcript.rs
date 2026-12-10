@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use agentdock_core::{AdapterId, SessionId, SessionRole, SessionState};
+use agentdock_core::{AdapterId, SessionId, SessionOutcome, SessionRole, SessionState};
 use agentdock_desktop::commands::transcript::{session_views, task_sessions_of, TranscriptError};
 use agentdock_store::{OpenOptions, Store, TaskSessionRow};
 use serde_json::Value;
@@ -52,9 +52,7 @@ fn sample_rows(states: &[(SessionRole, SessionState, Option<usize>)]) -> Vec<Tas
             adapter_id: AdapterId::parse("claude-code").unwrap(),
             launch_seq: 10 * (i as u64 + 1),
             supersedes_session_id: supersedes.map(|s| ids[s].clone()),
-            outcome: state
-                .is_terminal()
-                .then_some(agentdock_core::SessionOutcome::Superseded),
+            outcome: state.is_terminal().then_some(SessionOutcome::Superseded),
         })
         .collect()
 }
@@ -148,6 +146,14 @@ fn task_sessions_after_repair_relaunch() {
     assert_eq!(
         live,
         [(SessionRole::Primary, false), (SessionRole::Repair, true)]
+    );
+    // Read from the `sessions` projection, in launch order.
+    assert_eq!(views[0].state, SessionState::Closed);
+    assert_eq!(views[0].outcome, Some(SessionOutcome::Abandoned));
+    assert_eq!(views[0].supersedes_session_id, None);
+    assert_eq!(
+        views[1].supersedes_session_id.as_ref(),
+        Some(&views[0].session_id)
     );
     for bad in ["tsk_01JDQ006000000000000000009", "not-a-task"] {
         assert_eq!(
