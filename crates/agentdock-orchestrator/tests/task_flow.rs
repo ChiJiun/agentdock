@@ -15,6 +15,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -167,6 +168,8 @@ struct Fx {
     /// The uniquely named copy of the mock agent every session of this fixture runs.
     exe: PathBuf,
     adapter: Arc<Mutex<AdapterConfig>>,
+    /// While set, the adapter lookup answers `None` (the adapter was removed from the settings).
+    adapter_gone: Arc<AtomicBool>,
     launched: Arc<Mutex<Vec<Launched>>>,
     settings: TaskSettings,
     /// Declared last: the store is closed before the directory is removed.
@@ -253,6 +256,7 @@ impl Fx {
             app_data,
             exe,
             adapter,
+            adapter_gone: Arc::new(AtomicBool::new(false)),
             launched: Arc::new(Mutex::new(Vec::new())),
             settings: TaskSettings {
                 max_parallel_tasks: opts.max_parallel,
@@ -302,7 +306,7 @@ impl Fx {
                 repo_of,
             )),
         });
-        let adapter = self.adapter.clone();
+        let (adapter, gone) = (self.adapter.clone(), self.adapter_gone.clone());
         let launched = self.launched.clone();
         let user_on_launch = hooks.on_launch.clone();
         let mut hooks = hooks;
@@ -328,7 +332,8 @@ impl Fx {
                 trust: self.trust.clone(),
                 projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
                 adapters: Arc::new(move |id: &AdapterId| {
-                    (id.as_str() == ADAPTER).then(|| adapter.lock().unwrap().clone())
+                    (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
+                        .then(|| adapter.lock().unwrap().clone())
                 }),
             },
             self.settings,
@@ -414,8 +419,9 @@ impl Fx {
             if Instant::now() >= deadline {
                 self.cleanup();
                 panic!(
-                    "latest session never {want:?}: {:?}",
-                    rows.iter().map(|r| r.state).collect::<Vec<_>>()
+                    "latest session never {want:?}: {:?}; events: {:#?}",
+                    rows.iter().map(|r| r.state).collect::<Vec<_>>(),
+                    summary(&self.task_events(task))
                 );
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -652,7 +658,7 @@ async fn agent_cannot_finish_implementation() {
     })
     .await;
     fx.wait_session(&task, SessionState::Idle).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    fx.svc().tick().await.unwrap();
     assert_eq!(fx.state(&task), TaskState::Running);
     assert!(task_change_to(&fx.task_events(&task), "verifying").is_none());
     fx.svc().cancel(&task).await.unwrap();
@@ -669,7 +675,6 @@ async fn third_task_waits_for_slot() {
     fx.wait_task(&a, TaskState::Running).await;
     fx.wait_task(&b, TaskState::Running).await;
     fx.svc().tick().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(fx.state(&c), TaskState::Queued);
     assert!(fx.sessions(&c).is_empty());
     fx.svc().cancel(&a).await.unwrap();
@@ -1105,20 +1110,142 @@ fn gate_first() -> (
     (reached, release, hook)
 }
 
-/// An old preparation held before its trust check while the task is paused, trusted and resumed:
-/// the new preparation gets its own abort flag (not the old, already raised one) and reaches
-/// `running`, and the old one's trust refusal (`SafetyPause { expected: Preparing }`) writes
-/// nothing for the task's new run.
+/// A launch hook that lets `initialize` wait 10 minutes (a `hang-init` launch stays `starting`).
+fn long_init() -> agentdock_orchestrator::tasks::EditLaunchFn {
+    Arc::new(|cfg: &mut SessionConfig| cfg.timeouts.initialize = Duration::from_secs(600))
+}
+
+/// Counts the calls of a hook (as `after_prepare`: the preparations that ended).
+#[derive(Clone, Default)]
+struct Count(Arc<AtomicUsize>);
+
+impl Count {
+    fn hook(&self) -> agentdock_orchestrator::tasks::TestHookFn {
+        let n = self.0.clone();
+        Arc::new(move || {
+            n.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        })
+    }
+
+    async fn wait(&self, want: usize) {
+        let deadline = Instant::now() + LONG;
+        while self.0.load(Ordering::SeqCst) < want {
+            assert!(
+                Instant::now() < deadline,
+                "the hook ran {} of {want} times",
+                self.0.load(Ordering::SeqCst)
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Holds the `n`-th call of a hook (counted from 1) until `release`; every other call passes.
+fn gate_nth(
+    n: usize,
+) -> (
+    Arc<Notify>,
+    Arc<Notify>,
+    agentdock_orchestrator::tasks::TestHookFn,
+) {
+    let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (r, l) = (reached.clone(), release.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: agentdock_orchestrator::tasks::TestHookFn = Arc::new(move || {
+        let (r, l) = (r.clone(), l.clone());
+        let hold = calls.fetch_add(1, Ordering::SeqCst) + 1 == n;
+        Box::pin(async move {
+            if hold {
+                r.notify_one();
+                l.notified().await;
+            }
+        })
+    });
+    (reached, release, hook)
+}
+
+/// Signals `reached` on the `n`-th call of a hook (counted from 1); never holds a call.
+fn notify_nth(n: usize) -> (Arc<Notify>, agentdock_orchestrator::tasks::TestHookFn) {
+    let reached = Arc::new(Notify::new());
+    let r = reached.clone();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hook: agentdock_orchestrator::tasks::TestHookFn = Arc::new(move || {
+        if calls.fetch_add(1, Ordering::SeqCst) + 1 == n {
+            r.notify_one();
+        }
+        Box::pin(async {})
+    });
+    (reached, hook)
+}
+
+/// Review #169 B1 (1): an old preparation held before it closes the earlier run's sessions while
+/// the task is paused and resumed. Released after the new run is `running` with an idle session,
+/// it closes nothing and writes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn stale_preparation_neither_aborts_relaunch_nor_pauses_task() {
-    let (reached, release, hook) = gate_first();
+async fn stale_preparation_leaves_new_session_open() {
+    let (reached, release, hold) = gate_first();
+    let ended = Count::default();
     let fx = Fx::with(
-        "stale-safety",
+        "stale-close",
+        Opts {
+            hooks: TaskTestHooks {
+                before_close_sessions: Some(hold),
+                after_prepare: Some(ended.hook()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let task = fx.create("SAY: hi").await;
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .unwrap();
+    fx.svc().pause(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Running).await;
+    fx.wait_events(&task, "the first prompt", |evs| !prompts(evs).is_empty())
+        .await;
+    let session = fx.wait_session(&task, SessionState::Idle).await;
+    ended.wait(1).await;
+    let changes_before = task_changes(&fx.task_events(&task)).len();
+    release.notify_one();
+    ended.wait(2).await;
+    let evs = fx.task_events(&task);
+    assert!(
+        session_change(&evs, &session, "idle", "closed").is_none(),
+        "{:#?}",
+        summary(&evs)
+    );
+    assert_eq!(fx.sessions(&task).len(), 1);
+    assert_eq!(fx.sessions(&task)[0].state, SessionState::Idle);
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert_eq!(task_changes(&evs).len(), changes_before);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Review #169 B1 (2): an old preparation held before its trust check while the task is paused,
+/// trusted and resumed; the new run is `preparing` (held before it closes sessions) when the
+/// trust is revoked and the old preparation's check refuses. The refusal pauses nothing, and the
+/// new run (trusted again) launches with its own abort flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_trust_refusal_leaves_preparing_relaunch_alone() {
+    let (reached, release, hold_old) = gate_first();
+    let (reached_new, release_new, hold_new) = gate_nth(2);
+    let ended = Count::default();
+    let fx = Fx::with(
+        "stale-trust",
         Opts {
             trusted: false,
             agent_config: true,
             hooks: TaskTestHooks {
-                before_trust_check: Some(hook),
+                before_trust_check: Some(hold_old),
+                before_close_sessions: Some(hold_new),
+                after_prepare: Some(ended.hook()),
+                edit_launch: Some(long_init()),
                 ..TaskTestHooks::default()
             },
             ..Opts::default()
@@ -1133,21 +1260,217 @@ async fn stale_preparation_neither_aborts_relaunch_nor_pauses_task() {
     let wt = fx.worktree_of(&task);
     let digest = fx.untrusted_status_digest(Some(&wt));
     fx.trust.confirm(&fx.src, Some(&wt), &digest).unwrap();
+    fx.set_scenario("hang-init");
     fx.svc().resume(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Running).await;
+    tokio::time::timeout(LONG, reached_new.notified())
+        .await
+        .unwrap();
     fx.trust.revoke(&fx.src).unwrap();
     let changes_before = task_changes(&fx.task_events(&task)).len();
     release.notify_one();
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    ended.wait(1).await;
     let evs = fx.task_events(&task);
-    assert_eq!(fx.state(&task), TaskState::Running, "{:#?}", summary(&evs));
-    assert_eq!(task_changes(&evs).len(), changes_before);
     assert_eq!(
-        fx.sessions(&task).len(),
-        1,
-        "the old preparation launched nothing"
+        fx.state(&task),
+        TaskState::Preparing,
+        "{:#?}",
+        summary(&evs)
     );
+    assert_eq!(task_changes(&evs).len(), changes_before);
+    let digest = fx.untrusted_status_digest(Some(&wt));
+    fx.trust.confirm(&fx.src, Some(&wt), &digest).unwrap();
+    release_new.notify_one();
+    let session = fx.wait_session(&task, SessionState::Starting).await;
+    assert_relaunch_untouched(&fx, &task, &session, changes_before, 1).await;
+}
+
+/// Review #169 B2: an old preparation held before its trust check fails (its adapter is gone)
+/// while the new run is `preparing` (held before it closes sessions): no T10 for the new run,
+/// and the new run launches once the adapter is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_preparation_failure_leaves_preparing_relaunch_alone() {
+    let (reached, release, hold_old) = gate_first();
+    let (reached_new, release_new, hold_new) = gate_nth(2);
+    let ended = Count::default();
+    let fx = Fx::with(
+        "stale-fail",
+        Opts {
+            hooks: TaskTestHooks {
+                before_trust_check: Some(hold_old),
+                before_close_sessions: Some(hold_new),
+                after_prepare: Some(ended.hook()),
+                edit_launch: Some(long_init()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let task = fx.create("SAY: hi").await;
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .unwrap();
+    fx.svc().pause(&task).await.unwrap();
+    fx.set_scenario("hang-init");
+    fx.svc().resume(&task).await.unwrap();
+    tokio::time::timeout(LONG, reached_new.notified())
+        .await
+        .unwrap();
+    fx.adapter_gone.store(true, Ordering::SeqCst);
+    let changes_before = task_changes(&fx.task_events(&task)).len();
+    release.notify_one();
+    ended.wait(1).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        fx.state(&task),
+        TaskState::Preparing,
+        "{:#?}",
+        summary(&evs)
+    );
+    assert_eq!(task_changes(&evs).len(), changes_before);
+    fx.adapter_gone.store(false, Ordering::SeqCst);
+    release_new.notify_one();
+    let session = fx.wait_session(&task, SessionState::Starting).await;
+    assert_relaunch_untouched(&fx, &task, &session, changes_before, 1).await;
+}
+
+/// An old preparation whose launch succeeded is held before it re-takes the task lock while the
+/// task is paused and resumed. The new run waits for it before it closes sessions: given 30 s,
+/// it does not reach its trust check (going on would supersede a session that is still open,
+/// which the store refuses). The old session is closed as `superseded` and never becomes the task's
+/// session (no T04 for it); the new run then supersedes it and launches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_launch_is_not_handed_over() {
+    let (reached, release, hold) = gate_first();
+    let (new_run_waits, mark) = notify_nth(2);
+    let (new_run_at_trust, mark_trust) = notify_nth(2);
+    let ended = Count::default();
+    let fx = Fx::with(
+        "stale-handover",
+        Opts {
+            hooks: TaskTestHooks {
+                after_launch_ok: Some(hold),
+                before_close_sessions: Some(mark),
+                before_trust_check: Some(mark_trust),
+                after_prepare: Some(ended.hook()),
+                edit_launch: Some(long_init()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let task = fx.create("SAY: hi").await;
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .unwrap();
+    let old = fx.wait_session(&task, SessionState::Idle).await;
+    fx.svc().pause(&task).await.unwrap();
+    fx.set_scenario("hang-init");
+    fx.svc().resume(&task).await.unwrap();
+    tokio::time::timeout(LONG, new_run_waits.notified())
+        .await
+        .unwrap();
+    let went_on = tokio::time::timeout(Duration::from_secs(30), new_run_at_trust.notified())
+        .await
+        .is_ok();
+    assert!(
+        !went_on,
+        "the new run went on while the old one held its session"
+    );
+    let changes_before = task_changes(&fx.task_events(&task)).len();
+    release.notify_one();
+    ended.wait(1).await;
+    let session = fx.wait_session(&task, SessionState::Starting).await;
+    let evs = fx.task_events(&task);
+    let closed = session_change(&evs, &old, "idle", "closed").expect("old session closed");
+    assert_eq!(closed.payload["outcome"], "superseded");
+    let launched = fx.launched.lock().unwrap().clone();
+    assert_eq!(launched.last().unwrap().supersedes.as_ref(), Some(&old));
+    assert_relaunch_untouched(&fx, &task, &session, changes_before, 2).await;
+}
+
+/// The new run is still `preparing` with its launch going on; a cancel then stops it (S03
+/// `launch_failed`, `cancelled`).
+async fn assert_relaunch_untouched(
+    fx: &Fx,
+    task: &TaskId,
+    session: &SessionId,
+    changes_before: usize,
+    sessions: usize,
+) {
+    let evs = fx.task_events(task);
+    assert_eq!(fx.state(task), TaskState::Preparing, "{:#?}", summary(&evs));
+    assert_eq!(task_changes(&evs).len(), changes_before);
+    assert!(session_change(&evs, session, "starting", "failed").is_none());
+    assert_eq!(fx.sessions(task).len(), sessions);
+    fx.svc().cancel(task).await.unwrap();
+    fx.wait_events(task, "the launch stopped", |evs| {
+        session_change(evs, session, "starting", "failed").is_some()
+    })
+    .await;
+    let evs = fx.task_events(task);
+    assert_eq!(
+        task_change_to(&evs, "cancelled").unwrap().payload["from"],
+        "preparing"
+    );
+    let s03 = session_change(&evs, session, "starting", "failed").unwrap();
+    assert_eq!(s03.payload["outcome"], "cancelled");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Known gap (P8-3 "Verified during implementation" 1; P4-3 §5A: H0 steps 1–3 are not atomic):
+/// a permission request moves the task to `awaiting_approval` after the cancel chose
+/// `running → cancelled`. That cancel fails with no task transition written; the next cancel
+/// succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_overtaken_by_permission_request_fails_then_succeeds() {
+    let (reached, release, hold) = gate_first();
+    let fx = Fx::with(
+        "cancel-overtaken",
+        Opts {
+            hooks: TaskTestHooks {
+                phase_exit_after_plan: Some(hold),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (task, _) = fx.running_idle("SAY: ready").await;
+    let (svc, id) = (fx.svc().clone(), task.clone());
+    let first = tokio::spawn(async move { svc.cancel(&id).await });
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .unwrap();
+    let target = fx.worktree_of(&task).join("readme.txt");
+    fx.svc()
+        .prompt(&task, &format!("EDIT-PATH: {}", target.display()))
+        .await
+        .unwrap();
+    fx.wait_task(&task, TaskState::AwaitingApproval).await;
+    let changes_before = task_changes(&fx.task_events(&task)).len();
+    release.notify_one();
+    let err = first.await.unwrap().unwrap_err();
+    assert!(
+        matches!(err, agentdock_orchestrator::TaskError::Transition(_)),
+        "{err:?}"
+    );
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        task_changes(&evs).len(),
+        changes_before,
+        "{:#?}",
+        summary(&evs)
+    );
+    assert_eq!(fx.state(&task), TaskState::AwaitingApproval);
     fx.svc().cancel(&task).await.unwrap();
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        task_change_to(&evs, "cancelled").unwrap().payload["from"],
+        "awaiting_approval"
+    );
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
@@ -1155,6 +1478,7 @@ async fn stale_preparation_neither_aborts_relaunch_nor_pauses_task() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn safety_pause_after_cancel_writes_nothing() {
     let (reached, release, hook) = gate();
+    let ended = Count::default();
     let fx = Fx::with(
         "safety-after-cancel",
         Opts {
@@ -1162,6 +1486,7 @@ async fn safety_pause_after_cancel_writes_nothing() {
             agent_config: true,
             hooks: TaskTestHooks {
                 before_trust_check: Some(hook),
+                after_prepare: Some(ended.hook()),
                 ..TaskTestHooks::default()
             },
             ..Opts::default()
@@ -1175,7 +1500,7 @@ async fn safety_pause_after_cancel_writes_nothing() {
     fx.svc().cancel(&task).await.unwrap();
     let after_cancel = fx.task_events(&task).last().unwrap().seq;
     release.notify_one();
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    ended.wait(1).await;
     let evs = fx.task_events(&task);
     assert_eq!(
         evs.last().unwrap().seq,
@@ -1374,7 +1699,6 @@ fn restart_leaves_tasks_interrupted_and_resume_closes_old_session_first() {
         );
         assert_eq!(fx.sessions(&task)[0].state, SessionState::Disconnected);
         fx.svc().tick().await.unwrap();
-        tokio::time::sleep(Duration::from_secs(1)).await;
         assert_eq!(fx.state(&task), TaskState::Interrupted);
         assert_eq!(fx.sessions(&task).len(), 1);
 

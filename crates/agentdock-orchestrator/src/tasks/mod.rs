@@ -156,7 +156,12 @@ impl From<crate::guarded::GuardError> for TaskError {
 pub(crate) enum PhaseExit {
     Cancel,
     Pause,
-    Fail(Failure),
+    /// `launch`: the preparation that failed; `Some` → nothing happens unless that preparation
+    /// is still the task's current one (an older preparation never ends a newer run).
+    Fail {
+        failure: Failure,
+        launch: Option<u64>,
+    },
     /// T39 (P8-4) only; never T29, never carries an acknowledgement.
     Complete,
     /// T29; `Some` exactly when unverified items were acknowledged (P2-8c).
@@ -166,10 +171,12 @@ pub(crate) enum PhaseExit {
     /// A pause AgentDock imposes for safety (P2-8b reasons `workspace_trust_required`,
     /// `denial_limit_reached`): the steps and session outcome (`abandoned`) of `Pause`, but actor
     /// `orchestrator` and no auto-resume. `expected` = the task state the caller saw when it
-    /// decided (possibly outside the lock): a task no longer in `expected` is left alone.
+    /// decided (possibly outside the lock): a task no longer in `expected` is left alone. `launch`
+    /// as for `Fail`.
     SafetyPause {
         reason: InterruptionReason,
         expected: TaskState,
+        launch: Option<u64>,
     },
 }
 
@@ -206,6 +213,12 @@ pub struct TaskTestHooks {
     pub before_trust_check: Option<TestHookFn>,
     /// Awaited after `launch` returned `Ok` and before the launch path re-takes the task lock.
     pub after_launch_ok: Option<TestHookFn>,
+    /// Awaited after the base checkpoint and before the earlier run's sessions are closed.
+    pub before_close_sessions: Option<TestHookFn>,
+    /// Awaited when a preparation has ended (its launch unregistered, any failure recorded).
+    pub after_prepare: Option<TestHookFn>,
+    /// Awaited in `phase_exit` after step 0 chose the transition and before step 1.
+    pub phase_exit_after_plan: Option<TestHookFn>,
 }
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
@@ -255,6 +268,10 @@ pub(crate) struct Inner {
     pub(crate) settings: TaskSettings,
     pub(crate) sessions: Mutex<HashMap<SessionId, Arc<SessionRuntime>>>,
     task_locks: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held by a preparation from the moment it closes the earlier run's sessions to its end, so
+    /// a newer preparation of the task closes, supersedes and launches only after the older one
+    /// has let go of its session (review #169 B1).
+    pub(crate) prep_locks: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) launch_aborts: Mutex<HashMap<TaskId, LaunchAbort>>,
     pub(crate) launch_generation: AtomicU64,
     /// What the user chose at creation that `task.created` does not carry (after a restart the
@@ -415,6 +432,7 @@ impl TaskService {
                 settings: settings.clamped(),
                 sessions: Mutex::new(HashMap::new()),
                 task_locks: Mutex::new(HashMap::new()),
+                prep_locks: Mutex::new(HashMap::new()),
                 launch_aborts: Mutex::new(HashMap::new()),
                 launch_generation: AtomicU64::new(0),
                 meta: Mutex::new(HashMap::new()),

@@ -2,8 +2,8 @@
 //!
 //! This skeleton is deliberately pure: it turns P8-4 decisions into checked
 //! task transition plans, but it does not append events, stop watchers, or
-//! close sessions. The full `PhasePlanner` will execute a returned plan through
-//! the store transaction and P4-3 §5A row H0. Keeping the planner pure makes
+//! close sessions. `TaskService` (`tasks::phase_exit`) executes a returned plan
+//! through the store transaction and P4-3 §5A row H0. Keeping the planner pure makes
 //! forbidden transitions, head changes, `NoChecks`, and one-repair-per-head
 //! testable before the Tauri/UI layer exists.
 

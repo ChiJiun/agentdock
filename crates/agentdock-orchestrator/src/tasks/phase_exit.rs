@@ -85,7 +85,7 @@ fn plan(
             ActorKind::Orchestrator,
             SessionOutcome::Abandoned,
         ),
-        PhaseExit::Fail(f) => {
+        PhaseExit::Fail { failure: f, .. } => {
             let trigger = match row.state {
                 S::Preparing => TaskTrigger::PreparationFailed,
                 S::Running => TaskTrigger::UnrecoverableError,
@@ -147,7 +147,8 @@ impl TaskService {
     }
 
     /// P4-3 §5A row H0 under the task lock:
-    /// 0. `SafetyPause` only: a task no longer in `expected` is left alone.
+    /// 0. An exit decided by a preparation (`launch: Some`) that is no longer the task's current
+    ///    one, and a `SafetyPause` for a task no longer in `expected`, leave the task alone.
     /// 1. Flip the in-flight launch's abort; abort started operations (`Uninterruptible` before
     ///    anything is written).
     /// 2. Cancel the task's open approvals (`by` = the actor of step 3's transition).
@@ -161,6 +162,13 @@ impl TaskService {
         exit: PhaseExit,
     ) -> Result<(), TaskError> {
         debug_assert_eq!(&guard.task, task);
+        let launch = match &exit {
+            PhaseExit::Fail { launch, .. } | PhaseExit::SafetyPause { launch, .. } => *launch,
+            _ => None,
+        };
+        if launch.is_some_and(|generation| !self.is_current_launch(guard, generation)) {
+            return Ok(());
+        }
         let store = Arc::clone(&self.inner.deps.store);
         let (id, planned) = (task.clone(), exit.clone());
         let decided = blocking(move || {
@@ -178,6 +186,9 @@ impl TaskService {
         let Some((payload, actor, outcome)) = decided else {
             return Ok(());
         };
+        if let Some(hook) = &self.inner.hooks.phase_exit_after_plan {
+            hook().await;
+        }
 
         if let Some((_, abort)) = lock(&self.inner.launch_aborts).get(task) {
             abort.send_replace(true);

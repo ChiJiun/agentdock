@@ -2,10 +2,12 @@
 //! step 8).
 //!
 //! Locking (P4-3 §5A rule 6): every transition is written under the task lock, and a launch
-//! never runs under it. A launch is registered in `launch_aborts` (fresh generation, fresh
-//! sender) for the whole preparation, so a cancel or pause meanwhile flips it and
-//! `SessionRuntime::launch` stops (row H7); after `launch` returns, the path re-takes the lock
-//! and re-reads the task before it uses the new session.
+//! never runs under it. A preparation is registered in `launch_aborts` (fresh generation, fresh
+//! sender) under the lock that writes its T02, so a cancel or pause meanwhile flips it and
+//! `SessionRuntime::launch` stops (row H7), and a later T02 replaces it. Each side effect of a
+//! preparation re-takes the lock and first checks that it is still the current one; after
+//! `launch` returns, the path re-takes the lock and re-reads the task before it uses the new
+//! session.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -27,7 +29,7 @@ use tokio::sync::watch;
 
 use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
-    PhaseExit, ProjectServices, TaskError, TaskService,
+    PhaseExit, ProjectServices, TaskError, TaskGuard, TaskService,
 };
 use crate::session_runtime::{PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime};
 use crate::OrchestratorError;
@@ -111,6 +113,12 @@ fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
         .collect()
 }
 
+/// One preparation of a task: its `launch_aborts` generation and the receiver of its abort flag.
+pub(crate) struct Prep {
+    generation: u64,
+    abort: watch::Receiver<bool>,
+}
+
 /// What the launch path does after `launch` returned.
 enum Prompt {
     First,
@@ -143,9 +151,14 @@ impl TaskService {
                 })
             })
             .await;
-            drop(guard);
             match scheduled {
-                Ok(()) => self.spawn_prepare(row.id),
+                Ok(()) => {
+                    // Registered under the lock that wrote T02: a pause, resume and tick after
+                    // this point always see this preparation as the one to stop or replace.
+                    let prep = self.register_launch(&row.id);
+                    drop(guard);
+                    self.spawn_prepare(row.id, prep);
+                }
                 // Cancelled meanwhile: the slot stays free for the next tick.
                 Err(e) => tracing::warn!(task_id = %row.id.as_str(), error = %e, "T02 not written"),
             }
@@ -153,30 +166,49 @@ impl TaskService {
         Ok(())
     }
 
-    fn spawn_prepare(&self, task: TaskId) {
+    fn spawn_prepare(&self, task: TaskId, prep: Prep) {
         let this = self.clone();
         tokio::spawn(async move {
-            let (generation, abort) = this.register_launch(&task);
-            let result = this.prepare(&task, abort).await;
-            this.unregister_launch(&task, generation);
+            let generation = prep.generation;
+            let result = this.prepare(&task, prep).await;
             if let Err(e) = result {
                 // No task may stay in `preparing` without a preparation running for it.
                 tracing::warn!(task_id = %task.as_str(), error = %e, "preparation stopped");
                 let failed = failure("preparation_failed", e.to_string());
-                if let Err(e) = this.fail_preparing(&task, failed).await {
+                if let Err(e) = this.fail_preparing(&task, generation, failed).await {
                     tracing::error!(task_id = %task.as_str(), error = %e, "T10 not written");
                 }
+            }
+            this.unregister_launch(&task, generation);
+            if let Some(hook) = &this.inner.hooks.after_prepare {
+                hook().await;
             }
             this.kick();
         });
     }
 
     /// A fresh `launch_aborts` entry for the task (next generation, new sender).
-    pub(crate) fn register_launch(&self, task: &TaskId) -> (u64, watch::Receiver<bool>) {
+    pub(crate) fn register_launch(&self, task: &TaskId) -> Prep {
         let generation = self.inner.launch_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let (tx, rx) = watch::channel(false);
+        let (tx, abort) = watch::channel(false);
         lock(&self.inner.launch_aborts).insert(task.clone(), (generation, tx));
-        (generation, rx)
+        Prep { generation, abort }
+    }
+
+    /// Whether `generation` is still the task's current preparation: registered and not aborted.
+    /// Asked under the task lock, where pause, cancel and the next T02 also run, so the answer
+    /// holds until the lock is released.
+    pub(crate) fn is_current_launch(&self, guard: &TaskGuard, generation: u64) -> bool {
+        lock(&self.inner.launch_aborts)
+            .get(&guard.task)
+            .is_some_and(|(g, abort)| *g == generation && !*abort.borrow())
+    }
+
+    /// Takes the task lock for one side effect of preparation `generation`; `None` when that
+    /// preparation is no longer the current one (it then stops without touching the task).
+    async fn lock_current(&self, task: &TaskId, generation: u64) -> Option<TaskGuard> {
+        let guard = self.lock_task(task).await;
+        self.is_current_launch(&guard, generation).then_some(guard)
     }
 
     /// Removes the entry only if it still holds `generation`.
@@ -189,33 +221,60 @@ impl TaskService {
 
     /// §5 step 5: worktree, base checkpoint, close old sessions, scope, trust, launch, T04 /
     /// T05–T08, first or handoff prompt.
-    async fn prepare(&self, task: &TaskId, abort: watch::Receiver<bool>) -> Result<(), TaskError> {
+    ///
+    /// Every side effect (checkpoint, closing the earlier run's sessions, T10, the safety pause,
+    /// T04 / T05–T08) happens under the task lock and only while `prep` is the task's current
+    /// preparation: one that a pause or cancel stopped, or that a later T02 replaced, ends
+    /// without touching the task (review #169 B1 / B2).
+    async fn prepare(&self, task: &TaskId, prep: Prep) -> Result<(), TaskError> {
+        let generation = prep.generation;
         let row = self.row(task).await?;
         if row.state != TaskState::Preparing {
             return Ok(());
         }
         let Some(project) = (self.inner.deps.projects)(&row.project_id) else {
-            return self
-                .fail_preparing(task, failure("project_unavailable", "unknown project"))
-                .await;
+            let failed = failure("project_unavailable", "unknown project");
+            return self.fail_preparing(task, generation, failed).await;
         };
         let created = match self.create_worktree(&project, task).await {
             Ok(created) => created,
             Err(e) => {
                 return self
-                    .fail_preparing(task, failure("worktree", e.to_string()))
+                    .fail_preparing(task, generation, failure("worktree", e.to_string()))
                     .await
             }
         };
-        self.base_checkpoint(task, &created).await?;
-        // §5A row H9: every session of the earlier run is closed before the replacement starts.
-        self.close_open_sessions(task, SessionOutcome::Superseded)
-            .await;
+        self.base_checkpoint(task, generation, &created).await?;
+        if let Some(hook) = &self.inner.hooks.before_close_sessions {
+            hook().await;
+        }
+        // An older preparation that is still running may hold a launched session it has not
+        // handed over (it closes that session itself once it sees it was replaced). Superseding
+        // it before then would be refused by the store, so wait for it to end.
+        let prep_lock = Arc::clone(
+            lock(&self.inner.prep_locks)
+                .entry(task.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
+        let _prep_slot = prep_lock.lock_owned().await;
+        {
+            let Some(_guard) = self.lock_current(task, generation).await else {
+                return Ok(());
+            };
+            // §5A row H9: every session of the earlier run is closed before the replacement
+            // starts.
+            self.close_open_sessions(task, SessionOutcome::Superseded)
+                .await;
+        }
         let previous = self.current_coding_session(task).await?.map(|(id, _)| id);
 
         let cwd = match self.task_cwd(&project, &created.plan).await {
             Ok(cwd) => cwd,
-            Err(e) => return self.fail_preparing(task, failure("worktree", e)).await,
+            Err(e) => {
+                return self
+                    .fail_preparing(task, generation, failure("worktree", e))
+                    .await
+            }
         };
         if let Some(hook) = &self.inner.hooks.before_trust_check {
             hook().await;
@@ -232,6 +291,7 @@ impl TaskService {
                     PhaseExit::SafetyPause {
                         reason: InterruptionReason::WorkspaceTrustRequired,
                         expected: TaskState::Preparing,
+                        launch: Some(generation),
                     },
                 )
                 .await;
@@ -241,6 +301,7 @@ impl TaskService {
             return self
                 .fail_preparing(
                     task,
+                    generation,
                     failure("adapter_unavailable", "no adapter recorded for the task"),
                 )
                 .await;
@@ -249,6 +310,7 @@ impl TaskService {
             return self
                 .fail_preparing(
                     task,
+                    generation,
                     failure("adapter_unavailable", "the adapter is not configured"),
                 )
                 .await;
@@ -258,18 +320,21 @@ impl TaskService {
         } else {
             SessionRole::Primary
         };
-        if *abort.borrow() {
+        if *prep.abort.borrow() {
             // Cancelled or paused during the preparation: that phase exit owns the task now.
             return Ok(());
         }
         let cfg = self.session_config(task, &adapter_id, &adapter, role, previous.clone(), cwd);
-        match self.launch(cfg, abort).await {
+        match self.launch(cfg, prep.abort).await {
             Err(OrchestratorError::Aborted) => Ok(()),
             Err(e) => {
-                self.fail_preparing(task, failure("launch_failed", e.to_string()))
+                self.fail_preparing(task, generation, failure("launch_failed", e.to_string()))
                     .await
             }
-            Ok(rt) => self.hand_over(task, rt, previous.is_some()).await,
+            Ok(rt) => {
+                self.hand_over(task, generation, rt, previous.is_some())
+                    .await
+            }
         }
     }
 
@@ -370,6 +435,7 @@ impl TaskService {
     async fn hand_over(
         &self,
         task: &TaskId,
+        generation: u64,
         rt: Arc<SessionRuntime>,
         had_previous: bool,
     ) -> Result<(), TaskError> {
@@ -377,11 +443,14 @@ impl TaskService {
             hook().await;
         }
         let guard = self.lock_task(task).await;
+        let current = self.is_current_launch(&guard, generation);
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         let entered = blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
-                if row.state != TaskState::Preparing {
+                // A replaced preparation's session is never handed over, also while a newer run
+                // of the task is `preparing` (outcome `superseded`).
+                if row.state != TaskState::Preparing || !current {
                     return Ok(Err(row.state));
                 }
                 let restored =
@@ -419,12 +488,11 @@ impl TaskService {
                 // here, and the new session is closed by the phase exit.
                 self.register_session(task, &rt);
                 let message = e.to_string();
-                self.phase_exit_locked(
-                    &guard,
-                    task,
-                    PhaseExit::Fail(failure("resume_refused", message)),
-                )
-                .await?;
+                let exit = PhaseExit::Fail {
+                    failure: failure("resume_refused", message),
+                    launch: Some(generation),
+                };
+                self.phase_exit_locked(&guard, task, exit).await?;
                 return Ok(());
             }
         };
@@ -497,15 +565,23 @@ impl TaskService {
     }
 
     /// T10 through the phase exit, only while the task is still `preparing` (a cancel or pause
-    /// meanwhile already moved it).
-    async fn fail_preparing(&self, task: &TaskId, f: Failure) -> Result<(), TaskError> {
+    /// meanwhile already moved it) and preparation `generation` is still its current one.
+    async fn fail_preparing(
+        &self,
+        task: &TaskId,
+        generation: u64,
+        f: Failure,
+    ) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
         let row = self.row(task).await?;
         if row.state != TaskState::Preparing {
             return Ok(());
         }
-        self.phase_exit_locked(&guard, task, PhaseExit::Fail(f))
-            .await
+        let exit = PhaseExit::Fail {
+            failure: f,
+            launch: Some(generation),
+        };
+        self.phase_exit_locked(&guard, task, exit).await
     }
 
     /// §5 step 5.2: `task.checkpoint_recorded{phase: preparing, worktree{base}}` when the task has
@@ -513,11 +589,15 @@ impl TaskService {
     async fn base_checkpoint(
         &self,
         task: &TaskId,
+        generation: u64,
         created: &CreatedWorktree,
     ) -> Result<(), TaskError> {
         let head = GitSha::parse(&created.base_sha).map_err(|e| {
             TaskError::Session(OrchestratorError::Internal(format!("base sha: {e}")))
         })?;
+        let Some(_guard) = self.lock_current(task, generation).await else {
+            return Ok(());
+        };
         let (store, id, branch) = (
             Arc::clone(&self.inner.deps.store),
             task.clone(),
