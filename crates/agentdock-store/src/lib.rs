@@ -54,6 +54,7 @@ pub use projector::{
     ApprovalRow, CheckRow, ContractProjector, OperationRow, SessionConfigRow, SessionRow, TaskRow,
 };
 pub use projects::ProjectRow;
+pub use read::TaskSessionRow;
 pub use recovery::RecoveryReport;
 pub use subscribe::{StreamItem, Subscription, SUBSCRIBER_BUFFER};
 

@@ -16,6 +16,8 @@ const MIRRORS: Record<string, string> = {
   APPROVAL_STATES: '/$defs/ApprovalState',
   CHECK_STATES: '/$defs/CheckState',
   CHECK_ORIGINS: '/$defs/CheckOrigin',
+  SESSION_ROLES: '/$defs/SessionRole',
+  SESSION_STATES: '/$defs/SessionState',
 };
 
 function at(pointer: string): unknown {

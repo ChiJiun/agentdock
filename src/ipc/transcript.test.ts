@@ -1,0 +1,54 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import fixture from '../../src-tauri/tests/fixtures/ipc/transcript_page.json';
+import { SESSION_ROLES, SESSION_STATES } from './contract';
+import { t } from '../i18n/messages';
+import { TRANSCRIPT_ERROR_CODES, isTaskSessionView, taskSessions, transcriptErrorKey } from './transcript';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+
+const internals = window as unknown as Record<string, unknown>;
+
+function sameSet(mirror: readonly string[], values: string[]) {
+  expect(new Set(mirror)).toEqual(new Set(values));
+  expect(mirror.length).toBe(values.length);
+}
+
+describe('transcript IPC (P8-6a)', () => {
+  afterEach(() => {
+    delete internals.__TAURI_INTERNALS__;
+  });
+
+  it('mirrors_match_fixture', () => {
+    sameSet(TRANSCRIPT_ERROR_CODES, fixture.error_codes);
+  });
+
+  it('fixture_sessions_use_schema_roles_and_states', () => {
+    for (const view of [...fixture.sessions, ...fixture.single]) {
+      expect(isTaskSessionView(view)).toBe(true);
+      expect(SESSION_ROLES).toContain(view.role);
+      expect(SESSION_STATES).toContain(view.state);
+    }
+    expect(fixture.single.filter(v => v.live)).toHaveLength(1);
+    expect(fixture.sessions.filter(v => v.live).map(v => v.role)).toEqual(['repair']);
+    expect(isTaskSessionView({ ...fixture.single[0], role: 'boss' })).toBe(false);
+  });
+
+  it('every_error_code_has_both_languages', () => {
+    for (const code of TRANSCRIPT_ERROR_CODES) {
+      const key = transcriptErrorKey(code);
+      expect(t('en-US', key)).not.toBe(key);
+      expect(t('zh-TW', key)).not.toBe(t('en-US', key));
+    }
+  });
+
+  it('wrapper_invokes_and_checks_shape', async () => {
+    await expect(taskSessions('tsk_x')).rejects.toThrow('not running inside Tauri');
+    internals.__TAURI_INTERNALS__ = {};
+    tauri.invoke.mockResolvedValueOnce(fixture.sessions);
+    await expect(taskSessions('tsk_x')).resolves.toEqual(fixture.sessions);
+    expect(tauri.invoke).toHaveBeenLastCalledWith('task_sessions', { taskId: 'tsk_x' });
+    tauri.invoke.mockResolvedValueOnce([{ ...fixture.single[0], live: 'yes' }]);
+    await expect(taskSessions('tsk_x')).rejects.toThrow('unexpected shape');
+  });
+});

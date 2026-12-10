@@ -37,6 +37,7 @@ const COMMANDS: &[&str] = &[
     "approval_reveal",
     "legacy_data_copy",
     "legacy_data_skip",
+    "task_sessions",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

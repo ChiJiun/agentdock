@@ -31,6 +31,7 @@ fn main() {
             "approval_reveal",
             "legacy_data_copy",
             "legacy_data_skip",
+            "task_sessions",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }

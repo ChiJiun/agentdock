@@ -39,6 +39,16 @@ export type ApprovalState = typeof APPROVAL_STATES[number];
 export const CHECK_STATES = ['running', 'passed', 'failed', 'errored', 'cancelled', 'outcome_unknown'] as const;
 export type CheckState = typeof CHECK_STATES[number];
 
+/** `/$defs/SessionRole` (P8-6a). */
+export const SESSION_ROLES = ['primary', 'implementation', 'review', 'repair', 'explore', 'subtask'] as const;
+export type SessionRole = typeof SESSION_ROLES[number];
+
+/** `/$defs/SessionState` (P8-6a). */
+export const SESSION_STATES = [
+  'starting', 'idle', 'active', 'awaiting_permission', 'suspended', 'disconnected', 'closed', 'failed',
+] as const;
+export type SessionState = typeof SESSION_STATES[number];
+
 /** `/$defs/CheckOrigin` (P6-2). */
 export const CHECK_ORIGINS = ['local', 'ci'] as const;
 export type CheckOrigin = typeof CHECK_ORIGINS[number];

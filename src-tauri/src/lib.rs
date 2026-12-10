@@ -50,7 +50,8 @@ pub fn run() {
             commands::approvals::approval_resolve,
             commands::approvals::approval_reveal,
             commands::legacy_data::legacy_data_copy,
-            commands::legacy_data::legacy_data_skip
+            commands::legacy_data::legacy_data_skip,
+            commands::transcript::task_sessions
         ])
         .setup(|app| {
             smoke::install(app);

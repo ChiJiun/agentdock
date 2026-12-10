@@ -35,3 +35,7 @@ tokio-util = "0.7.20"
 [target.'cfg(windows)'.dev-dependencies]
 # P1-4: a junction as an alias of the new data folder (same version agentdock-integrations uses).
 junction = { version = "1.4.2", default-features = false }
+
+[dev-dependencies]
+# P8-6a transcript tests replay the contract fixtures into a store.
+agentdock-store = { path = "../crates/agentdock-store", features = ["fixture-replay"] }
