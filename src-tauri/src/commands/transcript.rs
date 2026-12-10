@@ -125,8 +125,18 @@ pub fn session_views(rows: Vec<TaskSessionRow>) -> Vec<TaskSessionView> {
 }
 
 pub const MAX_PAGE_EVENTS: u32 = 500;
+/// Events read past the page to settle the delivery of its last prompt.
+const LOOKAHEAD_EVENTS: usize = 500;
 pub const MAX_ITEM_TEXT: usize = 64 * 1024;
 pub const SHORTENED: &str = "…(shortened)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Sent,
+    AgentResponded,
+    NoResponse,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -136,6 +146,7 @@ pub enum TranscriptItem {
         turn_id: TurnId,
         origin: PromptOrigin,
         text: String,
+        delivery: Delivery,
     },
     AgentText {
         first_seq: u64,
@@ -207,7 +218,12 @@ pub fn transcript_page_of(
             .session_events_before(auth, &id, first_seq, 1)
             .map_err(store_error)?
             .is_empty();
-    let items = build_items(&events);
+    let items = build_items(&events, || {
+        // A failed look-ahead leaves the prompt `sent`: never claims a response.
+        store
+            .session_events_after(auth, &id, last_seq, LOOKAHEAD_EVENTS)
+            .unwrap_or_default()
+    });
     Ok(TranscriptPage {
         items,
         first_seq,
@@ -228,8 +244,12 @@ fn decoded(events: &[EventEnvelope]) -> Vec<(u64, EventBody)> {
         .collect()
 }
 
-/// One pass over the page's events.
-pub fn build_items(page: &[EventEnvelope]) -> Vec<TranscriptItem> {
+/// One pass over the page's events; `more` is called at most once, only when a prompt's
+/// delivery is still open at the end of the page.
+pub fn build_items(
+    page: &[EventEnvelope],
+    more: impl FnOnce() -> Vec<EventEnvelope>,
+) -> Vec<TranscriptItem> {
     let bodies = decoded(page);
     let mut items: Vec<TranscriptItem> = Vec::new();
     for (seq, body) in &bodies {
@@ -240,6 +260,7 @@ pub fn build_items(page: &[EventEnvelope]) -> Vec<TranscriptItem> {
                 turn_id: p.turn_id.clone(),
                 origin: p.origin,
                 text: bounded("", p.content.text.as_deref().unwrap_or("")),
+                delivery: Delivery::Sent,
             }),
             EventBody::SessionMessageDelta(p) => {
                 let add = p.content.text.as_deref().unwrap_or("");
@@ -268,7 +289,72 @@ pub fn build_items(page: &[EventEnvelope]) -> Vec<TranscriptItem> {
             _ => {}
         }
     }
+    set_deliveries(&mut items, &bodies, more);
     items
+}
+
+/// T3 evidence rule: `agent_responded` only on agent output of the prompt's turn after it,
+/// `no_response` when the turn (or the session) ended first, otherwise `sent`.
+fn set_deliveries(
+    items: &mut [TranscriptItem],
+    bodies: &[(u64, EventBody)],
+    more: impl FnOnce() -> Vec<EventEnvelope>,
+) {
+    let mut more = Some(more);
+    let mut extra: Vec<(u64, EventBody)> = Vec::new();
+    for item in items.iter_mut() {
+        let TranscriptItem::UserPrompt {
+            seq,
+            turn_id,
+            delivery,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let after = bodies.iter().filter(|(s, _)| *s > *seq);
+        let mut verdict = verdict_of(after, turn_id);
+        if verdict.is_none() {
+            if let Some(fetch) = more.take() {
+                extra = decoded(&fetch());
+            }
+            verdict = verdict_of(extra.iter(), turn_id);
+        }
+        *delivery = verdict.unwrap_or(Delivery::Sent);
+    }
+}
+
+/// `None` while the turn is still open at the end of `events`.
+fn verdict_of<'a>(
+    events: impl Iterator<Item = &'a (u64, EventBody)>,
+    turn: &TurnId,
+) -> Option<Delivery> {
+    let same = |t: &Option<TurnId>| t.as_ref().is_none_or(|t| t == turn);
+    for (_, body) in events {
+        match body {
+            EventBody::SessionMessageDelta(p)
+                if p.channel == MessageChannel::AgentMessage && same(&p.turn_id) =>
+            {
+                return Some(Delivery::AgentResponded)
+            }
+            EventBody::SessionToolCall(p) if same(&p.turn_id) => {
+                return Some(Delivery::AgentResponded)
+            }
+            EventBody::SessionPlanUpdated(_) => return Some(Delivery::AgentResponded),
+            EventBody::SessionStateChanged(p)
+                if (p.stop_reason.is_some() && same(&p.turn_id))
+                    || p.to.is_terminal()
+                    || p.to == SessionState::Disconnected =>
+            {
+                return Some(Delivery::NoResponse)
+            }
+            EventBody::SessionPromptSubmitted(p) if p.turn_id != *turn => {
+                return Some(Delivery::Sent)
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `head + add`, cut at [`MAX_ITEM_TEXT`] bytes (on a char boundary) with [`SHORTENED`].

@@ -4,20 +4,22 @@ import { SESSION_ROLES, SESSION_STATES, type SessionRole, type SessionState } fr
 import type { MessageKey } from '../i18n/messages';
 
 /**
- * IPC-only values of `src-tauri/src/commands/transcript.rs` (`TranscriptItem`,
+ * IPC-only values of `src-tauri/src/commands/transcript.rs` (`TranscriptItem`, `Delivery`,
  * `TranscriptError`); mirrored by `transcript_page.json`.
  */
 export const TRANSCRIPT_ITEM_KINDS = ['user_prompt', 'agent_text'] as const;
+export const DELIVERIES = ['sent', 'agent_responded', 'no_response'] as const;
 export const TRANSCRIPT_ERROR_CODES = [
   'starting', 'startup_failed', 'internal', 'not_found', 'bad_cursor', 'unknown_task', 'store_error',
 ] as const;
+export type Delivery = typeof DELIVERIES[number];
 export type TranscriptErrorCode = typeof TRANSCRIPT_ERROR_CODES[number];
 
 /** At most this many events per page (`MAX_PAGE_EVENTS`). */
 export const MAX_PAGE_EVENTS = 500;
 
 export type TranscriptItem =
-  | { kind: 'user_prompt'; seq: number; turn_id: string; origin: string; text: string }
+  | { kind: 'user_prompt'; seq: number; turn_id: string; origin: string; text: string; delivery: Delivery }
   | { kind: 'agent_text'; first_seq: number; last_seq: number; turn_id: string | null; channel: string; text: string };
 
 export interface TranscriptPage {
@@ -49,7 +51,7 @@ const includes = (list: readonly string[], v: unknown) => typeof v === 'string' 
 function isItem(v: unknown): v is TranscriptItem {
   if (!isObject(v) || !includes(TRANSCRIPT_ITEM_KINDS, v.kind)) return false;
   switch (v.kind) {
-    case 'user_prompt': return isSeq(v.seq) && typeof v.text === 'string';
+    case 'user_prompt': return isSeq(v.seq) && typeof v.text === 'string' && includes(DELIVERIES, v.delivery);
     default: return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string';
   }
 }
