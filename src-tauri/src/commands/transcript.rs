@@ -142,6 +142,7 @@ pub enum TranscriptItem {
     AgentText {
         first_seq: u64,
         last_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         turn_id: Option<TurnId>,
         channel: MessageChannel,
         text: String,

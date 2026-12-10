@@ -18,7 +18,7 @@ export const MAX_PAGE_EVENTS = 500;
 
 export type TranscriptItem =
   | { kind: 'user_prompt'; seq: number; turn_id: string; origin: string; text: string }
-  | { kind: 'agent_text'; first_seq: number; last_seq: number; turn_id: string | null; channel: string; text: string };
+  | { kind: 'agent_text'; first_seq: number; last_seq: number; turn_id?: string; channel: string; text: string };
 
 export interface TranscriptPage {
   items: TranscriptItem[];
@@ -51,7 +51,8 @@ function isItem(v: unknown): v is TranscriptItem {
   if (!isObject(v) || !includes(TRANSCRIPT_ITEM_KINDS, v.kind)) return false;
   switch (v.kind) {
     case 'user_prompt': return isSeq(v.seq) && typeof v.text === 'string';
-    default: return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string';
+    default: return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string' &&
+      (v.turn_id === undefined || typeof v.turn_id === 'string');
   }
 }
 

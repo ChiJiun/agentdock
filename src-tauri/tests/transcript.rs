@@ -214,6 +214,11 @@ fn deltas_merged_per_turn_and_channel() {
         })
         .collect();
     assert_eq!(texts, [(2, 4, "abc".to_owned()), (5, 5, "hmm".to_owned())]);
+    // No turn id: the key is left out, never `null`.
+    let no_turn = build_items(&[delta(1, None, "agent_message", "x")]);
+    let json = serde_json::to_value(&no_turn[0]).unwrap();
+    assert_eq!(json["kind"], "agent_text");
+    assert!(json.get("turn_id").is_none(), "{json}");
 }
 
 #[test]
