@@ -29,7 +29,7 @@ Python ≥ 3.10, standard library only, no install. `-I` runs Python isolated fr
 - each fixture's final task/session states and derived attention items equal its expectation;
 - every transition in `transitions.json` is exercised by at least one fixture;
 - no key in the schema, the fixtures or the samples matches the `FORBIDDEN_NAME` deny-list of quota-balance names;
-- 171 negative mutations (deliberately rule-breaking copies of a fixture) are each rejected with the expected message (each asserts a specific error text, so a mutation caught by an unrelated rule fails the self-test);
+- 172 negative mutations (deliberately rule-breaking copies of a fixture) are each rejected with the expected message (each asserts a specific error text, so a mutation caught by an unrelated rule fails the self-test);
 - the [Enforcement boundary](#enforcement-boundary) section below is identical in ADR-0003 and names exactly those mutations;
 - the transition tables in `state-machines.md` equal `transitions.json`.
 

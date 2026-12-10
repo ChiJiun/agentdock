@@ -451,6 +451,7 @@ async fn remove_refused_with_open_task() {
         issue_url: None,
         branch: None,
         worktree_path: None,
+        adapter_id: None,
         auto_resume_policy: agentdock_core::payload::task::AutoResumePolicy {
             on_quota_reset: false,
             on_rate_limit: false,

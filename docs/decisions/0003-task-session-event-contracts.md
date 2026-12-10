@@ -21,7 +21,7 @@ AgentDock will orchestrate external ACP agents (Claude Code, Codex, Octomind) on
 
 - [`schema/agentdock.schema.json`](../contracts/schema/agentdock.schema.json) defines `Project`, `Task`, `Session`, `Approval`, `Operation`, `Check`, `Usage`, `CapabilitySnapshot`, `EventEnvelope` with one payload per event type, `StreamMessage`, and `AttentionItem`.
 - [`transitions.json`](../contracts/transitions.json) lists every legal task and session transition with allowed actors, triggers, durability and conditions.
-- Mock fixtures under [`fixtures/`](../contracts/fixtures/) cover all 47 task and 25 session transitions, including disconnect, cancellation, denied approval, quota interruption and host crash. [`validate_fixtures.py`](../contracts/validate_fixtures.py) checks them with the Python standard library only and runs 171 negative mutations (deliberately broken copies of a fixture, each rejected with its expected message). It is a regression check over these fixtures, not the enforcement, and a passing run does not show that an invariant holds; see [Enforcement boundary](#9-enforcement-boundary).
+- Mock fixtures under [`fixtures/`](../contracts/fixtures/) cover all 47 task and 25 session transitions, including disconnect, cancellation, denied approval, quota interruption and host crash. [`validate_fixtures.py`](../contracts/validate_fixtures.py) checks them with the Python standard library only and runs 172 negative mutations (deliberately broken copies of a fixture, each rejected with its expected message). It is a regression check over these fixtures, not the enforcement, and a passing run does not show that an invariant holds; see [Enforcement boundary](#9-enforcement-boundary).
 - Naming: `snake_case` keys and enum values everywhere (Rust, SQLite, IPC, TypeScript); event types `<entity>.<past_tense_verb>`; prefixed ULID IDs; RFC 3339 UTC millisecond timestamps; omit absent fields, no `null`. Rust/TypeScript mapping rules: [contracts README](../contracts/README.md#rust-mapping-for-issue-4).
 
 ### 2. Task state graph
@@ -154,6 +154,6 @@ Names in square brackets are entries of `MUTATIONS` in `validate_fixtures.py` (f
 | Acceptance item | Where |
 | --- | --- |
 | ADR and typed schema with Rust/TypeScript mapping plan | this ADR; `docs/contracts/schema/agentdock.schema.json`; `docs/contracts/README.md` |
-| Mock event fixtures for all transitions incl. disconnect, cancellation, denied approval | `docs/contracts/fixtures/` (15 streams, 72/72 transitions, 171 negative mutations; validated; regression scope per [Enforcement boundary](#9-enforcement-boundary)) |
+| Mock event fixtures for all transitions incl. disconnect, cancellation, denied approval | `docs/contracts/fixtures/` (15 streams, 72/72 transitions, 172 negative mutations; validated; regression scope per [Enforcement boundary](#9-enforcement-boundary)) |
 | Checkpoint consistency and replay policy documented | `docs/contracts/checkpoint-and-replay.md` |
 | No unsupported resume or quota claims in contract | capability-gated `LaunchMethod`/`features`; no quota-balance fields (name deny-list in the validator); `Usage.source`; `retry_hint.source` |
