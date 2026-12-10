@@ -8,7 +8,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { StartupBanner } from './StartupBanner';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { isStartupStatus, mergeStartupStatus, watchStartupStatus, type StartupStatus } from '../ipc/startup';
+import {
+  isStartupStatus, LEGACY_ERROR_CODES, mergeStartupStatus, STARTUP_STATES, watchStartupStatus, type StartupStatus,
+} from '../ipc/startup';
+import fixture from '../../src-tauri/tests/fixtures/ipc/startup_states.json';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -98,6 +101,113 @@ describe('StartupBanner', () => {
     const ready: StartupStatus = { state: 'ready', recovered_items: 1 };
     expect(mergeStartupStatus(ready, { state: 'starting' })).toEqual(ready);
     expect(mergeStartupStatus({ state: 'starting' }, ready)).toEqual(ready);
+  });
+});
+
+describe('legacy_data (P1-4)', () => {
+  const legacy: StartupStatus = {
+    state: 'legacy_data',
+    legacy_dir: 'C:\\Users\\x\\AppData\\Roaming\\<i>dev</i>',
+    data_dir: 'C:\\Users\\x\\AppData\\Local\\dev.agentdock.desktop',
+    legacy_found: true,
+  };
+  const buttons = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>('[data-startup-banner] button')];
+  afterEach(() => tauri.invoke.mockReset());
+
+  it('value lists match the shared fixture', () => {
+    expect(new Set(STARTUP_STATES)).toEqual(new Set(fixture.states));
+    expect(new Set(LEGACY_ERROR_CODES)).toEqual(new Set(fixture.legacy_error_codes));
+    expect(isStartupStatus(legacy)).toBe(true);
+    expect(isStartupStatus({ state: 'legacy_data', legacy_dir: 'a' })).toBe(false);
+    expect(isStartupStatus({ state: 'legacy_data', legacy_dir: 'a', data_dir: 'b' })).toBe(false);
+  });
+
+  it('shows both paths as text and both buttons; the workspace is inert', () => {
+    const page = render(legacy);
+    expect(page.querySelector('i')).toBeNull();
+    expect(page.textContent).toContain('C:\\Users\\x\\AppData\\Roaming\\<i>dev</i>');
+    expect(page.textContent).toContain('C:\\Users\\x\\AppData\\Local\\dev.agentdock.desktop');
+    expect(buttons(page).map(b => b.textContent)).toEqual(['Copy old data and restart', 'Start with empty data']);
+    expect(workspace(page).hasAttribute('inert')).toBe(true);
+    act(() => root?.unmount());
+    expect(render(legacy, 'zh-TW').textContent).toContain('複製舊資料並重新啟動');
+  });
+
+  it.each([['legacy_data_copy', 0], ['legacy_data_skip', 1]] as const)('%s is called once', async (command, index) => {
+    tauri.invoke.mockResolvedValue(undefined);
+    const page = render(legacy);
+    await act(async () => buttons(page)[index]!.click());
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    expect(tauri.invoke).toHaveBeenCalledWith(command);
+    expect(buttons(page).every(b => b.disabled)).toBe(true);
+  });
+
+  const COPY = 'Copy old data and restart';
+  const SKIP = 'Start with empty data';
+  const left: Record<string, string[]> = {
+    nothing_to_copy: [SKIP], target_has_database: [SKIP], marker_failed: [COPY], already_decided: [], in_progress: [],
+  };
+  it.each(fixture.legacy_error_codes)('error %s has a message and leaves only the buttons that can succeed', async code => {
+    tauri.invoke.mockRejectedValue({ code, message: 'm' });
+    const page = render(legacy);
+    await act(async () => buttons(page)[0]!.click());
+    const alert = page.querySelector('[data-startup-banner] [role="alert"]')!.textContent!;
+    expect(alert).not.toContain('error code');
+    expect(buttons(page).map(b => b.textContent)).toEqual(left[code] ?? [COPY, SKIP]);
+    expect(buttons(page).some(b => b.disabled)).toBe(false);
+    // The pressed button keeps the focus while it is there; otherwise the button that is left,
+    // otherwise the message. It never falls back to the page.
+    const pressed = buttons(page).find(b => b.textContent === COPY);
+    const alertEl = page.querySelector<HTMLElement>('[data-startup-banner] [role="alert"]')!;
+    expect(document.activeElement).toBe(pressed ?? buttons(page)[0] ?? alertEl);
+  });
+
+  // Review r2 B1: Enter after a retryable error retries; it never turns into "start empty".
+  it.each([
+    ['legacy_in_use', 0, COPY], ['copy_failed', 0, COPY], ['target_not_empty', 0, COPY],
+    ['nothing_to_copy', 0, SKIP], ['skip_failed', 1, SKIP],
+  ] as const)('after %s (button %i) the focus is on %s', async (code, index, focused) => {
+    tauri.invoke.mockRejectedValue({ code, message: 'm' });
+    const page = render(legacy);
+    await act(async () => buttons(page)[index]!.click());
+    expect((document.activeElement as HTMLElement | null)?.textContent).toBe(focused);
+  });
+
+  it('with no button left the message takes the focus', async () => {
+    tauri.invoke.mockRejectedValue({ code: 'already_decided', message: 'm' });
+    const page = render(legacy);
+    await act(async () => buttons(page)[0]!.click());
+    const alertEl = page.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(document.activeElement).toBe(alertEl);
+    expect(alertEl.tabIndex).toBe(-1);
+    expect(alertEl.textContent).toContain('another window');
+  });
+
+  it('target_not_empty names the entry in the way, as text', async () => {
+    tauri.invoke.mockRejectedValue({ code: 'target_not_empty', message: '<b>adapters.json</b>' });
+    const page = render(legacy);
+    await act(async () => buttons(page)[0]!.click());
+    expect(page.querySelector('[role="alert"] b')).toBeNull();
+    expect(page.querySelector('[role="alert"]')!.textContent).toContain('<b>adapters.json</b>');
+  });
+
+  it('marker_failed says closing keeps the copied data', async () => {
+    tauri.invoke.mockRejectedValue({ code: 'marker_failed', message: 'm' });
+    const page = render(legacy, 'zh-TW');
+    await act(async () => buttons(page)[0]!.click());
+    expect(page.querySelector('[role="alert"]')!.textContent).toContain('下次啟動會使用已複製的資料');
+  });
+
+  it('an unfinished copy without old data offers only the clean-up', () => {
+    const page = render({ ...legacy, legacy_found: false } as StartupStatus);
+    expect(buttons(page).map(b => b.textContent)).toEqual([SKIP]);
+    expect(page.textContent).toContain('did not finish');
+  });
+
+  it('a copied start names the old folder once', () => {
+    const page = render({ state: 'ready', recovered_items: 0, legacy_copied_from: 'C:\\old' });
+    expect(page.textContent).toContain('copied from C:\\old');
+    expect(workspace(page).hasAttribute('inert')).toBe(false);
   });
 });
 

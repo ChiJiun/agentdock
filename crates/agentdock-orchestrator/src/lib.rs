@@ -41,7 +41,7 @@ pub mod trust_gate;
 
 pub use acceptance::{AcceptanceError, AcceptanceService, ChecklistInput};
 pub use approvals::{
-    timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval,
+    timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval, Revealed,
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
 pub use error::OrchestratorError;
