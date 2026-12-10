@@ -42,3 +42,30 @@ export type CheckState = typeof CHECK_STATES[number];
 /** `/$defs/CheckOrigin` (P6-2). */
 export const CHECK_ORIGINS = ['local', 'ci'] as const;
 export type CheckOrigin = typeof CHECK_ORIGINS[number];
+
+/** `/$defs/TaskState` (P8-3a). */
+export const TASK_STATES = [
+  'queued', 'preparing', 'running', 'awaiting_approval', 'verifying', 'review', 'pr', 'ci', 'completed',
+  'interrupted', 'failed', 'cancelled',
+] as const;
+export type TaskState = typeof TASK_STATES[number];
+
+/** `/$defs/ResumePhase` (P8-3a; `TaskView.interruption.phase`, never a `TaskState`). */
+export const RESUME_PHASES = ['running', 'verifying', 'review', 'pr', 'ci'] as const;
+export type ResumePhase = typeof RESUME_PHASES[number];
+
+/** `/$defs/InterruptionReason` (P8-3a). */
+export const INTERRUPTION_REASONS = [
+  'quota_exhausted', 'rate_limited', 'adapter_disconnected', 'process_crashed', 'host_crashed', 'auth_required',
+  'user_paused', 'remote_unreachable', 'integration_unavailable', 'session_unavailable', 'denial_limit_reached',
+  'workspace_trust_required',
+] as const;
+export type InterruptionReason = typeof INTERRUPTION_REASONS[number];
+
+/** `/$defs/AttentionReason` (P8-3a; `TaskView.attention_reason`). */
+export const ATTENTION_REASONS = [
+  'approval_pending', 'agent_turn_ended', 'output_limited', 'session_unavailable', 'phase_decision_pending',
+  'reconcile_needed', 'interruption_needs_decision', 'failure_needs_decision', 'child_result_unviewed',
+  'task_outcome_unviewed', 'agent_working', 'workflow_step', 'queued', 'paused', 'waiting_for_reset', 'safety_stop',
+] as const;
+export type AttentionReason = typeof ATTENTION_REASONS[number];

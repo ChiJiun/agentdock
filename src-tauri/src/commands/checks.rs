@@ -72,8 +72,10 @@ pub struct CheckLog {
 /// The services and cancellation tokens the commands share (a field of [`Ready`]).
 #[derive(Default)]
 pub struct ChecksRuntime {
-    /// One service per repository (the key is the project's `local_path`).
-    services: Mutex<HashMap<String, CheckService>>,
+    /// One entry per repository (the key is the project's `local_path`). The task service
+    /// (`commands::tasks`) uses the same entry, so checks run by the Checks tab and by a task
+    /// share one `CheckService` and one `WorktreeManager`.
+    services: Mutex<HashMap<String, RepoServices>>,
     /// The run of a task in progress. Its presence is also the "one run per task" guard.
     tokens: Mutex<HashMap<TaskId, CancellationToken>>,
 }
@@ -295,14 +297,31 @@ fn task_repo(store: &Store, task: &TaskId) -> Result<String, IpcError> {
     repo.ok_or_else(|| error("worktree_not_ready", "the task's project has no repository"))
 }
 
-/// The service of `repo`, built on first use.
+/// What one repository's commands share.
+#[derive(Clone)]
+pub(crate) struct RepoServices {
+    pub(crate) git: Git,
+    pub(crate) worktrees: Arc<WorktreeManager>,
+    pub(crate) checks: CheckService,
+}
+
+/// The check service of `repo`, built on first use.
 async fn service_for(
     ready: &Arc<Ready>,
     repo: &str,
     path_dirs: &[PathBuf],
 ) -> Result<CheckService, IpcError> {
-    if let Some(service) = lock(&ready.checks.services).get(repo) {
-        return Ok(service.clone());
+    Ok(repo_services(ready, repo, path_dirs).await?.checks)
+}
+
+/// The services of `repo`, built on first use.
+pub(crate) async fn repo_services(
+    ready: &Arc<Ready>,
+    repo: &str,
+    path_dirs: &[PathBuf],
+) -> Result<RepoServices, IpcError> {
+    if let Some(services) = lock(&ready.checks.services).get(repo) {
+        return Ok(services.clone());
     }
     let not_ready = || error("worktree_not_ready", "the task's worktree is not ready");
     let git = Git::discover(
@@ -323,19 +342,25 @@ async fn service_for(
     let manager = WorktreeManager::new(git.clone(), sources, WorktreeManager::default_root(&top))
         .map_err(|_| not_ready())?;
     let known = repo.to_owned();
-    let service = CheckService::new(
+    let worktrees = Arc::new(manager);
+    let checks = CheckService::new(
         Arc::clone(&ready.store),
         Arc::clone(&ready.artifacts),
         Arc::clone(&ready.redactor),
-        Arc::new(manager),
-        git,
+        Arc::clone(&worktrees),
+        git.clone(),
         ready.data_dir.join(crate::bootstrap::CHECKS_FILE_NAME),
         // The project → repository mapping: the repository this service was built for.
         Arc::new(move |_| Some(known.clone())),
     );
+    let built = RepoServices {
+        git,
+        worktrees,
+        checks,
+    };
     Ok(lock(&ready.checks.services)
         .entry(repo.to_owned())
-        .or_insert(service)
+        .or_insert(built)
         .clone())
 }
 
@@ -471,7 +496,7 @@ fn read_tail(path: &std::path::Path) -> std::io::Result<CheckLog> {
 }
 
 /// AgentDock has no git path setting yet; P5-1's discovery then uses PATH only (as P7-1 does).
-fn host_path_dirs() -> Vec<PathBuf> {
+pub(crate) fn host_path_dirs() -> Vec<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
 }
 

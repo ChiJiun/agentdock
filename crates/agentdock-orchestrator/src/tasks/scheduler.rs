@@ -127,6 +127,19 @@ enum Prompt {
 }
 
 impl TaskService {
+    /// Background loop of the app (P8-3a §5 step 4): [`TaskService::tick`] every `every`. A
+    /// failed tick is logged and the next one tries again.
+    pub async fn run_scheduler(self, every: std::time::Duration) {
+        let mut ticks = tokio::time::interval(every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Err(e) = self.tick().await {
+                tracing::warn!(error = %e, "task scheduler tick failed");
+            }
+        }
+    }
+
     /// One scheduler step: counts the tasks in `preparing` … `ci` and, for each free slot of
     /// `max_parallel_tasks`, moves the oldest `queued` task to `preparing` (T02, orchestrator,
     /// committed before anything is prepared) and starts its preparation.

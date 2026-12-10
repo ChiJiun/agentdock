@@ -120,6 +120,12 @@ pub enum TaskError {
     NotFound,
     #[error("objective must be 1..=20000 characters")]
     BadObjective,
+    /// `create`: the project is not registered, or was removed.
+    #[error("the project is not available")]
+    ProjectUnavailable,
+    /// `create`: the adapter is not configured.
+    #[error("the adapter is not configured")]
+    AdapterUnavailable,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     #[error(transparent)]
@@ -464,11 +470,10 @@ impl TaskService {
             return Err(TaskError::BadObjective);
         }
         if (self.inner.deps.adapters)(&t.adapter_id).is_none() {
-            return Err(TaskError::Session(OrchestratorError::InvalidConfig(
-                "unknown adapter".into(),
-            )));
+            return Err(TaskError::AdapterUnavailable);
         }
-        let project = (self.inner.deps.projects)(&t.project_id).ok_or(TaskError::NotFound)?;
+        let project =
+            (self.inner.deps.projects)(&t.project_id).ok_or(TaskError::ProjectUnavailable)?;
         let task = TaskId::generate();
         let plan = project.worktrees.plan(&project.repo, &task).await?;
         let issue_url = t
