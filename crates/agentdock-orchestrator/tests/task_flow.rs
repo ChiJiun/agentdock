@@ -1921,19 +1921,31 @@ fn queued_task_after_restart_is_launched() {
     });
 }
 
+/// The `adapter_id` of the `task.created` that [`failed_task_history`] writes.
+#[derive(Clone, Copy)]
+enum Created {
+    Adapter(&'static str),
+    /// No key (an event written before the field existed).
+    Absent,
+    /// `"adapter_id": null`, written past the writer (which refuses it) and projected by
+    /// `rebuild_projections`, which reads leniently.
+    Null,
+}
+
 /// A task written without `TaskService::create` (so nothing of it is in memory, as after a
-/// restart): `task.created` with `created_adapter`, T02, a primary session of `session_adapter`
-/// that failed to start (S01, S03) and T10. Returns the task and that session.
+/// restart): `task.created` with `created`, T02, a primary session of `session_adapter` that
+/// failed to start (S01, S03) and T10. Returns the task and that session.
 async fn failed_task_history(
     fx: &Fx,
-    created_adapter: Option<&str>,
+    created: Created,
     session_adapter: &str,
 ) -> (TaskId, SessionId) {
     use agentdock_core::payload::common::Failure;
     use agentdock_core::payload::task::AutoResumePolicy;
     use agentdock_core::payload::{SessionCreatedPayload, TaskCreatedPayload};
     use agentdock_core::{
-        ActorKind, EventBody, LaunchMethod, SessionOutcome, SessionTrigger, TaskTrigger,
+        Actor, ActorKind, EventBody, LaunchMethod, Redaction, SessionOutcome, SessionTrigger,
+        TaskTrigger,
     };
 
     let task = TaskId::generate();
@@ -1942,22 +1954,66 @@ async fn failed_task_history(
     let append = |session: Option<&SessionId>, actor: ActorKind, body: EventBody| {
         common::append_to(&fx.store, &fx.project, &task, session, actor, vec![body]).unwrap();
     };
-    append(
-        None,
-        ActorKind::User,
-        EventBody::TaskCreated(TaskCreatedPayload {
-            objective: "SAY: from history".into(),
-            state: TaskState::Queued,
-            issue_url: None,
-            branch: Some(plan.branch.clone()),
-            worktree_path: Some(plan.path.to_string_lossy().into_owned()),
-            adapter_id: created_adapter.map(|a| AdapterId::parse(a).unwrap()),
-            auto_resume_policy: AutoResumePolicy {
-                on_quota_reset: false,
-                on_rate_limit: false,
+    let created_body = EventBody::TaskCreated(TaskCreatedPayload {
+        objective: "SAY: from history".into(),
+        state: TaskState::Queued,
+        issue_url: None,
+        branch: Some(plan.branch.clone()),
+        worktree_path: Some(plan.path.to_string_lossy().into_owned()),
+        adapter_id: match created {
+            Created::Adapter(a) => Some(AdapterId::parse(a).unwrap()),
+            Created::Absent | Created::Null => None,
+        },
+        auto_resume_policy: AutoResumePolicy {
+            on_quota_reset: false,
+            on_rate_limit: false,
+        },
+    });
+    if let Created::Null = created {
+        let now = Timestamp::now();
+        let mut env = EventEnvelope::new_live(
+            fx.store.authority().clone(),
+            Some(fx.project.clone()),
+            Some(task.clone()),
+            None,
+            Actor {
+                kind: ActorKind::User,
+                id: None,
             },
-        }),
-    );
+            &created_body,
+            Redaction {
+                policy_version: 1,
+                applied_rules: vec![],
+            },
+            now,
+            now,
+        );
+        env.seq = fx.store.head_seq(fx.store.authority()).unwrap() + 1;
+        env.payload["adapter_id"] = serde_json::Value::Null;
+        fx.store
+            .transact(|tx| {
+                tx.sql().execute(
+                    "INSERT INTO events (authority_id, seq, id, type, project_id, task_id, \
+                     actor_kind, provenance, occurred_at, recorded_at, envelope_json) \
+                     VALUES (?1, ?2, ?3, 'task.created', ?4, ?5, 'user', 'live', ?6, ?6, ?7)",
+                    rusqlite::params![
+                        env.authority_id.as_str(),
+                        i64::try_from(env.seq).unwrap(),
+                        env.id.as_str(),
+                        fx.project.as_str(),
+                        task.as_str(),
+                        now.to_rfc3339_millis(),
+                        serde_json::to_string(&env).unwrap(),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        fx.store.rebuild_projections().unwrap();
+        assert_eq!(fx.state(&task), TaskState::Queued);
+    } else {
+        append(None, ActorKind::User, created_body);
+    }
     append(
         None,
         ActorKind::Orchestrator,
@@ -2032,7 +2088,7 @@ async fn created_adapter_wins_over_latest_session() {
         },
     )
     .await;
-    let (task, old) = failed_task_history(&fx, Some(ADAPTER), "other-adapter").await;
+    let (task, old) = failed_task_history(&fx, Created::Adapter(ADAPTER), "other-adapter").await;
     assert_eq!(fx.sessions(&task)[0].adapter_id.as_str(), "other-adapter");
     retry_history_task(&fx, &prepared, &task).await;
     let evs = fx.task_events(&task);
@@ -2062,7 +2118,7 @@ async fn legacy_created_without_adapter_uses_latest_session() {
         },
     )
     .await;
-    let (task, old) = failed_task_history(&fx, None, ADAPTER).await;
+    let (task, old) = failed_task_history(&fx, Created::Absent, ADAPTER).await;
     let evs = fx.task_events(&task);
     let created = find(&evs, |e| e.event_type.as_str() == "task.created").unwrap();
     assert!(created.payload.get("adapter_id").is_none());
@@ -2073,6 +2129,119 @@ async fn legacy_created_without_adapter_uses_latest_session() {
     let launched = fx.launched.lock().unwrap().clone();
     assert_eq!(launched.len(), 1);
     assert_eq!(launched[0].supersedes.as_ref(), Some(&old));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A `task.created` that does not decode (`"adapter_id": null`) fails the preparation; the
+/// adapter of the latest session (a configured one) is not used instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undecodable_created_adapter_does_not_fall_back_to_session() {
+    let (prepared, after_prepare) = notify_nth(1);
+    let fx = Fx::with(
+        "created-null",
+        Opts {
+            hooks: TaskTestHooks {
+                after_prepare: Some(after_prepare),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (task, _) = failed_task_history(&fx, Created::Null, ADAPTER).await;
+    let evs = fx.task_events(&task);
+    let created = find(&evs, |e| e.event_type.as_str() == "task.created").unwrap();
+    assert!(created.payload["adapter_id"].is_null());
+    assert_eq!(fx.sessions(&task)[0].adapter_id.as_str(), ADAPTER);
+    retry_history_task(&fx, &prepared, &task).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.state(&task), TaskState::Failed, "{:#?}", summary(&evs));
+    let t10 = evs
+        .iter()
+        .rev()
+        .find(|e| is_task_change(e) && e.payload["to"] == "failed")
+        .unwrap();
+    assert_eq!(t10.payload["from"], "preparing");
+    assert_eq!(t10.payload["failure"]["code"], "preparation_failed");
+    assert!(fx.launched.lock().unwrap().is_empty());
+    assert_eq!(fx.sessions(&task).len(), 1);
+    fx.no_process_left().await;
+    // No `assert_replays`: the replay writer refuses the `null` on purpose.
+}
+
+/// A preparation replaced by the next T02 while it waits before its launch stops at its abort
+/// check: it launches nothing and writes nothing. The only way to replace a preparation whose
+/// abort was not flipped yet is a watcher's T09 from `preparing` (a phase exit flips it), so:
+/// the first session exits mid-turn and its watcher is held; pause; resume (preparation P2, held
+/// before its trust check, while that session is still the latest coding session); the watcher
+/// writes T09 from `preparing`; resume again (P3 replaces P2); release P2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replaced_preparation_stops_without_launching() {
+    let watcher_hold = Arc::new(Notify::new());
+    let (p2_reached, p2_release, hold_p2) = gate_nth(2);
+    let (p3_reached, p3_hook) = notify_nth(3);
+    let ended = Count::default();
+    let fx = Fx::with(
+        "replaced-prep",
+        Opts {
+            hooks: TaskTestHooks {
+                watcher_before_lock: Some(watcher_hold.clone()),
+                before_trust_check: Some(hold_p2),
+                before_close_sessions: Some(p3_hook),
+                after_prepare: Some(ended.hook()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    fx.set_scenario("exit-mid-turn");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Running).await;
+    let s1 = fx.sessions(&task)[0].id.clone();
+    fx.wait_events(&task, "S12", |evs| {
+        session_change(evs, &s1, "active", "disconnected").is_some()
+    })
+    .await;
+    ended.wait(1).await;
+    fx.set_scenario("scripted");
+    fx.svc().pause(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
+    tokio::time::timeout(LONG, p2_reached.notified())
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&task), TaskState::Preparing);
+
+    watcher_hold.notify_one();
+    fx.wait_events(&task, "T09 from preparing", |evs| {
+        evs.iter().any(|e| {
+            is_task_change(e)
+                && e.payload["from"] == "preparing"
+                && e.payload["to"] == "interrupted"
+        })
+    })
+    .await;
+    fx.svc().resume(&task).await.unwrap();
+    tokio::time::timeout(LONG, p3_reached.notified())
+        .await
+        .unwrap();
+    let before = fx.task_events(&task).len();
+    p2_release.notify_one();
+    ended.wait(3).await;
+
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.state(&task), TaskState::Running, "{:#?}", summary(&evs));
+    let launched = fx.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 2, "P2 launched: {launched:#?}");
+    assert_eq!(launched[1].supersedes.as_ref(), Some(&s1));
+    assert_eq!(fx.sessions(&task).len(), 2);
+    let created_after: Vec<_> = evs[before..]
+        .iter()
+        .filter(|e| e.event_type.as_str() == "session.created")
+        .collect();
+    assert_eq!(created_after.len(), 1, "{:#?}", summary(&evs));
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
