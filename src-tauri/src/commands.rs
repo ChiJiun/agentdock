@@ -10,6 +10,8 @@ pub mod environment;
 pub mod legacy_data;
 pub mod session_config;
 pub mod startup;
+pub mod tasks;
+pub mod transcript;
 pub mod trust;
 
 use std::collections::BTreeMap;
@@ -81,7 +83,7 @@ pub fn sample_app_info() -> AppInfo {
 
 /// File name of the adapter file inside the app data directory (P3-6). It is the only place
 /// adapters are read from; no command takes a path from the frontend.
-const ADAPTER_FILE_NAME: &str = "adapters.json";
+pub(crate) const ADAPTER_FILE_NAME: &str = "adapters.json";
 
 fn adapter_error(err: AdapterError) -> IpcError {
     let code = match err {

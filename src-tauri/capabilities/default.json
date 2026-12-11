@@ -29,6 +29,14 @@
     "allow-approval-resolve",
     "allow-approval-reveal",
     "allow-legacy-data-copy",
-    "allow-legacy-data-skip"
+    "allow-legacy-data-skip",
+    "allow-tasks-list",
+    "allow-task-create",
+    "allow-task-prompt",
+    "allow-task-pause",
+    "allow-task-cancel",
+    "allow-task-resume",
+    "allow-task-retry",
+    "allow-task-sessions"
   ]
 }
