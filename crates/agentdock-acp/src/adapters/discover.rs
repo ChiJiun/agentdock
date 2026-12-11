@@ -65,9 +65,10 @@ struct Known {
 /// ACP client fs (P4-6a spike, 2026-12-09, Windows 11): every template suggests
 /// `client_fs: false`. With `fs.readTextFile` / `fs.writeTextFile` advertised,
 /// claude-agent-acp 0.107.0 read, edited and created files with its own Read / Edit / Write
-/// tools and sent no `fs/*` request. codex-acp 2.6.0 was not verified (the turn failed before
-/// any tool ran); its bundle defines the `fs/*` methods but no call to them was found.
-/// Gemini CLI and Grok Build were not tried.
+/// tools and sent no `fs/*` request. codex-acp 2.6.0: not observed, static inspection only
+/// (its bundle defines the `fs/*` methods but no call to them was found); both runs
+/// (2026-12-09, P4-6a and P4-6b) ended before any tool ran because the locally configured
+/// model is not supported with a ChatGPT login. Gemini CLI and Grok Build were not tried.
 const KNOWN: &[Known] = &[
     Known {
         id: "claude",

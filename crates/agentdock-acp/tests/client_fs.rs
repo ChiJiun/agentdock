@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use agentdock_acp::{
     AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, ClientOptions, FsRequest,
-    FsResponse, FsTicket, InitializeInfo, StopReason,
+    FsResponse, FsTicket, InitializeInfo, StopReason, MAX_FS_WRITE_BYTES,
 };
 use common::*;
 use tokio::sync::mpsc::Receiver;
@@ -18,6 +18,10 @@ use tokio::task::JoinHandle;
 
 /// One byte over the facade's 4 MiB write cap.
 const OVERSIZED_WRITE: usize = 4 * 1024 * 1024 + 1;
+/// `あ` is 3 bytes in UTF-8: this many are over the cap in bytes, far under it in characters.
+const OVERSIZED_CHARS: usize = 4 * 1024 * 1024 / 3 + 1;
+const _: () =
+    assert!(OVERSIZED_CHARS * 3 > MAX_FS_WRITE_BYTES && OVERSIZED_CHARS < MAX_FS_WRITE_BYTES);
 
 struct Harness {
     conn: Arc<AcpConnection>,
@@ -248,4 +252,76 @@ async fn close_drains_fs_queue() {
         ),
         Err(AcpError::UnknownTicket)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_of_exactly_the_cap_is_forwarded() {
+    let mut h = start(enabled()).await;
+    let prompt = h.prompt(&format!("WRITE-BYTES: {MAX_FS_WRITE_BYTES}"));
+    let mut text = String::new();
+    let (read, _) = wait_fs(&mut h.rx, &mut text).await;
+    let ok = FsResponse::ReadOk {
+        content: "x".into(),
+    };
+    h.conn.respond_fs(read, ok).unwrap();
+    let (write, request) = wait_fs(&mut h.rx, &mut text).await;
+    match request {
+        FsRequest::Write { content, .. } => assert_eq!(content.len(), MAX_FS_WRITE_BYTES),
+        other => panic!("expected the write, got {other:?}"),
+    }
+    h.conn.respond_fs(write, FsResponse::WriteOk).unwrap();
+    assert_eq!(finished(prompt).await, StopReason::EndTurn);
+    text.push_str(&drain_now(&mut h.rx).0);
+    assert_eq!(text, "read=ok write=ok");
+    h.conn.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_cap_counts_bytes_not_characters() {
+    let mut h = start(enabled()).await;
+    let prompt = h.prompt(&format!("WRITE-CHARS: {OVERSIZED_CHARS} あ"));
+    let mut text = String::new();
+    let (read, _) = wait_fs(&mut h.rx, &mut text).await;
+    let ok = FsResponse::ReadOk {
+        content: "x".into(),
+    };
+    h.conn.respond_fs(read, ok).unwrap();
+    assert_eq!(finished(prompt).await, StopReason::EndTurn);
+    let (rest, others) = drain_now(&mut h.rx);
+    text.push_str(&rest);
+    assert_eq!(text, "read=ok write=error -32602");
+    no_fs_event(&others);
+    h.conn.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn response_of_the_wrong_kind_is_refused_and_reported() {
+    let mut h = start(enabled()).await;
+    let prompt = h.prompt("FS-MESSAGES: on");
+    let mut text = String::new();
+    let (read, _) = wait_fs(&mut h.rx, &mut text).await;
+    assert!(matches!(
+        h.conn.respond_fs(read, FsResponse::WriteOk),
+        Err(AcpError::FsResponseMismatch)
+    ));
+    // The ticket is used up all the same.
+    assert!(matches!(
+        h.conn.respond_fs(read, FsResponse::WriteOk),
+        Err(AcpError::UnknownTicket)
+    ));
+    let (write, _) = wait_fs(&mut h.rx, &mut text).await;
+    let wrong = FsResponse::ReadOk {
+        content: "x".into(),
+    };
+    assert!(matches!(
+        h.conn.respond_fs(write, wrong),
+        Err(AcpError::FsResponseMismatch)
+    ));
+    assert_eq!(finished(prompt).await, StopReason::EndTurn);
+    text.push_str(&drain_now(&mut h.rx).0);
+    assert_eq!(
+        text,
+        "read=error -32603 file operation failed write=error -32603 file operation failed"
+    );
+    h.conn.shutdown().await;
 }

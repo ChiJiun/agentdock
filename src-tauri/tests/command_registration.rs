@@ -40,6 +40,14 @@ const COMMANDS: &[&str] = &[
     "projects_list",
     "project_register",
     "project_remove",
+    "tasks_list",
+    "task_create",
+    "task_prompt",
+    "task_pause",
+    "task_cancel",
+    "task_resume",
+    "task_retry",
+    "task_sessions",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

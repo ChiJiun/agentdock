@@ -2,7 +2,7 @@
 //!
 //! `PrCiFlow` is the narrow adapter between P8-4 evidence decisions and P8-3
 //! checked phase-exit plans. Publish blockers stay in the PR phase; CI
-//! observations are mapped into `TaskService`, which owns repair-once-per-head,
+//! observations are mapped into `PhasePlanner`, which owns repair-once-per-head,
 //! repair-limit failure, head-change stop, and user acceptance through
 //! `check_task_transition`.
 
@@ -12,8 +12,8 @@ use agentdock_core::{CheckId, TaskState, Timestamp};
 use agentdock_integrations::github::read::CiSnapshot;
 
 use super::ci_phase::{CiFlowState, CiObservation, CiStatus};
-use super::phase_exit::{
-    CiObservationKind, PhaseError, PhaseExit, PhaseOutcome, PhasePlan, TaskService,
+use super::phase_plan::{
+    CiObservationKind, PhaseError, PhaseOutcome, PhasePlan, PhasePlanner, PlannedExit,
 };
 use super::pr_phase::{publish_gate, PublishBlocker, PublishEvidence};
 
@@ -32,19 +32,19 @@ pub struct CiIntegrationOutcome {
 
 #[derive(Debug, Clone)]
 pub struct PrCiFlow {
-    task: TaskService,
+    task: PhasePlanner,
     ci: CiFlowState,
 }
 
 impl PrCiFlow {
     pub fn new(expected_head: impl Into<String>, max_repair_rounds: u8) -> Self {
         Self {
-            task: TaskService::new(max_repair_rounds),
+            task: PhasePlanner::new(max_repair_rounds),
             ci: CiFlowState::new(expected_head),
         }
     }
 
-    pub fn task(&self) -> &TaskService {
+    pub fn task(&self) -> &PhasePlanner {
         &self.task
     }
 
@@ -133,7 +133,7 @@ impl PrCiFlow {
         now: Timestamp,
     ) -> Result<PhasePlan, PhaseError> {
         self.task
-            .phase_exit_plan(state, PhaseExit::Fail(failure), facts, now)
+            .phase_exit_plan(state, PlannedExit::Fail(failure), facts, now)
     }
 }
 

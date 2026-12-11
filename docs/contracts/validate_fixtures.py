@@ -524,6 +524,9 @@ class Replay:
         frm, to = p["from"], p["to"]
         if t["state"] != frm:
             return self.err(ev, f"from={frm} but task is {t['state']}")
+        project = self.projects.get(ev["project_id"])
+        if frm == "failed" and project is not None and project["removed"]:  # V3: no retry (T47) either
+            self.err(ev, f"task {tid} cannot leave failed: project {ev['project_id']} was removed")
         edge = self.task_edges.get((frm, to))
         if edge is None:
             return self.err(ev, f"illegal task transition {frm} -> {to}")
@@ -1907,6 +1910,11 @@ def _m_raw_io_inline(ev):
     return ev
 
 
+def _m_task_created_bad_adapter_id(ev):  # schema TaskCreatedPayload.adapter_id is an AdapterId
+    ev[_find(ev, "task.created")]["payload"]["adapter_id"] = "Claude Code"
+    return ev
+
+
 def _m_acp_fingerprint(ev):
     i = _find(ev, "approval.requested", lambda e: e["payload"]["source"] == "acp_permission")
     ev[i]["payload"]["operation_fingerprint"] = "0" * 64
@@ -3100,6 +3108,28 @@ def _m_task_in_removed_project(ev):  # V3
     return _renumber(ev)
 
 
+def _m_retry_in_removed_project(ev):  # V3: a failed task of the project, retried after the removal
+    i = _find(ev, "project.removed")
+    at, user = ev[i]["recorded_at"], ev[i]["actor"]
+    orch = ev[_find(ev, "task.state_changed", lambda e: e["actor"]["kind"] == "orchestrator")]
+    created = _clone(ev[_find(ev, "task.created")], 1, at)
+    created["payload"].pop("branch", None)
+    steps = [created]
+    for n, (actor, payload) in enumerate([
+            (orch["actor"], {"from": "queued", "to": "preparing", "trigger": "scheduled"}),
+            (orch["actor"], {"from": "preparing", "to": "failed", "trigger": "preparation_failed",
+                             "failure": {"code": "worktree_failed"}}),
+            (user, {"from": "failed", "to": "queued", "trigger": "retry_requested"})], 2):
+        e = _clone(orch, n, at)
+        e["actor"], e["payload"] = json.loads(json.dumps(actor)), payload
+        steps.append(e)
+    for e in steps:
+        e["project_id"], e["task_id"] = ev[i]["project_id"], "tsk_ZZZZZZZZZZZZZZZZZZZZZZZZ01"
+    ev[i:i] = steps[:3]
+    ev.insert(i + 4, steps[3])
+    return _renumber(ev)
+
+
 def _m_second_live_registration_same_path(ev):  # V4
     first = ev[_find(ev, "project.registered")]["payload"]["local_path"]
     ev[_find(ev, "project.registered", nth=1)]["payload"]["local_path"] = first
@@ -3178,6 +3208,8 @@ MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_act_before_approval_persisted, "must be persisted before"),
     ("01-happy-path-pr.jsonl", _m_verify_with_failed_check, "local check cargo test is failed"),
     ("01-happy-path-pr.jsonl", _m_raw_io_inline, "payload.rawInput: not allowed"),
+    ("01-happy-path-pr.jsonl", _m_task_created_bad_adapter_id,
+     "$.payload.adapter_id: 'Claude Code' does not match ^[a-z0-9][a-z0-9_.-]{0,63}$"),
     ("01-happy-path-pr.jsonl", _m_acp_fingerprint, "ACP operation_fingerprint is not sha256"),
     ("01-happy-path-pr.jsonl", _m_e2b_supersede_recorded_op, "(recorded); non-repeatable work must not be redone"),
     ("01-happy-path-pr.jsonl", _m_e7_trailing_newline_id, "\\n' does not match ^tsk_"),
@@ -3377,6 +3409,8 @@ MUTATIONS = [
      "project.removed needs an earlier project.registered of the same project_id"),
     ("15-project-registry.jsonl", _m_task_in_removed_project,
      "task.created for project prj_01JDQ015000000000000000002, which was removed"),
+    ("15-project-registry.jsonl", _m_retry_in_removed_project,
+     "task tsk_ZZZZZZZZZZZZZZZZZZZZZZZZ01 cannot leave failed: project prj_01JDQ015000000000000000002 was removed"),
     ("15-project-registry.jsonl", _m_second_live_registration_same_path,
      "local_path is already the path of live project prj_01JDQ015000000000000000001"),
     ("15-project-registry.jsonl", _m_tier_change_by_orchestrator,

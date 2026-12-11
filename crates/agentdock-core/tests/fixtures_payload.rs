@@ -74,7 +74,7 @@ mod all_optional_fields {
     fn task_payloads() {
         rt::<TaskCreatedPayload>(
             json!({"objective": "o", "state": "queued", "issue_url": "u",
-            "branch": "b", "worktree_path": "w",
+            "branch": "b", "worktree_path": "w", "adapter_id": "claude-code",
             "auto_resume_policy": {"on_quota_reset": true, "on_rate_limit": false}}),
         );
         rt::<TaskStateChangedPayload>(json!({"from": "running", "to": "interrupted",

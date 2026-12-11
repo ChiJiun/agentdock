@@ -3,7 +3,7 @@
   "identifier": "default",
   "description": "Main window: core defaults plus AgentDock typed commands only",
   "windows": ["main"],
-  "permissions": ["core:default", "allow-app-info",
+  "permissions": ["core:default", "core:event:allow-listen", "allow-app-info",
     "allow-adapters-list",
     "allow-adapters-discover",
     "allow-adapters-save",
@@ -32,6 +32,14 @@
     "allow-legacy-data-skip",
     "allow-projects-list",
     "allow-project-register",
-    "allow-project-remove"
+    "allow-project-remove",
+    "allow-tasks-list",
+    "allow-task-create",
+    "allow-task-prompt",
+    "allow-task-pause",
+    "allow-task-cancel",
+    "allow-task-resume",
+    "allow-task-retry",
+    "allow-task-sessions"
   ]
 }

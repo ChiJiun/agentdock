@@ -737,6 +737,10 @@
         "issue_url": { "type": "string", "maxLength": 2048 },
         "branch": { "type": "string", "maxLength": 256 },
         "worktree_path": { "type": "string", "maxLength": 4096 },
+        "adapter_id": {
+          "description": "The adapter the user chose for this task, so a restart relaunches the same one. Optional: events written before this field existed have no adapter_id.",
+          "$ref": "#/$defs/AdapterId"
+        },
         "auto_resume_policy": { "$ref": "#/$defs/AutoResumePolicy" }
       }
     },

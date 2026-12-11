@@ -1,0 +1,28 @@
+{
+  "view": {
+    "task_id": "tsk_01JDQ014000000000000000004",
+    "project_id": "prj_01JDQ014000000000000000001",
+    "title": "Harness additions: workspace trust",
+    "state": "interrupted",
+    "interruption": { "reason": "workspace_trust_required", "phase": "running" },
+    "acceptance": null,
+    "attention_reason": "safety_stop"
+  },
+  "error_codes": [
+    "transition_refused",
+    "task_not_found",
+    "bad_objective",
+    "project_unavailable",
+    "adapter_unavailable",
+    "uninterruptible",
+    "worktree_failed",
+    "session_failed",
+    "checks_failed",
+    "publish_failed",
+    "internal",
+    "approval_failed",
+    "guard_failed",
+    "git_unavailable",
+    "worktree_not_ready"
+  ]
+}

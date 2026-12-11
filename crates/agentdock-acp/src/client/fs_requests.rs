@@ -16,9 +16,10 @@ pub(crate) const CLOSING: FsResponse = FsResponse::Refused {
 };
 
 /// Answers one agent fs request. The SDK `Responder` in production, a fake in unit tests.
-/// Implementations must not block: they only queue the JSON-RPC response.
+/// Implementations must not block: they only queue the JSON-RPC response. A response of the
+/// other kind is answered `-32603` and returned as `Err(FsResponseMismatch)`.
 pub(crate) trait FsResponder: Send {
-    fn respond(self: Box<Self>, response: FsResponse);
+    fn respond(self: Box<Self>, response: FsResponse) -> Result<(), AcpError>;
 }
 
 #[derive(Default)]
@@ -47,7 +48,7 @@ impl FsRegistry {
         let mut inner = self.lock();
         if inner.closed {
             drop(inner);
-            responder.respond(CLOSING);
+            let _ = responder.respond(CLOSING);
             return None;
         }
         inner.last_ticket += 1;
@@ -57,15 +58,15 @@ impl FsRegistry {
     }
 
     /// Answers `ticket`. `UnknownTicket` when it was never queued, is already answered, or the
-    /// registry is closed (its requests were answered by `close`).
+    /// registry is closed (its requests were answered by `close`). `FsResponseMismatch` when
+    /// `response` is of the other kind (the ticket is used up all the same).
     pub(crate) fn respond(&self, ticket: FsTicket, response: FsResponse) -> Result<(), AcpError> {
         let responder = self
             .lock()
             .pending
             .remove(&ticket)
             .ok_or(AcpError::UnknownTicket)?;
-        responder.respond(response);
-        Ok(())
+        responder.respond(response)
     }
 
     /// Marks the registry closed and answers every queued request [`CLOSING`]. Idempotent.
@@ -76,7 +77,7 @@ impl FsRegistry {
             std::mem::take(&mut inner.pending)
         };
         for responder in pending.into_values() {
-            responder.respond(CLOSING);
+            let _ = responder.respond(CLOSING);
         }
     }
 }
@@ -96,11 +97,12 @@ mod tests {
     }
 
     impl FsResponder for Fake {
-        fn respond(self: Box<Self>, response: FsResponse) {
+        fn respond(self: Box<Self>, response: FsResponse) -> Result<(), AcpError> {
             self.log
                 .lock()
                 .unwrap()
                 .push((self.id, format!("{response:?}")));
+            Ok(())
         }
     }
 

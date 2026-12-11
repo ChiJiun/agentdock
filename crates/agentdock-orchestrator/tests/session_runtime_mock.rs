@@ -201,7 +201,12 @@ async fn fs_request_refused_until_p4_6b() {
     cfg.client_fs = true;
     let sid = cfg.session_id.clone();
     let rt = launch(&env, cfg, &handler).await;
-    let (_, stop) = rt.prompt("go", PromptOrigin::User).await.unwrap();
+    // Generous bound: an fs request left unanswered must fail the test, not hang it.
+    let (_, stop) =
+        tokio::time::timeout(Duration::from_secs(60), rt.prompt("go", PromptOrigin::User))
+            .await
+            .expect("the fs requests were never answered")
+            .unwrap();
     assert_eq!(stop, StopReason::EndTurn);
 
     let evs = env.events();

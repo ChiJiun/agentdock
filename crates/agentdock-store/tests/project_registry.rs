@@ -426,6 +426,74 @@ fn task_in_removed_project_is_refused() {
     );
 }
 
+fn task_change(
+    store: &Store,
+    project: &str,
+    task: &TaskId,
+    actor: ActorKind,
+    payload: Value,
+) -> agentdock_store::Result<EventEnvelope> {
+    append(
+        store,
+        event(
+            "task.state_changed",
+            actor,
+            project,
+            Some(task.as_str()),
+            payload,
+        ),
+    )
+}
+
+/// A task of `project` in `failed` (T02, T10).
+fn failed_task(store: &Store, project: &str) -> TaskId {
+    let task = create_task(store, project).unwrap();
+    let orch = ActorKind::Orchestrator;
+    task_change(
+        store,
+        project,
+        &task,
+        orch,
+        json!({"from": "queued", "to": "preparing", "trigger": "scheduled"}),
+    )
+    .unwrap();
+    task_change(
+        store,
+        project,
+        &task,
+        orch,
+        json!({"from": "preparing", "to": "failed", "trigger": "preparation_failed",
+               "failure": {"code": "worktree_failed"}}),
+    )
+    .unwrap();
+    task
+}
+
+fn retry() -> Value {
+    json!({"from": "failed", "to": "queued", "trigger": "retry_requested"})
+}
+
+#[test]
+fn retry_in_removed_project_is_refused() {
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    register(&store, PRJ_A, "C:\\src\\a", None);
+    register(&store, PRJ_B, "C:\\src\\b", None);
+    let live = failed_task(&store, PRJ_A);
+    let gone = failed_task(&store, PRJ_B);
+    task_change(&store, PRJ_A, &live, ActorKind::User, retry()).unwrap();
+    remove(&store, PRJ_B).unwrap();
+    let before = head(&store);
+    let msg = rejected(task_change(&store, PRJ_B, &gone, ActorKind::User, retry()));
+    assert!(
+        msg.contains(&format!(
+            "task {gone} cannot leave failed: project {PRJ_B} was removed"
+        )),
+        "{msg}"
+    );
+    assert_eq!(head(&store), before);
+}
+
 #[test]
 fn unknown_payload_field_is_refused_on_write() {
     // Reads tolerate unknown fields (contracts README "Rust mapping"); the write path does not.

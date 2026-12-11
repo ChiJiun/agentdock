@@ -156,3 +156,8 @@ export async function adapterTest(adapterId: string): Promise<AdapterReportView>
 export function lastAdapterReports(): ReadonlyMap<string, AdapterReportView> {
   return reports;
 }
+
+/** Drops the reports of adapters whose saved launch changed or that were removed. */
+export function forgetAdapterReports(ids: readonly string[]): void {
+  for (const id of ids) reports.delete(id);
+}

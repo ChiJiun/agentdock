@@ -186,6 +186,7 @@ fn create_task(env: &Env, task: &TaskId, worktree: Option<&Path>) {
         issue_url: None,
         branch: Some("agentdock/p4-3a-test".into()),
         worktree_path: worktree.map(|p| p.to_string_lossy().into_owned()),
+        adapter_id: None,
         auto_resume_policy: agentdock_core::payload::task::AutoResumePolicy {
             on_quota_reset: false,
             on_rate_limit: false,

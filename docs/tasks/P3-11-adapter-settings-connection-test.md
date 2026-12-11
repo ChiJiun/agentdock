@@ -62,6 +62,9 @@ pub enum ProbeStage { Spawn, Initialize, NewSession, Done }        // IPC-only: 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeStatus { NotSet, Available, Unavailable, Forbidden }  // IPC-only: adapter_report.json `mode_statuses`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailure { SpawnFailed, InitTimeout, ProtocolError, AuthRequired, Exited, SessionFailed }  // IPC-only: adapter_report.json `report_error_codes`
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct AdapterReport {
     pub adapter_id: String,
@@ -96,7 +99,9 @@ pub async fn connection_test(cfg: &AdapterConfig, scratch_cwd: &std::path::Path,
 // src/ipc/adapters.ts — mirrors of P3-11's AdapterReport / ProbeStage / ModeStatus (checked by adapter_report.json)
 export const PROBE_STAGES = ['spawn', 'initialize', 'new_session', 'done'] as const;   // = fixture `stages`
 export const MODE_STATUSES = ['not_set', 'available', 'unavailable', 'forbidden'] as const; // = fixture `mode_statuses`
-export interface AdapterReportView { adapter_id: string; stage: typeof PROBE_STAGES[number]; error_code: string | null;
+export const REPORT_ERROR_CODES = ['spawn_failed', 'init_timeout', 'protocol_error', 'auth_required', 'exited', 'session_failed'] as const; // = fixture `report_error_codes`
+export type ReportErrorCode = typeof REPORT_ERROR_CODES[number];
+export interface AdapterReportView { adapter_id: string; stage: typeof PROBE_STAGES[number]; error_code: ReportErrorCode | null;
   agent_name: string | null; agent_version: string | null; protocol_version: number | null;
   auth_methods: { id: string; name: string | null }[]; modes: string[]; current_mode: string | null;
   current_mode_forbidden: boolean; saved_mode: string | null; saved_mode_status: typeof MODE_STATUSES[number]; stderr_tail: string | null;
