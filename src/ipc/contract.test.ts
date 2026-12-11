@@ -16,6 +16,10 @@ const MIRRORS: Record<string, string> = {
   APPROVAL_STATES: '/$defs/ApprovalState',
   CHECK_STATES: '/$defs/CheckState',
   CHECK_ORIGINS: '/$defs/CheckOrigin',
+  TASK_STATES: '/$defs/TaskState',
+  RESUME_PHASES: '/$defs/ResumePhase',
+  INTERRUPTION_REASONS: '/$defs/InterruptionReason',
+  ATTENTION_REASONS: '/$defs/AttentionReason',
   SESSION_ROLES: '/$defs/SessionRole',
   SESSION_STATES: '/$defs/SessionState',
 };

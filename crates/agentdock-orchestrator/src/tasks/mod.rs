@@ -1,18 +1,57 @@
-//! Task phase integration (P8-3/P8-4 skeleton).
+//! Tasks: [`TaskService`] (P8-3a) runs a task through its local phases, and the pure PR/CI
+//! planning code of #145 (P8-4) lives beside it.
 //!
-//! This slice joins the pure PR/CI decision layer to checked task phase-exit
-//! plans. `TaskService` owns repair/stop decisions and every transition plan is
-//! validated by `check_task_transition`; `CiFlowState` owns check diffing and
-//! poll backoff. Event append persistence, watcher ownership, Tauri/UI, and
-//! session shutdown remain outside this backend tranche.
+//! [`TaskService`] (`docs/tasks/P8-3-orchestrator-local-phases.md` §5 P8-3a):
+//!
+//! - Every `task.state_changed` it writes goes through one helper ([`transition`]) that
+//!   appends it with the actor the transition table allows; the store's `ContractProjector`
+//!   runs `check_task_transition` with the facts of the same transaction, so a transition the
+//!   table does not list is never committed.
+//! - Scheduling and preparation ([`scheduler`]): T02 for free slots, worktree, base
+//!   checkpoint, workspace trust, session launch without the task lock (abortable through
+//!   `launch_aborts`), T04 / T05–T08, and the watcher of unexpected session closes.
+//! - Every task end (pause, cancel, fail, abandon) goes through [`TaskService::phase_exit`]
+//!   ([`phase_exit`]), which follows P4-3 §5A row H0 and defines no order of its own.
+//!
+//! The planner of #145 (`PhasePlanner`, `PlannedExit`) only plans PR/CI transitions; repair and
+//! stop decisions of `TaskService` never use its in-memory history.
 
 pub mod ci_phase;
 pub mod event_append;
-pub mod phase_exit;
+mod phase_exit;
+pub mod phase_plan;
 pub mod pr_ci_flow;
 pub mod pr_phase;
 pub mod projection;
+pub mod prompts;
+mod scheduler;
 pub mod stop;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use agentdock_acp::AdapterConfig;
+use agentdock_core::payload::common::Failure;
+use agentdock_core::payload::task::{AutoResumePolicy, TaskStateChangedPayload};
+use agentdock_core::payload::TaskCreatedPayload;
+use agentdock_core::redact::REDACTION_POLICY_VERSION;
+use agentdock_core::{
+    Actor, ActorKind, AdapterId, EventBody, EventEnvelope, InterruptionReason, ProjectId,
+    Redaction, ResumePhase, SessionId, SessionState, TaskId, TaskState, TaskTrigger, Timestamp,
+};
+use agentdock_integrations::worktree::WorktreeManager;
+use agentdock_store::{ArtifactStore, NewEvent, Store, TaskRow, Tx};
+use tokio::sync::{watch, Notify, OwnedMutexGuard};
+
+use crate::approvals::ApprovalService;
+use crate::checks::CheckService;
+use crate::publish::PublishService;
+use crate::session_runtime::{PromptOrigin, SessionConfig, SessionRuntime};
+use crate::trust_gate::TrustGate;
+use crate::OrchestratorError;
 
 pub use ci_phase::{
     diff_ci_checks, next_poll_delay, read_ci_snapshot, CiDecision, CiEventPlan, CiFlowState,
@@ -23,8 +62,8 @@ pub use event_append::{
     batch_for_publish_outcome, execute_batch, AdapterError, AppendBatch, AppendDisposition,
     AppendExecution, EventAppendContext, EventAppendSink, NoEventReason,
 };
-pub use phase_exit::{
-    CiObservationKind, PhaseError, PhaseExit, PhaseOutcome, PhasePlan, StayReason, TaskService,
+pub use phase_plan::{
+    CiObservationKind, PhaseError, PhaseOutcome, PhasePlan, PhasePlanner, PlannedExit, StayReason,
 };
 pub use pr_ci_flow::{CiIntegrationOutcome, PrCiFlow, PublishOutcome};
 pub use pr_phase::{publish_gate, read_pr_for_publish, PublishBlocker, PublishEvidence};
@@ -33,3 +72,628 @@ pub use projection::{
     CiCheckView, PhaseActions, PhaseInputs, PhaseView, PrCiPhaseView,
 };
 pub use stop::{stop_reason, RepairStopReason, Round};
+
+/// Longest objective and user prompt, in characters (§1 "Create").
+pub const MAX_OBJECTIVE_CHARS: usize = 20_000;
+
+/// An objective or a prompt: 1..=[`MAX_OBJECTIVE_CHARS`] characters, not only whitespace.
+fn valid_text(text: &str) -> bool {
+    text.chars().count() <= MAX_OBJECTIVE_CHARS && !text.trim().is_empty()
+}
+
+/// User settings of the scheduler and the repair loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskSettings {
+    /// Tasks in `preparing` … `ci` at once: 1..=4, default 2.
+    pub max_parallel_tasks: u8,
+    /// Repair rounds before a task fails: 1..=10, default 3.
+    pub max_repair_rounds: u8,
+}
+
+impl Default for TaskSettings {
+    fn default() -> Self {
+        Self {
+            max_parallel_tasks: 2,
+            max_repair_rounds: 3,
+        }
+    }
+}
+
+impl TaskSettings {
+    /// Values outside the allowed ranges are clamped into them.
+    pub fn clamped(self) -> Self {
+        Self {
+            max_parallel_tasks: self.max_parallel_tasks.clamp(1, 4),
+            max_repair_rounds: self.max_repair_rounds.clamp(1, 10),
+        }
+    }
+}
+
+pub struct NewTask {
+    pub project_id: ProjectId,
+    pub objective: String,
+    pub adapter_id: AdapterId,
+    pub issue: Option<agentdock_integrations::github::read::IssueRow>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum TaskError {
+    /// The transition table (through the store's projector) or the current state refused it.
+    #[error("transition not allowed: {0}")]
+    Transition(String),
+    #[error("task not found")]
+    NotFound,
+    #[error("objective must be 1..=20000 characters")]
+    BadObjective,
+    /// `create`: the project is not registered, or was removed.
+    #[error("the project is not available")]
+    ProjectUnavailable,
+    /// `create`: the adapter is not configured.
+    #[error("the adapter is not configured")]
+    AdapterUnavailable,
+    #[error("a started operation cannot be interrupted")]
+    Uninterruptible,
+    #[error(transparent)]
+    Worktree(#[from] agentdock_integrations::worktree::WorktreeError),
+    #[error(transparent)]
+    Session(#[from] OrchestratorError),
+    #[error(transparent)]
+    Checks(#[from] crate::checks::CheckServiceError),
+    #[error(transparent)]
+    Publish(#[from] crate::publish::PublishError),
+    #[error(transparent)]
+    Store(#[from] agentdock_store::Error),
+    /// `cancel_open_for_task` failed (H0 step 2): nothing of the task transition was written.
+    #[error(transparent)]
+    Approval(#[from] crate::approvals::ApprovalError),
+    /// Never `GuardError::Uninterruptible`: that one is [`TaskError::Uninterruptible`].
+    #[error(transparent)]
+    Guard(crate::guarded::GuardError),
+}
+
+impl From<crate::guarded::GuardError> for TaskError {
+    fn from(e: crate::guarded::GuardError) -> Self {
+        match e {
+            crate::guarded::GuardError::Uninterruptible => TaskError::Uninterruptible,
+            other => TaskError::Guard(other),
+        }
+    }
+}
+
+/// What `phase_exit` writes as the task transition and which session outcome it passes
+/// (P4-3 §5A row H8).
+#[derive(Debug, Clone)]
+#[allow(dead_code)] // `Complete` (P8-4) and `AcceptWithoutPr` (P8-3b) have no caller yet.
+pub(crate) enum PhaseExit {
+    Cancel,
+    Pause,
+    /// `launch`: the preparation that failed; `Some` → nothing happens unless that preparation
+    /// is still the task's current one (an older preparation never ends a newer run).
+    Fail {
+        failure: Failure,
+        launch: Option<u64>,
+    },
+    /// T39 (P8-4) only; never T29, never carries an acknowledgement.
+    Complete,
+    /// T29; `Some` exactly when unverified items were acknowledged (P2-8c).
+    AcceptWithoutPr(Option<agentdock_core::payload::task::AcceptanceAck>),
+    /// T45 with `Failure{code: "abandoned_by_user"}`.
+    Abandon,
+    /// A pause AgentDock imposes for safety (P2-8b reasons `workspace_trust_required`,
+    /// `denial_limit_reached`): the steps and session outcome (`abandoned`) of `Pause`, but actor
+    /// `orchestrator` and no auto-resume. `expected` = the task state the caller saw when it
+    /// decided (possibly outside the lock): a task no longer in `expected` is left alone. `launch`
+    /// as for `Fail`.
+    SafetyPause {
+        reason: InterruptionReason,
+        expected: TaskState,
+        launch: Option<u64>,
+    },
+}
+
+/// An async test hook (awaited at its pause point).
+#[doc(hidden)]
+pub type TestHookFn = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+/// A test hook that sees each launch's config.
+#[doc(hidden)]
+pub type LaunchHookFn = Arc<dyn Fn(&SessionConfig) + Send + Sync>;
+/// A test hook that may change each launch's config.
+#[doc(hidden)]
+pub type EditLaunchFn = Arc<dyn Fn(&mut SessionConfig) + Send + Sync>;
+
+/// Test-only pause points. Every field is `None` in the product, where each point is a no-op.
+/// Set only through [`TaskService::with_test_hooks`] (callers: files under
+/// `crates/agentdock-orchestrator/tests/` only).
+#[doc(hidden)]
+#[derive(Default, Clone)]
+pub struct TaskTestHooks {
+    /// P8-3b step 2: awaited after the reviewer's `prompt` returned and before `lock_task`.
+    pub review_turn_before_lock: Option<Arc<Notify>>,
+    /// P8-3b step 2: `notify_one` right after step 2 released the task lock.
+    pub review_turn_after_unlock: Option<Arc<Notify>>,
+    /// Unexpected-close watcher: awaited after `unexpected_close()` fired and before `lock_task`.
+    pub watcher_before_lock: Option<Arc<Notify>>,
+    /// Every launch: called with the `SessionConfig` the service built, right before
+    /// `SessionRuntime::launch` (and before `edit_launch`).
+    pub on_launch: Option<LaunchHookFn>,
+    /// Every launch, after `on_launch`: may change the config (pick a mock scenario, shorten
+    /// timeouts).
+    pub edit_launch: Option<EditLaunchFn>,
+    /// Awaited right before `TrustGate::check_before_launch` (hold the trust check).
+    pub before_trust_check: Option<TestHookFn>,
+    /// Awaited after `launch` returned `Ok` and before the launch path re-takes the task lock.
+    pub after_launch_ok: Option<TestHookFn>,
+    /// Awaited after the base checkpoint and before the earlier run's sessions are closed.
+    pub before_close_sessions: Option<TestHookFn>,
+    /// Awaited when a preparation has ended (its launch unregistered, any failure recorded).
+    pub after_prepare: Option<TestHookFn>,
+    /// Awaited in `phase_exit` after step 0 chose the transition and before step 1.
+    pub phase_exit_after_plan: Option<TestHookFn>,
+}
+
+/// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
+/// the lock.
+pub(crate) struct TaskGuard {
+    task: TaskId,
+    _guard: OwnedMutexGuard<()>,
+}
+
+/// The per-repository services of a project (main keeps one `WorktreeManager` per repository:
+/// its root and source scope belong to that repository).
+pub struct ProjectServices {
+    /// The repository (a path inside an approved source root) the task worktrees come from.
+    pub repo: String,
+    pub worktrees: Arc<WorktreeManager>,
+    pub checks: CheckService,
+    pub publish: Arc<PublishService>,
+}
+
+/// The project → services mapping is owned by the app (`None`: unknown project).
+pub type ProjectLookup = Arc<dyn Fn(&ProjectId) -> Option<Arc<ProjectServices>> + Send + Sync>;
+/// Adapter id → its configuration (`None`: not configured). Already validated by the caller.
+pub type AdapterLookup = Arc<dyn Fn(&AdapterId) -> Option<AdapterConfig> + Send + Sync>;
+
+/// Everything a [`TaskService`] uses.
+pub struct TaskDeps {
+    pub store: Arc<Store>,
+    pub artifacts: Arc<ArtifactStore>,
+    pub approvals: Arc<ApprovalService>,
+    pub trust: Arc<TrustGate>,
+    pub projects: ProjectLookup,
+    pub adapters: AdapterLookup,
+}
+
+/// What `create` was given beyond `task.created`.
+#[derive(Debug, Clone)]
+pub(crate) struct TaskMeta {
+    pub(crate) adapter: AdapterId,
+    pub(crate) issue_title: Option<String>,
+}
+
+/// One task's launch in flight: its generation and the abort sender (§5A rule 6, row H7).
+type LaunchAbort = (u64, watch::Sender<bool>);
+
+pub(crate) struct Inner {
+    pub(crate) deps: TaskDeps,
+    pub(crate) settings: TaskSettings,
+    pub(crate) sessions: Mutex<HashMap<SessionId, Arc<SessionRuntime>>>,
+    task_locks: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
+    /// Held by a preparation from the moment it closes the earlier run's sessions to its end, so
+    /// a newer preparation of the task closes, supersedes and launches only after the older one
+    /// has let go of its session (review #169 B1).
+    pub(crate) prep_locks: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) launch_aborts: Mutex<HashMap<TaskId, LaunchAbort>>,
+    pub(crate) launch_generation: AtomicU64,
+    /// What the user chose at creation that `task.created` does not carry (after a restart the
+    /// adapter of the task's latest session is used, and the issue title is not known).
+    pub(crate) meta: Mutex<HashMap<TaskId, TaskMeta>>,
+    /// Serializes `tick`, so two ticks never fill the same free slot.
+    pub(crate) tick_lock: tokio::sync::Mutex<()>,
+    /// `hold_scheduling` … `release_scheduling`: `tick` schedules nothing (review #189).
+    pub(crate) scheduling_held: AtomicBool,
+    pub(crate) hooks: TaskTestHooks,
+}
+
+/// Runs tasks through their local phases. Cheap to clone (one `Arc`).
+#[derive(Clone)]
+pub struct TaskService {
+    pub(crate) inner: Arc<Inner>,
+}
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, TaskError> + Send + 'static,
+) -> Result<T, TaskError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| TaskError::Session(OrchestratorError::Internal(e.to_string())))?
+}
+
+/// The task states the scheduler counts against `max_parallel_tasks` (`preparing` … `ci`).
+pub(crate) fn is_active(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Preparing
+            | TaskState::Running
+            | TaskState::AwaitingApproval
+            | TaskState::Verifying
+            | TaskState::Review
+            | TaskState::Pr
+            | TaskState::Ci
+    )
+}
+
+/// A plain `task.state_changed` payload; callers set the extra fields.
+pub(crate) fn change(
+    from: TaskState,
+    to: TaskState,
+    trigger: TaskTrigger,
+) -> TaskStateChangedPayload {
+    TaskStateChangedPayload {
+        from,
+        to,
+        trigger,
+        resume_phase: None,
+        return_state: None,
+        approval_id: None,
+        interruption: None,
+        failure: None,
+        checkpoint_id: None,
+        acceptance_ack: None,
+    }
+}
+
+/// Appends one task event (no session) with the given actor. `adapter` is the actor id of an
+/// `adapter` actor.
+pub(crate) fn append_task_event(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    (project, task): (&ProjectId, &TaskId),
+    actor: ActorKind,
+    adapter: Option<&AdapterId>,
+    body: EventBody,
+) -> agentdock_store::Result<()> {
+    let id = match actor {
+        ActorKind::Adapter => adapter.map(|a| a.as_str().to_owned()),
+        _ => None,
+    };
+    let now = Timestamp::now();
+    let envelope = EventEnvelope::new_live(
+        store.authority().clone(),
+        Some(project.clone()),
+        Some(task.clone()),
+        None,
+        Actor { kind: actor, id },
+        &body,
+        Redaction {
+            policy_version: REDACTION_POLICY_VERSION,
+            applied_rules: vec![],
+        },
+        now,
+        now,
+    );
+    tx.append(NewEvent { envelope })?;
+    Ok(())
+}
+
+/// The single transition helper (§5 step 2): re-reads the task inside `tx`, refuses when it is
+/// no longer in `p.from`, and appends `task.state_changed` with `actor`. The store's projector
+/// checks the rule (actor, trigger, conditions) with the facts of this same transaction and
+/// rolls the whole transaction back on refusal.
+pub(crate) fn transition(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    task: &TaskId,
+    p: TaskStateChangedPayload,
+    actor: ActorKind,
+    adapter: Option<&AdapterId>,
+) -> Result<(), TaskError> {
+    let row = tx.task(task)?.ok_or(TaskError::NotFound)?;
+    if row.state != p.from {
+        return Err(TaskError::Transition(format!(
+            "task is {}, not {}",
+            row.state.as_str(),
+            p.from.as_str()
+        )));
+    }
+    let (from, to) = (p.from, p.to);
+    append_task_event(
+        tx,
+        store,
+        (&row.project_id, &row.id),
+        actor,
+        adapter,
+        EventBody::TaskStateChanged(p),
+    )
+    .map_err(|e| match e {
+        agentdock_store::Error::Rejected(reason) => {
+            TaskError::Transition(format!("{} -> {}: {reason}", from.as_str(), to.as_str()))
+        }
+        other => TaskError::Store(other),
+    })
+}
+
+/// Runs `f` in one store transaction; an `Err` from `f` rolls back everything it appended.
+pub(crate) fn run_tx<T>(
+    store: &Store,
+    f: impl FnOnce(&mut Tx<'_>) -> Result<T, TaskError>,
+) -> Result<T, TaskError> {
+    let mut failed = None;
+    let out = store.transact(|tx| match f(tx) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            failed = Some(e);
+            Err(agentdock_store::Error::Rejected("rolled back".into()))
+        }
+    });
+    match (out, failed) {
+        (Ok(v), _) => Ok(v),
+        (Err(_), Some(e)) => Err(e),
+        (Err(e), None) => Err(TaskError::Store(e)),
+    }
+}
+
+impl TaskService {
+    pub fn new(deps: TaskDeps, settings: TaskSettings) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                deps,
+                settings: settings.clamped(),
+                sessions: Mutex::new(HashMap::new()),
+                task_locks: Mutex::new(HashMap::new()),
+                prep_locks: Mutex::new(HashMap::new()),
+                launch_aborts: Mutex::new(HashMap::new()),
+                launch_generation: AtomicU64::new(0),
+                meta: Mutex::new(HashMap::new()),
+                tick_lock: tokio::sync::Mutex::new(()),
+                scheduling_held: AtomicBool::new(false),
+                hooks: TaskTestHooks::default(),
+            }),
+        }
+    }
+
+    /// Tests only. Has no effect once the service has been cloned.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_hooks(mut self, hooks: TaskTestHooks) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.hooks = hooks;
+        }
+        self
+    }
+
+    pub fn settings(&self) -> TaskSettings {
+        self.inner.settings
+    }
+
+    /// `create`'s checks that need no project: the objective (1..=[`MAX_OBJECTIVE_CHARS`]
+    /// characters, not only whitespace), then the adapter. The IPC layer runs them before it
+    /// builds the project's services, so their codes come first.
+    pub fn validate(&self, t: &NewTask) -> Result<(), TaskError> {
+        if !valid_text(&t.objective) {
+            return Err(TaskError::BadObjective);
+        }
+        if (self.inner.deps.adapters)(&t.adapter_id).is_none() {
+            return Err(TaskError::AdapterUnavailable);
+        }
+        Ok(())
+    }
+
+    /// T01 (user): validates, plans the worktree (no Git write) and appends
+    /// `task.created{state: queued, branch, worktree_path, issue_url}`. Then asks the scheduler.
+    pub async fn create(&self, t: NewTask) -> Result<TaskId, TaskError> {
+        self.validate(&t)?;
+        let project =
+            (self.inner.deps.projects)(&t.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let task = TaskId::generate();
+        let plan = project.worktrees.plan(&project.repo, &task).await?;
+        let issue_url = t
+            .issue
+            .as_ref()
+            .map(|i| i.url.clone())
+            .filter(|u| !u.is_empty());
+        let body = EventBody::TaskCreated(TaskCreatedPayload {
+            objective: t.objective,
+            state: TaskState::Queued,
+            issue_url,
+            branch: Some(plan.branch.clone()),
+            worktree_path: Some(plan.path.to_string_lossy().into_owned()),
+            adapter_id: Some(t.adapter_id.clone()),
+            auto_resume_policy: AutoResumePolicy {
+                on_quota_reset: false,
+                on_rate_limit: false,
+            },
+        });
+        let (store, id, project_id) = (
+            Arc::clone(&self.inner.deps.store),
+            task.clone(),
+            t.project_id.clone(),
+        );
+        blocking(move || {
+            Ok(store.transact(|tx| {
+                append_task_event(tx, &store, (&project_id, &id), ActorKind::User, None, body)
+            })?)
+        })
+        .await?;
+        lock(&self.inner.meta).insert(
+            task.clone(),
+            TaskMeta {
+                adapter: t.adapter_id,
+                issue_title: t.issue.map(|i| i.title),
+            },
+        );
+        self.kick();
+        Ok(task)
+    }
+
+    /// A user prompt to the task's live implementation session (`origin: user`). Returns once
+    /// the prompt was handed over; the turn runs in the background.
+    pub async fn prompt(&self, task: &TaskId, text: &str) -> Result<(), TaskError> {
+        if !valid_text(text) {
+            return Err(TaskError::BadObjective);
+        }
+        let row = self.row(task).await?;
+        if row.state != TaskState::Running {
+            return Err(TaskError::Transition(format!(
+                "task is {}, prompts need running",
+                row.state.as_str()
+            )));
+        }
+        let session = self.current_coding_session(task).await?;
+        let Some((id, SessionState::Idle)) = session else {
+            return Err(TaskError::Session(OrchestratorError::NotIdle(
+                session.map_or(SessionState::Closed, |(_, s)| s),
+            )));
+        };
+        let rt = lock(&self.inner.sessions).get(&id).cloned();
+        let rt = rt.ok_or(TaskError::Session(OrchestratorError::Closed))?;
+        let text = text.to_owned();
+        tokio::spawn(async move {
+            if let Err(e) = rt.prompt(&text, PromptOrigin::User).await {
+                tracing::warn!(session_id = %rt.session_id().as_str(), error = %e, "user prompt ended with an error");
+            }
+        });
+        Ok(())
+    }
+
+    /// `interrupted{user_paused}` (T09 by orchestrator from `preparing`, else by user).
+    pub async fn pause(&self, task: &TaskId) -> Result<(), TaskError> {
+        self.phase_exit(task, PhaseExit::Pause).await
+    }
+
+    /// T03 … T43 by state; T46 when `interrupted` (user).
+    pub async fn cancel(&self, task: &TaskId) -> Result<(), TaskError> {
+        self.phase_exit(task, PhaseExit::Cancel).await
+    }
+
+    /// T45 (user): `interrupted → failed`, sessions closed with `abandoned`.
+    pub async fn abandon(&self, task: &TaskId) -> Result<(), TaskError> {
+        self.phase_exit(task, PhaseExit::Abandon).await
+    }
+
+    /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling.
+    pub async fn resume(&self, task: &TaskId) -> Result<(), TaskError> {
+        let guard = self.lock_task(task).await;
+        let store = Arc::clone(&self.inner.deps.store);
+        let id = guard.task.clone();
+        blocking(move || {
+            run_tx(&store, |tx| {
+                let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
+                let Some(interruption) = row
+                    .interruption
+                    .filter(|_| row.state == TaskState::Interrupted)
+                else {
+                    return Err(TaskError::Transition(format!(
+                        "task is {}, resume needs interrupted",
+                        row.state.as_str()
+                    )));
+                };
+                let mut p = change(
+                    TaskState::Interrupted,
+                    TaskState::Queued,
+                    TaskTrigger::ResumeRequested,
+                );
+                p.resume_phase = Some(interruption.phase);
+                transition(tx, &store, &id, p, ActorKind::User, None)
+            })
+        })
+        .await?;
+        drop(guard);
+        self.kick();
+        Ok(())
+    }
+
+    /// T47 (user): `failed → queued`; the task restarts from `running` in the same worktree.
+    pub async fn retry(&self, task: &TaskId) -> Result<(), TaskError> {
+        let guard = self.lock_task(task).await;
+        let store = Arc::clone(&self.inner.deps.store);
+        let id = guard.task.clone();
+        blocking(move || {
+            run_tx(&store, |tx| {
+                let p = change(
+                    TaskState::Failed,
+                    TaskState::Queued,
+                    TaskTrigger::RetryRequested,
+                );
+                transition(tx, &store, &id, p, ActorKind::User, None)
+            })
+        })
+        .await?;
+        drop(guard);
+        self.kick();
+        Ok(())
+    }
+
+    /// Takes the task's lock (§5A rule 6). Not reentrant.
+    pub(crate) async fn lock_task(&self, task: &TaskId) -> TaskGuard {
+        let mutex = Arc::clone(
+            lock(&self.inner.task_locks)
+                .entry(task.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        );
+        TaskGuard {
+            task: task.clone(),
+            _guard: mutex.lock_owned().await,
+        }
+    }
+
+    pub(crate) async fn row(&self, task: &TaskId) -> Result<TaskRow, TaskError> {
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        blocking(move || store.task(&id)?.ok_or(TaskError::NotFound)).await
+    }
+
+    /// The task's current coding session (the latest with role `primary` / `repair`) and its
+    /// projected state.
+    pub(crate) async fn current_coding_session(
+        &self,
+        task: &TaskId,
+    ) -> Result<Option<(SessionId, SessionState)>, TaskError> {
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        blocking(move || {
+            Ok(store
+                .sessions_of(&id)?
+                .into_iter()
+                .rev()
+                .find(|s| scheduler::is_coding_role(s.role))
+                .map(|s| (s.id, s.state)))
+        })
+        .await
+    }
+
+    /// Runs a scheduler step in the background (after every state change).
+    pub(crate) fn kick(&self) {
+        let this = self.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(e) = this.tick().await {
+                    tracing::warn!(error = %e, "scheduler step failed");
+                }
+            });
+        }
+    }
+}
+
+/// The phase a task leaves when it is interrupted now (`Interruption.phase`).
+pub(crate) fn phase_left(tx: &Tx<'_>, row: &TaskRow) -> Result<Option<ResumePhase>, TaskError> {
+    use agentdock_core::ApprovalReturnState as Rs;
+    Ok(match row.state {
+        TaskState::Running => Some(ResumePhase::Running),
+        TaskState::Verifying => Some(ResumePhase::Verifying),
+        TaskState::Review => Some(ResumePhase::Review),
+        TaskState::Pr => Some(ResumePhase::Pr),
+        TaskState::Ci => Some(ResumePhase::Ci),
+        TaskState::AwaitingApproval => row.awaiting.as_ref().map(|(_, rs)| match rs {
+            Rs::Running => ResumePhase::Running,
+            Rs::Pr => ResumePhase::Pr,
+            Rs::Ci => ResumePhase::Ci,
+        }),
+        TaskState::Preparing => {
+            Some(scheduler::recorded_resume_phase(tx, &row.id)?.unwrap_or(ResumePhase::Running))
+        }
+        _ => None,
+    })
+}
