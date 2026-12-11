@@ -217,11 +217,15 @@ impl TaskService {
         });
     }
 
-    /// A fresh `launch_aborts` entry for the task (next generation, new sender).
+    /// A fresh `launch_aborts` entry for the task (next generation, new sender). The preparation
+    /// it replaces is aborted, so its launch stops instead of running to its end.
     pub(crate) fn register_launch(&self, task: &TaskId) -> Prep {
         let generation = self.inner.launch_generation.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, abort) = watch::channel(false);
-        lock(&self.inner.launch_aborts).insert(task.clone(), (generation, tx));
+        let replaced = lock(&self.inner.launch_aborts).insert(task.clone(), (generation, tx));
+        if let Some((_, old)) = replaced {
+            old.send_replace(true);
+        }
         Prep { generation, abort }
     }
 
@@ -395,14 +399,22 @@ impl TaskService {
         }
     }
 
-    /// The adapter the user chose (kept since `create`), else the adapter of the task's latest
-    /// session (after a restart).
+    /// The adapter the user chose: kept in memory since `create`, else recorded in `task.created`
+    /// (after a restart; it wins over a different adapter of a later session), else, for a
+    /// `task.created` written before that field existed, the adapter of the task's latest session.
+    /// A `task.created` that does not decode is an error, not a reason to fall back.
     async fn adapter_of(&self, task: &TaskId) -> Result<Option<AdapterId>, TaskError> {
         if let Some(meta) = lock(&self.inner.meta).get(task) {
             return Ok(Some(meta.adapter.clone()));
         }
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
-        blocking(move || Ok(store.sessions_of(&id)?.last().map(|s| s.adapter_id.clone()))).await
+        blocking(move || {
+            if let Some(adapter) = store.task_created_adapter(&id)? {
+                return Ok(Some(adapter));
+            }
+            Ok(store.sessions_of(&id)?.last().map(|s| s.adapter_id.clone()))
+        })
+        .await
     }
 
     /// One helper builds every launch's `SessionConfig` (primary, repair; P8-3b's reviewer):
@@ -846,4 +858,68 @@ fn ids<T>(
         })?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::{TaskDeps, TaskSettings};
+    use crate::{ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL};
+    use agentdock_store::{ArtifactStore, OpenOptions, Store};
+
+    #[test]
+    fn register_launch_aborts_the_replaced_preparation() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "agentdock-orch-unit-register 測試-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            Store::open(OpenOptions {
+                path: dir.join("store.db"),
+                authority: agentdock_core::AuthorityId::local(),
+            })
+            .unwrap(),
+        );
+        let svc = TaskService::new(
+            TaskDeps {
+                store: Arc::clone(&store),
+                artifacts: Arc::new(ArtifactStore::open(&dir.join("artifacts")).unwrap()),
+                approvals: Arc::new(ApprovalService::new(
+                    Arc::clone(&store),
+                    dir.join("policy.json"),
+                    Arc::new(SystemClock),
+                    DEFAULT_ACP_TTL,
+                )),
+                trust: Arc::new(TrustGate::new(
+                    dir.join("trust.json"),
+                    dir.join("rules.json"),
+                )),
+                projects: Arc::new(|_: &agentdock_core::ProjectId| None),
+                adapters: Arc::new(|_: &AdapterId| None),
+            },
+            TaskSettings::default(),
+        );
+        let (task, other) = (TaskId::generate(), TaskId::generate());
+
+        let old = svc.register_launch(&task);
+        let elsewhere = svc.register_launch(&other);
+        assert!(!*old.abort.borrow());
+        let new = svc.register_launch(&task);
+        assert!(*old.abort.borrow(), "the replaced preparation is aborted");
+        assert!(!*new.abort.borrow());
+        assert!(
+            !*elsewhere.abort.borrow(),
+            "another task's entry is untouched"
+        );
+        let current = lock(&svc.inner.launch_aborts).get(&task).map(|(g, _)| *g);
+        assert_eq!(current, Some(new.generation));
+
+        drop((svc, store));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
