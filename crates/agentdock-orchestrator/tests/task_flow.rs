@@ -1826,3 +1826,254 @@ fn cancel_crashed_task_writes_t46() {
         assert_replays(&fx.store);
     });
 }
+
+// ---- the adapter after a restart (review #169 B3) --------------------------------------------
+
+/// `adapter_id` of the `session.created` of the task's latest session.
+fn latest_session_adapter(fx: &Fx, task: &TaskId) -> serde_json::Value {
+    let latest = fx.sessions(task).last().expect("a session").id.clone();
+    let evs = fx.task_events(task);
+    let created = find(&evs, |e| {
+        e.event_type.as_str() == "session.created" && e.session_id.as_ref() == Some(&latest)
+    })
+    .expect("session.created");
+    created.payload["adapter_id"].clone()
+}
+
+/// A trust pause before any session, then a restart: confirm and resume launch with the adapter
+/// of `task.created` (the service that created the task is gone).
+#[test]
+fn trust_pause_restart_confirm_resume_launches() {
+    let rt = runtime();
+    let (mut fx, task) = rt.block_on(async {
+        let fx = Fx::with(
+            "trust-restart",
+            Opts {
+                trusted: false,
+                agent_config: true,
+                ..Opts::default()
+            },
+        )
+        .await;
+        let task = fx.create("SAY: after restart").await;
+        fx.wait_task(&task, TaskState::Interrupted).await;
+        (fx, task)
+    });
+    fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        let (prepared, after_prepare) = notify_nth(1);
+        fx.restart(TaskTestHooks {
+            after_prepare: Some(after_prepare),
+            ..TaskTestHooks::default()
+        });
+        assert_eq!(fx.state(&task), TaskState::Interrupted);
+        assert!(fx.sessions(&task).is_empty());
+        let wt = fx.worktree_of(&task);
+        let digest = fx.untrusted_status_digest(Some(&wt));
+        fx.trust.confirm(&fx.src, Some(&wt), &digest).unwrap();
+        fx.svc().resume(&task).await.unwrap();
+        tokio::time::timeout(LONG, prepared.notified())
+            .await
+            .unwrap();
+        let evs = fx.task_events(&task);
+        assert_eq!(fx.state(&task), TaskState::Running, "{:#?}", summary(&evs));
+        assert!(task_change_to(&evs, "failed").is_none());
+        assert_eq!(latest_session_adapter(&fx, &task), ADAPTER);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    });
+}
+
+/// A task still `queued` (never prepared) at a restart is scheduled and launched afterwards.
+#[test]
+fn queued_task_after_restart_is_launched() {
+    let rt = runtime();
+    let (mut fx, task) = rt.block_on(async {
+        let fx = Fx::new("queued-restart").await;
+        fx.svc().hold_scheduling();
+        let task = fx.create("SAY: never started").await;
+        fx.svc().tick().await.unwrap();
+        assert_eq!(fx.state(&task), TaskState::Queued);
+        (fx, task)
+    });
+    fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        let (prepared, after_prepare) = notify_nth(1);
+        fx.restart(TaskTestHooks {
+            after_prepare: Some(after_prepare),
+            ..TaskTestHooks::default()
+        });
+        assert_eq!(fx.state(&task), TaskState::Queued);
+        fx.svc().tick().await.unwrap();
+        tokio::time::timeout(LONG, prepared.notified())
+            .await
+            .unwrap();
+        let evs = fx.task_events(&task);
+        assert_eq!(fx.state(&task), TaskState::Running, "{:#?}", summary(&evs));
+        assert!(task_change_to(&evs, "failed").is_none());
+        assert_eq!(latest_session_adapter(&fx, &task), ADAPTER);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    });
+}
+
+/// A task written without `TaskService::create` (so nothing of it is in memory, as after a
+/// restart): `task.created` with `created_adapter`, T02, a primary session of `session_adapter`
+/// that failed to start (S01, S03) and T10. Returns the task and that session.
+async fn failed_task_history(
+    fx: &Fx,
+    created_adapter: Option<&str>,
+    session_adapter: &str,
+) -> (TaskId, SessionId) {
+    use agentdock_core::payload::common::Failure;
+    use agentdock_core::payload::task::AutoResumePolicy;
+    use agentdock_core::payload::{SessionCreatedPayload, TaskCreatedPayload};
+    use agentdock_core::{
+        ActorKind, EventBody, LaunchMethod, SessionOutcome, SessionTrigger, TaskTrigger,
+    };
+
+    let task = TaskId::generate();
+    let session = SessionId::generate();
+    let plan = fx.mgr.plan(&fx.src.to_string_lossy(), &task).await.unwrap();
+    let append = |session: Option<&SessionId>, actor: ActorKind, body: EventBody| {
+        common::append_to(&fx.store, &fx.project, &task, session, actor, vec![body]).unwrap();
+    };
+    append(
+        None,
+        ActorKind::User,
+        EventBody::TaskCreated(TaskCreatedPayload {
+            objective: "SAY: from history".into(),
+            state: TaskState::Queued,
+            issue_url: None,
+            branch: Some(plan.branch.clone()),
+            worktree_path: Some(plan.path.to_string_lossy().into_owned()),
+            adapter_id: created_adapter.map(|a| AdapterId::parse(a).unwrap()),
+            auto_resume_policy: AutoResumePolicy {
+                on_quota_reset: false,
+                on_rate_limit: false,
+            },
+        }),
+    );
+    append(
+        None,
+        ActorKind::Orchestrator,
+        EventBody::TaskStateChanged(common::task_change(
+            TaskState::Queued,
+            TaskState::Preparing,
+            TaskTrigger::Scheduled,
+        )),
+    );
+    append(
+        Some(&session),
+        ActorKind::Orchestrator,
+        EventBody::SessionCreated(SessionCreatedPayload {
+            role: SessionRole::Primary,
+            parent_session_id: None,
+            adapter_id: AdapterId::parse(session_adapter).unwrap(),
+            launch_method: LaunchMethod::New,
+            external_session_id: None,
+            supersedes_session_id: None,
+            handoff_summary_id: None,
+        }),
+    );
+    let mut s03 = common::session_change(
+        SessionState::Starting,
+        SessionState::Failed,
+        SessionTrigger::LaunchFailed,
+    );
+    s03.outcome = Some(SessionOutcome::Failed);
+    append(
+        Some(&session),
+        ActorKind::Orchestrator,
+        EventBody::SessionStateChanged(s03),
+    );
+    let mut t10 = common::task_change(
+        TaskState::Preparing,
+        TaskState::Failed,
+        TaskTrigger::PreparationFailed,
+    );
+    t10.failure = Some(Failure {
+        code: "launch_failed".into(),
+        message: None,
+    });
+    append(
+        None,
+        ActorKind::Orchestrator,
+        EventBody::TaskStateChanged(t10),
+    );
+    (task, session)
+}
+
+/// Retries a task of [`failed_task_history`] and waits until its preparation ended.
+async fn retry_history_task(fx: &Fx, prepared: &Notify, task: &TaskId) {
+    assert_eq!(fx.state(task), TaskState::Failed);
+    fx.svc().retry(task).await.unwrap();
+    tokio::time::timeout(LONG, prepared.notified())
+        .await
+        .unwrap();
+}
+
+/// `task.created` names the adapter, a later session another one: `task.created` wins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn created_adapter_wins_over_latest_session() {
+    let (prepared, after_prepare) = notify_nth(1);
+    let fx = Fx::with(
+        "created-wins",
+        Opts {
+            hooks: TaskTestHooks {
+                after_prepare: Some(after_prepare),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (task, old) = failed_task_history(&fx, Some(ADAPTER), "other-adapter").await;
+    assert_eq!(fx.sessions(&task)[0].adapter_id.as_str(), "other-adapter");
+    retry_history_task(&fx, &prepared, &task).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.state(&task), TaskState::Running, "{:#?}", summary(&evs));
+    assert_eq!(latest_session_adapter(&fx, &task), ADAPTER);
+    let launched = fx.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].supersedes.as_ref(), Some(&old));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A `task.created` written before it carried `adapter_id`: the latest session's adapter is used,
+/// as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_created_without_adapter_uses_latest_session() {
+    let (prepared, after_prepare) = notify_nth(1);
+    let fx = Fx::with(
+        "legacy-created",
+        Opts {
+            hooks: TaskTestHooks {
+                after_prepare: Some(after_prepare),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (task, old) = failed_task_history(&fx, None, ADAPTER).await;
+    let evs = fx.task_events(&task);
+    let created = find(&evs, |e| e.event_type.as_str() == "task.created").unwrap();
+    assert!(created.payload.get("adapter_id").is_none());
+    retry_history_task(&fx, &prepared, &task).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.state(&task), TaskState::Running, "{:#?}", summary(&evs));
+    assert_eq!(latest_session_adapter(&fx, &task), ADAPTER);
+    let launched = fx.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 1);
+    assert_eq!(launched[0].supersedes.as_ref(), Some(&old));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
