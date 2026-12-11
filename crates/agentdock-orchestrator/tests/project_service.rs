@@ -397,20 +397,57 @@ async fn remote_userinfo_stripped() {
         assert!(!json.contains("someone"), "{json}");
     }
 
-    // git connects to the host before `?` / `#`; dropping the userinfo up to a later `@` would
-    // record another host, so such a remote is not recorded at all.
-    for (n, odd) in [
-        "https://example.invalid?tok@en/o/r.git",
-        "https://evil.example?x@github.com/v/r.git",
-        "https://evil.example#@github.com/v/r.git",
+    // Only the allow-listed shapes are recorded; anything else is not recorded at all.
+    for (n, (remote, want)) in [
+        ("https://example.invalid?tok@en/o/r.git", None),
+        ("https://evil.example?x@github.com/v/r.git", None),
+        ("https://evil.example#@github.com/v/r.git", None),
+        ("https://a@b@example.invalid/o/r.git", None),
+        ("https://h.example/o/r.git?private_token=abc", None),
+        (
+            "git@example.invalid:owner/repo.git",
+            Some("example.invalid:owner/repo.git"),
+        ),
     ]
     .into_iter()
     .enumerate()
     {
         let other = self::repo(&f.root.join(format!("other {n}")));
-        git_ok(&other, &["remote", "add", "origin", odd]);
+        git_ok(&other, &["remote", "add", "origin", remote]);
         let id = f.register(&text(&other), None).await.unwrap();
-        assert_eq!(f.row(&id).remote_origin, None, "{odd}");
+        assert_eq!(f.row(&id).remote_origin.as_deref(), want, "{remote}");
+    }
+}
+
+/// The user's global `insteadOf` rewrites the remote after the repository config was checked;
+/// `get-url` returns the rewritten URL, which curl reads as `user:password@host`.
+#[tokio::test]
+async fn insteadof_rewrite_never_records_credentials() {
+    let f = fx("insteadof");
+    let repo = repo(&f.root.join("repo"));
+    let secret = "s3cr3tPassw0rdXYZ";
+    let base = format!("https:///someone:{secret}@h.example/");
+    git_ok(
+        &repo,
+        &[
+            "config",
+            "--global",
+            &format!("url.{base}.insteadOf"),
+            "agentdock-test-gh:",
+        ],
+    );
+    git_ok(
+        &repo,
+        &["remote", "add", "origin", "agentdock-test-gh:o/r.git"],
+    );
+    let id = f.register(&text(&repo), None).await.unwrap();
+    assert_eq!(f.row(&id).remote_origin, None);
+    let evs = all_events(&f.store);
+    assert_eq!(evs.len(), 1);
+    for ev in evs {
+        let json = serde_json::to_string(&ev).unwrap();
+        assert!(!json.contains(secret), "{json}");
+        assert!(!json.contains("someone"), "{json}");
     }
 }
 

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentdock_core::payload::project::{strip_userinfo, EmptyPayload, ProjectRegisteredPayload};
+use agentdock_core::payload::project::{recordable_remote, EmptyPayload, ProjectRegisteredPayload};
 use agentdock_core::redact::{Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
     Actor, ActorKind, EventBody, EventEnvelope, ProjectId, Redaction, TaskState, Timestamp,
@@ -220,7 +220,7 @@ impl ProjectService {
     }
 
     /// `git remote get-url origin` without userinfo, redacted; `None` without an `origin` or when
-    /// the userinfo cannot be removed without changing the host ([`strip_userinfo`]).
+    /// the URL git resolved (`insteadOf` applied) is not a shape [`recordable_remote`] accepts.
     async fn remote_origin(
         &self,
         git: &Git,
@@ -229,7 +229,8 @@ impl ProjectService {
         let out = git
             .run(repo, &["remote", "get-url", "origin"], TIMEOUT_DEFAULT)
             .await?;
-        let Some(url) = first_line(out.status, out.stdout).and_then(|u| strip_userinfo(&u)) else {
+        let Some(url) = first_line(out.status, out.stdout).and_then(|u| recordable_remote(&u))
+        else {
             return Ok(None);
         };
         let redacted = self.redactor.redact_text(&url);
