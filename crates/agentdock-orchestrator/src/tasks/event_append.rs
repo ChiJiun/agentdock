@@ -21,7 +21,7 @@ use agentdock_core::{
 use agentdock_store::NewEvent;
 
 use super::ci_phase::{CiEventPlan, CiStatus, KnownCheck};
-use super::phase_exit::{PhaseError, PhaseOutcome, PhasePlan};
+use super::phase_plan::{PhaseError, PhaseOutcome, PhasePlan};
 use super::pr_ci_flow::{CiIntegrationOutcome, PublishOutcome};
 
 /// Routing and stamping inputs shared by every event in one adapter batch.
@@ -183,12 +183,12 @@ pub fn batch_for_phase_outcome(ctx: &EventAppendContext, outcome: &PhaseOutcome)
             AppendBatch::events(vec![task_event(ctx, plan)], Vec::new(), Vec::new())
         }
         PhaseOutcome::Stay { reason } => AppendBatch::no_event(match reason {
-            super::phase_exit::StayReason::NoChecks => NoEventReason::NoChecks,
-            super::phase_exit::StayReason::AlreadyRepairedForHead => NoEventReason::AlreadyRepaired,
-            super::phase_exit::StayReason::PublishBlocked => NoEventReason::Blocked,
-            super::phase_exit::StayReason::CiPending
-            | super::phase_exit::StayReason::CiSuccessAwaitingUser
-            | super::phase_exit::StayReason::CiUnavailable => NoEventReason::Stay,
+            super::phase_plan::StayReason::NoChecks => NoEventReason::NoChecks,
+            super::phase_plan::StayReason::AlreadyRepairedForHead => NoEventReason::AlreadyRepaired,
+            super::phase_plan::StayReason::PublishBlocked => NoEventReason::Blocked,
+            super::phase_plan::StayReason::CiPending
+            | super::phase_plan::StayReason::CiSuccessAwaitingUser
+            | super::phase_plan::StayReason::CiUnavailable => NoEventReason::Stay,
         }),
         PhaseOutcome::Stopped { .. } => AppendBatch::no_event(NoEventReason::HeadChanged),
     }
@@ -235,7 +235,7 @@ pub fn batch_for_ci_integration(
     if matches!(
         outcome.phase,
         PhaseOutcome::Stay {
-            reason: super::phase_exit::StayReason::AlreadyRepairedForHead
+            reason: super::phase_plan::StayReason::AlreadyRepairedForHead
         }
     ) {
         return Ok(AppendBatch::no_event(NoEventReason::AlreadyRepaired));
