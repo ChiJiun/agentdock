@@ -61,7 +61,8 @@ pub fn run() {
             commands::tasks::task_pause,
             commands::tasks::task_cancel,
             commands::tasks::task_resume,
-            commands::tasks::task_retry
+            commands::tasks::task_retry,
+            commands::transcript::task_sessions
         ])
         .setup(|app| {
             smoke::install(app);

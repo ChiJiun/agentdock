@@ -514,6 +514,11 @@ const en = {
   'adapters.error.scratch_unavailable': 'The test folder could not be prepared. Delete the whole adapter-test folder in the AgentDock app data folder, then test again. If adapter-test is a shortcut or link, deleting it in File Explorer removes only the link, not the folder it points to.',
   'adapters.error.launch_preview_changed': 'What this agent would run changed after it was shown. Nothing was saved; review the launch again.',
   'adapters.error.unknown': 'Something went wrong: {message}',
+  'transcript.error.starting': 'AgentDock is still starting.',
+  'transcript.error.startup_failed': 'AgentDock failed to start; the conversation is unavailable.',
+  'transcript.error.internal': 'The conversation could not be read.',
+  'transcript.error.unknown_task': 'This task no longer exists.',
+  'transcript.error.store_error': 'The event store could not be read.',
 } as const;
 
 export type MessageKey = keyof typeof en;
@@ -1031,6 +1036,11 @@ const zh: Record<MessageKey, string> = {
   'adapters.error.scratch_unavailable': '無法準備測試資料夾。請刪除 AgentDock app 資料夾中整個 adapter-test 資料夾，再測一次。如果 adapter-test 是捷徑或連結，在檔案總管刪除它只會移除連結本身，不會刪到它指向的資料夾。',
   'adapters.error.launch_preview_changed': '這個 agent 要執行的內容在顯示後變了。沒有儲存任何東西；請重新檢視啟動內容。',
   'adapters.error.unknown': '發生錯誤：{message}',
+  'transcript.error.starting': 'AgentDock 仍在啟動中。',
+  'transcript.error.startup_failed': 'AgentDock 啟動失敗，無法顯示對話。',
+  'transcript.error.internal': '無法讀取對話。',
+  'transcript.error.unknown_task': '這個任務已不存在。',
+  'transcript.error.store_error': '無法讀取事件紀錄。',
 };
 
 export const catalogs: Readonly<Record<Locale, Readonly<Record<MessageKey, string>>>> = {

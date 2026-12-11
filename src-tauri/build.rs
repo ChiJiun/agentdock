@@ -41,6 +41,7 @@ fn main() {
             "task_cancel",
             "task_resume",
             "task_retry",
+            "task_sessions",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }
