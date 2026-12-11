@@ -34,6 +34,7 @@ pub mod checks;
 pub mod config_snapshot;
 mod error;
 pub mod guarded;
+pub mod projects;
 pub mod publish;
 pub mod session_runtime;
 pub mod tasks;
