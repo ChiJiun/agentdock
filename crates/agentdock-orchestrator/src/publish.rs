@@ -5,9 +5,9 @@
 //! * Only the task's own branch (`agentdock/task-<12 hex>`, derived from the task id) is pushed,
 //!   to `origin`, as `<expected_sha>:refs/heads/<branch>`: fast-forward only (P7-2a `push_ref`).
 //! * **Only the tested commit is pushed**: HEAD must equal the clean `verifying` checkpoint the
-//!   task recorded when it last entered `verifying`, and every local check since then passed
-//!   (`local_checks` in the projection: at least one, all `passed`). Read from the store, never
-//!   from the caller.
+//!   task recorded when it last entered `verifying`, and since then the latest run of every local
+//!   check name passed (`local_checks` in the projection: at least one name, each latest run
+//!   `passed`). Read from the store, never from the caller.
 //! * A push that failed in an unknown way is never retried: `outcome_unknown` (or a `failed` with
 //!   unknown effect) blocks a new push until [`PublishService::reconcile`] decided it; the probe
 //!   (`git ls-remote`) never pushes. A new attempt names the one it supersedes and needs a new
@@ -551,10 +551,10 @@ fn push_gate(
     let id = task.as_str();
     // Tested commit: the first checkpoint after the task last entered `verifying` (P8-3 writes it
     // on entering), which must be that phase's, clean and at HEAD; and the projection's
-    // `local_checks` since entering: at least one, all passed. An approval detour does not move
-    // `entered_verifying_seq` (projector `apply.rs`). The checks query must stay equal to the
-    // projector's `local_checks` fact (`agentdock-store` `projector/facts.rs`), which the store does
-    // not expose to this crate.
+    // `local_checks` since entering: at least one name, the latest run of each passed. An approval
+    // detour does not move `entered_verifying_seq` (projector `apply.rs`). The checks query must
+    // stay equal to the projector's `local_checks` fact (`agentdock-store` `projector/facts.rs`),
+    // which the store does not expose to this crate.
     let since = "(SELECT entered_verifying_seq FROM tasks WHERE task_id = ?1)";
     let mut stmt = sql.prepare(&format!(
         "SELECT json_extract(envelope_json, '$.payload.phase'), \
@@ -579,7 +579,9 @@ fn push_gate(
             if phase == TaskState::Verifying.as_str() && sha == head
     );
     let mut stmt = sql.prepare(&format!(
-        "SELECT state FROM checks WHERE task_id = ?1 AND origin = 'local' AND started_seq > {since}"
+        "SELECT c.state FROM checks c WHERE c.task_id = ?1 AND c.origin = 'local' \
+         AND c.started_seq > {since} AND c.started_seq = (SELECT MAX(l.started_seq) FROM checks l \
+         WHERE l.task_id = c.task_id AND l.origin = 'local' AND l.name = c.name)"
     ))?;
     let checks = stmt
         .query_map([id], |r| r.get::<_, String>(0))?

@@ -662,13 +662,19 @@ class Replay:
                 self.err(ev, f"approval {aid} still pending; resolve (cancel/invalidate) it first")
 
     def cond_local_checks_passed(self, ev, p, t, tid):
-        self._checks_passed(ev, tid, "local", t["state_entered"].get("verifying", 0))
+        self._checks_passed(ev, tid, "local", t["state_entered"].get("verifying", 0), latest_per_name=True)
 
     def cond_ci_checks_passed(self, ev, p, t, tid):
         self._checks_passed(ev, tid, "ci", t["state_entered"].get("ci", 0))
 
-    def _checks_passed(self, ev, tid, origin, since):
+    def _checks_passed(self, ev, tid, origin, since, latest_per_name=False):
         relevant = [c for c in self.checks.values() if c["task_id"] == tid and c["origin"] == origin and c["seq"] > since]
+        if latest_per_name:  # local: only the latest run of each check name counts (owner decision 2026-12-11)
+            latest = {}
+            for c in relevant:
+                if c["name"] not in latest or c["seq"] > latest[c["name"]]["seq"]:
+                    latest[c["name"]] = c
+            relevant = list(latest.values())
         if not relevant:
             self.err(ev, f"no {origin} checks recorded in this phase")
         for c in relevant:
@@ -1692,6 +1698,7 @@ def main():
         return 1
     print(f"OK: {len(fixtures)} fixtures, {total_events} events, {len(covered)}/{len(all_ids)} transitions covered, "
           f"schema keyword subset respected, models.sample.json valid, {mutations_run} negative mutations rejected, "
+          f"{len(ACCEPTED_VARIANTS)} accepted variants valid, "
           f"Enforcement boundary table consistent, state-machines.md mirrors transitions.json")
     return 0
 
@@ -1899,6 +1906,78 @@ def _m_verify_with_failed_check(ev):
     i = _find(ev, "check.finished")
     ev[i]["payload"]["state"] = "failed"
     return ev
+
+
+def _check_run(ev, ref, n, name, state):
+    """A `check.started` (and, unless `state` is None, its `check.finished`) of a new local check, routed like ev[ref]."""
+    cid = f"chk_ZZZZZZZZZZZZZZZZZZZZZZZZ{n:02d}"
+    run = [_new_event(ev, ref, "check.started", _ORCH, {"check_id": cid, "name": name, "origin": "local",
+                                                        "command": ["cargo", "test"], "cwd": "."}, n)]
+    if state is not None:
+        run.append(_new_event(ev, ref, "check.finished", _ORCH, {"check_id": cid, "state": state}, n + 1))
+    return run
+
+
+def _m_verify_latest_run_failed(ev):
+    # `cargo test` passed, then a rerun of the same check failed: the latest run decides.
+    i = _find(ev, "check.finished")
+    ev[i + 1:i + 1] = _check_run(ev, i, 1, "cargo test", "failed")
+    return _renumber(ev)
+
+
+def _m_verify_with_running_check(ev):
+    i = _find(ev, "check.finished")
+    ev[i + 1:i + 1] = _check_run(ev, i, 1, "cargo clippy", None)
+    return _renumber(ev)
+
+
+def _m_verify_without_check(ev):
+    i = _find(ev, "check.started", lambda e: e["payload"]["origin"] == "local")
+    del ev[i:i + 2]
+    return _renumber(ev)
+
+
+def _f10_resumed_verifying(ev):
+    """Fixture 10's task paused in verifying and resumed into it: (index of the pause, of the new round's check)."""
+    back = _find(ev, "task.state_changed", lambda e: e["payload"]["trigger"] == "resume_phase_restored"
+                 and e["payload"]["to"] == "verifying")
+    tid = ev[back]["task_id"]
+    pause = max(k for k in range(back) if ev[k]["type"] == "task.state_changed" and ev[k]["task_id"] == tid
+                and ev[k]["payload"]["from"] == "verifying" and ev[k]["payload"]["to"] == "interrupted")
+    return pause, _next(ev, "check.started", back)
+
+
+def _m_verify_pass_before_pause_not_counted(ev):
+    # The check passed before the pause; the round after the resume has no check of its own.
+    pause, new = _f10_resumed_verifying(ev)
+    del ev[new:new + 2]
+    ev[pause:pause] = _check_run(ev, pause - 1, 1, "cargo test", "passed")
+    return _renumber(ev)
+
+
+def _a_errored_then_rerun_passed(ev):
+    i = _find(ev, "check.started")
+    ev[i:i] = _check_run(ev, i - 1, 1, "cargo test", "errored")
+    return _renumber(ev)
+
+
+def _a_failed_then_rerun_passed(ev):
+    i = _find(ev, "check.started")
+    ev[i:i] = _check_run(ev, i - 1, 1, "cargo test", "failed")
+    return _renumber(ev)
+
+
+def _a_cancelled_then_rerun_passed(ev):
+    i = _find(ev, "check.started")
+    ev[i:i] = _check_run(ev, i - 1, 1, "cargo test", "cancelled")
+    return _renumber(ev)
+
+
+def _a_failure_before_pause_not_counted(ev):
+    # `cargo clippy` failed in the round before the pause and is not run again after the resume.
+    pause, _new = _f10_resumed_verifying(ev)
+    ev[pause:pause] = _check_run(ev, pause - 1, 1, "cargo clippy", "failed")
+    return _renumber(ev)
 
 
 def _m_raw_io_inline(ev):
@@ -3182,6 +3261,11 @@ MUTATIONS = [
     ("01-happy-path-pr.jsonl", _m_unknown_usage_with_numbers, "must not match"),
     ("01-happy-path-pr.jsonl", _m_act_before_approval_persisted, "must be persisted before"),
     ("01-happy-path-pr.jsonl", _m_verify_with_failed_check, "local check cargo test is failed"),
+    ("01-happy-path-pr.jsonl", _m_verify_latest_run_failed, "local check cargo test is failed"),
+    ("01-happy-path-pr.jsonl", _m_verify_with_running_check, "local check cargo clippy is running"),
+    ("01-happy-path-pr.jsonl", _m_verify_without_check, "no local checks recorded in this phase"),
+    ("10-prepare-pause-abandon.jsonl", _m_verify_pass_before_pause_not_counted,
+     "no local checks recorded in this phase"),
     ("01-happy-path-pr.jsonl", _m_raw_io_inline, "payload.rawInput: not allowed"),
     ("01-happy-path-pr.jsonl", _m_task_created_bad_adapter_id,
      "$.payload.adapter_id: 'Claude Code' does not match ^[a-z0-9][a-z0-9_.-]{0,63}$"),
@@ -3405,6 +3489,14 @@ MUTATIONS = [
     ("15-project-registry.jsonl", _m_registered_path_not_canonical, LOCAL_PATH_NOT_CANONICAL),
 ]
 
+# Edited copies that must stay valid: each shows a rule does not reject more than it says.
+ACCEPTED_VARIANTS = [
+    ("01-happy-path-pr.jsonl", _a_errored_then_rerun_passed),
+    ("01-happy-path-pr.jsonl", _a_failed_then_rerun_passed),
+    ("01-happy-path-pr.jsonl", _a_cancelled_then_rerun_passed),
+    ("10-prepare-pause-abandon.jsonl", _a_failure_before_pause_not_counted),
+]
+
 
 def check_enforcement_docs():
     """The Enforcement boundary section is one text kept in two files. What it claims must be what the self-test
@@ -3470,6 +3562,10 @@ def self_test(loaded, transitions, v, defs):
         if not any(expected in e for e in run_errors):
             errors.append(f"self-test {mutate.__name__} on {fixture}: expected an error containing {expected!r}, "
                           f"got {run_errors[:3]}")
+    for fixture, edit in ACCEPTED_VARIANTS:
+        run_errors, _ = run_stream(fixture, edit(json.loads(json.dumps(loaded[fixture]))), transitions, v, defs)
+        if run_errors:
+            errors.append(f"self-test {edit.__name__} on {fixture}: expected no error, got {run_errors[:3]}")
     return errors, len(MUTATIONS)
 
 

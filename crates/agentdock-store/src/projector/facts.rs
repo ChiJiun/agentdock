@@ -1,5 +1,7 @@
 //! P2-3 facts built from the projections, read through the append transaction.
 
+use std::collections::HashMap;
+
 use agentdock_core::payload::common::{CapabilitySnapshot, Interruption};
 use agentdock_core::transitions::{
     ChecksSincePhase, InterruptionFacts, LaunchCapabilities, SessionFacts, TaskFacts,
@@ -144,20 +146,31 @@ pub(super) fn task_facts(tx: &Transaction<'_>, task: &str, core: &TaskCore) -> R
     }
     f.pr_published_this_round = round.is_some() && pushed && pr_exists;
 
+    // `local_checks_passed` reads only the latest run of each check name since the phase began
+    // (state-machines.md, owner decision 2026-12-11); `ci_checks_passed` reads every run.
+    let mut latest_local: HashMap<String, (i64, CheckState)> = HashMap::new();
     let mut stmt =
-        tx.prepare("SELECT origin, state, started_seq FROM checks WHERE task_id = ?1")?;
+        tx.prepare("SELECT origin, state, started_seq, name FROM checks WHERE task_id = ?1")?;
     let mut rows = stmt.query([task])?;
     while let Some(r) = rows.next()? {
         let origin: CheckOrigin = wire(&r.get::<_, String>(0)?)?;
         let state: CheckState = wire(&r.get::<_, String>(1)?)?;
         let started: i64 = r.get(2)?;
-        let (since, acc) = match origin {
-            CheckOrigin::Local => (core.entered_verifying_seq, &mut f.local_checks),
-            CheckOrigin::Ci => (core.entered_ci_seq, &mut f.ci_checks),
-        };
-        if started > since.unwrap_or(0) {
-            add_check(acc, state);
+        match origin {
+            CheckOrigin::Local if started > core.entered_verifying_seq.unwrap_or(0) => {
+                let run = latest_local.entry(r.get(3)?).or_insert((started, state));
+                if started > run.0 {
+                    *run = (started, state);
+                }
+            }
+            CheckOrigin::Ci if started > core.entered_ci_seq.unwrap_or(0) => {
+                add_check(&mut f.ci_checks, state);
+            }
+            CheckOrigin::Local | CheckOrigin::Ci => {}
         }
+    }
+    for (_, state) in latest_local.into_values() {
+        add_check(&mut f.local_checks, state);
     }
     Ok(f)
 }
