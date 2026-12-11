@@ -437,15 +437,18 @@ fn reattach_keeps_session_order() {
         append(&store, line.clone());
     }
     let task = agentdock_core::TaskId::parse("tsk_01JDQ004000000000000000001").unwrap();
-    let rows = store.task_sessions(&task).unwrap();
-    let launch = |id: &str| {
-        rows.iter()
-            .find(|r| r.session_id.as_str() == id)
-            .unwrap()
-            .launch_seq
+    let reattached = |store: &Store| {
+        let rows = store.task_sessions(&task).unwrap();
+        let launch = |id: &str| {
+            rows.iter()
+                .find(|r| r.session_id.as_str() == id)
+                .unwrap()
+                .launch_seq
+        };
+        launch(primary) > launch("ses_01JDQ004000000000000000002")
     };
     assert!(
-        launch(primary) > launch("ses_01JDQ004000000000000000002"),
+        reattached(&store),
         "precondition: the reattach moved the primary's launch_seq past the review's"
     );
     let order = |store: &Store| -> Vec<(SessionRole, bool)> {
@@ -458,9 +461,11 @@ fn reattach_keeps_session_order() {
     assert_eq!(order(&store), expected);
     // The order survives a projection rebuild and a restart.
     store.rebuild_projections().unwrap();
+    assert!(reattached(&store), "precondition after rebuild_projections");
     assert_eq!(order(&store), expected, "after rebuild_projections");
     drop(store);
     let reopened = Store::open(temp.opts()).unwrap();
+    assert!(reattached(&reopened), "precondition after reopening");
     assert_eq!(order(&reopened), expected, "after reopening the store");
 }
 
