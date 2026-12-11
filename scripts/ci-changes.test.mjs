@@ -12,26 +12,33 @@ import { classify, areasForPath, DOCS_READ_BY_RUST } from './ci-changes.mjs';
 const SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'ci-changes.mjs');
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
-const on = (s) => Object.fromEntries(['frontend', 'rust', 'deny'].map((a) => [a, s.includes(a)]));
+const ALL = ['frontend', 'rust', 'deny', 'packets'];
+const on = (s) => Object.fromEntries(ALL.map((a) => [a, s.includes(a)]));
 const pr = (...files) => classify('pull_request', files);
 
 test('docs-only and root markdown changes skip every job', () => {
-  assert.deepEqual(pr('docs/tasks/P8-3-orchestrator-local-phases.md', 'README.md', 'AGENTS.md'), on([]));
-  assert.deepEqual(pr('docs/tasks/lint_packets.py'), on([]));
+  assert.deepEqual(pr('docs/decisions/0004-rust-primary-backend.md', 'README.md', 'AGENTS.md'), on([]));
+  assert.deepEqual(pr('docs/tasksx/a.md', 'docs/README.md'), on([]));
+});
+
+test('task packet changes run only the packet lint', () => {
+  assert.deepEqual(pr('docs/tasks/P8-3-orchestrator-local-phases.md', 'README.md'), on(['packets']));
+  assert.deepEqual(pr('docs/tasks/lint_packets.py'), on(['packets']));
+  assert.deepEqual(pr('docs/tasks/README.md'), on(['packets']));
 });
 
 test('markdown inside a code area runs that area (it may be include_str!-ed or ?raw-imported)', () => {
   assert.deepEqual(pr('crates/agentdock-acp/README.md'), on(['rust']));
   assert.deepEqual(pr('src-tauri/NOTES.md'), on(['frontend', 'rust']));
   assert.deepEqual(pr('src/components/help.md'), on(['frontend']));
-  assert.deepEqual(pr('examples/README.md'), on(['frontend', 'rust', 'deny']));
+  assert.deepEqual(pr('examples/README.md'), on(ALL));
 });
 
 test('contract files and docs read by tests run the jobs that read them', () => {
   assert.deepEqual(pr('docs/contracts/schema/agentdock.schema.json'), on(['frontend', 'rust']));
   assert.deepEqual(pr('docs/contracts/fixtures/01-happy-path-pr.jsonl'), on(['frontend', 'rust']));
   assert.deepEqual(pr('docs/contracts/README.md'), on(['frontend', 'rust']));
-  assert.deepEqual(pr('docs/tasks/P5-1-git-cli-wrapper.md'), on(['rust']));
+  assert.deepEqual(pr('docs/tasks/P5-1-git-cli-wrapper.md'), on(['rust', 'packets']));
 });
 
 test('frontend-only changes run only the frontend check', () => {
@@ -64,7 +71,7 @@ test('dependency files also run cargo-deny', () => {
 test('unknown paths, CI files and scripts run everything', () => {
   for (const f of ['.github/workflows/rust.yml', 'scripts/ci-changes.mjs', 'examples/language-profiles/zh-TW.json',
     'prototypes/x.html', '.gitignore', 'crates', 'docsx/a.txt', 'srcx/a.ts']) {
-    assert.deepEqual(pr(f), on(['frontend', 'rust', 'deny']), f);
+    assert.deepEqual(pr(f), on(ALL), f);
   }
 });
 
@@ -73,11 +80,11 @@ test('one file needing a job is enough to run it', () => {
 });
 
 test('events other than pull_request fail safe', () => {
-  assert.deepEqual(classify('push', ['docs/a.md']), on(['frontend', 'rust', 'deny']));
-  assert.deepEqual(classify('workflow_dispatch', []), on(['frontend', 'rust', 'deny']));
-  assert.deepEqual(classify('', ['docs/a.md']), on(['frontend', 'rust', 'deny']));
-  assert.deepEqual(classify('pull_request', []), on(['frontend', 'rust', 'deny']));
-  assert.deepEqual(classify('pull_request', ['', '  ']), on(['frontend', 'rust', 'deny']));
+  assert.deepEqual(classify('push', ['docs/a.md']), on(ALL));
+  assert.deepEqual(classify('workflow_dispatch', []), on(ALL));
+  assert.deepEqual(classify('', ['docs/a.md']), on(ALL));
+  assert.deepEqual(classify('pull_request', []), on(ALL));
+  assert.deepEqual(classify('pull_request', ['', '  ']), on(ALL));
   assert.deepEqual(classify('schedule', ['crates/a.rs']), on(['deny']));
 });
 
@@ -143,7 +150,7 @@ test('the CLI writes every job output to GITHUB_OUTPUT', () => {
       encoding: 'utf8',
     });
     assert.equal(r.status, 0, r.stderr);
-    assert.equal(readFileSync(out, 'utf8'), 'frontend=true\nrust=false\ndeny=false\n');
+    assert.equal(readFileSync(out, 'utf8'), 'frontend=true\nrust=false\ndeny=false\npackets=false\n');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
