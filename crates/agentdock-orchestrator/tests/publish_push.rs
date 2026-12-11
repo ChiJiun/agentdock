@@ -31,9 +31,10 @@ use agentdock_core::{
     EventEnvelope, GitSha, OperationId, OperationKind, OperationState, ProjectId,
     ReconcileStrategy, TaskId, TaskState, TaskTrigger, Timestamp,
 };
+use agentdock_integrations::git::write::WriteError;
 use agentdock_integrations::git::Git;
 use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
-use agentdock_orchestrator::publish::{EffectHook, EffectPoint};
+use agentdock_orchestrator::publish::{CommitPoint, EffectHook, EffectPoint};
 use agentdock_orchestrator::{
     ApprovalService, EffectOutcome, GuardError, OperationRequest, PublishError, PublishService,
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
@@ -228,8 +229,13 @@ fn open_store(app_data: &Path) -> Store {
 }
 
 impl Fx {
-    /// Source repository with `origin`, the task worktree, the store and a task in `running`.
+    /// Source repository with `origin`, the task worktree, the store and a task in `running`,
+    /// with the checkpoint P8-3 writes right after creating the worktree (the push range base).
     async fn new(tag: &str) -> Fx {
+        Fx::create(tag, true).await
+    }
+
+    async fn create(tag: &str, with_base: bool) -> Fx {
         static N: AtomicU32 = AtomicU32::new(0);
         let home = home();
         let dir = TempDir::new(tag);
@@ -280,6 +286,25 @@ impl Fx {
             TaskState::Running,
             TaskTrigger::SessionReady,
         );
+        if with_base {
+            let start = plain(&fx.plan.path, &["rev-parse", "HEAD"]);
+            fx.append(
+                ActorKind::Orchestrator,
+                EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+                    checkpoint_id: CheckpointId::generate(),
+                    phase: TaskState::Running,
+                    through_seq: fx.head(),
+                    worktree: Some(CheckpointWorktree {
+                        head_sha: GitSha::parse(&start).unwrap(),
+                        branch: fx.plan.branch.clone(),
+                        dirty: false,
+                        diff_sha256: None,
+                    }),
+                    open_operation_ids: vec![],
+                    pending_approval_ids: vec![],
+                }),
+            );
+        }
         fx.mark = fx.head();
         fx
     }
@@ -903,6 +928,64 @@ async fn push_to_mirror_remote_is_refused() {
     assert_eq!(fx.bare_ref(), None);
 }
 
+/// A sensitive file committed and deleted again inside the push range (base = the task's first
+/// worktree checkpoint) is still in the pushed history: refused before any event.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_with_sensitive_file_in_history_refused() {
+    let mut fx = Fx::new("sensitive history").await;
+    let wt = fx.plan.path.clone();
+    fx.worktree_file(".env", "SECRET=1\n");
+    plain(&wt, &["add", "-A"]);
+    plain(&wt, &["commit", "-q", "-m", "oops"]);
+    plain(&wt, &["rm", "-q", ".env"]);
+    plain(&wt, &["commit", "-q", "-m", "remove again"]);
+    fx.advance_to_pr().await;
+    let r = fx.refused_push().await;
+    match r {
+        Err(PublishError::SensitiveFilesInRange(files)) => assert_eq!(files, vec![".env"]),
+        other => panic!("expected SensitiveFilesInRange, got {other:?}"),
+    }
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
+/// `origin` pushes somewhere else than `ls-remote` (the effect fallback and `reconcile`) reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_url_differing_from_fetch_url_refused() {
+    let mut fx = Fx::new("pushurl").await;
+    fx.advance_to_pr().await;
+    let other = format!("{HELPER_URL}elsewhere");
+    plain(&fx.src, &["remote", "set-url", "--push", "origin", &other]);
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::PushUrlDiffers)), "{r:?}");
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
+/// No checkpoint with a worktree at all (so no range base): refused before any event. Any later
+/// checkpoint with a worktree (also `commit`'s) becomes the base, so this needs a task that
+/// reached `pr` without one.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_without_base_checkpoint_refused() {
+    let mut fx = Fx::create("no base", false).await;
+    fx.move_to(
+        TaskState::Running,
+        TaskState::Verifying,
+        TaskTrigger::ImplementationDone,
+    );
+    fx.check(CheckFinishState::Passed);
+    fx.move_to(
+        TaskState::Verifying,
+        TaskState::Review,
+        TaskTrigger::ChecksPassed,
+    );
+    fx.move_to(TaskState::Review, TaskState::Pr, TaskTrigger::ReviewPassed);
+    fx.mark = fx.head();
+    let r = fx.refused_push().await;
+    assert!(matches!(r, Err(PublishError::NoBase)), "{r:?}");
+    assert!(fx.new_events().is_empty());
+}
+
 /// A detached HEAD (or another branch) in the task worktree: refused before `git commit` runs.
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_on_detached_head_refused() {
@@ -916,6 +999,81 @@ async fn commit_on_detached_head_refused() {
         plain(&fx.plan.path, &["rev-parse", "HEAD"]),
         head,
         "no commit"
+    );
+    assert!(fx.new_events().is_empty());
+}
+
+/// `svc` with a commit hook that runs `args` (plain git, in the task worktree) at `at` only.
+fn commit_hook_running(fx: &Fx, at: CommitPoint, args: &'static [&'static str]) -> PublishService {
+    let wt = fx.plan.path.clone();
+    fx.service()
+        .with_commit_hook_for_tests(Arc::new(move |p: CommitPoint| {
+            if p == at {
+                plain(&wt, args);
+            }
+        }))
+}
+
+/// HEAD detached after the worktree probe passed (the probe alone would answer `Orphan`): the
+/// branch check before `git commit` refuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_after_branch_switch_past_the_probe_refused() {
+    let fx = Fx::new("detached late").await;
+    let svc = commit_hook_running(
+        &fx,
+        CommitPoint::AfterProbe,
+        &["checkout", "-q", "--detach"],
+    );
+    let head = plain(&fx.plan.path, &["rev-parse", "HEAD"]);
+    fx.worktree_file("功能 file.txt", "feature\n");
+    let r = svc.commit(&fx.task, "功能：新增").await;
+    assert!(matches!(r, Err(PublishError::WorktreeNotReady)), "{r:?}");
+    assert_eq!(
+        plain(&fx.plan.path, &["rev-parse", "HEAD"]),
+        head,
+        "no commit"
+    );
+    assert!(fx.new_events().is_empty());
+}
+
+/// The commit landed on another branch (switched after the branch check): it exists, but it is
+/// not the task's, so no checkpoint is written and the real branch is reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_landing_on_another_branch_has_no_checkpoint() {
+    let fx = Fx::new("other branch").await;
+    let svc = commit_hook_running(
+        &fx,
+        CommitPoint::BeforeCommit,
+        &["checkout", "-q", "-b", "other"],
+    );
+    fx.worktree_file("功能 file.txt", "feature\n");
+    match svc.commit(&fx.task, "功能：新增").await {
+        Err(PublishError::CommittedWithoutCheckpoint { committed, .. }) => {
+            assert_eq!(committed.branch, "other");
+            assert_eq!(
+                committed.head_sha,
+                plain(&fx.plan.path, &["rev-parse", "HEAD"])
+            );
+        }
+        other => panic!("expected CommittedWithoutCheckpoint, got {other:?}"),
+    }
+    assert!(fx.new_events().is_empty(), "no checkpoint");
+}
+
+/// `commit_all` refused before `git commit` ran (here: nothing to commit) while someone else
+/// moved HEAD: that is not "committed".
+#[tokio::test(flavor = "multi_thread")]
+async fn refusal_before_git_commit_is_not_reported_as_committed() {
+    let fx = Fx::new("moved head").await;
+    let svc = commit_hook_running(
+        &fx,
+        CommitPoint::BeforeCommit,
+        &["commit", "-q", "--allow-empty", "-m", "someone else"],
+    );
+    let r = svc.commit(&fx.task, "功能：新增").await;
+    assert!(
+        matches!(r, Err(PublishError::Write(WriteError::NothingToCommit))),
+        "{r:?}"
     );
     assert!(fx.new_events().is_empty());
 }

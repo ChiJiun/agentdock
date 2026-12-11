@@ -8,6 +8,9 @@
 //!   task recorded when it last entered `verifying`, and every local check since then passed
 //!   (`local_checks` in the projection: at least one, all `passed`). Read from the store, never
 //!   from the caller.
+//! * Before any event, a push also needs: `origin` pushing to the one URL `ls-remote` reads,
+//!   and no sensitive file added or modified by any commit since the task's first worktree
+//!   checkpoint (P7-2b-1).
 //! * A push that failed in an unknown way is never retried: `outcome_unknown` (or a `failed` with
 //!   unknown effect) blocks a new push until [`PublishService::reconcile`] decided it; the probe
 //!   (`git ls-remote`) never pushes. A new attempt names the one it supersedes and needs a new
@@ -29,8 +32,8 @@ use agentdock_core::{
 };
 use agentdock_integrations::git::status::{status_counts, UpstreamState};
 use agentdock_integrations::git::write::{
-    commit_all, push_ref_with_timeout, remote_exists, remote_ref_sha, Committed, WriteError,
-    PUSH_TIMEOUT,
+    commit_all, first_parent, push_ref_with_timeout, push_url_is_fetch_url, range_sensitive_files,
+    remote_exists, remote_ref_sha, Committed, WriteError, PUSH_TIMEOUT,
 };
 use agentdock_integrations::git::Git;
 use agentdock_integrations::worktree::WorktreeManager;
@@ -67,6 +70,17 @@ pub enum PublishError {
         "`origin` is a mirror remote (remote.origin.mirror); AgentDock pushes only the task branch"
     )]
     MirrorRemote,
+    /// git would push to another URL than the one `ls-remote` reads, or to several URLs
+    /// (`remote.origin.pushurl`, `pushInsteadOf`, a second `url`).
+    #[error("`origin` pushes to a different URL than it fetches from; AgentDock pushes only where it can check the result")]
+    PushUrlDiffers,
+    /// No `task.checkpoint_recorded` with a worktree: the push range cannot be checked.
+    #[error("the task has no recorded starting commit; the push range cannot be checked")]
+    NoBase,
+    /// Commits of the push range add or modify these sensitive files (also when a later commit
+    /// deleted them again).
+    #[error("commits to be pushed contain sensitive files: {0:?}")]
+    SensitiveFilesInRange(Vec<String>),
     #[error("a previous attempt has an unknown outcome; reconcile it first")]
     NeedsReconcile,
     /// A push of this task is recorded or started (its approval may still be open): finish or
@@ -109,6 +123,22 @@ pub enum EffectPoint {
 pub type EffectHook =
     Arc<dyn Fn(EffectPoint) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Where a test hook runs inside [`PublishService::commit`] (tests only).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitPoint {
+    /// After the worktree probe, before the branch check.
+    AfterProbe,
+    /// After the branch check, right before `commit_all`.
+    BeforeCommit,
+}
+
+#[doc(hidden)]
+pub type CommitHook = Arc<dyn Fn(CommitPoint) + Send + Sync>;
+
+/// What `Committed.branch` says when HEAD is detached (git's own name for it).
+const DETACHED: &str = "HEAD";
+
 pub struct PublishService {
     store: Arc<Store>,
     approvals: Arc<ApprovalService>,
@@ -118,6 +148,7 @@ pub struct PublishService {
     repo_of: RepoLookup,
     push_timeout: Duration,
     hook: Option<EffectHook>,
+    commit_hook: Option<CommitHook>,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -165,6 +196,21 @@ impl PublishService {
             repo_of,
             push_timeout: PUSH_TIMEOUT,
             hook: None,
+            commit_hook: None,
+        }
+    }
+
+    /// Tests only: runs at the [`CommitPoint`]s of `commit` (a branch switch between the checks).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_commit_hook_for_tests(mut self, hook: CommitHook) -> Self {
+        self.commit_hook = Some(hook);
+        self
+    }
+
+    fn at(&self, point: CommitPoint) {
+        if let Some(h) = &self.commit_hook {
+            h(point);
         }
     }
 
@@ -189,9 +235,15 @@ impl PublishService {
     /// probed after the commit. A commit in `pr` makes the next push `UntestedCommit` by design.
     /// HEAD must be on the task branch (a detached HEAD would get the commit with no branch to
     /// push): `WorktreeNotReady` before anything is committed. The worktree probe already refuses
-    /// it (`Orphan`); the check here covers a switch after the probe. Once the commit exists (also when
-    /// `commit_all` fails after `git commit` ran: HEAD moved), any failure is
-    /// `CommittedWithoutCheckpoint`.
+    /// it (`Orphan`); the check here covers a switch after the probe. A commit that landed on
+    /// another branch gets no checkpoint (`CommittedWithoutCheckpoint` with the real branch).
+    ///
+    /// When `commit_all` fails: its refusals before `git commit` (`NothingToCommit`,
+    /// `SensitiveFiles`, `BadMessage`) are returned as they are. A `Git(_)` error may come after
+    /// `git commit` ran: if HEAD can be read again, moved, and its parent is the HEAD from before,
+    /// the result is `CommittedWithoutCheckpoint` (a heuristic: a commit someone else made at
+    /// that moment looks the same). If HEAD cannot be read again, the `Git(_)` error is returned,
+    /// and the caller must treat `Write(Git(_))` as "may have committed".
     pub async fn commit(&self, task: &TaskId, message: &str) -> Result<Committed, PublishError> {
         let row = self.row(task).await?;
         if !matches!(row.state, TaskState::Running | TaskState::Pr) {
@@ -201,35 +253,34 @@ impl PublishService {
             ));
         }
         let (branch, wt) = self.worktree(&row).await?;
+        self.at(CommitPoint::AfterProbe);
         let before = status_counts(&self.git, &wt)
             .await
             .map_err(WriteError::from)?;
         if before.branch.as_deref() != Some(branch.as_str()) {
             return Err(PublishError::WorktreeNotReady);
         }
+        self.at(CommitPoint::BeforeCommit);
         let committed = match commit_all(&self.git, &wt, message).await {
             Ok(c) => c,
-            Err(e) => {
-                // An error after `git commit` ran (reading HEAD back, a config change detected
-                // while it ran) leaves a commit behind: report it as such. When HEAD cannot be
-                // read again either, the plain error is all that is known.
-                if let Ok(after) = status_counts(&self.git, &wt).await {
-                    if let Some(head_sha) = after
-                        .head_sha
-                        .filter(|h| Some(h) != before.head_sha.as_ref())
-                    {
-                        return Err(PublishError::CommittedWithoutCheckpoint {
-                            committed: Committed {
-                                head_sha,
-                                branch: after.branch.unwrap_or(branch),
-                            },
-                            reason: e.to_string(),
-                        });
-                    }
-                }
-                return Err(e.into());
+            Err(e @ WriteError::Git(_)) => {
+                return Err(match self.landed(&wt, before.head_sha.as_deref()).await {
+                    Some(committed) => PublishError::CommittedWithoutCheckpoint {
+                        committed,
+                        reason: e.to_string(),
+                    },
+                    None => e.into(),
+                });
             }
+            Err(e) => return Err(e.into()),
         };
+        if committed.branch != branch {
+            let reason = format!(
+                "committed on {}, not on the task branch {branch}",
+                committed.branch
+            );
+            return Err(PublishError::CommittedWithoutCheckpoint { committed, reason });
+        }
         let recorded = async {
             let counts = status_counts(&self.git, &wt)
                 .await
@@ -279,11 +330,23 @@ impl PublishService {
         {
             return Err(PublishError::MirrorRemote);
         }
+        // `ls-remote` (the effect fallback, `reconcile`) reads the fetch URL: a push elsewhere,
+        // or to several URLs, could never be confirmed.
+        if !push_url_is_fetch_url(&self.git, &wt, REMOTE).await? {
+            return Err(PublishError::PushUrlDiffers);
+        }
         if counts.branch.as_deref() != Some(branch.as_str()) {
             return Err(PublishError::WorktreeNotReady);
         }
         let head = counts.head_sha.ok_or(PublishError::UntestedCommit)?;
         let sha = GitSha::parse(&head).map_err(|_| PublishError::UntestedCommit)?;
+        // `commit_all` checks only the commits it makes; the push publishes every commit since
+        // the task started (also the agent's own), including files deleted again later.
+        let base = self.base_sha(task).await?.ok_or(PublishError::NoBase)?;
+        let sensitive = range_sensitive_files(&self.git, &wt, &base, &head).await?;
+        if !sensitive.is_empty() {
+            return Err(PublishError::SensitiveFilesInRange(sensitive));
+        }
         let target = json!({
             "description": format!("push {branch} to {REMOTE}"),
             "remote": REMOTE,
@@ -437,6 +500,51 @@ impl PublishService {
     async fn row(&self, task: &TaskId) -> Result<TaskRow, PublishError> {
         let (store, id) = (Arc::clone(&self.store), task.clone());
         blocking(move || store.task(&id)?.ok_or(PublishError::NotFound)).await
+    }
+
+    /// `head_sha` of the task's **first** `task.checkpoint_recorded` with a `worktree` (P8-3
+    /// writes it right after creating the worktree; the Changes tab uses the same rule). The
+    /// projection keeps only the latest checkpoint, so the log is read.
+    async fn base_sha(&self, task: &TaskId) -> Result<Option<String>, PublishError> {
+        const PAGE: usize = 500;
+        let (store, id) = (Arc::clone(&self.store), task.clone());
+        blocking(move || {
+            let authority = store.authority().clone();
+            let mut after = 0;
+            loop {
+                let page = store.events_after(&authority, after, PAGE)?;
+                let found = page
+                    .iter()
+                    .filter(|e| e.task_id.as_ref() == Some(&id))
+                    .find_map(|e| match e.body() {
+                        Ok(EventBody::TaskCheckpointRecorded(p)) => {
+                            p.worktree.map(|w| w.head_sha.as_str().to_owned())
+                        }
+                        _ => None,
+                    });
+                if found.is_some() {
+                    return Ok(found);
+                }
+                match page.last() {
+                    Some(last) if page.len() == PAGE => after = last.seq,
+                    _ => return Ok(None),
+                }
+            }
+        })
+        .await
+    }
+
+    /// After a `commit_all` error that may come after `git commit` ran: the commit it made, if
+    /// HEAD can be read, moved, and its first parent is `before` (no parent when `before` is
+    /// `None`). `branch` is the real one, [`DETACHED`] when HEAD is detached.
+    async fn landed(&self, wt: &ScopedPath, before: Option<&str>) -> Option<Committed> {
+        let after = status_counts(&self.git, wt).await.ok()?;
+        let head_sha = after.head_sha.filter(|h| Some(h.as_str()) != before)?;
+        let parent = first_parent(&self.git, wt, &head_sha).await.ok()?;
+        (parent.as_deref() == before).then(|| Committed {
+            head_sha,
+            branch: after.branch.unwrap_or_else(|| DETACHED.to_owned()),
+        })
     }
 
     /// The task's P5-2 plan derived again, matching what `task.created` recorded, probed `Ready`
