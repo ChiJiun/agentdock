@@ -95,7 +95,7 @@ pub async fn projects_list(
 pub(crate) async fn projects_list_in(state: &AppState) -> Result<Vec<ProjectView>, IpcError> {
     let ready = state.ready()?;
     when_ready(state, move || {
-        let rows = ready.projects.list().map_err(project_error)?;
+        let rows = ready.project_registry.list().map_err(project_error)?;
         Ok(rows.iter().map(ProjectView::from).collect())
     })
     .await
@@ -117,7 +117,7 @@ pub(crate) async fn project_register_in(
 ) -> Result<ProjectView, IpcError> {
     let ready = state.ready()?;
     let id = ready
-        .projects
+        .project_registry
         .register(RegisterProject { path, name })
         .await
         .map_err(project_error)?;
@@ -143,7 +143,11 @@ pub(crate) async fn project_remove_in(state: &AppState, project_id: &str) -> Res
     let ready = state.ready()?;
     let id =
         ProjectId::parse(project_id).map_err(|_| project_error(ProjectError::UnknownProject))?;
-    ready.projects.remove(&id).await.map_err(project_error)
+    ready
+        .project_registry
+        .remove(&id)
+        .await
+        .map_err(project_error)
 }
 
 #[cfg(test)]

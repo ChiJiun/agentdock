@@ -13,10 +13,12 @@ use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
 use agentdock_orchestrator::projects::ProjectService;
 use agentdock_orchestrator::{
-    AcceptanceService, ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL,
+    AcceptanceService, ApprovalService, SystemClock, TaskDeps, TaskService, TaskSettings,
+    TrustGate, DEFAULT_ACP_TTL,
 };
 use agentdock_store::{ArtifactStore, Error as StoreError, OpenOptions, Store};
 
+use crate::commands::tasks::{adapter_lookup, project_lookup, ProjectServicesCache};
 use crate::state::{Ready, StartupStatus};
 
 /// Database file inside the app data directory.
@@ -119,25 +121,43 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
     )
     .with_redactor(Arc::clone(&redactor));
     // Git is looked for on each registration, in the PATH AgentDock started with.
-    let projects = ProjectService::new(
+    let project_registry = ProjectService::new(
         Arc::clone(&store),
         Arc::clone(&redactor),
         data_dir.clone(),
         host_path_dirs(input.host_env),
     );
+    let (artifacts, trust, approvals) = (Arc::new(artifacts), Arc::new(trust), Arc::new(approvals));
+    // Reads nothing and writes no event at construction; `crate::run` starts the scheduler.
+    let projects = Arc::new(ProjectServicesCache::default());
+    let tasks = TaskService::new(
+        TaskDeps {
+            store: Arc::clone(&store),
+            artifacts: Arc::clone(&artifacts),
+            approvals: Arc::clone(&approvals),
+            trust: Arc::clone(&trust),
+            projects: project_lookup(Arc::clone(&store), Arc::clone(&projects)),
+            adapters: adapter_lookup(data_dir.join(crate::commands::ADAPTER_FILE_NAME)),
+        },
+        TaskSettings::default(),
+    );
+    // Released by `commands::tasks::warm_projects` once every project's services exist.
+    tasks.hold_scheduling();
 
     // Later packets construct their services here. Construction must not write events.
     Ok(Ready {
         data_dir,
         store,
-        artifacts: Arc::new(artifacts),
+        artifacts,
         redactor,
         recovery,
-        trust: Arc::new(trust),
+        trust,
         acceptance: Arc::new(acceptance),
-        approvals: Arc::new(approvals),
+        approvals,
         checks: crate::commands::checks::ChecksRuntime::default(),
-        projects: Arc::new(projects),
+        tasks,
+        projects,
+        project_registry: Arc::new(project_registry),
     })
 }
 

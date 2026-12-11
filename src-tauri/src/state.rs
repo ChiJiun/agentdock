@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 
 use agentdock_core::redact::Redactor;
 use agentdock_orchestrator::projects::ProjectService;
-use agentdock_orchestrator::{AcceptanceService, ApprovalService, TrustGate};
+use agentdock_orchestrator::{AcceptanceService, ApprovalService, TaskService, TrustGate};
 use agentdock_store::{ArtifactStore, RecoveryReport, Store};
 use serde::Serialize;
 
@@ -35,7 +35,12 @@ pub struct Ready {
     /// repository is built on first use (see `crate::commands::checks`).
     pub checks: crate::commands::checks::ChecksRuntime,
     /// The project registry (P2-9b).
-    pub projects: Arc<ProjectService>,
+    pub project_registry: Arc<ProjectService>,
+    /// Tasks (P8-3a): scheduling, preparation, pause / cancel / resume / retry. The scheduler
+    /// loop is started by `crate::run` after startup (`commands::tasks::warm_projects_then_tick`).
+    pub tasks: TaskService,
+    /// The project services the task service looks up (`commands::tasks::ensure_project`).
+    pub projects: Arc<crate::commands::tasks::ProjectServicesCache>,
     // Later packets add fields here.
 }
 

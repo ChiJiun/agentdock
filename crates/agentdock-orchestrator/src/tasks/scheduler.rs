@@ -127,11 +127,41 @@ enum Prompt {
 }
 
 impl TaskService {
+    /// Until [`TaskService::release_scheduling`], [`TaskService::tick`] schedules nothing. The
+    /// app holds scheduling while it builds the services of its projects at startup: a queued
+    /// task of a project that is registered but not built yet would otherwise fail preparation
+    /// with `project_unavailable`, for good (review #189).
+    pub fn hold_scheduling(&self) {
+        self.inner.scheduling_held.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends [`TaskService::hold_scheduling`] and runs a scheduler step.
+    pub fn release_scheduling(&self) {
+        self.inner.scheduling_held.store(false, Ordering::SeqCst);
+        self.kick();
+    }
+
+    /// Background loop of the app (P8-3a §5 step 4): [`TaskService::tick`] every `every`. A
+    /// failed tick is logged and the next one tries again.
+    pub async fn run_scheduler(self, every: std::time::Duration) {
+        let mut ticks = tokio::time::interval(every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            if let Err(e) = self.tick().await {
+                tracing::warn!(error = %e, "task scheduler tick failed");
+            }
+        }
+    }
+
     /// One scheduler step: counts the tasks in `preparing` … `ci` and, for each free slot of
     /// `max_parallel_tasks`, moves the oldest `queued` task to `preparing` (T02, orchestrator,
     /// committed before anything is prepared) and starts its preparation.
     pub async fn tick(&self) -> Result<(), TaskError> {
         let _serial = self.inner.tick_lock.lock().await;
+        if self.inner.scheduling_held.load(Ordering::SeqCst) {
+            return Ok(());
+        }
         let store = Arc::clone(&self.inner.deps.store);
         let rows = blocking(move || Ok(store.tasks()?)).await?;
         let active = rows.iter().filter(|r| is_active(r.state)).count();

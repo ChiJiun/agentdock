@@ -31,7 +31,7 @@ use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
     ApprovalService, NewTask, ProjectServices, PublishService, SessionConfig, SystemClock,
-    TaskDeps, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
+    TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::trust::TrustStatus;
@@ -664,6 +664,32 @@ async fn agent_cannot_finish_implementation() {
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+/// The IPC layer tells these apart (a3-1): an unknown or removed project and an adapter that
+/// is not configured each have their own error, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_refuses_unknown_project_and_adapter() {
+    let fx = Fx::new("create-refusals").await;
+    let new = |project: ProjectId| NewTask {
+        project_id: project,
+        objective: "SAY: hi".into(),
+        adapter_id: AdapterId::parse(ADAPTER).unwrap(),
+        issue: None,
+    };
+    let other = ProjectId::generate();
+    let err = fx.svc().create(new(other)).await.unwrap_err();
+    assert!(
+        matches!(err, TaskError::ProjectUnavailable),
+        "unknown project: {err:?}"
+    );
+    fx.adapter_gone.store(true, Ordering::SeqCst);
+    let err = fx.svc().create(new(fx.project.clone())).await.unwrap_err();
+    assert!(
+        matches!(err, TaskError::AdapterUnavailable),
+        "unknown adapter: {err:?}"
+    );
+    assert!(fx.store.tasks().unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
