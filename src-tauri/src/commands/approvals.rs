@@ -4,12 +4,13 @@
 //!
 //! IPC-only values (CONVENTIONS §0 rule 10 (a); P4-4 mirrors them to TS through
 //! `src-tauri/tests/fixtures/ipc/approval_values.json`): the error codes of
-//! [`approval_error_code`], the `decision` parameter ([`Decision`]) and [`PolicyHint`]. A
+//! [`approval_error_code`], the `decision` parameter ([`Decision`]), [`PolicyHint`] and the
+//! `kind` of a [`Segment`]. A
 //! malformed task or approval id is `not_found`, like an unknown one; a malformed fingerprint is
 //! `fingerprint_mismatch` (it cannot be the one shown).
 
 use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
-use agentdock_orchestrator::{ApprovalError, PendingApproval, UserDecision};
+use agentdock_orchestrator::{ApprovalError, PendingApproval, Segment, UserDecision};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::IpcError;
@@ -59,18 +60,22 @@ pub struct ApprovalView {
     /// the agent: a description, never the command (#135 review B1).
     pub title: String,
     /// ACP permissions: the input the classifier read (`rawInput`); host-policy approvals: the
-    /// operation's target. Redacted for display; absent when the backend has none.
+    /// operation's target. Redacted for display; absent when the backend has none. Segments: a
+    /// marker AgentDock wrote is a segment the card draws as an element, and text is always text
+    /// (#176 round 2 review).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub command: Option<String>,
-    /// `command` was longer than the bound and was cut (its text ends with a marker).
+    pub command: Option<Vec<Segment>>,
+    /// `command` was longer than the bound and was cut (it ends with a truncation segment).
     pub command_truncated: bool,
     /// A redaction rule replaced part of `command`: approving needs `approval_reveal` first
     /// (#149 round 2 review).
     pub command_redacted: bool,
-    /// `toolCall.locations[].path`, redacted for display.
-    pub locations: Vec<String>,
+    /// `toolCall.locations[].path`, redacted for display, as segments.
+    pub locations: Vec<Vec<Segment>>,
     /// A redaction rule replaced part of a location; like `command_redacted`.
     pub locations_redacted: bool,
+    /// Text of `command` or a location looks like a marker: a warning, never a reason to refuse.
+    pub marker_lookalike: bool,
     /// The card cannot show all of what runs (a length bound cut the command, its original or a
     /// location): approving is `incomplete`, only denying is possible (#149 round 3 review).
     pub incomplete: bool,
@@ -99,6 +104,7 @@ impl ApprovalView {
             command_redacted: p.command_redacted,
             locations: p.locations,
             locations_redacted: p.locations_redacted,
+            marker_lookalike: p.marker_lookalike,
             incomplete: p.incomplete,
             operation_fingerprint: p.operation_fingerprint,
             expires_at: p.expires_at,
@@ -117,11 +123,12 @@ impl std::fmt::Debug for ApprovalView {
             .field("classified_kind", &self.classified_kind)
             .field("operation_kind", &self.operation_kind)
             .field("title_chars", &self.title.len())
-            .field("command_chars", &self.command.as_ref().map(String::len))
+            .field("command_segments", &self.command.as_ref().map(Vec::len))
             .field("command_truncated", &self.command_truncated)
             .field("command_redacted", &self.command_redacted)
             .field("locations", &self.locations.len())
             .field("locations_redacted", &self.locations_redacted)
+            .field("marker_lookalike", &self.marker_lookalike)
             .field("incomplete", &self.incomplete)
             .field("operation_fingerprint", &self.operation_fingerprint)
             .field("expires_at", &self.expires_at)
@@ -381,6 +388,7 @@ mod tests {
             command_redacted: false,
             locations: vec![],
             locations_redacted: false,
+            marker_lookalike: false,
             incomplete: false,
             operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
             expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
@@ -401,6 +409,7 @@ mod tests {
                 "command_redacted": false,
                 "locations": [],
                 "locations_redacted": false,
+                "marker_lookalike": false,
                 "incomplete": false,
                 "operation_fingerprint": fingerprint(),
                 "expires_at": "2026-12-04T02:10:00.000Z",
@@ -410,8 +419,12 @@ mod tests {
         );
         // `Debug` never prints what the card shows.
         let shown = ApprovalView {
-            command: Some("curl -H 'Authorization: Bearer s3cr3t' x".into()),
-            locations: vec!["src/s3cr3t".into()],
+            command: Some(vec![Segment::Text {
+                text: "curl -H 'Authorization: Bearer s3cr3t' x".into(),
+            }]),
+            locations: vec![vec![Segment::Text {
+                text: "src/s3cr3t".into(),
+            }]],
             ..view
         };
         assert!(!format!("{shown:?}").contains("s3cr3t"), "{shown:?}");

@@ -30,10 +30,12 @@ pub mod acceptance;
 mod acp_map;
 pub mod approvals;
 mod bound;
+pub mod card_text;
 pub mod checks;
 pub mod config_snapshot;
 mod error;
 pub mod guarded;
+mod lookalike;
 pub mod publish;
 pub mod session_runtime;
 pub mod tasks;
@@ -44,6 +46,7 @@ pub use approvals::{
     timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval, Revealed,
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
+pub use card_text::Segment;
 pub use error::OrchestratorError;
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use publish::{PublishError, PublishService};
