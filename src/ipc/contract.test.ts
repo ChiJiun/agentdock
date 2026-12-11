@@ -20,6 +20,8 @@ const MIRRORS: Record<string, string> = {
   RESUME_PHASES: '/$defs/ResumePhase',
   INTERRUPTION_REASONS: '/$defs/InterruptionReason',
   ATTENTION_REASONS: '/$defs/AttentionReason',
+  SESSION_ROLES: '/$defs/SessionRole',
+  SESSION_STATES: '/$defs/SessionState',
 };
 
 function at(pointer: string): unknown {
