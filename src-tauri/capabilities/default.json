@@ -36,6 +36,7 @@
     "allow-task-pause",
     "allow-task-cancel",
     "allow-task-resume",
-    "allow-task-retry"
+    "allow-task-retry",
+    "allow-task-sessions"
   ]
 }

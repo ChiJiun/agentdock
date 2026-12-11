@@ -11,6 +11,7 @@ pub mod legacy_data;
 pub mod session_config;
 pub mod startup;
 pub mod tasks;
+pub mod transcript;
 pub mod trust;
 
 use std::collections::BTreeMap;
