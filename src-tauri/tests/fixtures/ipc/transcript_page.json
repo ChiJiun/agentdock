@@ -1,10 +1,10 @@
 {
   "page": {
     "items": [
-      { "kind": "user_prompt", "seq": 1, "turn_id": "trn_01JDQ001000000000000000001", "origin": "user", "text": "Fix it." },
+      { "kind": "user_prompt", "seq": 1, "turn_id": "trn_01JDQ001000000000000000001", "origin": "user", "text": "Fix it.", "delivery": "agent_responded" },
       { "kind": "agent_text", "first_seq": 2, "last_seq": 3, "turn_id": "trn_01JDQ001000000000000000001", "channel": "agent_message", "text": "Token [REDACTED:api_key] is not logged." },
-      { "kind": "user_prompt", "seq": 5, "turn_id": "trn_01JDQ001000000000000000002", "origin": "user", "text": "Fix it." },
-      { "kind": "user_prompt", "seq": 7, "turn_id": "trn_01JDQ001000000000000000003", "origin": "user", "text": "Fix it." }
+      { "kind": "user_prompt", "seq": 5, "turn_id": "trn_01JDQ001000000000000000002", "origin": "user", "text": "Fix it.", "delivery": "no_response" },
+      { "kind": "user_prompt", "seq": 7, "turn_id": "trn_01JDQ001000000000000000003", "origin": "user", "text": "Fix it.", "delivery": "sent" }
     ],
     "first_seq": 1,
     "last_seq": 7,
@@ -20,5 +20,6 @@
     { "session_id": "ses_01JDQ006000000000000000001", "role": "primary", "state": "idle", "adapter_id": "claude-code", "live": true }
   ],
   "item_kinds": ["user_prompt", "agent_text"],
+  "deliveries": ["sent", "agent_responded", "no_response"],
   "error_codes": ["starting", "startup_failed", "internal", "not_found", "bad_cursor", "unknown_task", "store_error"]
 }

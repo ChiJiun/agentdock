@@ -7,7 +7,7 @@ use agentdock_core::{
     AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
 };
 use agentdock_desktop::commands::transcript::{
-    build_items, session_views, task_sessions_of, transcript_page_of, TranscriptError,
+    build_items, session_views, task_sessions_of, transcript_page_of, Delivery, TranscriptError,
     TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
 };
 use agentdock_store::{NewEvent, OpenOptions, Store, TaskSessionRow};
@@ -17,6 +17,7 @@ const S1: &str = "ses_01JDQ001000000000000000001";
 const T1: &str = "trn_01JDQ001000000000000000001";
 const T2: &str = "trn_01JDQ001000000000000000002";
 const T3: &str = "trn_01JDQ001000000000000000003";
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct Temp(PathBuf);
 
@@ -82,7 +83,28 @@ fn turn_ended(seq: u64, turn: &str) -> EventEnvelope {
     ev(seq, S1, "session.state_changed", p)
 }
 
-/// The fixture page: one item of every kind.
+fn tool(seq: u64, turn: &str) -> EventEnvelope {
+    let p = json!({"turn_id": turn, "tool_call_id": "call-1", "title": "Run tests",
+        "kind": "execute", "status": "completed", "locations": ["src/lib.rs"],
+        "raw_io": {"path": format!("sha256/aa/{SHA}.json"), "sha256": SHA, "bytes": 12288}});
+    ev(seq, S1, "session.tool_call", p)
+}
+
+fn deliveries(items: &[TranscriptItem]) -> Vec<Delivery> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            TranscriptItem::UserPrompt { delivery, .. } => Some(*delivery),
+            _ => None,
+        })
+        .collect()
+}
+
+fn nothing_more() -> Vec<EventEnvelope> {
+    vec![]
+}
+
+/// The fixture page: one item of every kind and every delivery value.
 fn sample_page() -> TranscriptPage {
     let events = vec![
         prompt(1, T1),
@@ -94,7 +116,7 @@ fn sample_page() -> TranscriptPage {
         prompt(7, T3),
     ];
     TranscriptPage {
-        items: build_items(&events),
+        items: build_items(&events, nothing_more),
         first_seq: 1,
         last_seq: 7,
         has_earlier: false,
@@ -189,6 +211,20 @@ fn transcript_enums_match_fixture() {
         "the page has every kind"
     );
     assert_eq!(want.len(), 2, "one per TranscriptItem variant");
+    let delivery = |d: Delivery| match d {
+        Delivery::Sent | Delivery::AgentResponded | Delivery::NoResponse => {
+            serde_json::to_value(d).unwrap()
+        }
+    };
+    let all = [
+        Delivery::Sent,
+        Delivery::AgentResponded,
+        Delivery::NoResponse,
+    ];
+    assert_eq!(
+        all.map(delivery).to_vec(),
+        fixture["deliveries"].as_array().unwrap().clone()
+    );
 }
 
 #[test]
@@ -200,7 +236,7 @@ fn deltas_merged_per_turn_and_channel() {
         delta(4, Some(T1), "agent_message", "c"),
         delta(5, Some(T1), "agent_thought", "hmm"),
     ];
-    let items = build_items(&events);
+    let items = build_items(&events, nothing_more);
     let texts: Vec<(u64, u64, String)> = items
         .iter()
         .filter_map(|i| match i {
@@ -215,10 +251,66 @@ fn deltas_merged_per_turn_and_channel() {
         .collect();
     assert_eq!(texts, [(2, 4, "abc".to_owned()), (5, 5, "hmm".to_owned())]);
     // No turn id: the key is left out, never `null`.
-    let no_turn = build_items(&[delta(1, None, "agent_message", "x")]);
+    let no_turn = build_items(&[delta(1, None, "agent_message", "x")], nothing_more);
     let json = serde_json::to_value(&no_turn[0]).unwrap();
     assert_eq!(json["kind"], "agent_text");
     assert!(json.get("turn_id").is_none(), "{json}");
+}
+
+#[test]
+fn delivery_follows_agent_output_of_the_turn() {
+    // prompt_without_agent_output_is_sent
+    assert_eq!(
+        deliveries(&build_items(&[prompt(1, T1)], nothing_more)),
+        [Delivery::Sent]
+    );
+    // A thought, another turn's text or the user's own echo is no evidence.
+    let no_evidence = [
+        prompt(1, T1),
+        delta(2, Some(T1), "agent_thought", "thinking"),
+        delta(3, Some(T2), "agent_message", "old turn"),
+        delta(4, Some(T1), "user_message", "echo"),
+    ];
+    assert_eq!(
+        deliveries(&build_items(&no_evidence, nothing_more)),
+        [Delivery::Sent]
+    );
+    // prompt_with_agent_text_is_responded (also a delta without turn id inside the turn)
+    for turn in [Some(T1), None] {
+        let events = [prompt(1, T1), delta(2, turn, "agent_message", "ok")];
+        assert_eq!(
+            deliveries(&build_items(&events, nothing_more)),
+            [Delivery::AgentResponded]
+        );
+    }
+    // turn_ended_without_output_is_no_response; output after the end does not count.
+    let ended = [
+        prompt(1, T1),
+        turn_ended(2, T1),
+        delta(3, None, "agent_message", "late"),
+    ];
+    assert_eq!(
+        deliveries(&build_items(&ended, nothing_more)),
+        [Delivery::NoResponse]
+    );
+}
+
+#[test]
+fn delivery_looks_past_the_page_once() {
+    let calls = std::cell::Cell::new(0);
+    let items = build_items(
+        &[delta(1, Some(T1), "agent_message", "x"), prompt(2, T1)],
+        || {
+            calls.set(calls.get() + 1);
+            vec![delta(3, Some(T1), "agent_thought", "t"), tool(4, T1)]
+        },
+    );
+    assert_eq!(deliveries(&items), [Delivery::AgentResponded]);
+    assert_eq!(calls.get(), 1);
+    let settled = build_items(&[prompt(1, T1), turn_ended(2, T1)], || {
+        panic!("a settled page reads nothing more")
+    });
+    assert_eq!(deliveries(&settled), [Delivery::NoResponse]);
 }
 
 #[test]
@@ -228,7 +320,7 @@ fn long_text_is_shortened_once() {
         delta(1, Some(T1), "agent_message", &big),
         delta(2, Some(T1), "agent_message", "more"),
     ];
-    let items = build_items(&events);
+    let items = build_items(&events, nothing_more);
     let TranscriptItem::AgentText { text, last_seq, .. } = &items[0] else {
         panic!("{items:?}")
     };
@@ -367,6 +459,7 @@ fn redacted_text_is_returned_as_stored() {
     let page = transcript_page_of(&store, S1, None, None, 500).unwrap();
     let json = serde_json::to_string(&page).unwrap();
     assert!(json.contains("Config uses token [REDACTED:api_key] from env; not logged."));
+    assert_eq!(deliveries(&page.items), [Delivery::AgentResponded]);
 }
 
 #[test]
