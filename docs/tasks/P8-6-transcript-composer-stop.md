@@ -53,6 +53,7 @@ P8-6a new:
 - `src/hooks/useStoreChanges.ts` (moved here from P8-2's §3 list)
 - `src-tauri/src/commands/transcript.rs` (`task_sessions`, `transcript_page`, `artifact_preview`; `TaskSessionView`, `TranscriptPage`, `TranscriptItem`, `Delivery`)
 - `src-tauri/tests/transcript.rs` (store with fixture events plus hand-built sessions)
+- `crates/agentdock-store/tests/session_reads.rs` (`session_events_after` / `session_events_before` on a replayed fixture: session filter, both paging directions, another authority)
 - `src-tauri/tests/fixtures/ipc/transcript_page.json` (`{ "page": <one TranscriptPage with one item of every kind and every delivery value>, "sessions": [<a TaskSessionView list: primary (superseded), repair (live), review>], "single": [<one primary session, live>], "item_kinds": [...], "deliveries": [...], "error_codes": [...] }`; Rust tests `transcript_page_matches_fixture` and `transcript_enums_match_fixture` (exhaustive `match`) in `commands/transcript.rs`; TS test in `src/components/TranscriptView.test.tsx` (P8-6b) and `src/ipc/transcript.test.ts` (P8-6a); CONVENTIONS §0 rule 10 (a))
 - `src/ipc/transcript.ts`, `src/ipc/transcript.test.ts`
 
@@ -169,7 +170,7 @@ P8-6a — `src-tauri/tests/transcript.rs`:
 | `tool_output_only_as_reference` | `tool_call` with a `raw_io` reference → one `ArtifactLink { sha256, bytes }`; the item contains none of the artifact's bytes and no path |
 | `artifact_preview_requires_reference` | a `sha256` not referenced by that session (also: referenced only by another session) → `artifact_not_found` |
 | `artifact_preview_contained` | an event whose `raw_io.path` is `../outside.txt` (hand-built), and one whose stored file was replaced by a link pointing outside the root → `artifact_not_found`, nothing read |
-| `session_filter_uses_index` | `EXPLAIN QUERY PLAN` of `session_events_after` names `events_session` |
+| `session_filter_uses_index` (unit test in `crates/agentdock-store/src/read.rs`, not in `tests/transcript.rs`) | `EXPLAIN QUERY PLAN` of `session_events_after` and `session_events_before` names `events_session` and has no `TEMP B-TREE` (no sort outside the index) |
 | `emitter_coalesces` | 400 appends about 1 ms apart → the last head is emitted, consecutive emits are at least 100 ms apart (5 ms tolerance) with growing `head_seq`, and at most `elapsed / 100 ms + 2` emits; precondition: the appends span at least 3 windows. `emitter_lagged_emits_once_and_resubscribes`: `Lagged` → one emit, then still subscribed |
 | `single_primary_session_is_live` | a task with only its first session (role `primary`, state `idle`) → one entry, `live: true` |
 | `task_sessions_after_repair_relaunch` | a `primary` session closed `superseded` and a `repair` session that supersedes it, plus a `review` session → all three listed in creation order (`rowid`), only the repair one `live`; `transcript_page` of the old session still returns its items |

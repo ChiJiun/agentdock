@@ -64,6 +64,10 @@ impl Store {
     }
 
     /// The `limit` events of `session` just before `before_seq`, in ascending `seq` order.
+    ///
+    /// For paging a transcript backwards ("Load earlier"), not a subscription cursor: live
+    /// updates come from [`Store::subscribe`]. A `seq` cursor is only meaningful within the same
+    /// `authority`; another authority's `seq` space is unrelated.
     pub fn session_events_before(
         &self,
         authority: &AuthorityId,
@@ -205,6 +209,10 @@ mod tests {
             assert!(
                 plan.iter().any(|p| p.contains("INDEX events_session")),
                 "{sql}: {plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|p| p.contains("TEMP B-TREE")),
+                "{sql} sorts outside the index: {plan:?}"
             );
         }
     }
