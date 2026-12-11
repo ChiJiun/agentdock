@@ -31,12 +31,18 @@ pub fn spawn_store_change_emitter(app: tauri::AppHandle, store: Arc<Store>) {
 pub async fn emit_changes(store: Arc<Store>, mut sub: Subscription, mut emit: impl FnMut(u64)) {
     let mut pending: Option<u64> = None;
     let mut next_allowed = Instant::now();
+    let mut sent = 0;
+    let mut send = |head: u64| {
+        if newer(&mut sent, head) {
+            emit(head);
+        }
+    };
     loop {
         let item = tokio::select! {
             item = sub.next() => item,
             () = sleep_until(next_allowed), if pending.is_some() => {
                 if let Some(head) = pending.take() {
-                    emit(head);
+                    send(head);
                 }
                 next_allowed = Instant::now() + EMIT_WINDOW;
                 continue;
@@ -54,22 +60,63 @@ pub async fn emit_changes(store: Arc<Store>, mut sub: Subscription, mut emit: im
                     (sub, head)
                 })
                 .await;
-                let Ok((fresh, head)) = fresh else { return };
+                let (fresh, head) = match fresh {
+                    Ok(fresh) => fresh,
+                    Err(err) => {
+                        if let Some(head) = pending {
+                            send(head);
+                        }
+                        let kind = match err {
+                            tauri::Error::JoinError(e) if e.is_panic() => "panicked",
+                            tauri::Error::JoinError(_) => "was cancelled",
+                            _ => "failed",
+                        };
+                        eprintln!("agentdock: store-changed re-subscribe {kind}; emitter stopped");
+                        return;
+                    }
+                };
                 sub = fresh;
                 head.unwrap_or(resume_after_seq)
             }
             None => {
                 if let Some(head) = pending {
-                    emit(head);
+                    send(head);
                 }
                 return;
             }
         };
         if pending.is_none() && Instant::now() >= next_allowed {
-            emit(head);
+            send(head);
             next_allowed = Instant::now() + EMIT_WINDOW;
         } else {
             pending = Some(head.max(pending.unwrap_or(0)));
         }
+    }
+}
+
+/// A commit between the re-subscribe and the head read after `Lagged` arrives later with a
+/// `seq` at or below the head already sent: drop it so `head_seq` never goes back.
+fn newer(sent: &mut u64, head: u64) -> bool {
+    if head > *sent {
+        *sent = head;
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::newer;
+
+    #[test]
+    fn sent_heads_only_grow() {
+        let mut sent = 0;
+        let kept: Vec<bool> = [0, 5, 3, 5, 6]
+            .iter()
+            .map(|&h| newer(&mut sent, h))
+            .collect();
+        assert_eq!(kept, [false, true, false, false, true]);
+        assert_eq!(sent, 6);
     }
 }

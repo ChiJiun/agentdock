@@ -557,6 +557,92 @@ fn task_created_adapter_id_appends_and_replays() {
 }
 
 #[test]
+fn task_created_adapter_reads_present_absent_and_refuses_undecodable() {
+    let dir = temp();
+    let store = open(&dir);
+    let chosen = AdapterId::parse("claude-code").unwrap();
+    let task_of = |e: &EventEnvelope| e.task_id.clone().unwrap();
+    let with = append_one(
+        &store,
+        task_created_on("x", Timestamp::now(), Some(chosen.clone())),
+    )
+    .unwrap();
+    let legacy = append_one(&store, task_created("y", Timestamp::now())).unwrap();
+    assert_eq!(
+        store.task_created_adapter(&task_of(&with)).unwrap(),
+        Some(chosen)
+    );
+    assert_eq!(store.task_created_adapter(&task_of(&legacy)).unwrap(), None);
+    assert_eq!(
+        store.task_created_adapter(&TaskId::generate()).unwrap(),
+        None
+    );
+
+    // Rows that bypassed the writer (an older build, a hand edit): an error, never "absent", and
+    // the message carries none of the payload.
+    let bad_value = |value: serde_json::Value| {
+        let mut env = task_created("z", Timestamp::now());
+        env.payload["adapter_id"] = value;
+        serde_json::to_string(&env).unwrap()
+    };
+    let now = Timestamp::now();
+    let other_type = EventEnvelope::new_live(
+        local(),
+        None,
+        None,
+        None,
+        Actor {
+            kind: ActorKind::Recovery,
+            id: None,
+        },
+        &EventBody::SystemRecoveryStarted(RecoveryStartedPayload {
+            previous_run_id: "run-1".to_owned(),
+            last_seq_before_crash: 1,
+        }),
+        Redaction {
+            policy_version: 1,
+            applied_rules: vec![],
+        },
+        now,
+        now,
+    );
+    let rows = [
+        bad_value(json!(7)),
+        bad_value(json!("Secret Adapter Name")),
+        "{\"payload\": {\"adapter_id\": \"claude-code\"}}".to_owned(),
+        // The `type` column says `task.created`, the envelope another event.
+        serde_json::to_string(&other_type).unwrap(),
+    ];
+    for (i, json) in rows.iter().enumerate() {
+        let task = TaskId::generate();
+        let seq = store.head_seq(&local()).unwrap() + 1;
+        let now = Timestamp::now().to_rfc3339_millis();
+        store
+            .transact(|tx| {
+                tx.sql().execute(
+                    "INSERT INTO events (authority_id, seq, id, type, task_id, actor_kind, \
+                     provenance, occurred_at, recorded_at, envelope_json) \
+                     VALUES ('local', ?1, ?2, 'task.created', ?3, 'user', 'live', ?4, ?4, ?5)",
+                    params![
+                        i64::try_from(seq).unwrap(),
+                        format!("evt_bad{i}"),
+                        task.as_str(),
+                        now,
+                        json
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{i}: {e:?}"));
+        let err = store.task_created_adapter(&task).unwrap_err();
+        assert!(matches!(err, Error::Sqlite(_)), "{i}: {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("does not decode"), "{i}: {message}");
+        assert!(!message.contains("Secret"), "{i}: {message}");
+    }
+}
+
+#[test]
 fn task_created_bad_adapter_id_rejected_on_append_and_replay() {
     let bad = [
         json!(""),
