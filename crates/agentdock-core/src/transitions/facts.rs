@@ -76,7 +76,8 @@ pub struct TaskFacts {
     pub ops_outcome_unknown: u32,
     /// Approved host-policy approvals not yet consumed.
     pub unused_grants: u32,
-    /// Local checks since the task last entered `verifying` (approval detours do not reset).
+    /// Local checks since the task last entered `verifying` (approval detours do not reset), one
+    /// per check name: the latest run of that name (`started` counts names).
     pub local_checks: ChecksSincePhase,
     /// CI checks since the task last entered `ci`.
     pub ci_checks: ChecksSincePhase,

@@ -668,6 +668,20 @@ async fn failed_check_refused() {
     assert_eq!(fx.bare_ref(), None);
 }
 
+/// The tested-commit gate reads the latest run of each local check name, like the projector's
+/// `local_checks` fact: a passed rerun after the failed one is tested again.
+#[tokio::test(flavor = "multi_thread")]
+async fn passed_rerun_after_failed_check_is_pushed() {
+    let mut fx = Fx::new("rerun-check").await;
+    let head = fx.advance_to_pr().await;
+    fx.check(CheckFinishState::Failed);
+    fx.check(CheckFinishState::Passed);
+    fx.mark = fx.head();
+    fx.approved_push(fx.service()).await.unwrap();
+    assert_eq!(fx.bare_ref().as_deref(), Some(head.as_str()));
+    assert_replays(&fx.store);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wrong_state_refused() {
     let fx = Fx::new("wrong-state").await;
