@@ -207,16 +207,31 @@ fn only_docs_false_when_empty_or_truncated() {
     assert_eq!(d.evidence[0].rule_id, "builtin.docs_only");
     assert_eq!(d.evidence[0].signal, TierSignalKind::OnlyDocs);
 
-    // A file without an extension is not documentation.
+    // A file without an extension is not documentation, and neither is a build or dependency
+    // file with a documentation extension.
+    for other in [
+        "LICENSE",
+        "CMakeLists.txt",
+        "src/cmakelists.TXT",
+        "requirements.txt",
+        "py/requirements-dev.txt",
+    ] {
+        assert_eq!(
+            detect(&facts(&["README.md", other], false), &rules).tier,
+            PolicyTier::Tier2,
+            "{other}"
+        );
+    }
     assert_eq!(
-        detect(&facts(&["README.md", "LICENSE"], false), &rules).tier,
-        PolicyTier::Tier2
+        detect(&facts(&["README.md", "notes.txt"], false), &rules).tier,
+        PolicyTier::Tier0
     );
 
     // The signal itself refuses a truncated listing, also in a rule above tier 2.
     let strict = table(
         r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "t.docs", "tier": 3,
-            "when": [{"signal": "only_docs"}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
+            "when": [{"signal": "only_docs", "extensions": ["md"]}],
+            "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
     );
     assert_eq!(
         detect(&facts(&["a.md"], true), &strict).tier,
@@ -249,7 +264,7 @@ fn manifest_count_limit() {
     assert!(!facts.listing_truncated);
 }
 
-/// Manifests are taken by (depth, path): the root manifest is read even when the walk lists
+/// Manifests are taken by (depth, path): a shallow manifest is read even when the walk lists
 /// `MAX_MANIFESTS` deeper ones before it.
 #[test]
 fn root_manifest_read_first() {
@@ -257,16 +272,19 @@ fn root_manifest_read_first() {
     for i in 0..MAX_MANIFESTS {
         write(repo.path(), &format!("a/p{i:02}/package.json"), b"{}");
     }
-    write(repo.path(), "package.json", PKG_STRIPE);
+    write(repo.path(), "b/package.json", PKG_STRIPE);
     let facts = facts_of(repo.path());
-    assert_eq!(facts.files.last().map(String::as_str), Some("package.json"));
+    assert_eq!(
+        facts.files.last().map(String::as_str),
+        Some("b/package.json")
+    );
     assert_eq!(facts.dependencies.len(), 1);
-    assert_eq!(facts.dependencies[0].1, "package.json");
+    assert_eq!(facts.dependencies[0].1, "b/package.json");
     assert!(facts.listing_truncated);
 }
 
-/// Each directory's entries are processed in byte order of the name (upper case first),
-/// whatever order the OS returns.
+/// Each directory's files are listed before its subdirectories are walked, both in byte order of
+/// the name (upper case first), whatever order the OS returns.
 #[test]
 fn walk_order_is_byte_sorted() {
     let repo = tmp();
@@ -277,7 +295,7 @@ fn walk_order_is_byte_sorted() {
     }
     assert_eq!(
         facts_of(repo.path()).files,
-        ["B/x.md", "C.md", "a.md", "b.md", "sub/C.md", "sub/a.md", "sub/b.md"]
+        ["C.md", "a.md", "b.md", "B/x.md", "sub/C.md", "sub/a.md", "sub/b.md"]
     );
 }
 
@@ -324,6 +342,22 @@ fn skipped_content_blocks_low_tiers() {
     let got = facts_of(repo.path());
     assert!(!got.skipped_content);
     assert_eq!(detect(&got, &rules).tier, PolicyTier::Tier0);
+
+    // Only the root's `.git` (exact name outside Windows) is exempt; a `.git` deeper down, or a
+    // `.GIT` on a case-sensitive file system, is skipped content.
+    #[cfg(windows)]
+    let hidden: [&str; 3] = [".venv/x.py", "a/.git/x.py", "notes/.git/x.py"];
+    #[cfg(not(windows))]
+    let hidden: [&str; 4] = [".venv/x.py", "a/.git/x.py", "notes/.git/x.py", ".GIT/x.py"];
+    for rel in hidden {
+        let repo = tmp();
+        write(repo.path(), "README.md", b"");
+        write(repo.path(), rel, b"");
+        let got = facts_of(repo.path());
+        assert_eq!(got.files, ["README.md"], "{rel}");
+        assert!(got.skipped_content, "{rel}");
+        assert_eq!(detect(&got, &rules).tier, PolicyTier::Tier2, "{rel}");
+    }
 
     // The gate reads the flag, not only the listing.
     let mut hidden = facts(&["mkdocs.yml", "site/index.md"], false);
@@ -558,6 +592,101 @@ fn hostile_manifests_fail_safe() {
             true,
             false,
         ),
+        (
+            "requirements.txt",
+            b"--pre\n--hash=sha256:ab\n-i https://x/simple\nflask\n".to_vec(),
+            false,
+            false,
+        ),
+        // An option not on the known list (pip also takes abbreviations) is not trusted.
+        ("requirements.txt", b"--requ b.txt\n".to_vec(), false, true),
+        (
+            "requirements.txt",
+            b"--edit x\nflask\n".to_vec(),
+            false,
+            true,
+        ),
+        // A URL, path or archive requirement: the name is taken from the archive file name.
+        (
+            "requirements.txt",
+            b"./wheels/stripe-7.0.0-py3-none-any.whl\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "requirements.txt",
+            b"https://x/pkgs/Stripe-7.1.tar.gz#sha256=ab\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "requirements.txt",
+            b"/opt/pkgs/flask\n".to_vec(),
+            false,
+            true,
+        ),
+        // npm aliases count the aliased package; git, URL and path specs are not read.
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "npm:stripe@^14"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"devDependencies": {"ui": "npm:@stripe/stripe-js"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "git+https://x/stripe.git", "y": "1"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "file:../pay"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "user/repo"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": 1, "stripe": "1"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "workspace:*", "stripe": "latest"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        // TOML `\u` / `\U` escapes in a key, a table header or a rename are decoded.
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"\\u0061sync-stripe\" = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies.\"\\u0061sync-stripe\"]\nversion = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\npay = { package = \"\\U00000061sync-stripe\" }\n".to_vec(),
+            true,
+            true,
+        ),
     ];
     for (name, content, stripe, truncated) in cases {
         let repo = tmp();
@@ -639,9 +768,7 @@ fn symlink_not_followed() {
 fn fifo_in_walk_is_skipped() {
     let repo = tmp();
     let fifo = repo.path().join("package.json");
-    // mkfifo through libc would need unsafe; the system `mkfifo` tool is not a repository file.
-    let status = std::process::Command::new("mkfifo").arg(&fifo).status();
-    assert!(status.unwrap().success());
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let facts = facts_of(repo.path());
     assert!(facts.files.is_empty());
     assert!(facts.skipped_content);
@@ -693,7 +820,7 @@ fn strictest_rule_wins_all_evidence_listed() {
     assert_eq!(d.evidence[1].detail.as_deref(), Some("pip: stripe"));
     assert_eq!(d.evidence[1].signal, TierSignalKind::Dependency);
     assert_eq!(d.evidence[2].path.as_deref(), Some("mkdocs.yml"));
-    assert_eq!(d.rules_version, "builtin-1");
+    assert_eq!(d.rules_version, "builtin-2");
 
     // requirements.txt is in static_site's `unless`: a Python project with MkDocs is not a site.
     let repo = tmp();
@@ -821,7 +948,8 @@ fn unknown_signal_or_field_rejected() {
     for bad in [
         r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "author_count"}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
         r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 5, "when": [], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
-        r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "only_docs", "x": 1}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
+        r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "only_docs", "extensions": ["md"], "x": 1}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
+        r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "only_docs"}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
         r#"{"version": 1, "skip_dirs": [], "rules": [], "extra": 1}"#,
     ] {
         assert!(serde_json::from_str::<TierRules>(bad).is_err(), "{bad}");
@@ -870,8 +998,8 @@ fn skip_dirs_not_listed() {
 #[test]
 fn rule_table_valid_and_versioned() {
     let rules = builtin_tier_rules();
-    assert_eq!(rules.version, 1);
-    assert_eq!(rules_version(&rules), "builtin-1");
+    assert_eq!(rules.version, 2);
+    assert_eq!(rules_version(&rules), "builtin-2");
     assert_eq!(rules.rules.len(), 6);
     let mut ids: Vec<&str> = rules.rules.iter().map(|r| r.id.as_str()).collect();
     ids.sort();
