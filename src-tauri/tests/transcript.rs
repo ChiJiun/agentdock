@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use agentdock_core::{
-    AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
+    AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState, SCHEMA_VERSION,
 };
 use agentdock_desktop::commands::transcript::{
     build_items, session_views, task_sessions_of, transcript_page_of, TranscriptError,
@@ -235,6 +235,242 @@ fn long_text_is_shortened_once() {
     assert!(text.ends_with(SHORTENED) && text.matches(SHORTENED).count() == 1);
     assert!(text.len() <= MAX_ITEM_TEXT + SHORTENED.len());
     assert_eq!(*last_seq, 2);
+}
+
+fn agent_texts(items: &[TranscriptItem]) -> Vec<(u64, u64, String)> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            TranscriptItem::AgentText {
+                first_seq,
+                last_seq,
+                text,
+                ..
+            } => Some((*first_seq, *last_seq, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_call(seq: u64) -> EventEnvelope {
+    let p = json!({"tool_call_id": "tc1", "title": "Read", "kind": "read", "status": "pending"});
+    ev(seq, S1, "session.tool_call", p)
+}
+
+#[test]
+fn forged_shortened_marker_does_not_swallow_later_deltas() {
+    let forged = format!("abc{SHORTENED}");
+    let events = [
+        delta(1, Some(T1), "agent_message", &forged),
+        delta(2, Some(T1), "agent_message", "def"),
+    ];
+    let texts = agent_texts(&build_items(&events));
+    assert_eq!(texts, [(1, 2, format!("abc{SHORTENED}def"))]);
+}
+
+#[test]
+fn text_after_a_real_cut_is_dropped_with_one_marker_on_a_char_boundary() {
+    let big = "語".repeat(30_000);
+    let events = [
+        delta(1, Some(T1), "agent_message", &big),
+        delta(2, Some(T1), "agent_message", "more"),
+        delta(3, Some(T1), "agent_message", "語"),
+    ];
+    let texts = agent_texts(&build_items(&events));
+    assert_eq!(texts.len(), 1);
+    let (first, last, text) = &texts[0];
+    assert_eq!((*first, *last), (1, 3), "last_seq still advances");
+    assert_eq!(text.matches(SHORTENED).count(), 1);
+    let kept = text.strip_suffix(SHORTENED).expect("ends with the marker");
+    assert!(kept.chars().all(|c| c == '語'), "no split character");
+    assert_eq!(kept.len(), MAX_ITEM_TEXT - 1, "cut back to a boundary");
+}
+
+#[test]
+fn deltas_of_another_turn_or_without_turn_do_not_merge() {
+    let two_turns = [
+        delta(1, Some(T1), "agent_message", "a"),
+        delta(2, Some(T2), "agent_message", "b"),
+    ];
+    assert_eq!(
+        agent_texts(&build_items(&two_turns)),
+        [(1, 1, "a".to_owned()), (2, 2, "b".to_owned())]
+    );
+    for (a, b) in [(None, Some(T1)), (Some(T1), None)] {
+        let events = [
+            delta(1, a, "agent_message", "a"),
+            delta(2, b, "agent_message", "b"),
+        ];
+        assert_eq!(build_items(&events).len(), 2, "{a:?} then {b:?}");
+    }
+    let same_none = [
+        delta(1, None, "agent_message", "a"),
+        delta(2, None, "agent_message", "b"),
+    ];
+    assert_eq!(agent_texts(&build_items(&same_none)).len(), 1);
+}
+
+#[test]
+fn any_event_between_deltas_ends_the_merge() {
+    for between in [tool_call(2), turn_ended(2, T1), prompt(2, T2)] {
+        let events = [
+            delta(1, Some(T1), "agent_message", "a"),
+            between,
+            delta(3, Some(T1), "agent_message", "b"),
+        ];
+        let texts = agent_texts(&build_items(&events));
+        assert_eq!(texts, [(1, 1, "a".to_owned()), (3, 3, "b".to_owned())]);
+    }
+}
+
+#[test]
+fn undecodable_events_are_skipped_and_still_separate_deltas() {
+    let mut newer = delta(2, Some(T1), "agent_message", "from a newer schema");
+    newer.schema_version = SCHEMA_VERSION + 1;
+    let cases = [
+        (
+            "unknown type",
+            ev(2, S1, "session.from_the_future", json!({})),
+        ),
+        (
+            "missing fields",
+            ev(
+                2,
+                S1,
+                "session.message_delta",
+                json!({"channel": "agent_message"}),
+            ),
+        ),
+        ("newer schema", newer),
+    ];
+    for (name, skipped) in cases {
+        let events = [
+            delta(1, Some(T1), "agent_message", "a"),
+            skipped,
+            delta(3, Some(T1), "agent_message", "b"),
+        ];
+        let texts = agent_texts(&build_items(&events));
+        assert_eq!(
+            texts,
+            [(1, 1, "a".to_owned()), (3, 3, "b".to_owned())],
+            "{name}"
+        );
+    }
+}
+
+/// A review session of fixture 06's task, moved through `states` with `session.state_changed`.
+fn session_in(store: &Store, session: &str, states: &[(&str, &str, &str)]) {
+    let repair = "ses_01JDQ006000000000000000002";
+    append(store, review_created("006", session, repair));
+    let mut caps = fixture_lines("06-crash-unknown-push")
+        .into_iter()
+        .find(|l| l["type"] == "session.capabilities_detected" && l["session_id"] == repair)
+        .expect("fixture 06 has the repair session's capability snapshot");
+    caps["session_id"] = json!(session);
+    append(store, caps);
+    for (from, to, trigger) in states {
+        if *trigger == "prompt_submitted" {
+            let mut submitted = serde_json::to_value(prompt(0, T1)).unwrap();
+            submitted["session_id"] = json!(session);
+            append(store, submitted);
+        }
+        let approval = format!("apr_{}", &session[4..]);
+        if *trigger == "permission_requested" {
+            let requested = json!({"approval_id": approval, "source": "acp_permission",
+                "operation_kind": "tool_call", "classified_kind": "destructive_command",
+                "operation_fingerprint": "175a17650db940c9ae1b09f688d5b4f7ab769855a56f537c677581e49c283fd6",
+                "title": "rm -rf ../shared-cache", "scope": "once",
+                "acp": {"tool_call_id": "call-9", "options": [{"option_id": "allow", "kind": "allow_once"}]},
+                "return_state": "running"});
+            let event = ev(0, session, "approval.requested", requested);
+            append(store, serde_json::to_value(event).unwrap());
+        }
+        if *trigger == "permission_resolved" {
+            let resolved = json!({"approval_id": approval, "state": "denied", "scope": "once",
+                "acp_outcome": {"outcome": "selected", "option_id": "reject"}});
+            let mut event =
+                serde_json::to_value(ev(0, session, "approval.resolved", resolved)).unwrap();
+            event["actor"] = json!({"kind": "user", "id": "local-user"});
+            append(store, event);
+        }
+        let mut p = json!({"from": from, "to": to, "trigger": trigger});
+        if trigger.starts_with("permission_") {
+            p["approval_id"] = json!(approval);
+        }
+        if *trigger == "prompt_submitted" || *trigger == "turn_ended" {
+            p["turn_id"] = json!(T1);
+        }
+        if *trigger == "session_closed" {
+            p["outcome"] = json!("succeeded");
+        }
+        if *trigger == "turn_ended" {
+            p["stop_reason"] = json!("end_turn");
+        }
+        if *trigger == "session_ready" {
+            p["external_session_id"] = json!("acp-x");
+        }
+        let event = ev(0, session, "session.state_changed", p);
+        let mut event = serde_json::to_value(event).unwrap();
+        if matches!(*trigger, "prompt_submitted" | "session_closed") {
+            event["actor"] = json!({"kind": "orchestrator"});
+        } else if *trigger == "permission_resolved" {
+            event["actor"] = json!({"kind": "user", "id": "local-user"});
+        }
+        append(store, event);
+    }
+}
+
+#[test]
+fn turn_running_follows_the_session_state() {
+    let temp = Temp::new("running");
+    let store = replay(&temp, "06-crash-unknown-push");
+    let ready = ("starting", "idle", "session_ready");
+    let start = ("idle", "active", "prompt_submitted");
+    let ask = ("active", "awaiting_permission", "permission_requested");
+    let end = ("active", "idle", "turn_ended");
+    let cases = [
+        ("ses_01JDQ006000000000000000011", vec![], false),
+        ("ses_01JDQ006000000000000000012", vec![ready], false),
+        ("ses_01JDQ006000000000000000013", vec![ready, start], true),
+        (
+            "ses_01JDQ006000000000000000016",
+            vec![ready, start, end],
+            false,
+        ),
+    ];
+    for (session, steps, running) in cases {
+        session_in(&store, session, &steps);
+        let page = transcript_page_of(&store, session, None, None, 10).unwrap();
+        assert_eq!(page.turn_running, running, "{session} after {steps:?}");
+    }
+    let closed = "ses_01JDQ006000000000000000017";
+    session_in(
+        &store,
+        closed,
+        &[ready, ("idle", "closed", "session_closed")],
+    );
+    let page = transcript_page_of(&store, closed, None, None, 10).unwrap();
+    assert!(!page.turn_running, "closed");
+    // Last: a task has one blocking approval at a time, and this one stays pending.
+    let waiting = "ses_01JDQ006000000000000000014";
+    session_in(&store, waiting, &[ready, start, ask]);
+    let page = transcript_page_of(&store, waiting, None, None, 10).unwrap();
+    assert!(page.turn_running, "awaiting_permission");
+}
+
+#[test]
+fn limit_zero_returns_one_event() {
+    let temp = Temp::new("limit0");
+    let store = replay(&temp, "01-happy-path-pr");
+    let page = transcript_page_of(&store, S1, None, None, 0).unwrap();
+    assert_eq!(page.first_seq, page.last_seq, "exactly one event");
+    let newest = transcript_page_of(&store, S1, None, None, 500)
+        .unwrap()
+        .last_seq;
+    assert_eq!(page.last_seq, newest);
+    let after = transcript_page_of(&store, S1, Some(0), None, 0).unwrap();
+    assert_eq!(after.first_seq, after.last_seq, "after_seq: one event too");
+    assert!(after.first_seq > 0);
 }
 
 #[test]
