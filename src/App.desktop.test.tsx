@@ -753,3 +753,139 @@ describe('desktop shell (Tauri mode)', () => {
     expect(calls('task_pause')).toEqual([['task_pause', { taskId: 't1' }], ['task_pause', { taskId: 't2' }]]);
   });
 });
+
+describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
+  const summaryOf = (dirty: boolean) => ({
+    status: { upstream: { kind: 'no_remote' }, staged: dirty ? 1 : 0, unstaged: 0, untracked: 0, conflicted: 0, ignored: 0, ignored_capped: false },
+    changes: { files: dirty ? [{ path: 'src/a.ts', kind: 'modified', added: 1, removed: 0, binary: false, sensitive: false }] : [], files_capped: false, added: 0, removed: 0 },
+  });
+  let dirty: boolean;
+  let doneHandler: (args: Record<string, unknown>) => unknown;
+  let summaryHandler: (args: Record<string, unknown>) => unknown;
+  const isInert = (el: Element | null) => { for (let n: Element | null = el; n; n = n.parentElement) if ((n as HTMLElement).inert === true) return true; return false; };
+  const heading = (page: HTMLElement) => q(page, '.session-content h1')?.textContent;
+  const dialog = (page: HTMLElement) => q(page, '[role="dialog"][aria-labelledby="commit-dialog-title"]');
+  const dialogButton = (page: HTMLElement, label: string) => [...dialog(page)!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === label)!;
+  const typeMessage = async (page: HTMLElement, value: string) => {
+    const area = q(page, '#commit-dialog-message') as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, value);
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const escape = async (el: Element | null) => { await act(async () => { el!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); }); };
+
+  beforeEach(() => {
+    dirty = false;
+    doneHandler = () => undefined;
+    summaryHandler = () => summaryOf(dirty);
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'changes_summary') return summaryHandler(a ?? {});
+      if (c === 'task_done') return doneHandler(a ?? {});
+      return base(c, a);
+    });
+  });
+
+  it('"Done — run checks" on a clean worktree calls task_done with no message and opens no dialog', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    expect(calls('task_done')).toEqual([['task_done', { taskId: 't1', commitMessage: null }]]);
+    expect(dialog(page)).toBeNull();
+  });
+
+  it('on a dirty worktree it opens CommitDialog first and sends nothing; the commit sends exactly the typed text', async () => {
+    dirty = true;
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    expect(calls('task_done')).toEqual([]);
+    expect(dialog(page)).not.toBeNull();
+    expect(dialog(page)!.textContent).toContain('src/a.ts');
+    const text = '  fix: login\n\nbody  \n';
+    await typeMessage(page, text);
+    const listsBefore = calls('tasks_list').length;
+    await click(dialogButton(page, 'Commit and run checks'));
+    expect(calls('task_done')).toEqual([['task_done', { taskId: 't1', commitMessage: text }]]);
+    expect(dialog(page)).toBeNull();
+    expect(calls('tasks_list').length).toBeGreaterThan(listsBefore);
+    expect(isInert(button(page, 'New task') ?? null)).toBe(false);
+  });
+
+  it('does not call task_done(task, null) when the summary cannot be read', async () => {
+    summaryHandler = () => { throw { code: 'git_failed', message: 'status failed' }; };
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    expect(calls('task_done')).toEqual([]);
+    expect(dialog(page)).toBeNull();
+    expect(q(page, '.task-done-actions [role="alert"]')).not.toBeNull();
+  });
+
+  it('while the commit runs: one task_done, Escape and Cancel do nothing, everything behind is inert', async () => {
+    dirty = true;
+    let release: () => void = () => undefined;
+    doneHandler = () => new Promise<void>(resolve => { release = resolve; });
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    const done = button(page, 'Done — run checks')!;
+    await click(done);
+    await typeMessage(page, 'fix: slow');
+    await click(dialogButton(page, 'Commit and run checks'));
+    await escape(q(page, '#commit-dialog-message'));
+    await escape(dialog(page));
+    await click(dialogButton(page, 'Cancel'));
+    await click(dialogButton(page, 'Committing…'));
+    expect(dialog(page)).not.toBeNull();
+    for (const el of [done, button(page, 'New task'), sidebarTask(page, 'Add tests'), button(page, 'Toggle details')]) {
+      expect(isInert(el ?? null)).toBe(true);
+      await click(el);
+    }
+    expect(calls('task_done')).toHaveLength(1);
+    expect(dialog(page)).not.toBeNull();
+    await act(async () => { release(); });
+    await flush();
+    expect(calls('task_done')).toHaveLength(1);
+    expect(dialog(page)).toBeNull();
+    expect(isInert(done)).toBe(false);
+  });
+
+  it('a failed commit leaves the dialog open with the text and the error', async () => {
+    dirty = true;
+    doneHandler = () => { throw { code: 'sensitive_files', message: 'raw' }; };
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    await typeMessage(page, ' keep me ');
+    await click(dialogButton(page, 'Commit and run checks'));
+    expect(dialog(page)).not.toBeNull();
+    expect((q(page, '#commit-dialog-message') as HTMLTextAreaElement).value).toBe(' keep me ');
+    expect(q(page, '[role="dialog"] [role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.sensitive_files'));
+    await escape(q(page, '#commit-dialog-message'));
+    expect(dialog(page)).toBeNull();
+  });
+
+  it('a summary read that finishes after switching to another task opens no dialog for it', async () => {
+    let release: (value: unknown) => void = () => undefined;
+    summaryHandler = () => new Promise(resolve => { release = resolve; });
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    await click(sidebarTask(page, 'Add tests'));
+    await act(async () => { release(summaryOf(true)); });
+    await flush();
+    expect(dialog(page)).toBeNull();
+    expect(calls('task_done')).toEqual([]);
+    expect(heading(page)).toBe('Add tests');
+  });
+
+  it('"Re-run checks" in verifying calls checks_run for the task, and there is no task_rerun_checks', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Add tests'));
+    expect(button(page, 'Done — run checks')).toBeUndefined();
+    await click(button(page, 'Re-run checks'));
+    expect(calls('checks_run')).toEqual([['checks_run', { taskId: 't2' }]]);
+    expect(tauri.invoke.mock.calls.some(c => c[0] === 'task_rerun_checks' || c[0] === 'task_commit_draft')).toBe(false);
+  });
+});
