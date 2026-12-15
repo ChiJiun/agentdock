@@ -133,26 +133,29 @@ function Marker({ segment }: { segment: Exclude<Segment, { kind: 'text' }> }) {
 }
 
 /**
- * Copying from a box that holds a marker (#176 round 3 review): the clipboard gets the text the box shows with each
- * marker written as its `data-copy` placeholder (`[hidden: <rule>]`, `[cut: …]`), never the chip's label and never
- * the browser's own rendering of it. That is not what runs; {@link ApprovalCard} says so in a warning. A selection
- * that reaches across boxes cannot be written that way: the copy is blocked (an empty clipboard) instead of
- * producing something that differs from what runs without saying so.
+ * Copying from a card that holds a marker (#176 round 3 review, #204 round 1 review): what the browser copies of a
+ * chip is not what runs, so the card takes the copy over whenever the selection touches a box that holds a marker,
+ * wherever the selection starts (the title, a warning, Ctrl+A). The listener is on the document, in the capture
+ * phase: the copy event is dispatched on the element the selection starts in, which may be outside the card.
+ * Only a selection that lies inside one such box is written, with each marker as its `data-copy` placeholder
+ * (`[hidden: <rule>]`, `[cut: …]`, never the chip's label); any other selection that touches one writes an empty
+ * clipboard, because what the browser would copy skips the chip without saying so. {@link ApprovalCard} warns that
+ * a copy is not what runs.
  */
-export function copyWithPlaceholders(e: { clipboardData: Pick<DataTransfer, 'setData'> | null; preventDefault: () => void; currentTarget: HTMLElement }) {
+export function guardCopy(card: HTMLElement, e: { clipboardData: Pick<DataTransfer, 'setData'> | null; preventDefault: () => void }) {
   const selection = window.getSelection();
   if (selection === null || selection.rangeCount === 0 || selection.isCollapsed || e.clipboardData === null) return;
   const range = selection.getRangeAt(0);
-  const fragment = range.cloneContents();
-  if (fragment.querySelector('[data-copy]') === null) return;
+  const touched = [...card.querySelectorAll('pre.approval-command, .approval-locations code')]
+    .filter(box => box.querySelector('[data-copy]') !== null && range.intersectsNode(box));
+  if (touched.length === 0) return;
   e.preventDefault();
-  const box = e.currentTarget;
-  const inside = box.contains(range.startContainer) && box.contains(range.endContainer) &&
-    fragment.querySelectorAll('pre, code, li, article').length === 0;
-  if (!inside) {
+  const [box] = touched;
+  if (touched.length !== 1 || box === undefined || !box.contains(range.startContainer) || !box.contains(range.endContainer)) {
     e.clipboardData.setData('text/plain', '');
     return;
   }
+  const fragment = range.cloneContents();
   for (const m of [...fragment.querySelectorAll('[data-copy]')]) m.replaceWith(document.createTextNode(m.getAttribute('data-copy') ?? ''));
   e.clipboardData.setData('text/plain', fragment.textContent ?? '');
 }
@@ -202,6 +205,13 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   const [revealError, setRevealError] = useState<ResolveError>();
   const originalRef = useRef<HTMLDivElement>(null);
   const revealedNow = useRef(false);
+  const cardRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const onCopy = (e: ClipboardEvent) => { if (cardRef.current !== null) guardCopy(cardRef.current, e); };
+    document.addEventListener('copy', onCopy, true);
+    return () => document.removeEventListener('copy', onCopy, true);
+  }, []);
 
   const reveal = useCallback(async () => {
     if (onReveal === undefined || revealBusy.current) return;
@@ -292,19 +302,19 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   ] satisfies [string, MessageKey, boolean][]).filter(([, , shown]) => shown);
   const describedBy = warnings.length === 0 ? undefined : warnings.map(([name]) => warn(name)).join(' ');
   const revealedLabel = `approval-revealed-${approval.approval_id}`;
-  return <article className="approval-card" data-approval-id={approval.approval_id} aria-labelledby={headingId}>
+  return <article className="approval-card" ref={cardRef} data-approval-id={approval.approval_id} aria-labelledby={headingId}>
     <h3 id={headingId} tabIndex={-1}>{heading}</h3>
     <p className={host ? 'approval-title approval-title-host' : 'approval-title'}>
       <span className="approval-title-label">{tr(host ? 'approval.hostTitle' : 'approval.agentTitle')}</span>
       {' '}
       <span className="approval-title-text" style={ISOLATED}>{title.text}</span>
     </p>
-    {command !== undefined && <pre className="approval-command" style={ISOLATED} aria-describedby={describedBy} onCopy={copyWithPlaceholders}><Parts parts={command.parts}/></pre>}
+    {command !== undefined && <pre className="approval-command" style={ISOLATED} aria-describedby={describedBy}><Parts parts={command.parts}/></pre>}
     {warnings.map(([name, key]) => <p key={name} id={warn(name)} className={`approval-warning approval-${name}`}
       aria-live={name === 'redacted' || name === 'reserved' ? 'polite' : undefined}>{tr(key)}</p>)}
     {locations.length > 0 && <div className="approval-locations">
       <small>{tr('approval.locations')}</small>
-      <ul>{locations.map((location, i) => <li key={i}><code style={ISOLATED} onCopy={copyWithPlaceholders}><Parts parts={location.parts}/></code></li>)}</ul>
+      <ul>{locations.map((location, i) => <li key={i}><code style={ISOLATED}><Parts parts={location.parts}/></code></li>)}</ul>
     </div>}
     {needsReveal && <p className="approval-reveal-row">
       <button type="button" className="approval-reveal" disabled={revealing || submitting || onReveal === undefined}

@@ -17,7 +17,7 @@ import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import {
   APPROVALS_POLL_MS, DECISIONS, MARKER_CJK, MARKER_CONFUSABLES, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
-  KNOWN_RULES, isSegment, looksLikeChipLabel, looksLikeMarker,
+  DEPTH_RULE, KNOWN_RULES, isSegment, looksLikeChipLabel, looksLikeMarker,
   type ApprovalView, type Decision, type ResolveError, type Segment,
 } from '../ipc/approvals';
 import { APPROVAL_STATES, POLICY_CLASSES, type ApprovalState } from '../ipc/contract';
@@ -523,18 +523,22 @@ describe('ApprovalCard', () => {
   });
 
   /** Selects the contents of `from` (or from `from` to `to`) and fires a copy event; what the card wrote to the clipboard, if anything. */
-  function copyOf(from: Element, to?: Node) {
-    const range = document.createRange();
-    if (to === undefined) range.selectNodeContents(from); else { range.setStartBefore(from); range.setEndAfter(to); }
+  function copyRange(range: Range, target: Element) {
     const selection = window.getSelection();
     selection?.removeAllRanges();
     selection?.addRange(range);
     const setData = vi.fn();
     const event = new Event('copy', { bubbles: true, cancelable: true });
     Object.defineProperty(event, 'clipboardData', { value: { setData } });
-    act(() => { from.dispatchEvent(event); });
+    act(() => { target.dispatchEvent(event); });
     selection?.removeAllRanges();
     return { prevented: event.defaultPrevented, written: setData.mock.calls as [string, string][] };
+  }
+
+  function copyOf(from: Element, to?: Node) {
+    const range = document.createRange();
+    if (to === undefined) range.selectNodeContents(from); else { range.setStartBefore(from); range.setEndAfter(to); }
+    return copyRange(range, from);
   }
 
   it('copying_a_box_with_markers_writes_placeholders_never_chip_labels', () => {
@@ -570,6 +574,42 @@ describe('ApprovalCard', () => {
     const plain = mount(<ApprovalCard approval={view({ command: 'ls' })} onResolve={vi.fn()}/>);
     expect(plain.querySelector('.approval-copy-note')).toBeNull();
     expect(copyOf(plain.querySelector('pre.approval-command')!)).toEqual({ prevented: false, written: [] });
+  });
+
+  it('a_selection_that_starts_outside_the_boxes_cannot_copy_around_a_chip', () => {
+    // #204 round 1 review: the copy event is dispatched on the element the selection starts in (a title, a warning,
+    // the body for Ctrl+A), so the guard cannot depend on the box being the target.
+    const command: Segment[] = [{ kind: 'text', text: 'cat ' }, { kind: 'redacted', rule: 'api_key' }, { kind: 'text', text: ' x' }];
+    const page = mount(<ApprovalCard approval={view({ command, command_redacted: true })} onResolve={vi.fn()}/>);
+    const pre = page.querySelector('pre.approval-command')!;
+    const title = page.querySelector('.approval-title-text')!;
+    const warning = page.querySelector('.approval-warning')!;
+    expect(copyOf(title, pre)).toEqual({ prevented: true, written: [['text/plain', '']] });
+    // The warnings follow the box in the page: a selection from the box to a warning ends outside it, and the event goes to the warning.
+    const toWarning = document.createRange();
+    toWarning.setStartBefore(pre);
+    toWarning.setEndAfter(warning);
+    expect(copyRange(toWarning, warning)).toEqual({ prevented: true, written: [['text/plain', '']] });
+    // Ends inside the box, before the chip: still blocked (it starts outside the box).
+    const partial = document.createRange();
+    partial.setStartBefore(title);
+    partial.setEnd(pre.firstChild!, 2);
+    expect(copyRange(partial, title)).toEqual({ prevented: true, written: [['text/plain', '']] });
+    // Ctrl+A: the range covers the page and the event is dispatched on the body.
+    const all = document.createRange();
+    all.selectNodeContents(document.body);
+    expect(copyRange(all, document.body)).toEqual({ prevented: true, written: [['text/plain', '']] });
+    const card = page.querySelector('article')!;
+    const whole = document.createRange();
+    whole.selectNodeContents(card);
+    expect(copyRange(whole, card)).toEqual({ prevented: true, written: [['text/plain', '']] });
+    // Inside the one box it is still written as placeholders, whatever the event's target.
+    const inside = document.createRange();
+    inside.selectNodeContents(pre);
+    expect(copyRange(inside, document.body)).toEqual({ prevented: true, written: [['text/plain', 'cat [hidden: api_key] x']] });
+    // A selection outside every box that holds a marker is the browser's own.
+    const heading = page.querySelector('h3')!;
+    expect(copyOf(heading)).toEqual({ prevented: false, written: [] });
   });
 
   it('text_that_spells_a_chip_label_warns_as_a_look_alike', () => {
@@ -1148,6 +1188,9 @@ describe('IPC contract', () => {
     const kinds = new Set<string>(valuesFixture.segments.map(s => s.kind));
     expect(kinds).toEqual(new Set(['text', 'redacted', 'truncated'] satisfies Segment['kind'][]));
     expect(kinds.size).toBe(valuesFixture.segments.length);
+    // #204 round 1 review: the rule names the backend writes in `[REDACTED:<rule>]` (RedactionRule::as_str), depth bound included.
+    expect(new Set<string>([...KNOWN_RULES, DEPTH_RULE])).toEqual(new Set(valuesFixture.redaction_rules));
+    expect(KNOWN_RULES.length + 1).toBe(valuesFixture.redaction_rules.length);
     for (const bad of [{ kind: 'chip', text: 'x' }, { kind: 'text' }, { kind: 'redacted' }, { kind: 'redacted', rule: '' }, { kind: 'redacted', rule: 'Api Key' }, { kind: 'redacted', rule: '../x' }, { kind: 'redacted', rule: 'a]b' }, { kind: 'truncated', omitted: -1 },
       { kind: 'truncated', omitted: 1.5 }, { kind: 'truncated', omitted: '9' }, 'x', null]) {
       expect(isSegment(bad), JSON.stringify(bad)).toBe(false);
