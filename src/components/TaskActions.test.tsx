@@ -129,6 +129,26 @@ describe('TaskActions', () => {
     expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
+  it('error_resets_when_the_task_changes', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'transition_refused', message: 'raw' });
+    const { page } = await render(view('running'));
+    await click(button(page, 'Pause'));
+    expect(page.querySelector('[role="alert"]')).not.toBeNull();
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><TaskActions task={{ ...view('running'), task_id: 'tsk_other' }} onChanged={vi.fn()}/></LanguageProvider>);
+    });
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('focus_returns_to_the_button_after_a_failure', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'transition_refused', message: 'raw' });
+    const { page } = await render(view('running'));
+    const pause = button(page, 'Pause')!;
+    await click(pause);
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    expect(document.activeElement).toBe(pause);
+  });
+
   it('zh_tw_labels', async () => {
     const { page } = await render(view('running'), vi.fn(), 'zh-TW');
     expect(button(page, '暫停')).toBeDefined();
