@@ -57,6 +57,7 @@ pub fn run() {
             commands::projects::project_remove,
             commands::tasks::tasks_list,
             commands::tasks::task_create,
+            commands::tasks::task_done,
             commands::tasks::task_prompt,
             commands::tasks::task_pause,
             commands::tasks::task_cancel,

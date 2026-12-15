@@ -3,6 +3,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import App from './App';
 import { STORAGE_KEY } from './i18n/language';
+import { t } from './i18n/messages';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -51,6 +52,14 @@ describe('interactive AgentDock preview with zh-TW/English language preferences'
     act(() => view?.click());
     expect(page.querySelector('[role="dialog"][aria-label="Session 監控"]')).toBeNull();
     expect(page.textContent).toContain('目前沒有執行任何指令');
+  });
+
+  it('the browser preview keeps every preview text in the monitor panel', () => {
+    const page = render();
+    act(() => page.querySelector<HTMLButtonElement>('button[aria-label^="Session 監控"]')?.click());
+    const text = page.querySelector('[role="dialog"][aria-label="Session 監控"]')!.textContent ?? '';
+    expect(text).toContain('SESSION SENTINEL');
+    for (const key of ['monitor.subheading', 'monitor.explainer', 'monitor.footer'] as const) expect(text, key).toContain(t('zh-TW', key));
   });
 
   it('opens the keyboard-driven quick session switcher from Ctrl+K', () => {
