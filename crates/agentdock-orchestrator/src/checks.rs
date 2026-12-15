@@ -10,7 +10,8 @@
 //! 3. The task's worktree plan is derived again from the task id and
 //!    [`WorktreeManager::task_scope`] probes it again (P5-3: never cached).
 //! 4. `check.started` is committed, in a transaction that re-reads the task state, **before** the
-//!    process is spawned (global invariant 2).
+//!    process is spawned (global invariant 2). A run whose cancellation token is already
+//!    cancelled writes nothing and ends with [`CheckServiceError::Cancelled`].
 //! 5. [`run_check`] (P6-1a) runs it; the result comes only from the exit code and the runner's
 //!    own observations.
 //! 6. The log (header, stdout, stderr) passes the [`Redactor`] and is stored as an artifact.
@@ -70,6 +71,9 @@ pub enum CheckServiceError {
     UnknownCheck,
     #[error("a check is already running for this task")]
     Busy,
+    /// The run was cancelled before `check.started` was written; nothing was written.
+    #[error("the check run was cancelled before it started")]
+    Cancelled,
     #[error("worktree not ready: {0:?}")]
     WorktreeNotReady(WorktreeStatus),
     /// `checks.json` could not be loaded (nothing of it is used).
@@ -163,6 +167,16 @@ impl CheckService {
             .map_err(|e| CheckServiceError::Internal(e.to_string()))?
     }
 
+    /// Loads `checks.json` the way a run does and refuses an invalid file (nothing is run or
+    /// written). The task service calls it before it starts a background run.
+    pub async fn validate_config(&self) -> Result<()> {
+        let path = self.inner.checks_file.clone();
+        blocking(move || CheckFile::load(&path))
+            .await?
+            .map(|_| ())
+            .map_err(CheckServiceError::Config)
+    }
+
     /// Runs every configured check of the task's project that runs on this platform, in order.
     /// Stops after a `cancelled` check, and after any other non-passed one if
     /// `stop_on_failure`. No runnable check → `Ok(vec![])` and nothing is written (BLOCKED,
@@ -250,7 +264,7 @@ impl Inner {
             .ok_or(CheckServiceError::UnknownCheck)?;
 
         // 2. One check per task; at most MAX_PARALLEL overall. A cancel while waiting for a slot
-        //    goes on without one: the runner sees the cancelled token and starts nothing.
+        //    goes on without one and then writes nothing (step 4).
         let _busy = BusyGuard::claim(&self.running, task)?;
         let _slot = tokio::select! {
             slot = Arc::clone(&self.slots).acquire_owned() => slot.ok(),
@@ -267,7 +281,11 @@ impl Inner {
                 WorktreeStatus::Relocated,
             ))?;
 
-        // 4. check.started, committed before anything is spawned.
+        // 4. check.started, committed before anything is spawned. A run whose token was already
+        //    cancelled (a phase exit, or a cancel while it waited for a slot) writes nothing, so
+        //    a run of an earlier round never starts a check in a newer `verifying` round. The
+        //    token is read inside the transaction that re-reads the task state; a phase exit
+        //    cancels it before it changes that state.
         let check_id = CheckId::generate();
         let mut rules = Rules::new();
         let mut command = vec![self.clean(&def.program.to_string_lossy(), &mut rules)];
@@ -280,8 +298,12 @@ impl Inner {
             cwd: Some(def.cwd.clone().unwrap_or_else(|| ".".to_owned())),
             external_url: None,
         });
-        if !self.append(&row, started, rules, true).await? {
-            return Err(CheckServiceError::WrongState);
+        if !self.append(&row, started, rules, Some(&cancel)).await? {
+            return Err(if cancel.is_cancelled() {
+                CheckServiceError::Cancelled
+            } else {
+                CheckServiceError::WrongState
+            });
         }
 
         // From here on every path writes check.finished (no early return until step 7).
@@ -292,7 +314,7 @@ impl Inner {
                 worktree_root: &root,
                 scope: &scope,
                 git: &self.git,
-                cancel,
+                cancel: cancel.clone(),
             },
         )
         .await;
@@ -317,13 +339,8 @@ impl Inner {
             duration_ms: Some(duration_ms),
             artifact,
         };
-        self.append(
-            &row,
-            EventBody::CheckFinished(payload.clone()),
-            rules,
-            false,
-        )
-        .await?;
+        self.append(&row, EventBody::CheckFinished(payload.clone()), rules, None)
+            .await?;
         Ok(payload)
     }
 
@@ -374,21 +391,25 @@ impl Inner {
         red.value
     }
 
-    /// One transaction with one event, actor `orchestrator`. With `only_if_verifying`, the task
-    /// state is read in the same transaction and nothing is written (`Ok(false)`) unless it is
-    /// still `verifying`.
+    /// One transaction with one event, actor `orchestrator`. With `only_if_live`, the task state
+    /// is read in the same transaction and nothing is written (`Ok(false)`) unless it is still
+    /// `verifying` and the token is not cancelled.
     async fn append(
         &self,
         row: &TaskRow,
         body: EventBody,
         rules: Rules,
-        only_if_verifying: bool,
+        only_if_live: Option<&CancellationToken>,
     ) -> Result<bool> {
+        let live = only_if_live.cloned();
         let store = Arc::clone(&self.store);
         let (project, task) = (row.project_id.clone(), row.id.clone());
         let written = blocking(move || {
             store.transact(|tx| {
-                if only_if_verifying {
+                if let Some(token) = &live {
+                    if token.is_cancelled() {
+                        return Ok(false);
+                    }
                     let state: String = tx.sql().query_row(
                         "SELECT state FROM tasks WHERE task_id = ?1",
                         [task.as_str()],
