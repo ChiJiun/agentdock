@@ -96,7 +96,10 @@ export function TaskSidebar(props: { projects: ProjectView[]; selectedProjectId:
 // src/components/CreateTaskForm.tsx (P8-5a); projects from projects_list, adapters from adapters_list,
 // test results from lastAdapterReports() (P3-11); onCreated receives the new task id (selected by the caller)
 export function CreateTaskForm(props: { projects: ProjectView[]; initialProjectId?: string; initialAdapterId?: string;
-  onCreated: (taskId: string) => void; onAddProject: () => void; onCancel?: () => void }): JSX.Element;
+  onCreated: (taskId: string, projectId: string) => void; onAddProject: () => void; onCancel?: () => void;
+  addProjectOpen?: boolean; onBusyChange?: (busy: boolean) => void }): JSX.Element;
+// P8-5a: the shell opens it only through one function that refuses while a dialog is open or a request runs
+// (onBusyChange), makes the rest of the shell `inert` while it is open, and ignores close requests while busy.
 ```
 
 `ProjectView` is P2-9b's type from `src/ipc/projects.ts`, `TaskView` P8-3a's from `src/ipc/tasks.ts` (both reused, not redefined).

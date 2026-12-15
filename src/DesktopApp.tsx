@@ -5,6 +5,7 @@ import { AddProjectDialog } from './components/AddProjectDialog';
 import { ApprovalsView } from './components/ApprovalCard';
 import { ChangesView } from './components/ChangesPanel';
 import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
+import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
@@ -94,6 +95,13 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [taskId, setTaskId] = useState<string | null>(null);
   const [openedFailed, setOpenedFailed] = useState<ReadonlySet<string>>(() => new Set());
   const [addingProject, setAddingProject] = useState(false);
+  const [creatingTask, setCreatingTask] = useState<number | null>(null);
+  const dialogGen = useRef(0);
+  /** True from the moment a New task request is sent until its result is handled; no dialog can open or close meanwhile. */
+  const createInFlight = useRef(false);
+  const shell = useRef<HTMLDivElement>(null);
+  const taskOpener = useRef<HTMLElement | null>(null);
+  const newTaskButton = useRef<HTMLButtonElement>(null);
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
@@ -150,9 +158,42 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const closeLanguage = useCallback(() => { setLanguageOpen(false); langButton.current?.focus(); }, []);
   const closeMonitor = useCallback(() => { setMonitorOpen(false); bell.current?.focus(); }, []);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
+  const openCreateTask = () => {
+    if (creatingTask !== null || createInFlight.current) return;
+    taskOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    dialogGen.current += 1;
+    setCreatingTask(dialogGen.current);
+  };
+  /** After a success the opener may be the empty-state button, which the new task removes: focus the sidebar button then. */
+  const closeCreateTask = (created = false) => {
+    if (createInFlight.current && !created) return;
+    dialogGen.current += 1;
+    setCreatingTask(null);
+    const opener = taskOpener.current;
+    taskOpener.current = null;
+    setTimeout(() => { (!created && opener?.isConnected ? opener : newTaskButton.current)?.focus(); }, 0);
+  };
+  /** `gen` is the dialog that sent the request: a result of an older dialog never closes a newer one. */
+  const onCreated = (gen: number, id: string, createdIn: string) => {
+    if (gen === dialogGen.current) closeCreateTask(true);
+    selectProject(createdIn);
+    setTaskId(id);
+    refetch();
+  };
   const onAdded = (view: ProjectView) => { setAddingProject(false); selectProject(view.project_id); refetch(); };
 
-  return <div className="app-shell" style={{ height: 'auto', flex: 1 }}>
+  // While the New task dialog is open, everything outside the topmost dialog is out of reach for pointer and keyboard.
+  useEffect(() => {
+    const root = shell.current;
+    if (creatingTask === null || !root) return;
+    const top = root.querySelector(addingProject ? '[data-add-project]' : '[data-create-task]');
+    const others = [...root.children].filter(child => child !== top) as HTMLElement[];
+    const previous = others.map(element => element.inert);
+    others.forEach(element => { element.inert = true; });
+    return () => others.forEach((element, index) => { element.inert = previous[index]!; });
+  }, [creatingTask, addingProject]);
+
+  return <div ref={shell} className="app-shell" style={{ height: 'auto', flex: 1 }}>
     <TaskSidebar
       projects={projects}
       selectedProjectId={project?.project_id ?? null}
@@ -162,6 +203,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onSelectProject={selectProject}
       onSelectTask={setTaskId}
       onAddProject={() => setAddingProject(true)}
+      onNewTask={openCreateTask}
+      newTaskRef={newTaskButton}
       onManageProjects={() => openSettings('projects')}
       onOpenSettings={() => openSettings()}
       settingsRef={settingsButton}
@@ -193,11 +236,23 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         {loaded && project === null ? <>
           <h1>{tr('tasks.shell.noProjectTitle')}</h1><p>{tr('tasks.shell.noProjectHelp')}</p>
           <button type="button" className="primary-button" onClick={() => setAddingProject(true)}><Plus size={16}/> {tr('tasks.sidebar.addProject')}</button>
+        </> : loaded && projectTasks.length === 0 ? <>
+          <p>{tr('tasks.shell.noTaskInProject')}</p>
+          <button type="button" className="primary-button" onClick={openCreateTask}><Plus size={16}/> {tr('tasks.shell.createFirst')}</button>
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
     {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch}/>}
     {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
+    {creatingTask !== null && <CreateTaskForm
+      projects={projects}
+      initialProjectId={project?.project_id}
+      onCreated={(id, createdIn) => onCreated(creatingTask, id, createdIn)}
+      addProjectOpen={addingProject}
+      onAddProject={() => setAddingProject(true)}
+      onCancel={() => closeCreateTask()}
+      onBusyChange={busy => { createInFlight.current = busy; }}
+    />}
     {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;
 }

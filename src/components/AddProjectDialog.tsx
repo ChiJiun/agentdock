@@ -6,7 +6,7 @@ import { AddProjectForm } from './AddProjectForm';
 export function AddProjectDialog({ onAdded, onClose }: { onAdded: (view: ProjectView) => void; onClose: () => void }) {
   const dialog = useRef<HTMLElement>(null);
   useEffect(() => dialog.current?.focus(), []);
-  return <div className="switcher-backdrop">
+  return <div className="switcher-backdrop" data-add-project>
     <section
       ref={dialog}
       tabIndex={-1}

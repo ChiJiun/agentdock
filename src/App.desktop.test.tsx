@@ -31,6 +31,18 @@ vi.mock('./components/AcceptanceChecklist', () => ({
   AcceptanceChecklist: ({ taskId, canDefine, checklist, configuredChecks }: { taskId: string; canDefine: boolean; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
     <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
 }));
+const stub = vi.hoisted(() => ({ on: false, props: [] as { onCreated: (id: string, projectId: string) => void; onCancel?: () => void; onBusyChange?: (busy: boolean) => void }[] }));
+vi.mock('./components/CreateTaskForm', async importOriginal => {
+  const actual = await importOriginal<typeof import('./components/CreateTaskForm')>();
+  return {
+    ...actual,
+    CreateTaskForm: (props: Parameters<typeof actual.CreateTaskForm>[0]) => {
+      if (!stub.on) return <actual.CreateTaskForm {...props}/>;
+      stub.props.push(props);
+      return <div role="dialog" data-testid="stub-form"><textarea data-testid="stub-draft"/><button type="button" onClick={props.onCancel}>stub cancel</button></div>;
+    },
+  };
+});
 vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => <div data-testid="adapters"/> }));
 
 import { StrictMode, act } from 'react';
@@ -52,6 +64,7 @@ const task = (id: string, projectId: string, state: TaskView['state'], title = i
   ({ task_id: id, project_id: projectId, title, state, interruption: null, acceptance: null, attention_reason: null });
 
 let data: { projects: ProjectView[]; tasks: TaskView[] };
+let createTask: (args: Record<string, unknown>) => unknown;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
@@ -87,6 +100,12 @@ beforeEach(() => {
       { ...task('t4', 'p1', 'interrupted', 'Crashed one'), interruption: { reason: 'process_crashed', phase: 'running' } }],
   };
   tauri.storeChanged = undefined;
+  stub.on = false;
+  stub.props = [];
+  createTask = args => {
+    data.tasks = [...data.tasks, task('t-new', String(args.projectId), 'queued', 'Brand new')];
+    return 't-new';
+  };
   tauri.hang = false;
   tauri.invoke.mockReset();
   tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
@@ -99,6 +118,8 @@ beforeEach(() => {
         data.projects = [...data.projects, added];
         return { ...added, local_path: String(args?.path) };
       }
+      case 'adapters_list': return { version: 1, adapters: [{ id: 'claude', label: 'Claude', launch: { type: 'executable', program: 'C:\\bin\\claude.exe' }, args: [], auth_env_names: [], extra_env: [], client_fs: false }] };
+      case 'task_create': return createTask(args ?? {});
       case 'environment_report': throw { code: 'internal', message: 'not under test' };
       default: return undefined;
     }
@@ -271,6 +292,258 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '.empty-main')!.textContent).toContain('Add a project to start');
     await click(q(page, '.empty-main button'));
     expect(q(page, '[role="dialog"] form')).not.toBeNull();
+  });
+
+  const typeObjective = async (page: HTMLElement, value: string) => {
+    const area = q(page, '[role="dialog"] textarea') as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, value);
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  };
+  const escape = async (el: Element | null) => { await act(async () => { el!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); }); };
+  const heading = (page: HTMLElement) => q(page, '.session-content h1')?.textContent;
+  const formSelect = (page: HTMLElement, id: string) => q(page, `#create-task-${id}`) as HTMLSelectElement;
+
+  it('"New task" opens the real form on the selected project, focuses the objective, and Escape returns focus to the button', async () => {
+    const page = await render();
+    await click(button(page, 'Beta repo'));
+    const newTask = button(page, 'New task')!;
+    newTask.focus();
+    await click(newTask);
+    expect(formSelect(page, 'project').value).toBe('p2');
+    expect([...formSelect(page, 'project').options].map(o => o.value)).toEqual(['p1', 'p2']);
+    expect(document.activeElement).toBe(q(page, '[role="dialog"] textarea'));
+    await escape(q(page, '[role="dialog"] textarea'));
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(document.activeElement).toBe(newTask);
+  });
+
+  it('creates a task with { projectId, adapterId, objective }, selects it and refetches', async () => {
+    const page = await render();
+    await click(button(page, 'New task'));
+    await typeObjective(page, 'Do the thing');
+    const before = calls('tasks_list').length;
+    await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create'));
+    expect(calls('task_create')).toEqual([['task_create', { projectId: 'p1', adapterId: 'claude', objective: 'Do the thing' }]]);
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    expect(calls('tasks_list').length).toBeGreaterThan(before);
+    expect(sidebarTask(page, 'Brand new')!.getAttribute('aria-current')).toBe('page');
+    expect(heading(page)).toBe('Brand new');
+  });
+
+  it('while the request runs: Escape and Cancel do not close the dialog, task_create is called once, and the result is selected', async () => {
+    let release: (id: string) => void = () => undefined;
+    createTask = args => new Promise<string>(resolve => {
+      release = id => { data.tasks = [...data.tasks, task('t-new', String(args.projectId), 'queued', 'Brand new')]; resolve(id); };
+    });
+    const page = await render();
+    await click(button(page, 'New task'));
+    await typeObjective(page, 'Slow one');
+    const create = () => [...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create' || b.textContent === 'Creating…')!;
+    await click(create());
+    await escape(q(page, '[role="dialog"] textarea'));
+    await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Cancel'));
+    await click(create());
+    expect(q(page, '[role="dialog"]')).not.toBeNull();
+    expect(calls('task_create')).toHaveLength(1);
+    await act(async () => { release('t-new'); });
+    await flush();
+    expect(calls('task_create')).toHaveLength(1);
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    expect(heading(page)).toBe('Brand new');
+  });
+
+  it('a task created in another project than the selected one switches to that project and selects it', async () => {
+    let release: () => void = () => undefined;
+    createTask = args => new Promise<string>(resolve => {
+      release = () => { data.tasks = [...data.tasks, task('t-new', String(args.projectId), 'queued', 'Brand new')]; resolve('t-new'); };
+    });
+    const page = await render();
+    await click(button(page, 'New task'));
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(formSelect(page, 'project'), 'p2');
+      formSelect(page, 'project').dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await typeObjective(page, 'In beta');
+    await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create'));
+    await act(async () => { release(); });
+    await flush();
+    expect(calls('task_create')).toEqual([['task_create', { projectId: 'p2', adapterId: 'claude', objective: 'In beta' }]]);
+    expect(window.localStorage.getItem(SELECTED_PROJECT_KEY)).toBe('p2');
+    expect(heading(page)).toBe('Brand new');
+    expect(sidebarTask(page, 'Brand new')!.getAttribute('aria-current')).toBe('page');
+  });
+
+  it('does not rely on the project that was selected when Create was clicked (the user moved on while it ran)', async () => {
+    let release: () => void = () => undefined;
+    createTask = args => new Promise<string>(resolve => {
+      release = () => { data.tasks = [...data.tasks, task('t-new', String(args.projectId), 'queued', 'Brand new')]; resolve('t-new'); };
+    });
+    const page = await render();
+    await click(button(page, 'New task'));
+    await typeObjective(page, 'In alpha');
+    await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create'));
+    await click(button(page, 'Beta repo'));
+    expect(sidebarTask(page, 'Beta task')).toBeDefined();
+    await act(async () => { release(); });
+    await flush();
+    expect(window.localStorage.getItem(SELECTED_PROJECT_KEY)).toBe('p1');
+    expect(heading(page)).toBe('Brand new');
+  });
+
+  const isInert = (el: Element | null) => { for (let n: Element | null = el; n; n = n.parentElement) if ((n as HTMLElement).inert === true) return true; return false; };
+  const formDialog = (page: HTMLElement) => q(page, '[role="dialog"][aria-labelledby="create-task-title"]');
+  const submitButton = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create' || b.textContent === 'Creating…')!;
+
+  async function startSlowCreate(page: HTMLElement, opener: () => HTMLElement | undefined) {
+    let release: () => void = () => undefined;
+    createTask = args => new Promise<string>(resolve => {
+      release = () => { data.tasks = [...data.tasks, task('t-new', String(args.projectId), 'queued', 'Brand new')]; resolve('t-new'); };
+    });
+    await click(opener());
+    await typeObjective(page, 'Only once');
+    await click(submitButton(page));
+    expect(calls('task_create')).toHaveLength(1);
+    return { release: async () => { await act(async () => { release(); }); await flush(); } };
+  }
+
+  it('while the request runs every background entry point is inert, and even if one is clicked task_create runs once and the dialog closes with the result', async () => {
+    const page = await render();
+    const { release } = await startSlowCreate(page, () => button(page, 'New task'));
+    const background: [string, () => HTMLElement | undefined][] = [
+      ['New task', () => button(page, 'New task')],
+      ['other task', () => sidebarTask(page, 'Add tests')],
+      ['Inspector toggle', () => button(page, 'Toggle details')],
+      ['Manage projects', () => button(page, 'Manage projects')],
+      ['Settings', () => [...page.querySelectorAll<HTMLButtonElement>('.sidebar-bottom button')][0]],
+      ['project switch', () => button(page, 'Beta repo')],
+    ];
+    for (const [name, find] of background) {
+      const el = find();
+      expect(el, name).toBeDefined();
+      expect(isInert(el!), `${name} is inert`).toBe(true);
+      await click(el);
+      expect(formDialog(page), `${name} did not close the dialog`).not.toBeNull();
+      expect(calls('task_create'), name).toHaveLength(1);
+    }
+    expect(page.querySelectorAll('[role="dialog"][aria-labelledby="create-task-title"]')).toHaveLength(1);
+    await release();
+    expect(formDialog(page)).toBeNull();
+    expect(calls('task_create')).toHaveLength(1);
+    expect(heading(page)).toBe('Brand new');
+  });
+
+  it('the empty-state button cannot start a second request either', async () => {
+    data.tasks = data.tasks.filter(t => t.project_id !== 'p2');
+    const page = await render();
+    await click(button(page, 'Beta repo'));
+    const first = button(page, 'Create your first task')!;
+    const { release } = await startSlowCreate(page, () => first);
+    expect(isInert(first)).toBe(true);
+    await click(first);
+    expect(formDialog(page)).not.toBeNull();
+    expect(calls('task_create')).toHaveLength(1);
+    await release();
+    expect(formDialog(page)).toBeNull();
+    expect(calls('task_create')).toHaveLength(1);
+  });
+
+  it('makes everything outside the dialog inert while the form is open, and restores it on close', async () => {
+    const page = await render();
+    const shell = q(page, '.app-shell')!;
+    const outside = () => [...shell.children].filter(c => !c.hasAttribute('data-create-task')) as HTMLElement[];
+    expect(outside().some(e => e.inert)).toBe(false);
+    await click(button(page, 'New task'));
+    expect(outside().length).toBeGreaterThan(1);
+    for (const el of outside()) expect(el.inert, el.className).toBe(true);
+    expect(q(page, '[data-create-task]')!.inert).toBeFalsy();
+    await escape(q(page, '[role="dialog"] textarea'));
+    for (const el of [...shell.children] as HTMLElement[]) expect(el.inert, el.className).toBeFalsy();
+  });
+
+  it('the Add project dialog on top of the form makes the form inert, and gives it back when closed', async () => {
+    data = { projects: [], tasks: [] };
+    const page = await render();
+    await click(button(page, 'New task'));
+    await click([...formDialog(page)!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Add project'));
+    expect(q(page, '[data-create-task]')!.inert).toBe(true);
+    expect(q(page, '[data-add-project]')!.inert).toBeFalsy();
+    await escape(q(page, '[data-add-project] section'));
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[data-create-task]')!.inert).toBeFalsy();
+  });
+
+  it('refuses to close the dialog while the shell knows a request is running', async () => {
+    stub.on = true;
+    const page = await render();
+    await click(button(page, 'New task'));
+    const props = stub.props.at(-1)!;
+    await act(async () => { props.onBusyChange?.(true); });
+    await click(button(page, 'stub cancel'));
+    expect(q(page, '[data-testid="stub-form"]')).not.toBeNull();
+    await act(async () => { props.onBusyChange?.(false); });
+    await click(button(page, 'stub cancel'));
+    expect(q(page, '[data-testid="stub-form"]')).toBeNull();
+  });
+
+  it('a result that belongs to an older dialog does not close a newer one, but still selects its task', async () => {
+    stub.on = true;
+    const page = await render();
+    await click(button(page, 'New task'));
+    const older = stub.props.at(-1)!;
+    await click(button(page, 'stub cancel'));
+    await click(button(page, 'New task'));
+    const draft = q(page, '[data-testid="stub-draft"]');
+    expect(draft).not.toBeNull();
+    data.tasks = [...data.tasks, task('t-new', 'p1', 'queued', 'Brand new')];
+    await act(async () => { older.onCreated('t-new', 'p1'); });
+    await flush();
+    expect(q(page, '[data-testid="stub-form"]')).not.toBeNull();
+    expect(q(page, '[data-testid="stub-draft"]')).toBe(draft);
+    expect(heading(page)).toBe('Brand new');
+  });
+
+  it('focus goes to the New task button when the opener (the empty-state button) is gone after creating', async () => {
+    data.tasks = data.tasks.filter(t => t.project_id !== 'p2');
+    const page = await render();
+    await click(button(page, 'Beta repo'));
+    const first = button(page, 'Create your first task')!;
+    first.focus();
+    await click(first);
+    await typeObjective(page, 'First');
+    await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create'));
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(first.isConnected).toBe(false);
+    expect(document.activeElement).toBe(button(page, 'New task'));
+  });
+
+  it('"Add project" from the form: Escape closes only the add dialog, focus returns to the form button, Escape then closes the form', async () => {
+    data = { projects: [], tasks: [] };
+    const page = await render();
+    await click(button(page, 'New task'));
+    const form = q(page, '[role="dialog"]')!;
+    expect(form.querySelector('#create-task-project')).toBeNull();
+    await click([...form.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Add project'));
+    const add = q(page, '[role="dialog"][aria-labelledby="add-project-title"]')!;
+    await escape(add);
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[role="dialog"][aria-labelledby="add-project-title"]')).toBeNull();
+    expect(q(page, '[role="dialog"][aria-labelledby="create-task-title"]')).not.toBeNull();
+    expect(document.activeElement!.textContent).toBe('Add project');
+    await escape(document.activeElement);
+    expect(q(page, '[role="dialog"]')).toBeNull();
+  });
+
+  it('shows the empty state with a "Create your first task" button for a project with no task', async () => {
+    data.tasks = data.tasks.filter(t => t.project_id !== 'p2');
+    const page = await render();
+    expect(q(page, '.empty-main')!.textContent).not.toContain('Create your first task');
+    await click(button(page, 'Beta repo'));
+    expect(q(page, '.empty-main')!.textContent).toContain('This project has no tasks yet.');
+    await click(button(page, 'Create your first task'));
+    expect(formSelect(page, 'project').value).toBe('p2');
   });
 
   it('switching tasks leaves exactly one TaskActions, acting on the selected task, with no duplicate key', async () => {
