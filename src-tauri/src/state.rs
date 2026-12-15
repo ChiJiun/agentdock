@@ -31,8 +31,8 @@ pub struct Ready {
     /// Approvals (P4-3a): the permission handler of every session, user decisions and expiry;
     /// policy rules in `<app data>/policy.json`.
     pub approvals: Arc<ApprovalService>,
-    /// Check services and cancellation tokens of the Checks tab (P6-2); the service of a
-    /// repository is built on first use (see `crate::commands::checks`).
+    /// The per-repository check services (and their worktree managers) that the Checks tab and
+    /// the task service share (P6-2); built on first use (see `crate::commands::checks`).
     pub checks: crate::commands::checks::ChecksRuntime,
     /// The project registry (P2-9b).
     pub project_registry: Arc<ProjectService>,

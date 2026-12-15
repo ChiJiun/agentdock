@@ -3,17 +3,18 @@ import { X } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { AdapterSettings } from './AdapterSettings';
+import { ProjectsSettings } from './ProjectsSettings';
 
 /** UI-only section ids; later packets append theirs (P6-4 'checks', P8-5a 'projects', P9-2a 'dogfood'). */
-export const SETTINGS_SECTIONS = ['agents'] as const;
+export const SETTINGS_SECTIONS = ['agents', 'projects'] as const;
 export type SettingsSection = typeof SETTINGS_SECTIONS[number];
 
-const LABELS: Record<SettingsSection, MessageKey> = { agents: 'settings.section.agents' };
+const LABELS: Record<SettingsSection, MessageKey> = { agents: 'settings.section.agents', projects: 'settings.section.projects' };
 
 const isSection = (v: string | undefined): v is SettingsSection => (SETTINGS_SECTIONS as readonly (string | undefined)[]).includes(v);
 
 /** Overlay page opened by the sidebar "Settings" button; `onClose` returns to the workspace. */
-export function SettingsView({ initialSection, onClose }: { initialSection?: string; onClose: () => void }): ReactElement {
+export function SettingsView({ initialSection, onClose, onProjectsChanged }: { initialSection?: string; onClose: () => void; onProjectsChanged?: () => void }): ReactElement {
   const tr = useT();
   const [section, setSection] = useState<SettingsSection>(isSection(initialSection) ? initialSection : 'agents');
   const heading = useRef<HTMLHeadingElement>(null);
@@ -54,6 +55,7 @@ export function SettingsView({ initialSection, onClose }: { initialSection?: str
         <div className="settings-section" aria-labelledby="settings-section-title">
           <h3 id="settings-section-title">{tr(LABELS[section])}</h3>
           {section === 'agents' && <AdapterSettings/>}
+          {section === 'projects' && <ProjectsSettings onChanged={onProjectsChanged}/>}
         </div>
       </div>
     </div>

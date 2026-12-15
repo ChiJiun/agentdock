@@ -3,8 +3,8 @@ import fixture from '../../src-tauri/tests/fixtures/ipc/transcript_page.json';
 import { SESSION_ROLES, SESSION_STATES } from './contract';
 import { t } from '../i18n/messages';
 import {
-  TRANSCRIPT_ERROR_CODES, TRANSCRIPT_ITEM_KINDS, isTaskSessionView, isTranscriptPage, taskSessions,
-  transcriptErrorKey, transcriptPage,
+  DELIVERIES, NOTICE_CODES, TRANSCRIPT_ERROR_CODES, TRANSCRIPT_ITEM_KINDS, isTaskSessionView, isTranscriptPage,
+  taskSessions, transcriptErrorKey, transcriptPage,
 } from './transcript';
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -24,13 +24,18 @@ describe('transcript IPC (P8-6a)', () => {
 
   it('mirrors_match_fixture', () => {
     sameSet(TRANSCRIPT_ITEM_KINDS, fixture.item_kinds);
+    sameSet(DELIVERIES, fixture.deliveries);
+    sameSet(NOTICE_CODES, fixture.notice_codes);
     sameSet(TRANSCRIPT_ERROR_CODES, fixture.error_codes);
   });
 
-  it('fixture_page_has_every_kind', () => {
+  it('fixture_page_has_every_kind_and_delivery', () => {
     expect(isTranscriptPage(fixture.page)).toBe(true);
     const items = fixture.page.items;
     expect(new Set(items.map(i => i.kind))).toEqual(new Set(TRANSCRIPT_ITEM_KINDS));
+    expect(new Set(items.flatMap(i => ('delivery' in i ? [i.delivery] : [])))).toEqual(new Set(DELIVERIES));
+    const tool = items.find(i => i.kind === 'tool_call');
+    expect(JSON.stringify(tool)).not.toContain('path');
   });
 
   it('item_shape_requires_the_typed_fields', () => {
@@ -39,13 +44,17 @@ describe('transcript IPC (P8-6a)', () => {
     const page = (item: unknown) => ({ ...fixture.page, items: [item] });
     expect(isTranscriptPage(page(prompt))).toBe(true);
     expect(isTranscriptPage(page(agent))).toBe(true);
-    for (const field of ['turn_id', 'origin', 'text']) {
+    for (const field of ['turn_id', 'origin', 'text', 'delivery']) {
       expect(isTranscriptPage(page({ ...prompt, [field]: undefined }))).toBe(false);
     }
     for (const field of ['channel', 'text']) {
       expect(isTranscriptPage(page({ ...agent, [field]: undefined }))).toBe(false);
     }
     expect(isTranscriptPage(page({ ...agent, channel: 3 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...agent, turn_id: 3 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...agent, turn_id: null }))).toBe(false);
+    expect(isTranscriptPage(page({ ...prompt, seq: -1 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...prompt, delivery: 'delivered' }))).toBe(false);
   });
 
   it('fixture_sessions_use_schema_roles_and_states', () => {
@@ -54,7 +63,7 @@ describe('transcript IPC (P8-6a)', () => {
       expect(SESSION_ROLES).toContain(view.role);
       expect(SESSION_STATES).toContain(view.state);
     }
-    expect(JSON.stringify([...fixture.sessions, ...fixture.single])).not.toContain('null');
+    expect(JSON.stringify(fixture)).not.toContain('null');
     expect(fixture.single.filter(v => v.live)).toHaveLength(1);
     expect(fixture.sessions.filter(v => v.live).map(v => v.role)).toEqual(['repair']);
     for (const bad of [

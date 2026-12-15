@@ -1,12 +1,13 @@
 //! `task_sessions` and `transcript_page` (P8-6a): read-only views of a task's sessions and of one
 //! session's events. Text is returned as stored; it was redacted before it was written (P2-7).
+//! Raw tool I/O stays an artifact: only its `sha256` and size reach the frontend.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use agentdock_core::payload::session::{MessageChannel, PromptOrigin};
+use agentdock_core::payload::session::{MessageChannel, PromptOrigin, ToolKind, ToolStatus};
 use agentdock_core::{
-    AdapterId, EventBody, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
-    TaskId, TurnId, SCHEMA_VERSION,
+    AdapterId, ApprovalId, EventBody, EventEnvelope, SessionId, SessionOutcome, SessionRole,
+    SessionState, Sha256Hex, TaskId, TurnId, SCHEMA_VERSION,
 };
 use agentdock_store::{Store, TaskSessionRow};
 use serde::Serialize;
@@ -127,8 +128,34 @@ pub fn session_views(rows: Vec<TaskSessionRow>) -> Vec<TaskSessionView> {
 }
 
 pub const MAX_PAGE_EVENTS: u32 = 500;
+/// Events read past the page to settle the delivery of its last prompt.
+const LOOKAHEAD_EVENTS: usize = 500;
 pub const MAX_ITEM_TEXT: usize = 64 * 1024;
 pub const SHORTENED: &str = "…(shortened)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Sent,
+    AgentResponded,
+    NoResponse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeCode {
+    OutputLimited,
+    SessionClosed,
+    SessionFailed,
+    SessionDisconnected,
+}
+
+/// IPC-only; not core's `ArtifactRef` (no path is sent to the frontend).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ArtifactLink {
+    pub sha256: Sha256Hex,
+    pub bytes: u64,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -138,6 +165,7 @@ pub enum TranscriptItem {
         turn_id: TurnId,
         origin: PromptOrigin,
         text: String,
+        delivery: Delivery,
     },
     AgentText {
         first_seq: u64,
@@ -146,6 +174,33 @@ pub enum TranscriptItem {
         turn_id: Option<TurnId>,
         channel: MessageChannel,
         text: String,
+    },
+    ToolCall {
+        seq: u64,
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Not `kind`: that key is the item tag.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_kind: Option<ToolKind>,
+        status: ToolStatus,
+        locations: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_id: Option<ApprovalId>,
+        artifacts: Vec<ArtifactLink>,
+    },
+    Plan {
+        seq: u64,
+        entries: Vec<String>,
+    },
+    Notice {
+        seq: u64,
+        code: NoticeCode,
+        text: String,
+    },
+    Approval {
+        seq: u64,
+        approval_id: ApprovalId,
     },
 }
 
@@ -210,7 +265,12 @@ pub fn transcript_page_of(
             .session_events_before(auth, &id, first_seq, 1)
             .map_err(store_error)?
             .is_empty();
-    let items = build_items(&events);
+    let items = build_items(&events, || {
+        // A failed look-ahead leaves the prompt `sent`: never claims a response.
+        store
+            .session_events_after(auth, &id, last_seq, LOOKAHEAD_EVENTS)
+            .unwrap_or_default()
+    });
     Ok(TranscriptPage {
         items,
         first_seq,
@@ -240,11 +300,17 @@ fn decoded(events: &[EventEnvelope]) -> Vec<(u64, Option<EventBody>)> {
 }
 
 /// One pass over the page's events. A delta merges into the item before it only when the
-/// event right before it was a delta of the same turn and channel.
-pub fn build_items(page: &[EventEnvelope]) -> Vec<TranscriptItem> {
+/// event right before it was a delta of the same turn and channel. `more` is called at most
+/// once, only when a prompt's delivery is still open at the end of the page.
+pub fn build_items(
+    page: &[EventEnvelope],
+    more: impl FnOnce() -> Vec<EventEnvelope>,
+) -> Vec<TranscriptItem> {
+    let bodies = decoded(page);
     let mut items: Vec<TranscriptItem> = Vec::new();
+    let mut tools: HashMap<String, usize> = HashMap::new();
     let mut prev_was_delta = false;
-    for (seq, body) in decoded(page) {
+    for (seq, body) in bodies.iter().cloned() {
         let was_delta = std::mem::replace(&mut prev_was_delta, false);
         match body {
             Some(EventBody::SessionPromptSubmitted(p)) => items.push(TranscriptItem::UserPrompt {
@@ -252,6 +318,7 @@ pub fn build_items(page: &[EventEnvelope]) -> Vec<TranscriptItem> {
                 turn_id: p.turn_id.clone(),
                 origin: p.origin,
                 text: bounded("", p.content.text.as_deref().unwrap_or("")),
+                delivery: Delivery::Sent,
             }),
             Some(EventBody::SessionMessageDelta(p)) => {
                 prev_was_delta = true;
@@ -280,10 +347,146 @@ pub fn build_items(page: &[EventEnvelope]) -> Vec<TranscriptItem> {
                     text: bounded("", add),
                 });
             }
+            Some(EventBody::SessionToolCall(p)) => {
+                let link = p.raw_io.as_ref().map(|r| ArtifactLink {
+                    sha256: r.sha256.clone(),
+                    bytes: r.bytes,
+                });
+                if let Some(TranscriptItem::ToolCall {
+                    title,
+                    tool_kind,
+                    status,
+                    locations,
+                    approval_id,
+                    artifacts,
+                    ..
+                }) = tools.get(&p.tool_call_id).and_then(|&i| items.get_mut(i))
+                {
+                    *status = p.status;
+                    *title = p.title.clone().or(title.take());
+                    *tool_kind = p.kind.or(*tool_kind);
+                    *approval_id = p.approval_id.clone().or(approval_id.take());
+                    if let Some(l) = &p.locations {
+                        *locations = l.clone();
+                    }
+                    if let Some(l) = link.filter(|l| !artifacts.contains(l)) {
+                        artifacts.push(l);
+                    }
+                    continue;
+                }
+                tools.insert(p.tool_call_id.clone(), items.len());
+                items.push(TranscriptItem::ToolCall {
+                    seq,
+                    tool_call_id: p.tool_call_id.clone(),
+                    title: p.title.clone(),
+                    tool_kind: p.kind,
+                    status: p.status,
+                    locations: p.locations.clone().unwrap_or_default(),
+                    approval_id: p.approval_id.clone(),
+                    artifacts: link.into_iter().collect(),
+                });
+            }
+            Some(EventBody::SessionPlanUpdated(p)) => items.push(TranscriptItem::Plan {
+                seq,
+                entries: p.entries.iter().map(|e| bounded("", &e.content)).collect(),
+            }),
+            Some(EventBody::SessionOutputLimited(p)) => items.push(TranscriptItem::Notice {
+                seq,
+                code: NoticeCode::OutputLimited,
+                text: format!("{}: {}", wire_name(&p.limit), wire_name(&p.action)),
+            }),
+            Some(EventBody::SessionStateChanged(p)) => {
+                let code = match p.to {
+                    SessionState::Closed => NoticeCode::SessionClosed,
+                    SessionState::Failed => NoticeCode::SessionFailed,
+                    SessionState::Disconnected => NoticeCode::SessionDisconnected,
+                    _ => continue,
+                };
+                let reason = match (&p.error, &p.outcome) {
+                    (Some(e), _) => e.message.clone().unwrap_or_else(|| e.code.clone()),
+                    (None, Some(o)) => wire_name(o),
+                    (None, None) => String::new(),
+                };
+                items.push(TranscriptItem::Notice {
+                    seq,
+                    code,
+                    text: bounded("", &reason),
+                });
+            }
+            Some(EventBody::ApprovalRequested(p)) => items.push(TranscriptItem::Approval {
+                seq,
+                approval_id: p.approval_id.clone(),
+            }),
             _ => {}
         }
     }
+    set_deliveries(&mut items, &bodies, more);
     items
+}
+
+/// T3 evidence rule: `agent_responded` only on agent output of the prompt's turn after it,
+/// `no_response` when the turn (or the session) ended first, otherwise `sent`.
+fn set_deliveries(
+    items: &mut [TranscriptItem],
+    bodies: &[(u64, Option<EventBody>)],
+    more: impl FnOnce() -> Vec<EventEnvelope>,
+) {
+    let mut more = Some(more);
+    let mut extra: Vec<(u64, Option<EventBody>)> = Vec::new();
+    for item in items.iter_mut() {
+        let TranscriptItem::UserPrompt {
+            seq,
+            turn_id,
+            delivery,
+            ..
+        } = item
+        else {
+            continue;
+        };
+        let after = bodies.iter().filter(|(s, _)| *s > *seq);
+        let mut verdict = verdict_of(after, turn_id);
+        if verdict.is_none() {
+            if let Some(fetch) = more.take() {
+                extra = decoded(&fetch());
+            }
+            verdict = verdict_of(extra.iter(), turn_id);
+        }
+        *delivery = verdict.unwrap_or(Delivery::Sent);
+    }
+}
+
+/// `None` while the turn is still open at the end of `events`; skipped events (`None`
+/// bodies) are not evidence.
+fn verdict_of<'a>(
+    events: impl Iterator<Item = &'a (u64, Option<EventBody>)>,
+    turn: &TurnId,
+) -> Option<Delivery> {
+    let same = |t: &Option<TurnId>| t.as_ref().is_none_or(|t| t == turn);
+    for (_, body) in events {
+        match body {
+            Some(EventBody::SessionMessageDelta(p))
+                if p.channel == MessageChannel::AgentMessage && same(&p.turn_id) =>
+            {
+                return Some(Delivery::AgentResponded)
+            }
+            Some(EventBody::SessionToolCall(p)) if same(&p.turn_id) => {
+                return Some(Delivery::AgentResponded)
+            }
+            Some(EventBody::SessionPlanUpdated(_)) => return Some(Delivery::AgentResponded),
+            Some(EventBody::SessionStateChanged(p))
+                if (p.stop_reason.is_some() && same(&p.turn_id))
+                    || p.to.is_terminal()
+                    || p.to == SessionState::Disconnected =>
+            {
+                return Some(Delivery::NoResponse)
+            }
+            Some(EventBody::SessionPromptSubmitted(p)) if p.turn_id != *turn => {
+                return Some(Delivery::Sent)
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `head + add`, cut at [`MAX_ITEM_TEXT`] bytes (on a char boundary) with [`SHORTENED`].
@@ -302,6 +505,13 @@ fn bounded(head: &str, add: &str) -> String {
         text.push_str(SHORTENED);
     }
     text
+}
+
+fn wire_name<T: Serialize>(value: &T) -> String {
+    match serde_json::to_value(value) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
 }
 
 #[cfg(test)]
