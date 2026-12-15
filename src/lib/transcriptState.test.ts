@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TranscriptItem, TranscriptPage } from '../ipc/transcript';
 import {
-  appendPage, cutUtf8, fromLatest, joinText, MAX_ITEM_TEXT, prependPage, SHORTENED, sentPromptSeqs, setDelivery, utf8Length,
+  appendPage, closingPromptSeq, cutUtf8, fromLatest, joinText, MAX_ITEM_TEXT, prependPage, SHORTENED, sentPromptSeqs, setDelivery, utf8Length,
   type TranscriptState,
 } from './transcriptState';
 
@@ -194,10 +194,23 @@ describe('which sent prompts are read again', () => {
   const prompt = (seq: number, turn: string): TranscriptItem =>
     ({ kind: 'user_prompt', seq, turn_id: turn, origin: 'user', text: 'hi', delivery: 'sent' });
 
-  it('a_prompt_followed_by_a_prompt_of_another_turn_is_left_out_newest_first', () => {
+  it('every_sent_prompt_is_listed_newest_first_whatever_follows_it', () => {
     const state = fromLatest(page([prompt(1, 'a'), prompt(3, 'b'), prompt(5, 'b'), prompt(7, 'c')], 1, 7));
-    expect(sentPromptSeqs(state)).toEqual([7]);
-    expect(sentPromptSeqs(fromLatest(page([prompt(1, 'a'), prompt(3, 'a'), prompt(5, 'a')], 1, 5)))).toEqual([5, 3, 1]);
+    expect(sentPromptSeqs(state)).toEqual([7, 5, 3, 1]);
+  });
+
+  it('the_closing_prompt_is_the_first_later_prompt_of_another_turn', () => {
+    const state = fromLatest(page([prompt(1, 'a'), prompt(3, 'a'), prompt(5, 'b'), prompt(7, 'c')], 1, 7));
+    expect(closingPromptSeq(state, 1)).toBe(5);
+    expect(closingPromptSeq(state, 3)).toBe(5);
+    expect(closingPromptSeq(state, 5)).toBe(7);
+    expect(closingPromptSeq(state, 7)).toBeUndefined();
+    expect(closingPromptSeq(state, 99)).toBeUndefined();
+  });
+
+  it('a_status_named_like_an_object_property_ranks_as_final', () => {
+    const a = fromLatest(page([tool(2, 'in_progress')], 1, 2));
+    expect(appendPage(a, page([tool(4, 'constructor')], 4, 4)).items[0]).toMatchObject({ status: 'constructor' });
   });
 });
 

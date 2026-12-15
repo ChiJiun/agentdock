@@ -30,6 +30,8 @@ let world: Record<string, SimEvent[]>;
 let pages: Record<string, TranscriptPage> | undefined;
 let held: Array<{ args: Record<string, unknown>; release: () => void }>;
 let holdAll: boolean;
+let failing: Set<string>;
+let clock: number | undefined;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
@@ -66,11 +68,15 @@ beforeEach(() => {
   pages = undefined;
   held = [];
   holdAll = false;
+  failing = new Set();
+  clock = undefined;
   tauri.storeChanged = undefined;
   tauri.invoke.mockReset();
   tauri.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
     if (command !== 'transcript_page') throw new Error(`unexpected command ${command}`);
     const sessionId = String(args.sessionId);
+    if (failing.has(sessionId)) throw { code: 'store_error', message: 'x' };
+    if (clock !== undefined && typeof args.afterSeq === 'number' && args.afterSeq <= 1) clock += 400;
     const answer = pages?.[sessionId] ?? simPage(world[sessionId] ?? [], { afterSeq: args.afterSeq as number | null, beforeSeq: args.beforeSeq as number | null }, Number(args.limit));
     if (holdAll) await new Promise<void>(release => held.push({ args, release }));
     return answer;
@@ -322,6 +328,43 @@ describe('TranscriptView paging and following', () => {
     expect(document.activeElement).toBe(log);
   });
 
+  it('load_earlier_clicked_again_while_it_is_still_loading_sends_one_request', async () => {
+    world.s1 = Array.from({ length: 700 }, (_, i) => delta(i + 1, 'x', { turn: `t${i}` }));
+    const { page } = await render();
+    holdAll = true;
+    const more = button(page, 'Load earlier')!;
+    await act(async () => { more.click(); more.click(); more.click(); });
+    await flush();
+    expect(held.filter(h => h.args.beforeSeq !== null)).toHaveLength(1);
+    holdAll = false;
+    await act(async () => { held.splice(0).forEach(h => h.release()); });
+    await flush();
+    expect(seqsOnScreen(page)).toHaveLength(700);
+  });
+
+  it('a_late_load_earlier_answer_of_the_old_session_leaves_the_new_one_alone', async () => {
+    world.a = Array.from({ length: 700 }, (_, i) => delta(i + 1, 'a', { turn: `a${i}` }));
+    failing.add('b');
+    const { page, rerender } = await render('a');
+    holdAll = true;
+    await act(async () => { button(page, 'Load earlier')?.click(); });
+    await flush();
+    const early = held.filter(h => h.args.beforeSeq !== null);
+    holdAll = false;
+    await rerender('b');
+    expect(page.querySelector('[role="alert"]')).toBeTruthy();
+    await act(async () => { early.forEach(h => h.release()); });
+    await flush();
+    expect(page.querySelector('[role="alert"]')).toBeTruthy();
+  });
+
+  it('a_latest_page_of_events_that_make_no_item_does_not_say_the_session_is_empty_while_earlier_exists', async () => {
+    world.s1 = [delta(1, 'old'), ...noise(2, 600)];
+    const { page } = await render();
+    expect(button(page, 'Load earlier')).toBeTruthy();
+    expect(page.textContent).not.toContain(t('en-US', 'transcript.empty'));
+  });
+
   it('a_text_over_64_kib_is_cut_by_bytes_where_the_backend_cuts_it', async () => {
     const piece = '你'.repeat(10000);
     const events = Array.from({ length: 4 }, (_, i) => delta(i + 1, piece));
@@ -450,12 +493,74 @@ describe('delivery of a prompt that was still sent', () => {
     expect(rereads.map(a => a.afterSeq).sort()).toEqual([0, 1, 2, 3, 4]);
   });
 
-  it('a_prompt_cut_off_by_a_later_prompt_of_another_turn_is_not_read_again', async () => {
+  const wholeDelivery = (events: SimEvent[]) =>
+    wholeItems(events).flatMap(i => i.kind === 'user_prompt' ? [t('en-US', `transcript.delivery.${i.delivery}`)] : []);
+
+  it('reply_turn_end_and_the_next_prompt_arriving_together_settle_the_first_prompt', async () => {
+    world.s1 = [prompt(1, 't1')];
+    const { page } = await render();
+    await grow('s1', [delta(2, 'answer', { turn: 't1' }), { seq: 3, kind: 'end' }, prompt(4, 't2')]);
+    expect(deliveryText(page)).toEqual(wholeDelivery(world.s1));
+    expect(deliveryText(page)[0]).toBe(t('en-US', 'transcript.delivery.agent_responded'));
+    const reads = calls().filter(a => a.afterSeq === 0).length;
+    await grow('s1', [noise(5, 1)[0]!]);
+    await grow('s1', [noise(6, 1)[0]!]);
+    expect(calls().filter(a => a.afterSeq === 0)).toHaveLength(reads);
+  });
+
+  it('the_same_through_the_one_second_wait', async () => {
+    world.s1 = [prompt(1, 't1')];
+    const { page } = await render();
+    await grow('s1', noise(2, 1));
+    await grow('s1', [delta(3, 'answer', { turn: 't1' }), { seq: 4, kind: 'end' }]);
+    await grow('s1', [prompt(5, 't2')]);
+    expect(deliveryText(page)[0]).toBe(t('en-US', 'transcript.delivery.sent'));
+    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 200)); });
+    await flush();
+    expect(deliveryText(page)).toEqual(wholeDelivery(world.s1));
+    const reads = calls().filter(a => a.afterSeq === 0).length;
+    await grow('s1', noise(6, 1));
+    await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    expect(calls().filter(a => a.afterSeq === 0)).toHaveLength(reads);
+  });
+
+  it('a_prompt_closed_by_the_next_turn_with_no_reply_stays_sent_and_is_read_no_more', async () => {
     world.s1 = [prompt(1, 't1'), prompt(2, 't2')];
-    await render();
+    const { page } = await render();
     await grow('s1', [delta(3, 'for nobody', { turn: 't9' })]);
+    const reads = calls().filter(a => a.afterSeq === 0).length;
+    expect(reads).toBe(0);
+    expect(deliveryText(page)).toEqual(wholeDelivery(world.s1));
+  });
+
+  it('waiting_prompts_wake_at_the_earliest_deadline', async () => {
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => clock ?? 0);
+    try {
+      clock = 10_000;
+      world.s1 = [prompt(1), prompt(2)];
+      await render();
+      await grow('s1', noise(3, 1));
+      const reads = (afterSeq: number) => calls().filter(a => a.afterSeq === afterSeq).length;
+      expect(reads(1)).toBe(1);
+      await grow('s1', noise(4, 1));
+      clock = 11_200;
+      await act(async () => { await new Promise(r => setTimeout(r, 350)); });
+      await flush();
+      expect(reads(1)).toBe(2);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('a_sent_prompt_loaded_by_load_earlier_is_not_read_again_before_anything_new_arrives', async () => {
+    world.s1 = [prompt(1), ...noise(2, 700)];
+    const { page } = await render();
+    await act(async () => { button(page, 'Load earlier')?.click(); });
+    await flush();
+    expect(deliveryText(page)).toHaveLength(1);
+    await act(async () => { tauri.storeChanged?.({ payload: { head_seq: 701 } }); });
+    await flush();
     expect(calls().filter(a => a.afterSeq === 0)).toHaveLength(0);
-    expect(calls().filter(a => a.afterSeq === 1)).toHaveLength(1);
   });
 
   it('the_same_prompt_is_read_again_at_most_once_a_second_and_a_waiting_read_still_happens', async () => {

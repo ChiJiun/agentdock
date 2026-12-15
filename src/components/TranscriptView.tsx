@@ -7,7 +7,7 @@ import {
   type TranscriptErrorCode, type TranscriptItem,
 } from '../ipc/transcript';
 import {
-  appendPage, fromLatest, latestPlanSeq, prependPage, sentPromptSeqs, setDelivery, type TranscriptState,
+  appendPage, closingPromptSeq, fromLatest, latestPlanSeq, prependPage, sentPromptSeqs, setDelivery, type TranscriptState,
 } from '../lib/transcriptState';
 
 /** Sent prompts whose delivery is re-read per pass, after the ones already settled against this `lastSeq` are skipped. */
@@ -147,13 +147,18 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
           if (page.last_seq <= after) break;
         }
         let read = false;
-        const stale = sentPromptSeqs(r.state).filter(seq => r.state!.lastSeq > (r.checked.get(seq) ?? -1));
+        const settled = r.state;
+        const stale = sentPromptSeqs(settled).filter(seq => {
+          const done = r.checked.get(seq) ?? -1;
+          const closing = closingPromptSeq(settled, seq);
+          return settled.lastSeq > done && !(closing !== undefined && done >= closing);
+        });
+        let nextWait = Infinity;
         for (const seq of stale.slice(0, DELIVERY_REFRESH_MAX)) {
           const known = r.state.lastSeq;
           const wait = (r.readAt.get(seq) ?? -Infinity) + DELIVERY_REFRESH_MS - Date.now();
           if (wait > 0) {
-            clearTimeout(r.timer);
-            r.timer = setTimeout(() => { if (r.alive) r.wake(); }, wait);
+            nextWait = Math.min(nextWait, wait);
             continue;
           }
           read = true;
@@ -166,6 +171,10 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
             r.state = setDelivery(r.state, seq, prompt.delivery);
             publish(r);
           }
+        }
+        if (nextWait < Infinity) {
+          clearTimeout(r.timer);
+          r.timer = setTimeout(() => { if (r.alive) r.wake(); }, nextWait);
         }
         if (read && stale.length > DELIVERY_REFRESH_MAX) r.dirty = true;
       }
@@ -219,6 +228,7 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
         heightBefore.current = box.current?.scrollHeight ?? null;
         focusAfterEarlier.current = true;
         r.state = prependPage(r.state, page);
+        for (const item of page.items) if (item.kind === 'user_prompt' && item.delivery === 'sent') r.checked.set(item.seq, r.state.lastSeq);
         publish(r);
       }
       setFailure(undefined);
@@ -269,7 +279,7 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
         {state.hasEarlier && <button ref={earlierButton} type="button" className="transcript-earlier" aria-disabled={loadingEarlier} onClick={() => void loadEarlier()}>
           {tr(loadingEarlier ? 'transcript.loadingEarlier' : 'transcript.loadEarlier')}
         </button>}
-        {state.items.length === 0 && <p className="transcript-status">{tr('transcript.empty')}</p>}
+        {state.items.length === 0 && !state.hasEarlier && <p className="transcript-status">{tr('transcript.empty')}</p>}
         {state.items.map(item => <ItemView key={`${item.kind}:${item.kind === 'agent_text' ? item.first_seq : item.seq}`} item={item} planSeq={planSeq}/>)}
       </>}
     </div>

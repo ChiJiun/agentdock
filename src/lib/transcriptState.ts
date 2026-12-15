@@ -49,8 +49,8 @@ export interface TranscriptState {
 
 const startOf = (item: TranscriptItem) => item.kind === 'agent_text' ? item.first_seq : item.seq;
 /** pending < in_progress < completed = failed; an unknown status ranks with the final ones so it is never hidden. */
-const STATUS_RANK: Record<string, number> = { pending: 0, in_progress: 1 };
-const rank = (status: string) => STATUS_RANK[status] ?? 2;
+const STATUS_RANK = new Map([['pending', 0], ['in_progress', 1]]);
+const rank = (status: string) => STATUS_RANK.get(status) ?? 2;
 
 /** `older` and `newer` are the same `tool_call_id` in seq order. */
 function mergeTool(older: ToolCall, newer: ToolCall): ToolCall {
@@ -161,20 +161,25 @@ export function setDelivery(state: TranscriptState, seq: number, delivery: Deliv
   return changed ? { ...state, items } : state;
 }
 
-/**
- * Newest first. A prompt that any later prompt of another turn follows is left out: the backend
- * ends its search there with `sent`, so another read cannot change the answer.
- */
+/** Newest first. */
 export function sentPromptSeqs(state: TranscriptState): number[] {
   const seqs: number[] = [];
-  const later = new Set<string>();
-  for (let i = state.items.length - 1; i >= 0; i--) {
-    const item = state.items[i]!;
-    if (item.kind !== 'user_prompt') continue;
-    if (item.delivery === 'sent' && [...later].every(turn => turn === item.turn_id)) seqs.push(item.seq);
-    later.add(item.turn_id);
+  for (const item of state.items) if (item.kind === 'user_prompt' && item.delivery === 'sent') seqs.push(item.seq);
+  return seqs.reverse();
+}
+
+/**
+ * Seq of the first later prompt of another turn: the backend's search for the delivery of the
+ * prompt at `seq` ends there. A read that already covered that seq has the final answer (which
+ * can be `agent_responded`, `no_response` or `sent`); an older read has not.
+ */
+export function closingPromptSeq(state: TranscriptState, seq: number): number | undefined {
+  const own = state.items.find(item => item.kind === 'user_prompt' && item.seq === seq);
+  if (own?.kind !== 'user_prompt') return undefined;
+  for (const item of state.items) {
+    if (item.kind === 'user_prompt' && item.seq > seq && item.turn_id !== own.turn_id) return item.seq;
   }
-  return seqs;
+  return undefined;
 }
 
 /** Seq of the plan to show: a plan update replaces the whole plan, so only the newest is rendered. */

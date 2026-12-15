@@ -1599,6 +1599,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 
 .transcript { margin: 16px 0 }
 .transcript-scroll { max-height: 55vh; overflow-y: auto; display: flex; flex-direction: column; gap: 10px }
+.transcript-scroll:focus-visible { outline: 2px solid #b4d6a5; outline-offset: 2px }
 .transcript-item { padding: 10px 14px; border-radius: 8px; background: #1f2a24; color: #cddbd1; font-size: 13px; line-height: 1.6 }
 .transcript-user { background: #262e2c; border: 1px solid #35403a }
 .transcript-meta { color: #a8b9ae; font-size: 11px; font-weight: 650 }
