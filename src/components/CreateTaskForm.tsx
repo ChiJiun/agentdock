@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { adaptersList, lastAdapterReports, type AdapterConfig } from '../ipc/adapters';
@@ -41,6 +41,8 @@ export interface CreateTaskFormProps {
   onCancel?: () => void;
   /** True while the Add project dialog is open above this form; focus comes back here when it closes. */
   addProjectOpen?: boolean;
+  /** Tells the shell while a request is running; the shell then refuses to open or close any New task dialog. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 /**
@@ -59,11 +61,15 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   const [error, setError] = useState<string>();
   const [staleAdapter, setStaleAdapter] = useState(false);
   const [reloads, setReloads] = useState(0);
+  /** The project is fixed once chosen at open: a project switch in the background must not move the drop-down. */
+  const [lockedProject, setLockedProject] = useState<string | null>(null);
   const objectiveRef = useRef<HTMLTextAreaElement>(null);
   const addProjectButton = useRef<HTMLButtonElement>(null);
   const wasAddProjectOpen = useRef(false);
   const inFlight = useRef(false);
   const alive = useRef(true);
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     alive.current = true;
@@ -86,7 +92,8 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   useEffect(() => {
     const was = wasAddProjectOpen.current;
     wasAddProjectOpen.current = props.addProjectOpen === true;
-    if (was && props.addProjectOpen !== true) (addProjectButton.current ?? objectiveRef.current)?.focus();
+    // Later than the shell's own effects: the form is inert while the Add project dialog is on top.
+    if (was && props.addProjectOpen !== true) setTimeout(() => (addProjectButton.current ?? objectiveRef.current)?.focus(), 0);
   }, [props.addProjectOpen]);
   const reloadAdapters = () => {
     setAdapters(null);
@@ -96,7 +103,11 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   };
 
   const live = (id: string | null | undefined) => id != null && projects.some(p => p.project_id === id) ? id : undefined;
-  const projectId = live(projectChoice) ?? live(props.initialProjectId) ?? projects[0]?.project_id ?? '';
+  const fallbackProject = live(props.initialProjectId) ?? projects[0]?.project_id ?? '';
+  const projectId = live(projectChoice) ?? live(lockedProject) ?? fallbackProject;
+  useEffect(() => {
+    if (lockedProject === null && fallbackProject !== '') setLockedProject(fallbackProject);
+  }, [lockedProject, fallbackProject]);
   const list = adapters ?? [];
   const known = (id: string | null | undefined) => id != null && list.some(a => a.id === id) ? id : undefined;
   const adapterId = known(adapterChoice) ?? known(props.initialAdapterId) ?? list[0]?.id ?? '';
@@ -109,12 +120,13 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   const submit = async () => {
     if (inFlight.current || !valid) return;
     inFlight.current = true;
+    props.onBusyChange?.(true);
     setBusy(true);
     setError(undefined);
     setStaleAdapter(false);
+    let taskId: string | undefined;
     try {
-      const taskId = await taskCreate(projectId, adapterId, objective);
-      props.onCreated(taskId, projectId);
+      taskId = await taskCreate(projectId, adapterId, objective);
     } catch (err) {
       if (alive.current) {
         const code = ipcErrorCode(err);
@@ -126,20 +138,45 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
           ? tr(`tasks.error.${code}` as MessageKey)
           : tr('tasks.error.unknown', { message }));
       }
+    }
+    try {
+      // Outside the try above: the task exists now, so a throwing callback must never show "creation failed".
+      if (taskId !== undefined) props.onCreated(taskId, projectId);
+    } catch (err) {
+      console.error('CreateTaskForm onCreated threw', err);
     } finally {
       inFlight.current = false;
+      props.onBusyChange?.(false);
       if (alive.current) setBusy(false);
     }
   };
+  useEffect(() => {
+    if (error !== undefined) alertRef.current?.focus();
+  }, [error]);
 
-  return <div className="switcher-backdrop">
+  function trapTab(event: KeyboardEvent<HTMLElement>) {
+    if (event.key !== 'Tab' || event.nativeEvent.isComposing) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), select:not([disabled]), textarea:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+    if (focusable.length === 0) { event.preventDefault(); return; }
+    const first = focusable[0]!;
+    const last = focusable[focusable.length - 1]!;
+    const outside = !dialog.contains(document.activeElement);
+    if (event.shiftKey && (document.activeElement === first || outside)) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && (document.activeElement === last || outside)) { event.preventDefault(); first.focus(); }
+  }
+
+  return <div className="switcher-backdrop" data-create-task>
     <section
+      ref={dialogRef}
       tabIndex={-1}
       className="switcher create-task"
       role="dialog"
       aria-modal="true"
       aria-labelledby="create-task-title"
       onKeyDown={event => {
+        trapTab(event);
         if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
         event.preventDefault();
         event.stopPropagation();
@@ -183,7 +220,7 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
             {tooLong && <> {tr('tasks.create.tooLong', { max: OBJECTIVE_MAX.toLocaleString('en-US') })}</>}
           </small>
         </div>
-        {error !== undefined && <p className="adapter-error" role="alert">{error}</p>}
+        {error !== undefined && <p ref={alertRef} tabIndex={-1} className="adapter-error" role="alert">{error}</p>}
         <div className="composer-buttons">
           <button type="button" className="primary-button" disabled={busy || !valid} onClick={() => void submit()}>
             {tr(busy ? 'tasks.create.creating' : 'tasks.create.submit')}

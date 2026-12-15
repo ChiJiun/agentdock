@@ -97,6 +97,9 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [addingProject, setAddingProject] = useState(false);
   const [creatingTask, setCreatingTask] = useState<number | null>(null);
   const dialogGen = useRef(0);
+  /** True from the moment a New task request is sent until its result is handled; no dialog can open or close meanwhile. */
+  const createInFlight = useRef(false);
+  const shell = useRef<HTMLDivElement>(null);
   const taskOpener = useRef<HTMLElement | null>(null);
   const newTaskButton = useRef<HTMLButtonElement>(null);
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
@@ -156,12 +159,14 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const closeMonitor = useCallback(() => { setMonitorOpen(false); bell.current?.focus(); }, []);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
   const openCreateTask = () => {
+    if (creatingTask !== null || createInFlight.current) return;
     taskOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogGen.current += 1;
     setCreatingTask(dialogGen.current);
   };
   /** After a success the opener may be the empty-state button, which the new task removes: focus the sidebar button then. */
   const closeCreateTask = (created = false) => {
+    if (createInFlight.current && !created) return;
     dialogGen.current += 1;
     setCreatingTask(null);
     const opener = taskOpener.current;
@@ -177,7 +182,18 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   };
   const onAdded = (view: ProjectView) => { setAddingProject(false); selectProject(view.project_id); refetch(); };
 
-  return <div className="app-shell" style={{ height: 'auto', flex: 1 }}>
+  // While the New task dialog is open, everything outside the topmost dialog is out of reach for pointer and keyboard.
+  useEffect(() => {
+    const root = shell.current;
+    if (creatingTask === null || !root) return;
+    const top = root.querySelector(addingProject ? '[data-add-project]' : '[data-create-task]');
+    const others = [...root.children].filter(child => child !== top) as HTMLElement[];
+    const previous = others.map(element => element.inert);
+    others.forEach(element => { element.inert = true; });
+    return () => others.forEach((element, index) => { element.inert = previous[index]!; });
+  }, [creatingTask, addingProject]);
+
+  return <div ref={shell} className="app-shell" style={{ height: 'auto', flex: 1 }}>
     <TaskSidebar
       projects={projects}
       selectedProjectId={project?.project_id ?? null}
@@ -235,6 +251,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       addProjectOpen={addingProject}
       onAddProject={() => setAddingProject(true)}
       onCancel={() => closeCreateTask()}
+      onBusyChange={busy => { createInFlight.current = busy; }}
     />}
     {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;

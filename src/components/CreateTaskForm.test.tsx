@@ -347,7 +347,99 @@ describe('CreateTaskForm', () => {
     await mount(true);
     (document.activeElement as HTMLElement).blur();
     await mount(false);
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
     expect(document.activeElement).toBe([...container.querySelectorAll('button')].find(b => b.textContent === 'Add project'));
+  });
+
+  it('keeps the project drop-down fixed once chosen at open; a later initialProjectId change does not move it', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const mount = (initialProjectId: string) => act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><CreateTaskForm projects={PROJECTS} initialProjectId={initialProjectId} onCreated={vi.fn()} onAddProject={vi.fn()}/></LanguageProvider>);
+    });
+    await mount('p1');
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    expect(select(container, 'project').value).toBe('p1');
+    await mount('p2');
+    expect(select(container, 'project').value).toBe('p1');
+  });
+
+  it('picks the initial project when projects only arrive after the form opened (Add project flow)', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const mount = (projects: ProjectView[], initialProjectId?: string) => act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><CreateTaskForm projects={projects} initialProjectId={initialProjectId} onCreated={vi.fn()} onAddProject={vi.fn()}/></LanguageProvider>);
+    });
+    await mount([]);
+    await mount(PROJECTS, 'p2');
+    expect(select(container, 'project').value).toBe('p2');
+  });
+
+  it('does not report "creation failed" when the onCreated callback throws, and does not send again', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><CreateTaskForm projects={PROJECTS} onCreated={() => { throw new Error('shell broke'); }} onAddProject={vi.fn()} onCancel={vi.fn()}/></LanguageProvider>);
+    });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    await typeObjective(container, 'Go');
+    await act(async () => { createButton(container!).click(); });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(calls()).toHaveLength(1);
+    expect(errors).toHaveBeenCalled();
+    errors.mockRestore();
+  });
+
+  it('moves focus to the error message after a failure, and Escape still works from there', async () => {
+    create = () => { throw { code: 'internal', message: 'x' }; };
+    const { page, onCancel } = await render();
+    await typeObjective(page, 'Go');
+    await act(async () => { createButton(page).click(); });
+    const alert = page.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(document.activeElement).toBe(alert);
+    await act(async () => { alert.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps Tab and Shift+Tab inside the dialog', async () => {
+    const { page } = await render();
+    await typeObjective(page, 'Go');
+    const focusable = [...page.querySelectorAll<HTMLElement>('button:not([disabled]), select:not([disabled]), textarea')];
+    const first = focusable[0]!;
+    const last = focusable[focusable.length - 1]!;
+    expect(first.tagName).toBe('SELECT');
+    expect(last.textContent).toBe('Cancel');
+    last.focus();
+    const tab = (el: HTMLElement, shiftKey: boolean) => {
+      const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+      act(() => { el.dispatchEvent(event); });
+      return event.defaultPrevented;
+    };
+    expect(tab(last, false)).toBe(true);
+    expect(document.activeElement).toBe(first);
+    expect(tab(first, true)).toBe(true);
+    expect(document.activeElement).toBe(last);
+    page.querySelector('textarea')!.focus();
+    expect(tab(page.querySelector('textarea')!, false)).toBe(false);
+  });
+
+  it('reports busy to the shell around the request, also after a failure', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const onBusyChange = vi.fn();
+    create = () => { throw { code: 'internal', message: 'x' }; };
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><CreateTaskForm projects={PROJECTS} onCreated={vi.fn()} onAddProject={vi.fn()} onBusyChange={onBusyChange}/></LanguageProvider>);
+    });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    await typeObjective(container, 'Go');
+    await act(async () => { createButton(container!).click(); });
+    expect(onBusyChange.mock.calls).toEqual([[true], [false]]);
   });
 
   it('renders in zh-TW', async () => {
