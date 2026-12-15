@@ -1,0 +1,23 @@
+{
+  "view": {
+    "project_id": "prj_01JD0000000000000000000000",
+    "name": "我的 repo",
+    "local_path": "C:\\src\\my repo",
+    "remote_origin": "https://github.com/owner/my-repo.git",
+    "default_branch": "main",
+    "policy_tier": 2,
+    "created_at": "2026-12-10T08:00:00.000Z"
+  },
+  "error_codes": [
+    "not_found",
+    "not_repo_root",
+    "already_registered",
+    "nested_path",
+    "unknown_project",
+    "has_open_tasks",
+    "bad_name",
+    "untrusted_repo_config",
+    "git_failed",
+    "store_failed"
+  ]
+}

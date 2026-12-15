@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use agentdock_core::payload::session::{MessageChannel, PromptOrigin};
 use agentdock_core::{
     AdapterId, EventBody, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
-    TaskId, TurnId,
+    TaskId, TurnId, SCHEMA_VERSION,
 };
 use agentdock_store::{Store, TaskSessionRow};
 use serde::Serialize;
@@ -239,46 +239,59 @@ pub fn transcript_page_of(
     })
 }
 
-fn decoded(events: &[EventEnvelope]) -> Vec<(u64, EventBody)> {
-    // Unknown (newer) or undecodable events are skipped, never an error.
+/// `None` for an event that is skipped (a newer schema, an unknown type or an undecodable
+/// payload): it stays in place so that it still separates two deltas.
+fn decoded(events: &[EventEnvelope]) -> Vec<(u64, Option<EventBody>)> {
     events
         .iter()
-        .filter_map(|e| Some((e.seq, e.body().ok()?)))
+        .map(|e| {
+            let body = if e.schema_version == SCHEMA_VERSION {
+                e.body().ok()
+            } else {
+                None
+            };
+            (e.seq, body)
+        })
         .collect()
 }
 
-/// One pass over the page's events; `more` is called at most once, only when a prompt's
-/// delivery is still open at the end of the page.
+/// One pass over the page's events. A delta merges into the item before it only when the
+/// event right before it was a delta of the same turn and channel. `more` is called at most
+/// once, only when a prompt's delivery is still open at the end of the page.
 pub fn build_items(
     page: &[EventEnvelope],
     more: impl FnOnce() -> Vec<EventEnvelope>,
 ) -> Vec<TranscriptItem> {
     let bodies = decoded(page);
     let mut items: Vec<TranscriptItem> = Vec::new();
-    for (seq, body) in &bodies {
-        let seq = *seq;
+    let mut prev_was_delta = false;
+    for (seq, body) in bodies.iter().cloned() {
+        let was_delta = std::mem::replace(&mut prev_was_delta, false);
         match body {
-            EventBody::SessionPromptSubmitted(p) => items.push(TranscriptItem::UserPrompt {
+            Some(EventBody::SessionPromptSubmitted(p)) => items.push(TranscriptItem::UserPrompt {
                 seq,
                 turn_id: p.turn_id.clone(),
                 origin: p.origin,
                 text: bounded("", p.content.text.as_deref().unwrap_or("")),
                 delivery: Delivery::Sent,
             }),
-            EventBody::SessionMessageDelta(p) => {
+            Some(EventBody::SessionMessageDelta(p)) => {
+                prev_was_delta = true;
                 let add = p.content.text.as_deref().unwrap_or("");
-                if let Some(TranscriptItem::AgentText {
-                    last_seq,
-                    turn_id,
-                    channel,
-                    text,
-                    ..
-                }) = items.last_mut()
-                {
-                    if *turn_id == p.turn_id && *channel == p.channel {
-                        *last_seq = seq;
-                        *text = bounded(text, add);
-                        continue;
+                if was_delta {
+                    if let Some(TranscriptItem::AgentText {
+                        last_seq,
+                        turn_id,
+                        channel,
+                        text,
+                        ..
+                    }) = items.last_mut()
+                    {
+                        if *turn_id == p.turn_id && *channel == p.channel {
+                            *last_seq = seq;
+                            *text = bounded(text, add);
+                            continue;
+                        }
                     }
                 }
                 items.push(TranscriptItem::AgentText {
@@ -300,11 +313,11 @@ pub fn build_items(
 /// `no_response` when the turn (or the session) ended first, otherwise `sent`.
 fn set_deliveries(
     items: &mut [TranscriptItem],
-    bodies: &[(u64, EventBody)],
+    bodies: &[(u64, Option<EventBody>)],
     more: impl FnOnce() -> Vec<EventEnvelope>,
 ) {
     let mut more = Some(more);
-    let mut extra: Vec<(u64, EventBody)> = Vec::new();
+    let mut extra: Vec<(u64, Option<EventBody>)> = Vec::new();
     for item in items.iter_mut() {
         let TranscriptItem::UserPrompt {
             seq,
@@ -327,31 +340,32 @@ fn set_deliveries(
     }
 }
 
-/// `None` while the turn is still open at the end of `events`.
+/// `None` while the turn is still open at the end of `events`; skipped events (`None`
+/// bodies) are not evidence.
 fn verdict_of<'a>(
-    events: impl Iterator<Item = &'a (u64, EventBody)>,
+    events: impl Iterator<Item = &'a (u64, Option<EventBody>)>,
     turn: &TurnId,
 ) -> Option<Delivery> {
     let same = |t: &Option<TurnId>| t.as_ref().is_none_or(|t| t == turn);
     for (_, body) in events {
         match body {
-            EventBody::SessionMessageDelta(p)
+            Some(EventBody::SessionMessageDelta(p))
                 if p.channel == MessageChannel::AgentMessage && same(&p.turn_id) =>
             {
                 return Some(Delivery::AgentResponded)
             }
-            EventBody::SessionToolCall(p) if same(&p.turn_id) => {
+            Some(EventBody::SessionToolCall(p)) if same(&p.turn_id) => {
                 return Some(Delivery::AgentResponded)
             }
-            EventBody::SessionPlanUpdated(_) => return Some(Delivery::AgentResponded),
-            EventBody::SessionStateChanged(p)
+            Some(EventBody::SessionPlanUpdated(_)) => return Some(Delivery::AgentResponded),
+            Some(EventBody::SessionStateChanged(p))
                 if (p.stop_reason.is_some() && same(&p.turn_id))
                     || p.to.is_terminal()
                     || p.to == SessionState::Disconnected =>
             {
                 return Some(Delivery::NoResponse)
             }
-            EventBody::SessionPromptSubmitted(p) if p.turn_id != *turn => {
+            Some(EventBody::SessionPromptSubmitted(p)) if p.turn_id != *turn => {
                 return Some(Delivery::Sent)
             }
             _ => {}
@@ -362,7 +376,8 @@ fn verdict_of<'a>(
 
 /// `head + add`, cut at [`MAX_ITEM_TEXT`] bytes (on a char boundary) with [`SHORTENED`].
 fn bounded(head: &str, add: &str) -> String {
-    if head.ends_with(SHORTENED) {
+    // Invariant: an uncut text is <= MAX_ITEM_TEXT and a cut one is >= MAX_ITEM_TEXT - 3 plus the marker, so > MAX_ITEM_TEXT.
+    if head.len() > MAX_ITEM_TEXT {
         return head.to_owned();
     }
     let mut text = format!("{head}{add}");

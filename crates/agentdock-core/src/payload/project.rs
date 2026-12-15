@@ -261,6 +261,101 @@ fn has_userinfo(url: &str) -> bool {
     })
 }
 
+/// `git remote get-url` output (the user's `insteadOf` already applied) as a remote safe to
+/// record, or `None`. An allow-list, never a best-effort strip, because the event log cannot be
+/// edited afterwards:
+/// * `<scheme>://[<user>@]<host>[:<port>]/<path>` with scheme `https`, `http`, `ssh` or `git`
+///   (lower case), nothing between `://` and the host and a non-empty path without `@`;
+/// * scp form `[<user>@]<host>:<path>`: a host of two or more characters and a non-empty path
+///   without `@` that does not start with `:`. That refuses git's remote-helper form
+///   `<helper>::<address>` (`^[A-Za-z][A-Za-z0-9+.-]*::`), whose "host" is a helper name and whose
+///   address may hold a secret, and anything that reads as one once the user is dropped.
+///
+/// The whole string is printable ASCII without `\`, `?`, `#`, `[`, `]` or spaces; `host` is
+/// letters, digits, `.`, `-` and `_` (no IPv6 literal); at most one `@` comes before the host. The
+/// user part is dropped, so the result names the host git and curl connect to and has no
+/// userinfo. The result must not carry a [`CREDENTIAL_MARKERS`] entry (ASCII case ignored): the
+/// redactor is not trusted to recognise every token shape left in a host or path.
+pub fn recordable_remote(url: &str) -> Option<String> {
+    let out = remote_shape(url)?;
+    let lower = out.to_ascii_lowercase();
+    (!CREDENTIAL_MARKERS.iter().any(|m| lower.contains(m))).then_some(out)
+}
+
+fn remote_shape(url: &str) -> Option<String> {
+    if url.is_empty()
+        || !url.bytes().all(|b| b.is_ascii_graphic())
+        || url.contains(['\\', '?', '#', '[', ']'])
+    {
+        return None;
+    }
+    if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(scheme, "https" | "http" | "ssh" | "git") {
+            return None;
+        }
+        let (authority, path) = rest.split_once('/')?;
+        let hostport = without_user(authority)?;
+        let (host, port) = match hostport.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (hostport, None),
+        };
+        let port_ok = |p: &str| (1..=5).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit());
+        return (!path.is_empty()
+            && !path.contains('@')
+            && host_ok(host)
+            && port.is_none_or(port_ok))
+        .then(|| format!("{scheme}://{hostport}/{path}"));
+    }
+    let (user_host, path) = url.split_once(':')?;
+    if user_host.contains('/') {
+        return None;
+    }
+    let host = without_user(user_host)?;
+    // `C:path` is a drive-relative path to git on Windows, not a host; a one-letter host would
+    // read as one once the user is dropped.
+    let drive = host.len() == 1;
+    let helper_like = path.starts_with(':');
+    (host_ok(host) && !drive && !helper_like && !path.is_empty() && !path.contains('@'))
+        .then(|| format!("{host}:{path}"))
+}
+
+/// Text that marks a token, or a user name that stands for one, in a remote URL.
+pub const CREDENTIAL_MARKERS: &[&str] = &[
+    "x-access-token",
+    "x-token-auth",
+    "oauth2",
+    "gitlab-ci-token",
+    "private-token",
+    "private_token",
+    "access-token",
+    "access_token",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "glpat-",
+];
+
+/// `[<user>@]<host...>` without the user; `None` for an empty user. A second `@` stays in the
+/// host, which [`host_ok`] refuses.
+fn without_user(authority: &str) -> Option<&str> {
+    match authority.split_once('@') {
+        None => Some(authority),
+        Some((user, host)) if !user.is_empty() => Some(host),
+        Some(_) => None,
+    }
+}
+
+fn host_ok(host: &str) -> bool {
+    !host.is_empty()
+        && !host.starts_with(['-', '.'])
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 /// The user changed the project's tier; the store accepts it from the user only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectPolicyTierChangedPayload {
@@ -295,6 +390,202 @@ mod tests {
                              "path": "package.json", "detail": "npm: stripe"}],
                "evidence_truncated": false, "listing_truncated": false,
                "declaration": {"status": "absent"}})
+    }
+
+    #[test]
+    fn recordable_remote_examples() {
+        for (url, want) in [
+            (
+                "https://u:p@example.invalid/o/r.git",
+                Some("https://example.invalid/o/r.git"),
+            ),
+            (
+                "http://h.example:8080/o/r.git",
+                Some("http://h.example:8080/o/r.git"),
+            ),
+            ("ssh://git@h.example:22/o/r", Some("ssh://h.example:22/o/r")),
+            ("git://h.example/o/r.git", Some("git://h.example/o/r.git")),
+            ("https://h/o@r", None),
+            ("https://h.example/oauth2:tok/o", None),
+            ("https://h.example/x-access-token/o/r.git", None),
+            ("https://h.example/X-Access-Token/o", None),
+            ("https://h.example/glpat-abc/o", None),
+            (
+                "https://x-access-token:ghp_abc@github.com/o/r.git",
+                Some("https://github.com/o/r.git"),
+            ),
+            ("https://h.example/o/GHP_abc", None),
+            ("ssh://h.example/o:r", Some("ssh://h.example/o:r")),
+            (
+                "https://h.example/o/tokenizers.git",
+                Some("https://h.example/o/tokenizers.git"),
+            ),
+            ("git@github.com:o/r.git", Some("github.com:o/r.git")),
+            ("github.com:o/r.git", Some("github.com:o/r.git")),
+            ("h.example:/srv/r.git", Some("h.example:/srv/r.git")),
+            ("https:///someone:secret@h.example/o/r.git", None),
+            ("https:////u:p@h/x", None),
+            ("https://a@b@c/x", None),
+            ("https://@h/x", None),
+            ("https://evil\\@github.com/o", None),
+            ("https://h.example/o/r.git?private_token=abc", None),
+            ("https://example.invalid?tok@en/o/r.git", None),
+            ("https://evil.example#@github.com/v/r.git", None),
+            ("https://h.example/o/r.git#frag", None),
+            ("https://[::1]/o/r.git", None),
+            ("ssh://git@[2001:db8::1]:22/o/r", None),
+            ("[::1]:o/r.git", None),
+            ("HTTPS://u:p@h.example/o", None),
+            ("Https://h.example/o", None),
+            ("file:///c/repo", None),
+            ("ftp://h.example/o", None),
+            ("x::https://a@b/c", None),
+            ("https://h.example", None),
+            ("https://h.example/", None),
+            ("https://h.example:/o", None),
+            ("https://h.example:x/o", None),
+            ("https://-oProxy/o", None),
+            ("https://h ex/o", None),
+            ("https://h.example/o\tr", None),
+            ("https://hé.example/o", None),
+            ("C:repo", None),
+            ("./repo", None),
+            ("/srv/repo.git", None),
+            ("a@b@h:o/r", None),
+            ("git@h:o/r", None),
+            ("h:o@r", None),
+            ("h.example:o/r:x", Some("h.example:o/r:x")),
+            ("h.example:x-access-token/o", None),
+            ("mytok::SECRET/o", None),
+            ("fd::3", None),
+            ("hg::/p", None),
+            ("a.b::x", None),
+            ("h_1::x", None),
+            ("git@a.b::x", None),
+            ("us:secret@github.com:o/r", None),
+            ("hh:o@r", None),
+            ("hh:o/r", Some("hh:o/r")),
+            ("[git@github.com:22]:o/r", None),
+            ("https://h.example/r/https://u:p@h/o", None),
+            ("", None),
+        ] {
+            assert_eq!(recordable_remote(url).as_deref(), want, "{url}");
+        }
+    }
+
+    /// The host curl and git connect to: scheme-relative slashes skipped, the authority ends at
+    /// `/`, `?` or `#`, the userinfo ends at the first `@`, the port starts at the last `:`.
+    /// scp form: the host is what lies between the first `@` and the first `:`.
+    fn curl_host(url: &str) -> String {
+        if let Some((_, rest)) = url.split_once("://") {
+            let rest = rest.trim_start_matches('/');
+            let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+            let hostport = authority.split_once('@').map_or(authority, |(_, h)| h);
+            hostport
+                .rsplit_once(':')
+                .map_or(hostport, |(h, _)| h)
+                .to_owned()
+        } else {
+            let before = url.split_once(':').map_or(url, |(h, _)| h);
+            before.split_once('@').map_or(before, |(_, h)| h).to_owned()
+        }
+    }
+
+    /// Remote-shaped strings: scheme, userinfo, host, port, separator and path, each mostly
+    /// well-formed and sometimes with characters out of place, so that about a fifth of them are
+    /// recorded and the rest probe the refusals.
+    fn remote_like() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::collection::vec;
+        use proptest::prop_oneof;
+        use proptest::sample::select;
+        use proptest::strategy::Strategy;
+        let text = |chars: Vec<char>, len: std::ops::Range<usize>| {
+            vec(select(chars), len).prop_map(|v| v.into_iter().collect::<String>())
+        };
+        let noisy = || {
+            text(
+                vec![
+                    'a', '.', '-', '1', ':', '/', '@', '?', '#', '\\', ' ', '[', ']',
+                ],
+                0..6,
+            )
+        };
+        let fixed = |options: Vec<&'static str>| select(options).prop_map(str::to_owned);
+        (
+            prop_oneof![
+                6 => fixed(vec!["https://", "http://", "ssh://", "git://", ""]),
+                1 => fixed(vec!["https:///", "HTTPS://", "file://", "ftp://"]),
+            ],
+            prop_oneof![
+                6 => fixed(vec!["", "", "git@", "u:p@"]),
+                1 => fixed(vec!["@", "a@b@"]),
+                1 => noisy(),
+            ],
+            prop_oneof![
+                6 => text(vec!['a', 'b', '.', '-', '1'], 0..7).prop_map(|h| format!("h{h}")),
+                1 => noisy(),
+            ],
+            prop_oneof![
+                6 => fixed(vec!["", "", ":22"]),
+                1 => fixed(vec![":", ":x", ":123456"]),
+            ],
+            prop_oneof![
+                6 => fixed(vec!["/", ":"]),
+                1 => fixed(vec!["?", "#", ""]),
+            ],
+            prop_oneof![
+                6 => text(vec!['o', 'r', '/', '.', '-'], 1..8),
+                1 => text(vec!['o', '@', ':'], 1..4),
+                1 => noisy(),
+            ],
+        )
+            .prop_map(|(scheme, user, host, port, sep, path)| {
+                format!("{scheme}{user}{host}{port}{sep}{path}")
+            })
+    }
+
+    #[test]
+    fn recorded_remote_keeps_the_curl_host_and_no_userinfo() {
+        use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
+        let cases = 2048;
+        let recorded = std::cell::Cell::new(0u32);
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(cases),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
+        runner
+            .run(&remote_like(), |url| {
+                let Some(out) = recordable_remote(&url) else {
+                    return Ok(());
+                };
+                recorded.set(recorded.get() + 1);
+                let fail =
+                    |what: &str| Err(TestCaseError::fail(format!("{what}: {url:?} -> {out:?}")));
+                if curl_host(&out) != curl_host(&url) {
+                    return fail("host");
+                }
+                if out.contains(['?', '#', '\\']) || has_userinfo(&out) {
+                    return fail("query, fragment, backslash or userinfo");
+                }
+                let authority = out.split_once("://").map_or(out.as_str(), |(_, r)| r);
+                if authority[..authority.find(['/', ':']).unwrap_or(authority.len())].contains('@')
+                {
+                    return fail("user before the host");
+                }
+                if recordable_remote(&out).as_ref() != Some(&out) {
+                    return fail("not a fixed point");
+                }
+                Ok(())
+            })
+            .unwrap();
+        // Not vacuous: enough generated remotes are recorded for the checks above to bite. The
+        // seed is fixed, so the count is the same on every run: about a fifth of the cases, and the
+        // threshold is about half of that.
+        assert!(
+            recorded.get() >= cases / 10,
+            "only {} recorded",
+            recorded.get()
+        );
     }
 
     #[test]

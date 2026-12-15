@@ -7,7 +7,7 @@ use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId,
 use agentdock_desktop::commands::approvals::{
     approval_error_code, ApprovalRevealView, ApprovalView, Decision, PolicyHint,
 };
-use agentdock_orchestrator::ApprovalError;
+use agentdock_orchestrator::{ApprovalError, Segment};
 
 fn set(value: &serde_json::Value, key: &str) -> BTreeSet<String> {
     value[key]
@@ -54,6 +54,22 @@ fn all_hints() -> Vec<PolicyHint> {
     })
 }
 
+/// One of each `Segment` kind, in the order of the fixture's `segments`.
+fn all_segments() -> Vec<Segment> {
+    walk(
+        Segment::Text {
+            text: "curl -H 'Cookie: ".into(),
+        },
+        |s| match s {
+            Segment::Text { .. } => Some(Segment::Redacted {
+                rule: "auth_header".into(),
+            }),
+            Segment::Redacted { .. } => Some(Segment::Truncated { omitted: 9 }),
+            Segment::Truncated { .. } => None,
+        },
+    )
+}
+
 fn all_decisions() -> Vec<Decision> {
     walk(Decision::Approve, |d| match d {
         Decision::Approve => Some(Decision::Deny),
@@ -72,11 +88,16 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
         classified_kind: Some(PolicyClass::Command),
         operation_kind: "tool_call".into(),
         title: "Run the unit tests".into(),
-        command: Some("npm test -- --run".into()),
+        command: Some(vec![Segment::Text {
+            text: "npm test -- --run".into(),
+        }]),
         command_truncated: false,
         command_redacted: false,
-        locations: vec!["src/app.ts".into()],
+        locations: vec![vec![Segment::Text {
+            text: "src/app.ts".into(),
+        }]],
         locations_redacted: false,
+        marker_lookalike: false,
         incomplete: false,
         operation_fingerprint: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
         expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
@@ -148,4 +169,11 @@ fn approval_values_match_fixture() {
     for d in &all {
         assert!(parsed.contains(d), "{d:?} has no fixture value");
     }
+
+    // #176 round 2 review: one segment of each kind, exactly as the TS guard reads them.
+    assert_eq!(
+        serde_json::to_value(all_segments()).unwrap(),
+        fixture["segments"],
+        "a Segment kind or its fields drifted from the TS contract fixture"
+    );
 }

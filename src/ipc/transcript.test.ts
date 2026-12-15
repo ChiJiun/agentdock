@@ -35,6 +35,24 @@ describe('transcript IPC (P8-6a)', () => {
     expect(new Set(items.flatMap(i => ('delivery' in i ? [i.delivery] : [])))).toEqual(new Set(DELIVERIES));
   });
 
+  it('item_shape_requires_the_typed_fields', () => {
+    const prompt = fixture.page.items.find(i => i.kind === 'user_prompt')!;
+    const agent = fixture.page.items.find(i => i.kind === 'agent_text')!;
+    const page = (item: unknown) => ({ ...fixture.page, items: [item] });
+    expect(isTranscriptPage(page(prompt))).toBe(true);
+    expect(isTranscriptPage(page(agent))).toBe(true);
+    for (const field of ['turn_id', 'origin', 'text']) {
+      expect(isTranscriptPage(page({ ...prompt, [field]: undefined }))).toBe(false);
+    }
+    for (const field of ['channel', 'text']) {
+      expect(isTranscriptPage(page({ ...agent, [field]: undefined }))).toBe(false);
+    }
+    expect(isTranscriptPage(page({ ...agent, channel: 3 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...agent, turn_id: 3 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...agent, turn_id: null }))).toBe(false);
+    expect(isTranscriptPage(page({ ...prompt, seq: -1 }))).toBe(false);
+  });
+
   it('fixture_sessions_use_schema_roles_and_states', () => {
     for (const view of [...fixture.sessions, ...fixture.single]) {
       expect(isTaskSessionView(view)).toBe(true);

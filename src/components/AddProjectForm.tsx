@@ -1,0 +1,93 @@
+import { useEffect, useRef, useState } from 'react';
+import { useT } from '../i18n/context';
+import type { MessageKey } from '../i18n/messages';
+import { ipcErrorCode } from '../ipc/trust';
+import { PROJECT_ERROR_CODES, projectRegister, type ProjectErrorCode, type ProjectView } from '../ipc/projects';
+
+export interface AddProjectFormProps {
+  onAdded: (view: ProjectView) => void;
+  onCancel?: () => void;
+}
+
+export const PROJECT_ERROR_KEYS: Record<ProjectErrorCode, MessageKey> = {
+  not_found: 'projects.error.not_found',
+  not_repo_root: 'projects.error.not_repo_root',
+  already_registered: 'projects.error.already_registered',
+  nested_path: 'projects.error.nested_path',
+  unknown_project: 'projects.error.unknown_project',
+  has_open_tasks: 'projects.error.has_open_tasks',
+  bad_name: 'projects.error.bad_name',
+  untrusted_repo_config: 'projects.error.untrusted_repo_config',
+  git_failed: 'projects.error.git_failed',
+  store_failed: 'projects.error.store_failed',
+};
+
+function errorMessage(err: unknown): string {
+  if (typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string') {
+    return (err as { message: string }).message;
+  }
+  return String(err);
+}
+
+/** The text shown for a rejected project command: the code's own message plus the backend detail. */
+export function projectErrorText(tr: ReturnType<typeof useT>, err: unknown): string {
+  const code = ipcErrorCode(err);
+  const known = (PROJECT_ERROR_CODES as readonly string[]).includes(code ?? '');
+  return known
+    ? tr(PROJECT_ERROR_KEYS[code as ProjectErrorCode], { detail: errorMessage(err) })
+    : tr('projects.error.other', { detail: errorMessage(err) });
+}
+
+/** The path is sent exactly as typed; the backend trims, canonicalizes and checks it (P2-9b). */
+export function AddProjectForm({ onAdded, onCancel }: AddProjectFormProps) {
+  const tr = useT();
+  const [path, setPath] = useState('');
+  const [name, setName] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+
+  const submit = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const view = await projectRegister(path, name.trim() === '' ? undefined : name);
+      if (!active.current) return;
+      setPath('');
+      setName('');
+      onAdded(view);
+    } catch (err) {
+      if (active.current) setError(projectErrorText(tr, err));
+    } finally {
+      if (active.current) setBusy(false);
+    }
+  };
+
+  return <form aria-labelledby="add-project-title" onSubmit={e => {
+    e.preventDefault();
+    void submit();
+  }}>
+    <h3 id="add-project-title">{tr('projects.add.title')}</h3>
+    <label>{tr('projects.add.path')}
+      <input type="text" value={path} onChange={e => setPath(e.target.value)}
+        placeholder="C:\src\my-repo" spellCheck={false} autoComplete="off"/>
+    </label>
+    <p><small>{tr('projects.add.pathHint')}</small></p>
+    <label>{tr('projects.add.name')}
+      <input type="text" value={name} onChange={e => setName(e.target.value)} autoComplete="off"/>
+    </label>
+    {error !== undefined && <p role="alert">{error}</p>}
+    <div className="composer-buttons">
+      <button type="submit" className="primary-button" disabled={busy || path.trim() === ''}>
+        {tr(busy ? 'projects.add.adding' : 'projects.add.submit')}
+      </button>
+      {onCancel !== undefined && <button type="button" onClick={onCancel}>{tr('projects.cancel')}</button>}
+    </div>
+  </form>;
+}
