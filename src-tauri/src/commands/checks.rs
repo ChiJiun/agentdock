@@ -281,6 +281,7 @@ fn rerun_error(e: &TaskError) -> IpcError {
         | TaskError::CommitMessageRequired
         | TaskError::CommittedStillDirty
         | TaskError::Uninterruptible
+        | TaskError::NoLiveTurn
         | TaskError::Worktree(_)
         | TaskError::Session(_)
         | TaskError::Publish(_)

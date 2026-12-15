@@ -185,6 +185,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::ChecksRunning => "checks_running",
         TaskError::WorktreeChangedAfterChecks => WORKTREE_CHANGED_AFTER_CHECKS,
         TaskError::Uninterruptible => "uninterruptible",
+        TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
         TaskError::Session(_) => "session_failed",
         TaskError::Checks(CheckServiceError::Config(_)) => "checks_config_invalid",
@@ -212,7 +213,8 @@ fn task_error(e: &TaskError) -> IpcError {
         | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning
         | TaskError::WorktreeChangedAfterChecks
-        | TaskError::Uninterruptible => e.to_string(),
+        | TaskError::Uninterruptible
+        | TaskError::NoLiveTurn => e.to_string(),
         // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
         TaskError::Publish(PublishError::Write(WriteError::SensitiveFiles(files))) => {
             sensitive_files_message(files)
@@ -406,6 +408,22 @@ pub async fn task_prompt(
     ready
         .tasks
         .prompt(&task, &text)
+        .await
+        .map_err(|e| task_error(&e))
+}
+
+/// Stop this turn only: ACP `session/cancel`. The task stays where it is; no pause, no cancel,
+/// no process ends. `no_live_turn` when the agent is not running a turn.
+#[tauri::command]
+pub async fn task_stop_turn(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+) -> Result<(), IpcError> {
+    let ready = state.ready()?;
+    let task = self::task_id(&task_id)?;
+    ready
+        .tasks
+        .stop_turn(&task)
         .await
         .map_err(|e| task_error(&e))
 }
@@ -642,15 +660,16 @@ mod tests {
             TaskError::CommitMessageRequired => 5,
             TaskError::ChecksRunning => 6,
             TaskError::Uninterruptible => 7,
-            TaskError::Worktree(_) => 8,
-            TaskError::Session(_) => 9,
-            TaskError::Checks(_) => 10,
-            TaskError::Publish(_) => 11,
-            TaskError::Store(_) => 12,
-            TaskError::Approval(_) => 13,
-            TaskError::Guard(_) => 14,
-            TaskError::CommittedStillDirty => 15,
-            TaskError::WorktreeChangedAfterChecks => 16,
+            TaskError::NoLiveTurn => 8,
+            TaskError::Worktree(_) => 9,
+            TaskError::Session(_) => 10,
+            TaskError::Checks(_) => 11,
+            TaskError::Publish(_) => 12,
+            TaskError::Store(_) => 13,
+            TaskError::Approval(_) => 14,
+            TaskError::Guard(_) => 15,
+            TaskError::CommittedStillDirty => 16,
+            TaskError::WorktreeChangedAfterChecks => 17,
         };
         let samples = [
             TaskError::Transition("x".into()),
@@ -661,6 +680,7 @@ mod tests {
             TaskError::CommitMessageRequired,
             TaskError::ChecksRunning,
             TaskError::Uninterruptible,
+            TaskError::NoLiveTurn,
             TaskError::Worktree(WorktreeError::NotARepository),
             TaskError::Session(OrchestratorError::Closed),
             TaskError::Checks(CheckServiceError::WrongState),

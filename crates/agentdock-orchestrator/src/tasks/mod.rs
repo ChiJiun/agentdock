@@ -149,6 +149,9 @@ pub enum TaskError {
     WorktreeChangedAfterChecks,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
+    /// `stop_turn`: the task's coding session is not running a turn.
+    #[error("the agent is not running a turn")]
+    NoLiveTurn,
     #[error(transparent)]
     Worktree(#[from] agentdock_integrations::worktree::WorktreeError),
     #[error(transparent)]
@@ -606,6 +609,35 @@ impl TaskService {
                 tracing::warn!(session_id = %rt.session_id().as_str(), error = %e, "user prompt ended with an error");
             }
         });
+        Ok(())
+    }
+
+    /// P8-6a: cancels only the current turn of the task's live coding session (`primary` or
+    /// `repair`, session `active` or `awaiting_permission`; ACP `session/cancel`, a pending
+    /// approval is cancelled by P4-3 §5A row C2). The task keeps its state (`awaiting_approval`
+    /// returns to `running` through that row's T17), no session is closed and no process ends.
+    ///
+    /// The task lock covers only the lookup: `cancel` runs after it is released, so a
+    /// concurrent pause or cancel (which holds the lock while it closes the session) cannot wait
+    /// on this call. A turn that ended between the lookup and `cancel` makes `cancel` a no-op
+    /// (it sends nothing unless the session is still `active` / `awaiting_permission`).
+    /// `NoLiveTurn` when no turn is running at the lookup.
+    pub async fn stop_turn(&self, task: &TaskId) -> Result<(), TaskError> {
+        let guard = self.lock_task(task).await;
+        let row = self.row(task).await?;
+        if !matches!(row.state, TaskState::Running | TaskState::AwaitingApproval) {
+            return Err(TaskError::NoLiveTurn);
+        }
+        let live = self.current_coding_session(task).await?;
+        let rt = match live {
+            Some((id, SessionState::Active | SessionState::AwaitingPermission)) => {
+                lock(&self.inner.sessions).get(&id).cloned()
+            }
+            _ => None,
+        };
+        drop(guard);
+        let rt = rt.ok_or(TaskError::NoLiveTurn)?;
+        rt.cancel().await?;
         Ok(())
     }
 

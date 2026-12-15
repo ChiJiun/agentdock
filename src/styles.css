@@ -1613,3 +1613,17 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .adapter-manual fieldset { display: flex; gap: 14px; border: 1px solid #3a463e; border-radius: 6px; font-size: 12px; }
 .adapter-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .adapter-field input, .adapter-field textarea { padding: 6px 8px; border: 1px solid #526257; border-radius: 6px; background: #111615; color: inherit; font-family: "Cascadia Mono", Consolas, monospace; }
+
+.session-tabs { display: flex; flex-direction: column; gap: 6px; margin: 0 0 12px; }
+.session-tabs .inspector-tabs { padding: 0; }
+.session-tabs-note, .composer-note { margin: 0; font-size: 11px; color: #acbaac; }
+.session-tabs-error, .composer-error { margin: 0; font-size: 11px; color: #f0b4a8; }
+.composer-error { padding: 0 17px 6px; }
+.composer-note { padding: 0 17px 6px; display: flex; align-items: center; gap: 10px; }
+.composer-stop-hint button, .stop-button {
+  border: 1px solid #66796d; border-radius: 8px; background: transparent; color: #e8eee8;
+  font-size: 11px; padding: 6px 10px; display: inline-flex; align-items: center; gap: 5px;
+}
+.composer-stop-hint button:disabled { opacity: .6; }
+.approval-dock { margin: 0 0 8px; }
+.approval-dock .approvals { margin: 0; }

@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import acceptance from '../../src-tauri/tests/fixtures/ipc/acceptance_view.json';
 import {
-  TASK_ERROR_CODES, isTaskView, taskCancel, taskCreate, taskDone, taskPause, taskPrompt, taskResume, taskRetry, tasksList,
+  TASK_ERROR_CODES, isTaskView, taskCancel, taskCreate, taskDone, taskPause, taskPrompt, taskResume, taskRetry, taskStopTurn, tasksList,
 } from './tasks';
 import { catalogs } from '../i18n/messages';
 
@@ -66,6 +66,7 @@ describe('tasks IPC (P8-3a a3-1)', () => {
     await taskPrompt('tsk_1', 'more');
     await taskDone('tsk_1', 'Fix parser');
     await taskPause('tsk_1');
+    await taskStopTurn('tsk_1');
     await taskCancel('tsk_1');
     await taskResume('tsk_1');
     await taskRetry('tsk_1');
@@ -74,6 +75,7 @@ describe('tasks IPC (P8-3a a3-1)', () => {
       ['task_prompt', { taskId: 'tsk_1', text: 'more' }],
       ['task_done', { taskId: 'tsk_1', commitMessage: 'Fix parser' }],
       ['task_pause', { taskId: 'tsk_1' }],
+      ['task_stop_turn', { taskId: 'tsk_1' }],
       ['task_cancel', { taskId: 'tsk_1' }],
       ['task_resume', { taskId: 'tsk_1' }],
       ['task_retry', { taskId: 'tsk_1' }],

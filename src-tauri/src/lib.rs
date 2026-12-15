@@ -61,6 +61,7 @@ pub fn run() {
             commands::tasks::task_done,
             commands::tasks::task_prompt,
             commands::tasks::task_pause,
+            commands::tasks::task_stop_turn,
             commands::tasks::task_cancel,
             commands::tasks::task_resume,
             commands::tasks::task_retry,

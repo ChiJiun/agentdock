@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/check_view.json';
-import { ChecksPanel, RUN_ERRORS, failedCount } from './ChecksPanel';
+import { ChecksPanel, ChecksTab, RUN_ERRORS, failedCount } from './ChecksPanel';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
@@ -40,7 +43,7 @@ function handlers(): Handlers {
 }
 
 async function render(
-  checks: CheckView[], taskState = 'verifying', h: Handlers = handlers(), locale: Locale = 'en-US',
+  checks: CheckView[], taskState = 'verifying', h: Handlers = handlers(), locale: Locale = 'en-US', onOpenSettings?: () => void,
   hold: ChecksHold | null = null,
 ) {
   container = document.createElement('div');
@@ -48,7 +51,7 @@ async function render(
   root = createRoot(container);
   await act(async () => {
     root?.render(<LanguageProvider locale={locale}>
-      <ChecksPanel checks={checks} hold={hold} taskState={taskState} onRun={h.onRun} onCancel={h.onCancel} loadLog={h.loadLog}/>
+      <ChecksPanel checks={checks} hold={hold} taskState={taskState} onRun={h.onRun} onCancel={h.onCancel} loadLog={h.loadLog} onOpenSettings={onOpenSettings}/>
     </LanguageProvider>);
   });
   return { page: container, h };
@@ -226,6 +229,42 @@ describe('ChecksPanel', () => {
     expect(zh['checks.status.pass']).toBe('通過');
     expect(zh['checks.blocked.errored']).toBe('BLOCKED — 無法執行');
     expect(en['checks.blocked.outcome_unknown']).toBe('BLOCKED — result unknown after restart');
+  });
+
+  it('verifying_without_rows_shows_the_reason_and_a_link_to_settings_checks', async () => {
+    const open = vi.fn();
+    const { page } = await render([], 'verifying', handlers(), 'en-US', open);
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(en['checks.emptyNoRow']);
+    expect(page.textContent).toContain(en['checks.emptyAgentNote']);
+    await act(async () => button(page, en['checks.settingsLink']).click());
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('verifying_without_rows_names_checks_config_invalid_after_a_refused_run', async () => {
+    const h = handlers();
+    h.onRun.mockRejectedValue({ code: 'checks_config_invalid', message: 'raw' });
+    const { page } = await render([], 'verifying', h, 'zh-TW', () => undefined);
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.emptyNoRow']);
+    await act(async () => button(page, zh['checks.run']).click());
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.emptyInvalid']);
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.settingsLink']);
+  });
+
+  it('run_again_in_the_checks_tab_calls_checks_run_with_the_task_id_and_no_rerun_command', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    tauri.invoke.mockReset();
+    tauri.invoke.mockResolvedValue(undefined);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US">
+        <ChecksTab taskId="tsk_a" taskState="verifying" poll={{ checks: [view({ state: 'errored' })], loaded: true }}/>
+      </LanguageProvider>);
+    });
+    await act(async () => button(container!, en['checks.run']).click());
+    expect(tauri.invoke.mock.calls).toEqual([['checks_run', { taskId: 'tsk_a' }]]);
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
   });
 
   it('run_error_is_shown_with_its_code_text', async () => {

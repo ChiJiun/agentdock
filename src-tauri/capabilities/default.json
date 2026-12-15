@@ -39,6 +39,7 @@
     "allow-task-done",
     "allow-task-prompt",
     "allow-task-pause",
+    "allow-task-stop-turn",
     "allow-task-cancel",
     "allow-task-resume",
     "allow-task-retry",
