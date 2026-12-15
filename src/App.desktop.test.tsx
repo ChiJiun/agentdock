@@ -26,6 +26,14 @@ vi.mock('./components/AcceptanceChecklist', () => ({
   AcceptanceChecklist: ({ taskId, canDefine, checklist, configuredChecks }: { taskId: string; canDefine: boolean; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
     <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
 }));
+vi.mock('./components/CreateTaskForm', () => ({
+  CreateTaskForm: ({ initialProjectId, projects, onCreated, onCancel }: { initialProjectId?: string; projects: { project_id: string }[]; onCreated: (id: string, projectId: string) => void; onCancel?: () => void }) =>
+    <div role="dialog" data-testid="create-task" data-project={initialProjectId} data-projects={projects.map(p => p.project_id).join(',')}>
+      <button type="button" onClick={() => onCreated('t-new', 'p1')}>stub create</button>
+      <button type="button" onClick={() => onCreated('t-beta', 'p2')}>stub create in beta</button>
+      <button type="button" onClick={onCancel}>stub cancel</button>
+    </div>,
+}));
 vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => <div data-testid="adapters"/> }));
 
 import { act } from 'react';
@@ -263,5 +271,51 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '.empty-main')!.textContent).toContain('Add a project to start');
     await click(q(page, '.empty-main button'));
     expect(q(page, '[role="dialog"] form')).not.toBeNull();
+  });
+
+  it('"New task" opens the form with the selected project, and a created task is selected', async () => {
+    const page = await render();
+    await click(button(page, 'Beta repo'));
+    const newTask = button(page, 'New task')!;
+    newTask.focus();
+    await click(newTask);
+    const form = q(page, '[data-testid="create-task"]')!;
+    expect(form.dataset.project).toBe('p2');
+    expect(form.dataset.projects).toBe('p1,p2');
+    await click(button(page, 'stub cancel'));
+    expect(q(page, '[data-testid="create-task"]')).toBeNull();
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(document.activeElement).toBe(newTask);
+
+    await click(button(page, 'Alpha repo'));
+    await click(button(page, 'New task'));
+    expect(q(page, '[data-testid="create-task"]')!.dataset.project).toBe('p1');
+    const before = calls('tasks_list').length;
+    data.tasks = [...data.tasks, task('t-new', 'p1', 'queued', 'Brand new')];
+    await click(button(page, 'stub create'));
+    expect(q(page, '[data-testid="create-task"]')).toBeNull();
+    expect(calls('tasks_list').length).toBeGreaterThan(before);
+    expect(sidebarTask(page, 'Brand new')!.getAttribute('aria-current')).toBe('page');
+    expect(q(page, '.session-content h1')!.textContent).toBe('Brand new');
+  });
+
+  it('selects the project a task was created in when it is not the selected one', async () => {
+    const page = await render();
+    await click(button(page, 'New task'));
+    data.tasks = [...data.tasks, task('t-beta', 'p2', 'queued', 'Beta new')];
+    await click(button(page, 'stub create in beta'));
+    expect(window.localStorage.getItem(SELECTED_PROJECT_KEY)).toBe('p2');
+    expect(sidebarTask(page, 'Beta new')!.getAttribute('aria-current')).toBe('page');
+  });
+
+  it('shows the empty state with a "Create your first task" button for a project with no task', async () => {
+    data.tasks = data.tasks.filter(t => t.project_id !== 'p2');
+    const page = await render();
+    expect(q(page, '.empty-main')!.textContent).not.toContain('Create your first task');
+    await click(button(page, 'Beta repo'));
+    expect(q(page, '.empty-main')!.textContent).toContain('This project has no tasks yet.');
+    const first = button(page, 'Create your first task')!;
+    await click(first);
+    expect(q(page, '[data-testid="create-task"]')!.dataset.project).toBe('p2');
   });
 });

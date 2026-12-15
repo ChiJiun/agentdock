@@ -92,7 +92,7 @@ export function TaskSidebar(props: { projects: ProjectView[]; selectedProjectId:
 // src/components/CreateTaskForm.tsx (P8-5a); projects from projects_list, adapters from adapters_list,
 // test results from lastAdapterReports() (P3-11); onCreated receives the new task id (selected by the caller)
 export function CreateTaskForm(props: { projects: ProjectView[]; initialProjectId?: string; initialAdapterId?: string;
-  onCreated: (taskId: string) => void; onAddProject: () => void; onCancel?: () => void }): JSX.Element;
+  onCreated: (taskId: string, projectId: string) => void; onAddProject: () => void; onCancel?: () => void }): JSX.Element;
 ```
 
 `ProjectView` is P2-9b's type from `src/ipc/projects.ts`, `TaskView` P8-3a's from `src/ipc/tasks.ts` (both reused, not redefined).

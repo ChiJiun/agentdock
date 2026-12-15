@@ -1,0 +1,279 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.json';
+import { CreateTaskForm, OBJECTIVE_MAX } from './CreateTaskForm';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { catalogs } from '../i18n/messages';
+import { adapterTest, forgetAdapterReports, isAdapterReportView, type AdapterConfig, type AdapterReportView } from '../ipc/adapters';
+import type { ProjectView } from '../ipc/projects';
+import { TASK_ERROR_CODES } from '../ipc/tasks';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const internals = window as unknown as Record<string, unknown>;
+
+const project = (id: string, name: string): ProjectView => ({ project_id: id, name, local_path: `C:\\src\\${name}`, policy_tier: 1, created_at: '2026-12-01T00:00:00Z' });
+const adapter = (id: string, label: string): AdapterConfig => ({
+  id, label, launch: { type: 'executable', program: `C:\\bin\\${id}.exe` }, args: [], auth_env_names: [], extra_env: [], client_fs: false,
+});
+const PROJECTS = [project('p1', 'Alpha repo'), project('p2', 'Beta repo')];
+const ADAPTERS = [adapter('claude', 'Claude'), adapter('codex', 'Codex')];
+
+function report(adapterId: string, overrides: Partial<AdapterReportView> = {}): AdapterReportView {
+  const value: unknown = { ...structuredClone(reportFixture.report), adapter_id: adapterId, ...overrides };
+  if (!isAdapterReportView(value)) throw new Error('adapter_report.json does not match AdapterReportView');
+  return value;
+}
+
+type Create = (args: Record<string, unknown>) => unknown;
+let create: Create;
+let reports: Record<string, AdapterReportView>;
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+
+interface Props { projects?: ProjectView[]; initialProjectId?: string; initialAdapterId?: string }
+
+async function render(props: Props = {}, locale: Locale = 'en-US') {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  const onCreated = vi.fn();
+  const onAddProject = vi.fn();
+  const onCancel = vi.fn();
+  await act(async () => {
+    root?.render(<LanguageProvider locale={locale}><CreateTaskForm
+      projects={props.projects ?? PROJECTS}
+      initialProjectId={props.initialProjectId}
+      initialAdapterId={props.initialAdapterId}
+      onCreated={onCreated}
+      onAddProject={onAddProject}
+      onCancel={onCancel}
+    /></LanguageProvider>);
+  });
+  await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+  return { page: container, onCreated, onAddProject, onCancel };
+}
+
+async function typeObjective(page: HTMLElement, value: string) {
+  const area = page.querySelector<HTMLTextAreaElement>('textarea')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, value);
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+async function choose(select: HTMLSelectElement, value: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, value);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+const createButton = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Create' || b.textContent === '建立' || b.textContent === 'Creating…')!;
+const select = (page: HTMLElement, id: string) => page.querySelector<HTMLSelectElement>(`#create-task-${id}`)!;
+const calls = () => tauri.invoke.mock.calls.filter(c => c[0] === 'task_create').map(c => c[1]);
+
+beforeEach(async () => {
+  internals.__TAURI_INTERNALS__ = {};
+  forgetAdapterReports(ADAPTERS.map(a => a.id));
+  reports = { claude: report('claude'), codex: report('codex') };
+  create = () => 'task-new';
+  tauri.invoke.mockReset();
+  tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === 'adapters_list') return { version: 1, adapters: ADAPTERS };
+    if (command === 'adapter_test') return reports[String(args?.adapterId)];
+    if (command === 'task_create') return create(args ?? {});
+    throw { code: 'internal', message: `unmocked ${command}` };
+  });
+  await adapterTest('claude');
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  forgetAdapterReports(ADAPTERS.map(a => a.id));
+  delete internals.__TAURI_INTERNALS__;
+});
+
+describe('CreateTaskForm', () => {
+  it('disables Create for an empty or blank objective and when there is no project', async () => {
+    const { page } = await render();
+    expect(createButton(page).disabled).toBe(true);
+    await typeObjective(page, '   \n ');
+    expect(createButton(page).disabled).toBe(true);
+    await typeObjective(page, 'Fix the login bug');
+    expect(createButton(page).disabled).toBe(false);
+    act(() => root?.unmount());
+    page.remove();
+    const empty = await render({ projects: [] });
+    await typeObjective(empty.page, 'Fix the login bug');
+    expect(createButton(empty.page).disabled).toBe(true);
+  });
+
+  it('shows an "Add project" link instead of the project list when there is no project', async () => {
+    const { page, onAddProject } = await render({ projects: [] });
+    expect(page.querySelector('#create-task-project')).toBeNull();
+    const link = [...page.querySelectorAll('button')].find(b => b.textContent === 'Add project')!;
+    await act(async () => { link.click(); });
+    expect(onAddProject).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts characters, allows exactly 20,000 and disables above it', async () => {
+    expect(OBJECTIVE_MAX).toBe(20_000);
+    const { page } = await render();
+    const count = () => page.querySelector('#create-task-count')!.textContent;
+    await typeObjective(page, 'x'.repeat(20_000));
+    expect(count()).toContain('20,000 / 20,000');
+    expect(createButton(page).disabled).toBe(false);
+    await typeObjective(page, 'x'.repeat(20_001));
+    expect(count()).toContain('20,001 / 20,000');
+    expect(count()).toContain('Too long');
+    expect(createButton(page).disabled).toBe(true);
+    await typeObjective(page, '字'.repeat(3));
+    expect(count()).toContain('3 / 20,000');
+  });
+
+  it('counts a character outside the BMP once, as the backend does', async () => {
+    const { page } = await render();
+    await typeObjective(page, '😀'.repeat(20_000));
+    expect(page.querySelector('#create-task-count')!.textContent).toContain('20,000 / 20,000');
+    expect(createButton(page).disabled).toBe(false);
+  });
+
+  it('defaults to the initial project and follows it when the prop changes before a choice', async () => {
+    const { page } = await render({ initialProjectId: 'p2' });
+    expect(select(page, 'project').value).toBe('p2');
+    await typeObjective(page, 'Go');
+    await act(async () => { createButton(page).click(); });
+    expect(calls()).toEqual([{ projectId: 'p2', adapterId: 'claude', objective: 'Go' }]);
+  });
+
+  it('falls back to the first project when the initial one is not live', async () => {
+    const { page } = await render({ initialProjectId: 'gone' });
+    expect(select(page, 'project').value).toBe('p1');
+  });
+
+  it('warns about a failed or untested agent, and still lets the user choose it', async () => {
+    reports.claude = report('claude', { stage: 'initialize', error_code: 'protocol_error' });
+    await adapterTest('claude');
+    const { page } = await render();
+    const agent = select(page, 'agent');
+    expect(agent.value).toBe('claude');
+    expect(page.querySelector('.adapter-warning')!.textContent).toContain('last connection test of this agent failed');
+    expect([...agent.options].map(o => o.textContent)).toEqual(['Claude (test failed)', 'Codex (not tested)']);
+    await choose(agent, 'codex');
+    expect(agent.value).toBe('codex');
+    expect(page.querySelector('.adapter-warning')!.textContent).toContain('has not been tested');
+    await typeObjective(page, 'Use codex');
+    await act(async () => { createButton(page).click(); });
+    expect(calls()).toEqual([{ projectId: 'p1', adapterId: 'codex', objective: 'Use codex' }]);
+  });
+
+  it('shows no warning for an agent whose last test passed', async () => {
+    const { page } = await render();
+    expect(page.querySelector('.adapter-warning')).toBeNull();
+    expect([...select(page, 'agent').options][0]!.textContent).toBe('Claude (test passed)');
+  });
+
+  it('preselects initialAdapterId', async () => {
+    const { page } = await render({ initialAdapterId: 'codex' });
+    expect(select(page, 'agent').value).toBe('codex');
+  });
+
+  it('keeps Create disabled and explains when no agent is configured', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => command === 'adapters_list' ? { version: 1, adapters: [] } : undefined);
+    const { page } = await render();
+    expect(page.textContent).toContain('No agent is configured yet.');
+    await typeObjective(page, 'Go');
+    expect(createButton(page).disabled).toBe(true);
+  });
+
+  it('sends { projectId, adapterId, objective } exactly once, even when clicked repeatedly', async () => {
+    let release: (id: string) => void = () => undefined;
+    create = () => new Promise<string>(resolve => { release = resolve; });
+    const { page, onCreated } = await render();
+    await typeObjective(page, '  Fix the login bug\nand add tests  ');
+    const button = createButton(page);
+    await act(async () => { button.click(); button.click(); button.click(); });
+    expect(calls()).toEqual([{ projectId: 'p1', adapterId: 'claude', objective: '  Fix the login bug\nand add tests  ' }]);
+    expect(createButton(page).disabled).toBe(true);
+    expect(createButton(page).textContent).toBe('Creating…');
+    await act(async () => { release('task-new'); });
+    expect(calls()).toHaveLength(1);
+    expect(onCreated).toHaveBeenCalledExactlyOnceWith('task-new', 'p1');
+  });
+
+  it('shows the code text on failure, keeps the input and the choices, and can be retried', async () => {
+    create = () => { throw { code: 'adapter_unavailable', message: 'x' }; };
+    const { page, onCreated } = await render();
+    await choose(select(page, 'project'), 'p2');
+    await choose(select(page, 'agent'), 'codex');
+    await typeObjective(page, 'Keep this text');
+    await act(async () => { createButton(page).click(); });
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(catalogs['en-US']['tasks.error.adapter_unavailable']);
+    expect(page.querySelector('textarea')!.value).toBe('Keep this text');
+    expect(select(page, 'project').value).toBe('p2');
+    expect(select(page, 'agent').value).toBe('codex');
+    expect(onCreated).not.toHaveBeenCalled();
+    expect(page.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(createButton(page).disabled).toBe(false);
+    create = () => 'task-2';
+    await act(async () => { createButton(page).click(); });
+    expect(calls()).toHaveLength(2);
+    expect(onCreated).toHaveBeenCalledWith('task-2', 'p2');
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('has an en-US and a zh-TW text for every task error code, and unknown errors show their message', async () => {
+    for (const code of TASK_ERROR_CODES) {
+      create = () => { throw { code, message: 'detail' }; };
+      for (const locale of ['en-US', 'zh-TW'] as const) {
+        const { page } = await render({}, locale);
+        await typeObjective(page, 'Go');
+        await act(async () => { createButton(page).click(); });
+        expect(page.querySelector('[role="alert"]')!.textContent, `${locale} ${code}`).toBe(catalogs[locale][`tasks.error.${code}`]);
+        act(() => root?.unmount());
+        page.remove();
+      }
+    }
+    create = () => { throw new Error('boom'); };
+    const { page } = await render();
+    await typeObjective(page, 'Go');
+    await act(async () => { createButton(page).click(); });
+    expect(page.querySelector('[role="alert"]')!.textContent).toContain('boom');
+  });
+
+  it('puts focus in the objective when it opens', async () => {
+    const { page } = await render();
+    expect(document.activeElement).toBe(page.querySelector('textarea'));
+  });
+
+  it('closes on Escape (not while composing)', async () => {
+    const { page, onCancel } = await render();
+    const area = page.querySelector('textarea')!;
+    await act(async () => { area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, isComposing: true })); });
+    expect(onCancel).not.toHaveBeenCalled();
+    await act(async () => { area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not submit on Enter', async () => {
+    const { page } = await render();
+    await typeObjective(page, 'Go');
+    const area = page.querySelector('textarea')!;
+    await act(async () => { area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
+    await act(async () => { page.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
+    expect(calls()).toHaveLength(0);
+  });
+
+  it('renders in zh-TW', async () => {
+    const { page } = await render({}, 'zh-TW');
+    expect(page.textContent).toContain('新增任務');
+    expect(createButton(page).textContent).toBe('建立');
+    expect(page.querySelector('.adapter-warning')).toBeNull();
+  });
+});

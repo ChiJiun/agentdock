@@ -19,7 +19,7 @@ function render(overrides: Partial<TaskSidebarProps> = {}) {
   const props: TaskSidebarProps = {
     projects: [project('p1', 'Alpha'), project('p2', 'Beta')], selectedProjectId: 'p1',
     tasks: [], selectedTaskId: null, openedFailed: new Set(),
-    onSelectProject: vi.fn(), onSelectTask: vi.fn(), onAddProject: vi.fn(), onManageProjects: vi.fn(), onOpenSettings: vi.fn(),
+    onSelectProject: vi.fn(), onSelectTask: vi.fn(), onAddProject: vi.fn(), onNewTask: vi.fn(), onManageProjects: vi.fn(), onOpenSettings: vi.fn(),
     ...overrides,
   };
   container = document.createElement('div');

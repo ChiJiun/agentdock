@@ -5,6 +5,7 @@ import { AddProjectDialog } from './components/AddProjectDialog';
 import { ApprovalsView } from './components/ApprovalCard';
 import { ChangesView } from './components/ChangesPanel';
 import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
+import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
@@ -94,6 +95,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [taskId, setTaskId] = useState<string | null>(null);
   const [openedFailed, setOpenedFailed] = useState<ReadonlySet<string>>(() => new Set());
   const [addingProject, setAddingProject] = useState(false);
+  const [creatingTask, setCreatingTask] = useState(false);
+  const taskOpener = useRef<HTMLElement | null>(null);
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
@@ -141,6 +144,22 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const closeLanguage = useCallback(() => { setLanguageOpen(false); langButton.current?.focus(); }, []);
   const closeMonitor = useCallback(() => { setMonitorOpen(false); bell.current?.focus(); }, []);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
+  const openCreateTask = () => {
+    taskOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setCreatingTask(true);
+  };
+  const closeCreateTask = () => {
+    setCreatingTask(false);
+    const opener = taskOpener.current;
+    taskOpener.current = null;
+    setTimeout(() => { if (opener?.isConnected) opener.focus(); }, 0);
+  };
+  const onCreated = (id: string, createdIn: string) => {
+    closeCreateTask();
+    if (createdIn !== project?.project_id) selectProject(createdIn);
+    setTaskId(id);
+    refetch();
+  };
   const onAdded = (view: ProjectView) => { setAddingProject(false); selectProject(view.project_id); refetch(); };
 
   return <div className="app-shell" style={{ height: 'auto', flex: 1 }}>
@@ -153,6 +172,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onSelectProject={selectProject}
       onSelectTask={setTaskId}
       onAddProject={() => setAddingProject(true)}
+      onNewTask={openCreateTask}
       onManageProjects={() => openSettings('projects')}
       onOpenSettings={() => openSettings()}
       settingsRef={settingsButton}
@@ -182,11 +202,21 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         {loaded && project === null ? <>
           <h1>{tr('tasks.shell.noProjectTitle')}</h1><p>{tr('tasks.shell.noProjectHelp')}</p>
           <button type="button" className="primary-button" onClick={() => setAddingProject(true)}><Plus size={16}/> {tr('tasks.sidebar.addProject')}</button>
+        </> : loaded && projectTasks.length === 0 ? <>
+          <p>{tr('tasks.shell.noTaskInProject')}</p>
+          <button type="button" className="primary-button" onClick={openCreateTask}><Plus size={16}/> {tr('tasks.shell.createFirst')}</button>
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
     {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch}/>}
     {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
+    {creatingTask && <CreateTaskForm
+      projects={projects}
+      initialProjectId={project?.project_id}
+      onCreated={onCreated}
+      onAddProject={() => setAddingProject(true)}
+      onCancel={closeCreateTask}
+    />}
     {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;
 }
