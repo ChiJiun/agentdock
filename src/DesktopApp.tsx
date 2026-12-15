@@ -2,7 +2,6 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type Keybo
 import { Bell, Bot, ChevronRight, FileDiff, FolderGit2, Globe2, MonitorCog, PanelRightClose, Plus } from 'lucide-react';
 import { AcceptanceChecklist } from './components/AcceptanceChecklist';
 import { AddProjectDialog } from './components/AddProjectDialog';
-import { ApprovalsView } from './components/ApprovalCard';
 import { ChangesView } from './components/ChangesPanel';
 import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
 import { CreateTaskForm } from './components/CreateTaskForm';
@@ -14,6 +13,7 @@ import { SettingsView } from './components/SettingsView';
 import { StartupGate } from './components/StartupBanner';
 import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
+import { TaskSessionPane } from './components/TaskSessionPane';
 import { useStoreChanges } from './hooks/useStoreChanges';
 import { LanguageProvider, useT } from './i18n/context';
 import { loadLanguageSettings, resolveUiLocale, saveLanguageSettings, type LanguageSettings } from './i18n/language';
@@ -229,8 +229,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
+          <TaskSessionPane task={task} report={env.report} onChanged={refetch}/>
         </Fragment>
-        <ApprovalsView taskId={task.task_id} taskName={task.title}/>
       </section> : <section className="empty-main">
         <Bot size={32}/>
         {loaded && project === null ? <>
