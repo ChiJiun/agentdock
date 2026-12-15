@@ -28,38 +28,44 @@ export const REASON_KEYS: Record<InterruptionReason, MessageKey> = {
  */
 export function InterruptedTaskNotice({ task, onChanged }: { task: TaskView; onChanged: () => void }) {
   const tr = useT();
-  const { busy, error, run } = useTaskActionRunner(task.task_id, onChanged);
-  const [dialogOpen, setDialogOpen] = useState(false);
+  const { busy, error, run, alertEl } = useTaskActionRunner(task.task_id, onChanged);
+  const [dialogFor, setDialogFor] = useState<string | null>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
-  const wasOpen = useRef(false);
+  const openedFor = useRef<string | null>(null);
+  const interrupted = task.state === 'interrupted' && task.interruption !== null;
+  const reason = task.interruption?.reason;
+  const dialogOpen = interrupted && reason === 'workspace_trust_required' && dialogFor === task.task_id;
   useEffect(() => {
-    setDialogOpen(false);
-  }, [task.task_id]);
+    setDialogFor(null);
+  }, [task.task_id, task.state]);
   useEffect(() => {
-    if (wasOpen.current && !dialogOpen) reviewButton.current?.focus();
-    wasOpen.current = dialogOpen;
-  }, [dialogOpen]);
-  if (task.state !== 'interrupted' || task.interruption === null) return null;
-  const reason = task.interruption.reason;
+    if (dialogOpen) {
+      openedFor.current = task.task_id;
+    } else if (openedFor.current !== null) {
+      if (openedFor.current === task.task_id) reviewButton.current?.focus();
+      openedFor.current = null;
+    }
+  }, [dialogOpen, task.task_id]);
+  if (!interrupted || reason === undefined) return null;
   const resume = async (returnFocus?: HTMLElement) => {
-    setDialogOpen(false);
+    setDialogFor(null);
     await run(() => taskResume(task.task_id), returnFocus ?? reviewButton.current);
   };
   return <section className="interrupted-notice" role="region" aria-label={tr('tasks.interrupted.title')}>
     <p>{tr(REASON_KEYS[reason])}</p>
     <div className="composer-buttons">
       {reason === 'workspace_trust_required' &&
-        <button type="button" ref={reviewButton} disabled={busy} onClick={() => setDialogOpen(true)}>{tr('tasks.action.reviewTrust')}</button>}
+        <button type="button" ref={reviewButton} disabled={busy} onClick={() => setDialogFor(task.task_id)}>{tr('tasks.action.reviewTrust')}</button>}
       <button type="button" className="primary-button" disabled={busy} onClick={e => void resume(e.currentTarget)}>{tr('tasks.action.resume')}</button>
       <button type="button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>
     </div>
-    {error !== null && <p role="alert">{error}</p>}
-    {dialogOpen && reason === 'workspace_trust_required' &&
+    {error !== null && <p role="alert" tabIndex={-1} ref={alertEl}>{error}</p>}
+    {dialogOpen &&
       <WorkspaceTrustDialog
         projectId={task.project_id}
         taskId={task.task_id}
-        onResume={() => void resume()}
-        onClose={() => setDialogOpen(false)}
+        onResume={busy ? undefined : () => void resume()}
+        onClose={() => setDialogFor(null)}
       />}
   </section>;
 }
