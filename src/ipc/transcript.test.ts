@@ -2,7 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import fixture from '../../src-tauri/tests/fixtures/ipc/transcript_page.json';
 import { SESSION_ROLES, SESSION_STATES } from './contract';
 import { t } from '../i18n/messages';
-import { TRANSCRIPT_ERROR_CODES, isTaskSessionView, taskSessions, transcriptErrorKey } from './transcript';
+import {
+  TRANSCRIPT_ERROR_CODES, TRANSCRIPT_ITEM_KINDS, isTaskSessionView, isTranscriptPage, taskSessions,
+  transcriptErrorKey, transcriptPage,
+} from './transcript';
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
@@ -20,7 +23,29 @@ describe('transcript IPC (P8-6a)', () => {
   });
 
   it('mirrors_match_fixture', () => {
+    sameSet(TRANSCRIPT_ITEM_KINDS, fixture.item_kinds);
     sameSet(TRANSCRIPT_ERROR_CODES, fixture.error_codes);
+  });
+
+  it('fixture_page_has_every_kind', () => {
+    expect(isTranscriptPage(fixture.page)).toBe(true);
+    const items = fixture.page.items;
+    expect(new Set(items.map(i => i.kind))).toEqual(new Set(TRANSCRIPT_ITEM_KINDS));
+  });
+
+  it('item_shape_requires_the_typed_fields', () => {
+    const prompt = fixture.page.items.find(i => i.kind === 'user_prompt')!;
+    const agent = fixture.page.items.find(i => i.kind === 'agent_text')!;
+    const page = (item: unknown) => ({ ...fixture.page, items: [item] });
+    expect(isTranscriptPage(page(prompt))).toBe(true);
+    expect(isTranscriptPage(page(agent))).toBe(true);
+    for (const field of ['turn_id', 'origin', 'text']) {
+      expect(isTranscriptPage(page({ ...prompt, [field]: undefined }))).toBe(false);
+    }
+    for (const field of ['channel', 'text']) {
+      expect(isTranscriptPage(page({ ...agent, [field]: undefined }))).toBe(false);
+    }
+    expect(isTranscriptPage(page({ ...agent, channel: 3 }))).toBe(false);
   });
 
   it('fixture_sessions_use_schema_roles_and_states', () => {
@@ -47,9 +72,16 @@ describe('transcript IPC (P8-6a)', () => {
     }
   });
 
-  it('wrapper_invokes_and_checks_shape', async () => {
-    await expect(taskSessions('tsk_x')).rejects.toThrow('not running inside Tauri');
+  it('wrappers_invoke_with_cursor_and_check_shape', async () => {
+    await expect(transcriptPage('ses_x', {}, 500)).rejects.toThrow('not running inside Tauri');
     internals.__TAURI_INTERNALS__ = {};
+    tauri.invoke.mockResolvedValueOnce(fixture.page);
+    await expect(transcriptPage('ses_x', { beforeSeq: 7 }, 500)).resolves.toEqual(fixture.page);
+    expect(tauri.invoke).toHaveBeenCalledWith('transcript_page', {
+      sessionId: 'ses_x', afterSeq: null, beforeSeq: 7, limit: 500,
+    });
+    tauri.invoke.mockResolvedValueOnce({ items: [{ kind: 'html', seq: 1 }] });
+    await expect(transcriptPage('ses_x', {}, 500)).rejects.toThrow('unexpected shape');
     tauri.invoke.mockResolvedValueOnce(fixture.sessions);
     await expect(taskSessions('tsk_x')).resolves.toEqual(fixture.sessions);
     expect(tauri.invoke).toHaveBeenLastCalledWith('task_sessions', { taskId: 'tsk_x' });

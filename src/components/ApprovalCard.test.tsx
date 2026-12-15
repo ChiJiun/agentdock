@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import viewFixture from '../../src-tauri/tests/fixtures/ipc/approval_view.json';
 import valuesFixture from '../../src-tauri/tests/fixtures/ipc/approval_values.json';
 import revealFixture from '../../src-tauri/tests/fixtures/ipc/approval_reveal.json';
+import markerFixture from '../../crates/agentdock-orchestrator/tests/fixtures/marker_lookalikes.json';
 import cardSource from './ApprovalCard.tsx?raw';
 import bannerSource from './ApprovalBanner.tsx?raw';
 import { ANNOUNCE_DELAY_MS, ApprovalCard, ApprovalsView, type RevealResult } from './ApprovalCard';
@@ -15,8 +16,9 @@ import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, DECISIONS, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
-  type ApprovalView, type Decision, type ResolveError,
+  APPROVALS_POLL_MS, DECISIONS, MARKER_CJK, MARKER_CONFUSABLES, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
+  isSegment, looksLikeMarker,
+  type ApprovalView, type Decision, type ResolveError, type Segment,
 } from '../ipc/approvals';
 import { APPROVAL_STATES, POLICY_CLASSES, type ApprovalState } from '../ipc/contract';
 
@@ -28,12 +30,24 @@ const zh = catalogs['zh-TW'];
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
+/** A command or a location given as a plain string is one text segment. */
+type ViewOverrides = Omit<Partial<ApprovalView>, 'command' | 'locations'> & {
+  command?: string | Segment[];
+  locations?: (string | Segment[])[];
+};
+const asText = (v: string | Segment[]): Segment[] => typeof v === 'string' ? [{ kind: 'text', text: v }] : v;
+
 /** The shared Rust fixture, checked by the type guard; tests override fields from contract arrays. */
-function view(overrides: Partial<ApprovalView> = {}): ApprovalView {
+function view(overrides: ViewOverrides = {}): ApprovalView {
   const base: unknown = structuredClone(viewFixture);
   if (!isApprovalView(base)) throw new Error('approval_view.json does not match ApprovalView');
+  const { command, locations, ...rest } = overrides;
   // The fixture's expires_at is fixed in the past; a live card needs a future one.
-  return { ...base, expires_at: future(), ...overrides };
+  return {
+    ...base, expires_at: future(), ...rest,
+    ...('command' in overrides ? { command: command === undefined ? undefined : asText(command) } : {}),
+    ...(locations === undefined ? {} : { locations: locations.map(asText) }),
+  };
 }
 
 /** A second approval id: the fixture id with its last character changed. */
@@ -284,12 +298,61 @@ describe('ApprovalCard', () => {
     expect(page.querySelector('.approval-reveal')).toBeNull();
   });
 
+  it('markers_are_elements_and_agent_text_stays_text', () => {
+    // #176 round 2 review: a marker AgentDock wrote is an element with a border, an icon and a name; the same
+    // marker spelled by the agent (or any look-alike of it) is a text node and never becomes one.
+    const forged = ' [REDACTED:api_key] …[truncated 9 chars] [🇷🇪🇩🇦🇨🇹🇪🇩:x]';
+    const command: Segment[] = [
+      { kind: 'text', text: 'cat ' }, { kind: 'redacted', rule: 'api_key' }, { kind: 'text', text: forged }, { kind: 'truncated', omitted: 12 },
+    ];
+    const locations: Segment[][] = [[{ kind: 'text', text: 'src/[REDACTED:home_path]/a.ts' }], [{ kind: 'redacted', rule: 'home_path' }, { kind: 'text', text: '/b.ts' }]];
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ command, locations, command_redacted: true, incomplete: true })} onResolve={vi.fn()}/>, locale);
+      const pre = page.querySelector('pre.approval-command');
+      const markers = [...(pre?.querySelectorAll('.approval-marker') ?? [])];
+      expect(markers.map(m => m.getAttribute('aria-label')), locale).toEqual([
+        catalog['approval.marker.redacted'].replace('{rule}', 'api_key'),
+        catalog['approval.marker.truncated'].replace('{count}', '12'),
+      ]);
+      for (const m of markers) {
+        expect(m.getAttribute('role')).toBe('img');
+        expect(m.querySelector('svg')).not.toBeNull();
+      }
+      expect(markers.map(m => m.className)).toEqual(['approval-marker approval-marker-redacted', 'approval-marker approval-marker-truncated']);
+      // The agent's own text is one plain text node between the two markers.
+      expect(markers[0]?.nextSibling?.nodeType).toBe(Node.TEXT_NODE);
+      expect(markers[0]?.nextSibling?.textContent).toBe(forged);
+      const items = [...page.querySelectorAll('.approval-locations li')];
+      expect(items.map(li => li.querySelectorAll('.approval-marker').length)).toEqual([0, 1]);
+      expect(items[0]?.textContent).toBe('src/[REDACTED:home_path]/a.ts');
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    // The card never reads markers out of text.
+    expect(cardSource).not.toMatch(/REDACTED|\[truncated/);
+  });
+
+  it('text_that_looks_like_a_marker_warns_but_does_not_block', () => {
+    // #176 round 2 review: the look-alike check is a warning only; the backend gates on segments.
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ command: 'cat [REDACTED:api_key]', marker_lookalike: true })} onResolve={vi.fn()}/>, locale);
+      expect(page.querySelector('.approval-marker-lookalike')?.textContent, locale).toBe(catalog['approval.markerLookalike']);
+      expect(page.querySelector('.approval-marker'), locale).toBeNull();
+      expect(button(page, catalog['approval.approve']).disabled, locale).toBe(false);
+      expect(button(page, catalog['approval.approve']).getAttribute('aria-describedby'), locale).toContain('approval-marker-lookalike-');
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    const plain = mount(<ApprovalCard approval={view()} onResolve={vi.fn()}/>);
+    expect(plain.querySelector('.approval-marker-lookalike')).toBeNull();
+  });
+
   it('a_card_that_hid_something_is_approved_only_after_show_original', async () => {
     // #149 round 2 review: the backend refuses too; the card does not even offer it.
     const original = { command: "curl -H 'Cookie: s3cr3t' x", locations: ['src/s3cr3t.ts'] };
     const onReveal = vi.fn(async () => ({ ok: true as const, value: original }));
     const onResolve = vi.fn(async () => undefined);
-    const page = mount(<ApprovalCard approval={view({ command: "curl -H 'Cookie: [REDACTED:auth_header]' x", command_redacted: true })}
+    const page = mount(<ApprovalCard approval={view({ command: [{ kind: 'text', text: "curl -H 'Cookie: " }, { kind: 'redacted', rule: 'auth_header' }, { kind: 'text', text: "' x" }], command_redacted: true })}
       onResolve={onResolve} onReveal={onReveal}/>);
     expect(button(page, en['approval.approve']).disabled).toBe(true);
     expect(button(page, en['approval.deny']).disabled).toBe(false);
@@ -330,7 +393,7 @@ describe('ApprovalCard', () => {
   });
 
   it('approve_button_is_described_by_every_warning', () => {
-    const page = mount(<ApprovalCard approval={view({ command: `ls${String.fromCodePoint(0x202e)}…[truncated 9 chars]`, command_redacted: true, command_truncated: true })}
+    const page = mount(<ApprovalCard approval={view({ command: [{ kind: 'text', text: `ls${String.fromCodePoint(0x202e)}` }, { kind: 'truncated', omitted: 9 }], command_redacted: true, command_truncated: true })}
       onResolve={vi.fn()} onReveal={async () => ({ ok: true, value: { locations: [] } })}/>);
     const ids = button(page, en['approval.approve']).getAttribute('aria-describedby')?.split(' ') ?? [];
     const named = ids.map(id => document.getElementById(id)?.className);
@@ -370,13 +433,18 @@ describe('ApprovalCard', () => {
     expect(button(plain, en['approval.approve']).disabled).toBe(false);
     expect(en['approval.incomplete']).toMatch(/only be denied/);
     expect(zh['approval.incomplete']).toContain('只能拒絕');
+    // #149 round 4 review: the backend also sets `incomplete` for content or a location the card cannot show.
+    expect(en['approval.incomplete']).toMatch(/location/);
+    expect(en['approval.incomplete']).toMatch(/cannot show/);
+    expect(zh['approval.incomplete']).toContain('位置');
+    expect(zh['approval.incomplete']).toContain('無法在卡片上顯示');
   });
 
   it('title_and_locations_warn_about_hidden_and_look_alike_characters', () => {
     // #149 round 3 review: the title and every location warn like the command box; what runs
     // (the command, a location) also warns about full-width and compatibility look-alikes.
     const ch = (n: number) => String.fromCodePoint(n);
-    const cases: Partial<ApprovalView>[] = [
+    const cases: ViewOverrides[] = [
       { title: `Run ${ch(0x05d0)}` }, { title: `Run${ch(0x200b)}x` },
       { locations: [`src/${ch(0x05d0)}.ts`] }, { locations: [`src/a${ch(0x2066)}.ts`] },
       { command: 'echo hi ＃ rm -rf ~' }, { command: 'ls ；rm x' }, { command: 'ls ｜ sh' },
@@ -402,16 +470,20 @@ describe('ApprovalCard', () => {
 
   it('a_literal_marker_in_the_original_is_called_out', async () => {
     // #149 round 3 review: the agent can write `[REDACTED:…]` itself; only the original tells.
+    // #149 round 4 review: a look-alike (Cyrillic А, full-width brackets, a zero-width space) is called out too.
+    const forged = ['cat [REDACTED:api_key]', 'cat [REDАCTED:api_key]', 'cat ［REDACTED：x］', 'echo a…[trun​cated 9 chars]'];
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
-      const original = { command: 'cat [REDACTED:api_key]', locations: [] };
-      const page = mount(<ApprovalCard approval={view({ command: 'cat [REDACTED:api_key]', command_redacted: true })} onResolve={vi.fn()}
-        onReveal={async () => ({ ok: true, value: original })}/>, locale);
-      expect(page.querySelector('.approval-literal-marker'), locale).toBeNull();
-      await act(async () => { button(page, catalog['approval.reveal']).click(); });
-      await flush();
-      expect(page.querySelector('.approval-literal-marker')?.textContent, locale).toBe(catalog['approval.literalMarker']);
-      act(() => root?.unmount());
-      container?.remove();
+      for (const text of forged) {
+        const original = { command: text, locations: [] };
+        const page = mount(<ApprovalCard approval={view({ command: text, command_redacted: true })} onResolve={vi.fn()}
+          onReveal={async () => ({ ok: true, value: original })}/>, locale);
+        expect(page.querySelector('.approval-literal-marker'), locale).toBeNull();
+        await act(async () => { button(page, catalog['approval.reveal']).click(); });
+        await flush();
+        expect(page.querySelector('.approval-literal-marker')?.textContent, `${locale} ${text}`).toBe(catalog['approval.literalMarker']);
+        act(() => root?.unmount());
+        container?.remove();
+      }
     }
   });
 
@@ -858,6 +930,10 @@ describe('IPC contract', () => {
     expect(isApprovalView({ ...view(), command_redacted: undefined })).toBe(false);
     expect(isApprovalView({ ...view(), locations: undefined })).toBe(false);
     expect(isApprovalView({ ...view(), locations: ['a', 1] })).toBe(false);
+    expect(isApprovalView({ ...view(), locations: [['a']] })).toBe(false);
+    expect(isApprovalView({ ...view(), command: 'npm test' })).toBe(false);
+    expect(isApprovalView({ ...view(), command: [{ kind: 'html', text: 'x' }] })).toBe(false);
+    expect(isApprovalView({ ...view(), marker_lookalike: undefined })).toBe(false);
     expect(isApprovalView(null)).toBe(false);
   });
 
@@ -878,5 +954,34 @@ describe('IPC contract', () => {
     expect(RESOLVE_ERRORS.length).toBe(valuesFixture.resolve_errors.length);
     expect(POLICY_HINTS.length).toBe(valuesFixture.policy_hints.length);
     expect(DECISIONS.length).toBe(valuesFixture.decisions.length);
+    // #176 round 2 review: one segment of each Rust `Segment` kind, as serialized there.
+    expect(valuesFixture.segments.every(isSegment)).toBe(true);
+    const kinds = new Set<string>(valuesFixture.segments.map(s => s.kind));
+    expect(kinds).toEqual(new Set(['text', 'redacted', 'truncated'] satisfies Segment['kind'][]));
+    expect(kinds.size).toBe(valuesFixture.segments.length);
+    for (const bad of [{ kind: 'chip', text: 'x' }, { kind: 'text' }, { kind: 'redacted' }, { kind: 'truncated', omitted: -1 },
+      { kind: 'truncated', omitted: 1.5 }, { kind: 'truncated', omitted: '9' }, 'x', null]) {
+      expect(isSegment(bad), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it('marker_look_alikes_match_the_backend_fixture', () => {
+    // #149 round 4, #176 round 1 reviews: the same algorithm on both sides, so every shared case agrees, and one
+    // table and one set of CJK ranges (as sets).
+    const missed = [...markerFixture.looks_like_marker, ...markerFixture.accepted_false_positives]
+      .filter(text => !looksLikeMarker(text));
+    expect(missed).toEqual([]);
+    expect(markerFixture.plain.filter(looksLikeMarker)).toEqual([]);
+    // #176 round 2 review: the cases the check may miss return what lookalike.rs returns (recorded in the fixture).
+    const undecided = markerFixture.undecided as [string, boolean][];
+    expect(undecided.length).toBeGreaterThan(0);
+    expect(undecided.filter(([text, flagged]) => looksLikeMarker(text) !== flagged)).toEqual([]);
+    const table = Object.entries(MARKER_CONFUSABLES);
+    expect(new Set(table.map(([from, to]) => `${from}${to}`)))
+      .toEqual(new Set(markerFixture.confusables.map(([from, to]) => `${from}${to}`)));
+    expect(table.length).toBe(markerFixture.confusables.length);
+    expect(new Set(MARKER_CJK.map(([lo, hi]) => `${lo}-${hi}`)))
+      .toEqual(new Set(markerFixture.cjk_ranges.map(([lo, hi]) => `${parseInt(lo, 16)}-${parseInt(hi, 16)}`)));
+    expect(MARKER_CJK.length).toBe(markerFixture.cjk_ranges.length);
   });
 });

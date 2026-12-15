@@ -609,6 +609,8 @@ fn task_created_adapter_reads_present_absent_and_refuses_undecodable() {
     let rows = [
         bad_value(json!(7)),
         bad_value(json!("Secret Adapter Name")),
+        // serde reads `null` as absent; the schema's `AdapterId` does not allow it.
+        bad_value(json!(null)),
         "{\"payload\": {\"adapter_id\": \"claude-code\"}}".to_owned(),
         // The `type` column says `task.created`, the envelope another event.
         serde_json::to_string(&other_type).unwrap(),

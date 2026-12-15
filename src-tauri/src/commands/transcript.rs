@@ -1,9 +1,13 @@
-//! `task_sessions` (P8-6a): read-only view of a task's sessions, so the frontend knows which
-//! session's transcript to read and which one takes input.
+//! `task_sessions` and `transcript_page` (P8-6a): read-only views of a task's sessions and of one
+//! session's events. Text is returned as stored; it was redacted before it was written (P2-7).
 
 use std::collections::HashSet;
 
-use agentdock_core::{AdapterId, SessionId, SessionOutcome, SessionRole, SessionState, TaskId};
+use agentdock_core::payload::session::{MessageChannel, PromptOrigin};
+use agentdock_core::{
+    AdapterId, EventBody, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState,
+    TaskId, TurnId, SCHEMA_VERSION,
+};
 use agentdock_store::{Store, TaskSessionRow};
 use serde::Serialize;
 
@@ -31,15 +35,19 @@ pub enum TranscriptError {
     Starting,
     StartupFailed,
     Internal,
+    NotFound,
+    BadCursor,
     UnknownTask,
     StoreError,
 }
 
 impl TranscriptError {
-    pub const ALL: [TranscriptError; 5] = [
+    pub const ALL: [TranscriptError; 7] = [
         Self::Starting,
         Self::StartupFailed,
         Self::Internal,
+        Self::NotFound,
+        Self::BadCursor,
         Self::UnknownTask,
         Self::StoreError,
     ];
@@ -49,6 +57,8 @@ impl TranscriptError {
             Self::Starting => "starting",
             Self::StartupFailed => "startup_failed",
             Self::Internal => "internal",
+            Self::NotFound => "not_found",
+            Self::BadCursor => "bad_cursor",
             Self::UnknownTask => "unknown_task",
             Self::StoreError => "store_error",
         }
@@ -114,6 +124,184 @@ pub fn session_views(rows: Vec<TaskSessionRow>) -> Vec<TaskSessionView> {
             outcome: r.outcome,
         })
         .collect()
+}
+
+pub const MAX_PAGE_EVENTS: u32 = 500;
+pub const MAX_ITEM_TEXT: usize = 64 * 1024;
+pub const SHORTENED: &str = "…(shortened)";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TranscriptItem {
+    UserPrompt {
+        seq: u64,
+        turn_id: TurnId,
+        origin: PromptOrigin,
+        text: String,
+    },
+    AgentText {
+        first_seq: u64,
+        last_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_id: Option<TurnId>,
+        channel: MessageChannel,
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TranscriptPage {
+    pub items: Vec<TranscriptItem>,
+    pub first_seq: u64,
+    pub last_seq: u64,
+    pub has_earlier: bool,
+    pub turn_running: bool,
+}
+
+#[tauri::command]
+pub async fn transcript_page(
+    state: tauri::State<'_, AppState>,
+    session_id: String,
+    after_seq: Option<u64>,
+    before_seq: Option<u64>,
+    limit: u32,
+) -> Result<TranscriptPage, IpcError> {
+    let ready = state.ready()?;
+    when_ready(&state, move || {
+        transcript_page_of(&ready.store, &session_id, after_seq, before_seq, limit)
+    })
+    .await
+}
+
+/// Neither cursor: the latest page; `after_seq`: newer events; `before_seq`: older events.
+pub fn transcript_page_of(
+    store: &Store,
+    session_id: &str,
+    after_seq: Option<u64>,
+    before_seq: Option<u64>,
+    limit: u32,
+) -> Result<TranscriptPage, IpcError> {
+    if after_seq.is_some() && before_seq.is_some() {
+        return Err(TranscriptError::BadCursor.ipc("give after_seq or before_seq, not both"));
+    }
+    let not_found = || TranscriptError::NotFound.ipc("no such session");
+    let id = SessionId::parse(session_id).map_err(|_| not_found())?;
+    let info = store
+        .session_info(&id)
+        .map_err(store_error)?
+        .ok_or_else(not_found)?;
+    let limit = limit.clamp(1, MAX_PAGE_EVENTS) as usize;
+    let auth = store.authority();
+    let events = match (after_seq, before_seq) {
+        (Some(after), _) => store.session_events_after(auth, &id, after, limit),
+        (_, Some(before)) => store.session_events_before(auth, &id, before, limit),
+        (None, None) => store.session_events_before(auth, &id, u64::MAX, limit),
+    }
+    .map_err(store_error)?;
+    let anchor = after_seq.map(|a| a.saturating_add(1)).or(before_seq);
+    let first_seq = events.first().map(|e| e.seq).or(anchor).unwrap_or(0);
+    let last_seq = events
+        .last()
+        .map(|e| e.seq)
+        .or(after_seq)
+        .unwrap_or(first_seq);
+    let has_earlier = first_seq > 1
+        && !store
+            .session_events_before(auth, &id, first_seq, 1)
+            .map_err(store_error)?
+            .is_empty();
+    let items = build_items(&events);
+    Ok(TranscriptPage {
+        items,
+        first_seq,
+        last_seq,
+        has_earlier,
+        turn_running: matches!(
+            info.state,
+            SessionState::Active | SessionState::AwaitingPermission
+        ),
+    })
+}
+
+/// `None` for an event that is skipped (a newer schema, an unknown type or an undecodable
+/// payload): it stays in place so that it still separates two deltas.
+fn decoded(events: &[EventEnvelope]) -> Vec<(u64, Option<EventBody>)> {
+    events
+        .iter()
+        .map(|e| {
+            let body = if e.schema_version == SCHEMA_VERSION {
+                e.body().ok()
+            } else {
+                None
+            };
+            (e.seq, body)
+        })
+        .collect()
+}
+
+/// One pass over the page's events. A delta merges into the item before it only when the
+/// event right before it was a delta of the same turn and channel.
+pub fn build_items(page: &[EventEnvelope]) -> Vec<TranscriptItem> {
+    let mut items: Vec<TranscriptItem> = Vec::new();
+    let mut prev_was_delta = false;
+    for (seq, body) in decoded(page) {
+        let was_delta = std::mem::replace(&mut prev_was_delta, false);
+        match body {
+            Some(EventBody::SessionPromptSubmitted(p)) => items.push(TranscriptItem::UserPrompt {
+                seq,
+                turn_id: p.turn_id.clone(),
+                origin: p.origin,
+                text: bounded("", p.content.text.as_deref().unwrap_or("")),
+            }),
+            Some(EventBody::SessionMessageDelta(p)) => {
+                prev_was_delta = true;
+                let add = p.content.text.as_deref().unwrap_or("");
+                if was_delta {
+                    if let Some(TranscriptItem::AgentText {
+                        last_seq,
+                        turn_id,
+                        channel,
+                        text,
+                        ..
+                    }) = items.last_mut()
+                    {
+                        if *turn_id == p.turn_id && *channel == p.channel {
+                            *last_seq = seq;
+                            *text = bounded(text, add);
+                            continue;
+                        }
+                    }
+                }
+                items.push(TranscriptItem::AgentText {
+                    first_seq: seq,
+                    last_seq: seq,
+                    turn_id: p.turn_id.clone(),
+                    channel: p.channel,
+                    text: bounded("", add),
+                });
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+/// `head + add`, cut at [`MAX_ITEM_TEXT`] bytes (on a char boundary) with [`SHORTENED`].
+fn bounded(head: &str, add: &str) -> String {
+    // Invariant: an uncut text is <= MAX_ITEM_TEXT and a cut one is >= MAX_ITEM_TEXT - 3 plus the marker, so > MAX_ITEM_TEXT.
+    if head.len() > MAX_ITEM_TEXT {
+        return head.to_owned();
+    }
+    let mut text = format!("{head}{add}");
+    if text.len() > MAX_ITEM_TEXT {
+        let mut cut = MAX_ITEM_TEXT;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str(SHORTENED);
+    }
+    text
 }
 
 #[cfg(test)]
