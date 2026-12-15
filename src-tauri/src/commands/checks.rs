@@ -27,7 +27,7 @@ use agentdock_integrations::git::{Git, GitError};
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::{CheckService, CheckServiceError};
 use agentdock_orchestrator::tasks::{VerifyHold, WORKTREE_CHANGED_AFTER_CHECKS};
-use agentdock_orchestrator::TaskError;
+use agentdock_orchestrator::{PublishError, TaskError};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Store;
 use serde::Serialize;
@@ -270,6 +270,10 @@ fn rerun_error(e: &TaskError) -> IpcError {
         TaskError::WorktreeChangedAfterChecks => error(
             WORKTREE_CHANGED_AFTER_CHECKS,
             "the worktree has changes; see the reason on the Checks tab",
+        ),
+        TaskError::Publish(PublishError::WorktreeNotReady) => error(
+            "worktree_not_ready",
+            "the task's worktree is not on its branch or is not ready; see the Checks tab",
         ),
         TaskError::NotFound => not_found(),
         TaskError::ProjectUnavailable => {

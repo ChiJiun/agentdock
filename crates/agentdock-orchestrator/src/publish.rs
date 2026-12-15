@@ -539,6 +539,32 @@ impl PublishService {
     }
 }
 
+/// The tested commit of the task's current `verifying` round: `(head_sha, dirty)` of the latest
+/// `phase = verifying` checkpoint written after the task last entered `verifying`. P8-3 writes
+/// one on entering, and `rerun_checks` writes another when HEAD moved while `verifying`, so the
+/// latest one is what the checks last tested. Shared by the T23 gate (`tasks::verify`) and
+/// `push_gate`: one definition of "tested commit".
+pub(crate) fn tested_checkpoint(
+    tx: &Tx<'_>,
+    task: &TaskId,
+) -> agentdock_store::Result<Option<(Option<String>, Option<i64>)>> {
+    let mut stmt = tx.sql().prepare(
+        "SELECT json_extract(envelope_json, '$.payload.worktree.head_sha'), \
+         json_extract(envelope_json, '$.payload.worktree.dirty') \
+         FROM events WHERE task_id = ?1 AND type = 'task.checkpoint_recorded' \
+         AND json_extract(envelope_json, '$.payload.phase') = 'verifying' \
+         AND seq > (SELECT entered_verifying_seq FROM tasks WHERE task_id = ?1) \
+         ORDER BY seq DESC LIMIT 1",
+    )?;
+    let row = stmt
+        .query_map([task.as_str()], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?
+        .next()
+        .transpose()?;
+    Ok(row)
+}
+
 /// Steps 3 and 4 of §5 P7-2a `push`, read in one transaction: the tested commit, then the
 /// previous attempt with the same idempotency key. `Ok(supersedes)`.
 fn push_gate(
@@ -549,34 +575,16 @@ fn push_gate(
 ) -> agentdock_store::Result<Result<Option<OperationId>, PublishError>> {
     let sql = tx.sql();
     let id = task.as_str();
-    // Tested commit: the first checkpoint after the task last entered `verifying` (P8-3 writes it
-    // on entering), which must be that phase's, clean and at HEAD; and the projection's
-    // `local_checks` since entering: at least one name, the latest run of each passed. An approval
-    // detour does not move `entered_verifying_seq` (projector `apply.rs`). The checks query must
-    // stay equal to the projector's `local_checks` fact (`agentdock-store` `projector/facts.rs`),
-    // which the store does not expose to this crate.
+    // Tested commit: the latest `verifying` checkpoint of the current round (`tested_checkpoint`),
+    // which must be clean and at HEAD; and the projection's `local_checks` since entering: at
+    // least one name, the latest run of each passed. An approval detour does not move
+    // `entered_verifying_seq` (projector `apply.rs`). The checks query must stay equal to the
+    // projector's `local_checks` fact (`agentdock-store` `projector/facts.rs`), which the store
+    // does not expose to this crate.
     let since = "(SELECT entered_verifying_seq FROM tasks WHERE task_id = ?1)";
-    let mut stmt = sql.prepare(&format!(
-        "SELECT json_extract(envelope_json, '$.payload.phase'), \
-         json_extract(envelope_json, '$.payload.worktree.head_sha'), \
-         json_extract(envelope_json, '$.payload.worktree.dirty') \
-         FROM events WHERE task_id = ?1 AND type = 'task.checkpoint_recorded' AND seq > {since} \
-         ORDER BY seq LIMIT 1"
-    ))?;
-    let checkpoint = stmt
-        .query_map([id], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<i64>>(2)?,
-            ))
-        })?
-        .next()
-        .transpose()?;
     let tested = matches!(
-        &checkpoint,
-        Some((Some(phase), Some(sha), Some(0)))
-            if phase == TaskState::Verifying.as_str() && sha == head
+        tested_checkpoint(tx, task)?,
+        Some((Some(sha), Some(0))) if sha == head
     );
     let mut stmt = sql.prepare(&format!(
         "SELECT c.state FROM checks c WHERE c.task_id = ?1 AND c.origin = 'local' \

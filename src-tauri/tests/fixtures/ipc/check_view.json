@@ -39,6 +39,9 @@
     "head_changed": false,
     "dirty": true,
     "files": ["gen.txt", "out/report.json"],
-    "files_capped": false
+    "files_capped": false,
+    "branch_changed": false,
+    "tested_head": "a1b2c3d",
+    "head": "e4f5a6b"
   }
 }

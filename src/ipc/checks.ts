@@ -40,6 +40,12 @@ export interface ChecksHold {
   /** Changed paths, already bounded and free of control characters; display only. */
   files: string[];
   files_capped: boolean;
+  /** The worktree is not on the task branch (detached HEAD or another branch) or is not ready. */
+  branch_changed: boolean;
+  /** Short SHA of the commit the checks last tested, if one is recorded for this round. */
+  tested_head: string | null;
+  /** Short SHA of the current HEAD, if readable. */
+  head: string | null;
 }
 
 type Obj = Record<string, unknown>;
@@ -62,7 +68,9 @@ export function isCheckView(v: unknown): v is CheckView {
 export function isChecksHold(v: unknown): v is ChecksHold {
   return isObj(v) && v.code === 'worktree_changed_after_checks' &&
     typeof v.head_changed === 'boolean' && typeof v.dirty === 'boolean' &&
-    Array.isArray(v.files) && v.files.every(isString) && typeof v.files_capped === 'boolean';
+    Array.isArray(v.files) && v.files.every(isString) && typeof v.files_capped === 'boolean' &&
+    typeof v.branch_changed === 'boolean' &&
+    (v.tested_head === null || isString(v.tested_head)) && (v.head === null || isString(v.head));
 }
 
 /** Icon and text group of a state. `errored`, `cancelled` and `outcome_unknown` all mean "did not give a result": BLOCKED, never FAIL. */

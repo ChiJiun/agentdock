@@ -259,7 +259,7 @@ describe('ChecksPanel', () => {
     root = createRoot(container);
     await act(async () => {
       root?.render(<LanguageProvider locale="en-US">
-        <ChecksTab taskId="tsk_a" taskState="verifying" poll={{ checks: [view({ state: 'errored' })], loaded: true }}/>
+        <ChecksTab taskId="tsk_a" taskState="verifying" poll={{ checks: [view({ state: 'errored' })], hold: null, loaded: true }}/>
       </LanguageProvider>);
     });
     await act(async () => button(container!, en['checks.run']).click());
@@ -280,17 +280,24 @@ describe('ChecksPanel', () => {
     expect(isChecksHold({ ...fixture.hold, code: 'other' })).toBe(false);
     expect(isChecksHold({ ...fixture.hold, files: 'gen.txt' })).toBe(false);
     expect(isChecksHold({ ...fixture.hold, dirty: 'yes' })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, branch_changed: undefined })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, head: 7 })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, tested_head: null, head: null })).toBe(true);
     expect(isChecksHold(null)).toBe(false);
   });
 
   it('hold_explains_the_reason_lists_files_and_the_way_out_in_both_languages', async () => {
     const hold = { ...fixture.hold, head_changed: true } as ChecksHold;
     for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
-      const { page } = await render([view()], 'verifying', handlers(), locale, hold);
+      const { page } = await render([view()], 'verifying', handlers(), locale, undefined, hold);
       const text = page.querySelector('.checks-hold')?.textContent ?? '';
-      for (const key of ['checks.hold.title', 'checks.hold.dirty', 'checks.hold.headMoved', 'checks.hold.files', 'checks.hold.how'] as const) {
+      for (const key of ['checks.hold.title', 'checks.hold.dirty', 'checks.hold.files'] as const) {
         expect(text, `${locale} ${key}`).toContain(catalog[key]);
       }
+      // The two short SHAs are shown, and the way out of the dirty case names the current HEAD.
+      expect(text).toContain(hold.tested_head ?? 'missing');
+      expect(text).toContain(hold.head ?? 'missing');
+      expect(text).toContain(catalog['checks.hold.howDirty'].replace('{head}', hold.head ?? ''));
       for (const file of fixture.hold.files) expect(text).toContain(file);
       expect(button(page, catalog['checks.run']).disabled).toBe(false);
       act(() => root?.unmount());
@@ -303,8 +310,27 @@ describe('ChecksPanel', () => {
     expect(none.page.querySelector('.checks-hold')).toBeNull();
     act(() => root?.unmount());
     container?.remove();
-    const review = await render([view()], 'review', handlers(), 'en-US', fixture.hold as ChecksHold);
+    const review = await render([view()], 'review', handlers(), 'en-US', undefined, fixture.hold as ChecksHold);
     expect(review.page.querySelector('.checks-hold')).toBeNull();
+  });
+
+  it('hold_for_a_moved_head_only_says_to_rerun_and_for_a_branch_change_to_switch_back', async () => {
+    const moved = { ...fixture.hold, dirty: false, head_changed: true } as ChecksHold;
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const { page } = await render([view()], 'verifying', handlers(), locale, undefined, moved);
+      const text = page.querySelector('.checks-hold')?.textContent ?? '';
+      expect(text).toContain(catalog['checks.hold.howHead'].replace('{head}', moved.head ?? '').replace('{tested}', moved.tested_head ?? ''));
+      expect(text).not.toContain(catalog['checks.hold.dirty']);
+      act(() => root?.unmount());
+      container?.remove();
+      const detached = { ...moved, head_changed: false, branch_changed: true, files: [], head: null } as ChecksHold;
+      const again = await render([view()], 'verifying', handlers(), locale, undefined, detached);
+      const second = again.page.querySelector('.checks-hold')?.textContent ?? '';
+      expect(second).toContain(catalog['checks.hold.branch']);
+      expect(second).toContain(catalog['checks.hold.howBranch']);
+      act(() => root?.unmount());
+      container?.remove();
+    }
   });
 
   it('refused_rerun_shows_the_worktree_changed_text', async () => {

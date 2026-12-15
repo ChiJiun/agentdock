@@ -98,6 +98,9 @@ fn hold_matches_fixture() {
         dirty: true,
         files: vec!["gen.txt".to_owned(), "out/report.json".to_owned()],
         files_capped: false,
+        branch_changed: false,
+        tested_head: Some("a1b2c3d".to_owned()),
+        head: Some("e4f5a6b".to_owned()),
     };
     assert_eq!(serde_json::to_value(&hold).unwrap(), fx["hold"]);
     assert!(ERROR_CODES.contains(&hold.code));

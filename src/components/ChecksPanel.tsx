@@ -191,16 +191,18 @@ export function ChecksPanel({ checks, hold, taskState, onRun, onCancel, loadLog,
 /** The reason the passed checks left the task in `verifying`, the changed files, and the way out. Text only. */
 function HoldNotice({ hold }: { hold: ChecksHold }): ReactElement {
   const tr = useT();
+  const heads = { tested: hold.tested_head ?? '—', head: hold.head ?? '—' };
   return <div className="checks-hold" role="status">
     <strong>{tr('checks.hold.title')}</strong>
+    {hold.branch_changed && <p>{tr('checks.hold.branch')}</p>}
     {hold.dirty && <p>{tr('checks.hold.dirty')}</p>}
-    {hold.head_changed && <p>{tr('checks.hold.headMoved')}</p>}
+    {hold.head_changed && <p>{tr('checks.hold.headMoved', heads)}</p>}
     {hold.files.length > 0 && <>
       <p>{tr('checks.hold.files')}</p>
       <ul className="checks-hold-files">{hold.files.map(f => <li key={f}><code>{f}</code></li>)}</ul>
       {hold.files_capped && <small>{tr('checks.hold.more')}</small>}
     </>}
-    <p>{tr('checks.hold.how')}</p>
+    <p>{tr(hold.branch_changed ? 'checks.hold.howBranch' : hold.dirty ? 'checks.hold.howDirty' : 'checks.hold.howHead', heads)}</p>
   </div>;
 }
 
