@@ -3,11 +3,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
   storeChanged: undefined as undefined | ((event: { payload: unknown }) => void),
+  /** `store-changed` registers but never resolves, so the hook's first bump cannot mask a missing retry. */
+  hang: false,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, cb: (event: { payload: unknown }) => void) => {
-    if (name === 'store-changed') tauri.storeChanged = cb;
+    if (name === 'store-changed') {
+      tauri.storeChanged = cb;
+      if (tauri.hang) return new Promise<() => void>(() => undefined);
+    }
     return () => undefined;
   },
 }));
@@ -28,7 +33,7 @@ vi.mock('./components/AcceptanceChecklist', () => ({
 }));
 vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => <div data-testid="adapters"/> }));
 
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import App from './App';
 import { demoProjects, demoSessions } from './demo';
@@ -51,11 +56,11 @@ let container: HTMLDivElement | undefined;
 
 const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); await new Promise(r => setTimeout(r, 0)); });
 
-async function render() {
+async function render(strict = false) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
-  await act(async () => { root?.render(<App/>); });
+  await act(async () => { root?.render(strict ? <StrictMode><App/></StrictMode> : <App/>); });
   await flush();
   return container;
 }
@@ -81,6 +86,7 @@ beforeEach(() => {
       { ...task('t4', 'p1', 'interrupted', 'Crashed one'), interruption: { reason: 'process_crashed', phase: 'running' } }],
   };
   tauri.storeChanged = undefined;
+  tauri.hang = false;
   tauri.invoke.mockReset();
   tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     switch (command) {
@@ -245,7 +251,7 @@ describe('desktop shell (Tauri mode)', () => {
     const page = await render();
     await click(sidebarTask(page, 'Add tests'));
     expect(q(page, '.session-content h1')!.textContent).toBe('Add tests');
-    expect(q(page, '.session-content .status')!.textContent).toBe('Checking');
+    expect(q(page, '.session-content .status')!.textContent).toBe('Task state: Checking');
   });
 
   it('refetches the lists when store-changed arrives', async () => {
@@ -352,5 +358,58 @@ describe('desktop shell (Tauri mode)', () => {
     await act(async () => { dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
     expect(q(page, '[role="dialog"][aria-labelledby="add-project-title"]')).toBeNull();
     expect(q(page, '[data-settings-view]')).not.toBeNull();
+  });
+
+  it('loads the lists under React.StrictMode (effects run twice in development)', async () => {
+    const page = await render(true);
+    expect(sidebarTask(page, 'Fix login')).toBeDefined();
+    expect(page.textContent).not.toContain('Reading projects and tasks');
+  });
+
+  it('retries a read that failed at startup, within RETRY_MS, and then loads', async () => {
+    tauri.hang = true;
+    const base = tauri.invoke.getMockImplementation()!;
+    let attempts = 0;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'tasks_list' && attempts++ === 0) throw { code: 'starting', message: 'starting' };
+      return base(c, a);
+    });
+    const page = await render();
+    expect(sidebarTask(page, 'Fix login')).toBeUndefined();
+    expect(calls('tasks_list')).toHaveLength(1);
+    await act(async () => { await new Promise(r => setTimeout(r, RETRY_MS + 300)); });
+    expect(calls('tasks_list')).toHaveLength(2);
+    expect(sidebarTask(page, 'Fix login')).toBeDefined();
+  });
+
+  it('after a success the next failure is retried again (fail, succeed, fail, retry)', async () => {
+    tauri.hang = true;
+    const base = tauri.invoke.getMockImplementation()!;
+    let attempts = 0;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'tasks_list') {
+        const n = ++attempts;
+        if (n === 1 || n === 3) throw { code: 'starting', message: 'starting' };
+      }
+      return base(c, a);
+    });
+    const page = await render();
+    await act(async () => { await new Promise(r => setTimeout(r, RETRY_MS + 300)); });
+    expect(sidebarTask(page, 'Fix login')).toBeDefined();
+    data.tasks = [...data.tasks, task('t9', 'p1', 'queued', 'Late task')];
+    await act(async () => { tauri.storeChanged!({ payload: { head_seq: 5 } }); });
+    await flush();
+    expect(sidebarTask(page, 'Late task')).toBeUndefined();
+    await act(async () => { await new Promise(r => setTimeout(r, RETRY_MS + 300)); });
+    expect(attempts).toBe(4);
+    expect(sidebarTask(page, 'Late task')).toBeDefined();
+  });
+
+  it('review_task_core_preview: a task in review has TaskActions and exactly the Changes, Checks and Acceptance tabs', async () => {
+    data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
+    const page = await render();
+    await click(sidebarTask(page, 'Reviewing'));
+    expect(q(page, '.task-actions')).not.toBeNull();
+    expect([...page.querySelectorAll('[role="tab"]')].map(t => t.textContent)).toEqual(['Changes', 'Checks', 'Acceptance']);
   });
 });

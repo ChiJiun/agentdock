@@ -11,7 +11,7 @@ export function ProjectsSettings({ onChanged }: { onChanged?: () => void }) {
   const [adding, setAdding] = useState(false);
   const [failure, setFailure] = useState<string>();
   const load = useCallback(() => {
-    projectsList().then(list => { setProjects(list); setFailure(undefined); }, (err: unknown) => setFailure(String(err)));
+    projectsList().then(list => { setProjects(list); setFailure(undefined); }, (err: unknown) => setFailure(err instanceof Error ? err.message : String((err as { message?: unknown } | null)?.message ?? 'unknown')));
   }, []);
   useEffect(load, [load]);
   const changed = () => { load(); onChanged?.(); };
