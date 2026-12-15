@@ -5,11 +5,15 @@ import type { Delivery, TranscriptItem, TranscriptPage } from '../ipc/transcript
  * limit, merge, look-ahead and 64 KiB rules, written independently of `transcriptState.ts` so a
  * test over both is not circular. A `noise` event makes no item and is no evidence (an event
  * that is skipped, or a state change that only moves the session); `end` ends the turn.
+ * Modelled as in `build_items` / `verdict_of`: a tool call is evidence only for its own turn (or
+ * with none), a tool update replaces `locations` when given and adds a new artifact link, and a
+ * later prompt of another turn ends the delivery search. Not modelled: state changes to
+ * closed/failed/disconnected as evidence and notices; tests do not use them.
  */
 export type SimEvent =
   | { seq: number; kind: 'prompt'; turn: string; text: string }
   | { seq: number; kind: 'delta'; turn?: string; channel?: string; text: string }
-  | { seq: number; kind: 'tool'; id: string; status: string; title?: string; bytes?: number }
+  | { seq: number; kind: 'tool'; id: string; status: string; title?: string; bytes?: number; locations?: string[]; turn?: string }
   | { seq: number; kind: 'plan'; entries: string[] }
   | { seq: number; kind: 'noise' }
   | { seq: number; kind: 'end' };
@@ -31,7 +35,8 @@ const bounded = (head: string, add: string) => Buffer.byteLength(head, 'utf8') >
 function verdict(after: readonly SimEvent[], turn: string): Delivery | undefined {
   for (const e of after) {
     if (e.kind === 'delta' && (e.channel ?? 'agent_message') === 'agent_message' && (e.turn === undefined || e.turn === turn)) return 'agent_responded';
-    if (e.kind === 'tool' || e.kind === 'plan') return 'agent_responded';
+    if (e.kind === 'tool' && (e.turn === undefined || e.turn === turn)) return 'agent_responded';
+    if (e.kind === 'plan') return 'agent_responded';
     if (e.kind === 'end') return 'no_response';
     if (e.kind === 'prompt' && e.turn !== turn) return 'sent';
   }
@@ -66,9 +71,11 @@ function build(events: readonly SimEvent[], more: readonly SimEvent[]): Transcri
       if (row?.kind === 'tool_call') {
         row.status = e.status;
         if (e.title) row.title = e.title;
+        if (e.locations) row.locations = e.locations;
+        for (const l of link) if (!row.artifacts.some(a => a.sha256 === l.sha256 && a.bytes === l.bytes)) row.artifacts.push(l);
       } else {
         tools.set(e.id, items.length);
-        items.push({ kind: 'tool_call', seq: e.seq, tool_call_id: e.id, ...(e.title ? { title: e.title } : {}), status: e.status, locations: [], artifacts: link });
+        items.push({ kind: 'tool_call', seq: e.seq, tool_call_id: e.id, ...(e.title ? { title: e.title } : {}), status: e.status, locations: e.locations ?? [], artifacts: link });
       }
     } else if (e.kind === 'plan') {
       items.push({ kind: 'plan', seq: e.seq, entries: e.entries });

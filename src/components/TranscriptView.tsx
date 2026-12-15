@@ -10,8 +10,10 @@ import {
   appendPage, fromLatest, latestPlanSeq, prependPage, sentPromptSeqs, setDelivery, type TranscriptState,
 } from '../lib/transcriptState';
 
-/** Sent prompts whose delivery is re-read per pass; the others keep their last value until they are newer. */
+/** Sent prompts whose delivery is re-read per pass, after the ones already settled against this `lastSeq` are skipped. */
 const DELIVERY_REFRESH_MAX = 3;
+/** The same prompt is read again at most this often. */
+export const DELIVERY_REFRESH_MS = 1000;
 const NEAR_BOTTOM_PX = 48;
 
 interface Run {
@@ -23,11 +25,15 @@ interface Run {
   state: TranscriptState | null;
   /** Prompt seq → the `lastSeq` its delivery was last settled against; it cannot change before `lastSeq` moves. */
   checked: Map<number, number>;
+  /** Prompt seq → when it was last read again. */
+  readAt: Map<number, number>;
+  timer?: ReturnType<typeof setTimeout>;
+  wake: () => void;
 }
 
-type Failure = { code?: TranscriptErrorCode; message: string };
+export type Failure = { code?: TranscriptErrorCode; message: string };
 
-function failureOf(err: unknown): Failure {
+export function failureOf(err: unknown): Failure {
   const code = (err as { code?: unknown } | null)?.code;
   const known = TRANSCRIPT_ERROR_CODES.find(c => c === code);
   if (known) return { code: known, message: '' };
@@ -39,6 +45,13 @@ export function formatBytes(bytes: number): string {
   const round = (n: number) => String(Math.round(n * 10) / 10);
   return bytes < 1024 * 1024 ? `${round(bytes / 1024)} KiB` : `${round(bytes / 1024 / 1024)} MiB`;
 }
+
+export function failureText(tr: (key: MessageKey) => string, failure: Failure): string {
+  return failure.code ? tr(transcriptErrorKey(failure.code)) : failure.message;
+}
+
+const TOOL_KINDS = ['read', 'edit', 'delete', 'move', 'search', 'execute', 'think', 'fetch', 'switch_mode', 'other'] as const;
+const ORIGINS = ['orchestrator', 'handoff'] as const;
 
 const TOOL_STATUS_KEYS: Record<string, MessageKey> = {
   pending: 'transcript.tool.status.pending',
@@ -54,7 +67,7 @@ function ItemView({ item, planSeq }: { item: TranscriptItem; planSeq: number | u
   switch (item.kind) {
     case 'user_prompt':
       return <div className="transcript-item transcript-user" data-seq={item.seq}>
-        <div className="transcript-meta">{item.origin === 'user' ? tr('transcript.you') : item.origin}</div>
+        <div className="transcript-meta">{item.origin === 'user' ? tr('transcript.you') : (ORIGINS as readonly string[]).includes(item.origin) ? tr(`transcript.origin.${item.origin as typeof ORIGINS[number]}`) : tr('transcript.unknown', { value: item.origin })}</div>
         <p className="transcript-text">{item.text === '' ? compacted : item.text}</p>
         <div className={`transcript-delivery transcript-delivery-${item.delivery}`}>{tr(`transcript.delivery.${item.delivery}`)}</div>
       </div>;
@@ -74,7 +87,7 @@ function ItemView({ item, planSeq }: { item: TranscriptItem; planSeq: number | u
       const statusKey = TOOL_STATUS_KEYS[item.status];
       return <div className="transcript-item transcript-tool" data-seq={item.seq}>
         <div className="transcript-meta">
-          {tr('transcript.tool')}{item.tool_kind ? ` · ${item.tool_kind}` : ''} · {statusKey ? tr(statusKey) : item.status}
+          {tr('transcript.tool')}{item.tool_kind ? ` · ${(TOOL_KINDS as readonly string[]).includes(item.tool_kind) ? tr(`transcript.toolKind.${item.tool_kind as typeof TOOL_KINDS[number]}`) : tr('transcript.unknown', { value: item.tool_kind })}` : ''} · {statusKey ? tr(statusKey) : tr('transcript.unknown', { value: item.status })}
         </div>
         <p className="transcript-text">{item.title ?? item.tool_call_id}</p>
         {item.locations.length > 0 && <ul className="transcript-locations">{item.locations.map(l => <li key={l}>{l}</li>)}</ul>}
@@ -110,6 +123,8 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
   const box = useRef<HTMLDivElement>(null);
   const stick = useRef(true);
   const heightBefore = useRef<number | null>(null);
+  const earlierButton = useRef<HTMLButtonElement>(null);
+  const focusAfterEarlier = useRef(false);
 
   const publish = (r: Run) => { if (r.alive && r.state) setState(r.state); };
 
@@ -131,9 +146,18 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
           publish(r);
           if (page.last_seq <= after) break;
         }
-        for (const seq of sentPromptSeqs(r.state).slice(0, DELIVERY_REFRESH_MAX)) {
+        let read = false;
+        const stale = sentPromptSeqs(r.state).filter(seq => r.state!.lastSeq > (r.checked.get(seq) ?? -1));
+        for (const seq of stale.slice(0, DELIVERY_REFRESH_MAX)) {
           const known = r.state.lastSeq;
-          if (known <= (r.checked.get(seq) ?? -1)) continue;
+          const wait = (r.readAt.get(seq) ?? -Infinity) + DELIVERY_REFRESH_MS - Date.now();
+          if (wait > 0) {
+            clearTimeout(r.timer);
+            r.timer = setTimeout(() => { if (r.alive) r.wake(); }, wait);
+            continue;
+          }
+          read = true;
+          r.readAt.set(seq, Date.now());
           const page = await transcriptPage(sessionId, { afterSeq: seq - 1 }, MAX_PAGE_EVENTS);
           if (!r.alive) return;
           r.checked.set(seq, known);
@@ -143,6 +167,7 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
             publish(r);
           }
         }
+        if (read && stale.length > DELIVERY_REFRESH_MAX) r.dirty = true;
       }
       if (r.alive) setFailure(undefined);
     } catch (err) {
@@ -161,14 +186,15 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
   }, [sync]);
 
   useEffect(() => {
-    const r: Run = { alive: true, version, busy: false, dirty: false, loadingEarlier: false, state: null, checked: new Map() };
+    const r: Run = { alive: true, version, busy: false, dirty: false, loadingEarlier: false, state: null, checked: new Map(), readAt: new Map(), wake: () => undefined };
+    r.wake = () => { void kick(r); };
     run.current = r;
     stick.current = true;
     setState(null);
     setFailure(undefined);
     setLoadingEarlier(false);
     void kick(r);
-    return () => { r.alive = false; };
+    return () => { r.alive = false; clearTimeout(r.timer); };
     // `version` is read once, for the run's baseline; the next effect reacts to its changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId, kick]);
@@ -189,8 +215,9 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
     try {
       const page = await transcriptPage(sessionId, { beforeSeq: before }, MAX_PAGE_EVENTS);
       if (!r.alive) return;
-      if (r.state && r.state.firstSeq === before) {
+      if (r.state) {
         heightBefore.current = box.current?.scrollHeight ?? null;
+        focusAfterEarlier.current = true;
         r.state = prependPage(r.state, page);
         publish(r);
       }
@@ -214,22 +241,32 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
     }
   }, [state]);
 
+  useEffect(() => {
+    if (!focusAfterEarlier.current || loadingEarlier) return;
+    focusAfterEarlier.current = false;
+    if (!earlierButton.current) box.current?.focus();
+  }, [state, loadingEarlier]);
+
   const planSeq = state ? latestPlanSeq(state.items) : undefined;
-  return <section className="transcript" aria-label={tr('transcript.label')}>
+  return <section className="transcript">
     {failure && <div className="transcript-error" role="alert">
-      <span>{failure.code ? tr(transcriptErrorKey(failure.code)) : failure.message}</span>
+      <span>{failureText(tr, failure)}</span>
       <button type="button" onClick={() => { const r = run.current; if (r) void kick(r); }}>{tr('transcript.retry')}</button>
     </div>}
     <div
       ref={box}
       className="transcript-scroll"
+      role="log"
+      aria-live="polite"
+      aria-label={tr('transcript.label')}
+      tabIndex={0}
       onScroll={event => {
         const el = event.currentTarget;
         stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < NEAR_BOTTOM_PX;
       }}
     >
       {state === null ? (failure ? null : <p className="transcript-status">{tr('transcript.loading')}</p>) : <>
-        {state.hasEarlier && <button type="button" className="transcript-earlier" disabled={loadingEarlier} onClick={() => void loadEarlier()}>
+        {state.hasEarlier && <button ref={earlierButton} type="button" className="transcript-earlier" aria-disabled={loadingEarlier} onClick={() => void loadEarlier()}>
           {tr(loadingEarlier ? 'transcript.loadingEarlier' : 'transcript.loadEarlier')}
         </button>}
         {state.items.length === 0 && <p className="transcript-status">{tr('transcript.empty')}</p>}

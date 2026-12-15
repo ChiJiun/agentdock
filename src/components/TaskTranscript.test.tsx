@@ -96,7 +96,31 @@ describe('TaskTranscript', () => {
 
   it('an_error_is_shown_as_text', async () => {
     const { page } = await render('missing');
-    expect(page.querySelector('[role="alert"]')?.textContent).toContain('no such task');
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(t('en-US', 'transcript.error.unknown_task'));
+  });
+
+  it('a_failed_reread_keeps_the_transcript_and_shows_the_error_next_to_it', async () => {
+    lists.t1 = single;
+    const { page } = await render('t1');
+    expect(page.textContent).toContain(`text of ${single[0]!.session_id}`);
+    delete lists.t1;
+    await act(async () => { tauri.listeners.forEach(cb => cb({ payload: { head_seq: 9 } })); });
+    await flush();
+    expect(page.textContent).toContain(`text of ${single[0]!.session_id}`);
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(t('en-US', 'transcript.error.unknown_task'));
+    lists.t1 = single;
+    await act(async () => { tauri.listeners.forEach(cb => cb({ payload: { head_seq: 10 } })); });
+    await flush();
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+    expect(page.textContent).toContain(`text of ${single[0]!.session_id}`);
+  });
+
+  it('an_error_of_another_task_is_not_kept_for_the_new_one', async () => {
+    lists.t1 = single;
+    const { page, rerender } = await render('t1');
+    await rerender('missing');
+    expect(page.textContent).not.toContain(single[0]!.session_id);
+    expect(page.querySelector('[role="alert"]')).toBeTruthy();
   });
 
   it('an_answer_for_the_old_task_never_reaches_the_new_one', async () => {

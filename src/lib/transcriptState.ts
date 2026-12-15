@@ -48,7 +48,9 @@ export interface TranscriptState {
 }
 
 const startOf = (item: TranscriptItem) => item.kind === 'agent_text' ? item.first_seq : item.seq;
-const TERMINAL = new Set(['completed', 'failed']);
+/** pending < in_progress < completed = failed; an unknown status ranks with the final ones so it is never hidden. */
+const STATUS_RANK: Record<string, number> = { pending: 0, in_progress: 1 };
+const rank = (status: string) => STATUS_RANK[status] ?? 2;
 
 /** `older` and `newer` are the same `tool_call_id` in seq order. */
 function mergeTool(older: ToolCall, newer: ToolCall): ToolCall {
@@ -62,7 +64,7 @@ function mergeTool(older: ToolCall, newer: ToolCall): ToolCall {
     tool_kind: newer.tool_kind ?? older.tool_kind,
     approval_id: newer.approval_id ?? older.approval_id,
     locations: newer.locations.length > 0 ? newer.locations : older.locations,
-    status: TERMINAL.has(older.status) && !TERMINAL.has(newer.status) ? older.status : newer.status,
+    status: rank(newer.status) >= rank(older.status) ? newer.status : older.status,
     artifacts,
   };
 }
@@ -159,11 +161,20 @@ export function setDelivery(state: TranscriptState, seq: number, delivery: Deliv
   return changed ? { ...state, items } : state;
 }
 
-/** Newest first. */
+/**
+ * Newest first. A prompt that any later prompt of another turn follows is left out: the backend
+ * ends its search there with `sent`, so another read cannot change the answer.
+ */
 export function sentPromptSeqs(state: TranscriptState): number[] {
   const seqs: number[] = [];
-  for (const item of state.items) if (item.kind === 'user_prompt' && item.delivery === 'sent') seqs.push(item.seq);
-  return seqs.reverse();
+  const later = new Set<string>();
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const item = state.items[i]!;
+    if (item.kind !== 'user_prompt') continue;
+    if (item.delivery === 'sent' && [...later].every(turn => turn === item.turn_id)) seqs.push(item.seq);
+    later.add(item.turn_id);
+  }
+  return seqs;
 }
 
 /** Seq of the plan to show: a plan update replaces the whole plan, so only the newest is rendered. */

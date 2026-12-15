@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { TranscriptItem, TranscriptPage } from '../ipc/transcript';
 import {
-  appendPage, cutUtf8, fromLatest, joinText, MAX_ITEM_TEXT, prependPage, SHORTENED, setDelivery, utf8Length,
+  appendPage, cutUtf8, fromLatest, joinText, MAX_ITEM_TEXT, prependPage, SHORTENED, sentPromptSeqs, setDelivery, utf8Length,
   type TranscriptState,
 } from './transcriptState';
 
@@ -48,6 +48,11 @@ describe('text length (backend bounded(): UTF-8 bytes, code point boundary)', ()
     expect(joinText(SHORTENED, SHORTENED)).toBe(SHORTENED + SHORTENED);
     const state = fromLatest(page([agent(1, 2, `says ${SHORTENED}`)], 1, 2));
     expect(textOf(appendPage(state, page([agent(3, 3, 'next')], 3, 3)))).toBe(`says ${SHORTENED}next`);
+  });
+
+  it('a_cut_piece_alone_keeps_its_marker_once', () => {
+    const cutPiece = 'a'.repeat(MAX_ITEM_TEXT - 3) + SHORTENED;
+    expect(joinText('', cutPiece)).toBe(cutPiece);
   });
 
   it('a_cut_later_piece_stays_cut_when_joined_behind_a_short_one', () => {
@@ -97,6 +102,13 @@ describe('joining a text a page boundary split (structure and seq only)', () => 
     expect(next.items[1]).toEqual(agent(9, 12, 'hello world'));
     expect(next.firstSeq).toBe(3);
     expect(next.hasEarlier).toBe(true);
+  });
+
+  it('load_earlier_does_not_join_when_the_held_first_event_made_no_item', () => {
+    const state = fromLatest(page([agent(12, 12, 'world')], 11, 12));
+    const next = prependPage(state, page([agent(9, 10, 'hello ')], 9, 10));
+    expect(next.items).toHaveLength(2);
+    expect(textOf(next)).toBe('hello world');
   });
 
   it('load_earlier_does_not_join_across_a_skipped_event', () => {
@@ -151,6 +163,15 @@ describe('tool_call rows', () => {
     expect(state.items[0]).toMatchObject({ status: 'completed' });
   });
 
+  it('in_progress_is_not_replaced_by_pending_in_a_later_page', () => {
+    let state = fromLatest(page([tool(2, 'in_progress', { title: 'Run' })], 1, 2));
+    state = appendPage(state, page([tool(5, 'pending')], 5, 5));
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toMatchObject({ status: 'in_progress', title: 'Run' });
+    const older = prependPage(fromLatest(page([tool(30, 'in_progress')], 30, 30, { has_earlier: true })), page([tool(5, 'pending')], 5, 6));
+    expect(older.items[0]).toMatchObject({ seq: 5, status: 'in_progress' });
+  });
+
   it('other_fields_change_only_with_a_new_value_and_artifacts_are_united', () => {
     const a = { sha256: 'a'.repeat(64), bytes: 10 };
     const b = { sha256: 'b'.repeat(64), bytes: 20 };
@@ -166,6 +187,17 @@ describe('tool_call rows', () => {
     const next = prependPage(state, page([tool(5, 'pending', { title: 'Run' })], 5, 6));
     expect(next.items.map(i => i.kind)).toEqual(['tool_call', 'agent_text']);
     expect(next.items[0]).toMatchObject({ seq: 5, status: 'completed', title: 'Run' });
+  });
+});
+
+describe('which sent prompts are read again', () => {
+  const prompt = (seq: number, turn: string): TranscriptItem =>
+    ({ kind: 'user_prompt', seq, turn_id: turn, origin: 'user', text: 'hi', delivery: 'sent' });
+
+  it('a_prompt_followed_by_a_prompt_of_another_turn_is_left_out_newest_first', () => {
+    const state = fromLatest(page([prompt(1, 'a'), prompt(3, 'b'), prompt(5, 'b'), prompt(7, 'c')], 1, 7));
+    expect(sentPromptSeqs(state)).toEqual([7]);
+    expect(sentPromptSeqs(fromLatest(page([prompt(1, 'a'), prompt(3, 'a'), prompt(5, 'a')], 1, 5)))).toEqual([5, 3, 1]);
   });
 });
 

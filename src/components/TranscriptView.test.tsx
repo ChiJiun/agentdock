@@ -20,7 +20,7 @@ import type { Locale } from '../i18n/language';
 import { t } from '../i18n/messages';
 import { DELIVERIES, isTranscriptPage, NOTICE_CODES, TRANSCRIPT_ITEM_KINDS, type TranscriptPage } from '../ipc/transcript';
 import { SHORTENED } from '../lib/transcriptState';
-import { TranscriptView } from './TranscriptView';
+import { DELIVERY_REFRESH_MS, TranscriptView } from './TranscriptView';
 import { simPage, wholeItems, type SimEvent } from './transcriptSim';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -70,11 +70,10 @@ beforeEach(() => {
   tauri.invoke.mockReset();
   tauri.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
     if (command !== 'transcript_page') throw new Error(`unexpected command ${command}`);
-    if (holdAll) await new Promise<void>(release => held.push({ args, release }));
     const sessionId = String(args.sessionId);
-    const fixed = pages?.[sessionId];
-    if (fixed) return fixed;
-    return simPage(world[sessionId] ?? [], { afterSeq: args.afterSeq as number | null, beforeSeq: args.beforeSeq as number | null }, Number(args.limit));
+    const answer = pages?.[sessionId] ?? simPage(world[sessionId] ?? [], { afterSeq: args.afterSeq as number | null, beforeSeq: args.beforeSeq as number | null }, Number(args.limit));
+    if (holdAll) await new Promise<void>(release => held.push({ args, release }));
+    return answer;
   });
 });
 
@@ -281,6 +280,48 @@ describe('TranscriptView paging and following', () => {
     expect(agentTexts(page)).toEqual(['before', 'after']);
   });
 
+  it('load_earlier_does_not_join_when_the_latest_page_starts_with_an_event_that_made_no_item', async () => {
+    const events: SimEvent[] = [];
+    for (let seq = 1; seq <= 1000; seq++) {
+      events.push(seq === 500 ? delta(seq, 'hello ') : seq === 502 ? delta(seq, 'world')
+        : seq === 501 ? { seq, kind: 'noise' } : { seq, kind: 'tool', id: `c${seq}`, status: 'completed' });
+    }
+    world.s1 = events;
+    const { page } = await render();
+    await act(async () => { button(page, 'Load earlier')?.click(); });
+    await flush();
+    expect(agentTexts(page)).toEqual(['hello ', 'world']);
+  });
+
+  it('a_store_change_during_a_read_schedules_one_more_read', async () => {
+    world.s1 = [delta(1, 'one')];
+    holdAll = true;
+    const { page } = await render();
+    expect(held.length).toBeGreaterThan(0);
+    world.s1 = [...world.s1, delta(2, ' two')];
+    await act(async () => { tauri.storeChanged?.({ payload: { head_seq: 2 } }); });
+    holdAll = false;
+    await act(async () => { held.splice(0).forEach(h => h.release()); });
+    await flush();
+    expect(agentTexts(page)).toEqual(['one two']);
+    expect(calls().some(a => a.afterSeq === 1)).toBe(true);
+  });
+
+  it('the_log_is_focusable_and_focus_is_not_lost_when_load_earlier_goes_away', async () => {
+    world.s1 = Array.from({ length: 700 }, (_, i) => delta(i + 1, 'x', { turn: `t${i}` }));
+    const { page } = await render();
+    const log = page.querySelector<HTMLElement>('[role="log"]')!;
+    expect(log.getAttribute('aria-live')).toBe('polite');
+    expect(log.tabIndex).toBe(0);
+    const more = button(page, 'Load earlier')!;
+    more.focus();
+    expect(document.activeElement).toBe(more);
+    await act(async () => { more.click(); });
+    await flush();
+    expect(button(page, 'Load earlier')).toBeUndefined();
+    expect(document.activeElement).toBe(log);
+  });
+
   it('a_text_over_64_kib_is_cut_by_bytes_where_the_backend_cuts_it', async () => {
     const piece = '你'.repeat(10000);
     const events = Array.from({ length: 4 }, (_, i) => delta(i + 1, piece));
@@ -333,6 +374,29 @@ describe('tool_call rows', () => {
   });
 });
 
+describe('tool status never goes back', () => {
+  it('in_progress_is_not_replaced_by_a_pending_update_in_a_later_page', async () => {
+    world.s1 = [{ seq: 1, kind: 'tool', id: 'c1', status: 'in_progress', title: 'Run tests' }];
+    const { page } = await render();
+    await grow('s1', [...noise(2, 600), { seq: 700, kind: 'tool', id: 'c1', status: 'pending' }]);
+    const rows = page.querySelectorAll('.transcript-tool');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.textContent).toContain(t('en-US', 'transcript.tool.status.in_progress'));
+  });
+});
+
+describe('localized values', () => {
+  it('origin_tool_kind_and_unknown_status_have_zh_TW_text', async () => {
+    pages = { s1: { items: [
+      { kind: 'user_prompt', seq: 1, turn_id: 't', origin: 'handoff', text: 'x', delivery: 'sent' },
+      { kind: 'tool_call', seq: 2, tool_call_id: 'c', tool_kind: 'execute', status: 'weird', locations: [], artifacts: [] },
+    ], first_seq: 1, last_seq: 2, has_earlier: false, turn_running: false } };
+    const { page } = await render('s1', 'zh-TW');
+    expect(page.querySelector('.transcript-user .transcript-meta')?.textContent).toBe('交接');
+    expect(page.querySelector('.transcript-tool .transcript-meta')?.textContent).toBe('工具 · 執行 · 未知（weird）');
+  });
+});
+
 describe('delivery of a prompt that was still sent', () => {
   const deliveryText = (page: HTMLElement) => [...page.querySelectorAll('.transcript-delivery')].map(e => e.textContent);
 
@@ -373,6 +437,40 @@ describe('delivery of a prompt that was still sent', () => {
     await grow('s1', [delta(1113, ' more'), { seq: 1114, kind: 'tool', id: 'late', status: 'completed', title: 'Last tool' }]);
     expect(agentTexts(page)).toEqual(['finally more']);
     expect(page.textContent).toContain('Last tool');
+    expect(deliveryText(page)).toEqual([t('en-US', 'transcript.delivery.sent')]);
+  });
+
+  it('five_sent_prompts_are_all_settled_three_reads_at_a_time', async () => {
+    world.s1 = [1, 2, 3, 4, 5].map(seq => prompt(seq));
+    const { page } = await render();
+    expect(deliveryText(page)).toHaveLength(5);
+    await grow('s1', [delta(6, 'answer')]);
+    expect(deliveryText(page)).toEqual(Array(5).fill(t('en-US', 'transcript.delivery.agent_responded')));
+    const rereads = calls().filter(a => typeof a.afterSeq === 'number' && a.afterSeq < 5);
+    expect(rereads.map(a => a.afterSeq).sort()).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it('a_prompt_cut_off_by_a_later_prompt_of_another_turn_is_not_read_again', async () => {
+    world.s1 = [prompt(1, 't1'), prompt(2, 't2')];
+    await render();
+    await grow('s1', [delta(3, 'for nobody', { turn: 't9' })]);
+    expect(calls().filter(a => a.afterSeq === 0)).toHaveLength(0);
+    expect(calls().filter(a => a.afterSeq === 1)).toHaveLength(1);
+  });
+
+  it('the_same_prompt_is_read_again_at_most_once_a_second_and_a_waiting_read_still_happens', async () => {
+    world.s1 = [prompt(1)];
+    await render();
+    const reads = () => calls().filter(a => a.afterSeq === 0).length;
+    await grow('s1', [delta(2, 'x', { turn: 't9' })]);
+    await grow('s1', [delta(3, 'y', { turn: 't9' })]);
+    await grow('s1', [delta(4, 'z', { turn: 't9' })]);
+    expect(reads()).toBe(1);
+    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 150)); });
+    await flush();
+    expect(reads()).toBe(2);
+    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 150)); });
+    expect(reads()).toBe(2);
   });
 });
 
