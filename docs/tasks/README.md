@@ -128,7 +128,7 @@ The owner decided to ship an installer of the core workflow first, before the re
 | 5 | See the diff, run checks | P7-1 (on main) bound by P8-5a; P8-3a a2-1 (`implementation_done` → T13 → `run_all` → T23); P8-5b PR 1 ("Re-run checks"); `checks.json` written by hand |
 | 6 | Commit to the task's local branch | P8-5b PR 1 (`CommitDialog`, message typed by the user) → P8-3a `implementation_done` → P7-2a `commit_all`; P8-3c "Complete without PR" ends a task that reached `review` |
 
-**Deferred** (they follow in the order of the wave table; none of them blocks `v0.1.0-alpha.0`): P8-3b (review phase), P7-2b and P8-4 (push, PR, CI), P8-5c (Findings, Acceptance and PR panels), P8-5b PR 2 (agent-drafted commit message), P4-5 (option list, denial limit), P4-6b (ACP `fs` in Rust: until then the agent reads and writes files with its own permissions and tools, and AgentDock does not check them; its cwd is the worktree), P5-5, P6-4 (checks editor), P9-3 (onboarding), P2-10b (policy tier dialog), P9-2a and P9-2b, P8-2 (Sentinel inbox), P3-12, P8-7. The release notes list these as known limits.
+**Deferred** (they follow in the order of the wave table; none of them blocks `v0.1.0-alpha.0`): P8-3b (review phase), P7-2b and P8-4 (push, PR, CI), P8-5c (Findings and PR panels), P8-5b PR 2 (agent-drafted commit message), P4-5 (option list, denial limit), P4-6b (ACP `fs` in Rust: until then the agent reads and writes files with its own permissions and tools, and AgentDock does not check them; its cwd is the worktree), P5-5, P6-4 (checks editor), P9-3 (onboarding), P2-10b (policy tier dialog), P9-2a and P9-2b, P8-2 (Sentinel inbox), P3-12, P8-7. The release notes list these as known limits.
 
 **Stop**: Stop cancels only the current turn (ACP `session/cancel`, P8-6a `task_stop_turn`); the agent process keeps running and the task stays in its state. Ending the agent's whole process tree is Pause or Cancel: `phase_exit` calls `SessionRuntime::shutdown`, and the Job Object (P3-2) ends every child. P8-6b offers Pause when the turn has not ended 10 s after Stop.
 
@@ -334,7 +334,7 @@ graph LR
   P8_5a --> P8_5c[P8-5c]
   P8_3 --> P8_5c
   P8_4 --> P8_5c
-  P6_3 --> P8_5c
+  P6_3 --> P8_5a
   P8_6a --> P8_6b[P8-6b]
   P8_5a --> P8_6b
   P4_4 --> P8_6b
@@ -382,7 +382,7 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 11 | P7-2b, P8-3a | P8-3a also needs P3-9 and P2-8b; its step 0 renames #145's planner (P8-3 "Relationship to PR #145") |
 | 12 | P8-3c, P8-3b, P8-4, P9-2a, P4-5b, P8-6a, P3-12 | P8-3c (2026-12-10, core preview: `review_accept_without_pr` → T29, "Complete without PR" in `TaskActions`) needs P8-3a, P2-8c and P6-3 and merges **before** P8-3b, which extends its `commands/review.rs`, `src/ipc/review.ts` and `findings_view.json`. P8-6a PR 1 may start before P8-3a merges (P8-6 §2 "Early start"); only its PR 2 waits for P8-3a. P8-3b also needs P2-8c and P6-3. P4-5b and P8-3b both edit `crates/agentdock-orchestrator/src/tasks/mod.rs`: merge one, rebase the other; the second to merge also adds the end-to-end test `reviewer_denial_limit_through_hook` (P8-3 §6). P8-6a and P3-12 also edit that file and P8-3a's `commands/tasks.rs`; adjacent-line conflicts only. P3-12 is experimental and never blocks the release |
 | 13 | P8-5a, P8-2 | P8-2 moved here from wave 10 because its store-changed part moved to P8-6a (2026-12-08). Both edit the desktop shell: whichever merges second keeps the other's bell wiring (`attention_list`, `InboxBadge` on the bell; P8-5a §1) |
-| 14 | P8-5b, P8-6b, P9-3, P8-5c, P2-10b | the first four edit `src/App.tsx` after P8-5a; P8-5c (2026-12-10) mounts `FindingsPanel`, `PrPhasePanel` and `AcceptanceChecklist` and also needs P8-3b and P8-4 (wave 12) and P6-3; P8-5b is two PRs (PR 1 manual commit, PR 2 agent draft); P2-10b edits P8-5a's `TaskSidebar` / `CreateTaskForm`, P2-9b's form and list, and `approvals.rs` / `guarded.rs` after P7-2a (adjacent-line conflicts only) |
+| 14 | P8-5b, P8-6b, P9-3, P8-5c, P2-10b | the first four edit `src/App.tsx` after P8-5a; P8-5c (2026-12-10) mounts `FindingsPanel` and `PrPhasePanel` and also needs P8-3b and P8-4 (wave 12) (`AcceptanceChecklist` moved back to P8-5a on 2026-12-15, which then also needs P6-3, wave 8); P8-5b is two PRs (PR 1 manual commit, PR 2 agent draft); P2-10b edits P8-5a's `TaskSidebar` / `CreateTaskForm`, P2-9b's form and list, and `approvals.rs` / `guarded.rs` after P7-2a (adjacent-line conflicts only) |
 | 15 | P9-2b | the owner runs the real-agent walkthrough on Windows |
 | 16 | P9-1 | the workflow can land earlier; the v0.1.0-alpha tag waits for P9-2b. Exception: the core preview tag `v0.1.0-alpha.0` (owner decision 2026-12-10, "Core preview slice") |
 | 17 | P8-7 | beta; after the alpha release |
