@@ -442,4 +442,41 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '.task-actions')).not.toBeNull();
     expect(q(page, '.task-actions [role="alert"]')).toBeNull();
   });
+
+  it('after switching project, no TaskActions, notice or Inspector tab is left for a task that is not shown', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Crashed one'));
+    expect(q(page, '.interrupted-notice')).not.toBeNull();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(q(page, '.task-actions')).not.toBeNull();
+    expect(page.querySelectorAll('[role="tab"]').length).toBeGreaterThan(0);
+    await click(button(page, 'Beta repo'));
+    expect(q(page, '.task-actions')).toBeNull();
+    expect(q(page, '.interrupted-notice')).toBeNull();
+    expect(page.querySelectorAll('[role="tab"]')).toHaveLength(0);
+    expect(q(page, '[data-testid="approvals"]')).toBeNull();
+  });
+
+  it('a pause on task A that rejects after switching to task B shows no alert on B and does not unlock B', async () => {
+    let reject!: (reason: unknown) => void;
+    const pending = new Promise<void>((_, r) => { reject = r; });
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'task_pause' && a?.taskId === 't1') return pending;
+      return base(c, a);
+    });
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Pause'));
+    expect(calls('task_pause')).toEqual([['task_pause', { taskId: 't1' }]]);
+    await click(sidebarTask(page, 'Add tests'));
+    const pauseB = button(page, 'Pause') as HTMLButtonElement;
+    expect(pauseB.disabled).toBe(false);
+    await act(async () => { reject({ code: 'internal', message: 'late boom' }); });
+    await flush();
+    expect(q(page, '.task-actions [role="alert"]')).toBeNull();
+    expect((button(page, 'Pause') as HTMLButtonElement).disabled).toBe(false);
+    await click(button(page, 'Pause'));
+    expect(calls('task_pause')).toEqual([['task_pause', { taskId: 't1' }], ['task_pause', { taskId: 't2' }]]);
+  });
 });

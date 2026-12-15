@@ -56,7 +56,7 @@ P8-5a new:
 - `src/lib/groupTasks.ts`, `src/lib/groupTasks.test.ts` (`groupTasks`, `TaskGroup`)
 - `src/components/TaskSidebar.tsx`, `src/components/TaskSidebar.test.tsx`
 - `src/components/CreateTaskForm.tsx`, `src/components/CreateTaskForm.test.tsx` (PR 2)
-- `src/DesktopApp.tsx` (`DesktopApp`, `DesktopWorkspace`, `DesktopInspector`: the desktop shell), `src/App.desktop.test.tsx`, `src/App.desktop.real.test.tsx` (App tests in Tauri mode; the second one mounts the real `ApprovalsView` and `ChangesView`)
+- `src/DesktopApp.tsx` (`DesktopApp`, `DesktopWorkspace`, `DesktopInspector`: the desktop shell), `src/App.desktop.test.tsx`, `src/App.desktop.real.test.tsx` (App tests in Tauri mode; the second one mounts the real `ApprovalsView`, `ChangesView` and `AcceptanceChecklist`)
 - `src/components/AddProjectDialog.tsx` (`AddProjectForm` in a modal), `src/components/ProjectsSettings.tsx` (Settings → Projects)
 
 The desktop shell file, its two test files and the dialog / section files are an exception to CONVENTIONS §0 rule 2 that the coordinator approved in the review of #199 (2026-12-15): they keep `src/App.tsx` small and leave the browser preview untouched.
