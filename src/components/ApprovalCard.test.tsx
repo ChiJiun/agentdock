@@ -17,7 +17,7 @@ import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import {
   APPROVALS_POLL_MS, DECISIONS, MARKER_CJK, MARKER_CONFUSABLES, POLICY_HINTS, RESOLVE_ERRORS, isApprovalReveal, isApprovalView,
-  isSegment, looksLikeMarker,
+  KNOWN_RULES, isSegment, looksLikeChipLabel, looksLikeMarker,
   type ApprovalView, type Decision, type ResolveError, type Segment,
 } from '../ipc/approvals';
 import { APPROVAL_STATES, POLICY_CLASSES, type ApprovalState } from '../ipc/contract';
@@ -311,7 +311,7 @@ describe('ApprovalCard', () => {
       const pre = page.querySelector('pre.approval-command');
       const markers = [...(pre?.querySelectorAll('.approval-marker') ?? [])];
       expect(markers.map(m => m.getAttribute('aria-label')), locale).toEqual([
-        catalog['approval.marker.redacted'].replace('{rule}', 'api_key'),
+        catalog['approval.marker.redacted'].replace('{rule}', catalog['approval.marker.rule.api_key']),
         catalog['approval.marker.truncated'].replace('{count}', '12'),
       ]);
       for (const m of markers) {
@@ -399,6 +399,7 @@ describe('ApprovalCard', () => {
     const named = ids.map(id => document.getElementById(id)?.className);
     expect(named).toEqual([
       'approval-warning approval-incomplete', 'approval-warning approval-redacted', 'approval-warning approval-hidden-chars',
+      'approval-warning approval-copy-note',
     ]);
     act(() => root?.unmount());
     container?.remove();
@@ -519,6 +520,194 @@ describe('ApprovalCard', () => {
     act(() => button(page, en['approval.deny']).click());
     expect(onResolve).toHaveBeenCalledWith('deny');
     await act(async () => { finish({ ok: true, value: { locations: [] } }); });
+  });
+
+  /** Selects the contents of `from` (or from `from` to `to`) and fires a copy event; what the card wrote to the clipboard, if anything. */
+  function copyOf(from: Element, to?: Node) {
+    const range = document.createRange();
+    if (to === undefined) range.selectNodeContents(from); else { range.setStartBefore(from); range.setEndAfter(to); }
+    const selection = window.getSelection();
+    selection?.removeAllRanges();
+    selection?.addRange(range);
+    const setData = vi.fn();
+    const event = new Event('copy', { bubbles: true, cancelable: true });
+    Object.defineProperty(event, 'clipboardData', { value: { setData } });
+    act(() => { from.dispatchEvent(event); });
+    selection?.removeAllRanges();
+    return { prevented: event.defaultPrevented, written: setData.mock.calls as [string, string][] };
+  }
+
+  it('copying_a_box_with_markers_writes_placeholders_never_chip_labels', () => {
+    // #176 round 3 review: what is copied is not what runs, so it says so: each marker becomes [hidden: <rule>] or [cut: …],
+    // never the chip's label, and the card warns about it.
+    const command: Segment[] = [
+      { kind: 'text', text: 'cat ' }, { kind: 'redacted', rule: 'api_key' }, { kind: 'text', text: ' x\nls ' },
+      { kind: 'redacted', rule: 'truncated' }, { kind: 'truncated', omitted: 5 },
+    ];
+    const locations: Segment[][] = [[{ kind: 'redacted', rule: 'home_path' }, { kind: 'text', text: '/a.ts' }], [{ kind: 'text', text: 'b.ts' }]];
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ command, locations, command_redacted: true, incomplete: true })} onResolve={vi.fn()}/>, locale);
+      const pre = page.querySelector('pre.approval-command')!;
+      const copied = copyOf(pre);
+      expect(copied.prevented, locale).toBe(true);
+      expect(copied.written, locale).toEqual([['text/plain', 'cat [hidden: api_key] x\nls [cut: nested][cut: 5 chars]']]);
+      const [first, second] = [...page.querySelectorAll('.approval-locations code')];
+      expect(copyOf(first!).written, locale).toEqual([['text/plain', '[hidden: home_path]/a.ts']]);
+      // A box without a marker copies as the browser does.
+      expect(copyOf(second!), locale).toEqual({ prevented: false, written: [] });
+      // A selection across boxes cannot be written faithfully: nothing is copied.
+      const across = copyOf(first!, second!);
+      expect(across, locale).toEqual({ prevented: true, written: [['text/plain', '']] });
+      expect(page.querySelector('.approval-copy-note')?.textContent, locale).toBe(catalog['approval.copyNote']);
+      for (const c of [en, zh]) {
+        for (const label of [c['approval.marker.redactedOther'], c['approval.marker.depth'], c['approval.marker.truncated'].replace('{count}', '5')]) {
+          expect(JSON.stringify(copied.written), `${locale} ${label}`).not.toContain(label);
+        }
+      }
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    const plain = mount(<ApprovalCard approval={view({ command: 'ls' })} onResolve={vi.fn()}/>);
+    expect(plain.querySelector('.approval-copy-note')).toBeNull();
+    expect(copyOf(plain.querySelector('pre.approval-command')!)).toEqual({ prevented: false, written: [] });
+  });
+
+  it('text_that_spells_a_chip_label_warns_as_a_look_alike', () => {
+    // #176 round 3 review: the agent can type what a chip says; the backend does not know the labels, so the card checks.
+    const forged = [
+      '已遮蔽：api_key', 'hidden: api_key', 'Hidden : x', 'ｈｉｄｄｅｎ：x', `h${String.fromCodePoint(0x200b)}idden: x`, 'cut: 3 more characters',
+      '已截斷：後面還有 3 個字元', '已遮蔽',
+    ];
+    for (const text of forged) {
+      for (const over of [{ command: `cat ${text}` }, { locations: [`src/${text}`] }] as ViewOverrides[]) {
+        for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+          const page = mount(<ApprovalCard approval={view({ ...over, marker_lookalike: false })} onResolve={vi.fn()}/>, locale);
+          expect(page.querySelector('.approval-marker-lookalike')?.textContent, `${locale} ${text}`).toBe(catalog['approval.markerLookalike']);
+          expect(page.querySelector('.approval-marker')).toBeNull();
+          expect(button(page, catalog['approval.approve']).disabled).toBe(false);
+          act(() => root?.unmount());
+          container?.remove();
+        }
+      }
+    }
+    // Every chip label the card draws, in both languages, is caught by the same check.
+    for (const catalog of [en, zh]) {
+      const labels = [
+        ...KNOWN_RULES.map(r => catalog['approval.marker.redacted'].replace('{rule}', catalog[`approval.marker.rule.${r}`])),
+        catalog['approval.marker.redactedOther'], catalog['approval.marker.depth'], catalog['approval.marker.truncated'].replace('{count}', '3'),
+      ];
+      for (const label of labels) expect(looksLikeChipLabel(label), label).toBe(true);
+    }
+    for (const text of ['cargo test', 'ls -la', 'echo 你好']) expect(looksLikeChipLabel(text), text).toBe(false);
+ }, 60_000);
+
+  it('a_marker_in_the_title_is_plain_text_and_the_warning_does_not_claim_otherwise', () => {
+    // #176 round 3 review: the backend sends the title as text (no segments), so even a real marker in it is only text;
+    // the look-alike warning says what it covers (the command and the locations).
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const page = mount(<ApprovalCard approval={view({ title: 'Read [REDACTED:api_key] …[truncated 3 chars]', marker_lookalike: true })} onResolve={vi.fn()}/>, locale);
+      expect(page.querySelector('.approval-title-text')?.textContent).toBe('Read [REDACTED:api_key] …[truncated 3 chars]');
+      expect(page.querySelector('.approval-title .approval-marker')).toBeNull();
+      expect(page.querySelector('.approval-marker')).toBeNull();
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(en['approval.markerLookalike']).toMatch(/in the command and the locations/);
+    expect(en['approval.markerLookalike']).toMatch(/description .* only text/);
+    expect(zh['approval.markerLookalike']).toContain('在指令與位置中');
+    expect(zh['approval.markerLookalike']).toContain('描述');
+  });
+
+  it('what_the_segments_say_needs_a_reveal_even_when_the_flags_do_not', async () => {
+    // #176 round 3 review: the flags and the segments are read together; either one hides something.
+    for (const hid of [
+      { command: [{ kind: 'text', text: 'cat ' }, { kind: 'redacted', rule: 'api_key' }] as Segment[] },
+      { command: [{ kind: 'text', text: 'cat ' }, { kind: 'redacted', rule: 'a_rule_of_a_newer_build' }] as Segment[] },
+      { locations: [[{ kind: 'redacted', rule: 'home_path' }, { kind: 'text', text: '/a' }]] as Segment[][] },
+    ]) {
+      const page = mount(<ApprovalCard approval={view({ ...hid, command_redacted: false, locations_redacted: false })} onResolve={vi.fn()}
+        onReveal={async () => ({ ok: true, value: { command: 'cat x', locations: [] } })}/>);
+      expect(button(page, en['approval.reveal']), JSON.stringify(hid)).toBeTruthy();
+      expect(button(page, en['approval.approve']).disabled).toBe(true);
+      expect(page.querySelector('.approval-redacted')).not.toBeNull();
+      await act(async () => { button(page, en['approval.reveal']).click(); });
+      await flush();
+      expect(button(page, en['approval.approve']).disabled).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    // The depth bound is a cut, not a redaction: no reveal, but the card cannot show everything, so only Deny.
+    const page = mount(<ApprovalCard approval={view({ command: [{ kind: 'text', text: '{"a":' }, { kind: 'redacted', rule: 'truncated' }, { kind: 'text', text: '}' }], incomplete: false })} onResolve={vi.fn()}/>);
+    expect(page.querySelector('.approval-reveal')).toBeNull();
+    expect(page.querySelector('.approval-incomplete')).not.toBeNull();
+    expect(button(page, en['approval.approve']).disabled).toBe(true);
+    act(() => root?.unmount());
+    container?.remove();
+    // A length cut alone, too.
+    const cut = mount(<ApprovalCard approval={view({ command: [{ kind: 'text', text: 'ls ' }, { kind: 'truncated', omitted: 4 }], incomplete: false, command_truncated: false })} onResolve={vi.fn()}/>);
+    expect(button(cut, en['approval.approve']).disabled).toBe(true);
+  });
+
+  it('chips_are_named_in_the_interface_language_and_an_unknown_rule_gets_a_generic_label', () => {
+    // #176 round 3 review: no snake_case id on a zh-TW card; the depth bound reads as a cut, not as a redaction.
+    const command: Segment[] = [...KNOWN_RULES.map((rule): Segment => ({ kind: 'redacted', rule })),
+      { kind: 'redacted', rule: 'a_rule_of_a_newer_build' }, { kind: 'redacted', rule: 'truncated' }];
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ command, command_redacted: true, incomplete: true })} onResolve={vi.fn()}/>, locale);
+      const chips = [...page.querySelectorAll('pre .approval-marker')];
+      expect(chips.map(c => c.getAttribute('aria-label')), locale).toEqual([
+        ...KNOWN_RULES.map(r => catalog['approval.marker.redacted'].replace('{rule}', catalog[`approval.marker.rule.${r}`])),
+        catalog['approval.marker.redactedOther'], catalog['approval.marker.depth'],
+      ]);
+      for (const c of chips) {
+        expect(c.textContent, locale).toBe(c.getAttribute('aria-label'));
+        expect(c.textContent).not.toMatch(/[a-z]+_[a-z]+/);
+      }
+      expect(chips.map(c => c.className.replace('approval-marker ', ''))).toEqual([
+        ...KNOWN_RULES.map(() => 'approval-marker-redacted'), 'approval-marker-redacted', 'approval-marker-truncated',
+      ]);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(zh['approval.marker.redactedOther']).toContain('已遮蔽');
+    expect(zh['approval.marker.depth']).toContain('已截斷');
+    expect(zh['approval.marker.depth']).not.toContain('已遮蔽');
+  });
+
+  it('the_look_alike_exemption_for_the_backend_cut_marker_is_gone', () => {
+    // #176 round 3 review: the backend sends its cut as a segment, so agent text that spells it gets the NFKC check too.
+    for (const text of ['ls …[truncated 9 chars]', '…[truncated 1 chars]']) {
+      const page = mount(<ApprovalCard approval={view({ command: text })} onResolve={vi.fn()}/>);
+      expect(page.querySelector('.approval-hidden-chars'), text).not.toBeNull();
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('a_reserved_character_is_not_called_a_redaction', async () => {
+    // #176 round 3 review: U+FFFD stands for a character AgentDock could not show (the flag is set, no marker exists).
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = mount(<ApprovalCard approval={view({ command: `echo a${String.fromCodePoint(0xfffd)}b`, command_redacted: true })} onResolve={vi.fn()}
+        onReveal={async () => ({ ok: true, value: { command: 'echo ab', locations: [] } })}/>, locale);
+      expect(page.querySelector('.approval-reserved')?.textContent, locale).toBe(catalog['approval.commandReserved']);
+      expect(page.querySelector('.approval-redacted'), locale).toBeNull();
+      expect(button(page, catalog['approval.reveal']).getAttribute('aria-describedby')).toContain('approval-reserved-');
+      expect(button(page, catalog['approval.approve']).disabled).toBe(true);
+      await act(async () => { button(page, catalog['approval.reveal']).click(); });
+      await flush();
+      expect(page.querySelector('.approval-reserved')?.textContent).toBe(catalog['approval.revealedNotice']);
+      expect(button(page, catalog['approval.approve']).disabled).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(en['approval.commandReserved']).not.toMatch(/redact|hidden/i);
+    expect(zh['approval.commandReserved']).not.toContain('遮蔽');
+    expect(en['approval.commandReserved']).toContain(en['approval.reveal']);
+    expect(zh['approval.commandReserved']).toContain(zh['approval.reveal']);
+    // With a marker too, the redaction warning stays.
+    const both = mount(<ApprovalCard approval={view({ command: [{ kind: 'text', text: `a${String.fromCodePoint(0xfffd)}` }, { kind: 'redacted', rule: 'api_key' }], command_redacted: true })} onResolve={vi.fn()}/>);
+    expect(both.querySelector('.approval-redacted')).not.toBeNull();
+    expect(both.querySelector('.approval-reserved')).toBeNull();
   });
 
   it('a_host_policy_card_without_a_target_says_so', () => {
@@ -959,7 +1148,7 @@ describe('IPC contract', () => {
     const kinds = new Set<string>(valuesFixture.segments.map(s => s.kind));
     expect(kinds).toEqual(new Set(['text', 'redacted', 'truncated'] satisfies Segment['kind'][]));
     expect(kinds.size).toBe(valuesFixture.segments.length);
-    for (const bad of [{ kind: 'chip', text: 'x' }, { kind: 'text' }, { kind: 'redacted' }, { kind: 'truncated', omitted: -1 },
+    for (const bad of [{ kind: 'chip', text: 'x' }, { kind: 'text' }, { kind: 'redacted' }, { kind: 'redacted', rule: '' }, { kind: 'redacted', rule: 'Api Key' }, { kind: 'redacted', rule: '../x' }, { kind: 'redacted', rule: 'a]b' }, { kind: 'truncated', omitted: -1 },
       { kind: 'truncated', omitted: 1.5 }, { kind: 'truncated', omitted: '9' }, 'x', null]) {
       expect(isSegment(bad), JSON.stringify(bad)).toBe(false);
     }

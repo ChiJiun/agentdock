@@ -75,6 +75,8 @@ FROZEN = {
 DEFINITION_ALLOW = {
     # Each Tauri command module has its own private error-to-IPC mapping; none is shared.
     "IpcError": "one per command module, never imported across modules",
+    # P4-2: private Rust enum of the command tokenizer (agentdock-policy); P4-4: the approval card's IPC segment (card_text.rs, src/ipc/approvals.ts).
+    "Segment": "two unrelated types in different crates and languages; neither is imported by the other",
 }
 
 # deps: dependencies that a frozen packet adds in its implementation PR (its packet text has no
