@@ -5,7 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.json';
-import { CreateTaskForm, OBJECTIVE_MAX } from './CreateTaskForm';
+import { CreateTaskForm, ERROR_TEXT_CODES, OBJECTIVE_MAX } from './CreateTaskForm';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
@@ -228,14 +228,15 @@ describe('CreateTaskForm', () => {
     expect(page.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('has an en-US and a zh-TW text for every task error code, and unknown errors show their message', async () => {
-    for (const code of TASK_ERROR_CODES) {
+  it('has an en-US and a zh-TW text for every task error code (and starting / startup_failed), and unknown errors show their message', async () => {
+    expect(ERROR_TEXT_CODES).toEqual([...TASK_ERROR_CODES, 'starting', 'startup_failed']);
+    for (const code of ERROR_TEXT_CODES) {
       create = () => { throw { code, message: 'detail' }; };
       for (const locale of ['en-US', 'zh-TW'] as const) {
         const { page } = await render({}, locale);
         await typeObjective(page, 'Go');
         await act(async () => { createButton(page).click(); });
-        expect(page.querySelector('[role="alert"]')!.textContent, `${locale} ${code}`).toBe(catalogs[locale][`tasks.error.${code}`]);
+        expect(page.querySelector('[role="alert"]')!.textContent, `${locale} ${code}`).toBe(catalogs[locale][`tasks.error.${code}` as keyof typeof catalogs[Locale]]);
         act(() => root?.unmount());
         page.remove();
       }
@@ -245,6 +246,71 @@ describe('CreateTaskForm', () => {
     await typeObjective(page, 'Go');
     await act(async () => { createButton(page).click(); });
     expect(page.querySelector('[role="alert"]')!.textContent).toContain('boom');
+  });
+
+  it('uses the same blank test as Rust: U+0085 is blank, U+FEFF alone is not', async () => {
+    const { page } = await render();
+    await typeObjective(page, '\u0085 \u00a0\u3000\u2003');
+    expect(createButton(page).disabled).toBe(true);
+    await typeObjective(page, '\uFEFF');
+    expect(createButton(page).disabled).toBe(false);
+    await typeObjective(page, '\u0085x');
+    expect(createButton(page).disabled).toBe(false);
+  });
+
+  it('ignores Escape and disables Cancel while the request runs, and closes again after a failure', async () => {
+    let fail: (e: unknown) => void = () => undefined;
+    create = () => new Promise<string>((_, reject) => { fail = reject; });
+    const { page, onCancel } = await render();
+    await typeObjective(page, 'Go');
+    await act(async () => { createButton(page).click(); });
+    const area = page.querySelector('textarea')!;
+    await act(async () => { area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    const cancel = [...page.querySelectorAll('button')].find(b => b.textContent === 'Cancel')!;
+    expect(cancel.disabled).toBe(true);
+    await act(async () => { cancel.click(); });
+    expect(onCancel).not.toHaveBeenCalled();
+    await act(async () => { fail({ code: 'internal', message: 'x' }); });
+    expect(cancel.disabled).toBe(false);
+    await act(async () => { area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('has no label pointing at a missing control when there is no project or no agent', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => command === 'adapters_list' ? { version: 1, adapters: [] } : undefined);
+    const { page } = await render({ projects: [] });
+    for (const label of page.querySelectorAll('label[for]')) expect(page.querySelector(`#${label.getAttribute('for')}`), label.textContent ?? '').not.toBeNull();
+    expect(page.querySelector('label[for="create-task-project"]')).toBeNull();
+    expect(page.querySelector('label[for="create-task-agent"]')).toBeNull();
+  });
+
+  it('offers "Reload agents" when the list cannot be read, and again after adapter_unavailable', async () => {
+    let listFails = true;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'adapters_list') {
+        if (listFails) throw new Error('boom');
+        return { version: 1, adapters: ADAPTERS };
+      }
+      if (command === 'task_create') return create(args ?? {});
+      return undefined;
+    });
+    const reload = (page: HTMLElement) => [...page.querySelectorAll('button')].find(b => b.textContent === 'Reload agents');
+    const { page } = await render();
+    expect(page.querySelector('#create-task-agent')).toBeNull();
+    expect(reload(page)).toBeDefined();
+    listFails = false;
+    await act(async () => { reload(page)!.click(); });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    expect(select(page, 'agent').value).toBe('claude');
+    expect(reload(page)).toBeUndefined();
+    create = () => { throw { code: 'adapter_unavailable', message: 'x' }; };
+    await typeObjective(page, 'Go');
+    await act(async () => { createButton(page).click(); });
+    expect(reload(page)).toBeDefined();
+    await act(async () => { reload(page)!.click(); });
+    await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+    expect(tauri.invoke.mock.calls.filter(c => c[0] === 'adapters_list')).toHaveLength(3);
+    expect(page.querySelector('textarea')!.value).toBe('Go');
   });
 
   it('puts focus in the objective when it opens', async () => {
@@ -268,6 +334,20 @@ describe('CreateTaskForm', () => {
     await act(async () => { area.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); });
     await act(async () => { page.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); });
     expect(calls()).toHaveLength(0);
+  });
+
+  it('gives focus back to the Add project button when the Add project dialog closes', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    const mount = async (addProjectOpen: boolean) => act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><CreateTaskForm projects={[]} onCreated={vi.fn()} onAddProject={vi.fn()} addProjectOpen={addProjectOpen}/></LanguageProvider>);
+    });
+    await mount(false);
+    await mount(true);
+    (document.activeElement as HTMLElement).blur();
+    await mount(false);
+    expect(document.activeElement).toBe([...container.querySelectorAll('button')].find(b => b.textContent === 'Add project'));
   });
 
   it('renders in zh-TW', async () => {

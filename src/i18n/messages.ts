@@ -620,6 +620,7 @@ const en = {
   'tasks.create.tooLong': 'Too long: shorten it to at most {max} characters.',
   'tasks.create.submit': 'Create',
   'tasks.create.creating': 'Creating…',
+  'tasks.create.reload': 'Reload agents',
 } as const;
 
 export type MessageKey = keyof typeof en;
@@ -1243,6 +1244,7 @@ const zh: Record<MessageKey, string> = {
   'tasks.create.tooLong': '太長了：請縮短到 {max} 字以內。',
   'tasks.create.submit': '建立',
   'tasks.create.creating': '建立中…',
+  'tasks.create.reload': '重新載入 agent',
 };
 
 export const catalogs: Readonly<Record<Locale, Readonly<Record<MessageKey, string>>>> = {

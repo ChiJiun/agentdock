@@ -45,6 +45,8 @@ export interface TaskSidebarProps {
   onOpenSettings: () => void;
   /** The shell returns focus here when Settings closes. */
   settingsRef?: Ref<HTMLButtonElement>;
+  /** The shell moves focus here when the opener of the New task dialog is gone. */
+  newTaskRef?: Ref<HTMLButtonElement>;
 }
 
 /** Project switcher on top, then the tasks of the selected project in four fixed groups (P8-5 §1). */
@@ -71,7 +73,7 @@ export function TaskSidebar(props: TaskSidebarProps) {
       <button type="button" className="settings-link" onClick={props.onManageProjects}>{tr('tasks.sidebar.manage')}</button>
     </div>
     <div className="side-section session-section" role="group" aria-label={tr('tasks.sidebar.tasks')}>
-      <button type="button" className="primary-button" onClick={props.onNewTask}><Plus size={14}/> {tr('tasks.sidebar.newTask')}</button>
+      <button ref={props.newTaskRef} type="button" className="primary-button" onClick={props.onNewTask}><Plus size={14}/> {tr('tasks.sidebar.newTask')}</button>
       {TASK_GROUPS.map(group => <div key={group} data-task-group={group}>
         <div className="section-label"><span>{tr(GROUP_KEYS[group])}</span> <b>{groups[group].length}</b></div>
         {groups[group].map(task => <button

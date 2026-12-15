@@ -95,8 +95,10 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [taskId, setTaskId] = useState<string | null>(null);
   const [openedFailed, setOpenedFailed] = useState<ReadonlySet<string>>(() => new Set());
   const [addingProject, setAddingProject] = useState(false);
-  const [creatingTask, setCreatingTask] = useState(false);
+  const [creatingTask, setCreatingTask] = useState<number | null>(null);
+  const dialogGen = useRef(0);
   const taskOpener = useRef<HTMLElement | null>(null);
+  const newTaskButton = useRef<HTMLButtonElement>(null);
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
@@ -150,17 +152,21 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const closeEnv = useCallback(() => setEnvOpen(false), []);
   const openCreateTask = () => {
     taskOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setCreatingTask(true);
+    dialogGen.current += 1;
+    setCreatingTask(dialogGen.current);
   };
-  const closeCreateTask = () => {
-    setCreatingTask(false);
+  /** After a success the opener may be the empty-state button, which the new task removes: focus the sidebar button then. */
+  const closeCreateTask = (created = false) => {
+    dialogGen.current += 1;
+    setCreatingTask(null);
     const opener = taskOpener.current;
     taskOpener.current = null;
-    setTimeout(() => { if (opener?.isConnected) opener.focus(); }, 0);
+    setTimeout(() => { (!created && opener?.isConnected ? opener : newTaskButton.current)?.focus(); }, 0);
   };
-  const onCreated = (id: string, createdIn: string) => {
-    closeCreateTask();
-    if (createdIn !== project?.project_id) selectProject(createdIn);
+  /** `gen` is the dialog that sent the request: a result of an older dialog never closes a newer one. */
+  const onCreated = (gen: number, id: string, createdIn: string) => {
+    if (gen === dialogGen.current) closeCreateTask(true);
+    selectProject(createdIn);
     setTaskId(id);
     refetch();
   };
@@ -177,6 +183,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onSelectTask={setTaskId}
       onAddProject={() => setAddingProject(true)}
       onNewTask={openCreateTask}
+      newTaskRef={newTaskButton}
       onManageProjects={() => openSettings('projects')}
       onOpenSettings={() => openSettings()}
       settingsRef={settingsButton}
@@ -216,12 +223,13 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     </main>
     {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch}/>}
     {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
-    {creatingTask && <CreateTaskForm
+    {creatingTask !== null && <CreateTaskForm
       projects={projects}
       initialProjectId={project?.project_id}
-      onCreated={onCreated}
+      onCreated={(id, createdIn) => onCreated(creatingTask, id, createdIn)}
+      addProjectOpen={addingProject}
       onAddProject={() => setAddingProject(true)}
-      onCancel={closeCreateTask}
+      onCancel={() => closeCreateTask()}
     />}
     {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;

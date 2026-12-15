@@ -8,7 +8,9 @@ import { ipcErrorCode } from '../ipc/trust';
 
 /** The backend (`MAX_OBJECTIVE_CHARS`) counts characters, not UTF-16 units. */
 export const OBJECTIVE_MAX = 20_000;
-const ERROR_TEXT_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 'startup_failed'];
+/** Same set as Rust `str::trim` / `char::is_whitespace` (`White_Space`): U+0085 counts, U+FEFF does not. */
+const ONLY_WHITESPACE = /^\p{White_Space}*$/u;
+export const ERROR_TEXT_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 'startup_failed'];
 
 type AdapterStatus = 'passed' | 'failed' | 'untested';
 
@@ -37,9 +39,14 @@ export interface CreateTaskFormProps {
   onCreated: (taskId: string, projectId: string) => void;
   onAddProject: () => void;
   onCancel?: () => void;
+  /** True while the Add project dialog is open above this form; focus comes back here when it closes. */
+  addProjectOpen?: boolean;
 }
 
-/** The "New task" dialog: project, agent and objective; Enter never submits (the objective is multi-line). */
+/**
+ * The "New task" dialog: project, agent and objective; Enter never submits (the objective is multi-line).
+ * While a request runs the dialog cannot be closed (Escape and Cancel are ignored), so there is never a second instance.
+ */
 export function CreateTaskForm(props: CreateTaskFormProps) {
   const tr = useT();
   const { projects } = props;
@@ -50,7 +57,11 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   const [objective, setObjective] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const [staleAdapter, setStaleAdapter] = useState(false);
+  const [reloads, setReloads] = useState(0);
   const objectiveRef = useRef<HTMLTextAreaElement>(null);
+  const addProjectButton = useRef<HTMLButtonElement>(null);
+  const wasAddProjectOpen = useRef(false);
   const inFlight = useRef(false);
   const alive = useRef(true);
 
@@ -71,7 +82,18 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
     return () => {
       current = false;
     };
-  }, []);
+  }, [reloads]);
+  useEffect(() => {
+    const was = wasAddProjectOpen.current;
+    wasAddProjectOpen.current = props.addProjectOpen === true;
+    if (was && props.addProjectOpen !== true) (addProjectButton.current ?? objectiveRef.current)?.focus();
+  }, [props.addProjectOpen]);
+  const reloadAdapters = () => {
+    setAdapters(null);
+    setAdaptersError(false);
+    setStaleAdapter(false);
+    setReloads(n => n + 1);
+  };
 
   const live = (id: string | null | undefined) => id != null && projects.some(p => p.project_id === id) ? id : undefined;
   const projectId = live(projectChoice) ?? live(props.initialProjectId) ?? projects[0]?.project_id ?? '';
@@ -82,13 +104,14 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
 
   const count = Array.from(objective).length;
   const tooLong = count > OBJECTIVE_MAX;
-  const valid = projectId !== '' && adapterId !== '' && objective.trim() !== '' && !tooLong;
+  const valid = projectId !== '' && adapterId !== '' && !ONLY_WHITESPACE.test(objective) && !tooLong;
 
   const submit = async () => {
     if (inFlight.current || !valid) return;
     inFlight.current = true;
     setBusy(true);
     setError(undefined);
+    setStaleAdapter(false);
     try {
       const taskId = await taskCreate(projectId, adapterId, objective);
       props.onCreated(taskId, projectId);
@@ -98,6 +121,7 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
         const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
           ? (err as { message: string }).message
           : String(err);
+        setStaleAdapter(code === 'adapter_unavailable');
         setError(code !== undefined && ERROR_TEXT_CODES.includes(code)
           ? tr(`tasks.error.${code}` as MessageKey)
           : tr('tasks.error.unknown', { message }));
@@ -119,30 +143,29 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
         if (event.key !== 'Escape' || event.nativeEvent.isComposing) return;
         event.preventDefault();
         event.stopPropagation();
-        props.onCancel?.();
+        if (!busy) props.onCancel?.();
       }}
     >
       <form className="adapter-manual" aria-labelledby="create-task-title" onSubmit={event => event.preventDefault()}>
         <h3 id="create-task-title">{tr('tasks.create.title')}</h3>
         <div className="adapter-field">
-          <label htmlFor="create-task-project">{tr('tasks.create.project')}</label>
           {projects.length === 0
-            ? <p>{tr('tasks.create.noProject')} <button type="button" onClick={props.onAddProject}>{tr('tasks.sidebar.addProject')}</button></p>
-            : <select id="create-task-project" value={projectId} onChange={e => setProjectChoice(e.target.value)}>
+            ? <><span>{tr('tasks.create.project')}</span><p>{tr('tasks.create.noProject')} <button ref={addProjectButton} type="button" onClick={props.onAddProject}>{tr('tasks.sidebar.addProject')}</button></p></>
+            : <><label htmlFor="create-task-project">{tr('tasks.create.project')}</label><select id="create-task-project" value={projectId} onChange={e => setProjectChoice(e.target.value)}>
               {projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}
-            </select>}
+            </select></>}
         </div>
         <div className="adapter-field">
-          <label htmlFor="create-task-agent">{tr('tasks.create.agent')}</label>
           {adaptersError
-            ? <p role="alert">{tr('tasks.create.agentsFailed')}</p>
+            ? <><span>{tr('tasks.create.agent')}</span><p role="alert">{tr('tasks.create.agentsFailed')}</p></>
             : adapters === null
-              ? <p>{tr('adapters.loading')}</p>
+              ? <><span>{tr('tasks.create.agent')}</span><p>{tr('adapters.loading')}</p></>
               : list.length === 0
-                ? <p>{tr('adapters.none')} {tr('tasks.create.agentsHint')}</p>
-                : <select id="create-task-agent" value={adapterId} onChange={e => setAdapterChoice(e.target.value)}>
+                ? <><span>{tr('tasks.create.agent')}</span><p>{tr('adapters.none')} {tr('tasks.create.agentsHint')}</p></>
+                : <><label htmlFor="create-task-agent">{tr('tasks.create.agent')}</label><select id="create-task-agent" value={adapterId} onChange={e => setAdapterChoice(e.target.value)}>
                   {list.map(a => <option key={a.id} value={a.id}>{a.label} {tr(STATUS_KEYS[adapterStatus(a.id)])}</option>)}
-                </select>}
+                </select></>}
+          {(adaptersError || staleAdapter) && <button type="button" onClick={reloadAdapters}>{tr('tasks.create.reload')}</button>}
           {status !== null && status !== 'passed' && <p className="adapter-warning" role="status">{tr(WARNING_KEYS[status])}</p>}
         </div>
         <div className="adapter-field">
@@ -165,7 +188,7 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
           <button type="button" className="primary-button" disabled={busy || !valid} onClick={() => void submit()}>
             {tr(busy ? 'tasks.create.creating' : 'tasks.create.submit')}
           </button>
-          {props.onCancel !== undefined && <button type="button" onClick={props.onCancel}>{tr('projects.cancel')}</button>}
+          {props.onCancel !== undefined && <button type="button" disabled={busy} onClick={props.onCancel}>{tr('projects.cancel')}</button>}
         </div>
       </form>
     </section>
