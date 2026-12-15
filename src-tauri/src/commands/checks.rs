@@ -863,6 +863,9 @@ mod tests {
         let dir = temp_dir("run-ok");
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
+        // The scope's canonical form of the folder (CI temp paths may be 8.3 short names, which
+        // the worktree manager refuses as "not the repository's top level").
+        let repo = WorkspaceScope::new(&[repo]).unwrap().roots()[0].clone();
         git_ok(&repo, &["init", "-q"]);
         std::fs::write(repo.join("a.txt"), "a").unwrap();
         git_ok(&repo, &["add", "a.txt"]);
@@ -936,6 +939,9 @@ mod tests {
         let dir = temp_dir("run-invalid");
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
+        // The scope's canonical form of the folder (CI temp paths may be 8.3 short names, which
+        // the worktree manager refuses as "not the repository's top level").
+        let repo = WorkspaceScope::new(&[repo]).unwrap().roots()[0].clone();
         git_ok(&repo, &["init", "-q"]);
         std::fs::write(repo.join("a.txt"), "a").unwrap();
         git_ok(&repo, &["add", "a.txt"]);
