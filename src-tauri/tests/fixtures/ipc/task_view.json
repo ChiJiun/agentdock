@@ -17,6 +17,7 @@
     "commit_message_required",
     "checks_running",
     "uninterruptible",
+    "no_live_turn",
     "worktree_failed",
     "session_failed",
     "checks_failed",
