@@ -48,6 +48,7 @@ const COMMANDS: &[&str] = &[
     "task_resume",
     "task_retry",
     "task_sessions",
+    "transcript_page",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");
