@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => undefined }));
+const events = vi.hoisted(() => ({ storeChanged: undefined as undefined | ((event: { payload: unknown }) => void) }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: async (_name: string, cb: (event: { payload: unknown }) => void) => { events.storeChanged = cb; return () => undefined; },
+}));
 vi.mock('./EnvironmentWarning', () => ({
   EnvironmentWarning: ({ adapterId }: { adapterId?: string }) => <div data-testid="env" data-adapter={adapterId}/>,
 }));
@@ -50,11 +53,13 @@ beforeEach(() => {
       case 'task_sessions': return sessions;
       case 'session_config': return configFixture.view;
       case 'approvals_pending': return [];
+      case 'task_stop_turn': return undefined;
       default: throw { code: 'internal', message: `unexpected ${command}` };
     }
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   act(() => root?.unmount());
   root = undefined;
   container?.remove();
@@ -87,20 +92,63 @@ describe('TaskSessionPane', () => {
   it('hides the composer and Stop for a session that is not live, but keeps the approval dock', async () => {
     sessions = SESSIONS.map(s => ({ ...s, state: s.live ? 'active' as const : s.state }));
     const page = await render();
-    expect(page.querySelector('form.composer')).not.toBeNull();
+    expect(page.querySelector<HTMLFormElement>('form.composer')!.hidden).toBe(false);
     expect(stopButton(page)).toBeDefined();
     await act(async () => { tabs(page)[0]!.click(); });
     await flush();
     expect(page.querySelector('[data-testid="transcript"]')!.getAttribute('data-session')).toBe(SESSIONS[0]!.session_id);
-    expect(page.querySelector('form.composer')).toBeNull();
-    expect(stopButton(page)).toBeUndefined();
+    expect(page.querySelector<HTMLFormElement>('form.composer')!.hidden).toBe(true);
     expect(page.querySelector('.approval-dock')).not.toBeNull();
   });
 
-  it('shows no composer while the task has no session yet', async () => {
+  it('shows no composer while the task has no session yet, and says why', async () => {
     sessions = [];
     const page = await render();
     expect(page.querySelector('form.composer')).toBeNull();
+    expect(page.querySelector('[role="status"]')?.textContent).toBe('Messages can be sent once the agent has started.');
     expect(page.querySelector('.approval-dock')).not.toBeNull();
+  });
+  it('a failed send survives a tab change: the draft and the error are still there when the user comes back', async () => {
+    sessions = SESSIONS;
+    let fail!: (reason: unknown) => void;
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'task_prompt') return new Promise((_, reject) => { fail = reject; });
+      return base(command, args);
+    });
+    const page = await render();
+    const area = page.querySelector<HTMLTextAreaElement>('textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, 'keep me');
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { page.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(); });
+    await act(async () => { tabs(page)[0]!.click(); });
+    await flush();
+    expect(page.querySelector<HTMLFormElement>('form.composer')!.hidden).toBe(true);
+    await act(async () => { fail({ code: 'transition_refused', message: 'raw' }); });
+    await act(async () => { tabs(page)[1]!.click(); });
+    await flush();
+    const form = page.querySelector<HTMLFormElement>('form.composer')!;
+    expect(form.hidden).toBe(false);
+    expect(form.querySelector('textarea')!.value).toBe('keep me');
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+  });
+
+  it('a new live session starts without the Pause timer of the one it replaced', async () => {
+    sessions = [{ ...SINGLE[0]!, state: 'active' }];
+    const page = await render();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await act(async () => { stopButton(page)!.click(); });
+    expect(tauri.invoke).toHaveBeenCalledWith('task_stop_turn', { taskId: TASK.task_id });
+    await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+    sessions = [
+      { ...SINGLE[0]!, state: 'closed', live: false, outcome: 'superseded' },
+      { ...SINGLE[0]!, session_id: 'ses_01JDQ006000000000000000009', role: 'repair', state: 'active', live: true, supersedes_session_id: SINGLE[0]!.session_id },
+    ];
+    await act(async () => { events.storeChanged?.({ payload: { head_seq: 9 } }); await vi.advanceTimersByTimeAsync(10); });
+    expect(page.querySelectorAll('form.composer')).toHaveLength(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+    expect(page.textContent).not.toContain('The agent has not stopped yet');
   });
 });

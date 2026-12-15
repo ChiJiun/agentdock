@@ -18,11 +18,14 @@ import configFixture from '../../src-tauri/tests/fixtures/ipc/session_config_vie
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { TaskSessionTabs } from './TaskSessionTabs';
+import { catalogs } from '../i18n/messages';
 import type { TaskSessionView } from '../ipc/transcript';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const internals = window as unknown as Record<string, unknown>;
+const en = catalogs['en-US'];
+const zh = catalogs['zh-TW'];
 const SESSIONS = transcriptFixture.sessions as TaskSessionView[];
 const SINGLE = transcriptFixture.single as TaskSessionView[];
 const [OLD, REPAIR, REVIEW] = SESSIONS as [TaskSessionView, TaskSessionView, TaskSessionView];
@@ -84,14 +87,14 @@ describe('TaskSessionTabs', () => {
 
   it('selects the live repair session by default and labels replaced, repair and reviewer sessions', async () => {
     const { page, onSelect } = await render('t1');
-    expect(labels(page)).toEqual(['Implementation (replaced)', 'Repair 1', 'Reviewer']);
-    expect(selectedTab(page)?.textContent).toBe('Repair 1');
+    expect(labels(page)).toEqual(['Implementation (replaced)', 'Repair 1 (live)', 'Reviewer']);
+    expect(selectedTab(page)?.textContent).toBe('Repair 1 (live)');
     expect(lastSelected(onSelect)).toEqual(REPAIR);
   });
 
   it('labels the tabs in zh-TW', async () => {
     const { page } = await render('t1', vi.fn(), 'zh-TW');
-    expect(labels(page)).toEqual(['實作（已被取代）', '修復 1', '審查者']);
+    expect(labels(page)).toEqual(['實作（已被取代）', '修復 1（live）', '審查者']);
   });
 
   it('renders SessionConfigBadge for the selected session and re-reads it when the selection changes', async () => {
@@ -133,7 +136,7 @@ describe('TaskSessionTabs', () => {
     expect(lastSelected(onSelect)?.session_id).toBe(REPAIR.session_id);
     await storeChangedWith(relaunched);
     expect(lastSelected(onSelect)?.session_id).toBe(NEWEST);
-    expect(labels(page)).toEqual(['Implementation (replaced)', 'Repair 1 (replaced)', 'Repair 2', 'Reviewer']);
+    expect(labels(page)).toEqual(['Implementation (replaced)', 'Repair 1 (replaced)', 'Repair 2 (live)', 'Reviewer']);
   });
 
   it('follows a new live session by default', async () => {
@@ -172,10 +175,67 @@ describe('TaskSessionTabs', () => {
     expect(page.querySelector('[role="alert"]')?.textContent).toBe('The event store could not be read.');
   });
 
-  it('renders nothing for a task without sessions', async () => {
+  it('says why there is no composer for a task without sessions (en and zh-TW), as a status line', async () => {
     sessionsOf.t1 = [];
     const { page, onSelect } = await render('t1');
-    expect(page.innerHTML).toBe('');
+    expect(page.querySelector('[role="status"]')?.textContent).toBe(en['taskSessions.empty']);
+    expect(page.querySelector('[role="tablist"]')).toBeNull();
     expect(lastSelected(onSelect)).toBeNull();
+    await act(async () => { root?.unmount(); });
+    container?.remove();
+    const zhPage = await render('t1', vi.fn(), 'zh-TW');
+    expect(zhPage.page.querySelector('[role="status"]')?.textContent).toBe(zh['taskSessions.empty']);
+  });
+
+  it('marks the live tab with text, but only when there is more than one session', async () => {
+    const { page } = await render('t1');
+    expect(tabs(page).filter(t => t.textContent?.includes('(live)'))).toHaveLength(1);
+    await act(async () => { root?.unmount(); });
+    container?.remove();
+    const single = await render('t-single');
+    expect(labels(single.page)).toEqual(['Implementation']);
+  });
+
+  it('a read-only tab offers a button to the live session, which selects it', async () => {
+    const { page, onSelect } = await render('t1');
+    await act(async () => { tabs(page)[0]!.click(); });
+    const go = [...page.querySelectorAll<HTMLButtonElement>('.session-tabs-note button')].find(b => b.textContent === en['taskSessions.goLive']);
+    expect(go).toBeDefined();
+    await act(async () => { go!.click(); });
+    expect(lastSelected(onSelect)?.session_id).toBe(REPAIR.session_id);
+    expect(page.querySelector('.session-tabs-note')).toBeNull();
+  });
+
+  it('every tab points at the tabpanel, which is labelled by the selected tab', async () => {
+    const { page } = await render('t1');
+    const panel = page.querySelector('[role="tabpanel"]')!;
+    expect(panel.id).not.toBe('');
+    for (const tab of tabs(page)) expect(tab.getAttribute('aria-controls')).toBe(panel.id);
+    expect(panel.getAttribute('aria-labelledby')).toBe(selectedTab(page)!.id);
+  });
+
+  it('reports the live session through onLive whichever tab is shown', async () => {
+    const onLive = vi.fn();
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => { root?.render(<LanguageProvider locale="en-US"><TaskSessionTabs taskId="t1" onSelect={vi.fn()} onLive={onLive}/></LanguageProvider>); });
+    await flush();
+    await act(async () => { tabs(container!)[0]!.click(); });
+    expect((onLive.mock.calls.at(-1)![0] as TaskSessionView).session_id).toBe(REPAIR.session_id);
+  });
+
+  it('re-reads session_config when the selection or its state changes, not on every store-changed', async () => {
+    const { page } = await render('t1');
+    const configCalls = () => tauri.invoke.mock.calls.filter(c => c[0] === 'session_config').length;
+    expect(configCalls()).toBe(1);
+    await storeChangedWith(SESSIONS);
+    await storeChangedWith(SESSIONS);
+    expect(configCalls()).toBe(1);
+    await storeChangedWith(SESSIONS.map(s => s.live ? { ...s, state: 'active' as const } : s));
+    expect(configCalls()).toBe(2);
+    await act(async () => { tabs(page)[2]!.click(); });
+    await flush();
+    expect(configCalls()).toBe(3);
   });
 });

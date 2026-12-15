@@ -789,6 +789,47 @@ describe('desktop shell (Tauri mode)', () => {
   });
 });
 
+describe('P8-6b follow-up: switching tasks leaves nothing of the old composer (Tauri mode)', () => {
+  const session = (taskId: string) => ({ session_id: `ses-${taskId}`, role: 'primary', state: 'active', adapter_id: 'claude', live: true });
+  const stopHint = 'The agent has not stopped yet. Pause the task to end the agent process.';
+  const area = (page: HTMLElement) => q(page, 'form.composer textarea') as HTMLTextAreaElement;
+  const stopButton = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>('form.composer button')].find(b => b.textContent?.trim() === 'Stop');
+
+  it('the draft and the Stop timer of the old task do not follow to the new one, and Stop reaches only the new task', async () => {
+    data.tasks = [...data.tasks, task('t5', 'p1', 'running', 'Second runner')];
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'task_sessions') return [session(String(args?.taskId))];
+      return base(command, args);
+    });
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(area(page)).toBeTruthy();
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area(page), 'draft for the old task');
+      area(page).dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(area(page).value).toBe('draft for the old task');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await act(async () => { stopButton(page)!.click(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
+      await act(async () => { sidebarTask(page, 'Second runner')!.click(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      expect(q(page, 'h1')?.textContent).toBe('Second runner');
+      expect(area(page).value).toBe('');
+      await act(async () => { await vi.advanceTimersByTimeAsync(10_000); });
+      expect(page.textContent).not.toContain(stopHint);
+      await act(async () => { stopButton(page)!.click(); });
+      expect(calls('task_stop_turn')).toEqual([['task_stop_turn', { taskId: 't1' }], ['task_stop_turn', { taskId: 't5' }]]);
+      await act(async () => { await vi.advanceTimersByTimeAsync(9_999); });
+      expect(page.textContent).not.toContain(stopHint);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
   const summaryOf = (dirty: boolean) => ({
     status: { upstream: { kind: 'no_remote' }, staged: dirty ? 1 : 0, unstaged: 0, untracked: 0, conflicted: 0, ignored: 0, ignored_capped: false },

@@ -10,9 +10,9 @@ import { ipcErrorCode } from '../ipc/trust';
 export const STOP_HINT_MS = 10_000;
 
 const ERROR_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 'startup_failed'];
-const OWN_ERROR_CODES: readonly string[] = ['bad_message', 'no_live_turn'];
+const OWN_ERROR_CODES: readonly string[] = ['bad_objective', 'no_live_turn'];
 
-export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingApproval = false, unavailable = false, preview = false, inputRef }: {
+export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingApproval = false, unavailable = false, preview = false, hidden = false, inputRef }: {
   /** A rejection keeps the draft and shows its code's text. */
   onSubmit: (message: string) => void | Promise<void>;
   /** A turn is running: Stop appears and send is disabled. */
@@ -25,6 +25,8 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
   unavailable?: boolean;
   /** The browser demo (`App.tsx`): no live agent, preview wording. */
   preview?: boolean;
+  /** Kept mounted while another tab is shown, so a draft and an error of a send in flight survive. */
+  hidden?: boolean;
   inputRef?: Ref<HTMLTextAreaElement>;
 }) {
   const tr = useT();
@@ -39,6 +41,9 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
   const stopInFlight = useRef(false);
   const pauseInFlight = useRef(false);
   const hintTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const wasBusy = useRef(busy);
   const setInputRef = useCallback((node: HTMLTextAreaElement | null) => {
     internalRef.current = node;
     if (typeof inputRef === 'function') inputRef(node);
@@ -49,12 +54,16 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
     alive.current = true;
     return () => { alive.current = false; clearTimeout(hintTimer.current); };
   }, []);
-  // The turn ended: no pending hint, and a later turn starts without one.
+  // A turn started or ended: no pending hint, and a turn never inherits one of the turn before.
   useEffect(() => {
-    if (busy) return;
     clearTimeout(hintTimer.current);
     setHint(false);
     setPausing(false);
+    // Stop disappears with the turn: keep the focus in the composer instead of letting it fall to the body.
+    if (wasBusy.current && !busy && (document.activeElement === null || document.activeElement === document.body)) {
+      internalRef.current?.focus();
+    }
+    wasBusy.current = busy;
   }, [busy]);
 
   const show = (err: unknown) => {
@@ -69,12 +78,11 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
   const locked = busy || awaitingApproval || unavailable;
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const trimmed = draft.trim();
-    if (!trimmed || locked || sendInFlight.current) return;
+    if (!draft.trim() || locked || sendInFlight.current) return;
     sendInFlight.current = true;
     setError(null);
     try {
-      const pending = onSubmit(trimmed);
+      const pending = onSubmit(draft);
       if (pending !== undefined) {
         setSending(true);
         await pending;
@@ -98,7 +106,7 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
       await onStop();
       if (!alive.current) return;
       clearTimeout(hintTimer.current);
-      hintTimer.current = setTimeout(() => setHint(true), STOP_HINT_MS);
+      hintTimer.current = setTimeout(() => { if (busyRef.current) setHint(true); }, STOP_HINT_MS);
     } catch (err) {
       if (alive.current) show(err);
     } finally {
@@ -121,7 +129,7 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
   }
 
   return (
-    <form className="composer" onSubmit={send} aria-busy={sending}>
+    <form className="composer" onSubmit={send} aria-busy={sending} hidden={hidden}>
       <label className="visually-hidden" htmlFor="message-input">{tr('composer.label')}</label>
       <textarea
         id="message-input"
@@ -129,8 +137,9 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
         placeholder={tr('composer.placeholder')}
         rows={2}
         value={draft}
-        disabled={awaitingApproval || unavailable}
-        readOnly={sending}
+        disabled={unavailable && !awaitingApproval}
+        readOnly={sending || awaitingApproval}
+        aria-describedby={awaitingApproval ? 'composer-awaiting-approval' : undefined}
         onChange={event => setDraft(event.target.value)}
         onKeyDown={event => {
           if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
@@ -140,7 +149,7 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
         }}
       />
       {error !== null && <p className="composer-error" role="alert">{error}</p>}
-      {awaitingApproval && <p className="composer-note" role="status">{tr('composer.awaitingApproval')}</p>}
+      {awaitingApproval && <p id="composer-awaiting-approval" className="composer-note" role="status">{tr('composer.awaitingApproval')}</p>}
       {!awaitingApproval && unavailable && <p className="composer-note" role="status">{tr('composer.notRunning')}</p>}
       {hint && <div className="composer-note composer-stop-hint" role="status">
         <span>{tr('composer.stopHint')}</span>
@@ -151,7 +160,7 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
           ? <div className="composer-hint"><Zap size={13} /> {tr('composer.preview')} <span>·</span> {tr('composer.disconnected')}</div>
           : <div className="composer-hint" role="status">{busy ? <><Loader2 size={13} /> {tr('composer.working')}</> : sending ? tr('composer.sending') : ''}</div>}
         <div className="composer-buttons">
-          <button type="button" className="icon-button muted" aria-label={tr('composer.attachments')} disabled title={tr('composer.attachmentsInfo')}><Paperclip size={16} /></button>
+          {preview && <button type="button" className="icon-button muted" aria-label={tr('composer.attachments')} disabled title={tr('composer.attachmentsInfo')}><Paperclip size={16} /></button>}
           {busy && onStop && <button type="button" className="stop-button" title={tr('composer.stopTitle')} onClick={() => void stop()}><Square size={14} /> {tr('composer.stop')}</button>}
           <button type="submit" className="send-button" disabled={!draft.trim() || locked || sending} aria-label={tr(preview ? 'composer.send' : 'composer.sendLive')}><ArrowUp size={17} /></button>
         </div>
@@ -165,11 +174,12 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
  * `awaiting_permission` (the same rule as `TranscriptPage.turn_running`), which needs no transcript
  * read: the session list already carries the state.
  */
-export function TaskComposer({ task, session, onChanged }: { task: TaskView; session: TaskSessionView; onChanged: () => void }) {
+export function TaskComposer({ task, session, onChanged, hidden = false }: { task: TaskView; session: TaskSessionView; onChanged: () => void; hidden?: boolean }) {
   const busy = session.state === 'active' || session.state === 'awaiting_permission';
   const awaitingApproval = task.state === 'awaiting_approval';
   return <Composer
     busy={busy}
+    hidden={hidden}
     awaitingApproval={awaitingApproval}
     unavailable={task.state !== 'running' && !awaitingApproval}
     onSubmit={async text => { await taskPrompt(task.task_id, text); onChanged(); }}

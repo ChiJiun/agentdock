@@ -1617,7 +1617,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .session-tabs-error, .composer-error { margin: 0; font-size: 11px; color: #f0b4a8; }
 .composer-error { padding: 0 17px 6px; }
 .composer-note { padding: 0 17px 6px; display: flex; align-items: center; gap: 10px; }
-.composer-stop-hint button, .stop-button {
+.composer-stop-hint button, .stop-button, .session-tabs-note button {
   border: 1px solid #66796d; border-radius: 8px; background: transparent; color: #e8eee8;
   font-size: 11px; padding: 6px 10px; display: inline-flex; align-items: center; gap: 5px;
 }
