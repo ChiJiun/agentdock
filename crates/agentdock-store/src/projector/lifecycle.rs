@@ -537,6 +537,16 @@ fn task_in_live_project(tx: &Transaction<'_>, ev: &EventEnvelope) -> R<()> {
     })
 }
 
+/// validate_fixtures.py `task_state_changed` V3: `project.removed` accepts a project whose tasks
+/// are `failed`, so leaving `failed` (the T47 retry) is where a removed project is refused.
+fn failed_task_in_live_project(tx: &Transaction<'_>, ev: &EventEnvelope, task: &str) -> R<()> {
+    let project = ev_project(ev)?;
+    let removed = matches!(project_state(tx, project)?, Some((true, _)));
+    ensure(!removed, || {
+        format!("task {task} cannot leave failed: project {project} was removed")
+    })
+}
+
 /// validate_fixtures.py `project_registered` (V5, V1, V9, V4).
 fn project_registered(
     tx: &Transaction<'_>,
@@ -1945,6 +1955,9 @@ pub(super) fn task_transition(
     task_id: &str,
     p: &TaskStateChangedPayload,
 ) -> R<()> {
+    if p.from == TaskState::Failed {
+        failed_task_in_live_project(tx, ev, task_id)?;
+    }
     let to = p.to;
     if to != TaskState::AwaitingApproval {
         let pending: Option<String> = tx
