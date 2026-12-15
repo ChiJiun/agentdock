@@ -67,6 +67,7 @@ describe('ProjectList', () => {
     expect(remoteHost('https://github.com/o/r.git')).toBe('github.com');
     expect(remoteHost('ssh://git@example.com:2222/o/r.git')).toBe('example.com');
     expect(remoteHost('git@github.com:o/r.git')).toBe('github.com');
+    expect(remoteHost('github.com:o/r.git')).toBe('github.com');
     expect(remoteHost('C:\\other\\repo')).toBeUndefined();
     expect(remoteHost('/srv/repo.git')).toBeUndefined();
   });
@@ -106,5 +107,16 @@ describe('ProjectList', () => {
     await click(button(page, 'Copy ID'));
     expect(writeText).toHaveBeenCalledWith(project.project_id);
     expect(button(page, 'Copied')).toBeDefined();
+  });
+
+  it('a refused copy selects the project id and says to press Ctrl+C', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('denied'));
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    const { page } = await render();
+    await click(button(page, 'Copy ID'));
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(page.querySelector('[role="alert"]')!.textContent).toContain('press Ctrl+C');
+    expect(window.getSelection()!.toString()).toBe(project.project_id);
+    expect(button(page, 'Copied')).toBeUndefined();
   });
 });

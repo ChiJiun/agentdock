@@ -72,6 +72,16 @@ describe('AddProjectForm', () => {
     expect(tauri.invoke).toHaveBeenLastCalledWith('project_register', { path: typed, name: '我的 repo' });
   });
 
+  it('a name left blank sends no name, so the folder name is used', async () => {
+    tauri.invoke.mockResolvedValue(fixture.view);
+    const { page } = await render();
+    const [path, name] = [...page.querySelectorAll('input')];
+    await type(path!, 'C:\\src\\my-repo');
+    await type(name!, '   ');
+    await submit(page);
+    expect(tauri.invoke).toHaveBeenCalledWith('project_register', { path: 'C:\\src\\my-repo', name: null });
+  });
+
   it('every error code has an en-US and zh-TW message', async () => {
     expect(Object.keys(PROJECT_ERROR_KEYS).sort()).toEqual([...fixture.error_codes].sort());
     for (const locale of ['en-US', 'zh-TW'] as const) {
@@ -95,5 +105,14 @@ describe('AddProjectForm', () => {
     expect(t('en-US', 'projects.error.untrusted_repo_config', { detail: 'x' })).toMatch(/local path/);
     expect(t('zh-TW', 'projects.error.untrusted_repo_config', { detail: 'x' })).toMatch(/本機路徑/);
     expect(t('en-US', 'projects.error.git_failed', { detail: 'x' })).toMatch(/Git/);
+  });
+
+  it('the not_found and not_repo_root messages name the refused folder kinds', () => {
+    expect(t('en-US', 'projects.error.not_found', { detail: 'x' })).toContain('\\\\server\\share');
+    expect(t('zh-TW', 'projects.error.not_found', { detail: 'x' })).toContain('網路路徑');
+    for (const word of ['Bare', 'worktrees', 'submodules', 'safe.directory']) {
+      expect(t('en-US', 'projects.error.not_repo_root', { detail: 'x' })).toContain(word);
+    }
+    expect(t('zh-TW', 'projects.error.not_repo_root', { detail: 'x' })).toContain('safe.directory');
   });
 });

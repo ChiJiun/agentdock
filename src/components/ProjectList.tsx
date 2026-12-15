@@ -25,6 +25,10 @@ export function remoteHost(remote: string): string | undefined {
   return undefined;
 }
 
+function idElementId(projectId: string): string {
+  return `project-id-${projectId}`;
+}
+
 export function ProjectList({ projects, onRemoved }: ProjectListProps) {
   const tr = useT();
   const [removing, setRemoving] = useState<ProjectView>();
@@ -54,7 +58,16 @@ export function ProjectList({ projects, onRemoved }: ProjectListProps) {
       await navigator.clipboard.writeText(projectId);
       if (active.current) setCopied(projectId);
     } catch {
-      if (active.current) setNotice(tr('projects.list.copyFailed'));
+      if (!active.current) return;
+      const code = document.getElementById(idElementId(projectId));
+      const selection = window.getSelection();
+      if (code !== null && selection !== null) {
+        const range = document.createRange();
+        range.selectNodeContents(code);
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      setNotice(tr('projects.list.copyFailed'));
     }
   };
 
@@ -70,7 +83,7 @@ export function ProjectList({ projects, onRemoved }: ProjectListProps) {
           {' · '}<span data-testid="project-remote">{host ?? tr('projects.list.noRemoteHost')}</span>
           {' · '}<span>{tr('projects.list.tier', { tier: p.policy_tier })}</span>
           <div>
-            <small>{tr('projects.list.projectId')} <code>{p.project_id}</code></small>{' '}
+            <small>{tr('projects.list.projectId')} <code id={idElementId(p.project_id)}>{p.project_id}</code></small>{' '}
             <button type="button" onClick={() => void copy(p.project_id)}>
               {tr(copied === p.project_id ? 'projects.list.copied' : 'projects.list.copyId')}
             </button>{' '}
