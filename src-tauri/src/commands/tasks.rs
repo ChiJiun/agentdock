@@ -177,6 +177,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::ProjectUnavailable => "project_unavailable",
         TaskError::AdapterUnavailable => "adapter_unavailable",
         TaskError::Uninterruptible => "uninterruptible",
+        TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
         TaskError::Session(_) => "session_failed",
         TaskError::Checks(_) => "checks_failed",
@@ -196,7 +197,8 @@ fn task_error(e: &TaskError) -> IpcError {
         | TaskError::BadObjective
         | TaskError::ProjectUnavailable
         | TaskError::AdapterUnavailable
-        | TaskError::Uninterruptible => e.to_string(),
+        | TaskError::Uninterruptible
+        | TaskError::NoLiveTurn => e.to_string(),
         TaskError::Worktree(_)
         | TaskError::Session(_)
         | TaskError::Checks(_)
@@ -352,6 +354,22 @@ pub async fn task_prompt(
     ready
         .tasks
         .prompt(&task, &text)
+        .await
+        .map_err(|e| task_error(&e))
+}
+
+/// Stop this turn only: ACP `session/cancel`. The task stays where it is; no pause, no cancel,
+/// no process ends. `no_live_turn` when the agent is not running a turn.
+#[tauri::command]
+pub async fn task_stop_turn(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+) -> Result<(), IpcError> {
+    let ready = state.ready()?;
+    let task = self::task_id(&task_id)?;
+    ready
+        .tasks
+        .stop_turn(&task)
         .await
         .map_err(|e| task_error(&e))
 }
@@ -544,13 +562,14 @@ mod tests {
             TaskError::ProjectUnavailable => 3,
             TaskError::AdapterUnavailable => 4,
             TaskError::Uninterruptible => 5,
-            TaskError::Worktree(_) => 6,
-            TaskError::Session(_) => 7,
-            TaskError::Checks(_) => 8,
-            TaskError::Publish(_) => 9,
-            TaskError::Store(_) => 10,
-            TaskError::Approval(_) => 11,
-            TaskError::Guard(_) => 12,
+            TaskError::NoLiveTurn => 6,
+            TaskError::Worktree(_) => 7,
+            TaskError::Session(_) => 8,
+            TaskError::Checks(_) => 9,
+            TaskError::Publish(_) => 10,
+            TaskError::Store(_) => 11,
+            TaskError::Approval(_) => 12,
+            TaskError::Guard(_) => 13,
         };
         let samples = [
             TaskError::Transition("x".into()),
@@ -559,6 +578,7 @@ mod tests {
             TaskError::ProjectUnavailable,
             TaskError::AdapterUnavailable,
             TaskError::Uninterruptible,
+            TaskError::NoLiveTurn,
             TaskError::Worktree(WorktreeError::NotARepository),
             TaskError::Session(OrchestratorError::Closed),
             TaskError::Checks(CheckServiceError::WrongState),

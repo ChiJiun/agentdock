@@ -13,7 +13,7 @@ import {
 /** IPC-only: task_view.json `error_codes` (every `TaskError` code, then the project setup codes). */
 export const TASK_ERROR_CODES = [
   'transition_refused', 'task_not_found', 'bad_objective', 'project_unavailable', 'adapter_unavailable',
-  'uninterruptible', 'worktree_failed', 'session_failed', 'checks_failed', 'publish_failed', 'internal',
+  'uninterruptible', 'no_live_turn', 'worktree_failed', 'session_failed', 'checks_failed', 'publish_failed', 'internal',
   'approval_failed', 'guard_failed', 'git_unavailable', 'worktree_not_ready',
 ] as const;
 export type TaskErrorCode = typeof TASK_ERROR_CODES[number];
@@ -82,6 +82,12 @@ export async function taskPrompt(taskId: string, text: string): Promise<void> {
 export async function taskPause(taskId: string): Promise<void> {
   requireTauri('task_pause');
   await invoke('task_pause', { taskId });
+}
+
+/** Cancels only the current turn (ACP `session/cancel`); rejects with `no_live_turn` when none runs. */
+export async function taskStopTurn(taskId: string): Promise<void> {
+  requireTauri('task_stop_turn');
+  await invoke('task_stop_turn', { taskId });
 }
 
 export async function taskCancel(taskId: string): Promise<void> {

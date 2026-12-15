@@ -15,6 +15,7 @@
     "project_unavailable",
     "adapter_unavailable",
     "uninterruptible",
+    "no_live_turn",
     "worktree_failed",
     "session_failed",
     "checks_failed",

@@ -2246,3 +2246,216 @@ async fn replaced_preparation_stops_without_launching() {
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
+
+// ---- P8-6a: stop_turn -------------------------------------------------------------------------
+
+impl Fx {
+    /// A `running` task whose session is `active` in a long cancellable turn (mock `TICKS`).
+    async fn running_turn(&self) -> (TaskId, SessionId) {
+        let (task, session) = self.running_idle("SAY: ready").await;
+        self.svc().prompt(&task, "TICKS: 600 100").await.unwrap();
+        self.wait_session(&task, SessionState::Active).await;
+        (task, session)
+    }
+}
+
+fn is_no_live_turn(r: &Result<(), TaskError>) -> bool {
+    matches!(r, Err(TaskError::NoLiveTurn))
+}
+
+/// The turn ends `cancelled`, the task and the session stay, and the next prompt is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_turn_cancels_turn_only() {
+    let fx = Fx::new("stop-turn").await;
+    let (task, session) = fx.running_turn().await;
+    let task_events_before = task_changes(&fx.task_events(&task));
+    fx.svc().stop_turn(&task).await.unwrap();
+    fx.wait_session(&task, SessionState::Idle).await;
+    let evs = fx.task_events(&task);
+    let s09 = evs
+        .iter()
+        .rfind(|e| {
+            is_session_change(e)
+                && e.session_id.as_ref() == Some(&session)
+                && e.payload["from"] == "active"
+                && e.payload["to"] == "idle"
+        })
+        .expect("S09 of the cancelled turn");
+    assert_eq!(s09.payload["stop_reason"], "cancelled");
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert_eq!(task_changes(&evs), task_events_before);
+    assert!(!is_task_change_after(&evs, s09.seq), "{:#?}", summary(&evs));
+    assert_eq!(fx.sessions(&task).len(), 1);
+    assert_eq!(fx.sessions(&task)[0].state, SessionState::Idle);
+    assert!(!evs.iter().any(|e| is_session_change(e)
+        && (e.payload["to"] == "closed" || e.payload["to"] == "disconnected")));
+    fx.svc().prompt(&task, "SAY: again").await.unwrap();
+    fx.wait_events(&task, "the prompt after the stop", |evs| {
+        prompts(evs).len() == 3
+            && evs
+                .iter()
+                .filter(|e| is_session_change(e) && e.payload["to"] == "idle")
+                .count()
+                >= 3
+    })
+    .await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+fn is_task_change_after(evs: &[EventEnvelope], seq: u64) -> bool {
+    evs.iter().any(|e| is_task_change(e) && e.seq > seq)
+}
+
+/// Idle session, then after a stop that already ended its turn: `no_live_turn`, nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_turn_without_turn_refused() {
+    let fx = Fx::new("stop-no-turn").await;
+    let (task, _) = fx.running_idle("SAY: ready").await;
+    let before = fx.task_events(&task).len();
+    let r = fx.svc().stop_turn(&task).await;
+    assert!(is_no_live_turn(&r), "{r:?}");
+    assert_eq!(fx.task_events(&task).len(), before);
+    assert_eq!(fx.state(&task), TaskState::Running);
+
+    fx.svc().prompt(&task, "TICKS: 600 100").await.unwrap();
+    fx.wait_session(&task, SessionState::Active).await;
+    fx.svc().stop_turn(&task).await.unwrap();
+    fx.wait_session(&task, SessionState::Idle).await;
+    let r = fx.svc().stop_turn(&task).await;
+    assert!(
+        is_no_live_turn(&r),
+        "a second stop after the turn ended: {r:?}"
+    );
+    let unknown = TaskId::generate();
+    assert!(matches!(
+        fx.svc().stop_turn(&unknown).await,
+        Err(TaskError::NotFound)
+    ));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Stop while `awaiting_approval`: the approval is cancelled by the user (P4-3 §5A row C2), the
+/// task returns to `running` (T17), the session ends the turn (S15) and stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_turn_while_awaiting_approval_returns_to_running() {
+    let fx = Fx::new("stop-approval").await;
+    let (task, session) = fx.pending_edit("").await;
+    fx.svc().stop_turn(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Running).await;
+    fx.wait_events(&task, "S15", |evs| {
+        session_change(evs, &session, "awaiting_permission", "idle").is_some()
+    })
+    .await;
+    let evs = fx.task_events(&task);
+    let resolved = find(&evs, |e| e.event_type.as_str() == "approval.resolved").unwrap();
+    assert_eq!(resolved.payload["state"], "cancelled");
+    assert_eq!(resolved.actor.kind.as_str(), "user");
+    let t17 = find(&evs, |e| {
+        is_task_change(e)
+            && e.payload["from"] == "awaiting_approval"
+            && e.payload["to"] == "running"
+    })
+    .expect("T17");
+    assert_eq!(t17.actor.kind.as_str(), "user");
+    let s15 = session_change(&evs, &session, "awaiting_permission", "idle").unwrap();
+    assert_eq!(s15.payload["stop_reason"], "cancelled");
+    assert!(resolved.seq < s15.seq);
+    assert!(!evs.iter().any(|e| is_task_change(e)
+        && (e.payload["to"] == "interrupted" || e.payload["to"] == "cancelled")));
+    assert!(!evs
+        .iter()
+        .any(|e| is_session_change(e) && e.payload["to"] == "closed"));
+    assert_eq!(
+        std::fs::read_to_string(fx.worktree_of(&task).join("readme.txt"))
+            .unwrap()
+            .trim_end(),
+        "source"
+    );
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A stop that arrives while a pause holds the task lock waits for it (no deadlock, no cancel
+/// sent behind the pause's back), then finds a task that is no longer running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_turn_waits_for_pause_holding_the_lock() {
+    let (reached, release, hold) = gate_first();
+    let fx = Fx::with(
+        "stop-vs-pause-held",
+        Opts {
+            hooks: TaskTestHooks {
+                phase_exit_after_plan: Some(hold),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let (task, _) = fx.running_turn().await;
+    let (svc, id) = (fx.svc().clone(), task.clone());
+    let pause = tokio::spawn(async move { svc.pause(&id).await });
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .unwrap();
+    let (svc, id) = (fx.svc().clone(), task.clone());
+    let mut stop = tokio::spawn(async move { svc.stop_turn(&id).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), &mut stop)
+            .await
+            .is_err(),
+        "stop_turn did not wait for the task lock"
+    );
+    release.notify_one();
+    let stopped = tokio::time::timeout(LONG, stop).await.unwrap().unwrap();
+    assert!(is_no_live_turn(&stopped), "{stopped:?}");
+    tokio::time::timeout(LONG, pause)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(fx.state(&task), TaskState::Interrupted);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Stop, pause, cancel and prompt at once, repeated: nothing deadlocks, and every result is one
+/// of the allowed outcomes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_turn_concurrent_with_pause_cancel_and_prompt() {
+    let fx = Fx::new("stop-concurrent").await;
+    for _ in 0..3 {
+        let (task, _) = fx.running_turn().await;
+        let (a, b, c, d) = (
+            fx.svc().clone(),
+            fx.svc().clone(),
+            fx.svc().clone(),
+            fx.svc().clone(),
+        );
+        let (ta, tb, tc2, td) = (task.clone(), task.clone(), task.clone(), task.clone());
+        let all = async {
+            tokio::join!(
+                tokio::spawn(async move { a.stop_turn(&ta).await }),
+                tokio::spawn(async move { b.stop_turn(&tb).await }),
+                tokio::spawn(async move { c.pause(&tc2).await }),
+                tokio::spawn(async move { d.prompt(&td, "SAY: x").await }),
+            )
+        };
+        let (s1, s2, p, _prompt) = tokio::time::timeout(LONG, all).await.expect("deadlock");
+        for s in [s1.unwrap(), s2.unwrap()] {
+            assert!(s.is_ok() || is_no_live_turn(&s), "{s:?}");
+        }
+        p.unwrap().unwrap();
+        assert_eq!(fx.state(&task), TaskState::Interrupted);
+        tokio::time::timeout(LONG, fx.svc().cancel(&task))
+            .await
+            .expect("deadlock")
+            .unwrap();
+    }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}

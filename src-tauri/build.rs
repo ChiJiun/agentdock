@@ -38,6 +38,7 @@ fn main() {
             "task_create",
             "task_prompt",
             "task_pause",
+            "task_stop_turn",
             "task_cancel",
             "task_resume",
             "task_retry",
