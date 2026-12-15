@@ -554,6 +554,43 @@ async fn failed_check_blocks_local_checks_passed() {
     fx.assert_t23_blocked();
 }
 
+/// `local_checks_passed` reads the latest run of each check name (state-machines.md, owner
+/// decision 2026-12-11): after a failed or errored run, a passed rerun allows T23.
+#[tokio::test]
+async fn passed_rerun_after_failed_or_errored_allows_t23() {
+    type FirstRun = (&'static str, fn(&Path) -> CheckDef, CheckFinishState);
+    let firsts: [FirstRun; 2] = [
+        (
+            "rerun-failed",
+            |exe| def(exe, &["exit", "1"]),
+            CheckFinishState::Failed,
+        ),
+        (
+            "rerun-errored",
+            |exe| def(&exe.with_file_name("no such program 不存在.exe"), &[]),
+            CheckFinishState::Errored,
+        ),
+    ];
+    for (tag, first, want) in firsts {
+        let fx = Fx::new(tag, |exe| vec![first(exe)]).await;
+        assert_eq!(fx.run().await.unwrap().state, want, "{tag}");
+        fx.assert_t23_blocked();
+        let file = CheckFile {
+            version: 1,
+            projects: [(
+                fx.project.as_str().to_owned(),
+                vec![def(&fx.exe, &["exit", "0"])],
+            )]
+            .into(),
+        };
+        std::fs::write(&fx.checks_file, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        assert_eq!(fx.run().await.unwrap().state, CheckFinishState::Passed);
+        assert_eq!(fx.store.checks_of(&fx.task).unwrap().len(), 2, "{tag}");
+        fx.try_t23().unwrap();
+        assert_replays(&fx.store);
+    }
+}
+
 #[tokio::test]
 async fn passed_check_allows_t23() {
     let fx = Fx::new("passed", |exe| vec![def(exe, &["exit", "0"])]).await;

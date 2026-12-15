@@ -63,6 +63,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::bound::{bound_within, LOCATION, TEXT, TOOL_CALL_ID};
+use crate::card_text::{self, Segment};
+use crate::lookalike::looks_like_marker;
 use crate::session_runtime::{BoxFut, PermissionContext, PermissionHandler};
 
 /// Default lifetime of an ACP permission request (P4-3 §11: PR #25's 90 s expires when a person
@@ -177,19 +179,25 @@ pub struct PendingApproval {
     /// never the command. Host-policy approvals: AgentDock's description of the operation.
     pub title: String,
     /// ACP permissions: the input the classifier read (`rawInput`); host-policy approvals: the
-    /// operation's target. Redacted for display and bounded ([`Shown`]). `None` when there is
-    /// none or this process does not hold it.
-    pub command: Option<String>,
-    /// `command` was cut at the bound (its text ends with a truncation marker).
+    /// operation's target. Redacted for display and bounded ([`Shown`]), as segments: a marker
+    /// AgentDock wrote is a segment, never text (#176 round 2 review). `None` when there is none
+    /// or this process does not hold it.
+    pub command: Option<Vec<Segment>>,
+    /// `command` was cut at the bound (it ends with a truncation segment).
     pub command_truncated: bool,
-    /// A redaction rule other than the length bound replaced part of `command` (#149 review B1).
-    /// Approving then needs [`ApprovalService::reveal`] first.
+    /// A redaction rule other than the length bound replaced part of `command` (a segment that
+    /// [`Segment::hides`]), or the input holds a character the card shows as U+FFFD (#149
+    /// review B1). Approving then needs [`ApprovalService::reveal`] first.
     pub command_redacted: bool,
     /// ACP permissions: `toolCall.locations[].path`, redacted for display and bounded.
-    pub locations: Vec<String>,
+    pub locations: Vec<Vec<Segment>>,
     /// A redaction rule replaced part of a location; like `command_redacted`.
     pub locations_redacted: bool,
-    /// The card cannot show all of what runs: `command`, its original or a location was cut.
+    /// Text of `command` or a location looks like a marker ([`crate::lookalike`]): the card warns
+    /// that the agent wrote it. Never blocks approving (#176 round 2 review).
+    pub marker_lookalike: bool,
+    /// The card cannot show all of what runs: `command`, its original or a location was cut, or the
+    /// request carries content, a location or a number the card cannot show faithfully.
     /// Approving is then refused ([`ApprovalError::Incomplete`]); denying is not.
     pub incomplete: bool,
     /// What the card shows and `resolve_by_user` compares: [`card_fingerprint`]. For ACP
@@ -209,11 +217,12 @@ impl std::fmt::Debug for PendingApproval {
             .field("operation_kind", &self.operation_kind)
             .field("classified_kind", &self.classified_kind)
             .field("title_chars", &self.title.len())
-            .field("command_chars", &self.command.as_ref().map(String::len))
+            .field("command_segments", &self.command.as_ref().map(Vec::len))
             .field("command_truncated", &self.command_truncated)
             .field("command_redacted", &self.command_redacted)
             .field("locations", &self.locations.len())
             .field("locations_redacted", &self.locations_redacted)
+            .field("marker_lookalike", &self.marker_lookalike)
             .field("incomplete", &self.incomplete)
             .field("operation_fingerprint", &self.operation_fingerprint)
             .field("expires_at", &self.expires_at)
@@ -245,21 +254,23 @@ impl std::fmt::Debug for Revealed {
 /// ([`Redactor::redact_display`]: a marker never stands for more than one word, #149 round 2);
 /// when that hid anything the user must reveal [`Shown::original`] before approving. When the
 /// card cannot show everything (`incomplete`) it is only denied (#149 round 3 review B1).
+/// Markers are segments ([`crate::card_text`]): whether the card hid something is read from
+/// them, never from text, so no text the agent writes can make or hide one (#176 round 2 review).
 /// Held in memory only, like the ticket: a pending ACP approval never survives a restart (P2-6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shown {
-    command: Option<String>,
+    command: Option<Vec<Segment>>,
     /// The redactor (which bounds its output and cuts JSON below
     /// [`agentdock_core::redact::MAX_JSON_DEPTH`]) or
     /// [`bound_within`] cut the command.
     command_truncated: bool,
-    /// A rule other than [`RedactionRule::Truncated`] replaced part of the command, or the input
-    /// holds text the card could not tell from such a replacement ([`looks_redacted`]).
-    command_redacted: bool,
-    locations: Vec<String>,
+    /// The input holds a character the card shows as U+FFFD ([`card_text::escape`]).
+    command_reserved: bool,
+    locations: Vec<Vec<Segment>>,
     /// Likewise for a location.
-    locations_redacted: bool,
-    /// The command, its original or a location was cut: the user cannot see all of what runs.
+    locations_reserved: bool,
+    /// The command, its original or a location was cut, or the request carries content, a location
+    /// or a number the card cannot show faithfully: the user cannot see all of what runs.
     incomplete: bool,
     /// [`hmac_sha256`] under [`CARD_KEY`] of the whole raw tool call: binds what the card cut or
     /// hid, without a plain hash of a secret anyone could test guesses against.
@@ -268,26 +279,34 @@ pub(crate) struct Shown {
 }
 
 impl Shown {
+    fn command_redacted(&self) -> bool {
+        self.command_reserved || self.command.iter().flatten().any(Segment::hides)
+    }
+
+    fn locations_redacted(&self) -> bool {
+        self.locations_reserved || self.locations.iter().flatten().any(Segment::hides)
+    }
+
     /// Approving needs a reveal first: the card hid something.
     fn hides(&self) -> bool {
-        self.command_redacted || self.locations_redacted
+        self.command_redacted() || self.locations_redacted()
     }
-}
 
-/// Input whose card form could look redacted although no rule hid anything: the redactor's
-/// reserved placeholders (U+E000, U+E001; the card shows U+FFFD) and literal markers. Approving
-/// it needs a reveal like a redacted card (#149 round 3 review).
-fn looks_redacted(raw: &str) -> bool {
-    raw.contains(['\u{E000}', '\u{E001}'])
-        || raw.contains("[REDACTED:")
-        || raw.contains("[truncated ")
+    /// Text the card shows looks like a marker: a warning only ([`crate::lookalike`]).
+    fn marker_lookalike(&self) -> bool {
+        self.command
+            .iter()
+            .chain(&self.locations)
+            .flatten()
+            .any(|s| matches!(s, Segment::Text { text } if looks_like_marker(text)))
+    }
 }
 
 /// The locations of a card: shown, original, and the card flags they set.
 struct Locations {
-    shown: Vec<String>,
+    shown: Vec<Vec<Segment>>,
     original: Vec<String>,
-    redacted: bool,
+    reserved: bool,
     incomplete: bool,
 }
 
@@ -296,18 +315,18 @@ impl Locations {
         let mut out = Locations {
             shown: vec![],
             original: vec![],
-            redacted: false,
+            reserved: false,
             incomplete: false,
         };
         for p in paths {
-            let r = redactor.redact_display(p);
+            let (escaped, reserved) = card_text::escape(p);
+            let r = redactor.redact_display(&escaped);
             let (shown, shown_cut) = bound_within(&r.value, LOCATION);
             let (original, original_cut) = bound_within(p, LOCATION);
-            out.redacted |=
-                looks_redacted(p) || r.applied.iter().any(|&x| x != RedactionRule::Truncated);
+            out.reserved |= reserved;
             out.incomplete |=
                 shown_cut || original_cut || r.applied.contains(&RedactionRule::Truncated);
-            out.shown.push(shown);
+            out.shown.push(card_text::segments(&shown));
             out.original.push(original);
         }
         out
@@ -355,22 +374,16 @@ impl Shown {
             (None, Some(raw)) => Some(CardInput::Json(raw)),
             (None, None) => None,
         };
-        let paths: Vec<&str> = tool_call
-            .get("locations")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(|l| l.get("path").and_then(Value::as_str))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let (paths, readable) = location_paths(tool_call.get("locations"));
+        let content_shown =
+            content_is_shown(tool_call.get("content"), raw.is_some_and(holds_input));
         let raw_call = serde_json::json!(["agentdock.approval_input.v2", tool_call]);
         Self::new(
             input,
             Locations::of(&paths, redactor),
             hmac_sha256(&*CARD_KEY, json_text(&raw_call).as_bytes()),
             redactor,
+            !(readable && content_shown),
         )
     }
 
@@ -384,21 +397,35 @@ impl Shown {
             Locations::of(&[], redactor),
             hmac_sha256(&*CARD_KEY, target_json.unwrap_or_default().as_bytes()),
             redactor,
+            false,
         )
     }
 
+    /// `unshown`: the request carries something the card cannot show (#149 round 4 review).
     fn new(
         input: Option<CardInput<'_>>,
         locations: Locations,
         input_mac: Sha256Hex,
         redactor: &Redactor,
+        unshown: bool,
     ) -> Self {
-        let (redacted, plain) = match input {
-            Some(CardInput::Command(c)) => (Some(redactor.redact_display(c)), Some(c.to_owned())),
-            Some(CardInput::Json(v)) => (Some(display_json(v, redactor)), Some(json_text(v))),
-            None => (None, None),
+        let inexact = matches!(input, Some(CardInput::Json(v)) if has_inexact_number(v));
+        let (redacted, plain, command_reserved) = match input {
+            Some(CardInput::Command(c)) => {
+                let (escaped, reserved) = card_text::escape(c);
+                let shown = redactor.redact_display(&escaped);
+                (Some(shown), Some(c.to_owned()), reserved)
+            }
+            Some(CardInput::Json(v)) => {
+                let (escaped, reserved) = card_text::escape_json(v);
+                (
+                    Some(display_json(&escaped, redactor)),
+                    Some(json_text(v)),
+                    reserved,
+                )
+            }
+            None => (None, None, false),
         };
-        let looks = plain.as_deref().is_some_and(looks_redacted);
         let (original, original_cut) = match plain {
             Some(p) => {
                 let (text, cut) = bound_within(&p, TEXT);
@@ -406,14 +433,18 @@ impl Shown {
             }
             None => (None, false),
         };
-        let (command, command_truncated, command_redacted) = shown_text(redacted);
+        let (command, command_truncated) = shown_text(redacted);
         Shown {
             command,
             command_truncated,
-            command_redacted: command_redacted || looks,
+            command_reserved,
             locations: locations.shown,
-            locations_redacted: locations.redacted,
-            incomplete: command_truncated || original_cut || locations.incomplete,
+            locations_reserved: locations.reserved,
+            incomplete: command_truncated
+                || original_cut
+                || locations.incomplete
+                || unshown
+                || inexact,
             input_mac,
             original: Revealed {
                 command: original,
@@ -421,6 +452,93 @@ impl Shown {
             },
         }
     }
+}
+
+/// The paths of `toolCall.locations` and whether the card can read every entry: an object with a
+/// string `path` and, if any, a non-negative integer `line` (ACP `ToolCallLocation`). An entry
+/// it cannot read is not silently dropped: the card is then incomplete (#149 round 4 review).
+fn location_paths(locations: Option<&Value>) -> (Vec<&str>, bool) {
+    match locations {
+        None | Some(Value::Null) => (vec![], true),
+        Some(Value::Array(items)) => {
+            let mut readable = true;
+            let paths = items
+                .iter()
+                .filter_map(|l| {
+                    let path = l.get("path").and_then(Value::as_str);
+                    let line = l.get("line").is_none_or(|n| n.is_null() || n.is_u64());
+                    readable &= path.is_some() && line;
+                    path
+                })
+                .collect();
+            (paths, readable)
+        }
+        Some(_) => (vec![], false),
+    }
+}
+
+/// Whether the card shows, or stands for, all of `toolCall.content`: there is none, or there is a
+/// `rawInput` (what the card shows) and every item is a kind the card can render as text (a
+/// diff, a text block, a terminal). Content without `rawInput` would reach the user only through
+/// the agent's title (#149 round 4 review).
+fn content_is_shown(content: Option<&Value>, has_input: bool) -> bool {
+    match content {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(items)) => {
+            items.is_empty() || (has_input && items.iter().all(renderable_content))
+        }
+        Some(_) => false,
+    }
+}
+
+/// A `rawInput` the card can show instead of the content: a non-empty object or string. `{}`, `[]`,
+/// `""`, a boolean or a number shows nothing of it (#176 round 1 review).
+fn holds_input(raw: &Value) -> bool {
+    match raw {
+        Value::Object(map) => !map.is_empty(),
+        Value::String(text) => !text.is_empty(),
+        _ => false,
+    }
+}
+
+fn renderable_content(item: &Value) -> bool {
+    let text = |v: &Value, key: &str| v.get(key).is_some_and(Value::is_string);
+    match item.get("type").and_then(Value::as_str) {
+        Some("diff") => {
+            text(item, "path")
+                && text(item, "newText")
+                && item
+                    .get("oldText")
+                    .is_none_or(|v| v.is_null() || v.is_string())
+        }
+        Some("content") => item.get("content").is_some_and(|block| {
+            block.get("type").and_then(Value::as_str) == Some("text") && text(block, "text")
+        }),
+        Some("terminal") => text(item, "terminalId"),
+        _ => false,
+    }
+}
+
+/// serde holds an integer beyond i64/u64 as a float, which the card shows as another number;
+/// from 2^53 on a float may not be the integer the agent sent (#149 round 4 review). A float zero
+/// may be a non-zero number that underflowed (`1e-400`) or `-0`; serde keeps no text to tell them
+/// from `0.0`, so every float zero counts (#176 round 1 review).
+fn has_inexact_number(value: &Value) -> bool {
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let mut todo = vec![value];
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::Number(n) if n.is_f64() => {
+                if n.as_f64().is_none_or(|x| x == 0.0 || x.abs() >= EXACT) {
+                    return true;
+                }
+            }
+            Value::Array(items) => todo.extend(items),
+            Value::Object(map) => todo.extend(map.values()),
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A JSON value as the card shows it: display-redacted strings, canonical text.
@@ -432,20 +550,18 @@ fn display_json(raw: &Value, redactor: &Redactor) -> Redacted<String> {
     }
 }
 
-/// `(command, truncated, redacted)` of a display-redacted text, bounded like stored text.
-fn shown_text(redacted: Option<Redacted<String>>) -> (Option<String>, bool, bool) {
+/// `(command, truncated)` of a display-redacted [`card_text::escape`]d text, bounded like stored
+/// text.
+fn shown_text(redacted: Option<Redacted<String>>) -> (Option<Vec<Segment>>, bool) {
     match redacted {
         Some(r) => {
             let (c, cut) = bound_within(&r.value, TEXT);
             (
-                Some(c),
+                Some(card_text::segments(&c)),
                 cut || r.applied.contains(&RedactionRule::Truncated),
-                r.applied
-                    .iter()
-                    .any(|&rule| rule != RedactionRule::Truncated),
             )
         }
-        None => (None, false, false),
+        None => (None, false),
     }
 }
 
@@ -469,20 +585,20 @@ pub(crate) fn card_fingerprint(
                 serde_json::json!([
                     s.command,
                     s.command_truncated,
-                    s.command_redacted,
+                    s.command_reserved,
                     s.locations,
-                    s.locations_redacted,
+                    s.locations_reserved,
                     s.incomplete,
                     s.input_mac.as_str()
                 ])
             });
             let parts = serde_json::json!([
-                "agentdock.approval_card.v4",
+                "agentdock.approval_card.v5",
                 stored.as_str(),
                 classified,
                 shown
             ]);
-            // Strings, booleans and nulls only: canonical JSON cannot fail.
+            // Strings, integers, booleans and nulls only: canonical JSON cannot fail.
             hmac_sha256(
                 &*CARD_KEY,
                 canonical_json(&parts).unwrap_or_default().as_bytes(),
@@ -684,9 +800,10 @@ impl Record {
             title: self.title.clone(),
             command: shown.and_then(|s| s.command.clone()),
             command_truncated: shown.is_some_and(|s| s.command_truncated),
-            command_redacted: shown.is_some_and(|s| s.command_redacted),
+            command_redacted: shown.is_some_and(Shown::command_redacted),
             locations: shown.map(|s| s.locations.clone()).unwrap_or_default(),
-            locations_redacted: shown.is_some_and(|s| s.locations_redacted),
+            locations_redacted: shown.is_some_and(Shown::locations_redacted),
+            marker_lookalike: shown.is_some_and(Shown::marker_lookalike),
             incomplete: shown.is_some_and(|s| s.incomplete),
             operation_fingerprint: self.card_fingerprint(shown),
             expires_at: self.expires_at,
@@ -2342,6 +2459,20 @@ mod tests {
         Shown::of(&tool_call, &Redactor::new(&[SECRET.to_owned()], &[]))
     }
 
+    impl Shown {
+        /// The command with its markers written out ([`card_text::flatten`]).
+        fn text(&self) -> Option<String> {
+            self.command.as_deref().map(card_text::flatten)
+        }
+
+        fn location_texts(&self) -> Vec<String> {
+            self.locations
+                .iter()
+                .map(|l| card_text::flatten(l))
+                .collect()
+        }
+    }
+
     /// #135 review B1: the card shows the input the classifier read (`rawInput`), redacted,
     /// never the agent-written title.
     #[test]
@@ -2350,37 +2481,37 @@ mod tests {
             "toolCallId": "c", "title": "Read", "kind": "execute",
             "rawInput": {"command": "cat ../secret.txt", "description": "Read a file"}
         }));
-        assert_eq!(s.command.as_deref(), Some("cat ../secret.txt"));
+        assert_eq!(s.text().as_deref(), Some("cat ../secret.txt"));
         assert!(!s.command_truncated);
         // A field that changes what runs is shown too: the whole rawInput, as JSON.
         let s = shown(serde_json::json!({
             "title": "Read", "rawInput": {"command": "ls", "cwd": "/elsewhere"}
         }));
         assert_eq!(
-            s.command.as_deref(),
+            s.text().as_deref(),
             Some(r#"{"command":"ls","cwd":"/elsewhere"}"#)
         );
         let s = shown(serde_json::json!({
             "title": "Read", "rawInput": {"command": ["git", "push", "--force"]}
         }));
         assert_eq!(
-            s.command.as_deref(),
+            s.text().as_deref(),
             Some(r#"{"command":["git","push","--force"]}"#)
         );
         for raw in [
             serde_json::json!({"command": format!("curl -H 'X: {SECRET}' x")}),
             serde_json::json!({"command": format!("curl -H 'X: {SECRET}' x"), "cwd": "w"}),
         ] {
-            let c = shown(serde_json::json!({"rawInput": raw})).command.unwrap();
+            let c = shown(serde_json::json!({"rawInput": raw})).text().unwrap();
             assert!(!c.contains(SECRET) && c.contains("[REDACTED:"), "{c}");
         }
         // Nothing to show: the card says so; the title never stands in.
         assert_eq!(
-            shown(serde_json::json!({"title": "git push --force"})).command,
+            shown(serde_json::json!({"title": "git push --force"})).text(),
             None
         );
         assert_eq!(
-            shown(serde_json::json!({"title": "x", "rawInput": null})).command,
+            shown(serde_json::json!({"title": "x", "rawInput": null})).text(),
             None
         );
     }
@@ -2394,7 +2525,7 @@ mod tests {
         ] {
             let s = shown(serde_json::json!({ "rawInput": raw }));
             assert!(s.command_truncated && s.incomplete);
-            let c = s.command.unwrap();
+            let c = s.text().unwrap();
             assert!(c.chars().count() <= TEXT);
             assert!(
                 c.contains("…[truncated"),
@@ -2403,7 +2534,7 @@ mod tests {
         }
         let s = shown(serde_json::json!({"rawInput": {"command": "x".repeat(TEXT)}}));
         assert!(!s.command_truncated && !s.incomplete);
-        assert_eq!(s.command.unwrap().chars().count(), TEXT);
+        assert_eq!(s.text().unwrap().chars().count(), TEXT);
     }
 
     /// #149 round 3 review B1: a card that cannot show all of what runs is only denied, revealed
@@ -2415,9 +2546,9 @@ mod tests {
         let key = format!("sk-{} ", "a".repeat(1000));
         let hidden_tail = format!("{}; ./sk-{}", key.repeat(70), "b".repeat(30));
         let s = shown(serde_json::json!({"rawInput": {"command": hidden_tail}}));
-        assert!(!s.command_truncated && s.command_redacted);
+        assert!(!s.command_truncated && s.command_redacted());
         assert!(s
-            .command
+            .text()
             .as_deref()
             .unwrap()
             .ends_with("; ./[REDACTED:api_key]"));
@@ -2428,6 +2559,13 @@ mod tests {
         );
         let deep =
             (0..MAX_JSON_DEPTH + 3).fold(serde_json::json!("x"), |v, _| serde_json::json!([v]));
+        // A location whose display is short (every key hidden) but whose original is cut
+        // (#149 round 4 review, note 3).
+        let hidden_path = format!("{}/x", format!("sk-{} ", "a".repeat(1000)).repeat(5));
+        let path_card = shown(serde_json::json!({"locations": [{"path": hidden_path}]}));
+        assert!(path_card.location_texts()[0].chars().count() < LOCATION);
+        assert!(!path_card.location_texts()[0].contains("[truncated"));
+        assert!(path_card.original.locations[0].contains("[truncated"));
         let rec = record(ApprovalSource::AcpPermission);
         for call in [
             serde_json::json!({"rawInput": {"command": hidden_tail}}),
@@ -2435,6 +2573,8 @@ mod tests {
             serde_json::json!({"rawInput": {"command": heredoc}}),
             serde_json::json!({"rawInput": {"command": "ls"},
                                "locations": [{"path": "p".repeat(LOCATION + 1)}]}),
+            serde_json::json!({"rawInput": {"command": "ls"},
+                               "locations": [{"path": hidden_path}]}),
             serde_json::json!({"rawInput": {"command": "ls", "args": deep}}),
         ] {
             let card = shown(call);
@@ -2470,30 +2610,340 @@ mod tests {
         );
     }
 
-    /// #149 round 3 review: input the card cannot tell from a redaction (the redactor's reserved
-    /// placeholders, shown as U+FFFD, and literal markers) needs a reveal like a redaction.
+    /// #149 round 3 review: the redactor's reserved placeholders (and the escape character of
+    /// [`card_text`]) are shown as U+FFFD, so the card cannot show them: a reveal is needed.
     #[test]
-    fn input_that_looks_redacted_needs_a_reveal() {
-        for text in [
-            "echo \u{E000}",
-            "rm \u{E001}x",
-            "cat [REDACTED:api_key]",
-            "echo a…[truncated 9 chars]",
-        ] {
+    fn reserved_characters_need_a_reveal() {
+        for text in ["echo \u{E000}", "rm \u{E001}x", "cat \u{E002}REDACTED:x]"] {
             for raw in [
                 serde_json::json!({ "command": text }),
                 serde_json::json!({ "command": text, "cwd": "w" }),
             ] {
                 let s = shown(serde_json::json!({ "rawInput": raw }));
-                assert!(s.command_redacted && s.hides() && !s.incomplete, "{text:?}");
+                assert!(
+                    s.command_redacted() && s.hides() && !s.incomplete,
+                    "{text:?}"
+                );
+                assert!(!s
+                    .text()
+                    .unwrap()
+                    .contains(['\u{E000}', '\u{E001}', '\u{E002}']));
             }
             let s = shown(serde_json::json!({"rawInput": {"command": "ls"},
                                              "locations": [{"path": text}]}));
-            assert!(s.locations_redacted && !s.command_redacted, "{text:?}");
+            assert!(s.locations_redacted() && !s.command_redacted(), "{text:?}");
             assert_eq!(s.original.locations, [text]);
         }
         let s = shown(serde_json::json!({"rawInput": {"command": "echo \u{E000}"}}));
         assert_eq!(s.original.command.as_deref(), Some("echo \u{E000}"));
+    }
+
+    /// #176 round 2 review: a marker the redactor wrote is a segment, and approving needs a reveal
+    /// whatever text surrounds it; a marker the input spells is text, in a command, JSON input
+    /// (key or value), a location and a host-policy target.
+    #[test]
+    fn only_markers_the_redactor_wrote_are_segments() {
+        let rec = record(ApprovalSource::AcpPermission);
+        let spelled = "[REDACTED:api_key] a…[truncated 9 chars]";
+        for raw in [
+            serde_json::json!({ "command": format!("echo {SECRET} {spelled}") }),
+            serde_json::json!({ "command": format!("echo {SECRET}"), spelled: spelled }),
+        ] {
+            let card = shown(serde_json::json!({ "rawInput": raw }));
+            let segs = card.command.clone().unwrap();
+            let markers: Vec<_> = segs
+                .iter()
+                .filter(|s| !matches!(s, Segment::Text { .. }))
+                .collect();
+            assert_eq!(
+                markers,
+                [&Segment::Redacted {
+                    rule: "known_secret".into()
+                }],
+                "{segs:?}"
+            );
+            assert!(card.text().unwrap().contains(spelled), "{segs:?}");
+            assert!(card.command_redacted() && card.hides() && card.marker_lookalike());
+            let fp = rec.card_fingerprint(Some(&card));
+            assert_eq!(
+                check_card(&rec, Some(&card), Outcome::Approved, &fp, false),
+                Err(ApprovalError::RevealRequired)
+            );
+            assert_eq!(
+                check_card(&rec, Some(&card), Outcome::Approved, &fp, true),
+                Ok(())
+            );
+        }
+        let card = shown(serde_json::json!({"rawInput": {"command": "ls"},
+            "locations": [{"path": spelled}, {"path": format!("d/{SECRET}")}]}));
+        assert_eq!(
+            card.locations,
+            [
+                vec![Segment::Text {
+                    text: spelled.into()
+                }],
+                vec![
+                    Segment::Text { text: "d/".into() },
+                    Segment::Redacted {
+                        rule: "known_secret".into()
+                    }
+                ]
+            ]
+        );
+        assert!(card.locations_redacted() && !card.command_redacted());
+        let target = serde_json::json!({ "description": spelled }).to_string();
+        let host = Shown::of_target(Some(&target), &Redactor::new(&[], &[]));
+        assert!(!host.hides() && host.marker_lookalike());
+    }
+
+    /// #176 round 2 review: text that only looks like a marker (spelled exactly, with look-alike
+    /// characters, or anything [`crate::lookalike`] flags) is a warning and never blocks
+    /// approving; the gate reads segments only.
+    #[test]
+    fn look_alike_markers_warn_and_never_block() {
+        let fixture: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/marker_lookalikes.json")).unwrap();
+        let rec = record(ApprovalSource::AcpPermission);
+        for text in fixture["looks_like_marker"].as_array().unwrap() {
+            let text = text.as_str().unwrap();
+            if text.contains(['\u{E000}', '\u{E001}']) {
+                continue;
+            }
+            for card in [
+                shown(serde_json::json!({"rawInput": {"command": text}})),
+                shown(
+                    serde_json::json!({"rawInput": {"command": "ls"}, "locations": [{"path": text}]}),
+                ),
+            ] {
+                assert!(card.marker_lookalike() && !card.hides(), "{text:?}");
+                assert!(
+                    card.command
+                        .iter()
+                        .chain(&card.locations)
+                        .flatten()
+                        .all(|s| !s.hides()),
+                    "{text:?}"
+                );
+                let fp = rec.card_fingerprint(Some(&card));
+                let gate = check_card(&rec, Some(&card), Outcome::Approved, &fp, false);
+                assert!(
+                    gate.is_ok() || (gate == Err(ApprovalError::Incomplete) && card.incomplete),
+                    "{text:?}: {gate:?}"
+                );
+            }
+        }
+        assert!(
+            !shown(serde_json::json!({"rawInput": {"command": "cargo test"}})).marker_lookalike()
+        );
+    }
+
+    /// #149 round 4 review (notes 2, 9, 13): a card that cannot show the whole request is only
+    /// denied: content without `rawInput`, content of a kind the card cannot render, or a
+    /// location it cannot read.
+    #[test]
+    fn a_card_that_cannot_show_the_whole_request_is_only_denied() {
+        let diff =
+            serde_json::json!({"type": "diff", "path": "/w/a.rs", "oldText": "a", "newText": "b"});
+        let text =
+            serde_json::json!({"type": "content", "content": {"type": "text", "text": "Run ls"}});
+        let terminal = serde_json::json!({"type": "terminal", "terminalId": "term_1"});
+        let ls = serde_json::json!({ "command": "ls" });
+        let rec = record(ApprovalSource::AcpPermission);
+        for call in [
+            // No rawInput: the card would show nothing of what the content carries.
+            serde_json::json!({"content": [diff.clone()]}),
+            serde_json::json!({"content": [text.clone()]}),
+            serde_json::json!({"rawInput": null, "content": [terminal.clone()]}),
+            serde_json::json!({"content": {"type": "diff"}}),
+            serde_json::json!({"content": "rm -rf ~"}),
+            // #176 round 1 review: a rawInput that holds nothing is no rawInput.
+            serde_json::json!({"rawInput": {}, "content": [diff.clone()]}),
+            serde_json::json!({"rawInput": [], "content": [terminal.clone()]}),
+            serde_json::json!({"rawInput": [1], "content": [diff.clone()]}),
+            serde_json::json!({"rawInput": "", "content": [diff.clone()]}),
+            serde_json::json!({"rawInput": false, "content": [text.clone()]}),
+            serde_json::json!({"rawInput": 0, "content": [diff.clone()]}),
+            // Content the card cannot render, with rawInput too.
+            serde_json::json!({"rawInput": ls, "content": [{"type": "content", "content":
+                {"type": "image", "data": "AA==", "mimeType": "image/png"}}]}),
+            serde_json::json!({"rawInput": ls, "content": [{"type": "content", "content":
+                {"type": "resource_link", "uri": "file:///x", "name": "x"}}]}),
+            serde_json::json!({"rawInput": ls, "content": [{"type": "patch", "text": "x"}]}),
+            serde_json::json!({"rawInput": ls, "content": [{"type": "text", "text": "x"}]}),
+            serde_json::json!({"rawInput": ls, "content": [{"type": "diff", "path": 1,
+                                                            "newText": "b"}]}),
+            serde_json::json!({"rawInput": ls, "content": [{"type": "diff", "path": "a",
+                                                            "newText": "b", "oldText": 3}]}),
+            serde_json::json!({"rawInput": ls, "content": ["text"]}),
+            serde_json::json!({"rawInput": ls, "content": {"type": "diff"}}),
+            // Locations it cannot read.
+            serde_json::json!({"rawInput": ls, "locations": [{"path": 7}]}),
+            serde_json::json!({"rawInput": ls, "locations": [{"path": ["a", "b"]}]}),
+            serde_json::json!({"rawInput": ls, "locations": [{"line": 4}]}),
+            serde_json::json!({"rawInput": ls, "locations": ["src/a.rs"]}),
+            serde_json::json!({"rawInput": ls, "locations": [{"path": "a", "line": "4"}]}),
+            serde_json::json!({"rawInput": ls, "locations": [{"path": "a", "line": -1}]}),
+            serde_json::json!({"rawInput": ls, "locations": {"path": "a"}}),
+            serde_json::json!({"rawInput": ls, "locations": "a"}),
+        ] {
+            let card = shown(call.clone());
+            assert!(card.incomplete, "{call}");
+            let fp = rec.card_fingerprint(Some(&card));
+            for revealed in [false, true] {
+                assert_eq!(
+                    check_card(&rec, Some(&card), Outcome::Approved, &fp, revealed),
+                    Err(ApprovalError::Incomplete),
+                    "{call}"
+                );
+                assert_eq!(
+                    check_card(&rec, Some(&card), Outcome::Denied, &fp, revealed),
+                    Ok(()),
+                    "{call}"
+                );
+            }
+        }
+        // What the card can show stays approvable: content beside rawInput, readable
+        // locations, empty content, and a request with nothing but its title (the card says so).
+        for call in [
+            serde_json::json!({"rawInput": ls, "content": [diff, text, terminal]}),
+            serde_json::json!({"rawInput": ls, "content": [{"type": "diff", "path": "a",
+                                                            "oldText": null, "newText": "b"}]}),
+            serde_json::json!({"rawInput": ls, "content": []}),
+            serde_json::json!({"rawInput": ls, "content": null}),
+            serde_json::json!({"content": []}),
+            serde_json::json!({"rawInput": {}, "content": []}),
+            serde_json::json!({"rawInput": "ls", "content": [diff.clone()]}),
+            serde_json::json!({"title": "Read"}),
+            serde_json::json!({"rawInput": ls, "locations": [{"path": "a", "line": 4},
+                {"path": "b", "line": null}, {"path": "c", "_meta": {"x": 1}}]}),
+            serde_json::json!({"rawInput": ls, "locations": null}),
+        ] {
+            assert!(!shown(call.clone()).incomplete, "{call}");
+        }
+    }
+
+    /// #149 round 4 review (note 4): serde holds an integer beyond i64/u64 as a float, which the
+    /// card would show as another number. A float at or beyond 2^53 may not be the integer the
+    /// agent sent, so the card is only denied.
+    #[test]
+    fn a_number_the_card_may_show_wrongly_makes_it_incomplete() {
+        let parse = |s: &str| -> Value { serde_json::from_str(s).unwrap() };
+        for raw in [
+            r#"{"command": "kill", "pid": 18446744073709551616}"#,
+            r#"{"command": "kill", "pid": -9223372036854775809}"#,
+            r#"{"command": "x", "n": [1, {"deep": 123456789012345678901234567890}]}"#,
+            r#"{"command": "x", "n": 9007199254740993.0}"#,
+            // Exactly 2^53: the boundary itself is not exact any more.
+            r#"{"command": "x", "n": 9007199254740992.0}"#,
+            r#"{"command": "x", "n": -9007199254740992.0}"#,
+            r#"{"command": "x", "n": 1e300}"#,
+            // #176 round 1 review: a float zero may be a non-zero input that underflowed
+            // (1e-400) or a negative zero; serde keeps no text to tell them from 0.0.
+            r#"{"command": "x", "n": 1e-400}"#,
+            r#"{"command": "x", "n": -1e-400}"#,
+            r#"{"command": "x", "n": -0}"#,
+            r#"{"command": "x", "n": -0.0}"#,
+            r#"{"command": "x", "n": 0.0}"#,
+        ] {
+            assert!(
+                shown(serde_json::json!({"rawInput": parse(raw)})).incomplete,
+                "{raw}"
+            );
+        }
+        for raw in [
+            r#"{"command": "kill", "pid": 18446744073709551615}"#,
+            r#"{"command": "kill", "pid": -9223372036854775808}"#,
+            r#"{"command": "sleep", "seconds": 1.5}"#,
+            r#"{"command": "x", "n": 1e3}"#,
+            r#"{"command": "x", "n": 9007199254740991.0}"#,
+            r#"{"command": "x", "n": 0}"#,
+            r#"{"command": "x", "n": 5e-324}"#,
+        ] {
+            assert!(
+                !shown(serde_json::json!({"rawInput": parse(raw)})).incomplete,
+                "{raw}"
+            );
+        }
+        let target = r#"{"description": "x", "pr_number": 18446744073709551616}"#;
+        assert!(Shown::of_target(Some(target), &Redactor::new(&[], &[])).incomplete);
+    }
+
+    /// #149 round 4 review (notes 11, 17): cancelling a task's open approvals forgets that a
+    /// host-policy card was revealed (it has no ticket whose answer would forget it).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_open_for_task_forgets_a_revealed_host_policy_card() {
+        const FIXTURE_01: &str =
+            include_str!("../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
+        let dir = scratch("cancel-reveal");
+        let store = Arc::new(
+            Store::open(agentdock_store::OpenOptions {
+                path: dir.join("事件 store.db"),
+                authority: agentdock_core::AuthorityId::local(),
+            })
+            .unwrap(),
+        );
+        let mut task = None;
+        // Fixture 01 events 1–37: the task is in `pr` with a clean checkpoint.
+        for line in FIXTURE_01.lines().take(37) {
+            let env: EventEnvelope = serde_json::from_str(line).unwrap();
+            task = env.task_id.clone();
+            store.replay_fixture_event(env).unwrap();
+        }
+        let task = task.unwrap();
+        let svc = Arc::new(ApprovalService::new(
+            Arc::clone(&store),
+            dir.join("policy.json"),
+            Arc::new(SystemClock),
+            DEFAULT_ACP_TTL,
+        ));
+        let req = crate::guarded::OperationRequest {
+            task_id: task.clone(),
+            kind: OperationKind::GitPush,
+            target: serde_json::json!({
+                "description": "push agentdock/0001 to origin",
+                "remote": format!("https://{}@example.invalid/r.git", "ghp_".to_owned() + &"0".repeat(36)),
+                "ref": "refs/heads/agentdock/0001",
+                "expected_sha": "2222222222222222222222222222222222222222",
+            }),
+            reconcile_strategy: agentdock_core::ReconcileStrategy::RemoteRefCompare,
+            return_state: Some(ApprovalReturnState::Pr),
+            supersedes_operation_id: None,
+        };
+        let run = {
+            let svc = Arc::clone(&svc);
+            tokio::spawn(async move {
+                svc.execute_guarded(req, || {
+                    std::future::ready(crate::guarded::EffectOutcome::Succeeded {
+                        result: serde_json::json!({}),
+                    })
+                })
+                .await
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let card = loop {
+            if let Some(p) = svc.pending(&task).await.unwrap().pop() {
+                break p;
+            }
+            assert!(std::time::Instant::now() < deadline, "no approval");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert!(card.command_redacted, "the target hides a token");
+        svc.reveal(&task, &card.approval_id).await.unwrap();
+        assert!(lock(&svc.revealed).contains(&card.approval_id));
+        let cancelled = svc
+            .cancel_open_for_task(&task, CancelActor::User)
+            .await
+            .unwrap();
+        assert_eq!(cancelled, std::slice::from_ref(&card.approval_id));
+        assert!(!lock(&svc.revealed).contains(&card.approval_id));
+        assert!(matches!(
+            run.await.unwrap(),
+            Err(crate::guarded::GuardError::Cancelled)
+        ));
+        drop(svc);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2504,18 +2954,25 @@ mod tests {
             {"path": "p".repeat(5000)}
         ]}));
         assert_eq!(s.locations.len(), 2);
-        assert!(!s.locations[0].contains(SECRET), "{}", s.locations[0]);
-        assert!(s.locations[1].chars().count() <= LOCATION);
-        assert!(s.locations_redacted);
+        assert!(
+            !s.location_texts()[0].contains(SECRET),
+            "{}",
+            s.location_texts()[0]
+        );
+        assert!(s.location_texts()[1].chars().count() <= LOCATION);
+        assert!(s.locations_redacted());
         assert!(s.incomplete, "a location was cut");
         assert_eq!(s.original.locations[0], format!("/w/{SECRET}/a.rs"));
         assert!(s.original.locations[1].chars().count() <= LOCATION);
         // Display mode: the marker is one word; a location is never hidden to its end.
         let s = shown(serde_json::json!({"locations": [{"path": "d/cookie=abc def.txt"}]}));
-        assert_eq!(s.locations, ["d/cookie=[REDACTED:auth_header] def.txt"]);
-        assert!(s.locations_redacted);
+        assert_eq!(
+            s.location_texts(),
+            ["d/cookie=[REDACTED:auth_header] def.txt"]
+        );
+        assert!(s.locations_redacted());
         let s = shown(serde_json::json!({"locations": [{"path": "src/a.rs"}]}));
-        assert!(!s.locations_redacted);
+        assert!(!s.locations_redacted());
     }
 
     /// The original input, before redaction, is kept for a reveal and never printed by `Debug`.
@@ -2523,7 +2980,7 @@ mod tests {
     fn shown_keeps_the_original_for_a_reveal() {
         let command = format!("curl -H 'Cookie: {SECRET}' x");
         let s = shown(serde_json::json!({"rawInput": {"command": command}}));
-        assert!(!s.command.as_deref().unwrap().contains(SECRET));
+        assert!(!s.text().as_deref().unwrap().contains(SECRET));
         assert!(s.hides());
         assert_eq!(s.original.command.as_deref(), Some(command.as_str()));
         assert!(!format!("{s:?}").contains(SECRET), "{s:?}");
@@ -2542,7 +2999,10 @@ mod tests {
             "locations": [{"path": format!("src/{token}")}]
         }));
         let view = record(ApprovalSource::AcpPermission).pending_view(Some(&s));
-        assert!(view.command.as_deref().unwrap().contains(token), "{view:?}");
+        assert!(
+            card_text::flatten(view.command.as_deref().unwrap()).contains(token),
+            "{view:?}"
+        );
         assert!(!format!("{view:?}").contains(token), "{view:?}");
     }
 
@@ -2597,13 +3057,13 @@ mod tests {
         );
         // So are the redaction flags.
         let mut hid = shown(serde_json::json!({"rawInput": {"command": "cat a.txt"}}));
-        hid.command_redacted = true;
+        hid.command_reserved = true;
         assert_ne!(
             a,
             card_fingerprint(ApprovalSource::AcpPermission, &base, class, Some(&hid))
         );
         let mut hid = shown(serde_json::json!({"rawInput": {"command": "cat a.txt"}}));
-        hid.locations_redacted = true;
+        hid.locations_reserved = true;
         assert_ne!(
             a,
             card_fingerprint(ApprovalSource::AcpPermission, &base, class, Some(&hid))
@@ -2662,7 +3122,7 @@ mod tests {
                 serde_json::json!({ "command": command, "cwd": "w" }),
             ] {
                 let s = shown(serde_json::json!({ "rawInput": raw }));
-                let c = s.command.unwrap();
+                let c = s.text().unwrap();
                 let runs = if raw.get("cwd").is_some() {
                     serde_json::to_string(runs)
                         .unwrap()
@@ -2673,13 +3133,13 @@ mod tests {
                 };
                 assert!(c.contains(&runs), "{command:?} shown as {c:?}");
                 // A marker is always flagged (and approving then needs a reveal).
-                assert_eq!(s.command_redacted, c.contains("[REDACTED:"), "{c:?}");
+                assert_eq!(s.command_redacted(), c.contains("[REDACTED:"), "{c:?}");
                 assert!(!s.command_truncated);
             }
         }
         let s = shown(serde_json::json!({"rawInput": {"command": "cargo test"}}));
-        assert!(!s.command_redacted);
-        assert_eq!(s.command.as_deref(), Some("cargo test"));
+        assert!(!s.command_redacted());
+        assert_eq!(s.text().as_deref(), Some("cargo test"));
     }
 
     /// #149 review B1 (c): the fingerprint binds the raw input through a keyed hash, so what
@@ -2690,7 +3150,7 @@ mod tests {
         let card = |command: String| {
             let s = shown(serde_json::json!({"rawInput": {"command": command}}));
             let fp = card_fingerprint(ApprovalSource::AcpPermission, &base, None, Some(&s));
-            (s.command, fp)
+            (s.text(), fp)
         };
         let long = "x".repeat(TEXT + 10);
         for (a, b) in [
@@ -2820,12 +3280,12 @@ mod tests {
             r#"{{"description":"push","remote":"https://{SECRET}@x/r.git","ref":"refs/heads/a"}}"#
         );
         let s = Shown::of_target(Some(&target), &redactor);
-        let c = s.command.unwrap();
+        let c = s.text().unwrap();
         assert!(c.contains(r#""ref":"refs/heads/a""#), "{c}");
         assert!(!c.contains(SECRET), "{c}");
-        assert!(s.command_redacted);
-        assert_eq!(Shown::of_target(None, &redactor).command, None);
-        assert_eq!(Shown::of_target(Some("not json"), &redactor).command, None);
+        assert!(s.command_redacted());
+        assert_eq!(Shown::of_target(None, &redactor).text(), None);
+        assert_eq!(Shown::of_target(Some("not json"), &redactor).text(), None);
     }
 
     /// `OperationKind` → class: one exhaustive match; the classes P4-3b needs map as §5 step 6.
