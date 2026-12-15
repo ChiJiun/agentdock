@@ -10,7 +10,8 @@ import { TaskSessionTabs } from './TaskSessionTabs';
 /**
  * Session tabs, the conversation, the approval dock and the composer of one task, top to bottom.
  * `transcript` is the slot for the conversation of the selected session. A session that is not
- * `live` is read-only: no composer and no Stop. Mount with `key={task.task_id}`.
+ * `live` is read-only: its composer stays mounted (so a draft and the error of a send in flight
+ * survive a tab change) but hidden. Mount with `key={task.task_id}`.
  */
 export function TaskSessionPane({ task, report, onChanged, transcript }: {
   task: TaskView;
@@ -19,11 +20,12 @@ export function TaskSessionPane({ task, report, onChanged, transcript }: {
   transcript?: (session: TaskSessionView | null) => ReactNode;
 }) {
   const [session, setSession] = useState<TaskSessionView | null>(null);
+  const [live, setLive] = useState<TaskSessionView | null>(null);
   return <>
-    <TaskSessionTabs taskId={task.task_id} onSelect={setSession}/>
+    <TaskSessionTabs taskId={task.task_id} onSelect={setSession} onLive={setLive}/>
     {transcript?.(session)}
     <ApprovalDock taskId={task.task_id} taskName={task.title}/>
-    {session?.live === true && <TaskComposer task={task} session={session} onChanged={onChanged}/>}
+    {live !== null && <TaskComposer key={live.session_id} task={task} session={live} onChanged={onChanged} hidden={session?.live !== true}/>}
     <EnvironmentWarning report={report} adapterId={session?.adapter_id}/>
   </>;
 }
