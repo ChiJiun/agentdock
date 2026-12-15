@@ -197,6 +197,7 @@ impl TaskService {
         if let Some((_, abort)) = lock(&self.inner.launch_aborts).get(task) {
             abort.send_replace(true);
         }
+        self.cancel_check_run(task);
         let approvals = &self.inner.deps.approvals;
         approvals.abort_started_operations_for_task(task).await?;
 

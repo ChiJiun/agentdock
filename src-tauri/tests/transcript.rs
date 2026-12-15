@@ -7,7 +7,7 @@ use agentdock_core::{
     AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState, SCHEMA_VERSION,
 };
 use agentdock_desktop::commands::transcript::{
-    build_items, session_views, task_sessions_of, transcript_page_of, TranscriptError,
+    build_items, session_views, task_sessions_of, transcript_page_of, Delivery, TranscriptError,
     TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
 };
 use agentdock_store::{NewEvent, OpenOptions, Store, TaskSessionRow};
@@ -17,6 +17,7 @@ const S1: &str = "ses_01JDQ001000000000000000001";
 const T1: &str = "trn_01JDQ001000000000000000001";
 const T2: &str = "trn_01JDQ001000000000000000002";
 const T3: &str = "trn_01JDQ001000000000000000003";
+const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct Temp(PathBuf);
 
@@ -82,7 +83,28 @@ fn turn_ended(seq: u64, turn: &str) -> EventEnvelope {
     ev(seq, S1, "session.state_changed", p)
 }
 
-/// The fixture page: one item of every kind.
+fn tool(seq: u64, turn: &str) -> EventEnvelope {
+    let p = json!({"turn_id": turn, "tool_call_id": "call-1", "title": "Run tests",
+        "kind": "execute", "status": "completed", "locations": ["src/lib.rs"],
+        "raw_io": {"path": format!("sha256/aa/{SHA}.json"), "sha256": SHA, "bytes": 12288}});
+    ev(seq, S1, "session.tool_call", p)
+}
+
+fn deliveries(items: &[TranscriptItem]) -> Vec<Delivery> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            TranscriptItem::UserPrompt { delivery, .. } => Some(*delivery),
+            _ => None,
+        })
+        .collect()
+}
+
+fn nothing_more() -> Vec<EventEnvelope> {
+    vec![]
+}
+
+/// The fixture page: one item of every kind and every delivery value.
 fn sample_page() -> TranscriptPage {
     let events = vec![
         prompt(1, T1),
@@ -94,7 +116,7 @@ fn sample_page() -> TranscriptPage {
         prompt(7, T3),
     ];
     TranscriptPage {
-        items: build_items(&events),
+        items: build_items(&events, nothing_more),
         first_seq: 1,
         last_seq: 7,
         has_earlier: false,
@@ -189,6 +211,20 @@ fn transcript_enums_match_fixture() {
         "the page has every kind"
     );
     assert_eq!(want.len(), 2, "one per TranscriptItem variant");
+    let delivery = |d: Delivery| match d {
+        Delivery::Sent | Delivery::AgentResponded | Delivery::NoResponse => {
+            serde_json::to_value(d).unwrap()
+        }
+    };
+    let all = [
+        Delivery::Sent,
+        Delivery::AgentResponded,
+        Delivery::NoResponse,
+    ];
+    assert_eq!(
+        all.map(delivery).to_vec(),
+        fixture["deliveries"].as_array().unwrap().clone()
+    );
 }
 
 #[test]
@@ -200,7 +236,7 @@ fn deltas_merged_per_turn_and_channel() {
         delta(4, Some(T1), "agent_message", "c"),
         delta(5, Some(T1), "agent_thought", "hmm"),
     ];
-    let items = build_items(&events);
+    let items = build_items(&events, nothing_more);
     let texts: Vec<(u64, u64, String)> = items
         .iter()
         .filter_map(|i| match i {
@@ -215,10 +251,66 @@ fn deltas_merged_per_turn_and_channel() {
         .collect();
     assert_eq!(texts, [(2, 4, "abc".to_owned()), (5, 5, "hmm".to_owned())]);
     // No turn id: the key is left out, never `null`.
-    let no_turn = build_items(&[delta(1, None, "agent_message", "x")]);
+    let no_turn = build_items(&[delta(1, None, "agent_message", "x")], nothing_more);
     let json = serde_json::to_value(&no_turn[0]).unwrap();
     assert_eq!(json["kind"], "agent_text");
     assert!(json.get("turn_id").is_none(), "{json}");
+}
+
+#[test]
+fn delivery_follows_agent_output_of_the_turn() {
+    // prompt_without_agent_output_is_sent
+    assert_eq!(
+        deliveries(&build_items(&[prompt(1, T1)], nothing_more)),
+        [Delivery::Sent]
+    );
+    // A thought, another turn's text or the user's own echo is no evidence.
+    let no_evidence = [
+        prompt(1, T1),
+        delta(2, Some(T1), "agent_thought", "thinking"),
+        delta(3, Some(T2), "agent_message", "old turn"),
+        delta(4, Some(T1), "user_message", "echo"),
+    ];
+    assert_eq!(
+        deliveries(&build_items(&no_evidence, nothing_more)),
+        [Delivery::Sent]
+    );
+    // prompt_with_agent_text_is_responded (also a delta without turn id inside the turn)
+    for turn in [Some(T1), None] {
+        let events = [prompt(1, T1), delta(2, turn, "agent_message", "ok")];
+        assert_eq!(
+            deliveries(&build_items(&events, nothing_more)),
+            [Delivery::AgentResponded]
+        );
+    }
+    // turn_ended_without_output_is_no_response; output after the end does not count.
+    let ended = [
+        prompt(1, T1),
+        turn_ended(2, T1),
+        delta(3, None, "agent_message", "late"),
+    ];
+    assert_eq!(
+        deliveries(&build_items(&ended, nothing_more)),
+        [Delivery::NoResponse]
+    );
+}
+
+#[test]
+fn delivery_looks_past_the_page_once() {
+    let calls = std::cell::Cell::new(0);
+    let items = build_items(
+        &[delta(1, Some(T1), "agent_message", "x"), prompt(2, T1)],
+        || {
+            calls.set(calls.get() + 1);
+            vec![delta(3, Some(T1), "agent_thought", "t"), tool(4, T1)]
+        },
+    );
+    assert_eq!(deliveries(&items), [Delivery::AgentResponded]);
+    assert_eq!(calls.get(), 1);
+    let settled = build_items(&[prompt(1, T1), turn_ended(2, T1)], || {
+        panic!("a settled page reads nothing more")
+    });
+    assert_eq!(deliveries(&settled), [Delivery::NoResponse]);
 }
 
 #[test]
@@ -228,7 +320,7 @@ fn long_text_is_shortened_once() {
         delta(1, Some(T1), "agent_message", &big),
         delta(2, Some(T1), "agent_message", "more"),
     ];
-    let items = build_items(&events);
+    let items = build_items(&events, nothing_more);
     let TranscriptItem::AgentText { text, last_seq, .. } = &items[0] else {
         panic!("{items:?}")
     };
@@ -264,8 +356,60 @@ fn forged_shortened_marker_does_not_swallow_later_deltas() {
         delta(1, Some(T1), "agent_message", &forged),
         delta(2, Some(T1), "agent_message", "def"),
     ];
-    let texts = agent_texts(&build_items(&events));
+    let texts = agent_texts(&build_items(&events, nothing_more));
     assert_eq!(texts, [(1, 2, format!("abc{SHORTENED}def"))]);
+}
+
+#[test]
+fn single_delta_at_the_text_limit_is_shortened_only_above_it() {
+    let run = |len: usize| {
+        let events = [delta(1, Some(T1), "agent_message", &"a".repeat(len))];
+        agent_texts(&build_items(&events, nothing_more))[0]
+            .2
+            .clone()
+    };
+    assert_eq!(run(MAX_ITEM_TEXT - 1), "a".repeat(MAX_ITEM_TEXT - 1));
+    assert_eq!(
+        run(MAX_ITEM_TEXT),
+        "a".repeat(MAX_ITEM_TEXT),
+        "no marker at MAX"
+    );
+    let above = run(MAX_ITEM_TEXT + 1);
+    assert_eq!(above, format!("{}{SHORTENED}", "a".repeat(MAX_ITEM_TEXT)));
+    assert_eq!(above.matches(SHORTENED).count(), 1);
+}
+
+#[test]
+fn merging_up_to_the_text_limit_adds_the_marker_only_past_it() {
+    let events = [
+        delta(1, Some(T1), "agent_message", &"a".repeat(MAX_ITEM_TEXT - 1)),
+        delta(2, Some(T1), "agent_message", "b"),
+        delta(3, Some(T1), "agent_message", "c"),
+    ];
+    let at_max = agent_texts(&build_items(&events[..2], nothing_more));
+    assert_eq!(at_max[0].2, format!("{}b", "a".repeat(MAX_ITEM_TEXT - 1)));
+    let past = agent_texts(&build_items(&events, nothing_more));
+    assert_eq!(past[0].1, 3);
+    assert_eq!(
+        past[0].2,
+        format!("{}b{SHORTENED}", "a".repeat(MAX_ITEM_TEXT - 1))
+    );
+}
+
+#[test]
+fn delta_of_exactly_the_limit_ending_in_a_forged_marker_still_takes_later_deltas() {
+    let head = format!("{}{SHORTENED}", "a".repeat(MAX_ITEM_TEXT - SHORTENED.len()));
+    assert_eq!(head.len(), MAX_ITEM_TEXT);
+    let only = [delta(1, Some(T1), "agent_message", &head)];
+    assert_eq!(agent_texts(&build_items(&only, nothing_more))[0].2, head);
+    let events = [
+        delta(1, Some(T1), "agent_message", &head),
+        delta(2, Some(T1), "agent_message", "x"),
+    ];
+    let texts = agent_texts(&build_items(&events, nothing_more));
+    assert_eq!(texts, [(1, 2, format!("{head}{SHORTENED}"))]);
+    assert_eq!(texts[0].2.matches(SHORTENED).count(), 2);
+    assert!(texts[0].2.len() > MAX_ITEM_TEXT);
 }
 
 #[test]
@@ -276,7 +420,7 @@ fn text_after_a_real_cut_is_dropped_with_one_marker_on_a_char_boundary() {
         delta(2, Some(T1), "agent_message", "more"),
         delta(3, Some(T1), "agent_message", "語"),
     ];
-    let texts = agent_texts(&build_items(&events));
+    let texts = agent_texts(&build_items(&events, nothing_more));
     assert_eq!(texts.len(), 1);
     let (first, last, text) = &texts[0];
     assert_eq!((*first, *last), (1, 3), "last_seq still advances");
@@ -293,7 +437,7 @@ fn deltas_of_another_turn_or_without_turn_do_not_merge() {
         delta(2, Some(T2), "agent_message", "b"),
     ];
     assert_eq!(
-        agent_texts(&build_items(&two_turns)),
+        agent_texts(&build_items(&two_turns, nothing_more)),
         [(1, 1, "a".to_owned()), (2, 2, "b".to_owned())]
     );
     for (a, b) in [(None, Some(T1)), (Some(T1), None)] {
@@ -301,13 +445,17 @@ fn deltas_of_another_turn_or_without_turn_do_not_merge() {
             delta(1, a, "agent_message", "a"),
             delta(2, b, "agent_message", "b"),
         ];
-        assert_eq!(build_items(&events).len(), 2, "{a:?} then {b:?}");
+        assert_eq!(
+            build_items(&events, nothing_more).len(),
+            2,
+            "{a:?} then {b:?}"
+        );
     }
     let same_none = [
         delta(1, None, "agent_message", "a"),
         delta(2, None, "agent_message", "b"),
     ];
-    assert_eq!(agent_texts(&build_items(&same_none)).len(), 1);
+    assert_eq!(agent_texts(&build_items(&same_none, nothing_more)).len(), 1);
 }
 
 #[test]
@@ -318,7 +466,7 @@ fn any_event_between_deltas_ends_the_merge() {
             between,
             delta(3, Some(T1), "agent_message", "b"),
         ];
-        let texts = agent_texts(&build_items(&events));
+        let texts = agent_texts(&build_items(&events, nothing_more));
         assert_eq!(texts, [(1, 1, "a".to_owned()), (3, 3, "b".to_owned())]);
     }
 }
@@ -349,7 +497,7 @@ fn undecodable_events_are_skipped_and_still_separate_deltas() {
             skipped,
             delta(3, Some(T1), "agent_message", "b"),
         ];
-        let texts = agent_texts(&build_items(&events));
+        let texts = agent_texts(&build_items(&events, nothing_more));
         assert_eq!(
             texts,
             [(1, 1, "a".to_owned()), (3, 3, "b".to_owned())],
@@ -603,6 +751,7 @@ fn redacted_text_is_returned_as_stored() {
     let page = transcript_page_of(&store, S1, None, None, 500).unwrap();
     let json = serde_json::to_string(&page).unwrap();
     assert!(json.contains("Config uses token [REDACTED:api_key] from env; not logged."));
+    assert_eq!(deliveries(&page.items), [Delivery::AgentResponded]);
 }
 
 #[test]
@@ -634,6 +783,35 @@ fn page_before_returns_earlier_and_limit_is_capped() {
     let newer = transcript_page_of(&store, session, Some(latest.last_seq), None, 500).unwrap();
     assert!(newer.items.is_empty());
     assert_eq!(newer.last_seq, latest.last_seq, "the refetch cursor stays");
+}
+
+#[test]
+fn page_holding_the_first_session_event_has_no_earlier_and_empty_after_page_anchors_the_cursor() {
+    // The store never lets a session event take seq 1 (task.created comes first), so the
+    // session's own first event is the lowest `seq` it holds.
+    let temp = Temp::new("first-seq");
+    let store = replay(&temp, "01-happy-path-pr");
+    let seqs: Vec<u64> = fixture_lines("01-happy-path-pr")
+        .iter()
+        .filter(|l| l["session_id"] == S1)
+        .map(|l| l["seq"].as_u64().unwrap())
+        .collect();
+    let (lowest, highest) = (*seqs.iter().min().unwrap(), *seqs.iter().max().unwrap());
+    let page = transcript_page_of(&store, S1, None, None, 500).unwrap();
+    assert_eq!((page.first_seq, page.last_seq), (lowest, highest));
+    assert!(!page.items.is_empty(), "the page has items");
+    assert!(!page.has_earlier);
+    let tail = transcript_page_of(&store, S1, None, None, 1).unwrap();
+    assert_eq!(tail.first_seq, highest);
+    assert!(
+        tail.has_earlier,
+        "the session's earlier events are before the page"
+    );
+    let empty = transcript_page_of(&store, S1, Some(highest), None, 500).unwrap();
+    assert!(empty.items.is_empty());
+    assert_eq!((empty.first_seq, empty.last_seq), (highest + 1, highest));
+    let between = transcript_page_of(&store, S1, Some(highest - 1), None, 500).unwrap();
+    assert_eq!(between.first_seq, highest);
 }
 
 #[test]
