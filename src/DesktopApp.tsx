@@ -2,7 +2,6 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type Keybo
 import { Bell, Bot, ChevronRight, FileDiff, FolderGit2, Globe2, MonitorCog, PanelRightClose, Plus } from 'lucide-react';
 import { AcceptanceChecklist } from './components/AcceptanceChecklist';
 import { AddProjectDialog } from './components/AddProjectDialog';
-import { ApprovalsView } from './components/ApprovalCard';
 import { ChangesView } from './components/ChangesPanel';
 import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
 import { CommitDialog } from './components/CommitDialog';
@@ -13,10 +12,11 @@ import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
 import { SettingsView } from './components/SettingsView';
 import { StartupGate } from './components/StartupBanner';
-import { TaskTranscript } from './components/TaskTranscript';
 import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
 import { TaskDoneActions } from './components/TaskDoneActions';
+import { TaskSessionPane } from './components/TaskSessionPane';
+import { TranscriptView } from './components/TranscriptView';
 import { useStoreChanges } from './hooks/useStoreChanges';
 import { LanguageProvider, useT } from './i18n/context';
 import { loadLanguageSettings, resolveUiLocale, saveLanguageSettings, type LanguageSettings } from './i18n/language';
@@ -279,12 +279,11 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <div className="session-summary"><span className="status"><span className="visually-hidden">{tr('tasks.shell.statusLabel')}</span>{tr(TASK_STATE_KEYS[task.state])}</span></div>
         </div></div>
         <Fragment key={task.task_id}>
-          <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           <TaskActions task={task} onChanged={refetch}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
+          <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
+          <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>
         </Fragment>
-        <TaskTranscript taskId={task.task_id}/>
-        <ApprovalsView taskId={task.task_id} taskName={task.title}/>
       </section> : <section className="empty-main">
         <Bot size={32}/>
         {loaded && project === null ? <>

@@ -193,16 +193,17 @@ describe('desktop shell (Tauri mode)', () => {
 
   it('shows the transcript of the selected task\'s live session and never the demo timeline', async () => {
     const live = (id: string) => ({ session_id: id, role: 'primary', state: 'idle', adapter_id: 'claude', live: true });
-    sessionsOf = { t1: [live('ses_one')], t2: [{ ...live('ses_old'), live: false }] };
+    sessionsOf = { t1: [live('ses_one')] };
     const page = await render();
     expect(q(page, '.transcript')).toBeNull();
     await click(sidebarTask(page, 'Fix login'));
     expect(calls('task_sessions').map(c => c[1])).toContainEqual({ taskId: 't1' });
+    expect(page.querySelectorAll('.transcript')).toHaveLength(1);
     expect(q(page, '.transcript')!.textContent).toContain('reply in ses_one');
     expect(q(page, '.timeline')).toBeNull();
     await click(sidebarTask(page, 'Add tests'));
     expect(page.textContent).not.toContain('reply in ses_one');
-    expect(page.textContent).toContain(t('en-US', 'transcript.noSession'));
+    expect(q(page, '.transcript')).toBeNull();
     expect(calls('transcript_page').every(c => (c[1] as { sessionId: string }).sessionId === 'ses_one')).toBe(true);
   });
 
