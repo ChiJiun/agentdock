@@ -909,6 +909,23 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
   color:#91ab95;
   font-size:11px
 }
+.checks-hold {
+  display:flex;
+  flex-direction:column;
+  gap:4px;
+  padding:8px 10px;
+  border:1px solid #8a5a4a;
+  border-radius:6px;
+  color:#f0c9b8;
+  font-size:11px
+}
+.checks-hold p,.checks-hold-files {
+  margin:0
+}
+.checks-hold-files {
+  padding-left:16px;
+  overflow-wrap:anywhere
+}
 .checks-error {
   padding:8px 10px;
   border:1px solid #8a5a4a;

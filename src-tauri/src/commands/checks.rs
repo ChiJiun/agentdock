@@ -26,6 +26,7 @@ use agentdock_core::{CheckId, EventBody, EventEnvelope, TaskId, TaskState};
 use agentdock_integrations::git::{Git, GitError};
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::{CheckService, CheckServiceError};
+use agentdock_orchestrator::tasks::{VerifyHold, WORKTREE_CHANGED_AFTER_CHECKS};
 use agentdock_orchestrator::TaskError;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Store;
@@ -108,6 +109,7 @@ pub const ERROR_CODES: &[&str] = &[
     "git_unavailable",
     "log_unavailable",
     "internal",
+    "worktree_changed_after_checks",
 ];
 
 fn error(code: &str, message: &str) -> IpcError {
@@ -162,14 +164,38 @@ pub(crate) async fn checks_list_in(
     when_ready(state, move || list_checks(&ready.store, &task)).await
 }
 
-/// Starts every configured check of the task in the background (`CheckService::run_all`, stop at
-/// the first non-passed one). The task must be `verifying`; the user's click is the only trigger.
+/// Starts every configured check of the task in the background (`CheckService::run_all`: every
+/// check runs unless the run is cancelled; the task moves to `review` only when each one passed).
+/// The task must be `verifying` with a clean worktree; the user's click is the only trigger.
 #[tauri::command]
 pub async fn checks_run(
     state: tauri::State<'_, AppState>,
     task_id: String,
 ) -> Result<(), IpcError> {
     checks_run_in(&state, task_id, &host_path_dirs()).await
+}
+
+/// Why the task's passed checks did not move it to `review` (`None`: no such reason now). Reads
+/// the orchestrator's in-memory hold; nothing is written.
+#[tauri::command]
+pub async fn checks_hold(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+) -> Result<Option<VerifyHold>, IpcError> {
+    checks_hold_in(&state, task_id).await
+}
+
+/// Body of `checks_hold`.
+pub(crate) async fn checks_hold_in(
+    state: &AppState,
+    task: String,
+) -> Result<Option<VerifyHold>, IpcError> {
+    let ready = state.ready()?;
+    let task = task_id(&task)?;
+    ready.tasks.verify_hold(&task).await.map_err(|e| match e {
+        TaskError::NotFound => not_found(),
+        _ => internal(),
+    })
 }
 
 /// Cancels the check of the task that is running now (nothing happens when none is).
@@ -241,6 +267,10 @@ fn rerun_error(e: &TaskError) -> IpcError {
     match e {
         TaskError::Transition(_) => service_error(&CheckServiceError::WrongState),
         TaskError::ChecksRunning => service_error(&CheckServiceError::Busy),
+        TaskError::WorktreeChangedAfterChecks => error(
+            WORKTREE_CHANGED_AFTER_CHECKS,
+            "the worktree has changes; see the reason on the Checks tab",
+        ),
         TaskError::NotFound => not_found(),
         TaskError::ProjectUnavailable => {
             error("worktree_not_ready", "the task's project has no repository")

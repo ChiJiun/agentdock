@@ -25,6 +25,7 @@
     "approval_failed",
     "guard_failed",
     "commit_still_dirty",
+    "worktree_changed_after_checks",
     "checks_config_invalid",
     "sensitive_files",
     "bad_message",

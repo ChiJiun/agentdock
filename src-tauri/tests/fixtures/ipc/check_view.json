@@ -31,6 +31,14 @@
     "checks_config_invalid",
     "git_unavailable",
     "log_unavailable",
-    "internal"
-  ]
+    "internal",
+    "worktree_changed_after_checks"
+  ],
+  "hold": {
+    "code": "worktree_changed_after_checks",
+    "head_changed": false,
+    "dirty": true,
+    "files": ["gen.txt", "out/report.json"],
+    "files_capped": false
+  }
 }

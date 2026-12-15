@@ -73,6 +73,7 @@ pub use projection::{
     CiCheckView, PhaseActions, PhaseInputs, PhaseView, PrCiPhaseView,
 };
 pub use stop::{stop_reason, RepairStopReason, Round};
+pub use verify::{VerifyHold, HOLD_FILES_MAX, WORKTREE_CHANGED_AFTER_CHECKS};
 
 /// Longest objective and user prompt, in characters (§1 "Create").
 pub const MAX_OBJECTIVE_CHARS: usize = 20_000;
@@ -142,6 +143,10 @@ pub enum TaskError {
     /// A check run of the task is already in progress (one run per task).
     #[error("checks of this task are already running")]
     ChecksRunning,
+    /// `rerun_checks`: the worktree has changes (or the checks passed on a commit that is no
+    /// longer HEAD). The reason is `TaskService::verify_hold`.
+    #[error("the worktree changed after the checks; remove, ignore or commit the changes, then run the checks again")]
+    WorktreeChangedAfterChecks,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     #[error(transparent)]
@@ -304,6 +309,9 @@ pub(crate) struct Inner {
     pub(crate) launch_generation: AtomicU64,
     /// The check run in progress per task (`verify`): one at a time, cancelled by phase exits.
     pub(crate) check_runs: Mutex<HashMap<TaskId, verify::CheckRun>>,
+    /// Why a `verifying` task whose checks passed stays there, with the verifying round it
+    /// belongs to (`verify_hold`).
+    pub(crate) verify_holds: Mutex<HashMap<TaskId, (i64, verify::VerifyHold)>>,
     /// What the user chose at creation, kept for this process. After a restart the adapter comes
     /// from `task.created`, else (an event written before it carried one) from the task's latest
     /// session (`scheduler::adapter_of`); the issue title is not known.
@@ -469,6 +477,7 @@ impl TaskService {
                 launch_aborts: Mutex::new(HashMap::new()),
                 launch_generation: AtomicU64::new(0),
                 check_runs: Mutex::new(HashMap::new()),
+                verify_holds: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),

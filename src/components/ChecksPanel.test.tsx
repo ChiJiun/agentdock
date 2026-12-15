@@ -7,7 +7,9 @@ import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import { CHECK_STATES } from '../ipc/contract';
-import { badgeOf, displayCommand, isCheckView, type CheckBadge, type CheckState, type CheckView } from '../ipc/checks';
+import {
+  badgeOf, displayCommand, isCheckView, isChecksHold, type CheckBadge, type ChecksHold, type CheckState, type CheckView,
+} from '../ipc/checks';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -39,13 +41,14 @@ function handlers(): Handlers {
 
 async function render(
   checks: CheckView[], taskState = 'verifying', h: Handlers = handlers(), locale: Locale = 'en-US',
+  hold: ChecksHold | null = null,
 ) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
     root?.render(<LanguageProvider locale={locale}>
-      <ChecksPanel checks={checks} taskState={taskState} onRun={h.onRun} onCancel={h.onCancel} loadLog={h.loadLog}/>
+      <ChecksPanel checks={checks} hold={hold} taskState={taskState} onRun={h.onRun} onCancel={h.onCancel} loadLog={h.loadLog}/>
     </LanguageProvider>);
   });
   return { page: container, h };
@@ -191,7 +194,7 @@ describe('ChecksPanel', () => {
   it('ipc_module_exposes_no_result_writer', async () => {
     const mod = await import('../ipc/checks');
     expect(Object.keys(mod).sort()).toEqual(
-      ['badgeOf', 'checkLog', 'checksCancel', 'checksList', 'checksRun', 'displayCommand', 'isCheckView']);
+      ['badgeOf', 'checkLog', 'checksCancel', 'checksHold', 'checksList', 'checksRun', 'displayCommand', 'isCheckView', 'isChecksHold']);
   });
 
   it('ipc_fixture_matches_type_guard', () => {
@@ -231,5 +234,45 @@ describe('ChecksPanel', () => {
     const { page } = await render([], 'verifying', h);
     await act(async () => button(page, en['checks.run']).click());
     expect(page.querySelector('[role="alert"]')?.textContent).toBe(en['checks.error.conflict']);
+  });
+
+  it('hold_fixture_matches_type_guard', () => {
+    expect(isChecksHold(fixture.hold)).toBe(true);
+    expect(isChecksHold({ ...fixture.hold, code: 'other' })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, files: 'gen.txt' })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, dirty: 'yes' })).toBe(false);
+    expect(isChecksHold(null)).toBe(false);
+  });
+
+  it('hold_explains_the_reason_lists_files_and_the_way_out_in_both_languages', async () => {
+    const hold = { ...fixture.hold, head_changed: true } as ChecksHold;
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const { page } = await render([view()], 'verifying', handlers(), locale, hold);
+      const text = page.querySelector('.checks-hold')?.textContent ?? '';
+      for (const key of ['checks.hold.title', 'checks.hold.dirty', 'checks.hold.headMoved', 'checks.hold.files', 'checks.hold.how'] as const) {
+        expect(text, `${locale} ${key}`).toContain(catalog[key]);
+      }
+      for (const file of fixture.hold.files) expect(text).toContain(file);
+      expect(button(page, catalog['checks.run']).disabled).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('hold_is_hidden_without_a_hold_or_outside_verifying', async () => {
+    const none = await render([view()], 'verifying');
+    expect(none.page.querySelector('.checks-hold')).toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+    const review = await render([view()], 'review', handlers(), 'en-US', fixture.hold as ChecksHold);
+    expect(review.page.querySelector('.checks-hold')).toBeNull();
+  });
+
+  it('refused_rerun_shows_the_worktree_changed_text', async () => {
+    const h = handlers();
+    h.onRun.mockRejectedValue({ code: 'worktree_changed_after_checks', message: 'the worktree has changes' });
+    const { page } = await render([], 'verifying', h);
+    await act(async () => button(page, en['checks.run']).click());
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(en['checks.error.worktree_changed_after_checks']);
   });
 });

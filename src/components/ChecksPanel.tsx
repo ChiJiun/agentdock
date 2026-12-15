@@ -3,8 +3,8 @@ import { CircleCheck, CircleSlash, CircleX, LoaderCircle } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
-  badgeOf, checkLog, checksCancel, checksList, checksRun, displayCommand,
-  type CheckBadge, type CheckState, type CheckView,
+  badgeOf, checkLog, checksCancel, checksHold, checksList, checksRun, displayCommand,
+  type CheckBadge, type ChecksHold, type CheckState, type CheckView,
 } from '../ipc/checks';
 import { ipcErrorCode } from '../ipc/trust';
 
@@ -24,6 +24,7 @@ export const RUN_ERRORS: Record<string, MessageKey> = {
   git_unavailable: 'checks.error.git_unavailable',
   log_unavailable: 'checks.error.log_unavailable',
   internal: 'checks.error.internal',
+  worktree_changed_after_checks: 'checks.error.worktree_changed_after_checks',
 };
 
 const STARTUP_ERRORS: Record<string, MessageKey> = {
@@ -73,6 +74,8 @@ function useFailureText() {
 
 export interface ChecksPanelProps {
   checks: CheckView[];
+  /** Why passed checks did not move the task to review (`checks_hold`); shown only while `verifying`. */
+  hold?: ChecksHold | null;
   /** `TaskState` snake_case; only `verifying` allows running the checks. */
   taskState: string;
   onRun: () => Promise<void>;
@@ -91,7 +94,7 @@ type LogState =
  * nodes. Nothing here sends a result: "Run checks again" and "Cancel" only start or stop the
  * backend's own run. What the agent says about tests in chat is not shown.
  */
-export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog }: ChecksPanelProps): ReactElement {
+export function ChecksPanel({ checks, hold, taskState, onRun, onCancel, loadLog }: ChecksPanelProps): ReactElement {
   const tr = useT();
   const failureText = useFailureText();
   const [logs, setLogs] = useState<Record<string, LogState>>({});
@@ -135,6 +138,7 @@ export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog }: Che
       {!canRun && <small className="checks-reason">{tr('checks.runDisabled')}</small>}
     </div>
     {failure && <div className="checks-error" role="alert">{failureText(failure)}</div>}
+    {canRun && hold && <HoldNotice hold={hold}/>}
     {checks.length === 0
       ? <p className="checks-empty">{tr('checks.empty')}</p>
       : <ul className="checks-list" aria-label={tr('checks.list')}>
@@ -176,23 +180,40 @@ export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog }: Che
   </div>;
 }
 
+/** The reason the passed checks left the task in `verifying`, the changed files, and the way out. Text only. */
+function HoldNotice({ hold }: { hold: ChecksHold }): ReactElement {
+  const tr = useT();
+  return <div className="checks-hold" role="status">
+    <strong>{tr('checks.hold.title')}</strong>
+    {hold.dirty && <p>{tr('checks.hold.dirty')}</p>}
+    {hold.head_changed && <p>{tr('checks.hold.headMoved')}</p>}
+    {hold.files.length > 0 && <>
+      <p>{tr('checks.hold.files')}</p>
+      <ul className="checks-hold-files">{hold.files.map(f => <li key={f}><code>{f}</code></li>)}</ul>
+      {hold.files_capped && <small>{tr('checks.hold.more')}</small>}
+    </>}
+    <p>{tr('checks.hold.how')}</p>
+  </div>;
+}
+
 /**
  * Polls `checks_list` every {@link CHECKS_POLL_MS} while `enabled` (the Checks tab is shown) and
  * the task is known. The next poll is scheduled only after the previous answer; answers after
  * the tab was left or the task changed are dropped. A failed poll keeps the last list.
  */
 export function useChecksPolling(taskId: string | undefined, enabled: boolean) {
-  const [state, setState] = useState<{ checks: CheckView[]; loaded: boolean; failure?: Failure }>({ checks: [], loaded: false });
+  const [state, setState] = useState<{ checks: CheckView[]; hold: ChecksHold | null; loaded: boolean; failure?: Failure }>({ checks: [], hold: null, loaded: false });
   useEffect(() => {
-    setState({ checks: [], loaded: false });
+    setState({ checks: [], hold: null, loaded: false });
   }, [taskId]);
   useEffect(() => {
     if (taskId === undefined || !enabled) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = () => {
-      checksList(taskId)
-        .then(checks => { if (active) setState({ checks, loaded: true }); },
+      // The hold is a hint: when it cannot be read the list still shows.
+      Promise.all([checksList(taskId), checksHold(taskId).catch(() => null)])
+        .then(([checks, hold]) => { if (active) setState({ checks, hold, loaded: true }); },
           (err: unknown) => { if (active) setState(old => ({ ...old, failure: toFailure(err) })); })
         .finally(() => { if (active) timer = setTimeout(poll, CHECKS_POLL_MS); });
     };
@@ -222,6 +243,7 @@ export function ChecksTab(
     {poll.failure && <div className="checks-error" role="status">{failureText(poll.failure)} {tr('checks.stale')}</div>}
     <ChecksPanel
       checks={poll.checks}
+      hold={poll.hold}
       taskState={taskState}
       onRun={() => checksRun(taskId)}
       onCancel={() => checksCancel(taskId)}
