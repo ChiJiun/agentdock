@@ -74,11 +74,12 @@ afterEach(() => {
 });
 
 describe('TaskComposer', () => {
-  it('sends the trimmed text to task_prompt, clears the draft and tells the shell', async () => {
+  it('sends the text as typed (indentation and trailing newline kept) to task_prompt, clears the draft and tells the shell', async () => {
     const { page, onChanged } = await render(task('running'), IDLE);
-    await type(page, '  fix the bug  ');
+    const text = '  fix the bug\n    indented line\n';
+    await type(page, text);
     await click(sendButton(page));
-    expect(calls('task_prompt')).toEqual([['task_prompt', { taskId: taskFixture.view.task_id, text: 'fix the bug' }]]);
+    expect(calls('task_prompt')).toEqual([['task_prompt', { taskId: taskFixture.view.task_id, text }]]);
     expect(textarea(page).value).toBe('');
     expect(onChanged).toHaveBeenCalledTimes(1);
   });
@@ -131,11 +132,12 @@ describe('TaskComposer', () => {
     expect(sendButton(page).disabled).toBe(false);
     await act(async () => { root?.unmount(); });
     container?.remove();
-    tauri.invoke.mockRejectedValue({ code: 'bad_message', message: 'raw' });
+    tauri.invoke.mockRejectedValue({ code: 'bad_objective', message: 'raw' });
     const zhPage = await render(task('running'), IDLE, 'zh-TW');
     await type(zhPage.page, 'x');
     await click(sendButton(zhPage.page));
-    expect(zhPage.page.querySelector('[role="alert"]')?.textContent).toBe(zh['composer.error.bad_message']);
+    expect(zhPage.page.querySelector('[role="alert"]')?.textContent).toBe(zh['composer.error.bad_objective']);
+    expect(zh['composer.error.bad_objective']).toContain('20,000');
   });
 
   it('has an en and a zh-TW text for every task error code a Composer action can show', () => {
@@ -144,7 +146,7 @@ describe('TaskComposer', () => {
       expect(en[key], `en ${code}`).toBeTruthy();
       expect(zh[key], `zh ${code}`).toBeTruthy();
     }
-    for (const key of ['composer.error.no_live_turn', 'composer.error.bad_message'] as const) {
+    for (const key of ['composer.error.no_live_turn', 'composer.error.bad_objective'] as const) {
       expect(en[key]).toBeTruthy();
       expect(zh[key]).toBeTruthy();
     }
@@ -183,6 +185,76 @@ describe('TaskComposer', () => {
     expect(calls('task_pause')).toEqual([['task_pause', { taskId: taskFixture.view.task_id }]]);
   });
 
+  it('the hint is 10 s, not another number', async () => {
+    vi.useFakeTimers();
+    expect(STOP_HINT_MS).toBe(10_000);
+    const { page } = await render(task('running'), RUNNING);
+    await click(named(page, 'Stop'));
+    await advance(9_999);
+    expect(named(page, 'Pause')).toBeUndefined();
+    await advance(1);
+    expect(named(page, 'Pause')).toBeDefined();
+  });
+
+  it('shows no hint when the turn ended while the Stop request was still in flight', async () => {
+    vi.useFakeTimers();
+    let finish!: () => void;
+    tauri.invoke.mockImplementation(() => new Promise<void>(resolve => { finish = resolve; }));
+    const { page, rerender } = await render(task('running'), RUNNING);
+    await click(named(page, 'Stop'));
+    await rerender(task('running'), IDLE);
+    await act(async () => { finish(); });
+    await advance(STOP_HINT_MS + 1000);
+    expect(page.textContent).not.toContain(en['composer.stopHint']);
+    expect(named(page, 'Pause')).toBeUndefined();
+  });
+
+  it('shows no hint when the turn ended and the next one started within the 10 s of an earlier Stop', async () => {
+    vi.useFakeTimers();
+    const { page, rerender } = await render(task('running'), RUNNING);
+    await click(named(page, 'Stop'));
+    await advance(STOP_HINT_MS - 2000);
+    await rerender(task('running'), IDLE);
+    await rerender(task('running'), RUNNING);
+    await advance(STOP_HINT_MS);
+    expect(named(page, 'Pause')).toBeUndefined();
+  });
+
+  it('moves the focus to the input when Stop disappears with the turn', async () => {
+    const { page, rerender } = await render(task('running'), RUNNING);
+    named(page, 'Stop')!.focus();
+    expect(document.activeElement).toBe(named(page, 'Stop'));
+    await rerender(task('running'), IDLE);
+    expect(document.activeElement).toBe(textarea(page));
+  });
+
+  it('does not take the focus from somewhere else when the turn ends', async () => {
+    const { page, rerender } = await render(task('running'), RUNNING);
+    const other = document.createElement('input');
+    document.body.appendChild(other);
+    other.focus();
+    await rerender(task('running'), IDLE);
+    expect(document.activeElement).toBe(other);
+    other.remove();
+    expect(textarea(page)).toBeDefined();
+  });
+
+  it('shows no attachment button outside preview mode', async () => {
+    const { page } = await render(task('running'), IDLE);
+    expect(page.querySelector('.icon-button')).toBeNull();
+    expect(page.textContent).not.toMatch(/preview/i);
+    expect(page.innerHTML).not.toMatch(/preview/i);
+  });
+
+  it('hidden keeps the form mounted, and the draft with it', async () => {
+    const { page } = await render(task('running'), IDLE);
+    await type(page, 'draft');
+    await act(async () => { root?.render(<LanguageProvider locale="en-US"><TaskComposer task={task('running')} session={IDLE} onChanged={() => undefined} hidden/></LanguageProvider>); });
+    const form = page.querySelector<HTMLFormElement>('form.composer')!;
+    expect(form.hidden).toBe(true);
+    expect(textarea(page).value).toBe('draft');
+  });
+
   it('shows no hint when the turn ended before 10 s', async () => {
     vi.useFakeTimers();
     const { page, rerender } = await render(task('running'), RUNNING);
@@ -219,7 +291,10 @@ describe('TaskComposer', () => {
   it('composer_disabled_while_awaiting_approval: input and send are disabled, Stop and the Pause hint still work', async () => {
     vi.useFakeTimers();
     const { page } = await render(task('awaiting_approval'), session('awaiting_permission'));
-    expect(textarea(page).disabled).toBe(true);
+    expect(textarea(page).readOnly).toBe(true);
+    expect(textarea(page).disabled).toBe(false);
+    textarea(page).focus();
+    expect(document.activeElement).toBe(textarea(page));
     expect(sendButton(page).disabled).toBe(true);
     expect(page.textContent).toContain('Answer the approval above first');
     const stop = named(page, 'Stop');
