@@ -41,7 +41,7 @@ describe('transcript IPC (P8-6a)', () => {
     const page = (item: unknown) => ({ ...fixture.page, items: [item] });
     expect(isTranscriptPage(page(prompt))).toBe(true);
     expect(isTranscriptPage(page(agent))).toBe(true);
-    for (const field of ['turn_id', 'origin', 'text']) {
+    for (const field of ['turn_id', 'origin', 'text', 'delivery']) {
       expect(isTranscriptPage(page({ ...prompt, [field]: undefined }))).toBe(false);
     }
     for (const field of ['channel', 'text']) {
@@ -51,6 +51,7 @@ describe('transcript IPC (P8-6a)', () => {
     expect(isTranscriptPage(page({ ...agent, turn_id: 3 }))).toBe(false);
     expect(isTranscriptPage(page({ ...agent, turn_id: null }))).toBe(false);
     expect(isTranscriptPage(page({ ...prompt, seq: -1 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...prompt, delivery: 'delivered' }))).toBe(false);
   });
 
   it('fixture_sessions_use_schema_roles_and_states', () => {
