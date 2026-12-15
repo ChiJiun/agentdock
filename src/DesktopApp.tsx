@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Bell, Bot, ChevronRight, FileDiff, FolderGit2, Globe2, MonitorCog, PanelRightClose, Plus } from 'lucide-react';
 import { AcceptanceChecklist } from './components/AcceptanceChecklist';
 import { AddProjectDialog } from './components/AddProjectDialog';
@@ -22,8 +22,8 @@ import { tasksList, type TaskView } from './ipc/tasks';
 
 /** A UI preference only; the registry (`projects_list`) stays the authority. */
 export const SELECTED_PROJECT_KEY = 'agentdock.selectedProject.v1';
-/** Retry once after a failed read (startup is not finished yet); there is no polling while reads succeed. */
-const RETRY_MS = 1500;
+/** One retry after a failed read (startup may not be finished); after that `useStoreChanges`' fallback tick is the only retry. */
+export const RETRY_MS = 1500;
 /** The bell has no source before P8-2 (`attention_list`); it never shows demo items. */
 const NO_DISMISSED: Set<string> = new Set();
 const DEFINABLE: readonly TaskState[] = ['queued', 'preparing', 'running'];
@@ -104,24 +104,28 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const langButton = useRef<HTMLButtonElement>(null);
   const bell = useRef<HTMLButtonElement>(null);
 
+  // A response older than one already applied is dropped; an older one that arrives first is still
+  // applied, so a burst of store-changed events cannot starve the lists (same scheme as ApprovalsView).
+  const seq = useRef({ started: 0, applied: 0, retries: 0 });
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   useEffect(() => {
-    let alive = true;
+    const id = ++seq.current.started;
     let retry: ReturnType<typeof setTimeout> | undefined;
     Promise.all([projectsList(), tasksList()]).then(([p, t]) => {
-      if (!alive) return;
+      if (!mounted.current || id < seq.current.applied) return;
+      seq.current.applied = id;
+      seq.current.retries = 0;
       setProjects(p);
       setTasks(t);
       setLoadError(undefined);
       setLoaded(true);
     }, (err: unknown) => {
-      if (!alive) return;
+      if (!mounted.current || id < seq.current.applied) return;
       setLoadError(err instanceof Error ? err.message : String((err as { message?: unknown } | null)?.message ?? err));
-      retry = setTimeout(refetch, RETRY_MS);
+      if (seq.current.retries++ < 1) retry = setTimeout(refetch, RETRY_MS);
     });
-    return () => {
-      alive = false;
-      clearTimeout(retry);
-    };
+    return () => clearTimeout(retry);
   }, [version, reload, refetch]);
 
   const project = projects.find(p => p.project_id === storedId) ?? projects[0] ?? null;
@@ -163,7 +167,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <div className="topbar-actions">
           <div className="language-anchor"><button ref={langButton} className="language-toggle" onClick={() => { setMonitorOpen(false); setEnvOpen(false); setLanguageOpen(v => !v); }} aria-label={tr('header.language')} title={tr('header.language')} aria-expanded={languageOpen}><Globe2 size={14}/><span>{uiLocale === 'zh-TW' ? '繁中' : 'EN'}</span></button>{languageOpen && <LanguageSettingsPanel settings={settings} onChange={onSettings} projectId={project?.project_id ?? ''} onClose={closeLanguage}/>}</div>
           <div className="language-anchor"><button className="icon-button" onClick={() => { setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(v => !v); }} aria-label={tr('env.open')} title={tr('env.open')} aria-expanded={envOpen}><MonitorCog size={16}/></button>{envOpen && <EnvironmentPanel report={env.report} loading={env.loading} error={env.error} onRefresh={env.refresh} onClose={closeEnv}/>}</div>
-          <div className="monitor-anchor"><button ref={bell} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: 0 })} title={tr('header.monitorTitle')} aria-expanded={monitorOpen} onClick={() => { setLanguageOpen(false); setEnvOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/></button>{monitorOpen && <MonitorInbox items={[]} dismissed={NO_DISMISSED} onDismiss={() => undefined} onSelect={() => undefined} onClose={closeMonitor}/>}</div>
+          <div className="monitor-anchor"><button ref={bell} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: 0 })} title={tr('header.monitorTitle')} aria-expanded={monitorOpen} onClick={() => { setLanguageOpen(false); setEnvOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/></button>{monitorOpen && <MonitorInbox live items={[]} dismissed={NO_DISMISSED} onDismiss={() => undefined} onSelect={() => undefined} onClose={closeMonitor}/>}</div>
           <button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button>
         </div>
       </header>
@@ -174,8 +178,10 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <h1>{task.title}</h1>
           <div className="session-summary"><span className="status" aria-label={tr('tasks.shell.statusLabel')}>{tr(TASK_STATE_KEYS[task.state])}</span></div>
         </div></div>
-        <TaskActions key={task.task_id} task={task} onChanged={refetch}/>
-        <InterruptedTaskNotice key={task.task_id} task={task} onChanged={refetch}/>
+        <Fragment key={task.task_id}>
+          <TaskActions task={task} onChanged={refetch}/>
+          <InterruptedTaskNotice task={task} onChanged={refetch}/>
+        </Fragment>
         <ApprovalsView taskId={task.task_id} taskName={task.title}/>
       </section> : <section className="empty-main">
         <Bot size={32}/>

@@ -52,7 +52,7 @@ Non-goals: telemetry or any network upload; quota or cost estimates (only `usage
 ## 2. Prerequisites and parallel work
 
 - P9-2a prerequisites: P2-2 (decoded bodies), P2-4 (`events_after`), P3-7 (`AppState`), P8-3 (the triggers it counts exist), P3-11 (`SettingsView`, where the Dogfood section is added; review round 3).
-- P9-2b prerequisites: P9-2a (export), P9-3 (onboarding), P8-4 (PR and CI), P8-5b (task workspace and commit dialog), P8-5c (Findings, Acceptance and PR panels, step 9), P8-6b (transcript, composer, Stop), P6-4 (check templates), P1-4 (data folder), P5-5 (Windows cases), P2-10b (policy tier dialog and enforcement). The P4-4 follow-up PR (full command on the approval card) is assumed merged before step 7; if it is not, step 7 records that the command was not fully shown.
+- P9-2b prerequisites: P9-2a (export), P9-3 (onboarding), P8-4 (PR and CI), P8-5b (task workspace and commit dialog), P8-5c (Findings and PR panels, step 9), P8-6b (transcript, composer, Stop), P6-4 (check templates), P1-4 (data folder), P5-5 (Windows cases), P2-10b (policy tier dialog and enforcement). The P4-4 follow-up PR (full command on the approval card) is assumed merged before step 7; if it is not, step 7 records that the command was not fully shown.
 - Parallel: P9-1 (the release is tagged only after the P9-2b walkthrough passed).
 - **Exception (owner decision 2026-12-10)**: the core preview is tagged `v0.1.0-alpha.0` and published as a GitHub pre-release **without** waiting for the P9-2b walkthrough (README "Core preview slice"). It is a one-time exception the owner made for that tag only: the owner checks it with the shorter core-preview script instead, and the rule above still holds for `v0.1.0-alpha.1` and every later alpha tag.
 

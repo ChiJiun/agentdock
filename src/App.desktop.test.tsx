@@ -33,7 +33,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import App from './App';
 import { demoProjects, demoSessions } from './demo';
 import { DEFAULT_SETTINGS, saveLanguageSettings } from './i18n/language';
-import { SELECTED_PROJECT_KEY } from './DesktopApp';
+import { t } from './i18n/messages';
+import { RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
 
@@ -263,5 +264,93 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '.empty-main')!.textContent).toContain('Add a project to start');
     await click(q(page, '.empty-main button'));
     expect(q(page, '[role="dialog"] form')).not.toBeNull();
+  });
+
+  it('switching tasks leaves exactly one TaskActions, acting on the selected task, with no duplicate key', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const page = await render();
+    for (const title of ['Fix login', 'Add tests', 'Crashed one', 'Fix login']) await click(sidebarTask(page, title));
+    expect(page.querySelectorAll('.task-actions')).toHaveLength(1);
+    await click(button(page, 'Pause'));
+    await click(button(page, 'Cancel task'));
+    expect(calls('task_pause')).toEqual([['task_pause', { taskId: 't1' }]]);
+    expect(calls('task_cancel')).toEqual([['task_cancel', { taskId: 't1' }]]);
+    expect(errors.mock.calls.map(c => String(c[0]) + String(c[1] ?? ''))).not.toEqual(expect.arrayContaining([expect.stringMatching(/same key|duplicate key|unique "key"/i)]));
+    expect(errors.mock.calls.filter(c => /key/i.test(String(c[0])))).toHaveLength(0);
+    errors.mockRestore();
+  });
+
+  it('the notification panel is not worded as a preview and says there are no notifications', async () => {
+    const page = await render();
+    await click(button(page, 'Session monitor, decisions needing attention: 0'));
+    const text = q(page, '[role="dialog"][aria-label="Session monitor"]')!.textContent ?? '';
+    for (const key of ['monitor.explainer', 'monitor.empty', 'monitor.footer', 'monitor.subheading'] as const) expect(text, key).not.toContain(t('en-US', key));
+    expect(text).not.toContain('SESSION SENTINEL');
+    expect(text).toContain(t('en-US', 'monitor.liveEmpty'));
+  });
+
+  it('a failed task moves to Done once it is selected', async () => {
+    data.tasks = [...data.tasks, task('t5', 'p1', 'failed', 'Broke')];
+    const page = await render();
+    const inGroup = (group: string) => [...page.querySelectorAll(`[data-task-group="${group}"] .session-item`)].some(b => b.textContent?.includes('Broke'));
+    expect(inGroup('needs_you')).toBe(true);
+    await click(sidebarTask(page, 'Broke'));
+    expect(inGroup('done')).toBe(true);
+    expect(inGroup('needs_you')).toBe(false);
+  });
+
+  it('retries a failing read once and then leaves it to the store-changed fallback', async () => {
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'tasks_list') throw { code: 'starting', message: 'starting' };
+      return base(c, a);
+    });
+    const page = await render();
+    expect(page.querySelector('[role="alert"]')).not.toBeNull();
+    await act(async () => { await new Promise(r => setTimeout(r, RETRY_MS + 300)); });
+    const afterRetry = calls('tasks_list').length;
+    expect(afterRetry).toBeLessThanOrEqual(4);
+    await act(async () => { await new Promise(r => setTimeout(r, RETRY_MS + 300)); });
+    expect(calls('tasks_list').length).toBe(afterRetry);
+  });
+
+  it('applies a newer response over a slower older one, and an older one that arrives first', async () => {
+    const base = tauri.invoke.getMockImplementation()!;
+    const pending: Array<(tasks: TaskView[]) => void> = [];
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) =>
+      c === 'tasks_list' ? new Promise<TaskView[]>(resolve => pending.push(resolve)) : base(c, a));
+    const page = await render();
+    pending.splice(0).forEach(resolve => resolve(data.tasks));
+    await flush();
+    const fire = async (head: number) => { await act(async () => { tauri.storeChanged!({ payload: { head_seq: head } }); }); await flush(); };
+    await fire(1);
+    await fire(2);
+    expect(pending).toHaveLength(2);
+    pending[0]!([...data.tasks, task('s1', 'p1', 'queued', 'Stale A')]);
+    await flush();
+    expect(sidebarTask(page, 'Stale A')).toBeDefined();
+    pending[1]!([...data.tasks, task('s2', 'p1', 'queued', 'Fresh B')]);
+    await flush();
+    expect(sidebarTask(page, 'Fresh B')).toBeDefined();
+    expect(sidebarTask(page, 'Stale A')).toBeUndefined();
+    await fire(3);
+    await fire(4);
+    pending[3]!([...data.tasks, task('s4', 'p1', 'queued', 'Fresh D')]);
+    await flush();
+    pending[2]!([...data.tasks, task('s3', 'p1', 'queued', 'Stale C')]);
+    await flush();
+    expect(sidebarTask(page, 'Fresh D')).toBeDefined();
+    expect(sidebarTask(page, 'Stale C')).toBeUndefined();
+  });
+
+  it('Escape in the Add project dialog opened from Settings closes only the dialog', async () => {
+    const page = await render();
+    await click(button(page, 'Manage projects'));
+    const settings = q(page, '[data-settings-view]')!;
+    await click([...settings.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Add project'));
+    const dialog = q(page, '[role="dialog"][aria-labelledby="add-project-title"]')!;
+    await act(async () => { dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    expect(q(page, '[role="dialog"][aria-labelledby="add-project-title"]')).toBeNull();
+    expect(q(page, '[data-settings-view]')).not.toBeNull();
   });
 });
