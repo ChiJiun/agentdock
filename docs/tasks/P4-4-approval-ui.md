@@ -47,6 +47,8 @@ Modified (same follow-up): `crates/agentdock-orchestrator/src/approvals.rs` and 
 
 New (added by the #176 round 2 follow-up; owner decision 2026-12-10, after the same kind of finding was returned a third time: markers become structure instead of text): `crates/agentdock-orchestrator/src/card_text.rs` (`Segment`: the card's command and locations as text and marker segments; input that spells a marker is escaped before the redactor runs, so every marker segment is one AgentDock wrote). Modified: `crates/agentdock-orchestrator/src/approvals.rs` (`Shown` keeps segments; the approve gate reads them, `lookalike.rs` only sets the `marker_lookalike` warning), `lookalike.rs` and `marker_lookalikes.json` (warning only; `undecided` cases both sides must agree on), `crates/agentdock-orchestrator/tests/approvals_adversarial.rs`, `src-tauri/src/commands/approvals.rs` (`ApprovalView.command` / `locations` are segments, plus `marker_lookalike`), `src-tauri/tests/approval_view_fixture.rs`, `approval_view.json` and `approval_values.json` (`segments`: one of each kind), `src/ipc/approvals.ts`, `src/components/ApprovalCard.tsx` (a marker segment is an element with a border, an icon and an accessible name; text is never parsed into one), `ApprovalCard.test.tsx`, `src/i18n/messages.ts` and `src/styles.css`. No ADR or contract changes (CONVENTIONS §0 rule 4).
 
+New (added by the #176 round 3 follow-up, PR #204): `redaction_rules` in `src-tauri/tests/fixtures/ipc/approval_values.json` (every `RedactionRule::as_str` value; `approval_view_fixture.rs` walks the enum exhaustively and compares, `ApprovalCard.test.tsx` compares `KNOWN_RULES` plus `DEPTH_RULE`, CONVENTIONS §0 rule 10 (a) and rule 2). Modified: `docs/tasks/lint_packets.py` (`DEFINITION_ALLOW` lets only the name `Segment` be defined in two packets: P4-2's private tokenizer enum and this packet's IPC segment are unrelated types).
+
 Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json; agentdock-orchestrator: agentdock-core, agentdock-store, serde_json, dev:tokio; agentdock-core: serde_json
 
 ## 4. Public types and signatures
@@ -62,6 +64,16 @@ Crate deps used: src-tauri: agentdock-orchestrator, serde, serde_json; agentdock
 import { type PolicyClass, type ApprovalSource, type ApprovalState } from './contract';
 export type { PolicyClass };   // kept exported here for callers that import it from approvals.ts
 
+// #176 round 2/3: what AgentDock hid or cut arrives as a marker segment; the input's own text is always `text`.
+// Authority: `Segment` in crates/agentdock-orchestrator/src/card_text.rs; approval_values.json `segments` holds one of each.
+export type Segment =
+  | { kind: 'text'; text: string }
+  | { kind: 'redacted'; rule: string }        // rule matches ^[a-z0-9_]+$ (isSegment rejects others); known: api_key, github_token,
+                                              // auth_header, private_key, known_secret, home_path (RedactionRule::as_str);
+                                              // `truncated` is the JSON depth bound (a cut, not a redaction); any other rule is drawn
+                                              // with a generic label and counts as hiding
+  | { kind: 'truncated'; omitted: number };   // the length bound cut `omitted` characters
+
 export interface ApprovalView {
   approval_id: string;          // apr_ + 26 Crockford chars
   task_id: string;
@@ -71,6 +83,10 @@ export interface ApprovalView {
   title: string;                     // already redacted by the backend; render as text, never as HTML
   command?: Segment[];               // full command (redacted) when known; #176 round 2: text and marker segments
   locations: Segment[][];           // the flags (command_truncated, command_redacted, …, marker_lookalike, incomplete) are in approvals.ts
+  command_redacted: boolean;        // a rule hid part of `command`, or the input held a reserved character (shown as U+FFFD); the card reads this OR the segments
+  locations_redacted: boolean;      // likewise for a location
+  marker_lookalike: boolean;        // text of `command` or a location looks like a marker (lookalike.rs): a warning only. The card adds the
+                                    // chip labels itself (`looksLikeChipLabel`: `hidden:`, `cut:`, `已遮蔽`, `已截斷`)
   operation_fingerprint: string;     // 64 lowercase hex
   expires_at?: string;               // RFC 3339
   user_only: boolean;
@@ -103,6 +119,12 @@ export function ApprovalBanner(props: { count: number; summary: string; onShow: 
 ```
 
 The Rust side (`src-tauri/src/commands/approvals.rs`, created by P4-3a) must return JSON with the same shape as the `approval_view.json` fixture; this packet adds a Rust test that serializes an `ApprovalView` and compares it with the fixture.
+
+Rules the card follows (#176 round 3 follow-up, `fix/approval-chip-followups`):
+
+- Hiding is read from both sides: `command_redacted` / `locations_redacted` (backend: reserved characters, a marker segment, or an applied rule other than the bound, `applied_hides`) OR any `redacted` segment whose rule is not `truncated`. Either needs a reveal before Approve. Cut is read the same way (`incomplete`, `command_truncated`, a `truncated` segment or the depth rule): only Deny.
+- The title is a string, not segments: a real marker in it is only text. The look-alike warning therefore speaks about the command and the locations.
+- The card takes over the copy event (a document-level capture listener, because the event is dispatched where the selection starts, which may be outside the card): a selection that touches a box holding a marker is written only when it lies inside that one box, with `[hidden: <rule>]` / `[cut: …]` for each marker (never the chip label); any other selection that touches such a box, from a title, a warning or Ctrl+A, copies nothing (an empty clipboard). The card says a copy is not what runs.
 
 ## 5. Implementation steps
 
@@ -190,3 +212,10 @@ Standard model is enough.
 - [ ] Does "Show" focus the heading, not a button?
 - [ ] Are `en` and `zh` keys complete, and does demo mode avoid IPC?
 - [ ] Does the Rust fixture test actually compare against the same JSON file the TS test reads?
+
+## 13. Known limits (#176 round 3 follow-up)
+
+- A known secret that holds a reserved character (U+E000..U+E002) is rewritten by `card_text::escape` before the redactor runs, so the redactor does not find it: the card shows it with U+FFFD, not as a marker, and the secret's other characters are visible. The card is told (`command_reserved`: approving needs a reveal, the reserved-characters warning is shown), but nothing hides them. Pinned by `known_secret_with_a_reserved_character_is_not_redacted_but_needs_a_reveal`; a fix needs the redactor to match escaped secrets (a change to `agentdock-core` `Redactor`, not done here).
+- The copy of a box with a marker differs from what runs by design (placeholders); text with invisible characters is copied as the box shows it (`⟨U+XXXX⟩`), which also differs from what runs, and the hidden-characters warning says so.
+- The title has no segments: a real redaction marker in a title is plain text. Making it segments would change `PendingApproval.title` and the stored fingerprint input.
+- Plain text of the original input reaches the frontend over IPC (`approval_reveal`, and a reserved or unredacted part of the command): the redaction is a display rule of the card, not a boundary of the IPC channel. The frontend keeps the original in component state only.

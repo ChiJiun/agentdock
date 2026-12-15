@@ -36,6 +36,18 @@ export type Segment =
   | { kind: 'redacted'; rule: string }
   | { kind: 'truncated'; omitted: number };
 
+/** Rules of the backend's redactor (`RedactionRule::as_str`, agentdock-core redact.rs) a marker names; `truncated` is the JSON depth bound, not a rule that hides. Others are drawn with a generic label. */
+export const KNOWN_RULES = ['api_key', 'github_token', 'auth_header', 'private_key', 'known_secret', 'home_path'] as const;
+export type KnownRule = typeof KNOWN_RULES[number];
+export const isKnownRule = (rule: string): rule is KnownRule => (KNOWN_RULES as readonly string[]).includes(rule);
+/** The depth bound's rule name: a cut, not a redaction. */
+export const DEPTH_RULE = 'truncated';
+
+/** A rule hid input here. Fails closed: a rule this build does not know hides too (only the depth bound does not). */
+export const segmentHides = (s: Segment): boolean => s.kind === 'redacted' && s.rule !== DEPTH_RULE;
+/** The card does not show all of the input here: a length cut or the depth bound. */
+export const segmentCuts = (s: Segment): boolean => s.kind === 'truncated' || (s.kind === 'redacted' && s.rule === DEPTH_RULE);
+
 export interface ApprovalView {
   approval_id: string;          // apr_ + 26 Crockford chars
   task_id: string;
@@ -72,13 +84,15 @@ const optional = (v: unknown, check: (x: unknown) => boolean) => v === undefined
 const ID = /^apr_[0-9A-HJKMNP-TV-Z]{26}$/;
 const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const FINGERPRINT = /^[0-9a-f]{64}$/;
+/** What the backend writes in `[REDACTED:<rule>]`; an id that does not look like one is bad data. */
+const RULE_ID = /^[a-z0-9_]+$/;
 const oneOf = (list: readonly unknown[]) => (v: unknown) => list.includes(v);
 
 export function isSegment(v: unknown): v is Segment {
   if (!isObj(v)) return false;
   switch (v.kind) {
     case 'text': return isString(v.text);
-    case 'redacted': return isString(v.rule);
+    case 'redacted': return isString(v.rule) && RULE_ID.test(v.rule);
     case 'truncated': return Number.isSafeInteger(v.omitted) && (v.omitted as number) >= 0;
     default: return false;
   }
@@ -130,17 +144,11 @@ const RTL = /[֐-ࣿיִ-﷿ﹰ-﻾\u{10800}-\u{10FFF}\u{1E800}-\u{1EFFF}]/u;
 
 const mark = (c: string) => `⟨U+${(c.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, '0')}⟩`;
 
-/** The backend's own truncation marker: its `…` is not a look-alike the user must be warned about. */
-const CUT_MARKER = /…\[truncated [0-9]+ chars\]/g;
-
 /**
  * Text that runs looks like other text (#149 round 3 review): a full-width or compatibility
  * character (`＃`, `；`, `｜`, …) reads as the ASCII one it normalizes to under NFKC.
  */
-const looksAlike = (text: string) => {
-  const rest = text.replace(CUT_MARKER, '');
-  return rest.normalize('NFKC') !== rest;
-};
+const looksAlike = (text: string) => text.normalize('NFKC') !== text;
 
 /**
  * The command box text (#149 review B2, Trojan Source): line breaks (`\n`, `\r\n`) and tabs stay;
@@ -250,6 +258,17 @@ export function looksLikeMarker(text: string): boolean {
   const chars = Array.from(text);
   const glyphs = chars.map((_, i) => glyphOf(chars, i));
   return MARKER_WORDS.some(word => spells(glyphs, word));
+}
+
+/**
+ * Agent text that spells what a marker box of the card says (#176 round 3 review): `hidden: …`, `cut: …`,
+ * `已遮蔽`, `已截斷` (the label of every {@link Marker} in both languages starts with one of them). Compared
+ * after NFKC, without spaces, case or invisible characters, so full-width forms and padding do not hide it.
+ * A warning only; plain agent text can match by chance, which is the safe side.
+ */
+const CHIP_LABEL = /(?:hidden|cut)[:：]|已遮蔽|已截斷/u;
+export function looksLikeChipLabel(text: string): boolean {
+  return CHIP_LABEL.test(text.normalize('NFKC').replace(/[\s\p{Cf}\p{Mn}]/gu, '').toLowerCase());
 }
 
 function requireTauri(command: string) {
