@@ -66,8 +66,9 @@ P8-5a modified: `src/App.tsx` (the default export dispatches on `isTauri()` to `
 P8-5b new (PR 1):
 
 - `src/components/CommitDialog.tsx`, `src/components/CommitDialog.test.tsx` (message field and the commit; no draft button yet)
+- `src/components/TaskDoneActions.tsx`, `src/components/TaskDoneActions.test.tsx` (the header buttons "Done — run checks" and "Re-run checks", split out of the shell so `DesktopApp.tsx` stays small; added in review round 1 of #206)
 
-P8-5b modified (PR 1): `src/App.tsx` (header buttons "Done — run checks" and "Re-run checks"; the latter calls `checks_run`), `src/i18n/messages.ts`, `src/components/ChecksPanel.tsx` and `src/components/ChecksPanel.test.tsx` (created by P6-2, a prerequisite; "Run again" keeps calling `checks_run`, which a2-1 routes through `rerun_checks`; the no-rows reason of §1). No new IPC command in PR 1.
+P8-5b modified (PR 1): `src/DesktopApp.tsx` (not `src/App.tsx`: the desktop shell of P8-5a lives there; it mounts `TaskDoneActions` and `CommitDialog` and owns the commit dialog's in-flight, `inert` and generation state), `src/App.desktop.test.tsx`, `src/components/TaskActions.tsx` (`run` gains an optional `describe` callback for a more specific error text; nothing else changes), `src/i18n/messages.ts`, `src/components/ChecksPanel.tsx` and `src/components/ChecksPanel.test.tsx` (created by P6-2, a prerequisite; "Run again" keeps calling `checks_run`, which a2-1 routes through `rerun_checks`; the no-rows reason of §1). No new IPC command in PR 1.
 
 P8-5b new (PR 2):
 
@@ -133,6 +134,8 @@ export async function taskCommitDraft(taskId: string): Promise<{ subject: string
 6. `SettingsView` Projects section: `ProjectList` of all live projects and an "Add project" button (same dialog); after a removal the switcher drops the project and selects another one (or the empty state).
 
 ### P8-5b PR 1 (manual commit, Done, Re-run checks)
+
+**Known gap (review round 1 of #206)**: the "Open Settings" link of the empty Checks tab opens `SettingsView` on its first section, because P6-4's Settings → Checks (`CheckSettings`) is not merged and `SETTINGS_SECTIONS` has no `checks`. P6-4 must add the section and change the link to `openSettings('checks')` with a test; until then the link text says "Open Settings", not "Settings → Checks".
 
 1. Write the PR 1 tests of §6.
 2. `CommitDialog` (props `{ taskId, onClose, onCommitted }`; it loads `changes_summary(taskId)` itself; `onCommitted` → refetch `tasks_list`) as §1, without the draft button; "Commit and run checks" → `taskDone(task, message)`; errors shown by code (`TASK_ERROR_CODES`).

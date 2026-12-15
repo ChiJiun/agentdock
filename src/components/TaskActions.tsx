@@ -36,7 +36,8 @@ export function useTaskActionRunner(taskId: string, onChanged: () => void) {
     };
   }, []);
 
-  const run = async (action: () => Promise<void>, returnFocus?: HTMLElement | null): Promise<boolean> => {
+  /** `describe` (P8-5b) may give a more specific text for a rejection; `undefined` falls back to the code's task text. */
+  const run = async (action: () => Promise<void>, returnFocus?: HTMLElement | null, describe?: (err: unknown) => string | undefined): Promise<boolean> => {
     if (inFlight.current) return false;
     inFlight.current = true;
     const started = generation.current;
@@ -52,9 +53,9 @@ export function useTaskActionRunner(taskId: string, onChanged: () => void) {
           const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
             ? (err as { message: string }).message
             : String(err);
-          setError(code !== undefined && ERROR_TEXT_CODES.includes(code)
+          setError(describe?.(err) ?? (code !== undefined && ERROR_TEXT_CODES.includes(code)
             ? tr(`tasks.error.${code}` as MessageKey)
-            : tr('tasks.error.unknown', { message }));
+            : tr('tasks.error.unknown', { message })));
           setBusy(false);
         }
         refocus(returnFocus, () => alertEl.current);

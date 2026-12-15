@@ -5,6 +5,7 @@ import { AddProjectDialog } from './components/AddProjectDialog';
 import { ApprovalsView } from './components/ApprovalCard';
 import { ChangesView } from './components/ChangesPanel';
 import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
+import { CommitDialog } from './components/CommitDialog';
 import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
@@ -15,6 +16,7 @@ import { StartupGate } from './components/StartupBanner';
 import { TaskTranscript } from './components/TaskTranscript';
 import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
+import { TaskDoneActions } from './components/TaskDoneActions';
 import { useStoreChanges } from './hooks/useStoreChanges';
 import { LanguageProvider, useT } from './i18n/context';
 import { loadLanguageSettings, resolveUiLocale, saveLanguageSettings, type LanguageSettings } from './i18n/language';
@@ -40,7 +42,7 @@ function storeProject(id: string): void {
 type InspectorTab = 'changes' | 'checks' | 'acceptance';
 const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance'];
 
-function DesktopInspector({ task, onClose, onChanged }: { task: TaskView; onClose: () => void; onChanged: () => void }) {
+function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
   const [tab, setTab] = useState<InspectorTab>('changes');
   const polled = useChecksPolling(task.task_id, tab === 'checks');
@@ -70,7 +72,7 @@ function DesktopInspector({ task, onClose, onChanged }: { task: TaskView; onClos
     </div>
     <div className="inspector-body" id="inspector-pane" role="tabpanel" aria-labelledby={`inspector-tab-${tab}`}>
       {tab === 'changes' && <ChangesView taskId={task.task_id}/>}
-      {tab === 'checks' && <ChecksTab taskId={task.task_id} taskState={task.state} poll={polled}/>}
+      {tab === 'checks' && <ChecksTab taskId={task.task_id} taskState={task.state} poll={polled} onOpenSettings={onOpenChecksSettings}/>}
       {tab === 'acceptance' && <AcceptanceChecklist
         key={task.task_id}
         taskId={task.task_id}
@@ -97,9 +99,18 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [openedFailed, setOpenedFailed] = useState<ReadonlySet<string>>(() => new Set());
   const [addingProject, setAddingProject] = useState(false);
   const [creatingTask, setCreatingTask] = useState<number | null>(null);
+  const [commit, setCommit] = useState<{ gen: number; taskId: string } | null>(null);
   const dialogGen = useRef(0);
   /** True from the moment a New task request is sent until its result is handled; no dialog can open or close meanwhile. */
   const createInFlight = useRef(false);
+  /** Same for the commit dialog: from the click on "Commit and run checks" until its result is handled. */
+  const commitInFlight = useRef(false);
+  const commitOpener = useRef<HTMLElement | null>(null);
+  /** Generation of the commit dialog only; the New task dialog has its own (`dialogGen`), so neither can close the other. */
+  const commitGen = useRef(0);
+  const selectedTaskId = useRef<string | null>(null);
+  /** Mirrors of the modal state, read by callbacks that outlive the render they were made in (the Done button's summary read). */
+  const modals = useRef({ creating: false, adding: false, settings: false, commit: false });
   const shell = useRef<HTMLDivElement>(null);
   const taskOpener = useRef<HTMLElement | null>(null);
   const newTaskButton = useRef<HTMLButtonElement>(null);
@@ -145,6 +156,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const project = projects.find(p => p.project_id === storedId) ?? projects[0] ?? null;
   const projectTasks = useMemo(() => tasks.filter(t => t.project_id === project?.project_id), [tasks, project]);
   const task = projectTasks.find(t => t.task_id === taskId) ?? null;
+  selectedTaskId.current = task?.task_id ?? null;
+  modals.current = { creating: creatingTask !== null, adding: addingProject, settings: settingsOpen !== null, commit: commit !== null };
   const failedTaskId = task?.state === 'failed' ? task.task_id : null;
   useEffect(() => {
     if (failedTaskId !== null) setOpenedFailed(old => old.has(failedTaskId) ? old : new Set(old).add(failedTaskId));
@@ -160,7 +173,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const closeMonitor = useCallback(() => { setMonitorOpen(false); bell.current?.focus(); }, []);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
   const openCreateTask = () => {
-    if (creatingTask !== null || createInFlight.current) return;
+    if (creatingTask !== null || createInFlight.current || modals.current.commit) return;
     taskOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogGen.current += 1;
     setCreatingTask(dialogGen.current);
@@ -181,6 +194,33 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     setTaskId(id);
     refetch();
   };
+  /**
+   * Called when the Done button's summary read finishes, possibly long after the click. It reads refs only (this
+   * function is captured by that async callback): no other modal may be open or sending, and the task must still be
+   * the selected one, otherwise nothing opens. A dialog that is already open is never mounted again.
+   */
+  const openCommit = (id: string) => {
+    const open = modals.current;
+    if (open.commit || open.creating || open.adding || open.settings || commitInFlight.current || createInFlight.current) return;
+    if (id !== selectedTaskId.current) return;
+    commitOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    commitGen.current += 1;
+    setCommit({ gen: commitGen.current, taskId: id });
+    modals.current = { ...open, commit: true };
+  };
+  const closeCommit = (committed = false) => {
+    if (commitInFlight.current && !committed) return;
+    commitGen.current += 1;
+    setCommit(null);
+    const opener = commitOpener.current;
+    commitOpener.current = null;
+    setTimeout(() => { (!committed && opener?.isConnected ? opener : newTaskButton.current)?.focus(); }, 0);
+  };
+  /** `gen` is the dialog that sent the request: the result of an older dialog never closes a newer one. */
+  const onCommitted = (gen: number) => {
+    if (gen === commitGen.current) closeCommit(true);
+    refetch();
+  };
   const onAdded = (view: ProjectView) => { setAddingProject(false); selectProject(view.project_id); refetch(); };
 
   // While the New task dialog is open, everything outside the topmost dialog is out of reach for pointer and keyboard.
@@ -193,6 +233,17 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     others.forEach(element => { element.inert = true; });
     return () => others.forEach((element, index) => { element.inert = previous[index]!; });
   }, [creatingTask, addingProject]);
+
+  // While the commit dialog is open, everything outside it is out of reach for pointer and keyboard.
+  useEffect(() => {
+    const root = shell.current;
+    if (commit === null || !root) return;
+    const top = root.querySelector('[data-commit-dialog]');
+    const others = [...root.children].filter(child => child !== top) as HTMLElement[];
+    const previous = others.map(element => element.inert);
+    others.forEach(element => { element.inert = true; });
+    return () => others.forEach((element, index) => { element.inert = previous[index]!; });
+  }, [commit]);
 
   return <div ref={shell} className="app-shell" style={{ height: 'auto', flex: 1 }}>
     <TaskSidebar
@@ -228,6 +279,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <div className="session-summary"><span className="status"><span className="visually-hidden">{tr('tasks.shell.statusLabel')}</span>{tr(TASK_STATE_KEYS[task.state])}</span></div>
         </div></div>
         <Fragment key={task.task_id}>
+          <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           <TaskActions task={task} onChanged={refetch}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
         </Fragment>
@@ -244,7 +296,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
-    {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch}/>}
+    {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings()}/>}
     {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
     {creatingTask !== null && <CreateTaskForm
       projects={projects}
@@ -254,6 +306,14 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onAddProject={() => setAddingProject(true)}
       onCancel={() => closeCreateTask()}
       onBusyChange={busy => { createInFlight.current = busy; }}
+    />}
+    {commit !== null && <CommitDialog
+      key={commit.gen}
+      taskId={commit.taskId}
+      taskTitle={tasks.find(t => t.task_id === commit.taskId)?.title}
+      onClose={() => closeCommit()}
+      onCommitted={() => onCommitted(commit.gen)}
+      onBusyChange={busy => { commitInFlight.current = busy; }}
     />}
     {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;

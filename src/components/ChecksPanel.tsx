@@ -78,6 +78,8 @@ export interface ChecksPanelProps {
   onRun: () => Promise<void>;
   onCancel: () => Promise<void>;
   loadLog: (checkId: string) => Promise<{ text: string; truncated: boolean }>;
+  /** P8-5b: opens Settings → Checks; offered with the reason when `verifying` has no check row. */
+  onOpenSettings?: () => void;
 }
 
 type LogState =
@@ -91,7 +93,7 @@ type LogState =
  * nodes. Nothing here sends a result: "Run checks again" and "Cancel" only start or stop the
  * backend's own run. What the agent says about tests in chat is not shown.
  */
-export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog }: ChecksPanelProps): ReactElement {
+export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog, onOpenSettings }: ChecksPanelProps): ReactElement {
   const tr = useT();
   const failureText = useFailureText();
   const [logs, setLogs] = useState<Record<string, LogState>>({});
@@ -136,7 +138,13 @@ export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog }: Che
     </div>
     {failure && <div className="checks-error" role="alert">{failureText(failure)}</div>}
     {checks.length === 0
-      ? <p className="checks-empty">{tr('checks.empty')}</p>
+      ? canRun
+        ? <div className="checks-empty" data-checks-reason>
+          <p>{tr(failure?.code === 'checks_config_invalid' ? 'checks.emptyInvalid' : 'checks.emptyNoRow')}</p>
+          <p>{tr('checks.emptyAgentNote')}</p>
+          {onOpenSettings !== undefined && <button type="button" onClick={onOpenSettings}>{tr('checks.settingsLink')}</button>}
+        </div>
+        : <p className="checks-empty">{tr('checks.empty')}</p>
       : <ul className="checks-list" aria-label={tr('checks.list')}>
         {checks.map(check => {
           const badge = badgeOf(check.state);
@@ -207,7 +215,7 @@ export function useChecksPolling(taskId: string | undefined, enabled: boolean) {
 
 /** The desktop Checks tab: the polled list in {@link ChecksPanel}; without a task it says so and calls nothing. */
 export function ChecksTab(
-  { taskId, taskState, poll }: { taskId: string | undefined; taskState: string; poll: ReturnType<typeof useChecksPolling> },
+  { taskId, taskState, poll, onOpenSettings }: { taskId: string | undefined; taskState: string; poll: ReturnType<typeof useChecksPolling>; onOpenSettings?: () => void },
 ) {
   const tr = useT();
   const failureText = useFailureText();
@@ -226,6 +234,7 @@ export function ChecksTab(
       onRun={() => checksRun(taskId)}
       onCancel={() => checksCancel(taskId)}
       loadLog={checkId => checkLog(taskId, checkId)}
+      onOpenSettings={onOpenSettings}
     />
   </>;
 }
