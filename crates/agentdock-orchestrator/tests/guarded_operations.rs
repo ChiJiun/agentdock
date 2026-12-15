@@ -16,10 +16,16 @@ use agentdock_core::{
     ActorKind, ApprovalReturnState, ApprovalState, AuthorityId, EventEnvelope, OperationKind,
     OperationState, ReconcileStrategy, TaskId, TaskState, Timestamp,
 };
+use agentdock_orchestrator::card_text::flatten;
 use agentdock_orchestrator::{
     timestamp_after, ApprovalService, Clock, EffectOutcome, GuardError, OperationRequest,
     PendingApproval, UserDecision, DEFAULT_ACP_TTL,
 };
+
+/// The card's command with its markers written out (`card_text::flatten`).
+fn shown_text(p: &PendingApproval) -> Option<String> {
+    p.command.as_deref().map(flatten)
+}
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
 use common::{all_events, assert_replays, gone_within, image_running, unique_mock_copy, TempDir};
@@ -339,7 +345,7 @@ async fn approved_operation_runs_once() {
     let p = g.decide(UserDecision::Approve).await;
     // #149 review: the card shows the target the fingerprint binds; the title is AgentDock's.
     assert_eq!(p.title, "push agentdock/0001 to origin");
-    let target = p.command.as_deref().unwrap();
+    let target = shown_text(&p).unwrap();
     assert!(
         target.contains(r#""ref":"refs/heads/agentdock/0001""#) && target.contains(SHA2),
         "{target}"
@@ -375,6 +381,75 @@ async fn approved_operation_runs_once() {
     assert_eq!(g.op_state(), OperationState::Succeeded);
     assert_eq!(g.task_state(), TaskState::Pr);
     assert_replays(&g.store);
+}
+
+/// #149 round 4 review (note 3): `resolve_by_user` checks the host-policy card it builds from
+/// the operation's target: a target that hides a token needs a reveal, one the card cannot show
+/// whole is only denied, and neither effect runs before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn host_policy_card_checks_apply_to_resolve_by_user() {
+    use agentdock_orchestrator::ApprovalError;
+    let token = format!("ghp_{}", "0".repeat(36));
+    for (tag, target, reveal_helps) in [
+        (
+            "hidden",
+            json!({"description": "push", "remote": format!("https://{token}@example.invalid/r.git"),
+                   "ref": "refs/heads/agentdock/0001", "expected_sha": SHA2}),
+            true,
+        ),
+        (
+            "too long",
+            json!({"description": "x".repeat(70_000), "remote": "origin",
+                   "ref": "refs/heads/agentdock/0001", "expected_sha": SHA2}),
+            false,
+        ),
+    ] {
+        let g = setup(&format!("host card {tag}"), IN_PR, None);
+        let mut req = g.push(SHA2);
+        req.target = target;
+        let h = g.spawn(req, write_marker(g.marker.clone()));
+        let p = g.pending().await;
+        assert_eq!(
+            g.svc
+                .resolve_by_user(
+                    &g.task,
+                    &p.approval_id,
+                    UserDecision::Approve,
+                    &p.operation_fingerprint
+                )
+                .await,
+            Err(if reveal_helps {
+                ApprovalError::RevealRequired
+            } else {
+                ApprovalError::Incomplete
+            }),
+            "{tag}"
+        );
+        assert_eq!(g.approval_state(), ApprovalState::Pending, "{tag}");
+        if reveal_helps {
+            g.svc.reveal(&g.task, &p.approval_id).await.unwrap();
+            g.decide(UserDecision::Approve).await;
+            assert_eq!(joined(h).await.unwrap(), json!({"remote_sha": SHA2}));
+            assert_eq!(g.marker_writes(), 1, "{tag}");
+        } else {
+            g.svc.reveal(&g.task, &p.approval_id).await.unwrap();
+            assert_eq!(
+                g.svc
+                    .resolve_by_user(
+                        &g.task,
+                        &p.approval_id,
+                        UserDecision::Approve,
+                        &p.operation_fingerprint
+                    )
+                    .await,
+                Err(ApprovalError::Incomplete),
+                "revealed or not"
+            );
+            g.decide(UserDecision::Deny).await;
+            assert!(matches!(joined(h).await, Err(GuardError::Denied)));
+            assert_eq!(g.marker_writes(), 0, "{tag}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

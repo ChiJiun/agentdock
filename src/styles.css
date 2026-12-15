@@ -1543,6 +1543,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .approval-title-text { padding: 0 4px; border: 1px dashed #5f6d63; border-radius: 3px; color: #dfe7e1; }
 .approval-warning { margin: 0; padding: 4px 8px; border-left: 3px solid #e0a95b; border-radius: 3px; background: #2a2418; color: #f0dcae; font-size: 12px; }
 .approval-command { margin: 0; padding: 8px 10px; border-radius: 6px; background: #101313; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.approval-marker { display: inline-flex; align-items: center; gap: 3px; margin: 0 1px; padding: 0 5px; border: 1px solid #e0a95b; border-radius: 9px; background: #4a3a1c; color: #f0dcae; font-family: system-ui, sans-serif; font-size: 11px; font-style: italic; line-height: 1.5; vertical-align: baseline; white-space: nowrap; user-select: none; }
 .approval-locations ul, .approval-original ul { margin: 2px 0 0; padding-left: 18px; overflow-wrap: anywhere; }
 .approval-reveal-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin: 0; }
 .approval-reveal-error { font-size: 12px; color: #f0dcae; }
