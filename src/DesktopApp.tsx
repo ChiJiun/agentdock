@@ -113,10 +113,13 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   // applied, so a burst of store-changed events cannot starve the lists (same scheme as ApprovalsView).
   const seq = useRef({ started: 0, applied: 0, retries: 0 });
   const mounted = useRef(true);
-  useEffect(() => () => { mounted.current = false; }, []);
+  const retryTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; clearTimeout(retryTimer.current); };
+  }, []);
   useEffect(() => {
     const id = ++seq.current.started;
-    let retry: ReturnType<typeof setTimeout> | undefined;
     Promise.all([projectsList(), tasksList()]).then(([p, t]) => {
       if (!mounted.current || id < seq.current.applied) return;
       seq.current.applied = id;
@@ -128,9 +131,11 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     }, (err: unknown) => {
       if (!mounted.current || id < seq.current.applied) return;
       setLoadError(err instanceof Error ? err.message : String((err as { message?: unknown } | null)?.message ?? err));
-      if (seq.current.retries++ < 1) retry = setTimeout(refetch, RETRY_MS);
+      if (seq.current.retries++ < 1) {
+        clearTimeout(retryTimer.current);
+        retryTimer.current = setTimeout(refetch, RETRY_MS);
+      }
     });
-    return () => clearTimeout(retry);
   }, [version, reload, refetch]);
 
   const project = projects.find(p => p.project_id === storedId) ?? projects[0] ?? null;
@@ -194,7 +199,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <div className="topbar-actions">
           <div className="language-anchor"><button ref={langButton} className="language-toggle" onClick={() => { setMonitorOpen(false); setEnvOpen(false); setLanguageOpen(v => !v); }} aria-label={tr('header.language')} title={tr('header.language')} aria-expanded={languageOpen}><Globe2 size={14}/><span>{uiLocale === 'zh-TW' ? '繁中' : 'EN'}</span></button>{languageOpen && <LanguageSettingsPanel settings={settings} onChange={onSettings} projectId={project?.project_id ?? ''} onClose={closeLanguage}/>}</div>
           <div className="language-anchor"><button className="icon-button" onClick={() => { setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(v => !v); }} aria-label={tr('env.open')} title={tr('env.open')} aria-expanded={envOpen}><MonitorCog size={16}/></button>{envOpen && <EnvironmentPanel report={env.report} loading={env.loading} error={env.error} onRefresh={env.refresh} onClose={closeEnv}/>}</div>
-          <div className="monitor-anchor"><button ref={bell} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: 0 })} title={tr('header.monitorTitle')} aria-expanded={monitorOpen} onClick={() => { setLanguageOpen(false); setEnvOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/></button>{monitorOpen && <MonitorInbox live items={[]} dismissed={NO_DISMISSED} onDismiss={() => undefined} onSelect={() => undefined} onClose={closeMonitor}/>}</div>
+          <div className="monitor-anchor"><button ref={bell} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: 0 })} title={tr('monitor.heading')} aria-expanded={monitorOpen} onClick={() => { setLanguageOpen(false); setEnvOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/></button>{monitorOpen && <MonitorInbox live items={[]} dismissed={NO_DISMISSED} onDismiss={() => undefined} onSelect={() => undefined} onClose={closeMonitor}/>}</div>
           <button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button>
         </div>
       </header>
@@ -203,7 +208,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <div className="session-title-row"><div>
           <div className="eyebrow"><span className="eyebrow-marker"/>{project?.name}</div>
           <h1>{task.title}</h1>
-          <div className="session-summary"><span className="status" aria-label={tr('tasks.shell.statusLabel')}>{tr(TASK_STATE_KEYS[task.state])}</span></div>
+          <div className="session-summary"><span className="status"><span className="visually-hidden">{tr('tasks.shell.statusLabel')}: </span>{tr(TASK_STATE_KEYS[task.state])}</span></div>
         </div></div>
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>

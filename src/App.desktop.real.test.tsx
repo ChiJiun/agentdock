@@ -5,7 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: async () => () => undefined }));
 vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => null }));
 
-import { act } from 'react';
+import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import App from './App';
 import { DEFAULT_SETTINGS, saveLanguageSettings } from './i18n/language';
@@ -46,7 +46,7 @@ describe('desktop shell with the real task-bound components', () => {
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
-    await act(async () => { root?.render(<App/>); });
+    await act(async () => { root?.render(<StrictMode><App/></StrictMode>); });
     await flush();
     const pick = async (title: string) => {
       const item = [...container!.querySelectorAll<HTMLElement>('.task-sidebar .session-item')].find(b => b.textContent?.includes(title));
