@@ -1,0 +1,88 @@
+import type { Ref } from 'react';
+import { FolderGit2, Layers3, Plus, Settings2 } from 'lucide-react';
+import { useT } from '../i18n/context';
+import type { MessageKey } from '../i18n/messages';
+import type { TaskState } from '../ipc/contract';
+import type { ProjectView } from '../ipc/projects';
+import type { TaskView } from '../ipc/tasks';
+import { TASK_GROUPS, groupTasks, type TaskGroup } from '../lib/groupTasks';
+
+/** A new `TaskState` without a text fails `npm run typecheck` here. */
+export const TASK_STATE_KEYS: Record<TaskState, MessageKey> = {
+  queued: 'tasks.state.queued',
+  preparing: 'tasks.state.preparing',
+  running: 'tasks.state.running',
+  awaiting_approval: 'tasks.state.awaiting_approval',
+  verifying: 'tasks.state.verifying',
+  review: 'tasks.state.review',
+  pr: 'tasks.state.pr',
+  ci: 'tasks.state.ci',
+  completed: 'tasks.state.completed',
+  interrupted: 'tasks.state.interrupted',
+  failed: 'tasks.state.failed',
+  cancelled: 'tasks.state.cancelled',
+};
+
+const GROUP_KEYS: Record<TaskGroup, MessageKey> = {
+  needs_you: 'tasks.group.needs_you',
+  running: 'tasks.group.running',
+  queued: 'tasks.group.queued',
+  done: 'tasks.group.done',
+};
+
+export interface TaskSidebarProps {
+  projects: ProjectView[];
+  selectedProjectId: string | null;
+  /** The tasks of the selected project. */
+  tasks: TaskView[];
+  selectedTaskId: string | null;
+  openedFailed: ReadonlySet<string>;
+  onSelectProject: (id: string) => void;
+  onSelectTask: (id: string) => void;
+  onAddProject: () => void;
+  onManageProjects: () => void;
+  onOpenSettings: () => void;
+  /** The shell returns focus here when Settings closes. */
+  settingsRef?: Ref<HTMLButtonElement>;
+}
+
+/** Project switcher on top, then the tasks of the selected project in four fixed groups (P8-5 §1). */
+export function TaskSidebar(props: TaskSidebarProps) {
+  const tr = useT();
+  const groups = groupTasks(props.tasks, props.openedFailed);
+  return <aside className="sidebar task-sidebar">
+    <div className="side-heading">
+      <div className="product-logo"><Layers3 size={19}/></div>
+      <span className="product-wordmark">agentdock<span className="logo-period">.</span></span>
+    </div>
+    <div className="side-section" role="group" aria-label={tr('tasks.sidebar.projects')}>
+      <div className="section-label">{tr('tasks.sidebar.projects')}
+        <button type="button" onClick={props.onAddProject} aria-label={tr('tasks.sidebar.addProject')} title={tr('tasks.sidebar.addProject')}><Plus size={14}/></button>
+      </div>
+      {props.projects.length === 0 && <div className="empty-sidebar">{tr('tasks.sidebar.noProjects')}</div>}
+      {props.projects.map(project => <button
+        key={project.project_id}
+        type="button"
+        className={`project-item ${project.project_id === props.selectedProjectId ? 'project-active' : ''}`}
+        aria-current={project.project_id === props.selectedProjectId ? 'page' : undefined}
+        onClick={() => props.onSelectProject(project.project_id)}
+      ><FolderGit2 size={16}/><span>{project.name}</span></button>)}
+      <button type="button" className="settings-link" onClick={props.onManageProjects}>{tr('tasks.sidebar.manage')}</button>
+    </div>
+    <div className="side-section session-section" role="group" aria-label={tr('tasks.sidebar.tasks')}>
+      {TASK_GROUPS.map(group => <div key={group} data-task-group={group}>
+        <div className="section-label"><span>{tr(GROUP_KEYS[group])}</span> <b>{groups[group].length}</b></div>
+        {groups[group].map(task => <button
+          key={task.task_id}
+          type="button"
+          className={`session-item ${task.task_id === props.selectedTaskId ? 'session-selected' : ''}`}
+          aria-current={task.task_id === props.selectedTaskId ? 'page' : undefined}
+          onClick={() => props.onSelectTask(task.task_id)}
+        ><span className="session-text"><strong>{task.title}</strong><small>{tr(TASK_STATE_KEYS[task.state])}</small></span></button>)}
+      </div>)}
+    </div>
+    <div className="sidebar-bottom">
+      <button ref={props.settingsRef} className="settings-link" type="button" title={tr('nav.settings')} onClick={props.onOpenSettings}><Settings2 size={16}/> {tr('nav.settings')}</button>
+    </div>
+  </aside>;
+}

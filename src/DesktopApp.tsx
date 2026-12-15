@@ -1,0 +1,201 @@
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Bell, Bot, ChevronRight, FileDiff, FolderGit2, Globe2, MonitorCog, PanelRightClose, Plus } from 'lucide-react';
+import { AcceptanceChecklist } from './components/AcceptanceChecklist';
+import { AddProjectDialog } from './components/AddProjectDialog';
+import { ApprovalsView } from './components/ApprovalCard';
+import { ChangesView } from './components/ChangesPanel';
+import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPanel';
+import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
+import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
+import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
+import { MonitorInbox } from './components/MonitorInbox';
+import { SettingsView } from './components/SettingsView';
+import { StartupGate } from './components/StartupBanner';
+import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
+import { TaskActions } from './components/TaskActions';
+import { useStoreChanges } from './hooks/useStoreChanges';
+import { LanguageProvider, useT } from './i18n/context';
+import { loadLanguageSettings, resolveUiLocale, saveLanguageSettings, type LanguageSettings } from './i18n/language';
+import type { TaskState } from './ipc/contract';
+import { projectsList, type ProjectView } from './ipc/projects';
+import { tasksList, type TaskView } from './ipc/tasks';
+
+/** A UI preference only; the registry (`projects_list`) stays the authority. */
+export const SELECTED_PROJECT_KEY = 'agentdock.selectedProject.v1';
+/** Retry once after a failed read (startup is not finished yet); there is no polling while reads succeed. */
+const RETRY_MS = 1500;
+/** The bell has no source before P8-2 (`attention_list`); it never shows demo items. */
+const NO_DISMISSED: Set<string> = new Set();
+const DEFINABLE: readonly TaskState[] = ['queued', 'preparing', 'running'];
+
+function storedProject(): string | null {
+  try { return window.localStorage.getItem(SELECTED_PROJECT_KEY); } catch { return null; }
+}
+function storeProject(id: string): void {
+  try { window.localStorage.setItem(SELECTED_PROJECT_KEY, id); } catch { /* a preference only */ }
+}
+
+type InspectorTab = 'changes' | 'checks' | 'acceptance';
+const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance'];
+
+function DesktopInspector({ task, onClose, onChanged }: { task: TaskView; onClose: () => void; onChanged: () => void }) {
+  const tr = useT();
+  const [tab, setTab] = useState<InspectorTab>('changes');
+  const polled = useChecksPolling(task.task_id, tab === 'checks');
+  const failed = failedCount(polled.checks);
+  const labels: Record<InspectorTab, string> = {
+    changes: tr('inspector.changes'),
+    checks: failed > 0 ? tr('inspector.checksFailed', { count: failed }) : tr('inspector.checks'),
+    acceptance: tr('inspector.acceptance'),
+  };
+  function handleTabKeys(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
+    const current = TAB_ORDER.indexOf(tab);
+    let next = current;
+    if (event.key === 'ArrowRight') next = (current + 1) % TAB_ORDER.length;
+    else if (event.key === 'ArrowLeft') next = (current + TAB_ORDER.length - 1) % TAB_ORDER.length;
+    else if (event.key === 'Home') next = 0;
+    else if (event.key === 'End') next = TAB_ORDER.length - 1;
+    else return;
+    event.preventDefault();
+    setTab(TAB_ORDER[next]!);
+    event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
+  }
+  return <aside className="inspector">
+    <div className="inspector-header"><strong>{tr('inspector.workspace')}</strong><button className="icon-button" onClick={onClose} aria-label={tr('inspector.close')}><PanelRightClose size={17}/></button></div>
+    <div className="inspector-tabs" role="tablist" aria-label={tr('inspector.tabs')} onKeyDown={handleTabKeys}>
+      {TAB_ORDER.map(id => <button key={id} id={`inspector-tab-${id}`} role="tab" tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls="inspector-pane" onClick={() => setTab(id)}>{labels[id]}</button>)}
+    </div>
+    <div className="inspector-body" id="inspector-pane" role="tabpanel" aria-labelledby={`inspector-tab-${tab}`}>
+      {tab === 'changes' && <ChangesView taskId={task.task_id}/>}
+      {tab === 'checks' && <ChecksTab taskId={task.task_id} taskState={task.state} poll={polled}/>}
+      {tab === 'acceptance' && <AcceptanceChecklist
+        key={task.task_id}
+        taskId={task.task_id}
+        checklist={task.acceptance ?? undefined}
+        canDefine={DEFINABLE.includes(task.state)}
+        onChanged={onChanged}
+      />}
+    </div>
+  </aside>;
+}
+
+function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings; onSettings: (s: LanguageSettings) => void }) {
+  const tr = useT();
+  const uiLocale = resolveUiLocale(settings);
+  const { version } = useStoreChanges();
+  const [reload, setReload] = useState(0);
+  const refetch = useCallback(() => setReload(n => n + 1), []);
+  const [projects, setProjects] = useState<ProjectView[]>([]);
+  const [tasks, setTasks] = useState<TaskView[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string>();
+  const [storedId, setStoredId] = useState<string | null>(storedProject);
+  const [taskId, setTaskId] = useState<string | null>(null);
+  const [openedFailed, setOpenedFailed] = useState<ReadonlySet<string>>(() => new Set());
+  const [addingProject, setAddingProject] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
+  const [envOpen, setEnvOpen] = useState(false);
+  const [languageOpen, setLanguageOpen] = useState(false);
+  const [monitorOpen, setMonitorOpen] = useState(false);
+  const [showInspector, setShowInspector] = useState(true);
+  const env = useEnvironmentReport(true);
+  const settingsButton = useRef<HTMLButtonElement>(null);
+  const langButton = useRef<HTMLButtonElement>(null);
+  const bell = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    let alive = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    Promise.all([projectsList(), tasksList()]).then(([p, t]) => {
+      if (!alive) return;
+      setProjects(p);
+      setTasks(t);
+      setLoadError(undefined);
+      setLoaded(true);
+    }, (err: unknown) => {
+      if (!alive) return;
+      setLoadError(err instanceof Error ? err.message : String((err as { message?: unknown } | null)?.message ?? err));
+      retry = setTimeout(refetch, RETRY_MS);
+    });
+    return () => {
+      alive = false;
+      clearTimeout(retry);
+    };
+  }, [version, reload, refetch]);
+
+  const project = projects.find(p => p.project_id === storedId) ?? projects[0] ?? null;
+  const projectTasks = useMemo(() => tasks.filter(t => t.project_id === project?.project_id), [tasks, project]);
+  const task = projectTasks.find(t => t.task_id === taskId) ?? null;
+  const failedTaskId = task?.state === 'failed' ? task.task_id : null;
+  useEffect(() => {
+    if (failedTaskId !== null) setOpenedFailed(old => old.has(failedTaskId) ? old : new Set(old).add(failedTaskId));
+  }, [failedTaskId]);
+
+  const selectProject = (id: string) => { storeProject(id); setStoredId(id); setTaskId(null); };
+  const openSettings = (section?: string) => {
+    setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(false);
+    setSettingsOpen({ section });
+  };
+  const closeSettings = useCallback(() => { setSettingsOpen(null); settingsButton.current?.focus(); }, []);
+  const closeLanguage = useCallback(() => { setLanguageOpen(false); langButton.current?.focus(); }, []);
+  const closeMonitor = useCallback(() => { setMonitorOpen(false); bell.current?.focus(); }, []);
+  const closeEnv = useCallback(() => setEnvOpen(false), []);
+  const onAdded = (view: ProjectView) => { setAddingProject(false); selectProject(view.project_id); refetch(); };
+
+  return <div className="app-shell" style={{ height: 'auto', flex: 1 }}>
+    <TaskSidebar
+      projects={projects}
+      selectedProjectId={project?.project_id ?? null}
+      tasks={projectTasks}
+      selectedTaskId={task?.task_id ?? null}
+      openedFailed={openedFailed}
+      onSelectProject={selectProject}
+      onSelectTask={setTaskId}
+      onAddProject={() => setAddingProject(true)}
+      onManageProjects={() => openSettings('projects')}
+      onOpenSettings={() => openSettings()}
+      settingsRef={settingsButton}
+    />
+    <main className="main">
+      <header className="topbar">
+        <div className="breadcrumbs"><FolderGit2 size={15}/><span>{project?.name ?? ''}</span>{task && <><ChevronRight size={13}/><strong>{task.title}</strong></>}</div>
+        <div className="topbar-actions">
+          <div className="language-anchor"><button ref={langButton} className="language-toggle" onClick={() => { setMonitorOpen(false); setEnvOpen(false); setLanguageOpen(v => !v); }} aria-label={tr('header.language')} title={tr('header.language')} aria-expanded={languageOpen}><Globe2 size={14}/><span>{uiLocale === 'zh-TW' ? '繁中' : 'EN'}</span></button>{languageOpen && <LanguageSettingsPanel settings={settings} onChange={onSettings} projectId={project?.project_id ?? ''} onClose={closeLanguage}/>}</div>
+          <div className="language-anchor"><button className="icon-button" onClick={() => { setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(v => !v); }} aria-label={tr('env.open')} title={tr('env.open')} aria-expanded={envOpen}><MonitorCog size={16}/></button>{envOpen && <EnvironmentPanel report={env.report} loading={env.loading} error={env.error} onRefresh={env.refresh} onClose={closeEnv}/>}</div>
+          <div className="monitor-anchor"><button ref={bell} className={`icon-button monitor-bell ${monitorOpen ? 'monitor-bell-active' : ''}`} aria-label={tr('header.notifications', { count: 0 })} title={tr('header.monitorTitle')} aria-expanded={monitorOpen} onClick={() => { setLanguageOpen(false); setEnvOpen(false); setMonitorOpen(v => !v); }}><Bell size={17}/></button>{monitorOpen && <MonitorInbox items={[]} dismissed={NO_DISMISSED} onDismiss={() => undefined} onSelect={() => undefined} onClose={closeMonitor}/>}</div>
+          <button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button>
+        </div>
+      </header>
+      {loadError !== undefined && <div className="preview-banner" role="alert"><span>{tr('tasks.shell.loadFailed', { message: loadError })}</span></div>}
+      {task !== null ? <section className="session-content">
+        <div className="session-title-row"><div>
+          <div className="eyebrow"><span className="eyebrow-marker"/>{project?.name}</div>
+          <h1>{task.title}</h1>
+          <div className="session-summary"><span className="status" aria-label={tr('tasks.shell.statusLabel')}>{tr(TASK_STATE_KEYS[task.state])}</span></div>
+        </div></div>
+        <TaskActions key={task.task_id} task={task} onChanged={refetch}/>
+        <InterruptedTaskNotice key={task.task_id} task={task} onChanged={refetch}/>
+        <ApprovalsView taskId={task.task_id} taskName={task.title}/>
+      </section> : <section className="empty-main">
+        <Bot size={32}/>
+        {loaded && project === null ? <>
+          <h1>{tr('tasks.shell.noProjectTitle')}</h1><p>{tr('tasks.shell.noProjectHelp')}</p>
+          <button type="button" className="primary-button" onClick={() => setAddingProject(true)}><Plus size={16}/> {tr('tasks.sidebar.addProject')}</button>
+        </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
+      </section>}
+    </main>
+    {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch}/>}
+    {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
+    {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
+  </div>;
+}
+
+/** The desktop shell (`isTauri()`): IPC data only; no demo array is imported here. */
+export function DesktopApp() {
+  const [settings, setSettings] = useState<LanguageSettings>(loadLanguageSettings);
+  const uiLocale = resolveUiLocale(settings);
+  useEffect(() => saveLanguageSettings(settings), [settings]);
+  useEffect(() => { document.documentElement.lang = uiLocale; }, [uiLocale]);
+  return <LanguageProvider locale={uiLocale}><StartupGate><DesktopWorkspace settings={settings} onSettings={setSettings}/></StartupGate></LanguageProvider>;
+}
