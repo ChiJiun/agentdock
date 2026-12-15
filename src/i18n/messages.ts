@@ -598,7 +598,7 @@ const en = {
   'tasks.shell.noTask': 'Select a task in the sidebar.',
   'tasks.shell.loading': 'Reading projects and tasks…',
   'tasks.shell.loadFailed': 'Projects or tasks could not be read: {message}',
-  'tasks.shell.statusLabel': 'Task state',
+  'tasks.shell.statusLabel': 'Task state: ',
   'inspector.acceptance': 'Acceptance',
   'settings.section.projects': 'Projects',
 } as const;
@@ -1202,7 +1202,7 @@ const zh: Record<MessageKey, string> = {
   'tasks.shell.noTask': '請在側邊欄選擇一個任務。',
   'tasks.shell.loading': '正在讀取專案與任務…',
   'tasks.shell.loadFailed': '無法讀取專案或任務：{message}',
-  'tasks.shell.statusLabel': '任務狀態',
+  'tasks.shell.statusLabel': '任務狀態：',
   'inspector.acceptance': '驗收',
   'settings.section.projects': '專案',
 };

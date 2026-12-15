@@ -61,4 +61,24 @@ describe('desktop shell with the real task-bound components', () => {
     expect(ids('approvals_pending')).toContain('t2');
     expect(ids('changes_summary')).toContain('t2');
   });
+
+  it('an unsent acceptance draft does not follow the user to another task', async () => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => { root?.render(<StrictMode><App/></StrictMode>); });
+    await flush();
+    const click = async (el: HTMLElement | undefined) => { expect(el).toBeTruthy(); await act(async () => { el!.click(); }); await flush(); };
+    const pick = (title: string) => [...container!.querySelectorAll<HTMLElement>('.task-sidebar .session-item')].find(b => b.textContent?.includes(title));
+    await click(pick('First'));
+    await click([...container.querySelectorAll<HTMLElement>('[role="tab"]')].find(t => t.textContent === 'Acceptance'));
+    const draft = () => container!.querySelector<HTMLTextAreaElement>('textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(draft(), 'half-typed');
+      draft().dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    expect(draft().value).toBe('half-typed');
+    await click(pick('Second'));
+    expect(draft().value).toBe('');
+  });
 });

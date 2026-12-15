@@ -181,7 +181,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <div className="session-title-row"><div>
           <div className="eyebrow"><span className="eyebrow-marker"/>{project?.name}</div>
           <h1>{task.title}</h1>
-          <div className="session-summary"><span className="status"><span className="visually-hidden">{tr('tasks.shell.statusLabel')}: </span>{tr(TASK_STATE_KEYS[task.state])}</span></div>
+          <div className="session-summary"><span className="status"><span className="visually-hidden">{tr('tasks.shell.statusLabel')}</span>{tr(TASK_STATE_KEYS[task.state])}</span></div>
         </div></div>
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>

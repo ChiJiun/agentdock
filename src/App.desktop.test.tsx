@@ -40,6 +40,7 @@ import { demoProjects, demoSessions } from './demo';
 import { DEFAULT_SETTINGS, saveLanguageSettings } from './i18n/language';
 import { t } from './i18n/messages';
 import { RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
+import { TASK_STATES } from './ipc/contract';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
 
@@ -411,5 +412,34 @@ describe('desktop shell (Tauri mode)', () => {
     await click(sidebarTask(page, 'Reviewing'));
     expect(q(page, '.task-actions')).not.toBeNull();
     expect([...page.querySelectorAll('[role="tab"]')].map(t => t.textContent)).toEqual(['Changes', 'Checks', 'Acceptance']);
+  });
+
+  it('canDefine is true only in queued, preparing and running', async () => {
+    data.tasks = TASK_STATES.map(state => ({
+      ...task(`s-${state}`, 'p1', state, `[${state}]`),
+      interruption: state === 'interrupted' ? { reason: 'process_crashed' as const, phase: 'running' as const } : null,
+    }));
+    const page = await render();
+    await click(sidebarTask(page, `[${TASK_STATES[0]}]`));
+    await click(button(page, 'Acceptance'));
+    for (const state of TASK_STATES) {
+      await click(sidebarTask(page, `[${state}]`));
+      expect(q(page, '[data-testid="acceptance"]')!.dataset.canDefine, state).toBe(['queued', 'preparing', 'running'].includes(state) ? 'true' : 'false');
+    }
+  });
+
+  it('a failed action on one task does not leave its error on the next task', async () => {
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'task_pause') throw { code: 'internal', message: 'boom' };
+      return base(c, a);
+    });
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Pause'));
+    expect(q(page, '.task-actions [role="alert"]')).not.toBeNull();
+    await click(sidebarTask(page, 'Add tests'));
+    expect(q(page, '.task-actions')).not.toBeNull();
+    expect(q(page, '.task-actions [role="alert"]')).toBeNull();
   });
 });
