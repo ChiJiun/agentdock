@@ -46,3 +46,26 @@ fn session_reads_filter_by_session_and_page_both_ways() {
         .unwrap()
         .is_empty());
 }
+
+#[test]
+fn session_events_before_is_scoped_to_the_authority() {
+    let dir = common::temp_dir();
+    let store = Store::open(common::opts(&dir)).unwrap();
+    for env in common::load_jsonl(&common::fixtures_dir().join("01-happy-path-pr.jsonl")) {
+        store.replay_fixture_event(env).unwrap();
+    }
+    let primary = SessionId::parse("ses_01JDQ001000000000000000001").unwrap();
+    let local = AuthorityId::local();
+    assert!(
+        !store
+            .session_events_before(&local, &primary, u64::MAX, 10)
+            .unwrap()
+            .is_empty(),
+        "precondition: the session has events in the local authority"
+    );
+    let other = AuthorityId::parse("remote:other-box").unwrap();
+    assert!(store
+        .session_events_before(&other, &primary, u64::MAX, 10)
+        .unwrap()
+        .is_empty());
+}

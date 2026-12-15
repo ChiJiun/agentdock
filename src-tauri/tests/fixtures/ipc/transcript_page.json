@@ -1,4 +1,16 @@
 {
+  "page": {
+    "items": [
+      { "kind": "user_prompt", "seq": 1, "turn_id": "trn_01JDQ001000000000000000001", "origin": "user", "text": "Fix it." },
+      { "kind": "agent_text", "first_seq": 2, "last_seq": 3, "turn_id": "trn_01JDQ001000000000000000001", "channel": "agent_message", "text": "Token [REDACTED:api_key] is not logged." },
+      { "kind": "user_prompt", "seq": 5, "turn_id": "trn_01JDQ001000000000000000002", "origin": "user", "text": "Fix it." },
+      { "kind": "user_prompt", "seq": 7, "turn_id": "trn_01JDQ001000000000000000003", "origin": "user", "text": "Fix it." }
+    ],
+    "first_seq": 1,
+    "last_seq": 7,
+    "has_earlier": false,
+    "turn_running": true
+  },
   "sessions": [
     { "session_id": "ses_01JDQ006000000000000000001", "role": "primary", "state": "closed", "adapter_id": "claude-code", "outcome": "superseded", "live": false },
     { "session_id": "ses_01JDQ006000000000000000002", "role": "repair", "state": "idle", "adapter_id": "claude-code", "supersedes_session_id": "ses_01JDQ006000000000000000001", "live": true },
@@ -7,5 +19,6 @@
   "single": [
     { "session_id": "ses_01JDQ006000000000000000001", "role": "primary", "state": "idle", "adapter_id": "claude-code", "live": true }
   ],
-  "error_codes": ["starting", "startup_failed", "internal", "unknown_task", "store_error"]
+  "item_kinds": ["user_prompt", "agent_text"],
+  "error_codes": ["starting", "startup_failed", "internal", "not_found", "bad_cursor", "unknown_task", "store_error"]
 }
