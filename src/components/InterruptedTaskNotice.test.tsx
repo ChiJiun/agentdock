@@ -55,6 +55,30 @@ function answer(status: () => Promise<unknown>, confirm: () => Promise<unknown> 
   });
 }
 
+function errorCode(code: string): string {
+  const found = TASK_ERROR_CODES.find(c => c === code);
+  expect(found, code).toBeDefined();
+  return found!;
+}
+
+function trustCode(code: string): string {
+  const found = TRUST_ERROR_CODES.find(c => c === code);
+  expect(found, code).toBeDefined();
+  return found!;
+}
+
+function catalogCode(code: string): string {
+  const found = Object.keys(catalogs['en-US']).find(k => k === `tasks.error.${code}`);
+  expect(found, code).toBeDefined();
+  return code;
+}
+
+async function rerender(task: TaskView) {
+  await act(async () => {
+    root?.render(<LanguageProvider locale="en-US"><InterruptedTaskNotice task={task} onChanged={vi.fn()}/></LanguageProvider>);
+  });
+}
+
 function calls(command: string) {
   return tauri.invoke.mock.calls.filter(([c]) => c === command);
 }
@@ -191,7 +215,7 @@ describe('InterruptedTaskNotice', () => {
   });
 
   it('resume_failure_is_shown', async () => {
-    tauri.invoke.mockImplementation(() => Promise.reject({ code: 'transition_refused', message: 'raw' }));
+    tauri.invoke.mockImplementation(() => Promise.reject({ code: errorCode('transition_refused'), message: 'raw' }));
     const { page, onChanged } = await render(interrupted('user_paused'));
     await click(button(page, 'Resume task'));
     expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
@@ -225,10 +249,11 @@ describe('InterruptedTaskNotice', () => {
     const { page, onChanged } = await render(interrupted(TRUST));
     await click(button(page, 'Review workspace trust'));
     const dialog = page.querySelector('[role="dialog"]') as HTMLElement;
-    const dialogResume = button(dialog, 'Resume task');
+    expect(button(dialog, 'Resume task')).toBeDefined();
     // the Notice's own buttons are behind the dialog in the DOM; press Cancel through them
     await click([...page.querySelectorAll('.interrupted-notice > .composer-buttons button')].find(b => b.textContent === 'Cancel task') as HTMLElement);
-    await click(dialogResume);
+    expect(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Resume task')).toBeUndefined();
+    expect(page.querySelector('[role="dialog"]')).not.toBeNull();
     expect(calls('task_resume')).toHaveLength(0);
     await act(async () => { finish(); });
     expect(calls('task_cancel')).toHaveLength(1);
@@ -237,7 +262,7 @@ describe('InterruptedTaskNotice', () => {
 
   it('resume_failure_from_dialog_closes_it_and_shows_the_error', async () => {
     tauri.invoke.mockImplementation((command: string) =>
-      command === 'workspace_trust_status' ? Promise.resolve(trust.trusted) : Promise.reject({ code: 'transition_refused', message: 'raw' }));
+      command === 'workspace_trust_status' ? Promise.resolve(trust.trusted) : Promise.reject({ code: errorCode('transition_refused'), message: 'raw' }));
     const { page, onChanged } = await render(interrupted(TRUST));
     await click(button(page, 'Review workspace trust'));
     await click(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Resume task'));
@@ -247,7 +272,7 @@ describe('InterruptedTaskNotice', () => {
   });
 
   it('starting_and_startup_failed_have_their_own_text', async () => {
-    for (const [code, text] of [['starting', 'AgentDock is still starting.'], ['startup_failed', 'AgentDock failed to start; tasks are unavailable.']]) {
+    for (const [code, text] of [[catalogCode('starting'), 'AgentDock is still starting.'], [catalogCode('startup_failed'), 'AgentDock failed to start; tasks are unavailable.']]) {
       tauri.invoke.mockImplementation(() => Promise.reject({ code, message: 'raw' }));
       const { page } = await render(interrupted('user_paused'));
       await click(button(page, 'Resume task'));
@@ -258,7 +283,7 @@ describe('InterruptedTaskNotice', () => {
   });
 
   it('digest_mismatch_rescans_and_keeps_resume_and_cancel', async () => {
-    answer(async () => trust.needs_confirmation, async () => Promise.reject({ code: TRUST_ERROR_CODES[1], message: 'changed' }));
+    answer(async () => trust.needs_confirmation, async () => Promise.reject({ code: trustCode('trust_digest_mismatch'), message: 'changed' }));
     const { page } = await render(interrupted(TRUST));
     await click(button(page, 'Review workspace trust'));
     const dialog = page.querySelector('[role="dialog"]') as HTMLElement;
@@ -269,7 +294,7 @@ describe('InterruptedTaskNotice', () => {
   });
 
   it('trust_required_on_confirm_keeps_cancel_working', async () => {
-    answer(async () => trust.needs_confirmation, async () => Promise.reject({ code: TRUST_ERROR_CODES[0], message: trust.needs_confirmation.reason }));
+    answer(async () => trust.needs_confirmation, async () => Promise.reject({ code: trustCode('trust_required'), message: trust.needs_confirmation.reason }));
     const { page } = await render(interrupted(TRUST));
     await click(button(page, 'Review workspace trust'));
     await click(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Trust this workspace'));
@@ -288,13 +313,75 @@ describe('InterruptedTaskNotice', () => {
     expect(document.activeElement).toBe(review);
   });
 
-  it('focus_returns_to_the_button_after_a_failure', async () => {
-    tauri.invoke.mockImplementation(() => Promise.reject({ code: 'transition_refused', message: 'raw' }));
+  it('failure_focuses_the_alert_not_cancel', async () => {
+    tauri.invoke.mockImplementation(() => Promise.reject({ code: errorCode('transition_refused'), message: 'raw' }));
     const { page } = await render(interrupted('user_paused'));
-    const cancel = button(page, 'Cancel task')!;
-    await click(cancel);
+    await click(button(page, 'Cancel task'));
     await act(async () => { await new Promise(r => setTimeout(r, 10)); });
-    expect(document.activeElement).toBe(cancel);
+    const alert = page.querySelector('[role="alert"]');
+    expect(alert?.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(alert);
+  });
+
+  it('retry_after_a_failure_runs_again', async () => {
+    tauri.invoke.mockImplementationOnce(() => Promise.reject({ code: errorCode('transition_refused'), message: 'raw' }));
+    const { page, onChanged } = await render(interrupted('user_paused'));
+    await click(button(page, 'Resume task'));
+    expect(onChanged).not.toHaveBeenCalled();
+    await click(button(page, 'Resume task'));
+    expect(calls('task_resume')).toHaveLength(2);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('cancel_retry_after_a_failure_runs_again', async () => {
+    tauri.invoke.mockImplementationOnce(() => Promise.reject({ code: errorCode('transition_refused'), message: 'raw' }));
+    const { page, onChanged } = await render(interrupted('user_paused'));
+    await click(button(page, 'Cancel task'));
+    await click(button(page, 'Cancel task'));
+    expect(calls('task_cancel')).toHaveLength(2);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('onChanged_throwing_is_not_shown_as_an_action_failure', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const { page } = await render(interrupted('user_paused'), vi.fn(() => { throw new Error('refetch broke'); }));
+    await click(button(page, 'Resume task'));
+    expect(calls('task_resume')).toHaveLength(1);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+    log.mockRestore();
+  });
+
+  it('dialog_closes_when_the_task_changes_and_does_not_reload_trust', async () => {
+    const { page } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    expect(calls('workspace_trust_status')).toHaveLength(1);
+    await rerender({ ...interrupted(TRUST), task_id: 'tsk_other' });
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    expect(calls('workspace_trust_status')).toHaveLength(1);
+    expect(button(page, 'Review workspace trust')).toBeDefined();
+  });
+
+  it('dialog_does_not_reappear_when_the_same_task_returns_to_interrupted', async () => {
+    const { page } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    expect(page.querySelector('[role="dialog"]')).not.toBeNull();
+    await rerender({ ...base, state: 'running', interruption: null });
+    expect(page.innerHTML).toBe('');
+    await rerender(interrupted(TRUST));
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    expect(calls('workspace_trust_status')).toHaveLength(1);
+  });
+
+  it('changing_task_does_not_move_focus_to_the_review_button', async () => {
+    const { page } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    const other = document.createElement('input');
+    document.body.appendChild(other);
+    other.focus();
+    await rerender({ ...interrupted(TRUST), task_id: 'tsk_other' });
+    expect(document.activeElement).toBe(other);
+    other.remove();
   });
 
   it('task_error_codes_match_fixture', () => {
