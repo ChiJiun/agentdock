@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useId, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { useStoreChanges } from '../hooks/useStoreChanges';
@@ -41,11 +41,18 @@ function nextPicked(previous: Loaded | null, list: TaskSessionView[]): string | 
 
 /**
  * Session tabs of one task. `onSelect` reports the selected session (null while none exists), so a
- * transcript, the composer and the environment warning can follow it. Results of a request that
+ * transcript, the composer and the environment warning can follow it; `onLive` reports the task's
+ * live session whichever tab is shown, so a composer can stay mounted behind a read-only tab. Results of a request that
  * started under another `taskId` are dropped; mount with `key={taskId}` as well.
  */
-export function TaskSessionTabs({ taskId, onSelect }: { taskId: string; onSelect: (session: TaskSessionView | null) => void }) {
+export function TaskSessionTabs({ taskId, onSelect, onLive }: {
+  taskId: string;
+  onSelect: (session: TaskSessionView | null) => void;
+  onLive?: (session: TaskSessionView | null) => void;
+}) {
   const tr = useT();
+  const uid = useId();
+  const panelId = `${uid}-panel`;
   const { version } = useStoreChanges();
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [error, setError] = useState<string>();
@@ -57,6 +64,8 @@ export function TaskSessionTabs({ taskId, onSelect }: { taskId: string; onSelect
   const wanted = useRef<string | null>(null);
   const report = useRef(onSelect);
   report.current = onSelect;
+  const reportLive = useRef(onLive);
+  reportLive.current = onLive;
   const tabs = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -88,6 +97,8 @@ export function TaskSessionTabs({ taskId, onSelect }: { taskId: string; onSelect
   const selected = effectiveSession(loaded);
   const selectedId = selected?.session_id ?? null;
   useEffect(() => { report.current(selected); }, [selectedId, selected?.state, selected?.live, selected?.adapter_id]);
+  const live = loaded?.list.find(s => s.live) ?? null;
+  useEffect(() => { reportLive.current?.(live); }, [live?.session_id, live?.state]);
 
   useEffect(() => {
     wanted.current = selectedId;
@@ -102,10 +113,17 @@ export function TaskSessionTabs({ taskId, onSelect }: { taskId: string; onSelect
       if (wanted.current !== selectedId || id < configSeq.current.applied) return;
       setConfigFailed(selectedId);
     });
-  }, [selectedId, version]);
+  // Not on every store change: a burst of events during a stream would re-read it up to 10 times a second.
+  }, [selectedId, selected?.state]);
 
-  if (loaded === null || loaded.list.length === 0) {
+  if (loaded === null) {
     return error === undefined ? null : <p className="session-tabs-error" role="alert">{error}</p>;
+  }
+  if (loaded.list.length === 0) {
+    return <div className="session-tabs">
+      <p className="session-tabs-note" role="status">{tr('taskSessions.empty')}</p>
+      {error !== undefined && <p className="session-tabs-error" role="alert">{error}</p>}
+    </div>;
   }
   const { list } = loaded;
   const replaced = new Set(list.flatMap(s => s.supersedes_session_id === undefined ? [] : [s.supersedes_session_id]));
@@ -113,7 +131,8 @@ export function TaskSessionTabs({ taskId, onSelect }: { taskId: string; onSelect
   const label = (s: TaskSessionView) => {
     if (s.role === 'repair') repairs += 1;
     const name = tr(ROLE_KEYS[s.role], { n: repairs });
-    return replaced.has(s.session_id) || s.outcome === 'superseded' ? tr('taskSessions.replaced', { name }) : name;
+    if (replaced.has(s.session_id) || s.outcome === 'superseded') return tr('taskSessions.replaced', { name });
+    return s.live && list.length > 1 ? tr('taskSessions.live', { name }) : name;
   };
   const labels = list.map(label);
   const pick = (index: number) => {
@@ -136,15 +155,22 @@ export function TaskSessionTabs({ taskId, onSelect }: { taskId: string; onSelect
         key={s.session_id}
         type="button"
         role="tab"
+        id={`${uid}-tab-${s.session_id}`}
+        aria-controls={panelId}
         data-session-id={s.session_id}
         tabIndex={s.session_id === selectedId ? 0 : -1}
         aria-selected={s.session_id === selectedId}
         onClick={() => pick(index)}
       >{labels[index]}</button>)}
     </div>
-    {selected !== null && !selected.live && <p className="session-tabs-note" role="note">{tr('taskSessions.readOnly')}</p>}
     {error !== undefined && <p className="session-tabs-error" role="alert">{error}</p>}
-    {config !== null && config.sessionId === selectedId && <SessionConfigBadge view={config.view}/>}
-    {configFailed === selectedId && config?.sessionId !== selectedId && <p className="session-tabs-error" role="alert">{tr('taskSessions.configFailed')}</p>}
+    <div id={panelId} role="tabpanel" aria-labelledby={selectedId === null ? undefined : `${uid}-tab-${selectedId}`}>
+      {selected !== null && !selected.live && <p className="session-tabs-note" role="note">
+        {tr('taskSessions.readOnly')}
+        {live !== null && <> <button type="button" onClick={() => pick(list.findIndex(s => s.session_id === live.session_id))}>{tr('taskSessions.goLive')}</button></>}
+      </p>}
+      {config !== null && config.sessionId === selectedId && <SessionConfigBadge view={config.view}/>}
+      {configFailed === selectedId && config?.sessionId !== selectedId && <p className="session-tabs-error" role="alert">{tr('taskSessions.configFailed')}</p>}
+    </div>
   </div>;
 }
