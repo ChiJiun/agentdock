@@ -89,25 +89,37 @@ fn wait_for_head(seen: &Seen, head: u64) {
     }
 }
 
+/// One append per millisecond or so: enough to span several windows.
+const APPENDS: usize = 400;
+
 #[test]
 fn emitter_coalesces() {
     let temp = Temp::new("coalesce");
     let store = temp.store();
     let (seen, task) = start(&store, store.subscribe());
-    for _ in 0..50 {
+    let began = Instant::now();
+    for _ in 0..APPENDS {
         append(&store, 1);
+        std::thread::sleep(Duration::from_millis(1));
     }
-    wait_for_head(&seen, 50);
+    wait_for_head(&seen, APPENDS as u64);
     task.abort();
     let seen = seen.lock().unwrap().clone();
     assert_eq!(
         seen.last().map(|s| s.1),
-        Some(50),
+        Some(APPENDS as u64),
         "the last change is always emitted"
     );
+    let elapsed = seen.last().unwrap().0 - began;
     assert!(
-        seen.len() >= 2,
-        "the first change goes out at once, the rest later: {seen:?}"
+        elapsed >= EMIT_WINDOW * 3,
+        "precondition: the appends span several windows ({elapsed:?})"
+    );
+    let windows = elapsed.as_millis() / EMIT_WINDOW.as_millis();
+    assert!(
+        seen.len() as u128 <= windows + 2,
+        "{} emits in {elapsed:?}: {seen:?}",
+        seen.len()
     );
     for pair in seen.windows(2) {
         let gap = pair[1].0 - pair[0].0;

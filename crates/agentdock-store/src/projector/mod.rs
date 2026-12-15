@@ -332,6 +332,38 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// `adapter_id` of the task's `task.created` (#179), read through the `events_task` index.
+    /// `Ok(None)`: no `task.created`, or one written before the field existed. A `task.created`
+    /// that does not decode is an error, never "absent" (the message carries no payload).
+    pub fn task_created_adapter(&self, task: &TaskId) -> Result<Option<AdapterId>> {
+        let guard = self.lock();
+        let json: Option<String> = guard
+            .conn
+            .query_row(
+                "SELECT envelope_json FROM events WHERE task_id = ?1 AND type = 'task.created' \
+                 ORDER BY seq LIMIT 1",
+                [task.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else {
+            return Ok(None);
+        };
+        let undecodable = |what: &str| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                Type::Text,
+                format!("task.created of {} does not decode: {what}", task.as_str()).into(),
+            )
+        };
+        let envelope: EventEnvelope =
+            serde_json::from_str(&json).map_err(|_| undecodable("envelope"))?;
+        match envelope.body().map_err(|_| undecodable("payload"))? {
+            EventBody::TaskCreated(created) => Ok(created.adapter_id),
+            _ => Err(undecodable("type").into()),
+        }
+    }
+
     /// P3-10b: the session's latest config snapshot, its permission request count and its
     /// edit / delete / move tool calls (read from the events; both reads under the one store lock,
     /// so no append runs between them). `None` for an unknown session.

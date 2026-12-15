@@ -275,7 +275,7 @@ pub struct TaskDeps {
     pub adapters: AdapterLookup,
 }
 
-/// What `create` was given beyond `task.created`.
+/// What `create` was given, kept for this process.
 #[derive(Debug, Clone)]
 pub(crate) struct TaskMeta {
     pub(crate) adapter: AdapterId,
@@ -298,8 +298,8 @@ pub(crate) struct Inner {
     pub(crate) launch_generation: AtomicU64,
     /// The check run in progress per task (`verify`): one at a time, cancelled by phase exits.
     pub(crate) check_runs: Mutex<HashMap<TaskId, verify::CheckRun>>,
-    /// What the user chose at creation that `task.created` does not carry (after a restart the
-    /// adapter of the task's latest session is used, and the issue title is not known).
+    /// What the user chose at creation, kept for this process (after a restart the adapter comes
+    /// from `task.created`, and the issue title is not known).
     pub(crate) meta: Mutex<HashMap<TaskId, TaskMeta>>,
     /// Serializes `tick`, so two ticks never fill the same free slot.
     pub(crate) tick_lock: tokio::sync::Mutex<()>,

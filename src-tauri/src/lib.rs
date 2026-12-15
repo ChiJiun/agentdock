@@ -52,6 +52,9 @@ pub fn run() {
             commands::approvals::approval_reveal,
             commands::legacy_data::legacy_data_copy,
             commands::legacy_data::legacy_data_skip,
+            commands::projects::projects_list,
+            commands::projects::project_register,
+            commands::projects::project_remove,
             commands::tasks::tasks_list,
             commands::tasks::task_create,
             commands::tasks::task_done,
@@ -59,7 +62,8 @@ pub fn run() {
             commands::tasks::task_pause,
             commands::tasks::task_cancel,
             commands::tasks::task_resume,
-            commands::tasks::task_retry
+            commands::tasks::task_retry,
+            commands::transcript::task_sessions
         ])
         .setup(|app| {
             smoke::install(app);
