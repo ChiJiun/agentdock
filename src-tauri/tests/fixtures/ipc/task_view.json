@@ -14,6 +14,8 @@
     "bad_objective",
     "project_unavailable",
     "adapter_unavailable",
+    "commit_message_required",
+    "checks_running",
     "uninterruptible",
     "no_live_turn",
     "worktree_failed",
@@ -23,6 +25,10 @@
     "internal",
     "approval_failed",
     "guard_failed",
+    "commit_still_dirty",
+    "checks_config_invalid",
+    "sensitive_files",
+    "bad_message",
     "git_unavailable",
     "worktree_not_ready"
   ]

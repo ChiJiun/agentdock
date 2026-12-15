@@ -42,6 +42,7 @@ const COMMANDS: &[&str] = &[
     "project_remove",
     "tasks_list",
     "task_create",
+    "task_done",
     "task_prompt",
     "task_pause",
     "task_stop_turn",

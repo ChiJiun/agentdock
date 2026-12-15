@@ -35,6 +35,7 @@
     "allow-project-remove",
     "allow-tasks-list",
     "allow-task-create",
+    "allow-task-done",
     "allow-task-prompt",
     "allow-task-pause",
     "allow-task-stop-turn",
