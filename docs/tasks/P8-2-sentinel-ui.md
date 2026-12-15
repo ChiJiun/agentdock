@@ -10,8 +10,8 @@ Issues: #7, #36, #2 (UX) | Gate (#51): G3 (real state after restart), G8 | Model
 
 Goals:
 
-- **Store change events**: a backend task subscribes to `Store::subscribe()` (P2-4) and emits the Tauri event `store-changed { head_seq }`, coalesced to at most one per 100 ms. On `StreamItem::Lagged` it emits the event too (the frontend always refetches, so lag is harmless).
-- **`useStoreChanges()`** hook: subscribes once, exposes `headSeq`; components refetch when it changes. Replace the 1 s polling added by P4-4 (approvals), P6-2 (checks) and P7-1 (changes) with this hook, keeping a 10 s fallback poll in case an event is missed.
+- **Store change events**: a backend task subscribes to `Store::subscribe()` (P2-4) and emits the Tauri event `store-changed { head_seq }`, coalesced to at most one per 100 ms. On `StreamItem::Lagged` it emits the event too and subscribes again (the frontend always refetches, so lag is harmless); an emitted `head_seq` never goes back.
+- **`useStoreChanges()`** hook: subscribes once, exposes `headSeq` and `version`; components refetch when `version` changes. Replace the 1 s polling added by P4-4 (approvals), P6-2 (checks) and P7-1 (changes) with this hook, keeping a 10 s fallback poll in case an event is missed.
 - **Inbox (Tauri mode)**: `MonitorInbox` shows `attention_list` items in three fixed sections — "Needs your reply", "New results to review", "Running in background" — each with heading, glyph and count (UX §4). The session currently on screen is not listed unless the item is `needs_reply` (UX rules 1 and 3; applied in the UI only).
 - **Badge**: count = needs_reply + needs_review; `!` prefix and filled square badge when needs_reply ≥ 1; outlined pill otherwise; hidden when 0; `99+` above 99; background shows a small ring, never counted. Accessible name per the UX badge table.
 - **No dismiss in Tauri mode**: the existing local "dismiss" (`canDismiss`) stays for demo mode only. In Tauri mode review items clear only by opening the result; reply items clear when the condition stops holding.
@@ -74,7 +74,7 @@ export async function acknowledgeOpened(target: { target: 'task'; task_id: strin
 export function visibleItems(items: AttentionItem[], onScreenSessionId?: string): AttentionItem[];
 
 // src/hooks/useStoreChanges.ts
-export function useStoreChanges(): { headSeq: number };   // isTauri() false → constant 0, no listener
+export function useStoreChanges(): { headSeq: number; version: number };   // isTauri() false → constant 0, no listener
 
 // src/components/InboxBadge.tsx
 export function InboxBadge(props: { counts: InboxCounts }): JSX.Element;
@@ -84,7 +84,7 @@ export function badgeLabel(counts: InboxCounts, locale: 'en-US' | 'zh-TW'): stri
 ## 5. Implementation steps
 
 1. Write the §6 tests.
-2. `spawn_store_change_emitter`: `tauri::async_runtime::spawn`; loop on `subscription.next()`; keep the latest `head_seq`; emit at most every 100 ms (`tokio::time::interval` + dirty flag); stop when the subscription ends.
+2. `spawn_store_change_emitter`: `tauri::async_runtime::spawn`; loop on `subscription.next()`; keep the latest `head_seq`; emit at most every 100 ms (`tokio::time::interval` + dirty flag); on `Lagged` subscribe again, then emit the store head; stop when the subscription ends.
 3. `acknowledge_opened`:
    - Task: projection state must be `completed`, `cancelled`, `failed` or `interrupted`, else `NotTerminal`; if `ack_seq >= entered_seq` (P8-1b columns) → `AlreadyAcknowledged`; else append `task.outcome_acknowledged{acknowledged_state: <state>, method: opened}`, actor `user`.
    - Session: state `closed` or `failed` with an outcome, else `NotTerminal`; `ack_seq > closed_seq` → `AlreadyAcknowledged`; else `session.result_acknowledged{method: opened}`, actor `user`.
@@ -92,7 +92,7 @@ export function badgeLabel(counts: InboxCounts, locale: 'en-US' | 'zh-TW'): stri
 4. Frontend "opened" trigger: in the session view, when the selected task/session is terminal, the last output has rendered (`useEffect` after the timeline commit) and `document.hasFocus()` is true (also listen to `focus`), call `acknowledgeOpened` once per (entity, entered state). Never call it from the inbox row itself (opening the inbox is not opening the result).
 5. `MonitorInbox` in Tauri mode: sections in fixed order; row text from the reason (localized labels for every `AttentionReason`); clicking a row selects the task/session (which then may trigger step 4); the first row gets initial focus; no dismiss buttons. Demo mode keeps the current behaviour and tests.
 6. `InboxBadge` per the UX badge table; replace the inline `bell-count` span in `App.tsx`.
-7. Replace polling in P4-4/P6-2/P7-1 usage sites with `useStoreChanges().headSeq` as an effect dependency plus a 10 s fallback interval.
+7. Replace polling in P4-4/P6-2/P7-1 usage sites with `useStoreChanges().version` as an effect dependency (the hook already includes the 10 s fallback).
 
 ## 6. Tests to write first
 

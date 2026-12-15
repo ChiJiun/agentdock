@@ -10,7 +10,7 @@ export const STORE_FALLBACK_MS = 10_000;
 export interface StoreChanges {
   /** The newest `seq` the backend reported (0 before the first event, and outside Tauri). */
   headSeq: number;
-  /** Changes on every event and every fallback tick: use it as the refetch dependency. */
+  /** Changes on every event, every fallback tick and once the listener is registered: use it as the refetch dependency. */
   version: number;
 }
 
@@ -32,20 +32,29 @@ export function useStoreChanges(): StoreChanges {
     const arm = () => {
       clearTimeout(timer);
       timer = setTimeout(() => {
+        if (!active) return;
         bump();
         arm();
       }, STORE_FALLBACK_MS);
     };
     arm();
+    // The handler is live before `listen` resolves, so it can run after cleanup.
     listen<unknown>(STORE_CHANGED_EVENT, event => {
+      if (!active) return;
       const head = headOf(event.payload);
       if (head === undefined) return;
       bump(head);
       arm();
     }).then(stop => {
-      if (active) unlisten = stop;
-      else stop();
-    }, () => undefined);
+      if (!active) {
+        stop();
+        return;
+      }
+      unlisten = stop;
+      // A change between mount and registration sent no event to this hook.
+      bump();
+      arm();
+    }, (err: unknown) => console.warn('store-changed listener failed; using the 10 s fallback', err));
     return () => {
       active = false;
       clearTimeout(timer);

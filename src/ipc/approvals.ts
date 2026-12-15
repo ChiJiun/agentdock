@@ -26,6 +26,16 @@ export type Decision = typeof DECISIONS[number];
 /** P4-4 §5: poll while a task is shown (P8-2 replaces this with the event subscription). */
 export const APPROVALS_POLL_MS = 1000;
 
+/**
+ * IPC-only: authority = Rust `Segment` (crates/agentdock-orchestrator/src/card_text.rs); approval_values.json
+ * `segments` holds one of each. Text is the input's own and is always shown as text; `redacted` and `truncated`
+ * are markers AgentDock wrote and are shown as elements no text can imitate (#176 round 2 review).
+ */
+export type Segment =
+  | { kind: 'text'; text: string }
+  | { kind: 'redacted'; rule: string }
+  | { kind: 'truncated'; omitted: number };
+
 export interface ApprovalView {
   approval_id: string;          // apr_ + 26 Crockford chars
   task_id: string;
@@ -34,17 +44,19 @@ export interface ApprovalView {
   operation_kind: string;            // "tool_call" or an OperationKind
   /** Already redacted. ACP: written by the agent, unverified, shown on one line in its own box, never as the command. Host policy: AgentDock's description. */
   title: string;
-  /** ACP: the input the backend classified (`rawInput`); host policy: the operation's target. Redacted for display; absent when the backend has none (never filled from `title`). */
-  command?: string;
+  /** ACP: the input the backend classified (`rawInput`); host policy: the operation's target. Redacted for display, as segments; absent when the backend has none (never filled from `title`). */
+  command?: Segment[];
   /** `command` was cut at the backend's bound. */
   command_truncated: boolean;
   /** A redaction rule replaced part of `command`: the backend refuses to approve (`reveal_required`) until `approval_reveal` ran. */
   command_redacted: boolean;
-  /** `toolCall.locations[].path`, redacted for display. */
-  locations: string[];
+  /** `toolCall.locations[].path`, redacted for display, as segments. */
+  locations: Segment[][];
   /** Like `command_redacted`, for a location. */
   locations_redacted: boolean;
-  /** The card cannot show all of what runs (the command, its original or a location was cut): the backend refuses to approve (`incomplete`); only Deny. */
+  /** Text of `command` or a location looks like a marker (lookalike.rs): the card warns; approving is not refused for it. */
+  marker_lookalike: boolean;
+  /** The card cannot show all of what runs (the command, its original or a location was cut, or the request carries content, a location or a number the card cannot show): the backend refuses to approve (`incomplete`); only Deny. */
   incomplete: boolean;
   /** Sent back with the decision. For ACP requests NOT the event's `operation_fingerprint`: a per-process keyed hash that also binds the raw input. */
   operation_fingerprint: string;     // 64 lowercase hex
@@ -62,6 +74,18 @@ const TASK_ID = /^tsk_[0-9A-HJKMNP-TV-Z]{26}$/;
 const FINGERPRINT = /^[0-9a-f]{64}$/;
 const oneOf = (list: readonly unknown[]) => (v: unknown) => list.includes(v);
 
+export function isSegment(v: unknown): v is Segment {
+  if (!isObj(v)) return false;
+  switch (v.kind) {
+    case 'text': return isString(v.text);
+    case 'redacted': return isString(v.rule);
+    case 'truncated': return Number.isSafeInteger(v.omitted) && (v.omitted as number) >= 0;
+    default: return false;
+  }
+}
+
+const isSegments = (v: unknown): v is Segment[] => Array.isArray(v) && v.every(isSegment);
+
 export function isApprovalView(v: unknown): v is ApprovalView {
   return isObj(v) &&
     isString(v.approval_id) && ID.test(v.approval_id) &&
@@ -69,11 +93,12 @@ export function isApprovalView(v: unknown): v is ApprovalView {
     oneOf(APPROVAL_SOURCES)(v.source) &&
     optional(v.classified_kind, oneOf(POLICY_CLASSES)) &&
     isString(v.operation_kind) && isString(v.title) &&
-    optional(v.command, isString) &&
+    optional(v.command, isSegments) &&
     typeof v.command_truncated === 'boolean' &&
     typeof v.command_redacted === 'boolean' &&
-    Array.isArray(v.locations) && v.locations.every(isString) &&
+    Array.isArray(v.locations) && v.locations.every(isSegments) &&
     typeof v.locations_redacted === 'boolean' &&
+    typeof v.marker_lookalike === 'boolean' &&
     typeof v.incomplete === 'boolean' &&
     isString(v.operation_fingerprint) && FINGERPRINT.test(v.operation_fingerprint) &&
     optional(v.expires_at, isString) &&
@@ -144,8 +169,88 @@ export function singleLine(text: string, lookAlike = true): { text: string; hidd
   return visibleCommand(text.replace(/\r\n|[\n\r\v\f\p{Zl}\p{Zp}]/gu, '⏎').replace(/\t/g, ' '), lookAlike);
 }
 
-/** Text the agent sent that looks like a redaction or truncation marker of the backend. */
-export const LITERAL_MARKER = /\[REDACTED:|\[truncated /;
+// not IPC: look-alike table and CJK ranges shared with lookalike.rs through marker_lookalikes.json
+/**
+ * CJK characters and symbols → the letter of `redacted` / `truncated` they pass for. Mirror of `CONFUSABLES`
+ * in crates/agentdock-orchestrator/src/lookalike.rs; both equal marker_lookalikes.json `confusables` as sets.
+ */
+export const MARKER_CONFUSABLES: Readonly<Record<string, string>> = Object.fromEntries([
+  ['\u{5C3A}', 'r'],
+  ['\u{4E47}', 'e'], ['\u{30E8}', 'e'], ['\u{314C}', 'e'], ['\u{22FF}', 'e'], ['\u{2208}', 'e'], ['\u{20AC}', 'e'],
+  ['\u{5200}', 'd'],
+  ['\u{5342}', 'a'], ['\u{4E39}', 'a'], ['\u{30E0}', 'a'], ['\u{2206}', 'a'], ['\u{237A}', 'a'],
+  ['\u{531A}', 'c'], ['\u{3108}', 'c'], ['\u{3137}', 'c'], ['\u{2282}', 'c'], ['\u{2201}', 'c'], ['\u{00A2}', 'c'],
+  ['\u{3112}', 't'], ['\u{4E05}', 't'], ['\u{4E03}', 't'], ['\u{22A4}', 't'], ['\u{252C}', 't'], ['\u{2020}', 't'],
+  ['\u{51F5}', 'u'], ['\u{3129}', 'u'], ['\u{222A}', 'u'], ['\u{2294}', 'u'],
+  ['\u{51E0}', 'n'], ['\u{5182}', 'n'], ['\u{2229}', 'n'], ['\u{2293}', 'n'],
+]);
+
+/** Code point ranges whose letters earn credit only through the table. Mirror of `CJK` in lookalike.rs. */
+export const MARKER_CJK: ReadonlyArray<readonly [number, number]> = [
+  [0x1100, 0x11FF], [0x3000, 0x9FFF], [0xA960, 0xA97F], [0xAC00, 0xD7FF], [0xF900, 0xFAFF],
+  [0xFF66, 0xFFDC], [0x1B000, 0x1B2FF], [0x20000, 0x3FFFF],
+];
+
+const MARKER_WORDS = ['redacted', 'truncated', 'detcader', 'detacnurt'];
+export const MARKER_CREDIT = 4;
+const ALPHABETIC = /^\p{Alphabetic}$/u;
+const ASCII_LETTER = /^[A-Za-z]$/;
+const isAscii = (c: string) => c.codePointAt(0)! < 0x80;
+
+/** How a character may stand for a letter of a marker word: lookalike.rs `Glyph`, same rules. */
+type Glyph = { kind: 'letter' | 'marked'; letter: string } | { kind: 'skip' } | { kind: 'other'; letter: boolean; reads?: string };
+
+function glyphOf(chars: string[], i: number): Glyph {
+  const c = chars[i];
+  if (ASCII_LETTER.test(c)) {
+    const next = chars[i + 1];
+    return { kind: next !== undefined && !isAscii(next) ? 'marked' : 'letter', letter: c.toLowerCase() };
+  }
+  if (isAscii(c)) return { kind: 'skip' };
+  const cp = c.codePointAt(0)!;
+  const cjk = MARKER_CJK.some(([lo, hi]) => cp >= lo && cp <= hi);
+  return { kind: 'other', letter: ALPHABETIC.test(c) && !cjk, reads: MARKER_CONFUSABLES[c] };
+}
+
+function credit(g: Glyph, letter: string): number | undefined {
+  switch (g.kind) {
+    case 'letter': return g.letter === letter ? 1 : undefined;
+    case 'marked': return g.letter === letter ? 1 : 0;
+    case 'skip': return undefined;
+    case 'other': return g.letter || g.reads === letter ? 1 : 0;
+  }
+}
+
+function spells(glyphs: Glyph[], word: string): boolean {
+  const n = word.length;
+  let best: (number | undefined)[] = new Array(n + 1).fill(undefined);
+  for (const g of glyphs) {
+    const next: (number | undefined)[] = new Array(n + 1).fill(undefined);
+    if (g.kind === 'skip' || g.kind === 'other') for (let j = 1; j < n; j++) next[j] = best[j];
+    for (let j = 0; j < n; j++) {
+      const have = j === 0 ? 0 : best[j];
+      const k = credit(g, word[j]);
+      if (have !== undefined && k !== undefined && (next[j + 1] === undefined || next[j + 1]! < have + k)) next[j + 1] = have + k;
+    }
+    if ((next[n] ?? -1) >= MARKER_CREDIT) return true;
+    best = next;
+  }
+  return false;
+}
+
+/**
+ * Text the agent sent that reads like a redaction or truncation marker of the backend: a reserved placeholder,
+ * or `redacted` / `truncated` (or either reversed) spelt with look-alikes, marks or punctuation between the letters
+ * (#149 round 4, #176 round 1; the rules are in lookalike.rs). The same algorithm as the backend, which sends its
+ * result as `marker_lookalike`; here it explains the revealed original. A warning only: approving reads the backend's
+ * marker segments (#176 round 2), so marker_lookalikes.json keeps both sides equal, not complete.
+ */
+export function looksLikeMarker(text: string): boolean {
+  if (/[\u{E000}\u{E001}]/u.test(text)) return true;
+  const chars = Array.from(text);
+  const glyphs = chars.map((_, i) => glyphOf(chars, i));
+  return MARKER_WORDS.some(word => spells(glyphs, word));
+}
 
 function requireTauri(command: string) {
   if (!isTauri()) throw new Error(`${command} unavailable: not running inside Tauri`);

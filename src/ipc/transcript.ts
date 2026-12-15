@@ -33,6 +33,10 @@ export type TranscriptItem =
   | { kind: 'notice'; seq: number; code: NoticeCode; text: string }
   | { kind: 'approval'; seq: number; approval_id: string };
 
+/**
+ * `has_earlier` is false when the session's first event (its lowest `seq`) is on the page. An
+ * `after_seq` page without events has `first_seq` = `after_seq` + 1 and `last_seq` = `after_seq`.
+ */
 export interface TranscriptPage {
   items: TranscriptItem[];
   first_seq: number;
@@ -63,9 +67,10 @@ const optionalString = (v: unknown) => v === undefined || typeof v === 'string';
 function isItem(v: unknown): v is TranscriptItem {
   if (!isObject(v) || !includes(TRANSCRIPT_ITEM_KINDS, v.kind)) return false;
   switch (v.kind) {
-    case 'user_prompt': return isSeq(v.seq) && typeof v.text === 'string' && includes(DELIVERIES, v.delivery);
-    case 'agent_text': return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.text === 'string' &&
-      optionalString(v.turn_id);
+    case 'user_prompt': return isSeq(v.seq) && typeof v.turn_id === 'string' && typeof v.origin === 'string' &&
+      typeof v.text === 'string' && includes(DELIVERIES, v.delivery);
+    case 'agent_text': return isSeq(v.first_seq) && isSeq(v.last_seq) && typeof v.channel === 'string' &&
+      typeof v.text === 'string' && optionalString(v.turn_id);
     case 'tool_call': return isSeq(v.seq) && Array.isArray(v.artifacts) && Array.isArray(v.locations) &&
       optionalString(v.title) && optionalString(v.tool_kind) && optionalString(v.approval_id);
     case 'plan': return isSeq(v.seq) && Array.isArray(v.entries);
