@@ -12,6 +12,7 @@ import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
 import { SettingsView } from './components/SettingsView';
 import { StartupGate } from './components/StartupBanner';
+import { TaskTranscript } from './components/TaskTranscript';
 import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
 import { useStoreChanges } from './hooks/useStoreChanges';
@@ -230,6 +231,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <TaskActions task={task} onChanged={refetch}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
         </Fragment>
+        <TaskTranscript taskId={task.task_id}/>
         <ApprovalsView taskId={task.task_id} taskName={task.title}/>
       </section> : <section className="empty-main">
         <Bot size={32}/>

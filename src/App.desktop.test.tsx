@@ -65,6 +65,7 @@ const task = (id: string, projectId: string, state: TaskView['state'], title = i
 
 let data: { projects: ProjectView[]; tasks: TaskView[] };
 let createTask: (args: Record<string, unknown>) => unknown;
+let sessionsOf: Record<string, unknown[]>;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
@@ -100,6 +101,7 @@ beforeEach(() => {
       { ...task('t4', 'p1', 'interrupted', 'Crashed one'), interruption: { reason: 'process_crashed', phase: 'running' } }],
   };
   tauri.storeChanged = undefined;
+  sessionsOf = {};
   stub.on = false;
   stub.props = [];
   createTask = args => {
@@ -121,6 +123,11 @@ beforeEach(() => {
       case 'adapters_list': return { version: 1, adapters: [{ id: 'claude', label: 'Claude', launch: { type: 'executable', program: 'C:\\bin\\claude.exe' }, args: [], auth_env_names: [], extra_env: [], client_fs: false }] };
       case 'task_create': return createTask(args ?? {});
       case 'environment_report': throw { code: 'internal', message: 'not under test' };
+      case 'task_sessions': return sessionsOf[String(args?.taskId)] ?? [];
+      case 'transcript_page': return {
+        items: [{ kind: 'agent_text', first_seq: 1, last_seq: 1, channel: 'agent_message', text: `reply in ${String(args?.sessionId)}` }],
+        first_seq: 1, last_seq: 1, has_earlier: false, turn_running: false,
+      };
       default: return undefined;
     }
   });
@@ -170,6 +177,21 @@ describe('desktop shell (Tauri mode)', () => {
     await click(sidebarTask(page, 'Add tests'));
     expect(q(page, '[data-testid="approvals"]')!.dataset.task).toBe('t2');
     expect(q(page, '[data-testid="acceptance"]')!.dataset.task).toBe('t2');
+  });
+
+  it('shows the transcript of the selected task\'s live session and never the demo timeline', async () => {
+    const live = (id: string) => ({ session_id: id, role: 'primary', state: 'idle', adapter_id: 'claude', live: true });
+    sessionsOf = { t1: [live('ses_one')], t2: [{ ...live('ses_old'), live: false }] };
+    const page = await render();
+    expect(q(page, '.transcript')).toBeNull();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(calls('task_sessions').map(c => c[1])).toContainEqual({ taskId: 't1' });
+    expect(q(page, '.transcript')!.textContent).toContain('reply in ses_one');
+    expect(q(page, '.timeline')).toBeNull();
+    await click(sidebarTask(page, 'Add tests'));
+    expect(page.textContent).not.toContain('reply in ses_one');
+    expect(page.textContent).toContain(t('en-US', 'transcript.noSession'));
+    expect(calls('transcript_page').every(c => (c[1] as { sessionId: string }).sessionId === 'ses_one')).toBe(true);
   });
 
   it('feeds Acceptance from TaskView.acceptance and allows defining only before verification', async () => {
