@@ -42,6 +42,7 @@ fn main() {
             "task_resume",
             "task_retry",
             "task_sessions",
+            "transcript_page",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }

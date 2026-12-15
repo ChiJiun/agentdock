@@ -1,11 +1,22 @@
-//! P8-6a: `task_sessions` (and, in PR 1c, `transcript_page`).
+//! P8-6a: `task_sessions` and `transcript_page`.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use agentdock_core::{AdapterId, SessionId, SessionOutcome, SessionRole, SessionState};
-use agentdock_desktop::commands::transcript::{session_views, task_sessions_of, TranscriptError};
+use agentdock_core::{
+    AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState, SCHEMA_VERSION,
+};
+use agentdock_desktop::commands::transcript::{
+    build_items, session_views, task_sessions_of, transcript_page_of, TranscriptError,
+    TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
+};
 use agentdock_store::{NewEvent, OpenOptions, Store, TaskSessionRow};
 use serde_json::{json, Value};
+
+const S1: &str = "ses_01JDQ001000000000000000001";
+const T1: &str = "trn_01JDQ001000000000000000001";
+const T2: &str = "trn_01JDQ001000000000000000002";
+const T3: &str = "trn_01JDQ001000000000000000003";
 
 struct Temp(PathBuf);
 
@@ -36,6 +47,59 @@ impl Drop for Temp {
 
 fn fixture() -> Value {
     serde_json::from_str(include_str!("fixtures/ipc/transcript_page.json")).unwrap()
+}
+
+/// A live event of `session` built from JSON (seq 0 = the store assigns it).
+fn ev(seq: u64, session: &str, ty: &str, payload: Value) -> EventEnvelope {
+    serde_json::from_value(json!({
+        "schema_version": 1, "id": agentdock_core::EventId::generate().as_str(),
+        "authority_id": "local", "seq": seq,
+        "occurred_at": "2026-11-17T02:00:00.000Z", "recorded_at": "2026-11-17T02:00:00.000Z",
+        "project_id": "prj_01JDQ006000000000000000001", "task_id": "tsk_01JDQ006000000000000000001",
+        "session_id": session, "type": ty, "actor": {"kind": "adapter", "id": "claude-code"},
+        "provenance": "live", "redaction": {"policy_version": 1, "applied_rules": []},
+        "payload": payload,
+    }))
+    .unwrap()
+}
+
+fn prompt(seq: u64, turn: &str) -> EventEnvelope {
+    let p = json!({"turn_id": turn, "origin": "user", "content": {"text": "Fix it."}});
+    ev(seq, S1, "session.prompt_submitted", p)
+}
+
+fn delta(seq: u64, turn: Option<&str>, channel: &str, text: &str) -> EventEnvelope {
+    let mut p = json!({"channel": channel, "content": {"text": text}});
+    if let Some(t) = turn {
+        p["turn_id"] = json!(t);
+    }
+    ev(seq, S1, "session.message_delta", p)
+}
+
+fn turn_ended(seq: u64, turn: &str) -> EventEnvelope {
+    let p = json!({"from": "active", "to": "idle", "trigger": "turn_ended", "turn_id": turn,
+        "stop_reason": "cancelled"});
+    ev(seq, S1, "session.state_changed", p)
+}
+
+/// The fixture page: one item of every kind.
+fn sample_page() -> TranscriptPage {
+    let events = vec![
+        prompt(1, T1),
+        delta(2, Some(T1), "agent_message", "Token [REDACTED:api_key] "),
+        delta(3, Some(T1), "agent_message", "is not logged."),
+        turn_ended(4, T1),
+        prompt(5, T2),
+        turn_ended(6, T2),
+        prompt(7, T3),
+    ];
+    TranscriptPage {
+        items: build_items(&events),
+        first_seq: 1,
+        last_seq: 7,
+        has_earlier: false,
+        turn_running: true,
+    }
 }
 
 fn sample_rows(states: &[(SessionRole, SessionState, Option<usize>)]) -> Vec<TaskSessionRow> {
@@ -85,17 +149,328 @@ fn task_sessions_match_fixture() {
 }
 
 #[test]
+fn transcript_page_matches_fixture() {
+    assert_eq!(
+        serde_json::to_value(sample_page()).unwrap(),
+        fixture()["page"]
+    );
+}
+
+#[test]
 fn transcript_error_codes_match_fixture() {
     // Exhaustive match: a new variant does not compile until it is listed here.
     let code = |e: TranscriptError| match e {
         TranscriptError::Starting
         | TranscriptError::StartupFailed
         | TranscriptError::Internal
+        | TranscriptError::NotFound
+        | TranscriptError::BadCursor
         | TranscriptError::UnknownTask
         | TranscriptError::StoreError => e.code(),
     };
     let codes: Vec<&str> = TranscriptError::ALL.into_iter().map(code).collect();
     assert_eq!(codes, strings(&fixture()["error_codes"]));
+}
+
+#[test]
+fn transcript_enums_match_fixture() {
+    let fixture = fixture();
+    // Exhaustive matches: a new variant does not compile until it is listed here.
+    let kind = |i: &TranscriptItem| match i {
+        TranscriptItem::UserPrompt { .. } => "user_prompt",
+        TranscriptItem::AgentText { .. } => "agent_text",
+    };
+    let page = sample_page();
+    let kinds: BTreeSet<&str> = page.items.iter().map(kind).collect();
+    let want = strings(&fixture["item_kinds"]);
+    assert_eq!(
+        kinds,
+        want.iter().copied().collect(),
+        "the page has every kind"
+    );
+    assert_eq!(want.len(), 2, "one per TranscriptItem variant");
+}
+
+#[test]
+fn deltas_merged_per_turn_and_channel() {
+    let events = [
+        prompt(1, T1),
+        delta(2, Some(T1), "agent_message", "a"),
+        delta(3, Some(T1), "agent_message", "b"),
+        delta(4, Some(T1), "agent_message", "c"),
+        delta(5, Some(T1), "agent_thought", "hmm"),
+    ];
+    let items = build_items(&events);
+    let texts: Vec<(u64, u64, String)> = items
+        .iter()
+        .filter_map(|i| match i {
+            TranscriptItem::AgentText {
+                first_seq,
+                last_seq,
+                text,
+                ..
+            } => Some((*first_seq, *last_seq, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts, [(2, 4, "abc".to_owned()), (5, 5, "hmm".to_owned())]);
+    // No turn id: the key is left out, never `null`.
+    let no_turn = build_items(&[delta(1, None, "agent_message", "x")]);
+    let json = serde_json::to_value(&no_turn[0]).unwrap();
+    assert_eq!(json["kind"], "agent_text");
+    assert!(json.get("turn_id").is_none(), "{json}");
+}
+
+#[test]
+fn long_text_is_shortened_once() {
+    let big = "語".repeat(MAX_ITEM_TEXT);
+    let events = [
+        delta(1, Some(T1), "agent_message", &big),
+        delta(2, Some(T1), "agent_message", "more"),
+    ];
+    let items = build_items(&events);
+    let TranscriptItem::AgentText { text, last_seq, .. } = &items[0] else {
+        panic!("{items:?}")
+    };
+    assert!(text.ends_with(SHORTENED) && text.matches(SHORTENED).count() == 1);
+    assert!(text.len() <= MAX_ITEM_TEXT + SHORTENED.len());
+    assert_eq!(*last_seq, 2);
+}
+
+fn agent_texts(items: &[TranscriptItem]) -> Vec<(u64, u64, String)> {
+    items
+        .iter()
+        .filter_map(|i| match i {
+            TranscriptItem::AgentText {
+                first_seq,
+                last_seq,
+                text,
+                ..
+            } => Some((*first_seq, *last_seq, text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tool_call(seq: u64) -> EventEnvelope {
+    let p = json!({"tool_call_id": "tc1", "title": "Read", "kind": "read", "status": "pending"});
+    ev(seq, S1, "session.tool_call", p)
+}
+
+#[test]
+fn forged_shortened_marker_does_not_swallow_later_deltas() {
+    let forged = format!("abc{SHORTENED}");
+    let events = [
+        delta(1, Some(T1), "agent_message", &forged),
+        delta(2, Some(T1), "agent_message", "def"),
+    ];
+    let texts = agent_texts(&build_items(&events));
+    assert_eq!(texts, [(1, 2, format!("abc{SHORTENED}def"))]);
+}
+
+#[test]
+fn text_after_a_real_cut_is_dropped_with_one_marker_on_a_char_boundary() {
+    let big = "語".repeat(30_000);
+    let events = [
+        delta(1, Some(T1), "agent_message", &big),
+        delta(2, Some(T1), "agent_message", "more"),
+        delta(3, Some(T1), "agent_message", "語"),
+    ];
+    let texts = agent_texts(&build_items(&events));
+    assert_eq!(texts.len(), 1);
+    let (first, last, text) = &texts[0];
+    assert_eq!((*first, *last), (1, 3), "last_seq still advances");
+    assert_eq!(text.matches(SHORTENED).count(), 1);
+    let kept = text.strip_suffix(SHORTENED).expect("ends with the marker");
+    assert!(kept.chars().all(|c| c == '語'), "no split character");
+    assert_eq!(kept.len(), MAX_ITEM_TEXT - 1, "cut back to a boundary");
+}
+
+#[test]
+fn deltas_of_another_turn_or_without_turn_do_not_merge() {
+    let two_turns = [
+        delta(1, Some(T1), "agent_message", "a"),
+        delta(2, Some(T2), "agent_message", "b"),
+    ];
+    assert_eq!(
+        agent_texts(&build_items(&two_turns)),
+        [(1, 1, "a".to_owned()), (2, 2, "b".to_owned())]
+    );
+    for (a, b) in [(None, Some(T1)), (Some(T1), None)] {
+        let events = [
+            delta(1, a, "agent_message", "a"),
+            delta(2, b, "agent_message", "b"),
+        ];
+        assert_eq!(build_items(&events).len(), 2, "{a:?} then {b:?}");
+    }
+    let same_none = [
+        delta(1, None, "agent_message", "a"),
+        delta(2, None, "agent_message", "b"),
+    ];
+    assert_eq!(agent_texts(&build_items(&same_none)).len(), 1);
+}
+
+#[test]
+fn any_event_between_deltas_ends_the_merge() {
+    for between in [tool_call(2), turn_ended(2, T1), prompt(2, T2)] {
+        let events = [
+            delta(1, Some(T1), "agent_message", "a"),
+            between,
+            delta(3, Some(T1), "agent_message", "b"),
+        ];
+        let texts = agent_texts(&build_items(&events));
+        assert_eq!(texts, [(1, 1, "a".to_owned()), (3, 3, "b".to_owned())]);
+    }
+}
+
+#[test]
+fn undecodable_events_are_skipped_and_still_separate_deltas() {
+    let mut newer = delta(2, Some(T1), "agent_message", "from a newer schema");
+    newer.schema_version = SCHEMA_VERSION + 1;
+    let cases = [
+        (
+            "unknown type",
+            ev(2, S1, "session.from_the_future", json!({})),
+        ),
+        (
+            "missing fields",
+            ev(
+                2,
+                S1,
+                "session.message_delta",
+                json!({"channel": "agent_message"}),
+            ),
+        ),
+        ("newer schema", newer),
+    ];
+    for (name, skipped) in cases {
+        let events = [
+            delta(1, Some(T1), "agent_message", "a"),
+            skipped,
+            delta(3, Some(T1), "agent_message", "b"),
+        ];
+        let texts = agent_texts(&build_items(&events));
+        assert_eq!(
+            texts,
+            [(1, 1, "a".to_owned()), (3, 3, "b".to_owned())],
+            "{name}"
+        );
+    }
+}
+
+/// A review session of fixture 06's task, moved through `states` with `session.state_changed`.
+fn session_in(store: &Store, session: &str, states: &[(&str, &str, &str)]) {
+    let repair = "ses_01JDQ006000000000000000002";
+    append(store, review_created("006", session, repair));
+    let mut caps = fixture_lines("06-crash-unknown-push")
+        .into_iter()
+        .find(|l| l["type"] == "session.capabilities_detected" && l["session_id"] == repair)
+        .expect("fixture 06 has the repair session's capability snapshot");
+    caps["session_id"] = json!(session);
+    append(store, caps);
+    for (from, to, trigger) in states {
+        if *trigger == "prompt_submitted" {
+            let mut submitted = serde_json::to_value(prompt(0, T1)).unwrap();
+            submitted["session_id"] = json!(session);
+            append(store, submitted);
+        }
+        let approval = format!("apr_{}", &session[4..]);
+        if *trigger == "permission_requested" {
+            let requested = json!({"approval_id": approval, "source": "acp_permission",
+                "operation_kind": "tool_call", "classified_kind": "destructive_command",
+                "operation_fingerprint": "175a17650db940c9ae1b09f688d5b4f7ab769855a56f537c677581e49c283fd6",
+                "title": "rm -rf ../shared-cache", "scope": "once",
+                "acp": {"tool_call_id": "call-9", "options": [{"option_id": "allow", "kind": "allow_once"}]},
+                "return_state": "running"});
+            let event = ev(0, session, "approval.requested", requested);
+            append(store, serde_json::to_value(event).unwrap());
+        }
+        if *trigger == "permission_resolved" {
+            let resolved = json!({"approval_id": approval, "state": "denied", "scope": "once",
+                "acp_outcome": {"outcome": "selected", "option_id": "reject"}});
+            let mut event =
+                serde_json::to_value(ev(0, session, "approval.resolved", resolved)).unwrap();
+            event["actor"] = json!({"kind": "user", "id": "local-user"});
+            append(store, event);
+        }
+        let mut p = json!({"from": from, "to": to, "trigger": trigger});
+        if trigger.starts_with("permission_") {
+            p["approval_id"] = json!(approval);
+        }
+        if *trigger == "prompt_submitted" || *trigger == "turn_ended" {
+            p["turn_id"] = json!(T1);
+        }
+        if *trigger == "session_closed" {
+            p["outcome"] = json!("succeeded");
+        }
+        if *trigger == "turn_ended" {
+            p["stop_reason"] = json!("end_turn");
+        }
+        if *trigger == "session_ready" {
+            p["external_session_id"] = json!("acp-x");
+        }
+        let event = ev(0, session, "session.state_changed", p);
+        let mut event = serde_json::to_value(event).unwrap();
+        if matches!(*trigger, "prompt_submitted" | "session_closed") {
+            event["actor"] = json!({"kind": "orchestrator"});
+        } else if *trigger == "permission_resolved" {
+            event["actor"] = json!({"kind": "user", "id": "local-user"});
+        }
+        append(store, event);
+    }
+}
+
+#[test]
+fn turn_running_follows_the_session_state() {
+    let temp = Temp::new("running");
+    let store = replay(&temp, "06-crash-unknown-push");
+    let ready = ("starting", "idle", "session_ready");
+    let start = ("idle", "active", "prompt_submitted");
+    let ask = ("active", "awaiting_permission", "permission_requested");
+    let end = ("active", "idle", "turn_ended");
+    let cases = [
+        ("ses_01JDQ006000000000000000011", vec![], false),
+        ("ses_01JDQ006000000000000000012", vec![ready], false),
+        ("ses_01JDQ006000000000000000013", vec![ready, start], true),
+        (
+            "ses_01JDQ006000000000000000016",
+            vec![ready, start, end],
+            false,
+        ),
+    ];
+    for (session, steps, running) in cases {
+        session_in(&store, session, &steps);
+        let page = transcript_page_of(&store, session, None, None, 10).unwrap();
+        assert_eq!(page.turn_running, running, "{session} after {steps:?}");
+    }
+    let closed = "ses_01JDQ006000000000000000017";
+    session_in(
+        &store,
+        closed,
+        &[ready, ("idle", "closed", "session_closed")],
+    );
+    let page = transcript_page_of(&store, closed, None, None, 10).unwrap();
+    assert!(!page.turn_running, "closed");
+    // Last: a task has one blocking approval at a time, and this one stays pending.
+    let waiting = "ses_01JDQ006000000000000000014";
+    session_in(&store, waiting, &[ready, start, ask]);
+    let page = transcript_page_of(&store, waiting, None, None, 10).unwrap();
+    assert!(page.turn_running, "awaiting_permission");
+}
+
+#[test]
+fn limit_zero_returns_one_event() {
+    let temp = Temp::new("limit0");
+    let store = replay(&temp, "01-happy-path-pr");
+    let page = transcript_page_of(&store, S1, None, None, 0).unwrap();
+    assert_eq!(page.first_seq, page.last_seq, "exactly one event");
+    let newest = transcript_page_of(&store, S1, None, None, 500)
+        .unwrap()
+        .last_seq;
+    assert_eq!(page.last_seq, newest);
+    let after = transcript_page_of(&store, S1, Some(0), None, 0).unwrap();
+    assert_eq!(after.first_seq, after.last_seq, "after_seq: one event too");
+    assert!(after.first_seq > 0);
 }
 
 #[test]
@@ -205,10 +580,74 @@ fn task_sessions_after_repair_relaunch() {
         views[1].supersedes_session_id.as_ref(),
         Some(&views[0].session_id)
     );
+    // The replaced session's transcript is still readable.
+    let old =
+        transcript_page_of(&store, "ses_01JDQ006000000000000000001", None, None, 500).unwrap();
+    assert!(old
+        .items
+        .iter()
+        .any(|i| matches!(i, TranscriptItem::UserPrompt { .. })));
+    assert!(!old.turn_running);
     for bad in ["tsk_01JDQ006000000000000000009", "not-a-task"] {
         assert_eq!(
             task_sessions_of(&store, bad).unwrap_err().code,
             "unknown_task"
+        );
+    }
+}
+
+#[test]
+fn redacted_text_is_returned_as_stored() {
+    let temp = Temp::new("redacted");
+    let store = replay(&temp, "01-happy-path-pr");
+    let page = transcript_page_of(&store, S1, None, None, 500).unwrap();
+    let json = serde_json::to_string(&page).unwrap();
+    assert!(json.contains("Config uses token [REDACTED:api_key] from env; not logged."));
+}
+
+#[test]
+fn page_before_returns_earlier_and_limit_is_capped() {
+    let temp = Temp::new("pages");
+    let store = replay(&temp, "06-crash-unknown-push");
+    let session = "ses_01JDQ006000000000000000002";
+    store
+        .transact(|tx| {
+            for n in 0..1200 {
+                let p = json!({"channel": "agent_message", "content": {"text": format!("{n} ")}});
+                tx.append(NewEvent {
+                    envelope: ev(0, session, "session.message_delta", p),
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let count = |p: &TranscriptPage| p.last_seq - p.first_seq + 1;
+    let latest = transcript_page_of(&store, session, None, None, 10_000).unwrap();
+    assert_eq!(count(&latest), 500, "limit is capped at 500 events");
+    assert!(latest.has_earlier);
+    let earlier = transcript_page_of(&store, session, None, Some(latest.first_seq), 500).unwrap();
+    assert_eq!(earlier.last_seq + 1, latest.first_seq);
+    assert!(earlier.has_earlier);
+    let first = transcript_page_of(&store, session, None, Some(earlier.first_seq), 500).unwrap();
+    assert!(!first.has_earlier);
+    assert_eq!(first.first_seq, 45, "the session's first event");
+    let newer = transcript_page_of(&store, session, Some(latest.last_seq), None, 500).unwrap();
+    assert!(newer.items.is_empty());
+    assert_eq!(newer.last_seq, latest.last_seq, "the refetch cursor stays");
+}
+
+#[test]
+fn cursor_and_id_errors() {
+    let temp = Temp::new("errors");
+    let store = replay(&temp, "01-happy-path-pr");
+    let both = transcript_page_of(&store, S1, Some(1), Some(9), 10).unwrap_err();
+    assert_eq!(both.code, "bad_cursor");
+    for bad in ["ses_01JDQ001000000000000000009", "x"] {
+        assert_eq!(
+            transcript_page_of(&store, bad, None, None, 10)
+                .unwrap_err()
+                .code,
+            "not_found"
         );
     }
 }
@@ -234,15 +673,18 @@ fn reattach_keeps_session_order() {
         append(&store, line.clone());
     }
     let task = agentdock_core::TaskId::parse("tsk_01JDQ004000000000000000001").unwrap();
-    let rows = store.task_sessions(&task).unwrap();
-    let launch = |id: &str| {
-        rows.iter()
-            .find(|r| r.session_id.as_str() == id)
-            .unwrap()
-            .launch_seq
+    let reattached = |store: &Store| {
+        let rows = store.task_sessions(&task).unwrap();
+        let launch = |id: &str| {
+            rows.iter()
+                .find(|r| r.session_id.as_str() == id)
+                .unwrap()
+                .launch_seq
+        };
+        launch(primary) > launch("ses_01JDQ004000000000000000002")
     };
     assert!(
-        launch(primary) > launch("ses_01JDQ004000000000000000002"),
+        reattached(&store),
         "precondition: the reattach moved the primary's launch_seq past the review's"
     );
     let order = |store: &Store| -> Vec<(SessionRole, bool)> {
@@ -255,9 +697,11 @@ fn reattach_keeps_session_order() {
     assert_eq!(order(&store), expected);
     // The order survives a projection rebuild and a restart.
     store.rebuild_projections().unwrap();
+    assert!(reattached(&store), "precondition after rebuild_projections");
     assert_eq!(order(&store), expected, "after rebuild_projections");
     drop(store);
     let reopened = Store::open(temp.opts()).unwrap();
+    assert!(reattached(&reopened), "precondition after reopening");
     assert_eq!(order(&reopened), expected, "after reopening the store");
 }
 
