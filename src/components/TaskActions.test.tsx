@@ -57,6 +57,12 @@ afterEach(() => {
   delete internals.__TAURI_INTERNALS__;
 });
 
+function errorCode(code: string): string {
+  const found = TASK_ERROR_CODES.find(c => c === code);
+  expect(found, code).toBeDefined();
+  return found!;
+}
+
 const PAUSE = ['preparing', 'running', 'awaiting_approval', 'verifying', 'review', 'pr', 'ci'];
 const NO_CANCEL = ['completed', 'failed', 'cancelled', 'interrupted'];
 
@@ -96,7 +102,7 @@ describe('TaskActions', () => {
   });
 
   it('failure_shows_the_error_and_skips_onChanged', async () => {
-    tauri.invoke.mockRejectedValueOnce({ code: 'transition_refused', message: 'raw' });
+    tauri.invoke.mockRejectedValueOnce({ code: errorCode('transition_refused'), message: 'raw' });
     const { page, onChanged } = await render(view('running'));
     await click(button(page, 'Pause'));
     expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
@@ -130,7 +136,7 @@ describe('TaskActions', () => {
   });
 
   it('error_resets_when_the_task_changes', async () => {
-    tauri.invoke.mockRejectedValueOnce({ code: 'transition_refused', message: 'raw' });
+    tauri.invoke.mockRejectedValueOnce({ code: errorCode('transition_refused'), message: 'raw' });
     const { page } = await render(view('running'));
     await click(button(page, 'Pause'));
     expect(page.querySelector('[role="alert"]')).not.toBeNull();
@@ -140,14 +146,99 @@ describe('TaskActions', () => {
     expect(page.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('focus_returns_to_the_button_after_a_failure', async () => {
-    tauri.invoke.mockRejectedValueOnce({ code: 'transition_refused', message: 'raw' });
+  it('failure_focuses_the_alert_not_the_button', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: errorCode('transition_refused'), message: 'raw' });
+    const { page } = await render(view('running'));
+    await click(button(page, 'Cancel task'));
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    const alert = page.querySelector('[role="alert"]');
+    expect(alert?.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(alert);
+  });
+
+  it('success_returns_focus_to_the_button', async () => {
     const { page } = await render(view('running'));
     const pause = button(page, 'Pause')!;
     await click(pause);
     await act(async () => { await new Promise(r => setTimeout(r, 10)); });
     expect(document.activeElement).toBe(pause);
   });
+
+  it('focus_the_user_moved_elsewhere_is_not_taken_back', async () => {
+    let finish: () => void = () => {};
+    tauri.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const { page } = await render(view('running'));
+    const other = document.createElement('input');
+    page.appendChild(other);
+    await click(button(page, 'Pause'));
+    other.focus();
+    await act(async () => { finish(); });
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    expect(document.activeElement).toBe(other);
+  });
+
+  it('failure_does_not_steal_focus_the_user_moved_elsewhere', async () => {
+    let fail: (e: unknown) => void = () => {};
+    tauri.invoke.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+    const { page } = await render(view('running'));
+    const other = document.createElement('input');
+    page.appendChild(other);
+    await click(button(page, 'Pause'));
+    other.focus();
+    await act(async () => { fail({ code: errorCode('transition_refused'), message: 'raw' }); });
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    expect(page.querySelector('[role="alert"]')).not.toBeNull();
+    expect(document.activeElement).toBe(other);
+  });
+
+  it('retry_after_a_failure_runs_again', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: errorCode('transition_refused'), message: 'raw' });
+    const { page, onChanged } = await render(view('running'));
+    await click(button(page, 'Pause'));
+    expect(onChanged).not.toHaveBeenCalled();
+    tauri.invoke.mockResolvedValueOnce(undefined);
+    await click(button(page, 'Pause'));
+    expect(tauri.invoke).toHaveBeenCalledTimes(2);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('onChanged_throwing_is_not_shown_as_an_action_failure', async () => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onChanged = vi.fn(() => { throw new Error('refetch broke'); });
+    const { page } = await render(view('running'), onChanged);
+    await click(button(page, 'Pause'));
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+    expect(button(page, 'Pause')!.disabled).toBe(false);
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
+  });
+
+  for (const outcome of ['resolve', 'reject'] as const) {
+    it(`late_${outcome}_of_the_previous_task_does_not_touch_the_new_one`, async () => {
+      const settle: Array<(fail: boolean) => void> = [];
+      tauri.invoke.mockImplementation(() => new Promise<void>((res, rej) => {
+        settle.push(fail => (fail ? rej({ code: errorCode('transition_refused'), message: 'raw' }) : res()));
+      }));
+      const onChanged = vi.fn();
+      const { page } = await render(view('running'), onChanged);
+      await click(button(page, 'Pause'));
+      await act(async () => {
+        root?.render(<LanguageProvider locale="en-US"><TaskActions task={{ ...view('running'), task_id: 'tsk_other' }} onChanged={onChanged}/></LanguageProvider>);
+      });
+      await click(button(page, 'Pause'));
+      expect(tauri.invoke).toHaveBeenCalledTimes(2);
+      expect(button(page, 'Pause')!.disabled).toBe(true);
+      await act(async () => { settle[0](outcome === 'reject'); });
+      await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+      expect(button(page, 'Pause')!.disabled).toBe(true);
+      expect(page.querySelector('[role="alert"]')).toBeNull();
+      await click(button(page, 'Pause'));
+      expect(tauri.invoke).toHaveBeenCalledTimes(2);
+      expect(onChanged).toHaveBeenCalledTimes(outcome === 'resolve' ? 1 : 0);
+    });
+  }
 
   it('zh_tw_labels', async () => {
     const { page } = await render(view('running'), vi.fn(), 'zh-TW');

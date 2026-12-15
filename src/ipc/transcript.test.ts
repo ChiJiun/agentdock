@@ -3,7 +3,7 @@ import fixture from '../../src-tauri/tests/fixtures/ipc/transcript_page.json';
 import { SESSION_ROLES, SESSION_STATES } from './contract';
 import { t } from '../i18n/messages';
 import {
-  TRANSCRIPT_ERROR_CODES, TRANSCRIPT_ITEM_KINDS, isTaskSessionView, isTranscriptPage, taskSessions,
+  DELIVERIES, TRANSCRIPT_ERROR_CODES, TRANSCRIPT_ITEM_KINDS, isTaskSessionView, isTranscriptPage, taskSessions,
   transcriptErrorKey, transcriptPage,
 } from './transcript';
 
@@ -24,13 +24,15 @@ describe('transcript IPC (P8-6a)', () => {
 
   it('mirrors_match_fixture', () => {
     sameSet(TRANSCRIPT_ITEM_KINDS, fixture.item_kinds);
+    sameSet(DELIVERIES, fixture.deliveries);
     sameSet(TRANSCRIPT_ERROR_CODES, fixture.error_codes);
   });
 
-  it('fixture_page_has_every_kind', () => {
+  it('fixture_page_has_every_kind_and_delivery', () => {
     expect(isTranscriptPage(fixture.page)).toBe(true);
     const items = fixture.page.items;
     expect(new Set(items.map(i => i.kind))).toEqual(new Set(TRANSCRIPT_ITEM_KINDS));
+    expect(new Set(items.flatMap(i => ('delivery' in i ? [i.delivery] : [])))).toEqual(new Set(DELIVERIES));
   });
 
   it('item_shape_requires_the_typed_fields', () => {
@@ -39,13 +41,17 @@ describe('transcript IPC (P8-6a)', () => {
     const page = (item: unknown) => ({ ...fixture.page, items: [item] });
     expect(isTranscriptPage(page(prompt))).toBe(true);
     expect(isTranscriptPage(page(agent))).toBe(true);
-    for (const field of ['turn_id', 'origin', 'text']) {
+    for (const field of ['turn_id', 'origin', 'text', 'delivery']) {
       expect(isTranscriptPage(page({ ...prompt, [field]: undefined }))).toBe(false);
     }
     for (const field of ['channel', 'text']) {
       expect(isTranscriptPage(page({ ...agent, [field]: undefined }))).toBe(false);
     }
     expect(isTranscriptPage(page({ ...agent, channel: 3 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...agent, turn_id: 3 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...agent, turn_id: null }))).toBe(false);
+    expect(isTranscriptPage(page({ ...prompt, seq: -1 }))).toBe(false);
+    expect(isTranscriptPage(page({ ...prompt, delivery: 'delivered' }))).toBe(false);
   });
 
   it('fixture_sessions_use_schema_roles_and_states', () => {
