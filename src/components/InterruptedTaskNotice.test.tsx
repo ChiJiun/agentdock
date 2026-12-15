@@ -1,0 +1,309 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
+import trust from '../../src-tauri/tests/fixtures/ipc/trust_view.json';
+import { InterruptedTaskNotice, REASON_KEYS } from './InterruptedTaskNotice';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { INTERRUPTION_REASONS, RESUME_PHASES, TASK_STATES, type InterruptionReason } from '../ipc/contract';
+import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
+import { TRUST_ERROR_CODES } from '../ipc/trust';
+import { catalogs } from '../i18n/messages';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const internals = window as unknown as Record<string, unknown>;
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+const base = fixture.view as TaskView;
+
+function interrupted(reason: InterruptionReason): TaskView {
+  return { ...base, state: 'interrupted', interruption: { reason, phase: RESUME_PHASES[0] } };
+}
+
+async function render(task: TaskView, onChanged = vi.fn(), locale: Locale = 'en-US') {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(<LanguageProvider locale={locale}><InterruptedTaskNotice task={task} onChanged={onChanged}/></LanguageProvider>);
+  });
+  return { page: container, onChanged };
+}
+
+function button(page: HTMLElement, text: string): HTMLButtonElement | undefined {
+  return [...page.querySelectorAll('button')].find(b => b.textContent === text);
+}
+
+async function click(el: HTMLElement | undefined) {
+  expect(el).toBeDefined();
+  await act(async () => {
+    el!.click();
+  });
+}
+
+function answer(status: () => Promise<unknown>, confirm: () => Promise<unknown> = async () => null) {
+  tauri.invoke.mockImplementation((command: string) => {
+    if (command === 'workspace_trust_status') return status();
+    if (command === 'workspace_trust_confirm') return confirm();
+    if (command === 'task_resume' || command === 'task_cancel') return Promise.resolve(undefined);
+    return Promise.reject(new Error(command));
+  });
+}
+
+function calls(command: string) {
+  return tauri.invoke.mock.calls.filter(([c]) => c === command);
+}
+
+beforeEach(() => {
+  internals.__TAURI_INTERNALS__ = {};
+  tauri.invoke.mockReset();
+  answer(async () => trust.trusted);
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  delete internals.__TAURI_INTERNALS__;
+});
+
+const TRUST = 'workspace_trust_required';
+
+describe('InterruptedTaskNotice', () => {
+  it('every_interrupted_reason_offers_resume_and_cancel', async () => {
+    for (const reason of INTERRUPTION_REASONS) {
+      for (const locale of ['en-US', 'zh-TW'] as const) {
+        tauri.invoke.mockClear();
+        const { page, onChanged } = await render(interrupted(reason), vi.fn(), locale);
+        expect(page.querySelector('p')?.textContent, `${reason} ${locale}`).toMatch(/\S/);
+        const [resume, cancel] = locale === 'en-US' ? ['Resume task', 'Cancel task'] : ['繼續任務', '取消任務'];
+        await click(button(page, resume));
+        expect(tauri.invoke.mock.calls, reason).toEqual([['task_resume', { taskId: base.task_id }]]);
+        expect(onChanged).toHaveBeenCalledTimes(1);
+        tauri.invoke.mockClear();
+        await click(button(page, cancel));
+        expect(tauri.invoke.mock.calls, reason).toEqual([['task_cancel', { taskId: base.task_id }]]);
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+  });
+
+  it('renders_nothing_unless_interrupted', async () => {
+    for (const state of TASK_STATES.filter(s => s !== 'interrupted')) {
+      for (const interruption of [null, { reason: 'user_paused' as const, phase: RESUME_PHASES[0] }]) {
+        const { page } = await render({ ...base, state, interruption });
+        expect(page.innerHTML, `${state} ${interruption === null ? 'null' : 'set'}`).toBe('');
+        act(() => root?.unmount());
+        container?.remove();
+      }
+    }
+  });
+
+  it('trust_pause_shows_review_button', async () => {
+    for (const reason of INTERRUPTION_REASONS) {
+      const { page } = await render(interrupted(reason));
+      expect(button(page, 'Review workspace trust') !== undefined, reason).toBe(reason === TRUST);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('opens_dialog_with_task_id', async () => {
+    const { page } = await render(interrupted(TRUST));
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    await click(button(page, 'Review workspace trust'));
+    expect(page.querySelector('[role="dialog"]')).not.toBeNull();
+    expect(tauri.invoke.mock.calls[0]).toEqual([
+      'workspace_trust_status', { projectId: base.project_id, taskId: base.task_id },
+    ]);
+    expect(button(page, 'Resume task')).toBeDefined();
+  });
+
+  it('trusted_status_offers_resume', async () => {
+    const { page, onChanged } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    const dialog = page.querySelector('[role="dialog"]')!;
+    expect(dialog.textContent).toContain('This workspace is trusted');
+    await click([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Resume task'));
+    expect(calls('task_resume')).toEqual([['task_resume', { taskId: base.task_id }]]);
+    expect(calls('workspace_trust_confirm')).toHaveLength(0);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('nothing_resumes_automatically', async () => {
+    const { page, onChanged } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    expect(calls('task_resume')).toHaveLength(0);
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('resume_after_confirm', async () => {
+    answer(async () => trust.needs_confirmation);
+    const { page, onChanged } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    const dialog = page.querySelector('[role="dialog"]')!;
+    expect([...dialog.querySelectorAll('button')].some(b => b.textContent === 'Resume task')).toBe(false);
+    await click(button(dialog as HTMLElement, 'Trust this workspace'));
+    expect(calls('workspace_trust_confirm')).toEqual([[
+      'workspace_trust_confirm',
+      { projectId: base.project_id, taskId: base.task_id, shownDigest: trust.needs_confirmation.shown_digest },
+    ]]);
+    expect(calls('task_resume')).toHaveLength(0);
+    await click([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Resume task'));
+    expect(calls('task_resume')).toEqual([['task_resume', { taskId: base.task_id }]]);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('reopen_after_close_rescans', async () => {
+    answer(async () => trust.needs_confirmation);
+    const { page } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    expect(calls('workspace_trust_status')).toHaveLength(1);
+    await click(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Not now'));
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    expect(button(page, 'Resume task')).toBeDefined();
+    expect(button(page, 'Cancel task')).toBeDefined();
+    await click(button(page, 'Review workspace trust'));
+    expect(calls('workspace_trust_status')).toHaveLength(2);
+    expect(calls('workspace_trust_confirm')).toHaveLength(0);
+  });
+
+  it('store_unavailable_offers_check_again', async () => {
+    const message = 'C:\\data\\workspace-trust.json is not a valid trust file; fix or remove it';
+    answer(async () => Promise.reject({ code: 'trust_store_unavailable', message }));
+    const { page } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    const dialog = page.querySelector('[role="dialog"]') as HTMLElement;
+    expect(dialog.textContent).toContain(message);
+    expect(button(dialog, 'Trust this workspace')).toBeUndefined();
+    expect(calls('workspace_trust_status')).toHaveLength(1);
+    await click(button(dialog, 'Check again'));
+    expect(calls('workspace_trust_status')).toHaveLength(2);
+    await click(button(page, 'Cancel task'));
+    expect(calls('task_cancel')).toEqual([['task_cancel', { taskId: base.task_id }]]);
+  });
+
+  it('resume_failure_is_shown', async () => {
+    tauri.invoke.mockImplementation(() => Promise.reject({ code: 'transition_refused', message: 'raw' }));
+    const { page, onChanged } = await render(interrupted('user_paused'));
+    await click(button(page, 'Resume task'));
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(onChanged).not.toHaveBeenCalled();
+    expect(button(page, 'Resume task')!.disabled).toBe(false);
+  });
+
+  it('trust_reason_text_is_the_p3_9_attention_text', async () => {
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const want = (catalogs[locale] as Readonly<Record<string, string>>)['attention.safetyStop.workspaceTrustRequired'];
+      expect(want).toMatch(/\S/);
+      const { page } = await render(interrupted(TRUST), vi.fn(), locale);
+      expect(page.querySelector('p')?.textContent).toBe(want);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('dialog_is_not_rendered_for_other_reasons', async () => {
+    const { page } = await render(interrupted('user_paused'));
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('resume_from_dialog_is_ignored_while_cancel_is_pending', async () => {
+    let finish: () => void = () => {};
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === 'task_cancel') return new Promise<void>(r => { finish = r; });
+      if (command === 'workspace_trust_status') return Promise.resolve(trust.trusted);
+      return Promise.resolve(undefined);
+    });
+    const { page, onChanged } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    const dialog = page.querySelector('[role="dialog"]') as HTMLElement;
+    const dialogResume = button(dialog, 'Resume task');
+    // the Notice's own buttons are behind the dialog in the DOM; press Cancel through them
+    await click([...page.querySelectorAll('.interrupted-notice > .composer-buttons button')].find(b => b.textContent === 'Cancel task') as HTMLElement);
+    await click(dialogResume);
+    expect(calls('task_resume')).toHaveLength(0);
+    await act(async () => { finish(); });
+    expect(calls('task_cancel')).toHaveLength(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('resume_failure_from_dialog_closes_it_and_shows_the_error', async () => {
+    tauri.invoke.mockImplementation((command: string) =>
+      command === 'workspace_trust_status' ? Promise.resolve(trust.trusted) : Promise.reject({ code: 'transition_refused', message: 'raw' }));
+    const { page, onChanged } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    await click(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Resume task'));
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(onChanged).not.toHaveBeenCalled();
+  });
+
+  it('starting_and_startup_failed_have_their_own_text', async () => {
+    for (const [code, text] of [['starting', 'AgentDock is still starting.'], ['startup_failed', 'AgentDock failed to start; tasks are unavailable.']]) {
+      tauri.invoke.mockImplementation(() => Promise.reject({ code, message: 'raw' }));
+      const { page } = await render(interrupted('user_paused'));
+      await click(button(page, 'Resume task'));
+      expect(page.querySelector('[role="alert"]')?.textContent).toBe(text);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('digest_mismatch_rescans_and_keeps_resume_and_cancel', async () => {
+    answer(async () => trust.needs_confirmation, async () => Promise.reject({ code: TRUST_ERROR_CODES[1], message: 'changed' }));
+    const { page } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    const dialog = page.querySelector('[role="dialog"]') as HTMLElement;
+    await click(button(dialog, 'Trust this workspace'));
+    expect(calls('workspace_trust_status')).toHaveLength(2);
+    expect(button(page, 'Resume task')).toBeDefined();
+    expect(button(page, 'Cancel task')).toBeDefined();
+  });
+
+  it('trust_required_on_confirm_keeps_cancel_working', async () => {
+    answer(async () => trust.needs_confirmation, async () => Promise.reject({ code: TRUST_ERROR_CODES[0], message: trust.needs_confirmation.reason }));
+    const { page } = await render(interrupted(TRUST));
+    await click(button(page, 'Review workspace trust'));
+    await click(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Trust this workspace'));
+    const cancel = [...page.querySelectorAll('.interrupted-notice > .composer-buttons button')].find(b => b.textContent === 'Cancel task') as HTMLButtonElement;
+    expect(cancel.disabled).toBe(false);
+    await click(cancel);
+    expect(calls('task_cancel')).toEqual([['task_cancel', { taskId: base.task_id }]]);
+  });
+
+  it('focus_returns_to_the_review_button_after_the_dialog_closes', async () => {
+    answer(async () => trust.needs_confirmation);
+    const { page } = await render(interrupted(TRUST));
+    const review = button(page, 'Review workspace trust')!;
+    await click(review);
+    await click(button(page.querySelector('[role="dialog"]') as HTMLElement, 'Not now'));
+    expect(document.activeElement).toBe(review);
+  });
+
+  it('focus_returns_to_the_button_after_a_failure', async () => {
+    tauri.invoke.mockImplementation(() => Promise.reject({ code: 'transition_refused', message: 'raw' }));
+    const { page } = await render(interrupted('user_paused'));
+    const cancel = button(page, 'Cancel task')!;
+    await click(cancel);
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    expect(document.activeElement).toBe(cancel);
+  });
+
+  it('task_error_codes_match_fixture', () => {
+    expect(new Set(TASK_ERROR_CODES)).toEqual(new Set(fixture.error_codes));
+    expect(TASK_ERROR_CODES.length).toBe(fixture.error_codes.length);
+    for (const reason of INTERRUPTION_REASONS) {
+      for (const locale of ['en-US', 'zh-TW'] as const) {
+        expect((catalogs[locale] as Readonly<Record<string, string>>)[REASON_KEYS[reason]]).toMatch(/\S/);
+      }
+    }
+  });
+});
