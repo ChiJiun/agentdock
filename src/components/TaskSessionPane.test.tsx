@@ -53,6 +53,7 @@ beforeEach(() => {
       case 'task_sessions': return sessions;
       case 'session_config': return configFixture.view;
       case 'approvals_pending': return [];
+      case 'task_stop_turn': return undefined;
       default: throw { code: 'internal', message: `unexpected ${command}` };
     }
   });
@@ -139,6 +140,7 @@ describe('TaskSessionPane', () => {
     const page = await render();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     await act(async () => { stopButton(page)!.click(); });
+    expect(tauri.invoke).toHaveBeenCalledWith('task_stop_turn', { taskId: TASK.task_id });
     await act(async () => { await vi.advanceTimersByTimeAsync(4_000); });
     sessions = [
       { ...SINGLE[0]!, state: 'closed', live: false, outcome: 'superseded' },
