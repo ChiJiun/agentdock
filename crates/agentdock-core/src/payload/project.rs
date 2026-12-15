@@ -430,9 +430,9 @@ mod tests {
         }
     }
 
-    /// Remote-shaped strings, so that a good share of them are recorded: scheme, userinfo, host,
-    /// port, separator and path, each mostly well-formed and sometimes with characters out of
-    /// place.
+    /// Remote-shaped strings: scheme, userinfo, host, port, separator and path, each mostly
+    /// well-formed and sometimes with characters out of place, so that about a fifth of them are
+    /// recorded and the rest probe the refusals.
     fn remote_like() -> impl proptest::strategy::Strategy<Value = String> {
         use proptest::collection::vec;
         use proptest::prop_oneof;
@@ -451,21 +451,32 @@ mod tests {
         };
         let fixed = |options: Vec<&'static str>| select(options).prop_map(str::to_owned);
         (
-            fixed(vec![
-                "",
-                "https://",
-                "http://",
-                "ssh://",
-                "git://",
-                "https:///",
-                "HTTPS://",
-                "file://",
-            ]),
-            prop_oneof![3 => fixed(vec!["", "", "git@", "u:p@", "@", "a@b@"]), 1 => noisy()],
-            prop_oneof![3 => text(vec!['a', 'b', '.', '-', '1'], 0..7).prop_map(|h| format!("h{h}")), 1 => noisy()],
-            fixed(vec!["", "", "", ":", ":22", ":x"]),
-            fixed(vec!["/", "/", "/", ":", "?", "#", ""]),
-            prop_oneof![3 => text(vec!['o', 'r', '/', '.', '@'], 1..8), 1 => noisy()],
+            prop_oneof![
+                6 => fixed(vec!["https://", "http://", "ssh://", "git://", ""]),
+                1 => fixed(vec!["https:///", "HTTPS://", "file://", "ftp://"]),
+            ],
+            prop_oneof![
+                6 => fixed(vec!["", "", "git@", "u:p@"]),
+                1 => fixed(vec!["@", "a@b@"]),
+                1 => noisy(),
+            ],
+            prop_oneof![
+                6 => text(vec!['a', 'b', '.', '-', '1'], 0..7).prop_map(|h| format!("h{h}")),
+                1 => noisy(),
+            ],
+            prop_oneof![
+                6 => fixed(vec!["", "", ":22"]),
+                1 => fixed(vec![":", ":x", ":123456"]),
+            ],
+            prop_oneof![
+                6 => fixed(vec!["/", ":"]),
+                1 => fixed(vec!["?", "#", ""]),
+            ],
+            prop_oneof![
+                6 => text(vec!['o', 'r', '/', '.', '-'], 1..8),
+                1 => text(vec!['o', '@', ':'], 1..4),
+                1 => noisy(),
+            ],
         )
             .prop_map(|(scheme, user, host, port, sep, path)| {
                 format!("{scheme}{user}{host}{port}{sep}{path}")
@@ -474,10 +485,13 @@ mod tests {
 
     #[test]
     fn recorded_remote_keeps_the_curl_host_and_no_userinfo() {
-        use proptest::test_runner::{Config, TestCaseError, TestRunner};
+        use proptest::test_runner::{Config, RngAlgorithm, TestCaseError, TestRng, TestRunner};
         let cases = 2048;
         let recorded = std::cell::Cell::new(0u32);
-        let mut runner = TestRunner::new(Config::with_cases(cases));
+        let mut runner = TestRunner::new_with_rng(
+            Config::with_cases(cases),
+            TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+        );
         runner
             .run(&remote_like(), |url| {
                 let Some(out) = recordable_remote(&url) else {
@@ -503,9 +517,11 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        // Not vacuous: enough generated remotes are recorded for the checks above to bite.
+        // Not vacuous: enough generated remotes are recorded for the checks above to bite. The
+        // seed is fixed, so the count is the same on every run: 411 of 2048 with this seed, and
+        // 367 to 451 over 20 random seeds.
         assert!(
-            recorded.get() >= cases / 20,
+            recorded.get() >= cases / 10,
             "only {} recorded",
             recorded.get()
         );
