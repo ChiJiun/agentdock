@@ -637,8 +637,22 @@ fn permission_two(ctx: &Ctx, id: &Value) {
 fn permission_fault(ctx: &Ctx) {
     send(&wire::tool_call("call_1", "Run tests", "cargo test"));
     send(&wire::request_permission(PERM_1, "call_1", "Run tests"));
-    std::thread::sleep(Duration::from_millis(300));
-    match ctx.arg.as_deref() {
+    // `<mode>@<gate file>`: the fault waits for the gate file instead of a fixed delay, so a
+    // test can let it happen only after the client has recorded the request.
+    let (mode, gate) = match ctx.arg.as_deref().map(|a| a.split_once('@')) {
+        Some(Some((mode, gate))) => (Some(mode), Some(gate)),
+        _ => (ctx.arg.as_deref(), None),
+    };
+    match gate {
+        Some(gate) => {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !std::path::Path::new(gate).exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        None => std::thread::sleep(Duration::from_millis(300)),
+    }
+    match mode {
         Some("oversize") => oversize(),
         // `exit` and the default.
         _ => exit(5),

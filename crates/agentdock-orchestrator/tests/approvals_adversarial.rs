@@ -335,6 +335,17 @@ fn task_state(h: &H) -> TaskState {
     h.env.store.task(&h.env.task).unwrap().unwrap().state
 }
 
+/// `permission-fault` argument that holds the fault (`exit` / `oversize`) until `gate` exists.
+fn fault_gate(h: &H, mode: &str) -> (PathBuf, String) {
+    let gate = h.env.dir.path().join("fault gate");
+    let arg = format!("{mode}@{}", gate.display());
+    (gate, arg)
+}
+
+fn release_fault(gate: &Path) {
+    std::fs::write(gate, b"go").unwrap();
+}
+
 async fn wait_unexpected(rt: &SessionRuntime) -> CloseReason {
     let mut rx = rt.unexpected_close();
     let reason = tokio::time::timeout(LONG, rx.wait_for(Option::is_some))
@@ -2010,14 +2021,18 @@ async fn restart_invalidates_pending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_exit_invalidates_pending() {
     let h = harness("agent exit", Rules::None);
+    let (gate, arg) = fault_gate(&h, "exit");
     let (sid, rt, turn) = start(
         &h,
         "permission-fault",
-        &["--arg", "exit"],
+        &["--arg", &arg],
         "run the tests",
         None,
     )
     .await;
+    // The agent faults only once the approval is recorded, not after a fixed delay.
+    let _ = pending(&h).await;
+    release_fault(&gate);
     let reason = wait_unexpected(&rt).await;
     assert!(
         matches!(reason, CloseReason::ProcessExited { .. }),
@@ -2053,14 +2068,18 @@ async fn agent_exit_invalidates_pending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protocol_error_cancels_then_fails_session() {
     let h = harness("protocol error", Rules::None);
+    let (gate, arg) = fault_gate(&h, "oversize");
     let (sid, rt, turn) = start(
         &h,
         "permission-fault",
-        &["--arg", "oversize"],
+        &["--arg", &arg],
         "run the tests",
         None,
     )
     .await;
+    // The agent faults only once the approval is recorded, not after a fixed delay.
+    let _ = pending(&h).await;
+    release_fault(&gate);
     let reason = wait_unexpected(&rt).await;
     assert!(
         matches!(
@@ -2093,6 +2112,49 @@ async fn protocol_error_cancels_then_fails_session() {
     assert_eq!(h.env.session_state(&sid), SessionState::Failed);
     assert_replays(&h.env.store);
     h.expiry.abort();
+}
+
+/// The agent exits while its permission request is still being prepared (the clock gate holds
+/// `on_permission` before it records anything). This is the window the 300 ms of
+/// `permission-fault` used to hit on a slow runner: the close is written as S12 (the session was
+/// `active`), the late request is refused and nothing of it is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_exit_before_the_request_is_recorded_leaves_no_approval() {
+    let h = harness("exit before record", Rules::None);
+    // Nothing else may read the clock while the gate is armed.
+    h.expiry.abort();
+    h.clock.arm_gate();
+    let (sid, rt, turn) = start(
+        &h,
+        "permission-fault",
+        &["--arg", "exit"],
+        "run the tests",
+        None,
+    )
+    .await;
+    h.clock.wait_entered().await;
+    let reason = wait_unexpected(&rt).await;
+    assert!(
+        matches!(reason, CloseReason::ProcessExited { .. }),
+        "{reason:?}"
+    );
+    assert!(finished(turn).await.is_err());
+    h.clock.open_gate();
+    tokio::time::sleep(QUIET).await;
+
+    let evs = h.env.events();
+    assert!(
+        !evs.iter()
+            .any(|e| e.event_type.as_str().starts_with("approval.")),
+        "a request of an exited agent was recorded"
+    );
+    assert!(session_move(&evs, &sid, "active", "awaiting_permission").is_empty());
+    assert!(session_move(&evs, &sid, "awaiting_permission", "disconnected").is_empty());
+    assert_eq!(session_move(&evs, &sid, "active", "disconnected").len(), 1);
+    assert_eq!(h.env.session_state(&sid), SessionState::Disconnected);
+    assert_eq!(task_state(&h), TaskState::Running);
+    assert!(h.svc.pending(&h.env.task).await.unwrap().is_empty());
+    assert_replays(&h.env.store);
 }
 
 // ---- task state -----------------------------------------------------------------------------
