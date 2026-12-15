@@ -334,7 +334,8 @@ impl Store {
 
     /// `adapter_id` of the task's `task.created` (#179), read through the `events_task` index.
     /// `Ok(None)`: no `task.created`, or one written before the field existed. A `task.created`
-    /// that does not decode is an error, never "absent" (the message carries no payload).
+    /// that does not decode is an error, never "absent" (the message carries no payload); so is
+    /// `"adapter_id": null`, which serde would read as absent but the schema does not allow.
     pub fn task_created_adapter(&self, task: &TaskId) -> Result<Option<AdapterId>> {
         let guard = self.lock();
         let json: Option<String> = guard
@@ -358,6 +359,13 @@ impl Store {
         };
         let envelope: EventEnvelope =
             serde_json::from_str(&json).map_err(|_| undecodable("envelope"))?;
+        if envelope
+            .payload
+            .get("adapter_id")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            return Err(undecodable("payload").into());
+        }
         match envelope.body().map_err(|_| undecodable("payload"))? {
             EventBody::TaskCreated(created) => Ok(created.adapter_id),
             _ => Err(undecodable("type").into()),
