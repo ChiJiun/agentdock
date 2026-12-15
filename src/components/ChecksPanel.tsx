@@ -140,7 +140,8 @@ export function ChecksPanel({ checks, taskState, onRun, onCancel, loadLog, onOpe
     {checks.length === 0
       ? canRun
         ? <div className="checks-empty" data-checks-reason>
-          <p>{tr(failure?.code === 'checks_config_invalid' ? 'checks.emptyInvalid' : 'checks.emptyNoCheck')}</p>
+          <p>{tr(failure?.code === 'checks_config_invalid' ? 'checks.emptyInvalid' : 'checks.emptyNoRow')}</p>
+          <p>{tr('checks.emptyAgentNote')}</p>
           {onOpenSettings !== undefined && <button type="button" onClick={onOpenSettings}>{tr('checks.settingsLink')}</button>}
         </div>
         : <p className="checks-empty">{tr('checks.empty')}</p>

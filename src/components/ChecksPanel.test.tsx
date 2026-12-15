@@ -104,7 +104,7 @@ describe('ChecksPanel', () => {
   });
 
   it('empty_state_says_agent_claims_not_listed', async () => {
-    const { page } = await render([], 'running');
+    const { page } = await render([]);
     expect(page.textContent).toContain('Test results the agent mentions in chat are not listed here');
     expect(page.querySelector('li')).toBeNull();
   });
@@ -231,8 +231,8 @@ describe('ChecksPanel', () => {
   it('verifying_without_rows_shows_the_reason_and_a_link_to_settings_checks', async () => {
     const open = vi.fn();
     const { page } = await render([], 'verifying', handlers(), 'en-US', open);
-    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(en['checks.emptyNoCheck']);
-    expect(page.textContent).not.toContain('not listed here');
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(en['checks.emptyNoRow']);
+    expect(page.textContent).toContain(en['checks.emptyAgentNote']);
     await act(async () => button(page, en['checks.settingsLink']).click());
     expect(open).toHaveBeenCalledTimes(1);
   });
@@ -241,7 +241,7 @@ describe('ChecksPanel', () => {
     const h = handlers();
     h.onRun.mockRejectedValue({ code: 'checks_config_invalid', message: 'raw' });
     const { page } = await render([], 'verifying', h, 'zh-TW', () => undefined);
-    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.emptyNoCheck']);
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.emptyNoRow']);
     await act(async () => button(page, zh['checks.run']).click());
     expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.emptyInvalid']);
     expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.settingsLink']);

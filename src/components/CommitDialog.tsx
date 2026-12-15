@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
-import { changesSummary, type ChangeKind, type ChangesSummary } from '../ipc/changes';
+import { CHANGES_ERROR_CODES, changesSummary, type ChangeKind, type ChangesSummary } from '../ipc/changes';
 import { TASK_ERROR_CODES, taskDone } from '../ipc/tasks';
 import { ipcErrorCode } from '../ipc/trust';
 
@@ -10,7 +10,8 @@ export const COMMIT_MESSAGE_MAX = 8_000;
 /** Same set as Rust `str::trim_end` / `char::is_whitespace`; used only to decide "blank", never to rewrite the text. */
 const ONLY_WHITESPACE = /^\p{White_Space}*$/u;
 const ERROR_TEXT_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 'startup_failed'];
-const CHANGES_ERROR_CODES: readonly string[] = ['not_found', 'worktree_not_ready', 'internal', 'git_failed', 'starting', 'startup_failed'];
+/** `changes.error.*` has a text for every `CHANGES_ERROR_CODES` entry that `changes_summary` can answer, and for the startup gate. */
+const CHANGES_TEXT_CODES: readonly string[] = [...CHANGES_ERROR_CODES, 'starting', 'startup_failed'];
 
 const KIND_KEYS: Record<ChangeKind, MessageKey> = {
   added: 'changes.kind.added', modified: 'changes.kind.modified', deleted: 'changes.kind.deleted', renamed: 'changes.kind.renamed',
@@ -29,6 +30,8 @@ export function messageProblem(message: string): boolean {
 
 export interface CommitDialogProps {
   taskId: string;
+  /** Shown in the dialog, so the user sees which task is committed. */
+  taskTitle?: string;
   onClose: () => void;
   /** The task the commit request was sent for; also called when the dialog has moved to another task meanwhile. */
   onCommitted: (taskId: string) => void;
@@ -49,12 +52,27 @@ function failureOf(err: unknown) {
  * Only "Commit and run checks" sends, with exactly the text of the field. While a request runs the dialog
  * cannot be closed and nothing can be sent twice; a result of a request that started for another task is ignored.
  */
-export function CommitDialog({ taskId, onClose, onCommitted, onBusyChange }: CommitDialogProps) {
+/** What the dialog shows: the counts that decide "dirty" and the file list. A difference means the list on screen is stale. */
+function listKey(summary: ChangesSummary): string {
+  const { staged, unstaged, untracked, conflicted } = summary.status;
+  return JSON.stringify([staged, unstaged, untracked, conflicted, summary.changes.files_capped,
+    summary.changes.files.map(f => [f.path, f.old_path ?? null, f.kind])]);
+}
+
+function changesText(tr: ReturnType<typeof useT>, failure: { code?: string; message: string }): string {
+  return failure.code !== undefined && CHANGES_TEXT_CODES.includes(failure.code)
+    ? tr(`changes.error.${failure.code}` as MessageKey, { message: failure.message })
+    : tr('changes.error.unknown', { message: failure.message });
+}
+
+export function CommitDialog({ taskId, taskTitle, onClose, onCommitted, onBusyChange }: CommitDialogProps) {
   const tr = useT();
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [loaded, setLoaded] = useState<Loaded>({ status: 'loading' });
+  const [listChanged, setListChanged] = useState(false);
+  const [reloads, setReloads] = useState(0);
   const inFlight = useRef(false);
   const generation = useRef(0);
   const alive = useRef(true);
@@ -76,6 +94,7 @@ export function CommitDialog({ taskId, onClose, onCommitted, onBusyChange }: Com
     setError(undefined);
     setMessage('');
     setLoaded({ status: 'loading' });
+    setListChanged(false);
     fieldRef.current?.focus();
     let current = true;
     changesSummary(taskId).then(
@@ -85,38 +104,65 @@ export function CommitDialog({ taskId, onClose, onCommitted, onBusyChange }: Com
     return () => { current = false; };
   }, [taskId]);
   useEffect(() => {
+    if (reloads === 0) return;
+    let current = true;
+    setLoaded({ status: 'loading' });
+    changesSummary(taskId).then(
+      summary => { if (current) setLoaded({ status: 'ok', summary }); },
+      (err: unknown) => { if (current) setLoaded({ status: 'failed', ...failureOf(err) }); },
+    );
+    return () => { current = false; };
+  }, [reloads, taskId]);
+  useEffect(() => {
     if (error !== undefined) alertRef.current?.focus();
   }, [error]);
 
   const invalid = messageProblem(message);
 
   const submit = async () => {
-    if (inFlight.current || invalid) return;
+    if (inFlight.current || invalid || loaded.status !== 'ok') return;
     inFlight.current = true;
     const started = generation.current;
     const sentFor = taskId;
+    const shown = loaded.summary;
     busyChange.current?.(true);
     setBusy(true);
     setError(undefined);
-    let failed = false;
+    setListChanged(false);
+    let sent = false;
+    let reading = true;
     try {
-      await taskDone(sentFor, message);
+      // The commit takes the whole worktree: read it again and let the user confirm a list that changed meanwhile.
+      const fresh = await changesSummary(sentFor);
+      reading = false;
+      if (started === generation.current) {
+        if (listKey(fresh) !== listKey(shown)) {
+          setLoaded({ status: 'ok', summary: fresh });
+          setListChanged(true);
+        } else {
+          await taskDone(sentFor, message);
+          sent = true;
+        }
+      }
     } catch (err) {
-      failed = true;
       if (alive.current && started === generation.current) {
-        const { code, message: raw } = failureOf(err);
-        setError(code !== undefined && ERROR_TEXT_CODES.includes(code)
-          ? tr(`tasks.error.${code}` as MessageKey)
-          : tr('tasks.error.unknown', { message: raw }));
+        const failure = failureOf(err);
+        const { code } = failure;
+        setError(reading
+          ? changesText(tr, failure)
+          : code === 'session_failed'
+            ? tr('tasks.done.agentBusy')
+            : code !== undefined && ERROR_TEXT_CODES.includes(code)
+              ? tr(`tasks.error.${code}` as MessageKey)
+              : tr('tasks.error.unknown', { message: failure.message }));
       }
     }
-    const current = started === generation.current;
-    if (current) {
+    if (started === generation.current) {
       inFlight.current = false;
       busyChange.current?.(false);
       if (alive.current) setBusy(false);
     }
-    if (!failed) {
+    if (sent) {
       try {
         onCommitted(sentFor);
       } catch (err) {
@@ -157,12 +203,15 @@ export function CommitDialog({ taskId, onClose, onCommitted, onBusyChange }: Com
     >
       <form className="adapter-manual" aria-labelledby="commit-dialog-title" onSubmit={event => event.preventDefault()}>
         <h3 id="commit-dialog-title">{tr('tasks.commit.title')}</h3>
+        {taskTitle !== undefined && taskTitle !== '' && <p><strong>{tr('tasks.commit.task', { title: taskTitle })}</strong></p>}
         <p>{tr('tasks.commit.help')}</p>
+        <p>{tr('tasks.commit.scope')}</p>
         {loaded.status === 'loading' && <p>{tr('changes.loading')}</p>}
-        {failure !== undefined && <p role="status">{tr(
-          failure.code !== undefined && CHANGES_ERROR_CODES.includes(failure.code) ? `changes.error.${failure.code}` as MessageKey : 'changes.error.unknown',
-          { message: failure.message },
-        )}</p>}
+        {failure !== undefined && <>
+          <p role="status">{changesText(tr, failure)} {tr('tasks.commit.listFailed')}</p>
+          <button type="button" disabled={busy} onClick={() => setReloads(n => n + 1)}>{tr('tasks.commit.reload')}</button>
+        </>}
+        {listChanged && <p role="status">{tr('tasks.commit.listChanged')}</p>}
         {loaded.status === 'ok' && <>
           <small className="changes-status">{tr('changes.counts', {
             staged: loaded.summary.status.staged, unstaged: loaded.summary.status.unstaged, untracked: loaded.summary.status.untracked,
@@ -193,7 +242,7 @@ export function CommitDialog({ taskId, onClose, onCommitted, onBusyChange }: Com
         </div>
         {error !== undefined && <p ref={alertRef} tabIndex={-1} className="adapter-error" role="alert">{error}</p>}
         <div className="composer-buttons">
-          <button type="button" className="primary-button" disabled={busy || invalid} onClick={() => void submit()}>
+          <button type="button" className="primary-button" disabled={busy || invalid || loaded.status !== 'ok'} onClick={() => void submit()}>
             {tr(busy ? 'tasks.commit.submitting' : 'tasks.commit.submit')}
           </button>
           <button type="button" disabled={busy} onClick={onClose}>{tr('projects.cancel')}</button>

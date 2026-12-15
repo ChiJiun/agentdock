@@ -11,6 +11,7 @@ import { LanguageProvider } from '../i18n/context';
 import { t } from '../i18n/messages';
 import { isChangesSummary, type ChangesSummary } from '../ipc/changes';
 import { isCheckView, type CheckState, type CheckView } from '../ipc/checks';
+import type { TaskSessionView } from '../ipc/transcript';
 import type { TaskState } from '../ipc/contract';
 import type { TaskView } from '../ipc/tasks';
 
@@ -33,6 +34,10 @@ function check(state: CheckState): CheckView {
 }
 
 let summaryHandler: () => unknown;
+let sessions: TaskSessionView[];
+let selected: (id: string) => boolean;
+const session = (state: TaskSessionView['state'], extra: Partial<TaskSessionView> = {}): TaskSessionView =>
+  ({ session_id: 's1', role: 'primary', state, adapter_id: 'claude', live: true, ...extra });
 let doneHandler: (args: Record<string, unknown>) => unknown;
 let runHandler: (args: Record<string, unknown>) => unknown;
 let checks: CheckView[];
@@ -42,7 +47,7 @@ const flush = () => act(async () => { await new Promise(r => setTimeout(r, 0)); 
 const calls = (command: string) => tauri.invoke.mock.calls.filter(c => c[0] === command).map(c => c[1]);
 
 function tree(view: TaskView, onChanged = vi.fn(), onNeedCommit = vi.fn()) {
-  return <LanguageProvider locale="en-US"><TaskDoneActions task={view} onChanged={onChanged} onNeedCommit={onNeedCommit}/></LanguageProvider>;
+  return <LanguageProvider locale="en-US"><TaskDoneActions task={view} onChanged={onChanged} onNeedCommit={onNeedCommit} isSelected={id => selected(id)}/></LanguageProvider>;
 }
 async function render(view: TaskView) {
   container = document.createElement('div');
@@ -62,12 +67,15 @@ beforeEach(() => {
   vi.useRealTimers();
   internals.__TAURI_INTERNALS__ = {};
   summaryHandler = () => summary(false);
+  sessions = [session('idle')];
+  selected = () => true;
   doneHandler = () => undefined;
   runHandler = () => undefined;
   checks = [];
   tauri.invoke.mockReset();
   tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
     if (command === 'changes_summary') return summaryHandler();
+    if (command === 'task_sessions') return sessions;
     if (command === 'task_done') return doneHandler(args ?? {});
     if (command === 'checks_run') return runHandler(args ?? {});
     if (command === 'checks_list') return checks;
@@ -142,12 +150,69 @@ describe('"Done — run checks"', () => {
     expect(page.querySelector('[role="alert"]')!.textContent).toContain('unexpected shape');
   });
 
-  it('shows the backend refusal (session not idle) and can be tried again', async () => {
+  it('shows the specific "agent still working" text when the backend refuses with session_failed, and can be tried again', async () => {
     doneHandler = () => { throw { code: 'session_failed', message: 'raw' }; };
     const { page } = await render(task('t1', 'running'));
     await click(find(page, 'Done — run checks'));
-    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.session_failed'));
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'tasks.done.agentBusy'));
     expect((find(page, 'Done — run checks') as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('needs an idle implementation session: otherwise it reads no summary, sends nothing and says why', async () => {
+    const cases: [string, TaskSessionView[]][] = [
+      ['active', [session('active')]], ['awaiting_permission', [session('awaiting_permission')]], ['starting', [session('starting')]],
+      ['none', []], ['only a review session', [session('idle', { role: 'review' })]],
+      ['the live coding session is busy although an older one is idle', [session('idle', { session_id: 'old', live: false }), session('active', { session_id: 'new' })]],
+    ];
+    for (const [name, list] of cases) {
+      sessions = list;
+      const { page, onNeedCommit } = await render(task('t1', 'running'));
+      await click(find(page, 'Done — run checks'));
+      expect(page.querySelector('[role="alert"]')!.textContent, name).toBe(t('en-US', 'tasks.done.agentBusy'));
+      expect(calls('changes_summary'), name).toEqual([]);
+      expect(calls('task_done'), name).toEqual([]);
+      expect(onNeedCommit, name).not.toHaveBeenCalled();
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    sessions = [session('idle', { session_id: 'r', role: 'repair' })];
+    const { page } = await render(task('t1', 'running'));
+    await click(find(page, 'Done — run checks'));
+    expect(calls('task_done')).toEqual([{ taskId: 't1', commitMessage: null }]);
+  });
+
+  it('does not send anything when the sessions cannot be read', async () => {
+    tauri.invoke.mockImplementation(async (command: string) => {
+      if (command === 'task_sessions') throw { code: 'internal', message: 'raw' };
+      return undefined;
+    });
+    const { page } = await render(task('t1', 'running'));
+    await click(find(page, 'Done — run checks'));
+    expect(calls('task_done')).toEqual([]);
+    expect(page.querySelector('[role="alert"]')).not.toBeNull();
+  });
+
+  it('a clean summary that arrives after the task is no longer the selected one sends nothing', async () => {
+    let release: (value: unknown) => void = () => undefined;
+    summaryHandler = () => new Promise(resolve => { release = resolve; });
+    const { page } = await render(task('t1', 'running'));
+    await click(find(page, 'Done — run checks'));
+    selected = () => false;
+    await act(async () => { release(summary(false)); });
+    await flush();
+    expect(calls('task_done')).toEqual([]);
+  });
+
+  it('a clean summary that arrives after the component was unmounted sends nothing', async () => {
+    let release: (value: unknown) => void = () => undefined;
+    summaryHandler = () => new Promise(resolve => { release = resolve; });
+    const { page } = await render(task('t1', 'running'));
+    await click(find(page, 'Done — run checks'));
+    act(() => root?.unmount());
+    await act(async () => { release(summary(false)); });
+    await flush();
+    expect(calls('task_done')).toEqual([]);
+    expect(page.textContent).toBe('');
   });
 
   it('a read that finishes after the task changed shows nothing on the new task', async () => {
@@ -170,6 +235,7 @@ describe('"Re-run checks"', () => {
   it('is shown in verifying for errored, cancelled, failed and for no check row; not for passed or running rows', async () => {
     const cases: [string, CheckView[], boolean][] = [
       ['errored', [check('errored')], true], ['cancelled', [check('cancelled')], true], ['failed', [check('failed')], true],
+      ['outcome_unknown', [check('outcome_unknown')], true],
       ['no row', [], true], ['passed', [check('passed')], false], ['running', [check('running'), check('failed')], false],
     ];
     for (const [name, rows, shown] of cases) {
@@ -202,9 +268,12 @@ describe('"Re-run checks"', () => {
     runHandler = () => { throw { code: 'checks_config_invalid', message: 'raw' }; };
     const { page } = await render(task('t1', 'verifying'));
     await click(find(page, 'Re-run checks'));
-    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.checks_config_invalid'));
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'checks.error.checks_config_invalid'));
     runHandler = () => { throw { code: 'conflict', message: 'raw' }; };
     await click(find(page, 'Re-run checks'));
-    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'tasks.error.checks_running'));
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'checks.error.conflict'));
+    runHandler = () => { throw { code: 'worktree_not_ready', message: 'raw' }; };
+    await click(find(page, 'Re-run checks'));
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'checks.error.worktree_not_ready'));
   });
 });

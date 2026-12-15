@@ -43,6 +43,18 @@ vi.mock('./components/CreateTaskForm', async importOriginal => {
     },
   };
 });
+const commitStub = vi.hoisted(() => ({ on: false, props: [] as { taskId: string; onClose: () => void; onCommitted: (taskId: string) => void; onBusyChange?: (busy: boolean) => void }[] }));
+vi.mock('./components/CommitDialog', async importOriginal => {
+  const actual = await importOriginal<typeof import('./components/CommitDialog')>();
+  return {
+    ...actual,
+    CommitDialog: (props: Parameters<typeof actual.CommitDialog>[0]) => {
+      if (!commitStub.on) return <actual.CommitDialog {...props}/>;
+      commitStub.props.push(props);
+      return <div role="dialog" data-commit-dialog data-testid="stub-commit" data-task={props.taskId}/>;
+    },
+  };
+});
 vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => <div data-testid="adapters"/> }));
 
 import { StrictMode, act } from 'react';
@@ -760,6 +772,7 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
     changes: { files: dirty ? [{ path: 'src/a.ts', kind: 'modified', added: 1, removed: 0, binary: false, sensitive: false }] : [], files_capped: false, added: 0, removed: 0 },
   });
   let dirty: boolean;
+  let sessionState: string;
   let doneHandler: (args: Record<string, unknown>) => unknown;
   let summaryHandler: (args: Record<string, unknown>) => unknown;
   const isInert = (el: Element | null) => { for (let n: Element | null = el; n; n = n.parentElement) if ((n as HTMLElement).inert === true) return true; return false; };
@@ -777,10 +790,14 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
 
   beforeEach(() => {
     dirty = false;
+    sessionState = 'idle';
+    commitStub.on = false;
+    commitStub.props = [];
     doneHandler = () => undefined;
     summaryHandler = () => summaryOf(dirty);
     const base = tauri.invoke.getMockImplementation()!;
     tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'task_sessions') return [{ session_id: 's1', role: 'primary', state: sessionState, adapter_id: 'claude', live: true }];
       if (c === 'changes_summary') return summaryHandler(a ?? {});
       if (c === 'task_done') return doneHandler(a ?? {});
       return base(c, a);
@@ -887,5 +904,159 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
     await click(button(page, 'Re-run checks'));
     expect(calls('checks_run')).toEqual([['checks_run', { taskId: 't2' }]]);
     expect(tauri.invoke.mock.calls.some(c => c[0] === 'task_rerun_checks' || c[0] === 'task_commit_draft')).toBe(false);
+  });
+
+  /** Summary reads that stay open until `release(n)` answers them. */
+  function pendingSummaries() {
+    const waiting: ((value: unknown) => void)[] = [];
+    summaryHandler = () => new Promise(resolve => { waiting.push(resolve); });
+    return { release: async (n: number, isDirty = true) => { await act(async () => { waiting[n]!(summaryOf(isDirty)); }); await flush(); }, count: () => waiting.length };
+  }
+  const dialogs = (page: HTMLElement) => page.querySelectorAll('[role="dialog"]');
+  const commitTask = (page: HTMLElement) => dialog(page)?.textContent ?? '';
+
+  it('a dirty summary that arrives while New task is open opens no commit dialog: one modal, the form', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    const summaries = pendingSummaries();
+    await click(button(page, 'Done — run checks'));
+    await click(button(page, 'New task'));
+    expect(dialogs(page)).toHaveLength(1);
+    await summaries.release(0);
+    expect(dialog(page)).toBeNull();
+    expect(dialogs(page)).toHaveLength(1);
+    expect(q(page, '[role="dialog"][aria-labelledby="create-task-title"]')).not.toBeNull();
+    expect(calls('task_done')).toEqual([]);
+  });
+
+  it('a dirty summary that arrives while Settings is open opens no commit dialog on top of it', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    const summaries = pendingSummaries();
+    await click(button(page, 'Done — run checks'));
+    await click([...page.querySelectorAll<HTMLButtonElement>('.sidebar-bottom button')][0]);
+    expect(q(page, '#settings-section-title')).not.toBeNull();
+    await summaries.release(0);
+    expect(dialog(page)).toBeNull();
+    expect(q(page, '#settings-section-title')).not.toBeNull();
+  });
+
+  it('a dirty summary that arrives while New task is sending opens no commit dialog, and the later result leaves no dialog bound to the old task', async () => {
+    let finish: () => void = () => undefined;
+    createTask = args => new Promise<string>(resolve => {
+      finish = () => { data.tasks = [...data.tasks, task('t-new', String(args.projectId), 'queued', 'Brand new')]; resolve('t-new'); };
+    });
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    const summaries = pendingSummaries();
+    await click(button(page, 'Done — run checks'));
+    await click(button(page, 'New task'));
+    const area = q(page, '#create-task-objective') as HTMLTextAreaElement;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, 'Slow one');
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create'));
+    expect(calls('task_create')).toHaveLength(1);
+    await summaries.release(0);
+    expect(dialog(page)).toBeNull();
+    expect(dialogs(page)).toHaveLength(1);
+    await act(async () => { finish(); });
+    await flush();
+    expect(heading(page)).toBe('Brand new');
+    expect(dialogs(page)).toHaveLength(0);
+    expect(calls('task_done')).toEqual([]);
+  });
+
+  it('after A → B → A two Done presses leave one commit dialog for the selected task, and the typed text stays', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    const summaries = pendingSummaries();
+    await click(button(page, 'Done — run checks'));
+    await click(sidebarTask(page, 'Add tests'));
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    expect(summaries.count()).toBe(2);
+    await summaries.release(1);
+    expect(dialogs(page)).toHaveLength(1);
+    expect(commitTask(page)).toContain('Fix login');
+    expect(heading(page)).toBe('Fix login');
+    await typeMessage(page, 'fix: keep this text');
+    const textarea = q(page, '#commit-dialog-message');
+    await summaries.release(0);
+    expect(dialogs(page)).toHaveLength(1);
+    expect(q(page, '#commit-dialog-message')).toBe(textarea);
+    expect((textarea as HTMLTextAreaElement).value).toBe('fix: keep this text');
+  });
+
+  it('a second dirty summary of the same still-mounted task never remounts an open dialog', async () => {
+    commitStub.on = true;
+    dirty = true;
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    const opened = q(page, '[data-testid="stub-commit"]');
+    expect(opened!.getAttribute('data-task')).toBe('t1');
+    const done = button(page, 'Done — run checks')!;
+    expect(isInert(done)).toBe(true);
+    await click(done);
+    expect(calls('changes_summary')).toHaveLength(2);
+    expect(page.querySelectorAll('[data-testid="stub-commit"]')).toHaveLength(1);
+    expect(q(page, '[data-testid="stub-commit"]')).toBe(opened);
+  });
+
+  it('a clean summary that arrives after the user switched task sends no task_done', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    const summaries = pendingSummaries();
+    await click(button(page, 'Done — run checks'));
+    await click(sidebarTask(page, 'Add tests'));
+    await summaries.release(0, false);
+    expect(calls('task_done')).toEqual([]);
+    expect(heading(page)).toBe('Add tests');
+  });
+
+  it('Done needs an idle agent: while it works no summary is read, no dialog opens and the text says why', async () => {
+    sessionState = 'active';
+    dirty = true;
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    expect(q(page, '.task-done-actions [role="alert"]')!.textContent).toBe(t('en-US', 'tasks.done.agentBusy'));
+    expect(calls('changes_summary')).toEqual([]);
+    expect(calls('task_done')).toEqual([]);
+    expect(dialog(page)).toBeNull();
+  });
+
+  it('the shell ignores a close request while the dialog says it is sending, and closes it once idle', async () => {
+    commitStub.on = true;
+    dirty = true;
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    const props = commitStub.props.at(-1)!;
+    await act(async () => { props.onBusyChange!(true); });
+    await act(async () => { props.onClose(); });
+    expect(q(page, '[data-testid="stub-commit"]')).not.toBeNull();
+    await act(async () => { props.onBusyChange!(false); });
+    await act(async () => { props.onClose(); });
+    expect(q(page, '[data-testid="stub-commit"]')).toBeNull();
+  });
+
+  it('the result of an older commit dialog does not close a newer one', async () => {
+    commitStub.on = true;
+    dirty = true;
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    const first = commitStub.props.at(-1)!;
+    await act(async () => { first.onClose(); });
+    await click(button(page, 'Done — run checks'));
+    const second = commitStub.props.at(-1)!;
+    expect(second).not.toBe(first);
+    await act(async () => { first.onCommitted('t1'); });
+    expect(q(page, '[data-testid="stub-commit"]')).not.toBeNull();
+    await act(async () => { second.onCommitted('t1'); });
+    expect(q(page, '[data-testid="stub-commit"]')).toBeNull();
   });
 });

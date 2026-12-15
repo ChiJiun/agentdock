@@ -28,20 +28,20 @@ let container: HTMLDivElement | undefined;
 
 interface Handlers { onClose: ReturnType<typeof vi.fn>; onCommitted: ReturnType<typeof vi.fn>; onBusyChange: ReturnType<typeof vi.fn> }
 
-function tree(taskId: string, h: Handlers, locale: Locale) {
+function tree(taskId: string, h: Handlers, locale: Locale, taskTitle?: string) {
   return <LanguageProvider locale={locale}>
-    <CommitDialog taskId={taskId} onClose={h.onClose} onCommitted={h.onCommitted} onBusyChange={h.onBusyChange}/>
+    <CommitDialog taskId={taskId} taskTitle={taskTitle} onClose={h.onClose} onCommitted={h.onCommitted} onBusyChange={h.onBusyChange}/>
   </LanguageProvider>;
 }
 
-async function render(taskId = 'tsk_a', locale: Locale = 'en-US') {
+async function render(taskId = 'tsk_a', locale: Locale = 'en-US', taskTitle?: string) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   const h: Handlers = { onClose: vi.fn(), onCommitted: vi.fn(), onBusyChange: vi.fn() };
-  await act(async () => { root?.render(tree(taskId, h, locale)); });
+  await act(async () => { root?.render(tree(taskId, h, locale, taskTitle)); });
   await flush();
-  const rerender = (id: string) => act(async () => { root?.render(tree(id, h, locale)); });
+  const rerender = (id: string) => act(async () => { root?.render(tree(id, h, locale, taskTitle)); });
   return { page: container, h, rerender };
 }
 
@@ -213,11 +213,13 @@ describe('CommitDialog', () => {
     const { page, h, rerender } = await render('tsk_a');
     await type(page, 'fix: for a');
     await act(async () => { commitButton(page).click(); });
+    await flush();
     await rerender('tsk_b');
     await flush();
     expect(field(page).value).toBe('');
     expect(commitButton(page).disabled).toBe(true);
     expect(tauri.invoke).toHaveBeenCalledWith('changes_summary', { taskId: 'tsk_b' });
+    expect(h.onBusyChange).toHaveBeenLastCalledWith(false);
     await type(page, 'fix: for b');
     await act(async () => { release(); });
     await flush();
@@ -235,19 +237,102 @@ describe('CommitDialog', () => {
     const { page, rerender } = await render('tsk_a');
     await type(page, 'x');
     await act(async () => { commitButton(page).click(); });
+    await flush();
     await rerender('tsk_b');
     await act(async () => { fail({ code: 'internal', message: 'late' }); });
     await flush();
     expect(page.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('shows why the file list is missing but still lets the user commit with a message', async () => {
+  it('cannot commit while the file list is missing; it says why and reads the list again on request', async () => {
     summaryHandler = () => { throw { code: 'worktree_not_ready', message: 'raw' }; };
     const { page } = await render();
     expect(page.textContent).toContain(t('en-US', 'changes.error.worktree_not_ready'));
+    expect(page.textContent).toContain(t('en-US', 'tasks.commit.listFailed'));
     expect(page.querySelector('.changes-files')).toBeNull();
     await type(page, 'x');
+    expect(commitButton(page).disabled).toBe(true);
+    await act(async () => { commitButton(page).click(); });
+    expect(doneCalls()).toEqual([]);
+    summaryHandler = () => summary();
+    await act(async () => { button(page, 'Read the file list again').click(); });
+    await flush();
+    expect(page.querySelector('.changes-files')).not.toBeNull();
     expect(commitButton(page).disabled).toBe(false);
+  });
+
+  it('shows the task name and says the whole worktree is committed', async () => {
+    const { page } = await render('tsk_a', 'en-US', 'Fix the login bug');
+    expect(page.textContent).toContain('Task: Fix the login bug');
+    expect(page.textContent).toContain(t('en-US', 'tasks.commit.scope'));
+  });
+
+  it('reads the changes again before sending; a list that differs is shown and nothing is sent that time', async () => {
+    const { page, h } = await render();
+    await type(page, 'fix: x');
+    const changed = summary();
+    changed.changes.files.push({ path: 'src/new-file.ts', kind: 'added', binary: false, sensitive: false });
+    summaryHandler = () => changed;
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    expect(doneCalls()).toEqual([]);
+    expect(page.textContent).toContain('src/new-file.ts');
+    expect(page.querySelector('[role="status"]')!.textContent).toBe(t('en-US', 'tasks.commit.listChanged'));
+    expect(field(page).value).toBe('fix: x');
+    expect(commitButton(page).disabled).toBe(false);
+    expect(h.onCommitted).not.toHaveBeenCalled();
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    expect(doneCalls()).toEqual([{ taskId: 'tsk_a', commitMessage: 'fix: x' }]);
+    expect(page.textContent).not.toContain(t('en-US', 'tasks.commit.listChanged'));
+  });
+
+  it('a change of the status counts alone also asks for a new confirmation', async () => {
+    const { page } = await render();
+    await type(page, 'fix: x');
+    const changed = summary();
+    changed.status.untracked += 1;
+    summaryHandler = () => changed;
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    expect(doneCalls()).toEqual([]);
+    expect(page.textContent).toContain(t('en-US', 'tasks.commit.listChanged'));
+  });
+
+  it('sends nothing when the re-read before sending fails, and keeps the dialog and the text', async () => {
+    const { page, h } = await render();
+    await type(page, 'fix: keep');
+    summaryHandler = () => { throw { code: 'git_failed', message: 'status broke' }; };
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    expect(doneCalls()).toEqual([]);
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'changes.error.git_failed', { message: 'status broke' }));
+    expect(field(page).value).toBe('fix: keep');
+    expect(h.onBusyChange).toHaveBeenLastCalledWith(false);
+    expect(h.onClose).not.toHaveBeenCalled();
+  });
+
+  it('shows the "agent still working" text when the backend refuses with session_failed', async () => {
+    doneHandler = () => { throw { code: 'session_failed', message: 'raw' }; };
+    const { page } = await render();
+    await type(page, 'x');
+    await act(async () => { commitButton(page).click(); });
+    await flush();
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'tasks.done.agentBusy'));
+  });
+
+  it('two clicks before React re-renders still start one request', async () => {
+    let release: () => void = () => undefined;
+    doneHandler = () => new Promise<void>(resolve => { release = resolve; });
+    const { page } = await render();
+    await type(page, 'x');
+    const submit = commitButton(page);
+    const onClick = Object.entries(submit).find(([key]) => key.startsWith('__reactProps'))![1] as { onClick: () => void };
+    await act(async () => { onClick.onClick(); onClick.onClick(); });
+    await flush();
+    expect(doneCalls()).toHaveLength(1);
+    await act(async () => { release(); });
+    await flush();
   });
 
   it('traps Tab inside the dialog', async () => {
