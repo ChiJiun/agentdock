@@ -94,15 +94,18 @@ impl TaskService {
                 row.state.as_str()
             )));
         }
-        match self.current_coding_session(task).await? {
-            Some((_, SessionState::Idle)) => {}
+        let session = match self.current_coding_session(task).await? {
+            Some((id, SessionState::Idle)) => id,
             other => {
                 let state = other.map_or(SessionState::Closed, |(_, s)| s);
                 return Err(TaskError::Session(OrchestratorError::NotIdle(state)));
             }
-        }
+        };
         let project =
             (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        // Before the commit and T13: an invalid `checks.json` would otherwise only show up in the
+        // background run, indistinguishable from "no runnable check" (review #191 R1).
+        project.checks.validate_config().await?;
         let slot = self.claim_check_run(task)?;
         let mut head = self.head(&project, &row).await?;
         if head.dirty {
@@ -112,15 +115,25 @@ impl TaskService {
             project.publish.commit(task, message).await?;
             head = self.head(&project, &row).await?;
             if head.dirty {
-                return Err(TaskError::Transition(
-                    "the worktree still has changes after the commit".into(),
-                ));
+                return Err(TaskError::CommittedStillDirty);
             }
         }
         let sha = GitSha::parse(&head.sha).map_err(|_| not_ready())?;
+        if let Some(hook) = &self.inner.hooks.done_before_t13 {
+            hook().await;
+        }
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         let round = blocking(move || {
             run_tx(&store, |tx| {
+                // `prompt` takes the task lock too; this re-read also covers a turn that was
+                // submitted by an earlier call whose session write is still in flight.
+                match tx.session_info(&session)? {
+                    Some(info) if info.state == SessionState::Idle => {}
+                    other => {
+                        let state = other.map_or(SessionState::Closed, |i| i.state);
+                        return Err(TaskError::Session(OrchestratorError::NotIdle(state)));
+                    }
+                }
                 let p = change(
                     TaskState::Running,
                     TaskState::Verifying,
@@ -175,6 +188,7 @@ impl TaskService {
             })?;
         let project =
             (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        project.checks.validate_config().await?;
         let slot = self.claim_check_run(task)?;
         drop(guard);
         self.spawn_verify(project, slot, round);
@@ -185,6 +199,14 @@ impl TaskService {
     /// when none is running.
     pub fn cancel_checks(&self, task: &TaskId) -> bool {
         self.cancel_check_run(task)
+    }
+
+    /// Tests only: whether the task has a check run registered (read-only; unlike
+    /// `cancel_checks` it changes nothing).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_check_running(&self, task: &TaskId) -> bool {
+        lock(&self.inner.check_runs).contains_key(task)
     }
 
     pub(crate) fn cancel_check_run(&self, task: &TaskId) -> bool {
@@ -255,7 +277,8 @@ impl TaskService {
         });
     }
 
-    /// §5 step 7 / §1 "Verify": every check passed (at least one) → T23. No runnable check
+    /// §5 step 7 / §1 "Verify": every check of this run passed (at least one) → T23, provided the
+    /// worktree is still the commit the `verifying` checkpoint recorded. No runnable check
     /// (BLOCKED), `errored` / `cancelled` only, or a `failed` one (repair is a2-2) → the task
     /// stays `verifying` and nothing is written.
     async fn verify(
@@ -264,6 +287,9 @@ impl TaskService {
         slot: CheckRunSlot,
         round: i64,
     ) -> Result<(), TaskError> {
+        // `checks.json` was validated before this run was spawned, so an error here is a change
+        // since then (or the worktree / store failing): the task stays `verifying`, the user sees
+        // the missing check rows and runs again.
         let results = project
             .checks
             .run_all(&slot.task, false, slot.cancel.clone())
@@ -278,12 +304,38 @@ impl TaskService {
         }
         let guard = self.lock_task(&slot.task).await;
         let (store, id) = (Arc::clone(&self.inner.deps.store), slot.task.clone());
-        blocking(move || {
+        let current = blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
                 if row.state != TaskState::Verifying || verifying_round(tx, &id)? != Some(round) {
-                    return Ok(());
+                    return Ok(None);
                 }
+                Ok(Some((row, tested_head(tx, &id)?)))
+            })
+        })
+        .await?;
+        let Some((row, tested)) = current else {
+            return Ok(());
+        };
+        // What passed must be what the checkpoint recorded and what a later push is bound to.
+        let head = self.head(&project, &row).await?;
+        let same = tested
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(&head.sha));
+        if head.dirty || !same {
+            tracing::warn!(
+                dirty = head.dirty,
+                "checks passed but the worktree is no longer the tested commit; staying in verifying"
+            );
+            return Ok(());
+        }
+        let (store, id) = (Arc::clone(&self.inner.deps.store), slot.task.clone());
+        // The projector refuses T23 unless the latest run of every check name passed
+        // (`local_checks_passed`). This run passed everything it ran, so a refusal means a check
+        // name of an earlier run (renamed or removed since) whose latest result is not `passed`:
+        // the task correctly stays `verifying` (Pause then Resume starts a new round).
+        blocking(move || {
+            run_tx(&store, |tx| {
                 let p = change(
                     TaskState::Verifying,
                     TaskState::Review,
@@ -298,4 +350,18 @@ impl TaskService {
         self.kick();
         Ok(())
     }
+}
+
+/// `head_sha` of the task's latest `verifying` checkpoint (the commit the checks must test).
+fn tested_head(tx: &Tx<'_>, task: &TaskId) -> Result<Option<String>, TaskError> {
+    tx.sql()
+        .query_row(
+            "SELECT (SELECT json_extract(envelope_json, '$.payload.worktree.head_sha') \
+             FROM events WHERE task_id = ?1 AND type = 'task.checkpoint_recorded' \
+             AND json_extract(envelope_json, '$.payload.phase') = 'verifying' \
+             ORDER BY seq DESC LIMIT 1)",
+            [task.as_str()],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .map_err(|e| TaskError::Store(agentdock_store::Error::Sqlite(e)))
 }

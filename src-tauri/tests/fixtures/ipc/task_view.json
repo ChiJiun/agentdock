@@ -24,6 +24,10 @@
     "internal",
     "approval_failed",
     "guard_failed",
+    "commit_still_dirty",
+    "checks_config_invalid",
+    "sensitive_files",
+    "bad_message",
     "git_unavailable",
     "worktree_not_ready"
   ]

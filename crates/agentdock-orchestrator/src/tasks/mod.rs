@@ -135,6 +135,10 @@ pub enum TaskError {
     /// `implementation_done`: the worktree has changes and no (or a blank) commit message.
     #[error("the worktree has changes; a commit message is required")]
     CommitMessageRequired,
+    /// `implementation_done`: the commit was made, but the worktree still has changes (files
+    /// written after it, or ones git does not commit).
+    #[error("the worktree still has changes after the commit")]
+    CommittedStillDirty,
     /// A check run of the task is already in progress (one run per task).
     #[error("checks of this task are already running")]
     ChecksRunning,
@@ -239,6 +243,8 @@ pub struct TaskTestHooks {
     pub phase_exit_after_plan: Option<TestHookFn>,
     /// Awaited after a check run's `run_all` returned and before its result takes the task lock.
     pub verify_before_lock: Option<TestHookFn>,
+    /// Awaited in `implementation_done`, under the task lock, right before T13 is written.
+    pub done_before_t13: Option<TestHookFn>,
 }
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
@@ -550,6 +556,25 @@ impl TaskService {
         if !valid_text(text) {
             return Err(TaskError::BadObjective);
         }
+        // Under the task lock, so a prompt never lands between `implementation_done`'s read of
+        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`).
+        let _guard = self.lock_task(task).await;
+        self.prompt_locked(task, text).await
+    }
+
+    /// Tests only: `prompt` without the task lock, to put a request of the agent into a window
+    /// where a phase exit holds the lock (`cancel_overtaken_by_permission_request_*`); the
+    /// agent's own requests never take the task lock either.
+    #[doc(hidden)]
+    pub async fn prompt_without_task_lock(
+        &self,
+        task: &TaskId,
+        text: &str,
+    ) -> Result<(), TaskError> {
+        self.prompt_locked(task, text).await
+    }
+
+    async fn prompt_locked(&self, task: &TaskId, text: &str) -> Result<(), TaskError> {
         let row = self.row(task).await?;
         if row.state != TaskState::Running {
             return Err(TaskError::Transition(format!(

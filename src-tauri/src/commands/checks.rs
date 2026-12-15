@@ -87,7 +87,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// compile until it has a code).
 pub fn checks_error_code(err: &CheckServiceError) -> &'static str {
     match err {
-        CheckServiceError::WrongState | CheckServiceError::Busy => "conflict",
+        CheckServiceError::WrongState | CheckServiceError::Busy | CheckServiceError::Cancelled => {
+            "conflict"
+        }
         CheckServiceError::UnknownCheck => "unknown_check",
         CheckServiceError::WorktreeNotReady(_) => "worktree_not_ready",
         CheckServiceError::Config(_) => "checks_config_invalid",
@@ -127,6 +129,7 @@ fn service_error(err: &CheckServiceError) -> IpcError {
     let message = match err {
         CheckServiceError::WrongState => "task is not verifying",
         CheckServiceError::Busy => "a check is already running for this task",
+        CheckServiceError::Cancelled => "the check run was cancelled",
         CheckServiceError::UnknownCheck => "unknown check name",
         CheckServiceError::WorktreeNotReady(_) => "the task's worktree is not ready",
         CheckServiceError::Config(_) => "checks.json is not valid",
@@ -246,6 +249,7 @@ fn rerun_error(e: &TaskError) -> IpcError {
         TaskError::BadObjective
         | TaskError::AdapterUnavailable
         | TaskError::CommitMessageRequired
+        | TaskError::CommittedStillDirty
         | TaskError::Uninterruptible
         | TaskError::Worktree(_)
         | TaskError::Session(_)
@@ -477,7 +481,9 @@ pub(crate) fn host_path_dirs() -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use agentdock_core::payload::task::AutoResumePolicy;
-    use agentdock_core::{Actor, ActorKind, EventEnvelope, ProjectId, Redaction, Timestamp};
+    use agentdock_core::{
+        Actor, ActorKind, CheckState, EventEnvelope, ProjectId, Redaction, Timestamp,
+    };
     use agentdock_store::NewEvent;
     use tauri::async_runtime::block_on;
 
@@ -719,6 +725,239 @@ mod tests {
         let err = task_repo(&store, &task).err().unwrap();
         assert_eq!(err.code, "worktree_not_ready");
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn git_ok(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// A registered project at `repo` with a `verifying` task whose worktree exists.
+    fn verifying_task_with_worktree(
+        ready: &Arc<Ready>,
+        repo: &std::path::Path,
+    ) -> (ProjectId, TaskId) {
+        use agentdock_core::payload::{
+            ProjectRegisteredPayload, TaskCreatedPayload, TaskStateChangedPayload,
+        };
+        use agentdock_core::TaskTrigger;
+        let (project, task) = (ProjectId::generate(), TaskId::generate());
+        let append = |task: Option<&TaskId>, kind: ActorKind, body: EventBody| {
+            let now = Timestamp::now();
+            let envelope = EventEnvelope::new_live(
+                ready.store.authority().clone(),
+                Some(project.clone()),
+                task.cloned(),
+                None,
+                Actor { kind, id: None },
+                &body,
+                Redaction {
+                    policy_version: 1,
+                    applied_rules: vec![],
+                },
+                now,
+                now,
+            );
+            ready
+                .store
+                .transact(|tx| tx.append(NewEvent { envelope }))
+                .unwrap();
+        };
+        append(
+            None,
+            ActorKind::User,
+            EventBody::ProjectRegistered(ProjectRegisteredPayload {
+                name: "p".into(),
+                local_path: repo.to_string_lossy().into_owned(),
+                remote_origin: None,
+                environment_id: "local".into(),
+                default_branch: None,
+                policy_tier: None,
+                tier_basis: None,
+            }),
+        );
+        append(
+            Some(&task),
+            ActorKind::User,
+            EventBody::TaskCreated(TaskCreatedPayload {
+                objective: "x".into(),
+                state: TaskState::Queued,
+                issue_url: None,
+                branch: None,
+                worktree_path: None,
+                adapter_id: None,
+                auto_resume_policy: AutoResumePolicy {
+                    on_quota_reset: false,
+                    on_rate_limit: false,
+                },
+            }),
+        );
+        for (from, to, trigger) in [
+            (
+                TaskState::Queued,
+                TaskState::Preparing,
+                TaskTrigger::Scheduled,
+            ),
+            (
+                TaskState::Preparing,
+                TaskState::Running,
+                TaskTrigger::SessionReady,
+            ),
+            (
+                TaskState::Running,
+                TaskState::Verifying,
+                TaskTrigger::ImplementationDone,
+            ),
+        ] {
+            append(
+                Some(&task),
+                ActorKind::Orchestrator,
+                EventBody::TaskStateChanged(TaskStateChangedPayload {
+                    from,
+                    to,
+                    trigger,
+                    resume_phase: None,
+                    return_state: None,
+                    approval_id: None,
+                    interruption: None,
+                    failure: None,
+                    checkpoint_id: None,
+                    acceptance_ack: None,
+                }),
+            );
+        }
+        let services = block_on(repo_services(
+            ready,
+            &repo.to_string_lossy(),
+            &host_path_dirs(),
+        ))
+        .unwrap();
+        let plan = block_on(services.worktrees.plan(&repo.to_string_lossy(), &task)).unwrap();
+        block_on(services.worktrees.create(&plan)).unwrap();
+        (project, task)
+    }
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "never saw {what}");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// P8-3a a2-1 review #191: the success path of `checks_run`: it starts a run through the task
+    /// service, a second call while it runs is `conflict`, and after a cancel the run can be
+    /// started again.
+    #[test]
+    fn checks_run_starts_a_run_and_refuses_a_second_one() {
+        let dir = temp_dir("run-ok");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git_ok(&repo, &["add", "a.txt"]);
+        git_ok(&repo, &["commit", "-q", "-m", "init"]);
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let (project, task) = verifying_task_with_worktree(&ready, &repo);
+        let (program, args): (&str, &[&str]) = if cfg!(windows) {
+            (
+                "C:\\Windows\\System32\\ping.exe",
+                &["-n", "60", "127.0.0.1"],
+            )
+        } else {
+            ("/bin/sleep", &["60"])
+        };
+        let file = serde_json::json!({
+            "version": 1,
+            "projects": { project.as_str(): [{
+                "name": "slow", "program": program, "args": args, "timeout_secs": 120
+            }] }
+        });
+        std::fs::write(
+            ready.data_dir.join(crate::bootstrap::CHECKS_FILE_NAME),
+            file.to_string(),
+        )
+        .unwrap();
+        let id = task.as_str().to_owned();
+        let states = |ready: &Ready| -> Vec<CheckState> {
+            ready
+                .store
+                .checks_of(&task)
+                .unwrap()
+                .iter()
+                .map(|c| c.state)
+                .collect()
+        };
+
+        block_on(checks_run_in(&state, id.clone(), &host_path_dirs())).unwrap();
+        wait_until("a running check", || {
+            states(&ready) == [CheckState::Running]
+        });
+        let err = block_on(checks_run_in(&state, id.clone(), &host_path_dirs())).unwrap_err();
+        assert_eq!(err.code, "conflict");
+        block_on(checks_cancel_in(&state, id.clone())).unwrap();
+        wait_until("the run to end", || !ready.tasks.is_check_running(&task));
+        assert_eq!(states(&ready), [CheckState::Cancelled]);
+        assert_eq!(
+            ready.store.task(&task).unwrap().unwrap().state,
+            TaskState::Verifying
+        );
+
+        block_on(checks_run_in(&state, id.clone(), &host_path_dirs())).unwrap();
+        wait_until("a second run", || states(&ready).len() == 2);
+        block_on(checks_cancel_in(&state, id)).unwrap();
+        wait_until("the second run to end", || {
+            !ready.tasks.is_check_running(&task)
+        });
+        assert_eq!(
+            states(&ready),
+            [CheckState::Cancelled, CheckState::Cancelled]
+        );
+        drop(ready);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An invalid `checks.json` is refused by `checks_run` itself with `checks_config_invalid`
+    /// (review #191), not left to the background run.
+    #[test]
+    fn checks_run_refuses_an_invalid_config() {
+        let dir = temp_dir("run-invalid");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "a").unwrap();
+        git_ok(&repo, &["add", "a.txt"]);
+        git_ok(&repo, &["commit", "-q", "-m", "init"]);
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let (_, task) = verifying_task_with_worktree(&ready, &repo);
+        std::fs::write(
+            ready.data_dir.join(crate::bootstrap::CHECKS_FILE_NAME),
+            "{ not json",
+        )
+        .unwrap();
+        let err = block_on(checks_run_in(
+            &state,
+            task.as_str().to_owned(),
+            &host_path_dirs(),
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, "checks_config_invalid");
+        assert!(!ready.tasks.is_check_running(&task));
+        drop(ready);
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

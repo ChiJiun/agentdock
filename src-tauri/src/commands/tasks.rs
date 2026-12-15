@@ -21,8 +21,10 @@ use agentdock_acp::load_adapter_file;
 use agentdock_core::attention::{derive_attention, AttentionItem, AttentionReason};
 use agentdock_core::payload::task::AcceptanceChecklist;
 use agentdock_core::{AdapterId, InterruptionReason, ProjectId, ResumePhase, TaskId, TaskState};
+use agentdock_integrations::git::write::WriteError;
+use agentdock_orchestrator::checks::CheckServiceError;
 use agentdock_orchestrator::{
-    AdapterLookup, NewTask, ProjectLookup, ProjectServices, PublishService, TaskError,
+    AdapterLookup, NewTask, ProjectLookup, ProjectServices, PublishError, PublishService, TaskError,
 };
 use agentdock_store::{Store, TaskRow};
 use serde::Serialize;
@@ -178,11 +180,16 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::ProjectUnavailable => "project_unavailable",
         TaskError::AdapterUnavailable => "adapter_unavailable",
         TaskError::CommitMessageRequired => "commit_message_required",
+        TaskError::CommittedStillDirty => "commit_still_dirty",
         TaskError::ChecksRunning => "checks_running",
         TaskError::Uninterruptible => "uninterruptible",
         TaskError::Worktree(_) => "worktree_failed",
         TaskError::Session(_) => "session_failed",
+        TaskError::Checks(CheckServiceError::Config(_)) => "checks_config_invalid",
         TaskError::Checks(_) => "checks_failed",
+        TaskError::Publish(PublishError::WorktreeNotReady) => "worktree_not_ready",
+        TaskError::Publish(PublishError::Write(WriteError::SensitiveFiles(_))) => "sensitive_files",
+        TaskError::Publish(PublishError::Write(WriteError::BadMessage)) => "bad_message",
         TaskError::Publish(_) => "publish_failed",
         TaskError::Store(_) => "internal",
         TaskError::Approval(_) => "approval_failed",
@@ -200,8 +207,20 @@ fn task_error(e: &TaskError) -> IpcError {
         | TaskError::ProjectUnavailable
         | TaskError::AdapterUnavailable
         | TaskError::CommitMessageRequired
+        | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning
         | TaskError::Uninterruptible => e.to_string(),
+        // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
+        TaskError::Publish(PublishError::Write(WriteError::SensitiveFiles(files))) => {
+            sensitive_files_message(files)
+        }
+        TaskError::Checks(CheckServiceError::Config(_)) => "checks.json is not valid".to_string(),
+        TaskError::Publish(PublishError::WorktreeNotReady) => {
+            "the task's worktree is not ready".to_string()
+        }
+        TaskError::Publish(PublishError::Write(WriteError::BadMessage)) => {
+            "the commit message is not valid".to_string()
+        }
         TaskError::Worktree(_)
         | TaskError::Session(_)
         | TaskError::Checks(_)
@@ -214,6 +233,33 @@ fn task_error(e: &TaskError) -> IpcError {
         code: task_error_code(e).to_string(),
         message,
     }
+}
+
+/// At most this many sensitive paths are named, each cut to [`SENSITIVE_PATH_CHARS`].
+const SENSITIVE_PATHS_SHOWN: usize = 10;
+const SENSITIVE_PATH_CHARS: usize = 200;
+
+fn sensitive_files_message(files: &[String]) -> String {
+    let shown: Vec<String> = files
+        .iter()
+        .take(SENSITIVE_PATHS_SHOWN)
+        .map(|f| {
+            f.chars()
+                .take(SENSITIVE_PATH_CHARS)
+                .map(|c| if c.is_control() { '?' } else { c })
+                .collect()
+        })
+        .collect();
+    let more = files.len().saturating_sub(SENSITIVE_PATHS_SHOWN);
+    let tail = if more > 0 {
+        format!(" (and {more} more)")
+    } else {
+        String::new()
+    };
+    format!(
+        "sensitive files would be committed: {}{tail}",
+        shown.join(", ")
+    )
 }
 
 /// The code of `TaskError::Store`: a store read here failed, or a background task stopped.
@@ -600,6 +646,7 @@ mod tests {
             TaskError::Store(_) => 12,
             TaskError::Approval(_) => 13,
             TaskError::Guard(_) => 14,
+            TaskError::CommittedStillDirty => 15,
         };
         let samples = [
             TaskError::Transition("x".into()),
@@ -617,13 +664,48 @@ mod tests {
             TaskError::Store(agentdock_store::Error::AlreadyOpen),
             TaskError::Approval(ApprovalError::NotFound),
             TaskError::Guard(GuardError::Denied),
+            TaskError::CommittedStillDirty,
         ];
         for (i, e) in samples.iter().enumerate() {
             assert_eq!(position(e), i);
         }
+        // Variants of a wrapped error that get a code of their own (`worktree_not_ready` is
+        // listed with the project setup codes).
+        let nested = [
+            TaskError::Checks(CheckServiceError::Config(
+                agentdock_integrations::checks::CheckConfigError::Json,
+            )),
+            TaskError::Publish(PublishError::Write(WriteError::SensitiveFiles(vec![
+                ".env".into(),
+            ]))),
+            TaskError::Publish(PublishError::Write(WriteError::BadMessage)),
+        ];
         let mut codes: Vec<&str> = samples.iter().map(task_error_code).collect();
+        codes.extend(nested.iter().map(task_error_code));
         codes.extend(PROJECT_SETUP_CODES);
         assert_eq!(fixture()["error_codes"], serde_json::json!(codes));
+        assert_eq!(
+            task_error_code(&TaskError::Publish(PublishError::WorktreeNotReady)),
+            "worktree_not_ready"
+        );
+    }
+
+    /// The sensitive-files message names relative paths only, bounded, without control
+    /// characters.
+    #[test]
+    fn sensitive_files_message_lists_paths() {
+        let files: Vec<String> = (0..12).map(|i| format!("dir/.env{i}")).collect();
+        let ipc = task_error(&TaskError::Publish(PublishError::Write(
+            WriteError::SensitiveFiles(files),
+        )));
+        assert_eq!(ipc.code, "sensitive_files");
+        assert!(ipc.message.contains("dir/.env0"), "{}", ipc.message);
+        assert!(!ipc.message.contains("dir/.env11"), "{}", ipc.message);
+        assert!(ipc.message.contains("and 2 more"), "{}", ipc.message);
+        let ctl = task_error(&TaskError::Publish(PublishError::Write(
+            WriteError::SensitiveFiles(vec!["a\nb".into()]),
+        )));
+        assert!(!ctl.message.contains('\n'));
     }
 
     /// Wrapped errors may name paths or the database: they get a fixed text.

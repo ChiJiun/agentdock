@@ -1474,8 +1474,9 @@ async fn cancel_overtaken_by_permission_request_fails_then_succeeds() {
         .await
         .unwrap();
     let target = fx.worktree_of(&task).join("readme.txt");
+    // `prompt` waits for the task lock the cancel holds here; the agent's own request does not.
     fx.svc()
-        .prompt(&task, &format!("EDIT-PATH: {}", target.display()))
+        .prompt_without_task_lock(&task, &format!("EDIT-PATH: {}", target.display()))
         .await
         .unwrap();
     fx.wait_task(&task, TaskState::AwaitingApproval).await;
@@ -2174,8 +2175,13 @@ impl Fx {
         tokio::time::timeout(LONG, reached.notified())
             .await
             .expect("run_all returned");
+        self.wait_no_run(task).await;
+    }
+
+    /// Waits until the task has no check run registered; reads only (`is_check_running`).
+    async fn wait_no_run(&self, task: &TaskId) {
         let deadline = Instant::now() + LONG;
-        while self.svc().cancel_checks(task) {
+        while self.svc().is_check_running(task) {
             assert!(Instant::now() < deadline, "the check run never ended");
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -2377,13 +2383,284 @@ async fn stale_check_run_never_writes_for_a_newer_round() {
         .unwrap();
     assert_eq!(newer.len(), 1);
     release.notify_one();
-    let deadline = Instant::now() + LONG;
-    while fx.svc().cancel_checks(&task) {
-        assert!(Instant::now() < deadline, "the stale run never ended");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    fx.wait_no_run(&task).await;
     assert_eq!(fx.state(&task), TaskState::Verifying);
     assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- a2-1 review #191 round 1 -----------------------------------------------------------------
+
+/// A check whose program does not exist: `errored`.
+fn missing_program(fx: &Fx, name: &str) -> serde_json::Value {
+    let mut def = check_def(name, &[]);
+    def["program"] = serde_json::json!(fx.app_data.join("no such program.exe"));
+    def
+}
+
+/// Review #191 B1: after an `errored` run, fixing `checks.json` and running again with every
+/// check passing reaches `review` (the latest run of each check name counts).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn errored_then_rerun_passes_reaches_review() {
+    let (reached, hook) = signal();
+    let fx = Fx::with("errored-rerun", verify_hook(hook)).await;
+    fx.write_checks(&[missing_program(&fx, "unit")]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.finished_checks(&task), ["errored"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Review).await;
+    assert_eq!(fx.finished_checks(&task), ["errored", "passed"]);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Review #191 B2: a cancelled run, then a run where everything passes, reaches `review`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_then_rerun_reaches_review() {
+    let fx = Fx::new("cancel-rerun").await;
+    fx.write_checks(&[check_def("unit", &["sleep", "30"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "check.started", |evs| {
+        evs.iter().any(|e| e.event_type.as_str() == "check.started")
+    })
+    .await;
+    assert!(fx.svc().cancel_checks(&task));
+    fx.wait_no_run(&task).await;
+    assert_eq!(fx.finished_checks(&task), ["cancelled"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Review).await;
+    assert_eq!(fx.finished_checks(&task), ["cancelled", "passed"]);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The latest run of a name decides: `a` passed, then failed (and `b`, errored before, passed)
+/// stays `verifying`; fixing `a` then reaches `review`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latest_failed_stays_verifying() {
+    let (reached, hook) = signal();
+    let fx = Fx::with("latest-failed", verify_hook(hook)).await;
+    fx.write_checks(&[check_def("a", &["exit", "0"]), missing_program(&fx, "b")]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.finished_checks(&task), ["passed", "errored"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+
+    fx.write_checks(&[
+        check_def("a", &["exit", "1"]),
+        check_def("b", &["exit", "0"]),
+    ]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(
+        fx.finished_checks(&task),
+        ["passed", "errored", "failed", "passed"]
+    );
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+
+    fx.write_checks(&[
+        check_def("a", &["exit", "0"]),
+        check_def("b", &["exit", "0"]),
+    ]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Review).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// An invalid `checks.json` is refused synchronously, before anything is committed or written
+/// (`implementation_done`), and by `rerun_checks`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn invalid_checks_config_is_refused_synchronously() {
+    let (reached, hook) = signal();
+    let fx = Fx::with("invalid-config", verify_hook(hook)).await;
+    std::fs::write(fx.app_data.join("checks.json"), "{ not json").unwrap();
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    std::fs::write(fx.worktree_of(&task).join("done.txt"), "done\n").unwrap();
+    let refused = fx.svc().implementation_done(&task, Some("msg")).await;
+    assert!(
+        matches!(
+            refused,
+            Err(TaskError::Checks(
+                agentdock_orchestrator::checks::CheckServiceError::Config(_)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(fx.state(&task), TaskState::Running);
+    let evs = fx.task_events(&task);
+    assert!(task_change_to(&evs, "verifying").is_none());
+    assert!(!evs
+        .iter()
+        .any(|e| e.event_type.as_str().starts_with("check.")));
+
+    fx.write_checks(&[missing_program(&fx, "unit")]);
+    std::fs::remove_file(fx.worktree_of(&task).join("done.txt")).unwrap();
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    std::fs::write(fx.app_data.join("checks.json"), "[]").unwrap();
+    let refused = fx.svc().rerun_checks(&task).await;
+    assert!(matches!(refused, Err(TaskError::Checks(_))), "{refused:?}");
+    assert_eq!(fx.finished_checks(&task), ["errored"]);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A sensitive file is refused with the relative paths only; nothing is committed or written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sensitive_file_is_refused() {
+    use agentdock_integrations::git::write::WriteError;
+    use agentdock_orchestrator::PublishError;
+    let fx = Fx::new("sensitive").await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    std::fs::write(fx.worktree_of(&task).join(".env"), "TOKEN=x\n").unwrap();
+    let refused = fx.svc().implementation_done(&task, Some("msg")).await;
+    match refused {
+        Err(TaskError::Publish(PublishError::Write(WriteError::SensitiveFiles(files)))) => {
+            assert_eq!(files, [".env"]);
+        }
+        other => panic!("expected SensitiveFiles, got {other:?}"),
+    }
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert!(task_change_to(&fx.task_events(&task), "verifying").is_none());
+    assert!(!fx.svc().is_check_running(&task));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+}
+
+/// HEAD on another branch than the task's: `WorktreeNotReady`, nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn head_off_the_task_branch_is_refused() {
+    use agentdock_orchestrator::PublishError;
+    let fx = Fx::new("off-branch").await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    git_ok(
+        &fx.worktree_of(&task),
+        &["checkout", "-q", "-b", "elsewhere"],
+    );
+    let refused = fx.svc().implementation_done(&task, None).await;
+    assert!(
+        matches!(
+            refused,
+            Err(TaskError::Publish(PublishError::WorktreeNotReady))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert!(task_change_to(&fx.task_events(&task), "verifying").is_none());
+    git_ok(&fx.worktree_of(&task), &["checkout", "-q", "-"]);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+}
+
+/// A session that is not idle (a turn in progress) refuses `implementation_done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_not_idle_is_refused() {
+    let fx = Fx::new("not-idle").await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().prompt(&task, "TICKS: 600 100").await.unwrap();
+    fx.wait_session(&task, SessionState::Active).await;
+    let refused = fx.svc().implementation_done(&task, None).await;
+    assert!(
+        matches!(
+            refused,
+            Err(TaskError::Session(
+                agentdock_orchestrator::OrchestratorError::NotIdle(SessionState::Active)
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(fx.state(&task), TaskState::Running);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+}
+
+/// A prompt sent while `implementation_done` holds the task lock (before T13) waits for it, then
+/// is refused because the task is `verifying`: nothing is submitted to the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_during_t13_waits_then_is_refused() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with(
+        "prompt-vs-t13",
+        Opts {
+            hooks: TaskTestHooks {
+                done_before_t13: Some(hook),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    let prompts_before = prompts(&fx.task_events(&task)).len();
+    let done = {
+        let (svc, task) = (fx.svc().clone(), task.clone());
+        tokio::spawn(async move { svc.implementation_done(&task, None).await })
+    };
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("implementation_done reached T13");
+    let late = {
+        let (svc, task) = (fx.svc().clone(), task.clone());
+        tokio::spawn(async move { svc.prompt(&task, "SAY: late").await })
+    };
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!late.is_finished(), "the prompt did not wait for the lock");
+    release.notify_one();
+    done.await.unwrap().unwrap();
+    let late = late.await.unwrap();
+    assert!(matches!(late, Err(TaskError::Transition(_))), "{late:?}");
+    assert_eq!(prompts(&fx.task_events(&task)).len(), prompts_before);
+    fx.wait_task(&task, TaskState::Review).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Review #191: the worktree is changed while `verifying`; a later run passes, but what passed
+/// is not the tested commit any more, so there is no T23.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changed_worktree_stays_verifying() {
+    let (reached, hook) = signal();
+    let fx = Fx::with("changed-worktree", verify_hook(hook)).await;
+    fx.write_checks(&[missing_program(&fx, "unit")]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+
+    std::fs::write(fx.worktree_of(&task).join("late.txt"), "late\n").unwrap();
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.finished_checks(&task), ["errored", "passed"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+
+    std::fs::remove_file(fx.worktree_of(&task).join("late.txt")).unwrap();
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Review).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
