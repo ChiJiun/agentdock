@@ -266,9 +266,14 @@ pub(crate) struct Shown {
     command_truncated: bool,
     /// The input holds a character the card shows as U+FFFD ([`card_text::escape`]).
     command_reserved: bool,
+    /// A redaction rule other than the bound fired on the command although no segment says so:
+    /// the fallback of the segment reading ([`applied_hides`], #176 round 3 review).
+    command_applied: bool,
     locations: Vec<Vec<Segment>>,
     /// Likewise for a location.
     locations_reserved: bool,
+    /// Likewise for a location.
+    locations_applied: bool,
     /// The command, its original or a location was cut, or the request carries content, a location
     /// or a number the card cannot show faithfully: the user cannot see all of what runs.
     incomplete: bool,
@@ -280,11 +285,15 @@ pub(crate) struct Shown {
 
 impl Shown {
     fn command_redacted(&self) -> bool {
-        self.command_reserved || self.command.iter().flatten().any(Segment::hides)
+        self.command_reserved
+            || self.command_applied
+            || self.command.iter().flatten().any(Segment::hides)
     }
 
     fn locations_redacted(&self) -> bool {
-        self.locations_reserved || self.locations.iter().flatten().any(Segment::hides)
+        self.locations_reserved
+            || self.locations_applied
+            || self.locations.iter().flatten().any(Segment::hides)
     }
 
     /// Approving needs a reveal first: the card hid something.
@@ -307,7 +316,14 @@ struct Locations {
     shown: Vec<Vec<Segment>>,
     original: Vec<String>,
     reserved: bool,
+    applied: bool,
     incomplete: bool,
+}
+
+/// A rule other than the bound (`Truncated`) fired: it hid input. Read together with the
+/// segments, whichever says so (#176 round 3 review).
+fn applied_hides(applied: &BTreeSet<RedactionRule>) -> bool {
+    applied.iter().any(|r| *r != RedactionRule::Truncated)
 }
 
 impl Locations {
@@ -316,6 +332,7 @@ impl Locations {
             shown: vec![],
             original: vec![],
             reserved: false,
+            applied: false,
             incomplete: false,
         };
         for p in paths {
@@ -324,6 +341,7 @@ impl Locations {
             let (shown, shown_cut) = bound_within(&r.value, LOCATION);
             let (original, original_cut) = bound_within(p, LOCATION);
             out.reserved |= reserved;
+            out.applied |= applied_hides(&r.applied);
             out.incomplete |=
                 shown_cut || original_cut || r.applied.contains(&RedactionRule::Truncated);
             out.shown.push(card_text::segments(&shown));
@@ -433,13 +451,16 @@ impl Shown {
             }
             None => (None, false),
         };
+        let command_applied = redacted.as_ref().is_some_and(|r| applied_hides(&r.applied));
         let (command, command_truncated) = shown_text(redacted);
         Shown {
             command,
             command_truncated,
             command_reserved,
+            command_applied,
             locations: locations.shown,
             locations_reserved: locations.reserved,
+            locations_applied: locations.applied,
             incomplete: command_truncated
                 || original_cut
                 || locations.incomplete
@@ -586,14 +607,16 @@ pub(crate) fn card_fingerprint(
                     s.command,
                     s.command_truncated,
                     s.command_reserved,
+                    s.command_applied,
                     s.locations,
                     s.locations_reserved,
+                    s.locations_applied,
                     s.incomplete,
                     s.input_mac.as_str()
                 ])
             });
             let parts = serde_json::json!([
-                "agentdock.approval_card.v5",
+                "agentdock.approval_card.v6",
                 stored.as_str(),
                 classified,
                 shown
@@ -3085,6 +3108,111 @@ mod tests {
             }
             assert_ne!(a, card(call));
         }
+    }
+
+    /// #176 round 3 review: the fingerprint binds the command and location segments themselves,
+    /// not only the raw input MAC and the flags: with the MAC and every flag equal, a changed
+    /// text, rule or omitted count is another card. (Not a hole before this test: the segments
+    /// were already in the fingerprint; nothing failed when they were taken out.)
+    #[test]
+    fn card_fingerprint_binds_the_segments() {
+        let base = acp_permission_fingerprint("call_1", "Run");
+        let fp = |s: &Shown| {
+            card_fingerprint(
+                ApprovalSource::AcpPermission,
+                &base,
+                Some(WireClass::Command),
+                Some(s),
+            )
+        };
+        let call = serde_json::json!({"rawInput": {"command": format!("echo {SECRET}")},
+            "locations": [{"path": format!("d/{SECRET}")}]});
+        let a = shown(call);
+        assert!(a.command.iter().flatten().any(Segment::hides));
+        let same = a.clone();
+        assert_eq!(fp(&a), fp(&same));
+        let text = |t: &str| Segment::Text { text: t.into() };
+        let rule = |r: &str| Segment::Redacted { rule: r.into() };
+        let mut changed = vec![];
+        let mut c = a.clone();
+        c.command = Some(vec![text("echo "), rule("api_key")]);
+        changed.push(c);
+        let mut c = a.clone();
+        c.command = Some(vec![text("echo!"), rule("known_secret")]);
+        changed.push(c);
+        let mut c = a.clone();
+        c.command = Some(vec![text("echo "), Segment::Truncated { omitted: 1 }]);
+        changed.push(c);
+        let mut c = a.clone();
+        c.locations = vec![vec![text("d/"), rule("api_key")]];
+        changed.push(c);
+        let mut c = a.clone();
+        c.locations = vec![vec![text("e/"), rule("known_secret")]];
+        changed.push(c);
+        for other in &changed {
+            assert_eq!(other.input_mac, a.input_mac);
+            assert_ne!(fp(&a), fp(other), "{other:?}");
+        }
+    }
+
+    /// #176 round 3 review: the applied rules back the segments up. When no segment says a rule
+    /// hid something, the rules that fired still do (both are read; either needs a reveal), and
+    /// the bound alone hides nothing.
+    #[test]
+    fn applied_rules_back_the_segments_up() {
+        let mut s = shown(
+            serde_json::json!({"rawInput": {"command": format!("echo {SECRET}")},
+            "locations": [{"path": format!("d/{SECRET}")}]}),
+        );
+        assert!(s.command_applied && s.locations_applied && s.hides());
+        s.command = Some(vec![Segment::Text {
+            text: "echo".into(),
+        }]);
+        s.locations = vec![vec![Segment::Text { text: "d/".into() }]];
+        assert!(s.command_redacted() && s.locations_redacted() && s.hides());
+        let plain = shown(serde_json::json!({"rawInput": {"command": "echo hi"},
+            "locations": [{"path": "d/x"}]}));
+        assert!(!plain.command_applied && !plain.locations_applied && !plain.hides());
+        assert!(!applied_hides(&BTreeSet::from([RedactionRule::Truncated])));
+        assert!(applied_hides(&BTreeSet::from([
+            RedactionRule::Truncated,
+            RedactionRule::HomePath
+        ])));
+        // The applied flags are bound by the fingerprint.
+        let base = acp_permission_fingerprint("call_1", "Run");
+        let fp = |s: &Shown| card_fingerprint(ApprovalSource::AcpPermission, &base, None, Some(s));
+        let mut flipped = plain.clone();
+        flipped.command_applied = true;
+        assert_ne!(fp(&plain), fp(&flipped));
+        let mut flipped = plain.clone();
+        flipped.locations_applied = true;
+        assert_ne!(fp(&plain), fp(&flipped));
+    }
+
+    /// #176 round 3 review (known limit, docs/tasks/P4-4 §13): a known secret that holds a
+    /// reserved character is rewritten by [`card_text::escape`] before the redactor runs, so the
+    /// redactor no longer finds it and the card shows it with U+FFFD. The card is told
+    /// ([`Shown::command_redacted`] through `command_reserved`: approving needs a reveal), but
+    /// nothing hides the rest of the secret. This pins today's behavior; it is not a guarantee.
+    #[test]
+    fn known_secret_with_a_reserved_character_is_not_redacted_but_needs_a_reveal() {
+        let secret = "pre\u{E000}fix-secret-9";
+        let redactor = Redactor::new(&[secret.to_owned()], &[]);
+        let call = serde_json::json!({"rawInput": {"command": format!("echo {secret}")}});
+        let s = Shown::of(&call, &redactor);
+        let segs = s.command.clone().unwrap();
+        assert!(!segs.iter().any(Segment::hides), "{segs:?}");
+        let flat = card_text::flatten(&segs);
+        assert!(flat.contains("pre\u{FFFD}fix-secret-9"), "{flat:?}");
+        assert!(s.command_reserved && s.command_redacted() && s.hides());
+        // The same secret without the reserved character is redacted (the test is not vacuous).
+        let plain = "prefix-secret-9";
+        let redactor = Redactor::new(&[plain.to_owned()], &[]);
+        let s = Shown::of(
+            &serde_json::json!({"rawInput": {"command": format!("echo {plain}")}}),
+            &redactor,
+        );
+        assert!(s.command.unwrap().iter().any(Segment::hides));
     }
 
     /// #149 review B1: a header name or a private-key line in a command hides only a
