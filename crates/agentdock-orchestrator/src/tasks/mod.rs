@@ -26,6 +26,7 @@ pub mod projection;
 pub mod prompts;
 mod scheduler;
 pub mod stop;
+mod verify;
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -131,6 +132,16 @@ pub enum TaskError {
     /// `create`: the adapter is not configured.
     #[error("the adapter is not configured")]
     AdapterUnavailable,
+    /// `implementation_done`: the worktree has changes and no (or a blank) commit message.
+    #[error("the worktree has changes; a commit message is required")]
+    CommitMessageRequired,
+    /// `implementation_done`: the commit was made, but the worktree still has changes (files
+    /// written after it, or ones git does not commit).
+    #[error("the worktree still has changes after the commit")]
+    CommittedStillDirty,
+    /// A check run of the task is already in progress (one run per task).
+    #[error("checks of this task are already running")]
+    ChecksRunning,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     #[error(transparent)]
@@ -230,6 +241,10 @@ pub struct TaskTestHooks {
     pub after_prepare: Option<TestHookFn>,
     /// Awaited in `phase_exit` after step 0 chose the transition and before step 1.
     pub phase_exit_after_plan: Option<TestHookFn>,
+    /// Awaited after a check run's `run_all` returned and before its result takes the task lock.
+    pub verify_before_lock: Option<TestHookFn>,
+    /// Awaited in `implementation_done`, under the task lock, right before T13 is written.
+    pub done_before_t13: Option<TestHookFn>,
 }
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
@@ -245,6 +260,8 @@ pub struct ProjectServices {
     /// The repository (a path inside an approved source root) the task worktrees come from.
     pub repo: String,
     pub worktrees: Arc<WorktreeManager>,
+    /// Reads the worktree's HEAD and changes before T13.
+    pub git: agentdock_integrations::git::Git,
     pub checks: CheckService,
     pub publish: Arc<PublishService>,
 }
@@ -285,6 +302,8 @@ pub(crate) struct Inner {
     pub(crate) prep_locks: Mutex<HashMap<TaskId, Arc<tokio::sync::Mutex<()>>>>,
     pub(crate) launch_aborts: Mutex<HashMap<TaskId, LaunchAbort>>,
     pub(crate) launch_generation: AtomicU64,
+    /// The check run in progress per task (`verify`): one at a time, cancelled by phase exits.
+    pub(crate) check_runs: Mutex<HashMap<TaskId, verify::CheckRun>>,
     /// What the user chose at creation, kept for this process. After a restart the adapter comes
     /// from `task.created`, else (an event written before it carried one) from the task's latest
     /// session (`scheduler::adapter_of`); the issue title is not known.
@@ -449,6 +468,7 @@ impl TaskService {
                 prep_locks: Mutex::new(HashMap::new()),
                 launch_aborts: Mutex::new(HashMap::new()),
                 launch_generation: AtomicU64::new(0),
+                check_runs: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),
@@ -537,6 +557,25 @@ impl TaskService {
         if !valid_text(text) {
             return Err(TaskError::BadObjective);
         }
+        // Under the task lock, so a prompt never lands between `implementation_done`'s read of
+        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`).
+        let _guard = self.lock_task(task).await;
+        self.prompt_locked(task, text).await
+    }
+
+    /// Tests only: `prompt` without the task lock, to put a request of the agent into a window
+    /// where a phase exit holds the lock (`cancel_overtaken_by_permission_request_*`); the
+    /// agent's own requests never take the task lock either.
+    #[doc(hidden)]
+    pub async fn prompt_without_task_lock(
+        &self,
+        task: &TaskId,
+        text: &str,
+    ) -> Result<(), TaskError> {
+        self.prompt_locked(task, text).await
+    }
+
+    async fn prompt_locked(&self, task: &TaskId, text: &str) -> Result<(), TaskError> {
         let row = self.row(task).await?;
         if row.state != TaskState::Running {
             return Err(TaskError::Transition(format!(

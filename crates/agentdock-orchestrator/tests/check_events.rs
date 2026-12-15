@@ -899,27 +899,40 @@ async fn cancel_while_waiting_for_a_slot_spawns_nothing() {
         let token = token.clone();
         tokio::spawn(async move { svc.run(&task, "unit", token).await })
     };
-    // No slot is ever free: only the cancel lets the run go on, and then nothing is spawned.
+    // No slot is ever free: only the cancel lets the run go on, and then nothing is written or
+    // spawned (a cancelled run never starts a check, so an earlier round's run cannot write
+    // `check.started` into a newer `verifying` round).
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(fx.check_events().is_empty(), "nothing before a slot");
     token.cancel();
     let result = tokio::time::timeout(Duration::from_secs(120), run)
         .await
         .expect("a cancelled run must not wait for a slot")
-        .unwrap()
         .unwrap();
-    assert_eq!(result.state, CheckFinishState::Cancelled);
+    assert!(
+        matches!(result, Err(CheckServiceError::Cancelled)),
+        "{result:?}"
+    );
     assert!(
         !fx.exe.with_extension("pid").exists(),
         "the check was spawned"
     );
-    let types: Vec<_> = fx
-        .check_events()
-        .iter()
-        .map(|e| e.event_type.as_str().to_owned())
-        .collect();
-    assert_eq!(types, ["check.started", "check.finished"]);
+    assert!(fx.check_events().is_empty());
     fx.assert_no_helper_left().await;
+}
+
+/// A token that is cancelled before the run starts: no `check.started`, nothing spawned.
+#[tokio::test]
+async fn cancelled_token_writes_nothing() {
+    let fx = Fx::new("pre-cancelled", |exe| vec![def(exe, &["exit", "0"])]).await;
+    let token = CancellationToken::new();
+    token.cancel();
+    let result = fx.svc.run(&fx.task, "unit", token).await;
+    assert!(
+        matches!(result, Err(CheckServiceError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(fx.check_events().is_empty());
 }
 
 /// The fixture's helper lives under `CARGO_TARGET_TMPDIR`, on Unix as a hard link of the built
