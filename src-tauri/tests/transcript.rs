@@ -197,7 +197,7 @@ fn task_sessions_after_repair_relaunch() {
             (SessionRole::Review, false)
         ]
     );
-    // Read from the `sessions` projection, in launch order.
+    // Read from the `sessions` projection, in creation order (`rowid`).
     assert_eq!(views[0].state, SessionState::Closed);
     assert_eq!(views[0].outcome, Some(SessionOutcome::Abandoned));
     assert_eq!(views[0].supersedes_session_id, None);
@@ -235,16 +235,74 @@ fn reattach_keeps_session_order() {
     }
     let task = agentdock_core::TaskId::parse("tsk_01JDQ004000000000000000001").unwrap();
     let rows = store.task_sessions(&task).unwrap();
+    let launch = |id: &str| {
+        rows.iter()
+            .find(|r| r.session_id.as_str() == id)
+            .unwrap()
+            .launch_seq
+    };
     assert!(
-        rows[0].launch_seq > rows[1].launch_seq,
+        launch(primary) > launch("ses_01JDQ004000000000000000002"),
         "precondition: the reattach moved the primary's launch_seq past the review's"
     );
-    let order: Vec<(SessionRole, bool)> = session_views(rows)
-        .iter()
-        .map(|v| (v.role, v.live))
-        .collect();
+    let order = |store: &Store| -> Vec<(SessionRole, bool)> {
+        session_views(store.task_sessions(&task).unwrap())
+            .iter()
+            .map(|v| (v.role, v.live))
+            .collect()
+    };
+    let expected = [(SessionRole::Primary, true), (SessionRole::Review, false)];
+    assert_eq!(order(&store), expected);
+    // The order survives a projection rebuild and a restart.
+    store.rebuild_projections().unwrap();
+    assert_eq!(order(&store), expected, "after rebuild_projections");
+    drop(store);
+    let reopened = Store::open(temp.opts()).unwrap();
+    assert_eq!(order(&reopened), expected, "after reopening the store");
+}
+
+#[test]
+fn tasks_do_not_see_each_others_sessions() {
+    let temp = Temp::new("isolation");
+    let store = replay(&temp, "06-crash-unknown-push");
+    for line in fixture_lines("04-disconnect-resume-reattach") {
+        append(&store, line);
+    }
+    let ids = |task: &str| -> Vec<String> {
+        task_sessions_of(&store, task)
+            .unwrap()
+            .iter()
+            .map(|v| v.session_id.as_str().to_owned())
+            .collect()
+    };
     assert_eq!(
-        order,
-        [(SessionRole::Primary, true), (SessionRole::Review, false)]
+        ids("tsk_01JDQ006000000000000000001"),
+        [
+            "ses_01JDQ006000000000000000001",
+            "ses_01JDQ006000000000000000002"
+        ]
     );
+    assert_eq!(
+        ids("tsk_01JDQ004000000000000000001"),
+        ["ses_01JDQ004000000000000000001"]
+    );
+    let local = agentdock_core::AuthorityId::local();
+    for (session, other_task) in [
+        (
+            "ses_01JDQ006000000000000000002",
+            "tsk_01JDQ004000000000000000001",
+        ),
+        (
+            "ses_01JDQ004000000000000000001",
+            "tsk_01JDQ006000000000000000001",
+        ),
+    ] {
+        let id = SessionId::parse(session).unwrap();
+        let events = store.session_events_after(&local, &id, 0, 10_000).unwrap();
+        assert!(!events.is_empty(), "precondition: {session} has events");
+        assert!(events.iter().all(|e| e.session_id.as_ref() == Some(&id)));
+        assert!(events
+            .iter()
+            .all(|e| e.task_id.as_ref().map(|t| t.as_str()) != Some(other_task)));
+    }
 }
