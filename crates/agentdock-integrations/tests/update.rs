@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use agentdock_integrations::github::Gh;
 use agentdock_integrations::update::{
-    check_for_update, check_latest, download_installer, prepare_download_dir, prepare_installer,
-    Host, PrepareError, Semver, UpdateError,
+    check_for_update, check_latest, download_installer, launch_installer, prepare_download_dir,
+    prepare_installer, Host, PrepareError, Semver, UpdateError,
 };
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 use serde_json::{json, Value};
@@ -142,7 +142,10 @@ async fn download_verifies_the_hash_and_returns_the_installer() {
     let sums = format!("{ABC_SHA}  {INSTALLER}\n");
     let f = fx(json!({"rules": [download_rule("abc", &sums)]})).await;
     let dir = prepare_download_dir(&f.data, TAG).unwrap();
-    let path = download_installer(&f.gh, &dir, TAG, &f.env).await.unwrap();
+    let path = download_installer(&f.gh, &dir, TAG, &f.env)
+        .await
+        .unwrap()
+        .path;
     assert_eq!(path, dir.as_path().join(INSTALLER));
     let argv = &fake_gh::argvs(&f.bin)[0];
     assert_eq!(
@@ -285,7 +288,112 @@ async fn prepare_installer_accepts_only_the_current_latest_tag() {
         !f.data.join("updates").exists(),
         "nothing downloaded so far"
     );
-    let path = prepare_installer(&f.data, &host, &now, TAG).await.unwrap();
+    let path = prepare_installer(&f.data, &host, &now, TAG)
+        .await
+        .unwrap()
+        .path;
     assert!(path.ends_with(std::path::Path::new("updates").join(TAG).join(INSTALLER)));
     assert!(path.is_file());
+}
+
+#[tokio::test]
+async fn two_sums_entries_for_the_installer_fail_verification() {
+    let sums = format!("{ABC_SHA}  {INSTALLER}\n{ABC_SHA}  {INSTALLER}\n");
+    let f = fx(json!({"rules": [download_rule("abc", &sums)]})).await;
+    let dir = prepare_download_dir(&f.data, TAG).unwrap();
+    let err = download_installer(&f.gh, &dir, TAG, &f.env)
+        .await
+        .unwrap_err();
+    assert_eq!(err, UpdateError::VerifyFailed);
+    assert!(!dir.as_path().join(INSTALLER).exists());
+}
+
+/// A download whose installer is the fake itself (so it can log how it was started) and whose
+/// directory also holds the script it follows.
+async fn downloaded_fake_installer() -> (Fx, agentdock_integrations::update::VerifiedInstaller) {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(fake_gh::FAKE_GH_BIN).unwrap();
+    let hash: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let sums = format!("{hash}  {INSTALLER}\n");
+    let rule = json!({
+        "argv_prefix": ["release", "download", TAG],
+        "exit": 0,
+        "copy_self": INSTALLER,
+        "write_files": { "SHA256SUMS.txt": sums, "fake-gh.json": "{\"rules\": []}" },
+    });
+    let f = fx(json!({"rules": [rule]})).await;
+    let dir = prepare_download_dir(&f.data, TAG).unwrap();
+    let installer = download_installer(&f.gh, &dir, TAG, &f.env).await.unwrap();
+    (f, installer)
+}
+
+fn wait_for_log(dir: &std::path::Path) -> Vec<Value> {
+    for _ in 0..200 {
+        let lines = fake_gh::log(dir);
+        if !lines.is_empty() {
+            return lines;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("the installer never ran");
+}
+
+#[tokio::test]
+async fn launch_starts_the_installer_with_the_passive_restart_args_and_the_full_environment() {
+    let (f, installer) = downloaded_fake_installer().await;
+    let mut host = f.env.clone();
+    for (n, v) in [
+        ("ANTHROPIC_API_KEY", "k"),
+        ("HTTPS_PROXY", "http://p"),
+        ("GH_TOKEN", "t"),
+        ("MY_CUSTOM", "c"),
+        ("GIT_DIR", "d"),
+        ("GH_HOST", "h"),
+        ("gh_repo", "r"),
+    ] {
+        host.push((n.to_string(), v.to_string()));
+    }
+    launch_installer(&installer, &host).unwrap();
+    let dir = installer.path.parent().unwrap().to_path_buf();
+    let log = wait_for_log(&dir);
+    assert_eq!(log[0]["argv"], json!(["/P", "/UPDATE", "/R", "/ARGS"]));
+    let names: Vec<&str> = log[0]["env_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for kept in ["ANTHROPIC_API_KEY", "HTTPS_PROXY", "GH_TOKEN", "MY_CUSTOM"] {
+        assert!(names.contains(&kept), "{kept} in {names:?}");
+    }
+    assert_eq!(log[0]["env"]["GH_TOKEN"], "t");
+    for dropped in ["GIT_DIR", "GH_HOST", "gh_repo"] {
+        assert!(
+            !names.iter().any(|n| n.eq_ignore_ascii_case(dropped)),
+            "{dropped} in {names:?}"
+        );
+    }
+    // env_clear: nothing the test process itself has set leaks in.
+    assert!(
+        std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+        "precondition"
+    );
+    assert!(!names.contains(&"CARGO_MANIFEST_DIR"), "{names:?}");
+}
+
+#[tokio::test]
+async fn launch_refuses_an_installer_changed_after_it_was_verified() {
+    let (f, installer) = downloaded_fake_installer().await;
+    let mut bytes = std::fs::read(&installer.path).unwrap();
+    bytes.push(0);
+    std::fs::write(&installer.path, bytes).unwrap();
+    let err = launch_installer(&installer, &f.env).unwrap_err();
+    assert_eq!(err, UpdateError::VerifyFailed);
+    assert!(!installer.path.exists(), "the changed file is deleted");
+    let dir = installer.path.parent().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(fake_gh::log(dir).is_empty(), "it was never started");
 }

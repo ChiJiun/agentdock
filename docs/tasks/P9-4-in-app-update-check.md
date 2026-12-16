@@ -4,7 +4,7 @@
 
 Issues: #51 | Gate (#51): G9 (installer checksum is verified before it runs) | Model tier: **standard model**, security review by the strongest model
 
-Size (CONVENTIONS §0 rule 5): PR 1 about 400 changed lines of Rust and TS IPC without tests (`update.rs` x2, shapes, fixture, registration) plus tests; PR 2 about 300 lines of UI plus tests. Decided 2026-12-16 (owner); designed by the coordinator.
+Size (CONVENTIONS §0 rule 5): actual PR 1 after review round 1, counted with `git diff origin/main --numstat`: about 2,590 added lines, of which production code about 1,130 (integrations `update.rs` 579, desktop `update.rs` 334, request shapes and `Gh` about 60, env list 15, TS IPC and i18n 90, registration about 20), tests and test support about 1,340 (unit tests in both `update.rs`, `tests/update.rs`, fake-gh keys, fixture, TS test), this packet and indexes about 150. That is far over the ~400 lines of rule 5. It is not split further because the pieces that make a download-and-run command safe (tag rule, idle check twice, scope-checked download folder, hash check, second hash at launch, installer environment) have to be reviewed and tested together: an earlier cut would merge a command that runs a downloaded file without one of its checks. PR 2 (UI) is the separate, smaller slice. Decided 2026-12-16 (owner); designed by the coordinator.
 
 Line numbers refer to main `80ba59f` (2026-12-16).
 
@@ -57,8 +57,9 @@ pub fn release_tag_version(tag: &str) -> Option<Semver>;          // ^v\d+\.\d+\
 pub fn latest_release(list_json: &[u8]) -> Result<Option<(String, Semver)>, UpdateError>;
 pub fn parse_sha256sums(text: &str) -> Option<Vec<(String, String)>>;
 pub async fn check_for_update(data_dir: &Path, host: &Host<'_>, current: &Semver) -> Result<Option<String>, UpdateError>;
-pub async fn prepare_installer(data_dir: &Path, host: &Host<'_>, current: &Semver, tag: &str) -> Result<PathBuf, PrepareError>;
-pub fn launch_installer(installer: &Path, host_env: &[(String, String)]) -> Result<(), UpdateError>;
+pub async fn prepare_installer(data_dir: &Path, host: &Host<'_>, current: &Semver, tag: &str) -> Result<VerifiedInstaller, PrepareError>;
+pub fn installer_env(host_env: &[(String, String)]) -> Vec<(OsString, OsString)>;   // full environment minus retargeting names
+pub fn launch_installer(installer: &VerifiedInstaller, host_env: &[(String, String)]) -> Result<(), UpdateError>;   // hashes again, then starts
 // src-tauri/src/commands/update.rs (IPC-only, update.json)
 pub struct UpdateStatus { pub current: String, pub latest: Option<String>, pub tag: Option<String>, pub available: bool }
 pub struct UpdateSettings { pub update_auto_check: bool }
@@ -85,7 +86,7 @@ export function updateSettingsSet(updateAutoCheck: boolean): Promise<UpdateSetti
 
 Rust, `update::tests` and `tests/update.rs` (fake `gh`): semver chain of semver.org §11 plus `alpha.2 < alpha.10 < release`; tag filter (leading zeros, `+build`, `-beta`, trailing space and newline, 60-digit numbers, `1.0.0` rejected); draft rows count; sums parsing (several lines, CRLF, `*name`, short hash, name with a path, malformed line, empty); hash match, mismatch, name mismatch, missing entry; known SHA-256 of `abc`; exit status 4 gives `gh_not_authenticated` and a stderr that holds a fake token never appears in the error; exit 1 and an unmatched fake rule give `update_check_failed`; no `gh` on PATH gives `gh_not_found`; argument vectors of `ReleaseList` and `ReleaseDownload` are exactly the ones in §1 (and a bad tag or a relative folder is `BadArgument`); `prepare_installer` refuses an older, a newer and a malformed tag, and a latest that is not newer than the running version, and downloads nothing then; a mismatching installer is deleted. Desktop `commands::update::tests`: the fixture equals `UPDATE_ERROR_CODES` and the serialized shapes; refused while starting; bad tag refused before anything else; **a queued task gives `update_tasks_active` before `gh` is looked up** (the same call without a task stops at `gh_not_found`, which proves the order); the idle rule for every task state and for live and closed sessions; settings default on, round trip, damaged file; one install at a time. `src/ipc/update.test.ts`: codes equal the fixture, every code has en and zh-TW text, shape guards, argument names.
 
-**Mutations that must fail a test** (run by hand, each reverted afterwards): reverse the comparison in `Semver::cmp`; make `verify_installer` return `true`; remove the `ensure_idle` calls. PR 2 adds its own list.
+**Mutations that must fail a test** (run by hand, each reverted afterwards): reverse the comparison in `Semver::cmp`; make `verify_installer` return `true`; remove the first `ensure_idle`; remove the second `ensure_idle` (`a_task_started_during_the_download_stops_the_install`); make `installer_env` an allowlist (the keep test fails) or drop the removal step (the drop test fails); drop the second hash in `launch_installer`; accept two `SHA256SUMS.txt` entries for one name; skip the scope and reparse-point check of `updates/` (Windows junction test). PR 2 adds its own list.
 
 ## 7. Acceptance commands and expected results
 
@@ -122,7 +123,10 @@ Standard model for the code; the strongest model reviews the installer start and
 - Passing `/R` without `/P` (the installer then ignores it and the app does not come back).
 - Running `gh` through `cmd.exe` or a `.cmd` shim (`Gh::discover` accepts only `gh.exe` on Windows).
 - Counting `interrupted` tasks as active: the user is told to pause, and a paused task is `interrupted`.
-- Inheriting the whole environment into the installer: `launch_installer` uses the P3-2 allowlist. If the restarted app turns out to need more variables, decide that with the owner.
+- **Installer environment (owner decision 2026-12-16: "installer exception: inherit the full environment")**. The installer is not an agent; it is AgentDock's own continuation, and NSIS `/R` relaunches the app from the installer (`.onInstSuccess` in `installer.nsi` calls `RunAsUser`; `nsis_tauri_utils` goes through `ShellExecuteW` when the installer is not elevated), so the restarted AgentDock gets the installer's environment. The P3-2 allowlist would have dropped API keys, proxy settings and `GH_TOKEN` from every restarted app. `installer_env` therefore passes the whole host environment and removes only the Git/GitHub retargeting names (CONVENTIONS §6 invariant 5), from the single list `agentdock_process::env::is_retargeting_env_name` that `child_env` also uses (`GIT_*`, `GH_HOST`, `GH_REPO`, `GH_CONFIG_DIR`, `GH_ENTERPRISE_HOST`, plus `GH_ENTERPRISE_TOKEN` and `GITHUB_ENTERPRISE_TOKEN`; case-insensitive). **The exception covers this one process.** Agents, checks, git and `gh` keep the allowlist. Do not widen it, and do not write a second removal list.
+- Time of check to time of use: the installer is hashed after the download and **hashed again immediately before it is started** (`VerifiedInstaller` carries the first hash; `launch_installer` refuses and deletes on a difference). Chosen over holding a read-share-only handle until the spawn because `CreateProcess` needs to open the file itself. Residual risk: a process running as the same user can still replace the file in the microseconds between the second hash and `CreateProcessW`; that process could already write to the user's own files and to the install folder, so this does not widen what it can do.
+- Race window after the second idle check: a task started between that check and `app.exit(0)` is not blocked. Not closed on purpose: blocking `task_create`, `task_prompt`, `task_resume`, `task_retry` and the automatic resume paths on a global "updating" flag touches the orchestrator in many places for a window of a few milliseconds, and exiting AgentDock already makes a running task `interrupted` on the next start (it is resumable). Accepted; revisit if the window ever gets longer (for example a confirmation step between the check and the start).
+- Deleting inside `updates/`: create `updates/` first, check it is inside the scope and not a symlink or junction, and only then delete the tag folders directly inside it whose names are accepted tags. A junction named like a tag is refused, never followed.
 - Starting the installer from a path the user can influence: the folder is `<app data>/updates/<tag>/` and the tag passed the rule.
 
 ## 12. Reviewer checklist
@@ -132,4 +136,5 @@ Standard model for the code; the strongest model reviews the installer start and
 - [ ] Can the check order be changed so the idle rule runs after a download or after the installer starts? (It runs before the download and again before the start.)
 - [ ] Is `gh` stderr dropped everywhere, in errors, logs and IPC?
 - [ ] Do the installer arguments match the `installer.nsi` lines named in §1?
-- [ ] Do the three mutations in §6 fail a test?
+- [ ] Is the full-environment exception limited to `installer_env` (no other child process uses it) and does it share the one removal list with `child_env`?
+- [ ] Does every mutation in §6 fail a test?

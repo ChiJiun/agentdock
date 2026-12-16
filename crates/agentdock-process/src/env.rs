@@ -58,6 +58,18 @@ fn is_retargeting_name(name: &str) -> bool {
         )
 }
 
+/// [`is_retargeting_name`] for any spelling (ASCII case-insensitive), plus
+/// `GH_ENTERPRISE_TOKEN` / `GITHUB_ENTERPRISE_TOKEN`. The one list of names that must never reach
+/// a child that could act on a repository (P9-4 reuses it for the installer environment).
+pub fn is_retargeting_env_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    is_retargeting_name(&upper)
+        || matches!(
+            upper.as_str(),
+            "GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN"
+        )
+}
+
 /// A declared auth or extra name: valid syntax and not a Git / GitHub retargeting variable.
 fn is_passable_name(name: &str) -> bool {
     is_valid_env_name(name) && !is_retargeting_name(name)
@@ -189,6 +201,31 @@ mod tests {
             child_env(&[], &[], &[pair("NO_COLOR", "a\0b")]),
             Err(ProcessError::BadArgument)
         ));
+    }
+
+    #[test]
+    fn retargeting_env_names_match_in_any_case_and_include_enterprise_tokens() {
+        for name in [
+            "GIT_DIR",
+            "git_config_global",
+            "GH_HOST",
+            "gh_repo",
+            "GH_CONFIG_DIR",
+            "GH_ENTERPRISE_HOST",
+            "gh_enterprise_token",
+            "GITHUB_ENTERPRISE_TOKEN",
+        ] {
+            assert!(is_retargeting_env_name(name), "{name}");
+        }
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "HTTPS_PROXY",
+            "PATH",
+        ] {
+            assert!(!is_retargeting_env_name(name), "{name}");
+        }
     }
 
     #[test]

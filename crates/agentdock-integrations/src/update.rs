@@ -10,6 +10,7 @@
 //! * The installer is started only after its SHA-256 equals the entry for its file name in
 //!   `SHA256SUMS.txt` of the same release ([`download_installer`]).
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -63,6 +64,29 @@ pub enum UpdateError {
 }
 
 impl UpdateError {
+    /// Every variant. [`UpdateError::position`] has no wildcard arm, so a new variant does not
+    /// compile until it is placed there, and the tests then require it in this list.
+    pub const ALL: [Self; 6] = [
+        Self::GhNotFound,
+        Self::NotAuthenticated,
+        Self::CheckFailed,
+        Self::DownloadFailed,
+        Self::VerifyFailed,
+        Self::LaunchFailed,
+    ];
+
+    /// Index of the variant in [`UpdateError::ALL`].
+    pub const fn position(self) -> usize {
+        match self {
+            Self::GhNotFound => 0,
+            Self::NotAuthenticated => 1,
+            Self::CheckFailed => 2,
+            Self::DownloadFailed => 3,
+            Self::VerifyFailed => 4,
+            Self::LaunchFailed => 5,
+        }
+    }
+
     /// Stable IPC code (`update_*` fixture `error_codes`).
     pub fn code(self) -> &'static str {
         match self {
@@ -253,24 +277,62 @@ pub async fn check_latest(
 }
 
 /// `updates/<tag>/` under `data_dir`, emptied and created, as a scoped directory. `tag` must be
-/// an accepted tag (so it is one safe path segment).
+/// an accepted tag (so it is one safe path segment). Order matters: `updates/` is created and
+/// checked first (inside the scope after canonicalisation, and neither a symlink nor a reparse
+/// point such as a junction); only then are folders removed, and only those directly inside it
+/// whose name is an accepted tag (older downloads, and the target itself).
 pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, UpdateError> {
-    release_tag_version(tag).ok_or(UpdateError::DownloadFailed)?;
-    std::fs::create_dir_all(data_dir).map_err(|_| UpdateError::DownloadFailed)?;
-    let (scope, root) = scoped_root(data_dir).ok_or(UpdateError::DownloadFailed)?;
-    let dir = root.join(UPDATES_DIR).join(tag);
-    match std::fs::remove_dir_all(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(UpdateError::DownloadFailed)
-        }
+    let fail = || UpdateError::DownloadFailed;
+    release_tag_version(tag).ok_or_else(fail)?;
+    std::fs::create_dir_all(data_dir).map_err(|_| fail())?;
+    let (scope, root) = scoped_root(data_dir).ok_or_else(fail)?;
+    let updates = root.join(UPDATES_DIR);
+    match std::fs::create_dir(&updates) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(fail()),
         _ => {}
     }
-    std::fs::create_dir_all(&dir).map_err(|_| UpdateError::DownloadFailed)?;
-    let dir = dir.to_str().ok_or(UpdateError::DownloadFailed)?;
+    if !is_plain_dir(&updates) || !in_scope(&scope, &updates, PathIntent::Delete) {
+        return Err(fail());
+    }
+    for entry in std::fs::read_dir(&updates).map_err(|_| fail())?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if release_tag_version(&name).is_none() {
+            continue;
+        }
+        let old = entry.path();
+        if !is_plain_dir(&old) || !in_scope(&scope, &old, PathIntent::Delete) {
+            return Err(fail());
+        }
+        std::fs::remove_dir_all(&old).map_err(|_| fail())?;
+    }
+    let dir = updates.join(tag);
+    std::fs::create_dir(&dir).map_err(|_| fail())?;
+    let dir = dir.to_str().ok_or_else(fail)?;
     match scope.check(dir, None, PathIntent::Cwd) {
         ScopeDecision::Allow(p) => Ok(p),
-        _ => Err(UpdateError::DownloadFailed),
+        _ => Err(fail()),
     }
+}
+
+fn in_scope(scope: &WorkspaceScope, path: &Path, intent: PathIntent) -> bool {
+    path.to_str()
+        .is_some_and(|p| matches!(scope.check(p, None, intent), ScopeDecision::Allow(_)))
+}
+
+/// A directory that is not a symlink, junction or other reparse point.
+fn is_plain_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
 }
 
 /// The scope over `data_dir` and its canonical root. Paths are built from the canonical root,
@@ -315,18 +377,31 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
         .collect())
 }
 
+/// SHA-256 of `installer` when `sums_text` has **exactly one** entry for its file name and the
+/// hash equals it; `None` otherwise (no entry, two entries, malformed file, wrong hash).
+fn verified_hash(installer: &Path, sums_text: &str) -> Option<String> {
+    let name = installer.file_name().and_then(|n| n.to_str())?;
+    let entries = parse_sha256sums(sums_text)?;
+    let mut named = entries.iter().filter(|(_, n)| n == name);
+    let (expected, _) = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let actual = file_sha256(installer).ok()?;
+    (&actual == expected).then_some(actual)
+}
+
 /// Checks `installer` against the entry of its own file name in `sums_text`.
 pub fn verify_installer(installer: &Path, sums_text: &str) -> bool {
-    let Some(name) = installer.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let Some(entries) = parse_sha256sums(sums_text) else {
-        return false;
-    };
-    let Some((expected, _)) = entries.iter().find(|(_, n)| n == name) else {
-        return false;
-    };
-    file_sha256(installer).is_ok_and(|actual| &actual == expected)
+    verified_hash(installer, sums_text).is_some()
+}
+
+/// An installer whose SHA-256 matched its `SHA256SUMS.txt` entry. [`launch_installer`] computes
+/// the hash again right before it starts the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInstaller {
+    pub path: PathBuf,
+    sha256: String,
 }
 
 /// The one file of `dir` named like [`INSTALLER_PATTERN`].
@@ -353,7 +428,7 @@ pub async fn download_installer(
     dir: &ScopedPath,
     tag: &str,
     host_env: &[(String, String)],
-) -> Result<PathBuf, UpdateError> {
+) -> Result<VerifiedInstaller, UpdateError> {
     let gh = gh.clone().with_limits(DOWNLOAD_TIMEOUT, MAX_STDOUT);
     let req = GhRequest::ReleaseDownload {
         repo: release_repo(),
@@ -378,11 +453,15 @@ pub async fn download_installer(
         f.take(MAX_SUMS_BYTES).read_to_string(&mut text).ok()?;
         Some(text)
     });
-    if sums.is_some_and(|text| verify_installer(&installer, &text)) {
-        Ok(installer)
-    } else {
-        let _ = std::fs::remove_file(&installer);
-        Err(UpdateError::VerifyFailed)
+    match sums.and_then(|text| verified_hash(&installer, &text)) {
+        Some(sha256) => Ok(VerifiedInstaller {
+            path: installer,
+            sha256,
+        }),
+        None => {
+            let _ = std::fs::remove_file(&installer);
+            Err(UpdateError::VerifyFailed)
+        }
     }
 }
 
@@ -433,7 +512,7 @@ pub async fn prepare_installer(
     host: &Host<'_>,
     current: &Semver,
     tag: &str,
-) -> Result<PathBuf, PrepareError> {
+) -> Result<VerifiedInstaller, PrepareError> {
     release_tag_version(tag).ok_or(PrepareError::NotLatest)?;
     let (gh, cwd) = locate(data_dir, host).await.map_err(PrepareError::Update)?;
     let latest = check_latest(&gh, &cwd, host.env)
@@ -448,22 +527,42 @@ pub async fn prepare_installer(
         .map_err(PrepareError::Update)
 }
 
+/// The environment of the installer process (owner decision 2026-12-16, P9-4 §11): AgentDock's
+/// own, complete, because the NSIS `/R` relaunch gives the restarted app the installer's
+/// environment (API keys, proxy settings and `GH_TOKEN` must survive an update). Removed:
+/// the Git / GitHub retargeting variables of CONVENTIONS §6 invariant 5, from the single list
+/// in `agentdock_process::env::is_retargeting_env_name` (`GIT_*`, `GH_HOST`, `GH_REPO`,
+/// `GH_CONFIG_DIR`, `GH_ENTERPRISE_HOST`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`; any
+/// case). This exception covers only the hash-verified installer; agents, checks, git and gh
+/// keep the allowlist.
+pub fn installer_env(host_env: &[(String, String)]) -> Vec<(OsString, OsString)> {
+    host_env
+        .iter()
+        .filter(|(name, _)| !agentdock_process::env::is_retargeting_env_name(name))
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)))
+        .collect()
+}
+
 /// Starts the verified installer detached (it must outlive AgentDock) and returns at once. No
-/// shell; the environment is the P3-2 allowlist. The installer is `currentUser` mode
-/// (`tauri.conf.json`), so no elevation prompt is needed and plain process creation is enough.
+/// shell. The hash is computed again immediately before the start; a changed file is deleted and
+/// refused (`VerifyFailed`). The installer is `currentUser` mode (`tauri.conf.json`), so no
+/// elevation prompt is needed and plain process creation is enough.
 pub fn launch_installer(
-    installer: &Path,
+    installer: &VerifiedInstaller,
     host_env: &[(String, String)],
 ) -> Result<(), UpdateError> {
-    if !installer.is_absolute() || !installer.is_file() {
+    let path = &installer.path;
+    if !path.is_absolute() || !path.is_file() {
         return Err(UpdateError::LaunchFailed);
     }
-    let env = agentdock_process::env::child_env(host_env, &[], &[])
-        .map_err(|_| UpdateError::LaunchFailed)?;
-    let mut cmd = std::process::Command::new(installer);
+    if file_sha256(path).ok().as_deref() != Some(installer.sha256.as_str()) {
+        let _ = std::fs::remove_file(path);
+        return Err(UpdateError::VerifyFailed);
+    }
+    let mut cmd = std::process::Command::new(path);
     cmd.args(INSTALLER_ARGS)
         .env_clear()
-        .envs(env)
+        .envs(installer_env(host_env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -704,5 +803,125 @@ mod tests {
         assert_eq!(map_status(4), Err(UpdateError::NotAuthenticated));
         assert_eq!(map_status(1), Err(UpdateError::CheckFailed));
         assert_eq!(map_status(-1), Err(UpdateError::CheckFailed));
+    }
+
+    fn pair(n: &str, v: &str) -> (String, String) {
+        (n.to_string(), v.to_string())
+    }
+
+    fn names(env: &[(OsString, OsString)]) -> Vec<String> {
+        env.iter()
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn installer_env_keeps_the_hosts_own_variables() {
+        let host = [
+            pair("ANTHROPIC_API_KEY", "k"),
+            pair("HTTPS_PROXY", "http://p"),
+            pair("GH_TOKEN", "t"),
+            pair("MY_CUSTOM", "c"),
+            pair("PATH", "x"),
+        ];
+        let env = installer_env(&host);
+        assert_eq!(env.len(), host.len());
+        for (name, value) in &host {
+            assert!(
+                env.iter()
+                    .any(|(n, v)| n.to_string_lossy() == *name && v.to_string_lossy() == *value),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn installer_env_drops_git_and_github_retargeting_variables() {
+        let retargeting = [
+            "GIT_DIR",
+            "git_work_tree",
+            "GIT_INDEX_FILE",
+            "GIT_ANYTHING_ELSE",
+            "GH_HOST",
+            "gh_repo",
+            "GH_CONFIG_DIR",
+            "GH_ENTERPRISE_HOST",
+            "GH_ENTERPRISE_TOKEN",
+            "github_enterprise_token",
+        ];
+        let mut host: Vec<_> = retargeting.iter().map(|n| pair(n, "x")).collect();
+        host.push(pair("KEEP", "1"));
+        assert_eq!(names(&installer_env(&host)), ["KEEP"]);
+    }
+
+    #[test]
+    fn two_entries_for_one_file_name_fail_verification() {
+        let dir = temp("dup");
+        let file = dir.join("AgentDock_0.1.0-alpha.1_x64-setup.exe");
+        std::fs::write(&file, b"abc").unwrap();
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let one = format!("{good}  AgentDock_0.1.0-alpha.1_x64-setup.exe\n");
+        assert!(verify_installer(&file, &one));
+        let same_twice = format!("{one}{one}");
+        assert!(!verify_installer(&file, &same_twice));
+        let other = format!(
+            "{}  AgentDock_0.1.0-alpha.1_x64-setup.exe\n",
+            "0".repeat(64)
+        );
+        assert!(!verify_installer(&file, &format!("{one}{other}")));
+        assert!(!verify_installer(&file, &format!("{other}{one}")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn error_list_is_complete_and_ordered() {
+        for (i, e) in UpdateError::ALL.into_iter().enumerate() {
+            assert_eq!(e.position(), i);
+        }
+    }
+
+    #[test]
+    fn older_tag_folders_are_removed_but_other_names_are_left() {
+        let data = temp("older");
+        let updates = data.join("updates");
+        for d in ["v0.1.0-alpha.0", "v0.1.0-alpha.1", "notes"] {
+            std::fs::create_dir_all(updates.join(d)).unwrap();
+            std::fs::write(updates.join(d).join("f.txt"), b"x").unwrap();
+        }
+        prepare_download_dir(&data, "v0.1.0-alpha.2").unwrap();
+        assert!(!updates.join("v0.1.0-alpha.0").exists());
+        assert!(!updates.join("v0.1.0-alpha.1").exists());
+        assert!(updates.join("v0.1.0-alpha.2").is_dir());
+        assert!(updates.join("notes").join("f.txt").is_file());
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_for_updates_or_a_tag_folder_is_refused_and_its_target_kept() {
+        let data = temp("junction");
+        let outside = temp("junction-outside");
+        std::fs::create_dir_all(outside.join("v0.1.0-alpha.9")).unwrap();
+        std::fs::write(outside.join("v0.1.0-alpha.9").join("keep.txt"), b"x").unwrap();
+        // `updates` itself is a junction to a folder outside the data directory.
+        junction::create(&outside, data.join("updates")).unwrap();
+        assert_eq!(
+            prepare_download_dir(&data, "v0.1.0-alpha.1").unwrap_err(),
+            UpdateError::DownloadFailed
+        );
+        assert!(outside.join("v0.1.0-alpha.9").join("keep.txt").is_file());
+        std::fs::remove_dir(data.join("updates")).unwrap();
+        // A tag folder inside `updates` is a junction to an outside folder.
+        std::fs::create_dir(data.join("updates")).unwrap();
+        let target = outside.join("v0.1.0-alpha.9");
+        junction::create(&target, data.join("updates").join("v0.1.0-alpha.8")).unwrap();
+        assert_eq!(
+            prepare_download_dir(&data, "v0.1.0-alpha.1").unwrap_err(),
+            UpdateError::DownloadFailed
+        );
+        assert!(target.join("keep.txt").is_file());
+        let _ = std::fs::remove_dir(data.join("updates").join("v0.1.0-alpha.8"));
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(outside);
     }
 }
