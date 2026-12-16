@@ -291,6 +291,7 @@ fn rerun_error(e: &TaskError) -> IpcError {
         | TaskError::Publish(_)
         | TaskError::Store(_)
         | TaskError::Approval(_)
+        | TaskError::UnverifiedItems { .. }
         | TaskError::Guard(_) => error("internal", "the check run failed"),
     }
 }

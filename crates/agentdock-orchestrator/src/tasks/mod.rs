@@ -147,6 +147,10 @@ pub enum TaskError {
     /// longer HEAD). The reason is `TaskService::verify_hold`.
     #[error("the worktree changed after the checks; remove, ignore or commit the changes, then run the checks again")]
     WorktreeChangedAfterChecks,
+    /// `accept_without_pr` (P8-3c): the acknowledged items are not the task's current unverified
+    /// acceptance items (as sets). `ids` are the current ones; nothing was written.
+    #[error("the unverified acceptance items changed")]
+    UnverifiedItems { ids: Vec<String> },
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     /// `stop_turn`: the task's coding session is not running a turn.
@@ -182,7 +186,7 @@ impl From<crate::guarded::GuardError> for TaskError {
 /// What `phase_exit` writes as the task transition and which session outcome it passes
 /// (P4-3 §5A row H8).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // `Complete` (P8-4) and `AcceptWithoutPr` (P8-3b) have no caller yet.
+#[allow(dead_code)] // `Complete` (P8-4) has no caller yet.
 pub(crate) enum PhaseExit {
     Cancel,
     Pause,

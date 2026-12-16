@@ -3387,3 +3387,225 @@ async fn detached_head_holds_t23_and_switching_back_recovers() {
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
+
+// ---- P8-3c: accept without a PR (T29) ---------------------------------------------------------
+
+type ActSlot = Arc<Mutex<Option<Box<dyn Fn() + Send + Sync>>>>;
+
+/// A `phase_exit_after_plan` hook that runs the closure in `slot` (if any): it runs after
+/// `accept_without_pr`'s own comparison and before H0 step 3.
+fn act_after_plan() -> (ActSlot, TaskTestHooks) {
+    let slot: ActSlot = Arc::new(Mutex::new(None));
+    let s = slot.clone();
+    let hook: agentdock_orchestrator::tasks::TestHookFn = Arc::new(move || {
+        if let Some(act) = s.lock().unwrap().as_ref() {
+            act();
+        }
+        Box::pin(async {})
+    });
+    (
+        slot,
+        TaskTestHooks {
+            phase_exit_after_plan: Some(hook),
+            ..TaskTestHooks::default()
+        },
+    )
+}
+
+impl Fx {
+    fn acceptance(&self) -> Arc<agentdock_orchestrator::AcceptanceService> {
+        Arc::new(agentdock_orchestrator::AcceptanceService::new(
+            self.store.clone(),
+            self.redactor.clone(),
+            self.app_data.join("checks.json"),
+        ))
+    }
+
+    /// A task in `review` (T23) whose checklist is `lines` (one item per line, `ac_1`, `ac_2`, …).
+    async fn review_task(&self, lines: Option<&str>) -> TaskId {
+        self.write_checks(&[check_def("unit", &["exit", "0"])]);
+        let (task, _) = self.running_idle("SAY: ok").await;
+        if let Some(lines) = lines {
+            self.acceptance()
+                .define(
+                    &task,
+                    agentdock_orchestrator::ChecklistInput::Lines(lines.into()),
+                )
+                .unwrap();
+        }
+        self.svc().implementation_done(&task, None).await.unwrap();
+        self.wait_task(&task, TaskState::Review).await;
+        task
+    }
+
+    fn event_count(&self) -> usize {
+        all_events(&self.store).len()
+    }
+}
+
+fn unverified_ids(r: Result<(), TaskError>) -> Vec<String> {
+    match r {
+        Err(TaskError::UnverifiedItems { ids }) => ids,
+        other => panic!("expected UnverifiedItems, got {other:?}"),
+    }
+}
+
+fn ids(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// §6 `accept_without_pr_completes_task` + `session_outcome_follows_task_end` (T29 side).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_without_pr_completes_task() {
+    let fx = Fx::new("accept-plain").await;
+    let task = fx.review_task(None).await;
+    let session = fx.sessions(&task)[0].id.clone();
+    fx.svc().accept_without_pr(&task, &[]).await.unwrap();
+    assert_eq!(fx.state(&task), TaskState::Completed);
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        task_changes(&evs).last().unwrap(),
+        &tc("review", "completed", "accepted_without_pr", "user")
+    );
+    let t29 = task_change_to(&evs, "completed").unwrap();
+    assert!(t29
+        .payload
+        .get("acceptance_ack")
+        .is_none_or(|v| v.is_null()));
+    let s06 = session_change(&evs, &session, "idle", "closed").unwrap();
+    assert_eq!(s06.payload["outcome"], "succeeded");
+    assert!(t29.seq < s06.seq);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §6 `accept_without_pr_requires_ack`: a refused acknowledgement writes no event at all; the
+/// ids are compared as a set; the ack carries the checklist's unverified ids.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_without_pr_requires_ack() {
+    let (slot, hooks) = act_after_plan();
+    let reached = Arc::new(AtomicUsize::new(0));
+    let counter = reached.clone();
+    *slot.lock().unwrap() = Some(Box::new(move || {
+        counter.fetch_add(1, Ordering::SeqCst);
+    }));
+    let fx = Fx::with(
+        "accept-ack",
+        Opts {
+            hooks,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let task = fx.review_task(Some("First\nSecond")).await;
+    let before = fx.event_count();
+    for wrong in [&[][..], &["ac_1"][..], &["ac_1", "ac_2", "ac_3"][..]] {
+        let wrong = ids(wrong);
+        let got = unverified_ids(fx.svc().accept_without_pr(&task, &wrong).await);
+        assert_eq!(got, ids(&["ac_1", "ac_2"]), "{wrong:?}");
+    }
+    assert_eq!(fx.event_count(), before, "a refused call writes nothing");
+    assert_eq!(fx.state(&task), TaskState::Review);
+    // H0 (steps 1-2: abort operations, cancel approvals) never started for a refused call.
+    assert_eq!(reached.load(Ordering::SeqCst), 0);
+
+    fx.svc()
+        .accept_without_pr(&task, &ids(&["ac_2", "ac_1", "ac_2"]))
+        .await
+        .unwrap();
+    let evs = fx.task_events(&task);
+    let t29 = task_change_to(&evs, "completed").unwrap();
+    assert_eq!(t29.payload["trigger"], "accepted_without_pr");
+    assert_eq!(t29.actor.kind.as_str(), "user");
+    assert_eq!(
+        t29.payload["acceptance_ack"]["unverified_item_ids"],
+        serde_json::json!(["ac_1", "ac_2"])
+    );
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §6 `stale_acknowledgement_asks_again`: the item was verified after the dialog was shown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_without_pr_stale_ack_asks_again() {
+    let fx = Fx::new("accept-stale").await;
+    let task = fx.review_task(Some("Only item")).await;
+    fx.acceptance()
+        .confirm_item(
+            &task,
+            "ac_1",
+            agentdock_orchestrator::acceptance::AcceptanceStatus::Failing,
+        )
+        .unwrap();
+    let before = fx.event_count();
+    let got = unverified_ids(fx.svc().accept_without_pr(&task, &ids(&["ac_1"])).await);
+    assert!(got.is_empty());
+    assert_eq!(fx.event_count(), before);
+    fx.svc().accept_without_pr(&task, &[]).await.unwrap();
+    let evs = fx.task_events(&task);
+    let t29 = task_change_to(&evs, "completed").unwrap();
+    assert!(t29
+        .payload
+        .get("acceptance_ack")
+        .is_none_or(|v| v.is_null()));
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Only `review` has this exit: in `running` it is refused with nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_without_pr_outside_review_refused() {
+    let fx = Fx::new("accept-state").await;
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    let before = fx.event_count();
+    let r = fx.svc().accept_without_pr(&task, &[]).await;
+    assert!(matches!(r, Err(TaskError::Transition(_))), "{r:?}");
+    assert_eq!(fx.event_count(), before);
+    assert_eq!(fx.state(&task), TaskState::Running);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+}
+
+/// P6-3's item commands do not take the task lock: an item changed between the command's own
+/// comparison and the transaction that appends T29 is caught by the second comparison, and T29
+/// is not written. Both directions: an item verified meanwhile, and one reset meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_without_pr_rechecks_inside_the_t29_transaction() {
+    let (slot, hooks) = act_after_plan();
+    let fx = Fx::with(
+        "accept-recheck",
+        Opts {
+            hooks,
+            ..Opts::default()
+        },
+    )
+    .await;
+    let task = fx.review_task(Some("Only item")).await;
+    let acceptance = fx.acceptance();
+    let status = agentdock_orchestrator::acceptance::AcceptanceStatus::Failing;
+
+    let (a, t) = (acceptance.clone(), task.clone());
+    *slot.lock().unwrap() = Some(Box::new(move || {
+        a.confirm_item(&t, "ac_1", status).unwrap()
+    }));
+    let got = unverified_ids(fx.svc().accept_without_pr(&task, &ids(&["ac_1"])).await);
+    assert!(got.is_empty());
+    assert_eq!(fx.state(&task), TaskState::Review);
+    assert!(task_change_to(&fx.task_events(&task), "completed").is_none());
+
+    let (a, t) = (acceptance.clone(), task.clone());
+    *slot.lock().unwrap() = Some(Box::new(move || a.reset_item(&t, "ac_1").unwrap()));
+    let got = unverified_ids(fx.svc().accept_without_pr(&task, &[]).await);
+    assert_eq!(got, ids(&["ac_1"]));
+    assert_eq!(fx.state(&task), TaskState::Review);
+    assert!(task_change_to(&fx.task_events(&task), "completed").is_none());
+
+    *slot.lock().unwrap() = None;
+    fx.svc()
+        .accept_without_pr(&task, &ids(&["ac_1"]))
+        .await
+        .unwrap();
+    assert_eq!(fx.state(&task), TaskState::Completed);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}

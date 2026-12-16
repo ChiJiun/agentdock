@@ -184,6 +184,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::CommittedStillDirty => "commit_still_dirty",
         TaskError::ChecksRunning => "checks_running",
         TaskError::WorktreeChangedAfterChecks => WORKTREE_CHANGED_AFTER_CHECKS,
+        TaskError::UnverifiedItems { .. } => "unverified_items",
         TaskError::Uninterruptible => "uninterruptible",
         TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
@@ -202,7 +203,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
 
 /// Only the transition refusal and the fixed-text variants show their own text; wrapped errors
 /// may name paths or the database, so they get a fixed message.
-fn task_error(e: &TaskError) -> IpcError {
+pub(crate) fn task_error(e: &TaskError) -> IpcError {
     let message = match e {
         TaskError::Transition(_)
         | TaskError::NotFound
@@ -213,6 +214,7 @@ fn task_error(e: &TaskError) -> IpcError {
         | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning
         | TaskError::WorktreeChangedAfterChecks
+        | TaskError::UnverifiedItems { .. }
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn => e.to_string(),
         // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
@@ -340,7 +342,7 @@ fn task_views(store: &Store) -> Result<Vec<TaskView>, IpcError> {
         .collect())
 }
 
-fn task_id(raw: &str) -> Result<TaskId, IpcError> {
+pub(crate) fn task_id(raw: &str) -> Result<TaskId, IpcError> {
     TaskId::parse(raw).map_err(|_| task_error(&TaskError::NotFound))
 }
 
@@ -670,6 +672,7 @@ mod tests {
             TaskError::Guard(_) => 15,
             TaskError::CommittedStillDirty => 16,
             TaskError::WorktreeChangedAfterChecks => 17,
+            TaskError::UnverifiedItems { .. } => 18,
         };
         let samples = [
             TaskError::Transition("x".into()),
@@ -690,6 +693,7 @@ mod tests {
             TaskError::Guard(GuardError::Denied),
             TaskError::CommittedStillDirty,
             TaskError::WorktreeChangedAfterChecks,
+            TaskError::UnverifiedItems { ids: vec![] },
         ];
         for (i, e) in samples.iter().enumerate() {
             assert_eq!(position(e), i);
