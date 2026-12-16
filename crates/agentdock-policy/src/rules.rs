@@ -146,7 +146,11 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
 /// before any user rule or path check is consulted. An allow-list, not a list of denied classes:
 /// a class added later is denied for a reviewer until someone decides otherwise. A `read_only`
 /// request goes through [`decide`] unchanged.
-pub fn decide_reviewer(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> PolicyDecision {
+pub fn decide_reviewer(
+    class: PolicyClass,
+    paths: PathVerdict,
+    file: &PolicyFile,
+) -> PolicyDecision {
     if class != PolicyClass::ReadOnly {
         return PolicyDecision::Deny {
             rule_id: BUILTIN_REVIEWER_READ_ONLY.to_owned(),
@@ -846,7 +850,14 @@ mod tests {
             PolicyClass::WorkspaceEdit,
             RuleDecision::Allow,
         )]);
-        let by = |role| decide_for_role(Some(role), PolicyClass::WorkspaceEdit, NO_PATHS, &edit_allowed);
+        let by = |role| {
+            decide_for_role(
+                Some(role),
+                PolicyClass::WorkspaceEdit,
+                NO_PATHS,
+                &edit_allowed,
+            )
+        };
         assert_eq!(
             by(SessionRole::Review),
             Ok(PolicyDecision::Deny {

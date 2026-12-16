@@ -13,8 +13,8 @@ use agentdock_core::payload::session::{
 };
 use agentdock_core::redact::{MAX_TEXT_CHARS, REDACTION_POLICY_VERSION};
 use agentdock_core::{
-    Actor, ActorKind, AdapterId, EventBody, EventEnvelope, GitSha, ProjectId, Redaction,
-    SessionId, SummaryId, TaskId, Timestamp,
+    Actor, ActorKind, AdapterId, EventBody, EventEnvelope, GitSha, ProjectId, Redaction, SessionId,
+    SummaryId, TaskId, Timestamp,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 

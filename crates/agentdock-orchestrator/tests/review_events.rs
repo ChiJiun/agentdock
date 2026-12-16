@@ -279,7 +279,10 @@ async fn reviewer_role_write_denied_by_policy() {
         resolved[0].payload["policy_rule_id"],
         "builtin.reviewer_read_only"
     );
-    assert_eq!(resolved[0].payload["acp_outcome"]["option_id"], "reject-once");
+    assert_eq!(
+        resolved[0].payload["acp_outcome"]["option_id"],
+        "reject-once"
+    );
     assert!(
         h.svc.pending(&h.env.task).await.unwrap().is_empty(),
         "no card was left for the user"
@@ -324,7 +327,10 @@ async fn coding_role_same_request_not_affected() {
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].actor.kind, ActorKind::User);
     assert!(resolved[0].payload.get("policy_rule_id").is_none());
-    assert!(target.exists(), "the coding session's approved edit happened");
+    assert!(
+        target.exists(),
+        "the coding session's approved edit happened"
+    );
     rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
     assert_replays(&h.env.store);
 }
@@ -370,7 +376,10 @@ fn parse(json: &str) -> Result<Verdict, ReviewVerdictError> {
 }
 
 /// The summary and the verdict of `session`, in `seq` order.
-fn verdict_events(evs: &[EventEnvelope], session: &SessionId) -> (Vec<EventEnvelope>, Vec<EventEnvelope>) {
+fn verdict_events(
+    evs: &[EventEnvelope],
+    session: &SessionId,
+) -> (Vec<EventEnvelope>, Vec<EventEnvelope>) {
     let mine: Vec<&EventEnvelope> = of_session(evs, session);
     let pick = |ty: &str| {
         mine.iter()
@@ -378,14 +387,15 @@ fn verdict_events(evs: &[EventEnvelope], session: &SessionId) -> (Vec<EventEnvel
             .map(|e| (*e).clone())
             .collect::<Vec<_>>()
     };
-    (pick("session.summary_recorded"), pick("session.review_verdict_recorded"))
+    (
+        pick("session.summary_recorded"),
+        pick("session.review_verdict_recorded"),
+    )
 }
 
 /// A review session in a task in `review` that the verdict can be written for. Returns the
 /// session; the parent and runtimes stay alive in the tuple.
-async fn review_setup(
-    h: &H,
-) -> (SessionId, Arc<SessionRuntime>, Arc<SessionRuntime>) {
+async fn review_setup(h: &H) -> (SessionId, Arc<SessionRuntime>, Arc<SessionRuntime>) {
     let (coding, coding_rt) = coding_session(h, "echo").await;
     into_review(&h.env);
     let (sid, rt) = reviewer(h, &coding, "echo").await;
@@ -429,7 +439,10 @@ async fn write_verdict_mergeable_uses_adapter_summary_actor() {
     assert_eq!(verdict_ev.payload["head_sha"], HEAD);
     assert_eq!(verdict_ev.payload["blocking_count"], 0);
     assert_eq!(verdict_ev.payload["suggestion_count"], 1);
-    assert_eq!(verdict_ev.payload["summary_id"], summary.payload["summary_id"]);
+    assert_eq!(
+        verdict_ev.payload["summary_id"],
+        summary.payload["summary_id"]
+    );
     assert!(verdict_ev.payload.get("error").is_none());
     // An AI verdict moves nothing.
     assert_eq!(task_state(&h), TaskState::Review);
@@ -494,7 +507,10 @@ async fn write_verdict_unparseable_uses_host_summary() {
         assert_eq!(verdicts[0].payload["error"], error_kind(kind));
         assert_eq!(verdicts[0].payload["blocking_count"], 0);
         assert_eq!(verdicts[0].payload["suggestion_count"], 0);
-        assert_eq!(verdicts[0].payload["summary_id"], summaries[0].payload["summary_id"]);
+        assert_eq!(
+            verdicts[0].payload["summary_id"],
+            summaries[0].payload["summary_id"]
+        );
         rt.shutdown(SessionOutcome::Failed).await.unwrap();
     }
     assert_eq!(task_state(&h), TaskState::Review);
@@ -553,7 +569,10 @@ async fn oversized_canonical_json_becomes_too_large() {
     // long for a summary.
     assert!(json.len() <= VERDICT_MAX_BYTES, "{}", json.len());
     let verdict = parse(&json).expect("the block parses");
-    assert_eq!((verdict.blocking.len(), verdict.suggestions.len()), (50, 50));
+    assert_eq!(
+        (verdict.blocking.len(), verdict.suggestions.len()),
+        (50, 50)
+    );
     let canonical = canonical_json(&verdict);
     assert!(canonical.chars().count() > agentdock_core::redact::MAX_TEXT_CHARS);
 
@@ -593,7 +612,11 @@ fn delta(session: &SessionId, h: &H, turn: Option<&TurnId>, channel: MessageChan
     );
 }
 
-fn text_of(h: &H, session: &SessionId, turn: &TurnId) -> agentdock_orchestrator::tasks::turn_text::TurnAgentText {
+fn text_of(
+    h: &H,
+    session: &SessionId,
+    turn: &TurnId,
+) -> agentdock_orchestrator::tasks::turn_text::TurnAgentText {
     let mut out = None;
     h.env
         .store
@@ -616,12 +639,30 @@ async fn turn_agent_text_reads_only_agent_channel_of_that_turn() {
     // without a turn.
     delta(&sid, &h, Some(&t1), MessageChannel::AgentMessage, &good);
     delta(&sid, &h, Some(&t2), MessageChannel::AgentMessage, "Hello ");
-    delta(&sid, &h, Some(&t2), MessageChannel::AgentThought, "SECRET THOUGHT");
-    delta(&sid, &h, Some(&t2), MessageChannel::UserMessage, "USER ECHO");
+    delta(
+        &sid,
+        &h,
+        Some(&t2),
+        MessageChannel::AgentThought,
+        "SECRET THOUGHT",
+    );
+    delta(
+        &sid,
+        &h,
+        Some(&t2),
+        MessageChannel::UserMessage,
+        "USER ECHO",
+    );
     delta(&sid, &h, None, MessageChannel::AgentMessage, "NO TURN");
     delta(&sid, &h, Some(&t2), MessageChannel::AgentMessage, "world");
     delta(&sid, &h, Some(&t3), MessageChannel::AgentThought, &good);
-    delta(&sid, &h, Some(&t3), MessageChannel::AgentMessage, "I have no verdict.");
+    delta(
+        &sid,
+        &h,
+        Some(&t3),
+        MessageChannel::AgentMessage,
+        "I have no verdict.",
+    );
 
     // The preconditions: every kind of delta above is stored, so each exclusion below is real.
     let deltas = of_type(&h.env.events(), "session.message_delta").len();
@@ -649,7 +690,9 @@ async fn turn_agent_text_reads_only_agent_channel_of_that_turn() {
     let other = SessionId::generate();
     assert_eq!(text_of(&h, &other, &t1).text, "");
     // The turn that did say it parses.
-    assert!(text_of(&h, &sid, &t1).parse(NONCE, StopReason::EndTurn).is_ok());
+    assert!(text_of(&h, &sid, &t1)
+        .parse(NONCE, StopReason::EndTurn)
+        .is_ok());
     assert_eq!(
         text_of(&h, &sid, &t1).parse(NONCE, StopReason::Cancelled),
         Err(ReviewVerdictError::TurnNotEnded)

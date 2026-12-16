@@ -141,8 +141,8 @@ pub fn parse_verdict(
         return Err(ReviewVerdictError::WrongNonce);
     }
     let end_line = format!("{END_PREFIX}{nonce}{MARKER_SUFFIX}");
-    let Some(end) = lines(&agent_text[start.next.min(agent_text.len())..])
-        .find(|l| l.text == end_line)
+    let Some(end) =
+        lines(&agent_text[start.next.min(agent_text.len())..]).find(|l| l.text == end_line)
     else {
         return Err(ReviewVerdictError::NoBlock);
     };
@@ -151,12 +151,15 @@ pub fn parse_verdict(
     if body.trim_end_matches(['\r', '\n']).len() > VERDICT_MAX_BYTES {
         return Err(ReviewVerdictError::TooLarge);
     }
-    let verdict: Verdict =
-        serde_json::from_str(body).map_err(|_| ReviewVerdictError::BadJson)?;
+    let verdict: Verdict = serde_json::from_str(body).map_err(|_| ReviewVerdictError::BadJson)?;
     if verdict.verdict == ReviewVerdict::Unparseable
         || verdict.blocking.len() > MAX_FINDINGS
         || verdict.suggestions.len() > MAX_FINDINGS
-        || !verdict.blocking.iter().chain(&verdict.suggestions).all(finding_ok)
+        || !verdict
+            .blocking
+            .iter()
+            .chain(&verdict.suggestions)
+            .all(finding_ok)
     {
         return Err(ReviewVerdictError::BadJson);
     }
@@ -209,12 +212,19 @@ mod tests {
         assert_eq!(v.blocking[0].file.as_deref(), Some("a.rs"));
         assert_eq!(v.blocking[0].line, Some(3));
         assert_eq!(v.suggestions[0].detail, "");
-        assert_eq!(parse(&block(N, OK)).unwrap().verdict, ReviewVerdict::Mergeable);
+        assert_eq!(
+            parse(&block(N, OK)).unwrap().verdict,
+            ReviewVerdict::Mergeable
+        );
     }
 
     #[test]
     fn missing_block() {
-        for text in ["", "no block here", "<<<AGENTDOCK-VERDICT 0123456789abcdef>>>\n{}"] {
+        for text in [
+            "",
+            "no block here",
+            "<<<AGENTDOCK-VERDICT 0123456789abcdef>>>\n{}",
+        ] {
             assert_eq!(parse(text), Err(ReviewVerdictError::NoBlock), "{text:?}");
         }
         // An end marker with another nonce does not close the block.
@@ -241,7 +251,11 @@ mod tests {
     #[test]
     fn quoted_block_with_other_nonce_is_multiple() {
         // The reviewer quotes the previous round's block and then writes the real one.
-        let text = format!("Last time I wrote:\n{}\nNow:\n{}", block(OLD, OK), block(N, OK));
+        let text = format!(
+            "Last time I wrote:\n{}\nNow:\n{}",
+            block(OLD, OK),
+            block(N, OK)
+        );
         assert_eq!(parse(&text), Err(ReviewVerdictError::MultipleBlocks));
         // And with the real one first.
         let text = format!("{}\n{}", block(N, OK), block(OLD, OK));
@@ -280,11 +294,17 @@ mod tests {
         assert_eq!(parse(&two), Err(ReviewVerdictError::MultipleBlocks));
         // Nonce before size, size before JSON, JSON before consistency.
         let big = "x".repeat(VERDICT_MAX_BYTES + 1);
-        assert_eq!(parse(&block(OLD, &big)), Err(ReviewVerdictError::WrongNonce));
+        assert_eq!(
+            parse(&block(OLD, &big)),
+            Err(ReviewVerdictError::WrongNonce)
+        );
         assert_eq!(parse(&block(N, &big)), Err(ReviewVerdictError::TooLarge));
         assert_eq!(parse(&block(N, "{")), Err(ReviewVerdictError::BadJson));
         assert_eq!(
-            parse(&block(N, r#"{"verdict":"mergeable","blocking":[{"title":"t","category":"Bad"}]}"#)),
+            parse(&block(
+                N,
+                r#"{"verdict":"mergeable","blocking":[{"title":"t","category":"Bad"}]}"#
+            )),
             Err(ReviewVerdictError::BadJson),
             "a bad category is BadJson even though the verdict is also inconsistent"
         );
@@ -301,7 +321,10 @@ mod tests {
             Err(ReviewVerdictError::Inconsistent)
         );
         assert_eq!(
-            parse(&block(N, r#"{"verdict":"blocking","blocking":[],"suggestions":[]}"#)),
+            parse(&block(
+                N,
+                r#"{"verdict":"blocking","blocking":[],"suggestions":[]}"#
+            )),
             Err(ReviewVerdictError::Inconsistent)
         );
         // Suggestions alone do not make a mergeable verdict inconsistent.
@@ -323,8 +346,14 @@ mod tests {
         let at_limit = pad(VERDICT_MAX_BYTES - pad(0).len());
         assert_eq!(at_limit.len(), VERDICT_MAX_BYTES);
         let one_over = pad(VERDICT_MAX_BYTES - pad(0).len() + 1);
-        assert_eq!(parse(&block(N, &one_over)), Err(ReviewVerdictError::TooLarge));
-        assert!(parse(&block(N, &at_limit)).is_ok(), "at the limit still parses");
+        assert_eq!(
+            parse(&block(N, &one_over)),
+            Err(ReviewVerdictError::TooLarge)
+        );
+        assert!(
+            parse(&block(N, &at_limit)).is_ok(),
+            "at the limit still parses"
+        );
         // 65 KiB of JSON.
         let big = format!(
             r#"{{"verdict":"mergeable","blocking":[],"suggestions":[],"pad":"{}"}}"#,
@@ -352,7 +381,16 @@ mod tests {
 
     #[test]
     fn bad_category_rejected() {
-        for category in ["", "../x", "Bug", "bug1", "a b", "bug-x", "é", &"a".repeat(41)] {
+        for category in [
+            "",
+            "../x",
+            "Bug",
+            "bug1",
+            "a b",
+            "bug-x",
+            "é",
+            &"a".repeat(41),
+        ] {
             assert_eq!(
                 parse(&block(N, &blocking_json(&finding(category)))),
                 Err(ReviewVerdictError::BadJson),
@@ -421,12 +459,30 @@ mod tests {
     #[test]
     fn padded_markers_are_not_markers() {
         for (start, end) in [
-            (format!(" <<<AGENTDOCK-VERDICT {N}>>>"), format!("<<<END-AGENTDOCK-VERDICT {N}>>>")),
-            (format!("<<<AGENTDOCK-VERDICT {N}>>> "), format!("<<<END-AGENTDOCK-VERDICT {N}>>>")),
-            (format!("<<<AGENTDOCK-VERDICT {N}>>>"), format!(" <<<END-AGENTDOCK-VERDICT {N}>>>")),
-            (format!("<<<AGENTDOCK-VERDICT {N}>>>"), format!("<<<END-AGENTDOCK-VERDICT {N}>>>\t")),
-            (format!("> <<<AGENTDOCK-VERDICT {N}>>>"), format!("<<<END-AGENTDOCK-VERDICT {N}>>>")),
-            (format!("text <<<AGENTDOCK-VERDICT {N}>>>"), format!("<<<END-AGENTDOCK-VERDICT {N}>>>")),
+            (
+                format!(" <<<AGENTDOCK-VERDICT {N}>>>"),
+                format!("<<<END-AGENTDOCK-VERDICT {N}>>>"),
+            ),
+            (
+                format!("<<<AGENTDOCK-VERDICT {N}>>> "),
+                format!("<<<END-AGENTDOCK-VERDICT {N}>>>"),
+            ),
+            (
+                format!("<<<AGENTDOCK-VERDICT {N}>>>"),
+                format!(" <<<END-AGENTDOCK-VERDICT {N}>>>"),
+            ),
+            (
+                format!("<<<AGENTDOCK-VERDICT {N}>>>"),
+                format!("<<<END-AGENTDOCK-VERDICT {N}>>>\t"),
+            ),
+            (
+                format!("> <<<AGENTDOCK-VERDICT {N}>>>"),
+                format!("<<<END-AGENTDOCK-VERDICT {N}>>>"),
+            ),
+            (
+                format!("text <<<AGENTDOCK-VERDICT {N}>>>"),
+                format!("<<<END-AGENTDOCK-VERDICT {N}>>>"),
+            ),
         ] {
             let text = format!("{start}\n{OK}\n{end}");
             assert_eq!(parse(&text), Err(ReviewVerdictError::NoBlock), "{text:?}");
@@ -446,7 +502,11 @@ mod tests {
         let decoy = format!("＜＜＜AGENTDOCK-VERDICT {OLD}＞＞＞\n{}", block(N, OK));
         assert!(parse(&decoy).is_ok());
         // Uppercase or short nonces are not nonces.
-        let upper = format!("<<<AGENTDOCK-VERDICT {}>>>\n{OK}\n<<<END-AGENTDOCK-VERDICT {}>>>", N.to_uppercase(), N.to_uppercase());
+        let upper = format!(
+            "<<<AGENTDOCK-VERDICT {}>>>\n{OK}\n<<<END-AGENTDOCK-VERDICT {}>>>",
+            N.to_uppercase(),
+            N.to_uppercase()
+        );
         assert_eq!(parse(&upper), Err(ReviewVerdictError::NoBlock));
     }
 
