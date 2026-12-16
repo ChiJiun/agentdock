@@ -20,6 +20,7 @@
     "allow-checks-list",
     "allow-checks-run",
     "allow-checks-cancel",
+    "allow-checks-hold",
     "allow-check-log",
     "allow-session-config",
     "allow-acceptance-define",

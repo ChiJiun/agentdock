@@ -21,6 +21,7 @@ fn main() {
             "checks_list",
             "checks_run",
             "checks_cancel",
+            "checks_hold",
             "check_log",
             "session_config",
             "acceptance_define",

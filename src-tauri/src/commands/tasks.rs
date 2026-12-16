@@ -23,6 +23,7 @@ use agentdock_core::payload::task::AcceptanceChecklist;
 use agentdock_core::{AdapterId, InterruptionReason, ProjectId, ResumePhase, TaskId, TaskState};
 use agentdock_integrations::git::write::WriteError;
 use agentdock_orchestrator::checks::CheckServiceError;
+use agentdock_orchestrator::tasks::WORKTREE_CHANGED_AFTER_CHECKS;
 use agentdock_orchestrator::{
     AdapterLookup, NewTask, ProjectLookup, ProjectServices, PublishError, PublishService, TaskError,
 };
@@ -182,6 +183,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::CommitMessageRequired => "commit_message_required",
         TaskError::CommittedStillDirty => "commit_still_dirty",
         TaskError::ChecksRunning => "checks_running",
+        TaskError::WorktreeChangedAfterChecks => WORKTREE_CHANGED_AFTER_CHECKS,
         TaskError::Uninterruptible => "uninterruptible",
         TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
@@ -210,6 +212,7 @@ fn task_error(e: &TaskError) -> IpcError {
         | TaskError::CommitMessageRequired
         | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning
+        | TaskError::WorktreeChangedAfterChecks
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn => e.to_string(),
         // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
@@ -666,6 +669,7 @@ mod tests {
             TaskError::Approval(_) => 14,
             TaskError::Guard(_) => 15,
             TaskError::CommittedStillDirty => 16,
+            TaskError::WorktreeChangedAfterChecks => 17,
         };
         let samples = [
             TaskError::Transition("x".into()),
@@ -685,6 +689,7 @@ mod tests {
             TaskError::Approval(ApprovalError::NotFound),
             TaskError::Guard(GuardError::Denied),
             TaskError::CommittedStillDirty,
+            TaskError::WorktreeChangedAfterChecks,
         ];
         for (i, e) in samples.iter().enumerate() {
             assert_eq!(position(e), i);
