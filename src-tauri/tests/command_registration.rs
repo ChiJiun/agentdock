@@ -52,6 +52,10 @@ const COMMANDS: &[&str] = &[
     "task_retry",
     "task_sessions",
     "transcript_page",
+    "update_check",
+    "update_install",
+    "update_settings_get",
+    "update_settings_set",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

@@ -44,6 +44,10 @@
     "allow-task-resume",
     "allow-task-retry",
     "allow-task-sessions",
-    "allow-transcript-page"
+    "allow-transcript-page",
+    "allow-update-check",
+    "allow-update-install",
+    "allow-update-settings-get",
+    "allow-update-settings-set"
   ]
 }
