@@ -33,8 +33,39 @@ impl From<IpcError> for ReviewIpcError {
     }
 }
 
+/// The code of `e` that only the review commands add to the task commands' own (`Some`), or
+/// `None` for every other variant. Exhaustive on purpose: a new `TaskError` variant fails to
+/// compile here until it is classified, and `review_error_codes_match_fixture` compares the
+/// `Some` codes with `findings_view.json`.
+pub(crate) fn review_only_code(e: &TaskError) -> Option<&'static str> {
+    match e {
+        TaskError::UnverifiedItems { .. } => Some("unverified_items"),
+        TaskError::Transition(_)
+        | TaskError::NotFound
+        | TaskError::BadObjective
+        | TaskError::ProjectUnavailable
+        | TaskError::AdapterUnavailable
+        | TaskError::CommitMessageRequired
+        | TaskError::CommittedStillDirty
+        | TaskError::ChecksRunning
+        | TaskError::WorktreeChangedAfterChecks
+        | TaskError::Uninterruptible
+        | TaskError::NoLiveTurn
+        | TaskError::Worktree(_)
+        | TaskError::Session(_)
+        | TaskError::Checks(_)
+        | TaskError::Publish(_)
+        | TaskError::Store(_)
+        | TaskError::Approval(_)
+        | TaskError::Guard(_) => None,
+    }
+}
+
 fn review_error(e: &TaskError) -> ReviewIpcError {
     let mut out = ReviewIpcError::from(task_error(e));
+    if let Some(code) = review_only_code(e) {
+        out.code = code.to_owned();
+    }
     if let TaskError::UnverifiedItems { ids } = e {
         out.ids = Some(ids.clone());
     }
@@ -71,22 +102,52 @@ pub(crate) async fn review_accept_without_pr_in(
 mod tests {
     use super::*;
 
-    /// CONVENTIONS §0 rule 10 (a): the fixture's `error_codes` are the codes this module adds to
-    /// the task commands' own.
+    /// CONVENTIONS §0 rule 10 (a): the `Some` codes of [`review_only_code`] over a sample of every
+    /// `TaskError` variant equal the fixture's `error_codes`; `review_error` uses the same code.
     #[test]
     fn review_error_codes_match_fixture() {
+        use agentdock_integrations::worktree::WorktreeError;
+        use agentdock_orchestrator::checks::CheckServiceError;
+        use agentdock_orchestrator::{ApprovalError, GuardError, OrchestratorError, PublishError};
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/ipc/findings_view.json"))
                 .unwrap();
-        let err = review_error(&TaskError::UnverifiedItems {
-            ids: vec!["ac_2".into()],
-        });
-        assert_eq!(fixture["error_codes"], serde_json::json!([err.code]));
+        let samples = [
+            TaskError::Transition("x".into()),
+            TaskError::NotFound,
+            TaskError::BadObjective,
+            TaskError::ProjectUnavailable,
+            TaskError::AdapterUnavailable,
+            TaskError::CommitMessageRequired,
+            TaskError::CommittedStillDirty,
+            TaskError::ChecksRunning,
+            TaskError::WorktreeChangedAfterChecks,
+            TaskError::UnverifiedItems {
+                ids: vec!["ac_2".into()],
+            },
+            TaskError::Uninterruptible,
+            TaskError::NoLiveTurn,
+            TaskError::Worktree(WorktreeError::NotARepository),
+            TaskError::Session(OrchestratorError::Closed),
+            TaskError::Checks(CheckServiceError::WrongState),
+            TaskError::Publish(PublishError::NotFound),
+            TaskError::Store(agentdock_store::Error::AlreadyOpen),
+            TaskError::Approval(ApprovalError::NotFound),
+            TaskError::Guard(GuardError::Denied),
+        ];
+        let codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
+        assert_eq!(fixture["error_codes"], serde_json::json!(codes));
+        for e in &samples {
+            let out = review_error(e);
+            match review_only_code(e) {
+                Some(code) => assert_eq!(out.code, code),
+                None => assert!(out.ids.is_none(), "{e:?}"),
+            }
+        }
+        let err = review_error(&samples[9]);
         assert_eq!(
             serde_json::to_value(&err).unwrap()["ids"],
             serde_json::json!(["ac_2"])
         );
-        let other = serde_json::to_value(review_error(&TaskError::NotFound)).unwrap();
-        assert!(other.get("ids").is_none());
     }
 }
