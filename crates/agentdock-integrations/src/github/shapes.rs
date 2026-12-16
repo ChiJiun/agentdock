@@ -14,6 +14,7 @@ use super::{GhError, GitHubRepo};
 const HOST: &str = "github.com";
 const ACCEPT: &str = "Accept: application/vnd.github+json";
 const CHECKS_FIELDS: &str = "name,state,bucket,link,workflow";
+const RELEASE_FIELDS: &str = "tagName,isDraft,isPrerelease,createdAt";
 const MAX_BRANCH: usize = 200;
 const MAX_TITLE_CHARS: usize = 256;
 
@@ -33,6 +34,16 @@ pub enum GhRequest {
         title: String,
         body_file: PathBuf,
         draft: bool,
+    },
+    /// `gh release list --repo github.com/o/r --limit 30 --json tagName,isDraft,isPrerelease,createdAt`
+    /// (P9-4, read-only).
+    ReleaseList { repo: GitHubRepo },
+    /// `gh release download <tag> --repo github.com/o/r --pattern <installer> --pattern <sums>
+    /// --dir <dir>` (P9-4). `tag` must be an alpha release tag; the two patterns are fixed.
+    ReleaseDownload {
+        repo: GitHubRepo,
+        tag: String,
+        dir: PathBuf,
     },
 }
 
@@ -163,6 +174,42 @@ impl GhRequest {
                     v.push("--draft".into());
                 }
                 v
+            }
+            Self::ReleaseList { repo } => {
+                let repo = checked_repo(repo)?;
+                vec![
+                    "release".into(),
+                    "list".into(),
+                    "--repo".into(),
+                    format!("{HOST}/{}", repo.slug()),
+                    "--limit".into(),
+                    crate::update::RELEASE_LIST_LIMIT.to_string(),
+                    "--json".into(),
+                    RELEASE_FIELDS.into(),
+                ]
+            }
+            Self::ReleaseDownload { repo, tag, dir } => {
+                let repo = checked_repo(repo)?;
+                if crate::update::release_tag_version(tag).is_none() {
+                    return Err(GhError::BadArgument);
+                }
+                let dir = dir
+                    .to_str()
+                    .filter(|d| dir.is_absolute() && !d.contains('\0'))
+                    .ok_or(GhError::BadArgument)?;
+                vec![
+                    "release".into(),
+                    "download".into(),
+                    tag.clone(),
+                    "--repo".into(),
+                    format!("{HOST}/{}", repo.slug()),
+                    "--pattern".into(),
+                    crate::update::INSTALLER_PATTERN.into(),
+                    "--pattern".into(),
+                    crate::update::SUMS_NAME.into(),
+                    "--dir".into(),
+                    dir.to_string(),
+                ]
             }
         };
         Ok(argv)
@@ -394,5 +441,56 @@ mod tests {
                 .contains(&a.as_str()));
             }
         }
+    }
+
+    #[test]
+    fn release_shapes_pin_repository_and_fixed_patterns() {
+        assert_eq!(
+            GhRequest::ReleaseList { repo: repo() }.argv().unwrap(),
+            s(&[
+                "release",
+                "list",
+                "--repo",
+                "github.com/acme/widget",
+                "--limit",
+                "30",
+                "--json",
+                "tagName,isDraft,isPrerelease,createdAt"
+            ])
+        );
+        let dir = std::env::temp_dir();
+        let download = |tag: &str| {
+            GhRequest::ReleaseDownload {
+                repo: repo(),
+                tag: tag.to_string(),
+                dir: dir.clone(),
+            }
+            .argv()
+        };
+        let argv = download("v0.1.0-alpha.1").unwrap();
+        assert_eq!(
+            argv[..9],
+            s(&[
+                "release",
+                "download",
+                "v0.1.0-alpha.1",
+                "--repo",
+                "github.com/acme/widget",
+                "--pattern",
+                "AgentDock_*_x64-setup.exe",
+                "--pattern",
+                "SHA256SUMS.txt"
+            ])[..]
+        );
+        assert_eq!(argv[9], "--dir");
+        for bad in ["", "v0.1.0", "--clobber", "v0.1.0-alpha.1 x", "latest"] {
+            assert_eq!(download(bad), Err(GhError::BadArgument), "{bad:?}");
+        }
+        let relative = GhRequest::ReleaseDownload {
+            repo: repo(),
+            tag: "v0.1.0-alpha.1".into(),
+            dir: "rel".into(),
+        };
+        assert_eq!(relative.argv(), Err(GhError::BadArgument));
     }
 }

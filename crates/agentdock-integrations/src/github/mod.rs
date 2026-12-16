@@ -221,6 +221,18 @@ impl Gh {
         }
     }
 
+    /// Like [`Gh::request`], but the caller interprets the exit status (P9-4: exit code 4 is
+    /// "authentication required"). stderr is still never returned.
+    pub async fn request_with_status(
+        &self,
+        cwd: &ScopedPath,
+        req: &shapes::GhRequest,
+        host_env: &[(String, String)],
+    ) -> Result<(i32, Vec<u8>), GhError> {
+        let out = self.run(cwd, req, host_env).await?;
+        Ok((out.status, out.stdout))
+    }
+
     /// Runs one allowed request; the caller interprets the exit status (only `gh pr checks`
     /// needs that, PRL-6).
     pub(crate) async fn run(

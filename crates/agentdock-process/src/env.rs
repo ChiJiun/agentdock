@@ -58,6 +58,14 @@ fn is_retargeting_name(name: &str) -> bool {
         )
 }
 
+/// The base list [`child_env`] refuses for declared names (`GIT_*`, `GH_HOST`, `GH_REPO`,
+/// `GH_CONFIG_DIR`, `GH_ENTERPRISE_HOST`), for any spelling (ASCII case-insensitive). Callers
+/// that need a different set (P9-4 installer environment) build on it and say what they add or
+/// leave out.
+pub fn is_retargeting_env_name(name: &str) -> bool {
+    is_retargeting_name(&name.to_ascii_uppercase())
+}
+
 /// A declared auth or extra name: valid syntax and not a Git / GitHub retargeting variable.
 fn is_passable_name(name: &str) -> bool {
     is_valid_env_name(name) && !is_retargeting_name(name)
@@ -189,6 +197,30 @@ mod tests {
             child_env(&[], &[], &[pair("NO_COLOR", "a\0b")]),
             Err(ProcessError::BadArgument)
         ));
+    }
+
+    #[test]
+    fn retargeting_env_names_match_in_any_case() {
+        for name in [
+            "GIT_DIR",
+            "git_config_global",
+            "GH_HOST",
+            "gh_repo",
+            "GH_CONFIG_DIR",
+            "GH_ENTERPRISE_HOST",
+        ] {
+            assert!(is_retargeting_env_name(name), "{name}");
+        }
+        for name in [
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "GH_ENTERPRISE_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "HTTPS_PROXY",
+            "PATH",
+        ] {
+            assert!(!is_retargeting_env_name(name), "{name}");
+        }
     }
 
     #[test]

@@ -67,7 +67,11 @@ pub fn run() {
             commands::tasks::task_retry,
             commands::review::review_accept_without_pr,
             commands::transcript::task_sessions,
-            commands::transcript::transcript_page
+            commands::transcript::transcript_page,
+            commands::update::update_check,
+            commands::update::update_install,
+            commands::update::update_settings_get,
+            commands::update::update_settings_set
         ])
         .setup(|app| {
             smoke::install(app);
