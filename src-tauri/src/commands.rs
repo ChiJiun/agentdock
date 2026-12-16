@@ -15,6 +15,7 @@ pub mod startup;
 pub mod tasks;
 pub mod transcript;
 pub mod trust;
+pub mod update;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -24,7 +24,7 @@ Install even if the installed version already equals the target version. Also al
 Print what would be done. Nothing is downloaded or installed.
 
 .NOTES
-The environment variable INSTSCR_UNINSTALL_KEY is for the test suite only. It replaces the uninstall registry key and is ignored unless it starts with HKCU:\Software\. Do not set it for real installs.
+The environment variable INSTSCR_UNINSTALL_KEY is for the test suite only. It replaces the uninstall registry key, but only with -DryRun and only when it matches ^HKCU:\Software\<name>(\<name>)*$ with names of letters, digits, _ and -. Otherwise it is ignored and the default key is used, so a leftover value can never affect a real install. Do not set it for real installs.
 
 .EXAMPLE
 pwsh -File scripts/install-agentdock.ps1 -DryRun
@@ -45,18 +45,25 @@ $ErrorActionPreference = 'Stop'
 $TagPattern = '^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+\z'
 $VersionPattern = '^v?([0-9]+)\.([0-9]+)\.([0-9]+)-alpha\.([0-9]+)\z'
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentDock'
-# Test-only override (see .NOTES). Ignored unless it stays under HKCU:\Software\.
+# Test-only override (see .NOTES): -DryRun only, strict allow-list, so a stale variable cannot change a real install.
 $overrideKey = $env:INSTSCR_UNINSTALL_KEY
-if ($overrideKey -and $overrideKey -like 'HKCU:\Software\?*') { $UninstallKey = $overrideKey }
+if ($DryRun -and $overrideKey -cmatch '^HKCU:\\Software\\[A-Za-z0-9_-]+(\\[A-Za-z0-9_-]+)*\z') { $UninstallKey = $overrideKey }
 $ProcessName = 'agentdock-desktop'
 
-# $null = key absent (not installed). '' = key present but DisplayVersion missing or blank (unknown).
+# $null = key absent (not installed). Otherwise the raw DisplayVersion when it is a REG_SZ; '' when it is missing or
+# not a REG_SZ. The value is never trimmed: any stray whitespace makes ConvertTo-VersionKey reject it (fail closed).
 function Get-InstalledVersion {
     if (-not (Test-Path -LiteralPath $UninstallKey)) { return $null }
-    $item = Get-ItemProperty -LiteralPath $UninstallKey -ErrorAction SilentlyContinue
-    if ($null -ne $item -and $item.PSObject.Properties['DisplayVersion'] -and $null -ne $item.DisplayVersion) {
-        return ([string]$item.DisplayVersion).Trim()
+    $key = Get-Item -LiteralPath $UninstallKey -ErrorAction SilentlyContinue
+    if ($null -eq $key) { return '' }
+    try {
+        if (@($key.GetValueNames()) -notcontains 'DisplayVersion') { return '' }
+        if ([string]$key.GetValueKind('DisplayVersion') -ne 'String') { return '' }
+        $value = $key.GetValue('DisplayVersion', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally {
+        $key.Close()
     }
+    if ($value -is [string]) { return $value }
     return ''
 }
 

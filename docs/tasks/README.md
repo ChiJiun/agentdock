@@ -74,6 +74,7 @@ Tier: **S** = standard model is enough; **S/R** = standard model implements, str
 | [P8-6](P8-6-transcript-composer-stop.md) | Transcript and live output, composer, Stop (a: store-changed, transcript read, stop; b: UI) | #6, #7, #2, #51 | G2, G3 | a: S/R; b: S |
 | [P8-7](P8-7-error-recovery-exits.md) | Error recovery exits (**beta**, not an alpha gate) | #15, #2 | — | S/R |
 | [P9-3](P9-3-first-run-onboarding.md) | First-run onboarding (environment → agent → project → first task) | #2, #51 | G1 | S |
+| [P9-4](P9-4-in-app-update-check.md) | In-app update check (the user's `gh`, SHA-256 check, NSIS installer; owner decision 2026-12-16, not the Tauri updater) | #51 | G9 | S/R |
 
 Honest note on tiers: "S" means the packet's rules are fully tabulated, not that the area is trivial. Every packet touching process lifetime, event ordering, approvals or Git writes is **St**; do not downgrade it to save cost.
 
@@ -353,6 +354,11 @@ graph LR
   P1_4 --> P9_2b
   P5_5 --> P9_2b
   P2_10b --> P9_2b
+  P7_3 --> P9_4[P9-4]
+  P8_3 --> P9_4
+  P9_1 --> P9_4
+  P3_11 --> P9_4
+  P8_5a --> P9_4
   P8_5b --> P8_7[P8-7]
   P8_6b --> P8_7
   P6_4 --> P8_7
@@ -385,7 +391,7 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 14 | P8-5b, P8-6b, P9-3, P8-5c, P2-10b | the first four edit `src/App.tsx` after P8-5a; P8-5c (2026-12-10) mounts `FindingsPanel` and `PrPhasePanel` and also needs P8-3b and P8-4 (wave 12) (`AcceptanceChecklist` moved back to P8-5a on 2026-12-15, which then also needs P6-3, wave 8); P8-5b is two PRs (PR 1 manual commit, PR 2 agent draft); P2-10b edits P8-5a's `TaskSidebar` / `CreateTaskForm`, P2-9b's form and list, and `approvals.rs` / `guarded.rs` after P7-2a (adjacent-line conflicts only) |
 | 15 | P9-2b | the owner runs the real-agent walkthrough on Windows |
 | 16 | P9-1 | the workflow can land earlier; the v0.1.0-alpha tag waits for P9-2b. Exception: the core preview tag `v0.1.0-alpha.0` (owner decision 2026-12-10, "Core preview slice") |
-| 17 | P8-7 | beta; after the alpha release |
+| 17 | P8-7, P9-4 | beta; after the alpha release. P9-4 (owner decision 2026-12-16) is in-app update; it needs P9-1 (wave 16) and the UI of wave 13, and is not an alpha gate |
 
 Critical path (2026-12-08, revised 2026-12-09 and 2026-12-10): P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P8-3a → P8-6a (or P8-3b, P8-4; same wave) → P8-5a (or, for P8-5c, P8-3b and P8-4 directly) → P8-6b (or P8-5b, P8-5c, P9-3, P2-10b; same wave) → P9-2b → P9-1 (tag). Strong-model capacity should go here first. Before 2026-12-08 the path ended P7-2a → P7-2b → P8-4 → P9-1; from review round 2 until 2026-12-10 P8-5a mounted P8-3b's `FindingsPanel` and P8-4's `PrPhasePanel`, so P8-3b and P8-4 had no slack. Since the 2026-12-10 split P8-5a no longer waits for them: they feed only P8-5c (wave 14), so P8-3b, P8-4 and P7-2b (wave 11, before P8-4) gain one wave of slack, while P8-6a (needed by P8-5a in wave 13) keeps none. Every wave-14 packet is needed by P9-2b in wave 15, so P8-5c and P2-10b have no slack either. **Core preview path** (tag `v0.1.0-alpha.0`, "Core preview slice" below): P8-3a sub-PR a1 (#169) → a3-1 → a3-2 → P8-5a PR 1 → P8-6b or P8-5b PR 1 → packaging → the owner's check; P2-9b, P8-6a PR 1 and P8-3a a2-1 run beside it, P8-6a PR 2 follows a3-1, and P8-3c follows a2-1 and a3-2 (optional for the tag: without it a task that reaches `review` can only be paused or cancelled). The new alpha packets outside the path have slack (the wave table gives the earliest wave; this is the latest before a later packet waits): P1-4 and P5-5 are needed only by P9-2b (wave 15); P3-11 (wave 8) by P6-4 (wave 9), P9-2a (wave 12) and P8-5a (wave 13), so in practice by wave 12 as long as P6-4 keeps its own slack; P2-9b (wave 8) by P6-4 (wave 9) and P8-5a (wave 13); P6-4 (wave 9) by P9-3 (wave 14, its "Set up checks" step, review round 3); P2-10a (wave 9) by P2-10b (wave 14). P2-9a (wave 7) gates P2-9b → P8-5a, so a slipping contract PR can become critical.
 
