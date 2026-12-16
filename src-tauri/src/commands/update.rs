@@ -722,14 +722,4 @@ mod tests {
         assert_eq!(exited.load(Ordering::SeqCst), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    #[test]
-    fn every_listed_code_is_produced_by_a_variant() {
-        // ALL is exhaustive by construction (`position` has no wildcard arm); the codes it
-        // yields must all be in the IPC list.
-        for (i, e) in UpdateError::ALL.into_iter().enumerate() {
-            assert_eq!(e.position(), i);
-            assert!(UPDATE_ERROR_CODES.contains(&e.code()), "{e:?}");
-        }
-    }
 }

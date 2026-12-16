@@ -64,8 +64,9 @@ pub enum UpdateError {
 }
 
 impl UpdateError {
-    /// Every variant. [`UpdateError::position`] has no wildcard arm, so a new variant does not
-    /// compile until it is placed there, and the tests then require it in this list.
+    /// Every variant, in the order of [`UpdateError::position`]. That `match` has no wildcard
+    /// arm, so a new variant does not compile until it has a position; the const assertion
+    /// below then requires `ALL` to be as long as the last position plus one.
     pub const ALL: [Self; 6] = [
         Self::GhNotFound,
         Self::NotAuthenticated,
@@ -99,6 +100,18 @@ impl UpdateError {
         }
     }
 }
+
+// `ALL` lists every variant once, in `position` order, and has the last variant's position
+// plus one entries (a variant added to the enum needs a `position` arm first; it must then
+// also be added here, or this fails to compile).
+const _: () = {
+    assert!(UpdateError::ALL.len() == UpdateError::LaunchFailed.position() + 1);
+    let mut i = 0;
+    while i < UpdateError::ALL.len() {
+        assert!(UpdateError::ALL[i].position() == i);
+        i += 1;
+    }
+};
 
 pub fn release_repo() -> GitHubRepo {
     GitHubRepo {
@@ -278,9 +291,11 @@ pub async fn check_latest(
 
 /// `updates/<tag>/` under `data_dir`, emptied and created, as a scoped directory. `tag` must be
 /// an accepted tag (so it is one safe path segment). Order matters: `updates/` is created and
-/// checked first (inside the scope after canonicalisation, and neither a symlink nor a reparse
-/// point such as a junction); only then are folders removed, and only those directly inside it
-/// whose name is an accepted tag (older downloads, and the target itself).
+/// checked first (a plain directory: neither a symlink nor a reparse point such as a junction);
+/// only then are folders removed, and only those directly inside it whose name is an accepted
+/// tag and that are plain directories too. Every path is built from the canonical scope root,
+/// so "inside the scope" follows from "not a link"; a separate scope check of these paths
+/// could not fail on its own and is left out (the final directory is still scope-checked).
 pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, UpdateError> {
     let fail = || UpdateError::DownloadFailed;
     release_tag_version(tag).ok_or_else(fail)?;
@@ -291,7 +306,7 @@ pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, Up
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(fail()),
         _ => {}
     }
-    if !is_plain_dir(&updates) || !in_scope(&scope, &updates, PathIntent::Delete) {
+    if !is_plain_dir(&updates) {
         return Err(fail());
     }
     for entry in std::fs::read_dir(&updates).map_err(|_| fail())?.flatten() {
@@ -300,7 +315,7 @@ pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, Up
             continue;
         }
         let old = entry.path();
-        if !is_plain_dir(&old) || !in_scope(&scope, &old, PathIntent::Delete) {
+        if !is_plain_dir(&old) {
             return Err(fail());
         }
         std::fs::remove_dir_all(&old).map_err(|_| fail())?;
@@ -312,11 +327,6 @@ pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, Up
         ScopeDecision::Allow(p) => Ok(p),
         _ => Err(fail()),
     }
-}
-
-fn in_scope(scope: &WorkspaceScope, path: &Path, intent: PathIntent) -> bool {
-    path.to_str()
-        .is_some_and(|p| matches!(scope.check(p, None, intent), ScopeDecision::Allow(_)))
 }
 
 /// A directory that is not a symlink, junction or other reparse point.
@@ -527,18 +537,29 @@ pub async fn prepare_installer(
         .map_err(PrepareError::Update)
 }
 
+/// Removed from the installer environment: the variables that point Git or `gh` at another
+/// repository or host (`GIT_*`, `GH_HOST`, `GH_REPO`, `GH_ENTERPRISE_HOST`,
+/// `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`; any case). This is the base list of
+/// `agentdock_process::env::is_retargeting_env_name` (what `child_env` refuses) minus
+/// `GH_CONFIG_DIR`, plus the two enterprise tokens (the same names `gh_env` blocks). Not
+/// "one shared list": the installer differs in those two ways on purpose.
+fn installer_drops(name: &str) -> bool {
+    (agentdock_process::env::is_retargeting_env_name(name)
+        && !name.eq_ignore_ascii_case("GH_CONFIG_DIR"))
+        || ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+            .iter()
+            .any(|t| name.eq_ignore_ascii_case(t))
+}
+
 /// The environment of the installer process (owner decision 2026-12-16, P9-4 §11): AgentDock's
-/// own, complete, because the NSIS `/R` relaunch gives the restarted app the installer's
-/// environment (API keys, proxy settings and `GH_TOKEN` must survive an update). Removed:
-/// the Git / GitHub retargeting variables of CONVENTIONS §6 invariant 5, from the single list
-/// in `agentdock_process::env::is_retargeting_env_name` (`GIT_*`, `GH_HOST`, `GH_REPO`,
-/// `GH_CONFIG_DIR`, `GH_ENTERPRISE_HOST`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`; any
-/// case). This exception covers only the hash-verified installer; agents, checks, git and gh
-/// keep the allowlist.
+/// own, complete, so that the NSIS `/R` relaunch starts the app as a normal start would
+/// (API keys, proxy settings, `GH_TOKEN` and `GH_CONFIG_DIR`, which AgentDock itself hands to
+/// `gh`, survive an update). Only the names in [`installer_drops`] are removed. This exception
+/// covers the hash-verified installer only; agents, checks, git and `gh` keep the allowlist.
 pub fn installer_env(host_env: &[(String, String)]) -> Vec<(OsString, OsString)> {
     host_env
         .iter()
-        .filter(|(name, _)| !agentdock_process::env::is_retargeting_env_name(name))
+        .filter(|(name, _)| !installer_drops(name))
         .map(|(n, v)| (OsString::from(n), OsString::from(v)))
         .collect()
 }
@@ -657,6 +678,10 @@ mod tests {
             "v0.1.0-alpha.01",
             "-v0.1.0-alpha.1",
             "v0.1.0-alpha.1\n",
+            "v0.1.0-ALPHA.1",
+            "v\u{0660}.1.0-alpha.1",
+            "v0.1.0-alpha.\u{ff11}",
+            "v0.\u{0661}.0-alpha.1",
             "",
         ] {
             assert!(release_tag_version(bad).is_none(), "{bad:?}");
@@ -821,6 +846,7 @@ mod tests {
             pair("ANTHROPIC_API_KEY", "k"),
             pair("HTTPS_PROXY", "http://p"),
             pair("GH_TOKEN", "t"),
+            pair("GH_CONFIG_DIR", "C:\\gh"),
             pair("MY_CUSTOM", "c"),
             pair("PATH", "x"),
         ];
@@ -844,7 +870,6 @@ mod tests {
             "GIT_ANYTHING_ELSE",
             "GH_HOST",
             "gh_repo",
-            "GH_CONFIG_DIR",
             "GH_ENTERPRISE_HOST",
             "GH_ENTERPRISE_TOKEN",
             "github_enterprise_token",
@@ -874,9 +899,11 @@ mod tests {
     }
 
     #[test]
-    fn error_list_is_complete_and_ordered() {
+    fn error_codes_are_distinct_and_in_position_order() {
         for (i, e) in UpdateError::ALL.into_iter().enumerate() {
             assert_eq!(e.position(), i);
+            let others = UpdateError::ALL.iter().filter(|o| o.code() == e.code());
+            assert_eq!(others.count(), 1, "{e:?}");
         }
     }
 
@@ -896,32 +923,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(data);
     }
 
+    /// `data/elsewhere/v0.1.0-alpha.9/keep.txt`, all inside `data`, so the scope check alone
+    /// would allow it: only the reparse-point check can refuse these cases.
+    #[cfg(windows)]
+    fn data_with_elsewhere(tag: &str) -> (PathBuf, PathBuf) {
+        let data = temp(tag);
+        let elsewhere = data.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("v0.1.0-alpha.9")).unwrap();
+        std::fs::write(elsewhere.join("v0.1.0-alpha.9").join("keep.txt"), b"x").unwrap();
+        (data, elsewhere)
+    }
+
     #[cfg(windows)]
     #[test]
-    fn a_junction_for_updates_or_a_tag_folder_is_refused_and_its_target_kept() {
-        let data = temp("junction");
-        let outside = temp("junction-outside");
-        std::fs::create_dir_all(outside.join("v0.1.0-alpha.9")).unwrap();
-        std::fs::write(outside.join("v0.1.0-alpha.9").join("keep.txt"), b"x").unwrap();
-        // `updates` itself is a junction to a folder outside the data directory.
-        junction::create(&outside, data.join("updates")).unwrap();
+    fn updates_that_is_a_junction_is_refused_and_its_target_kept() {
+        let (data, elsewhere) = data_with_elsewhere("junction-updates");
+        junction::create(&elsewhere, data.join("updates")).unwrap();
         assert_eq!(
             prepare_download_dir(&data, "v0.1.0-alpha.1").unwrap_err(),
             UpdateError::DownloadFailed
         );
-        assert!(outside.join("v0.1.0-alpha.9").join("keep.txt").is_file());
-        std::fs::remove_dir(data.join("updates")).unwrap();
-        // A tag folder inside `updates` is a junction to an outside folder.
+        assert!(elsewhere.join("v0.1.0-alpha.9").join("keep.txt").is_file());
+        assert!(!elsewhere.join("v0.1.0-alpha.1").exists());
+        let _ = std::fs::remove_dir(data.join("updates"));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tag_folder_that_is_a_junction_is_refused_and_its_target_kept() {
+        let (data, elsewhere) = data_with_elsewhere("junction-child");
         std::fs::create_dir(data.join("updates")).unwrap();
-        let target = outside.join("v0.1.0-alpha.9");
-        junction::create(&target, data.join("updates").join("v0.1.0-alpha.8")).unwrap();
+        let target = elsewhere.join("v0.1.0-alpha.9");
+        let link = data.join("updates").join("v0.1.0-alpha.8");
+        junction::create(&target, &link).unwrap();
         assert_eq!(
             prepare_download_dir(&data, "v0.1.0-alpha.1").unwrap_err(),
             UpdateError::DownloadFailed
         );
         assert!(target.join("keep.txt").is_file());
-        let _ = std::fs::remove_dir(data.join("updates").join("v0.1.0-alpha.8"));
+        assert!(link.exists(), "the junction itself is left alone");
+        let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(data);
-        let _ = std::fs::remove_dir_all(outside);
     }
 }

@@ -102,9 +102,11 @@ async fn not_authenticated_is_exit_status_4_and_stderr_is_not_returned() {
 #[tokio::test]
 async fn other_failures_are_check_failed() {
     let f = fx(json!({"rules": [list_rule(1, &[])]})).await;
-    assert_eq!(
-        check_latest(&f.gh, &f.cwd, &f.env).await.unwrap_err(),
-        UpdateError::CheckFailed
+    let err = check_latest(&f.gh, &f.cwd, &f.env).await.unwrap_err();
+    assert_eq!(err, UpdateError::CheckFailed);
+    assert!(
+        !format!("{err:?} {err}").contains("ghp_"),
+        "stderr token leaked"
     );
     let f = fx(json!({"rules": []})).await; // fake exits 99
     assert_eq!(
