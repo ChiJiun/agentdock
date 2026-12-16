@@ -3552,18 +3552,102 @@ async fn accept_without_pr_stale_ack_asks_again() {
     assert_replays(&fx.store);
 }
 
-/// Only `review` has this exit: in `running` it is refused with nothing written.
+/// Only `review` has this exit. The state is checked before the acknowledgement: in `running`
+/// (with a failing item and a wrong, empty acknowledgement) the answer is `Transition`, not
+/// `UnverifiedItems`, and after a pause (`interrupted`) it is `Transition` with nothing written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accept_without_pr_outside_review_refused() {
     let fx = Fx::new("accept-state").await;
     let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.acceptance()
+        .define(
+            &task,
+            agentdock_orchestrator::ChecklistInput::Lines("Only item".into()),
+        )
+        .unwrap();
     let before = fx.event_count();
     let r = fx.svc().accept_without_pr(&task, &[]).await;
     assert!(matches!(r, Err(TaskError::Transition(_))), "{r:?}");
     assert_eq!(fx.event_count(), before);
     assert_eq!(fx.state(&task), TaskState::Running);
+
+    fx.svc().pause(&task).await.unwrap();
+    assert_eq!(fx.state(&task), TaskState::Interrupted);
+    let before = fx.event_count();
+    let r = fx.svc().accept_without_pr(&task, &[]).await;
+    assert!(matches!(r, Err(TaskError::Transition(_))), "{r:?}");
+    let r = fx.svc().accept_without_pr(&task, &ids(&["ac_1"])).await;
+    assert!(matches!(r, Err(TaskError::Transition(_))), "{r:?}");
+    assert_eq!(fx.event_count(), before);
+    assert_eq!(fx.state(&task), TaskState::Interrupted);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §6 `accept_without_pr_blocked_by_unreconciled_operation`: an operation of the task that ended
+/// in `outcome_unknown` keeps T29 from being written (`no_unreconciled_operations`); nothing is
+/// written and the session stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_without_pr_blocked_by_unreconciled_operation() {
+    use agentdock_core::{OperationKind, ReconcileStrategy};
+    use agentdock_orchestrator::{EffectOutcome, GuardError, OperationRequest};
+    use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+    let fx = Fx::new("accept-unreconciled").await;
+    let task = fx.review_task(None).await;
+    let approvals = ApprovalService::new(
+        fx.store.clone(),
+        fx.app_data.join("policy.json"),
+        Arc::new(SystemClock),
+        DEFAULT_ACP_TTL,
+    )
+    .with_unchecked_policy_for_tests(PolicyFile {
+        version: 1,
+        rules: vec![PolicyRule {
+            id: "allow-pr-write".into(),
+            class: PolicyClass::PrWrite,
+            decision: RuleDecision::Allow,
+            created_by_user: true,
+        }],
+    });
+    let request = OperationRequest {
+        task_id: task.clone(),
+        kind: OperationKind::PrComment,
+        target: serde_json::json!({
+            "description": "comment on PR #7",
+            "pr_number": 7,
+            "content_sha256": "0".repeat(64),
+        }),
+        reconcile_strategy: ReconcileStrategy::None,
+        return_state: None,
+        supersedes_operation_id: None,
+    };
+    let r = approvals
+        .execute_guarded(request, || async {
+            EffectOutcome::Unknown {
+                error: "simulated".into(),
+            }
+        })
+        .await;
+    assert!(matches!(r, Err(GuardError::OutcomeUnknown)), "{r:?}");
+    assert_eq!(fx.state(&task), TaskState::Review);
+    let before = fx.event_count();
+    let r = fx.svc().accept_without_pr(&task, &[]).await;
+    match &r {
+        Err(TaskError::Transition(m)) => {
+            assert!(m.contains("NoUnreconciledOperations"), "{m}");
+        }
+        other => panic!("expected Transition, got {other:?}"),
+    }
+    assert_eq!(fx.event_count(), before, "a refused T29 writes nothing");
+    assert_eq!(fx.state(&task), TaskState::Review);
+    assert!(fx
+        .sessions(&task)
+        .iter()
+        .all(|s| s.state != SessionState::Closed));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
 }
 
 /// P6-3's item commands do not take the task lock: an item changed between the command's own

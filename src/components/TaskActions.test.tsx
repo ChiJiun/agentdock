@@ -409,6 +409,35 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     expect(tauri.invoke).not.toHaveBeenCalled();
   });
 
+  it('focus_moves_into_the_confirm_and_back_on_back', async () => {
+    const { page } = await render(reviewView());
+    const complete = button(page, COMPLETE)!;
+    await click(complete);
+    expect(document.activeElement).toBe(checkboxes(page)[0]);
+    await click(button(page, 'Back'));
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    expect(document.activeElement).toBe(button(page, COMPLETE));
+  });
+
+  it('focus_goes_to_confirm_when_there_is_nothing_to_tick', async () => {
+    const { page } = await render(reviewView(false));
+    await click(button(page, COMPLETE));
+    expect(document.activeElement).toBe(button(page, CONFIRM));
+  });
+
+  it('stale_ack_shows_the_description_of_an_item_that_was_passed_in_the_view', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'unverified_items', message: 'x', ids: ['ac_docs'] });
+    const { page } = await render(reviewView());
+    const passed = acceptance.checklist.items.find(i => i.item_id === 'ac_docs')!;
+    expect(passed.status).toBe('passed');
+    await click(button(page, COMPLETE));
+    expect(page.textContent).not.toContain(passed.description);
+    for (const box of checkboxes(page)) await click(box);
+    await click(button(page, CONFIRM));
+    expect(checkboxes(page)).toHaveLength(1);
+    expect(page.textContent).toContain(passed.description);
+  });
+
   it('review_error_codes_match_fixture', () => {
     expect([...REVIEW_ERROR_CODES].sort()).toEqual([...findings.error_codes].sort());
     for (const code of REVIEW_ERROR_CODES) expect(TASK_ERROR_CODES as readonly string[]).toContain(code);
