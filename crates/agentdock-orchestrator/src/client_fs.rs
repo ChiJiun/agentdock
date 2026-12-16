@@ -7,6 +7,11 @@
 //!
 //! File contents never go into an event or a log: an event carries the workspace-relative path
 //! and the byte count only.
+//!
+//! Known gaps (the same as `agentdock_policy::fs_guard`'s caller duties name): a link swapped in
+//! and out again around the read's two opens is not seen, because the handle's own final path is
+//! not judged; links deeper than the workspace root's protected names are not followed for write
+//! protection; a temp file whose directory was swapped meanwhile stays behind.
 
 use std::future::Future;
 use std::io::{Read, Write};
@@ -534,6 +539,11 @@ fn lexical_relative(raw: &str, cwd: &Path, roots: &[PathBuf]) -> Option<String> 
 
 /// A regular file at `path` with no other hard link ([`ClientFsService::read`]).
 fn open_single_link(path: &Path) -> Result<std::fs::File, FsDenyReason> {
+    // Before the open: opening a FIFO blocks until a writer appears. The handle is checked again
+    // below, so a swap in between is the same gap as any other swap (module docs, Known gaps).
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return Err(FsDenyReason::IoError);
+    }
     let file = std::fs::File::open(path).map_err(|_| FsDenyReason::IoError)?;
     let meta = file.metadata().map_err(|_| FsDenyReason::IoError)?;
     if !meta.is_file() {

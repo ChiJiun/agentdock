@@ -48,8 +48,8 @@ pub use approvals::{
     timestamp_after, ApprovalError, ApprovalService, CancelActor, Clock, PendingApproval, Revealed,
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
-pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
 pub use card_text::Segment;
+pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
 pub use error::OrchestratorError;
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use publish::{PublishError, PublishService};

@@ -389,6 +389,100 @@ async fn non_utf8_read_denied() {
     assert_denied(&p[0], "fs_read_text_file", "not_utf8", "bin.txt");
 }
 
+/// §14 size cap: a file one byte over the 4 MiB cap is refused `too_large` (nothing is read into
+/// the answer), the file at the cap is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_read_denied() {
+    let cap = agentdock_acp::MAX_FS_WRITE_BYTES;
+    let env = Env::new("fs too large");
+    let big = env.workdir.join("big.txt");
+    std::fs::write(&big, vec![b'a'; cap + 1]).unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &big)).await;
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(&p[0], "fs_read_text_file", "too_large", "big.txt");
+
+    let env = Env::new("fs at cap");
+    let exact = env.workdir.join("exact.txt");
+    std::fs::write(&exact, vec![b'a'; cap]).unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &exact)).await;
+    assert_eq!(text, "read=ok write=ok", "{p:?}");
+    assert_eq!(p[0]["bytes"], cap as u64);
+}
+
+/// A directory is not a file to read: refused without an answer that names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn directory_read_denied() {
+    let env = Env::new("fs directory");
+    let dir = env.workdir.join("sub");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &dir)).await;
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(&p[0], "fs_read_text_file", "io_error", "sub");
+}
+
+/// A FIFO is refused before it is opened (opening one blocks until a writer appears).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fifo_read_denied_without_blocking() {
+    let env = Env::new("fs fifo");
+    let fifo = env.workdir.join("pipe");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if !matches!(made, Ok(s) if s.success()) {
+        panic!("mkfifo is not available");
+    }
+    let (p, _) = one_turn(&env, fs_config(&env, &fifo)).await;
+    assert_denied(&p[0], "fs_read_text_file", "io_error", "pipe");
+}
+
+/// §13: the recorded path is redacted before it is bounded; a token-shaped name never reaches an
+/// event, and the redaction rule is listed on the event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recorded_path_is_redacted() {
+    let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
+    let env = Env::new("fs redact");
+    let target = env.workdir.join(format!("{token}.txt"));
+    std::fs::write(&target, "hello").unwrap();
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+    assert_eq!(text, "read=ok write=ok", "{p:?}");
+    let all = serde_json::to_string(&env.events()).unwrap();
+    assert!(!all.contains(&token[4..20]), "token fragment in an event");
+    assert!(!p[0]["path"].as_str().unwrap().contains(&token[4..20]));
+}
+
+/// `(device or volume, inode or file index)` of the file at `path`.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).unwrap();
+    (meta.dev(), meta.ino())
+}
+#[cfg(windows)]
+fn file_identity(path: &Path) -> (u64, u64) {
+    let file = std::fs::File::open(path).unwrap();
+    let info = winapi_util::file::information(&file).unwrap();
+    (info.volume_serial_number(), info.file_index())
+}
+
+/// §3 "write by replacing": an existing file is replaced through a temp file and a rename, never
+/// rewritten in place (an in-place write would reach every other name of the same file).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn write_replaces_the_file_instead_of_rewriting_it() {
+    let env = Env::new("fs replace");
+    let target = env.workdir.join("input.txt");
+    std::fs::write(&target, "hello").unwrap();
+    let out = out_of(&target);
+    std::fs::write(&out, "old-content").unwrap();
+    let before = file_identity(&out);
+    let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
+    assert_eq!(text, "read=ok write=ok", "{p:?}");
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), "mock-wrote");
+    assert_ne!(
+        file_identity(&out),
+        before,
+        "the file was rewritten in place"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relative_path_denied() {
     let env = Env::new("fs relative");
