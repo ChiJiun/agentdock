@@ -423,6 +423,34 @@ mod tests {
         PolicyClass::Unclassified,
     ];
 
+    /// The position of `class` in [`ALL`]. The match has no wildcard arm: a new `PolicyClass`
+    /// fails to compile here, so `ALL` (which the reviewer test walks) cannot silently miss it.
+    fn slot(class: PolicyClass) -> usize {
+        match class {
+            PolicyClass::ReadOnly => 0,
+            PolicyClass::WorkspaceEdit => 1,
+            PolicyClass::Command => 2,
+            PolicyClass::ConfigWrite => 3,
+            PolicyClass::ExternalWrite => 4,
+            PolicyClass::PrWrite => 5,
+            PolicyClass::GitPush => 6,
+            PolicyClass::WorktreeRemove => 7,
+            PolicyClass::BranchDelete => 8,
+            PolicyClass::PrMerge => 9,
+            PolicyClass::ForcePush => 10,
+            PolicyClass::DestructiveCommand => 11,
+            PolicyClass::Unclassified => 12,
+        }
+    }
+
+    #[test]
+    fn all_lists_every_class_once_in_order() {
+        for (i, class) in ALL.iter().enumerate() {
+            assert_eq!(slot(*class), i, "{class:?}");
+        }
+        assert_eq!(ALL.len(), 13);
+    }
+
     fn rule(id: &str, class: PolicyClass, decision: RuleDecision) -> PolicyRule {
         PolicyRule {
             id: id.into(),
