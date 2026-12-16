@@ -65,6 +65,7 @@ pub fn run() {
             commands::tasks::task_cancel,
             commands::tasks::task_resume,
             commands::tasks::task_retry,
+            commands::review::review_accept_without_pr,
             commands::transcript::task_sessions,
             commands::transcript::transcript_page
         ])

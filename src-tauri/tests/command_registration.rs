@@ -50,6 +50,7 @@ const COMMANDS: &[&str] = &[
     "task_cancel",
     "task_resume",
     "task_retry",
+    "review_accept_without_pr",
     "task_sessions",
     "transcript_page",
 ];

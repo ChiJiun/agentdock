@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
+import { reviewAcceptWithoutPr, unverifiedIdsOf } from '../ipc/review';
 import { ipcErrorCode } from '../ipc/trust';
 import { TASK_ERROR_CODES, taskCancel, taskPause, taskRetry, type TaskView } from '../ipc/tasks';
 import type { TaskState } from '../ipc/contract';
@@ -89,20 +90,70 @@ function refocus(trigger: HTMLElement | null | undefined, target: () => HTMLElem
   }, 0);
 }
 
-/** "Pause", "Cancel task" and "Retry task" for the selected task (P8-3 §4). Mounted by P8-5a. */
+interface ShownItem { id: string; description: string }
+
+/** The unverified items of the task's checklist (not `passed`), in checklist order. */
+function unverifiedOf(task: TaskView): ShownItem[] {
+  return (task.acceptance?.items ?? []).filter(i => i.status !== 'passed').map(i => ({ id: i.item_id, description: i.description }));
+}
+
+/**
+ * "Pause", "Cancel task" and "Retry task" for the selected task (P8-3 §4), and in `review` "Complete without PR" (P8-3c):
+ * a click opens a confirm with one checkbox per unverified acceptance item (the button stays disabled until all are ticked),
+ * and sends exactly the ids shown. `unverified_items` shows the confirm again with the current ids. Mounted by P8-5a.
+ */
 export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: () => void }) {
   const tr = useT();
   const { busy, error, run, alertEl } = useTaskActionRunner(task.task_id, onChanged);
+  const [confirm, setConfirm] = useState<{ items: ShownItem[]; ticked: string[] } | null>(null);
+  const currentTask = useRef(task.task_id);
+  currentTask.current = task.task_id;
+  const inReview = task.state === 'review';
+  useEffect(() => { setConfirm(null); }, [task.task_id, inReview]);
   const pause = PAUSABLE.includes(task.state);
   const cancel = !NOT_CANCELLABLE.includes(task.state);
   const retry = task.state === 'failed';
+  const accept = inReview;
   if (!pause && !cancel && !retry) return null;
+  const send = (e: { currentTarget: HTMLElement }) => {
+    if (confirm === null) return;
+    const started = task.task_id;
+    const shown = confirm.items;
+    const describe = (err: unknown) => {
+      const ids = unverifiedIdsOf(err);
+      if (ids === undefined) return undefined;
+      // Called by the runner only while this task is still the current one.
+      setConfirm({ items: ids.map(id => shown.find(i => i.id === id) ?? unverifiedOf(task).find(i => i.id === id) ?? { id, description: id }), ticked: [] });
+      return tr('tasks.error.unverified_items');
+    };
+    void run(() => reviewAcceptWithoutPr(started, shown.map(i => i.id)), e.currentTarget, describe).then(ok => {
+      if (ok && currentTask.current === started) setConfirm(null);
+    });
+  };
   return <div className="task-actions">
     <div className="composer-buttons">
       {pause && <button type="button" disabled={busy} onClick={e => void run(() => taskPause(task.task_id), e.currentTarget)}>{tr('tasks.action.pause')}</button>}
+      {accept && <button type="button" disabled={busy || confirm !== null} onClick={() => setConfirm({ items: unverifiedOf(task), ticked: [] })}>{tr('tasks.action.acceptWithoutPr')}</button>}
       {retry && <button type="button" disabled={busy} onClick={e => void run(() => taskRetry(task.task_id), e.currentTarget)}>{tr('tasks.action.retry')}</button>}
       {cancel && <button type="button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>}
     </div>
+    {accept && confirm !== null && <div role="group" aria-label={tr('tasks.action.acceptWithoutPr')} className="accept-confirm">
+      <p>{tr('tasks.acceptWithoutPr.body')}</p>
+      {confirm.items.length > 0 && <>
+        <p>{tr('tasks.acceptWithoutPr.unverified')}</p>
+        <ul>
+          {confirm.items.map(item => <li key={item.id}><label>
+            <input type="checkbox" disabled={busy} checked={confirm.ticked.includes(item.id)}
+              onChange={ev => setConfirm({ ...confirm, ticked: ev.target.checked ? [...confirm.ticked, item.id] : confirm.ticked.filter(id => id !== item.id) })}/>
+            {' '}{item.description}
+          </label></li>)}
+        </ul>
+      </>}
+      <div className="composer-buttons">
+        <button type="button" className="primary-button" disabled={busy || confirm.items.some(i => !confirm.ticked.includes(i.id))} onClick={send}>{tr('tasks.acceptWithoutPr.confirm')}</button>
+        <button type="button" disabled={busy} onClick={() => setConfirm(null)}>{tr('tasks.acceptWithoutPr.back')}</button>
+      </div>
+    </div>}
     {error !== null && <p role="alert" tabIndex={-1} ref={alertEl}>{error}</p>}
   </div>;
 }

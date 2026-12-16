@@ -5,11 +5,14 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
+import acceptance from '../../src-tauri/tests/fixtures/ipc/acceptance_view.json';
+import findings from '../../src-tauri/tests/fixtures/ipc/findings_view.json';
 import { TaskActions } from './TaskActions';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { TASK_STATES, type TaskState } from '../ipc/contract';
 import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
+import { REVIEW_ERROR_CODES } from '../ipc/review';
 import { catalogs } from '../i18n/messages';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -251,5 +254,163 @@ describe('TaskActions', () => {
       const table = catalogs[locale] as Readonly<Record<string, string>>;
       for (const code of TASK_ERROR_CODES) expect(table[`tasks.error.${code}`]).toMatch(/\S/);
     }
+  });
+});
+
+function reviewView(withChecklist = true): TaskView {
+  return { ...view('review'), acceptance: withChecklist ? (acceptance.checklist as TaskView['acceptance']) : null };
+}
+
+function checkboxes(page: HTMLElement): HTMLInputElement[] {
+  return [...page.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+}
+
+const COMPLETE = 'Complete without PR';
+const CONFIRM = 'Complete task';
+
+describe('TaskActions complete without PR (P8-3c)', () => {
+  it('complete_without_pr_only_in_review', async () => {
+    for (const state of TASK_STATES) {
+      const { page } = await render(view(state));
+      expect(button(page, COMPLETE) !== undefined, `button in ${state}`).toBe(state === 'review');
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('complete_without_pr_is_localized', async () => {
+    const { page } = await render(reviewView(false), vi.fn(), 'zh-TW');
+    expect(button(page, '完成（不開 PR）')).toBeDefined();
+  });
+
+  it('no_unverified_items_asks_once_then_sends_an_empty_list', async () => {
+    const { page, onChanged } = await render(reviewView(false));
+    await click(button(page, COMPLETE));
+    expect(tauri.invoke).not.toHaveBeenCalled();
+    expect(checkboxes(page)).toHaveLength(0);
+    await click(button(page, CONFIRM));
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    expect(tauri.invoke).toHaveBeenCalledWith('review_accept_without_pr', { taskId: fixture.view.task_id, acknowledgedIds: [] });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(button(page, CONFIRM)).toBeUndefined();
+  });
+
+  it('complete_without_pr_sends_ack', async () => {
+    const { page, onChanged } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    const boxes = checkboxes(page);
+    expect(boxes).toHaveLength(2);
+    expect(page.textContent).toContain(acceptance.checklist.items[0]!.description);
+    expect(button(page, CONFIRM)!.disabled).toBe(true);
+    await click(boxes[0]);
+    expect(button(page, CONFIRM)!.disabled).toBe(true);
+    await click(boxes[1]);
+    expect(button(page, CONFIRM)!.disabled).toBe(false);
+    await click(button(page, CONFIRM));
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    expect(tauri.invoke).toHaveBeenCalledWith('review_accept_without_pr', { taskId: fixture.view.task_id, acknowledgedIds: ['ac_1', 'ac_tests'] });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('stale_ack_shows_current_list', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'unverified_items', message: 'x', ids: ['ac_tests'] });
+    const { page, onChanged } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    for (const box of checkboxes(page)) await click(box);
+    await click(button(page, CONFIRM));
+    expect(onChanged).not.toHaveBeenCalled();
+    const boxes = checkboxes(page);
+    expect(boxes).toHaveLength(1);
+    expect(boxes[0]!.checked).toBe(false);
+    expect(button(page, CONFIRM)!.disabled).toBe(true);
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(catalogs['en-US']['tasks.error.unverified_items']);
+    await click(boxes[0]);
+    await click(button(page, CONFIRM));
+    expect(tauri.invoke).toHaveBeenLastCalledWith('review_accept_without_pr', { taskId: fixture.view.task_id, acknowledgedIds: ['ac_tests'] });
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('stale_ack_with_nothing_left_shows_an_empty_confirm', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'unverified_items', message: 'x', ids: [] });
+    const { page } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    for (const box of checkboxes(page)) await click(box);
+    await click(button(page, CONFIRM));
+    expect(checkboxes(page)).toHaveLength(0);
+    expect(button(page, CONFIRM)!.disabled).toBe(false);
+    await click(button(page, CONFIRM));
+    expect(tauri.invoke).toHaveBeenLastCalledWith('review_accept_without_pr', { taskId: fixture.view.task_id, acknowledgedIds: [] });
+  });
+
+  it('double_click_sends_once', async () => {
+    let finish: () => void = () => {};
+    tauri.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const { page, onChanged } = await render(reviewView(false));
+    await click(button(page, COMPLETE));
+    const confirm = button(page, CONFIRM)!;
+    await click(confirm);
+    await click(confirm);
+    expect(confirm.disabled).toBe(true);
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(); });
+    expect(tauri.invoke).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('other_errors_keep_the_confirm_and_show_their_text', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: errorCode('transition_refused'), message: 'raw' });
+    const { page } = await render(reviewView(false));
+    await click(button(page, COMPLETE));
+    await click(button(page, CONFIRM));
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(button(page, CONFIRM)).toBeDefined();
+  });
+
+  it('result_of_an_old_task_is_dropped_after_switching', async () => {
+    let finish: () => void = () => {};
+    tauri.invoke.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve; }));
+    const { page } = await render(reviewView(false));
+    await click(button(page, COMPLETE));
+    await click(button(page, CONFIRM));
+    const other = { ...reviewView(false), task_id: 'tsk_other' };
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><TaskActions task={other} onChanged={vi.fn()}/></LanguageProvider>);
+    });
+    expect(button(page, CONFIRM)).toBeUndefined();
+    await click(button(page, COMPLETE));
+    await act(async () => { finish(); });
+    // The old request's success must not close the confirm that was opened for the new task.
+    expect(button(page, CONFIRM)).toBeDefined();
+    expect(button(page, CONFIRM)!.disabled).toBe(false);
+  });
+
+  it('old_task_unverified_items_does_not_replace_the_new_confirm', async () => {
+    let fail: (e: unknown) => void = () => {};
+    tauri.invoke.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+    const { page } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    for (const box of checkboxes(page)) await click(box);
+    await click(button(page, CONFIRM));
+    const other = { ...reviewView(false), task_id: 'tsk_other' };
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><TaskActions task={other} onChanged={vi.fn()}/></LanguageProvider>);
+    });
+    await click(button(page, COMPLETE));
+    await act(async () => { fail({ code: 'unverified_items', message: 'x', ids: ['ac_1'] }); });
+    expect(checkboxes(page)).toHaveLength(0);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('back_closes_the_confirm_without_sending', async () => {
+    const { page } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    await click(button(page, 'Back'));
+    expect(button(page, CONFIRM)).toBeUndefined();
+    expect(tauri.invoke).not.toHaveBeenCalled();
+  });
+
+  it('review_error_codes_match_fixture', () => {
+    expect([...REVIEW_ERROR_CODES].sort()).toEqual([...findings.error_codes].sort());
+    for (const code of REVIEW_ERROR_CODES) expect(TASK_ERROR_CODES as readonly string[]).toContain(code);
   });
 });

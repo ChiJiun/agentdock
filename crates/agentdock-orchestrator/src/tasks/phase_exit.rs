@@ -1,10 +1,11 @@
 //! Every task end (P8-3 §5 P8-3a step 8): P4-3 §5A row H0, in its order. This module only
 //! names the calls; the events, their order and the session outcomes are P4-3's.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentdock_core::payload::common::{Failure, Interruption};
-use agentdock_core::payload::task::TaskStateChangedPayload;
+use agentdock_core::payload::task::{AcceptanceAck, TaskStateChangedPayload};
 use agentdock_core::{
     ActorKind, InterruptionReason, SessionOutcome, TaskId, TaskState, TaskTrigger,
 };
@@ -15,6 +16,7 @@ use super::{
     blocking, change, lock, phase_left, run_tx, transition, PhaseExit, TaskError, TaskGuard,
     TaskService,
 };
+use crate::acceptance::{AcceptanceError, AcceptanceService};
 use crate::approvals::CancelActor;
 
 /// The task transition H0 step 3 writes for `exit` in the task's current state, its actor and
@@ -131,6 +133,26 @@ fn plan(
     Ok((payload, actor, outcome))
 }
 
+/// The acknowledgement T29 carries when the user acknowledged `wanted`: `Err(UnverifiedItems)`
+/// unless `wanted` equals, as a set, the unverified items of the checklist as `tx` sees it;
+/// `Some` exactly when that set is not empty (P2-8c).
+fn acknowledgement(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    wanted: &BTreeSet<String>,
+) -> Result<Option<AcceptanceAck>, TaskError> {
+    let current = AcceptanceService::unverified_in(tx, task).map_err(|e| match e {
+        AcceptanceError::Store(e) => TaskError::Store(e),
+        _ => TaskError::NotFound,
+    })?;
+    if current.iter().collect::<BTreeSet<_>>() != wanted.iter().collect::<BTreeSet<_>>() {
+        return Err(TaskError::UnverifiedItems { ids: current });
+    }
+    Ok((!current.is_empty()).then_some(AcceptanceAck {
+        unverified_item_ids: current,
+    }))
+}
+
 fn abandoned() -> Failure {
     failure(
         "abandoned_by_user",
@@ -146,13 +168,42 @@ impl TaskService {
         self.phase_exit_locked(&guard, task, exit).await
     }
 
+    /// T29 (P8-3c): the user ends a `review` task without a PR. Under the task lock, before
+    /// anything is aborted, cancelled or written, `acknowledged_ids` must equal the current
+    /// unverified acceptance items as a set (else `UnverifiedItems`); H0 step 3 checks it again
+    /// in the transaction that appends T29, because P6-3's item commands do not take the lock.
+    pub async fn accept_without_pr(
+        &self,
+        task: &TaskId,
+        acknowledged_ids: &[String],
+    ) -> Result<(), TaskError> {
+        let guard = self.lock_task(task).await;
+        let wanted: BTreeSet<String> = acknowledged_ids.iter().cloned().collect();
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let ack = blocking(move || {
+            run_tx(&store, |tx| {
+                let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
+                if row.state != TaskState::Review {
+                    return Err(TaskError::Transition(format!(
+                        "task is {}, accepting without a PR needs review",
+                        row.state.as_str()
+                    )));
+                }
+                acknowledgement(tx, &id, &wanted)
+            })
+        })
+        .await?;
+        self.phase_exit_locked(&guard, task, PhaseExit::AcceptWithoutPr(ack))
+            .await
+    }
+
     /// P4-3 §5A row H0 under the task lock:
     /// 0. An exit decided by a preparation (`launch: Some`) that is no longer the task's current
     ///    one, and a `SafetyPause` for a task no longer in `expected`, leave the task alone.
     /// 1. Flip the in-flight launch's abort; abort started operations (`Uninterruptible` before
     ///    anything is written).
     /// 2. Cancel the task's open approvals (`by` = the actor of step 3's transition).
-    /// 3. The task transition.
+    /// 3. The task transition (T29 first re-checks its acknowledgement in the same transaction).
     /// 4. Close the task's sessions with row H8's outcome (errors are logged, the transition
     ///    stays).
     pub(crate) async fn phase_exit_locked(
@@ -208,9 +259,20 @@ impl TaskService {
         };
         approvals.cancel_open_for_task(task, by).await?;
 
+        let acknowledged = match &exit {
+            PhaseExit::AcceptWithoutPr(ack) => Some(
+                ack.iter()
+                    .flat_map(|a| a.unverified_item_ids.iter().cloned())
+                    .collect::<BTreeSet<String>>(),
+            ),
+            _ => None,
+        };
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         blocking(move || {
             run_tx(&store, |tx| {
+                if let Some(wanted) = &acknowledged {
+                    acknowledgement(tx, &id, wanted)?;
+                }
                 transition(tx, &store, &id, payload, actor, None)
             })
         })
