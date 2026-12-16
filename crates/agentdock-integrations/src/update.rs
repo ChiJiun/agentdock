@@ -46,72 +46,46 @@ pub const UPDATES_DIR: &str = "updates";
 /// together with `/P` or `/S` (`.onInstSuccess`, lines 788-800).
 pub const INSTALLER_ARGS: [&str; 4] = ["/P", "/UPDATE", "/R", "/ARGS"];
 
-/// Why an update step failed. Never carries `gh` output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum UpdateError {
-    #[error("GitHub CLI (gh) not found")]
-    GhNotFound,
-    #[error("GitHub CLI is not signed in")]
-    NotAuthenticated,
-    #[error("the update check failed")]
-    CheckFailed,
-    #[error("the installer could not be downloaded")]
-    DownloadFailed,
-    #[error("the installer did not match its checksum")]
-    VerifyFailed,
-    #[error("the installer could not be started")]
-    LaunchFailed,
+/// Declares [`UpdateError`] and everything that has to list every variant, from one list: the
+/// enum, its message, its stable IPC code, and `ALL`. A variant can only be added here, and an
+/// entry without a code and a message does not parse, so a variant cannot be missing from
+/// `ALL`, `code()` or `Display` (the same one-list approach as `contract_enum!` in
+/// `agentdock-core`). The tests compare `ALL` with a hand-written list, so adding a variant is
+/// a visible change in two places on purpose.
+macro_rules! update_errors {
+    ($($variant:ident => ($code:literal, $text:literal)),+ $(,)?) => {
+        /// Why an update step failed. Never carries `gh` output.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum UpdateError { $($variant),+ }
+
+        impl UpdateError {
+            /// Every variant, in declaration order.
+            pub const ALL: &'static [UpdateError] = &[$(UpdateError::$variant),+];
+
+            /// Stable IPC code (`update.json` `error_codes`).
+            pub fn code(self) -> &'static str {
+                match self { $(UpdateError::$variant => $code),+ }
+            }
+        }
+
+        impl std::fmt::Display for UpdateError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(match self { $(UpdateError::$variant => $text),+ })
+            }
+        }
+
+        impl std::error::Error for UpdateError {}
+    };
 }
 
-impl UpdateError {
-    /// Every variant, in the order of [`UpdateError::position`]. That `match` has no wildcard
-    /// arm, so a new variant does not compile until it has a position; the const assertion
-    /// below then requires `ALL` to be as long as the last position plus one.
-    pub const ALL: [Self; 6] = [
-        Self::GhNotFound,
-        Self::NotAuthenticated,
-        Self::CheckFailed,
-        Self::DownloadFailed,
-        Self::VerifyFailed,
-        Self::LaunchFailed,
-    ];
-
-    /// Index of the variant in [`UpdateError::ALL`].
-    pub const fn position(self) -> usize {
-        match self {
-            Self::GhNotFound => 0,
-            Self::NotAuthenticated => 1,
-            Self::CheckFailed => 2,
-            Self::DownloadFailed => 3,
-            Self::VerifyFailed => 4,
-            Self::LaunchFailed => 5,
-        }
-    }
-
-    /// Stable IPC code (`update_*` fixture `error_codes`).
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::GhNotFound => "gh_not_found",
-            Self::NotAuthenticated => "gh_not_authenticated",
-            Self::CheckFailed => "update_check_failed",
-            Self::DownloadFailed => "update_download_failed",
-            Self::VerifyFailed => "update_verify_failed",
-            Self::LaunchFailed => "update_launch_failed",
-        }
-    }
+update_errors! {
+    GhNotFound => ("gh_not_found", "GitHub CLI (gh) not found"),
+    NotAuthenticated => ("gh_not_authenticated", "GitHub CLI is not signed in"),
+    CheckFailed => ("update_check_failed", "the update check failed"),
+    DownloadFailed => ("update_download_failed", "the installer could not be downloaded"),
+    VerifyFailed => ("update_verify_failed", "the installer did not match its checksum"),
+    LaunchFailed => ("update_launch_failed", "the installer could not be started"),
 }
-
-// `ALL` lists every variant once, in `position` order, and has the last variant's position
-// plus one entries (a variant added to the enum needs a `position` arm first; it must then
-// also be added here, or this fails to compile).
-const _: () = {
-    assert!(UpdateError::ALL.len() == UpdateError::LaunchFailed.position() + 1);
-    let mut i = 0;
-    while i < UpdateError::ALL.len() {
-        assert!(UpdateError::ALL[i].position() == i);
-        i += 1;
-    }
-};
 
 pub fn release_repo() -> GitHubRepo {
     GitHubRepo {
@@ -290,13 +264,37 @@ pub async fn check_latest(
 }
 
 /// `updates/<tag>/` under `data_dir`, emptied and created, as a scoped directory. `tag` must be
-/// an accepted tag (so it is one safe path segment). Order matters: `updates/` is created and
-/// checked first (a plain directory: neither a symlink nor a reparse point such as a junction);
-/// only then are folders removed, and only those directly inside it whose name is an accepted
-/// tag and that are plain directories too. Every path is built from the canonical scope root,
-/// so "inside the scope" follows from "not a link"; a separate scope check of these paths
-/// could not fail on its own and is left out (the final directory is still scope-checked).
+/// an accepted tag (so it is one safe path segment).
+///
+/// Order: `updates/` is created and must be a plain directory (neither a symlink nor a reparse
+/// point such as a junction). Then the scope check runs again on `updates/` right before it is
+/// listed, and on each old tag folder right before it is removed (`PathIntent::Delete` resolves
+/// the full path, links included, so a path that now leads outside the data directory is
+/// denied); only folders directly inside `updates/` whose name is an accepted tag are removed.
+/// `is_plain_dir` looks at the last path segment only, so the scope checks are what stops
+/// `updates/` being swapped for a junction after it was checked.
+///
+/// Accepted residual risk: between a check and the removal that follows it a process of the
+/// same user can still swap the path (microseconds). Closing it needs handle-based deletion
+/// (open the directory, then delete relative to the handle); see packet P9-4 §11.
 pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, UpdateError> {
+    prepare_download_dir_with(data_dir, tag, &|_, _| {})
+}
+
+/// Where [`prepare_download_dir_with`] calls its hook (tests swap paths there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// `updates/` passed [`is_plain_dir`]; nothing has been listed or scope-checked again.
+    UpdatesChecked,
+    /// `updates/` was listed; no folder has been checked or removed yet.
+    Listed,
+}
+
+fn prepare_download_dir_with(
+    data_dir: &Path,
+    tag: &str,
+    hook: &dyn Fn(Step, &Path),
+) -> Result<ScopedPath, UpdateError> {
     let fail = || UpdateError::DownloadFailed;
     release_tag_version(tag).ok_or_else(fail)?;
     std::fs::create_dir_all(data_dir).map_err(|_| fail())?;
@@ -309,13 +307,20 @@ pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, Up
     if !is_plain_dir(&updates) {
         return Err(fail());
     }
-    for entry in std::fs::read_dir(&updates).map_err(|_| fail())?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if release_tag_version(&name).is_none() {
-            continue;
-        }
-        let old = entry.path();
-        if !is_plain_dir(&old) {
+    hook(Step::UpdatesChecked, &updates);
+    if !in_scope(&scope, &updates) {
+        return Err(fail());
+    }
+    let names: Vec<String> = std::fs::read_dir(&updates)
+        .map_err(|_| fail())?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| release_tag_version(name).is_some())
+        .collect();
+    hook(Step::Listed, &updates);
+    for name in names {
+        let old = updates.join(name);
+        if !is_plain_dir(&old) || !in_scope(&scope, &old) {
             return Err(fail());
         }
         std::fs::remove_dir_all(&old).map_err(|_| fail())?;
@@ -327,6 +332,16 @@ pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, Up
         ScopeDecision::Allow(p) => Ok(p),
         _ => Err(fail()),
     }
+}
+
+/// Whether `path`, fully resolved, is still inside the scope for a delete.
+fn in_scope(scope: &WorkspaceScope, path: &Path) -> bool {
+    path.to_str().is_some_and(|p| {
+        matches!(
+            scope.check(p, None, PathIntent::Delete),
+            ScopeDecision::Allow(_)
+        )
+    })
 }
 
 /// A directory that is not a symlink, junction or other reparse point.
@@ -899,12 +914,24 @@ mod tests {
     }
 
     #[test]
-    fn error_codes_are_distinct_and_in_position_order() {
-        for (i, e) in UpdateError::ALL.into_iter().enumerate() {
-            assert_eq!(e.position(), i);
-            let others = UpdateError::ALL.iter().filter(|o| o.code() == e.code());
-            assert_eq!(others.count(), 1, "{e:?}");
-        }
+    fn all_lists_exactly_the_known_errors_with_distinct_codes() {
+        // A hand-written oracle: adding a variant to `update_errors!` must change this too.
+        let codes: Vec<&str> = UpdateError::ALL.iter().map(|e| e.code()).collect();
+        assert_eq!(
+            codes,
+            [
+                "gh_not_found",
+                "gh_not_authenticated",
+                "update_check_failed",
+                "update_download_failed",
+                "update_verify_failed",
+                "update_launch_failed",
+            ]
+        );
+        let mut sorted = codes.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), codes.len());
     }
 
     #[test]
@@ -965,5 +992,70 @@ mod tests {
         assert!(link.exists(), "the junction itself is left alone");
         let _ = std::fs::remove_dir(&link);
         let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// Replaces `updates` (already checked as a plain directory) by a junction to `outside`,
+    /// keeping the original under another name.
+    #[cfg(windows)]
+    fn swap_for_junction(updates: &Path, outside: &Path) {
+        let parked = updates.with_file_name("updates-parked");
+        std::fs::rename(updates, &parked).unwrap();
+        junction::create(outside, updates).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn outside_with(tag: &str, name: &str) -> PathBuf {
+        let outside = temp(name);
+        std::fs::create_dir_all(outside.join(tag)).unwrap();
+        std::fs::write(outside.join(tag).join("keep.txt"), b"x").unwrap();
+        outside
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn updates_swapped_for_a_junction_after_the_plain_check_is_refused() {
+        let data = temp("swap-updates");
+        let outside = outside_with("notes", "swap-updates-outside");
+        let swapped = std::cell::Cell::new(false);
+        let err = prepare_download_dir_with(&data, "v0.1.0-alpha.1", &|step, updates| {
+            if step == Step::UpdatesChecked {
+                swap_for_junction(updates, &outside);
+                swapped.set(true);
+            }
+        })
+        .unwrap_err();
+        assert!(swapped.get(), "the hook ran");
+        assert_eq!(err, UpdateError::DownloadFailed);
+        assert!(outside.join("notes").join("keep.txt").is_file());
+        assert!(
+            !outside.join("v0.1.0-alpha.1").exists(),
+            "nothing was created through the junction"
+        );
+        let _ = std::fs::remove_dir(data.join("updates"));
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn updates_swapped_for_a_junction_after_listing_does_not_delete_outside() {
+        let data = temp("swap-listed");
+        let outside = outside_with("v0.1.0-alpha.8", "swap-listed-outside");
+        // The real `updates/` holds the folder that gets listed.
+        std::fs::create_dir_all(data.join("updates").join("v0.1.0-alpha.8")).unwrap();
+        let swapped = std::cell::Cell::new(false);
+        let err = prepare_download_dir_with(&data, "v0.1.0-alpha.1", &|step, updates| {
+            if step == Step::Listed {
+                swap_for_junction(updates, &outside);
+                swapped.set(true);
+            }
+        })
+        .unwrap_err();
+        assert!(swapped.get(), "the hook ran");
+        assert_eq!(err, UpdateError::DownloadFailed);
+        assert!(outside.join("v0.1.0-alpha.8").join("keep.txt").is_file());
+        let _ = std::fs::remove_dir(data.join("updates"));
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(outside);
     }
 }

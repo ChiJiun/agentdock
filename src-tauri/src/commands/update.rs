@@ -446,7 +446,7 @@ mod tests {
 
     #[test]
     fn every_update_error_code_is_listed() {
-        for e in UpdateError::ALL {
+        for e in UpdateError::ALL.iter().copied() {
             assert!(UPDATE_ERROR_CODES.contains(&e.code()), "{e:?}");
         }
     }
