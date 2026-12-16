@@ -25,14 +25,14 @@ $scratch = Join-Path $origTemp ('instscr-test-' + [guid]::NewGuid().ToString('N'
 $bin = Join-Path $scratch 'bin'
 $testKey = 'HKCU:\Software\instscr-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
 $pingPid = $null
-$psExe = (Get-Process -Id $PID).Path
+$psExe = if ($PSVersionTable.PSEdition -eq 'Core') { 'pwsh' } else { 'powershell' }
 
 try {
     $null = New-Item -ItemType Directory -Path $bin -Force
     $env:TEMP = $scratch
     $env:TMP = $scratch
 
-    # ---- fake gh (a .cmd on PATH that runs fake-gh.ps1 with the same PowerShell host as this test) ----
+    # ---- fake gh (a .cmd on PATH that runs fake-gh.ps1 with the same PowerShell edition as this test, found by name on PATH) ----
     [IO.File]::WriteAllText((Join-Path $bin 'gh.cmd'),
         "@echo off`r`n`"%INSTSCR_PS%`" -NoProfile -ExecutionPolicy Bypass -File `"%~dp0fake-gh.ps1`" %*`r`nexit /b %ERRORLEVEL%`r`n")
     $fakeGh = @'
@@ -105,10 +105,11 @@ if ($verb -eq 'release download') {
     }
     $script:InstallerCalls = 0
     $script:InstallResult = $null
+    $script:InstallerExit = 0
     function Invoke-Installer([string]$Path) {
         $script:InstallerCalls++
         if ($script:InstallResult) { Set-Installed $script:InstallResult }
-        return 0
+        return $script:InstallerExit
     }
     function Set-Installed([string]$Version) {
         if ($Version) {
@@ -116,13 +117,28 @@ if ($verb -eq 'release download') {
             Set-ItemProperty -Path $testKey -Name DisplayVersion -Value $Version
         } elseif (Test-Path $testKey) { Remove-Item -Path $testKey -Recurse -Force }
     }
+    function Reset-State([string]$Installed, [string]$InstallResult = $null, [int]$InstallerExit = 0) {
+        Set-Installed $Installed
+        $script:InstallResult = $InstallResult
+        $script:InstallerExit = $InstallerExit
+    }
+    function Invoke-Child([string[]]$ChildArgs) {
+        $ErrorActionPreference = 'Continue'
+        $text = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @ChildArgs 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = 'Stop'
+        return [pscustomobject]@{ Code = $code; Text = $text }
+    }
+    function Get-Latest {
+        try { return [string](Resolve-LatestTag 'ChiJiun/agentdock') } catch { return "EXCEPTION: $($_.Exception.Message)" }
+    }
     function Invoke-Run([string]$Tag, [bool]$Force, [bool]$DryRun, [int[]]$Procs = @(0)) {
         $script:ProcCounts = $Procs
         $script:ProcCall = 0
         $script:InstallerCalls = 0
         $out = @()
         try { $out = @(Invoke-Main -Tag $Tag -Repo 'ChiJiun/agentdock' -Force $Force -DryRun $DryRun 6>&1) }
-        catch { $out = @(1, "EXCEPTION: $($_.Exception.Message)") }
+        catch { $out = @(-99, "EXCEPTION: $($_.Exception.Message)") }
         $codes = @($out | Where-Object { $_ -is [int] })
         return [pscustomobject]@{
             Code = $(if ($codes.Count) { $codes[-1] } else { -1 })
@@ -140,14 +156,13 @@ if ($verb -eq 'release download') {
         @('v0.2.0-beta.1', '2026-12-19T10:00:00Z')
     )
     Set-Fake -Releases (New-Releases $items)
-    Assert-That ((Resolve-LatestTag 'ChiJiun/agentdock') -ceq 'v0.1.0-alpha.10') 'latest: alpha.10 beats alpha.2 and alpha.9 although it is the oldest by createdAt'
+    Assert-That ((Get-Latest) -ceq 'v0.1.0-alpha.10') 'latest: alpha.10 beats alpha.2 and alpha.9 although it is the oldest by createdAt'
     Set-Fake -Releases (New-Releases @(@('v0.1.9-alpha.50', '2026-12-20T10:00:00Z'), @('v0.2.0-alpha.0', '2026-12-01T10:00:00Z'), @('v0.1.0-alpha.99', '2026-12-21T10:00:00Z')))
-    Assert-That ((Resolve-LatestTag 'ChiJiun/agentdock') -ceq 'v0.2.0-alpha.0') 'latest: numeric minor beats newer createdAt of older versions'
+    Assert-That ((Get-Latest) -ceq 'v0.2.0-alpha.0') 'latest: numeric minor beats newer createdAt of older versions'
     Set-Fake -Releases (New-Releases @(, @('v1.0.0-alpha.3', '2026-12-01T10:00:00Z')))
-    Assert-That ((Resolve-LatestTag 'ChiJiun/agentdock') -ceq 'v1.0.0-alpha.3') 'latest: a single release works'
+    Assert-That ((Get-Latest) -ceq 'v1.0.0-alpha.3') 'latest: a single release works'
     Set-Fake -Releases (New-Releases @(@('nightly', '2026-12-01T10:00:00Z'), @('V0.1.0-ALPHA.1', '2026-12-02T10:00:00Z')))
-    $threw = $false; try { $null = Resolve-LatestTag 'ChiJiun/agentdock' } catch { $threw = $true }
-    Assert-That $threw 'latest: no matching tag (case-sensitive) is an error'
+    Assert-That ((Get-Latest) -match '^EXCEPTION: No release matching') 'latest: no matching tag (case-sensitive) is an error'
 
     # ---- B2: version parsing and downgrade protection ----
     Assert-That ((Compare-VersionKey (ConvertTo-VersionKey '0.1.0-alpha.10') (ConvertTo-VersionKey 'v0.1.0-alpha.2')) -eq 1) 'compare: alpha.10 is greater than alpha.2'
@@ -155,7 +170,7 @@ if ($verb -eq 'release download') {
     Assert-That ($null -eq (ConvertTo-VersionKey '99999999999.0.0-alpha.0')) 'parse: overflow is unknown'
 
     Set-Fake -Assets (New-Assets '0.1.0-alpha.2')
-    Set-Installed '0.1.0-alpha.10'
+    Reset-State '0.1.0-alpha.10'
     $r = Invoke-Run 'v0.1.0-alpha.2' $false $true
     Assert-That ($r.Code -eq 1 -and $r.Text -match 'newer than target') 'downgrade alpha.10 -> alpha.2 is refused (exit 1)'
     $r = Invoke-Run 'v0.1.0-alpha.2' $true $true
@@ -165,10 +180,18 @@ if ($verb -eq 'release download') {
     $r = Invoke-Run 'v0.1.0-alpha.2' $false $true
     Assert-That ($r.Code -eq 0 -and $r.Text -match 'already installed') 'same version: already up to date (exit 0)'
     Assert-That ((Get-GhLog) -notmatch 'release view') 'same version: no further gh call'
-    Set-Installed 'weird build'
-    $r = Invoke-Run 'v0.1.0-alpha.2' $false $true
-    Assert-That ($r.Code -eq 0 -and $r.Text -match 'not a recognised version' -and $r.Text -match '\[DryRun\]') 'unparsable installed version: note printed, continues'
-    Set-Installed $null
+    foreach ($odd in @('weird build', '0.2.0-beta.1', '1.0.0', '0.1.0-ALPHA.2', '0.1.0-alpha.2+build')) {
+        Reset-State $odd
+        $r = Invoke-Run 'v0.1.0-alpha.2' $false $true
+        Assert-That ($r.Code -eq 1 -and $r.Text -match "Cannot determine the installed version '$([regex]::Escape($odd))'" -and $r.Text -match 'Add -Force' -and $r.Text -notmatch '\[DryRun\]') "unrecognised installed version '$odd' without -Force: fail closed (exit 1)"
+        $r = Invoke-Run 'v0.1.0-alpha.2' $true $true
+        Assert-That ($r.Code -eq 0 -and $r.Text -match 'not a recognised version' -and $r.Text -match '\[DryRun\]') "unrecognised installed version '$odd' with -Force: continues"
+    }
+    Reset-State '0.2.0-beta.1' '0.1.0-alpha.2'
+    Set-Fake -Assets (New-Assets '0.1.0-alpha.2') -Sums "$fakeInstallerHash  AgentDock_0.1.0-alpha.2_x64-setup.exe`n"
+    $r = Invoke-Run 'v0.1.0-alpha.2' $false $false @(0, 0)
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and $r.Text -match 'Cannot determine' -and (Get-GhLog) -notmatch 'release download' -and (Get-InstalledVersion) -ceq '0.2.0-beta.1') 'installed 0.2.0-beta.1, target alpha, no -Force: exit 1, nothing downloaded, installer not run'
+    Reset-State $null
     $r = Invoke-Run 'v0.1.0-alpha.2' $false $true
     Assert-That ($r.Code -eq 0 -and $r.Text -match 'not installed') 'not installed: continues'
 
@@ -180,13 +203,13 @@ if ($verb -eq 'release download') {
     Assert-That ($script:InstallerCalls -eq 0 -and -not (Test-Path (Join-Path $scratch 'agentdock-install-v0.1.0-alpha.3'))) 'dry run: no installer run, no download dir'
     Set-Fake -Assets (New-Assets '0.1.0-alpha.3' $false)
     $r = Invoke-Run 'v0.1.0-alpha.3' $false $true
-    Assert-That ($r.Code -eq 1 -and $r.Text -match 'SHA256SUMS.txt') 'dry run: missing SHA256SUMS.txt asset is exit 1'
+    Assert-That ($r.Code -eq -99 -and $r.Text -match 'EXCEPTION: Release v0.1.0-alpha.3 has no asset named SHA256SUMS.txt') 'dry run: missing SHA256SUMS.txt asset is an error (entry point exits 1)'
     Set-Fake -Assets (New-Assets '0.1.0-alpha.9')
     $r = Invoke-Run 'v0.1.0-alpha.3' $false $true
-    Assert-That ($r.Code -eq 1 -and $r.Text -match 'no asset named AgentDock_0.1.0-alpha.3') 'dry run: missing installer asset is exit 1'
+    Assert-That ($r.Code -eq -99 -and $r.Text -match 'EXCEPTION: .*no asset named AgentDock_0.1.0-alpha.3') 'dry run: missing installer asset is an error (entry point exits 1)'
     Set-Fake -ViewFail
     $r = Invoke-Run 'v0.1.0-alpha.3' $false $true
-    Assert-That ($r.Code -eq 1) 'dry run: release not found is exit 1'
+    Assert-That ($r.Code -eq -99 -and $r.Text -match 'EXCEPTION: gh release view v0.1.0-alpha.3 failed') 'dry run: release not found is an error (entry point exits 1, see below)'
 
     # ---- SHA256SUMS parsing ----
     $name = 'AgentDock_0.1.0-alpha.3_x64-setup.exe'
@@ -212,63 +235,87 @@ if ($verb -eq 'release download') {
     $tag = "v$ver"
     $instName = "AgentDock_${ver}_x64-setup.exe"
     $work = Join-Path $scratch "agentdock-install-$tag"
-    $script:InstallResult = $ver
     Set-Fake -Assets (New-Assets $ver) -Sums "$fakeInstallerHash  $instName`n"
-    Set-Installed '0.1.0-alpha.0'
+    Reset-State '0.1.0-alpha.0' $ver
     $r = Invoke-Run $tag $false $false @(0, 0)
     Assert-That ($r.Code -eq 0 -and $script:InstallerCalls -eq 1 -and $r.Text -match 'SHA-256 OK' -and $r.Text -match "OK: AgentDock $ver") 'install: success path runs the installer once and verifies the version'
     Assert-That (-not (Test-Path $work)) 'install: download dir removed after success'
     Assert-That ((Get-InstalledVersion) -ceq $ver) 'install: registry version equals target'
 
-    Set-Installed '0.1.0-alpha.0'
+    Reset-State '0.1.0-alpha.0' $ver
     Set-Fake -Assets (New-Assets $ver) -Sums ('b' * 64 + "  $instName`n")
     $r = Invoke-Run $tag $false $false @(0, 0)
-    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and $r.Text -match 'mismatch' -and -not (Test-Path $work)) 'install: wrong hash -> exit 1, installer not run, download dir deleted'
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and $r.Text -match 'SHA-256 mismatch' -and -not (Test-Path $work)) 'install: wrong hash -> exit 1, installer not run, download dir deleted'
     Set-Fake -Assets (New-Assets $ver) -Sums "$fakeInstallerHash  other.exe`n"
     $r = Invoke-Run $tag $false $false @(0, 0)
-    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and -not (Test-Path $work)) 'install: no entry for the installer -> exit 1'
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and $r.Text -match 'exactly one entry' -and -not (Test-Path $work)) 'install: no entry for the installer -> exit 1'
     Set-Fake -Assets (New-Assets $ver) -Sums "$fakeInstallerHash  $instName`n$fakeInstallerHash  $instName`n"
     $r = Invoke-Run $tag $false $false @(0, 0)
-    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and -not (Test-Path $work)) 'install: duplicate entry -> exit 1'
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and $r.Text -match 'exactly one entry' -and -not (Test-Path $work)) 'install: duplicate entry -> exit 1'
     Set-Fake -Assets (New-Assets $ver)
     $r = Invoke-Run $tag $false $false @(0, 0)
-    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and -not (Test-Path $work)) 'install: SHA256SUMS.txt missing from download -> exit 1'
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and $r.Text -match 'was not downloaded' -and -not (Test-Path $work)) 'install: SHA256SUMS.txt missing from download -> exit 1'
     Set-Fake -Assets (New-Assets $ver) -Sums "$fakeInstallerHash  $instName`n" -NoInstaller
     $r = Invoke-Run $tag $false $false @(0, 0)
-    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and -not (Test-Path $work)) 'install: installer missing from download -> exit 1'
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and $r.Text -match 'was not downloaded' -and -not (Test-Path $work)) 'install: installer missing from download -> exit 1'
+
+    # ---- installer failure paths ----
+    Set-Fake -Assets (New-Assets $ver) -Sums "$fakeInstallerHash  $instName`n"
+    Reset-State '0.1.0-alpha.0' '0.1.0-alpha.0'
+    $r = Invoke-Run $tag $false $false @(0, 0)
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 1 -and $r.Text -match 'installed version is 0.1.0-alpha.0, expected 0.1.0-alpha.4' -and $r.Text -notmatch 'OK: AgentDock') 'installer returns 0 but registry still has another version -> exit 1'
+    Reset-State $null $null
+    $r = Invoke-Run $tag $false $false @(0, 0)
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 1 -and $r.Text -match 'installed version is \(none\), expected 0.1.0-alpha.4') 'installer returns 0 but registry has no version -> exit 1'
+    Reset-State '0.1.0-alpha.0' $ver 7
+    $r = Invoke-Run $tag $false $false @(0, 0)
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 1 -and $r.Text -match 'installer exited with code 7' -and $r.Text -notmatch 'OK: AgentDock') 'installer returns non-zero -> exit 1'
 
     # ---- B3: process checks, never kill ----
+    Reset-State '0.1.0-alpha.0' $ver
     Set-Fake -Assets (New-Assets $ver) -Sums "$fakeInstallerHash  $instName`n"
     $r = Invoke-Run $tag $false $false @(1)
     Assert-That ($r.Code -eq 1 -and $r.Text -match 'close AgentDock' -and (Get-GhLog) -notmatch 'release download' -and $script:InstallerCalls -eq 0) 'running before download -> exit 1, nothing downloaded'
     $r = Invoke-Run $tag $false $false @(0, 1)
     Assert-That ($r.Code -eq 1 -and $r.Text -match 'started during the download' -and $script:InstallerCalls -eq 0 -and -not (Test-Path $work)) 'started during download -> exit 1, installer not run, download dir deleted'
 
-    # ---- process lookup with a real process (a copy of ping.exe started by this test) ----
-    $pingCopy = Join-Path $scratch 'instscr-ping.exe'
+    # ---- process lookup with a real process (a copy of ping.exe started by this test, unique name) ----
+    $pingName = 'instscr-ping-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $pingCopy = Join-Path $scratch "$pingName.exe"
     Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\PING.EXE') -Destination $pingCopy
-    $before = @(& $realGetProcess -Name 'instscr-ping')
+    $before = @(& $realGetProcess -Name $pingName)
     $pingProc = Start-Process -FilePath $pingCopy -ArgumentList '-n', '60', '127.0.0.1' -PassThru -WindowStyle Hidden
     $pingPid = $pingProc.Id
-    Start-Sleep -Milliseconds 500
-    $found = @(& $realGetProcess -Name 'instscr-ping')
-    Assert-That ($before.Count -eq 0 -and $found.Count -eq 1 -and $found[0].Id -eq $pingPid) 'process lookup: finds only the injected process name'
+    $found = @()
+    for ($i = 0; $i -lt 100 -and $found.Count -eq 0; $i++) {
+        $found = @(& $realGetProcess -Name $pingName)
+        if ($found.Count -eq 0) { Start-Sleep -Milliseconds 100 }
+    }
+    Assert-That ($before.Count -eq 0 -and @($found | Where-Object { $_.Id -eq $pingPid }).Count -eq 1) 'process lookup: finds our own PID by the injected process name'
     Assert-That (@(& $realGetProcess -Name 'instscr-no-such-process').Count -eq 0) 'process lookup: unknown name is empty'
     Stop-Process -Id $pingPid -Force
-    $pingProc.WaitForExit(5000) | Out-Null
+    $pingProc.WaitForExit(10000) | Out-Null
     $pingPid = $null
-    Assert-That (@(& $realGetProcess -Name 'instscr-ping').Count -eq 0) 'process lookup: empty after our own PID was stopped'
+    $left = @()
+    for ($i = 0; $i -lt 100; $i++) {
+        $left = @(& $realGetProcess -Name $pingName)
+        if ($left.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    Assert-That ($left.Count -eq 0) 'process lookup: gone after our own PID was stopped'
 
-    # ---- end to end through a child process (real entry point, -DryRun only, fake gh) ----
+    # ---- end to end through a child process (real entry point, fake gh; -DryRun only) ----
     Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
-    $childOut = & $psExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath -Tag v9.9.9-alpha.1 -DryRun 2>&1 | ForEach-Object { "$_" }
-    $childCode = $LASTEXITCODE
-    Assert-That ($childCode -eq 0 -and ($childOut -join "`n") -match '\[DryRun\]' -and (Get-GhLog) -notmatch 'release download') 'entry point: -DryRun exits 0 and never downloads'
-    $ErrorActionPreference = 'Continue'
-    $null = & $psExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath -Tag 'v9.9.9-alpha.1 ' -DryRun 2>&1
-    $badCode = $LASTEXITCODE
-    $ErrorActionPreference = 'Stop'
-    Assert-That ($badCode -ne 0) 'entry point: a tag with trailing garbage is rejected'
+    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
+    Assert-That ($c.Code -eq 0 -and $c.Text -match '\[DryRun\]' -and (Get-GhLog) -notmatch 'release download') 'entry point: -DryRun exits 0 and never downloads'
+    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1 ', '-DryRun')
+    Assert-That ($c.Code -ne 0) 'entry point: a tag with trailing garbage is rejected'
+    Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
+    $c = Invoke-Child @('-Tag', 'V0.1.0-ALPHA.1', '-DryRun')
+    Assert-That ($c.Code -ne 0 -and $c.Text -match 'V0\.1\.0-ALPHA\.1' -and (Get-GhLog) -notmatch 'release') 'entry point: upper-case tag is rejected before any gh call'
+    Set-Fake -Assets (New-Assets '9.9.9-alpha.1') -ViewFail
+    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
+    Assert-That ($c.Code -eq 1 -and $c.Text -match 'gh release view v9\.9\.9-alpha\.1 failed') 'entry point: release view failure with -DryRun exits 1 with the error text'
 }
 finally {
     if ($pingPid) { Stop-Process -Id $pingPid -Force -ErrorAction SilentlyContinue }

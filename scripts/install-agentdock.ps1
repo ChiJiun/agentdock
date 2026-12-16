@@ -18,7 +18,7 @@ Release tag to install, for example v0.1.0-alpha.0. Default: newest alpha releas
 GitHub repository (owner/name). Default: ChiJiun/agentdock.
 
 .PARAMETER Force
-Install even if the installed version already equals the target version.
+Install even if the installed version already equals the target version. Also allows a downgrade, and overwriting an installed version that cannot be recognised.
 
 .PARAMETER DryRun
 Print what would be done. Nothing is downloaded or installed.
@@ -148,7 +148,11 @@ function Invoke-Main([string]$Tag, [string]$Repo, [bool]$Force, [bool]$DryRun) {
     if ($installed) {
         $installedKey = ConvertTo-VersionKey $installed
         if ($null -eq $installedKey) {
-            Write-Host "NOTE: installed version '$installed' is not a recognised version; continuing without a downgrade check."
+            if (-not $Force) {
+                Write-Host "ERROR: Cannot determine the installed version '$installed'. Add -Force to overwrite."
+                return 1
+            }
+            Write-Host "NOTE: installed version '$installed' is not a recognised version; -Force given, continuing without a downgrade check."
         }
     }
     if ($null -ne $installedKey -and -not $Force) {
