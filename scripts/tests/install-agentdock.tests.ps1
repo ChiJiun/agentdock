@@ -122,6 +122,10 @@ if ($verb -eq 'release download') {
         if ($Mode -eq 'empty') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value '' }
         elseif ($Mode -eq 'blank') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value '   ' }
         elseif ($Mode -eq 'dword') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value 7 -Type DWord }
+        elseif ($Mode -eq 'multi') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value @('0.1.0-alpha.2') -Type MultiString }
+        elseif ($Mode -eq 'expand') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value '0.1.0-alpha.2' -Type ExpandString }
+        elseif ($Mode -eq 'lead') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value ' 0.1.0-alpha.2' }
+        elseif ($Mode -eq 'trail') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value '0.1.0-alpha.2 ' }
         else { Set-ItemProperty -Path $testKey -Name Publisher -Value 'instscr-test' }
     }
     function Reset-State([string]$Installed, [string]$InstallResult = $null, [int]$InstallerExit = 0) {
@@ -130,6 +134,7 @@ if ($verb -eq 'release download') {
         $script:InstallerExit = $InstallerExit
     }
     function Invoke-Child([string[]]$ChildArgs) {
+        if ($ChildArgs -cnotcontains '-DryRun') { throw 'Invoke-Child must always pass -DryRun (the test key override is DryRun-only)' }
         $ErrorActionPreference = 'Continue'
         $env:INSTSCR_UNINSTALL_KEY = $testKey
         $text = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @ChildArgs 2>&1 | ForEach-Object { "$_" }) -join "`n"
@@ -204,7 +209,7 @@ if ($verb -eq 'release download') {
         $r = Invoke-Run 'v0.1.0-alpha.2' $true $true
         Assert-That ($r.Code -eq 0 -and $r.Text -match 'not a recognised version' -and $r.Text -match '\[DryRun\]') "unrecognised installed version '$odd' with -Force: continues"
     }
-    foreach ($mode in @('empty', 'blank', 'missing', 'dword')) {
+    foreach ($mode in @('empty', 'blank', 'missing', 'dword', 'multi', 'expand', 'lead', 'trail')) {
         Set-InstalledRaw $mode
         Assert-That ($null -ne (Get-InstalledVersion) -and (Get-InstalledVersion) -isnot [int]) "registry key present with $mode DisplayVersion: not reported as not installed"
         $r = Invoke-Run 'v0.1.0-alpha.2' $false $true
@@ -349,16 +354,23 @@ if ($verb -eq 'release download') {
     Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
     $c = Invoke-Child @('-Tag', 'V0.1.0-ALPHA.1', '-DryRun')
     Assert-That ($c.Code -ne 0 -and (Test-TagValidationError $c.Text 'V0.1.0-ALPHA.1') -and (Get-GhLog) -notmatch 'release') 'entry point: upper-case tag fails parameter validation before any gh call'
-    foreach ($badKey in @('HKCU:\Other\instscr-x', 'HKLM:\Software\instscr-x', 'HKCU:\Software\', 'HKCU:\Softwarex\y')) {
-        $env:INSTSCR_UNINSTALL_KEY = $badKey
-        $k = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$ScriptPath'; `$UninstallKey" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    function Get-ChildKey([string]$Override, [bool]$WithDryRun) {
+        $env:INSTSCR_UNINSTALL_KEY = $Override
+        $dry = if ($WithDryRun) { ' -DryRun' } else { '' }
+        $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$ScriptPath'$dry; `$UninstallKey" 2>&1 | ForEach-Object { "$_" }) -join "`n"
         Remove-Item Env:\INSTSCR_UNINSTALL_KEY -ErrorAction SilentlyContinue
-        Assert-That ($k -like '*Uninstall\AgentDock') "override '$badKey' is ignored, default key used"
+        return $out
     }
-    $env:INSTSCR_UNINSTALL_KEY = 'HKCU:\Software\instscr-ok'
-    $k = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$ScriptPath'; `$UninstallKey" 2>&1 | ForEach-Object { "$_" }) -join "`n"
-    Remove-Item Env:\INSTSCR_UNINSTALL_KEY -ErrorAction SilentlyContinue
-    Assert-That ($k -ceq 'HKCU:\Software\instscr-ok') 'override under HKCU:\Software\ is honoured'
+    foreach ($badKey in @('HKCU:\Other\instscr-x', 'HKLM:\Software\instscr-x', 'HKCU:\Software\', 'HKCU:\Softwarex\y',
+            'HKCU:\Software\..\Environment', 'HKCU:\Software\.', 'HKCU:\Software\\', 'HKCU:\Software\x\..', 'hkcu:\software\..\Environment',
+            'hkcu:\software\instscr-x', 'HKCU:\Software\x\', 'HKCU:\Software\x y', 'HKCU:\Software\x/y', 'HKCU:\Software\x ')) {
+        $k = Get-ChildKey $badKey $true
+        Assert-That ($k -like '*Uninstall\AgentDock') "override '$badKey' is ignored even with -DryRun, default key used"
+    }
+    $k = Get-ChildKey 'HKCU:\Software\instscr-ok\sub_1' $true
+    Assert-That ($k -ceq 'HKCU:\Software\instscr-ok\sub_1') 'override under HKCU:\Software\ is honoured with -DryRun'
+    $k = Get-ChildKey 'HKCU:\Software\instscr-ok' $false
+    Assert-That ($k -like '*Uninstall\AgentDock') 'a valid override without -DryRun is ignored, default key used'
     Set-Installed '9.9.9-alpha.1'
     Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
     $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
