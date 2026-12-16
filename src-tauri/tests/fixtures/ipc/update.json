@@ -1,0 +1,22 @@
+{
+  "status_available": {
+    "current": "0.1.0-alpha.0",
+    "latest": "0.1.0-alpha.1",
+    "tag": "v0.1.0-alpha.1",
+    "available": true
+  },
+  "status_current": { "current": "0.1.0-alpha.0", "available": false },
+  "settings_default": { "update_auto_check": true },
+  "error_codes": [
+    "gh_not_found",
+    "gh_not_authenticated",
+    "update_check_failed",
+    "update_download_failed",
+    "update_verify_failed",
+    "update_launch_failed",
+    "update_bad_tag",
+    "update_not_latest",
+    "update_tasks_active",
+    "update_in_progress"
+  ]
+}
