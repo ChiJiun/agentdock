@@ -155,6 +155,50 @@ mod tests {
         assert!(decl.is_none());
     }
 
+    /// `.agentdock` becomes a link to another folder inside the root between the first path check
+    /// and the open: the open succeeds, but the path no longer resolves to itself, so what was
+    /// read (a valid tier 0 here) is discarded.
+    #[test]
+    fn declaration_behind_dir_swapped_within_root_invalid() {
+        let repo = tmp();
+        let dir = repo.path().join(".agentdock");
+        let other = repo.path().join("other");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(
+            dir.join("policy.json"),
+            br#"{"schema_version": 1, "tier": 4, "reason": "x"}"#,
+        )
+        .unwrap();
+        std::fs::write(other.join("policy.json"), TIER0).unwrap();
+        let scope = WorkspaceScope::new(&[repo.path().to_path_buf()]).unwrap();
+        let mut swapped = false;
+        let (state, decl) = read_declaration_with(&scope, repo.path(), true, &mut |_| {
+            std::fs::rename(&dir, repo.path().join("old")).unwrap();
+            link_dir(&other, &dir);
+            swapped = true;
+        });
+        assert!(swapped);
+        assert_eq!(state.status, DeclarationStatus::Invalid);
+        assert_eq!(state.tier, None);
+        assert_eq!(state.sha256, None);
+        assert!(decl.is_none());
+    }
+
+    /// A parent that is a file: Unix reports `NotADirectory` (not `NotFound`), which is not
+    /// "nothing is there".
+    #[cfg(unix)]
+    #[test]
+    fn declaration_parent_that_is_a_file_is_invalid() {
+        let repo = tmp();
+        std::fs::write(repo.path().join(".agentdock"), b"x").unwrap();
+        let scope = WorkspaceScope::new(&[repo.path().to_path_buf()]).unwrap();
+        let (state, decl) = read_declaration(&scope, repo.path(), true);
+        assert_eq!(state.status, DeclarationStatus::Invalid);
+        assert_eq!(state.sha256, None);
+        assert!(decl.is_none());
+    }
+
     #[test]
     fn untrusted_root_is_not_opened() {
         let repo = tmp();
