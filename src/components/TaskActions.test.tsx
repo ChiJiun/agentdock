@@ -318,7 +318,7 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     await click(button(page, COMPLETE));
     for (const box of checkboxes(page)) await click(box);
     await click(button(page, CONFIRM));
-    expect(onChanged).not.toHaveBeenCalled();
+    expect(onChanged).toHaveBeenCalledTimes(1); // the view is fetched again
     const boxes = checkboxes(page);
     expect(boxes).toHaveLength(1);
     expect(boxes[0]!.checked).toBe(false);
@@ -327,7 +327,7 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     await click(boxes[0]);
     await click(button(page, CONFIRM));
     expect(tauri.invoke).toHaveBeenLastCalledWith('review_accept_without_pr', { taskId: fixture.view.task_id, acknowledgedIds: ['ac_tests'] });
-    expect(onChanged).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(2);
   });
 
   it('stale_ack_with_nothing_left_shows_an_empty_confirm', async () => {
@@ -419,10 +419,70 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     expect(document.activeElement).toBe(button(page, COMPLETE));
   });
 
-  it('focus_goes_to_confirm_when_there_is_nothing_to_tick', async () => {
+  it('focus_goes_to_the_group_not_the_confirm_button_when_there_is_nothing_to_tick', async () => {
     const { page } = await render(reviewView(false));
     await click(button(page, COMPLETE));
-    expect(document.activeElement).toBe(button(page, CONFIRM));
+    const group = page.querySelector<HTMLElement>('[role="group"]')!;
+    expect(group.getAttribute('tabindex')).toBe('-1');
+    expect(document.activeElement).toBe(group);
+    expect(document.activeElement).not.toBe(button(page, CONFIRM));
+    for (const attr of ['aria-labelledby', 'aria-describedby']) {
+      const target = document.getElementById(group.getAttribute(attr)!);
+      expect(target?.textContent, attr).toBeTruthy();
+    }
+  });
+
+  it('a_held_enter_on_the_confirm_button_is_ignored', async () => {
+    const { page } = await render(reviewView(false));
+    await click(button(page, COMPLETE));
+    const confirm = button(page, CONFIRM)!;
+    const key = (repeat: boolean) => new KeyboardEvent('keydown', { key: 'Enter', repeat, bubbles: true, cancelable: true });
+    const first = key(false);
+    const held = key(true);
+    await act(async () => { confirm.dispatchEvent(first); confirm.dispatchEvent(held); });
+    expect(first.defaultPrevented).toBe(false);
+    expect(held.defaultPrevented).toBe(true);
+    expect(tauri.invoke).not.toHaveBeenCalled();
+  });
+
+  it('stale_ack_reads_the_latest_acceptance_for_new_items', async () => {
+    let fail: (e: unknown) => void = () => {};
+    tauri.invoke.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+    const { page, onChanged } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    for (const box of checkboxes(page)) await click(box);
+    await click(button(page, CONFIRM));
+    const base = reviewView().acceptance!;
+    const later: TaskView = { ...reviewView(), acceptance: { ...base, items: [...base.items, { item_id: 'ac_new', description: 'Added while sending', verification: { kind: 'manual' }, status: 'failing' }] } };
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><TaskActions task={later} onChanged={onChanged}/></LanguageProvider>);
+    });
+    await act(async () => { fail({ code: 'unverified_items', message: 'x', ids: ['ac_new'] }); });
+    expect(page.textContent).toContain('Added while sending');
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('stale_ack_focus_goes_to_the_first_checkbox_or_the_group', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'unverified_items', message: 'x', ids: ['ac_tests'] });
+    const { page } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    for (const box of checkboxes(page)) await click(box);
+    await click(button(page, CONFIRM));
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    expect(document.activeElement).toBe(checkboxes(page)[0]);
+    const alert = page.querySelector('[role="alert"]')!;
+    const group = page.querySelector('[role="group"]')!;
+    expect(alert.compareDocumentPosition(group) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    act(() => root?.unmount());
+    container?.remove();
+    tauri.invoke.mockRejectedValueOnce({ code: 'unverified_items', message: 'x', ids: [] });
+    const second = await render(reviewView());
+    await click(button(second.page, COMPLETE));
+    for (const box of checkboxes(second.page)) await click(box);
+    await click(button(second.page, CONFIRM));
+    await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+    expect(document.activeElement).toBe(second.page.querySelector('[role="group"]'));
   });
 
   it('stale_ack_shows_the_description_of_an_item_that_was_passed_in_the_view', async () => {

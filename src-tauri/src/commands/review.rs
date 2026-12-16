@@ -101,6 +101,7 @@ pub(crate) async fn review_accept_without_pr_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::tasks::task_error_code;
 
     /// CONVENTIONS §0 rule 10 (a): the `Some` codes of [`review_only_code`] over a sample of every
     /// `TaskError` variant equal the fixture's `error_codes`; `review_error` uses the same code.
@@ -112,6 +113,28 @@ mod tests {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/ipc/findings_view.json"))
                 .unwrap();
+        // Every variant has one sample at its own position: a new variant fails to compile here.
+        let position = |e: &TaskError| match e {
+            TaskError::Transition(_) => 0,
+            TaskError::NotFound => 1,
+            TaskError::BadObjective => 2,
+            TaskError::ProjectUnavailable => 3,
+            TaskError::AdapterUnavailable => 4,
+            TaskError::CommitMessageRequired => 5,
+            TaskError::CommittedStillDirty => 6,
+            TaskError::ChecksRunning => 7,
+            TaskError::WorktreeChangedAfterChecks => 8,
+            TaskError::UnverifiedItems { .. } => 9,
+            TaskError::Uninterruptible => 10,
+            TaskError::NoLiveTurn => 11,
+            TaskError::Worktree(_) => 12,
+            TaskError::Session(_) => 13,
+            TaskError::Checks(_) => 14,
+            TaskError::Publish(_) => 15,
+            TaskError::Store(_) => 16,
+            TaskError::Approval(_) => 17,
+            TaskError::Guard(_) => 18,
+        };
         let samples = [
             TaskError::Transition("x".into()),
             TaskError::NotFound,
@@ -135,12 +158,18 @@ mod tests {
             TaskError::Approval(ApprovalError::NotFound),
             TaskError::Guard(GuardError::Denied),
         ];
+        for (i, e) in samples.iter().enumerate() {
+            assert_eq!(position(e), i);
+        }
         let codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
         assert_eq!(fixture["error_codes"], serde_json::json!(codes));
         for e in &samples {
             let out = review_error(e);
             match review_only_code(e) {
-                Some(code) => assert_eq!(out.code, code),
+                Some(code) => {
+                    assert_eq!(out.code, code);
+                    assert_eq!(code, task_error_code(e));
+                }
                 None => assert!(out.ids.is_none(), "{e:?}"),
             }
         }
