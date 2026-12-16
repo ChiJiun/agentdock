@@ -77,6 +77,19 @@ impl Sandbox {
         let path = self.root().join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         exe::install_exe(Path::new(HELPER), &path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (installed, built) = (
+                std::fs::metadata(&path).unwrap(),
+                std::fs::metadata(HELPER).unwrap(),
+            );
+            assert_eq!(
+                (installed.dev(), installed.ino()),
+                (built.dev(), built.ino()),
+                "a hard link of the helper"
+            );
+        }
         std::fs::write(sidecar(&path, "out"), out).unwrap();
         path
     }

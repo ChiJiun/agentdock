@@ -14,6 +14,7 @@
 //!   the user).
 //! * [`fs_guard`] (P4-6b): secret-file reads and protected-path writes an ACP client fs
 //!   request is refused for, on top of [`path_scope`].
+//! * [`tier`] (P2-10a): the project policy tier detector (read-only, bounded, no process).
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -22,6 +23,7 @@ pub mod classify;
 pub mod fs_guard;
 pub mod path_scope;
 pub mod rules;
+pub mod tier;
 pub mod trust;
 
 pub use classify::{

@@ -74,6 +74,48 @@ pub fn sha256_bytes(bytes: &[u8]) -> Sha256Hex {
     Sha256Hex::from_digest(Sha256::digest(bytes).as_slice())
 }
 
+/// HMAC-SHA-256 (RFC 2104) of `message` under `key`, as lowercase hex. For values that bind
+/// secret-bearing input without becoming an offline guessing oracle (the key never leaves the
+/// process: [`random_key`]).
+pub fn hmac_sha256(key: &[u8], message: &[u8]) -> Sha256Hex {
+    const BLOCK: usize = 64;
+    let mut block = [0u8; BLOCK];
+    if key.len() > BLOCK {
+        let digest = Sha256::digest(key);
+        for (b, k) in block.iter_mut().zip(digest.iter()) {
+            *b = *k;
+        }
+    } else {
+        for (b, k) in block.iter_mut().zip(key) {
+            *b = *k;
+        }
+    }
+    let pad = |byte: u8| block.map(|b| b ^ byte);
+    let inner = Sha256::new()
+        .chain_update(pad(0x36))
+        .chain_update(message)
+        .finalize();
+    let outer = Sha256::new()
+        .chain_update(pad(0x5c))
+        .chain_update(inner)
+        .finalize();
+    Sha256Hex::from_digest(outer.as_slice())
+}
+
+/// A fresh 32-byte key from the operating system's random source (through the `ulid` generator
+/// the ids already use: 4 × 80 random bits, hashed). For keys held in memory only.
+pub fn random_key() -> [u8; 32] {
+    let mut seed = Vec::with_capacity(64);
+    for _ in 0..4 {
+        seed.extend_from_slice(&ulid::Ulid::generate().random().to_le_bytes());
+    }
+    let mut key = [0u8; 32];
+    for (k, d) in key.iter_mut().zip(Sha256::digest(&seed).iter()) {
+        *k = *d;
+    }
+    key
+}
+
 fn write_value(out: &mut String, value: &Value, depth: usize) -> Result<(), CanonicalError> {
     if depth > MAX_DEPTH {
         return Err(CanonicalError::TooDeep);
@@ -159,6 +201,33 @@ fn write_string(out: &mut String, s: &str) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// RFC 4231 test cases 1, 2 and 6 (6: a key longer than the block is hashed first).
+    #[test]
+    fn hmac_sha256_matches_rfc_4231() {
+        assert_eq!(
+            hmac_sha256(&[0x0b; 20], b"Hi There").as_str(),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        assert_eq!(
+            hmac_sha256(b"Jefe", b"what do ya want for nothing?").as_str(),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        assert_eq!(
+            hmac_sha256(
+                &[0xaa; 131],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )
+            .as_str(),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
+    }
+
+    #[test]
+    fn random_keys_differ() {
+        assert_ne!(random_key(), random_key());
+        assert_ne!(random_key(), [0; 32]);
+    }
 
     #[test]
     fn canonical_escapes_like_python() {

@@ -33,7 +33,7 @@ The `Release` workflow (`.github/workflows/release.yml`, P9-1) builds the Window
    ```
 
    The hash must equal the line in `SHA256SUMS.txt` (the file uses lowercase hex).
-8. **Install on a clean Windows user account**: expect the SmartScreen warning (the installer is unsigned), start the app, close and reopen it, uninstall, and check that the data folder (`%APPDATA%\dev.agentdock.desktop`) is kept.
+8. **Install on a clean Windows user account**: expect the SmartScreen warning (the installer is unsigned), start the app, close and reopen it, uninstall, and check that the data folder (`%LOCALAPPDATA%\dev.agentdock.desktop`, P1-4) is kept.
 9. **Complete the draft notes** (replace every `<...>` placeholder, link evidence for each gate) and **publish by hand** in the GitHub UI. Do not tick "Set as the latest release".
 
 ## Failure notes

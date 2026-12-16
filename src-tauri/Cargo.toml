@@ -27,5 +27,17 @@ agentdock-store = { path = "../crates/agentdock-store" }
 tauri = { version = "2.12.7", features = [] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# `LegacyDataError` (P1-4); the version the other workspace crates already use.
+thiserror = "2.0.21"
 # `CancellationToken` of `checks_run` / `checks_cancel` (P6-2); the version P6-1 already uses.
 tokio-util = "0.7.20"
+# The 100 ms coalescing timer of the `store-changed` emitter (P8-6a); the version the workspace uses.
+tokio = { version = "1.54.1", default-features = false, features = ["macros", "time"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# P1-4: a junction as an alias of the new data folder (same version agentdock-integrations uses).
+junction = { version = "1.4.2", default-features = false }
+
+[dev-dependencies]
+# P8-6a transcript tests replay the contract fixtures into a store.
+agentdock-store = { path = "../crates/agentdock-store", features = ["fixture-replay"] }

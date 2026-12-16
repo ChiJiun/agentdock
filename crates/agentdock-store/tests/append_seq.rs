@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use agentdock_core::payload::task::AutoResumePolicy;
 use agentdock_core::payload::{RecoveryStartedPayload, TaskCreatedPayload};
 use agentdock_core::{
-    Actor, ActorKind, AuthorityId, EventBody, EventEnvelope, EventType, ProjectId, Redaction,
-    TaskId, TaskState, Timestamp, Tombstone,
+    Actor, ActorKind, AdapterId, AuthorityId, EventBody, EventEnvelope, EventType, ProjectId,
+    Redaction, TaskId, TaskState, Timestamp, Tombstone,
 };
 use agentdock_store::{
     Error, NewEvent, NoopProjector, OpenOptions, Projector, Store, StreamItem, Subscription,
@@ -48,12 +48,21 @@ fn local() -> AuthorityId {
 }
 
 fn task_created(objective: &str, occurred_at: Timestamp) -> EventEnvelope {
+    task_created_on(objective, occurred_at, None)
+}
+
+fn task_created_on(
+    objective: &str,
+    occurred_at: Timestamp,
+    adapter_id: Option<AdapterId>,
+) -> EventEnvelope {
     let body = EventBody::TaskCreated(TaskCreatedPayload {
         objective: objective.to_owned(),
         state: TaskState::Queued,
         issue_url: None,
         branch: None,
         worktree_path: None,
+        adapter_id,
         auto_resume_policy: AutoResumePolicy {
             on_quota_reset: false,
             on_rate_limit: false,
@@ -509,4 +518,181 @@ fn writer_lock_held_elsewhere_gives_busy() {
     assert!(waited < Duration::from_secs(20), "{waited:?}");
     other.execute_batch("ROLLBACK").unwrap();
     assert_eq!(store.transact(|tx| tx.append(ev())).unwrap().seq, 1);
+}
+
+fn task_adapter(env: &EventEnvelope) -> Option<AdapterId> {
+    match env.body().unwrap() {
+        EventBody::TaskCreated(p) => p.adapter_id,
+        other => panic!("expected task.created, got {other:?}"),
+    }
+}
+
+#[test]
+fn task_created_adapter_id_appends_and_replays() {
+    let dir = temp();
+    let store = open(&dir);
+    let chosen = AdapterId::parse("claude-code").unwrap();
+    let with = task_created_on("x", Timestamp::now(), Some(chosen.clone()));
+    assert_eq!(with.payload["adapter_id"], json!("claude-code"));
+    append_one(&store, with).unwrap();
+
+    // An event written before the field existed: no `adapter_id` key at all.
+    let legacy = task_created("y", Timestamp::now());
+    assert!(
+        legacy.payload.get("adapter_id").is_none(),
+        "{}",
+        legacy.payload
+    );
+    append_one(&store, legacy).unwrap();
+
+    store.rebuild_projections().unwrap();
+    drop(store);
+    let store = open(&dir);
+    store.rebuild_projections().unwrap();
+    let events = all(&store);
+    assert_eq!(events.len(), 2);
+    assert_eq!(task_adapter(&events[0]), Some(chosen));
+    assert_eq!(task_adapter(&events[1]), None);
+    assert!(events[1].payload.get("adapter_id").is_none());
+}
+
+#[test]
+fn task_created_adapter_reads_present_absent_and_refuses_undecodable() {
+    let dir = temp();
+    let store = open(&dir);
+    let chosen = AdapterId::parse("claude-code").unwrap();
+    let task_of = |e: &EventEnvelope| e.task_id.clone().unwrap();
+    let with = append_one(
+        &store,
+        task_created_on("x", Timestamp::now(), Some(chosen.clone())),
+    )
+    .unwrap();
+    let legacy = append_one(&store, task_created("y", Timestamp::now())).unwrap();
+    assert_eq!(
+        store.task_created_adapter(&task_of(&with)).unwrap(),
+        Some(chosen)
+    );
+    assert_eq!(store.task_created_adapter(&task_of(&legacy)).unwrap(), None);
+    assert_eq!(
+        store.task_created_adapter(&TaskId::generate()).unwrap(),
+        None
+    );
+
+    // Rows that bypassed the writer (an older build, a hand edit): an error, never "absent", and
+    // the message carries none of the payload.
+    let bad_value = |value: serde_json::Value| {
+        let mut env = task_created("z", Timestamp::now());
+        env.payload["adapter_id"] = value;
+        serde_json::to_string(&env).unwrap()
+    };
+    let now = Timestamp::now();
+    let other_type = EventEnvelope::new_live(
+        local(),
+        None,
+        None,
+        None,
+        Actor {
+            kind: ActorKind::Recovery,
+            id: None,
+        },
+        &EventBody::SystemRecoveryStarted(RecoveryStartedPayload {
+            previous_run_id: "run-1".to_owned(),
+            last_seq_before_crash: 1,
+        }),
+        Redaction {
+            policy_version: 1,
+            applied_rules: vec![],
+        },
+        now,
+        now,
+    );
+    let rows = [
+        bad_value(json!(7)),
+        bad_value(json!("Secret Adapter Name")),
+        // serde reads `null` as absent; the schema's `AdapterId` does not allow it.
+        bad_value(json!(null)),
+        "{\"payload\": {\"adapter_id\": \"claude-code\"}}".to_owned(),
+        // The `type` column says `task.created`, the envelope another event.
+        serde_json::to_string(&other_type).unwrap(),
+    ];
+    for (i, json) in rows.iter().enumerate() {
+        let task = TaskId::generate();
+        let seq = store.head_seq(&local()).unwrap() + 1;
+        let now = Timestamp::now().to_rfc3339_millis();
+        store
+            .transact(|tx| {
+                tx.sql().execute(
+                    "INSERT INTO events (authority_id, seq, id, type, task_id, actor_kind, \
+                     provenance, occurred_at, recorded_at, envelope_json) \
+                     VALUES ('local', ?1, ?2, 'task.created', ?3, 'user', 'live', ?4, ?4, ?5)",
+                    params![
+                        i64::try_from(seq).unwrap(),
+                        format!("evt_bad{i}"),
+                        task.as_str(),
+                        now,
+                        json
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap_or_else(|e| panic!("{i}: {e:?}"));
+        let err = store.task_created_adapter(&task).unwrap_err();
+        assert!(matches!(err, Error::Sqlite(_)), "{i}: {err:?}");
+        let message = err.to_string();
+        assert!(message.contains("does not decode"), "{i}: {message}");
+        assert!(!message.contains("Secret"), "{i}: {message}");
+    }
+}
+
+#[test]
+fn task_created_bad_adapter_id_rejected_on_append_and_replay() {
+    let bad = [
+        json!(""),
+        json!("Claude Code"),
+        json!("-claude"),
+        json!("a".repeat(65)),
+        json!(7),
+        json!({"id": "claude-code"}),
+    ];
+    let dir = temp();
+    let store = open(&dir);
+    for value in &bad {
+        let mut env = task_created("x", Timestamp::now());
+        env.payload["adapter_id"] = value.clone();
+        assert!(
+            rejected(append_one(&store, env)).contains("does not match its schema"),
+            "{value}"
+        );
+    }
+    assert_eq!(store.head_seq(&local()).unwrap(), 0);
+
+    // A row that bypassed the writer (an older build, a hand edit) stops the replay.
+    for (i, value) in bad.iter().enumerate() {
+        let dir = temp();
+        let store = open(&dir);
+        append_one(&store, task_created("ok", Timestamp::now())).unwrap();
+        let mut env = task_created("x", Timestamp::now());
+        env.seq = 2;
+        env.payload["adapter_id"] = value.clone();
+        store
+            .transact(|tx| {
+                tx.sql().execute(
+                    "INSERT INTO events (authority_id, seq, id, type, actor_kind, provenance, \
+                     occurred_at, recorded_at, envelope_json) \
+                     VALUES ('local', 2, ?1, 'task.created', 'user', 'live', ?2, ?2, ?3)",
+                    params![
+                        env.id.as_str(),
+                        env.recorded_at.to_rfc3339_millis(),
+                        serde_json::to_string(&env).unwrap()
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store.rebuild_projections().unwrap_err();
+        assert!(
+            matches!(&err, Error::Rejected(m) if m.contains("does not match its schema")),
+            "{i}: {value}: {err:?}"
+        );
+    }
 }

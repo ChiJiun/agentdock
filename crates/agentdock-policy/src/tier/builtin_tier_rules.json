@@ -1,0 +1,85 @@
+{
+  "version": 1,
+  "skip_dirs": [".git", "node_modules", "target", "vendor", "dist", "build", ".venv"],
+  "rules": [
+    {
+      "id": "builtin.static_site",
+      "tier": 0,
+      "when": [
+        { "signal": "file_name", "paths": ["hugo.toml", "hugo.yaml", "_config.yml", "mkdocs.yml"] }
+      ],
+      "unless": [
+        {
+          "signal": "file_name",
+          "paths": ["package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt", "pom.xml", "build.gradle"]
+        },
+        { "signal": "file_extension", "ext": "rs" },
+        { "signal": "file_extension", "ext": "py" },
+        { "signal": "file_extension", "ext": "ts" },
+        { "signal": "file_extension", "ext": "tsx" },
+        { "signal": "file_extension", "ext": "js" },
+        { "signal": "file_extension", "ext": "go" },
+        { "signal": "file_extension", "ext": "java" },
+        { "signal": "file_extension", "ext": "cs" },
+        { "signal": "file_extension", "ext": "c" },
+        { "signal": "file_extension", "ext": "cpp" }
+      ],
+      "message": {
+        "en_us": "Static site generator configuration without application code.",
+        "zh_tw": "有靜態網站產生器設定，且沒有應用程式程式碼。"
+      }
+    },
+    {
+      "id": "builtin.docs_only",
+      "tier": 0,
+      "when": [{ "signal": "only_docs" }],
+      "message": {
+        "en_us": "Every file is documentation or an image.",
+        "zh_tw": "所有檔案都是文件或圖片。"
+      }
+    },
+    {
+      "id": "builtin.ci",
+      "tier": 2,
+      "when": [{ "signal": "dir_has_files", "dir": ".github/workflows" }],
+      "message": {
+        "en_us": "GitHub Actions workflows are present.",
+        "zh_tw": "有 GitHub Actions workflow。"
+      }
+    },
+    {
+      "id": "builtin.ci_gitlab",
+      "tier": 2,
+      "when": [{ "signal": "file_name", "paths": [".gitlab-ci.yml"] }],
+      "message": {
+        "en_us": "GitLab CI configuration is present.",
+        "zh_tw": "有 GitLab CI 設定。"
+      }
+    },
+    {
+      "id": "builtin.payments_auth",
+      "tier": 3,
+      "when": [
+        { "signal": "dependency", "ecosystem": "npm", "names": ["stripe", "@stripe/stripe-js", "ccxt", "next-auth", "passport"] },
+        { "signal": "dependency", "ecosystem": "pip", "names": ["stripe", "ccxt"] },
+        { "signal": "dependency", "ecosystem": "cargo", "names": ["async-stripe"] }
+      ],
+      "message": {
+        "en_us": "Depends on a payment, trading or authentication library.",
+        "zh_tw": "依賴金流、交易或身分驗證函式庫。"
+      }
+    },
+    {
+      "id": "builtin.protocol_core",
+      "tier": 4,
+      "when": [
+        { "signal": "file_extension", "ext": "tla" },
+        { "signal": "dependency", "ecosystem": "cargo", "names": ["openraft", "raft"] }
+      ],
+      "message": {
+        "en_us": "Has a TLA+ specification or a consensus library.",
+        "zh_tw": "有 TLA+ 規格或共識演算法函式庫。"
+      }
+    }
+  ]
+}

@@ -44,6 +44,8 @@ pub enum Scenario {
     ConfigOptionsLocked,
     NoModes,
     FsClient,
+    HangSession,
+    StderrEnv,
 }
 
 impl Scenario {
@@ -76,6 +78,8 @@ impl Scenario {
             "config-options-locked" => Self::ConfigOptionsLocked,
             "no-modes" => Self::NoModes,
             "fs-client" => Self::FsClient,
+            "hang-session" => Self::HangSession,
+            "stderr-env" => Self::StderrEnv,
             _ => return None,
         })
     }
@@ -121,6 +125,12 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             }
             Scenario::ConfigOptions | Scenario::ConfigOptionsLocked => {
                 send(&wire::result(id, config_session_result(None)));
+            }
+            // Never answered; the grandchild lets a test prove the client ends the whole tree.
+            Scenario::HangSession => {
+                let pid = spawn_grandchild(false);
+                eprintln!("mock hang-session: grandchild {pid}");
+                eprintln!("mock hang-session: not answering session/new");
             }
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
             _ => send(&wire::result(id, wire::new_session_result())),
@@ -219,7 +229,9 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         | Scenario::ExitEarly
         | Scenario::SleepForever
         | Scenario::AuthRequired
-        | Scenario::NoModes => echo(id, text),
+        | Scenario::NoModes
+        | Scenario::HangSession
+        | Scenario::StderrEnv => echo(id, text),
     }
 }
 
@@ -625,8 +637,22 @@ fn permission_two(ctx: &Ctx, id: &Value) {
 fn permission_fault(ctx: &Ctx) {
     send(&wire::tool_call("call_1", "Run tests", "cargo test"));
     send(&wire::request_permission(PERM_1, "call_1", "Run tests"));
-    std::thread::sleep(Duration::from_millis(300));
-    match ctx.arg.as_deref() {
+    // `<mode>@<gate file>`: the fault waits for the gate file instead of a fixed delay, so a
+    // test can let it happen only after the client has recorded the request.
+    let (mode, gate) = match ctx.arg.as_deref().map(|a| a.split_once('@')) {
+        Some(Some((mode, gate))) => (Some(mode), Some(gate)),
+        _ => (ctx.arg.as_deref(), None),
+    };
+    match gate {
+        Some(gate) => {
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            while !std::path::Path::new(gate).exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        None => std::thread::sleep(Duration::from_millis(300)),
+    }
+    match mode {
         Some("oversize") => oversize(),
         // `exit` and the default.
         _ => exit(5),
@@ -1146,6 +1172,8 @@ mod tests {
             "config-options-locked",
             "no-modes",
             "fs-client",
+            "hang-session",
+            "stderr-env",
         ] {
             assert!(Scenario::parse(name).is_some(), "{name}");
         }

@@ -14,8 +14,8 @@ pub mod transitions;
 
 pub use crate::time::{Timestamp, TimestampError};
 pub use canonical::{
-    acp_permission_fingerprint, canonical_json, canonical_sha256, idempotency_key, sha256_bytes,
-    CanonicalError,
+    acp_permission_fingerprint, canonical_json, canonical_sha256, hmac_sha256, idempotency_key,
+    random_key, sha256_bytes, CanonicalError,
 };
 pub use enums::*;
 pub use event::{Actor, EnvelopeError, EventEnvelope, Redaction, Tombstone};
@@ -44,6 +44,6 @@ mod tests {
 
     #[test]
     fn crate_version_matches_workspace() {
-        assert_eq!(crate_version(), "0.1.0");
+        assert_eq!(crate_version(), "0.1.0-alpha.0");
     }
 }

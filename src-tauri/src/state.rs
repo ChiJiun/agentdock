@@ -9,7 +9,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use agentdock_core::redact::Redactor;
-use agentdock_orchestrator::{AcceptanceService, ApprovalService, TrustGate};
+use agentdock_orchestrator::projects::ProjectService;
+use agentdock_orchestrator::{AcceptanceService, ApprovalService, TaskService, TrustGate};
 use agentdock_store::{ArtifactStore, RecoveryReport, Store};
 use serde::Serialize;
 
@@ -30,9 +31,16 @@ pub struct Ready {
     /// Approvals (P4-3a): the permission handler of every session, user decisions and expiry;
     /// policy rules in `<app data>/policy.json`.
     pub approvals: Arc<ApprovalService>,
-    /// Check services and cancellation tokens of the Checks tab (P6-2); the service of a
-    /// repository is built on first use (see `crate::commands::checks`).
+    /// The per-repository check services (and their worktree managers) that the Checks tab and
+    /// the task service share (P6-2); built on first use (see `crate::commands::checks`).
     pub checks: crate::commands::checks::ChecksRuntime,
+    /// The project registry (P2-9b).
+    pub project_registry: Arc<ProjectService>,
+    /// Tasks (P8-3a): scheduling, preparation, pause / cancel / resume / retry. The scheduler
+    /// loop is started by `crate::run` after startup (`commands::tasks::warm_projects_then_tick`).
+    pub tasks: TaskService,
+    /// The project services the task service looks up (`commands::tasks::ensure_project`).
+    pub projects: Arc<crate::commands::tasks::ProjectServicesCache>,
     // Later packets add fields here.
 }
 
@@ -54,6 +62,9 @@ pub enum StartupStatus {
     Starting,
     Ready {
         recovered_items: usize,
+        /// Set on the first start after a legacy copy (P1-4): the old folder the user may delete.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        legacy_copied_from: Option<String>,
     },
     Failed {
         code: String,
@@ -64,6 +75,15 @@ pub enum StartupStatus {
         /// path itself could not be resolved).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data_dir: Option<String>,
+    },
+    /// Data of an earlier build was found in the legacy (Roaming) folder (P1-4). Nothing else
+    /// starts until the user picks `legacy_data_copy` or `legacy_data_skip`, which restart the app.
+    LegacyData {
+        legacy_dir: String,
+        data_dir: String,
+        /// `false` when only an unfinished earlier copy keeps the prompt (the old database is
+        /// gone): then only "Start with empty data" can succeed.
+        legacy_found: bool,
     },
 }
 
@@ -83,6 +103,7 @@ pub fn recovered_items(report: &RecoveryReport) -> usize {
 #[derive(Default)]
 pub struct AppState {
     inner: OnceLock<Result<Arc<Ready>, StartupStatus>>,
+    legacy_notice: OnceLock<String>,
 }
 
 impl AppState {
@@ -107,6 +128,7 @@ impl AppState {
             None => StartupStatus::Starting,
             Some(Ok(ready)) => StartupStatus::Ready {
                 recovered_items: recovered_items(&ready.recovery),
+                legacy_copied_from: self.legacy_notice.get().cloned(),
             },
             Some(Err(status)) => status.clone(),
         }
@@ -115,6 +137,11 @@ impl AppState {
     /// Only the bootstrap task calls this; a second call is ignored.
     pub(crate) fn set(&self, r: Result<Arc<Ready>, StartupStatus>) {
         let _ = self.inner.set(r);
+    }
+
+    /// The old folder named once after a legacy copy (P1-4); set before [`AppState::set`].
+    pub(crate) fn set_legacy_notice(&self, legacy_dir: String) {
+        let _ = self.legacy_notice.set(legacy_dir);
     }
 }
 
@@ -178,10 +205,79 @@ mod tests {
         let json = serde_json::to_value(failed("x")).unwrap();
         assert_eq!(json["state"], "failed");
         assert!(json.get("backup").is_none());
-        let ready = serde_json::to_value(StartupStatus::Ready { recovered_items: 2 }).unwrap();
+        let ready = serde_json::to_value(StartupStatus::Ready {
+            recovered_items: 2,
+            legacy_copied_from: None,
+        })
+        .unwrap();
         assert_eq!(
             ready,
             serde_json::json!({"state": "ready", "recovered_items": 2})
         );
+    }
+
+    /// CONVENTIONS §0 rule 10 (a): the `state` tags and legacy error codes equal the shared fixture
+    /// the TS tests also read. Each sample list is paired with an exhaustive `match` giving every
+    /// variant its position in that list: a new variant fails to compile there (next to the list
+    /// it must join), and a list out of step with the positions fails the test.
+    #[test]
+    fn startup_states_match_fixture() {
+        use crate::data_dir::LegacyDataError;
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/ipc/startup_states.json"))
+                .unwrap();
+        let tag = |s: &StartupStatus| match s {
+            StartupStatus::Starting => "starting",
+            StartupStatus::Ready { .. } => "ready",
+            StartupStatus::Failed { .. } => "failed",
+            StartupStatus::LegacyData { .. } => "legacy_data",
+        };
+        let state_position = |s: &StartupStatus| match s {
+            StartupStatus::Starting => 0,
+            StartupStatus::Ready { .. } => 1,
+            StartupStatus::Failed { .. } => 2,
+            StartupStatus::LegacyData { .. } => 3,
+        };
+        let samples = [
+            StartupStatus::Starting,
+            StartupStatus::Ready {
+                recovered_items: 0,
+                legacy_copied_from: Some("old".into()),
+            },
+            failed("x"),
+            StartupStatus::LegacyData {
+                legacy_dir: "old".into(),
+                data_dir: "new".into(),
+                legacy_found: true,
+            },
+        ];
+        for (i, s) in samples.iter().enumerate() {
+            assert_eq!(serde_json::to_value(s).unwrap()["state"], tag(s));
+            assert_eq!(state_position(s), i);
+        }
+        let states: Vec<&str> = samples.iter().map(tag).collect();
+        assert_eq!(fixture["states"], serde_json::json!(states));
+        let error_position = |e: &LegacyDataError| match e {
+            LegacyDataError::NothingToCopy => 0,
+            LegacyDataError::TargetHasDatabase => 1,
+            LegacyDataError::LegacyInUse => 2,
+            LegacyDataError::Io(_) => 3,
+            LegacyDataError::MarkerFailed(_) => 4,
+            LegacyDataError::AlreadyDecided => 5,
+            LegacyDataError::InProgress => 6,
+            LegacyDataError::TargetNotEmpty(_) => 7,
+            LegacyDataError::SkipFailed(_) => 8,
+        };
+        let positions: Vec<usize> = LegacyDataError::ALL.iter().map(error_position).collect();
+        assert_eq!(
+            positions,
+            (0..LegacyDataError::ALL.len()).collect::<Vec<_>>(),
+            "ALL holds each variant once, in the order error_position gives"
+        );
+        let codes: Vec<&str> = LegacyDataError::ALL
+            .iter()
+            .map(LegacyDataError::code)
+            .collect();
+        assert_eq!(fixture["legacy_error_codes"], serde_json::json!(codes));
     }
 }

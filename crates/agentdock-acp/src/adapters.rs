@@ -388,6 +388,16 @@ pub const LAUNCH_CWD_RULE: &str = "task worktree";
 /// [`AdapterConfig::validate_static`]) and the digest `adapters_save` compares.
 pub fn launch_preview(cfg: &AdapterConfig) -> Result<LaunchPreview, AdapterError> {
     cfg.validate_static()?;
+    // By name only (no file system): a shim `validate` refuses at save is never shown to confirm.
+    if cfg!(windows) {
+        let paths: Vec<(&Path, &'static str)> = match &cfg.launch {
+            Launch::Executable { program } => vec![(program, "program")],
+            Launch::NodeScript { node, script } => vec![(node, "node"), (script, "script")],
+        };
+        if let Some((_, field)) = paths.iter().find(|(path, _)| is_shim(path)) {
+            return Err(AdapterError::Shim { field });
+        }
+    }
     let cmd = cfg.to_command(PathBuf::new());
     let program = cmd.program.to_string_lossy().into_owned();
     let env_names: Vec<String> = cfg

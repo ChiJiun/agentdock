@@ -11,11 +11,14 @@ use std::sync::Arc;
 use agentdock_core::redact::Redactor;
 use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
+use agentdock_orchestrator::projects::ProjectService;
 use agentdock_orchestrator::{
-    AcceptanceService, ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL,
+    AcceptanceService, ApprovalService, SystemClock, TaskDeps, TaskService, TaskSettings,
+    TrustGate, DEFAULT_ACP_TTL,
 };
 use agentdock_store::{ArtifactStore, Error as StoreError, OpenOptions, Store};
 
+use crate::commands::tasks::{adapter_lookup, project_lookup, ProjectServicesCache};
 use crate::state::{Ready, StartupStatus};
 
 /// Database file inside the app data directory.
@@ -38,7 +41,7 @@ pub const POLICY_FILE_NAME: &str = "policy.json";
 const MIN_SECRET_LEN: usize = 8;
 
 pub struct BootstrapInput<'a> {
-    /// `app.path().app_data_dir()` in production.
+    /// `resolve_data_dirs(app).data_dir` (`app_local_data_dir()`, P1-4) in production.
     pub data_dir: PathBuf,
     /// `std::env::vars_os()` (UTF-8 entries) in production.
     pub host_env: &'a [(String, String)],
@@ -117,19 +120,60 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         DEFAULT_ACP_TTL,
     )
     .with_redactor(Arc::clone(&redactor));
+    // Git is looked for on each registration, in the PATH AgentDock started with.
+    let project_registry = ProjectService::new(
+        Arc::clone(&store),
+        Arc::clone(&redactor),
+        data_dir.clone(),
+        host_path_dirs(input.host_env),
+    );
+    let (artifacts, trust, approvals) = (Arc::new(artifacts), Arc::new(trust), Arc::new(approvals));
+    // Reads nothing and writes no event at construction; `crate::run` starts the scheduler.
+    let projects = Arc::new(ProjectServicesCache::default());
+    let tasks = TaskService::new(
+        TaskDeps {
+            store: Arc::clone(&store),
+            artifacts: Arc::clone(&artifacts),
+            approvals: Arc::clone(&approvals),
+            trust: Arc::clone(&trust),
+            projects: project_lookup(Arc::clone(&store), Arc::clone(&projects)),
+            adapters: adapter_lookup(data_dir.join(crate::commands::ADAPTER_FILE_NAME)),
+        },
+        TaskSettings::default(),
+    );
+    // Released by `commands::tasks::warm_projects` once every project's services exist.
+    tasks.hold_scheduling();
 
     // Later packets construct their services here. Construction must not write events.
     Ok(Ready {
         data_dir,
         store,
-        artifacts: Arc::new(artifacts),
+        artifacts,
         redactor,
         recovery,
-        trust: Arc::new(trust),
+        trust,
         acceptance: Arc::new(acceptance),
-        approvals: Arc::new(approvals),
+        approvals,
         checks: crate::commands::checks::ChecksRuntime::default(),
+        tasks,
+        projects,
+        project_registry: Arc::new(project_registry),
     })
+}
+
+fn host_path_dirs(host_env: &[(String, String)]) -> Vec<PathBuf> {
+    let is_path = |name: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case("PATH")
+        } else {
+            name == "PATH"
+        }
+    };
+    host_env
+        .iter()
+        .find(|(name, _)| is_path(name))
+        .map(|(_, value)| std::env::split_paths(value).collect())
+        .unwrap_or_default()
 }
 
 /// Names whose values are treated as known secrets (ASCII case-insensitive), values >= 8 chars

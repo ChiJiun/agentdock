@@ -4,12 +4,13 @@
 //!
 //! IPC-only values (CONVENTIONS §0 rule 10 (a); P4-4 mirrors them to TS through
 //! `src-tauri/tests/fixtures/ipc/approval_values.json`): the error codes of
-//! [`approval_error_code`], the `decision` parameter ([`Decision`]) and [`PolicyHint`]. A
+//! [`approval_error_code`], the `decision` parameter ([`Decision`]), [`PolicyHint`] and the
+//! `kind` of a [`Segment`]. A
 //! malformed task or approval id is `not_found`, like an unknown one; a malformed fingerprint is
 //! `fingerprint_mismatch` (it cannot be the one shown).
 
 use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
-use agentdock_orchestrator::{ApprovalError, PendingApproval, UserDecision};
+use agentdock_orchestrator::{ApprovalError, PendingApproval, Segment, UserDecision};
 use serde::{Deserialize, Serialize};
 
 use crate::commands::IpcError;
@@ -43,8 +44,9 @@ impl From<Decision> for UserDecision {
     }
 }
 
-/// One pending approval as the approval card shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One pending approval as the approval card shows it. `Debug` prints sizes and flags only: the
+/// display form of `command` and `locations` may hold a secret.
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovalView {
     pub approval_id: ApprovalId,
     pub task_id: TaskId,
@@ -54,9 +56,32 @@ pub struct ApprovalView {
     pub classified_kind: Option<PolicyClass>,
     /// `tool_call` or an `OperationKind`.
     pub operation_kind: String,
-    /// Redacted by the backend when it was requested; render as text, never as HTML.
+    /// Redacted by the backend when it was requested; render as text, never as HTML. Written by
+    /// the agent: a description, never the command (#135 review B1).
     pub title: String,
-    /// What the user approves; sent back unchanged with the decision.
+    /// ACP permissions: the input the classifier read (`rawInput`); host-policy approvals: the
+    /// operation's target. Redacted for display; absent when the backend has none. Segments: a
+    /// marker AgentDock wrote is a segment the card draws as an element, and text is always text
+    /// (#176 round 2 review).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<Vec<Segment>>,
+    /// `command` was longer than the bound and was cut (it ends with a truncation segment).
+    pub command_truncated: bool,
+    /// A redaction rule replaced part of `command`: approving needs `approval_reveal` first
+    /// (#149 round 2 review).
+    pub command_redacted: bool,
+    /// `toolCall.locations[].path`, redacted for display, as segments.
+    pub locations: Vec<Vec<Segment>>,
+    /// A redaction rule replaced part of a location; like `command_redacted`.
+    pub locations_redacted: bool,
+    /// Text of `command` or a location looks like a marker: a warning, never a reason to refuse.
+    pub marker_lookalike: bool,
+    /// The card cannot show all of what runs (a length bound cut the command, its original or a
+    /// location): approving is `incomplete`, only denying is possible (#149 round 3 review).
+    pub incomplete: bool,
+    /// What the user approves; sent back unchanged with the decision. For ACP permissions this is
+    /// **not** the `operation_fingerprint` of the stored event: a per-process keyed hash that also
+    /// binds the raw input, `command`, its flags and `locations`.
     pub operation_fingerprint: Sha256Hex,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<Timestamp>,
@@ -74,11 +99,42 @@ impl ApprovalView {
             classified_kind: p.classified_kind,
             operation_kind: p.operation_kind,
             title: p.title,
+            command: p.command,
+            command_truncated: p.command_truncated,
+            command_redacted: p.command_redacted,
+            locations: p.locations,
+            locations_redacted: p.locations_redacted,
+            marker_lookalike: p.marker_lookalike,
+            incomplete: p.incomplete,
             operation_fingerprint: p.operation_fingerprint,
             expires_at: p.expires_at,
             user_only: p.user_only,
             policy_hint: PolicyHint::AskUser,
         }
+    }
+}
+
+impl std::fmt::Debug for ApprovalView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalView")
+            .field("approval_id", &self.approval_id)
+            .field("task_id", &self.task_id)
+            .field("source", &self.source)
+            .field("classified_kind", &self.classified_kind)
+            .field("operation_kind", &self.operation_kind)
+            .field("title_chars", &self.title.len())
+            .field("command_segments", &self.command.as_ref().map(Vec::len))
+            .field("command_truncated", &self.command_truncated)
+            .field("command_redacted", &self.command_redacted)
+            .field("locations", &self.locations.len())
+            .field("locations_redacted", &self.locations_redacted)
+            .field("marker_lookalike", &self.marker_lookalike)
+            .field("incomplete", &self.incomplete)
+            .field("operation_fingerprint", &self.operation_fingerprint)
+            .field("expires_at", &self.expires_at)
+            .field("user_only", &self.user_only)
+            .field("policy_hint", &self.policy_hint)
+            .finish()
     }
 }
 
@@ -90,7 +146,26 @@ pub fn approval_error_code(err: &ApprovalError) -> &'static str {
         ApprovalError::Expired => "expired",
         ApprovalError::WrongTask => "wrong_task",
         ApprovalError::FingerprintMismatch => "fingerprint_mismatch",
+        ApprovalError::RevealRequired => "reveal_required",
+        ApprovalError::Incomplete => "incomplete",
         ApprovalError::Rejected(_) => "rejected",
+    }
+}
+
+/// The original input of one approval card (`approval_reveal`). Unredacted: the frontend keeps it
+/// in component state only and drops it with the card; nothing here logs or stores it.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct ApprovalRevealView {
+    /// Absent when the card has no command.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    pub locations: Vec<String>,
+}
+
+impl std::fmt::Debug for ApprovalRevealView {
+    // Never print the unredacted input.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApprovalRevealView").finish_non_exhaustive()
     }
 }
 
@@ -171,6 +246,39 @@ pub(crate) async fn approval_resolve_in(
         .map_err(approval_error)
 }
 
+/// The original input of a card that hid part of it (#149 round 2 review). The backend records
+/// the reveal; approving such a card without it is `reveal_required`. Same errors as
+/// `approval_resolve` for the ids.
+#[tauri::command]
+pub async fn approval_reveal(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+    approval_id: String,
+) -> Result<ApprovalRevealView, IpcError> {
+    approval_reveal_in(&state, task_id, approval_id).await
+}
+
+/// Body of `approval_reveal`.
+pub(crate) async fn approval_reveal_in(
+    state: &AppState,
+    task: String,
+    approval: String,
+) -> Result<ApprovalRevealView, IpcError> {
+    let ready = state.ready()?;
+    let task = task_id(&task)?;
+    let approval =
+        ApprovalId::parse(&approval).map_err(|_| approval_error(ApprovalError::NotFound))?;
+    let r = ready
+        .approvals
+        .reveal(&task, &approval)
+        .await
+        .map_err(approval_error)?;
+    Ok(ApprovalRevealView {
+        command: r.command,
+        locations: r.locations,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -215,6 +323,8 @@ mod tests {
             ApprovalError::Expired,
             ApprovalError::WrongTask,
             ApprovalError::FingerprintMismatch,
+            ApprovalError::RevealRequired,
+            ApprovalError::Incomplete,
             ApprovalError::Rejected("x".into()),
         ];
         // A new variant fails to compile here until it is listed above.
@@ -225,6 +335,8 @@ mod tests {
                 | ApprovalError::Expired
                 | ApprovalError::WrongTask
                 | ApprovalError::FingerprintMismatch
+                | ApprovalError::RevealRequired
+                | ApprovalError::Incomplete
                 | ApprovalError::Rejected(_) => {}
             }
         }
@@ -271,11 +383,19 @@ mod tests {
             classified_kind: Some(PolicyClass::Command),
             operation_kind: "tool_call".into(),
             title: "<b>Run tests</b>".into(),
+            command: None,
+            command_truncated: false,
+            command_redacted: false,
+            locations: vec![],
+            locations_redacted: false,
+            marker_lookalike: false,
+            incomplete: false,
             operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
             expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
             user_only: false,
             policy_hint: PolicyHint::AskUser,
         };
+        // Without a command the field is absent (the card says so; the title never stands in).
         assert_eq!(
             serde_json::to_value(&view).unwrap(),
             serde_json::json!({
@@ -285,20 +405,69 @@ mod tests {
                 "classified_kind": "command",
                 "operation_kind": "tool_call",
                 "title": "<b>Run tests</b>",
+                "command_truncated": false,
+                "command_redacted": false,
+                "locations": [],
+                "locations_redacted": false,
+                "marker_lookalike": false,
+                "incomplete": false,
                 "operation_fingerprint": fingerprint(),
                 "expires_at": "2026-12-04T02:10:00.000Z",
                 "user_only": false,
                 "policy_hint": "ask_user"
             })
         );
+        // `Debug` never prints what the card shows.
+        let shown = ApprovalView {
+            command: Some(vec![Segment::Text {
+                text: "curl -H 'Authorization: Bearer s3cr3t' x".into(),
+            }]),
+            locations: vec![vec![Segment::Text {
+                text: "src/s3cr3t".into(),
+            }]],
+            ..view
+        };
+        assert!(!format!("{shown:?}").contains("s3cr3t"), "{shown:?}");
     }
 
-    /// Both bodies refuse before Ready (`starting`) and write nothing.
+    /// The reveal shape; its `Debug` never prints the unredacted input.
+    #[test]
+    fn reveal_view_shape() {
+        let view = ApprovalRevealView {
+            command: Some("curl -H 'Cookie: s3cr3t' x".into()),
+            locations: vec!["src/s3cr3t".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&view).unwrap(),
+            serde_json::json!({
+                "command": "curl -H 'Cookie: s3cr3t' x",
+                "locations": ["src/s3cr3t"]
+            })
+        );
+        assert!(!format!("{view:?}").contains("s3cr3t"));
+        let none = ApprovalRevealView {
+            command: None,
+            locations: vec![],
+        };
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            serde_json::json!({"locations": []})
+        );
+    }
+
+    /// Every body refuses before Ready (`starting`) and writes nothing.
     #[test]
     fn approval_commands_are_refused_until_ready() {
         let state = AppState::default();
         let task = TaskId::generate().to_string();
         let err = block_on(approvals_pending_in(&state, task.clone())).unwrap_err();
+        assert_eq!(err.code, "starting");
+        let err = block_on(approval_reveal_in(
+            &state,
+            task.clone(),
+            ApprovalId::generate().to_string(),
+        ))
+        .unwrap_err();
         assert_eq!(err.code, "starting");
         let err = block_on(approval_resolve_in(
             &state,
@@ -335,6 +504,14 @@ mod tests {
         assert_eq!(code(&task, "apr_bad", &fingerprint()), "not_found");
         assert_eq!(code(&task, &approval, &fingerprint()), "not_found");
         assert_eq!(code(&task, &approval, "xyz"), "fingerprint_mismatch");
+        let reveal = |task: &str, approval: &str| {
+            block_on(approval_reveal_in(&state, task.into(), approval.into()))
+                .unwrap_err()
+                .code
+        };
+        assert_eq!(reveal("not-a-task", &approval), "not_found");
+        assert_eq!(reveal(&task, "apr_bad"), "not_found");
+        assert_eq!(reveal(&task, &approval), "not_found");
         assert_eq!(
             block_on(approvals_pending_in(&state, "bad".into()))
                 .unwrap_err()

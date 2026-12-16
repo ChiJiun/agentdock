@@ -13,8 +13,9 @@ AgentDock `v0.1.0-alpha` is an early alpha. This list is meant to be honest, not
 
 ## Data location (may change)
 
-- The current location is the Tauri app data directory, which on Windows is under Roaming: `%APPDATA%\dev.agentdock.desktop` (the folder name is the provisional app identifier, which may also change). This is the behavior of the current implementation (P3-7).
-- The owner decided on 2026-12-08 that the data moves to Local (`%LOCALAPPDATA%\dev.agentdock.desktop`); task packet P1-4 implements it. Until P1-4 is merged the location above still applies. After it, the first start of a build that finds data only in the old Roaming folder asks once whether to copy it (worktrees stay where they are) or to start with empty data; the old folder is never moved or deleted by AgentDock. The folder name may still change with the identifier.
+- Data is kept under Local: `%LOCALAPPDATA%\dev.agentdock.desktop` (owner decision 2026-12-08, task packet P1-4). The folder name is the provisional app identifier and may still change.
+- Earlier builds kept it under Roaming (`%APPDATA%\dev.agentdock.desktop`). The first start of a newer build that finds a database only in that old folder asks once: **Copy old data and restart** or **Start with empty data**. The choice is stored in `legacy-data.json` in the new folder and is not asked again; closing the app without choosing asks again on the next start. If an older AgentDock still has the old folder open, the copy is refused until you close it.
+- AgentDock never moves, changes or deletes the old Roaming folder. After a copy, the next start names it once; delete it yourself after checking that your tasks are there. Task worktrees are next to each repository, not in the data folder, so they stay where they are.
 
 ## Git and workflow
 

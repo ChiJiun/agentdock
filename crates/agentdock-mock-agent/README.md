@@ -5,11 +5,13 @@
 Test-only ACP v1 agent (packet P3-3, issue #6). It speaks raw NDJSON on stdin/stdout, with no ACP SDK, because the hostile scenarios must break the protocol on purpose (wrong version, invalid UTF-8, oversized lines). Dependencies: `serde_json` only; no other AgentDock crate.
 
 ```text
-agentdock-mock-agent [--scenario <name>] [--arg <text>] [--nonce <hex>]
+agentdock-mock-agent [--scenario <name>] [--arg <text>] [--nonce <hex>] [--record <file>]
 ```
 
+- `--record <file>` (any scenario): every received message that has a `method` is appended to `<file>` as one JSON line the moment it is read, before the scenario handles it (a file that cannot be written ends the mock with exit code 3). Tests use it to prove what the client did or did not send (P3-11: no `session/prompt`, `authenticate`, `session/set_mode`).
+
 - Default scenario: `echo`. An unknown scenario prints `unknown scenario` to stderr and exits with code 2 (so do unknown arguments).
-- `--arg` is read only by `permission-fault`, `scripted`, `fs-client` and the four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`, `config-options-locked`, see below); `--nonce` only by `scripted`. Every other scenario ignores them.
+- `--arg` is read only by `permission-fault`, `scripted`, `fs-client`, `stderr-env` and the four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`, `config-options-locked`, see below); `--nonce` only by `scripted`. Every other scenario ignores them.
 - Wire format: field names are camelCase (`sessionId`, `stopReason`, `toolCallId`, `sessionUpdate`), enum values are snake_case (`agent_message_chunk`, `allow_once`, `end_turn`). Names were checked against `agent-client-protocol-schema` 1.21.2.
 - Every sleep is bounded (600 s). A write to a closed stdout pipe ends the process with exit code 0.
 - Requests the scenario does not handle are answered with JSON-RPC error `-32601` (for example `session/set_mode` outside `modes` and `modes-locked`, `session/set_config_option` outside `config-options` and `config-options-locked`). Lines that do not parse as JSON are ignored. EOF on stdin ends the process (exit 0), except `stubborn`.
@@ -27,6 +29,8 @@ Each row lists only what differs from `echo`.
 | `hang-init` | never answers `initialize` | init timeout |
 | `wrong-version` | `initialize` answers `protocolVersion: 2` | protocol version refusal (ADR-0002 S3) |
 | `exit-early` | `exit(3)` immediately | startup failure |
+| `stderr-env` | `--arg <NAME>`: prints `mock stderr-env: <value of env NAME>` to stderr, then `exit(3)` | P3-11 stderr redaction |
+| `hang-session` | on `session/new`: starts itself with `--scenario sleep-forever` as a grandchild (stdio null), prints `mock hang-session: grandchild <pid>` (`0` if it could not start) and `mock hang-session: not answering session/new` to stderr, never answers | P3-11 `session/new` timeout, process tree |
 | `exit-mid-turn` | on prompt: one text chunk, then `exit(4)` without answering | X-5: pending requests get connection closed |
 | `early-update` | sends a text chunk right after answering `session/new`; prompts follow the `scripted` directives (none → `echo`) | P3-5 |
 | `bad-bytes` | on prompt: a line of invalid UTF-8 (`FF FE C3 28 0A`), a line `this is not json`, text `still connected after bad bytes`, `end_turn` | P3-1 / P3-4 |
@@ -40,7 +44,7 @@ Each row lists only what differs from `echo`.
 | `secret-echo` | on prompt: text `token ghp_` + 36 × `0` + ` end` (fake token) | P3-5 redaction |
 | `auth-required` | `initialize` answers `authMethods: [{"id":"mock-login","name":"Mock login"}]`; `session/new` answers error `-32000 Authentication required` | ADR-0002 S4, P3-6 |
 | `permission-two` | on prompt: `tool_call` `call_1` and `call_2`, then **immediately** `request_permission` `mock-perm-1` and `mock-perm-2`, then waits for both answers (any order). Text `perm1=<optionId or cancelled> perm2=<optionId or cancelled>`; if either is `cancelled` the result is `cancelled`, else `end_turn`. `session/cancel` first → `cancelled` | P3-4 queue, P4-3 §5A C2, C5 |
-| `permission-fault` | `--arg exit` (default) or `--arg oversize`. On prompt: `tool_call`, `request_permission("mock-perm-1",…)`, then after 300 ms: `exit(5)` without answering, or the `oversize` behavior | P4-3 §5A A2, A4 |
+| `permission-fault` | `--arg exit` (default) or `--arg oversize`. On prompt: `tool_call`, `request_permission("mock-perm-1",…)`, then after 300 ms: `exit(5)` without answering, or the `oversize` behavior. `--arg exit@<file>` / `oversize@<file>` waits (up to 60 s) until `<file>` exists instead of the 300 ms | P4-3 §5A A2, A4 |
 | `scripted` | prompt-driven (optional `--arg <verdict JSON text>` and `--nonce <16 hex>`); applies the first matching directive below, none → `echo` | P4-3 §5A C3, C4, H3; P8-3 |
 | `modes` | `session/new` also answers `modes: {currentModeId: "ask", availableModes: [ask "Ask", code "Code"]}`. `session/set_mode` with `ask` or `code` → empty result; any other id → error `-32602`. Every prompt: on the **first** prompt only a `current_mode_update` with `currentModeId: "code"`, then text `set-calls: <calls>` and `end_turn` (see below) | P3-10 |
 | `config-options` | `session/new` also answers `configOptions`: `mode` (category `mode`, select, current `ask`, values `ask`, `code`), `model` (category `model`, select, current `mock-model-a`, values in two groups: `mock-model-a`, `mock-model-b`), `effort` (category `thought_level`, select, current `medium`, values `low`, `medium`, `high`), and four options that are not category `mode`, so a client must never set them: `auto` (no category, current `off`, values `off`, `on`), `reasoning` (category `model_config`, current `default`, values `default`, `verbose`), `speed` (category `speed`, current `normal`, values `normal`, `fast`), `legacy-mode` (category `Mode` with a capital M, current `ask`, values `ask`, `code`). `session/set_config_option` with a string value the option offers → `{configOptions}` with that value as current (not remembered for later answers); anything else → error `-32602`. Every prompt: text `set-calls: <calls>`, then `end_turn` | P3-10 |
