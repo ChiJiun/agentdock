@@ -13,11 +13,16 @@
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
+use agentdock_core::SessionRole;
+
 use crate::classify::PolicyClass;
 use crate::path_scope::ScopeDecision;
 
 /// The rule id of the built-in deny for a path P4-1 refused (`any_deny`).
 pub const BUILTIN_PATH_SCOPE: &str = "builtin.path_scope";
+/// The rule id of the built-in deny of every request of a `review` session whose class is not
+/// `read_only` (P8-3b: the reviewer is read-only; a user `Allow` rule cannot lift it).
+pub const BUILTIN_REVIEWER_READ_ONLY: &str = "builtin.reviewer_read_only";
 /// The rule id recorded when an `Allow` rule matched but the agent offered no allow option, so
 /// the request is denied (P4-3 §5 step 4 "no allow-type option → treat as denied"). Recording
 /// the `Allow` rule's id on a denial would misstate what that rule did.
@@ -134,6 +139,45 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
             rule_id: rule.id.clone(),
         },
         None => PolicyDecision::AskUser,
+    }
+}
+
+/// [`decide`] for a `review` session (P8-3b): a request whose class is not `read_only` is denied
+/// before any user rule or path check is consulted. An allow-list, not a list of denied classes:
+/// a class added later is denied for a reviewer until someone decides otherwise. A `read_only`
+/// request goes through [`decide`] unchanged.
+pub fn decide_reviewer(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> PolicyDecision {
+    if class != PolicyClass::ReadOnly {
+        return PolicyDecision::Deny {
+            rule_id: BUILTIN_REVIEWER_READ_ONLY.to_owned(),
+        };
+    }
+    decide(class, paths, file)
+}
+
+/// not IPC: the session has no known role, so no decision can be made for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleUnknown;
+
+/// Picks [`decide_reviewer`] or [`decide`] by the session's role. `None` (the role could not be
+/// read) is an error, never the ordinary [`decide`]: the caller refuses the request unrecorded.
+/// The match has no wildcard arm: a new `SessionRole` fails to compile here until it is placed.
+pub fn decide_for_role(
+    role: Option<SessionRole>,
+    class: PolicyClass,
+    paths: PathVerdict,
+    file: &PolicyFile,
+) -> Result<PolicyDecision, RoleUnknown> {
+    match role {
+        None => Err(RoleUnknown),
+        Some(SessionRole::Review) => Ok(decide_reviewer(class, paths, file)),
+        Some(
+            SessionRole::Primary
+            | SessionRole::Implementation
+            | SessionRole::Repair
+            | SessionRole::Explore
+            | SessionRole::Subtask,
+        ) => Ok(decide(class, paths, file)),
     }
 }
 
@@ -703,5 +747,126 @@ mod tests {
             load.status
         );
         assert_eq!(load.file, PolicyFile::default());
+    }
+
+    #[test]
+    fn decide_reviewer_denies_every_non_read_only_class() {
+        let deny = PolicyDecision::Deny {
+            rule_id: BUILTIN_REVIEWER_READ_ONLY.to_owned(),
+        };
+        // A user rule that allows the class (built in the test: the loader refuses some), and
+        // another that denies it, cannot change the reviewer's built-in deny.
+        let allow_all = file(
+            ALL.iter()
+                .enumerate()
+                .map(|(i, c)| rule(&format!("allow-{i}"), *c, RuleDecision::Allow))
+                .collect(),
+        );
+        let mut seen = 0;
+        for class in ALL {
+            for paths in [
+                NO_PATHS,
+                PathVerdict {
+                    any_deny: true,
+                    any_ask: false,
+                },
+                PathVerdict {
+                    any_deny: false,
+                    any_ask: true,
+                },
+            ] {
+                for f in [&PolicyFile::default(), &allow_all] {
+                    let got = decide_reviewer(class, paths, f);
+                    if class == PolicyClass::ReadOnly {
+                        assert_eq!(got, decide(class, paths, f), "{class:?} {paths:?}");
+                    } else {
+                        seen += 1;
+                        assert_eq!(got, deny, "{class:?} {paths:?}");
+                    }
+                }
+            }
+        }
+        // The loop reached the non-read_only classes (12 classes x 3 path verdicts x 2 files).
+        assert_eq!(seen, 12 * 3 * 2);
+    }
+
+    #[test]
+    fn decide_reviewer_read_only_follows_the_ordinary_rules() {
+        let allow = file(vec![rule(
+            "allow-read",
+            PolicyClass::ReadOnly,
+            RuleDecision::Allow,
+        )]);
+        assert_eq!(
+            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &allow),
+            PolicyDecision::Approve {
+                rule_id: "allow-read".into()
+            }
+        );
+        assert_eq!(
+            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &PolicyFile::default()),
+            PolicyDecision::AskUser
+        );
+        assert_eq!(
+            decide_reviewer(
+                PolicyClass::ReadOnly,
+                PathVerdict {
+                    any_deny: true,
+                    any_ask: false
+                },
+                &allow
+            ),
+            PolicyDecision::Deny {
+                rule_id: BUILTIN_PATH_SCOPE.into()
+            }
+        );
+    }
+
+    #[test]
+    fn unknown_role_refused() {
+        let allow_all = file(vec![rule(
+            "allow-read",
+            PolicyClass::ReadOnly,
+            RuleDecision::Allow,
+        )]);
+        assert_eq!(
+            decide_for_role(None, PolicyClass::ReadOnly, NO_PATHS, &allow_all),
+            Err(RoleUnknown)
+        );
+        assert_eq!(
+            decide_for_role(None, PolicyClass::WorkspaceEdit, NO_PATHS, &allow_all),
+            Err(RoleUnknown)
+        );
+    }
+
+    #[test]
+    fn role_picks_the_reviewer_rule_only_for_review() {
+        let edit_allowed = file(vec![rule(
+            "allow-edit",
+            PolicyClass::WorkspaceEdit,
+            RuleDecision::Allow,
+        )]);
+        let by = |role| decide_for_role(Some(role), PolicyClass::WorkspaceEdit, NO_PATHS, &edit_allowed);
+        assert_eq!(
+            by(SessionRole::Review),
+            Ok(PolicyDecision::Deny {
+                rule_id: BUILTIN_REVIEWER_READ_ONLY.into()
+            })
+        );
+        for role in [
+            SessionRole::Primary,
+            SessionRole::Implementation,
+            SessionRole::Repair,
+            SessionRole::Explore,
+            SessionRole::Subtask,
+        ] {
+            assert_eq!(
+                by(role),
+                Ok(PolicyDecision::Approve {
+                    rule_id: "allow-edit".into()
+                }),
+                "{role:?}"
+            );
+        }
     }
 }

@@ -54,9 +54,9 @@ use agentdock_core::{
     Sha256Hex, TaskId, TaskState, TaskTrigger, Timestamp, TurnId,
 };
 use agentdock_policy::{
-    classify_permission, decide, load_policy, requires_user, PathIntent, PathVerdict, PolicyClass,
-    PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, ScopeDecision, ScopedPath,
-    WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
+    classify_permission, decide_for_role, load_policy, requires_user, PathIntent, PathVerdict,
+    PolicyClass, PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, RoleUnknown, ScopeDecision,
+    ScopedPath, WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
@@ -1466,16 +1466,24 @@ fn prepare(
         TaskState::Verifying | TaskState::Review => None,
         other => return Err(format!("task is {other:?}; no permission can be recorded")),
     };
-    let adapter = store
+    let own = store
         .sessions_of(task)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .find(|s| &s.id == session)
-        .map(|s| s.adapter_id.as_str().to_owned());
+        .find(|s| &s.id == session);
+    let adapter = own.as_ref().map(|s| s.adapter_id.as_str().to_owned());
 
     let scope = scope_of(row.worktree_path.as_deref());
     let (class, verdict) = classify_checked(tool_call, scope.as_ref());
-    let decision = decide(class, verdict, &policy.load().file);
+    // P8-3b: a `review` session is read-only (`builtin.reviewer_read_only`); a session whose
+    // role cannot be read is refused unrecorded, never decided by the ordinary rules.
+    let decision = decide_for_role(
+        own.as_ref().map(|s| s.role),
+        class,
+        verdict,
+        &policy.load().file,
+    )
+    .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?;
 
     let mut rules = BTreeSet::new();
     let raw_id = tool_call
@@ -2374,6 +2382,7 @@ mod tests {
     use super::*;
     use agentdock_core::redact::MAX_JSON_DEPTH;
     use agentdock_core::sha256_bytes;
+    use agentdock_policy::decide;
 
     #[test]
     fn timestamp_after_adds_across_dates() {

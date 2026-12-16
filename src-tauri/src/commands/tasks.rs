@@ -185,6 +185,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::ChecksRunning => "checks_running",
         TaskError::WorktreeChangedAfterChecks => WORKTREE_CHANGED_AFTER_CHECKS,
         TaskError::UnverifiedItems { .. } => "unverified_items",
+        TaskError::ReviewerRunning { .. } => "reviewer_running",
         TaskError::Uninterruptible => "uninterruptible",
         TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
@@ -215,6 +216,7 @@ pub(crate) fn task_error(e: &TaskError) -> IpcError {
         | TaskError::ChecksRunning
         | TaskError::WorktreeChangedAfterChecks
         | TaskError::UnverifiedItems { .. }
+        | TaskError::ReviewerRunning { .. }
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn => e.to_string(),
         // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
@@ -574,6 +576,9 @@ pub(crate) fn task_error_samples() -> Vec<TaskError> {
         TaskError::CommittedStillDirty,
         TaskError::WorktreeChangedAfterChecks,
         TaskError::UnverifiedItems { ids: vec![] },
+        TaskError::ReviewerRunning {
+            close_failed: false,
+        },
     ]
 }
 
@@ -704,6 +709,7 @@ mod tests {
             TaskError::CommittedStillDirty => 16,
             TaskError::WorktreeChangedAfterChecks => 17,
             TaskError::UnverifiedItems { .. } => 18,
+            TaskError::ReviewerRunning { .. } => 19,
         };
         let samples = task_error_samples();
         for (i, e) in samples.iter().enumerate() {
