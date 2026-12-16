@@ -256,19 +256,19 @@ async fn link_alias_to_protected_dir_denied() {
     assert_eq!(entries(&plain), vec!["notes.txt"]);
 }
 
-/// `.claude` is a link to `docs/cfg`: writing the target under its own name changes the agent
+/// `.claude` is a link to `shared/cfg`: writing the target under its own name changes the agent
 /// configuration all the same (fs_guard caller duty 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linked_protected_dir_target_denied() {
     let env = Env::new("fs linked target");
-    let cfg_dir = env.workdir.join("docs").join("cfg");
+    let cfg_dir = env.workdir.join("shared").join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("notes.txt"), "notes").unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, &cfg_dir.join("notes.txt"))).await;
     assert_eq!(text, "read=ok write=ok", "{p:?}");
 
     let env = Env::new("fs linked target 2");
-    let cfg_dir = env.workdir.join("docs").join("cfg");
+    let cfg_dir = env.workdir.join("shared").join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("notes.txt"), "notes").unwrap();
     dir_link(&cfg_dir, &env.workdir.join(".claude"));
@@ -278,7 +278,7 @@ async fn linked_protected_dir_target_denied() {
         &p[1],
         "fs_write_text_file",
         "protected_path",
-        "docs/cfg/notes.txt.out",
+        "shared/cfg/notes.txt.out",
     );
     assert_eq!(entries(&cfg_dir), vec!["notes.txt"]);
 }
@@ -484,7 +484,7 @@ async fn write_replaces_the_file_instead_of_rewriting_it() {
 }
 
 /// fs_guard duty 1, canonical form: a clean-looking name that leads to a secret or protected
-/// location is judged by where it leads (`docs -> .ssh`, `cfg -> .claude`), so dropping the
+/// location is judged by where it leads (`shared -> .ssh`, `cfg -> .claude`), so dropping the
 /// canonical judgement lets both through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clean_name_leading_to_a_protected_location_denied() {
@@ -495,8 +495,8 @@ async fn clean_name_leading_to_a_protected_location_denied() {
         "agentdock-p46b-canon",
     )
     .unwrap();
-    dir_link(&env.workdir.join(".ssh"), &env.workdir.join("docs"));
-    let alias = env.workdir.join("docs").join("known_hosts");
+    dir_link(&env.workdir.join(".ssh"), &env.workdir.join("shared"));
+    let alias = env.workdir.join("shared").join("known_hosts");
     let (p, text) = one_turn(&env, fs_config(&env, &alias)).await;
     assert!(text.starts_with("read=error -32603 "), "{text}");
     assert_denied(
@@ -899,7 +899,7 @@ async fn file_swapped_between_read_opens_denied() {
     assert!(!all.contains("agentdock-p46b-swap-original"));
 }
 
-/// A trust-rule location reached through a link (`custom -> docs/c`) protects the link target
+/// A trust-rule location reached through a link (`custom -> shared/c`) protects the link target
 /// under its own name too (fs_guard caller duty 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linked_trust_rule_target_denied() {
@@ -909,7 +909,7 @@ async fn linked_trust_rule_target_denied() {
         cfg
     };
     let rules_in = |env: &Env| {
-        let dir = env.workdir.join("docs").join("c").join("agent-rules");
+        let dir = env.workdir.join("shared").join("c").join("agent-rules");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("review.md"), "rules").unwrap();
         dir
@@ -922,7 +922,7 @@ async fn linked_trust_rule_target_denied() {
     let env = Env::new("fs linked rule 2");
     let dir = rules_in(&env);
     dir_link(
-        &env.workdir.join("docs").join("c"),
+        &env.workdir.join("shared").join("c"),
         &env.workdir.join("custom"),
     );
     let (p, text) = one_turn(&env, rule_config(&env, &dir.join("review.md"))).await;
@@ -931,7 +931,7 @@ async fn linked_trust_rule_target_denied() {
         &p[1],
         "fs_write_text_file",
         "protected_path",
-        "docs/c/agent-rules/review.md.out",
+        "shared/c/agent-rules/review.md.out",
     );
     assert_eq!(entries(&dir), vec!["review.md"]);
 }
