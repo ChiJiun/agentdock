@@ -73,15 +73,29 @@ pub fn combine(detection: &detect::Detection, declaration: &DeclarationState) ->
 /// Tiers 3 and 4: a policy `Approve` for `git_push`, `pr_write` or `external_write` asks the user.
 /// Everything else is returned unchanged, so a tier never loosens a decision.
 pub fn tighten(decision: PolicyDecision, class: PolicyClass, tier: PolicyTier) -> PolicyDecision {
-    let gated = matches!(
-        class,
-        PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite
-    );
+    // No wildcard arms: a new class, tier or decision must be placed here by the compiler.
+    let gated = match class {
+        PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite => true,
+        PolicyClass::ReadOnly
+        | PolicyClass::WorkspaceEdit
+        | PolicyClass::Command
+        | PolicyClass::ConfigWrite
+        | PolicyClass::WorktreeRemove
+        | PolicyClass::BranchDelete
+        | PolicyClass::PrMerge
+        | PolicyClass::ForcePush
+        | PolicyClass::DestructiveCommand
+        | PolicyClass::Unclassified => false,
+    };
+    let strict = match tier {
+        PolicyTier::Tier3 | PolicyTier::Tier4 => true,
+        PolicyTier::Tier0 | PolicyTier::Tier1 | PolicyTier::Tier2 => false,
+    };
     match decision {
-        PolicyDecision::Approve { .. } if gated && tier >= PolicyTier::Tier3 => {
-            PolicyDecision::AskUser
+        PolicyDecision::Approve { .. } if gated && strict => PolicyDecision::AskUser,
+        PolicyDecision::Approve { .. } | PolicyDecision::Deny { .. } | PolicyDecision::AskUser => {
+            decision
         }
-        other => other,
     }
 }
 
