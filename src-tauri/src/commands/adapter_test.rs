@@ -193,7 +193,12 @@ fn remove_scratch(scope: &WorkspaceScope, dir: &Path) -> Result<(), IpcError> {
 fn fresh_scratch_dir(data_dir: &Path, cfg: &AdapterConfig) -> Result<PathBuf, IpcError> {
     let (scope, root) = scratch_scope(data_dir)?;
     let dir = root.join(&cfg.id);
-    remove_scratch(&scope, &dir)?;
+    remove_scratch(&scope, &dir).map_err(|e| {
+        AdapterTestError::ScratchUnavailable.ipc(&format!(
+            "{} (delete {ADAPTER_TEST_DIR}/{} in the app data folder and retry)",
+            e.message, cfg.id
+        ))
+    })?;
     std::fs::create_dir(&dir).map_err(unavailable)?;
     match scope.check(&dir.to_string_lossy(), None, PathIntent::Cwd) {
         ScopeDecision::Allow(scoped) => Ok(scoped.as_path().to_path_buf()),
@@ -335,6 +340,7 @@ mod tests {
             saved_mode: Some("acceptEdits".into()),
             saved_mode_status: ModeStatus::Unavailable,
             stderr_tail: None,
+            stderr_withheld: false,
         }
     }
 
@@ -540,6 +546,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         assert_eq!(err.code, "scratch_unavailable");
         assert_eq!(err_b.code, "scratch_unavailable");
+        // The folder to delete by hand, relative to the data dir (no home path in the message).
+        assert!(
+            err_b.message.contains("adapter-test/codex"),
+            "{}",
+            err_b.message
+        );
         assert!(kept, "a file outside the data dir was deleted");
     }
 

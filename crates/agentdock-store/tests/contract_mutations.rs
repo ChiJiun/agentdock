@@ -726,6 +726,119 @@ fn verify_with_failed_check() {
     });
 }
 
+/// `_check_run`: a new local check routed like `ev[r]`, finished with `state` unless `None`.
+fn check_run(ev: &[Value], r: usize, n: u32, name: &str, state: Option<&str>) -> Ev {
+    let cid = zid("chk", n);
+    let mut run = vec![new_event(
+        ev,
+        r,
+        "check.started",
+        orch(),
+        json!({"check_id": cid, "name": name, "origin": "local",
+               "command": ["cargo", "test"], "cwd": "."}),
+        n,
+    )];
+    if let Some(state) = state {
+        run.push(new_event(
+            ev,
+            r,
+            "check.finished",
+            orch(),
+            json!({"check_id": cid, "state": state}),
+            n + 1,
+        ));
+    }
+    run
+}
+
+/// Inserts `run` at `at`.
+fn insert_run(ev: &mut Ev, at: usize, run: Ev) {
+    ev.splice(at..at, run);
+}
+
+/// `_f10_resumed_verifying`: fixture 10's task paused in `verifying` and resumed into it
+/// (index of the pause, index of the new round's `check.started`).
+fn f10_resumed_verifying(ev: &[Value]) -> (usize, usize) {
+    let back = find(ev, "task.state_changed", |e| {
+        e["payload"]["trigger"] == "resume_phase_restored" && e["payload"]["to"] == "verifying"
+    });
+    let tid = ev[back]["task_id"].clone();
+    let pause = (0..back)
+        .rev()
+        .find(|&k| {
+            ev[k]["type"] == "task.state_changed"
+                && ev[k]["task_id"] == tid
+                && ev[k]["payload"]["from"] == "verifying"
+                && ev[k]["payload"]["to"] == "interrupted"
+        })
+        .unwrap();
+    (pause, next_of(ev, "check.started", back))
+}
+
+/// The latest run of each check name decides `local_checks_passed` (state-machines.md, owner
+/// decision 2026-12-11): a passed rerun after a failed, errored or cancelled run passes.
+#[test]
+fn rerun_passed_after_unsuccessful_run_is_accepted() {
+    for state in ["errored", "failed", "cancelled"] {
+        let mut ev = load(F01);
+        let i = first(&ev, "check.started");
+        let run = check_run(&ev, i - 1, 1, "cargo test", Some(state));
+        insert_run(&mut ev, i, run);
+        assert_eq!(first_rejection(&mut ev), None, "{state} then passed");
+        let review = find(&ev, "task.state_changed", |e| {
+            e["payload"]["trigger"] == "checks_passed"
+        });
+        assert!(review > i + 3, "T23 follows both runs");
+    }
+}
+
+#[test]
+fn verify_latest_run_failed() {
+    check(F01, 28, "LocalChecksPassed", |ev| {
+        let i = first(ev, "check.finished");
+        let run = check_run(ev, i, 1, "cargo test", Some("failed"));
+        insert_run(ev, i + 1, run);
+    });
+}
+
+#[test]
+fn verify_with_running_check() {
+    check(F01, 27, "LocalChecksPassed", |ev| {
+        let i = first(ev, "check.finished");
+        let run = check_run(ev, i, 1, "cargo clippy", None);
+        insert_run(ev, i + 1, run);
+    });
+}
+
+#[test]
+fn verify_without_check() {
+    check(F01, 24, "LocalChecksPassed", |ev| {
+        let i = first(ev, "check.started");
+        ev.drain(i..i + 2);
+    });
+}
+
+/// A check that passed before a pause does not count after the resume re-enters `verifying`.
+#[test]
+fn verify_pass_before_pause_not_counted() {
+    check(F10, 66, "LocalChecksPassed", |ev| {
+        let (pause, new) = f10_resumed_verifying(ev);
+        ev.drain(new..new + 2);
+        let run = check_run(ev, pause - 1, 1, "cargo test", Some("passed"));
+        insert_run(ev, pause, run);
+    });
+}
+
+/// A check that failed before a pause does not block the round after the resume.
+#[test]
+fn failure_before_pause_not_counted_is_accepted() {
+    let mut ev = load(F10);
+    let (pause, _) = f10_resumed_verifying(&ev);
+    let run = check_run(&ev, pause - 1, 1, "cargo clippy", Some("failed"));
+    insert_run(&mut ev, pause, run);
+    assert_eq!(first_rejection(&mut ev), None);
+}
+
 #[test]
 fn n3a_second_round_without_push() {
     check(F06, 57, "PrPublishedThisRound", |ev| {

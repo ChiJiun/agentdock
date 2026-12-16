@@ -30,9 +30,12 @@ const LOCK_FILE: &str = "agentdock.sqlite3.lock";
 /// Temp files of [`write_atomic`] an interrupted write may leave behind.
 const TMP_LIST: &str = ".legacy-import.json.tmp";
 const TMP_MARKER: &str = "legacy-data.json.tmp";
+/// An empty file written once the copy's own database was renamed into place (review r3 #7/#16):
+/// the list names the database before that rename, so the list alone cannot tell it happened.
+const DB_PLACED: &str = ".legacy-import.db-placed";
 /// Never copied, and never removed through the import list: the single-instance lock, git hook
 /// stubs rebuilt on demand, the unused worktree root, and this module's own control files.
-const NOT_COPIED: [&str; 9] = [
+const NOT_COPIED: [&str; 10] = [
     LOCK_FILE,
     "git-empty-hooks",
     WORKTREES_DIR,
@@ -42,9 +45,14 @@ const NOT_COPIED: [&str; 9] = [
     DECISION_LOCK,
     TMP_LIST,
     TMP_MARKER,
+    DB_PLACED,
 ];
+/// Windows device names, reserved with any extension (`con.txt`); `COM`/`LPT` take a digit.
+const DEVICE_NAMES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
 /// Files SQLite pairs with the database; one the copy did not bring must not meet the copied one.
 const DB_COMPANIONS: [&str; 3] = ["-wal", "-shm", "-journal"];
+/// Added to a listed companion set aside next to a kept database (see `set_aside`).
+const SET_ASIDE: &str = ".agentdock-skipped";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataDirs {
@@ -71,7 +79,8 @@ pub enum LegacyDataError {
     #[error("copying failed: {0}")]
     Io(String),
     /// The database is already in place; only saving the choice failed (retrying or the next
-    /// start finishes it).
+    /// start finishes it, unless [`DB_PLACED`] was what failed: the next start then uses the
+    /// database without a marker, and a retry reports `TargetHasDatabase`).
     #[error("the data was copied but the choice could not be saved: {0}")]
     MarkerFailed(String),
     #[error("the choice was already made")]
@@ -89,6 +98,8 @@ pub enum LegacyDataError {
 
 impl LegacyDataError {
     /// One value of every variant, in the order of `tests/fixtures/ipc/startup_states.json`.
+    /// A new variant goes here, into that fixture, and into `error_position` in `state.rs` (whose
+    /// exhaustive match only catches the last; the length here must grow by hand).
     #[doc(hidden)]
     pub const ALL: [LegacyDataError; 9] = [
         LegacyDataError::NothingToCopy,
@@ -232,7 +243,8 @@ pub fn copy_legacy_with(
     let _lock = lock_legacy(legacy)?;
     // A retry starts from scratch (§5 step 4): what an earlier run renamed into place goes first,
     // so nothing of it (a stale `-wal` above all) can outlive this run.
-    remove_listed(data)?;
+    remove_path(&data.join(DB_PLACED))?;
+    remove_listed(data, false, &mut |_| Ok(()))?;
     remove_path(&data.join(IMPORT_LIST))?;
     for suffix in DB_COMPANIONS {
         let name = format!("{DB_FILE_NAME}{suffix}");
@@ -273,6 +285,11 @@ pub fn copy_legacy_with(
             &serde_json::to_vec(&list).map_err(io::Error::from)?,
         )?;
         fs::rename(staging.join(name), data.join(name))?;
+        if name == DB_FILE_NAME {
+            File::create(data.join(DB_PLACED))
+                .and_then(|note| note.sync_all())
+                .map_err(|e| LegacyDataError::MarkerFailed(format!("{:?}", e.kind())))?;
+        }
     }
     finish(data, Some(legacy.as_path()), before)
 }
@@ -290,7 +307,7 @@ fn rename_rank(name: &str) -> u8 {
 /// The database in the new folder is the one a copy renamed there: the copy is complete except
 /// for the marker.
 fn copied_database_in_place(data: &Path) -> bool {
-    data.join(DB_FILE_NAME).exists() && read_list(data).iter().any(|n| n == DB_FILE_NAME)
+    data.join(DB_FILE_NAME).exists() && data.join(DB_PLACED).exists()
 }
 
 /// The database is in place. Once the marker is written the copy is done; the cleanup after it
@@ -303,7 +320,7 @@ fn finish(
     before(LEGACY_MARKER)
         .and_then(|()| write_marker(data, Decision::Copied, legacy))
         .map_err(|e| LegacyDataError::MarkerFailed(format!("{:?}", e.kind())))?;
-    for leftover in [IMPORT_LIST, STAGING_DIR, TMP_LIST, TMP_MARKER] {
+    for leftover in [IMPORT_LIST, STAGING_DIR, TMP_LIST, TMP_MARKER, DB_PLACED] {
         if remove_path(&data.join(leftover)).is_err() {
             eprintln!("agentdock: could not remove {leftover} after the legacy copy");
         }
@@ -315,12 +332,31 @@ fn finish(
 /// written (`marker_failed` and then closed, or a crash in between) is finished: the `copied`
 /// marker is written and the list and staging dir are removed. `Ok(true)` when it did that.
 pub fn finish_interrupted_copy(dirs: &DataDirs) -> Result<bool, LegacyDataError> {
+    finish_interrupted_copy_with(dirs, &mut || {})
+}
+
+/// [`finish_interrupted_copy`] with `between` called after the first check, before the lock.
+#[doc(hidden)]
+pub fn finish_interrupted_copy_with(
+    dirs: &DataDirs,
+    between: &mut dyn FnMut(),
+) -> Result<bool, LegacyDataError> {
     let data = &dirs.data_dir;
-    if data.join(LEGACY_MARKER).exists() || !copied_database_in_place(data) {
+    if data.join(LEGACY_MARKER).exists() || !data.join(DB_PLACED).exists() {
         return Ok(false);
     }
+    between();
     let _decision = lock_decision(data)?;
-    if data.join(LEGACY_MARKER).exists() || !copied_database_in_place(data) {
+    if data.join(LEGACY_MARKER).exists() {
+        return Ok(false);
+    }
+    // #174 review r1: the note outlived its database (removed by hand); a database a later start
+    // creates, even with no old folder resolved, must not find it.
+    if !data.join(DB_FILE_NAME).exists() {
+        remove_path(&data.join(DB_PLACED))?;
+        return Ok(false);
+    }
+    if !copied_database_in_place(data) {
         return Ok(false);
     }
     finish(data, dirs.legacy_dir.as_deref(), &mut |_| Ok(()))?;
@@ -329,10 +365,22 @@ pub fn finish_interrupted_copy(dirs: &DataDirs) -> Result<bool, LegacyDataError>
 
 /// "Start with empty data": removes the staging dir and every entry listed in the import list
 /// (what an interrupted or failed copy renamed into place), then the list, then writes the
-/// `skipped` marker. Touches nothing it did not copy itself; never the legacy dir. A database in
-/// place is never listed unless a copy put it there, and that means the copy is complete, so this
-/// refuses (review r2 #5) instead of deleting the rest of it.
+/// `skipped` marker. Touches nothing it did not copy itself; never the legacy dir. The list names
+/// the database before its rename, so only [`DB_PLACED`] tells a database in place is the copy's:
+/// then the copy is complete and this refuses (review r2 #5) instead of deleting the rest of it.
+/// A database without it is not the copy's and is kept, even when listed (§5 `TargetHasDatabase`,
+/// #174 review r1 B1); its listed `-wal`/`-shm`/`-journal` are set aside, not removed.
 pub fn skip_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
+    skip_legacy_with(dirs, &mut |_| Ok(()))
+}
+
+/// [`skip_legacy`] with `before` called with the new name before each set-aside rename (see
+/// [`set_aside`]); an error from it aborts there (fault injection in tests).
+#[doc(hidden)]
+pub fn skip_legacy_with(
+    dirs: &DataDirs,
+    before: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> Result<(), LegacyDataError> {
     let data = &dirs.data_dir;
     let _decision = lock_decision(data).map_err(as_skip)?;
     if data.join(LEGACY_MARKER).exists() {
@@ -343,9 +391,11 @@ pub fn skip_legacy(dirs: &DataDirs) -> Result<(), LegacyDataError> {
             "the copy is already complete".to_string(),
         ));
     }
-    let skip = || -> io::Result<()> {
+    let keep_database = fs::symlink_metadata(data.join(DB_FILE_NAME)).is_ok();
+    let mut skip = || -> io::Result<()> {
+        remove_path(&data.join(DB_PLACED))?;
         remove_path(&data.join(STAGING_DIR))?;
-        remove_listed(data)?;
+        remove_listed(data, keep_database, before)?;
         remove_path(&data.join(IMPORT_LIST))?;
         write_marker(data, Decision::Skipped, dirs.legacy_dir.as_deref())
     };
@@ -363,16 +413,58 @@ fn as_skip(e: LegacyDataError) -> LegacyDataError {
     }
 }
 
-/// Removes the listed entries; a name the copy would never list is ignored.
-fn remove_listed(data: &Path) -> io::Result<()> {
+/// Removes the listed entries; a name the copy would never list is ignored. When
+/// `keep_database`, the database is left alone and its listed `-wal`/`-shm`/`-journal` are set
+/// aside (#174 review r1): deleting them could lose the kept database's own data, leaving them
+/// would let SQLite apply them to it.
+fn remove_listed(
+    data: &Path,
+    keep_database: bool,
+    before: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
     for name in read_list(data) {
+        let companion = DB_COMPANIONS
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(&format!("{DB_FILE_NAME}{s}")));
         if !is_plain_name(&name) {
             eprintln!("agentdock: ignored a name in {IMPORT_LIST} the copy never lists");
-        } else {
+        } else if keep_database && companion {
+            set_aside(data, &name, before)?;
+        } else if !(keep_database && name.eq_ignore_ascii_case(DB_FILE_NAME)) {
             remove_path(&data.join(&name))?;
         }
     }
     Ok(())
+}
+
+/// Renames `name` to the first free `<name>.agentdock-skipped[-N]`, a name SQLite never reads;
+/// a taken name is never overwritten. `before` gets the new name first. A failed rename leaves
+/// the file where it was and is returned; nothing is deleted.
+fn set_aside(
+    data: &Path,
+    name: &str,
+    before: &mut dyn FnMut(&str) -> io::Result<()>,
+) -> io::Result<()> {
+    let from = data.join(name);
+    match fs::symlink_metadata(&from) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(_) => {}
+    }
+    let mut n = 0u32;
+    let target = loop {
+        let candidate = match n {
+            0 => format!("{name}{SET_ASIDE}"),
+            _ => format!("{name}{SET_ASIDE}-{n}"),
+        };
+        match fs::symlink_metadata(data.join(&candidate)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
+            Err(e) => return Err(e),
+            Ok(_) => n += 1,
+        }
+    };
+    before(&target)?;
+    fs::rename(&from, data.join(&target))
 }
 
 /// The decision lock in the new directory (created there if needed, never in the legacy dir).
@@ -450,18 +542,40 @@ fn remove_path(path: &Path) -> io::Result<()> {
 
 /// A single path component that names an entry of its own: Win32 turns a trailing `.` or space
 /// away (`...`, `. ` would name the folder itself, review r2 #2), a `:` names a stream or drive,
-/// and [`NOT_COPIED`] (in any case, as Windows compares) is never the copy's.
+/// a device name opens a device, and [`NOT_COPIED`] (in any case, as Windows compares) is never
+/// the copy's.
 fn is_plain_name(name: &str) -> bool {
     let mut parts = Path::new(name).components();
     let single = matches!(
         (parts.next(), parts.next()),
         (Some(std::path::Component::Normal(_)), None)
     );
-    let stream_or_drive = cfg!(windows) && name.contains(':');
+    let stream_drive_or_device = cfg!(windows) && (name.contains(':') || is_device_name(name));
     single
-        && !stream_or_drive
+        && !stream_drive_or_device
         && !name.ends_with(['.', ' '])
         && !NOT_COPIED.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// Review r3 #9: Win32 opens a device for these (`NUL`, `con.txt`, `COM1`, `aux .txt`), so
+/// removing one through the list fails every time. `COM`/`LPT` also take `¹`, `²`, `³`, which
+/// Win32 counts as digits.
+fn is_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
+    let numbered = match (base.get(..3), base.get(3..)) {
+        (Some(prefix), Some(n)) => {
+            let mut digit = n.chars();
+            ["COM", "LPT"]
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(prefix))
+                && matches!(
+                    (digit.next(), digit.next()),
+                    (Some(d), None) if d.is_ascii_digit() || matches!(d, '¹' | '²' | '³')
+                )
+        }
+        _ => false,
+    };
+    numbered || DEVICE_NAMES.iter().any(|d| d.eq_ignore_ascii_case(base))
 }
 
 fn read_list(data: &Path) -> Vec<String> {
@@ -528,4 +642,42 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_device_name;
+
+    #[test]
+    fn device_names_follow_win32() {
+        for name in [
+            "NUL",
+            "con.txt",
+            "con.a.b",
+            "Com1",
+            "COM0",
+            "lpt0.x",
+            "lpt9.log",
+            "COM¹",
+            "Com²",
+            "lpt³.txt",
+            "CONIN$",
+            "conout$.x",
+            "aux .txt",
+        ] {
+            assert!(is_device_name(name), "{name}");
+        }
+        for name in [
+            "console.json",
+            "COM10",
+            "comx",
+            "lpt",
+            "COM¹0",
+            "COM¹¹",
+            "nul_",
+            "x.con",
+        ] {
+            assert!(!is_device_name(name), "{name}");
+        }
+    }
 }

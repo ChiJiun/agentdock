@@ -3,11 +3,12 @@
 
 use std::collections::BTreeSet;
 
+use agentdock_core::redact::RedactionRule;
 use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
 use agentdock_desktop::commands::approvals::{
     approval_error_code, ApprovalRevealView, ApprovalView, Decision, PolicyHint,
 };
-use agentdock_orchestrator::ApprovalError;
+use agentdock_orchestrator::{ApprovalError, Segment};
 
 fn set(value: &serde_json::Value, key: &str) -> BTreeSet<String> {
     value[key]
@@ -54,6 +55,35 @@ fn all_hints() -> Vec<PolicyHint> {
     })
 }
 
+/// One of each `Segment` kind, in the order of the fixture's `segments`.
+fn all_segments() -> Vec<Segment> {
+    walk(
+        Segment::Text {
+            text: "curl -H 'Cookie: ".into(),
+        },
+        |s| match s {
+            Segment::Text { .. } => Some(Segment::Redacted {
+                rule: "auth_header".into(),
+            }),
+            Segment::Redacted { .. } => Some(Segment::Truncated { omitted: 9 }),
+            Segment::Truncated { .. } => None,
+        },
+    )
+}
+
+/// Every rule a `[REDACTED:<rule>]` marker can name; the TS `KNOWN_RULES` plus `DEPTH_RULE` mirror it.
+fn all_rules() -> Vec<RedactionRule> {
+    walk(RedactionRule::ApiKey, |r| match r {
+        RedactionRule::ApiKey => Some(RedactionRule::GithubToken),
+        RedactionRule::GithubToken => Some(RedactionRule::AuthHeader),
+        RedactionRule::AuthHeader => Some(RedactionRule::PrivateKey),
+        RedactionRule::PrivateKey => Some(RedactionRule::KnownSecret),
+        RedactionRule::KnownSecret => Some(RedactionRule::HomePath),
+        RedactionRule::HomePath => Some(RedactionRule::Truncated),
+        RedactionRule::Truncated => None,
+    })
+}
+
 fn all_decisions() -> Vec<Decision> {
     walk(Decision::Approve, |d| match d {
         Decision::Approve => Some(Decision::Deny),
@@ -72,11 +102,16 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
         classified_kind: Some(PolicyClass::Command),
         operation_kind: "tool_call".into(),
         title: "Run the unit tests".into(),
-        command: Some("npm test -- --run".into()),
+        command: Some(vec![Segment::Text {
+            text: "npm test -- --run".into(),
+        }]),
         command_truncated: false,
         command_redacted: false,
-        locations: vec!["src/app.ts".into()],
+        locations: vec![vec![Segment::Text {
+            text: "src/app.ts".into(),
+        }]],
         locations_redacted: false,
+        marker_lookalike: false,
         incomplete: false,
         operation_fingerprint: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
         expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
@@ -148,4 +183,17 @@ fn approval_values_match_fixture() {
     for d in &all {
         assert!(parsed.contains(d), "{d:?} has no fixture value");
     }
+
+    // #204 round 1 review: the rule names of redaction markers (CONVENTIONS §0 rule 10 (a)).
+    let rules: Vec<&str> = all_rules().into_iter().map(RedactionRule::as_str).collect();
+    let unique: BTreeSet<String> = rules.iter().map(|r| (*r).to_string()).collect();
+    assert_eq!(unique.len(), rules.len(), "two rules share a name");
+    assert_eq!(unique, set(&fixture, "redaction_rules"));
+
+    // #176 round 2 review: one segment of each kind, exactly as the TS guard reads them.
+    assert_eq!(
+        serde_json::to_value(all_segments()).unwrap(),
+        fixture["segments"],
+        "a Segment kind or its fields drifted from the TS contract fixture"
+    );
 }

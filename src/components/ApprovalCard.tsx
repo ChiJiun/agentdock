@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
-  APPROVALS_POLL_MS, LITERAL_MARKER, approvalResolve, approvalReveal, approvalsPending, singleLine, visibleCommand,
-  type ApprovalReveal, type ApprovalView, type Decision, type ResolveError,
+  APPROVALS_POLL_MS, approvalResolve, approvalReveal, approvalsPending, isKnownRule, looksLikeChipLabel, looksLikeMarker,
+  segmentCuts, segmentHides, singleLine, visibleCommand,
+  type ApprovalReveal, type ApprovalView, type Decision, type ResolveError, type Segment,
 } from '../ipc/approvals';
 import type { ApprovalState } from '../ipc/contract';
 import { ipcErrorCode } from '../ipc/trust';
@@ -84,6 +85,85 @@ function ApprovalActions({ disabled, approveDisabled, describedBy, onDecide }: {
 /** Agent text and the command box keep their own left-to-right direction, isolated from the card (#149 reviews). Inline, so no stylesheet can drop it. */
 const ISOLATED = { direction: 'ltr', unicodeBidi: 'isolate' } as const;
 
+type Visible = (text: string) => { text: string; hidden: boolean };
+type Shown = { parts: Segment[]; hidden: boolean };
+
+/** Segments with every text made visible by `show`; markers stay markers, text stays text. */
+function shownParts(segments: Segment[], show: Visible): Shown {
+  let hidden = false;
+  const parts = segments.map((s): Segment => {
+    if (s.kind !== 'text') return s;
+    const v = show(s.text);
+    hidden ||= v.hidden;
+    return { kind: 'text', text: v.text };
+  });
+  return { parts, hidden };
+}
+
+/**
+ * A marker AgentDock wrote (#176 round 2 review): an element of its own with a border, a background and an icon,
+ * named for screen readers. The agent's text is only ever a text node, so no text it sends can draw one.
+ */
+function Marker({ segment }: { segment: Exclude<Segment, { kind: 'text' }> }) {
+  const tr = useT();
+  const depth = segment.kind === 'redacted' && !segmentHides(segment);
+  const cut = segment.kind === 'truncated' || depth;
+  let label: string;
+  let copy: string;
+  if (segment.kind === 'truncated') {
+    label = tr('approval.marker.truncated', { count: segment.omitted });
+    copy = `[cut: ${segment.omitted} chars]`;
+  } else if (depth) {
+    label = tr('approval.marker.depth');
+    copy = '[cut: nested]';
+  } else {
+    label = isKnownRule(segment.rule)
+      ? tr('approval.marker.redacted', { rule: tr(`approval.marker.rule.${segment.rule}`) })
+      : tr('approval.marker.redactedOther');
+    copy = `[hidden: ${segment.rule}]`;
+  }
+  return <span className={`approval-marker approval-marker-${cut ? 'truncated' : 'redacted'}`} role="img" aria-label={label} data-copy={copy}>
+    <svg aria-hidden="true" focusable="false" viewBox="0 0 12 12" width="10" height="10">
+      {cut
+        ? <><circle cx="2" cy="6" r="1.3" fill="currentColor"/><circle cx="6" cy="6" r="1.3" fill="currentColor"/><circle cx="10" cy="6" r="1.3" fill="currentColor"/></>
+        : <><path d="M3.5 5V3.5a2.5 2.5 0 0 1 5 0V5" fill="none" stroke="currentColor" strokeWidth="1.4"/><rect x="2" y="5" width="8" height="6" rx="1" fill="currentColor"/></>}
+    </svg>
+    <span aria-hidden="true">{label}</span>
+  </span>;
+}
+
+/**
+ * Copying from a card that holds a marker (#176 round 3 review, #204 round 1 review): what the browser copies of a
+ * chip is not what runs, so the card takes the copy over whenever the selection touches a box that holds a marker,
+ * wherever the selection starts (the title, a warning, Ctrl+A). The listener is on the document, in the capture
+ * phase: the copy event is dispatched on the element the selection starts in, which may be outside the card.
+ * Only a selection that lies inside one such box is written, with each marker as its `data-copy` placeholder
+ * (`[hidden: <rule>]`, `[cut: …]`, never the chip's label); any other selection that touches one writes an empty
+ * clipboard, because what the browser would copy skips the chip without saying so. {@link ApprovalCard} warns that
+ * a copy is not what runs.
+ */
+export function guardCopy(card: HTMLElement, e: { clipboardData: Pick<DataTransfer, 'setData'> | null; preventDefault: () => void }) {
+  const selection = window.getSelection();
+  if (selection === null || selection.rangeCount === 0 || selection.isCollapsed || e.clipboardData === null) return;
+  const range = selection.getRangeAt(0);
+  const touched = [...card.querySelectorAll('pre.approval-command, .approval-locations code')]
+    .filter(box => box.querySelector('[data-copy]') !== null && range.intersectsNode(box));
+  if (touched.length === 0) return;
+  e.preventDefault();
+  const [box] = touched;
+  if (touched.length !== 1 || box === undefined || !box.contains(range.startContainer) || !box.contains(range.endContainer)) {
+    e.clipboardData.setData('text/plain', '');
+    return;
+  }
+  const fragment = range.cloneContents();
+  for (const m of [...fragment.querySelectorAll('[data-copy]')]) m.replaceWith(document.createTextNode(m.getAttribute('data-copy') ?? ''));
+  e.clipboardData.setData('text/plain', fragment.textContent ?? '');
+}
+
+function Parts({ parts }: { parts: Segment[] }) {
+  return <>{parts.map((p, i) => p.kind === 'text' ? <Fragment key={i}>{p.text}</Fragment> : <Marker key={i} segment={p}/>)}</>;
+}
+
 export type RevealResult = { ok: true; value: ApprovalReveal } | { ok: false; error: ResolveError };
 
 export interface ApprovalCardProps {
@@ -103,10 +183,11 @@ export interface ApprovalCardProps {
  * direction-changing character is shown as `⟨U+XXXX⟩`, #149 review B2). An ACP title is the
  * agent's own, unverified description, on one line in its own box (a quote inside it closes
  * nothing), and never stands in for the command (ADR-0002 PRL-8, #135 review B1). A host-policy
- * title is AgentDock's and its command box holds the operation's target. Warnings: the card
- * cannot show everything, part of the command or a location redacted, invisible, right-to-left or
- * look-alike characters in the command, the title or a location, literal marker text in the
- * original, no command at all. A card that cannot show everything is only denied (#149 round 3
+ * title is AgentDock's and its command box holds the operation's target. What AgentDock hid or cut
+ * arrives as a marker segment and is drawn by {@link Marker}; text is never parsed into one
+ * (#176 round 2 review). Warnings: the card cannot show everything, part of the command or a
+ * location redacted, invisible, right-to-left or look-alike characters in the command, the title or
+ * a location, text that looks like a marker (shown or original), no command at all. A card that cannot show everything is only denied (#149 round 3
  * review; the backend refuses otherwise). A card that hid anything is approved only after "Show
  * original" fetched the unredacted input (#149 round 2 review; the backend refuses otherwise): it
  * lives in this component's state only and is gone when the card closes. Deny never waits for a
@@ -124,6 +205,13 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   const [revealError, setRevealError] = useState<ResolveError>();
   const originalRef = useRef<HTMLDivElement>(null);
   const revealedNow = useRef(false);
+  const cardRef = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    const onCopy = (e: ClipboardEvent) => { if (cardRef.current !== null) guardCopy(cardRef.current, e); };
+    document.addEventListener('copy', onCopy, true);
+    return () => document.removeEventListener('copy', onCopy, true);
+  }, []);
 
   const reveal = useCallback(async () => {
     if (onReveal === undefined || revealBusy.current) return;
@@ -177,46 +265,60 @@ export function ApprovalCard({ approval, onResolve, onReveal, resolved }: Approv
   const host = approval.source === 'host_policy';
   // An agent title may be Chinese with full-width punctuation: only what runs is checked for look-alikes.
   const title = singleLine(approval.title, host);
-  const command = approval.command === undefined ? undefined : visibleCommand(approval.command);
-  const locations = approval.locations.map(l => singleLine(l));
+  const command = approval.command === undefined ? undefined : shownParts(approval.command, t => visibleCommand(t));
+  const locations = approval.locations.map(l => shownParts(l, t => singleLine(t)));
   const originalCommand = original?.command === undefined ? undefined : visibleCommand(original.command);
   const originalLocations = (original?.locations ?? []).map(l => singleLine(l));
-  const hidesSomething = approval.command_redacted || approval.locations_redacted;
+  // What the segments say is read with what the backend says: either one means the card hid or cut something
+  // (#176 round 3 review). A rule this build does not know hides.
+  const allSegments = [...(approval.command ?? []), ...approval.locations.flat()];
+  const hidBySegments = allSegments.some(segmentHides);
+  const flagHides = approval.command_redacted || approval.locations_redacted;
+  const hidesSomething = flagHides || hidBySegments;
   const needsReveal = hidesSomething && original === undefined;
-  // The backend sets `incomplete` whenever it cut the command; `command_truncated` alone blocks too.
-  const incomplete = approval.incomplete || approval.command_truncated;
+  // Only U+FFFD tells: the backend shows a reserved character with it and sets the flag without any marker.
+  const replacedChars = allSegments.some(s => s.kind === 'text' && s.text.includes('\uFFFD'));
+  const reservedOnly = flagHides && !hidBySegments && replacedChars;
+  const hasMarker = allSegments.some(s => s.kind !== 'text');
+  // The backend sets `incomplete` whenever it cut the command; `command_truncated` alone blocks too, and so does a cut marker.
+  const incomplete = approval.incomplete || approval.command_truncated || allSegments.some(segmentCuts);
+  const markerLookalike = approval.marker_lookalike ||
+    allSegments.some(s => s.kind === 'text' && looksLikeChipLabel(s.text));
   const hiddenChars = [title, command, originalCommand, ...locations, ...originalLocations]
     .some(v => v?.hidden === true);
   const literalMarker = original !== undefined &&
-    [original.command ?? '', ...original.locations].some(t => LITERAL_MARKER.test(t));
+    [original.command ?? '', ...original.locations].some(looksLikeMarker);
   const warn = (name: string) => `approval-${name}-${approval.approval_id}`;
   // [class suffix, text, shown]; each is also named by the Approve button (aria-describedby).
   const warnings = ([
     ['incomplete', 'approval.incomplete', incomplete],
     ['no-command', host ? 'approval.noTarget' : 'approval.noCommand', command === undefined],
-    ['redacted', original === undefined ? 'approval.commandRedacted' : 'approval.revealedNotice', hidesSomething],
+    ['redacted', original === undefined ? 'approval.commandRedacted' : 'approval.revealedNotice', hidesSomething && !reservedOnly],
+    ['reserved', original === undefined ? 'approval.commandReserved' : 'approval.revealedNotice', reservedOnly],
     ['hidden-chars', 'approval.commandHiddenChars', hiddenChars],
+    ['marker-lookalike', 'approval.markerLookalike', markerLookalike],
     ['literal-marker', 'approval.literalMarker', literalMarker],
+    ['copy-note', 'approval.copyNote', hasMarker],
   ] satisfies [string, MessageKey, boolean][]).filter(([, , shown]) => shown);
   const describedBy = warnings.length === 0 ? undefined : warnings.map(([name]) => warn(name)).join(' ');
   const revealedLabel = `approval-revealed-${approval.approval_id}`;
-  return <article className="approval-card" data-approval-id={approval.approval_id} aria-labelledby={headingId}>
+  return <article className="approval-card" ref={cardRef} data-approval-id={approval.approval_id} aria-labelledby={headingId}>
     <h3 id={headingId} tabIndex={-1}>{heading}</h3>
     <p className={host ? 'approval-title approval-title-host' : 'approval-title'}>
       <span className="approval-title-label">{tr(host ? 'approval.hostTitle' : 'approval.agentTitle')}</span>
       {' '}
       <span className="approval-title-text" style={ISOLATED}>{title.text}</span>
     </p>
-    {command !== undefined && <pre className="approval-command" style={ISOLATED} aria-describedby={describedBy}>{command.text}</pre>}
+    {command !== undefined && <pre className="approval-command" style={ISOLATED} aria-describedby={describedBy}><Parts parts={command.parts}/></pre>}
     {warnings.map(([name, key]) => <p key={name} id={warn(name)} className={`approval-warning approval-${name}`}
-      aria-live={name === 'redacted' ? 'polite' : undefined}>{tr(key)}</p>)}
+      aria-live={name === 'redacted' || name === 'reserved' ? 'polite' : undefined}>{tr(key)}</p>)}
     {locations.length > 0 && <div className="approval-locations">
       <small>{tr('approval.locations')}</small>
-      <ul>{locations.map((location, i) => <li key={`${i}-${location.text}`}><code style={ISOLATED}>{location.text}</code></li>)}</ul>
+      <ul>{locations.map((location, i) => <li key={i}><code style={ISOLATED}><Parts parts={location.parts}/></code></li>)}</ul>
     </div>}
     {needsReveal && <p className="approval-reveal-row">
       <button type="button" className="approval-reveal" disabled={revealing || submitting || onReveal === undefined}
-        aria-describedby={warn('redacted')} onClick={() => { void reveal(); }}>
+        aria-describedby={warn(reservedOnly ? 'reserved' : 'redacted')} onClick={() => { void reveal(); }}>
         {revealing ? tr('approval.revealing') : tr('approval.reveal')}
       </button>
       {revealError !== undefined && <span className="approval-reveal-error" role="status">{tr(ERROR_LINES[revealError])}</span>}

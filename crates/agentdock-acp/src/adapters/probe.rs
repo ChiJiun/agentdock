@@ -6,10 +6,11 @@
 //! user signs in with the agent's own CLI; whether AgentDock should ever authenticate for the
 //! agent is decided after the owner's walkthrough (P9-2b step 4, README open question 30).
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use agentdock_core::redact::Redactor;
+use agentdock_core::redact::{Redactor, MIN_KNOWN_SECRET_LEN};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -106,8 +107,13 @@ pub struct AdapterReport {
     /// Meaningful only when `stage` is `done`; earlier stages listed no modes.
     pub saved_mode_status: ModeStatus,
     /// Redacted (P2-7, plus the values of `auth_env_names`), at most
-    /// [`STDERR_TAIL_MAX_BYTES`]; only for the failures of `ProbeFailure::shows_stderr`.
+    /// [`STDERR_TAIL_MAX_BYTES`]; only for the failures of `ProbeFailure::shows_stderr`. `None`
+    /// when an `auth_env_names` value is shorter than `MIN_KNOWN_SECRET_LEN` (8) characters or not
+    /// UTF-8, since such a value could not be redacted.
     pub stderr_tail: Option<String>,
+    /// The failure shows stderr but it was withheld for that reason, so the UI never says the
+    /// agent printed nothing when it did (`stderr_tail` is then `None`).
+    pub stderr_withheld: bool,
 }
 
 /// Starts `cfg` with `scratch_cwd` as its working directory (the caller creates it empty and
@@ -134,6 +140,7 @@ pub async fn connection_test(
         saved_mode: cfg.permission_mode.clone(),
         saved_mode_status: ModeStatus::NotSet,
         stderr_tail: None,
+        stderr_withheld: false,
     };
     let timeouts = AcpTimeouts {
         initialize: timeout,
@@ -169,39 +176,70 @@ pub async fn connection_test(
         None => report.stage = ProbeStage::Done,
         Some(failure) => {
             report.error_code = Some(failure);
-            let raw = stderr.get();
-            if failure.shows_stderr() && !raw.is_empty() {
-                let auth = Redactor::new(&auth_env_values(cfg), &[]);
-                report.stderr_tail = Some(stderr_for_report(&raw, &[&auth, redactor]));
+            if failure.shows_stderr() {
+                let auth = auth_values(cfg.auth_env_names.iter().filter_map(std::env::var_os));
+                report.stderr_withheld = auth.is_none();
+                report.stderr_tail =
+                    auth.and_then(|auth| report_stderr(&stderr.get(), &auth, redactor));
             }
         }
     }
     report
 }
 
-/// The host values the agent receives through `auth_env_names`: secrets whatever their name.
-fn auth_env_values(cfg: &AdapterConfig) -> Vec<String> {
-    cfg.auth_env_names
-        .iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .collect()
+/// The host values the agent receives through `auth_env_names` (secrets whatever their name),
+/// or `None` when one of them could not be redacted (shorter than `MIN_KNOWN_SECRET_LEN` or not
+/// UTF-8): no stderr is better than a leaked value. Empty values hold nothing to leak.
+fn auth_values(values: impl Iterator<Item = OsString>) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for value in values {
+        let value = value.into_string().ok()?;
+        if value.is_empty() {
+            continue;
+        }
+        if value.chars().count() < MIN_KNOWN_SECRET_LEN {
+            return None;
+        }
+        out.push(value);
+    }
+    Some(out)
 }
 
-/// The redacted end of `raw`, at most [`STDERR_TAIL_MAX_BYTES`]. Only the last
-/// [`STDERR_WINDOW_BYTES`] (from the next line start) are redacted: `redact_text` keeps the
-/// *start* of an over-long text, which would drop the final error. Redaction runs before the
-/// final cut, so a cut never leaves part of a secret unmatched.
-fn stderr_for_report(raw: &str, redactors: &[&Redactor]) -> String {
+/// `raw` redacted by `redactor` plus the `auth` values in a single pass (two passes in sequence
+/// would let one pass's pattern rules split the other's known secrets), then bounded.
+fn report_stderr(raw: &str, auth: &[String], redactor: &Redactor) -> Option<String> {
+    stderr_for_report(raw, &redactor.with_extra_known_secrets(auth))
+}
+
+/// The redacted end of `raw`, at most [`STDERR_TAIL_MAX_BYTES`], or `None` if nothing but
+/// whitespace is left. Only the last [`STDERR_WINDOW_BYTES`] are redacted: `redact_text` keeps
+/// the *start* of an over-long text, which would drop the final error. Redaction runs before
+/// the final cut, so a cut never leaves part of a secret unmatched.
+///
+/// A window that starts inside a line skips to the next line, but only within the part the
+/// final cut may drop, so the last [`STDERR_TAIL_MAX_BYTES`] are always redacted. Without such a
+/// line break the window starts inside a token that may be the end of a secret: everything up
+/// to the first whitespace is dropped after redaction (markers hold no whitespace).
+fn stderr_for_report(raw: &str, redactor: &Redactor) -> Option<String> {
     let mut window = tail(raw, STDERR_WINDOW_BYTES);
-    if window.len() < raw.len() {
-        if let Some(newline) = window.find('\n') {
-            window = &window[newline + 1..];
+    let mut mid_token = false;
+    if window.len() < raw.len() && !raw[..raw.len() - window.len()].ends_with('\n') {
+        let head = STDERR_WINDOW_BYTES - STDERR_TAIL_MAX_BYTES;
+        match window.as_bytes()[..head.min(window.len())]
+            .iter()
+            .position(|&b| b == b'\n')
+        {
+            Some(newline) => window = &window[newline + 1..],
+            None => mid_token = true,
         }
     }
-    let redacted = redactors
-        .iter()
-        .fold(window.to_owned(), |text, r| r.redact_text(&text).value);
-    tail(&redacted, STDERR_TAIL_MAX_BYTES).to_owned()
+    let mut redacted = redactor.redact_text(window).value;
+    if mid_token {
+        let start = redacted.find(char::is_whitespace).unwrap_or(redacted.len());
+        redacted.drain(..start);
+    }
+    let out = tail(&redacted, STDERR_TAIL_MAX_BYTES);
+    (!out.trim().is_empty()).then(|| out.to_owned())
 }
 
 fn start_failure(e: &AcpError) -> ProbeFailure {
@@ -386,6 +424,7 @@ mod tests {
             saved_mode: None,
             saved_mode_status: ModeStatus::NotSet,
             stderr_tail: None,
+            stderr_withheld: false,
         };
         let long = "v".repeat(MAX_AGENT_TEXT_CHARS + 5);
         let info = InitializeInfo {
@@ -486,18 +525,32 @@ mod tests {
             saved_mode: None,
             saved_mode_status: ModeStatus::NotSet,
             stderr_tail: None,
+            stderr_withheld: false,
         }
     }
 
     const SECRET: &str = "plain-cred-0123456789abcdef";
 
+    /// 200 bytes that redact to a 23-byte marker: a window full of it shrinks far below the
+    /// final cut, so whatever the window starts with reaches the output.
+    fn long_secret() -> String {
+        format!("long-{}", "L".repeat(195))
+    }
+
+    fn app_redactor() -> Redactor {
+        Redactor::new(&[SECRET.to_string(), long_secret()], &[])
+    }
+
+    fn head(text: &str) -> &str {
+        &text[..text.len().min(40)]
+    }
+
     #[test]
     fn stderr_is_redacted_before_the_tail_is_cut() {
-        let redactor = Redactor::new(&[SECRET.to_string()], &[]);
         // The last STDERR_TAIL_MAX_BYTES start 10 bytes before the end of the secret.
         let after = "y".repeat(STDERR_TAIL_MAX_BYTES - 10);
         let raw = format!("{}\n{SECRET}{after}", "p".repeat(100));
-        let out = stderr_for_report(&raw, &[&redactor]);
+        let out = stderr_for_report(&raw, &app_redactor()).unwrap();
         assert!(out.len() <= STDERR_TAIL_MAX_BYTES && out.ends_with(&after));
         assert!(!out.contains(&SECRET[SECRET.len() - 10..]), "{out}");
     }
@@ -510,24 +563,107 @@ mod tests {
         let redactor = Redactor::new(&[short.to_string()], &[]);
         let mut raw = format!("{short} ").repeat(64 * 1024 / 9);
         raw.push_str("\nFINAL ERROR");
-        let out = stderr_for_report(&raw, &[&redactor]);
+        let out = stderr_for_report(&raw, &redactor).unwrap();
         assert!(out.ends_with("FINAL ERROR"), "{}", tail(&out, 80));
         assert!(!out.contains(short));
         assert!(out.len() <= STDERR_TAIL_MAX_BYTES);
     }
 
     #[test]
-    fn every_redactor_applies() {
-        let first = Redactor::new(&[SECRET.to_string()], &[]);
-        let second = Redactor::new(&["second-secret-value".to_string()], &[]);
-        let out = stderr_for_report(
-            &format!("a {SECRET} b second-secret-value c"),
-            &[&first, &second],
+    fn a_last_line_longer_than_the_window_is_kept() {
+        let raw = format!("first\n{}END\n", "word ".repeat(2000));
+        let out = stderr_for_report(&raw, &app_redactor()).unwrap();
+        assert!(out.ends_with(" END\n"), "{}", tail(&out, 40));
+        assert!(out.len() > STDERR_TAIL_MAX_BYTES - 10);
+    }
+
+    #[test]
+    fn a_window_cut_inside_a_line_starts_at_the_next_line() {
+        // The window starts 10 bytes before the end of SECRET, whose line ends 6 bytes later.
+        let lines = format!("{}\n", long_secret()).repeat(40);
+        let pad = STDERR_WINDOW_BYTES - 16 - lines.len();
+        let raw = format!(
+            "first line\n{SECRET} rest\n{}\n{lines}",
+            "q".repeat(pad - 1)
         );
+        let out = stderr_for_report(&raw, &app_redactor()).unwrap();
+        assert!(out.starts_with("qqq"), "{}", head(&out));
+        assert!(!out.contains(&SECRET[SECRET.len() - 10..]) && !out.contains("rest"));
+    }
+
+    #[test]
+    fn a_window_cut_inside_a_token_drops_the_token() {
+        let words = format!("{} ", long_secret()).repeat(38);
+        let raw = format!("{} {words}", "Z".repeat(3000));
+        let out = stderr_for_report(&raw, &app_redactor()).unwrap();
+        assert!(!out.contains('Z'), "{}", head(&out));
         assert!(
-            !out.contains(SECRET) && !out.contains("second-secret-value"),
-            "{out}"
+            out.starts_with(" [REDACTED:known_secret] "),
+            "{}",
+            head(&out)
         );
-        assert!(out.starts_with("a ") && out.ends_with(" c"));
+    }
+
+    #[test]
+    fn nothing_but_whitespace_or_a_cut_token_gives_none() {
+        let redactor = app_redactor();
+        assert_eq!(stderr_for_report(&"x".repeat(9000), &redactor), None);
+        assert_eq!(stderr_for_report(" \n ", &redactor), None);
+        assert_eq!(stderr_for_report("", &redactor), None);
+    }
+
+    #[test]
+    fn an_app_secret_holding_a_pattern_is_redacted_whole() {
+        // An `sk-` api_key pattern inside the app's known secret: matched first, it would leave
+        // the secret's ends visible.
+        let app = "pw!sk-abcdefghijklmnopqrstuvwxyz0123.TAILPART99";
+        let out = report_stderr(
+            &format!("error: {app} end"),
+            &["auth-value-0123".to_string()],
+            &Redactor::new(&[app.to_string()], &[]),
+        );
+        assert_eq!(out.as_deref(), Some("error: [REDACTED:known_secret] end"));
+    }
+
+    #[test]
+    fn overlapping_app_and_auth_secrets_leave_no_fragment() {
+        for (app, auth) in [
+            ("XXabcdefgh12YYzzQQ", "abcdefgh12"),
+            ("abcdefgh12", "XXabcdefgh12YYzzQQ"),
+        ] {
+            let out = report_stderr(
+                &format!("e {app} e {auth} e"),
+                &[auth.to_string()],
+                &Redactor::new(&[app.to_string()], &[]),
+            );
+            assert_eq!(
+                out.as_deref(),
+                Some("e [REDACTED:known_secret] e [REDACTED:known_secret] e"),
+                "app {app}, auth {auth}"
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn non_utf8() -> OsString {
+        use std::os::windows::ffi::OsStringExt;
+        OsString::from_wide(&[0xD800, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48])
+    }
+
+    #[cfg(unix)]
+    fn non_utf8() -> OsString {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(vec![0xff; 9])
+    }
+
+    #[test]
+    fn auth_values_that_cannot_be_redacted_withhold_stderr() {
+        let os = |values: &[&str]| values.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            auth_values(os(&["12345678", ""]).into_iter()),
+            Some(vec!["12345678".to_string()])
+        );
+        assert_eq!(auth_values(os(&["12345678", "1234567"]).into_iter()), None);
+        assert_eq!(auth_values(vec![non_utf8()].into_iter()), None);
     }
 }

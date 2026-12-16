@@ -1,13 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/check_view.json';
-import { ChecksPanel, RUN_ERRORS, failedCount } from './ChecksPanel';
+import { ChecksPanel, ChecksTab, RUN_ERRORS, failedCount } from './ChecksPanel';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import { CHECK_STATES } from '../ipc/contract';
-import { badgeOf, displayCommand, isCheckView, type CheckBadge, type CheckState, type CheckView } from '../ipc/checks';
+import {
+  badgeOf, displayCommand, isCheckView, isChecksHold, type CheckBadge, type ChecksHold, type CheckState, type CheckView,
+} from '../ipc/checks';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -38,14 +43,15 @@ function handlers(): Handlers {
 }
 
 async function render(
-  checks: CheckView[], taskState = 'verifying', h: Handlers = handlers(), locale: Locale = 'en-US',
+  checks: CheckView[], taskState = 'verifying', h: Handlers = handlers(), locale: Locale = 'en-US', onOpenSettings?: () => void,
+  hold: ChecksHold | null = null,
 ) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
     root?.render(<LanguageProvider locale={locale}>
-      <ChecksPanel checks={checks} taskState={taskState} onRun={h.onRun} onCancel={h.onCancel} loadLog={h.loadLog}/>
+      <ChecksPanel checks={checks} hold={hold} taskState={taskState} onRun={h.onRun} onCancel={h.onCancel} loadLog={h.loadLog} onOpenSettings={onOpenSettings}/>
     </LanguageProvider>);
   });
   return { page: container, h };
@@ -191,7 +197,7 @@ describe('ChecksPanel', () => {
   it('ipc_module_exposes_no_result_writer', async () => {
     const mod = await import('../ipc/checks');
     expect(Object.keys(mod).sort()).toEqual(
-      ['badgeOf', 'checkLog', 'checksCancel', 'checksList', 'checksRun', 'displayCommand', 'isCheckView']);
+      ['badgeOf', 'checkLog', 'checksCancel', 'checksHold', 'checksList', 'checksRun', 'displayCommand', 'isCheckView', 'isChecksHold']);
   });
 
   it('ipc_fixture_matches_type_guard', () => {
@@ -225,11 +231,113 @@ describe('ChecksPanel', () => {
     expect(en['checks.blocked.outcome_unknown']).toBe('BLOCKED — result unknown after restart');
   });
 
+  it('verifying_without_rows_shows_the_reason_and_a_link_to_settings_checks', async () => {
+    const open = vi.fn();
+    const { page } = await render([], 'verifying', handlers(), 'en-US', open);
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(en['checks.emptyNoRow']);
+    expect(page.textContent).toContain(en['checks.emptyAgentNote']);
+    await act(async () => button(page, en['checks.settingsLink']).click());
+    expect(open).toHaveBeenCalledTimes(1);
+  });
+
+  it('verifying_without_rows_names_checks_config_invalid_after_a_refused_run', async () => {
+    const h = handlers();
+    h.onRun.mockRejectedValue({ code: 'checks_config_invalid', message: 'raw' });
+    const { page } = await render([], 'verifying', h, 'zh-TW', () => undefined);
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.emptyNoRow']);
+    await act(async () => button(page, zh['checks.run']).click());
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.emptyInvalid']);
+    expect(page.querySelector('[data-checks-reason]')!.textContent).toContain(zh['checks.settingsLink']);
+  });
+
+  it('run_again_in_the_checks_tab_calls_checks_run_with_the_task_id_and_no_rerun_command', async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    tauri.invoke.mockReset();
+    tauri.invoke.mockResolvedValue(undefined);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US">
+        <ChecksTab taskId="tsk_a" taskState="verifying" poll={{ checks: [view({ state: 'errored' })], hold: null, loaded: true }}/>
+      </LanguageProvider>);
+    });
+    await act(async () => button(container!, en['checks.run']).click());
+    expect(tauri.invoke.mock.calls).toEqual([['checks_run', { taskId: 'tsk_a' }]]);
+    delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+  });
+
   it('run_error_is_shown_with_its_code_text', async () => {
     const h = handlers();
     h.onRun.mockRejectedValue({ code: 'conflict', message: 'task is not verifying' });
     const { page } = await render([], 'verifying', h);
     await act(async () => button(page, en['checks.run']).click());
     expect(page.querySelector('[role="alert"]')?.textContent).toBe(en['checks.error.conflict']);
+  });
+
+  it('hold_fixture_matches_type_guard', () => {
+    expect(isChecksHold(fixture.hold)).toBe(true);
+    expect(isChecksHold({ ...fixture.hold, code: 'other' })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, files: 'gen.txt' })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, dirty: 'yes' })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, branch_changed: undefined })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, head: 7 })).toBe(false);
+    expect(isChecksHold({ ...fixture.hold, tested_head: null, head: null })).toBe(true);
+    expect(isChecksHold(null)).toBe(false);
+  });
+
+  it('hold_explains_the_reason_lists_files_and_the_way_out_in_both_languages', async () => {
+    const hold = { ...fixture.hold, head_changed: true } as ChecksHold;
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const { page } = await render([view()], 'verifying', handlers(), locale, undefined, hold);
+      const text = page.querySelector('.checks-hold')?.textContent ?? '';
+      for (const key of ['checks.hold.title', 'checks.hold.dirty', 'checks.hold.files'] as const) {
+        expect(text, `${locale} ${key}`).toContain(catalog[key]);
+      }
+      // The two short SHAs are shown, and the way out of the dirty case names the current HEAD.
+      expect(text).toContain(hold.tested_head ?? 'missing');
+      expect(text).toContain(hold.head ?? 'missing');
+      expect(text).toContain(catalog['checks.hold.howDirty'].replace('{head}', hold.head ?? ''));
+      for (const file of fixture.hold.files) expect(text).toContain(file);
+      expect(button(page, catalog['checks.run']).disabled).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('hold_is_hidden_without_a_hold_or_outside_verifying', async () => {
+    const none = await render([view()], 'verifying');
+    expect(none.page.querySelector('.checks-hold')).toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+    const review = await render([view()], 'review', handlers(), 'en-US', undefined, fixture.hold as ChecksHold);
+    expect(review.page.querySelector('.checks-hold')).toBeNull();
+  });
+
+  it('hold_for_a_moved_head_only_says_to_rerun_and_for_a_branch_change_to_switch_back', async () => {
+    const moved = { ...fixture.hold, dirty: false, head_changed: true } as ChecksHold;
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const { page } = await render([view()], 'verifying', handlers(), locale, undefined, moved);
+      const text = page.querySelector('.checks-hold')?.textContent ?? '';
+      expect(text).toContain(catalog['checks.hold.howHead'].replace('{head}', moved.head ?? '').replace('{tested}', moved.tested_head ?? ''));
+      expect(text).not.toContain(catalog['checks.hold.dirty']);
+      act(() => root?.unmount());
+      container?.remove();
+      const detached = { ...moved, head_changed: false, branch_changed: true, files: [], head: null } as ChecksHold;
+      const again = await render([view()], 'verifying', handlers(), locale, undefined, detached);
+      const second = again.page.querySelector('.checks-hold')?.textContent ?? '';
+      expect(second).toContain(catalog['checks.hold.branch']);
+      expect(second).toContain(catalog['checks.hold.howBranch']);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('refused_rerun_shows_the_worktree_changed_text', async () => {
+    const h = handlers();
+    h.onRun.mockRejectedValue({ code: 'worktree_changed_after_checks', message: 'the worktree has changes' });
+    const { page } = await render([], 'verifying', h);
+    await act(async () => button(page, en['checks.run']).click());
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe(en['checks.error.worktree_changed_after_checks']);
   });
 });

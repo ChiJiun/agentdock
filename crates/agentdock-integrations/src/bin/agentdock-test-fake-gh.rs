@@ -12,6 +12,12 @@
 //! (optional) and the rule was used fewer than `max_uses` times before (optional; counted from
 //! the log). The first matching rule wins; no match exits with 99.
 //!
+//! `write_files` (P9-4): `{"file name": "content"}` is written into the directory that follows
+//! `--dir` in the arguments (a stand-in for `gh release download`).
+//!
+//! `copy_self` (P9-4): a file name; the fake copies its own executable under that name into the
+//! `--dir` directory (a stand-in installer that logs how it was started, see `write_files`).
+//!
 //! `pid_tree: true` (P7-3 review round 3: the kill is proved by observable state, not by a
 //! time window): as soon as the rule is chosen, before logging or anything else, the process
 //! writes `started.pid`, then starts a grandchild (itself with [`GRANDCHILD_ARG`]) that writes
@@ -113,6 +119,28 @@ fn run() -> i32 {
     // Proves the process was (not) killed during the sleep: only a survivor creates the file.
     if let Some(name) = rule.get("touch_after_sleep").and_then(Value::as_str) {
         let _ = std::fs::File::create(dir.join(name));
+    }
+    // P9-4: `gh release download` stand-in: writes `{"name": "content"}` into the `--dir` value.
+    if let (Some(files), Some(target)) = (
+        rule.get("write_files").and_then(Value::as_object),
+        argv.iter()
+            .position(|a| a == "--dir")
+            .and_then(|i| argv.get(i + 1)),
+    ) {
+        for (name, content) in files {
+            let _ = std::fs::write(
+                Path::new(target).join(name),
+                content.as_str().unwrap_or_default(),
+            );
+        }
+    }
+    if let (Some(name), Some(target)) = (
+        rule.get("copy_self").and_then(Value::as_str),
+        argv.iter()
+            .position(|a| a == "--dir")
+            .and_then(|i| argv.get(i + 1)),
+    ) {
+        let _ = std::fs::copy(&exe, Path::new(target).join(name));
     }
     let stdout = rule.get("stdout").and_then(Value::as_str).unwrap_or("");
     {

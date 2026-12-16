@@ -4,6 +4,7 @@
 pub mod bootstrap;
 pub mod commands;
 pub mod data_dir;
+pub mod events;
 mod smoke;
 pub mod state;
 
@@ -41,6 +42,7 @@ pub fn run() {
             commands::checks::checks_list,
             commands::checks::checks_run,
             commands::checks::checks_cancel,
+            commands::checks::checks_hold,
             commands::checks::check_log,
             commands::session_config::session_config,
             commands::acceptance::acceptance_define,
@@ -50,7 +52,26 @@ pub fn run() {
             commands::approvals::approval_resolve,
             commands::approvals::approval_reveal,
             commands::legacy_data::legacy_data_copy,
-            commands::legacy_data::legacy_data_skip
+            commands::legacy_data::legacy_data_skip,
+            commands::projects::projects_list,
+            commands::projects::project_register,
+            commands::projects::project_remove,
+            commands::tasks::tasks_list,
+            commands::tasks::task_create,
+            commands::tasks::task_done,
+            commands::tasks::task_prompt,
+            commands::tasks::task_pause,
+            commands::tasks::task_stop_turn,
+            commands::tasks::task_cancel,
+            commands::tasks::task_resume,
+            commands::tasks::task_retry,
+            commands::review::review_accept_without_pr,
+            commands::transcript::task_sessions,
+            commands::transcript::transcript_page,
+            commands::update::update_check,
+            commands::update::update_install,
+            commands::update::update_settings_get,
+            commands::update::update_settings_set
         ])
         .setup(|app| {
             smoke::install(app);
@@ -124,6 +145,11 @@ fn start(app: &tauri::AppHandle) {
         // Approval expiry (P4-3a) runs only once startup succeeded (after recovery).
         if let Ok(ready) = &result {
             tauri::async_runtime::spawn(Arc::clone(&ready.approvals).run_expiry_loop());
+            events::spawn_store_change_emitter(handle.clone(), Arc::clone(&ready.store));
+            // Project services, then the 1 s task scheduler (P8-3a), also only after recovery.
+            tauri::async_runtime::spawn(commands::tasks::warm_projects_then_tick(Arc::clone(
+                ready,
+            )));
         }
         // `try_state` instead of `state`: never panic (AppState is managed in `run`).
         if let Some(state) = handle.try_state::<AppState>() {

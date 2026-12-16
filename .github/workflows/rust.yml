@@ -27,6 +27,7 @@ jobs:
     outputs:
       rust: ${{ steps.classify.outputs.rust }}
       deny: ${{ steps.classify.outputs.deny }}
+      scripts: ${{ steps.classify.outputs.scripts }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -40,11 +41,27 @@ jobs:
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+            # quotePath=false: non-ASCII names stay raw so the scripts/ grep below matches them.
+            # Separate list on purpose: ci-changes.mjs keeps its input (and outputs) unchanged.
+            git -c core.quotePath=false diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" \
+              > "$RUNNER_TEMP/changed-raw.txt"
           else
             : > "$RUNNER_TEMP/changed.txt"
+            : > "$RUNNER_TEMP/changed-raw.txt"
           fi
           node scripts/ci-changes.mjs < "$RUNNER_TEMP/changed.txt"
           for k in frontend rust deny; do grep -Eq "^$k=(true|false)$" "$GITHUB_OUTPUT"; done
+          # powershell-scripts: scripts/ or this workflow changed. Fail-safe like ci-changes.mjs:
+          # an empty list or a non-PR, non-schedule event runs it; the nightly schedule does not.
+          # The `scripts` output is decided by this inline grep, not by scripts/ci-changes.mjs.
+          scripts=false
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            scripts=false
+          elif [ "$GITHUB_EVENT_NAME" != pull_request ] || [ ! -s "$RUNNER_TEMP/changed-raw.txt" ] \
+            || grep -Eq '^(scripts/|\.github/workflows/rust\.yml$)' "$RUNNER_TEMP/changed-raw.txt"; then
+            scripts=true
+          fi
+          echo "scripts=$scripts" | tee -a "$GITHUB_OUTPUT"
 
   rust-linux:
     needs: changes
@@ -114,3 +131,27 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2
         with:
           command: check
+
+  # Not a required check of the "Protect main" ruleset: the path filter skips it on pull requests
+  # that do not touch scripts/, so it can only be required after the owner decides how to treat that.
+  powershell-scripts:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.scripts != 'false') }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: install-agentdock tests (Windows PowerShell 5.1)
+        shell: pwsh
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -Command '$PSVersionTable.PSVersion.ToString()'
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/install-agentdock.tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Runs even when the 5.1 step failed so both results are visible; the job still fails.
+      - name: install-agentdock tests (PowerShell 7)
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          pwsh -NoProfile -File scripts/tests/install-agentdock.tests.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
