@@ -545,6 +545,38 @@ pub async fn task_retry(
     task_action_in(&state, &task_id, TaskAction::Retry, &host_path_dirs()).await
 }
 
+/// One sample of every `TaskError` variant, in the order of `task_error_codes_match_fixture`'s
+/// `position`. That test compares the codes of these samples with the whole `task_view.json`
+/// `error_codes`, so a missing sample (or a variant without one) fails there; the review
+/// commands' test reuses the same list.
+#[cfg(test)]
+pub(crate) fn task_error_samples() -> Vec<TaskError> {
+    use agentdock_integrations::worktree::WorktreeError;
+    use agentdock_orchestrator::checks::CheckServiceError;
+    use agentdock_orchestrator::{ApprovalError, GuardError, OrchestratorError, PublishError};
+    vec![
+        TaskError::Transition("x".into()),
+        TaskError::NotFound,
+        TaskError::BadObjective,
+        TaskError::ProjectUnavailable,
+        TaskError::AdapterUnavailable,
+        TaskError::CommitMessageRequired,
+        TaskError::ChecksRunning,
+        TaskError::Uninterruptible,
+        TaskError::NoLiveTurn,
+        TaskError::Worktree(WorktreeError::NotARepository),
+        TaskError::Session(OrchestratorError::Closed),
+        TaskError::Checks(CheckServiceError::WrongState),
+        TaskError::Publish(PublishError::NotFound),
+        TaskError::Store(agentdock_store::Error::AlreadyOpen),
+        TaskError::Approval(ApprovalError::NotFound),
+        TaskError::Guard(GuardError::Denied),
+        TaskError::CommittedStillDirty,
+        TaskError::WorktreeChangedAfterChecks,
+        TaskError::UnverifiedItems { ids: vec![] },
+    ]
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -650,9 +682,8 @@ mod tests {
     /// variant fails to compile there.
     #[test]
     fn task_error_codes_match_fixture() {
-        use agentdock_integrations::worktree::WorktreeError;
         use agentdock_orchestrator::checks::CheckServiceError;
-        use agentdock_orchestrator::{ApprovalError, GuardError, OrchestratorError, PublishError};
+        use agentdock_orchestrator::PublishError;
         let position = |e: &TaskError| match e {
             TaskError::Transition(_) => 0,
             TaskError::NotFound => 1,
@@ -674,27 +705,7 @@ mod tests {
             TaskError::WorktreeChangedAfterChecks => 17,
             TaskError::UnverifiedItems { .. } => 18,
         };
-        let samples = [
-            TaskError::Transition("x".into()),
-            TaskError::NotFound,
-            TaskError::BadObjective,
-            TaskError::ProjectUnavailable,
-            TaskError::AdapterUnavailable,
-            TaskError::CommitMessageRequired,
-            TaskError::ChecksRunning,
-            TaskError::Uninterruptible,
-            TaskError::NoLiveTurn,
-            TaskError::Worktree(WorktreeError::NotARepository),
-            TaskError::Session(OrchestratorError::Closed),
-            TaskError::Checks(CheckServiceError::WrongState),
-            TaskError::Publish(PublishError::NotFound),
-            TaskError::Store(agentdock_store::Error::AlreadyOpen),
-            TaskError::Approval(ApprovalError::NotFound),
-            TaskError::Guard(GuardError::Denied),
-            TaskError::CommittedStillDirty,
-            TaskError::WorktreeChangedAfterChecks,
-            TaskError::UnverifiedItems { ids: vec![] },
-        ];
+        let samples = task_error_samples();
         for (i, e) in samples.iter().enumerate() {
             assert_eq!(position(e), i);
         }
@@ -717,6 +728,30 @@ mod tests {
             task_error_code(&TaskError::Publish(PublishError::WorktreeNotReady)),
             "worktree_not_ready"
         );
+    }
+
+    /// `task_error_samples` has one sample per `TaskError` variant. The exhaustive `match`es only
+    /// force an arm for a new variant, not a sample, and the fixture comparison cannot see a
+    /// variant that has neither a sample nor a fixture entry: so the variants are counted in the
+    /// enum's source and compared with the samples.
+    #[test]
+    fn task_error_samples_cover_every_variant() {
+        let source = include_str!("../../../crates/agentdock-orchestrator/src/tasks/mod.rs")
+            .replace("\r\n", "\n");
+        let body = source
+            .split_once("pub enum TaskError {\n")
+            .and_then(|(_, rest)| rest.split_once("\n}\n"))
+            .map(|(body, _)| body)
+            .expect("`pub enum TaskError {` found in tasks/mod.rs");
+        let variants = body
+            .lines()
+            .filter(|l| {
+                l.strip_prefix("    ")
+                    .and_then(|r| r.chars().next())
+                    .is_some_and(|c| c.is_ascii_uppercase())
+            })
+            .count();
+        assert_eq!(variants, task_error_samples().len());
     }
 
     /// The sensitive-files message names relative paths only, bounded, without control
