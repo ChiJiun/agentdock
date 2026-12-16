@@ -110,8 +110,8 @@ mod tests {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/ipc/findings_view.json"))
                 .unwrap();
-        // Complete by `task_error_codes_match_fixture` (tasks.rs), which checks the codes of these
-        // same samples against the whole `task_view.json` `error_codes`.
+        // `task_error_table!` (tasks.rs) yields one sample per `TaskError` variant, and
+        // `task_error_codes_match_fixture` checks the same samples against `task_view.json`.
         let samples = task_error_samples();
         let codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
         assert_eq!(fixture["error_codes"], serde_json::json!(codes));

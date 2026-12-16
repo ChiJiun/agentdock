@@ -105,8 +105,9 @@ function unverifiedOf(task: TaskView): ShownItem[] {
 export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: () => void }) {
   const tr = useT();
   const { busy, error, run, alertEl } = useTaskActionRunner(task.task_id, onChanged);
-  const [confirm, setConfirm] = useState<{ items: ShownItem[]; ticked: string[] } | null>(null);
+  const [confirm, setConfirm] = useState<{ items: ShownItem[]; ticked: ShownItem[] } | null>(null);
   const completeBtn = useRef<HTMLButtonElement>(null);
+  const confirmBtn = useRef<HTMLButtonElement>(null);
   const firstBox = useRef<HTMLInputElement>(null);
   const groupEl = useRef<HTMLDivElement>(null);
   const acceptance = useRef(task.acceptance);
@@ -120,13 +121,19 @@ export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: ()
   useEffect(() => { setConfirm(null); }, [task.task_id, inReview]);
   // Focus never lands on the button that ends the task: the first checkbox, or the group itself when there is nothing to tick.
   useEffect(() => {
-    if (focusTick > 0) (firstBox.current ?? groupEl.current)?.focus();
+    if (focusTick === 0) return;
+    // Like `refocus`: leave the focus alone when the user has already moved it somewhere else that still exists.
+    const active = document.activeElement;
+    if (active === null || active === document.body || active === completeBtn.current || active === confirmBtn.current || !document.contains(active)) (firstBox.current ?? groupEl.current)?.focus();
   }, [focusTick]);
   const pause = PAUSABLE.includes(task.state);
   const cancel = !NOT_CANCELLABLE.includes(task.state);
   const retry = task.state === 'failed';
   const accept = inReview;
   if (!pause && !cancel && !retry) return null;
+  // A ticked item counts only while its description is still the one the user ticked: a rewritten description needs a new tick.
+  const descriptionOf = (item: ShownItem) => task.acceptance?.items.find(i => i.item_id === item.id)?.description ?? item.description;
+  const isTicked = (item: ShownItem) => confirm?.ticked.some(t => t.id === item.id && t.description === descriptionOf(item)) ?? false;
   const send = (e: { currentTarget: HTMLElement }) => {
     if (confirm === null) return;
     const started = task.task_id;
@@ -163,14 +170,14 @@ export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: ()
         <p>{tr('tasks.acceptWithoutPr.unverified')}</p>
         <ul>
           {confirm.items.map((item, n) => <li key={item.id}><label>
-            <input type="checkbox" ref={n === 0 ? firstBox : undefined} disabled={busy} checked={confirm.ticked.includes(item.id)}
-              onChange={ev => setConfirm({ ...confirm, ticked: ev.target.checked ? [...confirm.ticked, item.id] : confirm.ticked.filter(id => id !== item.id) })}/>
-            {' '}{task.acceptance?.items.find(i => i.item_id === item.id)?.description ?? item.description}
+            <input type="checkbox" ref={n === 0 ? firstBox : undefined} disabled={busy} checked={isTicked(item)}
+              onChange={ev => setConfirm({ ...confirm, ticked: ev.target.checked ? [...confirm.ticked.filter(t => t.id !== item.id), { id: item.id, description: descriptionOf(item) }] : confirm.ticked.filter(t => t.id !== item.id) })}/>
+            {' '}{descriptionOf(item)}
           </label></li>)}
         </ul>
       </>}
       <div className="composer-buttons">
-        <button type="button" className="primary-button" onKeyDown={e => { if (e.repeat) e.preventDefault(); }} disabled={busy || confirm.items.some(i => !confirm.ticked.includes(i.id))} onClick={send}>{tr('tasks.acceptWithoutPr.confirm')}</button>
+        <button type="button" className="primary-button" ref={confirmBtn} onKeyDown={e => { if (e.repeat) e.preventDefault(); }} disabled={busy || confirm.items.some(i => !isTicked(i))} onClick={send}>{tr('tasks.acceptWithoutPr.confirm')}</button>
         <button type="button" disabled={busy} onClick={e => { setConfirm(null); refocus(e.currentTarget, () => completeBtn.current); }}>{tr('tasks.acceptWithoutPr.back')}</button>
       </div>
     </div>}
