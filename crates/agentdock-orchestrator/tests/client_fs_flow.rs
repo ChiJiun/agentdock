@@ -483,6 +483,100 @@ async fn write_replaces_the_file_instead_of_rewriting_it() {
     );
 }
 
+/// fs_guard duty 1, canonical form: a clean-looking name that leads to a secret or protected
+/// location is judged by where it leads (`docs -> .ssh`, `cfg -> .claude`), so dropping the
+/// canonical judgement lets both through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clean_name_leading_to_a_protected_location_denied() {
+    let env = Env::new("fs canonical form");
+    std::fs::create_dir_all(env.workdir.join(".ssh")).unwrap();
+    std::fs::write(
+        env.workdir.join(".ssh").join("known_hosts"),
+        "agentdock-p46b-canon",
+    )
+    .unwrap();
+    dir_link(&env.workdir.join(".ssh"), &env.workdir.join("docs"));
+    let alias = env.workdir.join("docs").join("known_hosts");
+    let (p, text) = one_turn(&env, fs_config(&env, &alias)).await;
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(
+        &p[0],
+        "fs_read_text_file",
+        "secret_path",
+        ".ssh/known_hosts",
+    );
+    let all = serde_json::to_string(&env.events()).unwrap();
+    assert!(!all.contains("agentdock-p46b-canon"));
+
+    let env = Env::new("fs canonical form write");
+    std::fs::create_dir_all(env.workdir.join(".claude")).unwrap();
+    std::fs::write(env.workdir.join(".claude").join("notes.txt"), "notes").unwrap();
+    dir_link(&env.workdir.join(".claude"), &env.workdir.join("cfg"));
+    let alias = env.workdir.join("cfg").join("notes.txt");
+    let (p, text) = one_turn(&env, fs_config(&env, &alias)).await;
+    assert_eq!(text, "read=ok write=error -32603", "{p:?}");
+    assert_denied(
+        &p[1],
+        "fs_write_text_file",
+        "protected_path",
+        ".claude/notes.txt.out",
+    );
+    assert_eq!(entries(&env.workdir.join(".claude")), vec!["notes.txt"]);
+}
+
+#[cfg(windows)]
+fn remove_dir_link(link: &Path) {
+    std::fs::remove_dir(link).unwrap();
+}
+#[cfg(unix)]
+fn remove_dir_link(link: &Path) {
+    std::fs::remove_file(link).unwrap();
+}
+
+/// fs_guard duty 2: after the first open the agent's input is resolved again and must still be
+/// the same `ScopedPath`. Here the file the canonical path names is unchanged (the identity
+/// comparison passes), but the agent's own path now leads to another file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn input_leading_elsewhere_after_the_open_denied() {
+    let env = Env::new("fs read retarget");
+    let (a, b) = (env.workdir.join("a"), env.workdir.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::write(a.join("f.txt"), "agentdock-p46b-retarget").unwrap();
+    std::fs::write(b.join("f.txt"), "other").unwrap();
+    let via = env.workdir.join("via");
+    dir_link(&a, &via);
+    let swaps = Arc::new(AtomicUsize::new(0));
+    let hook: FsHook = {
+        let (via, b, swaps) = (via.clone(), b.clone(), swaps.clone());
+        Arc::new(move |point| {
+            if point == FsHookPoint::BetweenReadOpens {
+                remove_dir_link(&via);
+                dir_link(&b, &via);
+                swaps.fetch_add(1, Ordering::SeqCst);
+            }
+            Box::pin(async { FsHookAction::Continue })
+        })
+    };
+    let cfg = fs_config(&env, &via.join("f.txt"));
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, Some(hook)).await;
+    turn(&rt, "go").await.unwrap();
+    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
+
+    assert_eq!(swaps.load(Ordering::SeqCst), 1);
+    let text = text_of(&env, &sid);
+    assert!(text.starts_with("read=error -32603 "), "{text}");
+    assert_denied(
+        &handled(&env, &sid)[0],
+        "fs_read_text_file",
+        "outside_scope",
+        "a/f.txt",
+    );
+    let all = serde_json::to_string(&env.events()).unwrap();
+    assert!(!all.contains("agentdock-p46b-retarget"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relative_path_denied() {
     let env = Env::new("fs relative");
