@@ -477,6 +477,47 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     expect(checkboxes(page)).toHaveLength(1);
   });
 
+  it('a_focus_the_user_moved_elsewhere_is_not_taken_back_after_unverified_items', async () => {
+    let fail: (e: unknown) => void = () => {};
+    tauri.invoke.mockReturnValueOnce(new Promise<void>((_, reject) => { fail = reject; }));
+    const { page } = await render(reviewView());
+    const outside = document.createElement('button');
+    outside.textContent = 'Elsewhere';
+    document.body.appendChild(outside);
+    try {
+      await click(button(page, COMPLETE));
+      for (const box of checkboxes(page)) await click(box);
+      await click(button(page, CONFIRM));
+      outside.focus();
+      await act(async () => { fail({ code: 'unverified_items', message: 'x', ids: ['ac_tests'] }); });
+      await act(async () => { await new Promise(r => setTimeout(r, 10)); });
+      expect(checkboxes(page)).toHaveLength(1);
+      expect(document.activeElement).toBe(outside);
+    } finally {
+      outside.remove();
+    }
+  });
+
+  it('a_ticked_item_whose_description_was_rewritten_must_be_ticked_again', async () => {
+    const { page, onChanged } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    for (const box of checkboxes(page)) await click(box);
+    expect(checkboxes(page).every(b => b.checked)).toBe(true);
+    expect(button(page, CONFIRM)?.disabled).toBe(false);
+    const base = reviewView().acceptance!;
+    const shownIds = checkboxes(page).length;
+    const rewritten: TaskView = { ...reviewView(), acceptance: { ...base, items: base.items.map((i, n) => (n === base.items.findIndex(x => x.status !== 'passed') ? { ...i, description: 'Rewritten after ticking' } : i)) } };
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><TaskActions task={rewritten} onChanged={onChanged}/></LanguageProvider>);
+    });
+    expect(page.textContent).toContain('Rewritten after ticking');
+    expect(checkboxes(page)).toHaveLength(shownIds);
+    expect(checkboxes(page).filter(b => !b.checked)).toHaveLength(1);
+    expect(button(page, CONFIRM)?.disabled).toBe(true);
+    await click(checkboxes(page).find(b => !b.checked));
+    expect(button(page, CONFIRM)?.disabled).toBe(false);
+  });
+
   it('stale_ack_focus_goes_to_the_first_checkbox_or_the_group', async () => {
     tauri.invoke.mockRejectedValueOnce({ code: 'unverified_items', message: 'x', ids: ['ac_tests'] });
     const { page } = await render(reviewView());
