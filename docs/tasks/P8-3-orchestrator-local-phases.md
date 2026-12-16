@@ -525,7 +525,7 @@ cargo test -p agentdock-orchestrator --lib -- tasks::stop:: tasks::verdict::   #
 cargo test -p agentdock-orchestrator --test task_flow -- --test-threads=1  # 32 pass
 cargo test -p agentdock-orchestrator --test review_flow -- --test-threads=1   # 26 pass (P8-3b); +1 when P8-3b merges after P4-5a (`reviewer_never_gets_questions`), +1 when after P4-5b (`reviewer_denial_limit_through_hook`)
 cargo clippy --workspace --all-targets -- -D warnings                      # both PRs: every test target of every workspace member compiles
-npm test                                                                   # P8-3a: InterruptedTaskNotice 8 + TaskActions 2 pass (plus mirrors_equal_schema_enums if P8-3a creates contract.test.ts); P8-3c: TaskActions +18 (35 in `TaskActions.test.tsx`); P8-3b: FindingsPanel tests pass (7)
+npm test                                                                   # P8-3a: InterruptedTaskNotice 8 + TaskActions 2 pass (plus mirrors_equal_schema_enums if P8-3a creates contract.test.ts); P8-3c: TaskActions +21 (38 in `TaskActions.test.tsx`); P8-3b: FindingsPanel tests pass (7)
 cargo test -p agentdock-desktop _matches_fixture                           # P8-3a: task_view_matches_fixture, task_error_codes_match_fixture; P8-3c: review_error_codes_match_fixture; P8-3b: findings_view_matches_fixture
 npm run typecheck                                                          # the IPC codes `unverified_items` (P8-3c) and `reviewer_running` (with `close_failed`, P8-3b) are typed (CONVENTIONS §0 rule 6)
 ```
