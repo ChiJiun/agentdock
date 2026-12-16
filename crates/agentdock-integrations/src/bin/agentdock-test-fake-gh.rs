@@ -15,6 +15,9 @@
 //! `write_files` (P9-4): `{"file name": "content"}` is written into the directory that follows
 //! `--dir` in the arguments (a stand-in for `gh release download`).
 //!
+//! `copy_self` (P9-4): a file name; the fake copies its own executable under that name into the
+//! `--dir` directory (a stand-in installer that logs how it was started, see `write_files`).
+//!
 //! `pid_tree: true` (P7-3 review round 3: the kill is proved by observable state, not by a
 //! time window): as soon as the rule is chosen, before logging or anything else, the process
 //! writes `started.pid`, then starts a grandchild (itself with [`GRANDCHILD_ARG`]) that writes
@@ -130,6 +133,14 @@ fn run() -> i32 {
                 content.as_str().unwrap_or_default(),
             );
         }
+    }
+    if let (Some(name), Some(target)) = (
+        rule.get("copy_self").and_then(Value::as_str),
+        argv.iter()
+            .position(|a| a == "--dir")
+            .and_then(|i| argv.get(i + 1)),
+    ) {
+        let _ = std::fs::copy(&exe, Path::new(target).join(name));
     }
     let stdout = rule.get("stdout").and_then(Value::as_str).unwrap_or("");
     {

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use agentdock_core::TaskState;
 use agentdock_integrations::update::{
     check_for_update, launch_installer, prepare_installer, release_tag_version, Host as UpdateHost,
-    PrepareError, Semver, UpdateError,
+    PrepareError, Semver, UpdateError, VerifiedInstaller,
 };
 use agentdock_store::{SessionRow, Store, TaskRow};
 use serde::{Deserialize, Serialize};
@@ -171,15 +171,38 @@ pub async fn update_install(
     let host = Host::real();
     let _guard = InstallGuard::acquire(&INSTALLING)
         .ok_or_else(|| error(BUSY, "an update is already in progress"))?;
-    let installer = update_prepare_in(&state, &current, &tag, &host).await?;
-    // Re-check right before the point of no return: a task may have started during the download.
-    ensure_idle(&state).await?;
-    launch_installer(&installer, &host.env).map_err(|e| {
+    update_install_in(
+        &state,
+        || update_prepare_in(&state, &current, &tag, &host),
+        |installer: &VerifiedInstaller| launch_installer(installer, &host.env),
+        || {
+            eprintln!("agentdock: update installer started for {tag}; exiting");
+            app.exit(0);
+        },
+    )
+    .await
+}
+
+/// The install sequence with its side effects injected: `prepare` (idle check, latest check,
+/// download, hash), then a second idle check, then `launch`, then `exit`. A task may have started
+/// during the download, so the second check decides; if it fails neither `launch` nor `exit`
+/// runs. The window between that check and `exit` is accepted (packet P9-4 §11).
+pub(crate) async fn update_install_in<I, Fut>(
+    state: &AppState,
+    prepare: impl FnOnce() -> Fut,
+    launch: impl FnOnce(&I) -> Result<(), UpdateError>,
+    exit: impl FnOnce(),
+) -> Result<(), IpcError>
+where
+    Fut: std::future::Future<Output = Result<I, IpcError>>,
+{
+    let installer = prepare().await?;
+    ensure_idle(state).await?;
+    launch(&installer).map_err(|e| {
         eprintln!("agentdock: update launch failed ({})", e.code());
         update_error(e)
     })?;
-    eprintln!("agentdock: update installer started for {tag}; exiting");
-    app.exit(0);
+    exit();
     Ok(())
 }
 
@@ -190,7 +213,7 @@ pub(crate) async fn update_prepare_in(
     current: &str,
     tag: &str,
     host: &Host,
-) -> Result<PathBuf, IpcError> {
+) -> Result<VerifiedInstaller, IpcError> {
     if release_tag_version(tag).is_none() {
         return Err(error(TAG_INVALID, "not an AgentDock alpha release tag"));
     }
@@ -423,14 +446,7 @@ mod tests {
 
     #[test]
     fn every_update_error_code_is_listed() {
-        for e in [
-            UpdateError::GhNotFound,
-            UpdateError::NotAuthenticated,
-            UpdateError::CheckFailed,
-            UpdateError::DownloadFailed,
-            UpdateError::VerifyFailed,
-            UpdateError::LaunchFailed,
-        ] {
+        for e in UpdateError::ALL.iter().copied() {
             assert!(UPDATE_ERROR_CODES.contains(&e.code()), "{e:?}");
         }
     }
@@ -626,5 +642,84 @@ mod tests {
         assert!(InstallGuard::acquire(&flag).is_none());
         drop(first);
         assert!(InstallGuard::acquire(&flag).is_some());
+    }
+
+    fn counter() -> (
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        (Arc::default(), Arc::default())
+    }
+
+    #[test]
+    fn a_task_started_during_the_download_stops_the_install() {
+        let dir = temp_dir("race");
+        let state = ready_state(&dir);
+        let (launched, exited) = counter();
+        let store = Arc::clone(&state.ready().unwrap().store);
+        let (l, x) = (Arc::clone(&launched), Arc::clone(&exited));
+        let err = block_on(update_install_in(
+            &state,
+            || async {
+                // The idle check at the start passed; now a task appears while "downloading".
+                queued_task(&store);
+                Ok(())
+            },
+            |_: &()| {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                x.fetch_add(1, Ordering::SeqCst);
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, TASKS_ACTIVE);
+        assert_eq!(launched.load(Ordering::SeqCst), 0);
+        assert_eq!(exited.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_idle_install_launches_once_and_exits_once() {
+        let dir = temp_dir("idle-install");
+        let state = ready_state(&dir);
+        let (launched, exited) = counter();
+        let (l, x) = (Arc::clone(&launched), Arc::clone(&exited));
+        block_on(update_install_in(
+            &state,
+            || async { Ok(()) },
+            |_: &()| {
+                l.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            },
+            || {
+                x.fetch_add(1, Ordering::SeqCst);
+            },
+        ))
+        .unwrap();
+        assert_eq!(launched.load(Ordering::SeqCst), 1);
+        assert_eq!(exited.load(Ordering::SeqCst), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_launch_does_not_exit() {
+        let dir = temp_dir("launch-fail");
+        let state = ready_state(&dir);
+        let exited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let x = Arc::clone(&exited);
+        let err = block_on(update_install_in(
+            &state,
+            || async { Ok(()) },
+            |_: &()| Err(UpdateError::LaunchFailed),
+            || {
+                x.fetch_add(1, Ordering::SeqCst);
+            },
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, "update_launch_failed");
+        assert_eq!(exited.load(Ordering::SeqCst), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

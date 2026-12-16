@@ -9,6 +9,7 @@ pub mod checks;
 pub mod environment;
 pub mod legacy_data;
 pub mod projects;
+pub mod review;
 pub mod session_config;
 pub mod startup;
 pub mod tasks;

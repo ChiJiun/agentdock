@@ -10,6 +10,7 @@
 //! * The installer is started only after its SHA-256 equals the entry for its file name in
 //!   `SHA256SUMS.txt` of the same release ([`download_installer`]).
 
+use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -45,35 +46,45 @@ pub const UPDATES_DIR: &str = "updates";
 /// together with `/P` or `/S` (`.onInstSuccess`, lines 788-800).
 pub const INSTALLER_ARGS: [&str; 4] = ["/P", "/UPDATE", "/R", "/ARGS"];
 
-/// Why an update step failed. Never carries `gh` output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub enum UpdateError {
-    #[error("GitHub CLI (gh) not found")]
-    GhNotFound,
-    #[error("GitHub CLI is not signed in")]
-    NotAuthenticated,
-    #[error("the update check failed")]
-    CheckFailed,
-    #[error("the installer could not be downloaded")]
-    DownloadFailed,
-    #[error("the installer did not match its checksum")]
-    VerifyFailed,
-    #[error("the installer could not be started")]
-    LaunchFailed,
+/// Declares [`UpdateError`] and everything that has to list every variant, from one list: the
+/// enum, its message, its stable IPC code, and `ALL`. A variant can only be added here, and an
+/// entry without a code and a message does not parse, so a variant cannot be missing from
+/// `ALL`, `code()` or `Display` (the same one-list approach as `contract_enum!` in
+/// `agentdock-core`). The tests compare `ALL` with a hand-written list, so adding a variant is
+/// a visible change in two places on purpose.
+macro_rules! update_errors {
+    ($($variant:ident => ($code:literal, $text:literal)),+ $(,)?) => {
+        /// Why an update step failed. Never carries `gh` output.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum UpdateError { $($variant),+ }
+
+        impl UpdateError {
+            /// Every variant, in declaration order.
+            pub const ALL: &'static [UpdateError] = &[$(UpdateError::$variant),+];
+
+            /// Stable IPC code (`update.json` `error_codes`).
+            pub fn code(self) -> &'static str {
+                match self { $(UpdateError::$variant => $code),+ }
+            }
+        }
+
+        impl std::fmt::Display for UpdateError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(match self { $(UpdateError::$variant => $text),+ })
+            }
+        }
+
+        impl std::error::Error for UpdateError {}
+    };
 }
 
-impl UpdateError {
-    /// Stable IPC code (`update_*` fixture `error_codes`).
-    pub fn code(self) -> &'static str {
-        match self {
-            Self::GhNotFound => "gh_not_found",
-            Self::NotAuthenticated => "gh_not_authenticated",
-            Self::CheckFailed => "update_check_failed",
-            Self::DownloadFailed => "update_download_failed",
-            Self::VerifyFailed => "update_verify_failed",
-            Self::LaunchFailed => "update_launch_failed",
-        }
-    }
+update_errors! {
+    GhNotFound => ("gh_not_found", "GitHub CLI (gh) not found"),
+    NotAuthenticated => ("gh_not_authenticated", "GitHub CLI is not signed in"),
+    CheckFailed => ("update_check_failed", "the update check failed"),
+    DownloadFailed => ("update_download_failed", "the installer could not be downloaded"),
+    VerifyFailed => ("update_verify_failed", "the installer did not match its checksum"),
+    LaunchFailed => ("update_launch_failed", "the installer could not be started"),
 }
 
 pub fn release_repo() -> GitHubRepo {
@@ -254,23 +265,107 @@ pub async fn check_latest(
 
 /// `updates/<tag>/` under `data_dir`, emptied and created, as a scoped directory. `tag` must be
 /// an accepted tag (so it is one safe path segment).
+///
+/// Order: `updates/` is created and must be a plain directory (neither a symlink nor a reparse
+/// point such as a junction). Then the scope check runs again on `updates/` right before it is
+/// listed, and on each old tag folder right before it is removed (`PathIntent::Delete` resolves
+/// the full path, links included, so a path that now leads outside the data directory is
+/// denied); only folders directly inside `updates/` whose name is an accepted tag are removed.
+/// `is_plain_dir` looks at the last path segment only, so the scope checks are what stops
+/// `updates/` being swapped for a junction after it was checked.
+///
+/// Accepted residual risk: between a check and the removal that follows it a process of the
+/// same user can still swap the path (microseconds). Closing it needs handle-based deletion
+/// (open the directory, then delete relative to the handle); see packet P9-4 §11.
 pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, UpdateError> {
-    release_tag_version(tag).ok_or(UpdateError::DownloadFailed)?;
-    let dir = data_dir.join(UPDATES_DIR).join(tag);
-    match std::fs::remove_dir_all(&dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(UpdateError::DownloadFailed)
-        }
+    prepare_download_dir_with(data_dir, tag, &|_, _| {})
+}
+
+/// Where [`prepare_download_dir_with`] calls its hook (tests swap paths there).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// `updates/` passed [`is_plain_dir`]; nothing has been listed or scope-checked again.
+    UpdatesChecked,
+    /// `updates/` was listed; no folder has been checked or removed yet.
+    Listed,
+}
+
+fn prepare_download_dir_with(
+    data_dir: &Path,
+    tag: &str,
+    hook: &dyn Fn(Step, &Path),
+) -> Result<ScopedPath, UpdateError> {
+    let fail = || UpdateError::DownloadFailed;
+    release_tag_version(tag).ok_or_else(fail)?;
+    std::fs::create_dir_all(data_dir).map_err(|_| fail())?;
+    let (scope, root) = scoped_root(data_dir).ok_or_else(fail)?;
+    let updates = root.join(UPDATES_DIR);
+    match std::fs::create_dir(&updates) {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(fail()),
         _ => {}
     }
-    std::fs::create_dir_all(&dir).map_err(|_| UpdateError::DownloadFailed)?;
-    let scope =
-        WorkspaceScope::new(&[data_dir.to_path_buf()]).map_err(|_| UpdateError::DownloadFailed)?;
-    let dir = dir.to_str().ok_or(UpdateError::DownloadFailed)?;
+    if !is_plain_dir(&updates) {
+        return Err(fail());
+    }
+    hook(Step::UpdatesChecked, &updates);
+    if !in_scope(&scope, &updates) {
+        return Err(fail());
+    }
+    let names: Vec<String> = std::fs::read_dir(&updates)
+        .map_err(|_| fail())?
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| release_tag_version(name).is_some())
+        .collect();
+    hook(Step::Listed, &updates);
+    for name in names {
+        let old = updates.join(name);
+        if !is_plain_dir(&old) || !in_scope(&scope, &old) {
+            return Err(fail());
+        }
+        std::fs::remove_dir_all(&old).map_err(|_| fail())?;
+    }
+    let dir = updates.join(tag);
+    std::fs::create_dir(&dir).map_err(|_| fail())?;
+    let dir = dir.to_str().ok_or_else(fail)?;
     match scope.check(dir, None, PathIntent::Cwd) {
         ScopeDecision::Allow(p) => Ok(p),
-        _ => Err(UpdateError::DownloadFailed),
+        _ => Err(fail()),
     }
+}
+
+/// Whether `path`, fully resolved, is still inside the scope for a delete.
+fn in_scope(scope: &WorkspaceScope, path: &Path) -> bool {
+    path.to_str().is_some_and(|p| {
+        matches!(
+            scope.check(p, None, PathIntent::Delete),
+            ScopeDecision::Allow(_)
+        )
+    })
+}
+
+/// A directory that is not a symlink, junction or other reparse point.
+fn is_plain_dir(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
+}
+
+/// The scope over `data_dir` and its canonical root. Paths are built from the canonical root,
+/// because an 8.3 spelling such as `RUNNER~1` would not be recognised as inside the scope.
+fn scoped_root(data_dir: &Path) -> Option<(WorkspaceScope, PathBuf)> {
+    let scope = WorkspaceScope::new(&[data_dir.to_path_buf()]).ok()?;
+    let root = scope.roots().first()?.clone();
+    Some((scope, root))
 }
 
 /// Entries `(lowercase hex hash, file name)` of a `sha256sum`-style file (`<hash>  <name>`, or
@@ -307,18 +402,31 @@ fn file_sha256(path: &Path) -> std::io::Result<String> {
         .collect())
 }
 
+/// SHA-256 of `installer` when `sums_text` has **exactly one** entry for its file name and the
+/// hash equals it; `None` otherwise (no entry, two entries, malformed file, wrong hash).
+fn verified_hash(installer: &Path, sums_text: &str) -> Option<String> {
+    let name = installer.file_name().and_then(|n| n.to_str())?;
+    let entries = parse_sha256sums(sums_text)?;
+    let mut named = entries.iter().filter(|(_, n)| n == name);
+    let (expected, _) = named.next()?;
+    if named.next().is_some() {
+        return None;
+    }
+    let actual = file_sha256(installer).ok()?;
+    (&actual == expected).then_some(actual)
+}
+
 /// Checks `installer` against the entry of its own file name in `sums_text`.
 pub fn verify_installer(installer: &Path, sums_text: &str) -> bool {
-    let Some(name) = installer.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let Some(entries) = parse_sha256sums(sums_text) else {
-        return false;
-    };
-    let Some((expected, _)) = entries.iter().find(|(_, n)| n == name) else {
-        return false;
-    };
-    file_sha256(installer).is_ok_and(|actual| &actual == expected)
+    verified_hash(installer, sums_text).is_some()
+}
+
+/// An installer whose SHA-256 matched its `SHA256SUMS.txt` entry. [`launch_installer`] computes
+/// the hash again right before it starts the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedInstaller {
+    pub path: PathBuf,
+    sha256: String,
 }
 
 /// The one file of `dir` named like [`INSTALLER_PATTERN`].
@@ -345,7 +453,7 @@ pub async fn download_installer(
     dir: &ScopedPath,
     tag: &str,
     host_env: &[(String, String)],
-) -> Result<PathBuf, UpdateError> {
+) -> Result<VerifiedInstaller, UpdateError> {
     let gh = gh.clone().with_limits(DOWNLOAD_TIMEOUT, MAX_STDOUT);
     let req = GhRequest::ReleaseDownload {
         repo: release_repo(),
@@ -370,11 +478,15 @@ pub async fn download_installer(
         f.take(MAX_SUMS_BYTES).read_to_string(&mut text).ok()?;
         Some(text)
     });
-    if sums.is_some_and(|text| verify_installer(&installer, &text)) {
-        Ok(installer)
-    } else {
-        let _ = std::fs::remove_file(&installer);
-        Err(UpdateError::VerifyFailed)
+    match sums.and_then(|text| verified_hash(&installer, &text)) {
+        Some(sha256) => Ok(VerifiedInstaller {
+            path: installer,
+            sha256,
+        }),
+        None => {
+            let _ = std::fs::remove_file(&installer);
+            Err(UpdateError::VerifyFailed)
+        }
     }
 }
 
@@ -399,9 +511,8 @@ async fn locate(data_dir: &Path, host: &Host<'_>) -> Result<(Gh, ScopedPath), Up
     let gh = Gh::discover(None, host.path_dirs)
         .await
         .map_err(|_| UpdateError::GhNotFound)?;
-    let scope =
-        WorkspaceScope::new(&[data_dir.to_path_buf()]).map_err(|_| UpdateError::CheckFailed)?;
-    match scope.check(&data_dir.to_string_lossy(), None, PathIntent::Cwd) {
+    let (scope, root) = scoped_root(data_dir).ok_or(UpdateError::CheckFailed)?;
+    match scope.check(&root.to_string_lossy(), None, PathIntent::Cwd) {
         ScopeDecision::Allow(cwd) => Ok((gh, cwd)),
         _ => Err(UpdateError::CheckFailed),
     }
@@ -426,7 +537,7 @@ pub async fn prepare_installer(
     host: &Host<'_>,
     current: &Semver,
     tag: &str,
-) -> Result<PathBuf, PrepareError> {
+) -> Result<VerifiedInstaller, PrepareError> {
     release_tag_version(tag).ok_or(PrepareError::NotLatest)?;
     let (gh, cwd) = locate(data_dir, host).await.map_err(PrepareError::Update)?;
     let latest = check_latest(&gh, &cwd, host.env)
@@ -441,22 +552,53 @@ pub async fn prepare_installer(
         .map_err(PrepareError::Update)
 }
 
+/// Removed from the installer environment: the variables that point Git or `gh` at another
+/// repository or host (`GIT_*`, `GH_HOST`, `GH_REPO`, `GH_ENTERPRISE_HOST`,
+/// `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`; any case). This is the base list of
+/// `agentdock_process::env::is_retargeting_env_name` (what `child_env` refuses) minus
+/// `GH_CONFIG_DIR`, plus the two enterprise tokens (the same names `gh_env` blocks). Not
+/// "one shared list": the installer differs in those two ways on purpose.
+fn installer_drops(name: &str) -> bool {
+    (agentdock_process::env::is_retargeting_env_name(name)
+        && !name.eq_ignore_ascii_case("GH_CONFIG_DIR"))
+        || ["GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"]
+            .iter()
+            .any(|t| name.eq_ignore_ascii_case(t))
+}
+
+/// The environment of the installer process (owner decision 2026-12-16, P9-4 §11): AgentDock's
+/// own, complete, so that the NSIS `/R` relaunch starts the app as a normal start would
+/// (API keys, proxy settings, `GH_TOKEN` and `GH_CONFIG_DIR`, which AgentDock itself hands to
+/// `gh`, survive an update). Only the names in [`installer_drops`] are removed. This exception
+/// covers the hash-verified installer only; agents, checks, git and `gh` keep the allowlist.
+pub fn installer_env(host_env: &[(String, String)]) -> Vec<(OsString, OsString)> {
+    host_env
+        .iter()
+        .filter(|(name, _)| !installer_drops(name))
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)))
+        .collect()
+}
+
 /// Starts the verified installer detached (it must outlive AgentDock) and returns at once. No
-/// shell; the environment is the P3-2 allowlist. The installer is `currentUser` mode
-/// (`tauri.conf.json`), so no elevation prompt is needed and plain process creation is enough.
+/// shell. The hash is computed again immediately before the start; a changed file is deleted and
+/// refused (`VerifyFailed`). The installer is `currentUser` mode (`tauri.conf.json`), so no
+/// elevation prompt is needed and plain process creation is enough.
 pub fn launch_installer(
-    installer: &Path,
+    installer: &VerifiedInstaller,
     host_env: &[(String, String)],
 ) -> Result<(), UpdateError> {
-    if !installer.is_absolute() || !installer.is_file() {
+    let path = &installer.path;
+    if !path.is_absolute() || !path.is_file() {
         return Err(UpdateError::LaunchFailed);
     }
-    let env = agentdock_process::env::child_env(host_env, &[], &[])
-        .map_err(|_| UpdateError::LaunchFailed)?;
-    let mut cmd = std::process::Command::new(installer);
+    if file_sha256(path).ok().as_deref() != Some(installer.sha256.as_str()) {
+        let _ = std::fs::remove_file(path);
+        return Err(UpdateError::VerifyFailed);
+    }
+    let mut cmd = std::process::Command::new(path);
     cmd.args(INSTALLER_ARGS)
         .env_clear()
-        .envs(env)
+        .envs(installer_env(host_env))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -551,6 +693,10 @@ mod tests {
             "v0.1.0-alpha.01",
             "-v0.1.0-alpha.1",
             "v0.1.0-alpha.1\n",
+            "v0.1.0-ALPHA.1",
+            "v\u{0660}.1.0-alpha.1",
+            "v0.1.0-alpha.\u{ff11}",
+            "v0.\u{0661}.0-alpha.1",
             "",
         ] {
             assert!(release_tag_version(bad).is_none(), "{bad:?}");
@@ -697,5 +843,219 @@ mod tests {
         assert_eq!(map_status(4), Err(UpdateError::NotAuthenticated));
         assert_eq!(map_status(1), Err(UpdateError::CheckFailed));
         assert_eq!(map_status(-1), Err(UpdateError::CheckFailed));
+    }
+
+    fn pair(n: &str, v: &str) -> (String, String) {
+        (n.to_string(), v.to_string())
+    }
+
+    fn names(env: &[(OsString, OsString)]) -> Vec<String> {
+        env.iter()
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn installer_env_keeps_the_hosts_own_variables() {
+        let host = [
+            pair("ANTHROPIC_API_KEY", "k"),
+            pair("HTTPS_PROXY", "http://p"),
+            pair("GH_TOKEN", "t"),
+            pair("GH_CONFIG_DIR", "C:\\gh"),
+            pair("MY_CUSTOM", "c"),
+            pair("PATH", "x"),
+        ];
+        let env = installer_env(&host);
+        assert_eq!(env.len(), host.len());
+        for (name, value) in &host {
+            assert!(
+                env.iter()
+                    .any(|(n, v)| n.to_string_lossy() == *name && v.to_string_lossy() == *value),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn installer_env_drops_git_and_github_retargeting_variables() {
+        let retargeting = [
+            "GIT_DIR",
+            "git_work_tree",
+            "GIT_INDEX_FILE",
+            "GIT_ANYTHING_ELSE",
+            "GH_HOST",
+            "gh_repo",
+            "GH_ENTERPRISE_HOST",
+            "GH_ENTERPRISE_TOKEN",
+            "github_enterprise_token",
+        ];
+        let mut host: Vec<_> = retargeting.iter().map(|n| pair(n, "x")).collect();
+        host.push(pair("KEEP", "1"));
+        assert_eq!(names(&installer_env(&host)), ["KEEP"]);
+    }
+
+    #[test]
+    fn two_entries_for_one_file_name_fail_verification() {
+        let dir = temp("dup");
+        let file = dir.join("AgentDock_0.1.0-alpha.1_x64-setup.exe");
+        std::fs::write(&file, b"abc").unwrap();
+        let good = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let one = format!("{good}  AgentDock_0.1.0-alpha.1_x64-setup.exe\n");
+        assert!(verify_installer(&file, &one));
+        let same_twice = format!("{one}{one}");
+        assert!(!verify_installer(&file, &same_twice));
+        let other = format!(
+            "{}  AgentDock_0.1.0-alpha.1_x64-setup.exe\n",
+            "0".repeat(64)
+        );
+        assert!(!verify_installer(&file, &format!("{one}{other}")));
+        assert!(!verify_installer(&file, &format!("{other}{one}")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_lists_exactly_the_known_errors_with_distinct_codes() {
+        // A hand-written oracle: adding a variant to `update_errors!` must change this too.
+        let codes: Vec<&str> = UpdateError::ALL.iter().map(|e| e.code()).collect();
+        assert_eq!(
+            codes,
+            [
+                "gh_not_found",
+                "gh_not_authenticated",
+                "update_check_failed",
+                "update_download_failed",
+                "update_verify_failed",
+                "update_launch_failed",
+            ]
+        );
+        let mut sorted = codes.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), codes.len());
+    }
+
+    #[test]
+    fn older_tag_folders_are_removed_but_other_names_are_left() {
+        let data = temp("older");
+        let updates = data.join("updates");
+        for d in ["v0.1.0-alpha.0", "v0.1.0-alpha.1", "notes"] {
+            std::fs::create_dir_all(updates.join(d)).unwrap();
+            std::fs::write(updates.join(d).join("f.txt"), b"x").unwrap();
+        }
+        prepare_download_dir(&data, "v0.1.0-alpha.2").unwrap();
+        assert!(!updates.join("v0.1.0-alpha.0").exists());
+        assert!(!updates.join("v0.1.0-alpha.1").exists());
+        assert!(updates.join("v0.1.0-alpha.2").is_dir());
+        assert!(updates.join("notes").join("f.txt").is_file());
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// `data/elsewhere/v0.1.0-alpha.9/keep.txt`, all inside `data`, so the scope check alone
+    /// would allow it: only the reparse-point check can refuse these cases.
+    #[cfg(windows)]
+    fn data_with_elsewhere(tag: &str) -> (PathBuf, PathBuf) {
+        let data = temp(tag);
+        let elsewhere = data.join("elsewhere");
+        std::fs::create_dir_all(elsewhere.join("v0.1.0-alpha.9")).unwrap();
+        std::fs::write(elsewhere.join("v0.1.0-alpha.9").join("keep.txt"), b"x").unwrap();
+        (data, elsewhere)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn updates_that_is_a_junction_is_refused_and_its_target_kept() {
+        let (data, elsewhere) = data_with_elsewhere("junction-updates");
+        junction::create(&elsewhere, data.join("updates")).unwrap();
+        assert_eq!(
+            prepare_download_dir(&data, "v0.1.0-alpha.1").unwrap_err(),
+            UpdateError::DownloadFailed
+        );
+        assert!(elsewhere.join("v0.1.0-alpha.9").join("keep.txt").is_file());
+        assert!(!elsewhere.join("v0.1.0-alpha.1").exists());
+        let _ = std::fs::remove_dir(data.join("updates"));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_tag_folder_that_is_a_junction_is_refused_and_its_target_kept() {
+        let (data, elsewhere) = data_with_elsewhere("junction-child");
+        std::fs::create_dir(data.join("updates")).unwrap();
+        let target = elsewhere.join("v0.1.0-alpha.9");
+        let link = data.join("updates").join("v0.1.0-alpha.8");
+        junction::create(&target, &link).unwrap();
+        assert_eq!(
+            prepare_download_dir(&data, "v0.1.0-alpha.1").unwrap_err(),
+            UpdateError::DownloadFailed
+        );
+        assert!(target.join("keep.txt").is_file());
+        assert!(link.exists(), "the junction itself is left alone");
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    /// Replaces `updates` (already checked as a plain directory) by a junction to `outside`,
+    /// keeping the original under another name.
+    #[cfg(windows)]
+    fn swap_for_junction(updates: &Path, outside: &Path) {
+        let parked = updates.with_file_name("updates-parked");
+        std::fs::rename(updates, &parked).unwrap();
+        junction::create(outside, updates).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn outside_with(tag: &str, name: &str) -> PathBuf {
+        let outside = temp(name);
+        std::fs::create_dir_all(outside.join(tag)).unwrap();
+        std::fs::write(outside.join(tag).join("keep.txt"), b"x").unwrap();
+        outside
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn updates_swapped_for_a_junction_after_the_plain_check_is_refused() {
+        let data = temp("swap-updates");
+        let outside = outside_with("notes", "swap-updates-outside");
+        let swapped = std::cell::Cell::new(false);
+        let err = prepare_download_dir_with(&data, "v0.1.0-alpha.1", &|step, updates| {
+            if step == Step::UpdatesChecked {
+                swap_for_junction(updates, &outside);
+                swapped.set(true);
+            }
+        })
+        .unwrap_err();
+        assert!(swapped.get(), "the hook ran");
+        assert_eq!(err, UpdateError::DownloadFailed);
+        assert!(outside.join("notes").join("keep.txt").is_file());
+        assert!(
+            !outside.join("v0.1.0-alpha.1").exists(),
+            "nothing was created through the junction"
+        );
+        let _ = std::fs::remove_dir(data.join("updates"));
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(outside);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn updates_swapped_for_a_junction_after_listing_does_not_delete_outside() {
+        let data = temp("swap-listed");
+        let outside = outside_with("v0.1.0-alpha.8", "swap-listed-outside");
+        // The real `updates/` holds the folder that gets listed.
+        std::fs::create_dir_all(data.join("updates").join("v0.1.0-alpha.8")).unwrap();
+        let swapped = std::cell::Cell::new(false);
+        let err = prepare_download_dir_with(&data, "v0.1.0-alpha.1", &|step, updates| {
+            if step == Step::Listed {
+                swap_for_junction(updates, &outside);
+                swapped.set(true);
+            }
+        })
+        .unwrap_err();
+        assert!(swapped.get(), "the hook ran");
+        assert_eq!(err, UpdateError::DownloadFailed);
+        assert!(outside.join("v0.1.0-alpha.8").join("keep.txt").is_file());
+        let _ = std::fs::remove_dir(data.join("updates"));
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(outside);
     }
 }

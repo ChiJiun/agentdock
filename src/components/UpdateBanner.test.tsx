@@ -140,7 +140,7 @@ describe('UpdateBanner (P9-4)', () => {
     expect(confirm?.disabled).toBe(true);
     expect(dialog?.textContent).toContain('Downloading and verifying');
     await act(async () => { finish?.(); });
-    expect(container?.querySelector('[role="alert"]')?.textContent).toBe('Tasks are still running. Pause or finish them before updating.');
+    expect(container?.querySelector('[role="alert"]')?.textContent).toBe('Tasks are still queued or running. Pause, cancel or wait for them to finish; if no task is running, restart AgentDock and try again.');
     expect(confirm?.disabled).toBe(false);
   });
 

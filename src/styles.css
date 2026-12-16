@@ -654,6 +654,22 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
   align-items:center;
   gap:6px
 }
+.accept-confirm {
+  display:flex;
+  flex-direction:column;
+  gap:8px;
+  margin-top:8px;
+  padding:10px 12px;
+  border:1px solid #455b48;
+  border-radius:8px
+}
+.accept-confirm p, .accept-confirm ul {
+  margin:0
+}
+.accept-confirm ul {
+  padding-left:0;
+  list-style:none
+}
 .send-button {
   width:31px;
   height:31px;

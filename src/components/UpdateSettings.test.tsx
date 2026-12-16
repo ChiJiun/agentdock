@@ -89,7 +89,7 @@ describe('UpdateSettings (P9-4)', () => {
     tauri.invoke.mockImplementationOnce(async () => { throw { code: 'update_tasks_active', message: 'x' }; });
     await act(async () => { container?.querySelector<HTMLButtonElement>('[data-update-confirm]')?.click(); });
     expect(tauri.invoke).toHaveBeenLastCalledWith('update_install', { tag: 'v0.1.0-alpha.1' });
-    expect(container?.querySelector('[role="alert"]')?.textContent).toContain('Pause or finish them before updating');
+    expect(container?.querySelector('[role="alert"]')?.textContent).toContain('Pause, cancel or wait for them to finish');
   });
 
   it('the auto-check switch saves the setting and tells the running check', async () => {
