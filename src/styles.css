@@ -663,6 +663,10 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
   border:1px solid #455b48;
   border-radius:8px
 }
+.accept-confirm:focus-visible {
+  outline:2px solid #b4d6a5;
+  outline-offset:2px
+}
 .accept-confirm p, .accept-confirm ul {
   margin:0
 }

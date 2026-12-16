@@ -101,50 +101,33 @@ pub(crate) async fn review_accept_without_pr_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::tasks::{task_error_code, task_error_samples};
 
     /// CONVENTIONS §0 rule 10 (a): the `Some` codes of [`review_only_code`] over a sample of every
     /// `TaskError` variant equal the fixture's `error_codes`; `review_error` uses the same code.
     #[test]
     fn review_error_codes_match_fixture() {
-        use agentdock_integrations::worktree::WorktreeError;
-        use agentdock_orchestrator::checks::CheckServiceError;
-        use agentdock_orchestrator::{ApprovalError, GuardError, OrchestratorError, PublishError};
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/ipc/findings_view.json"))
                 .unwrap();
-        let samples = [
-            TaskError::Transition("x".into()),
-            TaskError::NotFound,
-            TaskError::BadObjective,
-            TaskError::ProjectUnavailable,
-            TaskError::AdapterUnavailable,
-            TaskError::CommitMessageRequired,
-            TaskError::CommittedStillDirty,
-            TaskError::ChecksRunning,
-            TaskError::WorktreeChangedAfterChecks,
-            TaskError::UnverifiedItems {
-                ids: vec!["ac_2".into()],
-            },
-            TaskError::Uninterruptible,
-            TaskError::NoLiveTurn,
-            TaskError::Worktree(WorktreeError::NotARepository),
-            TaskError::Session(OrchestratorError::Closed),
-            TaskError::Checks(CheckServiceError::WrongState),
-            TaskError::Publish(PublishError::NotFound),
-            TaskError::Store(agentdock_store::Error::AlreadyOpen),
-            TaskError::Approval(ApprovalError::NotFound),
-            TaskError::Guard(GuardError::Denied),
-        ];
+        // Complete by `task_error_codes_match_fixture` (tasks.rs), which checks the codes of these
+        // same samples against the whole `task_view.json` `error_codes`.
+        let samples = task_error_samples();
         let codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
         assert_eq!(fixture["error_codes"], serde_json::json!(codes));
         for e in &samples {
             let out = review_error(e);
             match review_only_code(e) {
-                Some(code) => assert_eq!(out.code, code),
+                Some(code) => {
+                    assert_eq!(out.code, code);
+                    assert_eq!(code, task_error_code(e));
+                }
                 None => assert!(out.ids.is_none(), "{e:?}"),
             }
         }
-        let err = review_error(&samples[9]);
+        let err = review_error(&TaskError::UnverifiedItems {
+            ids: vec!["ac_2".into()],
+        });
         assert_eq!(
             serde_json::to_value(&err).unwrap()["ids"],
             serde_json::json!(["ac_2"])
