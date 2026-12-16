@@ -145,7 +145,6 @@ jobs:
         shell: pwsh
         run: |
           powershell -NoProfile -ExecutionPolicy Bypass -Command '$PSVersionTable.PSVersion.ToString()'
-          exit 1
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/tests/install-agentdock.tests.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Runs even when the 5.1 step failed so both results are visible; the job still fails.
