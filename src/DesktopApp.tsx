@@ -12,6 +12,7 @@ import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
 import { SettingsView } from './components/SettingsView';
 import { StartupGate } from './components/StartupBanner';
+import { UpdateBanner } from './components/UpdateBanner';
 import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
 import { TaskDoneActions } from './components/TaskDoneActions';
@@ -262,6 +263,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       settingsRef={settingsButton}
     />
     <main className="main">
+      <UpdateBanner/>
       <header className="topbar">
         <div className="breadcrumbs"><FolderGit2 size={15}/><span>{project?.name ?? ''}</span>{task && <><ChevronRight size={13}/><strong>{task.title}</strong></>}</div>
         <div className="topbar-actions">

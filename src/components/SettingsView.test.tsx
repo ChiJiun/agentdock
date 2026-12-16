@@ -33,6 +33,8 @@ function desktop() {
       case 'adapters_discover': return [];
       case 'projects_list': return [];
       case 'tasks_list': return [];
+      case 'app_info': return { app_version: '0.1.0-alpha.0', core_version: 'x', schema_version: 1, platform: 'windows' };
+      case 'update_settings_get': return { update_auto_check: true };
       default: throw { code: 'internal', message: `unmocked ${command}` };
     }
   });
@@ -58,7 +60,7 @@ afterEach(() => {
 
 describe('SettingsView', () => {
   it('has the Agents section, which renders AdapterSettings, and closes on Escape', async () => {
-    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'projects']);
+    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'projects', 'updates']);
     desktop();
     const onClose = vi.fn();
     await mount(<LanguageProvider locale="en-US"><SettingsView onClose={onClose}/></LanguageProvider>);
@@ -71,6 +73,13 @@ describe('SettingsView', () => {
     expect(dialog.querySelector('[data-adapter-settings]')).not.toBeNull();
     await act(async () => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('the Updates section shows the current version and the auto-check switch', async () => {
+    desktop();
+    await mount(<LanguageProvider locale="en-US"><SettingsView initialSection="updates" onClose={() => undefined}/></LanguageProvider>);
+    expect(container!.textContent).toContain('Current version: 0.1.0-alpha.0');
+    expect(container!.querySelector<HTMLInputElement>('input[role="switch"]')?.checked).toBe(true);
   });
 
   it('an unknown initialSection falls back to Agents', async () => {

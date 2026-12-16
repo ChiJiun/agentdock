@@ -1,0 +1,155 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { UpdateBanner } from './UpdateBanner';
+import { LanguageProvider } from '../i18n/context';
+import { announceAutoCheck, CHECK_INTERVAL_MS, FIRST_CHECK_DELAY_MS } from '../hooks/useUpdateCheck';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const internals = window as unknown as Record<string, unknown>;
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+let autoCheck = true;
+let latest = '0.1.0-alpha.1';
+let checkError: { code: string; message: string } | null = null;
+
+const status = () => ({ current: '0.1.0-alpha.0', latest, tag: `v${latest}`, available: true });
+const calls = (name: string) => tauri.invoke.mock.calls.filter(c => c[0] === name).length;
+
+async function mount() {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => root?.render(<LanguageProvider locale="en-US"><UpdateBanner/></LanguageProvider>));
+}
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const banner = () => container?.querySelector<HTMLElement>('[data-update-banner]') ?? null;
+const button = (label: string) => [...(container?.querySelectorAll('button') ?? [])].find(b => b.textContent === label || b.getAttribute('aria-label') === label);
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  autoCheck = true;
+  latest = '0.1.0-alpha.1';
+  checkError = null;
+  internals.__TAURI_INTERNALS__ = {};
+  tauri.invoke.mockReset();
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'update_settings_get') return { update_auto_check: autoCheck };
+    if (command === 'update_check') {
+      if (checkError) throw checkError;
+      return status();
+    }
+    throw { code: 'internal', message: `unmocked ${command}` };
+  });
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  delete internals.__TAURI_INTERNALS__;
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe('UpdateBanner (P9-4)', () => {
+  it('checks about 10 s after start, then every 24 h, and shows the bar', async () => {
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS - 1);
+    expect(calls('update_check')).toBe(0);
+    expect(banner()).toBeNull();
+    await advance(1);
+    expect(calls('update_check')).toBe(1);
+    expect(banner()?.textContent).toContain('AgentDock 0.1.0-alpha.1 is available');
+    await advance(CHECK_INTERVAL_MS);
+    expect(calls('update_check')).toBe(2);
+  });
+
+  it('never checks while auto-check is off, and stops when the switch is turned off', async () => {
+    autoCheck = false;
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS);
+    expect(calls('update_check')).toBe(0);
+    act(() => announceAutoCheck(true));
+    await advance(FIRST_CHECK_DELAY_MS);
+    expect(calls('update_check')).toBe(1);
+    act(() => announceAutoCheck(false));
+    await advance(CHECK_INTERVAL_MS * 3);
+    expect(calls('update_check')).toBe(1);
+    expect(banner()).toBeNull();
+  });
+
+  it('turning the switch off before the first check cancels it', async () => {
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS - 1000);
+    act(() => announceAutoCheck(false));
+    await advance(CHECK_INTERVAL_MS);
+    expect(calls('update_check')).toBe(0);
+  });
+
+  it('a failed check is silent: no bar, only a log of the code', async () => {
+    checkError = { code: 'gh_not_authenticated', message: 'x' };
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS);
+    expect(calls('update_check')).toBe(1);
+    expect(banner()).toBeNull();
+    expect(container?.textContent).toBe('');
+    expect(console.warn).toHaveBeenCalledWith('update check failed', 'gh_not_authenticated');
+  });
+
+  it('dismissing hides that version for the rest of the run, a newer version shows again', async () => {
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS);
+    act(() => button('Dismiss')?.click());
+    expect(banner()).toBeNull();
+    await advance(CHECK_INTERVAL_MS);
+    expect(calls('update_check')).toBe(2);
+    expect(banner()).toBeNull();
+    latest = '0.1.0-alpha.2';
+    await advance(CHECK_INTERVAL_MS);
+    expect(banner()?.textContent).toContain('0.1.0-alpha.2');
+  });
+
+  it('Update asks first; confirming calls update_install with the checked tag and disables the button meanwhile', async () => {
+    let finish: (() => void) | undefined;
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'update_install') {
+        expect(args).toEqual({ tag: 'v0.1.0-alpha.1' });
+        await new Promise<void>(resolve => { finish = resolve; });
+        throw { code: 'update_tasks_active', message: 'x' };
+      }
+      return base?.(command, args);
+    });
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS);
+    act(() => button('Update')?.click());
+    const dialog = container?.querySelector('[data-update-dialog]');
+    expect(dialog?.textContent).toContain('download version 0.1.0-alpha.1, verify its checksum, close');
+    expect(calls('update_install')).toBe(0);
+    const confirm = container?.querySelector<HTMLButtonElement>('[data-update-confirm]');
+    await act(async () => { confirm?.click(); confirm?.click(); });
+    expect(calls('update_install')).toBe(1);
+    expect(confirm?.disabled).toBe(true);
+    expect(dialog?.textContent).toContain('Downloading and verifying');
+    await act(async () => { finish?.(); });
+    expect(container?.querySelector('[role="alert"]')?.textContent).toBe('Tasks are still running. Pause or finish them before updating.');
+    expect(confirm?.disabled).toBe(false);
+  });
+
+  it('cancel closes the dialog without calling update_install', async () => {
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS);
+    act(() => button('Update')?.click());
+    act(() => button('Cancel')?.click());
+    expect(container?.querySelector('[data-update-dialog]')).toBeNull();
+    expect(calls('update_install')).toBe(0);
+  });
+});

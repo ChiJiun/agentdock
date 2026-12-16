@@ -1642,3 +1642,14 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .composer-stop-hint button:disabled { opacity: .6; }
 .approval-dock { margin: 0 0 8px; }
 .approval-dock .approvals { margin: 0; }
+
+.update-banner { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px; border-bottom: 1px solid #4f7a63; background: #1c2b24; color: #cfe8d8; }
+.update-banner-actions { display: inline-flex; align-items: center; gap: 8px; }
+.update-banner button:not(.icon-button) { border: 1px solid #4f7a63; border-radius: 6px; background: transparent; color: inherit; padding: 4px 12px; }
+.update-settings { display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.update-settings-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.update-settings-switch { display: inline-flex; align-items: center; gap: 8px; }
+.update-error { color: #f0b0a0; }
+.update-dialog-overlay { z-index: 80; align-items: center; }
+.update-dialog { max-width: 460px; padding: 18px; background: #1b2221; border: 1px solid #526257; border-radius: 12px; box-shadow: 0 25px 80px #000b; }
+.update-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
