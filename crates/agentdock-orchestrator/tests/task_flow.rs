@@ -2807,8 +2807,8 @@ async fn prompt_during_t13_waits_then_is_refused() {
     assert_replays(&fx.store);
 }
 
-/// Review #191: the worktree is changed while `verifying`; a later run passes, but what passed
-/// is not the tested commit any more, so there is no T23.
+/// Review #191: the worktree is changed while `verifying`; a run on it is refused (what is tested
+/// must be a commit), and after the change is removed the run reaches `review`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changed_worktree_stays_verifying() {
     let (reached, hook) = signal();
@@ -2821,9 +2821,12 @@ async fn changed_worktree_stays_verifying() {
 
     std::fs::write(fx.worktree_of(&task).join("late.txt"), "late\n").unwrap();
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
-    fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_run_decided(&reached, &task).await;
-    assert_eq!(fx.finished_checks(&task), ["errored", "passed"]);
+    let refused = fx.svc().rerun_checks(&task).await;
+    assert!(
+        matches!(refused, Err(TaskError::WorktreeChangedAfterChecks)),
+        "{refused:?}"
+    );
+    assert_eq!(fx.finished_checks(&task), ["errored"]);
     assert_eq!(fx.state(&task), TaskState::Verifying);
     assert!(task_change_to(&fx.task_events(&task), "review").is_none());
 
@@ -3044,6 +3047,343 @@ async fn stop_turn_concurrent_with_pause_cancel_and_prompt() {
             .expect("deadlock")
             .unwrap();
     }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- a2-1 follow-up: a stuck `verifying` needs a visible reason and a way out -----------------
+
+/// A check that writes `file` into its cwd (the task worktree): untracked output that is not
+/// ignored. `echo` goes through the platform shell, as a user's check would.
+fn writes_file(name: &str, file: &str) -> serde_json::Value {
+    let (shell, flag) = if cfg!(windows) {
+        (
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()),
+            "/C",
+        )
+    } else {
+        ("/bin/sh".to_owned(), "-c")
+    };
+    check_def(name, &["exec", &shell, flag, &format!("echo x>{file}")])
+}
+
+/// What `MovingHead` does to the worktree right after the checks of a run ended.
+enum Act {
+    /// Commit `moved.txt` (HEAD moves, the worktree stays clean).
+    Commit,
+    /// Write this many untracked files `many-<n>.txt`.
+    Untracked(usize),
+    /// Detach HEAD (what `git checkout --detach` does).
+    Detach,
+}
+
+/// The `verify_before_lock` hook of a test that changes the worktree while `verifying`: signals
+/// `reached` on every call and, once armed, does its `Act` in the worktree (what a check or the
+/// user would do).
+struct MovingHead {
+    reached: Arc<Notify>,
+    next: Arc<Mutex<Option<(PathBuf, Act)>>>,
+}
+
+impl MovingHead {
+    fn new() -> Self {
+        Self {
+            reached: Arc::new(Notify::new()),
+            next: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn hook(&self) -> agentdock_orchestrator::tasks::TestHookFn {
+        let (reached, next) = (self.reached.clone(), self.next.clone());
+        Arc::new(move || {
+            let (reached, next) = (reached.clone(), next.clone());
+            Box::pin(async move {
+                let todo = next.lock().unwrap().take();
+                if let Some((dir, act)) = todo {
+                    match act {
+                        Act::Commit => {
+                            std::fs::write(dir.join("moved.txt"), "moved\n").unwrap();
+                            git_ok(&dir, &["add", "moved.txt"]);
+                            git_ok(&dir, &["commit", "-q", "-m", "moved"]);
+                        }
+                        Act::Untracked(n) => {
+                            for i in 0..n {
+                                std::fs::write(dir.join(format!("many-{i:02}.txt")), "x\n")
+                                    .unwrap();
+                            }
+                        }
+                        Act::Detach => git_ok(&dir, &["checkout", "-q", "--detach"]),
+                    }
+                }
+                reached.notify_one();
+            })
+        })
+    }
+
+    /// The next decided run does `act` in `worktree` first.
+    fn arm_with(&self, worktree: PathBuf, act: Act) {
+        *self.next.lock().unwrap() = Some((worktree, act));
+    }
+
+    /// The next decided run commits first.
+    fn arm(&self, worktree: PathBuf) {
+        self.arm_with(worktree, Act::Commit);
+    }
+}
+
+/// A check that writes an untracked file leaves the task in `verifying` with a visible reason
+/// (code, files); a refused rerun while the file is there refreshes it; after the file is gone a
+/// rerun reaches `review` and the reason is cleared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_output_file_holds_t23_with_a_visible_reason() {
+    let (reached, hook) = signal();
+    let fx = Fx::with("hold-untracked", verify_hook(hook)).await;
+    fx.write_checks(&[writes_file("unit", "gen.txt")]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    assert!(fx.svc().verify_hold(&task).await.unwrap().is_none());
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.finished_checks(&task), ["passed"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+    let hold = fx
+        .svc()
+        .verify_hold(&task)
+        .await
+        .unwrap()
+        .expect("a reason is visible");
+    assert_eq!(hold.code, "worktree_changed_after_checks");
+    assert!(hold.dirty && !hold.head_changed, "{hold:?}");
+    assert_eq!(hold.files, ["gen.txt"]);
+    assert!(!hold.files_capped);
+
+    // Still dirty: refused before any run starts, and the reason stays.
+    let refused = fx.svc().rerun_checks(&task).await;
+    assert!(
+        matches!(refused, Err(TaskError::WorktreeChangedAfterChecks)),
+        "{refused:?}"
+    );
+    assert!(!fx.svc().is_check_running(&task));
+    assert_eq!(fx.finished_checks(&task), ["passed"]);
+    assert_eq!(
+        fx.svc().verify_hold(&task).await.unwrap().unwrap().files,
+        ["gen.txt"]
+    );
+
+    // The user removes the file (and the check no longer writes it): the rerun reaches review.
+    std::fs::remove_file(fx.worktree_of(&task).join("gen.txt")).unwrap();
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_run_decided(&reached, &task).await;
+    assert_eq!(fx.state(&task), TaskState::Review);
+    assert!(fx.svc().verify_hold(&task).await.unwrap().is_none());
+    assert_eq!(fx.finished_checks(&task), ["passed", "passed"]);
+    // HEAD never moved: the rerun did not record another tested commit.
+    assert_eq!(checkpoints(&fx.task_events(&task), "verifying").len(), 1);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// HEAD moves while `verifying` (the worktree stays clean): no T23 although every check passed,
+/// the reason says HEAD changed and lists the committed file, and "Run checks again" takes the
+/// current HEAD as the tested commit and reaches `review`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moved_head_holds_t23_and_rerun_tests_the_new_head() {
+    let moving = MovingHead::new();
+    let fx = Fx::with("hold-head", verify_hook(moving.hook())).await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    moving.arm(fx.worktree_of(&task));
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&moving.reached, &task).await;
+    assert_eq!(fx.finished_checks(&task), ["passed"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+    let hold = fx
+        .svc()
+        .verify_hold(&task)
+        .await
+        .unwrap()
+        .expect("a reason");
+    assert!(
+        hold.head_changed && !hold.dirty && !hold.branch_changed,
+        "{hold:?}"
+    );
+    assert_eq!(hold.files, ["moved.txt"]);
+    let first = checkpoints(&fx.task_events(&task), "verifying");
+    assert_eq!(hold.tested_head.as_deref(), Some(&first[0][..7]));
+    assert_ne!(hold.head, hold.tested_head);
+    assert!(hold.head.as_deref().is_some_and(|h| h.len() == 7));
+    let tested = checkpoints(&fx.task_events(&task), "verifying");
+    assert_eq!(tested.len(), 1);
+
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_run_decided(&moving.reached, &task).await;
+    assert_eq!(fx.state(&task), TaskState::Review);
+    assert!(fx.svc().verify_hold(&task).await.unwrap().is_none());
+    let tested = checkpoints(&fx.task_events(&task), "verifying");
+    assert_eq!(tested.len(), 2, "the rerun recorded the current HEAD");
+    assert_ne!(tested[0], tested[1]);
+    let evs = fx.task_events(&task);
+    let cps: Vec<_> = evs
+        .iter()
+        .filter(|e| {
+            e.event_type.as_str() == "task.checkpoint_recorded" && e.payload["phase"] == "verifying"
+        })
+        .collect();
+    assert_eq!(cps[0].actor.kind.as_str(), "orchestrator");
+    assert_eq!(cps[1].actor.kind.as_str(), "user");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The same after Pause then Resume (a new `verifying` round, the old checkpoint still names the
+/// old HEAD): the rerun is the way out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn moved_head_then_pause_resume_rerun_reaches_review() {
+    let moving = MovingHead::new();
+    let fx = Fx::with("hold-head-resume", verify_hook(moving.hook())).await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    moving.arm(fx.worktree_of(&task));
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&moving.reached, &task).await;
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(fx.svc().verify_hold(&task).await.unwrap().is_some());
+
+    fx.svc().pause(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Verifying).await;
+    // A hold of the earlier round is not shown for the new one.
+    assert!(fx.svc().verify_hold(&task).await.unwrap().is_none());
+
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_run_decided(&moving.reached, &task).await;
+    assert_eq!(fx.state(&task), TaskState::Review);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// `head_sha` of every `verifying` checkpoint of the task, oldest first.
+fn checkpoints(evs: &[EventEnvelope], phase: &str) -> Vec<String> {
+    evs.iter()
+        .filter(|e| e.event_type.as_str() == "task.checkpoint_recorded")
+        .filter(|e| e.payload["phase"] == phase)
+        .map(|e| {
+            e.payload["worktree"]["head_sha"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+/// More than 20 untracked files: the reason lists 20 and says there are more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hold_lists_at_most_twenty_files_and_says_capped() {
+    for (n, capped) in [(20usize, false), (21, true)] {
+        let moving = MovingHead::new();
+        let fx = Fx::with(&format!("hold-files-{n}"), verify_hook(moving.hook())).await;
+        fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+        let (task, _) = fx.running_idle("SAY: ok").await;
+        moving.arm_with(fx.worktree_of(&task), Act::Untracked(n));
+        fx.svc().implementation_done(&task, None).await.unwrap();
+        fx.wait_run_decided(&moving.reached, &task).await;
+        let hold = fx
+            .svc()
+            .verify_hold(&task)
+            .await
+            .unwrap()
+            .expect("a reason");
+        assert_eq!(hold.files.len(), 20, "{n} files");
+        assert_eq!(hold.files_capped, capped, "{n} files");
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+    }
+}
+
+/// A rerun while the earlier run still runs is `ChecksRunning` (not a worktree error), and the
+/// run's own output cannot trigger the dirty refusal first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rerun_while_checks_run_is_checks_running() {
+    let fx = Fx::new("rerun-busy").await;
+    fx.write_checks(&[check_def("unit", &["sleep", "600"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "check.started", |evs| {
+        evs.iter().any(|e| e.event_type.as_str() == "check.started")
+    })
+    .await;
+    std::fs::write(fx.worktree_of(&task).join("busy.txt"), "x\n").unwrap();
+    let busy = fx.svc().rerun_checks(&task).await;
+    assert!(matches!(busy, Err(TaskError::ChecksRunning)), "{busy:?}");
+    assert!(fx.svc().verify_hold(&task).await.unwrap().is_none());
+    assert!(fx.svc().cancel_checks(&task));
+    fx.wait_no_run(&task).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+}
+
+/// HEAD leaves the task branch (detached) while `verifying`: no T23, the reason says the branch
+/// changed, the rerun is refused as `WorktreeNotReady`; after switching back the rerun reaches
+/// `review`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detached_head_holds_t23_and_switching_back_recovers() {
+    let moving = MovingHead::new();
+    let fx = Fx::with("hold-detached", verify_hook(moving.hook())).await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    let worktree = fx.worktree_of(&task);
+    let branch = fx
+        .store
+        .task(&task)
+        .unwrap()
+        .unwrap()
+        .branch
+        .expect("branch");
+    moving.arm_with(worktree.clone(), Act::Detach);
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_run_decided(&moving.reached, &task).await;
+    assert_eq!(fx.finished_checks(&task), ["passed"]);
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert!(task_change_to(&fx.task_events(&task), "review").is_none());
+    let hold = fx
+        .svc()
+        .verify_hold(&task)
+        .await
+        .unwrap()
+        .expect("a reason");
+    assert!(hold.branch_changed, "{hold:?}");
+    assert!(hold.files.is_empty());
+
+    let refused = fx.svc().rerun_checks(&task).await;
+    assert!(
+        matches!(
+            refused,
+            Err(TaskError::Publish(
+                agentdock_orchestrator::PublishError::WorktreeNotReady
+            ))
+        ),
+        "{refused:?}"
+    );
+    assert!(
+        fx.svc()
+            .verify_hold(&task)
+            .await
+            .unwrap()
+            .unwrap()
+            .branch_changed
+    );
+
+    git_ok(&worktree, &["checkout", "-q", &branch]);
+    fx.svc().rerun_checks(&task).await.unwrap();
+    fx.wait_run_decided(&moving.reached, &task).await;
+    assert_eq!(fx.state(&task), TaskState::Review);
+    fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }

@@ -42,6 +42,7 @@ pub fn run() {
             commands::checks::checks_list,
             commands::checks::checks_run,
             commands::checks::checks_cancel,
+            commands::checks::checks_hold,
             commands::checks::check_log,
             commands::session_config::session_config,
             commands::acceptance::acceptance_define,

@@ -87,6 +87,25 @@ fn check_view_matches_fixture() {
     assert_eq!(serde_json::to_value(&log).unwrap(), fx["log"]);
 }
 
+/// `checks_hold` answers a `VerifyHold`; `src/ipc/checks.ts` `isChecksHold` parses the same
+/// fixture. The code is the one of `TaskError::WorktreeChangedAfterChecks`.
+#[test]
+fn hold_matches_fixture() {
+    let fx = fixture();
+    let hold = agentdock_orchestrator::tasks::VerifyHold {
+        code: agentdock_orchestrator::tasks::WORKTREE_CHANGED_AFTER_CHECKS,
+        head_changed: false,
+        dirty: true,
+        files: vec!["gen.txt".to_owned(), "out/report.json".to_owned()],
+        files_capped: false,
+        branch_changed: false,
+        tested_head: Some("a1b2c3d".to_owned()),
+        head: Some("e4f5a6b".to_owned()),
+    };
+    assert_eq!(serde_json::to_value(&hold).unwrap(), fx["hold"]);
+    assert!(ERROR_CODES.contains(&hold.code));
+}
+
 #[test]
 fn error_codes_match_fixture() {
     let want: BTreeSet<String> = fixture()["error_codes"]

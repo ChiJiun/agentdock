@@ -15,9 +15,11 @@ use agentdock_core::payload::TaskCheckpointRecordedPayload;
 use agentdock_core::{
     ActorKind, CheckpointId, EventBody, GitSha, SessionState, TaskId, TaskState, TaskTrigger,
 };
+use agentdock_integrations::git::diff::change_set;
 use agentdock_integrations::git::status::status_counts;
-use agentdock_policy::path_scope::{PathIntent, ScopeDecision};
-use agentdock_store::{TaskRow, Tx};
+use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath};
+use agentdock_store::{Store, TaskRow, Tx};
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use super::scheduler::{open_operations, pending_approvals};
@@ -25,7 +27,7 @@ use super::{
     append_task_event, blocking, change, lock, run_tx, transition, ProjectServices, TaskError,
     TaskService,
 };
-use crate::publish::PublishError;
+use crate::publish::{tested_checkpoint, PublishError};
 use crate::OrchestratorError;
 
 /// The task's check run in progress (`Inner::check_runs`).
@@ -54,6 +56,40 @@ impl Drop for CheckRunSlot {
     }
 }
 
+/// Stable code of [`TaskError::WorktreeChangedAfterChecks`] and [`VerifyHold::code`] (IPC and
+/// i18n key suffix).
+pub const WORKTREE_CHANGED_AFTER_CHECKS: &str = "worktree_changed_after_checks";
+/// Paths a [`VerifyHold`] lists at most, each cut to [`HOLD_PATH_CHARS`] characters.
+pub const HOLD_FILES_MAX: usize = 20;
+const HOLD_PATH_CHARS: usize = 200;
+const SHORT_SHA: usize = 7;
+
+/// Why a `verifying` task whose checks all passed did not move to `review`: the worktree is no
+/// longer the commit the `verifying` checkpoint recorded (a check wrote files that are not
+/// ignored, or HEAD moved). Kept in memory per task and verifying round and read by the Checks
+/// tab (`checks_hold`); cleared when a run starts. The way out is `rerun_checks` on a clean
+/// worktree, which records the current HEAD as the tested commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VerifyHold {
+    /// Always [`WORKTREE_CHANGED_AFTER_CHECKS`].
+    pub code: &'static str,
+    /// HEAD is not the tested commit.
+    pub head_changed: bool,
+    /// The worktree has uncommitted changes (staged, unstaged, untracked or conflicted).
+    pub dirty: bool,
+    /// Changed paths since the tested commit, relative, control characters replaced by `?`.
+    pub files: Vec<String>,
+    /// More paths changed than `files` lists.
+    pub files_capped: bool,
+    /// The worktree is not on the task branch (detached HEAD or another branch) or is not ready:
+    /// nothing can be tested until the user switches back.
+    pub branch_changed: bool,
+    /// Short SHA of the commit the checks last tested (`None`: none recorded for this round).
+    pub tested_head: Option<String>,
+    /// Short SHA of the current HEAD (`None`: not readable).
+    pub head: Option<String>,
+}
+
 /// HEAD of the task worktree, its branch and whether it has changes.
 struct Head {
     sha: String,
@@ -63,6 +99,37 @@ struct Head {
 
 fn not_ready() -> TaskError {
     TaskError::Publish(PublishError::WorktreeNotReady)
+}
+
+/// The `verifying` checkpoint at the clean commit `sha`: what the checks must test and what a
+/// later push is bound to. The latest one of the round is the tested commit (`tested_head`,
+/// `publish::tested_checkpoint`). `implementation_done` writes the first (actor orchestrator);
+/// the user's "Run checks again" writes another when HEAD moved while `verifying` (actor user).
+fn record_verifying_checkpoint(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    task: &TaskId,
+    sha: &GitSha,
+    branch: &str,
+    actor: ActorKind,
+) -> Result<(), TaskError> {
+    let now = tx.task(task)?.ok_or(TaskError::NotFound)?;
+    let body = EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+        checkpoint_id: CheckpointId::generate(),
+        phase: TaskState::Verifying,
+        through_seq: now.last_seq,
+        worktree: Some(CheckpointWorktree {
+            head_sha: sha.clone(),
+            branch: branch.to_owned(),
+            dirty: false,
+            diff_sha256: None,
+        }),
+        open_operation_ids: open_operations(tx, task)?,
+        pending_approval_ids: pending_approvals(tx, task)?,
+    });
+    let ids = (&now.project_id, &now.id);
+    append_task_event(tx, store, ids, actor, None, body)?;
+    Ok(())
 }
 
 /// `tasks.entered_verifying_seq`: the round of `verifying` the task is in.
@@ -140,22 +207,14 @@ impl TaskService {
                     TaskTrigger::ImplementationDone,
                 );
                 transition(tx, &store, &id, p, ActorKind::User, None)?;
-                let now = tx.task(&id)?.ok_or(TaskError::NotFound)?;
-                let body = EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
-                    checkpoint_id: CheckpointId::generate(),
-                    phase: TaskState::Verifying,
-                    through_seq: now.last_seq,
-                    worktree: Some(CheckpointWorktree {
-                        head_sha: sha.clone(),
-                        branch: head.branch.clone(),
-                        dirty: false,
-                        diff_sha256: None,
-                    }),
-                    open_operation_ids: open_operations(tx, &id)?,
-                    pending_approval_ids: pending_approvals(tx, &id)?,
-                });
-                let ids = (&now.project_id, &now.id);
-                append_task_event(tx, &store, ids, ActorKind::Orchestrator, None, body)?;
+                record_verifying_checkpoint(
+                    tx,
+                    &store,
+                    &id,
+                    &sha,
+                    &head.branch,
+                    ActorKind::Orchestrator,
+                )?;
                 verifying_round(tx, &id)?.ok_or(TaskError::NotFound)
             })
         })
@@ -165,16 +224,21 @@ impl TaskService {
         Ok(())
     }
 
-    /// Runs the checks of a `verifying` task again (the Checks tab's "Run checks again", BLOCKED
-    /// or after `errored` / `cancelled` checks). `ChecksRunning` while a run of the task is on.
+    /// Runs the checks of a `verifying` task again (the Checks tab's "Run checks again", BLOCKED,
+    /// after `errored` / `cancelled` checks, or after a [`VerifyHold`]). `ChecksRunning` while a
+    /// run of the task is on. A worktree with changes is refused with
+    /// `WorktreeChangedAfterChecks` (and the hold refreshed): what is tested must be a commit.
+    /// On a clean worktree whose HEAD is not the tested commit, the user's click records the
+    /// current HEAD as the tested commit (a new `verifying` checkpoint) before the run starts;
+    /// T23 still needs every check of this run to pass.
     pub async fn rerun_checks(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
-        let (row, round) = blocking(move || {
+        let (row, round, tested) = blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
                 let round = verifying_round(tx, &id)?;
-                Ok((row, round))
+                Ok((row, round, tested_head(tx, &id)?))
             })
         })
         .await?;
@@ -190,9 +254,62 @@ impl TaskService {
             (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
         project.checks.validate_config().await?;
         let slot = self.claim_check_run(task)?;
+        let head = match self.head(&project, &row).await {
+            Ok(head) => head,
+            Err(e @ TaskError::Publish(PublishError::WorktreeNotReady)) => {
+                self.set_hold(task, round, branch_hold(tested.as_deref()));
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+        if head.dirty {
+            let hold = self.hold_of(&project, &row, tested.as_deref(), &head).await;
+            self.set_hold(task, round, hold);
+            return Err(TaskError::WorktreeChangedAfterChecks);
+        }
+        let same = tested
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(&head.sha));
+        if !same {
+            let sha = GitSha::parse(&head.sha).map_err(|_| not_ready())?;
+            let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+            let branch = head.branch.clone();
+            blocking(move || {
+                run_tx(&store, |tx| {
+                    let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
+                    if row.state != TaskState::Verifying || verifying_round(tx, &id)? != Some(round)
+                    {
+                        return Err(TaskError::Transition("the task left verifying".to_owned()));
+                    }
+                    record_verifying_checkpoint(tx, &store, &id, &sha, &branch, ActorKind::User)
+                })
+            })
+            .await?;
+        }
         drop(guard);
         self.spawn_verify(project, slot, round);
         Ok(())
+    }
+
+    /// The reason the task's passed checks did not move it to `review`, while it is still in the
+    /// `verifying` round the reason was recorded for (`None` otherwise).
+    pub async fn verify_hold(&self, task: &TaskId) -> Result<Option<VerifyHold>, TaskError> {
+        let Some((round, hold)) = lock(&self.inner.verify_holds).get(task).cloned() else {
+            return Ok(None);
+        };
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let (state, current) = blocking(move || {
+            run_tx(&store, |tx| {
+                let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
+                Ok((row.state, verifying_round(tx, &id)?))
+            })
+        })
+        .await?;
+        Ok((state == TaskState::Verifying && current == Some(round)).then_some(hold))
+    }
+
+    fn set_hold(&self, task: &TaskId, round: i64, hold: VerifyHold) {
+        lock(&self.inner.verify_holds).insert(task.clone(), (round, hold));
     }
 
     /// Cancels the checks of the task's run in progress (the Checks tab's "Cancel"). `false`
@@ -221,6 +338,7 @@ impl TaskService {
         if runs.contains_key(task) {
             return Err(TaskError::ChecksRunning);
         }
+        lock(&self.inner.verify_holds).remove(task);
         let generation = self
             .inner
             .launch_generation
@@ -241,7 +359,12 @@ impl TaskService {
         })
     }
 
-    async fn head(&self, project: &ProjectServices, row: &TaskRow) -> Result<Head, TaskError> {
+    /// The task worktree as a scoped cwd, with its branch.
+    async fn cwd_of(
+        &self,
+        project: &ProjectServices,
+        row: &TaskRow,
+    ) -> Result<(ScopedPath, String), TaskError> {
         let plan = project.worktrees.plan(&project.repo, &row.id).await?;
         if row.branch.as_deref().is_some_and(|b| b != plan.branch) {
             return Err(not_ready());
@@ -255,17 +378,64 @@ impl TaskService {
         let ScopeDecision::Allow(cwd) = scope.check(path, None, PathIntent::Cwd) else {
             return Err(not_ready());
         };
+        Ok((cwd, plan.branch))
+    }
+
+    async fn head(&self, project: &ProjectServices, row: &TaskRow) -> Result<Head, TaskError> {
+        let (cwd, branch) = self.cwd_of(project, row).await?;
         let counts = status_counts(&project.git, &cwd)
             .await
             .map_err(|e| TaskError::Worktree(e.into()))?;
-        if counts.branch.as_deref() != Some(plan.branch.as_str()) {
+        if counts.branch.as_deref() != Some(branch.as_str()) {
             return Err(not_ready());
         }
         Ok(Head {
             sha: counts.head_sha.ok_or_else(not_ready)?,
-            branch: plan.branch,
+            branch,
             dirty: counts.staged + counts.unstaged + counts.untracked + counts.conflicted > 0,
         })
+    }
+
+    /// The [`VerifyHold`] for the worktree `head` describes. The file list is best effort: when
+    /// git cannot list it, the hold still names the reason.
+    async fn hold_of(
+        &self,
+        project: &ProjectServices,
+        row: &TaskRow,
+        tested: Option<&str>,
+        head: &Head,
+    ) -> VerifyHold {
+        let head_changed = !tested.is_some_and(|t| t.eq_ignore_ascii_case(&head.sha));
+        let listed = match self.cwd_of(project, row).await {
+            Ok((cwd, _)) => change_set(&project.git, &cwd, tested).await.ok(),
+            Err(_) => None,
+        };
+        let (files, files_capped) = listed.map_or((Vec::new(), false), |set| {
+            let mut files: Vec<String> = Vec::new();
+            let mut capped = set.files_capped;
+            for f in set.files {
+                let shown = shown_path(&f.path);
+                if files.contains(&shown) {
+                    continue;
+                }
+                if files.len() == HOLD_FILES_MAX {
+                    capped = true;
+                    break;
+                }
+                files.push(shown);
+            }
+            (files, capped)
+        });
+        VerifyHold {
+            code: WORKTREE_CHANGED_AFTER_CHECKS,
+            head_changed,
+            dirty: head.dirty,
+            files,
+            files_capped,
+            branch_changed: false,
+            tested_head: tested.map(short),
+            head: Some(short(&head.sha)),
+        }
     }
 
     fn spawn_verify(&self, project: Arc<ProjectServices>, slot: CheckRunSlot, round: i64) {
@@ -318,15 +488,30 @@ impl TaskService {
             return Ok(());
         };
         // What passed must be what the checkpoint recorded and what a later push is bound to.
-        let head = self.head(&project, &row).await?;
+        let head = match self.head(&project, &row).await {
+            Ok(head) => head,
+            Err(TaskError::Publish(PublishError::WorktreeNotReady)) => {
+                tracing::warn!(
+                    "checks passed but the worktree is not on the task branch; staying in verifying"
+                );
+                self.set_hold(&slot.task, round, branch_hold(tested.as_deref()));
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         let same = tested
             .as_deref()
             .is_some_and(|t| t.eq_ignore_ascii_case(&head.sha));
         if head.dirty || !same {
+            // Visible to the Checks tab (`checks_hold`); the way out is `rerun_checks` after the
+            // user cleaned the worktree.
+            let hold = self.hold_of(&project, &row, tested.as_deref(), &head).await;
             tracing::warn!(
-                dirty = head.dirty,
+                dirty = hold.dirty,
+                head_changed = hold.head_changed,
                 "checks passed but the worktree is no longer the tested commit; staying in verifying"
             );
+            self.set_hold(&slot.task, round, hold);
             return Ok(());
         }
         let (store, id) = (Arc::clone(&self.inner.deps.store), slot.task.clone());
@@ -345,6 +530,7 @@ impl TaskService {
             })
         })
         .await?;
+        lock(&self.inner.verify_holds).remove(&slot.task);
         drop(guard);
         drop(slot);
         self.kick();
@@ -352,16 +538,76 @@ impl TaskService {
     }
 }
 
-/// `head_sha` of the task's latest `verifying` checkpoint (the commit the checks must test).
+/// Characters that could reorder, hide or split what the user reads in a path: Cc, and the Cf,
+/// bidi and default-ignorable ones (soft hyphen, ALM, zero-width, bidi marks and isolates,
+/// U+2028/2029, word joiner and invisible operators, BOM, variation selectors, tags).
+fn hidden_in_path(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}'
+            | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}' | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}')
+}
+
+/// A path as the hold lists it: hidden characters replaced by `?`, cut to [`HOLD_PATH_CHARS`]
+/// characters with a trailing `…` when cut.
+fn shown_path(path: &str) -> String {
+    let mut out: String = path
+        .chars()
+        .take(HOLD_PATH_CHARS)
+        .map(|c| if hidden_in_path(c) { '?' } else { c })
+        .collect();
+    if path.chars().nth(HOLD_PATH_CHARS).is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn short(sha: &str) -> String {
+    sha.chars().take(SHORT_SHA).collect()
+}
+
+/// The hold of a worktree that is not on the task branch (or not ready).
+fn branch_hold(tested: Option<&str>) -> VerifyHold {
+    VerifyHold {
+        code: WORKTREE_CHANGED_AFTER_CHECKS,
+        head_changed: false,
+        dirty: false,
+        files: Vec::new(),
+        files_capped: false,
+        branch_changed: true,
+        tested_head: tested.map(short),
+        head: None,
+    }
+}
+
+/// `head_sha` of the latest `verifying` checkpoint of the current round (the commit the checks
+/// must test); the same query `push_gate` uses.
 fn tested_head(tx: &Tx<'_>, task: &TaskId) -> Result<Option<String>, TaskError> {
-    tx.sql()
-        .query_row(
-            "SELECT (SELECT json_extract(envelope_json, '$.payload.worktree.head_sha') \
-             FROM events WHERE task_id = ?1 AND type = 'task.checkpoint_recorded' \
-             AND json_extract(envelope_json, '$.payload.phase') = 'verifying' \
-             ORDER BY seq DESC LIMIT 1)",
-            [task.as_str()],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .map_err(|e| TaskError::Store(agentdock_store::Error::Sqlite(e)))
+    Ok(tested_checkpoint(tx, task)?.and_then(|(sha, _)| sha))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shown_path_replaces_hidden_characters_and_marks_the_cut() {
+        assert_eq!(shown_path("a\u{1b}[31m\nb\0.txt"), "a?[31m?b?.txt");
+        // Bidi override, zero-width space, line and paragraph separators, BOM, tag, ALM.
+        assert_eq!(
+            shown_path("a\u{202E}b\u{200B}c\u{2028}d\u{2029}e\u{FEFF}f\u{E0041}g\u{061C}h"),
+            "a?b?c?d?e?f?g?h"
+        );
+        assert_eq!(shown_path("dir/ä 檔.txt"), "dir/ä 檔.txt");
+        let cut = shown_path(&"x".repeat(500));
+        assert_eq!(cut.chars().count(), HOLD_PATH_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        let exact = shown_path(&"x".repeat(HOLD_PATH_CHARS));
+        assert_eq!(exact.chars().count(), HOLD_PATH_CHARS);
+        assert!(!exact.ends_with('…'));
+    }
 }
