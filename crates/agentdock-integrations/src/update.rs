@@ -256,7 +256,9 @@ pub async fn check_latest(
 /// an accepted tag (so it is one safe path segment).
 pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, UpdateError> {
     release_tag_version(tag).ok_or(UpdateError::DownloadFailed)?;
-    let dir = data_dir.join(UPDATES_DIR).join(tag);
+    std::fs::create_dir_all(data_dir).map_err(|_| UpdateError::DownloadFailed)?;
+    let (scope, root) = scoped_root(data_dir).ok_or(UpdateError::DownloadFailed)?;
+    let dir = root.join(UPDATES_DIR).join(tag);
     match std::fs::remove_dir_all(&dir) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(UpdateError::DownloadFailed)
@@ -264,13 +266,19 @@ pub fn prepare_download_dir(data_dir: &Path, tag: &str) -> Result<ScopedPath, Up
         _ => {}
     }
     std::fs::create_dir_all(&dir).map_err(|_| UpdateError::DownloadFailed)?;
-    let scope =
-        WorkspaceScope::new(&[data_dir.to_path_buf()]).map_err(|_| UpdateError::DownloadFailed)?;
     let dir = dir.to_str().ok_or(UpdateError::DownloadFailed)?;
     match scope.check(dir, None, PathIntent::Cwd) {
         ScopeDecision::Allow(p) => Ok(p),
         _ => Err(UpdateError::DownloadFailed),
     }
+}
+
+/// The scope over `data_dir` and its canonical root. Paths are built from the canonical root,
+/// because an 8.3 spelling such as `RUNNER~1` would not be recognised as inside the scope.
+fn scoped_root(data_dir: &Path) -> Option<(WorkspaceScope, PathBuf)> {
+    let scope = WorkspaceScope::new(&[data_dir.to_path_buf()]).ok()?;
+    let root = scope.roots().first()?.clone();
+    Some((scope, root))
 }
 
 /// Entries `(lowercase hex hash, file name)` of a `sha256sum`-style file (`<hash>  <name>`, or
@@ -399,9 +407,8 @@ async fn locate(data_dir: &Path, host: &Host<'_>) -> Result<(Gh, ScopedPath), Up
     let gh = Gh::discover(None, host.path_dirs)
         .await
         .map_err(|_| UpdateError::GhNotFound)?;
-    let scope =
-        WorkspaceScope::new(&[data_dir.to_path_buf()]).map_err(|_| UpdateError::CheckFailed)?;
-    match scope.check(&data_dir.to_string_lossy(), None, PathIntent::Cwd) {
+    let (scope, root) = scoped_root(data_dir).ok_or(UpdateError::CheckFailed)?;
+    match scope.check(&root.to_string_lossy(), None, PathIntent::Cwd) {
         ScopeDecision::Allow(cwd) => Ok((gh, cwd)),
         _ => Err(UpdateError::CheckFailed),
     }
