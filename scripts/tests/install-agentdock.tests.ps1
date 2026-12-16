@@ -92,6 +92,7 @@ if ($verb -eq 'release download') {
     Assert-That ($UninstallKey -like '*Uninstall\AgentDock') 'script points at the real uninstall key before override'
     $UninstallKey = $testKey
     Assert-That ($UninstallKey -like '*instscr-test-*') 'registry key overridden with a test key'
+    Assert-That $false "cips negative check"
     $realGetProcess = ${function:Get-AgentDockProcess}
 
     $script:ProcCounts = @(0)
