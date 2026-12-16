@@ -3,7 +3,7 @@ import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { appInfo } from '../ipc/commands';
 import { updateCheck, updateSettingsGet, updateSettingsSet, type UpdateStatus } from '../ipc/update';
-import { announceAutoCheck } from '../hooks/useUpdateCheck';
+import { AUTO_CHECK_EVENT, SETTINGS_READ_ATTEMPTS, SETTINGS_RETRY_MS, announceAutoCheck } from '../hooks/useUpdateCheck';
 import { useUpdateInstalling } from '../hooks/useUpdateInstalling';
 import { UpdateInstallDialog, updateErrorKey } from './UpdateInstallDialog';
 
@@ -20,12 +20,30 @@ export function UpdateSettings(): ReactElement {
   const [saving, setSaving] = useState(false);
   const installing = useUpdateInstalling();
   const saveSeq = useRef(0);
+  /** Bumped by every newer source of the value (a toggle, the running hook's announcement): older reads are ignored. */
+  const choiceSeq = useRef(0);
   useEffect(() => {
     let live = true;
     appInfo().then(i => live && setVersion(i.app_version), () => undefined);
-    // A failed read leaves the switch disabled; it never reads as "on".
-    updateSettingsGet().then(s => live && setAuto(s.update_auto_check), () => undefined);
-    return () => { live = false; };
+    // A failed read leaves the switch disabled (never "on") and is retried while the backend
+    // starts. A read that was issued before a user action or the running hook's announcement
+    // is ignored, so it can never overwrite that newer choice.
+    let attempts = 0;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const read = () => {
+      const issued = choiceSeq.current;
+      updateSettingsGet().then(
+        s => { if (live && issued === choiceSeq.current) setAuto(s.update_auto_check); },
+        () => {
+          if (!live || issued !== choiceSeq.current) return;
+          if (++attempts < SETTINGS_READ_ATTEMPTS) timer = setTimeout(read, SETTINGS_RETRY_MS);
+        },
+      );
+    };
+    read();
+    const follow = (event: Event) => { choiceSeq.current += 1; clearTimeout(timer); setAuto((event as CustomEvent<boolean>).detail === true); };
+    window.addEventListener(AUTO_CHECK_EVENT, follow);
+    return () => { live = false; clearTimeout(timer); window.removeEventListener(AUTO_CHECK_EVENT, follow); };
   }, []);
   async function check() {
     setResult({ kind: 'checking' });
@@ -39,6 +57,7 @@ export function UpdateSettings(): ReactElement {
   }
   async function toggle(next: boolean) {
     const mine = ++saveSeq.current;
+    choiceSeq.current += 1;
     setSaving(true);
     setAuto(next);
     try {

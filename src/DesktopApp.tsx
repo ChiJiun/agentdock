@@ -13,6 +13,7 @@ import { MonitorInbox } from './components/MonitorInbox';
 import { SettingsView } from './components/SettingsView';
 import { StartupGate } from './components/StartupBanner';
 import { UpdateBanner } from './components/UpdateBanner';
+import { isUpdateDialogOpen } from './hooks/useUpdateInstalling';
 import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
 import { TaskDoneActions } from './components/TaskDoneActions';
@@ -174,7 +175,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const closeMonitor = useCallback(() => { setMonitorOpen(false); bell.current?.focus(); }, []);
   const closeEnv = useCallback(() => setEnvOpen(false), []);
   const openCreateTask = () => {
-    if (creatingTask !== null || createInFlight.current || modals.current.commit) return;
+    if (creatingTask !== null || createInFlight.current || modals.current.commit || isUpdateDialogOpen()) return;
     taskOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     dialogGen.current += 1;
     setCreatingTask(dialogGen.current);
@@ -202,7 +203,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
    */
   const openCommit = (id: string) => {
     const open = modals.current;
-    if (open.commit || open.creating || open.adding || open.settings || commitInFlight.current || createInFlight.current) return;
+    if (open.commit || open.creating || open.adding || open.settings || commitInFlight.current || createInFlight.current || isUpdateDialogOpen()) return;
     if (id !== selectedTaskId.current) return;
     commitOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     commitGen.current += 1;
@@ -263,7 +264,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       settingsRef={settingsButton}
     />
     <main className="main">
-      <UpdateBanner/>
+      <UpdateBanner blocked={commit !== null || creatingTask !== null || addingProject}/>
       <header className="topbar">
         <div className="breadcrumbs"><FolderGit2 size={15}/><span>{project?.name ?? ''}</span>{task && <><ChevronRight size={13}/><strong>{task.title}</strong></>}</div>
         <div className="topbar-actions">

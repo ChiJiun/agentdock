@@ -158,6 +158,7 @@ describe('SettingsView', () => {
       await sending();
       const again = named('Check for updates')!;
       expect(again.disabled).toBe(true);
+      expect(named('Update now')?.disabled).toBe(true);
       await act(async () => again.click());
       await stillThereAndFailsVisibly();
     });

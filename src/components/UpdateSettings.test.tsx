@@ -7,7 +7,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { UpdateSettings } from './UpdateSettings';
 import { LanguageProvider } from '../i18n/context';
-import { AUTO_CHECK_EVENT } from '../hooks/useUpdateCheck';
+import { AUTO_CHECK_EVENT, announceAutoCheck, SETTINGS_READ_ATTEMPTS, SETTINGS_RETRY_MS } from '../hooks/useUpdateCheck';
 import { UPDATE_ERROR_CODES } from '../ipc/update';
 import { catalogs } from '../i18n/messages';
 
@@ -140,5 +140,61 @@ describe('UpdateSettings (P9-4)', () => {
     const unread = container?.querySelector<HTMLInputElement>('input[role="switch"]');
     expect(unread?.checked).toBe(false);
     expect(unread?.disabled).toBe(true);
+  });
+
+  describe('reading the setting while the backend starts', () => {
+    const switchInput = () => container?.querySelector<HTMLInputElement>('input[role="switch"]');
+    const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    beforeEach(() => vi.useFakeTimers());
+    afterEach(() => vi.useRealTimers());
+
+    it('retries a failed read, then shows the saved value', async () => {
+      let reads = 0;
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') {
+          if (reads++ < 2) throw { code: 'starting', message: 'x' };
+          return { update_auto_check: false };
+        }
+        return base?.(command, args);
+      });
+      await mount();
+      expect(switchInput()?.disabled).toBe(true);
+      await advance(SETTINGS_RETRY_MS * 2);
+      expect(reads).toBe(3);
+      expect(switchInput()?.disabled).toBe(false);
+      expect(switchInput()?.checked).toBe(false);
+    });
+
+    it('gives up after a limited number of reads and the switch stays disabled and off', async () => {
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') throw { code: 'starting', message: 'x' };
+        return base?.(command, args);
+      });
+      await mount();
+      await advance(SETTINGS_RETRY_MS * (SETTINGS_READ_ATTEMPTS + 2));
+      expect(calls('update_settings_get')).toBe(SETTINGS_READ_ATTEMPTS);
+      expect(switchInput()?.disabled).toBe(true);
+      expect(switchInput()?.checked).toBe(false);
+    });
+
+    it('a read that was issued before a newer choice never overwrites it', async () => {
+      let answer: (() => void) | undefined;
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') {
+          await new Promise<void>(resolve => { answer = resolve; });
+          return { update_auto_check: true };
+        }
+        return base?.(command, args);
+      });
+      await mount();
+      act(() => announceAutoCheck(false));
+      expect(switchInput()?.checked).toBe(false);
+      await act(async () => { answer?.(); });
+      expect(switchInput()?.checked).toBe(false);
+      expect(switchInput()?.disabled).toBe(false);
+    });
   });
 });

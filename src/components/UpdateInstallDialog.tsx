@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, 
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { UPDATE_ERROR_CODES, updateInstall, type UpdateErrorCode } from '../ipc/update';
-import { setUpdateInstalling } from '../hooks/useUpdateInstalling';
+import { beginUpdateInstall, registerUpdateDialog } from '../hooks/useUpdateInstalling';
 
 const isCode = (v: unknown): v is UpdateErrorCode => (UPDATE_ERROR_CODES as readonly unknown[]).includes(v);
 const KNOWN_ELSEWHERE = ['starting', 'startup_failed', 'internal'] as const;
@@ -39,6 +39,8 @@ export function UpdateInstallDialog({ tag, version, onClose, onSend }: { tag: st
   const tr = useT();
   const [busy, setBusy] = useState(false);
   const sent = useRef(false);
+  const release = useRef<(() => void) | null>(null);
+  const alert = useRef<HTMLParagraphElement>(null);
   const [error, setError] = useState<MessageKey | null>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
@@ -51,6 +53,7 @@ export function UpdateInstallDialog({ tag, version, onClose, onSend }: { tag: st
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     cancel.current?.focus();
     const restore = dialog.current ? makeOutsideInert(dialog.current) : () => undefined;
+    const unregister = registerUpdateDialog();
     // Capture phase on window: runs before the Settings page's own Escape handler, so Escape
     // never closes the page behind the dialog.
     const escape = (event: KeyboardEvent) => {
@@ -63,7 +66,9 @@ export function UpdateInstallDialog({ tag, version, onClose, onSend }: { tag: st
     return () => {
       window.removeEventListener('keydown', escape, true);
       restore();
-      setUpdateInstalling(false);
+      unregister();
+      release.current?.();
+      release.current = null;
       if (opener?.isConnected) opener.focus();
     };
   }, []);
@@ -73,7 +78,7 @@ export function UpdateInstallDialog({ tag, version, onClose, onSend }: { tag: st
     sent.current = true;
     onSend?.();
     setBusy(true);
-    setUpdateInstalling(true);
+    release.current = beginUpdateInstall();
     setError(null);
     try {
       await updateInstall(tag);
@@ -82,9 +87,13 @@ export function UpdateInstallDialog({ tag, version, onClose, onSend }: { tag: st
       setError(updateErrorKey(e));
     }
     sent.current = false;
-    setUpdateInstalling(false);
+    release.current?.();
+    release.current = null;
     setBusy(false);
   }
+
+  // The buttons were disabled while sending, so focus fell to <body>: land on the failure text.
+  useEffect(() => { if (error !== null) alert.current?.focus(); }, [error]);
 
   function trapFocus(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.key !== 'Tab') return;
@@ -102,7 +111,7 @@ export function UpdateInstallDialog({ tag, version, onClose, onSend }: { tag: st
       <h3 id="update-dialog-title">{tr('update.confirm.title')}</h3>
       <p>{tr('update.confirm.body', { version })}</p>
       {busy && <p role="status">{tr('update.installing')}</p>}
-      {error !== null && <p role="alert" className="update-error">{tr(error)}</p>}
+      {error !== null && <p role="alert" tabIndex={-1} ref={alert} className="update-error">{tr(error)}</p>}
       <div className="update-dialog-actions">
         <button type="button" ref={cancel} disabled={busy} onClick={onClose}>{tr('update.confirm.cancel')}</button>
         <button type="button" className="primary-button" disabled={busy} data-update-confirm onClick={() => { void confirm(); }}>{tr('update.confirm.ok')}</button>

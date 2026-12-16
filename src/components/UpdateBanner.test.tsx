@@ -6,6 +6,8 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { UpdateBanner } from './UpdateBanner';
+import { UpdateSettings } from './UpdateSettings';
+import { useUpdateInstalling } from '../hooks/useUpdateInstalling';
 import { LanguageProvider } from '../i18n/context';
 import { announceAutoCheck, CHECK_INTERVAL_MS, FIRST_CHECK_DELAY_MS, SETTINGS_RETRY_MS, SETTINGS_READ_ATTEMPTS } from '../hooks/useUpdateCheck';
 
@@ -21,11 +23,14 @@ let checkError: { code: string; message: string } | null = null;
 const status = () => ({ current: '0.1.0-alpha.0', latest, tag: `v${latest}`, available: true });
 const calls = (name: string) => tauri.invoke.mock.calls.filter(c => c[0] === name).length;
 
-async function mount() {
+function InstallingProbe() { return <i data-installing>{String(useUpdateInstalling())}</i>; }
+const installingFlag = () => container?.querySelector('[data-installing]')?.textContent;
+
+async function mount(withSettings = false) {
   container = document.createElement('div');
   document.body.appendChild(container);
   root = createRoot(container);
-  await act(async () => root?.render(<LanguageProvider locale="en-US"><UpdateBanner/></LanguageProvider>));
+  await act(async () => root?.render(<LanguageProvider locale="en-US"><UpdateBanner/>{withSettings && <UpdateSettings/>}<InstallingProbe/></LanguageProvider>));
 }
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const banner = () => container?.querySelector<HTMLElement>('[data-update-banner]') ?? null;
@@ -100,7 +105,7 @@ describe('UpdateBanner (P9-4)', () => {
     await advance(FIRST_CHECK_DELAY_MS);
     expect(calls('update_check')).toBe(1);
     expect(banner()).toBeNull();
-    expect(container?.textContent).toBe('');
+    expect(container?.textContent).toBe('false');
     expect(console.warn).toHaveBeenCalledWith('update check failed', 'gh_not_authenticated');
   });
 
@@ -191,9 +196,26 @@ describe('UpdateBanner (P9-4)', () => {
         return base?.(command, args);
       });
       await mount();
-      await advance(SETTINGS_RETRY_MS * (SETTINGS_READ_ATTEMPTS + 2) + FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS);
+      await advance(SETTINGS_RETRY_MS * (SETTINGS_READ_ATTEMPTS + 2));
       expect(calls('update_settings_get')).toBe(SETTINGS_READ_ATTEMPTS);
+      // A separate act: a timer scheduled by the state the give-up set only exists after the first one ends.
+      await advance(FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS);
       expect(calls('update_check')).toBe(0);
+    });
+
+    it('a user action (the follow event) stops the retries and decides the setting', async () => {
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') throw { code: 'starting', message: 'x' };
+        return base?.(command, args);
+      });
+      await mount();
+      expect(calls('update_settings_get')).toBe(1);
+      act(() => announceAutoCheck(true));
+      await advance(SETTINGS_RETRY_MS * 5);
+      expect(calls('update_settings_get')).toBe(1);
+      await advance(FIRST_CHECK_DELAY_MS);
+      expect(calls('update_check')).toBe(1);
     });
   });
 
@@ -307,6 +329,68 @@ describe('UpdateBanner (P9-4)', () => {
       act(() => announceAutoCheck(false));
       expect(banner()).toBeNull();
       await failsVisibly();
+    });
+
+    it('Update in the bar is disabled while sending, and pressing it then turning auto-check off keeps the dialog and its failure', async () => {
+      await sending();
+      const again = button('Update') as HTMLButtonElement;
+      expect(again.disabled).toBe(true);
+      act(() => again.click());
+      act(() => announceAutoCheck(false));
+      expect(banner()).toBeNull();
+      await failsVisibly();
+    });
+
+    it('after a failure focus leaves the (re-enabled) confirm button for the failure text', async () => {
+      await mount();
+      await advance(FIRST_CHECK_DELAY_MS);
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_install') {
+          await new Promise<void>(resolve => { finish = resolve; });
+          throw { code: 'update_verify_failed', message: 'x' };
+        }
+        return base?.(command, args);
+      });
+      act(() => button('Update')?.click());
+      const confirm = container!.querySelector<HTMLButtonElement>('[data-update-confirm]')!;
+      confirm.focus();
+      expect(document.activeElement).toBe(confirm);
+      await act(async () => confirm.click());
+      await act(async () => { finish?.(); });
+      expect(document.activeElement?.hasAttribute('data-update-confirm')).toBe(false);
+      expect(document.activeElement).toBe(dialog()?.querySelector('[role="alert"]'));
+    });
+
+    it('the flag drops when the sending dialog unmounts, and stays up when another dialog unmounts idle', async () => {
+      await mount(true);
+      await advance(FIRST_CHECK_DELAY_MS);
+      expect(installingFlag()).toBe('false');
+      await act(async () => button('Check for updates')?.click());
+      await act(async () => button('Update now')?.click());
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_install') { await new Promise<void>(resolve => { finish = resolve; }); throw { code: 'update_verify_failed', message: 'x' }; }
+        return base?.(command, args);
+      });
+      act(() => button('Update')?.click());
+      expect(container!.querySelectorAll('[data-update-dialog]').length).toBe(2);
+      const [bannerDialog, settingsDialog] = [...container!.querySelectorAll<HTMLElement>('[data-update-dialog]')];
+      expect(settingsDialog!.closest('.update-settings')).not.toBeNull();
+      await act(async () => bannerDialog!.querySelector<HTMLButtonElement>('[data-update-confirm]')?.click());
+      expect(installingFlag()).toBe('true');
+      act(() => [...settingsDialog!.querySelectorAll('button')].find(b => b.textContent === 'Cancel')?.click());
+      expect(container!.querySelectorAll('[data-update-dialog]').length).toBe(1);
+      expect(installingFlag()).toBe('true');
+      // The sending dialog goes away mid-request (its page unmounts): the flag must not stay stuck.
+      const other = document.createElement('div');
+      const otherRoot = createRoot(other);
+      await act(async () => otherRoot.render(<InstallingProbe/>));
+      expect(other.textContent).toBe('true');
+      act(() => root?.unmount());
+      expect(other.textContent).toBe('false');
+      act(() => otherRoot.unmount());
+      root = createRoot(container!);
     });
 
     it('the page behind the dialog is inert, and focus returns to the opener when it closes', async () => {
