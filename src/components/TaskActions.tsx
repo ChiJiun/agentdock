@@ -165,7 +165,7 @@ export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: ()
           {confirm.items.map((item, n) => <li key={item.id}><label>
             <input type="checkbox" ref={n === 0 ? firstBox : undefined} disabled={busy} checked={confirm.ticked.includes(item.id)}
               onChange={ev => setConfirm({ ...confirm, ticked: ev.target.checked ? [...confirm.ticked, item.id] : confirm.ticked.filter(id => id !== item.id) })}/>
-            {' '}{item.description}
+            {' '}{task.acceptance?.items.find(i => i.item_id === item.id)?.description ?? item.description}
           </label></li>)}
         </ul>
       </>}

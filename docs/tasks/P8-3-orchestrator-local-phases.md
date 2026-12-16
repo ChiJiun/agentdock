@@ -91,11 +91,12 @@ P8-3a new:
 - `src/components/TaskActions.tsx`, `src/components/TaskActions.test.tsx` (the task view's "Pause" and "Cancel task" buttons, §4)
 
 P8-3c new:
+
 - `crates/agentdock-orchestrator/tests/task_flow.rs` gains the P8-3c tests (see "P8-3c status"; a separate `accept_without_pr.rs` was not needed)
 - `src-tauri/src/commands/review.rs` (`review_accept_without_pr`; the review commands' error → IPC code mapping, which maps `TaskError::UnverifiedItems` to `unverified_items` with the current ids; P8-3b adds the other review commands)
 - `src/ipc/review.ts` (`reviewAcceptWithoutPr`, `REVIEW_ERROR_CODES`; P8-3b adds `FindingsView`, `ReviewerStatus` and its commands)
 - `src-tauri/tests/fixtures/ipc/findings_view.json` (`{ "error_codes": ["unverified_items"] }`, with `review_error_codes_match_fixture` in `commands/review.rs` (exhaustive `match` over the review commands' errors) and the TS test in `TaskActions.test.tsx`; P8-3b adds `"view"` and `"reviewer_running"`; CONVENTIONS §0 rule 10 (a))
-- `src/styles.css` (`.accept-confirm` spacing and border of the confirm panel; added in #218). **Deviation from CONVENTIONS §0 rule 2** (a packet touches only the files its §3 lists): the owner's coordinator asked for it explicitly, and no earlier §3 listed the file
+- `src/styles.css` (`.accept-confirm` spacing, border and `:focus-visible` outline of the confirm panel; added in #218 and #220). **Deviation from CONVENTIONS §0 rule 2** (a packet touches only the files its §3 lists): the coordinator asked for the file explicitly. P8-3c's §3 did not list it (the a2-1 follow-up lists `src/styles.css` too, but that belongs to another sub-PR).
 
 P8-3c extends files that P8-3a creates (same packet, so they exist once P8-3a is merged): `TaskActions` and its test (the "Complete without PR" button and its acknowledgement list), and `TaskService` in `tasks/mod.rs` (`accept_without_pr`). When the merged P8-3a's `TaskError` lacks `UnverifiedItems` (§4) or its `phase_exit_locked` does not yet re-check the acknowledgement inside the H0 step 3 transaction (step 8.3), P8-3c adds them; ripple: `rg -n "TaskError::|TASK_ERROR_CODES|error_codes" crates src-tauri src` (every exhaustive `match` over `TaskError`, including P8-3a's IPC mapping in `commands/tasks.rs` and its `task_error_codes_match_fixture`, gets the arm; `npm run typecheck` is part of the acceptance).
 

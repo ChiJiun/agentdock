@@ -426,10 +426,8 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     expect(group.getAttribute('tabindex')).toBe('-1');
     expect(document.activeElement).toBe(group);
     expect(document.activeElement).not.toBe(button(page, CONFIRM));
-    for (const attr of ['aria-labelledby', 'aria-describedby']) {
-      const target = document.getElementById(group.getAttribute(attr)!);
-      expect(target?.textContent, attr).toBeTruthy();
-    }
+    expect(document.getElementById(group.getAttribute('aria-labelledby')!)?.textContent).toBe(COMPLETE);
+    expect(document.getElementById(group.getAttribute('aria-describedby')!)?.textContent).toBe(catalogs['en-US']['tasks.acceptWithoutPr.body']);
   });
 
   it('a_held_enter_on_the_confirm_button_is_ignored', async () => {
@@ -460,6 +458,23 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     await act(async () => { fail({ code: 'unverified_items', message: 'x', ids: ['ac_new'] }); });
     expect(page.textContent).toContain('Added while sending');
     expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('an_item_the_view_did_not_have_gets_its_description_after_the_view_is_fetched_again', async () => {
+    tauri.invoke.mockRejectedValueOnce({ code: 'unverified_items', message: 'x', ids: ['ac_new'] });
+    const { page, onChanged } = await render(reviewView());
+    await click(button(page, COMPLETE));
+    for (const box of checkboxes(page)) await click(box);
+    await click(button(page, CONFIRM));
+    expect(page.textContent).toContain('ac_new');
+    expect(page.textContent).not.toContain('Fetched later');
+    const base = reviewView().acceptance!;
+    const later: TaskView = { ...reviewView(), acceptance: { ...base, items: [...base.items, { item_id: 'ac_new', description: 'Fetched later', verification: { kind: 'manual' }, status: 'failing' }] } };
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><TaskActions task={later} onChanged={onChanged}/></LanguageProvider>);
+    });
+    expect(page.textContent).toContain('Fetched later');
+    expect(checkboxes(page)).toHaveLength(1);
   });
 
   it('stale_ack_focus_goes_to_the_first_checkbox_or_the_group', async () => {
