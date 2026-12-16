@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use agentdock_core::redact::RedactionRule;
 use agentdock_core::{ApprovalId, ApprovalSource, PolicyClass, Sha256Hex, TaskId, Timestamp};
 use agentdock_desktop::commands::approvals::{
     approval_error_code, ApprovalRevealView, ApprovalView, Decision, PolicyHint,
@@ -68,6 +69,19 @@ fn all_segments() -> Vec<Segment> {
             Segment::Truncated { .. } => None,
         },
     )
+}
+
+/// Every rule a `[REDACTED:<rule>]` marker can name; the TS `KNOWN_RULES` plus `DEPTH_RULE` mirror it.
+fn all_rules() -> Vec<RedactionRule> {
+    walk(RedactionRule::ApiKey, |r| match r {
+        RedactionRule::ApiKey => Some(RedactionRule::GithubToken),
+        RedactionRule::GithubToken => Some(RedactionRule::AuthHeader),
+        RedactionRule::AuthHeader => Some(RedactionRule::PrivateKey),
+        RedactionRule::PrivateKey => Some(RedactionRule::KnownSecret),
+        RedactionRule::KnownSecret => Some(RedactionRule::HomePath),
+        RedactionRule::HomePath => Some(RedactionRule::Truncated),
+        RedactionRule::Truncated => None,
+    })
 }
 
 fn all_decisions() -> Vec<Decision> {
@@ -169,6 +183,12 @@ fn approval_values_match_fixture() {
     for d in &all {
         assert!(parsed.contains(d), "{d:?} has no fixture value");
     }
+
+    // #204 round 1 review: the rule names of redaction markers (CONVENTIONS §0 rule 10 (a)).
+    let rules: Vec<&str> = all_rules().into_iter().map(RedactionRule::as_str).collect();
+    let unique: BTreeSet<String> = rules.iter().map(|r| (*r).to_string()).collect();
+    assert_eq!(unique.len(), rules.len(), "two rules share a name");
+    assert_eq!(unique, set(&fixture, "redaction_rules"));
 
     // #176 round 2 review: one segment of each kind, exactly as the TS guard reads them.
     assert_eq!(

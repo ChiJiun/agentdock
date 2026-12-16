@@ -12,7 +12,8 @@ const ERROR_TEXT_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 's
 
 /**
  * Runs one task command at a time. A rejection is shown (its code's text, else the raw message),
- * never swallowed. State resets when `taskId` changes; mount with `key={task.task_id}` as well.
+ * never swallowed. State resets when `taskId` changes and a request that started under another
+ * `taskId` never writes busy, error, in-flight or focus afterwards; mount with `key={task.task_id}` as well.
  */
 export function useTaskActionRunner(taskId: string, onChanged: () => void) {
   const tr = useT();
@@ -20,7 +21,10 @@ export function useTaskActionRunner(taskId: string, onChanged: () => void) {
   const [error, setError] = useState<string | null>(null);
   const alive = useRef(true);
   const inFlight = useRef(false);
+  const generation = useRef(0);
+  const alertEl = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
+    generation.current += 1;
     inFlight.current = false;
     setBusy(false);
     setError(null);
@@ -32,46 +36,63 @@ export function useTaskActionRunner(taskId: string, onChanged: () => void) {
     };
   }, []);
 
-  const run = async (action: () => Promise<void>, returnFocus?: HTMLElement | null): Promise<boolean> => {
+  /** `describe` (P8-5b) may give a more specific text for a rejection; `undefined` falls back to the code's task text. */
+  const run = async (action: () => Promise<void>, returnFocus?: HTMLElement | null, describe?: (err: unknown) => string | undefined): Promise<boolean> => {
     if (inFlight.current) return false;
     inFlight.current = true;
+    const started = generation.current;
     setBusy(true);
     setError(null);
     try {
       await action();
-      inFlight.current = false;
-      if (alive.current) setBusy(false);
-      onChanged();
-      refocus(returnFocus);
-      return true;
     } catch (err) {
-      if (alive.current) {
-        const code = ipcErrorCode(err);
-        const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
-          ? (err as { message: string }).message
-          : String(err);
-        setError(code !== undefined && ERROR_TEXT_CODES.includes(code)
-          ? tr(`tasks.error.${code}` as MessageKey)
-          : tr('tasks.error.unknown', { message }));
-        setBusy(false);
+      if (started === generation.current) {
+        inFlight.current = false;
+        if (alive.current) {
+          const code = ipcErrorCode(err);
+          const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
+            ? (err as { message: string }).message
+            : String(err);
+          setError(describe?.(err) ?? (code !== undefined && ERROR_TEXT_CODES.includes(code)
+            ? tr(`tasks.error.${code}` as MessageKey)
+            : tr('tasks.error.unknown', { message })));
+          setBusy(false);
+        }
+        refocus(returnFocus, () => alertEl.current);
       }
-      inFlight.current = false;
-      refocus(returnFocus);
       return false;
     }
+    const current = started === generation.current;
+    if (current) {
+      inFlight.current = false;
+      if (alive.current) setBusy(false);
+    }
+    try {
+      onChanged();
+    } catch (err) {
+      console.error('onChanged failed after a task action', err);
+    }
+    if (current) refocus(returnFocus, () => returnFocus ?? null);
+    return true;
   };
-  return { busy, error, run };
+  return { busy, error, run, alertEl };
 }
 
-/** Gives focus back once the button is enabled again (it is disabled while the request runs). */
-function refocus(el: HTMLElement | null | undefined) {
-  if (el) setTimeout(() => el.isConnected && el.focus(), 0);
+/** Moves focus once the button is enabled again, unless the user already moved it elsewhere. */
+function refocus(trigger: HTMLElement | null | undefined, target: () => HTMLElement | null) {
+  if (!trigger) return;
+  setTimeout(() => {
+    const active = document.activeElement;
+    if (active !== null && active !== document.body && active !== trigger) return;
+    const el = target();
+    if (el?.isConnected) el.focus();
+  }, 0);
 }
 
 /** "Pause", "Cancel task" and "Retry task" for the selected task (P8-3 §4). Mounted by P8-5a. */
 export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: () => void }) {
   const tr = useT();
-  const { busy, error, run } = useTaskActionRunner(task.task_id, onChanged);
+  const { busy, error, run, alertEl } = useTaskActionRunner(task.task_id, onChanged);
   const pause = PAUSABLE.includes(task.state);
   const cancel = !NOT_CANCELLABLE.includes(task.state);
   const retry = task.state === 'failed';
@@ -82,6 +103,6 @@ export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: ()
       {retry && <button type="button" disabled={busy} onClick={e => void run(() => taskRetry(task.task_id), e.currentTarget)}>{tr('tasks.action.retry')}</button>}
       {cancel && <button type="button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>}
     </div>
-    {error !== null && <p role="alert">{error}</p>}
+    {error !== null && <p role="alert" tabIndex={-1} ref={alertEl}>{error}</p>}
   </div>;
 }
