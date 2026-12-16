@@ -117,6 +117,13 @@ if ($verb -eq 'release download') {
             Set-ItemProperty -Path $testKey -Name DisplayVersion -Value $Version
         } elseif (Test-Path $testKey) { Remove-Item -Path $testKey -Recurse -Force }
     }
+    function Set-InstalledRaw([string]$Mode) {
+        $null = New-Item -Path $testKey -Force
+        if ($Mode -eq 'empty') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value '' }
+        elseif ($Mode -eq 'blank') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value '   ' }
+        elseif ($Mode -eq 'dword') { Set-ItemProperty -Path $testKey -Name DisplayVersion -Value 7 -Type DWord }
+        else { Set-ItemProperty -Path $testKey -Name Publisher -Value 'instscr-test' }
+    }
     function Reset-State([string]$Installed, [string]$InstallResult = $null, [int]$InstallerExit = 0) {
         Set-Installed $Installed
         $script:InstallResult = $InstallResult
@@ -124,10 +131,20 @@ if ($verb -eq 'release download') {
     }
     function Invoke-Child([string[]]$ChildArgs) {
         $ErrorActionPreference = 'Continue'
+        $env:INSTSCR_UNINSTALL_KEY = $testKey
         $text = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $ScriptPath @ChildArgs 2>&1 | ForEach-Object { "$_" }) -join "`n"
         $code = $LASTEXITCODE
+        Remove-Item Env:\INSTSCR_UNINSTALL_KEY -ErrorAction SilentlyContinue
         $ErrorActionPreference = 'Stop'
         return [pscustomobject]@{ Code = $code; Text = $text }
+    }
+    function Get-Flat([string]$Text) { return (($Text -replace '\x1b\[[0-9;]*m', '') -replace '\s', '') }
+    # English text on en-US hosts; on other UI languages the message is localised, so fall back to its fixed parts:
+    # the parameter name, the rejected argument and the ValidatePattern regex.
+    function Test-TagValidationError([string]$Text, [string]$BadArg) {
+        $flat = Get-Flat $Text
+        if ($flat -match 'Cannotvalidateargumentonparameter''Tag''') { return $true }
+        return ($flat.Contains("'Tag'") -and $flat.Contains('"' + (Get-Flat $BadArg) + '"') -and $flat.Contains('-alpha\.[0-9]+\z"'))
     }
     function Get-Latest {
         try { return [string](Resolve-LatestTag 'ChiJiun/agentdock') } catch { return "EXCEPTION: $($_.Exception.Message)" }
@@ -187,6 +204,22 @@ if ($verb -eq 'release download') {
         $r = Invoke-Run 'v0.1.0-alpha.2' $true $true
         Assert-That ($r.Code -eq 0 -and $r.Text -match 'not a recognised version' -and $r.Text -match '\[DryRun\]') "unrecognised installed version '$odd' with -Force: continues"
     }
+    foreach ($mode in @('empty', 'blank', 'missing', 'dword')) {
+        Set-InstalledRaw $mode
+        Assert-That ($null -ne (Get-InstalledVersion) -and (Get-InstalledVersion) -isnot [int]) "registry key present with $mode DisplayVersion: not reported as not installed"
+        $r = Invoke-Run 'v0.1.0-alpha.2' $false $true
+        Assert-That ($r.Code -eq 1 -and $r.Text -match 'Cannot determine the installed version' -and $r.Text -match 'Add -Force' -and $r.Text -notmatch 'not installed' -and $r.Text -notmatch '\[DryRun\]') "$mode DisplayVersion without -Force: fail closed (exit 1)"
+        $r = Invoke-Run 'v0.1.0-alpha.2' $true $true
+        Assert-That ($r.Code -eq 0 -and $r.Text -match 'not a recognised version' -and $r.Text -match '\[DryRun\]') "$mode DisplayVersion with -Force: continues"
+    }
+    Set-InstalledRaw 'empty'
+    Set-Fake -Assets (New-Assets '0.1.0-alpha.2') -Sums "$fakeInstallerHash  AgentDock_0.1.0-alpha.2_x64-setup.exe`n"
+    $script:InstallResult = '0.1.0-alpha.2'
+    $r = Invoke-Run 'v0.1.0-alpha.2' $false $false @(0, 0)
+    Assert-That ($r.Code -eq 1 -and $script:InstallerCalls -eq 0 -and (Get-GhLog) -notmatch 'release download') 'empty DisplayVersion, real run without -Force: nothing downloaded, installer not run'
+    Reset-State $null
+    Assert-That ($null -eq (Get-InstalledVersion)) 'registry key absent: reported as not installed ($null)'
+
     Reset-State '0.2.0-beta.1' '0.1.0-alpha.2'
     Set-Fake -Assets (New-Assets '0.1.0-alpha.2') -Sums "$fakeInstallerHash  AgentDock_0.1.0-alpha.2_x64-setup.exe`n"
     $r = Invoke-Run 'v0.1.0-alpha.2' $false $false @(0, 0)
@@ -308,11 +341,36 @@ if ($verb -eq 'release download') {
     Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
     $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
     Assert-That ($c.Code -eq 0 -and $c.Text -match '\[DryRun\]' -and (Get-GhLog) -notmatch 'release download') 'entry point: -DryRun exits 0 and never downloads'
-    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1 ', '-DryRun')
-    Assert-That ($c.Code -ne 0) 'entry point: a tag with trailing garbage is rejected'
+    foreach ($bad in @('v9.9.9-alpha.1 ', "v9.9.9-alpha.1`n", 'v9.9.9-alpha.1x')) {
+        Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
+        $c = Invoke-Child @('-Tag', $bad, '-DryRun')
+        Assert-That ($c.Code -ne 0 -and (Test-TagValidationError $c.Text $bad) -and (Get-GhLog) -notmatch 'release') "entry point: tag with trailing garbage ($($bad.Length) chars) fails parameter validation before any gh call"
+    }
     Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
     $c = Invoke-Child @('-Tag', 'V0.1.0-ALPHA.1', '-DryRun')
-    Assert-That ($c.Code -ne 0 -and $c.Text -match 'V0\.1\.0-ALPHA\.1' -and (Get-GhLog) -notmatch 'release') 'entry point: upper-case tag is rejected before any gh call'
+    Assert-That ($c.Code -ne 0 -and (Test-TagValidationError $c.Text 'V0.1.0-ALPHA.1') -and (Get-GhLog) -notmatch 'release') 'entry point: upper-case tag fails parameter validation before any gh call'
+    foreach ($badKey in @('HKCU:\Other\instscr-x', 'HKLM:\Software\instscr-x', 'HKCU:\Software\', 'HKCU:\Softwarex\y')) {
+        $env:INSTSCR_UNINSTALL_KEY = $badKey
+        $k = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$ScriptPath'; `$UninstallKey" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        Remove-Item Env:\INSTSCR_UNINSTALL_KEY -ErrorAction SilentlyContinue
+        Assert-That ($k -like '*Uninstall\AgentDock') "override '$badKey' is ignored, default key used"
+    }
+    $env:INSTSCR_UNINSTALL_KEY = 'HKCU:\Software\instscr-ok'
+    $k = (& $psExe -NoProfile -ExecutionPolicy Bypass -Command ". '$ScriptPath'; `$UninstallKey" 2>&1 | ForEach-Object { "$_" }) -join "`n"
+    Remove-Item Env:\INSTSCR_UNINSTALL_KEY -ErrorAction SilentlyContinue
+    Assert-That ($k -ceq 'HKCU:\Software\instscr-ok') 'override under HKCU:\Software\ is honoured'
+    Set-Installed '9.9.9-alpha.1'
+    Set-Fake -Assets (New-Assets '9.9.9-alpha.1')
+    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
+    Assert-That ($c.Code -eq 0 -and $c.Text -match 'already installed' -and $c.Text -match 'Installed: 9\.9\.9-alpha\.1') 'entry point: reads the test key, not the real registry'
+    Set-InstalledRaw 'empty'
+    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
+    Assert-That ($c.Code -eq 1 -and $c.Text -match 'Cannot determine the installed version' -and $c.Text -notmatch '\[DryRun\]') 'entry point: empty DisplayVersion exits 1 without -Force'
+    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun', '-Force')
+    Assert-That ($c.Code -eq 0 -and $c.Text -match '\[DryRun\]') 'entry point: empty DisplayVersion with -Force continues'
+    Reset-State $null
+    $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
+    Assert-That ($c.Code -eq 0 -and $c.Text -match 'not installed') 'entry point: absent test key counts as not installed'
     Set-Fake -Assets (New-Assets '9.9.9-alpha.1') -ViewFail
     $c = Invoke-Child @('-Tag', 'v9.9.9-alpha.1', '-DryRun')
     Assert-That ($c.Code -eq 1 -and $c.Text -match 'gh release view v9\.9\.9-alpha\.1 failed') 'entry point: release view failure with -DryRun exits 1 with the error text'
