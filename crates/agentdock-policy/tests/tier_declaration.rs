@@ -326,6 +326,33 @@ fn combine_without_valid_declaration_keeps_detector() {
     }
 }
 
+/// `combine` takes the tier only from a `Valid` state: a state of any other status that still
+/// carries a tier (a malformed value from a caller) never raises or lowers the suggestion.
+#[test]
+fn combine_ignores_tier_of_a_state_that_is_not_valid() {
+    for status in [
+        DeclarationStatus::Absent,
+        DeclarationStatus::NotReadUntrusted,
+        DeclarationStatus::TooLarge,
+        DeclarationStatus::Invalid,
+    ] {
+        for tier in [PolicyTier::Tier0, PolicyTier::Tier4] {
+            let state = DeclarationState {
+                status,
+                tier: Some(tier),
+                sha256: None,
+            };
+            let s = combine(&detection(PolicyTier::Tier2, 0), &state);
+            assert_eq!(
+                s.basis.suggested_tier,
+                PolicyTier::Tier2,
+                "{status:?} {tier:?}"
+            );
+            assert!(!s.conflict, "{status:?} {tier:?}");
+        }
+    }
+}
+
 /// A detection already at the schema's maximum still gets the declaration entry; the last
 /// detector entry is dropped and the basis says so.
 #[test]
