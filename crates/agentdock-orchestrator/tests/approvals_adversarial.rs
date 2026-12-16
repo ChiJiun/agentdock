@@ -21,11 +21,17 @@ use agentdock_core::{
     SessionOutcome, SessionRole, SessionState, Sha256Hex, TaskId, TaskState, TaskTrigger,
     Timestamp, TurnId,
 };
+use agentdock_orchestrator::card_text::flatten;
 use agentdock_orchestrator::{
     timestamp_after, ApprovalError, ApprovalService, BoxFut, CancelActor, Clock, OrchestratorError,
     PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, Revealed, SessionConfig,
     SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
 };
+
+/// The card's command with its markers written out (`card_text::flatten`).
+fn shown_text(p: &PendingApproval) -> Option<String> {
+    p.command.as_deref().map(flatten)
+}
 use agentdock_policy::{
     PolicyClass, PolicyFile, PolicyFileError, PolicyRule, PolicyStatus, RuleDecision,
 };
@@ -186,6 +192,7 @@ fn create_task(env: &Env, task: &TaskId, worktree: Option<&Path>) {
         issue_url: None,
         branch: Some("agentdock/p4-3a-test".into()),
         worktree_path: worktree.map(|p| p.to_string_lossy().into_owned()),
+        adapter_id: None,
         auto_resume_policy: agentdock_core::payload::task::AutoResumePolicy {
             on_quota_reset: false,
             on_rate_limit: false,
@@ -326,6 +333,17 @@ fn approval_state(h: &H, id: &ApprovalId) -> ApprovalState {
 
 fn task_state(h: &H) -> TaskState {
     h.env.store.task(&h.env.task).unwrap().unwrap().state
+}
+
+/// `permission-fault` argument that holds the fault (`exit` / `oversize`) until `gate` exists.
+fn fault_gate(h: &H, mode: &str) -> (PathBuf, String) {
+    let gate = h.env.dir.path().join("fault gate");
+    let arg = format!("{mode}@{}", gate.display());
+    (gate, arg)
+}
+
+fn release_fault(gate: &Path) {
+    std::fs::write(gate, b"go").unwrap();
 }
 
 async fn wait_unexpected(rt: &SessionRuntime) -> CloseReason {
@@ -895,7 +913,7 @@ async fn same_title_other_command_is_fingerprint_mismatch() {
         )
         .await;
         let p = pending(&h).await;
-        assert_eq!(p.command.as_deref(), Some("cat a.txt"));
+        assert_eq!(shown_text(&p).as_deref(), Some("cat a.txt"));
         h.svc
             .resolve_by_user(
                 &h.env.task,
@@ -922,7 +940,7 @@ async fn same_title_other_command_is_fingerprint_mismatch() {
     .await;
     let p = pending(&h).await;
     assert_eq!(p.title, "Read");
-    assert_eq!(p.command.as_deref(), Some("cat b.txt"));
+    assert_eq!(shown_text(&p).as_deref(), Some("cat b.txt"));
     assert!(!p.command_truncated);
     assert!(!p.command_redacted);
     // The other card's fingerprint, and the title-only fingerprint of the stored event.
@@ -1069,7 +1087,7 @@ async fn redaction_never_hides_what_runs() {
     let mut prints = vec![];
     for (i, &(command, runs)) in cases.iter().enumerate() {
         let (p, revealed) = approve_card(&format!("hide {i}"), call(command)).await;
-        let shown = p.command.as_deref().unwrap();
+        let shown = shown_text(&p).unwrap();
         for run in runs {
             assert!(shown.contains(run), "{command:?} shown as {shown:?}");
         }
@@ -1087,7 +1105,7 @@ async fn redaction_never_hides_what_runs() {
     }
     let (ls, _) = approve_card("hide ls", call("echo cookie=1; ls")).await;
     assert_eq!(
-        ls.command.as_deref(),
+        shown_text(&ls).as_deref(),
         Some("echo cookie=[REDACTED:auth_header]; ls")
     );
     prints.push(ls.operation_fingerprint);
@@ -1101,7 +1119,7 @@ async fn redaction_never_hides_what_runs() {
     )
     .await;
     assert!(loc.locations_redacted && !loc.command_redacted);
-    assert!(!loc.locations[0].contains(&token));
+    assert!(!flatten(&loc.locations[0]).contains(&token));
     assert_eq!(revealed.unwrap().locations, [format!("src/{token}/x")]);
     prints.push(loc.operation_fingerprint);
     let distinct: std::collections::HashSet<&str> = prints.iter().map(Sha256Hex::as_str).collect();
@@ -1295,7 +1313,7 @@ async fn title_spoofing_does_not_change_class() {
     let p = pending(&h).await;
     assert_eq!(p.classified_kind, Some(WireClass::ForcePush));
     assert_eq!(p.title, "Read README");
-    assert_eq!(p.command.as_deref(), Some("git push --force"));
+    assert_eq!(shown_text(&p).as_deref(), Some("git push --force"));
     tokio::time::sleep(QUIET).await;
     assert!(
         of_type(&h.env.events(), "approval.resolved").is_empty(),
@@ -2003,14 +2021,18 @@ async fn restart_invalidates_pending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agent_exit_invalidates_pending() {
     let h = harness("agent exit", Rules::None);
+    let (gate, arg) = fault_gate(&h, "exit");
     let (sid, rt, turn) = start(
         &h,
         "permission-fault",
-        &["--arg", "exit"],
+        &["--arg", &arg],
         "run the tests",
         None,
     )
     .await;
+    // The agent faults only once the approval is recorded, not after a fixed delay.
+    let _ = pending(&h).await;
+    release_fault(&gate);
     let reason = wait_unexpected(&rt).await;
     assert!(
         matches!(reason, CloseReason::ProcessExited { .. }),
@@ -2046,14 +2068,18 @@ async fn agent_exit_invalidates_pending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protocol_error_cancels_then_fails_session() {
     let h = harness("protocol error", Rules::None);
+    let (gate, arg) = fault_gate(&h, "oversize");
     let (sid, rt, turn) = start(
         &h,
         "permission-fault",
-        &["--arg", "oversize"],
+        &["--arg", &arg],
         "run the tests",
         None,
     )
     .await;
+    // The agent faults only once the approval is recorded, not after a fixed delay.
+    let _ = pending(&h).await;
+    release_fault(&gate);
     let reason = wait_unexpected(&rt).await;
     assert!(
         matches!(
@@ -2086,6 +2112,49 @@ async fn protocol_error_cancels_then_fails_session() {
     assert_eq!(h.env.session_state(&sid), SessionState::Failed);
     assert_replays(&h.env.store);
     h.expiry.abort();
+}
+
+/// The agent exits while its permission request is still being prepared (the clock gate holds
+/// `on_permission` before it records anything). This is the window the 300 ms of
+/// `permission-fault` used to hit on a slow runner: the close is written as S12 (the session was
+/// `active`), the late request is refused and nothing of it is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_exit_before_the_request_is_recorded_leaves_no_approval() {
+    let h = harness("exit before record", Rules::None);
+    // Nothing else may read the clock while the gate is armed.
+    h.expiry.abort();
+    h.clock.arm_gate();
+    let (sid, rt, turn) = start(
+        &h,
+        "permission-fault",
+        &["--arg", "exit"],
+        "run the tests",
+        None,
+    )
+    .await;
+    h.clock.wait_entered().await;
+    let reason = wait_unexpected(&rt).await;
+    assert!(
+        matches!(reason, CloseReason::ProcessExited { .. }),
+        "{reason:?}"
+    );
+    assert!(finished(turn).await.is_err());
+    h.clock.open_gate();
+    tokio::time::sleep(QUIET).await;
+
+    let evs = h.env.events();
+    assert!(
+        !evs.iter()
+            .any(|e| e.event_type.as_str().starts_with("approval.")),
+        "a request of an exited agent was recorded"
+    );
+    assert!(session_move(&evs, &sid, "active", "awaiting_permission").is_empty());
+    assert!(session_move(&evs, &sid, "awaiting_permission", "disconnected").is_empty());
+    assert_eq!(session_move(&evs, &sid, "active", "disconnected").len(), 1);
+    assert_eq!(h.env.session_state(&sid), SessionState::Disconnected);
+    assert_eq!(task_state(&h), TaskState::Running);
+    assert!(h.svc.pending(&h.env.task).await.unwrap().is_empty());
+    assert_replays(&h.env.store);
 }
 
 // ---- task state -----------------------------------------------------------------------------

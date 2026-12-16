@@ -308,6 +308,7 @@ impl Fx {
                 opts.recorded_path
                     .unwrap_or_else(|| fx.plan.path.to_string_lossy().into_owned()),
             ),
+            adapter_id: None,
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
@@ -551,6 +552,43 @@ async fn failed_check_blocks_local_checks_passed() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].state, CheckState::Failed);
     fx.assert_t23_blocked();
+}
+
+/// `local_checks_passed` reads the latest run of each check name (state-machines.md, owner
+/// decision 2026-12-11): after a failed or errored run, a passed rerun allows T23.
+#[tokio::test]
+async fn passed_rerun_after_failed_or_errored_allows_t23() {
+    type FirstRun = (&'static str, fn(&Path) -> CheckDef, CheckFinishState);
+    let firsts: [FirstRun; 2] = [
+        (
+            "rerun-failed",
+            |exe| def(exe, &["exit", "1"]),
+            CheckFinishState::Failed,
+        ),
+        (
+            "rerun-errored",
+            |exe| def(&exe.with_file_name("no such program 不存在.exe"), &[]),
+            CheckFinishState::Errored,
+        ),
+    ];
+    for (tag, first, want) in firsts {
+        let fx = Fx::new(tag, |exe| vec![first(exe)]).await;
+        assert_eq!(fx.run().await.unwrap().state, want, "{tag}");
+        fx.assert_t23_blocked();
+        let file = CheckFile {
+            version: 1,
+            projects: [(
+                fx.project.as_str().to_owned(),
+                vec![def(&fx.exe, &["exit", "0"])],
+            )]
+            .into(),
+        };
+        std::fs::write(&fx.checks_file, serde_json::to_vec_pretty(&file).unwrap()).unwrap();
+        assert_eq!(fx.run().await.unwrap().state, CheckFinishState::Passed);
+        assert_eq!(fx.store.checks_of(&fx.task).unwrap().len(), 2, "{tag}");
+        fx.try_t23().unwrap();
+        assert_replays(&fx.store);
+    }
 }
 
 #[tokio::test]
@@ -861,27 +899,40 @@ async fn cancel_while_waiting_for_a_slot_spawns_nothing() {
         let token = token.clone();
         tokio::spawn(async move { svc.run(&task, "unit", token).await })
     };
-    // No slot is ever free: only the cancel lets the run go on, and then nothing is spawned.
+    // No slot is ever free: only the cancel lets the run go on, and then nothing is written or
+    // spawned (a cancelled run never starts a check, so an earlier round's run cannot write
+    // `check.started` into a newer `verifying` round).
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(fx.check_events().is_empty(), "nothing before a slot");
     token.cancel();
     let result = tokio::time::timeout(Duration::from_secs(120), run)
         .await
         .expect("a cancelled run must not wait for a slot")
-        .unwrap()
         .unwrap();
-    assert_eq!(result.state, CheckFinishState::Cancelled);
+    assert!(
+        matches!(result, Err(CheckServiceError::Cancelled)),
+        "{result:?}"
+    );
     assert!(
         !fx.exe.with_extension("pid").exists(),
         "the check was spawned"
     );
-    let types: Vec<_> = fx
-        .check_events()
-        .iter()
-        .map(|e| e.event_type.as_str().to_owned())
-        .collect();
-    assert_eq!(types, ["check.started", "check.finished"]);
+    assert!(fx.check_events().is_empty());
     fx.assert_no_helper_left().await;
+}
+
+/// A token that is cancelled before the run starts: no `check.started`, nothing spawned.
+#[tokio::test]
+async fn cancelled_token_writes_nothing() {
+    let fx = Fx::new("pre-cancelled", |exe| vec![def(exe, &["exit", "0"])]).await;
+    let token = CancellationToken::new();
+    token.cancel();
+    let result = fx.svc.run(&fx.task, "unit", token).await;
+    assert!(
+        matches!(result, Err(CheckServiceError::Cancelled)),
+        "{result:?}"
+    );
+    assert!(fx.check_events().is_empty());
 }
 
 /// The fixture's helper lives under `CARGO_TARGET_TMPDIR`, on Unix as a hard link of the built

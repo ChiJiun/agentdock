@@ -10,10 +10,12 @@ Size (CONVENTIONS §0 rule 5): P2-9a is about 450 changed lines without the gene
 
 **P2-9a is a contract packet.** CONVENTIONS §0 rule 4 ("do not edit ADRs or contracts") does not apply to it: like PR #108 and P2-8 it edits `docs/contracts/` and the "Enforcement boundary" section that ADR-0003 mirrors (the validator requires both copies to be identical). It changes nothing else in ADR-0003.
 
+**P2-9b's V3 retry rule is a contract change.** CONVENTIONS §0 rule 4 does not apply to it either (decided by the coordinator, 2026-12-10, review round 1 of #180): `failed` has one exit, the T47 retry, and no cancel, so `project.removed` (which accepts `failed` tasks) can only be backed by refusing that retry in the store. The change is limited to that rule: the store check, the `validate_fixtures.py` rule and its mutation `retry_in_removed_project`, `events.md`, and the contracts README and ADR-0003 Enforcement boundary row and counts.
+
 Two PRs:
 
 - **P2-9a**: contract (schema, validator rules and mutations, fixture 15, `events.md`), core payloads and envelope routing, store migration and projector, including the tier columns and the user-only tier event.
-- **P2-9b**: `ProjectService`, three Tauri commands, the TS wrappers and the add-project form (no tier choice: a project registered here has no `policy_tier`, which reads as 2; P2-10b adds the choice).
+- **P2-9b**: `ProjectService`, three Tauri commands, the TS wrappers and the add-project form (no tier choice: a project registered here has no `policy_tier`, which reads as 2; P2-10b adds the choice). It shipped as two PRs: b1 (#180: the service, the commands, `src/ipc/projects.ts` and the fixture) and b2 (`AddProjectForm`, `ProjectList`, `messages.ts`, and the remote-recording follow-ups of #180's review rounds 3 and 4).
 
 The tier's sources, merge rule, enforcement and UI are [P2-10](P2-10-project-policy-tier.md) (two more PRs). They are a separate packet so that P2-10b, which edits P2-9b's files, can name P2-9b as a §2 prerequisite (CONVENTIONS §0 rule 9).
 
@@ -67,11 +69,11 @@ P2-9b new:
 
 - `crates/agentdock-orchestrator/src/projects.rs` (`ProjectService`), `crates/agentdock-orchestrator/tests/project_service.rs`
 - `src-tauri/src/commands/projects.rs` (`projects_list`, `project_register`, `project_remove`; `ProjectView`), `src-tauri/tests/fixtures/ipc/project_view.json` (`{ "view": <one ProjectView>, "error_codes": [<every ProjectError IPC code>] }`; Rust tests `project_view_matches_fixture` and `project_error_codes_match_fixture`, exhaustive `match`; CONVENTIONS §0 rule 10 (a))
-- `src/ipc/projects.ts`, `src/components/AddProjectForm.tsx`, `src/components/AddProjectForm.test.tsx`, `src/components/ProjectList.tsx`, `src/components/ProjectList.test.tsx`
+- `src/ipc/projects.ts`, `src/ipc/projects.test.ts` (the TS half of CONVENTIONS §0 rule 10 (a): `PROJECT_ERROR_CODES` equals the fixture's `error_codes`, `isProjectView` accepts the fixture view), `src/components/AddProjectForm.tsx`, `src/components/AddProjectForm.test.tsx`, `src/components/ProjectList.tsx`, `src/components/ProjectList.test.tsx`
 
-P2-9b modified: `crates/agentdock-orchestrator/src/lib.rs` (`pub mod projects;`), `src-tauri/src/state.rs` (`Ready` gains `projects: Arc<ProjectService>`), `src-tauri/src/bootstrap.rs`, the registration of the three commands (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-projects-list`, `allow-project-register`, `allow-project-remove`), `src-tauri/tests/command_registration.rs`; `src/i18n/messages.ts`.
+P2-9b modified: `crates/agentdock-orchestrator/src/lib.rs` (`pub mod projects;`), `crates/agentdock-core/src/payload/project.rs` (`pub fn recordable_remote`, an allow-list of remote shapes safe to record; review rounds 1-3 of #180), the V3 retry rule (review round 1 of #180: `project.removed` accepts `failed` tasks and `failed` → `queued` is the only way out of `failed`, so a removed project refuses it): `crates/agentdock-store/src/projector/lifecycle.rs` (`task_transition`), `crates/agentdock-store/tests/project_registry.rs`, `docs/contracts/validate_fixtures.py` (`task_state_changed`, mutation `retry_in_removed_project`), `docs/contracts/events.md`, `docs/contracts/README.md` and `docs/decisions/0003-task-session-event-contracts.md` (count and the mirrored Enforcement boundary row), `src-tauri/src/state.rs` (`Ready` gains `project_registry: Arc<ProjectService>`), `src-tauri/src/bootstrap.rs`, the registration of the three commands (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs`, `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-projects-list`, `allow-project-register`, `allow-project-remove`), `src-tauri/tests/command_registration.rs`; `src/i18n/messages.ts`.
 
-Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core, rusqlite, serde_json; agentdock-orchestrator: agentdock-core, agentdock-integrations, agentdock-store, thiserror, tokio; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri
+Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core, rusqlite, serde_json; agentdock-orchestrator: agentdock-core, agentdock-integrations, agentdock-policy, agentdock-store, thiserror, tokio; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri
 
 ## 4. Public types and signatures
 

@@ -120,11 +120,13 @@ class Fx:
         return ev["id"]
 
     # -- tasks -------------------------------------------------------------------------------
-    def task(self, objective, quota=False, rate=False):
+    def task(self, objective, quota=False, rate=False, adapter_id=None):
         tid = self.id("tsk")
-        self.emit("task.created", USER, {"objective": objective, "state": "queued",
-                                         "branch": f"agentdock/{tid[-4:]}",
-                                         "auto_resume_policy": {"on_quota_reset": quota, "on_rate_limit": rate}}, task=tid)
+        payload = {"objective": objective, "state": "queued", "branch": f"agentdock/{tid[-4:]}"}
+        if adapter_id is not None:
+            payload["adapter_id"] = adapter_id
+        payload["auto_resume_policy"] = {"on_quota_reset": quota, "on_rate_limit": rate}
+        self.emit("task.created", USER, payload, task=tid)
         self.task_state[tid] = "queued"
         return tid
 
@@ -457,7 +459,7 @@ def f01():
     fx = Fx(1, "happy-path-pr", "Full Issue -> PR -> CI flow with an ACP permission, a host-policy push/PR approval, "
             "a review child session whose result is opened and which is then auto-archived, a worktree cleanup after "
             "completion, and three usage sources.")
-    t = fx.task("Add retry to the HTTP client (issue #12)")
+    t = fx.task("Add retry to the HTTP client (issue #12)", adapter_id="claude-code")
     fx.tr(t, "preparing", "scheduled")
     p = fx.session(t)
     fx.ready(p)
@@ -523,7 +525,7 @@ def f02():
     fx.tr(t, "cancelled", "user_cancel", USER)
     fx.end_turn(p, turn2, stop="cancelled")
     fx.close(p, "cancelled")
-    q = fx.task("Unstarted follow-up")
+    q = fx.task("Unstarted follow-up", adapter_id="codex")
     fx.tr(q, "cancelled", "user_cancel", USER)
     fx.write({t: "cancelled", q: "cancelled"}, {p: "closed"},
              [att("needs_review", "task_outcome_unviewed", t), att("needs_review", "task_outcome_unviewed", q)])

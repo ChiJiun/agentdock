@@ -31,13 +31,15 @@ function desktop() {
       case 'startup_status': return { state: 'ready', recovered_items: 0 };
       case 'adapters_list': return { version: 1, adapters: [] };
       case 'adapters_discover': return [];
+      case 'projects_list': return [];
+      case 'tasks_list': return [];
       default: throw { code: 'internal', message: `unmocked ${command}` };
     }
   });
 }
 
 function settingsButton(page: HTMLElement): HTMLButtonElement {
-  const found = page.querySelector<HTMLButtonElement>('button.settings-link');
+  const found = page.querySelector<HTMLButtonElement>('.sidebar-bottom button.settings-link');
   if (!found) throw new Error('no Settings button');
   return found;
 }
@@ -56,7 +58,7 @@ afterEach(() => {
 
 describe('SettingsView', () => {
   it('has the Agents section, which renders AdapterSettings, and closes on Escape', async () => {
-    expect([...SETTINGS_SECTIONS]).toEqual(['agents']);
+    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'projects']);
     desktop();
     const onClose = vi.fn();
     await mount(<LanguageProvider locale="en-US"><SettingsView onClose={onClose}/></LanguageProvider>);
@@ -73,7 +75,7 @@ describe('SettingsView', () => {
 
   it('an unknown initialSection falls back to Agents', async () => {
     desktop();
-    await mount(<LanguageProvider locale="zh-TW"><SettingsView initialSection="projects" onClose={() => undefined}/></LanguageProvider>);
+    await mount(<LanguageProvider locale="zh-TW"><SettingsView initialSection="bogus" onClose={() => undefined}/></LanguageProvider>);
     expect(container!.querySelector('[data-adapter-settings]')).not.toBeNull();
     expect(container!.textContent).toContain('Agent');
   });

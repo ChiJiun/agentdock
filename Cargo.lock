@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "agentdock-acp"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "agent-client-protocol",
  "agentdock-core",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "agentdock-core"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "aho-corasick",
  "proptest",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "agentdock-desktop"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "agentdock-acp",
  "agentdock-core",
@@ -97,12 +97,13 @@ dependencies = [
  "tauri",
  "tauri-build",
  "thiserror 2.0.21",
+ "tokio",
  "tokio-util",
 ]
 
 [[package]]
 name = "agentdock-integrations"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "agentdock-core",
  "agentdock-policy",
@@ -122,14 +123,14 @@ dependencies = [
 
 [[package]]
 name = "agentdock-mock-agent"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "agentdock-orchestrator"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "agentdock-acp",
  "agentdock-core",
@@ -150,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "agentdock-policy"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "agentdock-core",
  "base64 0.23.1",
@@ -164,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "agentdock-process"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "process-wrap",
  "thiserror 2.0.21",
@@ -174,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "agentdock-store"
-version = "0.1.0"
+version = "0.1.0-alpha.0"
 dependencies = [
  "agentdock-core",
  "agentdock-store",
