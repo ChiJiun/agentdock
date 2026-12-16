@@ -13,6 +13,10 @@
 //! - Every task end (pause, cancel, fail, abandon) goes through [`TaskService::phase_exit`]
 //!   ([`phase_exit`]), which follows P4-3 §5A row H0 and defines no order of its own.
 //!
+//! - Checks that failed send the task back (`repair`, T22) with the redacted tail of each log,
+//!   up to `max_repair_rounds` or the same failure twice (T25); the round history is read from
+//!   the events ([`repair`]), never kept in memory.
+//!
 //! The planner of #145 (`PhasePlanner`, `PlannedExit`) only plans PR/CI transitions; repair and
 //! stop decisions of `TaskService` never use its in-memory history.
 
@@ -24,6 +28,7 @@ pub mod pr_ci_flow;
 pub mod pr_phase;
 pub mod projection;
 pub mod prompts;
+mod repair;
 mod scheduler;
 pub mod stop;
 mod verify;
@@ -38,7 +43,7 @@ use agentdock_acp::AdapterConfig;
 use agentdock_core::payload::common::Failure;
 use agentdock_core::payload::task::{AutoResumePolicy, TaskStateChangedPayload};
 use agentdock_core::payload::TaskCreatedPayload;
-use agentdock_core::redact::REDACTION_POLICY_VERSION;
+use agentdock_core::redact::{Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
     Actor, ActorKind, AdapterId, EventBody, EventEnvelope, InterruptionReason, ProjectId,
     Redaction, ResumePhase, SessionId, SessionState, TaskId, TaskState, TaskTrigger, Timestamp,
@@ -257,6 +262,8 @@ pub struct TaskTestHooks {
     pub verify_before_lock: Option<TestHookFn>,
     /// Awaited in `implementation_done`, under the task lock, right before T13 is written.
     pub done_before_t13: Option<TestHookFn>,
+    /// Awaited when `ensure_implementation_session` returns, whatever it found or did.
+    pub ensure_ended: Option<TestHookFn>,
 }
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
@@ -327,6 +334,9 @@ pub(crate) struct Inner {
     pub(crate) tick_lock: tokio::sync::Mutex<()>,
     /// `hold_scheduling` … `release_scheduling`: `tick` schedules nothing (review #189).
     pub(crate) scheduling_held: AtomicBool,
+    /// Redacts what a repair prompt quotes (default rules; the quoted logs were redacted whole
+    /// with the app's known secrets when they were stored).
+    pub(crate) redactor: Redactor,
     pub(crate) hooks: TaskTestHooks,
 }
 
@@ -488,6 +498,7 @@ impl TaskService {
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),
+                redactor: Redactor::new(&[], &[]),
                 hooks: TaskTestHooks::default(),
             }),
         }

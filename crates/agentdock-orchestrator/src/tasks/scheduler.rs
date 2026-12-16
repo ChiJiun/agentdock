@@ -115,8 +115,8 @@ fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
 
 /// One preparation of a task: its `launch_aborts` generation and the receiver of its abort flag.
 pub(crate) struct Prep {
-    generation: u64,
-    abort: watch::Receiver<bool>,
+    pub(super) generation: u64,
+    pub(super) abort: watch::Receiver<bool>,
 }
 
 /// What the launch path does after `launch` returned.
@@ -240,9 +240,20 @@ impl TaskService {
 
     /// Takes the task lock for one side effect of preparation `generation`; `None` when that
     /// preparation is no longer the current one (it then stops without touching the task).
-    async fn lock_current(&self, task: &TaskId, generation: u64) -> Option<TaskGuard> {
+    pub(super) async fn lock_current(&self, task: &TaskId, generation: u64) -> Option<TaskGuard> {
         let guard = self.lock_task(task).await;
         self.is_current_launch(&guard, generation).then_some(guard)
+    }
+
+    /// The task's preparation slot: held from the moment a launch path closes the earlier run's
+    /// sessions to its end (`prepare`, `ensure_implementation_session`), taken before the task
+    /// lock.
+    pub(super) fn prep_slot(&self, task: &TaskId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            lock(&self.inner.prep_locks)
+                .entry(task.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Removes the entry only if it still holds `generation`.
@@ -285,12 +296,7 @@ impl TaskService {
         // An older preparation that is still running may hold a launched session it has not
         // handed over (it closes that session itself once it sees it was replaced). Superseding
         // it before then would be refused by the store, so wait for it to end.
-        let prep_lock = Arc::clone(
-            lock(&self.inner.prep_locks)
-                .entry(task.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        );
-        let _prep_slot = prep_lock.lock_owned().await;
+        let _prep_slot = self.prep_slot(task).lock_owned().await;
         {
             let Some(_guard) = self.lock_current(task, generation).await else {
                 return Ok(());
@@ -382,7 +388,7 @@ impl TaskService {
     }
 
     /// The worktree as a checked `Cwd` (P5-3 `task_scope`, probed again now).
-    async fn task_cwd(
+    pub(super) async fn task_cwd(
         &self,
         project: &ProjectServices,
         plan: &WorktreePlan,
@@ -403,7 +409,7 @@ impl TaskService {
     /// (after a restart; it wins over a different adapter of a later session), else, for a
     /// `task.created` written before that field existed, the adapter of the task's latest session.
     /// A `task.created` that does not decode is an error, not a reason to fall back.
-    async fn adapter_of(&self, task: &TaskId) -> Result<Option<AdapterId>, TaskError> {
+    pub(super) async fn adapter_of(&self, task: &TaskId) -> Result<Option<AdapterId>, TaskError> {
         if let Some(meta) = lock(&self.inner.meta).get(task) {
             return Ok(Some(meta.adapter.clone()));
         }
@@ -584,7 +590,7 @@ impl TaskService {
         Ok(())
     }
 
-    async fn issue_url(&self, task: &TaskId) -> Result<Option<String>, TaskError> {
+    pub(super) async fn issue_url(&self, task: &TaskId) -> Result<Option<String>, TaskError> {
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         blocking(move || {
             Ok(store.transact(|tx| {
@@ -601,7 +607,7 @@ impl TaskService {
 
     /// Adds the runtime to `sessions` and starts its unexpected-close watcher. Called under the
     /// task lock, so a phase exit sees the session as registered.
-    fn register_session(&self, task: &TaskId, rt: &Arc<SessionRuntime>) {
+    pub(super) fn register_session(&self, task: &TaskId, rt: &Arc<SessionRuntime>) {
         lock(&self.inner.sessions).insert(rt.session_id().clone(), Arc::clone(rt));
         self.spawn_watcher(task.clone(), rt);
     }
