@@ -45,7 +45,7 @@ PR 2 (UI) new: `src/components/UpdateSettings.tsx`, `src/components/UpdateSettin
 
 Search (CONVENTIONS §0 rule 6): `rg -n "GhRequest::" crates src-tauri` (a new variant: every `match` over `GhRequest` is in `shapes.rs`; no other hits on 2026-12-16), `rg -n "transcript_page" src-tauri/build.rs src-tauri/capabilities src-tauri/src/lib.rs src-tauri/tests/command_registration.rs` (the four places a command is registered).
 
-Crate deps used: agentdock-process: none new (a pub helper in `env.rs`); agentdock-integrations: agentdock-core, agentdock-policy, agentdock-process, serde, serde_json, sha2, thiserror, tokio; src-tauri: agentdock-integrations, agentdock-core, agentdock-store, serde, tauri
+Crate deps used: agentdock-process: thiserror; agentdock-integrations: agentdock-core, agentdock-policy, agentdock-process, serde, serde_json, sha2, thiserror, tokio; src-tauri: agentdock-integrations, agentdock-core, agentdock-store, serde, tauri
 
 ## 4. Public types and signatures
 
