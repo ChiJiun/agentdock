@@ -3641,10 +3641,14 @@ async fn accept_without_pr_blocked_by_unreconciled_operation() {
     }
     assert_eq!(fx.event_count(), before, "a refused T29 writes nothing");
     assert_eq!(fx.state(&task), TaskState::Review);
+    assert!(!fx.sessions(&task).is_empty());
     assert!(fx
         .sessions(&task)
         .iter()
         .all(|s| s.state != SessionState::Closed));
+    let ops = fx.store.operations_of(&task).unwrap();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].state, agentdock_core::OperationState::OutcomeUnknown);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
