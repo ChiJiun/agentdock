@@ -16,6 +16,7 @@ import { TASK_STATE_KEYS, TaskSidebar } from './components/TaskSidebar';
 import { TaskActions } from './components/TaskActions';
 import { TaskDoneActions } from './components/TaskDoneActions';
 import { TaskSessionPane } from './components/TaskSessionPane';
+import { TranscriptView } from './components/TranscriptView';
 import { useStoreChanges } from './hooks/useStoreChanges';
 import { LanguageProvider, useT } from './i18n/context';
 import { loadLanguageSettings, resolveUiLocale, saveLanguageSettings, type LanguageSettings } from './i18n/language';
@@ -281,7 +282,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <TaskActions task={task} onChanged={refetch}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
-          <TaskSessionPane task={task} report={env.report} onChanged={refetch}/>
+          <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>
         </Fragment>
       </section> : <section className="empty-main">
         <Bot size={32}/>
