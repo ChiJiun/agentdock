@@ -1193,7 +1193,7 @@ const zh: Record<MessageKey, string> = {
   'update.error.gh_not_found': '找不到 GitHub CLI（gh）。請從 https://cli.github.com 安裝後再試。',
   'update.error.gh_not_authenticated': 'GitHub CLI 尚未登入。請在終端機執行「gh auth login」後再試。',
   'update.error.update_check_failed': '檢查更新失敗。請確認網路連線，以及 gh 登入的帳號可以存取 AgentDock 的發行版本後再試。',
-  'update.error.update_download_failed': '無法下載安裝檔。請稍後再試。如果一直失敗，請刪除 AgentDock 資料夾內的 updates 資料夾後再試。',
+  'update.error.update_download_failed': '無法下載安裝檔。請稍後再試。如果一直失敗，請刪除 AgentDock 資料目錄（data folder）內的 updates 資料夾後再試。',
   'update.error.update_verify_failed': '無法驗證安裝檔：檢查碼檔案（SHA256SUMS）缺漏或格式錯誤、安裝檔與檢查碼（SHA-256）不符，或檔案在啟動前被更動。已嘗試刪除安裝檔，未安裝任何東西。',
   'update.error.update_launch_failed': '無法啟動安裝檔，沒有變更任何東西。',
   'update.error.update_bad_tag': '這不是有效的 AgentDock 發行版本。',

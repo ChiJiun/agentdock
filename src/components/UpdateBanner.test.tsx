@@ -7,7 +7,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { UpdateBanner } from './UpdateBanner';
 import { LanguageProvider } from '../i18n/context';
-import { announceAutoCheck, CHECK_INTERVAL_MS, FIRST_CHECK_DELAY_MS } from '../hooks/useUpdateCheck';
+import { announceAutoCheck, CHECK_INTERVAL_MS, FIRST_CHECK_DELAY_MS, SETTINGS_RETRY_MS, SETTINGS_READ_ATTEMPTS } from '../hooks/useUpdateCheck';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -151,5 +151,172 @@ describe('UpdateBanner (P9-4)', () => {
     act(() => button('Cancel')?.click());
     expect(container?.querySelector('[data-update-dialog]')).toBeNull();
     expect(calls('update_install')).toBe(0);
+  });
+
+  describe('the setting cannot be read while the backend is starting', () => {
+    it('retries `starting`, and a user who turned it off gets no gh call, ever', async () => {
+      let reads = 0;
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') {
+          if (reads++ === 0) throw { code: 'starting', message: 'x' };
+          return { update_auto_check: false };
+        }
+        return base?.(command, args);
+      });
+      await mount();
+      await advance(SETTINGS_RETRY_MS);
+      expect(reads).toBe(2);
+      await advance(FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS);
+      expect(calls('update_check')).toBe(0);
+    });
+
+    it('still checks once a later read says on', async () => {
+      let reads = 0;
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get' && reads++ < 2) throw { code: 'starting', message: 'x' };
+        return base?.(command, args);
+      });
+      await mount();
+      await advance(SETTINGS_RETRY_MS * 2);
+      await advance(FIRST_CHECK_DELAY_MS);
+      expect(calls('update_check')).toBe(1);
+    });
+
+    it('gives up after a limited number of reads and stays off (fail closed)', async () => {
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') throw { code: 'starting', message: 'x' };
+        return base?.(command, args);
+      });
+      await mount();
+      await advance(SETTINGS_RETRY_MS * (SETTINGS_READ_ATTEMPTS + 2) + FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS);
+      expect(calls('update_settings_get')).toBe(SETTINGS_READ_ATTEMPTS);
+      expect(calls('update_check')).toBe(0);
+    });
+  });
+
+  it('a check that was still running when the switch went off and on again is ignored', async () => {
+    let release: (() => void) | undefined;
+    let first = true;
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'update_check' && first) {
+        first = false;
+        await new Promise<void>(resolve => { release = resolve; });
+        return status();
+      }
+      if (command === 'update_check') return { current: '0.1.0-alpha.0', available: false };
+      return base?.(command, args);
+    });
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS);
+    act(() => announceAutoCheck(false));
+    act(() => announceAutoCheck(true));
+    await act(async () => { release?.(); });
+    expect(banner()).toBeNull();
+  });
+
+  it('turning the switch off hides the bar, and turning it on does not bring the old result back', async () => {
+    await mount();
+    await advance(FIRST_CHECK_DELAY_MS);
+    expect(banner()).not.toBeNull();
+    act(() => announceAutoCheck(false));
+    expect(banner()).toBeNull();
+    act(() => announceAutoCheck(true));
+    expect(banner()).toBeNull();
+  });
+
+  describe('the confirm dialog survives while the install request runs', () => {
+    let finish: (() => void) | undefined;
+    let escapes = 0;
+    const countEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') escapes++; };
+    const dialog = () => container?.querySelector<HTMLElement>('[data-update-dialog]') ?? null;
+    const escape = () => act(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+
+    async function sending() {
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_install') {
+          await new Promise<void>(resolve => { finish = resolve; });
+          throw { code: 'update_verify_failed', message: 'x' };
+        }
+        return base?.(command, args);
+      });
+      await mount();
+      await advance(FIRST_CHECK_DELAY_MS);
+      const opener = button('Update');
+      opener?.focus();
+      act(() => opener?.click());
+      await act(async () => { container?.querySelector<HTMLButtonElement>('[data-update-confirm]')?.click(); });
+      return opener;
+    }
+    beforeEach(() => { escapes = 0; window.addEventListener('keydown', countEscape); });
+    afterEach(() => window.removeEventListener('keydown', countEscape));
+
+    async function failsVisibly() {
+      await act(async () => { finish?.(); });
+      expect(dialog()).not.toBeNull();
+      expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain('could not be verified');
+    }
+
+    it('opens with focus on Cancel, never on the confirm button', async () => {
+      await mount();
+      await advance(FIRST_CHECK_DELAY_MS);
+      act(() => button('Update')?.click());
+      expect(document.activeElement).toBe(button('Cancel'));
+      expect(document.activeElement?.hasAttribute('data-update-confirm')).toBe(false);
+    });
+
+    it('Tab cycles inside the dialog only', async () => {
+      await mount();
+      await advance(FIRST_CHECK_DELAY_MS);
+      act(() => button('Update')?.click());
+      const cancel = button('Cancel')!;
+      const confirm = container!.querySelector<HTMLButtonElement>('[data-update-confirm]')!;
+      confirm.focus();
+      act(() => { confirm.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })); });
+      expect(document.activeElement).toBe(cancel);
+      act(() => { cancel.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true })); });
+      expect(document.activeElement).toBe(confirm);
+    });
+
+    it('Escape while sending changes nothing; Escape while idle closes only the dialog and never reaches the page', async () => {
+      await sending();
+      escape();
+      expect(dialog()).not.toBeNull();
+      await failsVisibly();
+      expect(escapes).toBe(0);
+      escape();
+      expect(dialog()).toBeNull();
+      expect(escapes).toBe(0);
+    });
+
+    it('Dismiss cannot be used while sending', async () => {
+      await sending();
+      const dismiss = button('Dismiss') as HTMLButtonElement;
+      expect(dismiss.disabled).toBe(true);
+      act(() => dismiss.click());
+      expect(banner()).not.toBeNull();
+      await failsVisibly();
+    });
+
+    it('the bar disappearing (switch turned off) does not take the dialog with it', async () => {
+      await sending();
+      act(() => announceAutoCheck(false));
+      expect(banner()).toBeNull();
+      await failsVisibly();
+    });
+
+    it('the page behind the dialog is inert, and focus returns to the opener when it closes', async () => {
+      const opener = await sending();
+      expect(banner()?.inert).toBe(true);
+      await failsVisibly();
+      act(() => button('Cancel')?.click());
+      expect(dialog()).toBeNull();
+      expect(Boolean(banner()?.inert)).toBe(false);
+      expect(document.activeElement).toBe(opener);
+    });
   });
 });

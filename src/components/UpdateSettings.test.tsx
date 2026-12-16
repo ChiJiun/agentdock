@@ -112,4 +112,33 @@ describe('UpdateSettings (P9-4)', () => {
     expect(button('檢查更新')).toBeDefined();
     for (const code of UPDATE_ERROR_CODES) expect(catalogs['zh-TW'][`update.error.${code}` as keyof typeof catalogs['zh-TW']]).toMatch(/\S/);
   });
+
+  it('the switch is disabled while the new value is being saved, and a failed read never reads as on', async () => {
+    let release: (() => void) | undefined;
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'update_settings_set') {
+        await new Promise<void>(resolve => { release = resolve; });
+      }
+      return base?.(command, args);
+    });
+    await mount();
+    const toggle = container?.querySelector<HTMLInputElement>('input[role="switch"]');
+    await act(async () => { toggle?.click(); });
+    expect(toggle?.disabled).toBe(true);
+    await act(async () => { release?.(); });
+    expect(toggle?.disabled).toBe(false);
+    expect(toggle?.checked).toBe(false);
+
+    act(() => root?.unmount());
+    container?.remove();
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'update_settings_get') throw { code: 'starting', message: 'x' };
+      return base?.(command, args);
+    });
+    await mount();
+    const unread = container?.querySelector<HTMLInputElement>('input[role="switch"]');
+    expect(unread?.checked).toBe(false);
+    expect(unread?.disabled).toBe(true);
+  });
 });

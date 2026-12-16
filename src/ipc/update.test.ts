@@ -37,7 +37,7 @@ describe('update IPC (P9-4)', () => {
     const en = catalogs['en-US'] as Readonly<Record<string, string>>;
     const zh = catalogs['zh-TW'] as Readonly<Record<string, string>>;
     expect(en['update.error.update_download_failed']).toContain('delete the updates folder');
-    expect(zh['update.error.update_download_failed']).toContain('updates 資料夾');
+    expect(zh['update.error.update_download_failed']).toContain('資料目錄（data folder）內的 updates 資料夾');
     expect(en['update.error.update_verify_failed']).toContain('An attempt was made to delete');
     expect(zh['update.error.update_verify_failed']).toContain('已嘗試刪除');
     expect(zh['update.error.update_verify_failed']).toContain('SHA256SUMS');

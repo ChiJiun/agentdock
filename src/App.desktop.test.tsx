@@ -55,6 +55,11 @@ vi.mock('./components/CommitDialog', async importOriginal => {
     },
   };
 });
+vi.mock('./hooks/useUpdateCheck', async importOriginal => {
+  const actual = await importOriginal<typeof import('./hooks/useUpdateCheck')>();
+  // A real 10 s wait would make the mount test slow; the delay itself is tested in UpdateBanner.test.tsx.
+  return { ...actual, useUpdateCheck: (timings: Parameters<typeof actual.useUpdateCheck>[0] = {}) => actual.useUpdateCheck({ firstDelayMs: 30, ...timings }) };
+});
 vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => <div data-testid="adapters"/> }));
 
 import { StrictMode, act } from 'react';
@@ -154,6 +159,19 @@ afterEach(() => {
 });
 
 describe('desktop shell (Tauri mode)', () => {
+  it('shows the update bar inside the main area when the automatic check finds a newer version', async () => {
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'update_settings_get') return { update_auto_check: true };
+      if (command === 'update_check') return { current: '0.1.0-alpha.0', latest: '0.1.0-alpha.1', tag: 'v0.1.0-alpha.1', available: true };
+      return base?.(command, args);
+    });
+    const page = await render();
+    for (let i = 0; i < 100 && q(page, 'main.main [data-update-banner]') === null; i++) await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    const bar = q(page, 'main.main [data-update-banner]');
+    expect(bar?.textContent).toContain('AgentDock 0.1.0-alpha.1 is available');
+  });
+
   it('shows no demo data at all', async () => {
     const page = await render();
     await click(button(page, 'Session monitor, decisions needing attention: 0'));

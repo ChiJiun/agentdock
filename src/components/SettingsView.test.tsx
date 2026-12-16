@@ -82,6 +82,87 @@ describe('SettingsView', () => {
     expect(container!.querySelector<HTMLInputElement>('input[role="switch"]')?.checked).toBe(true);
   });
 
+  describe('the update confirm dialog inside Settings', () => {
+    let finish: (() => void) | undefined;
+    const confirmButton = () => container!.querySelector<HTMLButtonElement>('[data-update-confirm]');
+    const dialog = () => container!.querySelector<HTMLElement>('[data-update-dialog]');
+    const settings = () => container!.querySelector<HTMLElement>('[data-settings-view]');
+    const named = (label: string) => [...container!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === label || b.getAttribute('aria-label') === label);
+    const escape = () => act(async () => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+
+    async function sending(onClose = vi.fn()) {
+      desktop();
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_check') return { current: '0.1.0-alpha.0', latest: '0.1.0-alpha.1', tag: 'v0.1.0-alpha.1', available: true };
+        if (command === 'update_install') {
+          await new Promise<void>(resolve => { finish = resolve; });
+          throw { code: 'update_download_failed', message: 'x' };
+        }
+        return base?.(command, args);
+      });
+      await mount(<LanguageProvider locale="en-US"><SettingsView initialSection="updates" onClose={onClose}/></LanguageProvider>);
+      await act(async () => named('Check for updates')?.click());
+      await act(async () => named('Update now')?.click());
+      await act(async () => confirmButton()?.click());
+      return onClose;
+    }
+    const stillThereAndFailsVisibly = async () => {
+      expect(dialog()).not.toBeNull();
+      expect(settings()).not.toBeNull();
+      await act(async () => { finish?.(); });
+      expect(dialog()).not.toBeNull();
+      expect(dialog()?.querySelector('[role="alert"]')?.textContent).toContain('could not be downloaded');
+    };
+
+    it('opens with focus on Cancel, not on the confirm button', async () => {
+      desktop();
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => command === 'update_check'
+        ? { current: '0.1.0-alpha.0', latest: '0.1.0-alpha.1', tag: 'v0.1.0-alpha.1', available: true }
+        : base?.(command, args));
+      await mount(<LanguageProvider locale="en-US"><SettingsView initialSection="updates" onClose={() => undefined}/></LanguageProvider>);
+      await act(async () => named('Check for updates')?.click());
+      await act(async () => named('Update now')?.click());
+      expect(document.activeElement).toBe(named('Cancel'));
+    });
+
+    it('Escape while sending closes neither the dialog nor Settings', async () => {
+      const onClose = await sending();
+      await escape();
+      expect(onClose).not.toHaveBeenCalled();
+      await stillThereAndFailsVisibly();
+    });
+
+    it('Escape while idle closes only the dialog', async () => {
+      const onClose = await sending();
+      await act(async () => { finish?.(); });
+      await escape();
+      expect(dialog()).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      expect(settings()).not.toBeNull();
+    });
+
+    it('switching section and the close button are disabled while sending', async () => {
+      const onClose = await sending();
+      const agents = named('Agents')!;
+      expect(agents.disabled).toBe(true);
+      expect(named('Close settings')?.disabled ?? named('Close')?.disabled).toBe(true);
+      await act(async () => agents.click());
+      expect(container!.querySelector('[data-adapter-settings]')).toBeNull();
+      expect(onClose).not.toHaveBeenCalled();
+      await stillThereAndFailsVisibly();
+    });
+
+    it('Check for updates again cannot be pressed while sending', async () => {
+      await sending();
+      const again = named('Check for updates')!;
+      expect(again.disabled).toBe(true);
+      await act(async () => again.click());
+      await stillThereAndFailsVisibly();
+    });
+  });
+
   it('an unknown initialSection falls back to Agents', async () => {
     desktop();
     await mount(<LanguageProvider locale="zh-TW"><SettingsView initialSection="bogus" onClose={() => undefined}/></LanguageProvider>);

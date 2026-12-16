@@ -1,9 +1,10 @@
-import { useEffect, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { appInfo } from '../ipc/commands';
 import { updateCheck, updateSettingsGet, updateSettingsSet, type UpdateStatus } from '../ipc/update';
 import { announceAutoCheck } from '../hooks/useUpdateCheck';
+import { useUpdateInstalling } from '../hooks/useUpdateInstalling';
 import { UpdateInstallDialog, updateErrorKey } from './UpdateInstallDialog';
 
 type Result = { kind: 'idle' } | { kind: 'checking' } | { kind: 'current' } | { kind: 'available'; status: UpdateStatus } | { kind: 'error'; key: MessageKey };
@@ -14,11 +15,16 @@ export function UpdateSettings(): ReactElement {
   const [version, setVersion] = useState<string | null>(null);
   const [result, setResult] = useState<Result>({ kind: 'idle' });
   const [auto, setAuto] = useState<boolean | null>(null);
-  const [installing, setInstalling] = useState(false);
+  // The dialog's own snapshot of what it was opened for: a later check cannot change or unmount it.
+  const [confirm, setConfirm] = useState<{ tag: string; version: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+  const installing = useUpdateInstalling();
+  const saveSeq = useRef(0);
   useEffect(() => {
     let live = true;
     appInfo().then(i => live && setVersion(i.app_version), () => undefined);
-    updateSettingsGet().then(s => live && setAuto(s.update_auto_check), () => live && setAuto(true));
+    // A failed read leaves the switch disabled; it never reads as "on".
+    updateSettingsGet().then(s => live && setAuto(s.update_auto_check), () => undefined);
     return () => { live = false; };
   }, []);
   async function check() {
@@ -32,30 +38,35 @@ export function UpdateSettings(): ReactElement {
     }
   }
   async function toggle(next: boolean) {
+    const mine = ++saveSeq.current;
+    setSaving(true);
     setAuto(next);
     try {
       const saved = await updateSettingsSet(next);
+      if (mine !== saveSeq.current) return;
       setAuto(saved.update_auto_check);
       announceAutoCheck(saved.update_auto_check);
     } catch {
-      setAuto(!next);
+      if (mine === saveSeq.current) setAuto(!next);
+    } finally {
+      if (mine === saveSeq.current) setSaving(false);
     }
   }
   const available = result.kind === 'available' ? result.status : null;
   return <div className="update-settings">
     <p>{tr('update.currentVersion', { version: version ?? '…' })}</p>
     <div className="update-settings-row">
-      <button type="button" disabled={result.kind === 'checking'} onClick={() => { void check(); }}>{tr(result.kind === 'checking' ? 'update.checking' : 'update.check')}</button>
+      <button type="button" disabled={result.kind === 'checking' || installing} onClick={() => { void check(); }}>{tr(result.kind === 'checking' ? 'update.checking' : 'update.check')}</button>
       {result.kind === 'current' && <span role="status">{tr('update.upToDate')}</span>}
       {available !== null && <span role="status">{tr('update.available', { version: available.latest ?? '' })}</span>}
-      {available !== null && <button type="button" className="primary-button" onClick={() => setInstalling(true)}>{tr('update.install')}</button>}
+      {available !== null && <button type="button" className="primary-button" disabled={installing} onClick={() => { if (available.tag !== undefined) setConfirm({ tag: available.tag, version: available.latest ?? '' }); }}>{tr('update.install')}</button>}
     </div>
     {result.kind === 'error' && <p role="alert" className="update-error">{tr(result.key)}</p>}
     <label className="update-settings-switch">
-      <input type="checkbox" role="switch" checked={auto === true} disabled={auto === null} onChange={event => { void toggle(event.currentTarget.checked); }}/>
+      <input type="checkbox" role="switch" checked={auto === true} disabled={auto === null || saving} onChange={event => { void toggle(event.currentTarget.checked); }}/>
       <span>{tr('update.autoCheck')}</span>
     </label>
     <p className="muted">{tr('update.autoCheckHelp')}</p>
-    {installing && available?.tag !== undefined && <UpdateInstallDialog tag={available.tag} version={available.latest ?? ''} onClose={() => setInstalling(false)}/>}
+    {confirm !== null && <UpdateInstallDialog tag={confirm.tag} version={confirm.version} onClose={() => setConfirm(null)}/>}
   </div>;
 }
