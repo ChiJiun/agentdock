@@ -23,6 +23,9 @@ Install even if the installed version already equals the target version. Also al
 .PARAMETER DryRun
 Print what would be done. Nothing is downloaded or installed.
 
+.NOTES
+The environment variable INSTSCR_UNINSTALL_KEY is for the test suite only. It replaces the uninstall registry key and is ignored unless it starts with HKCU:\Software\. Do not set it for real installs.
+
 .EXAMPLE
 pwsh -File scripts/install-agentdock.ps1 -DryRun
 #>
@@ -42,14 +45,19 @@ $ErrorActionPreference = 'Stop'
 $TagPattern = '^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+\z'
 $VersionPattern = '^v?([0-9]+)\.([0-9]+)\.([0-9]+)-alpha\.([0-9]+)\z'
 $UninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\AgentDock'
+# Test-only override (see .NOTES). Ignored unless it stays under HKCU:\Software\.
+$overrideKey = $env:INSTSCR_UNINSTALL_KEY
+if ($overrideKey -and $overrideKey -like 'HKCU:\Software\?*') { $UninstallKey = $overrideKey }
 $ProcessName = 'agentdock-desktop'
 
+# $null = key absent (not installed). '' = key present but DisplayVersion missing or blank (unknown).
 function Get-InstalledVersion {
-    $item = Get-ItemProperty -Path $UninstallKey -ErrorAction SilentlyContinue
-    if ($null -ne $item -and $item.PSObject.Properties['DisplayVersion']) {
-        return [string]$item.DisplayVersion
+    if (-not (Test-Path -LiteralPath $UninstallKey)) { return $null }
+    $item = Get-ItemProperty -LiteralPath $UninstallKey -ErrorAction SilentlyContinue
+    if ($null -ne $item -and $item.PSObject.Properties['DisplayVersion'] -and $null -ne $item.DisplayVersion) {
+        return ([string]$item.DisplayVersion).Trim()
     }
-    return $null
+    return ''
 }
 
 function ConvertTo-VersionKey([string]$Text) {
@@ -141,11 +149,13 @@ function Invoke-Main([string]$Tag, [string]$Repo, [bool]$Force, [bool]$DryRun) {
 
     Write-Host "Repo:      $Repo"
     Write-Host "Target:    $target (version $version)"
-    if ($installed) { Write-Host "Installed: $installed" } else { Write-Host 'Installed: (not installed)' }
+    if ($null -eq $installed) { Write-Host 'Installed: (not installed)' }
+    elseif ($installed -eq '') { Write-Host 'Installed: (unknown: registry key has no DisplayVersion)' }
+    else { Write-Host "Installed: $installed" }
 
     $targetKey = ConvertTo-VersionKey $version
     $installedKey = $null
-    if ($installed) {
+    if ($null -ne $installed) {
         $installedKey = ConvertTo-VersionKey $installed
         if ($null -eq $installedKey) {
             if (-not $Force) {
