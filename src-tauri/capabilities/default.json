@@ -43,6 +43,7 @@
     "allow-task-cancel",
     "allow-task-resume",
     "allow-task-retry",
+    "allow-review-accept-without-pr",
     "allow-task-sessions",
     "allow-transcript-page"
   ]
