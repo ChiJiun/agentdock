@@ -28,6 +28,8 @@ interface Run {
   /** Prompt seq → when it was last read again. */
   readAt: Map<number, number>;
   timer?: ReturnType<typeof setTimeout>;
+  /** When a failed read of a prompt (or a waiting one) is tried again. */
+  retryIn: number;
   wake: () => void;
 }
 
@@ -154,6 +156,7 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
           return settled.lastSeq > done && !(closing !== undefined && done >= closing);
         });
         let nextWait = Infinity;
+        r.retryIn = Infinity;
         for (const seq of stale.slice(0, DELIVERY_REFRESH_MAX)) {
           const known = r.state.lastSeq;
           const wait = (r.readAt.get(seq) ?? -Infinity) + DELIVERY_REFRESH_MS - Date.now();
@@ -161,6 +164,7 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
             nextWait = Math.min(nextWait, wait);
             continue;
           }
+          r.retryIn = Math.min(nextWait, DELIVERY_REFRESH_MS);
           read = true;
           r.readAt.set(seq, Date.now());
           const page = await transcriptPage(sessionId, { afterSeq: seq - 1 }, MAX_PAGE_EVENTS);
@@ -176,11 +180,17 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
           clearTimeout(r.timer);
           r.timer = setTimeout(() => { if (r.alive) r.wake(); }, nextWait);
         }
+        r.retryIn = Infinity;
         if (read && stale.length > DELIVERY_REFRESH_MAX) r.dirty = true;
       }
       if (r.alive) setFailure(undefined);
     } catch (err) {
       if (r.alive) setFailure(failureOf(err));
+      if (r.alive && r.retryIn < Infinity) {
+        clearTimeout(r.timer);
+        r.timer = setTimeout(() => { if (r.alive) r.wake(); }, r.retryIn);
+      }
+      r.retryIn = Infinity;
     }
   }, [sessionId]);
 
@@ -195,7 +205,7 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
   }, [sync]);
 
   useEffect(() => {
-    const r: Run = { alive: true, version, busy: false, dirty: false, loadingEarlier: false, state: null, checked: new Map(), readAt: new Map(), wake: () => undefined };
+    const r: Run = { alive: true, version, busy: false, dirty: false, loadingEarlier: false, state: null, checked: new Map(), readAt: new Map(), retryIn: Infinity, wake: () => undefined };
     r.wake = () => { void kick(r); };
     run.current = r;
     stick.current = true;
@@ -228,7 +238,6 @@ export function TranscriptView({ sessionId }: { sessionId: string }) {
         heightBefore.current = box.current?.scrollHeight ?? null;
         focusAfterEarlier.current = true;
         r.state = prependPage(r.state, page);
-        for (const item of page.items) if (item.kind === 'user_prompt' && item.delivery === 'sent') r.checked.set(item.seq, r.state.lastSeq);
         publish(r);
       }
       setFailure(undefined);

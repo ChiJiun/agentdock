@@ -552,15 +552,54 @@ describe('delivery of a prompt that was still sent', () => {
     }
   });
 
-  it('a_sent_prompt_loaded_by_load_earlier_is_not_read_again_before_anything_new_arrives', async () => {
-    world.s1 = [prompt(1), ...noise(2, 700)];
+  it('a_prompt_brought_in_by_load_earlier_is_settled_by_a_read_that_looks_far_enough', async () => {
+    world.s1 = [
+      ...noise(1, 989), prompt(990, 't1'), ...noise(991, 610),
+      delta(1601, 'answer', { turn: 't1' }), { seq: 1602, kind: 'end' }, prompt(1603, 't2'), ...noise(1604, 397),
+    ];
     const { page } = await render();
-    await act(async () => { button(page, 'Load earlier')?.click(); });
+    for (let i = 0; i < 2; i++) {
+      await act(async () => { button(page, 'Load earlier')?.click(); });
+      await flush();
+    }
+    expect(deliveryText(page)).toEqual([t('en-US', 'transcript.delivery.sent'), t('en-US', 'transcript.delivery.sent')]);
+    await grow('s1', noise(2001, 1));
+    await grow('s1', noise(2002, 1));
+    expect(deliveryText(page)).toEqual(wholeDelivery(world.s1));
+    expect(deliveryText(page)[0]).toBe(t('en-US', 'transcript.delivery.agent_responded'));
+    const reads = () => calls().filter(a => a.afterSeq === 989).length;
+    expect(reads()).toBe(1);
+    await grow('s1', noise(2003, 1));
+    expect(reads()).toBe(1);
+  });
+
+  it('a_prompt_with_no_evidence_before_the_next_turn_is_read_exactly_once_after_it_arrives', async () => {
+    world.s1 = [prompt(1, 't1')];
+    await render();
+    await grow('s1', [prompt(2, 't2')]);
+    const reads = () => calls().filter(a => a.afterSeq === 0).length;
+    expect(reads()).toBe(1);
+    for (let seq = 3; seq <= 7; seq++) await grow('s1', noise(seq, 1));
+    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 200)); });
     await flush();
-    expect(deliveryText(page)).toHaveLength(1);
-    await act(async () => { tauri.storeChanged?.({ payload: { head_seq: 701 } }); });
+    expect(reads()).toBe(1);
+  });
+
+  it('a_failed_read_of_a_prompt_is_tried_again_without_a_new_store_change', async () => {
+    world.s1 = [prompt(1)];
+    await render();
+    const reads = () => calls().filter(a => a.afterSeq === 0).length;
+    const ok = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
+      if (args.afterSeq === 0) throw { code: 'store_error', message: 'x' };
+      return ok(command, args);
+    });
+    await grow('s1', noise(2, 1));
+    expect(reads()).toBe(1);
+    tauri.invoke.mockImplementation(ok);
+    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 300)); });
     await flush();
-    expect(calls().filter(a => a.afterSeq === 0)).toHaveLength(0);
+    expect(reads()).toBe(2);
   });
 
   it('the_same_prompt_is_read_again_at_most_once_a_second_and_a_waiting_read_still_happens', async () => {
