@@ -107,6 +107,13 @@ pub enum PublishError {
     Store(#[from] agentdock_store::Error),
 }
 
+/// `origin` is not a mirror and pushes to the one URL `ls-remote` reads; any error reading the
+/// config counts as "changed" (fail closed).
+async fn push_target_unchanged(git: &Git, wt: &ScopedPath) -> bool {
+    matches!(git.remote_is_mirror(wt, REMOTE).await, Ok(false))
+        && matches!(push_url_is_fetch_url(git, wt, REMOTE).await, Ok(true))
+}
+
 fn rejected(e: ApprovalError) -> PublishError {
     PublishError::Guard(GuardError::Rejected(e.to_string()))
 }
@@ -381,6 +388,15 @@ impl PublishService {
         let effect = move || async move {
             if let Some(h) = &hook {
                 h(EffectPoint::BeforePush).await;
+            }
+            // The approval may have waited long: the repo config is read again right before git
+            // runs. No push process has started yet, so a refusal here is `failed{none}`.
+            if !push_target_unchanged(&git, &wt).await {
+                return EffectOutcome::Failed {
+                    effect: FailureEffect::None,
+                    error: "origin changed after approval (mirror or push URL); nothing was pushed"
+                        .to_owned(),
+                };
             }
             let pushed =
                 push_ref_with_timeout(&git, &wt, REMOTE, &branch, &expected, timeout).await;

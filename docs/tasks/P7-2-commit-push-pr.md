@@ -89,7 +89,7 @@ pub async fn push_ref(git: &crate::git::Git, worktree: &ScopedPath, remote: &str
 /// Sensitive names (`is_sensitive_path`) added or modified by any commit of `base..sha`, also when a later commit
 /// removed them (the history is pushed as it is); rename / copy: the new path; deletions are not blocked.
 /// `git log --name-status -z -M --format=%H --no-ext-diff --no-textconv --no-show-signature --diff-merges=first-parent
-/// --no-color <base>..<sha>`; both ids full hex (else BadArgument).
+/// --no-color --root <base>..<sha>`; both ids full hex (else BadArgument).
 pub async fn range_sensitive_files(git: &crate::git::Git, worktree: &ScopedPath, base: &str, sha: &str)
     -> Result<Vec<String>, WriteError>;
 
@@ -231,8 +231,10 @@ impl PublishService {
 | `remote_is_mirror_reads_the_config` | unset / `false` → `false`; `yes` → `true`; a URL or an empty name → error (an exit other than 0 / 1, e.g. 128 for an unreadable value, is an error: unit test `mirror_value_trusts_only_exit_0_and_1` in `git.rs`, because writing such a value to the shared test global config breaks every fixture running alongside) |
 | `range_sensitive_files_reads_every_commit` | `.env` added then deleted in the range → `[".env"]`; a range with only the deletion → `[]`; `a.txt` renamed to `.env` → `[".env"]`; empty range → `[]`; a non-sha id → `BadArgument` |
 | `range_sensitive_files_ignores_replace_refs_and_grafts` | `.env` added then deleted, the adding commit replaced (`git replace`) by one without it → still `[".env"]` (push's pack-objects ignores replace refs); same with a `.git/info/grafts` that skips the adding commit → `[".env"]`. Every wrapper call pins `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=<git exe>/grafts` (never exists), and the log also passes `--no-replace-objects` |
+| `range_sensitive_files_sees_root_commits_despite_show_root_false` | an unrelated history whose root commit adds `.env` and the next commit deletes it; global `log.showRoot=false` (precondition: a plain `git log` shows no file of the root) → still `[".env"]` (`--root`) |
 | `push_url_must_be_the_fetch_url` | default → `true`; `pushurl` elsewhere → `false`; a second `url` → `false`; a URL as the remote → `BadArgument` |
 | `first_parent_of_child_and_root` | child → its parent; root commit → `None`; `HEAD` (not a full sha) → `BadArgument` |
+
 `crates/agentdock-orchestrator/tests/publish_push.rs` (temp store + repo + bare origin; task advanced to `pr` with fixture-01-style events, including one `passed` local check and the checkpoint written on entering verifying; approval simulated with P4-3 `resolve_by_user`):
 
 | Test | Expected |
@@ -256,6 +258,7 @@ impl PublishService {
 | `push_to_mirror_remote_is_refused` | `remote.origin.mirror=true` → `MirrorRemote`, no events |
 | `push_with_sensitive_file_in_history_refused` | `.env` committed and deleted again after the starting checkpoint → `SensitiveFilesInRange([".env"])`, no events |
 | `push_url_differing_from_fetch_url_refused` | `remote set-url --push origin <other>` → `PushUrlDiffers`, no events |
+| `config_changed_after_approval_is_failed_none` | `remote.origin.pushurl` set, or `remote.origin.mirror=true`, between the approval and the push (effect hook `BeforePush`) → `operation.failed{effect: none}` (no push process started), no `outcome_unknown`, the bare repo has no ref and no reflog entry |
 | `push_without_base_checkpoint_refused` | a task in `pr` with no checkpoint carrying a worktree → `NoBase`, no events |
 | `commit_on_detached_head_refused` | detached HEAD in the task worktree → `WorktreeNotReady`, HEAD unchanged, no events (the P4-2 probe answers `Orphan` first) |
 | `commit_after_branch_switch_past_the_probe_refused` | test-only commit hook detaches HEAD after the probe → `WorktreeNotReady` from the step 4 branch check, HEAD unchanged, no events |

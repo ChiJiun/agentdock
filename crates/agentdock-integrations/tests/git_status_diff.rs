@@ -533,6 +533,14 @@ fn sensitive_names() {
         "home/id_rsa.pub",
         "id_ed25519",
         "id_ecdsa_sk",
+        ".env.",
+        ".env ",
+        ".env. .",
+        ".env::$DATA",
+        ".env.local:x",
+        "d/key.p12.",
+        "d\\X.PEM ",
+        "id_rsa:s",
     ] {
         assert!(is_sensitive_path(yes), "{yes}");
     }
@@ -545,6 +553,9 @@ fn sensitive_names() {
         "rsa_id",
         "a.env/b.txt",
         "id_dsa",
+        "env.",
+        "a.env:b/c.txt",
+        ":.env",
     ] {
         assert!(!is_sensitive_path(no), "{no}");
     }

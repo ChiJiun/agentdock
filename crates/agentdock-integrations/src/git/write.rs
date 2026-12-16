@@ -232,6 +232,7 @@ pub async fn range_sensitive_files(
                 "--no-show-signature",
                 "--diff-merges=first-parent",
                 "--no-color",
+                "--root",
                 &range,
             ],
             TIMEOUT_DEFAULT,

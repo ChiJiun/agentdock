@@ -2451,7 +2451,8 @@ fn worktree_add_shape(_flags: &[&str], pos: &[&str], dashes: Option<usize>) -> b
 
 /// `log` runs only as P7-2b's push range read. All of these, always: a fixed format (`%G?` and
 /// friends would run gpg), no signature display (`log.showSignature`), no external diff or
-/// textconv program, merges diffed against their first parent.
+/// textconv program, merges diffed against their first parent, root commits diffed too (a user
+/// `log.showRoot=false` would hide a sensitive file in a root commit of merged-in history).
 const LOG_FLAGS: &[&str] = &[
     "--name-status",
     "-z",
@@ -2462,6 +2463,7 @@ const LOG_FLAGS: &[&str] = &[
     "--no-show-signature",
     "--diff-merges=first-parent",
     "--no-color",
+    "--root",
 ];
 
 /// 40 (SHA-1) or 64 (SHA-256) lower-case hex characters.
@@ -2683,8 +2685,6 @@ fn shown_name(s: &str) -> String {
         .collect::<String>()
 }
 
-/// Checks NUL bytes, the global options (only [`SAFE_GLOBAL_FLAGS`]), the subcommand (only
-/// [`COMMANDS`]) and its flags. Returns whether the command is read-only.
 /// `git config --type=bool --get`: exit 0 = the value, 1 = the key is not set. Anything else (128
 /// for a value git cannot read as a bool) is an error, never "not a mirror".
 fn mirror_value(out: GitOutput) -> Result<bool, GitError> {
@@ -2698,6 +2698,8 @@ fn mirror_value(out: GitOutput) -> Result<bool, GitError> {
     }
 }
 
+/// Checks NUL bytes, the global options (only [`SAFE_GLOBAL_FLAGS`]), the subcommand (only
+/// [`COMMANDS`]) and its flags. Returns whether the command is read-only.
 fn validate_args(args: &[&str]) -> Result<bool, GitError> {
     if args.iter().any(|a| a.contains('\0')) {
         return Err(GitError::BadArgument);
@@ -4436,10 +4438,17 @@ mod tests {
         };
         let run = |v: &[String]| validate_args(&v.iter().map(String::as_str).collect::<Vec<_>>());
         assert!(run(&full(&[], &[&range])).unwrap(), "read-only");
-        let mut missing = full(&[], &[&range]);
-        missing.retain(|s| s != "--no-show-signature");
+        // Dropping any one of the fixed flags is refused (`LOG_FLAGS` is the whole list).
+        let missing: Vec<Vec<String>> = LOG_FLAGS
+            .iter()
+            .map(|dropped| {
+                let mut v = full(&[], &[&range]);
+                v.retain(|s| s != dropped);
+                v
+            })
+            .collect();
+        assert!(LOG_FLAGS.contains(&"--root") && missing.len() == LOG_FLAGS.len());
         let bad = [
-            missing,
             full(&["--format=%G?"], &[&range]),
             full(&["--show-signature"], &[&range]),
             full(&[], &[]),
@@ -4449,7 +4458,7 @@ mod tests {
             full(&[], &[&a]),
             full(&["--"], &[&range]),
         ];
-        for v in bad {
+        for v in bad.into_iter().chain(missing) {
             assert!(matches!(run(&v), Err(GitError::BadArgument)), "{v:?}");
         }
         assert!(validate_args(&["remote", "get-url", "--push", "--all", "origin"]).unwrap());

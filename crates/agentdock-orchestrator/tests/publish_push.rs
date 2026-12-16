@@ -1041,6 +1041,63 @@ async fn push_url_differing_from_fetch_url_refused() {
     assert_eq!(fx.bare_ref(), None);
 }
 
+/// The repo config changes while the approval waits (here: right before the push, at the effect
+/// hook): the effect reads it again and ends `failed{none}`, no push process started, nothing in
+/// the bare repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn config_changed_after_approval_is_failed_none() {
+    let other = format!("{HELPER_URL}elsewhere");
+    let cases: [(&str, Vec<String>); 2] = [
+        (
+            "pushurl",
+            vec!["remote", "set-url", "--push", "origin", &other]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+        (
+            "mirror",
+            ["config", "remote.origin.mirror", "true"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        ),
+    ];
+    for (name, args) in cases {
+        let mut fx = Fx::new(&format!("toctou {name}")).await;
+        fx.advance_to_pr().await;
+        let (src, args2) = (fx.src.clone(), args.clone());
+        let hook: EffectHook = Arc::new(move |at| {
+            let (src, args) = (src.clone(), args2.clone());
+            Box::pin(async move {
+                if at == EffectPoint::BeforePush {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    plain(&src, &args);
+                }
+            })
+        });
+        let r = fx
+            .approved_push(fx.service().with_effect_hook_for_tests(hook))
+            .await;
+        match r {
+            Err(PublishError::Guard(GuardError::Failed(m))) => {
+                assert!(m.contains("changed after approval"), "{name}: {m}")
+            }
+            other => panic!("{name}: expected Failed, got {other:?}"),
+        }
+        let evs = fx.new_events();
+        let failed = of_type(&evs, "operation.failed");
+        assert_eq!(failed.len(), 1, "{name}");
+        assert_eq!(failed[0].payload["effect"], "none", "{name}");
+        assert!(
+            of_type(&evs, "operation.outcome_unknown").is_empty(),
+            "{name}"
+        );
+        assert_eq!(fx.bare_ref(), None, "{name}");
+        assert_eq!(fx.bare_reflog_entries(), 0, "{name}");
+    }
+}
+
 /// No checkpoint with a worktree at all (so no range base): refused before any event. Any later
 /// checkpoint with a worktree (also `commit`'s) becomes the base, so this needs a task that
 /// reached `pr` without one.

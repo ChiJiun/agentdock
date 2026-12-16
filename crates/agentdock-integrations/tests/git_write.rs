@@ -591,6 +591,64 @@ async fn range_sensitive_files_ignores_replace_refs_and_grafts() {
     assert_eq!(range().await.unwrap(), vec![".env".to_owned()], "grafts");
 }
 
+/// A root commit inside the range (an unrelated history) lists its files only with `--root`: a
+/// user's global `log.showRoot=false` (read from the trusted global config, not from the repo)
+/// must not hide a `.env` committed there and deleted by the next commit.
+#[tokio::test]
+async fn range_sensitive_files_sees_root_commits_despite_show_root_false() {
+    struct Restore(PathBuf, String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            std::fs::write(&self.0, &self.1).unwrap();
+        }
+    }
+    let f = fx().await;
+    let at = |r: &str| plain(&f.repo, &["rev-parse", r]);
+    let base = at("HEAD");
+    plain(&f.repo, &["checkout", "-q", "--orphan", "unrelated"]);
+    plain(&f.repo, &["rm", "-q", "-rf", "."]);
+    std::fs::write(f.repo.join(".env"), "SECRET=1\n").unwrap();
+    plain(&f.repo, &["add", ".env"]);
+    plain(&f.repo, &["commit", "-q", "-m", "root with secret"]);
+    plain(&f.repo, &["rm", "-q", ".env"]);
+    plain(&f.repo, &["commit", "-q", "--allow-empty", "-m", "removed"]);
+    let tip = at("HEAD");
+    let added_env = || {
+        plain(
+            &f.repo,
+            &[
+                "log",
+                "--name-status",
+                "--format=%H",
+                &format!("{base}..{tip}"),
+            ],
+        )
+        .lines()
+        .filter(|l| l.starts_with('A') && l.ends_with(".env"))
+        .count()
+    };
+    assert_eq!(
+        added_env(),
+        1,
+        "precondition: a plain log lists the root's .env"
+    );
+    let global = PathBuf::from(std::env::var_os("GIT_CONFIG_GLOBAL").unwrap());
+    let original = std::fs::read_to_string(&global).unwrap();
+    let _restore = Restore(global.clone(), original.clone());
+    std::fs::write(&global, format!("{original}[log]\n\tshowRoot = false\n")).unwrap();
+    assert_eq!(
+        added_env(),
+        0,
+        "precondition: showRoot=false hides the root commit's files from a plain log"
+    );
+    assert_eq!(
+        range_sensitive_files(&f.git, &f.wt, &base, &tip)
+            .await
+            .unwrap(),
+        vec![".env".to_owned()]
+    );
+}
+
 /// git pushes to every push URL (`pushurl`, or all `url` values, after `pushInsteadOf`), while
 /// `ls-remote` reads the first fetch URL: only one push URL equal to it is accepted.
 #[tokio::test]

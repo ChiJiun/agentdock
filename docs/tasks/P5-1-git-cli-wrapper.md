@@ -127,7 +127,7 @@ Subcommands the wrapper accepts (`COMMANDS`; a flag not listed is `BadArgument`,
 - subcommand `cat-file`: `-e`; read-only
 - subcommand `check-ref-format`: `--branch`; read-only
 - subcommand `ls-remote`: `--refs`; read-only
-- subcommand `log`: `--name-status`, `-z`, `-M`, `--format=%H`, `--no-ext-diff`, `--no-textconv`, `--no-show-signature`, `--diff-merges=first-parent`, `--no-color`; read-only
+- subcommand `log`: `--name-status`, `-z`, `-M`, `--format=%H`, `--no-ext-diff`, `--no-textconv`, `--no-show-signature`, `--diff-merges=first-parent`, `--no-color`, `--root`; read-only
 - subcommand `branch`: `--no-track`; writes
 - subcommand `update-ref`: `-d`; writes
 - subcommand `update-index`: `--add`, `--cacheinfo`; writes
