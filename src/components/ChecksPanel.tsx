@@ -256,7 +256,7 @@ export function ChecksTab(
   const notReady = poll.failure?.code === 'worktree_not_ready';
   const preparing = notReady && isPreparing(taskState);
   // Answered while preparing but the task runs now: wait for the next poll instead of flashing an error.
-  const failure = notReady && (poll.failure as PolledFailure).preparing === true && !isPreparing(taskState) ? undefined : poll.failure;
+  const failure = notReady && poll.failure?.preparing === true && !isPreparing(taskState) ? undefined : poll.failure;
   if (!poll.loaded) {
     return failure
       ? preparing

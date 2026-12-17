@@ -104,6 +104,10 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [projects, setProjects] = useState<ProjectView[]>([]);
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [loaded, setLoaded] = useState(false);
+  /** True from the press of "Try again" after a failed first load until that read is answered. */
+  const [retrying, setRetrying] = useState(false);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const wasRetrying = useRef(false);
   const [loadError, setLoadError] = useState<string>();
   const [storedId, setStoredId] = useState<string | null>(storedProject);
   const [lastAdapter, setLastAdapter] = useState<string | null>(storedAdapter);
@@ -156,15 +160,26 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       setTasks(t);
       setLoadError(undefined);
       setLoaded(true);
+      setRetrying(false);
     }, (err: unknown) => {
       if (!mounted.current || id < seq.current.applied) return;
       setLoadError(err instanceof Error ? err.message : String((err as { message?: unknown } | null)?.message ?? err));
+      setRetrying(false);
       if (seq.current.retries++ < 1) {
         clearTimeout(retryTimer.current);
         retryTimer.current = setTimeout(refetch, RETRY_MS);
       }
     });
   }, [version, reload, refetch]);
+
+  // The pressed button is gone (success) or was disabled (failure): keep focus somewhere usable.
+  useEffect(() => {
+    if (wasRetrying.current && !retrying) {
+      if (loaded) [newTaskButton.current, addProjectButton.current].find(usable)?.focus();
+      else retryButton.current?.focus();
+    }
+    wasRetrying.current = retrying;
+  }, [retrying, loaded]);
 
   const project = projects.find(p => p.project_id === storedId) ?? projects[0] ?? null;
   const projectTasks = useMemo(() => tasks.filter(t => t.project_id === project?.project_id), [tasks, project]);
@@ -298,7 +313,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button>
         </div>
       </header>
-      {loadError !== undefined && <div className="preview-banner" role="alert"><span>{tr('tasks.shell.loadFailed', { message: loadError })}</span></div>}
+      {loadError !== undefined && !retrying && <div className="preview-banner" role="alert"><span>{tr('tasks.shell.loadFailed', { message: loadError })}</span></div>}
       {task !== null ? <section className="session-content">
         <div className="session-title-row"><div>
           <div className="eyebrow"><span className="eyebrow-marker"/>{project?.name}</div>
@@ -319,9 +334,9 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : loaded && projectTasks.length === 0 ? <>
           <p>{tr('tasks.shell.noTaskInProject')}</p>
           <button type="button" className="primary-button" onClick={openCreateTask}><Plus size={16}/> {tr('tasks.shell.createFirst')}</button>
-        </> : !loaded && loadError !== undefined ? <>
+        </> : !loaded && (loadError !== undefined || retrying) ? <>
           <p>{tr('tasks.shell.notLoaded')}</p>
-          <button type="button" className="secondary-button" onClick={refetch}>{tr('tasks.shell.retry')}</button>
+          <button ref={retryButton} type="button" className="secondary-button" disabled={retrying} onClick={() => { setRetrying(true); refetch(); }}>{tr(retrying ? 'tasks.shell.loading' : 'tasks.shell.retry')}</button>
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
