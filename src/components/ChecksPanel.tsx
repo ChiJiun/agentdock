@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactElement } from 'react';
+import { useEffect, useRef, useState, type ReactElement } from 'react';
 import { CircleCheck, CircleSlash, CircleX, LoaderCircle } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
@@ -55,6 +55,10 @@ export function failedCount(checks: CheckView[]): number {
 }
 
 type Failure = { code?: string; message: string };
+/** `preparing`: the task was still being prepared when the request that failed was started. */
+type PolledFailure = Failure & { preparing?: boolean };
+
+const isPreparing = (state: string | undefined) => state === 'preparing' || state === 'queued';
 
 function toFailure(err: unknown): Failure {
   const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
@@ -209,10 +213,14 @@ function HoldNotice({ hold }: { hold: ChecksHold }): ReactElement {
 /**
  * Polls `checks_list` every {@link CHECKS_POLL_MS} while `enabled` (the Checks tab is shown) and
  * the task is known. The next poll is scheduled only after the previous answer; answers after
- * the tab was left or the task changed are dropped. A failed poll keeps the last list.
+ * the tab was left or the task changed are dropped. A failed poll keeps the last list and remembers
+ * whether the task was still being prepared when its request started (`failure.preparing`), so a
+ * "worktree not ready" answer from before the task started running is never shown as an error.
  */
-export function useChecksPolling(taskId: string | undefined, enabled: boolean) {
-  const [state, setState] = useState<{ checks: CheckView[]; hold: ChecksHold | null; loaded: boolean; failure?: Failure }>({ checks: [], hold: null, loaded: false });
+export function useChecksPolling(taskId: string | undefined, enabled: boolean, taskState?: string) {
+  const [state, setState] = useState<{ checks: CheckView[]; hold: ChecksHold | null; loaded: boolean; failure?: PolledFailure }>({ checks: [], hold: null, loaded: false });
+  const current = useRef(taskState);
+  current.current = taskState;
   useEffect(() => {
     setState({ checks: [], hold: null, loaded: false });
   }, [taskId]);
@@ -221,10 +229,11 @@ export function useChecksPolling(taskId: string | undefined, enabled: boolean) {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = () => {
+      const preparing = isPreparing(current.current);
       // The hold is a hint: when it cannot be read the list still shows.
       Promise.all([checksList(taskId), checksHold(taskId).catch(() => null)])
         .then(([checks, hold]) => { if (active) setState({ checks, hold, loaded: true }); },
-          (err: unknown) => { if (active) setState(old => ({ ...old, failure: toFailure(err) })); })
+          (err: unknown) => { if (active) setState(old => ({ ...old, failure: { ...toFailure(err), preparing } })); })
         .finally(() => { if (active) timer = setTimeout(poll, CHECKS_POLL_MS); });
     };
     poll();
@@ -244,16 +253,19 @@ export function ChecksTab(
   const failureText = useFailureText();
   if (taskId === undefined) return <p className="checks-empty">{tr('checks.notLinked')}</p>;
   // Nothing was read yet: say so (or why not) instead of showing an empty list as "no checks".
-  const preparing = poll.failure?.code === 'worktree_not_ready' && (taskState === 'preparing' || taskState === 'queued');
+  const notReady = poll.failure?.code === 'worktree_not_ready';
+  const preparing = notReady && isPreparing(taskState);
+  // Answered while preparing but the task runs now: wait for the next poll instead of flashing an error.
+  const failure = notReady && (poll.failure as PolledFailure).preparing === true && !isPreparing(taskState) ? undefined : poll.failure;
   if (!poll.loaded) {
-    return poll.failure
+    return failure
       ? preparing
         ? <p className="checks-empty" role="status" data-preparing>{tr('workspace.preparing')}</p>
-        : <div className="checks-error" role="status">{failureText(poll.failure)}</div>
+        : <div className="checks-error" role="status">{failureText(failure)}</div>
       : <p className="checks-empty">{tr('checks.loading')}</p>;
   }
   return <>
-    {poll.failure && !preparing && <div className="checks-error" role="status">{failureText(poll.failure)} {tr('checks.stale')}</div>}
+    {failure && !preparing && <div className="checks-error" role="status">{failureText(failure)} {tr('checks.stale')}</div>}
     <ChecksPanel
       checks={poll.checks}
       hold={poll.hold}
