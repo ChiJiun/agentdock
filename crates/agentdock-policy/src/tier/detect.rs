@@ -639,7 +639,7 @@ fn manifest_names(ecosystem: Ecosystem, bytes: &[u8]) -> (Vec<String>, bool) {
     if ecosystem == Ecosystem::Npm {
         return npm_names(bytes);
     }
-    let (mut text, decoded) = decode(bytes);
+    let (text, decoded) = decode(bytes);
     let (mut names, mut parsed) = if ecosystem == Ecosystem::Pip {
         pip_names(&text)
     } else {
@@ -649,24 +649,30 @@ fn manifest_names(ecosystem: Ecosystem, bytes: &[u8]) -> (Vec<String>, bool) {
         // The line scanner reads escaped names undecoded; only the token scan sees them.
         let (unescaped, known) = toml_unescape(&text);
         parsed &= known && unescaped == text;
-        text = unescaped;
+        // Joined lines only add names that were split; the original tokens stay, because a
+        // line-ending backslash in a comment would otherwise glue the next line's first name on.
+        if unescaped != text {
+            names.extend(tokens(&unescaped, ecosystem));
+        }
     }
-    let part = |c: char| {
+    names.extend(tokens(&text, ecosystem));
+    (names, decoded && parsed)
+}
+
+fn tokens(text: &str, ecosystem: Ecosystem) -> impl Iterator<Item = String> + '_ {
+    let part = move |c: char| {
         c.is_alphanumeric() || c == '-' || c == '_' || (ecosystem == Ecosystem::Pip && c == '.')
     };
-    names.extend(
-        text.split(|c: char| !part(c))
-            .filter(|t| !t.is_empty())
-            .map(str::to_string),
-    );
-    (names, decoded && parsed)
+    text.split(move |c: char| !part(c))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
 }
 
 /// TOML basic-string `\uXXXX` / `\UXXXXXXXX` (and the newer `\xHH`) escapes decoded anywhere in the
 /// text (also in literal strings and comments: extra names only make the suggestion stricter). A
 /// backslash followed by white space is a line-ending backslash: it and all white space after it
 /// are dropped, so a name split over two lines is joined (`"""async-\` newline `stripe"""`). Any
-/// other escape, `\\` included, is kept as written. The flag is false when the text has a
+/// other escape, `\` included, is kept as written. The flag is false when the text has a
 /// line-ending backslash or a backslash followed by anything but `b t n f r " \\` or a
 /// decodable `\u` / `\U` / `\x`: the names are then not trusted.
 fn toml_unescape(text: &str) -> (String, bool) {
@@ -761,49 +767,73 @@ struct NpmNames {
     complete: bool,
 }
 
-/// `npm:<name>[@<range>]` (the prefix in any case, as npm reads it) adds `<name>`; a spec with `:`
-/// or `/` (git, URL, `file:`, a GitHub shorthand, a path) or one that names a local path or
-/// tarball without them (`.`, `..\x`, `x-1.tgz`) is not read, and the name its file name starts
-/// with is added; `workspace:` names a package of the same repository.
+/// `npm:<name>[@<range>]` (the prefix in any case, as npm reads it) adds `<name>`, and its range
+/// must pass `npm_registry_spec` (an empty one is `latest`). `workspace:` names a package of the
+/// same repository. Any other spec is complete only when `npm_registry_spec` accepts it; the rest
+/// (path, tarball, `file:`, `link:`, git, URL, GitHub shorthand) is not read, and the name its
+/// last path component starts with is added (a `file:` or `link:` prefix is dropped first).
 fn npm_spec(spec: &str, found: &mut NpmNames) {
     let alias = spec
         .get(..4)
         .filter(|p| p.eq_ignore_ascii_case("npm:"))
         .and_then(|_| spec.get(4..));
-    let range = match alias {
-        Some(alias) => {
-            // A scoped name starts with `@`; the version follows the next `@`.
-            let at = alias
-                .get(1..)
-                .and_then(|r| r.find('@'))
-                .map_or(alias.len(), |i| i + 1);
-            found.names.extend(alias.get(..at).map(str::to_string));
-            alias.get(at + 1..).unwrap_or_default()
-        }
-        None if spec.starts_with("workspace:") => "",
-        None => {
-            if npm_local_path(spec) {
-                found.complete = false;
-                found.names.extend(pip_archive_name(spec));
-            }
-            spec
-        }
-    };
-    found.complete &= !range.contains([':', '/']);
+    if let Some(alias) = alias {
+        // A scoped name starts with `@`; the version follows the next `@`.
+        let at = alias
+            .get(1..)
+            .and_then(|r| r.find('@'))
+            .map_or(alias.len(), |i| i + 1);
+        found.names.extend(alias.get(..at).map(str::to_string));
+        let range = alias.get(at + 1..).unwrap_or_default();
+        found.complete &= range.is_empty() || npm_registry_spec(range);
+    } else if spec.starts_with("workspace:") {
+    } else if !npm_registry_spec(spec) {
+        found.complete = false;
+        let prefix = spec
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("file:") || p.eq_ignore_ascii_case("link:"));
+        let rest = prefix.and_then(|_| spec.get(5..)).unwrap_or(spec);
+        found.names.extend(
+            pip_archive_name(rest).or_else(|| Some(rest.to_string()).filter(|r| !r.is_empty())),
+        );
+    }
 }
 
 const NPM_ARCHIVES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 
-/// npm takes a spec that starts with `.`, `~/`, `/` or `\`, a drive letter, or ends in a tarball
-/// extension as a local directory or file.
-fn npm_local_path(spec: &str) -> bool {
+/// An allow-list: true only for what npm resolves from the registry by name, which is a dist-tag
+/// or a semver range (npm-package-arg, node-semver). Everything else is a path, a tarball or a
+/// source npm fetches elsewhere. npm-package-arg decides by exclusion (any `\` means a file on
+/// Windows, a `.tgz` name means a tarball), so this never lists the other forms; a spec this does
+/// not recognise is not trusted.
+/// - dist-tag: starts with a letter or digit, then only `[A-Za-z0-9._-]` (no `/ \ : @ #`).
+/// - range: `||`-separated sets of white-space separated comparators, each an optional operator
+///   (`^ ~ ~> >= <= > < =`), then a version of `[0-9A-Za-z.+-]` or `x` / `X` / `*` parts that starts
+///   with a digit, `v`, `x`, `X` or `*`; a lone `-` joins a hyphen range.
+///
+/// A tarball extension is refused first (`x.tar` would read as a range).
+fn npm_registry_spec(spec: &str) -> bool {
+    let spec = spec.trim();
     let lower = spec.to_ascii_lowercase();
-    let mut chars = spec.chars();
-    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':');
-    spec.starts_with(['.', '/', '\\'])
-        || spec.starts_with("~/")
-        || drive
-        || NPM_ARCHIVES.iter().any(|e| lower.ends_with(e))
+    if spec.is_empty() || NPM_ARCHIVES.iter().any(|e| lower.ends_with(e)) {
+        return false;
+    }
+    let dist_tag = spec.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let comparator = |c: &str| {
+        let version = c.trim_start_matches(['^', '~', '>', '<', '=']);
+        version.starts_with(|v: char| v.is_ascii_digit() || matches!(v, 'v' | 'x' | 'X' | '*'))
+            && version
+                .chars()
+                .all(|v| v.is_ascii_alphanumeric() || matches!(v, '.' | '+' | '-' | '*'))
+    };
+    let range = spec.split("||").all(|set| {
+        let words: Vec<&str> = set.split_whitespace().collect();
+        words.iter().any(|w| *w != "-") && words.iter().all(|w| *w == "-" || comparator(w))
+    });
+    dist_tag || range
 }
 
 struct NpmTop<'a>(&'a mut NpmNames);
@@ -1605,6 +1635,63 @@ mod tests {
         assert_eq!(rules_from("{").version, 0);
         assert_eq!(rules_from(BUILTIN_JSON), builtin_tier_rules());
         assert_ne!(builtin_tier_rules().version, 0);
+    }
+
+    #[test]
+    fn npm_registry_spec_is_an_allow_list() {
+        for ok in [
+            "^1.2.3",
+            "~1.2",
+            "~>1.2",
+            ">=1 <2 || 3.x",
+            "<=2.0.0",
+            "=1.0.0",
+            "1.2.3-beta.1+build.5",
+            "1.x",
+            "1.2.X",
+            "v2.0.0",
+            "1.2.3 - 2.3.4",
+            " 1.0.0 ",
+            "*",
+            "latest",
+            "next",
+            "beta-2",
+            "a_b.c",
+        ] {
+            assert!(npm_registry_spec(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            " ",
+            ".",
+            "..",
+            "-",
+            "||",
+            "1.0.0 ||",
+            r"vendor\stripe",
+            r"lib\stripe",
+            r"~\x",
+            "~/x",
+            "a/b",
+            "a:b",
+            "x.tar",
+            "X-1.TGZ",
+            "s.tar.gz",
+            "git+https://h/x",
+            "github:a/b",
+            "file:x",
+            "link:x",
+            "http://h/x.tgz",
+            "1.0.0#x",
+            "@a/b",
+            "^",
+            "^ 1",
+            "_x",
+            "-x",
+            "1.0.0\u{e9}",
+        ] {
+            assert!(!npm_registry_spec(bad), "{bad:?}");
+        }
     }
 
     #[test]

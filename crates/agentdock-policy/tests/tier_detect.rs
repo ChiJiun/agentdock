@@ -816,6 +816,178 @@ fn hostile_manifests_fail_safe() {
             false,
             true,
         ),
+        // A line-ending backslash in a comment must not glue the next line's name onto the
+        // comment's last word.
+        (
+            "Cargo.toml",
+            b"[\"dependencies\"] # see x\\\nasync-stripe = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[\"dependencies\"] # see x\\\r\nasync-stripe = \"1\"\r\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"async-stripe\" = \"1\" # \\e\n".to_vec(),
+            true,
+            true,
+        ),
+        // npm: only a registry name range or dist-tag is read; anything else is not, whatever its
+        // spelling (a backslash makes npm on Windows read a directory).
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "vendor\\\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "lib\\\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "a\\\\b\\\\stripe-7.0.0"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "file:stripe-7.0.0.tgz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "FILE:..\\\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "link:stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "file:../stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "github:user/stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "~\\\\x"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "user/repo"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": ""}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": 1}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "npm:stripe@file:../y"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "^1.2.3"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "~1.2"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": ">=1 <2 || 3.x"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3-beta.1"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "latest"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "*"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.x"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "v2.0.0"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3 - 2.3.4"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "npm:y@^1"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "workspace:*"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "next-2"}}"#.to_vec(),
+            false,
+            false,
+        ),
         // pip expands `${VAR}` from its environment.
         (
             "requirements.txt",
@@ -850,6 +1022,8 @@ fn split_toml_name_still_tier4() {
         "[dependencies.r]\r\npackage = \"\"\"openr\\\r\n   aft\"\"\"\r\n",
         "[dependencies]\nr = { package = \"\"\"openr\\\naft\"\"\", version = \"0.9\" }\n",
         "[dependencies]\r\nr = { package = \"\"\"openr\\\r\naft\"\"\", version = \"0.9\" }\r\n",
+        "[\"dependencies\"] # see x\\\nopenraft = \"1\"\n",
+        "[\"dependencies\"] # see x\\\r\nopenraft = \"1\"\r\n",
     ] {
         let repo = tmp();
         write(repo.path(), "Cargo.toml", content.as_bytes());
