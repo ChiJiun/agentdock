@@ -4,8 +4,9 @@
 //! contract's [`PolicyClass`] and checks every path it names with the P4-1 workspace scope.
 //! It looks only at `kind`, `rawInput` (the command) and `locations`; the agent-written `title` is
 //! used for the approval fingerprint and never for the class. `content` is read only for its
-//! diffs: each diff's path is checked like a location, and a diff of a location is an
-//! auto-approval fact (never the class).
+//! diffs, and never for the class: each diff's string path is checked by P4-1 into
+//! [`Classification::paths`] and [`AutoExclusions::diff_not_allowed`], and a diff of a location
+//! is an auto-approval fact.
 //!
 //! # How a command is classified
 //!
@@ -291,13 +292,17 @@
 //! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
 //! every move destination, nested ones included) of `rawInput.changes`, every
 //! `locations[].path` and the `path` of every `content` diff are checked
-//! with [`WorkspaceScope::check`]. A malformed field is `unclassified`. On Windows the paths are
+//! with [`WorkspaceScope::check`]. A malformed field is `unclassified`, except a diff: a diff
+//! whose `path` is not a string does not count (it is no diff of a location) and is not
+//! checked, and a diff path never changes the class (review of #254: a user Deny rule of the
+//! class must still match); what P4-1 does not `Allow` is in `paths` and sets
+//! [`AutoExclusions::diff_not_allowed`]. On Windows the paths are
 //! the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
 //! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. (Round 8: a command line is one
 //! command, and redirections and globs are outside the allowlist.) Every path P4-1 does not
-//! `Allow` makes the call `unclassified` (round 8). Writes to protected configuration
-//! (anything under or named
+//! `Allow`, a diff path excepted, makes the call `unclassified` (round 8). Writes to protected
+//! configuration (anything under or named
 //! `.git`, any file named `config`, `HEAD` or `commondir` (a directory with `objects` and `refs`
 //! is a repository git may be pointed at), `.github/workflows/`, any `policy.json`, and link
 //! targets among them) are at least [`PolicyClass::ConfigWrite`] (APR-9, APR-10); round 8:
@@ -487,6 +492,11 @@ pub struct AutoExclusions {
     /// `is_secret_read` on a root-relative form (canonical or lexical) of a checked path that is
     /// not `PathIntent::Cwd`; a path with no lexical form counts as secret.
     pub secret_read: bool,
+    /// A string `path` of a `content` diff that P4-1 does not `Allow`, that is protected
+    /// configuration, that starts with `~` or has braces, or that P4-1 is not asked about (too
+    /// long, too deep, over [`MAX_CHECKED_PATHS`]). Review of #254: these never change the class,
+    /// so a user Deny rule of the class still matches.
+    pub diff_not_allowed: bool,
 }
 
 /// Per-level state while classifying.
@@ -1400,7 +1410,7 @@ fn has_diff(
     platform: Platform,
 ) -> bool {
     let form = |p: &str| lexical_form(p, scope, base, platform);
-    let located: Vec<String> = tool_call
+    let located: HashSet<String> = tool_call
         .get("locations")
         .and_then(Value::as_array)
         .into_iter()
@@ -2246,18 +2256,8 @@ fn classify_permission_scanned(
             ),
         }
     }
-    // #252 review: a diff's path is written; P4-1 checks it like a location.
-    checks.extend(diff_paths(tool_call).map(|p| (p.to_owned(), PathIntent::Write, true)));
-    // P4-7 (#250 review): what the classifier cannot see is never auto-approved. codex-acp
-    // 2.9.0's patch request has neither `rawInput` nor a diff, so an update, a delete and a
-    // move look alike; Gemini CLI 0.72 sends a diff of its location instead
-    // (`opaque_requests_never_auto`).
-    if kind == Some("edit")
-        && !shows_raw_input(raw_input)
-        && !has_diff(tool_call, scope, base, platform)
-    {
-        exclusions.delete_or_move = true;
-    }
+    // #252 review: a diff's path is written; P4-1 checks it below, apart from `checks`.
+    let diffs: Vec<&str> = diff_paths(tool_call).collect();
     // Gemini CLI 0.72 sends `Kind.Agent` (remote agent calls) as `think` without `rawInput`.
     if kind == Some("think") && !names_think_field(raw_input) {
         exclusions.kind = AutoKind::Other;
@@ -2271,10 +2271,10 @@ fn classify_permission_scanned(
         );
     }
     checks.extend(command_paths.into_iter().map(|(p, i)| (p, i, false)));
+    let checked =
+        checks.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len();
     // Round 6: over the cap, nothing is handed to P4-1 or the file system.
-    if checks.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len()
-        > MAX_CHECKED_PATHS
-    {
+    if checked > MAX_CHECKED_PATHS {
         out.raise(&top, PolicyClass::Unclassified, "too many paths");
         return Classification {
             class: out.class,
@@ -2298,6 +2298,16 @@ fn classify_permission_scanned(
             fingerprint,
             exclusions: AutoExclusions::default(),
         };
+    }
+    // P4-7 (#250 review): what the classifier cannot see is never auto-approved. codex-acp
+    // 2.9.0's patch request has neither `rawInput` nor a diff, so an update, a delete and a
+    // move look alike; Gemini CLI 0.72 sends a diff of its location instead
+    // (`opaque_requests_never_auto`). Below the cap (#254 review: locations × diffs).
+    if kind == Some("edit")
+        && !shows_raw_input(raw_input)
+        && !has_diff(tool_call, scope, base, platform)
+    {
+        exclusions.delete_or_move = true;
     }
     check_dirs(&mut out, &top, scope, base);
     check_programs(&mut out, &top, scope, base, path_var);
@@ -2376,6 +2386,31 @@ fn classify_permission_scanned(
             exclusions.secret_read |= names_secret(canonical, &raw, scope, base, platform);
         }
         paths.push((raw, decision));
+    }
+    // #254 review: a diff path P4-1 does not allow is an exclusion and a `paths` entry (a `Deny`
+    // is `builtin.path_scope`, an `Ask` asks), never a class: the user's Deny rules still match.
+    if checked + diffs.len() > MAX_CHECKED_PATHS {
+        exclusions.diff_not_allowed = true;
+    } else {
+        for raw in diffs {
+            if path_too_large(raw) {
+                exclusions.diff_not_allowed = true;
+                continue;
+            }
+            let decision = scope.check(raw, Some(base), PathIntent::Write);
+            let allowed = match &decision {
+                ScopeDecision::Allow(p) => Some(p),
+                _ => None,
+            };
+            exclusions.diff_not_allowed |= allowed
+                .is_none_or(|p| is_policy_file(&p.as_path().to_string_lossy()))
+                || is_policy_file(raw)
+                || raw.starts_with('~')
+                || raw.contains(['{', '}']);
+            let canonical = allowed.map(|p| root_relative(scope, p));
+            exclusions.secret_read |= names_secret(canonical, raw, scope, base, platform);
+            paths.push((raw.to_owned(), decision));
+        }
     }
     exclusions.runs_git = out.runs_git;
     // Only a form that can be derived counts here: the glob's root is already a checked path.

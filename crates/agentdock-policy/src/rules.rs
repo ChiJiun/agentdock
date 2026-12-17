@@ -171,7 +171,8 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
 /// `AskUser`. `Approve` stands only for the (class, kind) pairs (ReadOnly, Read | Search | Think |
 /// Execute), (WorkspaceEdit, Edit), (Command, Execute) when the class has no flag: ReadOnly needs
 /// `!runs_git && !secret_read` (Q6, Q11), Command `!runs_git` (Q10; `kind: fetch` is
-/// `AutoKind::Other`), WorkspaceEdit `!delete_or_move` (Q12).
+/// `AutoKind::Other`), WorkspaceEdit `!delete_or_move` (Q12); every class needs
+/// `!diff_not_allowed` (review of #254).
 pub fn exclude_from_auto(
     decision: PolicyDecision,
     class: PolicyClass,
@@ -192,6 +193,9 @@ fn auto_stands(class: PolicyClass, ex: &AutoExclusions) -> bool {
         K::Execute => execute,
         K::Other => false,
     };
+    if ex.diff_not_allowed {
+        return false;
+    }
     match class {
         PolicyClass::ReadOnly => listed(true, false, true) && !ex.runs_git && !ex.secret_read,
         PolicyClass::WorkspaceEdit => listed(false, true, false) && !ex.delete_or_move,
@@ -578,6 +582,9 @@ mod tests {
             (C::ReadOnly, "secret_read"),
             (C::Command, "runs_git"),
             (C::WorkspaceEdit, "delete_or_move"),
+            (C::ReadOnly, "diff_not_allowed"),
+            (C::Command, "diff_not_allowed"),
+            (C::WorkspaceEdit, "diff_not_allowed"),
         ];
         let (classes, kinds) = (all(), all_kinds());
         assert_eq!(classes.len(), 13);
@@ -591,12 +598,19 @@ mod tests {
         let mut approved = std::collections::BTreeSet::new();
         for &class in &classes {
             for &kind in &kinds {
-                for flag in ["", "runs_git", "delete_or_move", "secret_read"] {
+                for flag in [
+                    "",
+                    "runs_git",
+                    "delete_or_move",
+                    "secret_read",
+                    "diff_not_allowed",
+                ] {
                     let ex = AutoExclusions {
                         kind,
                         runs_git: flag == "runs_git",
                         delete_or_move: flag == "delete_or_move",
                         secret_read: flag == "secret_read",
+                        diff_not_allowed: flag == "diff_not_allowed",
                     };
                     let stands =
                         PAIRS.contains(&(class, kind)) && !BLOCKING.contains(&(class, flag));
@@ -628,6 +642,7 @@ mod tests {
             runs_git,
             delete_or_move,
             secret_read: false,
+            diff_not_allowed: false,
         };
         let ask = PolicyDecision::AskUser;
         assert_eq!(

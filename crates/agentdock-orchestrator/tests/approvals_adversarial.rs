@@ -3271,7 +3271,8 @@ async fn fake_diff_asks_with_edit_allow() {
         let outside = h.env.dir.path().join("outside.txt");
         let mut out = codex_patch(&a);
         out["content"] = json!([diff(&a), diff(&outside.to_string_lossy())]);
-        assert_eq!(facts(&h, &out).class, PolicyClass::Unclassified);
+        // Review of #254: the class stays; the scope's Deny is the built-in rule.
+        assert_eq!(facts(&h, &out).class, PolicyClass::WorkspaceEdit);
         *sw.tool_call.lock().unwrap() = out;
         let before = resolutions(&h).len();
         finished(prompt(&rt, "go")).await.unwrap();
@@ -3283,6 +3284,51 @@ async fn fake_diff_asks_with_edit_allow() {
         assert!(!outside.exists());
         finish_command_session(h, rt).await;
     }
+}
+
+/// Review of #254: a diff path the scope answers `Ask` (a missing parent chain) does not change
+/// the class, so the user's `workspace_edit` Deny rule still denies Gemini's edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_deny_wins_over_ask_diff_path() {
+    let h = harness(
+        "deny edit diff",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "no-edits", "class": "workspace_edit", "decision": "deny"}]}"#,
+        ),
+    );
+    let (rt, sw) = switched(&h).await;
+    let deep = h.env.workdir.join("new_a").join("new_b").join("x.txt");
+    let plain = gemini_edit(&h.env.workdir.join("a.txt"));
+    let mut odd = plain.clone();
+    odd["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "diff", "path": deep.to_string_lossy(), "newText": "b"}));
+    // Precondition: the extra diff path is an `Ask` of the scope.
+    let c = facts(&h, &odd);
+    assert!(
+        c.paths
+            .iter()
+            .any(|(_, d)| matches!(d, ScopeDecision::Ask(_))),
+        "{:?}",
+        c.paths
+    );
+    assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{:?}", c.reasons);
+    for tool_call in [plain, odd] {
+        *sw.tool_call.lock().unwrap() = tool_call.clone();
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{tool_call}");
+        assert_eq!(r[before].payload["state"], "denied", "{tool_call}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{tool_call}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "no-edits",
+            "{tool_call}"
+        );
+    }
+    assert!(!deep.exists());
+    finish_command_session(h, rt).await;
 }
 
 /// A think that names no `THINK_FIELDS` (Gemini's `Kind.Agent`, remote agent calls) asks under a
