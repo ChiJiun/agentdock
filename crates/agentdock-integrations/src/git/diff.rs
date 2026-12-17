@@ -107,14 +107,25 @@ pub enum DiffError {
     Git(#[from] GitError),
 }
 
-/// File name (case-insensitive) is `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`,
-/// `id_rsa*`, `id_ed25519*` or `id_ecdsa*`.
+/// File name (ASCII case-insensitive) is `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`,
+/// `id_rsa*`, `id_ed25519*` or `id_ecdsa*`. Windows aliases of the same file also count: the name
+/// is tried as written and again without trailing dots / spaces and without a `:stream` suffix
+/// (`.env.`, `.env `, `.env::$DATA`). Folding is only ever used to match more, never to exempt.
 pub fn is_sensitive_path(path: &str) -> bool {
     let name = path
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or(path)
         .to_ascii_lowercase();
+    sensitive_name(&name) || sensitive_name(windows_alias_base(&name))
+}
+
+fn windows_alias_base(name: &str) -> &str {
+    let name = name.split(':').next().unwrap_or(name);
+    name.trim_end_matches(['.', ' '])
+}
+
+fn sensitive_name(name: &str) -> bool {
     name == ".env"
         || name.starts_with(".env.")
         || [".pem", ".key", ".pfx", ".p12"]
