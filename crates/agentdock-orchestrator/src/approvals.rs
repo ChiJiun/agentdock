@@ -1435,6 +1435,10 @@ fn option_kind(kind: PermissionKind) -> Option<AcpPermissionOptionKind> {
 
 /// The tier [`tighten`] applies to the task's requests (P2-10 §5 P2-10b step 5). A read error
 /// counts as `Tier4`: the stricter tier can only send a request to the user.
+///
+/// Read outside the transaction that records the request: a tier changed in between is not seen
+/// by this request. Only the user changes a tier, and no command does yet; P2-10b, which adds
+/// one, re-reads the tier when it records the request and tightens again (stricter only).
 pub(crate) fn tier_for_task(store: &Store, task: &TaskId) -> PolicyTier {
     store.policy_tier_for_task(task).unwrap_or_else(|e| {
         tracing::warn!(task_id = %task.as_str(), error = %e, "policy tier unreadable; tier 4 applies");
@@ -2422,7 +2426,7 @@ mod tests {
 
     /// P2-10b step 5: an unreadable tier is tier 4 (fail closed), a readable one is used as is.
     #[test]
-    fn tier_read_error_is_tier4() {
+    fn tier_for_task_maps_read_error_to_tier4() {
         let dir = scratch("tier-read-error");
         let store = Store::open(agentdock_store::OpenOptions {
             path: dir.join("事件 store.db"),

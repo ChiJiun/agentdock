@@ -30,8 +30,8 @@ fn shown_text(p: &PendingApproval) -> Option<String> {
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
 use common::{
-    all_events, assert_replays, gone_within, image_running, register_project, unique_mock_copy,
-    TempDir,
+    all_events, assert_replays, change_tier, corrupt_tier, gone_within, image_running,
+    register_project, unique_mock_copy, TempDir,
 };
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -602,62 +602,76 @@ async fn unknown_effect_is_outcome_unknown() {
     assert_replays(&g.store);
 }
 
-/// P2-10b step 5: the tier of the task's project tightens the policy's decision on this path.
-#[tokio::test(flavor = "multi_thread")]
-async fn tier3_push_allow_rule_asks_user() {
+fn push_rule() -> Option<PolicyFile> {
+    rules(vec![allow("push", PolicyClass::GitPush)])
+}
+
+/// Precondition of the tier tests below: in a fresh store with the project at tier 2, the
+/// `created_by_user` `git_push` Allow rule approves the push on its own.
+async fn assert_tier2_push_auto_approved(tag: &str) {
     let project = ProjectId::parse(FIXTURE_PROJECT).unwrap();
-    // Precondition: at tier 2 the same user-created Allow rule approves the push on its own.
-    let g2 = setup(
-        "tier2-push",
-        IN_PR,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
-    register_project(&g2.store, &project, PolicyTier::Tier2);
+    let g = setup(tag, IN_PR, push_rule());
+    register_project(&g.store, &project, Some(PolicyTier::Tier2));
     assert_eq!(
-        g2.store.policy_tier_for_task(&g2.task).unwrap(),
+        g.store.policy_tier_for_task(&g.task).unwrap(),
         PolicyTier::Tier2
     );
-    joined(g2.spawn(g2.push(SHA2), write_marker(g2.marker.clone())))
+    joined(g.spawn(g.push(SHA2), write_marker(g.marker.clone())))
         .await
         .unwrap();
-    let evs = g2.new_events();
+    let evs = g.new_events();
     let resolved = of_type(&evs, "approval.resolved");
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].actor.kind, ActorKind::Policy);
     assert_eq!(resolved[0].payload["state"], "approved");
     assert_eq!(resolved[0].payload["policy_rule_id"], "push");
-    assert_eq!(g2.marker_writes(), 1);
+    assert_eq!(g.marker_writes(), 1);
+    assert_replays(&g.store);
+}
 
-    let g = setup(
-        "tier3-push",
-        IN_PR,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
-    register_project(&g.store, &project, PolicyTier::Tier3);
-    assert_eq!(
-        g.store.policy_tier_for_task(&g.task).unwrap(),
-        PolicyTier::Tier3
-    );
+/// The push waits for the user: the user's Deny succeeds only while the approval is pending,
+/// so a policy resolution fails here, and the only resolution names the user.
+async fn assert_push_waits_for_user(g: &G) {
     let h = g.spawn(g.push(SHA2), write_marker(g.marker.clone()));
     let p = g.pending().await;
     assert!(!p.user_only, "git_push is not a user-only class");
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(!h.is_finished());
-    let evs = g.new_events();
-    assert_eq!(of_type(&evs, "approval.requested").len(), 1);
-    assert!(
-        of_type(&evs, "approval.resolved").is_empty(),
-        "the policy resolved a tier-3 push"
-    );
-    assert_eq!(g.marker_writes(), 0);
+    assert_eq!(of_type(&g.new_events(), "approval.requested").len(), 1);
     g.decide(UserDecision::Deny).await;
     assert!(matches!(joined(h).await, Err(GuardError::Denied)));
     let evs = g.new_events();
     let resolved = of_type(&evs, "approval.resolved");
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].actor.kind, ActorKind::User);
+    assert_eq!(resolved[0].payload["state"], "denied");
     assert_eq!(g.marker_writes(), 0);
-    assert_replays(&g2.store);
+}
+
+/// P2-10b step 5: the tier of the task's project tightens the policy's decision on this path.
+#[tokio::test(flavor = "multi_thread")]
+async fn tier3_push_allow_rule_asks_user_guarded() {
+    assert_tier2_push_auto_approved("tier2-push").await;
+    let project = ProjectId::parse(FIXTURE_PROJECT).unwrap();
+    let g = setup("tier3-push", IN_PR, push_rule());
+    register_project(&g.store, &project, Some(PolicyTier::Tier2));
+    change_tier(&g.store, &project, PolicyTier::Tier2, PolicyTier::Tier3);
+    assert_eq!(
+        g.store.policy_tier_for_task(&g.task).unwrap(),
+        PolicyTier::Tier3
+    );
+    assert_push_waits_for_user(&g).await;
+    assert_replays(&g.store);
+}
+
+/// A tier that cannot be read is tier 4 on this path too.
+#[tokio::test(flavor = "multi_thread")]
+async fn tier_read_error_is_tier4_guarded() {
+    assert_tier2_push_auto_approved("tier2-push-read").await;
+    let project = ProjectId::parse(FIXTURE_PROJECT).unwrap();
+    let g = setup("tier-read-error", IN_PR, push_rule());
+    register_project(&g.store, &project, Some(PolicyTier::Tier2));
+    corrupt_tier(&db_path(g.dir.as_ref().unwrap().path()), &project);
+    assert!(g.store.policy_tier_for_task(&g.task).is_err());
+    assert_push_waits_for_user(&g).await;
     assert_replays(&g.store);
 }
 

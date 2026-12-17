@@ -75,13 +75,19 @@ pub fn combine(detection: &detect::Detection, declaration: &DeclarationState) ->
 }
 
 /// Tiers 3 and 4: a policy `Approve` for `git_push`, `pr_write` or `external_write` asks the user;
-/// tier 4 also asks for `command` (owner decision Q2, 2026-12-17; README open question 39).
-/// Everything else is returned unchanged, so a tier never loosens a decision.
+/// tier 4 also asks for `command` (coordinator decision Q2, pending owner confirmation; README open
+/// questions 39 and 40). Everything else is returned unchanged, so a tier never loosens a decision.
 pub fn tighten(decision: PolicyDecision, class: PolicyClass, tier: PolicyTier) -> PolicyDecision {
     // No wildcard arms: a new class, tier or decision must be placed here by the compiler.
     let gated = match class {
-        PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite => true,
-        PolicyClass::Command => tier == PolicyTier::Tier4,
+        PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite => match tier {
+            PolicyTier::Tier3 | PolicyTier::Tier4 => true,
+            PolicyTier::Tier0 | PolicyTier::Tier1 | PolicyTier::Tier2 => false,
+        },
+        PolicyClass::Command => match tier {
+            PolicyTier::Tier4 => true,
+            PolicyTier::Tier0 | PolicyTier::Tier1 | PolicyTier::Tier2 | PolicyTier::Tier3 => false,
+        },
         PolicyClass::ReadOnly
         | PolicyClass::WorkspaceEdit
         | PolicyClass::ConfigWrite
@@ -92,12 +98,8 @@ pub fn tighten(decision: PolicyDecision, class: PolicyClass, tier: PolicyTier) -
         | PolicyClass::DestructiveCommand
         | PolicyClass::Unclassified => false,
     };
-    let strict = match tier {
-        PolicyTier::Tier3 | PolicyTier::Tier4 => true,
-        PolicyTier::Tier0 | PolicyTier::Tier1 | PolicyTier::Tier2 => false,
-    };
     match decision {
-        PolicyDecision::Approve { .. } if gated && strict => PolicyDecision::AskUser,
+        PolicyDecision::Approve { .. } if gated => PolicyDecision::AskUser,
         PolicyDecision::Approve { .. } | PolicyDecision::Deny { .. } | PolicyDecision::AskUser => {
             decision
         }
@@ -207,7 +209,7 @@ mod tests {
 
     /// Q2: tier 4 asks for a `command` Approve; tier 3 and below keep it.
     #[test]
-    fn tighten_command_only_at_tier4() {
+    fn tighten_tier4_asks_for_command() {
         let approve = || PolicyDecision::Approve {
             rule_id: "user.allow".to_string(),
         };
