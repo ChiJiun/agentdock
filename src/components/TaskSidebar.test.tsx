@@ -1,0 +1,89 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { LanguageProvider } from '../i18n/context';
+import type { ProjectView } from '../ipc/projects';
+import type { TaskView } from '../ipc/tasks';
+import { TaskSidebar, type TaskSidebarProps } from './TaskSidebar';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+
+const project = (id: string, name: string): ProjectView => ({ project_id: id, name, local_path: `C:\\${name}`, policy_tier: 1, created_at: '2026-12-01T00:00:00Z' });
+const task = (id: string, state: TaskView['state'], title = id): TaskView =>
+  ({ task_id: id, project_id: 'p1', title, state, interruption: null, acceptance: null, attention_reason: null });
+
+function render(overrides: Partial<TaskSidebarProps> = {}) {
+  const props: TaskSidebarProps = {
+    projects: [project('p1', 'Alpha'), project('p2', 'Beta')], selectedProjectId: 'p1',
+    tasks: [], selectedTaskId: null, openedFailed: new Set(),
+    onSelectProject: vi.fn(), onSelectTask: vi.fn(), onAddProject: vi.fn(), onNewTask: vi.fn(), onManageProjects: vi.fn(), onOpenSettings: vi.fn(),
+    ...overrides,
+  };
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => root?.render(<LanguageProvider locale="en-US"><TaskSidebar {...props}/></LanguageProvider>));
+  return { page: container, props };
+}
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+});
+
+describe('TaskSidebar', () => {
+  it('shows the four groups in the fixed order, each with its count', () => {
+    const { page } = render({ tasks: [task('a', 'queued'), task('b', 'running'), task('c', 'completed'), task('d', 'awaiting_approval'), task('e', 'running')] });
+    const groups = [...page.querySelectorAll('[data-task-group]')];
+    expect(groups.map(g => g.getAttribute('data-task-group'))).toEqual(['needs_you', 'running', 'queued', 'done']);
+    expect(groups.map(g => g.querySelector('.section-label')?.textContent)).toEqual(['Needs you 1', 'Running 2', 'Queued 1', 'Done 1']);
+    expect(groups[1]!.querySelectorAll('.session-item')).toHaveLength(2);
+  });
+
+  it('keeps empty groups with a zero count', () => {
+    const { page } = render();
+    expect([...page.querySelectorAll('[data-task-group] b')].map(b => b.textContent)).toEqual(['0', '0', '0', '0']);
+  });
+
+  it('renders a title as text, never as markup', () => {
+    const { page } = render({ tasks: [task('a', 'running', '<img src=x onerror=alert(1)><b>bold</b>')] });
+    expect(page.querySelector('img')).toBeNull();
+    expect(page.querySelector('.session-item b')).toBeNull();
+    expect(page.querySelector('.session-item strong')?.textContent).toBe('<img src=x onerror=alert(1)><b>bold</b>');
+  });
+
+  it('a failed task is under Needs you until it was opened', () => {
+    const failed = [task('f', 'failed')];
+    expect(render({ tasks: failed }).page.querySelector('[data-task-group="needs_you"] .session-item')).not.toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+    expect(render({ tasks: failed, openedFailed: new Set(['f']) }).page.querySelector('[data-task-group="done"] .session-item')).not.toBeNull();
+  });
+
+  it('highlights the selected project and task, and reports clicks', () => {
+    const { page, props } = render({ tasks: [task('a', 'running')], selectedTaskId: 'a' });
+    const buttons = [...page.querySelectorAll<HTMLButtonElement>('.project-item')];
+    expect(buttons.map(b => b.getAttribute('aria-current'))).toEqual(['page', null]);
+    expect(page.querySelector('.session-item')?.getAttribute('aria-current')).toBe('page');
+    act(() => buttons[1]!.click());
+    expect(props.onSelectProject).toHaveBeenCalledWith('p2');
+    act(() => page.querySelector<HTMLButtonElement>('.session-item')!.click());
+    expect(props.onSelectTask).toHaveBeenCalledWith('a');
+  });
+
+  it('has an enabled "+", "Manage projects" and Settings button', () => {
+    const { page, props } = render();
+    const byLabel = (label: string) => [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.getAttribute('aria-label') === label || b.textContent?.trim() === label)!;
+    for (const [label, handler] of [['Add project', props.onAddProject], ['Manage projects', props.onManageProjects], ['Settings', props.onOpenSettings]] as const) {
+      const button = byLabel(label);
+      expect(button.disabled, label).toBe(false);
+      act(() => button.click());
+      expect(handler, label).toHaveBeenCalledTimes(1);
+    }
+  });
+});

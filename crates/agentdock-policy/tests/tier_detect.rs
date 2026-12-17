@@ -115,6 +115,7 @@ fn tier_module_spawns_no_process() {
     for source in [
         include_str!("../src/tier.rs"),
         include_str!("../src/tier/detect.rs"),
+        include_str!("../src/tier/declaration.rs"),
     ] {
         for needle in ["std::process", "Command::new", "tokio::process"] {
             assert!(!source.contains(needle), "{needle}");

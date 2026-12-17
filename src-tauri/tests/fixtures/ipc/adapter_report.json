@@ -12,7 +12,8 @@
     "current_mode_forbidden": false,
     "saved_mode": "acceptEdits",
     "saved_mode_status": "unavailable",
-    "stderr_tail": null
+    "stderr_tail": null,
+    "stderr_withheld": false
   },
   "stages": ["spawn", "initialize", "new_session", "done"],
   "mode_statuses": ["not_set", "available", "unavailable", "forbidden"],

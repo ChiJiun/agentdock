@@ -51,7 +51,7 @@ Retention class: **D** = durable (kept for the task's lifetime, never compacted)
 
 | Type | Class | Notes |
 | --- | --- | --- |
-| `task.created` | D | First state `queued` (T01). |
+| `task.created` | D | First state `queued` (T01). Optional `adapter_id`: the adapter the user chose, so a restart relaunches the same one; events written before the field existed have none. |
 | `task.state_changed` | D | `from`, `to`, `trigger`; `interruption` iff `to=interrupted`; `failure` iff `to=failed`; `return_state` + `approval_id` when entering `awaiting_approval`; `resume_phase` on resume paths (`T44` and `T05`–`T08`); never on a retry (`T47`), which restarts from `running`. `acceptance_ack{unverified_item_ids}` only on `T28` / `T29`, and required there, equal as a set to the items of the task's latest checklist that are not `passed`, whenever there is one: the user moves the task on knowing those items are unverified. `T28` (`review → pr`) is written by the user only. |
 | `task.checkpoint_recorded` | D | See [checkpoint-and-replay.md](checkpoint-and-replay.md#checkpoints). |
 | `task.outcome_acknowledged` | D | User viewed a `completed`/`cancelled`/`failed`/`interrupted` result; `method` = `opened`, `marked_reviewed` or `bulk_marked_reviewed` (bulk only for `completed`/`cancelled`, UX section 4). Drives attention. |
@@ -79,7 +79,7 @@ Retention class: **D** = durable (kept for the task's lifetime, never compacted)
 | `usage.reported` | D | One `Usage` observation with its `source`. |
 | `system.recovery_started` / `system.recovery_completed` | D | Bracket crash recovery; both are written by the `recovery` actor, which writes nothing outside the bracket. |
 | `project.registered` | D | The user added a project (P2-9): `name`, `local_path` (absolute, canonical), `remote_origin?` (no userinfo), `environment_id` (`local` in alpha), `default_branch?`, and optionally `policy_tier` (`PolicyTier`, 0..4) together with `tier_basis` (`TierBasis`). Actor `user` only; at most once per `project_id`; among live projects `local_path` is unique. No `policy_tier` reads as tier 2. |
-| `project.removed` | D | The user removed a project: empty payload. It hides the project from lists and new tasks (no `task.created` for it afterwards), deletes nothing on disk, keeps its events and tasks, and is not reversible in alpha. Actor `user` only; at most once, after its `project.registered`. |
+| `project.removed` | D | The user removed a project: empty payload. It hides the project from lists and new tasks (no `task.created` for it afterwards, and no retry of its `failed` tasks), deletes nothing on disk, keeps its events and tasks, and is not reversible in alpha. Actor `user` only; at most once, after its `project.registered`. |
 | `project.policy_tier_changed` | D | The user changed a live project's tier: `from` (the current tier: the registered `policy_tier`, else 2, then the latest change), `to` (differs from `from`), `basis` (`TierBasis`: suggested and detector tier, `rules_version`, at most 32 evidence entries, truncation flags and the declaration file's `DeclarationState`). Actor `user` only: the store refuses every other actor on append. The effective tier is only ever the latest of these user events (or 2). |
 
 Mapping from ACP v1 (`session/update` variants and methods) is in [acp-capabilities.md](acp-capabilities.md#acp-v1-to-agentdock-event-mapping).

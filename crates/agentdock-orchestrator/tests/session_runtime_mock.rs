@@ -201,7 +201,12 @@ async fn fs_request_refused_until_p4_6b() {
     cfg.client_fs = true;
     let sid = cfg.session_id.clone();
     let rt = launch(&env, cfg, &handler).await;
-    let (_, stop) = rt.prompt("go", PromptOrigin::User).await.unwrap();
+    // Generous bound: an fs request left unanswered must fail the test, not hang it.
+    let (_, stop) =
+        tokio::time::timeout(Duration::from_secs(60), rt.prompt("go", PromptOrigin::User))
+            .await
+            .expect("the fs requests were never answered")
+            .unwrap();
     assert_eq!(stop, StopReason::EndTurn);
 
     let evs = env.events();
@@ -797,13 +802,24 @@ async fn closed_while_awaiting_permission_calls_handler_once() {
         Duration::ZERO,
         Duration::from_millis(200),
     );
-    let cfg = env.config(mock_agent(), "permission-fault", &["--arg", "exit"]);
+    let gate = env.dir.path().join("fault gate");
+    let arg = format!("exit@{}", gate.display());
+    let cfg = env.config(mock_agent(), "permission-fault", &["--arg", &arg]);
     let sid = cfg.session_id.clone();
     let rt = launch(&env, cfg, &handler).await;
     env.set_running();
     *handler.unexpected_probe.lock().unwrap() = Some(rt.unexpected_close());
 
-    let result = rt.prompt("run the tests", PromptOrigin::User).await;
+    // The agent exits only once the handler recorded S10, not after a fixed delay.
+    let release = async {
+        let deadline = Instant::now() + LONG;
+        while env.session_state(&sid) != SessionState::AwaitingPermission {
+            assert!(Instant::now() < deadline, "S10 was never written");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::write(&gate, b"go").unwrap();
+    };
+    let (result, ()) = tokio::join!(rt.prompt("run the tests", PromptOrigin::User), release);
     assert!(result.is_err(), "{result:?}");
     let (reason, seen_at) = wait_unexpected(&rt).await;
     assert!(

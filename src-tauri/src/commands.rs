@@ -8,9 +8,14 @@ pub mod changes;
 pub mod checks;
 pub mod environment;
 pub mod legacy_data;
+pub mod projects;
+pub mod review;
 pub mod session_config;
 pub mod startup;
+pub mod tasks;
+pub mod transcript;
 pub mod trust;
+pub mod update;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -81,7 +86,7 @@ pub fn sample_app_info() -> AppInfo {
 
 /// File name of the adapter file inside the app data directory (P3-6). It is the only place
 /// adapters are read from; no command takes a path from the frontend.
-const ADAPTER_FILE_NAME: &str = "adapters.json";
+pub(crate) const ADAPTER_FILE_NAME: &str = "adapters.json";
 
 fn adapter_error(err: AdapterError) -> IpcError {
     let code = match err {
@@ -415,6 +420,15 @@ mod tests {
             assert_eq!(err.code, code);
             assert!(!used.load(Ordering::SeqCst), "save ran before Ready");
             assert!(!target.exists(), "nothing written before Ready");
+
+            let missing = dir.join("missing").display().to_string();
+            for err in [
+                block_on(projects::projects_list_in(&state)).unwrap_err(),
+                block_on(projects::project_register_in(&state, missing, None)).unwrap_err(),
+                block_on(projects::project_remove_in(&state, "prj_x")).unwrap_err(),
+            ] {
+                assert_eq!(err.code, code);
+            }
         }
 
         let ready = ready_state(&dir);
@@ -434,6 +448,14 @@ mod tests {
         assert!(block_on(adapters_discover_in(&ready, Vec::new))
             .unwrap()
             .is_empty());
+        assert!(block_on(projects::projects_list_in(&ready))
+            .unwrap()
+            .is_empty());
+        let missing = dir.join("missing").display().to_string();
+        let err = block_on(projects::project_register_in(&ready, missing, None)).unwrap_err();
+        assert_eq!(err.code, "not_found");
+        let err = block_on(projects::project_remove_in(&ready, "prj_x")).unwrap_err();
+        assert_eq!(err.code, "unknown_project");
         drop(ready);
         let _ = std::fs::remove_dir_all(dir);
     }

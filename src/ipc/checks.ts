@@ -27,6 +27,27 @@ export interface CheckView {
   has_log: boolean;
 }
 
+/**
+ * Why the checks passed but the task did not move to review (IPC-only: `VerifyHold` in
+ * `crates/agentdock-orchestrator/src/tasks/verify.rs`, fixture `check_view.json` `hold`).
+ */
+export interface ChecksHold {
+  code: 'worktree_changed_after_checks';
+  /** HEAD is not the commit the checks tested. */
+  head_changed: boolean;
+  /** The worktree has uncommitted changes. */
+  dirty: boolean;
+  /** Changed paths, already bounded and free of control characters; display only. */
+  files: string[];
+  files_capped: boolean;
+  /** The worktree is not on the task branch (detached HEAD or another branch) or is not ready. */
+  branch_changed: boolean;
+  /** Short SHA of the commit the checks last tested, if one is recorded for this round. */
+  tested_head: string | null;
+  /** Short SHA of the current HEAD, if readable. */
+  head: string | null;
+}
+
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null;
 const isString = (v: unknown): v is string => typeof v === 'string';
@@ -42,6 +63,14 @@ export function isCheckView(v: unknown): v is CheckView {
     Array.isArray(v.command) && v.command.every(isString) &&
     optional(v.exit_code, isInt) && optional(v.duration_ms, isCount) &&
     isString(v.started_at) && typeof v.has_log === 'boolean';
+}
+
+export function isChecksHold(v: unknown): v is ChecksHold {
+  return isObj(v) && v.code === 'worktree_changed_after_checks' &&
+    typeof v.head_changed === 'boolean' && typeof v.dirty === 'boolean' &&
+    Array.isArray(v.files) && v.files.every(isString) && typeof v.files_capped === 'boolean' &&
+    typeof v.branch_changed === 'boolean' &&
+    (v.tested_head === null || isString(v.tested_head)) && (v.head === null || isString(v.head));
 }
 
 /** Icon and text group of a state. `errored`, `cancelled` and `outcome_unknown` all mean "did not give a result": BLOCKED, never FAIL. */
@@ -86,6 +115,15 @@ export async function checksList(taskId: string): Promise<CheckView[]> {
 export async function checksRun(taskId: string): Promise<void> {
   requireTauri('checks_run');
   await invoke('checks_run', { taskId });
+}
+
+/** The reason the passed checks did not move the task to review, or `null` when there is none now. */
+export async function checksHold(taskId: string): Promise<ChecksHold | null> {
+  requireTauri('checks_hold');
+  const result: unknown = await invoke('checks_hold', { taskId });
+  if (result === null) return null;
+  if (!isChecksHold(result)) throw new Error('checks_hold returned an unexpected shape');
+  return result;
 }
 
 export async function checksCancel(taskId: string): Promise<void> {

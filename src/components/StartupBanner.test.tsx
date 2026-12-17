@@ -9,7 +9,8 @@ import { StartupBanner } from './StartupBanner';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import {
-  isStartupStatus, LEGACY_ERROR_CODES, mergeStartupStatus, STARTUP_STATES, watchStartupStatus, type StartupStatus,
+  isStartupStatus, LEGACY_ERROR_CODES, mergeStartupStatus, STARTUP_STATES, watchStartupStatus, type LegacyErrorCode,
+  type StartupStatus,
 } from '../ipc/startup';
 import fixture from '../../src-tauri/tests/fixtures/ipc/startup_states.json';
 
@@ -144,10 +145,10 @@ describe('legacy_data (P1-4)', () => {
 
   const COPY = 'Copy old data and restart';
   const SKIP = 'Start with empty data';
-  const left: Record<string, string[]> = {
+  const left: Partial<Record<LegacyErrorCode, string[]>> = {
     nothing_to_copy: [SKIP], target_has_database: [SKIP], marker_failed: [COPY], already_decided: [], in_progress: [],
   };
-  it.each(fixture.legacy_error_codes)('error %s has a message and leaves only the buttons that can succeed', async code => {
+  it.each(fixture.legacy_error_codes as LegacyErrorCode[])('error %s has a message and leaves only the buttons that can succeed', async code => {
     tauri.invoke.mockRejectedValue({ code, message: 'm' });
     const page = render(legacy);
     await act(async () => buttons(page)[0]!.click());
@@ -166,7 +167,7 @@ describe('legacy_data (P1-4)', () => {
   it.each([
     ['legacy_in_use', 0, COPY], ['copy_failed', 0, COPY], ['target_not_empty', 0, COPY],
     ['nothing_to_copy', 0, SKIP], ['skip_failed', 1, SKIP],
-  ] as const)('after %s (button %i) the focus is on %s', async (code, index, focused) => {
+  ] as const satisfies readonly (readonly [LegacyErrorCode, number, string])[])('after %s (button %i) the focus is on %s', async (code, index, focused) => {
     tauri.invoke.mockRejectedValue({ code, message: 'm' });
     const page = render(legacy);
     await act(async () => buttons(page)[index]!.click());

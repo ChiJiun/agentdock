@@ -41,7 +41,7 @@ use agentdock_orchestrator::{
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
-use common::{all_events, append_to, assert_replays, task_change, TempDir};
+use common::{all_events, append_to, assert_replays, task_change, write_exec_script, TempDir};
 use serde_json::json;
 use tokio::sync::Notify;
 
@@ -124,9 +124,9 @@ fn home() -> Arc<Home> {
     )
     .unwrap();
     let helper = bin.join("git-remote-agentdocktest");
-    std::fs::write(
+    write_exec_script(
         &helper,
-        format!(
+        &format!(
             "#!/bin/sh\ndir=$(cat \"{}/$2\") || exit 1\n\
              unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
              export GIT_DIR=\"$dir\"\n\
@@ -137,13 +137,7 @@ fn home() -> Arc<Home> {
              \x20   *) exit 1 ;;\n  esac\ndone\n",
             fwd(&bin.join("remotes"))
         ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    );
     for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
         std::env::set_var(key, &dir);
     }
@@ -269,6 +263,7 @@ impl Fx {
             issue_url: None,
             branch: Some(fx.plan.branch.clone()),
             worktree_path: Some(fx.plan.path.to_string_lossy().into_owned()),
+            adapter_id: None,
             auto_resume_policy: AutoResumePolicy {
                 on_quota_reset: false,
                 on_rate_limit: false,
@@ -466,6 +461,54 @@ impl Fx {
         head
     }
 
+    /// Like `advance_to_pr`, but HEAD moved while `verifying` and the user's rerun recorded a
+    /// second `verifying` checkpoint of the same round: two commits, then T13, a checkpoint at
+    /// `first_checkpoint`, one at `second_checkpoint` (each `false` = the first commit, `true` =
+    /// the second), a passed check, T23, T28. Returns (first commit, second commit = HEAD).
+    async fn advance_to_pr_with_two_checkpoints(
+        &mut self,
+        first_checkpoint: bool,
+        second_checkpoint: bool,
+    ) -> (String, String) {
+        self.worktree_file("one.txt", "one\n");
+        let a = self.svc.commit(&self.task, "one").await.unwrap().head_sha;
+        self.worktree_file("two.txt", "two\n");
+        let b = self.svc.commit(&self.task, "two").await.unwrap().head_sha;
+        self.move_to(
+            TaskState::Running,
+            TaskState::Verifying,
+            TaskTrigger::ImplementationDone,
+        );
+        for at_second in [first_checkpoint, second_checkpoint] {
+            let sha = if at_second { &b } else { &a };
+            self.append(
+                ActorKind::Orchestrator,
+                EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+                    checkpoint_id: CheckpointId::generate(),
+                    phase: TaskState::Verifying,
+                    through_seq: self.head(),
+                    worktree: Some(CheckpointWorktree {
+                        head_sha: GitSha::parse(sha).unwrap(),
+                        branch: self.plan.branch.clone(),
+                        dirty: false,
+                        diff_sha256: None,
+                    }),
+                    open_operation_ids: vec![],
+                    pending_approval_ids: vec![],
+                }),
+            );
+        }
+        self.check(CheckFinishState::Passed);
+        self.move_to(
+            TaskState::Verifying,
+            TaskState::Review,
+            TaskTrigger::ChecksPassed,
+        );
+        self.move_to(TaskState::Review, TaskState::Pr, TaskTrigger::ReviewPassed);
+        self.mark = self.head();
+        (a, b)
+    }
+
     fn new_events(&self) -> Vec<EventEnvelope> {
         all_events(&self.store)
             .into_iter()
@@ -661,6 +704,23 @@ async fn untested_commit_refused() {
     assert_replays(&fx.store);
 }
 
+/// The tested commit is the latest `verifying` checkpoint of the round (a rerun after HEAD moved
+/// writes a second one): at HEAD → pushed; an older one at HEAD's parent is not enough.
+#[tokio::test(flavor = "multi_thread")]
+async fn latest_verifying_checkpoint_is_the_tested_commit() {
+    let mut fx = Fx::new("two-checkpoints").await;
+    let (_, head) = fx.advance_to_pr_with_two_checkpoints(false, true).await;
+    fx.approved_push(fx.service()).await.unwrap();
+    assert_eq!(fx.bare_ref().as_deref(), Some(head.as_str()));
+    assert_replays(&fx.store);
+
+    let mut stale = Fx::new("two-checkpoints-stale").await;
+    stale.advance_to_pr_with_two_checkpoints(true, false).await;
+    let r = stale.refused_push().await;
+    assert!(matches!(r, Err(PublishError::UntestedCommit)), "{r:?}");
+    assert_eq!(stale.bare_ref(), None);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_check_refused() {
     let mut fx = Fx::new("failed-check").await;
@@ -671,6 +731,20 @@ async fn failed_check_refused() {
     assert!(matches!(r, Err(PublishError::UntestedCommit)), "{r:?}");
     assert!(fx.new_events().is_empty());
     assert_eq!(fx.bare_ref(), None);
+}
+
+/// The tested-commit gate reads the latest run of each local check name, like the projector's
+/// `local_checks` fact: a passed rerun after the failed one is tested again.
+#[tokio::test(flavor = "multi_thread")]
+async fn passed_rerun_after_failed_check_is_pushed() {
+    let mut fx = Fx::new("rerun-check").await;
+    let head = fx.advance_to_pr().await;
+    fx.check(CheckFinishState::Failed);
+    fx.check(CheckFinishState::Passed);
+    fx.mark = fx.head();
+    fx.approved_push(fx.service()).await.unwrap();
+    assert_eq!(fx.bare_ref().as_deref(), Some(head.as_str()));
+    assert_replays(&fx.store);
 }
 
 #[tokio::test(flavor = "multi_thread")]
