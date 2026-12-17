@@ -5,9 +5,11 @@
 //! roots: the `prefix` line of the user npmrc and of `<node prefix>/etc/npmrc` (every other line
 //! is dropped as it is read: not returned, not kept, not logged, so an `_authToken` never
 //! leaves the read buffer), and the version directory names below `%NVM_HOME%\installs`
-//! (nvm-windows). On Windows a path on a network share (`\\server\share`, `\\?\UNC\`) is never
-//! read, whichever setting it comes from: `from_vars` drops it from the settings it reads and
-//! `discover` skips it in every list it is given. The user confirms a candidate in the UI and
+//! (nvm-windows). On Windows a path *written* as a network share or device path (`\\server\share`,
+//! `\/server\share`, `\\?\UNC\`, `\\.\`: see `is_remote_path`) is never read, whichever setting
+//! it comes from: `from_vars` drops it from the settings it reads and `discover` skips it in
+//! every list it is given. A local-looking path that a junction, symlink, `subst` or mapped
+//! drive leads to a share is not detected and is read (`is_file` probes, `package.json`, npmrc). The user confirms a candidate in the UI and
 //! only then does `save_adapter_file` store it.
 //!
 //! Package names for Claude and Codex come from `docs/sources.md`
@@ -144,7 +146,8 @@ pub struct DiscoverEnv {
     ///   Windows, then: `%NVM_SYMLINK%\node_modules`, `%NVM_HOME%\installs\<version>\node_modules`
     ///         (newest version first, at most 32; without `NVM_HOME`, the parent of the directory of
     ///         the `node` on `PATH` when that directory is `.shim`, also reached through the
-    ///         `.nodejs` junction), `%APPDATA%\npm\node_modules`
+    ///         `.nodejs` junction, and only when the parent holds `nvm.exe` or `settings.txt`),
+    ///         `%APPDATA%\npm\node_modules`
     ///   Unix, then: `$HOME/.npm-global/lib/node_modules`,
     ///         `/usr/local/lib/node_modules`, `/usr/lib/node_modules`
     pub npm_global_roots: Vec<PathBuf>,
@@ -181,10 +184,7 @@ impl DiscoverEnv {
             .filter(|d| !(windows && is_remote_path(d)))
             .collect();
         let node = find_node(&path_dirs);
-        let node_prefix = node
-            .as_deref()
-            .and_then(|node| node_prefix(windows, node))
-            .and_then(not_remote);
+        let node_prefix = node.as_deref().and_then(|node| node_prefix(windows, node));
         // npm's order: the environment variable beats the user config, which beats the global one.
         roots.extend(
             var("NPM_CONFIG_PREFIX")
@@ -262,11 +262,12 @@ fn usable_dirs(dirs: &[PathBuf], windows: bool) -> Vec<PathBuf> {
 /// directory on Unix.
 fn node_prefix(windows: bool, node: &Path) -> Option<PathBuf> {
     let dir = node.parent()?;
-    if windows {
-        Some(dir.to_path_buf())
+    let prefix = if windows {
+        dir.to_path_buf()
     } else {
-        dir.parent().map(Path::to_path_buf)
-    }
+        dir.parent()?.to_path_buf()
+    };
+    (!(windows && is_remote_path(&prefix))).then_some(prefix)
 }
 
 fn root_for_prefix(windows: bool, prefix: &Path) -> PathBuf {
@@ -277,11 +278,27 @@ fn root_for_prefix(windows: bool, prefix: &Path) -> PathBuf {
     }
 }
 
-/// A Windows network-share path: `\\server\share` or `\\?\UNC\...` (also `//server/share`).
-/// Reading it would reach another machine.
+/// A Windows path that reaches another machine or a device namespace: any path that starts with
+/// two separators of either kind (`\\server\share`, `\/server\share`, `/\server\share`,
+/// `//server/share`, `\\?\UNC\...`, `\\.\...`, `\\?\GLOBALROOT\...`), except `\\?\X:` (a local
+/// drive in verbatim form). Win32 and Rust treat the mixed forms as UNC. Purely textual (plus the
+/// prefix kind on Windows), so a link to a share is not recognized.
 fn is_remote_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    (text.starts_with("\\\\") && !is_verbatim_drive(&text)) || text.starts_with("//")
+    let mut chars = text.chars();
+    let sep = |c: Option<char>| matches!(c, Some('\\' | '/'));
+    if sep(chars.next()) && sep(chars.next()) && !is_verbatim_drive(&text) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Component;
+        if let Some(Component::Prefix(p)) = path.components().next() {
+            use std::path::Prefix;
+            return !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_));
+        }
+    }
+    false
 }
 
 /// `\\?\C:\...` is a local path in verbatim form.
@@ -408,9 +425,24 @@ fn nvm_version_dirs(installs: &Path) -> Vec<PathBuf> {
 /// `claude`, `claude-2`, ...; the user picks. Candidates that would fail
 /// [`AdapterConfig::validate`] are dropped.
 pub fn discover(env: &DiscoverEnv) -> Vec<Candidate> {
-    let path_dirs = usable_dirs(&env.path_dirs, cfg!(windows));
-    let roots = usable_dirs(&env.npm_global_roots, cfg!(windows));
-    let bin_dirs = usable_dirs(&env.agent_bin_dirs, cfg!(windows));
+    discover_for(env, cfg!(windows))
+}
+
+/// `env` without the relative entries and, when `windows`, without the network-share entries.
+fn usable_env(env: &DiscoverEnv, windows: bool) -> DiscoverEnv {
+    DiscoverEnv {
+        npm_global_roots: usable_dirs(&env.npm_global_roots, windows),
+        path_dirs: usable_dirs(&env.path_dirs, windows),
+        agent_bin_dirs: usable_dirs(&env.agent_bin_dirs, windows),
+    }
+}
+
+fn discover_for(env: &DiscoverEnv, windows: bool) -> Vec<Candidate> {
+    let DiscoverEnv {
+        npm_global_roots: roots,
+        path_dirs,
+        agent_bin_dirs: bin_dirs,
+    } = usable_env(env, windows);
     let node = find_node(&path_dirs);
     let mut out = Vec::new();
     for known in KNOWN {
@@ -1490,8 +1522,9 @@ mod tests {
     #[test]
     fn from_vars_never_keeps_a_network_share_from_any_setting() {
         let env = DiscoverEnv::from_vars(true, |name| match name {
-            "NPM_CONFIG_PREFIX" | "APPDATA" | "USERPROFILE" => Some("\\\\server\\share\\x".into()),
-            "PATH" => Some("\\\\server\\share\\bin".into()),
+            "NPM_CONFIG_PREFIX" | "USERPROFILE" => Some("\\\\server\\share\\x".into()),
+            "APPDATA" => Some("\\/server\\share\\x".into()),
+            "PATH" => Some("/\\server\\share\\bin".into()),
             _ => None,
         });
         assert!(env.npm_global_roots.is_empty(), "{env:?}");
@@ -1559,5 +1592,87 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(10))
             .expect("npmrc_prefix hung on a FIFO");
         assert_eq!(got, None);
+    }
+    #[test]
+    fn is_remote_path_table() {
+        for remote in [
+            "\\\\server\\share\\x",
+            "\\/server\\share\\x",
+            "/\\server\\share\\x",
+            "//server/share/x",
+            "\\\\?\\UNC\\server\\share",
+            "\\\\.\\pipe\\x",
+            "\\\\?\\GLOBALROOT\\Device\\x",
+            "\\\\?\\Volume{1234}\\x",
+        ] {
+            assert!(is_remote_path(Path::new(remote)), "{remote}");
+        }
+        for local in [
+            "\\\\?\\C:\\x",
+            "C:\\x",
+            "C:/x",
+            "rel\\x",
+            "rel/x",
+            "/usr/lib",
+            "\\x",
+            "",
+        ] {
+            assert!(!is_remote_path(Path::new(local)), "{local}");
+        }
+    }
+
+    #[test]
+    fn node_prefix_refuses_a_network_share_node() {
+        assert_eq!(
+            node_prefix(true, Path::new("\\\\server\\share\\node.exe")),
+            None
+        );
+        assert_eq!(
+            node_prefix(true, Path::new("\\/server\\share\\node.exe")),
+            None
+        );
+        assert_eq!(
+            node_prefix(true, Path::new("\\\\?\\C:\\nodejs\\node.exe")),
+            Some(PathBuf::from("\\\\?\\C:\\nodejs"))
+        );
+    }
+
+    #[test]
+    fn discover_skips_network_entries_in_every_list_it_is_given() {
+        let tmp = Tmp::new();
+        install_pkg(
+            &tmp,
+            "net/node_modules",
+            "@agentclientprotocol/claude-agent-acp",
+            "dist/index.js",
+            "1.0.0",
+        );
+        let shared = tmp.0.join("net");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![
+                PathBuf::from("\\/server\\share\\node_modules"),
+                shared.join("node_modules"),
+            ],
+            path_dirs: vec![PathBuf::from("/\\server\\share\\bin")],
+            agent_bin_dirs: vec![PathBuf::from("\\\\server\\share\\grok")],
+        };
+        let remote_only = DiscoverEnv {
+            npm_global_roots: vec![PathBuf::from("\\/server\\share\\node_modules")],
+            ..env.clone()
+        };
+        // `usable_dirs` removes exactly the network entries when the Windows flag is set.
+        assert_eq!(
+            usable_dirs(&env.npm_global_roots, true),
+            [shared.join("node_modules")].as_slice()
+        );
+        assert!(usable_dirs(&env.path_dirs, true).is_empty());
+        assert!(usable_dirs(&env.agent_bin_dirs, true).is_empty());
+        assert!(discover_for(&remote_only, true).is_empty());
+        let kept = usable_env(&env, true);
+        assert_eq!(kept.npm_global_roots, [shared.join("node_modules")]);
+        assert!(
+            kept.path_dirs.is_empty() && kept.agent_bin_dirs.is_empty(),
+            "{kept:?}"
+        );
     }
 }
