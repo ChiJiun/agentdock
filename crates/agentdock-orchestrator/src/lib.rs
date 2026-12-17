@@ -60,4 +60,6 @@ pub use tasks::{
     AdapterLookup, NewTask, ProjectLookup, ProjectServices, TaskDeps, TaskError, TaskService,
     TaskSettings, TaskTestHooks,
 };
+#[doc(hidden)]
+pub use tasks::{ReviewFault, ShutdownSite};
 pub use trust_gate::{TrustError, TrustGate, TrustReport};

@@ -91,10 +91,10 @@ pub struct VerifyHold {
 }
 
 /// HEAD of the task worktree, its branch and whether it has changes.
-struct Head {
-    sha: String,
-    branch: String,
-    dirty: bool,
+pub(super) struct Head {
+    pub(super) sha: String,
+    pub(super) branch: String,
+    pub(super) dirty: bool,
 }
 
 fn not_ready() -> TaskError {
@@ -360,7 +360,7 @@ impl TaskService {
     }
 
     /// The task worktree as a scoped cwd, with its branch.
-    async fn cwd_of(
+    pub(super) async fn cwd_of(
         &self,
         project: &ProjectServices,
         row: &TaskRow,
@@ -381,7 +381,11 @@ impl TaskService {
         Ok((cwd, plan.branch))
     }
 
-    async fn head(&self, project: &ProjectServices, row: &TaskRow) -> Result<Head, TaskError> {
+    pub(super) async fn head(
+        &self,
+        project: &ProjectServices,
+        row: &TaskRow,
+    ) -> Result<Head, TaskError> {
         let (cwd, branch) = self.cwd_of(project, row).await?;
         let counts = status_counts(&project.git, &cwd)
             .await
@@ -531,9 +535,16 @@ impl TaskService {
         })
         .await?;
         lock(&self.inner.verify_holds).remove(&slot.task);
+        // The review round starts under the lock that wrote T23 (P8-3b step 1): a command that
+        // takes the lock afterwards sees the reviewer.
+        let review = self.start_review_locked(&guard, &slot.task).await;
+        let task = slot.task.clone();
         drop(guard);
         drop(slot);
         self.kick();
+        if let Some(start) = review {
+            self.spawn_reviewer(task, start);
+        }
         Ok(())
     }
 }
@@ -554,7 +565,7 @@ fn hidden_in_path(c: char) -> bool {
 
 /// A path as the hold lists it: hidden characters replaced by `?`, cut to [`HOLD_PATH_CHARS`]
 /// characters with a trailing `…` when cut.
-fn shown_path(path: &str) -> String {
+pub(super) fn shown_path(path: &str) -> String {
     let mut out: String = path
         .chars()
         .take(HOLD_PATH_CHARS)
