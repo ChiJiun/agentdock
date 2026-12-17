@@ -185,6 +185,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::ChecksRunning => "checks_running",
         TaskError::WorktreeChangedAfterChecks => WORKTREE_CHANGED_AFTER_CHECKS,
         TaskError::UnverifiedItems { .. } => "unverified_items",
+        TaskError::ReviewerRunning { .. } => "reviewer_running",
         TaskError::Uninterruptible => "uninterruptible",
         TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
@@ -215,6 +216,7 @@ pub(crate) fn task_error(e: &TaskError) -> IpcError {
         | TaskError::ChecksRunning
         | TaskError::WorktreeChangedAfterChecks
         | TaskError::UnverifiedItems { .. }
+        | TaskError::ReviewerRunning { .. }
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn => e.to_string(),
         // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
@@ -591,6 +593,7 @@ task_error_table! {
     16, TaskError::CommittedStillDirty => TaskError::CommittedStillDirty;
     17, TaskError::WorktreeChangedAfterChecks => TaskError::WorktreeChangedAfterChecks;
     18, TaskError::UnverifiedItems { .. } => TaskError::UnverifiedItems { ids: vec![] };
+    19, TaskError::ReviewerRunning { .. } => TaskError::ReviewerRunning { close_failed: false };
 }
 
 #[cfg(test)]

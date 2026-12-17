@@ -414,7 +414,7 @@ fn allowed(scope: &WorkspaceScope, path: &Path) -> Option<ScopedPath> {
 }
 
 /// `\\?\C:\x` → `C:\x` (Windows only), as in `trust::scan`: P4-1 denies the verbatim prefix.
-fn plain(path: &Path) -> PathBuf {
+pub(super) fn plain(path: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         if let Some(rest) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
@@ -476,32 +476,70 @@ fn wanted_names(rules: &TierRules) -> BTreeSet<(Ecosystem, String)> {
     wanted
 }
 
-/// The last component is opened without following a link; an intermediate directory swapped
-/// for a link is caught by the path check before the open and after the read (and on Unix by
-/// comparing device and inode). A swap and swap-back between the checks is the residual window
-/// P4-1 documents (no handle-level path API on Windows without a new crate).
 fn read_manifest(
     scope: &WorkspaceScope,
     path: &Path,
     before_open: &mut dyn FnMut(&Path),
 ) -> Option<Vec<u8>> {
-    let before = allowed(scope, path)?;
+    match read_no_follow(scope, path, MAX_MANIFEST_BYTES, before_open) {
+        FileRead::Bytes(bytes) => Some(bytes),
+        FileRead::Missing | FileRead::NotRegular | FileRead::TooLarge | FileRead::Moved => None,
+    }
+}
+
+/// What [`read_no_follow`] found.
+pub(super) enum FileRead {
+    /// The open found no file.
+    Missing,
+    /// A link, a reparse point, a directory or another non-file, or an I/O error.
+    NotRegular,
+    TooLarge,
+    /// The path did not resolve to itself under the root before the open or after the read.
+    Moved,
+    Bytes(Vec<u8>),
+}
+
+/// The last component is opened without following a link; an intermediate directory swapped
+/// for a link is caught by the path check before the open and after the read (and on Unix by
+/// comparing device and inode). A swap and swap-back between the checks is the residual window
+/// P4-1 documents (no handle-level path API on Windows without a new crate).
+pub(super) fn read_no_follow(
+    scope: &WorkspaceScope,
+    path: &Path,
+    max: u64,
+    before_open: &mut dyn FnMut(&Path),
+) -> FileRead {
+    let Some(before) = allowed(scope, path) else {
+        return FileRead::Moved;
+    };
     before_open(path);
-    let mut file = open_no_follow(before.as_path()).ok()?;
-    let meta = file.metadata().ok()?;
-    if !meta.is_file() || is_link(&meta) || meta.len() > MAX_MANIFEST_BYTES {
-        return None;
+    let mut file = match open_no_follow(before.as_path()) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FileRead::Missing,
+        Err(_) => return FileRead::NotRegular,
+    };
+    let Ok(meta) = file.metadata() else {
+        return FileRead::NotRegular;
+    };
+    if !meta.is_file() || is_link(&meta) {
+        return FileRead::NotRegular;
+    }
+    if meta.len() > max {
+        return FileRead::TooLarge;
     }
     let mut bytes = Vec::new();
-    (&mut file)
-        .take(MAX_MANIFEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_MANIFEST_BYTES {
-        return None;
+    if (&mut file).take(max + 1).read_to_end(&mut bytes).is_err() {
+        return FileRead::NotRegular;
     }
-    let after = allowed(scope, path)?;
-    (after == before && same_file(&meta, after.as_path())).then_some(bytes)
+    if bytes.len() as u64 > max {
+        return FileRead::TooLarge;
+    }
+    match allowed(scope, path) {
+        Some(after) if after == before && same_file(&meta, after.as_path()) => {
+            FileRead::Bytes(bytes)
+        }
+        _ => FileRead::Moved,
+    }
 }
 
 fn open_no_follow(path: &Path) -> std::io::Result<File> {

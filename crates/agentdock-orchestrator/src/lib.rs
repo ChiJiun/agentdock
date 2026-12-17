@@ -32,6 +32,7 @@ pub mod approvals;
 mod bound;
 pub mod card_text;
 pub mod checks;
+pub mod client_fs;
 pub mod config_snapshot;
 mod error;
 pub mod guarded;
@@ -48,6 +49,7 @@ pub use approvals::{
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
 pub use card_text::Segment;
+pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
 pub use error::OrchestratorError;
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use publish::{PublishError, PublishService};

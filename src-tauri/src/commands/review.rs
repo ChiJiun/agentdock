@@ -21,6 +21,10 @@ pub struct ReviewIpcError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ids: Option<Vec<String>>,
+    /// Only for `reviewer_running`: no review round is in flight, but a review session is still
+    /// open because its shutdown failed (pause or cancel closes it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_failed: Option<bool>,
 }
 
 impl From<IpcError> for ReviewIpcError {
@@ -29,6 +33,7 @@ impl From<IpcError> for ReviewIpcError {
             code: e.code,
             message: e.message,
             ids: None,
+            close_failed: None,
         }
     }
 }
@@ -40,6 +45,7 @@ impl From<IpcError> for ReviewIpcError {
 pub(crate) fn review_only_code(e: &TaskError) -> Option<&'static str> {
     match e {
         TaskError::UnverifiedItems { .. } => Some("unverified_items"),
+        TaskError::ReviewerRunning { .. } => Some("reviewer_running"),
         TaskError::Transition(_)
         | TaskError::NotFound
         | TaskError::BadObjective
@@ -66,8 +72,10 @@ fn review_error(e: &TaskError) -> ReviewIpcError {
     if let Some(code) = review_only_code(e) {
         out.code = code.to_owned();
     }
-    if let TaskError::UnverifiedItems { ids } = e {
-        out.ids = Some(ids.clone());
+    match e {
+        TaskError::UnverifiedItems { ids } => out.ids = Some(ids.clone()),
+        TaskError::ReviewerRunning { close_failed } => out.close_failed = Some(*close_failed),
+        _ => {}
     }
     out
 }
@@ -113,7 +121,9 @@ mod tests {
         // `task_error_table!` (tasks.rs) yields one sample per `TaskError` variant, and
         // `task_error_codes_match_fixture` checks the same samples against `task_view.json`.
         let samples = task_error_samples();
-        let codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
+        let mut codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
+        // The fixture lists the codes sorted (P8-3 §3), not in `TaskError` order.
+        codes.sort_unstable();
         assert_eq!(fixture["error_codes"], serde_json::json!(codes));
         for e in &samples {
             let out = review_error(e);
@@ -122,8 +132,17 @@ mod tests {
                     assert_eq!(out.code, code);
                     assert_eq!(code, task_error_code(e));
                 }
-                None => assert!(out.ids.is_none(), "{e:?}"),
+                None => assert!(out.ids.is_none() && out.close_failed.is_none(), "{e:?}"),
             }
+        }
+        for close_failed in [false, true] {
+            let err = review_error(&TaskError::ReviewerRunning { close_failed });
+            assert_eq!(err.code, "reviewer_running");
+            assert_eq!(
+                serde_json::to_value(&err).unwrap()["close_failed"],
+                serde_json::json!(close_failed)
+            );
+            assert!(err.ids.is_none());
         }
         let err = review_error(&TaskError::UnverifiedItems {
             ids: vec!["ac_2".into()],
