@@ -25,7 +25,7 @@ use agentdock_core::{
     ActorKind, EventBody, EventEnvelope, SessionId, SessionRole, SessionState, TaskId, TaskState,
 };
 use agentdock_orchestrator::tasks::{EditLaunchFn, TestHookFn};
-use agentdock_orchestrator::{SessionConfig, ShutdownSite, TaskError, TaskTestHooks};
+use agentdock_orchestrator::{ReviewFault, SessionConfig, ShutdownSite, TaskError, TaskTestHooks};
 use common::task_fx::*;
 use common::{all_events, assert_replays, force_kill_image};
 use tokio::sync::Notify;
@@ -1386,6 +1386,201 @@ async fn resume_into_review_starts_fresh_reviewer() {
             "one verdict per reviewer"
         );
     }
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- review of PR 2 (r1): permission mode, failed turns, unreadable list, secrets ---------------
+
+fn fault_at(at: ReviewFault) -> TaskTestHooks {
+    TaskTestHooks {
+        review_fault: Some(Arc::new(move |f| f == at)),
+        ..TaskTestHooks::default()
+    }
+}
+
+/// The reviewer never takes the adapter's permission mode (`acceptEdits` would let it write
+/// without a request reaching `decide_reviewer`; the mock agent only offers `plan`, which is the
+/// mode used here); `client_fs` and the fs-guard paths are the
+/// coding session's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_does_not_take_the_adapters_permission_mode() {
+    // The mock answers no `session/set_mode` and has no fs: the launch itself runs without the
+    // copied values, while `Launched` records them as the config had them before this edit.
+    let reviewer_args = verdict_edit(MERGEABLE);
+    let edit: EditLaunchFn = Arc::new(move |cfg: &mut SessionConfig| {
+        cfg.permission_mode = None;
+        cfg.client_fs = false;
+        reviewer_args(cfg);
+    });
+    let mut o = opts(edit, TaskTestHooks::default());
+    o.permission_mode = Some("plan".to_owned());
+    o.client_fs = true;
+    let fx = Fx::with("rv-mode", o).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let launched = fx.launched.lock().unwrap().clone();
+    let coding = launched
+        .iter()
+        .find(|l| l.role != SessionRole::Review)
+        .unwrap();
+    let review = launched
+        .iter()
+        .find(|l| l.role == SessionRole::Review)
+        .unwrap();
+    assert_eq!(
+        coding.permission_mode.as_deref(),
+        Some("plan"),
+        "the adapter's mode reached the coding session"
+    );
+    assert_eq!(review.permission_mode, None);
+    assert!(coding.client_fs && review.client_fs);
+    assert!(!coding.agent_config_paths.is_empty());
+    assert_eq!(review.agent_config_paths, coding.agent_config_paths);
+    assert_replays(&fx.store);
+}
+
+async fn failed_turn_closes_reviewer(at: ReviewFault) {
+    let tag = format!("rv-fault-{at:?}");
+    let fx = Fx::with(&tag, opts(verdict_edit(MERGEABLE), fault_at(at))).await;
+    let task = to_review(&fx).await;
+    // `wait_review_settled` needs the reviewer closed: a reviewer left open fails it.
+    fx.wait_review_settled(&task).await;
+    let evs = fx.task_events(&task);
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    assert_eq!(closed_outcome(&evs, &reviewer).as_deref(), Some("failed"));
+    assert!(of_session(&evs, &reviewer, "session.review_verdict_recorded").is_empty());
+    assert_eq!(fx.state(&task), TaskState::Review);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn facts_failure_closes_the_reviewer() {
+    failed_turn_closes_reviewer(ReviewFault::Facts).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_write_failure_closes_the_reviewer() {
+    failed_turn_closes_reviewer(ReviewFault::RecordVerdict).await;
+}
+
+/// `launch` returned `Ok`, then the task could not be re-read: nothing of the round stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_read_failure_after_launch_leaves_no_reviewer() {
+    let fx = Fx::with(
+        "rv-row-fault",
+        opts(
+            verdict_edit(MERGEABLE),
+            fault_at(ReviewFault::RowAfterLaunch),
+        ),
+    )
+    .await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let evs = fx.task_events(&task);
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    assert_eq!(closed_outcome(&evs, &reviewer).as_deref(), Some("failed"));
+    assert!(of_session(&evs, &reviewer, "session.prompt_submitted").is_empty());
+    assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), None);
+    // The launch entry is gone too: a later pause finds nothing to abort and the task is usable.
+    fx.svc().accept_without_pr(&task, &[]).await.unwrap();
+    assert_replays(&fx.store);
+}
+
+/// A changed-file list that cannot be read is not an empty one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unreadable_change_list_is_not_reported_as_empty() {
+    let fx = Fx::with(
+        "rv-no-diff",
+        opts(verdict_edit(MERGEABLE), fault_at(ReviewFault::ChangeSet)),
+    )
+    .await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let evs = fx.task_events(&task);
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    let brief = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
+    assert!(
+        brief.contains("could not be read; inspect the worktree"),
+        "{brief}"
+    );
+    assert!(!brief.contains("(none listed)"), "{brief}");
+    assert_replays(&fx.store);
+}
+
+/// The adapter's own secret reaches the verdict through a JSON escape (the delta's text never
+/// holds it), so only the redactor of the verdict transaction can mask it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn adapter_secret_in_a_verdict_is_masked() {
+    const VAR: &str = "AGENTDOCK_P83B2_TEST_AUTH";
+    const SECRET: &str = "zq83b2xkm-P7rt9w";
+    std::env::set_var(VAR, SECRET);
+    let escaped: String = SECRET
+        .chars()
+        .map(|c| format!("\\u{:04x}", c as u32))
+        .collect();
+    let json = format!(
+        r#"{{"verdict":"blocking","blocking":[{{"title":"key {escaped}","category":"bug","detail":"d {escaped}"}}],"suggestions":[]}}"#
+    );
+    let mut o = opts(verdict_edit(&json), TaskTestHooks::default());
+    o.auth_env_names = vec![VAR.to_owned()];
+    let fx = Fx::with("rv-secret", o).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let evs = fx.task_events(&task);
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    let verdict = verdict_of(&fx, &task, &reviewer);
+    assert_eq!(verdict[0].payload["verdict"], "blocking", "the JSON parsed");
+    let summaries = of_session(&evs, &reviewer, "session.summary_recorded");
+    assert_eq!(summaries.len(), 1);
+    assert!(
+        !summaries[0].redaction.applied_rules.is_empty(),
+        "a rule fired"
+    );
+    let chars: Vec<char> = SECRET.chars().collect();
+    let all = serde_json::to_string(
+        &of_session(&evs, &reviewer, "session.summary_recorded")
+            .into_iter()
+            .chain(of_session(
+                &evs,
+                &reviewer,
+                "session.review_verdict_recorded",
+            ))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    for w in chars.windows(4) {
+        let piece: String = w.iter().collect();
+        assert!(!all.contains(&piece), "{piece:?} leaked: {all}");
+    }
+    assert_replays(&fx.store);
+}
+
+/// H0 step 4 removes the round: after a pause the registration is gone while the reviewer's
+/// step 2 has not taken the lock yet. (Step 2 would remove it too; this is the earlier cut.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_review_clears_the_round_before_step_two() {
+    let (before_lock, after_unlock) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let hooks = TaskTestHooks {
+        review_turn_before_lock: Some(before_lock.clone()),
+        review_turn_after_unlock: Some(after_unlock.clone()),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-h0", opts(reviewer_edit(&["--scenario", "slow"]), hooks)).await;
+    let task = to_review(&fx).await;
+    fx.wait_events(&task, "the reviewer's turn", |evs| {
+        reviewers(&fx, &task)
+            .first()
+            .is_some_and(|r| session_change(evs, &r.id, "idle", "active").is_some())
+    })
+    .await;
+    assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), Some(false));
+    fx.svc().pause(&task).await.unwrap();
+    // Step 2 is held before the lock; the pause's own phase exit has cleared the round.
+    assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), None);
+    before_lock.notify_one();
+    seen(&after_unlock).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);

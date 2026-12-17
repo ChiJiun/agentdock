@@ -272,6 +272,8 @@ pub struct TaskTestHooks {
     /// Asked before each `SessionRuntime::shutdown` of a task's session; `true` skips it and the
     /// shutdown counts as failed (logged, the session stays open), as when a real one fails.
     pub skip_shutdown: Option<ShutdownHookFn>,
+    /// Asked at each [`ReviewFault`] point of a review round; `true` makes that step fail.
+    pub review_fault: Option<ReviewFaultFn>,
 }
 
 /// Where a shutdown is about to run (the argument of [`TaskTestHooks::skip_shutdown`]).
@@ -285,6 +287,25 @@ pub enum ShutdownSite {
     /// P8-3b step 2 (b): a reviewer that is no longer the task's current one.
     Stale,
 }
+
+/// The steps of a review round that a test can make fail (the store errors they stand for cannot
+/// be provoked from outside).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewFault {
+    /// Re-reading the task after `launch` returned `Ok`.
+    RowAfterLaunch,
+    /// Step 2's reading of the stored facts.
+    Facts,
+    /// Step 3's verdict transaction.
+    RecordVerdict,
+    /// The brief's changed-file list.
+    ChangeSet,
+}
+
+/// A test hook that may make one step of a review round fail.
+#[doc(hidden)]
+pub type ReviewFaultFn = Arc<dyn Fn(ReviewFault) -> bool + Send + Sync>;
 
 /// A test hook that may veto one shutdown.
 #[doc(hidden)]

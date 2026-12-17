@@ -61,6 +61,8 @@ pub struct ReviewBrief<'a> {
     /// One line per changed file, already cut and cleaned by the caller.
     pub diff: &'a [String],
     pub diff_capped: bool,
+    /// The changed-file list could not be read (not the same as an empty one).
+    pub diff_unreadable: bool,
     /// One line per check (its latest run).
     pub checks: &'a [String],
     pub nonce: &'a str,
@@ -103,7 +105,9 @@ pub fn review_brief(b: &ReviewBrief<'_>) -> String {
         out.push_str(", not the tested commit; review what the worktree holds and say so if the difference matters.\n");
     }
     out.push_str("\nChanged files:\n");
-    if b.diff.is_empty() {
+    if b.diff_unreadable {
+        out.push_str("(the changed-file list could not be read; inspect the worktree)\n");
+    } else if b.diff.is_empty() {
         out.push_str("(none listed)\n");
     }
     for line in b.diff {
@@ -168,6 +172,7 @@ mod tests {
             moved_head: None,
             diff: &diff,
             diff_capped: false,
+            diff_unreadable: false,
             checks: &checks,
             nonce: "0123456789abcdef",
         });

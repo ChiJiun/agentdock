@@ -129,6 +129,8 @@ pub struct Opts {
     pub hooks: TaskTestHooks,
     pub permission_mode: Option<String>,
     pub client_fs: bool,
+    /// Names of the environment variables the adapter's `auth_env_names` lists.
+    pub auth_env_names: Vec<String>,
 }
 
 impl Default for Opts {
@@ -140,6 +142,7 @@ impl Default for Opts {
             hooks: TaskTestHooks::default(),
             permission_mode: None,
             client_fs: false,
+            auth_env_names: vec![],
         }
     }
 }
@@ -228,7 +231,7 @@ impl Fx {
                 program: exe.clone(),
             },
             args: vec!["--scenario".into(), "scripted".into()],
-            auth_env_names: vec![],
+            auth_env_names: opts.auth_env_names.clone(),
             extra_env: vec![],
             permission_mode: opts.permission_mode.clone(),
             client_fs: opts.client_fs,

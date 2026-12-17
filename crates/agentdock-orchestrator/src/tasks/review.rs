@@ -29,7 +29,7 @@ use super::verdict::new_nonce;
 use super::verify::shown_path;
 use super::{
     blocking, change, lock, phase_left, run_tx, transition, PhaseExit, ProjectServices,
-    ShutdownSite, TaskError, TaskGuard, TaskService,
+    ReviewFault, ShutdownSite, TaskError, TaskGuard, TaskService,
 };
 use crate::approvals::CancelActor;
 use crate::publish::tested_checkpoint;
@@ -166,6 +166,10 @@ fn plan_turn(prompted: Prompted, f: &Facts) -> Plan {
 /// A reviewer's `SessionConfig`: the coding config of `base` with the review role and the parent.
 /// Destructured completely on purpose: a field added to `SessionConfig` (P4-5a's
 /// `question_requests`) stops this function from compiling until it is decided here.
+///
+/// The reviewer never takes the adapter's `permission_mode`: a mode that accepts edits by itself
+/// (`acceptEdits`) would let it write without the request ever reaching `decide_reviewer`. `None`
+/// leaves the agent in its default asking mode; an adapter-chosen read-only mode is a follow-up.
 fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
     let SessionConfig {
         task_id,
@@ -180,7 +184,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         known_secrets,
         timeouts,
         supersedes_session_id: _,
-        permission_mode,
+        permission_mode: _,
         client_fs,
         agent_config_paths,
     } = base;
@@ -197,7 +201,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         known_secrets,
         timeouts,
         supersedes_session_id: None,
-        permission_mode,
+        permission_mode: None,
         client_fs,
         agent_config_paths,
     }
@@ -313,7 +317,29 @@ impl TaskService {
         }
         {
             let guard = self.lock_task(task).await;
-            let state = self.row(task).await?.state;
+            let row = if self.review_fault(ReviewFault::RowAfterLaunch) {
+                Err(TaskError::Session(OrchestratorError::Internal(
+                    "injected row read failure".into(),
+                )))
+            } else {
+                self.row(task).await
+            };
+            let state = match row {
+                Ok(row) => row.state,
+                Err(e) => {
+                    // Not provably the current round: leave nothing of it behind.
+                    self.remove_round(&guard, generation);
+                    self.unregister_launch(task, generation);
+                    drop(guard);
+                    if let Err(shut) = self
+                        .shutdown_session(ShutdownSite::Stale, &rt, SessionOutcome::Failed)
+                        .await
+                    {
+                        tracing::warn!(session_id = %session.as_str(), error = %shut, "shutdown of an unused reviewer failed");
+                    }
+                    return Err(e);
+                }
+            };
             let registered = lock(&self.inner.reviews_in_flight)
                 .get(task)
                 .is_some_and(|e| e.generation == generation);
@@ -474,7 +500,15 @@ impl TaskService {
             Ok((base, store.checks_of(&id)?))
         })
         .await?;
-        let set = change_set(&project.git, &cwd, base.as_deref()).await.ok();
+        let set = if self.review_fault(ReviewFault::ChangeSet) {
+            None
+        } else {
+            change_set(&project.git, &cwd, base.as_deref()).await.ok()
+        };
+        let diff_unreadable = set.is_none();
+        if diff_unreadable {
+            tracing::warn!(task_id = %row.id.as_str(), "the reviewer's changed-file list could not be read");
+        }
         let (diff, capped) = set.map_or((Vec::new(), false), |set| {
             let capped = set.files_capped || set.files.len() > DIFF_LINES_MAX;
             let lines = set
@@ -533,6 +567,7 @@ impl TaskService {
             moved_head: moved.as_deref(),
             diff: &diff,
             diff_capped: capped,
+            diff_unreadable,
             checks: &check_lines,
             nonce,
         }))
@@ -552,6 +587,10 @@ impl TaskService {
         let guard = self.lock_task(r.task).await;
         if let Err(e) = self.act_on_turn(r, result).await {
             tracing::error!(session_id = %r.session.as_str(), error = %e, "reviewer turn not recorded");
+            // The session may still be alive and nothing was written for it: close it, as a
+            // stale reviewer is, so that it does not outlive its round.
+            self.close_reviewer(ShutdownSite::Stale, r, SessionOutcome::Failed, true)
+                .await;
         }
         self.remove_round(&guard, r.generation);
         drop(guard);
@@ -616,6 +655,11 @@ impl TaskService {
     }
 
     async fn review_facts(&self, r: &Round<'_>) -> Result<Facts, TaskError> {
+        if self.review_fault(ReviewFault::Facts) {
+            return Err(TaskError::Session(OrchestratorError::Internal(
+                "injected facts failure".into(),
+            )));
+        }
         let (store, task, session) = (
             Arc::clone(&self.inner.deps.store),
             r.task.clone(),
@@ -671,6 +715,11 @@ impl TaskService {
         fixed: Option<ReviewVerdictError>,
         turn: Option<(TurnId, StopReason)>,
     ) -> Result<VerdictRecorded, TaskError> {
+        if self.review_fault(ReviewFault::RecordVerdict) {
+            return Err(TaskError::Session(OrchestratorError::Internal(
+                "injected verdict failure".into(),
+            )));
+        }
         let entry = lock(&self.inner.reviews_in_flight)
             .get(r.task)
             .filter(|e| e.generation == r.generation)
@@ -739,6 +788,14 @@ impl TaskService {
                 tracing::warn!(session_id = %r.session.as_str(), error = %e, "reviewer session not closed")
             }
         }
+    }
+
+    fn review_fault(&self, at: ReviewFault) -> bool {
+        self.inner
+            .hooks
+            .review_fault
+            .as_ref()
+            .is_some_and(|fault| fault(at))
     }
 
     /// `SessionRuntime::shutdown`, unless a test hook vetoes it (then it counts as failed).
