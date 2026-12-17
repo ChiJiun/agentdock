@@ -30,8 +30,8 @@ fn shown_text(p: &PendingApproval) -> Option<String> {
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
 use common::{
-    all_events, assert_replays, change_tier, corrupt_tier, gone_within, image_running,
-    register_project, unique_mock_copy, TempDir,
+    all_events, assert_replays, corrupt_tier, gone_within, image_running, register_project,
+    unique_mock_copy, TempDir,
 };
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -575,19 +575,14 @@ async fn non_blocking_cleanup_has_no_task_transition() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_effect_is_outcome_unknown() {
-    let g = setup(
-        "unknown",
-        IN_PR,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
-    let result = g
-        .svc
-        .execute_guarded(g.push(SHA2), || async {
-            EffectOutcome::Unknown {
-                error: "timed out".into(),
-            }
-        })
-        .await;
+    let g = setup("unknown", IN_PR, None);
+    let h = g.spawn(g.push(SHA2), || async {
+        EffectOutcome::Unknown {
+            error: "timed out".into(),
+        }
+    });
+    g.decide(UserDecision::Approve).await;
+    let result = joined(h).await;
     assert!(
         matches!(result, Err(GuardError::OutcomeUnknown)),
         "{result:?}"
@@ -602,76 +597,112 @@ async fn unknown_effect_is_outcome_unknown() {
     assert_replays(&g.store);
 }
 
-fn push_rule() -> Option<PolicyFile> {
-    rules(vec![allow("push", PolicyClass::GitPush)])
+/// Allow rules outside the allow-list (P4-7 Q1), made by the user or not.
+fn outside_allow_list_rules() -> Option<PolicyFile> {
+    let mut not_mine = allow("push-not-mine", PolicyClass::GitPush);
+    not_mine.created_by_user = false;
+    let mut pr_not_mine = allow("pr-not-mine", PolicyClass::PrWrite);
+    pr_not_mine.created_by_user = false;
+    rules(vec![
+        allow("push", PolicyClass::GitPush),
+        not_mine,
+        allow("pr-write", PolicyClass::PrWrite),
+        pr_not_mine,
+        allow("external", PolicyClass::ExternalWrite),
+    ])
 }
 
-/// Precondition of the tier tests below: in a fresh store with the project at tier 2, the
-/// `created_by_user` `git_push` Allow rule approves the push on its own.
-async fn assert_tier2_push_auto_approved(tag: &str) {
+/// The operation waits for the user although an Allow rule names its class: the request reached
+/// the decision (`approval.requested`), nothing resolved it, and the user's approval runs it.
+async fn assert_user_runs_it(g: &G, req: OperationRequest, tag: &str) {
+    let h = g.spawn(req, write_marker(g.marker.clone()));
+    let p = g.pending().await;
+    assert!(!p.user_only, "{tag}: not a user-only class");
+    assert_eq!(
+        of_type(&g.new_events(), "approval.requested").len(),
+        1,
+        "{tag}"
+    );
+    assert!(
+        of_type(&g.new_events(), "approval.resolved").is_empty(),
+        "{tag}"
+    );
+    g.decide(UserDecision::Approve).await;
+    joined(h).await.unwrap();
+    let evs = g.new_events();
+    let resolved = of_type(&evs, "approval.resolved");
+    assert_eq!(resolved.len(), 1, "{tag}");
+    assert_eq!(resolved[0].actor.kind, ActorKind::User, "{tag}");
+    assert_eq!(resolved[0].payload["state"], "approved", "{tag}");
+    assert!(resolved[0].payload.get("policy_rule_id").is_none(), "{tag}");
+    assert_eq!(g.marker_writes(), 1, "{tag}");
+    assert_replays(&g.store);
+}
+
+/// P4-7 §6 PR 3a (replaces PR 1's `tier3_push_allow_rule_asks_user_guarded`): at every tier, and
+/// with a tier that cannot be read, a `git_push` Allow rule leaves the push to the user. After Q1
+/// no guarded operation can be policy-approved, so the tier and its read error change nothing
+/// observable here; `decide_call_sites.rs` is what keeps `tighten` on this path (§11).
+#[tokio::test(flavor = "multi_thread")]
+async fn push_allow_rule_never_auto_approves_guarded() {
     let project = ProjectId::parse(FIXTURE_PROJECT).unwrap();
-    let g = setup(tag, IN_PR, push_rule());
+    for tier in [
+        PolicyTier::Tier0,
+        PolicyTier::Tier1,
+        PolicyTier::Tier2,
+        PolicyTier::Tier3,
+        PolicyTier::Tier4,
+    ] {
+        let tag = format!("push {tier:?}");
+        let g = setup(&tag, IN_PR, outside_allow_list_rules());
+        register_project(&g.store, &project, Some(tier));
+        assert_eq!(g.store.policy_tier_for_task(&g.task).unwrap(), tier);
+        assert_user_runs_it(&g, g.push(SHA2), &tag).await;
+    }
+    let g = setup("push unreadable tier", IN_PR, outside_allow_list_rules());
+    register_project(&g.store, &project, Some(PolicyTier::Tier2));
+    corrupt_tier(&db_path(g.dir.as_ref().unwrap().path()), &project);
+    assert!(g.store.policy_tier_for_task(&g.task).is_err());
+    assert_user_runs_it(&g, g.push(SHA2), "unreadable tier").await;
+}
+
+/// P4-7 Q1 at tier 2 (where `tighten` changes nothing): a `pr_write` Allow rule, made by the user
+/// or not, leaves a PR write to the user.
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_write_allow_rule_never_auto_approves_guarded() {
+    let project = ProjectId::parse(FIXTURE_PROJECT).unwrap();
+    let g = setup("pr write tier2", IN_PR, outside_allow_list_rules());
     register_project(&g.store, &project, Some(PolicyTier::Tier2));
     assert_eq!(
         g.store.policy_tier_for_task(&g.task).unwrap(),
         PolicyTier::Tier2
     );
-    joined(g.spawn(g.push(SHA2), write_marker(g.marker.clone())))
-        .await
-        .unwrap();
+    assert_user_runs_it(&g, g.pr_create("open PR"), "pr_create").await;
+}
+
+/// A Deny rule still decides a guarded operation for the policy, and names itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_rule_id_recorded_when_policy_denies() {
+    let mut deny = allow("deny-pr-write", PolicyClass::PrWrite);
+    deny.decision = RuleDecision::Deny;
+    let g = setup("policy-rule", IN_PR, rules(vec![deny]));
+    let result = g
+        .svc
+        .execute_guarded(g.pr_create("open PR"), write_marker(g.marker.clone()))
+        .await;
+    assert!(matches!(result, Err(GuardError::Denied)), "{result:?}");
     let evs = g.new_events();
     let resolved = of_type(&evs, "approval.resolved");
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].actor.kind, ActorKind::Policy);
-    assert_eq!(resolved[0].payload["state"], "approved");
-    assert_eq!(resolved[0].payload["policy_rule_id"], "push");
-    assert_eq!(g.marker_writes(), 1);
-    assert_replays(&g.store);
-}
-
-/// The push waits for the user: the user's Deny succeeds only while the approval is pending,
-/// so a policy resolution fails here, and the only resolution names the user.
-async fn assert_push_waits_for_user(g: &G) {
-    let h = g.spawn(g.push(SHA2), write_marker(g.marker.clone()));
-    let p = g.pending().await;
-    assert!(!p.user_only, "git_push is not a user-only class");
-    assert_eq!(of_type(&g.new_events(), "approval.requested").len(), 1);
-    g.decide(UserDecision::Deny).await;
-    assert!(matches!(joined(h).await, Err(GuardError::Denied)));
-    let evs = g.new_events();
-    let resolved = of_type(&evs, "approval.resolved");
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].actor.kind, ActorKind::User);
     assert_eq!(resolved[0].payload["state"], "denied");
+    assert_eq!(resolved[0].payload["policy_rule_id"], "deny-pr-write");
+    let back = evs
+        .iter()
+        .find(|e| ty(e) == "task.state_changed" && e.payload["from"] == "awaiting_approval")
+        .unwrap();
+    assert_eq!(back.actor.kind, ActorKind::Policy);
     assert_eq!(g.marker_writes(), 0);
-}
-
-/// P2-10b step 5: the tier of the task's project tightens the policy's decision on this path.
-#[tokio::test(flavor = "multi_thread")]
-async fn tier3_push_allow_rule_asks_user_guarded() {
-    assert_tier2_push_auto_approved("tier2-push").await;
-    let project = ProjectId::parse(FIXTURE_PROJECT).unwrap();
-    let g = setup("tier3-push", IN_PR, push_rule());
-    register_project(&g.store, &project, Some(PolicyTier::Tier2));
-    change_tier(&g.store, &project, PolicyTier::Tier2, PolicyTier::Tier3);
-    assert_eq!(
-        g.store.policy_tier_for_task(&g.task).unwrap(),
-        PolicyTier::Tier3
-    );
-    assert_push_waits_for_user(&g).await;
-    assert_replays(&g.store);
-}
-
-/// A tier that cannot be read is tier 4 on this path too.
-#[tokio::test(flavor = "multi_thread")]
-async fn tier_read_error_is_tier4_guarded() {
-    assert_tier2_push_auto_approved("tier2-push-read").await;
-    let project = ProjectId::parse(FIXTURE_PROJECT).unwrap();
-    let g = setup("tier-read-error", IN_PR, push_rule());
-    register_project(&g.store, &project, Some(PolicyTier::Tier2));
-    corrupt_tier(&db_path(g.dir.as_ref().unwrap().path()), &project);
-    assert!(g.store.policy_tier_for_task(&g.task).is_err());
-    assert_push_waits_for_user(&g).await;
     assert_replays(&g.store);
 }
 
@@ -705,44 +736,13 @@ async fn merge_requires_user_even_with_allow_rule() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn policy_rule_id_recorded_when_policy_approves() {
-    let g = setup(
-        "policy-rule",
-        IN_PR,
-        rules(vec![allow("allow-pr-write", PolicyClass::PrWrite)]),
-    );
-    g.svc
-        .execute_guarded(g.pr_create("open PR"), write_marker(g.marker.clone()))
-        .await
-        .unwrap();
-    let evs = g.new_events();
-    let resolved = of_type(&evs, "approval.resolved");
-    assert_eq!(resolved.len(), 1);
-    assert_eq!(resolved[0].actor.kind, ActorKind::Policy);
-    assert_eq!(resolved[0].payload["state"], "approved");
-    assert_eq!(resolved[0].payload["policy_rule_id"], "allow-pr-write");
-    let back = evs
-        .iter()
-        .find(|e| ty(e) == "task.state_changed" && e.payload["from"] == "awaiting_approval")
-        .unwrap();
-    assert_eq!(back.actor.kind, ActorKind::Policy);
-    assert_eq!(g.marker_writes(), 1);
-    assert_replays(&g.store);
-}
-
-#[tokio::test(flavor = "multi_thread")]
 async fn effect_panic_is_outcome_unknown() {
-    let g = setup(
-        "panic",
-        IN_PR,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
-    let result = g
-        .svc
-        .execute_guarded(g.push(SHA2), || async {
-            panic!("effect blew up");
-        })
-        .await;
+    let g = setup("panic", IN_PR, None);
+    let h = g.spawn(g.push(SHA2), || async {
+        panic!("effect blew up");
+    });
+    g.decide(UserDecision::Approve).await;
+    let result = joined(h).await;
     assert!(
         matches!(result, Err(GuardError::OutcomeUnknown)),
         "{result:?}"
@@ -757,15 +757,10 @@ async fn effect_panic_is_outcome_unknown() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn same_key_twice_without_supersede_rejected() {
-    let g = setup(
-        "same-key",
-        IN_PR,
-        rules(vec![allow("allow-pr-write", PolicyClass::PrWrite)]),
-    );
-    g.svc
-        .execute_guarded(g.pr_create("open PR"), write_marker(g.marker.clone()))
-        .await
-        .unwrap();
+    let g = setup("same-key", IN_PR, None);
+    let h = g.spawn(g.pr_create("open PR"), write_marker(g.marker.clone()));
+    g.decide(UserDecision::Approve).await;
+    joined(h).await.unwrap();
     let head = g.store.head_seq(&AuthorityId::local()).unwrap();
     // Only the description differs: it is not part of the identity (Rule 2).
     let again = g
@@ -789,15 +784,10 @@ async fn same_key_twice_without_supersede_rejected() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn push_without_clean_checkpoint_rejected() {
-    let g = setup(
-        "no-checkpoint",
-        IN_PR_NO_CLEAN_CHECKPOINT,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
-    let result = g
-        .svc
-        .execute_guarded(g.push(SHA2), write_marker(g.marker.clone()))
-        .await;
+    let g = setup("no-checkpoint", IN_PR_NO_CLEAN_CHECKPOINT, None);
+    let h = g.spawn(g.push(SHA2), write_marker(g.marker.clone()));
+    g.decide(UserDecision::Approve).await;
+    let result = joined(h).await;
     assert!(matches!(result, Err(GuardError::Rejected(_))), "{result:?}");
     assert_eq!(g.marker_writes(), 0);
     let evs = g.new_events();
@@ -808,26 +798,20 @@ async fn push_without_clean_checkpoint_rejected() {
     assert_replays(&g.store);
 }
 
-/// Child role of `crash_after_started_is_not_rerun`: the effect reports that it was entered and
-/// waits; the parent kills this process there.
+/// Child role of `crash_after_started_is_not_rerun`: the user approves the push, the effect
+/// reports that it was entered and waits; the parent kills this process there.
 async fn crash_child(dir: PathBuf) {
-    let g = setup_in(
-        &dir,
-        None,
-        IN_PR,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
+    let g = setup_in(&dir, None, IN_PR, None);
     let marker = g.marker.clone();
-    let _ = g
-        .svc
-        .execute_guarded(g.push(SHA2), move || async move {
-            println!("READY-TO-DIE");
-            std::io::stdout().flush().unwrap();
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            std::fs::write(&marker, "effect\n").unwrap();
-            EffectOutcome::Succeeded { result: json!({}) }
-        })
-        .await;
+    let h = g.spawn(g.push(SHA2), move || async move {
+        println!("READY-TO-DIE");
+        std::io::stdout().flush().unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        std::fs::write(&marker, "effect\n").unwrap();
+        EffectOutcome::Succeeded { result: json!({}) }
+    });
+    g.decide(UserDecision::Approve).await;
+    let _ = h.await;
 }
 
 /// Killed on drop so a failing test leaves no process behind.
@@ -892,12 +876,7 @@ async fn crash_after_started_is_not_rerun() {
 
     // A new host does not run it again: same target, no supersede.
     let clock = Arc::new(ManualClock(Mutex::new(Timestamp::now())));
-    let svc = service(
-        &store,
-        dir.path(),
-        &clock,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
+    let svc = service(&store, dir.path(), &clock, None);
     let head = store.head_seq(&AuthorityId::local()).unwrap();
     let req = OperationRequest {
         task_id: task.clone(),
@@ -957,14 +936,11 @@ fn killed_events(g: &G) -> Vec<EventEnvelope> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn abort_for_task_writes_killed_once() {
-    let g = setup(
-        "abort",
-        IN_PR,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
+    let g = setup("abort", IN_PR, None);
     let program = unique_mock_copy(g.dir.as_ref().unwrap(), "guarded-abort");
     let (tx, rx) = oneshot::channel();
     let h = g.spawn(g.push(SHA2), child_effect(program.clone(), tx));
+    g.decide(UserDecision::Approve).await;
     tokio::time::timeout(LONG, rx).await.unwrap().unwrap();
     assert!(image_running(&program));
     let op = g.store.operations_of(&g.task).unwrap().pop().unwrap();
@@ -998,14 +974,11 @@ async fn abort_for_task_writes_killed_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn dropped_caller_writes_killed_once() {
-    let g = setup(
-        "dropped",
-        IN_PR,
-        rules(vec![allow("push", PolicyClass::GitPush)]),
-    );
+    let g = setup("dropped", IN_PR, None);
     let program = unique_mock_copy(g.dir.as_ref().unwrap(), "guarded-drop");
     let (tx, rx) = oneshot::channel();
     let h = g.spawn(g.push(SHA2), child_effect(program.clone(), tx));
+    g.decide(UserDecision::Approve).await;
     tokio::time::timeout(LONG, rx).await.unwrap().unwrap();
     assert!(image_running(&program));
     // Dropping the caller's future (the task is dropped when the abort completes).

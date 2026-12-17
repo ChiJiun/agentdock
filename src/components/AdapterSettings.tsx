@@ -347,7 +347,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
           <div className="adapter-row-head"><strong>{c.suggested.label}</strong> <small>{c.source}</small></div>
           <code className="adapter-launch">{launchText(c.suggested.launch)}</code>
           <div className="adapter-actions">
-            <button type="button" disabled={added || !file || locked} onClick={() => void propose(current => append({ ...c.suggested, id: freeId(current.adapters, c.suggested.id) })(current))}>
+            <button type="button" disabled={added || !file || locked} onClick={() => void propose(current => isAdded(current.adapters, c.suggested) ? current : append({ ...c.suggested, id: freeId(current.adapters, c.suggested.id) })(current))}>
               {added ? tr('adapters.detected.added') : tr('adapters.detected.add')}
             </button>
           </div>
