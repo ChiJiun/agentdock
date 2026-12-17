@@ -173,6 +173,40 @@ fn analyze_unix(input: &str) -> Result<Lexical, DenyReason> {
     })
 }
 
+/// `raw` relative to the root it names as written (before any link is followed),
+/// `/`-separated: P4-1's lexical components minus those of `cwd` or of a canonical root (the
+/// longest that matches; case-folded under the Windows rules). `None` when `raw` does not parse
+/// or is below no root as written (it reaches the scope through a link outside it). `windows`
+/// selects the rules, like [`lexical_check`].
+pub fn lexical_relative(
+    raw: &str,
+    cwd: &std::path::Path,
+    roots: &[std::path::PathBuf],
+    windows: bool,
+) -> Option<String> {
+    let LexicalResult::Ok(input) = lexical_check(raw, windows) else {
+        return None;
+    };
+    let fold = |c: &String| {
+        if windows {
+            c.to_uppercase().to_lowercase()
+        } else {
+            c.clone()
+        }
+    };
+    let keys: Vec<String> = input.iter().map(fold).collect();
+    let skip = std::iter::once(cwd)
+        .chain(roots.iter().map(std::path::PathBuf::as_path))
+        .filter_map(|root| match lexical_check(root.to_str()?, windows) {
+            LexicalResult::Ok(c) => Some(c.iter().map(fold).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .filter(|root| keys.starts_with(root))
+        .map(|root| root.len())
+        .max()?;
+    Some(input.get(skip..)?.join("/"))
+}
+
 /// `CON`, `PRN`, `AUX`, `NUL`, `COM0`-`COM9`, `LPT0`-`LPT9` (also with superscript 1-3),
 /// `CONIN$`, `CONOUT$`; case-insensitive, with any extension and trailing spaces before it.
 fn is_reserved_device_name(comp: &str) -> bool {
@@ -455,6 +489,55 @@ mod tests {
             LexicalResult::Deny(DenyReason::NulByte)
         ));
     }
+    /// Moved from `agentdock-orchestrator` `client_fs.rs` (P4-7 PR 3b), assertions unchanged.
+    #[test]
+    fn lexical_relative_strips_the_root_as_written() {
+        use std::path::{Path, PathBuf};
+        let (cwd, canonical, sep) = if cfg!(windows) {
+            (r"C:\link\ws", r"D:\real\ws", '\\')
+        } else {
+            ("/link/ws", "/real/ws", '/')
+        };
+        let roots = [PathBuf::from(canonical)];
+        let rel = |raw: String| lexical_relative(&raw, Path::new(cwd), &roots, cfg!(windows));
+        let below =
+            |root: &str, rest: &str| format!("{root}{sep}{}", rest.replace('/', &sep.to_string()));
+        assert_eq!(rel(below(cwd, ".ssh/x")).as_deref(), Some(".ssh/x"));
+        assert_eq!(rel(below(canonical, "a/b")).as_deref(), Some("a/b"));
+        assert_eq!(rel(below(cwd, "a/../.env")).as_deref(), Some(".env"));
+        // Below no root as written (reached through a link outside the scope): refused.
+        let other = if cfg!(windows) { r"E:\other" } else { "/other" };
+        assert_eq!(rel(below(other, ".ssh/x")), None);
+        // The root itself is "", which the guards refuse.
+        assert_eq!(rel(cwd.to_owned()).as_deref(), Some(""));
+        assert_eq!(rel("a\0b".to_owned()), None);
+        if cfg!(windows) {
+            assert_eq!(
+                rel(r"c:\LINK\WS\.SSH\x".to_owned()).as_deref(),
+                Some(".SSH/x")
+            );
+        }
+    }
+
+    /// The rules come from the parameter, so every host runs both.
+    #[test]
+    fn lexical_relative_follows_the_platform_flag() {
+        use std::path::{Path, PathBuf};
+        let roots = [PathBuf::from(r"D:\real\ws")];
+        let win = |raw: &str| lexical_relative(raw, Path::new(r"C:\link\ws"), &roots, true);
+        assert_eq!(win(r"c:\LINK\WS\.SSH\x").as_deref(), Some(".SSH/x"));
+        assert_eq!(win(r"d:/Real/ws/sub/.env").as_deref(), Some("sub/.env"));
+        assert_eq!(win(r"D:\real\ws\.env::$DATA"), None);
+        assert_eq!(win(r"D:\real\ws\.env."), None);
+        assert_eq!(win(r"D:\real\ws\ENV~1"), None);
+        assert_eq!(win(r"D:\real\ws\..\x\.env"), None);
+        let roots = [PathBuf::from("/real/ws")];
+        let unix = |raw: &str| lexical_relative(raw, Path::new("/link/ws"), &roots, false);
+        assert_eq!(unix("/link/ws/.ssh/x").as_deref(), Some(".ssh/x"));
+        assert_eq!(unix("/REAL/ws/.env"), None);
+        assert_eq!(unix(r"/real/ws/a\b").as_deref(), Some(r"a\b"));
+    }
+
     #[test]
     fn unix_keeps_dotdot_for_the_os_walk() {
         let lex = analyze("/repo/link/../x", false).unwrap();

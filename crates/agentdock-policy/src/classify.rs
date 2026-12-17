@@ -309,6 +309,8 @@ use agentdock_core::ids::Sha256Hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::fs_guard::is_secret_read;
+use crate::path_scope::lexical::{lexical_check, lexical_relative, LexicalResult};
 use crate::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 
 mod rules;
@@ -437,6 +439,49 @@ pub struct Classification {
     pub paths: Vec<(String, ScopeDecision)>,
     /// `acp_permission_fingerprint(toolCallId, title)`.
     pub fingerprint: Sha256Hex,
+    /// P4-7 PR 3b: facts for `rules::exclude_from_auto` only; they never change `class`.
+    pub exclusions: AutoExclusions,
+}
+
+/// The ACP `kind` as the auto-approval path lists it (P4-7). `Other` = absent, `other`, `fetch`,
+/// `delete`, `move`, `switch_mode` and every string not listed here (fail closed for kinds added
+/// to ACP later).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutoKind {
+    Read,
+    Search,
+    Think,
+    Edit,
+    Execute,
+    #[default]
+    Other,
+}
+
+impl AutoKind {
+    fn of(kind: Option<&str>) -> Self {
+        match kind {
+            Some("read") => Self::Read,
+            Some("search") => Self::Search,
+            Some("think") => Self::Think,
+            Some("edit") => Self::Edit,
+            Some("execute") => Self::Execute,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a request does that an auto-approval of its class must not cover (P4-7 Q6, Q10–Q12).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoExclusions {
+    pub kind: AutoKind,
+    /// Some segment entered `git_rule` (any git invocation, whatever its class).
+    pub runs_git: bool,
+    /// A checked path with `PathIntent::Delete`, or a move field (`changes[*].move_path`,
+    /// `changes[*].update.move_path`, a `rawInput` key in `MOVE_DESTINATIONS`); never the kind.
+    pub delete_or_move: bool,
+    /// `is_secret_read` on a root-relative form (canonical or lexical) of a checked path that is
+    /// not `PathIntent::Cwd`; a path with no lexical form counts as secret.
+    pub secret_read: bool,
 }
 
 /// Per-level state while classifying.
@@ -481,6 +526,8 @@ pub(crate) struct Out {
     /// Round 10 (B2): working directories of `read_only` git commands; a workspace root that
     /// holds the directory must have `.git` itself (git would otherwise search above it).
     pub git_checks: Vec<String>,
+    /// P4-7 Q6, Q10: set on entry of `git_rule`, for every git invocation.
+    pub runs_git: bool,
 }
 
 impl Default for Out {
@@ -492,6 +539,7 @@ impl Default for Out {
             dir_checks: Vec::new(),
             program_checks: Vec::new(),
             git_checks: Vec::new(),
+            runs_git: false,
         }
     }
 }
@@ -770,6 +818,7 @@ pub(crate) fn analyze_text(
                 out.git_checks.push(p);
             }
         }
+        out.runs_git |= sub.runs_git;
     }
     class
 }
@@ -1797,6 +1846,10 @@ fn classify_permission_scanned(
 
     // The kind is agent-provided too: it can raise the class, never lower the command's.
     let kind = tool_call.get("kind").and_then(Value::as_str);
+    let mut exclusions = AutoExclusions {
+        kind: AutoKind::of(kind),
+        ..AutoExclusions::default()
+    };
     // Round 7: `workspace_edit` comes only from edit / delete / move tools that name their
     // paths in `locations`; a command under such a kind is not one.
     if matches!(kind, Some("edit" | "delete" | "move")) {
@@ -1908,6 +1961,10 @@ fn classify_permission_scanned(
     // File tools name their target in rawInput too (Claude Code: `file_path`, `notebook_path`,
     // search `path`); check it like a location.
     if let Some(raw) = raw_input.and_then(Value::as_object) {
+        // P4-7 Q12: a move field under any kind (`new_path` included).
+        exclusions.delete_or_move |= raw
+            .iter()
+            .any(|(k, v)| MOVE_DESTINATIONS.contains(&k.as_str()) && !v.is_null());
         let edit_kind = matches!(kind, Some("edit" | "delete" | "move"));
         // Round 8 (B3): write fields only under edit, delete and move.
         if !edit_kind && raw.keys().any(|k| WRITE_FIELDS.contains(&k.as_str())) {
@@ -2054,6 +2111,13 @@ fn classify_permission_scanned(
                     let moved = change
                         .get("move_path")
                         .or_else(|| nested.and_then(|u| u.get("move_path")));
+                    exclusions.delete_or_move |= [
+                        change.get("move_path"),
+                        nested.and_then(|u| u.get("move_path")),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| !v.is_null());
                     match moved {
                         None | Some(Value::Null) => {}
                         Some(Value::String(to)) => {
@@ -2093,6 +2157,7 @@ fn classify_permission_scanned(
             reasons: dedup(out.reasons),
             paths: Vec::new(),
             fingerprint,
+            exclusions: AutoExclusions::default(),
         };
     }
     // Round 7: a path too long or too deep is not handed to P4-1 or the file system.
@@ -2107,6 +2172,7 @@ fn classify_permission_scanned(
             reasons: dedup(out.reasons),
             paths: Vec::new(),
             fingerprint,
+            exclusions: AutoExclusions::default(),
         };
     }
     check_dirs(&mut out, &top, scope, base);
@@ -2176,15 +2242,73 @@ fn classify_permission_scanned(
                 out.raise(&top, PolicyClass::DestructiveCommand, "deletes a directory");
             }
         }
+        // P4-7 Q11, Q12: facts only; the class above is final.
+        exclusions.delete_or_move |= intent == PathIntent::Delete;
+        if intent != PathIntent::Cwd {
+            let canonical = match &decision {
+                ScopeDecision::Allow(p) => Some(root_relative(scope, p)),
+                _ => None,
+            };
+            exclusions.secret_read |= names_secret(canonical, &raw, scope, base, platform);
+        }
         paths.push((raw, decision));
     }
+    exclusions.runs_git = out.runs_git;
 
     Classification {
         class: out.class,
         reasons: dedup(out.reasons),
         paths,
         fingerprint,
+        exclusions,
     }
+}
+
+/// `p` relative to the scope root that holds it, `/`-separated (`""` for the root itself);
+/// `None` when it cannot be derived (not below the root, not UTF-8).
+fn root_relative(scope: &WorkspaceScope, p: &ScopedPath) -> Option<String> {
+    let root = scope.roots().get(p.root_index())?;
+    let rel = p.as_path().strip_prefix(root).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    Some(parts?.join("/"))
+}
+
+/// P4-7 Q11: `is_secret_read` on both root-relative forms of a checked path (`fs_guard` caller
+/// duty 1), never on the raw string (it fails closed on every absolute path). `canonical` is
+/// `Some` for an `Allow`ed path. An empty form (the path is a scope root) is not judged (the
+/// folder-search gap of the packet); a form that cannot be derived counts as secret. The lexical
+/// form strips the root holding the canonical `base`, so both forms are root-relative.
+fn names_secret(
+    canonical: Option<Option<String>>,
+    raw: &str,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+) -> bool {
+    let judge = |form: Option<String>| match form {
+        None => true,
+        Some(rel) => !rel.is_empty() && is_secret_read(&rel),
+    };
+    let windows = platform == Platform::Windows;
+    let lexical = if is_absolute(raw) {
+        scope
+            .roots()
+            .get(base.root_index())
+            .and_then(|root| lexical_relative(raw, root, scope.roots(), windows))
+    } else {
+        root_relative(scope, base).and_then(|prefix| {
+            let joined = if prefix.is_empty() {
+                raw.to_owned()
+            } else {
+                format!("{prefix}/{raw}")
+            };
+            match lexical_check(&joined, windows) {
+                LexicalResult::Ok(c) => Some(c.join("/")),
+                LexicalResult::Ask(_) | LexicalResult::Deny(_) => None,
+            }
+        })
+    };
+    canonical.is_some_and(judge) || judge(lexical)
 }
 
 #[cfg(test)]
