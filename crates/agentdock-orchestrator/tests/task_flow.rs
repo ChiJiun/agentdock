@@ -333,6 +333,7 @@ impl Fx {
                 artifacts: self.artifacts.clone(),
                 approvals,
                 trust: self.trust.clone(),
+                redactor: self.redactor.clone(),
                 projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
                 adapters: Arc::new(move |id: &AdapterId| {
                     (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
@@ -3870,6 +3871,7 @@ async fn repair_prompt_has_only_the_log_tail() {
     let text = prompt_text(prompts(&evs)[1]);
     assert!(text.contains("Exit code: 3"), "{text}");
     assert!(text.contains("END-MARK"), "the end of the log is quoted");
+    assert!(text.contains("cut to the last 8192 bytes"), "{text}");
     assert!(!text.contains("HEAD-MARK"), "the start of the log is not");
     assert!(!text.contains(&secret), "{text}");
     let quoted = text
@@ -4200,4 +4202,127 @@ async fn repair_prompt_does_not_hold_the_task_lock() {
     assert_eq!(closed.payload["outcome"], "abandoned");
     fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+/// §6 `session_config_copied_from_adapter`, the repair relaunch path (`repair.rs`, not the
+/// scheduler's `prepare`): the `repair` session of a T22 whose implementation session is gone
+/// carries the adapter's permission mode and `client_fs`, like the primary one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_copies_adapter_config() {
+    let (reached, release, hook) = gate_first();
+    // The mock answers no `session/set_mode`: the launch itself runs without the copied values.
+    let strip: Arc<dyn Fn(&mut SessionConfig) + Send + Sync> = Arc::new(|cfg| {
+        cfg.permission_mode = None;
+        cfg.client_fs = false;
+    });
+    let fx = Fx::with(
+        "repair-config",
+        Opts {
+            permission_mode: Some("plan".into()),
+            client_fs: true,
+            hooks: TaskTestHooks {
+                verify_before_lock: Some(hook),
+                edit_launch: Some(strip),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    release.notify_one();
+    fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+        .await;
+    let launched = fx.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 2, "the repair needed a relaunch");
+    assert_eq!(launched[0].role, SessionRole::Primary);
+    assert_eq!(launched[1].role, SessionRole::Repair);
+    assert_eq!(launched[1].supersedes.as_ref(), Some(&old));
+    for l in &launched {
+        assert_eq!(l.permission_mode.as_deref(), Some("plan"));
+        assert!(l.client_fs);
+    }
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+impl Fx {
+    /// A repair relaunch held right after its launch succeeded (`after_launch_ok`, second call):
+    /// the new session is `idle` but not handed over. Returns once the task is `running` (T22
+    /// written) and the hold was reached.
+    async fn relaunch_held_after_launch(
+        &self,
+        (reached, release): (&Notify, &Notify),
+        task: &TaskId,
+        old: &SessionId,
+        held: &Notify,
+    ) -> SessionId {
+        self.failed_run_with_dead_agent(reached, task, old).await;
+        release.notify_one();
+        tokio::time::timeout(LONG, held.notified())
+            .await
+            .expect("the relaunch reached after_launch_ok");
+        assert_eq!(self.state(task), TaskState::Running);
+        let new = self.wait_session(task, SessionState::Idle).await;
+        assert_ne!(&new, old);
+        assert_eq!(self.launched.lock().unwrap().len(), 2);
+        new
+    }
+}
+
+/// The relaunch's orphan guard: a cancel or a pause that lands after the new session launched
+/// but before it was handed over leaves no session behind: it is shut down with the outcome of
+/// the state the task is in, never registered, and no repair prompt reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_overtaken_leaves_no_orphan_session() {
+    for (kind, outcome, state) in [
+        ("cancel", "cancelled", TaskState::Cancelled),
+        ("pause", "abandoned", TaskState::Interrupted),
+    ] {
+        let (reached, release, hook) = gate_first();
+        let (held, release_held, hold) = gate_nth(2);
+        let fx = Fx::with(
+            &format!("repair-orphan-{kind}"),
+            Opts {
+                hooks: TaskTestHooks {
+                    verify_before_lock: Some(hook),
+                    after_launch_ok: Some(hold),
+                    ..TaskTestHooks::default()
+                },
+                ..Opts::default()
+            },
+        )
+        .await;
+        fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+        let (task, old) = fx.running_idle("SAY: ok").await;
+        let new = fx
+            .relaunch_held_after_launch((&reached, &release), &task, &old, &held)
+            .await;
+        if kind == "cancel" {
+            fx.svc().cancel(&task).await.unwrap();
+        } else {
+            fx.svc().pause(&task).await.unwrap();
+        }
+        assert_eq!(fx.state(&task), state);
+        let evs = fx.task_events(&task);
+        assert!(
+            session_change(&evs, &new, "idle", "closed").is_none(),
+            "the held relaunch still owns the new session"
+        );
+        release_held.notify_one();
+        fx.wait_events(&task, "the new session closed", |evs| {
+            session_change(evs, &new, "idle", "closed").is_some()
+        })
+        .await;
+        let evs = fx.task_events(&task);
+        let closed = session_change(&evs, &new, "idle", "closed").unwrap();
+        assert_eq!(closed.payload["outcome"], outcome, "{kind}");
+        assert_eq!(prompts(&evs).len(), 1, "{kind}: no repair prompt was sent");
+        assert_eq!(fx.state(&task), state);
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
 }

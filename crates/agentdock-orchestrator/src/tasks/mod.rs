@@ -298,6 +298,9 @@ pub struct TaskDeps {
     pub trust: Arc<TrustGate>,
     pub projects: ProjectLookup,
     pub adapters: AdapterLookup,
+    /// The app's redactor (known secrets, home directories): what leaves for an agent as a
+    /// repair prompt is redacted with it, the same one the stored logs were redacted with.
+    pub redactor: Arc<Redactor>,
 }
 
 /// What `create` was given, kept for this process.
@@ -334,9 +337,6 @@ pub(crate) struct Inner {
     pub(crate) tick_lock: tokio::sync::Mutex<()>,
     /// `hold_scheduling` … `release_scheduling`: `tick` schedules nothing (review #189).
     pub(crate) scheduling_held: AtomicBool,
-    /// Redacts what a repair prompt quotes (default rules; the quoted logs were redacted whole
-    /// with the app's known secrets when they were stored).
-    pub(crate) redactor: Redactor,
     pub(crate) hooks: TaskTestHooks,
 }
 
@@ -498,7 +498,6 @@ impl TaskService {
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),
-                redactor: Redactor::new(&[], &[]),
                 hooks: TaskTestHooks::default(),
             }),
         }

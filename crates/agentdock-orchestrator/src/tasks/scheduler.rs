@@ -895,6 +895,7 @@ mod tests {
             TaskDeps {
                 store: Arc::clone(&store),
                 artifacts: Arc::new(ArtifactStore::open(&dir.join("artifacts")).unwrap()),
+                redactor: Arc::new(agentdock_core::redact::Redactor::new(&[], &[])),
                 approvals: Arc::new(ApprovalService::new(
                     Arc::clone(&store),
                     dir.join("policy.json"),

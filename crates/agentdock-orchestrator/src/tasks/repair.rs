@@ -275,10 +275,11 @@ fn stop_message(reason: RepairStopReason, max: u8, failing: &BTreeSet<String>) -
 
 // ---- reading a check's log ----------------------------------------------------------------------
 
-/// The last [`REPAIR_LOG_TAIL_BYTES`] bytes of a stored check log. The artifact path must be
-/// relative and made of plain components, and the file a regular file (never a link): what lies
-/// outside the artifact root is never read.
-fn read_log_tail(root: &Path, artifact: &ArtifactRef) -> std::io::Result<Vec<u8>> {
+/// The last [`REPAIR_LOG_TAIL_BYTES`] bytes of a stored check log and whether the log is longer.
+/// The artifact path must be relative and made of plain components; the file is opened first, so
+/// what is checked (a regular file, inside the artifact root once links are resolved) is what is
+/// read: nothing outside the artifact root is ever read.
+fn read_log_tail(root: &Path, artifact: &ArtifactRef) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
     let relative = Path::new(&artifact.path);
     let plain = relative
@@ -288,16 +289,17 @@ fn read_log_tail(root: &Path, artifact: &ArtifactRef) -> std::io::Result<Vec<u8>
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
     let path = root.join(relative);
-    if !std::fs::symlink_metadata(&path)?.is_file() {
+    let mut file = std::fs::File::open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || !std::fs::canonicalize(&path)?.starts_with(std::fs::canonicalize(root)?) {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let len = meta.len();
     let tail = u64::try_from(REPAIR_LOG_TAIL_BYTES).unwrap_or(u64::MAX);
     file.seek(SeekFrom::Start(len.saturating_sub(tail)))?;
     let mut bytes = Vec::new();
     file.take(tail).read_to_end(&mut bytes)?;
-    Ok(bytes)
+    Ok((bytes, len > tail))
 }
 
 // ---- the service -------------------------------------------------------------------------------
@@ -364,7 +366,7 @@ impl TaskService {
         drop(slot);
         self.kick();
         if repaired {
-            let body = prompts::repair_section(&self.inner.redactor, &failed);
+            let body = prompts::repair_section(&self.inner.deps.redactor, &failed);
             self.send_to_implementation(&task, TaskState::Running, &body)
                 .await?;
         }
@@ -388,16 +390,20 @@ impl TaskService {
             let rows = store.checks_of(&id)?;
             Ok(failed
                 .into_iter()
-                .map(|r| FailedCheck {
-                    name: rows
-                        .iter()
-                        .find(|row| row.id == r.check_id)
-                        .map_or_else(|| r.check_id.as_str().to_owned(), |row| row.name.clone()),
-                    exit_code: r.exit_code,
-                    log: r
+                .map(|r| {
+                    let read = r
                         .artifact
                         .as_ref()
-                        .and_then(|a| read_log_tail(&root, a).ok()),
+                        .and_then(|a| read_log_tail(&root, a).ok());
+                    FailedCheck {
+                        name: rows
+                            .iter()
+                            .find(|row| row.id == r.check_id)
+                            .map_or_else(|| r.check_id.as_str().to_owned(), |row| row.name.clone()),
+                        exit_code: r.exit_code,
+                        truncated: read.as_ref().is_some_and(|(_, cut)| *cut),
+                        log: read.map(|(bytes, _)| bytes),
+                    }
                 })
                 .collect())
         })
@@ -735,12 +741,34 @@ mod tests {
             bytes: 0,
         };
         let root = dir.join("sha256");
-        let tail = read_log_tail(&dir, &artifact("sha256/a.log")).unwrap();
+        let (tail, cut) = read_log_tail(&dir, &artifact("sha256/a.log")).unwrap();
+        assert!(cut);
         assert_eq!(tail.len(), REPAIR_LOG_TAIL_BYTES);
         assert!(tail.ends_with(b"TAIL") && !tail.starts_with(b"HEAD"));
         for bad in ["../outside.log", "sha256/../outside.log", "", "/etc/hosts"] {
             assert!(read_log_tail(&root, &artifact(bad)).is_err(), "{bad}");
         }
+        std::fs::write(dir.join("sha256").join("short.log"), b"tiny").unwrap();
+        let (short, cut) = read_log_tail(&dir, &artifact("sha256/short.log")).unwrap();
+        assert_eq!((short.as_slice(), cut), (&b"tiny"[..], false));
+        // A link inside the root that points outside it is not followed.
+        if link_file(
+            &dir.join("outside.log"),
+            &dir.join("sha256").join("link.log"),
+        ) {
+            let err = read_log_tail(&dir, &artifact("sha256/link.log")).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        } else {
+            eprintln!("skipped: this account cannot create symbolic links");
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn link_file(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        made.is_ok()
     }
 }
