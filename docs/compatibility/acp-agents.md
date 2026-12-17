@@ -64,6 +64,17 @@ Open risks (all unverified until the owner runs the E2E):
 | `executable` | A real binary exists (claude-agent-acp standalone release, Grok Build `grok.exe`, a Rust build) | `program args...` | Must be the real `.exe`. `.cmd`, `.bat` and `.ps1` are rejected case-insensitively (also `x.cmd.` and `x.cmd:stream`), and so are UNC paths. |
 | `node_script` | npm global install | `node <package>/dist/index.js args...` | `node` is `node.exe` found in an **absolute** `PATH` entry; the script must be a `.js`, `.mjs` or `.cjs` file inside a `node_modules` package. Replaces npm's `.cmd` shim. |
 
+### Where discovery looks for npm packages
+
+Discovery runs no program, so it does not call `npm prefix -g`; it reads the places that decide the prefix instead. Roots, in the order that decides ids (the first install of an agent is `claude`, later ones `claude-2`, ...; each candidate's label carries the package version and its source text the directory):
+
+1. `prefix=` in the user `%USERPROFILE%\.npmrc` (`$HOME/.npmrc`), then in `<node prefix>/etc/npmrc` (npm's global config). Only the `prefix` line is kept; every other line, registry `_authToken` included, is discarded as soon as its key is seen. Values that are relative, contain `${`, start with `~` or sit in a file over 64 KiB are ignored.
+2. The prefix of the first `node` on an absolute `PATH` entry (`<dir>\node_modules` on Windows, `<dir>/../lib/node_modules` on Unix).
+3. Windows, nvm-windows: `%NVM_SYMLINK%\node_modules`, then `%NVM_HOME%\installs\<version>\node_modules` for real (non-junction) directories named `vX.Y.Z`, newest version first, at most 32.
+4. `%APPDATA%\npm\node_modules`, `%NPM_CONFIG_PREFIX%\node_modules` (Windows); `$NPM_CONFIG_PREFIX/lib/node_modules`, `$HOME/.npm-global/lib/node_modules`, `/usr/local/lib/node_modules`, `/usr/lib/node_modules` (Unix).
+
+The same package in several roots is listed once per file with its own version. Not covered: nvm for Unix (`$NVM_DIR/versions/node/<v>`), nvm-windows' legacy `%NVM_HOME%\v<version>` layout, and `npm_config_prefix` set only in the process environment of npm itself. The `node` of a candidate is still the first one on `PATH` (for nvm-windows a shim), not the `node` that belongs to the root's version.
+
 ### Why not the npm `.cmd` shim
 
 - AgentDock never goes through `cmd.exe` (CONVENTIONS section 7; argument-escaping bugs of the BatBadBut class), so `%APPDATA%\npm\claude-agent-acp.cmd` cannot be started at all (P3-2 rejects it).
