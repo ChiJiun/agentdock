@@ -48,6 +48,10 @@ impl CheckRunSlot {
     pub(super) fn task_id(&self) -> &TaskId {
         &self.task
     }
+
+    pub(super) fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
 }
 
 impl Drop for CheckRunSlot {
@@ -475,11 +479,8 @@ impl TaskService {
             hook().await;
         }
         if results.iter().any(|r| r.state == CheckFinishState::Failed) {
-            // "Cancel" of the Checks tab stops the run: what it had found writes nothing, like
-            // an `errored` / `cancelled` run (the user re-runs or continues by hand).
-            if slot.cancel.is_cancelled() {
-                return Ok(());
-            }
+            // A run cancelled in the Checks tab writes nothing: `repair` decides it in the
+            // transaction that would write T22.
             return self.repair(slot, round, &results).await;
         }
         let passed =

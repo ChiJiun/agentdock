@@ -622,10 +622,16 @@ impl TaskService {
                     PromptOrigin::Orchestrator,
                 )
             }
-            Prompt::Handoff => (
-                prompts::handoff_prompt(&row.objective, issue_url.as_deref()),
-                PromptOrigin::Handoff,
-            ),
+            Prompt::Handoff => {
+                let handoff = prompts::handoff_prompt(&row.objective, issue_url.as_deref());
+                // Owner decision (#227): a repair prompt that never reached an agent goes with
+                // the handoff, as the repair relaunch sends it.
+                let text = match self.undelivered_repair(task).await {
+                    Some(body) => format!("{handoff}\n\n{body}"),
+                    None => handoff,
+                };
+                (text, PromptOrigin::Handoff)
+            }
         };
         tokio::spawn(async move {
             if let Err(e) = rt.prompt(&text, origin).await {
