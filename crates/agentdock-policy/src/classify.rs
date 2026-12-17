@@ -3,8 +3,9 @@
 //! [`classify_permission`] turns an ACP `session/request_permission` `toolCall` into the
 //! contract's [`PolicyClass`] and checks every path it names with the P4-1 workspace scope.
 //! It looks only at `kind`, `rawInput` (the command) and `locations`; the agent-written `title` is
-//! used for the approval fingerprint and never for the class. `content` is read only for whether
-//! it holds a diff (an auto-approval fact, never the class).
+//! used for the approval fingerprint and never for the class. `content` is read only for its
+//! diffs: each diff's path is checked like a location, and a diff of a location is an
+//! auto-approval fact (never the class).
 //!
 //! # How a command is classified
 //!
@@ -288,8 +289,8 @@
 //! `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
 //! `git -C`, `rawInput.cwd`
 //! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
-//! every move destination, nested ones included) of `rawInput.changes`, and every
-//! `locations[].path` are checked
+//! every move destination, nested ones included) of `rawInput.changes`, every
+//! `locations[].path` and the `path` of every `content` diff are checked
 //! with [`WorkspaceScope::check`]. A malformed field is `unclassified`. On Windows the paths are
 //! the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
@@ -1389,18 +1390,49 @@ fn shows_raw_input(raw_input: Option<&Value>) -> bool {
         .is_some_and(|raw| raw.values().any(|v| !v.is_null()))
 }
 
-/// `content` holds an ACP `Diff` (`type: diff` with a string `path` and `newText`).
-fn has_diff(tool_call: &Value) -> bool {
+/// `content` holds an ACP `Diff` (`type: diff` with a string `path` and `newText`) of a location:
+/// its path has the [`lexical_form`] of a `locations[].path` (#252 review: a diff of another file
+/// shows nothing of the request).
+fn has_diff(
+    tool_call: &Value,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+) -> bool {
+    let form = |p: &str| lexical_form(p, scope, base, platform);
+    let located: Vec<String> = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.get("path").and_then(Value::as_str))
+        .filter_map(form)
+        .collect();
     tool_call
         .get("content")
         .and_then(Value::as_array)
         .is_some_and(|items| {
             items.iter().any(|item| {
                 item.get("type").and_then(Value::as_str) == Some("diff")
-                    && item.get("path").is_some_and(Value::is_string)
                     && item.get("newText").is_some_and(Value::is_string)
+                    && item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(form)
+                        .is_some_and(|d| located.contains(&d))
             })
         })
+}
+
+/// The `path` of every `content` item of `type: diff` (written by the tool).
+fn diff_paths(tool_call: &Value) -> impl Iterator<Item = &str> {
+    tool_call
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+        .filter_map(|item| item.get("path").and_then(Value::as_str))
 }
 
 /// A non-null `rawInput` field of [`THINK_FIELDS`], compared in lower case.
@@ -2214,10 +2246,16 @@ fn classify_permission_scanned(
             ),
         }
     }
+    // #252 review: a diff's path is written; P4-1 checks it like a location.
+    checks.extend(diff_paths(tool_call).map(|p| (p.to_owned(), PathIntent::Write, true)));
     // P4-7 (#250 review): what the classifier cannot see is never auto-approved. codex-acp
     // 2.9.0's patch request has neither `rawInput` nor a diff, so an update, a delete and a
-    // move look alike; Gemini CLI 0.72 sends a diff instead (`opaque_requests_never_auto`).
-    if kind == Some("edit") && !shows_raw_input(raw_input) && !has_diff(tool_call) {
+    // move look alike; Gemini CLI 0.72 sends a diff of its location instead
+    // (`opaque_requests_never_auto`).
+    if kind == Some("edit")
+        && !shows_raw_input(raw_input)
+        && !has_diff(tool_call, scope, base, platform)
+    {
         exclusions.delete_or_move = true;
     }
     // Gemini CLI 0.72 sends `Kind.Agent` (remote agent calls) as `think` without `rawInput`.
