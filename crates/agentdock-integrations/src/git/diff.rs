@@ -108,7 +108,7 @@ pub enum DiffError {
 }
 
 /// File name (ASCII case-insensitive) is `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`,
-/// `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa`, `*.keystore`, `*.jks`, `credentials.json`,
+/// `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`, `*.keystore`, `*.jks`, `credentials.json`,
 /// `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `.git-credentials`, `.dockercfg` or
 /// `service-account*.json`; or `credentials` directly under a `.aws` directory, or `config.json`
 /// directly under a `.docker` directory. Windows aliases of the same file also count: the name
@@ -141,11 +141,10 @@ fn sensitive_name(name: &str) -> bool {
         || [".pem", ".key", ".pfx", ".p12", ".keystore", ".jks"]
             .iter()
             .any(|ext| name.ends_with(ext))
-        || ["id_rsa", "id_ed25519", "id_ecdsa"]
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
             .iter()
             .any(|p| name.starts_with(p))
         || [
-            "id_dsa",
             "credentials.json",
             ".npmrc",
             ".pypirc",
