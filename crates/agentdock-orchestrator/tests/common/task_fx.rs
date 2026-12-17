@@ -118,6 +118,7 @@ pub struct Launched {
     pub supersedes: Option<SessionId>,
     pub permission_mode: Option<String>,
     pub client_fs: bool,
+    pub agent_config_paths: Vec<String>,
 }
 
 pub struct Opts {
@@ -309,6 +310,7 @@ impl Fx {
                 supersedes: cfg.supersedes_session_id.clone(),
                 permission_mode: cfg.permission_mode.clone(),
                 client_fs: cfg.client_fs,
+                agent_config_paths: cfg.agent_config_paths.clone(),
             });
             if let Some(f) = &user_on_launch {
                 f(cfg);

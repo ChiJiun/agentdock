@@ -182,6 +182,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         supersedes_session_id: _,
         permission_mode,
         client_fs,
+        agent_config_paths,
     } = base;
     SessionConfig {
         task_id,
@@ -198,6 +199,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         supersedes_session_id: None,
         permission_mode,
         client_fs,
+        agent_config_paths,
     }
 }
 
@@ -386,20 +388,28 @@ impl TaskService {
         }
         let trust = Arc::clone(&self.inner.deps.trust);
         let (root, wt) = (plan.repo.as_path().to_path_buf(), cwd.clone());
-        let checked = blocking(move || Ok(trust.check_before_launch(&root, &wt))).await?;
-        if let Err(e) = checked {
-            // Fail closed, as the coding launch does; a refusal that a newer round overtook
-            // writes nothing (`launch: Some(generation)`).
-            tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the reviewer launch");
-            let exit = PhaseExit::SafetyPause {
-                reason: InterruptionReason::WorkspaceTrustRequired,
-                expected: TaskState::Review,
-                launch: Some(generation),
-            };
-            let paused = self.phase_exit(task, exit).await;
-            self.drop_round(task, generation).await;
-            return paused.map(|()| None);
-        }
+        let checked = blocking(move || {
+            Ok(trust
+                .check_before_launch(&root, &wt)
+                .and_then(|()| trust.agent_config_paths()))
+        })
+        .await?;
+        let agent_config_paths = match checked {
+            Ok(paths) => paths,
+            Err(e) => {
+                // Fail closed, as the coding launch does; a refusal that a newer round overtook
+                // writes nothing (`launch: Some(generation)`).
+                tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the reviewer launch");
+                let exit = PhaseExit::SafetyPause {
+                    reason: InterruptionReason::WorkspaceTrustRequired,
+                    expected: TaskState::Review,
+                    launch: Some(generation),
+                };
+                let paused = self.phase_exit(task, exit).await;
+                self.drop_round(task, generation).await;
+                return paused.map(|()| None);
+            }
+        };
 
         let adapter_id = self
             .adapter_of(task)
@@ -416,7 +426,15 @@ impl TaskService {
                     "no implementation session to review".into(),
                 ))
             })?;
-        let base = self.session_config(task, &adapter_id, &adapter, SessionRole::Review, None, cwd);
+        let base = self.session_config(
+            task,
+            &adapter_id,
+            &adapter,
+            SessionRole::Review,
+            None,
+            cwd,
+            agent_config_paths,
+        );
         let cfg = reviewer_config(base, parent);
         let secrets = cfg.known_secrets.clone();
         Ok(Some(Prepared {

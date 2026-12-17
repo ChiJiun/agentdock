@@ -1112,6 +1112,10 @@ async fn session_config_copied_from_adapter() {
     for l in &launched {
         assert_eq!(l.permission_mode.as_deref(), Some("plan"));
         assert!(l.client_fs);
+        // P4-6b: the effective trust rules reach the ACP fs guard (instruction rules excluded).
+        assert!(l.agent_config_paths.contains(&".mcp.json".to_owned()));
+        assert!(l.agent_config_paths.contains(&".claude/hooks".to_owned()));
+        assert!(!l.agent_config_paths.contains(&"AGENTS.md".to_owned()));
     }
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;

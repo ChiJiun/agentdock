@@ -189,6 +189,10 @@ async fn reviewer_is_fresh_child_review_role() {
         "the reviewer reads the task worktree"
     );
     assert!(l.supersedes.is_none());
+    assert!(
+        l.agent_config_paths.contains(&".mcp.json".to_owned()),
+        "the reviewer gets the same fs-guard paths as the coding session"
+    );
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
