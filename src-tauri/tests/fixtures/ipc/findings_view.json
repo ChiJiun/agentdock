@@ -1,3 +1,3 @@
 {
-  "error_codes": ["unverified_items", "reviewer_running"]
+  "error_codes": ["reviewer_running", "unverified_items"]
 }

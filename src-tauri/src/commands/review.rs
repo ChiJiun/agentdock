@@ -121,7 +121,9 @@ mod tests {
         // `task_error_table!` (tasks.rs) yields one sample per `TaskError` variant, and
         // `task_error_codes_match_fixture` checks the same samples against `task_view.json`.
         let samples = task_error_samples();
-        let codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
+        let mut codes: Vec<&str> = samples.iter().filter_map(review_only_code).collect();
+        // The fixture lists the codes sorted (P8-3 §3), not in `TaskError` order.
+        codes.sort_unstable();
         assert_eq!(fixture["error_codes"], serde_json::json!(codes));
         for e in &samples {
             let out = review_error(e);

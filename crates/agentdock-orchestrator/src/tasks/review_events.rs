@@ -11,14 +11,16 @@ use agentdock_core::payload::session::{
     ReviewVerdict, ReviewVerdictError, SessionReviewVerdictRecordedPayload,
     SessionSummaryRecordedPayload,
 };
-use agentdock_core::redact::{MAX_TEXT_CHARS, REDACTION_POLICY_VERSION};
+use std::collections::BTreeSet;
+
+use agentdock_core::redact::{RedactionRule, Redactor, MAX_TEXT_CHARS, REDACTION_POLICY_VERSION};
 use agentdock_core::{
     Actor, ActorKind, AdapterId, EventBody, EventEnvelope, GitSha, ProjectId, Redaction, SessionId,
     SummaryId, TaskId, Timestamp,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 
-use super::verdict::Verdict;
+use super::verdict::{Finding, Verdict};
 use super::TaskError;
 
 /// Which reviewer session the verdict belongs to and what it was briefed with.
@@ -60,17 +62,48 @@ pub fn error_kind(kind: ReviewVerdictError) -> &'static str {
 }
 
 /// The verdict as the summary stores it: the struct's JSON in field order, so equal verdicts
-/// give equal text. The findings were parsed from the reviewer's stored (already redacted)
-/// message deltas, so no new secret enters here.
+/// give equal text. It does not redact: the redactor sees the delta's raw text, but this JSON
+/// holds the parsed strings, where a `\u0073k-ant-...` escape has become plain text. Callers
+/// store [`redact_verdict`]'s result, which [`write_verdict`] does.
 pub fn canonical_json(verdict: &Verdict) -> String {
     // A derived `Serialize` of strings, numbers and options does not fail.
     serde_json::to_string(verdict).unwrap_or_default()
 }
 
+/// The verdict with every string of every finding passed through `redactor`, and the rules that
+/// fired. The strings are the decoded ones, so a JSON escape of a secret is caught here and not
+/// by the redactor's pass over the delta's raw text.
+pub fn redact_verdict(
+    verdict: &Verdict,
+    redactor: &Redactor,
+) -> (Verdict, BTreeSet<RedactionRule>) {
+    let mut rules = BTreeSet::new();
+    let mut clean = |text: &str| {
+        let red = redactor.redact_text(text);
+        rules.extend(red.applied);
+        red.value
+    };
+    let mut finding = |f: &Finding| Finding {
+        title: clean(&f.title),
+        category: clean(&f.category),
+        file: f.file.as_deref().map(&mut clean),
+        line: f.line,
+        detail: clean(&f.detail),
+    };
+    let out = Verdict {
+        verdict: verdict.verdict,
+        blocking: verdict.blocking.iter().map(&mut finding).collect(),
+        suggestions: verdict.suggestions.iter().map(&mut finding).collect(),
+    };
+    (out, rules)
+}
+
 /// Appends, in the caller's transaction:
 /// - `Ok(verdict)`: `session.summary_recorded{agent_generated, completion}` (actor adapter,
-///   content = [`canonical_json`]) and `session.review_verdict_recorded` (actor orchestrator).
-///   A canonical JSON over the 65,536-character text limit is recorded as `Err(TooLarge)`.
+///   content = [`canonical_json`] of [`redact_verdict`]'s result, `applied_rules` = the rules
+///   that fired) and `session.review_verdict_recorded` (actor orchestrator).
+///   A canonical JSON over the 65,536-character text limit (checked after redaction, never
+///   truncated) is recorded as `Err(TooLarge)`.
 /// - `Err(kind)`: a host summary "verdict unparseable: <kind>" (actor orchestrator) and
 ///   `session.review_verdict_recorded{unparseable, error: kind}`.
 ///
@@ -81,18 +114,24 @@ pub fn write_verdict(
     tx: &mut Tx<'_>,
     store: &Store,
     ctx: &VerdictContext,
+    redactor: &Redactor,
     parsed: Result<Verdict, ReviewVerdictError>,
 ) -> Result<VerdictRecorded, TaskError> {
-    let (parsed, canonical) = match parsed {
+    let (parsed, canonical, rules) = match parsed {
         Ok(verdict) => {
+            let (verdict, rules) = redact_verdict(&verdict, redactor);
             let canonical = canonical_json(&verdict);
             if canonical.chars().count() > MAX_TEXT_CHARS {
-                (Err(ReviewVerdictError::TooLarge), String::new())
+                (
+                    Err(ReviewVerdictError::TooLarge),
+                    String::new(),
+                    BTreeSet::new(),
+                )
             } else {
-                (Ok(verdict), canonical)
+                (Ok(verdict), canonical, rules)
             }
         }
-        err => (err, String::new()),
+        err => (err, String::new(), BTreeSet::new()),
     };
     let through_seq = last_session_seq(tx, store, &ctx.session_id)?;
     let summary_id = SummaryId::generate();
@@ -130,6 +169,7 @@ pub fn write_verdict(
         store,
         ctx,
         summary_actor,
+        &rules,
         EventBody::SessionSummaryRecorded(SessionSummaryRecordedPayload {
             summary_id: summary_id.clone(),
             source,
@@ -146,6 +186,7 @@ pub fn write_verdict(
         store,
         ctx,
         orchestrator(),
+        &BTreeSet::new(),
         EventBody::SessionReviewVerdictRecorded(SessionReviewVerdictRecordedPayload {
             verdict: recorded.verdict,
             head_sha: ctx.head_sha.clone(),
@@ -188,6 +229,7 @@ fn append(
     store: &Store,
     ctx: &VerdictContext,
     actor: Actor,
+    rules: &BTreeSet<RedactionRule>,
     body: EventBody,
 ) -> Result<(), TaskError> {
     let now = Timestamp::now();
@@ -200,7 +242,7 @@ fn append(
         &body,
         Redaction {
             policy_version: REDACTION_POLICY_VERSION,
-            applied_rules: vec![],
+            applied_rules: rules.iter().map(|r| r.as_str().to_owned()).collect(),
         },
         now,
         now,

@@ -40,9 +40,7 @@ pub struct Finding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Verdict {
     pub verdict: ReviewVerdict,
-    #[serde(default)]
     pub blocking: Vec<Finding>,
-    #[serde(default)]
     pub suggestions: Vec<Finding>,
 }
 
@@ -303,7 +301,7 @@ mod tests {
         assert_eq!(
             parse(&block(
                 N,
-                r#"{"verdict":"mergeable","blocking":[{"title":"t","category":"Bad"}]}"#
+                r#"{"verdict":"mergeable","blocking":[{"title":"t","category":"Bad"}],"suggestions":[]}"#
             )),
             Err(ReviewVerdictError::BadJson),
             "a bad category is BadJson even though the verdict is also inconsistent"
@@ -368,6 +366,10 @@ mod tests {
             r#"{"verdict":"unknown","blocking":[],"suggestions":[]}"#,
             r#"{"blocking":[],"suggestions":[]}"#,
             r#"{"verdict":"mergeable","blocking":"none"}"#,
+            // Both arrays are required (§4): an omitted one is not an empty one.
+            r#"{"verdict":"mergeable"}"#,
+            r#"{"verdict":"mergeable","blocking":[]}"#,
+            r#"{"verdict":"mergeable","suggestions":[]}"#,
             // The reviewer cannot write the host's own verdict.
             r#"{"verdict":"unparseable","blocking":[],"suggestions":[]}"#,
         ] {

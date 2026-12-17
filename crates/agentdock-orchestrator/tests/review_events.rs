@@ -17,6 +17,7 @@ use agentdock_core::payload::session::{
     MessageChannel, ReviewVerdict, ReviewVerdictError, SessionMessageDeltaPayload,
 };
 use agentdock_core::payload::TaskCreatedPayload;
+use agentdock_core::redact::Redactor;
 use agentdock_core::{
     ActorKind, AuthorityId, EventBody, EventEnvelope, GitSha, PolicyClass as WireClass, ProjectId,
     SessionId, SessionOutcome, SessionRole, Sha256Hex, TaskId, TaskState, TaskTrigger, TurnId,
@@ -352,18 +353,29 @@ fn record(
     ctx: &VerdictContext,
     parsed: Result<Verdict, ReviewVerdictError>,
 ) -> Result<VerdictRecorded, TaskError> {
+    record_with(h, ctx, &Redactor::new(&[], &[]), parsed)
+}
+
+fn record_with(
+    h: &H,
+    ctx: &VerdictContext,
+    redactor: &Redactor,
+    parsed: Result<Verdict, ReviewVerdictError>,
+) -> Result<VerdictRecorded, TaskError> {
     let store = Arc::clone(&h.env.store);
     let mut out = None;
-    let _ = store.transact(|tx| match write_verdict(tx, &store, ctx, parsed) {
-        Ok(v) => {
-            out = Some(Ok(v));
-            Ok(())
-        }
-        Err(e) => {
-            out = Some(Err(e));
-            Err(agentdock_store::Error::Rejected("rolled back".into()))
-        }
-    });
+    let _ = store.transact(
+        |tx| match write_verdict(tx, &store, ctx, redactor, parsed) {
+            Ok(v) => {
+                out = Some(Ok(v));
+                Ok(())
+            }
+            Err(e) => {
+                out = Some(Err(e));
+                Err(agentdock_store::Error::Rejected("rolled back".into()))
+            }
+        },
+    );
     out.expect("the closure ran")
 }
 
@@ -471,6 +483,109 @@ async fn write_verdict_blocking_counts_findings() {
     assert_eq!(verdicts[0].payload["verdict"], "blocking");
     assert_eq!(verdicts[0].payload["blocking_count"], 2);
     assert_eq!(verdicts[0].payload["suggestion_count"], 1);
+    rt.shutdown(SessionOutcome::Failed).await.unwrap();
+    coding_rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&h.env.store);
+}
+
+/// Windows of `len` characters of `text`.
+fn windows(text: &str, len: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    chars.windows(len).map(|w| w.iter().collect()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn escaped_api_key_in_a_finding_is_redacted_in_the_summary() {
+    let h = harness("verdict escaped key");
+    let (sid, rt, coding_rt) = review_setup(&h).await;
+    // `\u0073` is an `s`: the raw text has no `sk-ant-`, the parsed title has.
+    let json = r#"{"verdict":"blocking","blocking":[{"title":"leak \u0073k-ant-api03-abcdefghijklmnopqrstuvwxyz0123","category":"security","file":"\u0073k-ant-api03-zyxwvutsrqponmlkjihgfedcba9876.rs","detail":"d \u0073k-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZ4567"}],"suggestions":[]}"#;
+    let redactor = Redactor::new(&[], &[]);
+    let raw = block(json);
+    assert!(
+        !raw.contains("sk-ant"),
+        "the escape hides the key from the raw text"
+    );
+    assert!(
+        redactor.redact_text(&raw).applied.is_empty(),
+        "the redactor does not see the key in the raw text: this is the bypass"
+    );
+    let verdict = parse(json).unwrap();
+    assert!(verdict.blocking[0].title.contains("sk-ant-api03-"));
+    assert!(canonical_json(&verdict).contains("sk-ant-api03-"));
+
+    record_with(&h, &context(&h, &sid), &redactor, Ok(verdict)).unwrap();
+    let (summaries, _) = verdict_events(&h.env.events(), &sid);
+    let content = summaries[0].payload["content"]["text"].as_str().unwrap();
+    assert!(!content.contains("sk-"), "{content}");
+    assert!(content.contains("[REDACTED:api_key]"), "{content}");
+    let rules = summaries[0].redaction.applied_rules.clone();
+    assert!(rules.contains(&"api_key".to_owned()), "{rules:?}");
+    rt.shutdown(SessionOutcome::Failed).await.unwrap();
+    coding_rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&h.env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn escaped_known_secret_in_a_finding_is_redacted_in_the_summary() {
+    let h = harness("verdict escaped secret");
+    let (sid, rt, coding_rt) = review_setup(&h).await;
+    let secret = "Zx9-quartz-8Vb";
+    let json = r#"{"verdict":"blocking","blocking":[{"title":"t","category":"bug","detail":"the token is \u005ax9-quartz-8Vb ok"}],"suggestions":[{"title":"\u005ax9-quartz-8Vb","category":"style"}]}"#;
+    let redactor = Redactor::new(&[secret.to_owned()], &[]);
+    let raw = block(json);
+    assert!(!raw.contains(secret));
+    assert!(
+        redactor.redact_text(&raw).applied.is_empty(),
+        "the raw text does not match the known secret"
+    );
+    let verdict = parse(json).unwrap();
+    assert!(verdict.blocking[0].detail.contains(secret));
+
+    record_with(&h, &context(&h, &sid), &redactor, Ok(verdict)).unwrap();
+    let (summaries, _) = verdict_events(&h.env.events(), &sid);
+    let content = summaries[0].payload["content"]["text"].as_str().unwrap();
+    for w in windows(secret, 4) {
+        assert!(!content.contains(&w), "{w:?} in {content}");
+    }
+    assert!(content.contains("[REDACTED:known_secret]"), "{content}");
+    assert!(summaries[0]
+        .redaction
+        .applied_rules
+        .contains(&"known_secret".to_owned()));
+    rt.shutdown(SessionOutcome::Failed).await.unwrap();
+    coding_rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&h.env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn size_limit_applies_after_redaction() {
+    let h = harness("verdict redaction growth");
+    let (sid, rt, coding_rt) = review_setup(&h).await;
+    // Each 8-character secret becomes the longer `[REDACTED:known_secret]`.
+    let secret = "AAAAAAAA";
+    let detail = format!("{secret} ").repeat(120);
+    let one = format!(r#"{{"title":"t","category":"bug","detail":"{detail}"}}"#);
+    let list = vec![one; 25].join(",");
+    let json = format!(r#"{{"verdict":"blocking","blocking":[{list}],"suggestions":[]}}"#);
+    let redactor = Redactor::new(&[secret.to_owned()], &[]);
+    let verdict = parse(&json).expect("the block parses");
+    let before = canonical_json(&verdict).chars().count();
+    let (red, rules) =
+        agentdock_orchestrator::tasks::review_events::redact_verdict(&verdict, &redactor);
+    let after = canonical_json(&red).chars().count();
+    assert!(rules.iter().any(|r| r.as_str() == "known_secret"));
+    assert!(before <= agentdock_core::redact::MAX_TEXT_CHARS, "{before}");
+    assert!(after > agentdock_core::redact::MAX_TEXT_CHARS, "{after}");
+
+    let recorded = record_with(&h, &context(&h, &sid), &redactor, Ok(verdict)).unwrap();
+    assert_eq!(recorded.error, Some(ReviewVerdictError::TooLarge));
+    let (summaries, _) = verdict_events(&h.env.events(), &sid);
+    assert_eq!(
+        summaries[0].payload["content"]["text"],
+        "verdict unparseable: too_large"
+    );
+    assert!(summaries[0].redaction.applied_rules.is_empty());
     rt.shutdown(SessionOutcome::Failed).await.unwrap();
     coding_rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
     assert_replays(&h.env.store);
