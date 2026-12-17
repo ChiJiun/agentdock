@@ -43,6 +43,6 @@ pub use rules::{
     BUILTIN_PATH_SCOPE, BUILTIN_REVIEWER_READ_ONLY,
 };
 pub use rules_edit::{
-    load_with_digest, policy_settings_view, ClassSetting, ClassState, PolicyDigest,
-    PolicyFileErrorKind, PolicyFileState, PolicySettingsView,
+    load_with_digest, policy_settings_view, save_toggles, ClassSetting, ClassState, PolicyDigest,
+    PolicyEditError, PolicyFileErrorKind, PolicyFileState, PolicySettingsView,
 };
