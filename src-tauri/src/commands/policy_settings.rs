@@ -1,14 +1,10 @@
-//! Settings → Approvals commands (P4-7 PR 4). The frontend sends the three switches it changed,
-//! the digest of the file it showed and, for a switch turned on, the classes the user confirmed;
-//! it never sends a path or a rule. Loosening is confirmed again in the backend
-//! (`save_toggles`), tightening applies at once.
-//!
-//! IPC-only values (CONVENTIONS §0 rule 10 (a); PR 5a mirrors them to TS through
-//! `src-tauri/tests/fixtures/ipc/policy_settings_view.json`): the error codes of
-//! [`policy_edit_error_code`] plus `starting` / `startup_failed` of `AppState::ready`, and the
-//! `ClassState`, `PolicyFileState` and `PolicyFileErrorKind` strings of the view. Argument keys
-//! are Tauri's default camelCase (`toggles`, `digest`, `confirmLoosen`). Messages come from
-//! `PolicyEditError`'s `Display` (a key path, a rule id or a class name, never file content).
+//! IPC-only values: the error codes of [`policy_edit_error_code`] plus `starting` /
+//! `startup_failed` of `AppState::ready`, and the `ClassState`, `PolicyFileState` and
+//! `PolicyFileErrorKind` strings of the view (mirrored by
+//! `src-tauri/tests/fixtures/ipc/policy_settings_view.json`). Argument keys are Tauri's default
+//! camelCase (`toggles`, `digest`, `confirmLoosen`). The frontend never sends a path or a rule,
+//! and loosening is confirmed again by `save_toggles`. Messages come from `PolicyEditError`'s
+//! `Display`: a key path, a rule id or a class name, never file content.
 
 use agentdock_policy::{PolicyClass, PolicyDigest, PolicyEditError, PolicySettingsView};
 use serde::Deserialize;
@@ -231,7 +227,7 @@ mod tests {
         all
     }
 
-    /// The shape and the enum strings the TS side mirrors (PR 5a reads the same file).
+    /// The shape and the enum strings the TS side mirrors.
     #[test]
     fn policy_settings_view_matches_fixture() {
         let file: PolicyFile = serde_json::from_str(
@@ -267,19 +263,34 @@ mod tests {
     fn policy_settings_codes_match_fixture() {
         let class = PolicyClass::ReadOnly;
         let all = [
-            PolicyEditError::ChangedOnDisk,
-            PolicyEditError::FileInvalid,
-            PolicyEditError::UnknownFields("x".into()),
-            PolicyEditError::NotAutoApprovable(class),
-            PolicyEditError::DuplicateToggle(class),
-            PolicyEditError::HandWrittenRule(class),
-            PolicyEditError::ReservedId("ui.auto.x".into()),
-            PolicyEditError::LoosenNotConfirmed,
-            PolicyEditError::TooManyRules,
-            PolicyEditError::Write,
+            (PolicyEditError::ChangedOnDisk, "policy_changed_on_disk"),
+            (PolicyEditError::FileInvalid, "policy_file_invalid"),
+            (
+                PolicyEditError::UnknownFields("x".into()),
+                "policy_unknown_fields",
+            ),
+            (
+                PolicyEditError::NotAutoApprovable(class),
+                "class_not_auto_approvable",
+            ),
+            (
+                PolicyEditError::DuplicateToggle(class),
+                "policy_duplicate_toggle",
+            ),
+            (
+                PolicyEditError::HandWrittenRule(class),
+                "class_has_hand_written_rule",
+            ),
+            (
+                PolicyEditError::ReservedId("ui.auto.x".into()),
+                "policy_reserved_id",
+            ),
+            (PolicyEditError::LoosenNotConfirmed, "loosen_not_confirmed"),
+            (PolicyEditError::TooManyRules, "policy_too_many_rules"),
+            (PolicyEditError::Write, "policy_write_failed"),
         ];
         // A new variant fails to compile here until it is listed above and in the fixture.
-        for err in &all {
+        for (err, _) in &all {
             match err {
                 PolicyEditError::ChangedOnDisk
                 | PolicyEditError::FileInvalid
@@ -293,9 +304,12 @@ mod tests {
                 | PolicyEditError::Write => {}
             }
         }
+        for (err, code) in &all {
+            assert_eq!(policy_edit_error_code(err), *code, "{err:?}");
+        }
         let mut codes: BTreeSet<String> = all
             .iter()
-            .map(|e| policy_edit_error_code(e).to_string())
+            .map(|(e, _)| policy_edit_error_code(e).to_string())
             .collect();
         assert_eq!(codes.len(), all.len(), "two variants share a code");
         let starting = AppState::default().ready().unwrap_err();
@@ -362,6 +376,71 @@ mod tests {
             .iter()
             .any(|c| c.class == PolicyClass::ReadOnly && c.state == ClassState::Auto));
         assert_ne!(std::fs::read(&path).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file changed after the screen read it: `policy_changed_on_disk`, the new bytes stay.
+    /// Precondition: the digest was valid when read, and the same call with the new digest writes.
+    #[test]
+    fn save_with_stale_digest_is_changed_on_disk() {
+        let dir = temp_dir("stale");
+        let state = ready_state(&dir);
+        let path = policy_path(&dir);
+        std::fs::write(&path, br#"{"version": 1, "rules": []}"#).unwrap();
+        let stale = block_on(policy_settings_load_in(&state)).unwrap().digest.0;
+        let newer =
+            br#"{"version": 1, "rules": [{"id": "d", "class": "git_push", "decision": "deny"}]}"#;
+        std::fs::write(&path, newer).unwrap();
+        let toggle = || {
+            vec![ClassToggle {
+                class: PolicyClass::ReadOnly,
+                auto: true,
+            }]
+        };
+        let err = block_on(policy_settings_save_in(
+            &state,
+            toggle(),
+            stale,
+            vec![PolicyClass::ReadOnly],
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, "policy_changed_on_disk");
+        assert_eq!(std::fs::read(&path).unwrap(), newer);
+        let fresh = block_on(policy_settings_load_in(&state)).unwrap().digest.0;
+        block_on(policy_settings_save_in(
+            &state,
+            toggle(),
+            fresh,
+            vec![PolicyClass::ReadOnly],
+        ))
+        .unwrap();
+        assert_ne!(std::fs::read(&path).unwrap(), newer);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file that does not parse is `policy_file_invalid` and is never rewritten. Precondition:
+    /// the digest is current (the failure is not `policy_changed_on_disk`).
+    #[test]
+    fn save_over_corrupt_file_is_file_invalid_and_keeps_bytes() {
+        let dir = temp_dir("corrupt");
+        let state = ready_state(&dir);
+        let path = policy_path(&dir);
+        let bytes = b"{ not json \xff";
+        std::fs::write(&path, bytes).unwrap();
+        let view = block_on(policy_settings_load_in(&state)).unwrap();
+        assert_eq!(view.file_state, PolicyFileState::Ignored);
+        let err = block_on(policy_settings_save_in(
+            &state,
+            vec![ClassToggle {
+                class: PolicyClass::ReadOnly,
+                auto: true,
+            }],
+            view.digest.0,
+            vec![PolicyClass::ReadOnly],
+        ))
+        .unwrap_err();
+        assert_eq!(err.code, "policy_file_invalid");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
