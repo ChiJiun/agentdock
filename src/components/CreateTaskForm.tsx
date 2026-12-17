@@ -110,7 +110,13 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   }, [lockedProject, fallbackProject]);
   const list = adapters ?? [];
   const known = (id: string | null | undefined) => id != null && list.some(a => a.id === id) ? id : undefined;
-  const adapterId = known(adapterChoice) ?? known(props.initialAdapterId) ?? list[0]?.id ?? '';
+  /** Without an explicit choice: the last used agent unless its test failed, else a tested one, else an untested one, else none. */
+  const preselected = () => {
+    const last = known(props.initialAdapterId);
+    if (last !== undefined && adapterStatus(last) !== 'failed') return last;
+    return (list.find(a => adapterStatus(a.id) === 'passed') ?? list.find(a => adapterStatus(a.id) === 'untested'))?.id;
+  };
+  const adapterId = known(adapterChoice) ?? preselected() ?? '';
   const status = adapterId === '' ? null : adapterStatus(adapterId);
 
   const count = Array.from(objective).length;
@@ -187,7 +193,7 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
         <h3 id="create-task-title">{tr('tasks.create.title')}</h3>
         <div className="adapter-field">
           {projects.length === 0
-            ? <><span>{tr('tasks.create.project')}</span><p>{tr('tasks.create.noProject')} <button ref={addProjectButton} type="button" onClick={props.onAddProject}>{tr('tasks.sidebar.addProject')}</button></p></>
+            ? <><span>{tr('tasks.create.project')}</span><p>{tr('tasks.create.noProject')} <button ref={addProjectButton} type="button" className="secondary-button small" onClick={props.onAddProject}>{tr('tasks.sidebar.addProject')}</button></p></>
             : <><label htmlFor="create-task-project">{tr('tasks.create.project')}</label><select id="create-task-project" value={projectId} onChange={e => setProjectChoice(e.target.value)}>
               {projects.map(p => <option key={p.project_id} value={p.project_id}>{p.name}</option>)}
             </select></>}
@@ -200,9 +206,11 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
               : list.length === 0
                 ? <><span>{tr('tasks.create.agent')}</span><p>{tr('adapters.none')} {tr('tasks.create.agentsHint')}</p></>
                 : <><label htmlFor="create-task-agent">{tr('tasks.create.agent')}</label><select id="create-task-agent" value={adapterId} onChange={e => setAdapterChoice(e.target.value)}>
+                  {adapterId === '' && <option value="">{tr('tasks.create.agentPlaceholder')}</option>}
                   {list.map(a => <option key={a.id} value={a.id}>{a.label} {tr(STATUS_KEYS[adapterStatus(a.id)])}</option>)}
                 </select></>}
-          {(adaptersError || staleAdapter) && <button type="button" onClick={reloadAdapters}>{tr('tasks.create.reload')}</button>}
+          {(adaptersError || staleAdapter) && <button type="button" className="secondary-button small" onClick={reloadAdapters}>{tr('tasks.create.reload')}</button>}
+ {adapters !== null && list.length > 0 && adapterId === '' && <p className="adapter-warning" role="status">{tr('tasks.create.noUsableAgent')}</p>}
           {status !== null && status !== 'passed' && <p className="adapter-warning" role="status">{tr(WARNING_KEYS[status])}</p>}
         </div>
         <div className="adapter-field">
@@ -225,7 +233,7 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
           <button type="button" className="primary-button" disabled={busy || !valid} onClick={() => void submit()}>
             {tr(busy ? 'tasks.create.creating' : 'tasks.create.submit')}
           </button>
-          {props.onCancel !== undefined && <button type="button" disabled={busy} onClick={props.onCancel}>{tr('projects.cancel')}</button>}
+          {props.onCancel !== undefined && <button type="button" className="secondary-button" disabled={busy} onClick={props.onCancel}>{tr('projects.cancel')}</button>}
         </div>
       </form>
     </section>

@@ -1,0 +1,77 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { ChangesView } from './ChangesPanel';
+import { ChecksTab } from './ChecksPanel';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { catalogs } from '../i18n/messages';
+import type { TaskState } from '../ipc/contract';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const internals = window as unknown as Record<string, unknown>;
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+
+async function mount(node: React.ReactNode, locale: Locale = 'en-US') {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await act(async () => { root?.render(<LanguageProvider locale={locale}>{node}</LanguageProvider>); });
+  await act(async () => { await new Promise(r => setTimeout(r, 0)); });
+  return container;
+}
+
+beforeEach(() => {
+  internals.__TAURI_INTERNALS__ = {};
+  tauri.invoke.mockReset();
+  tauri.invoke.mockImplementation(async () => { throw { code: 'worktree_not_ready', message: 'x' }; });
+});
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  delete internals.__TAURI_INTERNALS__;
+});
+
+describe('workspace panel while the worktree is being prepared (U1)', () => {
+  for (const state of ['preparing', 'queued'] as TaskState[]) {
+    it(`Changes shows a neutral note, not the error style, while the task is ${state}`, async () => {
+      const page = await mount(<ChangesView taskId="t1" taskState={state}/>);
+      expect(page.querySelector('[data-preparing]')?.textContent).toBe(catalogs['en-US']['workspace.preparing']);
+      expect(page.querySelector('.changes-error')).toBeNull();
+      expect(page.textContent).not.toContain(catalogs['en-US']['changes.error.worktree_not_ready']);
+    });
+  }
+
+  it('Changes keeps the error style once the task is no longer preparing', async () => {
+    for (const state of ['running', 'failed', undefined] as Array<TaskState | undefined>) {
+      const page = await mount(<ChangesView taskId="t1" taskState={state}/>);
+      expect(page.querySelector('[data-preparing]')).toBeNull();
+      expect(page.querySelector('.changes-error')?.textContent).toContain(catalogs['en-US']['changes.error.worktree_not_ready']);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+  });
+
+  it('Changes has the zh-TW text', async () => {
+    const page = await mount(<ChangesView taskId="t1" taskState="preparing"/>, 'zh-TW');
+    expect(page.querySelector('[data-preparing]')?.textContent).toBe('正在準備工作區…');
+  });
+
+  it('Checks shows the same neutral note while preparing, and the error style otherwise', async () => {
+    const poll = { checks: [], hold: null, loaded: false, failure: { code: 'worktree_not_ready', message: 'x' } };
+    const preparing = await mount(<ChecksTab taskId="t1" taskState="preparing" poll={poll}/>);
+    expect(preparing.querySelector('[data-preparing]')?.textContent).toBe(catalogs['en-US']['workspace.preparing']);
+    expect(preparing.querySelector('.checks-error')).toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+    const running = await mount(<ChecksTab taskId="t1" taskState="running" poll={poll}/>);
+    expect(running.querySelector('[data-preparing]')).toBeNull();
+    expect(running.querySelector('.checks-error')?.textContent).toContain(catalogs['en-US']['checks.error.worktree_not_ready']);
+  });
+});

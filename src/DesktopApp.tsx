@@ -68,12 +68,12 @@ function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { 
     event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
   }
   return <aside className="inspector">
-    <div className="inspector-header"><strong>{tr('inspector.workspace')}</strong><button className="icon-button" onClick={onClose} aria-label={tr('inspector.close')}><PanelRightClose size={17}/></button></div>
+    <div className="inspector-header"><strong>{tr('inspector.workspace')}</strong><button className="icon-button" onClick={onClose} aria-label={tr('inspector.close')} title={tr('inspector.close')}><PanelRightClose size={17}/></button></div>
     <div className="inspector-tabs" role="tablist" aria-label={tr('inspector.tabs')} onKeyDown={handleTabKeys}>
       {TAB_ORDER.map(id => <button key={id} id={`inspector-tab-${id}`} role="tab" tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls="inspector-pane" onClick={() => setTab(id)}>{labels[id]}</button>)}
     </div>
     <div className="inspector-body" id="inspector-pane" role="tabpanel" aria-labelledby={`inspector-tab-${tab}`}>
-      {tab === 'changes' && <ChangesView taskId={task.task_id}/>}
+      {tab === 'changes' && <ChangesView taskId={task.task_id} taskState={task.state}/>}
       {tab === 'checks' && <ChecksTab taskId={task.task_id} taskState={task.state} poll={polled} onOpenSettings={onOpenChecksSettings}/>}
       {tab === 'acceptance' && <AcceptanceChecklist
         key={task.task_id}
@@ -227,10 +227,10 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   };
   const onAdded = (view: ProjectView) => { setAddingProject(false); selectProject(view.project_id); refetch(); };
 
-  // While the New task dialog is open, everything outside the topmost dialog is out of reach for pointer and keyboard.
+  // While the New task or Add project dialog is open, everything outside the topmost dialog is out of reach for pointer and keyboard.
   useEffect(() => {
     const root = shell.current;
-    if (creatingTask === null || !root) return;
+    if ((creatingTask === null && !addingProject) || !root) return;
     const top = root.querySelector(addingProject ? '[data-add-project]' : '[data-create-task]');
     const others = [...root.children].filter(child => child !== top) as HTMLElement[];
     const previous = others.map(element => element.inert);
@@ -319,7 +319,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onCommitted={() => onCommitted(commit.gen)}
       onBusyChange={busy => { commitInFlight.current = busy; }}
     />}
-    {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
+    {addingProject && <AddProjectDialog outsideInert={false} onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;
 }
 
