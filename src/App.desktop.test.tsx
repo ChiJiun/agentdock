@@ -646,6 +646,69 @@ describe('desktop shell (Tauri mode)', () => {
     expect(document.activeElement?.getAttribute('aria-label')).toBe('Add project');
   });
 
+  it('closing the form whose opener sits in an inert container falls through to the next usable target', async () => {
+    const page = await render();
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    newTask.focus();
+    await click(newTask);
+    newTask.closest('.session-section')!.setAttribute('inert', '');
+    await escape(q(page, '[role="dialog"]'));
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    expect(document.activeElement).not.toBe(newTask);
+    expect(document.activeElement).toBe(q(page, '.task-sidebar .section-label button'));
+  });
+
+  describe('Try again after a failed first load', () => {
+    let release: Array<(ok: boolean) => void>;
+    let alive: boolean;
+    const slowRetry = () => {
+      const base = tauri.invoke.getMockImplementation();
+      release = [];
+      alive = false;
+      tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+        if (command === 'projects_list' || command === 'tasks_list') {
+          if (alive && command === 'projects_list') {
+            await new Promise<void>((resolve, reject) => { release.push(ok => (ok ? resolve() : reject({ code: 'internal', message: 'still down' }))); });
+          } else if (!alive) throw { code: 'internal', message: 'store down' };
+        }
+        return base?.(command, args);
+      });
+    };
+
+    it('disables the button and says it is reading while the read runs, then shows a new alert when it fails again', async () => {
+      slowRetry();
+      const page = await render();
+      const before = q(page, '[role="alert"]')!;
+      expect(before.textContent).toContain('store down');
+      alive = true;
+      await click(button(page, 'Try again'));
+      const reading = q(page, '.empty-main button') as HTMLButtonElement;
+      expect(reading.disabled).toBe(true);
+      expect(reading.textContent).toBe('Reading projects and tasks…');
+      expect(q(page, '[role="alert"]')).toBeNull();
+      await act(async () => { release[0]!(false); });
+      await flush();
+      const after = q(page, '[role="alert"]')!;
+      expect(after.textContent).toContain('still down');
+      expect(after).not.toBe(before);
+      const again = button(page, 'Try again') as HTMLButtonElement;
+      expect(again.disabled).toBe(false);
+      expect(document.activeElement).toBe(again);
+    });
+
+    it('moves focus to New task once the read succeeds', async () => {
+      slowRetry();
+      const page = await render();
+      alive = true;
+      await click(button(page, 'Try again'));
+      await act(async () => { release[0]!(true); });
+      await flush();
+      expect(q(page, '[role="alert"]')).toBeNull();
+      expect(document.activeElement).toBe(button(page, 'New task'));
+    });
+  });
+
   it('closing the form whose opener was the page body (nothing focused) still lands on New task', async () => {
     const page = await render();
     const newTask = button(page, 'New task') as HTMLButtonElement;
