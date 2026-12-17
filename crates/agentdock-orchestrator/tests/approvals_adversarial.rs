@@ -33,8 +33,10 @@ use agentdock_orchestrator::{
 fn shown_text(p: &PendingApproval) -> Option<String> {
     p.command.as_deref().map(flatten)
 }
+use agentdock_policy::classify::AutoKind;
 use agentdock_policy::{
-    PolicyClass, PolicyFile, PolicyFileError, PolicyRule, PolicyStatus, RuleDecision,
+    classify_permission, save_toggles, PathIntent, PolicyClass, PolicyDigest, PolicyFile,
+    PolicyFileError, PolicyRule, PolicyStatus, RuleDecision, ScopeDecision, WorkspaceScope,
 };
 use agentdock_store::Store;
 use agentdock_store::{
@@ -2738,16 +2740,20 @@ async fn tier_read_error_is_tier4() {
     finish_command_session(h, rt).await;
 }
 
-/// Gives the service a `toolCall` the test changes between turns (the mock asks the same thing
-/// every turn).
+/// Gives the service a `toolCall` (and, when set, offered options) the test changes between
+/// turns (the mock asks the same thing every turn).
 struct Switch {
     inner: Arc<ApprovalService>,
     tool_call: Mutex<Value>,
+    options: Mutex<Option<Vec<PermissionOptionView>>>,
 }
 
 impl PermissionHandler for Switch {
     fn on_permission(&self, mut ctx: PermissionContext) -> BoxFut<'_> {
         ctx.tool_call = self.tool_call.lock().unwrap().clone();
+        if let Some(options) = self.options.lock().unwrap().clone() {
+            ctx.options = options;
+        }
         self.inner.on_permission(ctx)
     }
     fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
@@ -2785,6 +2791,7 @@ async fn allow_rules_outside_allow_list_ask_on_acp_path() {
     let switch = Arc::new(Switch {
         inner: Arc::clone(&h.svc),
         tool_call: Mutex::new(execute("cargo test")),
+        options: Mutex::new(None),
     });
     let cfg = h.env.config(mock_agent(), "permission", &[]);
     let rt = launch(&h, cfg, Arc::clone(&switch) as Arc<dyn PermissionHandler>).await;
@@ -2874,4 +2881,363 @@ async fn invalid_policy_file_keeps_only_deny_rules() {
     assert_eq!(h.svc.policy_status(), PolicyStatus::Loaded);
     assert_replays(&h.env.store);
     h.expiry.abort();
+}
+
+// ---- P4-7 PR 3c: exclusions and Q5 on the real path -----------------------------------------
+
+const UI_COMMAND: &str = r#"{"version": 1, "rules": [{"id": "ui.auto.command", "class": "command", "decision": "allow", "created_by_user": true}]}"#;
+const UI_READ: &str = r#"{"version": 1, "rules": [{"id": "ui.auto.read_only", "class": "read_only", "decision": "allow", "created_by_user": true}]}"#;
+const UI_EDIT: &str = r#"{"version": 1, "rules": [{"id": "ui.auto.workspace_edit", "class": "workspace_edit", "decision": "allow", "created_by_user": true}]}"#;
+
+/// A `permission` session whose request the test picks per turn, with fake worktree files.
+async fn switched(h: &H) -> (Arc<SessionRuntime>, Arc<Switch>) {
+    for (name, text) in [
+        ("README.md", "# readme"),
+        ("a.txt", "a"),
+        (".env", "KEY=fake"),
+        ("keys/id_rsa", "fake key"),
+    ] {
+        let path = h.env.workdir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let switch = Arc::new(Switch {
+        inner: Arc::clone(&h.svc),
+        tool_call: Mutex::new(execute("cargo test")),
+        options: Mutex::new(None),
+    });
+    let cfg = h.env.config(mock_agent(), "permission", &[]);
+    let rt = launch(h, cfg, Arc::clone(&switch) as Arc<dyn PermissionHandler>).await;
+    h.env.set_running();
+    (rt, switch)
+}
+
+fn abs(h: &H, name: &str) -> String {
+    h.env.workdir.join(name).to_string_lossy().into_owned()
+}
+
+fn call(kind: Option<&str>, locations: &[String], raw: Value) -> Value {
+    let mut v = json!({"toolCallId": "call_1", "title": "Do it", "rawInput": raw,
+                       "locations": locations.iter().map(|p| json!({"path": p})).collect::<Vec<_>>()});
+    if let Some(kind) = kind {
+        v["kind"] = json!(kind);
+    }
+    v
+}
+
+/// The classifier's view of `tool_call` in the task worktree (the facts `prepare` uses).
+fn facts(h: &H, tool_call: &Value) -> agentdock_policy::Classification {
+    let scope = WorkspaceScope::new(std::slice::from_ref(&h.env.workdir)).unwrap();
+    let ScopeDecision::Allow(base) =
+        scope.check(h.env.workdir.to_str().unwrap(), None, PathIntent::Cwd)
+    else {
+        panic!("the worktree is a usable scope");
+    };
+    classify_permission(tool_call, &scope, &base)
+}
+
+/// One turn asking `tool_call`: approved by policy with `rule`, answered with `option`.
+async fn auto(h: &H, rt: &Arc<SessionRuntime>, sw: &Switch, tool_call: Value, rule: &str) {
+    *sw.tool_call.lock().unwrap() = tool_call.clone();
+    let before = resolutions(h).len();
+    finished(prompt(rt, "go")).await.unwrap();
+    let r = resolutions(h);
+    assert_eq!(r.len(), before + 1, "{tool_call}");
+    assert_eq!(r[before].payload["state"], "approved", "{tool_call}");
+    assert_eq!(r[before].actor.kind, ActorKind::Policy, "{tool_call}");
+    assert_eq!(r[before].payload["policy_rule_id"], rule, "{tool_call}");
+    assert_eq!(
+        r[before].payload["acp_outcome"]["option_id"], "allow-once",
+        "{tool_call}"
+    );
+}
+
+/// One turn asking `tool_call` that waits for the user (no policy resolution), card class
+/// `class`; the user denies it.
+async fn asks(h: &H, rt: &Arc<SessionRuntime>, sw: &Switch, tool_call: Value, class: WireClass) {
+    *sw.tool_call.lock().unwrap() = tool_call.clone();
+    let before = resolutions(h).len();
+    let turn = prompt(rt, "go");
+    let p = pending(h).await;
+    assert_eq!(p.classified_kind, Some(class), "{tool_call}");
+    assert_eq!(resolutions(h).len(), before, "{tool_call}: policy resolved");
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    let r = resolutions(h);
+    assert_eq!(r.len(), before + 1, "{tool_call}");
+    assert_eq!(r[before].actor.kind, ActorKind::User, "{tool_call}");
+}
+
+/// A4 through a file the settings screen's own writer made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ui_auto_command_writes_policy_actor() {
+    let h = harness("ui auto command", Rules::None);
+    let policy = h.env.dir.path().join("app data").join("policy.json");
+    save_toggles(
+        &policy,
+        &[(PolicyClass::Command, true)],
+        &PolicyDigest("absent".into()),
+        &[PolicyClass::Command],
+    )
+    .unwrap();
+    let (rt, sw) = switched(&h).await;
+    auto(&h, &rt, &sw, execute("cargo test"), "ui.auto.command").await;
+    let evs = h.env.events();
+    the_resolution(&evs);
+    assert!(evs
+        .iter()
+        .filter(|e| e.event_type.as_str().starts_with("approval."))
+        .all(|e| e.actor.kind != ActorKind::User));
+    finish_command_session(h, rt).await;
+}
+
+/// A3: a file truncated to non-JSON approves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_policy_file_asks() {
+    let h = harness("corrupt ui file", Rules::File(UI_COMMAND));
+    let (rt, sw) = switched(&h).await;
+    auto(&h, &rt, &sw, execute("cargo test"), "ui.auto.command").await;
+    std::fs::write(
+        h.env.dir.path().join("app data").join("policy.json"),
+        "{ \"ver",
+    )
+    .unwrap();
+    asks(&h, &rt, &sw, execute("cargo test"), WireClass::Command).await;
+    finish_command_session(h, rt).await;
+}
+
+fn option(id: &str, kind: PermissionKind) -> PermissionOptionView {
+    PermissionOptionView {
+        option_id: id.into(),
+        name: id.into(),
+        kind,
+    }
+}
+
+/// A10 (Q5): policy answers `allow_once` only, judged on the recorded options.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_always_only_asks_user() {
+    let h = harness("allow always only", Rules::File(UI_COMMAND));
+    let (rt, sw) = switched(&h).await;
+    // Precondition: with `allow_once` offered, the same request is approved with it.
+    auto(&h, &rt, &sw, execute("cargo test"), "ui.auto.command").await;
+    *sw.options.lock().unwrap() = Some(vec![
+        option("allow-once", PermissionKind::AllowAlways),
+        option("reject-once", PermissionKind::RejectOnce),
+    ]);
+    asks(&h, &rt, &sw, execute("cargo test"), WireClass::Command).await;
+    finish_command_session(h, rt).await;
+}
+
+/// A10: an `allow_once` that `prepare` drops (id over 256 characters) does not count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropped_allow_once_asks_user() {
+    let h = harness("dropped allow once", Rules::File(UI_COMMAND));
+    let (rt, sw) = switched(&h).await;
+    let offer = |once: &str| {
+        Some(vec![
+            option(once, PermissionKind::AllowOnce),
+            option("allow-once", PermissionKind::AllowAlways),
+            option("reject-once", PermissionKind::RejectOnce),
+        ])
+    };
+    *sw.options.lock().unwrap() = offer(&"x".repeat(257));
+    asks(&h, &rt, &sw, execute("cargo test"), WireClass::Command).await;
+    let evs = h.env.events();
+    let kinds = &of_type(&evs, "approval.requested")[0].payload["acp"]["options"];
+    assert!(!kinds
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["kind"] == "allow_once"));
+    // Precondition: a 256-character id is recorded and approved with (the mock, which never
+    // offered it, gets no answer; the session is closed instead).
+    let long = "y".repeat(256);
+    *sw.options.lock().unwrap() = offer(&long);
+    let before = resolutions(&h).len();
+    let turn = prompt(&rt, "go");
+    let deadline = Instant::now() + LONG;
+    while resolutions(&h).len() == before {
+        assert!(Instant::now() < deadline, "no policy resolution");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let r = &resolutions(&h)[before];
+    assert_eq!(r.actor.kind, ActorKind::Policy);
+    assert_eq!(r.payload["acp_outcome"]["option_id"], long.as_str());
+    close(&rt, SessionOutcome::Cancelled).await;
+    let _ = finished(turn).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+/// A12, A16: fetch, a shell network program, git and kinds outside the list ask.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_exclusions_ask_with_ui_command() {
+    let h = harness("command exclusions", Rules::File(UI_COMMAND));
+    let (rt, sw) = switched(&h).await;
+    // Precondition: the same file approves `cargo test` sent as `kind: execute`.
+    auto(&h, &rt, &sw, execute("cargo test"), "ui.auto.command").await;
+    let fetch = call(Some("fetch"), &[], json!({"url": "https://example.com"}));
+    let c = facts(&h, &fetch);
+    assert_eq!(
+        (c.class, c.exclusions.kind),
+        (PolicyClass::Command, AutoKind::Other)
+    );
+    asks(&h, &rt, &sw, fetch, WireClass::Command).await;
+    asks(
+        &h,
+        &rt,
+        &sw,
+        execute("irm https://example.invalid"),
+        WireClass::Unclassified,
+    )
+    .await;
+    let git = execute("git fetch origin");
+    assert!(facts(&h, &git).exclusions.runs_git);
+    asks(&h, &rt, &sw, git, WireClass::Unclassified).await;
+    for kind in [None, Some("other"), Some("future_kind")] {
+        let unlisted = call(kind, &[], json!({"command": "cargo test"}));
+        assert_eq!(facts(&h, &unlisted).class, PolicyClass::Command, "{kind:?}");
+        asks(&h, &rt, &sw, unlisted, WireClass::Command).await;
+    }
+    finish_command_session(h, rt).await;
+}
+
+/// A11, A13: git and reads that name a secret file ask with `read_only` on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_exclusions_ask_with_ui_read() {
+    let h = harness("read exclusions", Rules::File(UI_READ));
+    let (rt, sw) = switched(&h).await;
+    // Precondition: an absolute read inside the worktree is approved (agents send these).
+    let readme = call(Some("read"), &[abs(&h, "README.md")], json!({}));
+    auto(&h, &rt, &sw, readme, "ui.auto.read_only").await;
+    let git = execute("git status");
+    // A repository root, as `read_only` git needs (`HEAD`, `objects/`, `refs/`).
+    let dot_git = h.env.workdir.join(".git");
+    std::fs::create_dir_all(dot_git.join("objects")).unwrap();
+    std::fs::create_dir_all(dot_git.join("refs")).unwrap();
+    std::fs::write(dot_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let c = facts(&h, &git);
+    assert_eq!(
+        (c.class, c.exclusions.runs_git),
+        (PolicyClass::ReadOnly, true)
+    );
+    asks(&h, &rt, &sw, git, WireClass::ReadOnly).await;
+    for secret in [
+        call(Some("read"), &[abs(&h, ".env")], json!({})),
+        call(Some("read"), &[abs(&h, "keys/id_rsa")], json!({})),
+        execute("cat .env"),
+    ] {
+        let c = facts(&h, &secret);
+        assert_eq!(
+            (c.class, c.exclusions.secret_read),
+            (PolicyClass::ReadOnly, true)
+        );
+        asks(&h, &rt, &sw, secret, WireClass::ReadOnly).await;
+    }
+    let mode = call(Some("switch_mode"), &[], json!({"mode": "code"}));
+    asks(&h, &rt, &sw, mode, WireClass::Unclassified).await;
+    finish_command_session(h, rt).await;
+}
+
+/// A14 (Q12): deletes and moves ask with `workspace_edit` on, Codex patches included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn edit_exclusions_ask_with_ui_edit() {
+    let h = harness("edit exclusions", Rules::File(UI_EDIT));
+    let (rt, sw) = switched(&h).await;
+    let a = abs(&h, "a.txt");
+    let edit = |raw: Value| call(Some("edit"), std::slice::from_ref(&a), raw);
+    // Preconditions: a plain edit and a Codex update patch without a move are approved.
+    for ok in [
+        edit(json!({"file_path": "a.txt", "old_string": "a", "new_string": "b"})),
+        edit(json!({"changes": {"a.txt": {"type": "update", "unified_diff": "@@"}}})),
+    ] {
+        auto(&h, &rt, &sw, ok, "ui.auto.workspace_edit").await;
+    }
+    for excluded in [
+        call(Some("delete"), std::slice::from_ref(&a), json!({})),
+        call(
+            Some("move"),
+            std::slice::from_ref(&a),
+            json!({"source": a, "destination": abs(&h, "b.txt")}),
+        ),
+        edit(json!({"changes": {"a.txt": {"type": "delete"}}})),
+        edit(json!({"changes": {"a.txt": {"delete": {"content": "x"}}}})),
+        edit(json!({"changes": {"a.txt": {"type": "update", "move_path": "b.txt"}}})),
+        edit(json!({"changes": {"a.txt": {"move_path": null, "update": {"move_path": "b.txt"}}}})),
+        edit(json!({"file_path": "a.txt", "new_path": "b.txt"})),
+    ] {
+        let c = facts(&h, &excluded);
+        assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{excluded}");
+        assert!(c.exclusions.delete_or_move, "{excluded}");
+        asks(&h, &rt, &sw, excluded, WireClass::WorkspaceEdit).await;
+    }
+    // A9: a path P4-1 answers `Ask` (a missing parent chain) still asks.
+    let deep = abs(&h, "new_a/new_b/x.txt");
+    let ask = call(
+        Some("edit"),
+        std::slice::from_ref(&deep),
+        json!({"file_path": deep}),
+    );
+    asks(&h, &rt, &sw, ask, WireClass::Unclassified).await;
+    finish_command_session(h, rt).await;
+}
+
+/// The exclusions only turn an `Approve` into `AskUser`: a Deny rule still denies an excluded
+/// request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deny_rule_wins_over_exclusions() {
+    let h = harness(
+        "deny wins",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "no-commands", "class": "command", "decision": "deny"}]}"#,
+        ),
+    );
+    let (rt, sw) = switched(&h).await;
+    for excluded in [
+        call(Some("fetch"), &[], json!({"url": "https://example.com"})),
+        call(None, &[], json!({"command": "cargo test"})),
+    ] {
+        let c = facts(&h, &excluded);
+        assert_eq!(c.class, PolicyClass::Command, "{excluded}");
+        assert_ne!(c.exclusions.kind, AutoKind::Execute, "{excluded}");
+        *sw.tool_call.lock().unwrap() = excluded.clone();
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{excluded}");
+        assert_eq!(r[before].payload["state"], "denied", "{excluded}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{excluded}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "no-commands",
+            "{excluded}"
+        );
+    }
+    finish_command_session(h, rt).await;
+}
+
+/// Q2 through a file the settings screen wrote: tier 4 asks, tier 2 approves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier4_ui_auto_command_asks() {
+    let h = harness("tier4 ui command", Rules::File(UI_COMMAND));
+    let (rt, sw) = switched(&h).await;
+    register_project(&h.env.store, &h.env.project, Some(PolicyTier::Tier2));
+    auto(&h, &rt, &sw, execute("cargo test"), "ui.auto.command").await;
+    for (from, to) in [
+        (PolicyTier::Tier2, PolicyTier::Tier3),
+        (PolicyTier::Tier3, PolicyTier::Tier4),
+    ] {
+        change_tier(&h.env.store, &h.env.project, from, to);
+    }
+    assert_eq!(tier_of(&h), PolicyTier::Tier4);
+    asks(&h, &rt, &sw, execute("cargo test"), WireClass::Command).await;
+    finish_command_session(h, rt).await;
 }

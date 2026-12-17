@@ -53,6 +53,8 @@ use agentdock_core::{
     ProjectId, Redaction, ResumePhase, SessionId, SessionOutcome, SessionState, SessionTrigger,
     Sha256Hex, TaskId, TaskState, TaskTrigger, Timestamp, TurnId,
 };
+use agentdock_policy::classify::AutoExclusions;
+use agentdock_policy::rules::exclude_from_auto;
 use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
     auto_approvable, classify_permission, decide_for_role, load_policy, requires_user, PathIntent,
@@ -1363,17 +1365,17 @@ fn scope_of(worktree: Option<&str>) -> Option<(WorkspaceScope, ScopedPath)> {
     }
 }
 
-/// Class and path verdict of an ACP `toolCall`, only from the path-checked classifier
-/// (`classify_permission`; P4-2 review: the command-only classifier may say `read_only` without
-/// any path check and must never feed an auto-approval).
+/// Class, path verdict and auto-approval exclusions (P4-7) of an ACP `toolCall`, only from the
+/// path-checked classifier (`classify_permission`; P4-2 review: the command-only classifier may
+/// say `read_only` without any path check and must never feed an auto-approval).
 pub(crate) fn classify_checked(
     tool_call: &Value,
     scope: Option<&(WorkspaceScope, ScopedPath)>,
-) -> (PolicyClass, PathVerdict) {
+) -> (PolicyClass, PathVerdict, AutoExclusions) {
     match scope {
         Some((scope, base)) => {
             let c = classify_permission(tool_call, scope, base);
-            (c.class, PathVerdict::of(&c.paths))
+            (c.class, PathVerdict::of(&c.paths), c.exclusions)
         }
         None => (
             PolicyClass::Unclassified,
@@ -1381,6 +1383,7 @@ pub(crate) fn classify_checked(
                 any_deny: false,
                 any_ask: true,
             },
+            AutoExclusions::default(),
         ),
     }
 }
@@ -1521,19 +1524,24 @@ fn prepare(
     let adapter = own.as_ref().map(|s| s.adapter_id.as_str().to_owned());
 
     let scope = scope_of(row.worktree_path.as_deref());
-    let (class, verdict) = classify_checked(tool_call, scope.as_ref());
+    let (class, verdict, exclusions) = classify_checked(tool_call, scope.as_ref());
     // P8-3b: a `review` session is read-only (`builtin.reviewer_read_only`); a session whose
-    // role cannot be read is refused unrecorded, never decided by the ordinary rules.
-    let decision = tighten(
-        decide_for_role(
-            own.as_ref().map(|s| s.role),
+    // role cannot be read is refused unrecorded, never decided by the ordinary rules. P4-7: the
+    // exclusions only turn an `Approve` into `AskUser`, so a Deny still wins.
+    let decision = exclude_from_auto(
+        tighten(
+            decide_for_role(
+                own.as_ref().map(|s| s.role),
+                class,
+                verdict,
+                &policy.load().file,
+            )
+            .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?,
             class,
-            verdict,
-            &policy.load().file,
-        )
-        .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?,
+            tier_for_task(store, task),
+        ),
         class,
-        tier_for_task(store, task),
+        &exclusions,
     );
 
     let mut rules = BTreeSet::new();
@@ -1573,6 +1581,18 @@ fn prepare(
     if recorded.is_empty() {
         return Err("the request offers no option AgentDock can record".into());
     }
+    // P4-7 Q5: policy answers `allow_once` only, judged on the recorded options (`first_option`
+    // answers from them), never on what the agent offered.
+    let has = |kind| recorded.iter().any(|o| o.kind == kind);
+    let decision = match decision {
+        PolicyDecision::Approve { .. }
+            if has(AcpPermissionOptionKind::AllowAlways)
+                && !has(AcpPermissionOptionKind::AllowOnce) =>
+        {
+            PolicyDecision::AskUser
+        }
+        other => other,
+    };
     let payload = ApprovalRequestedPayload {
         approval_id: ApprovalId::generate(),
         source: ApprovalSource::AcpPermission,
@@ -1648,7 +1668,7 @@ impl ApprovalService {
     /// What the policy file currently gives (read now, like every request reads it), for the
     /// UI to say why rules do not apply (P4-4 shows it).
     pub fn policy_status(&self) -> PolicyStatus {
-        self.rules.load().status
+        self.rules.load_unlogged().status
     }
 
     fn generation(&self, session: &SessionId, task: &TaskId) -> (u64, u64) {
@@ -2653,7 +2673,7 @@ mod tests {
             "toolCallId": "call_1", "title": "Read", "kind": "execute",
             "rawInput": {"command": "cat ../secret.txt"}
         });
-        let (class, verdict) = classify_checked(&outside, scope.as_ref());
+        let (class, verdict, _) = classify_checked(&outside, scope.as_ref());
         let decision = decide(class, verdict, &file);
         assert!(
             !matches!(decision, PolicyDecision::Approve { .. }),
@@ -2664,7 +2684,7 @@ mod tests {
             "toolCallId": "call_2", "title": "Read", "kind": "execute",
             "rawInput": {"command": "cat inside.txt"}
         });
-        let (class, verdict) = classify_checked(&inside, scope.as_ref());
+        let (class, verdict, _) = classify_checked(&inside, scope.as_ref());
         assert_eq!(
             decide(class, verdict, &file),
             PolicyDecision::Approve {
@@ -2673,8 +2693,9 @@ mod tests {
             "{class:?} {verdict:?}"
         );
         // No usable scope (no worktree): unclassified + Ask, never an approval.
-        let (class, verdict) = classify_checked(&inside, None);
+        let (class, verdict, exclusions) = classify_checked(&inside, None);
         assert_eq!(class, PolicyClass::Unclassified);
+        assert_eq!(exclusions, AutoExclusions::default());
         assert!(verdict.any_ask);
         assert_eq!(decide(class, verdict, &file), PolicyDecision::AskUser);
         let _ = std::fs::remove_dir_all(&dir);
