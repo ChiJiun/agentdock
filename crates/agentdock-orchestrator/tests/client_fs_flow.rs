@@ -25,6 +25,15 @@ const OUTSIDE: &str = "[outside workspace]";
 /// An fs request left unanswered must fail the test, not hang it.
 const TURN_LIMIT: Duration = Duration::from_secs(60);
 
+/// The session cwd is the canonical worktree in the product (`task_cwd` takes it from the scope).
+/// A temp directory under an 8.3 profile name (`RUNNER~1` on CI) is not canonical, and P4-1 asks
+/// for confirmation on short-name components, so the worktree is canonicalized here.
+fn fs_env(tag: &str) -> Env {
+    let mut env = Env::new(tag);
+    env.workdir = dunce::canonicalize(&env.workdir).unwrap();
+    env
+}
+
 fn fs_config(env: &Env, arg: &Path) -> SessionConfig {
     let arg = arg.to_string_lossy().into_owned();
     let mut cfg = env.config(mock_agent(), "fs-client", &["--arg", &arg]);
@@ -101,7 +110,7 @@ fn out_of(path: &Path) -> PathBuf {
 fn outside_dir(env: &Env, name: &str) -> PathBuf {
     let dir = env.dir.path().join(name);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    dunce::canonicalize(&dir).unwrap()
 }
 
 fn entries(dir: &Path) -> Vec<String> {
@@ -124,7 +133,7 @@ fn dir_link(target: &Path, link: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn read_and_write_inside_scope() {
-    let env = Env::new("fs inside");
+    let env = fs_env("fs inside");
     let target = env.workdir.join("input.txt");
     std::fs::write(&target, "hello\n").unwrap();
     let cfg = fs_config(&env, &target);
@@ -157,7 +166,7 @@ async fn read_and_write_inside_scope() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn outside_scope_denied() {
-    let env = Env::new("fs outside");
+    let env = fs_env("fs outside");
     let out = outside_dir(&env, "outside");
     let target = out.join("note.txt");
     std::fs::write(&target, "outside").unwrap();
@@ -173,7 +182,7 @@ async fn outside_scope_denied() {
 /// needs no privilege; Unix: symlink).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn junction_escape_denied() {
-    let env = Env::new("fs junction");
+    let env = fs_env("fs junction");
     let out = outside_dir(&env, "outside");
     std::fs::write(out.join("secret.txt"), "outside").unwrap();
     let link = env.workdir.join("j");
@@ -188,7 +197,7 @@ async fn junction_escape_denied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn secret_read_denied() {
-    let env = Env::new("fs secret");
+    let env = fs_env("fs secret");
     let secret = "TOKEN=agentdock-p46b-secret-value";
     let target = env.workdir.join(".env");
     std::fs::write(&target, secret).unwrap();
@@ -204,7 +213,7 @@ async fn secret_read_denied() {
 /// secret, the path the agent named is (fs_guard: both relative forms are judged).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn link_alias_to_secret_denied() {
-    let env = Env::new("fs alias");
+    let env = fs_env("fs alias");
     let plain = env.workdir.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(plain.join("known_hosts"), "agentdock-p46b-alias-value").unwrap();
@@ -214,7 +223,7 @@ async fn link_alias_to_secret_denied() {
     let (p, text) = one_turn(&env, fs_config(&env, &plain.join("known_hosts"))).await;
     assert_eq!(text, "read=ok write=ok", "{p:?}");
 
-    let env = Env::new("fs alias 2");
+    let env = fs_env("fs alias 2");
     let plain = env.workdir.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(plain.join("known_hosts"), "agentdock-p46b-alias-value").unwrap();
@@ -235,7 +244,7 @@ async fn link_alias_to_secret_denied() {
 /// The same for a write: `.claude` is a link to an ordinary directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn link_alias_to_protected_dir_denied() {
-    let env = Env::new("fs alias write");
+    let env = fs_env("fs alias write");
     let plain = env.workdir.join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     std::fs::write(plain.join("notes.txt"), "notes").unwrap();
@@ -260,14 +269,14 @@ async fn link_alias_to_protected_dir_denied() {
 /// configuration all the same (fs_guard caller duty 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn linked_protected_dir_target_denied() {
-    let env = Env::new("fs linked target");
+    let env = fs_env("fs linked target");
     let cfg_dir = env.workdir.join("shared").join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("notes.txt"), "notes").unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, &cfg_dir.join("notes.txt"))).await;
     assert_eq!(text, "read=ok write=ok", "{p:?}");
 
-    let env = Env::new("fs linked target 2");
+    let env = fs_env("fs linked target 2");
     let cfg_dir = env.workdir.join("shared").join("cfg");
     std::fs::create_dir_all(&cfg_dir).unwrap();
     std::fs::write(cfg_dir.join("notes.txt"), "notes").unwrap();
@@ -287,7 +296,7 @@ async fn linked_protected_dir_target_denied() {
 /// cannot be judged, so the request is refused (fs_guard caller duty 1).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn path_through_outside_link_denied() {
-    let env = Env::new("fs outside link");
+    let env = fs_env("fs outside link");
     let target = env.workdir.join("notes.txt");
     std::fs::write(&target, "notes").unwrap();
     let out = outside_dir(&env, "elsewhere");
@@ -309,7 +318,7 @@ async fn path_through_outside_link_denied() {
 /// Writing a file that has another hard link is refused (fs_guard caller duty 3).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hard_linked_write_target_denied() {
-    let env = Env::new("fs hard link write");
+    let env = fs_env("fs hard link write");
     let target = env.workdir.join("notes.txt");
     std::fs::write(&target, "notes").unwrap();
     std::fs::write(out_of(&target), "before").unwrap();
@@ -329,13 +338,13 @@ async fn hard_linked_write_target_denied() {
 /// A second hard link can name a secret file under an ordinary name; a path cannot tell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hard_linked_read_denied() {
-    let env = Env::new("fs hard link");
+    let env = fs_env("fs hard link");
     let target = env.workdir.join("notes.txt");
     std::fs::write(&target, "agentdock-p46b-hardlink-value").unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
     assert_eq!(text, "read=ok write=ok", "{p:?}");
 
-    let env = Env::new("fs hard link 2");
+    let env = fs_env("fs hard link 2");
     let target = env.workdir.join("notes.txt");
     std::fs::write(&target, "agentdock-p46b-hardlink-value").unwrap();
     std::fs::hard_link(&target, env.workdir.join("id_rsa")).unwrap();
@@ -348,7 +357,7 @@ async fn hard_linked_read_denied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn protected_write_denied() {
-    let env = Env::new("fs protected");
+    let env = fs_env("fs protected");
     let hooks = env.workdir.join(".git").join("hooks");
     std::fs::create_dir_all(&hooks).unwrap();
     let target = hooks.join("pre-commit");
@@ -369,7 +378,7 @@ async fn protected_write_denied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_dir_chain_needs_confirmation() {
-    let env = Env::new("fs chain");
+    let env = fs_env("fs chain");
     let target = env.workdir.join("a").join("b").join("c.txt");
     let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
 
@@ -381,7 +390,7 @@ async fn new_dir_chain_needs_confirmation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn non_utf8_read_denied() {
-    let env = Env::new("fs utf8");
+    let env = fs_env("fs utf8");
     let target = env.workdir.join("bin.txt");
     std::fs::write(&target, [0xFF, 0xFE]).unwrap();
     let (p, _) = one_turn(&env, fs_config(&env, &target)).await;
@@ -394,14 +403,14 @@ async fn non_utf8_read_denied() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oversized_read_denied() {
     let cap = agentdock_acp::MAX_FS_WRITE_BYTES;
-    let env = Env::new("fs too large");
+    let env = fs_env("fs too large");
     let big = env.workdir.join("big.txt");
     std::fs::write(&big, vec![b'a'; cap + 1]).unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, &big)).await;
     assert!(text.starts_with("read=error -32603 "), "{text}");
     assert_denied(&p[0], "fs_read_text_file", "too_large", "big.txt");
 
-    let env = Env::new("fs at cap");
+    let env = fs_env("fs at cap");
     let exact = env.workdir.join("exact.txt");
     std::fs::write(&exact, vec![b'a'; cap]).unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, &exact)).await;
@@ -412,7 +421,7 @@ async fn oversized_read_denied() {
 /// A directory is not a file to read: refused without an answer that names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn directory_read_denied() {
-    let env = Env::new("fs directory");
+    let env = fs_env("fs directory");
     let dir = env.workdir.join("sub");
     std::fs::create_dir_all(&dir).unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, &dir)).await;
@@ -424,7 +433,7 @@ async fn directory_read_denied() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fifo_read_denied_without_blocking() {
-    let env = Env::new("fs fifo");
+    let env = fs_env("fs fifo");
     let fifo = env.workdir.join("pipe");
     let made = std::process::Command::new("mkfifo").arg(&fifo).status();
     if !matches!(made, Ok(s) if s.success()) {
@@ -439,7 +448,7 @@ async fn fifo_read_denied_without_blocking() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recorded_path_is_redacted() {
     let token = "ghp_0123456789abcdefghijklmnopqrstuvwxyzAB";
-    let env = Env::new("fs redact");
+    let env = fs_env("fs redact");
     let target = env.workdir.join(format!("{token}.txt"));
     std::fs::write(&target, "hello").unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, &target)).await;
@@ -467,7 +476,7 @@ fn file_identity(path: &Path) -> (u64, u64) {
 /// rewritten in place (an in-place write would reach every other name of the same file).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn write_replaces_the_file_instead_of_rewriting_it() {
-    let env = Env::new("fs replace");
+    let env = fs_env("fs replace");
     let target = env.workdir.join("input.txt");
     std::fs::write(&target, "hello").unwrap();
     let out = out_of(&target);
@@ -488,7 +497,7 @@ async fn write_replaces_the_file_instead_of_rewriting_it() {
 /// canonical judgement lets both through.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clean_name_leading_to_a_protected_location_denied() {
-    let env = Env::new("fs canonical form");
+    let env = fs_env("fs canonical form");
     std::fs::create_dir_all(env.workdir.join(".ssh")).unwrap();
     std::fs::write(
         env.workdir.join(".ssh").join("known_hosts"),
@@ -508,7 +517,7 @@ async fn clean_name_leading_to_a_protected_location_denied() {
     let all = serde_json::to_string(&env.events()).unwrap();
     assert!(!all.contains("agentdock-p46b-canon"));
 
-    let env = Env::new("fs canonical form write");
+    let env = fs_env("fs canonical form write");
     std::fs::create_dir_all(env.workdir.join(".claude")).unwrap();
     std::fs::write(env.workdir.join(".claude").join("notes.txt"), "notes").unwrap();
     dir_link(&env.workdir.join(".claude"), &env.workdir.join("cfg"));
@@ -538,7 +547,7 @@ fn remove_dir_link(link: &Path) {
 /// comparison passes), but the agent's own path now leads to another file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn input_leading_elsewhere_after_the_open_denied() {
-    let env = Env::new("fs read retarget");
+    let env = fs_env("fs read retarget");
     let (a, b) = (env.workdir.join("a"), env.workdir.join("b"));
     std::fs::create_dir_all(&a).unwrap();
     std::fs::create_dir_all(&b).unwrap();
@@ -579,7 +588,7 @@ async fn input_leading_elsewhere_after_the_open_denied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relative_path_denied() {
-    let env = Env::new("fs relative");
+    let env = fs_env("fs relative");
     std::fs::create_dir_all(env.workdir.join("src")).unwrap();
     std::fs::write(env.workdir.join("src").join("x.rs"), "fn x() {}").unwrap();
     let (p, text) = one_turn(&env, fs_config(&env, Path::new("src/x.rs"))).await;
@@ -592,7 +601,7 @@ async fn relative_path_denied() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reviewer_write_denied() {
-    let env = Env::new("fs reviewer");
+    let env = fs_env("fs reviewer");
     let target = env.workdir.join("input.txt");
     std::fs::write(&target, "hello\n").unwrap();
     let parent_cfg = env.config(mock_agent(), "echo", &[]);
@@ -627,7 +636,7 @@ async fn reviewer_write_denied() {
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn windows_path_forms_denied() {
-    let env = Env::new("fs forms");
+    let env = fs_env("fs forms");
     std::fs::write(env.workdir.join("input.txt"), "hello").unwrap();
     std::fs::write(env.workdir.join("longfilename.txt"), "hello").unwrap();
     std::fs::write(env.workdir.join(".env"), "TOKEN=x").unwrap();
@@ -679,7 +688,7 @@ fn log_lines(log: &Path) -> Vec<String> {
 /// being executed or recorded (store failure, P4-6 §5 step 4).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn event_persisted_before_answer() {
-    let env = Env::new("fs persist first");
+    let env = fs_env("fs persist first");
     let target = env.workdir.join("input.txt");
     std::fs::write(&target, "hello\n").unwrap();
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -735,7 +744,7 @@ async fn event_persisted_before_answer() {
 /// first): the request is refused and not recorded, and the next turn's requests are handled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_turn_race_keeps_fs_running() {
-    let env = Env::new("fs race");
+    let env = fs_env("fs race");
     let target = env.workdir.join("input.txt");
     std::fs::write(&target, "hello\n").unwrap();
     let cfg = fs_config(&env, &target);
@@ -817,7 +826,7 @@ fn running_turn(store: &agentdock_store::Store, sid: &SessionId) -> TurnId {
 /// AgentDock temp file is left where the agent's path now leads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn path_swapped_before_rename_denied() {
-    let env = Env::new("fs swap");
+    let env = fs_env("fs swap");
     let sub = env.workdir.join("sub");
     std::fs::create_dir_all(&sub).unwrap();
     let target = sub.join("f.txt");
@@ -865,7 +874,7 @@ async fn path_swapped_before_rename_denied() {
 /// the path names, so nothing is read (fs_guard caller duty 2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn file_swapped_between_read_opens_denied() {
-    let env = Env::new("fs read swap");
+    let env = fs_env("fs read swap");
     let target = env.workdir.join("notes.txt");
     std::fs::write(&target, "agentdock-p46b-swap-original").unwrap();
     let swaps = Arc::new(AtomicUsize::new(0));
@@ -914,12 +923,12 @@ async fn linked_trust_rule_target_denied() {
         std::fs::write(dir.join("review.md"), "rules").unwrap();
         dir
     };
-    let env = Env::new("fs linked rule");
+    let env = fs_env("fs linked rule");
     let dir = rules_in(&env);
     let (p, text) = one_turn(&env, rule_config(&env, &dir.join("review.md"))).await;
     assert_eq!(text, "read=ok write=ok", "{p:?}");
 
-    let env = Env::new("fs linked rule 2");
+    let env = fs_env("fs linked rule 2");
     let dir = rules_in(&env);
     dir_link(
         &env.workdir.join("shared").join("c"),
