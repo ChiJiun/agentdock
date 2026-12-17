@@ -8,7 +8,9 @@
 //!   policy: a file with an `Allow` rule for one is refused at load, and [`decide`] ignores such a
 //!   rule if it reaches it anyway.
 //! - Any `Ask` path (P4-1) means the user decides; only a `Deny` may settle it without the user.
-//! - `git_push` is approved only by a rule the user created (`created_by_user`).
+//! - Only an `Allow` rule of an [`AUTO_APPROVABLE`] class approves anything (P4-7 Q1). An `Allow`
+//!   rule of any other class (`git_push`, `pr_write`, `external_write`) is ignored, not an error:
+//!   the file's other rules still apply. `created_by_user` no longer changes a decision.
 
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -136,8 +138,8 @@ impl PathVerdict {
 
 /// Pure. Order: built-in deny (`paths.any_deny` → `Deny{builtin.path_scope}`) → user Deny rules →
 /// `requires_user(class)` or `paths.any_ask` → AskUser (no Allow rule is consulted) → user Allow
-/// rules (GitPush only if `created_by_user`) → AskUser. Invalid file content was already rejected
-/// at load.
+/// rules, only for an [`auto_approvable`] class (Q1) → AskUser. Invalid file content was already
+/// rejected at load.
 pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> PolicyDecision {
     if paths.any_deny {
         return PolicyDecision::Deny {
@@ -157,8 +159,7 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
     if requires_user(class) || paths.any_ask {
         return PolicyDecision::AskUser;
     }
-    match of_class(RuleDecision::Allow).find(|r| class != PolicyClass::GitPush || r.created_by_user)
-    {
+    match of_class(RuleDecision::Allow).find(|_| auto_approvable(class)) {
         Some(rule) => PolicyDecision::Approve {
             rule_id: rule.id.clone(),
         },
@@ -439,24 +440,21 @@ fn validate(file: &PolicyFile) -> Result<(), PolicyFileError> {
 mod tests {
     use super::*;
 
-    const ALL: [PolicyClass; 13] = [
-        PolicyClass::ReadOnly,
-        PolicyClass::WorkspaceEdit,
-        PolicyClass::Command,
-        PolicyClass::ConfigWrite,
-        PolicyClass::ExternalWrite,
-        PolicyClass::PrWrite,
-        PolicyClass::GitPush,
-        PolicyClass::WorktreeRemove,
-        PolicyClass::BranchDelete,
-        PolicyClass::PrMerge,
-        PolicyClass::ForcePush,
-        PolicyClass::DestructiveCommand,
-        PolicyClass::Unclassified,
-    ];
+    /// Every class, from the schema's `$defs.PolicyClass.enum` (the authority), in slot order.
+    fn all() -> Vec<PolicyClass> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/contracts/schema/agentdock.schema.json");
+        let schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut classes: Vec<PolicyClass> =
+            serde_json::from_value(schema["$defs"]["PolicyClass"]["enum"].clone()).unwrap();
+        classes.sort_by_key(|c| slot(*c));
+        classes
+    }
 
-    /// The position of `class` in [`ALL`]. The match has no wildcard arm: a new `PolicyClass`
-    /// fails to compile here, so `ALL` (which the reviewer test walks) cannot silently miss it.
+    /// The position of `class` in [`all`]. The match has no wildcard arm: a new `PolicyClass`
+    /// fails to compile here; `all_lists_every_class_once_in_order` then fails until the schema
+    /// enum and this match agree.
     fn slot(class: PolicyClass) -> usize {
         match class {
             PolicyClass::ReadOnly => 0,
@@ -477,9 +475,10 @@ mod tests {
 
     #[test]
     fn auto_approvable_is_exactly_three() {
-        let distinct: std::collections::BTreeSet<_> = ALL.iter().copied().collect();
-        assert_eq!(distinct.len(), 13);
-        let allowed: Vec<_> = ALL
+        let all = all();
+        let distinct: std::collections::BTreeSet<_> = all.iter().copied().collect();
+        assert_eq!(distinct.len(), all.len());
+        let allowed: Vec<_> = all
             .iter()
             .copied()
             .filter(|c| auto_approvable(*c))
@@ -497,10 +496,11 @@ mod tests {
 
     #[test]
     fn all_lists_every_class_once_in_order() {
-        for (i, class) in ALL.iter().enumerate() {
+        let all = all();
+        assert!(!all.is_empty());
+        for (i, class) in all.iter().enumerate() {
             assert_eq!(slot(*class), i, "{class:?}");
         }
-        assert_eq!(ALL.len(), 13);
     }
 
     fn rule(id: &str, class: PolicyClass, decision: RuleDecision) -> PolicyRule {
@@ -558,7 +558,7 @@ mod tests {
                 "{class:?}"
             );
         }
-        let required: Vec<PolicyClass> = ALL.into_iter().filter(|c| requires_user(*c)).collect();
+        let required: Vec<PolicyClass> = all().into_iter().filter(|c| requires_user(*c)).collect();
         let mut want = user_only.to_vec();
         want.sort();
         assert_eq!(required, want);
@@ -624,21 +624,72 @@ mod tests {
         );
     }
 
+    /// Q1 (P4-7 PR 3a): an Allow rule outside [`AUTO_APPROVABLE`] approves nothing, whether or
+    /// not the user made it and at every tier (tier 2 is where `tighten` changes nothing); its
+    /// class's Deny rule still denies. Replaces `git_push_allow_requires_created_by_user`.
     #[test]
-    fn git_push_allow_requires_created_by_user() {
-        let mut push = rule("allow-push", PolicyClass::GitPush, RuleDecision::Allow);
-        push.created_by_user = false;
-        assert_eq!(
-            decide(PolicyClass::GitPush, NO_PATHS, &file(vec![push.clone()])),
-            PolicyDecision::AskUser
-        );
-        push.created_by_user = true;
-        assert_eq!(
-            decide(PolicyClass::GitPush, NO_PATHS, &file(vec![push])),
-            PolicyDecision::Approve {
-                rule_id: "allow-push".into()
+    fn allow_outside_allow_list_never_approves() {
+        use crate::tier::tighten;
+        use agentdock_core::payload::project::PolicyTier;
+        let tiers = [
+            PolicyTier::Tier0,
+            PolicyTier::Tier1,
+            PolicyTier::Tier2,
+            PolicyTier::Tier3,
+            PolicyTier::Tier4,
+        ];
+        let shape = |class, by_user| {
+            let mut r = rule("mine", class, RuleDecision::Allow);
+            r.created_by_user = by_user;
+            file(vec![r])
+        };
+        // Precondition: the same file shape approves an allow-list class, so the rule is read.
+        for by_user in [true, false] {
+            assert_eq!(
+                tighten(
+                    decide(
+                        PolicyClass::Command,
+                        NO_PATHS,
+                        &shape(PolicyClass::Command, by_user)
+                    ),
+                    PolicyClass::Command,
+                    PolicyTier::Tier2
+                ),
+                PolicyDecision::Approve {
+                    rule_id: "mine".into()
+                }
+            );
+        }
+        let mut seen = 0;
+        for class in [
+            PolicyClass::GitPush,
+            PolicyClass::PrWrite,
+            PolicyClass::ExternalWrite,
+        ] {
+            assert!(!requires_user(class), "{class:?} reaches the Allow lookup");
+            for by_user in [true, false] {
+                let f = shape(class, by_user);
+                assert_eq!(decide(class, NO_PATHS, &f), PolicyDecision::AskUser);
+                for tier in tiers {
+                    let got = tighten(decide(class, NO_PATHS, &f), class, tier);
+                    assert_eq!(got, PolicyDecision::AskUser, "{class:?} {by_user} {tier:?}");
+                    seen += 1;
+                }
             }
-        );
+            let deny = file(vec![rule("no", class, RuleDecision::Deny)]);
+            assert_eq!(
+                decide(class, NO_PATHS, &deny),
+                PolicyDecision::Deny {
+                    rule_id: "no".into()
+                }
+            );
+        }
+        assert_eq!(seen, 3 * 2 * tiers.len());
+        for class in all() {
+            let f = shape(class, true);
+            let approves = matches!(decide(class, NO_PATHS, &f), PolicyDecision::Approve { .. });
+            assert_eq!(approves, auto_approvable(class), "{class:?}");
+        }
     }
 
     #[test]
@@ -683,7 +734,7 @@ mod tests {
 
     #[test]
     fn default_is_ask() {
-        for class in ALL {
+        for class in all() {
             assert_eq!(
                 decide(class, NO_PATHS, &PolicyFile::default()),
                 PolicyDecision::AskUser,
@@ -840,14 +891,15 @@ mod tests {
         };
         // A user rule that allows the class (built in the test: the loader refuses some), and
         // another that denies it, cannot change the reviewer's built-in deny.
+        let all = all();
         let allow_all = file(
-            ALL.iter()
+            all.iter()
                 .enumerate()
                 .map(|(i, c)| rule(&format!("allow-{i}"), *c, RuleDecision::Allow))
                 .collect(),
         );
         let mut seen = 0;
-        for class in ALL {
+        for class in all.iter().copied() {
             for paths in [
                 NO_PATHS,
                 PathVerdict {
@@ -870,8 +922,8 @@ mod tests {
                 }
             }
         }
-        // The loop reached the non-read_only classes (12 classes x 3 path verdicts x 2 files).
-        assert_eq!(seen, 12 * 3 * 2);
+        // The loop reached every non-read_only class (x 3 path verdicts x 2 files).
+        assert_eq!(seen, (all.len() - 1) * 3 * 2);
     }
 
     #[test]

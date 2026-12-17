@@ -3599,25 +3599,15 @@ async fn accept_without_pr_outside_review_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accept_without_pr_blocked_by_unreconciled_operation() {
     use agentdock_core::{OperationKind, ReconcileStrategy};
-    use agentdock_orchestrator::{EffectOutcome, GuardError, OperationRequest};
-    use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+    use agentdock_orchestrator::{EffectOutcome, GuardError, OperationRequest, UserDecision};
     let fx = Fx::new("accept-unreconciled").await;
     let task = fx.review_task(None).await;
-    let approvals = ApprovalService::new(
+    let approvals = Arc::new(ApprovalService::new(
         fx.store.clone(),
         fx.app_data.join("policy.json"),
         Arc::new(SystemClock),
         DEFAULT_ACP_TTL,
-    )
-    .with_unchecked_policy_for_tests(PolicyFile {
-        version: 1,
-        rules: vec![PolicyRule {
-            id: "allow-pr-write".into(),
-            class: PolicyClass::PrWrite,
-            decision: RuleDecision::Allow,
-            created_by_user: true,
-        }],
-    });
+    ));
     let request = OperationRequest {
         task_id: task.clone(),
         kind: OperationKind::PrComment,
@@ -3630,13 +3620,34 @@ async fn accept_without_pr_blocked_by_unreconciled_operation() {
         return_state: None,
         supersedes_operation_id: None,
     };
-    let r = approvals
-        .execute_guarded(request, || async {
+    // No policy rule approves a PR write (P4-7 Q1): the user does.
+    let svc = Arc::clone(&approvals);
+    let run = tokio::spawn(async move {
+        svc.execute_guarded(request, || async {
             EffectOutcome::Unknown {
                 error: "simulated".into(),
             }
         })
-        .await;
+        .await
+    });
+    let deadline = Instant::now() + LONG;
+    let p = loop {
+        if let Some(p) = approvals.pending(&task).await.unwrap().pop() {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "no approval was requested");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    approvals
+        .resolve_by_user(
+            &task,
+            &p.approval_id,
+            UserDecision::Approve,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    let r = run.await.unwrap();
     assert!(matches!(r, Err(GuardError::OutcomeUnknown)), "{r:?}");
     assert_eq!(fx.state(&task), TaskState::Review);
     let before = fx.event_count();

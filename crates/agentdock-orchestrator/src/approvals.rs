@@ -55,9 +55,9 @@ use agentdock_core::{
 };
 use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
-    classify_permission, decide_for_role, load_policy, requires_user, PathIntent, PathVerdict,
-    PolicyClass, PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, RoleUnknown, ScopeDecision,
-    ScopedPath, WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
+    auto_approvable, classify_permission, decide_for_role, load_policy, requires_user, PathIntent,
+    PathVerdict, PolicyClass, PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, RoleUnknown,
+    RuleDecision, ScopeDecision, ScopedPath, WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
@@ -1396,8 +1396,28 @@ pub(crate) enum RuleSource {
 impl RuleSource {
     /// The rules of this request ([`load_policy`]): a file that fails validation keeps only its
     /// usable `Deny` rules, a file that is not JSON applies none (every request goes to the
-    /// user). The error is logged without the file's contents.
+    /// user). The error is logged without the file's contents, and so are the ids (only) of the
+    /// `Allow` rules [`decide`](agentdock_policy::decide) ignores (P4-7 Q1). Not deduplicated:
+    /// the file is read per request.
     pub(crate) fn load(&self) -> PolicyLoad {
+        let load = self.load_unlogged();
+        let ignored: Vec<&str> = load
+            .file
+            .rules
+            .iter()
+            .filter(|r| r.decision == RuleDecision::Allow && !auto_approvable(r.class))
+            .map(|r| r.id.as_str())
+            .collect();
+        if !ignored.is_empty() {
+            tracing::warn!(
+                rule_ids = ?ignored,
+                "allow rules outside the auto-approvable classes are ignored"
+            );
+        }
+        load
+    }
+
+    fn load_unlogged(&self) -> PolicyLoad {
         match self {
             Self::Fixed(file) => PolicyLoad {
                 file: file.clone(),
@@ -1441,9 +1461,22 @@ fn option_kind(kind: PermissionKind) -> Option<AcpPermissionOptionKind> {
 /// one, re-reads the tier when it records the request and tightens again (stricter only).
 pub(crate) fn tier_for_task(store: &Store, task: &TaskId) -> PolicyTier {
     store.policy_tier_for_task(task).unwrap_or_else(|e| {
-        tracing::warn!(task_id = %task.as_str(), error = %e, "policy tier unreadable; tier 4 applies");
+        let error = store_error_kind(&e);
+        tracing::warn!(task_id = %task.as_str(), error, "policy tier unreadable; tier 4 applies");
         PolicyTier::Tier4
     })
+}
+
+/// The kind of a store error, for logs (store messages can quote refused payload details).
+fn store_error_kind(e: &agentdock_store::Error) -> &'static str {
+    use agentdock_store::Error as E;
+    match e {
+        E::Rejected(_) => "rejected",
+        E::Busy => "busy",
+        E::Sqlite(_) => "sqlite",
+        E::Io(_) => "io",
+        _ => "other",
+    }
 }
 
 /// §5 steps 3.1–3.5 up to the commit: guards, classification, policy, the payload.
@@ -2434,8 +2467,19 @@ mod tests {
         })
         .unwrap();
         let unknown = TaskId::generate();
-        assert!(store.policy_tier_for_task(&unknown).is_err());
-        assert_eq!(tier_for_task(&store, &unknown), PolicyTier::Tier4);
+        let message = store
+            .policy_tier_for_task(&unknown)
+            .unwrap_err()
+            .to_string();
+        let (tier, logged) = logged(|| tier_for_task(&store, &unknown));
+        assert_eq!(tier, PolicyTier::Tier4);
+        // The log names the kind of the error only, never the store's message.
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains(r#"error="sqlite""#), "{logged:?}");
+        assert!(
+            !message.is_empty() && !logged[0].contains(&message),
+            "{logged:?}"
+        );
 
         let line = include_str!("../../../docs/contracts/fixtures/01-happy-path-pr.jsonl")
             .lines()
@@ -2451,6 +2495,90 @@ mod tests {
         );
         assert_eq!(tier_for_task(&store, &task), PolicyTier::Tier2);
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fields of every `tracing` event `f` emits on this thread (no `tracing-subscriber` in
+    /// `Cargo.lock`: a minimal subscriber written here, P4-7 §6 PR 4 `save_log_has_no_content`).
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use tracing::span::{Attributes, Id, Record};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={v:?};", field.name()));
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        let capture = Capture::default();
+        let out = tracing::subscriber::with_default(capture.clone(), f);
+        let events = capture.0.lock().unwrap().clone();
+        (out, events)
+    }
+
+    /// P4-7 Q1: each load logs the ids of the Allow rules `decide` ignores, and nothing else of
+    /// the file; a file without such a rule logs nothing.
+    #[test]
+    fn ignored_allow_rule_ids_logged_without_content() {
+        let dir = scratch("ignored-rules");
+        let path = dir.join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "rules": [
+                {"id": "commands", "class": "command", "decision": "allow"},
+                {"id": "push-mine", "class": "git_push", "decision": "allow", "created_by_user": true},
+                {"id": "pr-x", "class": "pr_write", "decision": "allow"},
+                {"id": "ext-x", "class": "external_write", "decision": "allow", "created_by_user": true},
+                {"id": "deny-push", "class": "git_push", "decision": "deny"}]}"#,
+        )
+        .unwrap();
+        let (load, events) = logged(|| RuleSource::File(path.clone()).load());
+        // Precondition: the file loaded with all five rules.
+        assert_eq!(load.status, PolicyStatus::Loaded);
+        assert_eq!(load.file.rules.len(), 5);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let e = &events[0];
+        assert!(
+            e.contains(r#"rule_ids=["push-mine", "pr-x", "ext-x"];"#),
+            "{e}"
+        );
+        for content in [
+            "commands",
+            "deny-push",
+            "git_push",
+            "pr_write",
+            "external_write",
+        ] {
+            assert!(!e.contains(content), "{content} in {e}");
+        }
+
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "rules": [{"id": "commands", "class": "command", "decision": "allow"},
+                {"id": "deny-push", "class": "git_push", "decision": "deny"}]}"#,
+        )
+        .unwrap();
+        let (load, events) = logged(|| RuleSource::File(path.clone()).load());
+        assert_eq!(load.file.rules.len(), 2);
+        assert_eq!(events, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
