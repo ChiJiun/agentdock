@@ -35,8 +35,8 @@ export interface CreateTaskFormProps {
   projects: ProjectView[];
   initialProjectId?: string;
   initialAdapterId?: string;
-  /** The new task and the project it was created in; also called when the dialog was closed while the request ran. */
-  onCreated: (taskId: string, projectId: string) => void;
+  /** The new task, the project it was created in and the agent it uses; also called when the dialog was closed while the request ran. */
+  onCreated: (taskId: string, projectId: string, adapterId: string) => void;
   onAddProject: () => void;
   onCancel?: () => void;
   /** True while the Add project dialog is open above this form; focus comes back here when it closes. */
@@ -152,7 +152,7 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
     }
     try {
       // Outside the try above: the task exists now, so a throwing callback must never show "creation failed".
-      if (taskId !== undefined) props.onCreated(taskId, projectId);
+      if (taskId !== undefined) props.onCreated(taskId, projectId, adapterId);
     } catch (err) {
       console.error('CreateTaskForm onCreated threw', err);
     } finally {
