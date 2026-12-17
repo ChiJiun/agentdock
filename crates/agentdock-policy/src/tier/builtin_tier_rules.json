@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "skip_dirs": [".git", "node_modules", "target", "vendor", "dist", "build", ".venv"],
   "rules": [
     {
@@ -32,7 +32,8 @@
     {
       "id": "builtin.docs_only",
       "tier": 0,
-      "when": [{ "signal": "only_docs" }],
+      "when": [{ "signal": "only_docs", "extensions": ["md", "rst", "txt", "adoc", "png", "jpg", "svg", "gif"] }],
+      "unless": [{ "signal": "file_name", "paths": ["CMakeLists.txt", "constraints.txt"] }],
       "message": {
         "en_us": "Every file is documentation or an image.",
         "zh_tw": "所有檔案都是文件或圖片。"

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { ipcErrorCode } from '../ipc/trust';
@@ -45,6 +45,8 @@ export function AddProjectForm({ onAdded, onCancel }: AddProjectFormProps) {
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const pathId = useId();
+  const nameId = useId();
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -69,25 +71,27 @@ export function AddProjectForm({ onAdded, onCancel }: AddProjectFormProps) {
     }
   };
 
-  return <form aria-labelledby="add-project-title" onSubmit={e => {
+  return <form className="adapter-manual" aria-labelledby="add-project-title" onSubmit={e => {
     e.preventDefault();
     void submit();
   }}>
     <h3 id="add-project-title">{tr('projects.add.title')}</h3>
-    <label>{tr('projects.add.path')}
-      <input type="text" value={path} onChange={e => setPath(e.target.value)}
+    <div className="adapter-field">
+      <label htmlFor={pathId}>{tr('projects.add.path')}</label>
+      <input id={pathId} type="text" value={path} onChange={e => setPath(e.target.value)}
         placeholder="C:\src\my-repo" spellCheck={false} autoComplete="off"/>
-    </label>
-    <p><small>{tr('projects.add.pathHint')}</small></p>
-    <label>{tr('projects.add.name')}
-      <input type="text" value={name} onChange={e => setName(e.target.value)} autoComplete="off"/>
-    </label>
-    {error !== undefined && <p role="alert">{error}</p>}
+      <small>{tr('projects.add.pathHint')}</small>
+    </div>
+    <div className="adapter-field">
+      <label htmlFor={nameId}>{tr('projects.add.name')}</label>
+      <input id={nameId} type="text" value={name} onChange={e => setName(e.target.value)} autoComplete="off"/>
+    </div>
+    {error !== undefined && <p className="adapter-error" role="alert">{error}</p>}
     <div className="composer-buttons">
       <button type="submit" className="primary-button" disabled={busy || path.trim() === ''}>
         {tr(busy ? 'projects.add.adding' : 'projects.add.submit')}
       </button>
-      {onCancel !== undefined && <button type="button" onClick={onCancel}>{tr('projects.cancel')}</button>}
+      {onCancel !== undefined && <button type="button" className="secondary-button" onClick={onCancel}>{tr('projects.cancel')}</button>}
     </div>
   </form>;
 }

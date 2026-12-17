@@ -113,7 +113,7 @@ export function UpdateInstallDialog({ tag, version, onClose, onSend }: { tag: st
       {busy && <p role="status">{tr('update.installing')}</p>}
       {error !== null && <p role="alert" tabIndex={-1} ref={alert} className="update-error">{tr(error)}</p>}
       <div className="update-dialog-actions">
-        <button type="button" ref={cancel} disabled={busy} onClick={onClose}>{tr('update.confirm.cancel')}</button>
+        <button type="button" className="secondary-button" ref={cancel} disabled={busy} onClick={onClose}>{tr('update.confirm.cancel')}</button>
         <button type="button" className="primary-button" disabled={busy} data-update-confirm onClick={() => { void confirm(); }}>{tr('update.confirm.ok')}</button>
       </div>
     </div>

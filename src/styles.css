@@ -1673,3 +1673,12 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .update-dialog-overlay { z-index: 80; align-items: center; }
 .update-dialog { max-width: 460px; padding: 18px; background: #1b2221; border: 1px solid #526257; border-radius: 12px; box-shadow: 0 25px 80px #000b; }
 .update-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
+
+.secondary-button { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 11px 16px; background: transparent; border: 1px solid #5f6d63; border-radius: 8px; color: #dfe7e1; font-weight: 600; }
+.secondary-button:not(:disabled):hover { background: #2a3531; border-color: #7b8d80; }
+.secondary-button.small { padding: 5px 12px; font-size: 12px; font-weight: 500; }
+.dialog-body { display: flex; flex-direction: column; gap: 8px; min-height: 0; overflow: auto; padding: 12px; margin-top: 8px; }
+.dialog-body h3 { margin: 0; }
+.dialog-body p, .dialog-body ul { margin: 0; }
+.dialog-actions { justify-content: flex-start; margin-top: 4px; }
+.adapter-field select { padding: 6px 8px; border: 1px solid #526257; border-radius: 6px; background: #111615; color: inherit; }

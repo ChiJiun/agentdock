@@ -1,0 +1,189 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+import { act, type ReactNode } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import trustFixture from '../../src-tauri/tests/fixtures/ipc/trust_view.json';
+import changesFixture from '../../src-tauri/tests/fixtures/ipc/changes_summary.json';
+import { AddProjectDialog } from './AddProjectDialog';
+import { CommitDialog } from './CommitDialog';
+import { CreateTaskForm } from './CreateTaskForm';
+import { UpdateInstallDialog } from './UpdateInstallDialog';
+import { WorkspaceTrustDialog } from './WorkspaceTrustDialog';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+const internals = window as unknown as Record<string, unknown>;
+
+let root: Root | undefined;
+let host: HTMLDivElement | undefined;
+let background: HTMLDivElement | undefined;
+let opener: HTMLButtonElement | undefined;
+
+const wait = (ms = 5) => act(async () => { await new Promise(r => setTimeout(r, ms)); });
+
+/** A page with an opener button outside the dialog, focused like a real click would leave it. */
+async function open(node: ReactNode, locale: Locale = 'en-US') {
+  background = document.createElement('div');
+  opener = document.createElement('button');
+  opener.textContent = 'opener';
+  background.appendChild(opener);
+  document.body.appendChild(background);
+  opener.focus();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  await act(async () => { root?.render(<LanguageProvider locale={locale}>{node}</LanguageProvider>); });
+  await wait(0);
+  await wait(0);
+  return host;
+}
+async function close() {
+  act(() => root?.unmount());
+  root = undefined;
+  await wait(5);
+}
+async function key(target: Element | null, init: KeyboardEventInit) {
+  await act(async () => { target?.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init })); });
+}
+const dialogOf = (page: HTMLElement) => page.querySelector<HTMLElement>('[role="dialog"]')!;
+const focusables = (dialog: HTMLElement) => [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), select, textarea, input, [tabindex]:not([tabindex="-1"])')];
+
+function expectDialogContract(dialog: HTMLElement) {
+  expect(dialog.getAttribute('role')).toBe('dialog');
+  expect(dialog.getAttribute('aria-modal')).toBe('true');
+  const label = dialog.getAttribute('aria-labelledby');
+  expect(label).toBeTruthy();
+  const title = document.getElementById(label!);
+  expect(title?.textContent?.trim()).toBeTruthy();
+  expect(dialog.contains(title)).toBe(true);
+}
+
+beforeEach(() => {
+  internals.__TAURI_INTERNALS__ = {};
+  tauri.invoke.mockReset();
+  tauri.invoke.mockImplementation(async (command: string) => {
+    if (command === 'workspace_trust_status') return trustFixture.needs_confirmation;
+    if (command === 'changes_summary') return changesFixture.summary;
+    if (command === 'adapters_list') return { version: 1, adapters: [] };
+    throw { code: 'internal', message: `unmocked ${command}` };
+  });
+});
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  host?.remove();
+  background?.remove();
+  host = background = opener = undefined;
+  delete internals.__TAURI_INTERNALS__;
+});
+
+describe('Workspace trust dialog shell', () => {
+  it('has the dialog contract, a title row, and puts the secondary buttons on the theme button', async () => {
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={vi.fn()}/>);
+    expectDialogContract(dialogOf(page));
+    expect(page.querySelector('h3')?.textContent).toBe('Workspace trust');
+    const secondary = [...page.querySelectorAll('button')].filter(b => b.textContent === 'Not now' || b.textContent === 'Check again');
+    expect(secondary.length).toBe(2);
+    secondary.forEach(b => expect(b.classList.contains('secondary-button')).toBe(true));
+    expect([...page.querySelectorAll('button')].find(b => b.textContent === 'Trust this workspace')?.classList.contains('primary-button')).toBe(true);
+  });
+
+  it('makes the page behind it inert, closes on Escape, keeps Tab inside and returns focus to the opener', async () => {
+    const onClose = vi.fn();
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={onClose}/>);
+    const dialog = dialogOf(page);
+    expect(background!.inert).toBe(true);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    const items = focusables(dialog);
+    items.at(-1)!.focus();
+    await key(items.at(-1)!, { key: 'Tab' });
+    expect(document.activeElement).toBe(items[0]);
+    await key(items[0]!, { key: 'Tab', shiftKey: true });
+    expect(document.activeElement).toBe(items.at(-1));
+    await key(dialog, { key: 'Escape', isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    await key(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await close();
+    expect(background!.inert).toBeFalsy();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('still closes on Escape after focus fell to the page body', async () => {
+    const onClose = vi.fn();
+    await open(<WorkspaceTrustDialog projectId="p" onClose={onClose}/>);
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    await key(document.body, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('Add project dialog shell', () => {
+  it('has the dialog contract with label above input, closes on Escape, and returns focus', async () => {
+    const onClose = vi.fn();
+    const page = await open(<AddProjectDialog onAdded={vi.fn()} onClose={onClose}/>);
+    const dialog = dialogOf(page);
+    expectDialogContract(dialog);
+    expect(background!.inert).toBe(true);
+    const labels = [...dialog.querySelectorAll('label')];
+    expect(labels.length).toBe(2);
+    labels.forEach(label => {
+      const input = document.getElementById(label.htmlFor);
+      expect(input?.tagName).toBe('INPUT');
+      expect(label.parentElement?.classList.contains('adapter-field')).toBe(true);
+    });
+    expect(dialog.querySelector('form')?.classList.contains('adapter-manual')).toBe(true);
+    expect([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Cancel')?.classList.contains('secondary-button')).toBe(true);
+    await key(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await close();
+    expect(background!.inert).toBeFalsy();
+    expect(document.activeElement).toBe(opener);
+  });
+
+  it('leaves the page alone when the shell already makes it inert', async () => {
+    await open(<AddProjectDialog outsideInert={false} onAdded={vi.fn()} onClose={vi.fn()}/>);
+    expect(background!.inert).toBeFalsy();
+  });
+});
+
+describe('the other dialogs keep the same contract', () => {
+  it('New task', async () => {
+    const onCancel = vi.fn();
+    const page = await open(<CreateTaskForm projects={[]} onCreated={vi.fn()} onAddProject={vi.fn()} onCancel={onCancel}/>);
+    const dialog = dialogOf(page);
+    expectDialogContract(dialog);
+    const secondary = [...dialog.querySelectorAll('button')].filter(b => b.textContent === 'Cancel' || b.textContent === 'Add project');
+    expect(secondary.length).toBe(2);
+    secondary.forEach(b => expect(b.classList.contains('secondary-button')).toBe(true));
+    await key(dialog, { key: 'Escape' });
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  });
+
+  it('Commit', async () => {
+    const onClose = vi.fn();
+    const page = await open(<CommitDialog taskId="t" onClose={onClose} onCommitted={vi.fn()}/>);
+    const dialog = dialogOf(page);
+    expectDialogContract(dialog);
+    expect([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Cancel')?.classList.contains('secondary-button')).toBe(true);
+    await key(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Update confirm: inert, Escape, focus return', async () => {
+    const onClose = vi.fn();
+    const page = await open(<UpdateInstallDialog tag="v0.2.0" version="0.2.0" onClose={onClose}/>);
+    const dialog = dialogOf(page);
+    expectDialogContract(dialog);
+    expect(background!.inert).toBe(true);
+    expect([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Cancel')?.classList.contains('secondary-button')).toBe(true);
+    await key(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await close();
+    expect(document.activeElement).toBe(opener);
+  });
+});
