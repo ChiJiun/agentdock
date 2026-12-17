@@ -2424,7 +2424,10 @@ async fn policy_decision_persists_before_answer() {
             r#"{"version": 1, "rules": [{"id": "edits", "class": "workspace_edit", "decision": "allow"}]}"#,
         ),
     );
-    let (sid, rt, turn) = start(&h, "scripted", &[], &marked_edit(&h, &mark), None).await;
+    // The mock's own request is Codex-shaped (no rawInput, no diff), which always asks; the
+    // service sees a Gemini-shaped edit of the same file instead.
+    let handler = rewrite(&h, gemini_edit(&h.env.workdir.join("edit me.txt")));
+    let (sid, rt, turn) = start(&h, "scripted", &[], &marked_edit(&h, &mark), Some(handler)).await;
     assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
     assert_answered_after_commit(&seen, &mark, "allow-once");
     assert!(printed(&h, &sid).contains("approved"));
@@ -3189,6 +3192,83 @@ async fn edit_exclusions_ask_with_ui_edit() {
     );
     asks(&h, &rt, &sw, ask, WireClass::Unclassified).await;
     finish_command_session(h, rt).await;
+}
+
+/// Gemini CLI 0.72's edit request (`acpSession.ts` 795–801): no `rawInput`, a diff in `content`.
+fn gemini_edit(path: &Path) -> Value {
+    let path = path.to_string_lossy();
+    json!({"toolCallId": "call_1", "title": "Edit", "kind": "edit", "status": "pending",
+           "locations": [{"path": path}],
+           "content": [{"type": "diff", "path": path, "oldText": "a", "newText": "b"}]})
+}
+
+/// codex-acp 2.9.0's patch request (`FileChangeReporter.permission`): `kind`, title and
+/// `locations` only. An update, a delete and a move all look like this.
+fn codex_patch(path: &str) -> Value {
+    json!({"toolCallId": "call_1", "title": "Edit files", "kind": "edit", "status": "pending",
+           "locations": [{"path": path}]})
+}
+
+/// An edit that shows neither `rawInput` nor a diff (Codex) asks under a `workspace_edit` Allow
+/// rule, from the screen or written by hand; Gemini's and Claude's edits are approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opaque_edit_asks_with_edit_allow() {
+    const HAND: &str = r#"{"version": 1, "rules": [{"id": "edits", "class": "workspace_edit", "decision": "allow"}]}"#;
+    for (file, rule) in [(UI_EDIT, "ui.auto.workspace_edit"), (HAND, "edits")] {
+        let h = harness("opaque edit", Rules::File(file));
+        let (rt, sw) = switched(&h).await;
+        std::fs::write(h.env.workdir.join("c.txt"), "c").unwrap();
+        let a = abs(&h, "a.txt");
+        // Preconditions: the same file approves visible edits, Gemini's (no rawInput) included.
+        let claude = call(
+            Some("edit"),
+            std::slice::from_ref(&a),
+            json!({"file_path": a, "old_string": "a", "new_string": "b"}),
+        );
+        for ok in [gemini_edit(&h.env.workdir.join("a.txt")), claude] {
+            auto(&h, &rt, &sw, ok, rule).await;
+        }
+        // An update of a.txt, a delete of README.md, a move of c.txt: the request is the same.
+        for name in ["a.txt", "README.md", "c.txt"] {
+            let opaque = codex_patch(&abs(&h, name));
+            let c = facts(&h, &opaque);
+            assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{name}");
+            assert!(c.exclusions.delete_or_move, "{name}");
+            asks(&h, &rt, &sw, opaque, WireClass::WorkspaceEdit).await;
+        }
+        finish_command_session(h, rt).await;
+    }
+}
+
+/// A think that names no `THINK_FIELDS` (Gemini's `Kind.Agent`, remote agent calls) asks under a
+/// `read_only` Allow rule; Claude's Task and a think with a thought are approved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn opaque_think_asks_with_read_allow() {
+    const HAND: &str =
+        r#"{"version": 1, "rules": [{"id": "reads", "class": "read_only", "decision": "allow"}]}"#;
+    for (file, rule) in [(UI_READ, "ui.auto.read_only"), (HAND, "reads")] {
+        let h = harness("opaque think", Rules::File(file));
+        let (rt, sw) = switched(&h).await;
+        let task = call(
+            Some("think"),
+            &[],
+            json!({"description": "Explore", "prompt": "look around",
+                   "subagent_type": "general-purpose"}),
+        );
+        for ok in [task, call(Some("think"), &[], json!({"thought": "t"}))] {
+            auto(&h, &rt, &sw, ok, rule).await;
+        }
+        let gemini = json!({"toolCallId": "call_1", "title": "Call Remote Agent: r",
+                            "kind": "think", "status": "pending", "locations": [],
+                            "content": [{"type": "content",
+                                         "content": {"type": "text", "text": "Calling r"}}]});
+        for opaque in [gemini, call(Some("think"), &[], json!({}))] {
+            let c = facts(&h, &opaque);
+            assert_eq!(c.class, PolicyClass::ReadOnly, "{opaque}");
+            asks(&h, &rt, &sw, opaque, WireClass::ReadOnly).await;
+        }
+        finish_command_session(h, rt).await;
+    }
 }
 
 /// The exclusions only turn an `Approve` into `AskUser`: a Deny rule still denies an excluded
