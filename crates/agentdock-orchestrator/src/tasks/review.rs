@@ -919,11 +919,12 @@ mod tests {
         assert_eq!(plan_turn(Prompted::Ok, &f), parse());
     }
 
+    /// Row (a) alone: `prompt` did not return `Ok`, so only (a) keeps a session that is gone from
+    /// being acted on (without it `NotIdle` + `Disconnected` would cancel and record a verdict).
     #[test]
-    fn a_session_that_is_gone_is_the_watchers_whatever_prompt_returned() {
+    fn a_session_that_is_gone_is_the_watchers_whatever_prompt_failed_with() {
         for live in [S::Disconnected, S::Closed, S::Failed] {
             for prompted in [
-                Prompted::Ok,
                 Prompted::Closed,
                 Prompted::NotIdle,
                 Prompted::NotStored,
@@ -936,6 +937,26 @@ mod tests {
         let mut f = facts(TaskState::Review, S::Idle);
         f.session = None;
         assert_eq!(plan_turn(Prompted::Ok, &f), Plan::Skip);
+    }
+
+    /// Row (a'') alone: `prompt` returned `Ok` but the stored session is live and not idle. (a)
+    /// does not cover these states, only the `Ok` guard does.
+    #[test]
+    fn an_ok_turn_on_a_live_session_that_is_not_idle_is_not_parsed() {
+        for live in [S::Active, S::AwaitingPermission] {
+            let f = facts(TaskState::Review, live);
+            assert_eq!(plan_turn(Prompted::Ok, &f), Plan::Skip, "{live:?}");
+        }
+    }
+
+    /// `Ok` on a gone session is answered by (a) and by the `Ok` guard: the two overlap here on
+    /// purpose, and the two tests above are what tells them apart.
+    #[test]
+    fn an_ok_turn_on_a_session_that_is_gone_is_not_parsed() {
+        for live in [S::Disconnected, S::Closed, S::Failed] {
+            let f = facts(TaskState::Review, live);
+            assert_eq!(plan_turn(Prompted::Ok, &f), Plan::Skip, "{live:?}");
+        }
     }
 
     #[test]
