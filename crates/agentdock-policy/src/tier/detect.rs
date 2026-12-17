@@ -773,6 +773,7 @@ struct NpmNames {
 /// (path, tarball, `file:`, `link:`, git, URL, GitHub shorthand) is not read, and the name its
 /// last path component starts with is added (a `file:` or `link:` prefix is dropped first).
 fn npm_spec(spec: &str, found: &mut NpmNames) {
+    let spec = spec.trim();
     let alias = spec
         .get(..4)
         .filter(|p| p.eq_ignore_ascii_case("npm:"))
@@ -815,7 +816,7 @@ const NPM_ARCHIVES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
 fn npm_registry_spec(spec: &str) -> bool {
     let spec = spec.trim();
     let lower = spec.to_ascii_lowercase();
-    if spec.is_empty() || NPM_ARCHIVES.iter().any(|e| lower.ends_with(e)) {
+    if NPM_ARCHIVES.iter().any(|e| lower.ends_with(e)) {
         return false;
     }
     let dist_tag = spec.starts_with(|c: char| c.is_ascii_alphanumeric())
@@ -1675,6 +1676,8 @@ mod tests {
             "a/b",
             "a:b",
             "x.tar",
+            "x.tar ",
+            " x.TGZ ",
             "X-1.TGZ",
             "s.tar.gz",
             "git+https://h/x",

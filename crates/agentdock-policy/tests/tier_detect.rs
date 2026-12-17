@@ -876,6 +876,24 @@ fn hostile_manifests_fail_safe() {
         ),
         (
             "package.json",
+            br#"{"dependencies": {"pay": "FILE:stripe-7.0.0.tgz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "stripe-7.0.0.tgz "}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": " x.tar"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
             br#"{"dependencies": {"pay": "file:../stripe"}}"#.to_vec(),
             true,
             true,
