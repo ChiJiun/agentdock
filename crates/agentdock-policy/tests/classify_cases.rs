@@ -5383,6 +5383,20 @@ mod classify_cases {
         #[test]
         fn fake_diffs_never_auto() {
             let f = ws();
+            // A diff path is judged by Q11 too (as in #254): a read that carries a diff of `.env`.
+            let read_with = |rel: &str| {
+                with_content(
+                    json!({"toolCallId": "x", "kind": "read",
+                           "locations": [{"path": abs(&f, "README.md")}]}),
+                    diff_content(&f, rel),
+                )
+            };
+            let plain = run(&f, &read_with("README.md"), Platform::host());
+            assert_eq!((plain.class, auto(&plain)), (ReadOnly, approve()));
+            let secret = run(&f, &read_with(".env"), Platform::host());
+            assert_eq!(secret.class, ReadOnly, "{:?}", secret.reasons);
+            assert!(secret.exclusions.secret_read);
+            assert_eq!(auto(&secret), PolicyDecision::AskUser);
             let allow = rule_file("allow");
             let outside = f.outside.join("secret.txt").to_str().unwrap().to_owned();
             let a = diff_content(&f, "a.txt")[0].clone();
