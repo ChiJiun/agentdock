@@ -31,19 +31,23 @@ export function ModalDialog({ titleId, onClose, canClose = true, outsideInert = 
     dialog.current?.focus();
     const restore = outsideInert && backdrop.current ? makeOutsideInert(backdrop.current) : undefined;
     // A focused button that unmounts leaves focus on <body>, where the dialog's own key handler is not reached.
+    // Capture phase on window and stopImmediatePropagation, so a page-level Escape handler behind the dialog
+    // (SettingsView) never sees the key.
     const lost = (event: globalThis.KeyboardEvent) => {
       if (event.target !== document.body || event.isComposing) return;
       if (event.key === 'Escape') {
         event.preventDefault();
+        event.stopImmediatePropagation();
         if (closable.current) close.current();
       } else if (event.key === 'Tab') {
         event.preventDefault();
+        event.stopImmediatePropagation();
         dialog.current?.focus();
       }
     };
-    document.addEventListener('keydown', lost);
+    window.addEventListener('keydown', lost, true);
     return () => {
-      document.removeEventListener('keydown', lost);
+      window.removeEventListener('keydown', lost, true);
       restore?.();
       setTimeout(() => {
         const active = document.activeElement;

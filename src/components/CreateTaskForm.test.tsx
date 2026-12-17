@@ -213,24 +213,47 @@ describe('CreateTaskForm', () => {
     await typeObjective(page, 'Go');
     expect(createButton(page).disabled).toBe(true);
     expect(page.querySelector('.adapter-warning')!.textContent).toContain('Settings → Agents');
+    expect(page.querySelector(`#${agent.getAttribute('aria-describedby')}`)).toBe(page.querySelector('.adapter-warning'));
     await choose(agent, 'codex');
     expect(createButton(page).disabled).toBe(false);
+    expect(select(page, 'agent').hasAttribute('aria-describedby')).toBe(false);
   });
 
-  it('keeps the last used agent when it is usable, and drops it when its test failed', async () => {
-    forgetAdapterReports(['claude']);
-    await adapterTest('codex');
-    const kept = await render({ initialAdapterId: 'claude' });
-    expect(select(kept.page, 'agent').value).toBe('claude');
-    act(() => root?.unmount());
-    kept.page.remove();
-    reports.claude = report('claude', { stage: 'initialize', error_code: 'protocol_error' });
-    await adapterTest('claude');
-    const dropped = await render({ initialAdapterId: 'claude' });
-    expect(select(dropped.page, 'agent').value).toBe('codex');
+  describe('preselection order: last used and passed, any passed, last used and untested, any untested, none', () => {
+    const chosen = async (initialAdapterId: string) => {
+      const { page } = await render({ initialAdapterId });
+      const value = select(page, 'agent').value;
+      act(() => root?.unmount());
+      page.remove();
+      return value;
+    };
+
+    it('last used and passed wins over an earlier passed agent', async () => {
+      await adapterTest('codex');
+      expect(await chosen('codex')).toBe('codex');
+    });
+
+    it('any passed agent wins over a last used agent that is untested', async () => {
+      expect(await chosen('codex')).toBe('claude');
+    });
+
+    it('last used and untested wins over another untested agent that comes first', async () => {
+      forgetAdapterReports(['claude']);
+      expect(await chosen('codex')).toBe('codex');
+    });
+
+    it('a failed last used agent is dropped, for a passed agent and for an untested one', async () => {
+      reports.claude = report('claude', { stage: 'initialize', error_code: 'protocol_error' });
+      await adapterTest('claude');
+      await adapterTest('codex');
+      expect(await chosen('claude')).toBe('codex');
+      forgetAdapterReports(['codex']);
+      expect(await chosen('claude')).toBe('codex');
+    });
   });
 
   it('preselects initialAdapterId', async () => {
+    await adapterTest('codex');
     const { page } = await render({ initialAdapterId: 'codex' });
     expect(select(page, 'agent').value).toBe('codex');
   });
@@ -279,19 +302,23 @@ describe('CreateTaskForm', () => {
     expect(page.querySelector('[role="alert"]')).toBeNull();
   });
 
-  it('has an en-US and a zh-TW text for every task error code (and starting / startup_failed), and unknown errors show their message', async () => {
+  it('lists the task error codes plus starting / startup_failed', () => {
     expect(ERROR_TEXT_CODES).toEqual([...TASK_ERROR_CODES, 'starting', 'startup_failed']);
-    for (const code of ERROR_TEXT_CODES) {
-      create = () => { throw { code, message: 'detail' }; };
-      for (const locale of ['en-US', 'zh-TW'] as const) {
-        const { page } = await render({}, locale);
-        await typeObjective(page, 'Go');
-        await act(async () => { createButton(page).click(); });
-        expect(page.querySelector('[role="alert"]')!.textContent, `${locale} ${code}`).toBe(catalogs[locale][`tasks.error.${code}` as keyof typeof catalogs[Locale]]);
-        act(() => root?.unmount());
-        page.remove();
-      }
+  });
+
+  it.each(ERROR_TEXT_CODES)('has an en-US and a zh-TW text for the error code %s', async code => {
+    create = () => { throw { code, message: 'detail' }; };
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const { page } = await render({}, locale);
+      await typeObjective(page, 'Go');
+      await act(async () => { createButton(page).click(); });
+      expect(page.querySelector('[role="alert"]')!.textContent, `${locale} ${code}`).toBe(catalogs[locale][`tasks.error.${code}` as keyof typeof catalogs[Locale]]);
+      act(() => root?.unmount());
+      page.remove();
     }
+  });
+
+  it('shows the message of an unknown error', async () => {
     create = () => { throw new Error('boom'); };
     const { page } = await render();
     await typeObjective(page, 'Go');

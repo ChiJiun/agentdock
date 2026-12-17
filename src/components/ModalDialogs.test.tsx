@@ -122,6 +122,34 @@ describe('Workspace trust dialog shell', () => {
   });
 });
 
+describe('Workspace trust dialog while trusting', () => {
+  it('disables the buttons and ignores Escape until the write finished, and sends once', async () => {
+    let finish: (() => void) | undefined;
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === 'workspace_trust_status') return Promise.resolve(trustFixture.needs_confirmation);
+      if (command === 'workspace_trust_confirm') return new Promise<void>(resolve => { finish = resolve; });
+      return Promise.reject({ code: 'internal', message: `unmocked ${command}` });
+    });
+    const onClose = vi.fn();
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={onClose}/>);
+    const named = (label: string) => [...page.querySelectorAll('button')].find(b => b.textContent === label)!;
+    const trust = named('Trust this workspace');
+    await act(async () => { trust.click(); });
+    expect(trust.disabled).toBe(true);
+    expect(named('Not now').disabled).toBe(true);
+    await act(async () => { trust.click(); });
+    expect(tauri.invoke.mock.calls.filter(([c]) => c === 'workspace_trust_confirm')).toHaveLength(1);
+    await key(dialogOf(page), { key: 'Escape' });
+    (document.activeElement as HTMLElement).blur();
+    await key(document.body, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => { finish?.(); });
+    await wait(0);
+    await key(dialogOf(page), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('Add project dialog shell', () => {
   it('has the dialog contract with label above input, closes on Escape, and returns focus', async () => {
     const onClose = vi.fn();
@@ -143,6 +171,34 @@ describe('Add project dialog shell', () => {
     await close();
     expect(background!.inert).toBeFalsy();
     expect(document.activeElement).toBe(opener);
+  });
+
+  it('cannot be closed while the project is being registered, not by Escape and not by Cancel', async () => {
+    let finish: ((view: unknown) => void) | undefined;
+    tauri.invoke.mockImplementation((command: string) => command === 'project_register'
+      ? new Promise(resolve => { finish = resolve; })
+      : Promise.reject({ code: 'internal', message: `unmocked ${command}` }));
+    const onClose = vi.fn();
+    const page = await open(<AddProjectDialog onAdded={vi.fn()} onClose={onClose}/>);
+    const dialog = dialogOf(page);
+    const path = dialog.querySelector<HTMLInputElement>('input')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(path, 'C:\\src\\repo');
+      path.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => { dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(); });
+    expect(tauri.invoke).toHaveBeenCalledWith('project_register', expect.anything());
+    const cancel = [...dialog.querySelectorAll('button')].find(b => b.textContent === 'Cancel')!;
+    expect(cancel.disabled).toBe(true);
+    await key(dialog, { key: 'Escape' });
+    (document.activeElement as HTMLElement).blur();
+    await key(document.body, { key: 'Escape' });
+    await act(async () => { cancel.click(); });
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => { finish?.(new Error('stop')); });
+    await wait(0);
+    await key(dialog, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('leaves the page alone when the shell already makes it inert', async () => {

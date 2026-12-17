@@ -116,6 +116,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const shell = useRef<HTMLDivElement>(null);
   const taskOpener = useRef<HTMLElement | null>(null);
   const newTaskButton = useRef<HTMLButtonElement>(null);
+  const addProjectButton = useRef<HTMLButtonElement>(null);
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
@@ -183,13 +184,19 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     setCreatingTask(dialogGen.current);
   };
   /** After a success the opener may be the empty-state button, which the new task removes: focus the sidebar button then. */
+  const usable = (element: HTMLElement | null | undefined): element is HTMLElement => !!element?.isConnected && !(element as HTMLButtonElement).disabled;
+  /** The opener if it can still take focus, else New task, else (it is disabled with no project) the sidebar's Add project. */
+  const refocus = (opener: HTMLElement | null) => {
+    const target = [opener, newTaskButton.current, addProjectButton.current].find(usable);
+    target?.focus();
+  };
   const closeCreateTask = (created = false) => {
     if (createInFlight.current && !created) return;
     dialogGen.current += 1;
     setCreatingTask(null);
     const opener = taskOpener.current;
     taskOpener.current = null;
-    setTimeout(() => { (!created && opener?.isConnected ? opener : newTaskButton.current)?.focus(); }, 0);
+    setTimeout(() => refocus(created ? null : opener), 0);
   };
   /** `gen` is the dialog that sent the request: a result of an older dialog never closes a newer one. */
   const onCreated = (gen: number, id: string, createdIn: string) => {
@@ -218,7 +225,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     setCommit(null);
     const opener = commitOpener.current;
     commitOpener.current = null;
-    setTimeout(() => { (!committed && opener?.isConnected ? opener : newTaskButton.current)?.focus(); }, 0);
+    setTimeout(() => refocus(committed ? null : opener), 0);
   };
   /** `gen` is the dialog that sent the request: the result of an older dialog never closes a newer one. */
   const onCommitted = (gen: number) => {
@@ -252,6 +259,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   return <div ref={shell} className="app-shell" style={{ height: 'auto', flex: 1 }}>
     <TaskSidebar
       projects={projects}
+      projectsStatus={!loaded || loadError !== undefined ? (loadError !== undefined ? 'error' : 'loading') : 'ready'}
       selectedProjectId={project?.project_id ?? null}
       tasks={projectTasks}
       selectedTaskId={task?.task_id ?? null}
@@ -261,6 +269,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onAddProject={openAddProject}
       onNewTask={openCreateTask}
       newTaskRef={newTaskButton}
+      addProjectRef={addProjectButton}
       onManageProjects={() => openSettings('projects')}
       onOpenSettings={() => openSettings()}
       settingsRef={settingsButton}
