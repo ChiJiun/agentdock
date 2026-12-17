@@ -388,7 +388,7 @@ impl Walk<'_, '_> {
             match kind_of(&meta) {
                 Some(Kind::Dir) if self.skip_dirs.iter().any(|d| d.eq_ignore_ascii_case(&name)) => {
                     // The root's `.git` holds the history of the listed files, not other content.
-                    self.skipped |= !(depth == 0 && is_git_dir(&name));
+                    self.skipped |= !(depth == 0 && is_git_dir(&name, cfg!(windows)));
                 }
                 Some(kind) => entries.push((name, kind)),
                 None => self.skipped = true,
@@ -464,8 +464,9 @@ pub(super) fn plain(path: &Path) -> PathBuf {
 }
 
 /// Windows file names are case-insensitive, so `.GIT` there is the same directory Git uses.
-fn is_git_dir(name: &str) -> bool {
-    if cfg!(windows) {
+/// `windows` is a parameter so that both rules are tested on every platform.
+fn is_git_dir(name: &str, windows: bool) -> bool {
+    if windows {
         name.eq_ignore_ascii_case(".git")
     } else {
         name == ".git"
@@ -1443,6 +1444,13 @@ mod tests {
         );
         let cut = walk_with(repo.path(), 1000, 45);
         assert_eq!((cut.files, cut.listing_truncated), (vec![], true));
+    }
+
+    #[test]
+    fn git_dir_name_rule_per_platform() {
+        assert!(is_git_dir(".git", false) && is_git_dir(".git", true));
+        assert!(!is_git_dir(".GIT", false) && is_git_dir(".GIT", true));
+        assert!(!is_git_dir(".git ", true) && !is_git_dir("x.git", true));
     }
 
     /// A directory's files are listed before its subdirectories are walked, so a small file limit
