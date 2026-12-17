@@ -369,6 +369,38 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '[role="dialog"] form')).not.toBeNull();
   });
 
+  it('the empty state disables New task, and the Add project dialog opened there makes the rest inert and gives it back', async () => {
+    data = { projects: [], tasks: [] };
+    const page = await render();
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    expect(newTask.disabled).toBe(true);
+    expect(newTask.title).toBe('Add a project first');
+    const opener = q(page, '.empty-main button') as HTMLButtonElement;
+    opener.focus();
+    await click(opener);
+    const dialog = q(page, '[role="dialog"][aria-labelledby="add-project-title"]')!;
+    expect(dialog.getAttribute('aria-modal')).toBe('true');
+    const shell = q(page, '.app-shell')!;
+    const others = [...shell.children].filter(child => !child.contains(dialog)) as HTMLElement[];
+    expect(others.length).toBeGreaterThan(1);
+    others.forEach(child => expect(child.inert).toBe(true));
+    await act(async () => { dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); });
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    others.forEach(child => expect(child.inert).toBeFalsy());
+    expect(document.activeElement).toBe(q(page, '.empty-main button'));
+  });
+
+  it('every header icon button has an accessible name, and the task actions use the theme secondary button', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    for (const el of page.querySelectorAll<HTMLButtonElement>('.topbar button, .inspector-header button')) {
+      const name = el.getAttribute('aria-label') ?? el.textContent;
+      expect(name?.trim(), el.outerHTML).toBeTruthy();
+    }
+    for (const label of ['Pause', 'Cancel task']) expect(button(page, label)?.classList.contains('secondary-button'), label).toBe(true);
+  });
+
   const typeObjective = async (page: HTMLElement, value: string) => {
     const area = q(page, '[role="dialog"] textarea') as HTMLTextAreaElement;
     await act(async () => {
@@ -539,9 +571,12 @@ describe('desktop shell (Tauri mode)', () => {
   });
 
   it('the Add project dialog on top of the form makes the form inert, and gives it back when closed', async () => {
-    data = { projects: [], tasks: [] };
+    data = { projects: [project('p1', 'Alpha repo')], tasks: [] };
     const page = await render();
     await click(button(page, 'New task'));
+    data = { projects: [], tasks: [] };
+    await act(async () => { tauri.storeChanged!({ payload: { head_seq: 50 } }); });
+    await flush();
     await click([...formDialog(page)!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Add project'));
     expect(q(page, '[data-create-task]')!.inert).toBe(true);
     expect(q(page, '[data-add-project]')!.inert).toBeFalsy();
@@ -594,10 +629,44 @@ describe('desktop shell (Tauri mode)', () => {
     expect(document.activeElement).toBe(button(page, 'New task'));
   });
 
-  it('"Add project" from the form: Escape closes only the add dialog, focus returns to the form button, Escape then closes the form', async () => {
+  it('closing the form when its opener is disabled (the last project went away) focuses the sidebar Add project button', async () => {
+    data = { projects: [project('p1', 'Alpha repo')], tasks: [] };
+    const page = await render();
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    newTask.focus();
+    await click(newTask);
     data = { projects: [], tasks: [] };
+    await act(async () => { tauri.storeChanged!({ payload: { head_seq: 50 } }); });
+    await flush();
+    expect(newTask.disabled).toBe(true);
+    await escape(q(page, '[role="dialog"]'));
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(q(page, '.task-sidebar .section-label button'));
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Add project');
+  });
+
+  it('while the projects could not be read New task stays enabled and nothing says to add a project first', async () => {
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'projects_list') throw { code: 'internal', message: 'store down' };
+      return base?.(command, args);
+    });
+    const page = await render();
+    expect(q(page, '[role="alert"]')?.textContent).toContain('store down');
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    expect(newTask.disabled).toBe(false);
+    expect(page.textContent).not.toContain('Add a project first');
+    expect(page.textContent).not.toContain('No project yet.');
+  });
+
+  it('"Add project" from the form: Escape closes only the add dialog, focus returns to the form button, Escape then closes the form', async () => {
+    data = { projects: [project('p1', 'Alpha repo')], tasks: [] };
     const page = await render();
     await click(button(page, 'New task'));
+    data = { projects: [], tasks: [] };
+    await act(async () => { tauri.storeChanged!({ payload: { head_seq: 50 } }); });
+    await flush();
     const form = q(page, '[role="dialog"]')!;
     expect(form.querySelector('#create-task-project')).toBeNull();
     await click([...form.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Add project'));
