@@ -40,7 +40,7 @@ use agentdock_orchestrator::{
     SystemClock, UserDecision, DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
-use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+use agentdock_policy::PolicyFile;
 use agentdock_store::{Error as StoreError, OpenOptions, Store};
 use common::{all_events, append_to, assert_replays, task_change, write_exec_script, TempDir};
 use serde_json::json;
@@ -1277,22 +1277,13 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// Child role: push with a policy that approves `git_push`; at `point` the effect reports and
-/// waits until the parent kills this process.
+/// Child role: a push the user approves (no policy rule approves `git_push`, P4-7 Q1); at
+/// `point` the effect reports and waits until the parent kills this process.
 async fn crash_child(point: EffectPoint) {
     let base = PathBuf::from(std::env::var_os(CHILD_DIR).unwrap());
     let task = TaskId::parse(&std::env::var(CHILD_TASK).unwrap()).unwrap();
     let project = ProjectId::parse(&std::env::var(CHILD_PROJECT).unwrap()).unwrap();
-    let policy = PolicyFile {
-        version: 1,
-        rules: vec![PolicyRule {
-            id: "push".into(),
-            class: PolicyClass::GitPush,
-            decision: RuleDecision::Allow,
-            created_by_user: true,
-        }],
-    };
-    let fx = Fx::open(&base, task, project, Some(policy)).await;
+    let fx = Fx::open(&base, task, project, None).await;
     let hook: EffectHook = Arc::new(move |at| {
         Box::pin(async move {
             if at == point {
@@ -1303,9 +1294,7 @@ async fn crash_child(point: EffectPoint) {
         })
     });
     let _ = fx
-        .service()
-        .with_effect_hook_for_tests(hook)
-        .push(&fx.task)
+        .approved_push(fx.service().with_effect_hook_for_tests(hook))
         .await;
 }
 

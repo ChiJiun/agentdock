@@ -2738,6 +2738,97 @@ async fn tier_read_error_is_tier4() {
     finish_command_session(h, rt).await;
 }
 
+/// Gives the service a `toolCall` the test changes between turns (the mock asks the same thing
+/// every turn).
+struct Switch {
+    inner: Arc<ApprovalService>,
+    tool_call: Mutex<Value>,
+}
+
+impl PermissionHandler for Switch {
+    fn on_permission(&self, mut ctx: PermissionContext) -> BoxFut<'_> {
+        ctx.tool_call = self.tool_call.lock().unwrap().clone();
+        self.inner.on_permission(ctx)
+    }
+    fn on_turn_cancel(&self, session_id: SessionId) -> BoxFut<'_> {
+        self.inner.on_turn_cancel(session_id)
+    }
+    fn on_session_closed(&self, session_id: SessionId, reason: CloseReason) -> BoxFut<'_> {
+        self.inner.on_session_closed(session_id, reason)
+    }
+}
+
+fn execute(command: &str) -> Value {
+    json!({"toolCallId": "call_1", "title": "Run it", "kind": "execute",
+           "rawInput": {"command": command}})
+}
+
+/// P4-7 Q1 on the ACP path at tier 2 (where `tighten` changes nothing): `git_push`, `pr_write`
+/// and `external_write` Allow rules, made by the user or not, approve nothing; each request waits
+/// for the user. The `command` rule of the same file still approves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn allow_rules_outside_allow_list_ask_on_acp_path() {
+    let h = harness(
+        "outside allow-list",
+        Rules::File(
+            r#"{"version": 1, "rules": [
+                {"id": "commands", "class": "command", "decision": "allow"},
+                {"id": "push-mine", "class": "git_push", "decision": "allow", "created_by_user": true},
+                {"id": "push-other", "class": "git_push", "decision": "allow"},
+                {"id": "pr-mine", "class": "pr_write", "decision": "allow", "created_by_user": true},
+                {"id": "pr-other", "class": "pr_write", "decision": "allow"},
+                {"id": "ext-mine", "class": "external_write", "decision": "allow", "created_by_user": true},
+                {"id": "ext-other", "class": "external_write", "decision": "allow"}]}"#,
+        ),
+    );
+    assert_eq!(h.svc.policy_status(), PolicyStatus::Loaded);
+    let switch = Arc::new(Switch {
+        inner: Arc::clone(&h.svc),
+        tool_call: Mutex::new(execute("cargo test")),
+    });
+    let cfg = h.env.config(mock_agent(), "permission", &[]);
+    let rt = launch(&h, cfg, Arc::clone(&switch) as Arc<dyn PermissionHandler>).await;
+    h.env.set_running();
+    assert_eq!(tier_of(&h), PolicyTier::Tier2);
+    // Precondition: the file's Allow rules are read (the `command` rule approves).
+    auto_approved_turn(&h, &rt).await;
+    for (command, class) in [
+        ("git push origin HEAD", WireClass::GitPush),
+        ("gh pr create --fill", WireClass::PrWrite),
+        (
+            "gh api repos/o/r/pulls -f title=x",
+            WireClass::ExternalWrite,
+        ),
+    ] {
+        *switch.tool_call.lock().unwrap() = execute(command);
+        let before = resolutions(&h).len();
+        let turn = prompt(&rt, "run it");
+        let p = pending(&h).await;
+        assert_eq!(p.classified_kind, Some(class), "{command}");
+        assert!(!p.user_only, "{command}");
+        assert_eq!(
+            resolutions(&h).len(),
+            before,
+            "{command}: resolved by policy"
+        );
+        h.svc
+            .resolve_by_user(
+                &h.env.task,
+                &p.approval_id,
+                UserDecision::Deny,
+                &p.operation_fingerprint,
+            )
+            .await
+            .unwrap();
+        finished(turn).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{command}");
+        assert_eq!(r[before].actor.kind, ActorKind::User, "{command}");
+        assert_eq!(r[before].payload["state"], "denied", "{command}");
+    }
+    finish_command_session(h, rt).await;
+}
+
 /// A policy file that fails validation keeps its Deny rules (stricter than the user's file),
 /// drops every Allow rule, and the service reports why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
