@@ -4,7 +4,7 @@
 //! never executes, builds or installs anything from the repository and runs no Git command.
 //! Every directory goes through the P4-1 scope check before and after it is read (a directory
 //! swapped in between is discarded); links and junctions are never followed, and like skip dirs
-//! (other than `.git`) they set `skipped_content`. Every limit
+//! (other than the root's `.git`) they set `skipped_content`. Every limit
 //! ([`MAX_LISTED_FILES`], [`MAX_VISITED_ENTRIES`] counted while a directory is read, [`MAX_DEPTH`],
 //! [`MAX_MANIFESTS`], [`MAX_MANIFEST_BYTES`]) and the deadline (checked before every `read_dir`,
 //! every manifest and every 1 000 entries) sets `listing_truncated` when hit. [`detect`] is pure:
@@ -31,7 +31,8 @@ pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// One below the schema's `TierBasis.evidence` `maxItems`: one slot is left for the declaration.
 pub const MAX_EVIDENCE: usize = MAX_TIER_EVIDENCE - 1;
 const DEADLINE_EVERY: usize = 1_000;
-const DOC_EXTENSIONS: [&str; 8] = ["md", "rst", "txt", "adoc", "png", "jpg", "svg", "gif"];
+/// Top-level keys that override which package a name resolves to.
+const NPM_REPLACEMENTS: [&str; 3] = ["overrides", "resolutions", "pnpm"];
 const NPM_SECTIONS: [&str; 4] = [
     "dependencies",
     "devDependencies",
@@ -82,9 +83,10 @@ pub enum TierSignal {
     DirHasFiles {
         dir: String,
     },
-    /// A struct variant, not a unit one: serde ignores `deny_unknown_fields` for an internally
-    /// tagged unit variant, so `{"signal": "only_docs", "x": 1}` would parse.
-    OnlyDocs {},
+    /// Every listed file has one of `extensions` and is not a manifest the detector reads.
+    OnlyDocs {
+        extensions: Vec<String>,
+    },
     Dependency {
         ecosystem: Ecosystem,
         names: Vec<String>,
@@ -97,7 +99,7 @@ impl TierSignal {
             Self::FileName { .. } => TierSignalKind::FileName,
             Self::FileExtension { .. } => TierSignalKind::FileExtension,
             Self::DirHasFiles { .. } => TierSignalKind::DirHasFiles,
-            Self::OnlyDocs {} => TierSignalKind::OnlyDocs,
+            Self::OnlyDocs { .. } => TierSignalKind::OnlyDocs,
             Self::Dependency { .. } => TierSignalKind::Dependency,
         }
     }
@@ -144,7 +146,11 @@ const BUILTIN_JSON: &str = include_str!("builtin_tier_rules.json");
 /// The compiled-in rule table (a test asserts it parses). Should it ever fail to parse or
 /// validate, this is an empty table with version 0, so every repository is suggested tier 2.
 pub fn builtin_tier_rules() -> TierRules {
-    serde_json::from_str::<TierRules>(BUILTIN_JSON)
+    rules_from(BUILTIN_JSON)
+}
+
+fn rules_from(json: &str) -> TierRules {
+    serde_json::from_str::<TierRules>(json)
         .ok()
         .filter(valid_table)
         .unwrap_or(TierRules {
@@ -154,15 +160,34 @@ pub fn builtin_tier_rules() -> TierRules {
         })
 }
 
+/// The Cargo and pip scanners report extra names, so a `dependency` signal may only make a rule
+/// above tier 2 match or cancel one below it: in a low rule's `when` or a high rule's `unless`,
+/// an extra name would lower the suggestion.
 fn valid_table(rules: &TierRules) -> bool {
     let mut ids = BTreeSet::new();
+    let dependency = |s: &TierSignal| matches!(s, TierSignal::Dependency { .. });
     rules.rules.iter().all(|r| {
         (1..=64).contains(&r.id.chars().count())
             && ids.insert(r.id.as_str())
             && !r.when.is_empty()
+            && r.when.iter().chain(&r.unless).all(valid_signal)
+            && !(r.tier < PolicyTier::Tier2 && r.when.iter().any(dependency))
+            && !(r.tier > PolicyTier::Tier2 && r.unless.iter().any(dependency))
             && !r.message.en_us.trim().is_empty()
             && !r.message.zh_tw.trim().is_empty()
     })
+}
+
+fn valid_signal(signal: &TierSignal) -> bool {
+    let word = |w: &String| !w.trim().is_empty();
+    let ext = |e: &String| word(e) && !e.starts_with('.');
+    match signal {
+        TierSignal::FileName { paths } => !paths.is_empty() && paths.iter().all(word),
+        TierSignal::FileExtension { ext: e } => ext(e),
+        TierSignal::DirHasFiles { dir } => word(dir),
+        TierSignal::OnlyDocs { extensions } => !extensions.is_empty() && extensions.iter().all(ext),
+        TierSignal::Dependency { names, .. } => !names.is_empty() && names.iter().all(word),
+    }
 }
 
 pub fn rules_version(rules: &TierRules) -> String {
@@ -174,9 +199,9 @@ pub struct RepoFacts {
     /// Repository-relative, `/`-separated, in walk order.
     pub files: Vec<String>,
     pub listing_truncated: bool,
-    /// A skip dir other than `.git`, a link, junction or other reparse point, or a special file
-    /// was left out; like a truncated listing it may hide code, so rules below tier 2 and
-    /// `only_docs` do not hold.
+    /// A skip dir other than the root's `.git`, a link, junction or other reparse point, or a
+    /// special file was left out; like a truncated listing it may hide code, so rules below
+    /// tier 2 and `only_docs` do not hold.
     pub skipped_content: bool,
     /// `(ecosystem, manifest path, normalized name)`, only names some rule asks about; sorted.
     pub dependencies: Vec<(Ecosystem, String, String)>,
@@ -300,34 +325,46 @@ impl Walk<'_, '_> {
             return;
         };
         (self.hooks.before_read_dir)(path);
-        let Some(entries) = self.read(&before) else {
+        let Some(entries) = self.read(&before, depth) else {
             return;
         };
         if allowed(self.scope, path).as_ref() != Some(&before) {
             self.truncated = true;
             return;
         }
-        for (name, kind) in entries {
+        let child = |name: &str| {
+            if rel.is_empty() {
+                name.to_string()
+            } else {
+                format!("{rel}/{name}")
+            }
+        };
+        // Files before subdirectories, so a limit hit deeper down cannot hide a root manifest.
+        let (files, dirs): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|(_, kind)| matches!(kind, Kind::File));
+        for (name, _) in files {
+            if self.files.len() >= self.limits.files {
+                self.stop();
+                return;
+            }
+            self.files.push(child(&name));
+        }
+        for (name, _) in dirs {
             if self.stopped {
                 return;
             }
-            let child = if rel.is_empty() {
-                name.clone()
+            if depth + 1 >= MAX_DEPTH {
+                self.truncated = true;
             } else {
-                format!("{rel}/{name}")
-            };
-            match kind {
-                Kind::File if self.files.len() >= self.limits.files => self.stop(),
-                Kind::File => self.files.push(child),
-                Kind::Dir if depth + 1 >= MAX_DEPTH => self.truncated = true,
-                Kind::Dir => self.dir(&path.join(&name), &child, depth + 1),
+                self.dir(&path.join(&name), &child(&name), depth + 1);
             }
         }
     }
 
     /// The entries sorted by name, or `None` when a limit or the deadline cut the read short
     /// (then nothing of this directory is used, so the result does not depend on OS order).
-    fn read(&mut self, dir: &ScopedPath) -> Option<Vec<(String, Kind)>> {
+    fn read(&mut self, dir: &ScopedPath, depth: usize) -> Option<Vec<(String, Kind)>> {
         let Ok(iter) = std::fs::read_dir(dir.as_path()) else {
             self.truncated = true;
             return None;
@@ -352,8 +389,8 @@ impl Walk<'_, '_> {
             };
             match kind_of(&meta) {
                 Some(Kind::Dir) if self.skip_dirs.iter().any(|d| d.eq_ignore_ascii_case(&name)) => {
-                    // `.git` holds the history of the listed files, not other content.
-                    self.skipped |= !name.eq_ignore_ascii_case(".git");
+                    // The root's `.git` holds the history of the listed files, not other content.
+                    self.skipped |= !(depth == 0 && is_git_dir(&name, cfg!(windows)));
                 }
                 Some(kind) => entries.push((name, kind)),
                 None => self.skipped = true,
@@ -428,6 +465,16 @@ pub(super) fn plain(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Windows file names are case-insensitive, so `.GIT` there is the same directory Git uses.
+/// `windows` is a parameter so that both rules are tested on every platform.
+fn is_git_dir(name: &str, windows: bool) -> bool {
+    if windows {
+        name.eq_ignore_ascii_case(".git")
+    } else {
+        name == ".git"
+    }
+}
+
 fn is_link(meta: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -460,6 +507,20 @@ fn manifest_kind(rel: &str) -> Option<Ecosystem> {
         n if n.starts_with("requirements-") && n.ends_with(".txt") => Some(Ecosystem::Pip),
         _ => None,
     }
+}
+
+/// A `.txt` that is, by pip convention, a requirements or constraints file the detector does not
+/// read (`requirements_dev.txt`, `dev-requirements.txt`, `requirements/base.txt`,
+/// `constraints-ci.txt`): never documentation.
+fn requirements_like(rel: &str) -> bool {
+    let name = basename(rel).to_ascii_lowercase();
+    let dirs = rel.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+    name.ends_with(".txt")
+        && (name.contains("requirements")
+            || name.starts_with("constraints")
+            || dirs
+                .split('/')
+                .any(|d| d.eq_ignore_ascii_case("requirements")))
 }
 
 fn wanted_names(rules: &TierRules) -> BTreeSet<(Ecosystem, String)> {
@@ -579,20 +640,83 @@ fn manifest_names(ecosystem: Ecosystem, bytes: &[u8]) -> (Vec<String>, bool) {
         return npm_names(bytes);
     }
     let (text, decoded) = decode(bytes);
-    let (mut names, parsed) = if ecosystem == Ecosystem::Pip {
+    let (mut names, mut parsed) = if ecosystem == Ecosystem::Pip {
         pip_names(&text)
     } else {
         cargo_names(&text)
     };
-    let part = |c: char| {
+    if ecosystem == Ecosystem::Cargo {
+        // The line scanner reads escaped names undecoded; only the token scan sees them.
+        let (unescaped, known) = toml_unescape(&text);
+        parsed &= known && unescaped == text;
+        // Joined lines only add names that were split; the original tokens stay, because a
+        // line-ending backslash in a comment would otherwise glue the next line's first name on.
+        if unescaped != text {
+            names.extend(tokens(&unescaped, ecosystem));
+        }
+    }
+    names.extend(tokens(&text, ecosystem));
+    (names, decoded && parsed)
+}
+
+fn tokens(text: &str, ecosystem: Ecosystem) -> impl Iterator<Item = String> + '_ {
+    let part = move |c: char| {
         c.is_alphanumeric() || c == '-' || c == '_' || (ecosystem == Ecosystem::Pip && c == '.')
     };
-    names.extend(
-        text.split(|c: char| !part(c))
-            .filter(|t| !t.is_empty())
-            .map(str::to_string),
-    );
-    (names, decoded && parsed)
+    text.split(move |c: char| !part(c))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+}
+
+/// TOML basic-string `\uXXXX` / `\UXXXXXXXX` (and the newer `\xHH`) escapes decoded anywhere in the
+/// text (also in literal strings and comments: extra names only make the suggestion stricter). A
+/// backslash followed by white space is a line-ending backslash: it and all white space after it
+/// are dropped, so a name split over two lines is joined (`"""async-\` newline `stripe"""`). Any
+/// other escape, `\` included, is kept as written. The flag is false when the text has a
+/// line-ending backslash or a backslash followed by anything but `b t n f r " \\` or a
+/// decodable `\u` / `\U` / `\x`: the names are then not trusted.
+fn toml_unescape(text: &str) -> (String, bool) {
+    let mut known = true;
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(rest.get(..at).unwrap_or_default());
+        let tail = rest.get(at..).unwrap_or_default();
+        let digits = match tail.as_bytes().get(1) {
+            Some(b'u') => 4,
+            Some(b'U') => 8,
+            Some(b'x') => 2,
+            _ => 0,
+        };
+        let decoded = tail
+            .get(2..2 + digits)
+            .filter(|h| digits > 0 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|h| u32::from_str_radix(h, 16).ok())
+            .and_then(char::from_u32);
+        let used = match decoded {
+            Some(c) => {
+                out.push(c);
+                2 + digits
+            }
+            None => {
+                let after = tail.get(1..).unwrap_or_default();
+                let next = after.chars().next();
+                if next.is_some_and(char::is_whitespace) {
+                    known = false;
+                    tail.len() - after.trim_start().len()
+                } else {
+                    known &=
+                        next.is_some_and(|c| matches!(c, 'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\'));
+                    let used = 1 + next.map_or(0, char::len_utf8);
+                    out.push_str(tail.get(..used).unwrap_or_default());
+                    used
+                }
+            }
+        };
+        rest = tail.get(used..).unwrap_or_default();
+    }
+    out.push_str(rest);
+    (out, known)
 }
 
 /// UTF-8 (optional BOM) or UTF-16 with a BOM (pip accepts it); lossy with `false` otherwise.
@@ -623,17 +747,140 @@ fn decode(bytes: &[u8]) -> (String, bool) {
     }
 }
 
-/// The keys of `dependencies`, `devDependencies`, `peerDependencies` and `optionalDependencies`;
-/// every occurrence of a duplicated key counts. serde_json's recursion limit bounds nesting.
+/// The keys of `dependencies`, `devDependencies`, `peerDependencies` and `optionalDependencies`
+/// and the packages their `npm:` aliases name; every occurrence of a duplicated key counts.
+/// serde_json's recursion limit bounds nesting.
 fn npm_names(bytes: &[u8]) -> (Vec<String>, bool) {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-    let mut names = Vec::new();
+    let mut found = NpmNames {
+        names: Vec::new(),
+        complete: true,
+    };
     let mut de = serde_json::Deserializer::from_slice(bytes);
-    let complete = de.deserialize_map(NpmTop(&mut names)).is_ok() && de.end().is_ok();
-    (names, complete)
+    let parsed = de.deserialize_map(NpmTop(&mut found)).is_ok() && de.end().is_ok();
+    (found.names, parsed && found.complete)
 }
 
-struct NpmTop<'a>(&'a mut Vec<String>);
+struct NpmNames {
+    names: Vec<String>,
+    /// False when a spec names its package somewhere that is not read (git, URL, path).
+    complete: bool,
+}
+
+/// `npm:<name>[@<range>]` (the prefix in any case, as npm reads it) adds `<name>`, and its range
+/// must pass `npm_registry_spec` (an empty one is `latest`). `workspace:` names a package of the
+/// same repository. Any other spec is complete only when `npm_registry_spec` accepts it; the rest
+/// (path, tarball, `file:`, `link:`, git, URL, GitHub shorthand) is not read, and the name its
+/// last path component starts with is added (a `file:` or `link:` prefix is dropped first).
+/// The `npm:` and `workspace:` prefixes are matched on the text as written: npm-package-arg does
+/// not trim before it looks for them, so ` npm:x/y` is a directory there.
+fn npm_spec(spec: &str, found: &mut NpmNames) {
+    let alias = spec
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("npm:"))
+        .and_then(|_| spec.get(4..));
+    if let Some(alias) = alias {
+        // A scoped name starts with `@`; the version follows the next `@`.
+        let at = alias
+            .get(1..)
+            .and_then(|r| r.find('@'))
+            .map_or(alias.len(), |i| i + 1);
+        found.names.extend(alias.get(..at).map(str::to_string));
+        let range = alias.get(at + 1..).unwrap_or_default();
+        found.complete &= range.is_empty() || npm_registry_spec(range);
+    } else if spec.starts_with("workspace:") {
+    } else if !npm_registry_spec(spec) {
+        let spec = spec.trim_matches([' ', '\t']);
+        found.complete = false;
+        let prefix = spec
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("file:") || p.eq_ignore_ascii_case("link:"));
+        let rest = prefix.and_then(|_| spec.get(5..)).unwrap_or(spec);
+        match pip_archive_name(rest) {
+            Some(name) => found.names.push(name),
+            None => found.names.extend(bare_names(rest)),
+        }
+    }
+}
+
+/// A spec that is not a path (`stripe-7.0.0.tar_gz`, `stripe.tar-gz`): the whole text, the part
+/// before the first `.` and the part before the first `-<digit>`. Extra names only make the
+/// suggestion stricter.
+fn bare_names(spec: &str) -> Vec<String> {
+    let digit = spec
+        .as_bytes()
+        .windows(2)
+        .position(|w| matches!(w, [b'-', d] if d.is_ascii_digit()));
+    let cuts = [spec.find('.'), digit];
+    let mut names = vec![spec.to_string()];
+    names.extend(
+        cuts.into_iter()
+            .flatten()
+            .filter_map(|i| spec.get(..i))
+            .map(str::to_string),
+    );
+    names.retain(|n| !n.is_empty());
+    names
+}
+
+/// An allow-list: true only for what npm resolves from the registry by name, which is a dist-tag
+/// or a semver range (npm-package-arg, node-semver). Everything else is a path, a tarball or a
+/// source npm fetches elsewhere. npm-package-arg decides by exclusion (any `\` means a file on
+/// Windows, `/[.](?:tgz|tar.gz|tar)$/i` means a tarball, where the middle `.` of `tar.gz` is not
+/// escaped and so matches any character in npm 10), so this never lists the other forms; a spec
+/// this does not recognise is not trusted. Every class below is ASCII only, so any other character
+/// (a Unicode space included) fails by construction; the text is trimmed and split on `' '` and
+/// `'\t'` only (npm trims with JavaScript's wider set).
+/// - A `.tar` or `.tgz` anywhere (in any case) is refused first, whichever branch it would match.
+/// - dist-tag: `^[A-Za-z][A-Za-z0-9_-]*$`; no `.`, so no file extension can be spelled.
+/// - range: `||`-separated sets of comparators; each is an optional operator (`^ ~ ~> >= <= > < =`),
+///   an optional `v`, and a strict node-semver version: one to three dot-separated parts, each
+///   digits or `x` `X` `*`, then an optional `-prerelease` and `+build` of `.`-separated
+///   `[0-9A-Za-z-]+` identifiers. A lone `-` joins a hyphen range.
+fn npm_registry_spec(spec: &str) -> bool {
+    let spec = spec.trim_matches([' ', '\t']);
+    let lower = spec.to_ascii_lowercase();
+    if spec.is_empty() || lower.contains(".tar") || lower.contains(".tgz") {
+        return false;
+    }
+    let dist_tag = spec.starts_with(|c: char| c.is_ascii_alphabetic())
+        && spec
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
+    let range = spec.split("||").all(|set| {
+        let words: Vec<&str> = set.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+        words.iter().any(|w| *w != "-") && words.iter().all(|w| *w == "-" || npm_comparator(w))
+    });
+    dist_tag || range
+}
+
+fn npm_comparator(word: &str) -> bool {
+    let version = word.trim_start_matches(['^', '~', '>', '<', '=']);
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let (version, build) = version
+        .split_once('+')
+        .map_or((version, None), |(v, b)| (v, Some(b)));
+    let (core, pre) = version
+        .split_once('-')
+        .map_or((version, None), |(c, p)| (c, Some(p)));
+    let ids = |list: Option<&str>| {
+        list.is_none_or(|l| {
+            l.split('.').all(|id| {
+                !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+        })
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    (1..=3).contains(&parts.len())
+        && parts.iter().all(|p| {
+            matches!(*p, "x" | "X" | "*")
+                || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        })
+        && ids(pre)
+        && ids(build)
+}
+
+struct NpmTop<'a>(&'a mut NpmNames);
 
 impl<'de> Visitor<'de> for NpmTop<'_> {
     type Value = ();
@@ -647,6 +894,10 @@ impl<'de> Visitor<'de> for NpmTop<'_> {
         while let Some(key) = map.next_key::<String>()? {
             if NPM_SECTIONS.contains(&key.as_str()) {
                 map.next_value_seed(NpmSection(&mut *names))?;
+            } else if NPM_REPLACEMENTS.contains(&key.as_str()) {
+                // These replace what a dependency resolves to (an alias, a path) and are not read.
+                names.complete = false;
+                map.next_value::<IgnoredAny>()?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -655,7 +906,7 @@ impl<'de> Visitor<'de> for NpmTop<'_> {
     }
 }
 
-struct NpmSection<'a>(&'a mut Vec<String>);
+struct NpmSection<'a>(&'a mut NpmNames);
 
 impl<'de> DeserializeSeed<'de> for NpmSection<'_> {
     type Value = ();
@@ -674,8 +925,11 @@ impl<'de> Visitor<'de> for NpmSection<'_> {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         while let Some(name) = map.next_key::<String>()? {
-            self.0.push(name);
-            map.next_value::<IgnoredAny>()?;
+            self.0.names.push(name);
+            match map.next_value::<serde_json::Value>()? {
+                serde_json::Value::String(spec) => npm_spec(&spec, self.0),
+                _ => self.0.complete = false,
+            }
         }
         Ok(())
     }
@@ -868,19 +1122,32 @@ fn package_rename(line: &str) -> Option<String> {
 const PIP_LINE_BREAKS: [char; 10] = [
     '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\u{85}', '\u{2028}', '\u{2029}',
 ];
-/// Options that pull in requirements from elsewhere (not read).
-const PIP_NESTED: [&str; 6] = [
-    "-r",
-    "-c",
-    "-e",
-    "--requirement",
-    "--constraint",
-    "--editable",
+/// Options that add no requirement (written in full: pip also takes abbreviations, which are not
+/// trusted). Any other option, `-r`, `-c` and `-e` included, pulls in something not read here.
+const PIP_OPTIONS: [&str; 14] = [
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "--no-index",
+    "-f",
+    "--find-links",
+    "--trusted-host",
+    "--pre",
+    "--hash",
+    "--require-hashes",
+    "--only-binary",
+    "--no-binary",
+    "--prefer-binary",
+    "--use-feature",
+];
+const PIP_ARCHIVES: [&str; 7] = [
+    ".whl", ".zip", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar",
 ];
 
 /// The name before the first of `[<>=!~;@`, whitespace or a control character, skipping blank,
-/// comment and option lines; a line ending in `\` continues on the next. `complete` is false for
-/// a continuation and for nested requirement files and editable installs.
+/// comment and option lines; a line ending in `\` continues on the next. A URL, path or archive
+/// adds the name its file name starts with. `complete` is false for a continuation, an option
+/// not in [`PIP_OPTIONS`] and a URL, path or archive.
 fn pip_names(text: &str) -> (Vec<String>, bool) {
     let stop = |c: char| "[<>=!~;@".contains(c) || c.is_whitespace() || c.is_control();
     let mut names = Vec::new();
@@ -894,15 +1161,42 @@ fn pip_names(text: &str) -> (Vec<String>, bool) {
         }
         joined.push_str(part);
         let line = joined.trim();
+        // pip expands `${VAR}` in a requirements file from its environment.
+        complete &= !line.contains("${");
         if line.starts_with('-') {
-            complete &= !PIP_NESTED.iter().any(|o| line.starts_with(o));
+            let option = line.split(|c: char| c.is_whitespace() || c == '=').next();
+            complete &= option.is_some_and(|o| PIP_OPTIONS.contains(&o));
         } else if !line.starts_with('#') {
             let name = line.get(..line.find(stop).unwrap_or(line.len()));
-            names.extend(name.filter(|n| !n.is_empty()).map(str::to_string));
+            match name.and_then(pip_archive_name) {
+                Some(archive) => {
+                    complete = false;
+                    names.push(archive);
+                }
+                None => names.extend(name.filter(|n| !n.is_empty()).map(str::to_string)),
+            }
         }
         joined.clear();
     }
     (names, complete)
+}
+
+/// For a URL, path or archive: the file name up to the first `-<digit>` (wheel and sdist names),
+/// else without the archive extension. `None` for a plain requirement name.
+fn pip_archive_name(spec: &str) -> Option<String> {
+    let path = spec.split(['#', '?']).next().unwrap_or(spec);
+    let lower = path.to_ascii_lowercase();
+    let archive = PIP_ARCHIVES.iter().find(|e| lower.ends_with(*e));
+    if archive.is_none() && !spec.contains(['/', '\\', ':']) && !spec.starts_with('.') {
+        return None;
+    }
+    let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let version = file
+        .as_bytes()
+        .windows(2)
+        .position(|w| matches!(w, [b'-', d] if d.is_ascii_digit()));
+    let end = version.or(archive.map(|e| file.len().saturating_sub(e.len())));
+    Some(file.get(..end.unwrap_or(file.len()))?.to_string())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -983,10 +1277,12 @@ fn hits(signal: &TierSignal, facts: &RepoFacts) -> Vec<(Option<String>, Option<S
                 .into_iter()
                 .collect()
         }
-        TierSignal::OnlyDocs {} => {
+        TierSignal::OnlyDocs { extensions } => {
             let doc = |f: &String| {
-                extension(f)
-                    .is_some_and(|e| DOC_EXTENSIONS.iter().any(|d| e.eq_ignore_ascii_case(d)))
+                manifest_kind(f).is_none()
+                    && !requirements_like(f)
+                    && extension(f)
+                        .is_some_and(|e| extensions.iter().any(|d| e.eq_ignore_ascii_case(d)))
             };
             let only =
                 complete_listing(facts) && !facts.files.is_empty() && facts.files.iter().all(doc);
@@ -1044,9 +1340,6 @@ fn clip(s: String, max: usize) -> String {
         s.chars().take(max).collect()
     }
 }
-
-#[cfg(all(test, unix))]
-mod fifo_tool;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -1167,7 +1460,7 @@ mod tests {
         let spare = tmp();
         touch(repo.path(), "package.json");
         let fifo = spare.path().join("fifo");
-        fifo_tool::make(&fifo);
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
         let root = repo.path().to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1282,6 +1575,298 @@ mod tests {
         );
         let cut = walk_with(repo.path(), 1000, 45);
         assert_eq!((cut.files, cut.listing_truncated), (vec![], true));
+    }
+
+    #[test]
+    fn git_dir_name_rule_per_platform() {
+        assert!(is_git_dir(".git", false) && is_git_dir(".git", true));
+        assert!(!is_git_dir(".GIT", false) && is_git_dir(".GIT", true));
+        assert!(!is_git_dir(".git ", true) && !is_git_dir("x.git", true));
+    }
+
+    /// A directory's files are listed before its subdirectories are walked, so a small file limit
+    /// still lists the root manifest.
+    #[test]
+    fn root_files_listed_before_subdirs() {
+        let repo = tmp();
+        for i in 0..3 {
+            touch(repo.path(), &format!("a/f{i}.md"));
+        }
+        put(repo.path(), "package.json", PKG_STRIPE);
+        let got = walk_with(repo.path(), 3, 1000);
+        assert_eq!(got.files, ["package.json", "a/f0.md", "a/f1.md"]);
+        assert_eq!(got.dependencies.len(), 1);
+        assert!(got.listing_truncated);
+    }
+
+    /// §5 step 3: the deadline is checked every 1 000 entries while one directory is read.
+    #[test]
+    fn read_loop_checks_deadline() {
+        let repo = tmp();
+        for i in 0..1500 {
+            touch(repo.path(), &format!("f{i:04}.md"));
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reached = false;
+        let facts = with_hooks(repo.path(), deadline, {
+            Hooks {
+                before_read_dir: &mut |_| {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(left + Duration::from_millis(20));
+                    reached = true;
+                },
+                before_open: &mut |_| {},
+            }
+        });
+        // The hook runs after the check before `read_dir`: on a machine so slow that the deadline
+        // passed before it, the walk would stop there and this test would prove nothing.
+        assert!(reached, "the deadline passed before the directory was read");
+        assert!(facts.files.is_empty(), "{}", facts.files.len());
+        assert!(facts.stopped_by_deadline);
+        assert!(facts.listing_truncated);
+    }
+
+    fn rule(tier: u8, when: &str, unless: &str) -> String {
+        format!(
+            r#"{{"version": 7, "skip_dirs": [], "rules": [{{"id": "t", "tier": {tier},
+                "when": [{when}], "unless": [{unless}], "message": {{"en_us": "x", "zh_tw": "x"}}}}]}}"#
+        )
+    }
+
+    /// Rules that could lower a suggestion through the scanners' extra names, and empty or
+    /// malformed signals, reject the whole table (version 0: every repository is tier 2).
+    #[test]
+    fn table_rejects_rules_that_could_lower() {
+        let dep = r#"{"signal": "dependency", "ecosystem": "npm", "names": ["x"]}"#;
+        let file = r#"{"signal": "file_name", "paths": ["a"]}"#;
+        let ok = [
+            rule(3, dep, file),
+            rule(0, file, dep),
+            rule(2, dep, dep),
+            rule(4, r#"{"signal": "file_extension", "ext": "tla"}"#, ""),
+        ];
+        for json in ok {
+            assert_eq!(rules_from(&json).version, 7, "{json}");
+        }
+        let bad = [
+            rule(0, dep, ""),
+            rule(1, dep, ""),
+            rule(3, file, dep),
+            rule(4, file, dep),
+            rule(3, r#"{"signal": "file_name", "paths": []}"#, ""),
+            rule(3, r#"{"signal": "file_name", "paths": [" "]}"#, ""),
+            rule(
+                3,
+                r#"{"signal": "dependency", "ecosystem": "npm", "names": []}"#,
+                "",
+            ),
+            rule(
+                3,
+                r#"{"signal": "dependency", "ecosystem": "npm", "names": [""]}"#,
+                "",
+            ),
+            rule(3, r#"{"signal": "dir_has_files", "dir": ""}"#, ""),
+            rule(3, r#"{"signal": "file_extension", "ext": ".tla"}"#, ""),
+            rule(3, r#"{"signal": "file_extension", "ext": ""}"#, ""),
+            rule(0, r#"{"signal": "only_docs", "extensions": []}"#, ""),
+            rule(0, r#"{"signal": "only_docs", "extensions": [".md"]}"#, ""),
+            rule(0, file, r#"{"signal": "file_name", "paths": []}"#),
+        ];
+        for json in bad {
+            let got = rules_from(&json);
+            assert_eq!((got.version, got.rules.len()), (0, 0), "{json}");
+        }
+        assert_eq!(rules_from("{").version, 0);
+        assert_eq!(rules_from(BUILTIN_JSON), builtin_tier_rules());
+        assert_ne!(builtin_tier_rules().version, 0);
+    }
+
+    /// Differential helper against npm-package-arg: reads a JSON array of specs from
+    /// `AGENTDOCK_NPA_IN` and writes the ones `npm_names` calls complete to `AGENTDOCK_NPA_OUT`.
+    #[test]
+    #[ignore = "helper for the npm-package-arg comparison; needs AGENTDOCK_NPA_IN and AGENTDOCK_NPA_OUT"]
+    fn npm_spec_complete_dump() {
+        let input = std::env::var("AGENTDOCK_NPA_IN").expect("AGENTDOCK_NPA_IN");
+        let output = std::env::var("AGENTDOCK_NPA_OUT").expect("AGENTDOCK_NPA_OUT");
+        let specs: Vec<String> = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+        let complete: Vec<&String> = specs
+            .iter()
+            .filter(|s| {
+                let json = serde_json::json!({ "dependencies": { "x": s } }).to_string();
+                npm_names(json.as_bytes()).1
+            })
+            .collect();
+        std::fs::write(output, serde_json::to_vec(&complete).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn npm_registry_spec_is_an_allow_list() {
+        for ok in [
+            "^1.2.3",
+            "~1.2",
+            "~>1.2",
+            ">=1 <2 || 3.x",
+            "<=2.0.0",
+            "=1.0.0",
+            "1.2.3-beta.1+build.5",
+            "1.x",
+            "1.2.X",
+            "v2.0.0",
+            "1.2.3 - 2.3.4",
+            " 1.0.0 ",
+            "*",
+            "latest",
+            "next",
+            "beta-2",
+            "a_b",
+            "Latest-2_x",
+            "\t1.0.0\t",
+            "1.0.0\t||\t2",
+            "=v1.2.3",
+            ">=1.2.3-rc.1 <2.0.0-0",
+            "1.2.3+20240101",
+        ] {
+            assert!(npm_registry_spec(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            " ",
+            ".",
+            "..",
+            "-",
+            "||",
+            "1.0.0 ||",
+            r"vendor\stripe",
+            r"lib\stripe",
+            r"~\x",
+            "~/x",
+            "a/b",
+            "a:b",
+            "x.tar-gz",
+            "1.2.3-a.tar",
+            "1.2.3-a.tgz",
+            "1.2.3-beta.TAR_GZ",
+            "1.2.3+x.tar",
+            "\u{e9}",
+            "\u{e9}a",
+            "x.tar_gz",
+            "stripe-7.0.0.tar_gz",
+            "stripe.tar-gz",
+            "STRIPE.TAR_GZ",
+            "stripe.tarXgz",
+            "1.tarxgz",
+            "1.0.0.tar+gz",
+            "1.0.0.tgz",
+            "1.2.3.4",
+            "1.2.3.4.5",
+            "latest.1",
+            "a_b.c",
+            "1v",
+            "1..2",
+            "1.2.3-",
+            "1.2.3-a..b",
+            "1.2.3+",
+            "1.2.3-a_b",
+            "1.0.0\u{a0}",
+            "\u{a0}1.0.0",
+            "1.0.0\u{2003}|| 2",
+            "1.0.0\n",
+            "1.0.0\r",
+            "x.tar",
+            "x.tar ",
+            " x.TGZ ",
+            "X-1.TGZ",
+            "s.tar.gz",
+            "git+https://h/x",
+            "github:a/b",
+            "file:x",
+            "link:x",
+            "http://h/x.tgz",
+            "1.0.0#x",
+            "@a/b",
+            "^",
+            "^ 1",
+            "_x",
+            "-x",
+            "1.0.0\u{e9}",
+        ] {
+            assert!(!npm_registry_spec(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn manifest_scanner_escapes_and_aliases() {
+        let (names, complete) = npm_names(
+            br#"{"dependencies": {"a": "npm:@s/p@1", "b": "npm:q", "c": "^1", "d": "workspace:^"}}"#,
+        );
+        assert_eq!(names, ["a", "@s/p", "b", "q", "c", "d"]);
+        assert!(complete);
+        for spec in [
+            "git://x/y",
+            "http://x/y.tgz",
+            "file:x",
+            "link:x",
+            "github:u/r",
+            "u/r",
+            "./x",
+            "npm:q@git+https://x",
+            // A local path or tarball without `:` or `/` (npm reads these as files).
+            ".",
+            "..",
+            r"..\vendor\stripe",
+            r"\x",
+            "x-1.0.tgz",
+            "X-1.0.TAR.GZ",
+            "x.tar",
+            "C:x",
+        ] {
+            let json = format!(
+                r#"{{"dependencies": {{"a": "{}"}}}}"#,
+                spec.replace('\\', "\\\\")
+            );
+            assert!(!npm_names(json.as_bytes()).1, "{spec}");
+        }
+
+        assert_eq!(
+            toml_unescape(r"a\u0062c\U00000064\\u0065"),
+            (r"abcd\\u0065".to_string(), true)
+        );
+        assert_eq!(
+            toml_unescape(r"\u00zz\U1"),
+            (r"\u00zz\U1".to_string(), false)
+        );
+        // `from_str_radix` alone would take a sign.
+        assert_eq!(toml_unescape(r"\u+041"), (r"\u+041".to_string(), false));
+        // An escape the known list lacks is not trusted; the known ones are.
+        for unknown in [r"\xzz", r"\e", r"a\", r"\é", r"\x7"] {
+            assert!(!toml_unescape(unknown).1, "{unknown}");
+        }
+        assert_eq!(toml_unescape(r"\x71"), ("q".to_string(), true));
+        for plain in [r#"\b\t\n\f\r\"\\"#, "C:/x"] {
+            assert!(toml_unescape(plain).1, "{plain}");
+        }
+        // A line-ending backslash drops itself and all white space after it, so a name split over
+        // two lines is joined for the token scan, and the text is not trusted.
+        for split in ["a\\\n  b", "a\\\r\n\t b", "a\\ \n\n b"] {
+            assert_eq!(toml_unescape(split), ("ab".to_string(), false), "{split:?}");
+        }
+        let (names, complete) = manifest_names(
+            Ecosystem::Cargo,
+            b"[dependencies.pay]\npackage = \"\"\"async-\\\n    stripe\"\"\"\n",
+        );
+        assert!(names.iter().any(|n| n == "async-stripe"), "{names:?}");
+        assert!(!complete);
+        let (names, complete) =
+            manifest_names(Ecosystem::Cargo, b"[dependencies]\n\"\\u0071\" = 1\n");
+        assert!(names.iter().any(|n| n == "q"), "{names:?}");
+        assert!(!complete);
+
+        let (names, complete) =
+            pip_names("x-1.0.tar.gz\n../y_z-2-py3-none-any.whl\nC:\\w\\v-3.zip\n");
+        assert_eq!(names, ["x", "y_z", "v"]);
+        assert!(!complete);
+        // pip installs the project at a bare `.` path.
+        assert!(!pip_names(".[dev]\n").1);
     }
 
     #[test]

@@ -157,10 +157,10 @@ export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: ()
   };
   return <div className="task-actions">
     <div className="composer-buttons">
-      {pause && <button type="button" disabled={busy} onClick={e => void run(() => taskPause(task.task_id), e.currentTarget)}>{tr('tasks.action.pause')}</button>}
-      {accept && <button type="button" ref={completeBtn} disabled={busy || confirm !== null} onClick={() => { setConfirm({ items: unverifiedOf(task), ticked: [] }); setFocusTick(n => n + 1); }}>{tr('tasks.action.acceptWithoutPr')}</button>}
-      {retry && <button type="button" disabled={busy} onClick={e => void run(() => taskRetry(task.task_id), e.currentTarget)}>{tr('tasks.action.retry')}</button>}
-      {cancel && <button type="button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>}
+      {pause && <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => taskPause(task.task_id), e.currentTarget)}>{tr('tasks.action.pause')}</button>}
+      {accept && <button type="button" className="secondary-button" ref={completeBtn} disabled={busy || confirm !== null} onClick={() => { setConfirm({ items: unverifiedOf(task), ticked: [] }); setFocusTick(n => n + 1); }}>{tr('tasks.action.acceptWithoutPr')}</button>}
+      {retry && <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => taskRetry(task.task_id), e.currentTarget)}>{tr('tasks.action.retry')}</button>}
+      {cancel && <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>}
     </div>
     {error !== null && <p role="alert" tabIndex={-1} ref={alertEl}>{error}</p>}
     {accept && confirm !== null && <div role="group" ref={groupEl} tabIndex={-1} aria-labelledby={titleId} aria-describedby={bodyId} className="accept-confirm">
@@ -178,7 +178,7 @@ export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: ()
       </>}
       <div className="composer-buttons">
         <button type="button" className="primary-button" ref={confirmBtn} onKeyDown={e => { if (e.repeat) e.preventDefault(); }} disabled={busy || confirm.items.some(i => !isTicked(i))} onClick={send}>{tr('tasks.acceptWithoutPr.confirm')}</button>
-        <button type="button" disabled={busy} onClick={e => { setConfirm(null); refocus(e.currentTarget, () => completeBtn.current); }}>{tr('tasks.acceptWithoutPr.back')}</button>
+        <button type="button" className="secondary-button" disabled={busy} onClick={e => { setConfirm(null); refocus(e.currentTarget, () => completeBtn.current); }}>{tr('tasks.acceptWithoutPr.back')}</button>
       </div>
     </div>}
   </div>;

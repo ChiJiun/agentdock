@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ModalDialog } from './ModalDialog';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
@@ -36,6 +37,10 @@ function errorMessage(err: unknown): string {
 export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume, onClose }: WorkspaceTrustDialogProps) {
   const tr = useT();
   const [state, setState] = useState<State>({ kind: 'loading' });
+  const [trusting, setTrusting] = useState(false);
+  const sending = useRef(false);
+  const content = useRef<HTMLDivElement>(null);
+  const wasTrusting = useRef(false);
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -43,6 +48,12 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
       active.current = false;
     };
   }, []);
+
+  // The Trust button was disabled while writing, so focus fell to <body>: land on the dialog content (never on Trust).
+  useEffect(() => {
+    if (wasTrusting.current && !trusting) content.current?.focus();
+    wasTrusting.current = trusting;
+  }, [trusting]);
 
   const load = useCallback(async (notice?: string) => {
     setState({ kind: 'loading' });
@@ -62,7 +73,9 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
   }, [load]);
 
   const confirm = async (view: TrustView) => {
-    if (view.shown_digest === undefined) return;
+    if (view.shown_digest === undefined || sending.current) return;
+    sending.current = true;
+    setTrusting(true);
     try {
       await workspaceTrustConfirm(projectId, taskId, view.shown_digest);
       if (!active.current) return;
@@ -72,6 +85,9 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
       if (!active.current) return;
       const code = ipcErrorCode(err);
       if (code === 'trust_digest_mismatch') {
+        // The write is over; only the write locks the dialog, so a stuck re-read can still be closed.
+        sending.current = false;
+        setTrusting(false);
         await load(tr('trust.digestMismatch'));
       } else if (code === 'trust_required') {
         const reason = `trust.reason.${errorMessage(err)}`;
@@ -82,12 +98,15 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
       } else {
         setState({ kind: 'failed', message: errorMessage(err) });
       }
+    } finally {
+      sending.current = false;
+      if (active.current) setTrusting(false);
     }
   };
 
-  const checkAgain = <button type="button" onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
-  const notNow = <button type="button" onClick={onClose}>{tr('trust.notNow')}</button>;
-  const resume = onResume ? <button type="button" onClick={onResume}>{tr('trust.resume')}</button> : null;
+  const checkAgain = <button type="button" className="secondary-button" disabled={trusting} onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
+  const notNow = <button type="button" className="secondary-button" disabled={trusting} onClick={onClose}>{tr('trust.notNow')}</button>;
+  const resume = onResume ? <button type="button" className="secondary-button" onClick={onResume}>{tr('trust.resume')}</button> : null;
 
   let body;
   let actions;
@@ -101,6 +120,7 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     const { view, confirmed, notice } = state;
     const trusted = confirmed || view.status === 'trusted';
     body = <>
+      {trusting && <p role="status">{tr('trust.writing')}</p>}
       {notice !== undefined && <p role="alert">{notice}</p>}
       {trusted
         ? <p role="status">{tr('trust.trusted')}</p>
@@ -113,18 +133,18 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     actions = trusted
       ? <>{resume}{notNow}</>
       : <>
-        <button type="button" className="primary-button" onClick={() => void confirm(view)}>{tr('trust.trust')}</button>
+        <button type="button" className="primary-button" disabled={trusting} onClick={() => void confirm(view)}>{tr(trusting ? 'trust.trusting' : 'trust.trust')}</button>
         {checkAgain}{notNow}
       </>;
   }
 
-  return <div className="switcher-backdrop">
-    <section className="switcher" role="dialog" aria-modal="true" aria-labelledby="workspace-trust-title">
-      <h2 id="workspace-trust-title">{tr('trust.title')}</h2>
+  return <ModalDialog titleId="workspace-trust-title" onClose={onClose} canClose={!trusting}>
+    <div className="dialog-body" ref={content} tabIndex={-1} aria-busy={trusting}>
+      <h3 id="workspace-trust-title">{tr('trust.title')}</h3>
       {body}
-      <div className="composer-buttons">{actions}</div>
-    </section>
-  </div>;
+      <div className="composer-buttons dialog-actions">{actions}</div>
+    </div>
+  </ModalDialog>;
 }
 
 const REASON_KEYS: Record<string, MessageKey> = {
