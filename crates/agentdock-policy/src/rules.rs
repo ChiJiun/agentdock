@@ -17,7 +17,7 @@ use std::path::Path;
 
 use agentdock_core::SessionRole;
 
-use crate::classify::PolicyClass;
+use crate::classify::{AutoExclusions, AutoKind, PolicyClass};
 use crate::path_scope::ScopeDecision;
 
 /// The rule id of the built-in deny for a path P4-1 refused (`any_deny`).
@@ -164,6 +164,48 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
             rule_id: rule.id.clone(),
         },
         None => PolicyDecision::AskUser,
+    }
+}
+
+/// P4-7 PR 3b. Non-loosening like `tier::tighten`: only `Approve` can change, and only to
+/// `AskUser`. `Approve` stands only for the (class, kind) pairs (ReadOnly, Read | Search | Think |
+/// Execute), (WorkspaceEdit, Edit), (Command, Execute) when the class has no flag: ReadOnly needs
+/// `!runs_git && !secret_read` (Q6, Q11), Command `!runs_git` (Q10; `kind: fetch` is
+/// `AutoKind::Other`), WorkspaceEdit `!delete_or_move` (Q12).
+pub fn exclude_from_auto(
+    decision: PolicyDecision,
+    class: PolicyClass,
+    ex: &AutoExclusions,
+) -> PolicyDecision {
+    match decision {
+        PolicyDecision::Approve { .. } if !auto_stands(class, ex) => PolicyDecision::AskUser,
+        other => other,
+    }
+}
+
+/// Both `match`es have no wildcard arm: a new class or kind fails to compile until placed.
+fn auto_stands(class: PolicyClass, ex: &AutoExclusions) -> bool {
+    use AutoKind as K;
+    let listed = |read: bool, edit: bool, execute: bool| match ex.kind {
+        K::Read | K::Search | K::Think => read,
+        K::Edit => edit,
+        K::Execute => execute,
+        K::Other => false,
+    };
+    match class {
+        PolicyClass::ReadOnly => listed(true, false, true) && !ex.runs_git && !ex.secret_read,
+        PolicyClass::WorkspaceEdit => listed(false, true, false) && !ex.delete_or_move,
+        PolicyClass::Command => listed(false, false, true) && !ex.runs_git,
+        PolicyClass::ConfigWrite
+        | PolicyClass::ExternalWrite
+        | PolicyClass::PrWrite
+        | PolicyClass::GitPush
+        | PolicyClass::WorktreeRemove
+        | PolicyClass::BranchDelete
+        | PolicyClass::PrMerge
+        | PolicyClass::ForcePush
+        | PolicyClass::DestructiveCommand
+        | PolicyClass::Unclassified => false,
     }
 }
 
@@ -492,6 +534,119 @@ mod tests {
                 PolicyClass::Command
             ]
         );
+    }
+
+    /// Every `AutoKind`; the match has no wildcard arm, so a new kind fails to compile here.
+    fn all_kinds() -> Vec<AutoKind> {
+        let kinds = vec![
+            AutoKind::Read,
+            AutoKind::Search,
+            AutoKind::Think,
+            AutoKind::Edit,
+            AutoKind::Execute,
+            AutoKind::Other,
+        ];
+        for k in &kinds {
+            match k {
+                AutoKind::Read
+                | AutoKind::Search
+                | AutoKind::Think
+                | AutoKind::Edit
+                | AutoKind::Execute
+                | AutoKind::Other => {}
+            }
+        }
+        kinds
+    }
+
+    /// P4-7 §6 PR 3b. The oracle is written out as data, not as a copy of `auto_stands`.
+    #[test]
+    fn exclude_from_auto_table() {
+        use AutoKind as K;
+        use PolicyClass as C;
+        const PAIRS: &[(C, K)] = &[
+            (C::ReadOnly, K::Read),
+            (C::ReadOnly, K::Search),
+            (C::ReadOnly, K::Think),
+            (C::ReadOnly, K::Execute),
+            (C::WorkspaceEdit, K::Edit),
+            (C::Command, K::Execute),
+        ];
+        // (class, flag) pairs that turn an Approve into AskUser.
+        const BLOCKING: &[(C, &str)] = &[
+            (C::ReadOnly, "runs_git"),
+            (C::ReadOnly, "secret_read"),
+            (C::Command, "runs_git"),
+            (C::WorkspaceEdit, "delete_or_move"),
+        ];
+        let (classes, kinds) = (all(), all_kinds());
+        assert_eq!(classes.len(), 13);
+        assert_eq!(kinds.len(), 6);
+        let approve = || PolicyDecision::Approve {
+            rule_id: "ui.auto.x".to_owned(),
+        };
+        let deny = PolicyDecision::Deny {
+            rule_id: "r".to_owned(),
+        };
+        let mut approved = std::collections::BTreeSet::new();
+        for &class in &classes {
+            for &kind in &kinds {
+                for flag in ["", "runs_git", "delete_or_move", "secret_read"] {
+                    let ex = AutoExclusions {
+                        kind,
+                        runs_git: flag == "runs_git",
+                        delete_or_move: flag == "delete_or_move",
+                        secret_read: flag == "secret_read",
+                    };
+                    let stands =
+                        PAIRS.contains(&(class, kind)) && !BLOCKING.contains(&(class, flag));
+                    let want = if stands {
+                        approve()
+                    } else {
+                        PolicyDecision::AskUser
+                    };
+                    let case = format!("{class:?} {kind:?} {flag:?}");
+                    assert_eq!(exclude_from_auto(approve(), class, &ex), want, "{case}");
+                    assert_eq!(exclude_from_auto(deny.clone(), class, &ex), deny, "{case}");
+                    assert_eq!(
+                        exclude_from_auto(PolicyDecision::AskUser, class, &ex),
+                        PolicyDecision::AskUser,
+                        "{case}"
+                    );
+                    if stands {
+                        approved.insert(slot(class));
+                    }
+                }
+            }
+        }
+        // Precondition: each auto-approvable class approves at least once (not vacuous).
+        let expected: std::collections::BTreeSet<_> =
+            AUTO_APPROVABLE.iter().map(|c| slot(*c)).collect();
+        assert_eq!(approved, expected);
+        let ex = |kind, runs_git, delete_or_move| AutoExclusions {
+            kind,
+            runs_git,
+            delete_or_move,
+            secret_read: false,
+        };
+        let ask = PolicyDecision::AskUser;
+        assert_eq!(
+            exclude_from_auto(approve(), C::Command, &ex(K::Execute, true, false)),
+            ask
+        );
+        assert_eq!(
+            exclude_from_auto(approve(), C::Command, &ex(K::Other, false, false)),
+            ask
+        );
+        assert_eq!(
+            exclude_from_auto(approve(), C::WorkspaceEdit, &ex(K::Edit, false, true)),
+            ask
+        );
+        assert_eq!(
+            exclude_from_auto(approve(), C::ReadOnly, &ex(K::Execute, false, false)),
+            approve()
+        );
+        assert_eq!(AutoExclusions::default().kind, K::Other);
     }
 
     #[test]
