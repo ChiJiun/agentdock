@@ -278,7 +278,7 @@ describe('CreateTaskForm', () => {
     expect(createButton(page).textContent).toBe('Creating…');
     await act(async () => { release('task-new'); });
     expect(calls()).toHaveLength(1);
-    expect(onCreated).toHaveBeenCalledExactlyOnceWith('task-new', 'p1');
+    expect(onCreated).toHaveBeenCalledExactlyOnceWith('task-new', 'p1', 'claude');
   });
 
   it('shows the code text on failure, keeps the input and the choices, and can be retried', async () => {
@@ -298,7 +298,7 @@ describe('CreateTaskForm', () => {
     create = () => 'task-2';
     await act(async () => { createButton(page).click(); });
     expect(calls()).toHaveLength(2);
-    expect(onCreated).toHaveBeenCalledWith('task-2', 'p2');
+    expect(onCreated).toHaveBeenCalledWith('task-2', 'p2', 'codex');
     expect(page.querySelector('[role="alert"]')).toBeNull();
   });
 

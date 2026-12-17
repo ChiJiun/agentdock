@@ -68,7 +68,7 @@ export function TaskSidebar(props: TaskSidebarProps) {
       <div className="section-label">{tr('tasks.sidebar.projects')}
         <button ref={props.addProjectRef} type="button" onClick={props.onAddProject} aria-label={tr('tasks.sidebar.addProject')} title={tr('tasks.sidebar.addProject')}><Plus size={14}/></button>
       </div>
-      {props.projects.length === 0 && status !== 'error' && <div className="empty-sidebar">{tr(status === 'loading' ? 'tasks.shell.loading' : 'tasks.sidebar.noProjects')}</div>}
+      {props.projects.length === 0 && <div className="empty-sidebar">{tr(status === 'loading' ? 'tasks.shell.loading' : status === 'error' ? 'tasks.sidebar.loadFailed' : 'tasks.sidebar.noProjects')}</div>}
       {props.projects.map(project => <button
         key={project.project_id}
         type="button"
