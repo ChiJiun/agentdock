@@ -213,6 +213,23 @@ describe('SettingsView', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
+  it('Escape with focus on the page body closes only the Add project dialog, not Settings', async () => {
+    desktop();
+    const onClose = vi.fn();
+    await mount(<LanguageProvider locale="en-US"><SettingsView initialSection="projects" onClose={onClose}/></LanguageProvider>);
+    const add = [...container!.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === 'Add project')!;
+    await act(async () => add.click());
+    expect(container!.querySelector('[data-add-project]')).not.toBeNull();
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    await act(async () => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    expect(container!.querySelector('[data-add-project]')).toBeNull();
+    expect(container!.querySelector('[data-settings-view]')).not.toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    await act(async () => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('Ctrl+K does not open the session switcher over Settings', async () => {
     vi.stubGlobal('requestAnimationFrame', () => 1);
     desktop();
