@@ -48,6 +48,25 @@ describe('TaskSidebar', () => {
     expect(props.onNewTask).not.toHaveBeenCalled();
   });
 
+  it.each(['loading', 'error'] as const)('does not claim a project is missing, nor disable New task, while the projects are %s', status => {
+    const { page, props } = render({ projects: [], selectedProjectId: null, projectsStatus: status });
+    const button = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('New task'))!;
+    expect(button.disabled).toBe(false);
+    expect(button.hasAttribute('title')).toBe(false);
+    expect(button.hasAttribute('aria-describedby')).toBe(false);
+    expect(page.textContent).not.toContain('Add a project first');
+    expect(page.textContent).not.toContain('No project yet.');
+    act(() => button.click());
+    expect(props.onNewTask).toHaveBeenCalledTimes(1);
+  });
+
+  it('disables New task for a project list that was read without error and is empty', () => {
+    const { page } = render({ projects: [], selectedProjectId: null, projectsStatus: 'ready' });
+    const button = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('New task'))!;
+    expect(button.disabled).toBe(true);
+    expect(page.textContent).toContain('No project yet.');
+  });
+
   it('keeps New task enabled, without the hint, when a project exists', () => {
     const { page, props } = render();
     const button = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('New task'))!;

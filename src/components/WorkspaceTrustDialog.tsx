@@ -37,6 +37,8 @@ function errorMessage(err: unknown): string {
 export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume, onClose }: WorkspaceTrustDialogProps) {
   const tr = useT();
   const [state, setState] = useState<State>({ kind: 'loading' });
+  const [trusting, setTrusting] = useState(false);
+  const sending = useRef(false);
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -63,7 +65,9 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
   }, [load]);
 
   const confirm = async (view: TrustView) => {
-    if (view.shown_digest === undefined) return;
+    if (view.shown_digest === undefined || sending.current) return;
+    sending.current = true;
+    setTrusting(true);
     try {
       await workspaceTrustConfirm(projectId, taskId, view.shown_digest);
       if (!active.current) return;
@@ -83,11 +87,14 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
       } else {
         setState({ kind: 'failed', message: errorMessage(err) });
       }
+    } finally {
+      sending.current = false;
+      if (active.current) setTrusting(false);
     }
   };
 
-  const checkAgain = <button type="button" className="secondary-button" onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
-  const notNow = <button type="button" className="secondary-button" onClick={onClose}>{tr('trust.notNow')}</button>;
+  const checkAgain = <button type="button" className="secondary-button" disabled={trusting} onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
+  const notNow = <button type="button" className="secondary-button" disabled={trusting} onClick={onClose}>{tr('trust.notNow')}</button>;
   const resume = onResume ? <button type="button" className="secondary-button" onClick={onResume}>{tr('trust.resume')}</button> : null;
 
   let body;
@@ -114,12 +121,12 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     actions = trusted
       ? <>{resume}{notNow}</>
       : <>
-        <button type="button" className="primary-button" onClick={() => void confirm(view)}>{tr('trust.trust')}</button>
+        <button type="button" className="primary-button" disabled={trusting} onClick={() => void confirm(view)}>{tr('trust.trust')}</button>
         {checkAgain}{notNow}
       </>;
   }
 
-  return <ModalDialog titleId="workspace-trust-title" onClose={onClose}>
+  return <ModalDialog titleId="workspace-trust-title" onClose={onClose} canClose={!trusting}>
     <div className="dialog-body">
       <h3 id="workspace-trust-title">{tr('trust.title')}</h3>
       {body}

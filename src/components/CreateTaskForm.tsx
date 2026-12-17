@@ -110,14 +110,19 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
   }, [lockedProject, fallbackProject]);
   const list = adapters ?? [];
   const known = (id: string | null | undefined) => id != null && list.some(a => a.id === id) ? id : undefined;
-  /** Without an explicit choice: the last used agent unless its test failed, else a tested one, else an untested one, else none. */
+  /** Without an explicit choice: last used and passed, any passed, last used and untested, any untested, else none (never a failed one). */
   const preselected = () => {
     const last = known(props.initialAdapterId);
-    if (last !== undefined && adapterStatus(last) !== 'failed') return last;
-    return (list.find(a => adapterStatus(a.id) === 'passed') ?? list.find(a => adapterStatus(a.id) === 'untested'))?.id;
+    const lastStatus = last === undefined ? undefined : adapterStatus(last);
+    if (lastStatus === 'passed') return last;
+    const passed = list.find(a => adapterStatus(a.id) === 'passed');
+    if (passed !== undefined) return passed.id;
+    if (lastStatus === 'untested') return last;
+    return list.find(a => adapterStatus(a.id) === 'untested')?.id;
   };
   const adapterId = known(adapterChoice) ?? preselected() ?? '';
   const status = adapterId === '' ? null : adapterStatus(adapterId);
+  const noUsableAgent = adapters !== null && list.length > 0 && adapterId === '';
 
   const count = Array.from(objective).length;
   const tooLong = count > OBJECTIVE_MAX;
@@ -205,12 +210,12 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
               ? <><span>{tr('tasks.create.agent')}</span><p>{tr('adapters.loading')}</p></>
               : list.length === 0
                 ? <><span>{tr('tasks.create.agent')}</span><p>{tr('adapters.none')} {tr('tasks.create.agentsHint')}</p></>
-                : <><label htmlFor="create-task-agent">{tr('tasks.create.agent')}</label><select id="create-task-agent" value={adapterId} onChange={e => setAdapterChoice(e.target.value)}>
+                : <><label htmlFor="create-task-agent">{tr('tasks.create.agent')}</label><select id="create-task-agent" value={adapterId} aria-describedby={noUsableAgent ? 'create-task-no-agent' : undefined} onChange={e => setAdapterChoice(e.target.value)}>
                   {adapterId === '' && <option value="">{tr('tasks.create.agentPlaceholder')}</option>}
                   {list.map(a => <option key={a.id} value={a.id}>{a.label} {tr(STATUS_KEYS[adapterStatus(a.id)])}</option>)}
                 </select></>}
           {(adaptersError || staleAdapter) && <button type="button" className="secondary-button small" onClick={reloadAdapters}>{tr('tasks.create.reload')}</button>}
- {adapters !== null && list.length > 0 && adapterId === '' && <p className="adapter-warning" role="status">{tr('tasks.create.noUsableAgent')}</p>}
+          {noUsableAgent && <p id="create-task-no-agent" className="adapter-warning" role="status">{tr('tasks.create.noUsableAgent')}</p>}
           {status !== null && status !== 'passed' && <p className="adapter-warning" role="status">{tr(WARNING_KEYS[status])}</p>}
         </div>
         <div className="adapter-field">

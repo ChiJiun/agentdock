@@ -7,6 +7,8 @@ import { PROJECT_ERROR_CODES, projectRegister, type ProjectErrorCode, type Proje
 export interface AddProjectFormProps {
   onAdded: (view: ProjectView) => void;
   onCancel?: () => void;
+  /** Called with true while `project_register` is running, so a dialog around the form can refuse to close. */
+  onBusyChange?: (busy: boolean) => void;
 }
 
 export const PROJECT_ERROR_KEYS: Record<ProjectErrorCode, MessageKey> = {
@@ -39,7 +41,7 @@ export function projectErrorText(tr: ReturnType<typeof useT>, err: unknown): str
 }
 
 /** The path is sent exactly as typed; the backend trims, canonicalizes and checks it (P2-9b). */
-export function AddProjectForm({ onAdded, onCancel }: AddProjectFormProps) {
+export function AddProjectForm({ onAdded, onCancel, onBusyChange }: AddProjectFormProps) {
   const tr = useT();
   const [path, setPath] = useState('');
   const [name, setName] = useState('');
@@ -54,6 +56,8 @@ export function AddProjectForm({ onAdded, onCancel }: AddProjectFormProps) {
       active.current = false;
     };
   }, []);
+
+  useEffect(() => { onBusyChange?.(busy); }, [busy, onBusyChange]);
 
   const submit = async () => {
     setBusy(true);
@@ -91,7 +95,7 @@ export function AddProjectForm({ onAdded, onCancel }: AddProjectFormProps) {
       <button type="submit" className="primary-button" disabled={busy || path.trim() === ''}>
         {tr(busy ? 'projects.add.adding' : 'projects.add.submit')}
       </button>
-      {onCancel !== undefined && <button type="button" className="secondary-button" onClick={onCancel}>{tr('projects.cancel')}</button>}
+      {onCancel !== undefined && <button type="button" className="secondary-button" disabled={busy} onClick={onCancel}>{tr('projects.cancel')}</button>}
     </div>
   </form>;
 }
