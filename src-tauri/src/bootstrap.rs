@@ -138,6 +138,7 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
             trust: Arc::clone(&trust),
             projects: project_lookup(Arc::clone(&store), Arc::clone(&projects)),
             adapters: adapter_lookup(data_dir.join(crate::commands::ADAPTER_FILE_NAME)),
+            redactor: Arc::clone(&redactor),
         },
         TaskSettings::default(),
     );
