@@ -4506,7 +4506,156 @@ mod classify_cases {
                     "execute",
                     NONE,
                 ),
+                (
+                    "codex patch request (update)",
+                    codex_patch(f, "a.txt"),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "codex patch request (delete)",
+                    codex_patch(f, "plain.txt"),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "codex patch request (move source)",
+                    codex_patch(f, "README.md"),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "edit, empty rawInput, no diff",
+                    edit(f, json!({})),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "edit, text content only",
+                    with_content(codex_patch(f, "a.txt"), text_content()),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "gemini edit with a diff",
+                    gemini_edit(f, "a.txt"),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                (
+                    "gemini agent call (think, no rawInput)",
+                    gemini_agent(),
+                    h,
+                    ReadOnly,
+                    "other",
+                    NONE,
+                ),
+                (
+                    "think, empty rawInput",
+                    json!({"toolCallId": "x", "kind": "think", "rawInput": {}}),
+                    h,
+                    ReadOnly,
+                    "other",
+                    NONE,
+                ),
+                (
+                    "think, null field only",
+                    json!({"toolCallId": "x", "kind": "think", "rawInput": {"thought": null}}),
+                    h,
+                    ReadOnly,
+                    "other",
+                    NONE,
+                ),
+                (
+                    "think with a thought",
+                    json!({"toolCallId": "x", "kind": "think", "rawInput": {"thought": "t"}}),
+                    h,
+                    ReadOnly,
+                    "think",
+                    NONE,
+                ),
+                ("claude task", claude_task(), h, ReadOnly, "think", NONE),
+                (
+                    "claude todo write",
+                    json!({"toolCallId": "x", "kind": "think", "title": "Update TODOs",
+                           "rawInput": {"todos": [{"content": "a", "status": "pending"}]}}),
+                    h,
+                    ReadOnly,
+                    "think",
+                    NONE,
+                ),
+                (
+                    "claude edit with a diff",
+                    with_content(
+                        edit(
+                            f,
+                            json!({"file_path": abs(f, "a.txt"), "old_string": "x",
+                                   "new_string": "y"}),
+                        ),
+                        diff_content(f, "a.txt"),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
             ]
+        }
+
+        /// codex-acp 2.9.0's patch request: `kind`, title and `locations`, no `rawInput`, no
+        /// content (`FileChangeReporter.permission`). An update, a delete and a move look alike.
+        fn codex_patch(f: &Fixture, rel: &str) -> Value {
+            json!({"toolCallId": "x", "title": "Edit files", "kind": "edit", "status": "pending",
+                   "locations": [{"path": abs(f, rel)}]})
+        }
+
+        fn diff_content(f: &Fixture, rel: &str) -> Value {
+            json!([{"type": "diff", "path": abs(f, rel), "oldText": "x", "newText": "y"}])
+        }
+
+        fn text_content() -> Value {
+            json!([{"type": "content", "content": {"type": "text", "text": "Edit files"}}])
+        }
+
+        fn with_content(mut call: Value, content: Value) -> Value {
+            call["content"] = content;
+            call
+        }
+
+        /// Gemini CLI 0.72's edit request: no `rawInput`, a diff in `content` (`acpSession.ts`).
+        fn gemini_edit(f: &Fixture, rel: &str) -> Value {
+            with_content(
+                json!({"toolCallId": "x", "title": "a.txt", "kind": "edit", "status": "pending",
+                       "locations": [{"path": abs(f, rel)}]}),
+                diff_content(f, rel),
+            )
+        }
+
+        /// Gemini CLI 0.72's agent call (`Kind.Agent` → `think`): no `rawInput`.
+        fn gemini_agent() -> Value {
+            json!({"toolCallId": "x", "title": "Call Remote Agent: r", "kind": "think",
+                   "status": "pending", "locations": [],
+                   "content": [{"type": "content",
+                                "content": {"type": "text", "text": "Calling remote agent"}}]})
+        }
+
+        /// claude-agent-acp's Task / Agent request: `rawInput` is the tool input.
+        fn claude_task() -> Value {
+            json!({"toolCallId": "x", "kind": "think", "title": "Explore",
+                   "rawInput": {"description": "Explore", "prompt": "look around",
+                                "subagent_type": "general-purpose"}})
         }
 
         fn run(f: &Fixture, call: &Value, platform: Platform) -> agentdock_policy::Classification {
@@ -4933,6 +5082,63 @@ mod classify_cases {
                 assert_eq!(c.class, Command, "{name}");
                 assert_eq!(c.exclusions.kind, AutoKind::Other, "{name}");
             }
+        }
+
+        /// A request whose input the classifier cannot see is never auto-approved: an edit with
+        /// neither `rawInput` nor a diff (Codex), a think naming no `THINK_FIELDS` (Gemini's
+        /// agent call). The class stays; only `Approve` turns into `AskUser`.
+        #[test]
+        fn opaque_requests_never_auto() {
+            let f = ws();
+            let row = |name: &str| {
+                let (_, call, platform, class, ..) =
+                    rows(&f).into_iter().find(|r| r.0 == name).unwrap();
+                let c = run(&f, &call, platform);
+                assert_eq!(c.class, class, "{name}: {:?}", c.reasons);
+                c
+            };
+            // Preconditions: the same classes are approved when the input is visible, Gemini's
+            // edit (no rawInput, a diff) included.
+            for name in [
+                "gemini edit with a diff",
+                "claude edit with a diff",
+                "plain edit",
+                "think with a thought",
+                "claude task",
+                "claude todo write",
+            ] {
+                assert_eq!(auto(&row(name)), approve(), "{name}");
+            }
+            for name in [
+                "codex patch request (update)",
+                "codex patch request (delete)",
+                "codex patch request (move source)",
+                "edit, empty rawInput, no diff",
+                "edit, text content only",
+                "gemini agent call (think, no rawInput)",
+                "think, empty rawInput",
+                "think, null field only",
+            ] {
+                assert_eq!(auto(&row(name)), PolicyDecision::AskUser, "{name}");
+            }
+            // A diff of another shape is not a diff: a `content` item without `newText`.
+            let half = with_content(
+                codex_patch(&f, "a.txt"),
+                json!([{"type": "diff", "path": abs(&f, "a.txt")}]),
+            );
+            let c = run(&f, &half, Platform::host());
+            assert_eq!(c.class, WorkspaceEdit);
+            assert!(c.exclusions.delete_or_move);
+            // Nor is an item of another `type` that carries diff-like fields.
+            let other = with_content(
+                codex_patch(&f, "a.txt"),
+                json!([{"type": "content", "path": abs(&f, "a.txt"), "newText": "y"}]),
+            );
+            assert!(run(&f, &other, Platform::host()).exclusions.delete_or_move);
+            // Think field names are compared in lower case, as `read_like_fields` does.
+            let upper = json!({"toolCallId": "x", "kind": "think", "rawInput": {"Prompt": "p"}});
+            let c = run(&f, &upper, Platform::host());
+            assert_eq!((c.class, auto(&c)), (ReadOnly, approve()));
         }
     }
 }

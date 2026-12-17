@@ -3,7 +3,8 @@
 //! [`classify_permission`] turns an ACP `session/request_permission` `toolCall` into the
 //! contract's [`PolicyClass`] and checks every path it names with the P4-1 workspace scope.
 //! It looks only at `kind`, `rawInput` (the command) and `locations`; the agent-written `title` is
-//! used for the approval fingerprint and never for the class.
+//! used for the approval fingerprint and never for the class. `content` is read only for whether
+//! it holds a diff (an auto-approval fact, never the class).
 //!
 //! # How a command is classified
 //!
@@ -446,7 +447,7 @@ pub struct Classification {
 
 /// The ACP `kind` as the auto-approval path lists it (P4-7). `Other` = absent, `other`, `fetch`,
 /// `delete`, `move`, `switch_mode` and every string not listed here (fail closed for kinds added
-/// to ACP later).
+/// to ACP later), and a `think` whose `rawInput` names no `THINK_FIELDS` value.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AutoKind {
     Read,
@@ -479,7 +480,8 @@ pub struct AutoExclusions {
     pub runs_git: bool,
     /// A checked path with `PathIntent::Delete`, or a non-null move field (`move_path` or a
     /// `MOVE_DESTINATIONS` key of a `changes` entry or of its `add`, `update` or `delete`
-    /// object, a `rawInput` key in `MOVE_DESTINATIONS`); never the kind.
+    /// object, a `rawInput` key in `MOVE_DESTINATIONS`), or a `kind: edit` with neither a
+    /// non-null `rawInput` value nor a diff in `content`; never the kind alone.
     pub delete_or_move: bool,
     /// `is_secret_read` on a root-relative form (canonical or lexical) of a checked path that is
     /// not `PathIntent::Cwd`; a path with no lexical form counts as secret.
@@ -1380,6 +1382,35 @@ const SEARCH_FIELDS: &[&str] = &[
 /// in lower case. None names a path.
 const THINK_FIELDS: &[&str] = &["todos", "thought", "description", "prompt", "subagent_type"];
 
+/// `rawInput` is an object with a non-null value.
+fn shows_raw_input(raw_input: Option<&Value>) -> bool {
+    raw_input
+        .and_then(Value::as_object)
+        .is_some_and(|raw| raw.values().any(|v| !v.is_null()))
+}
+
+/// `content` holds an ACP `Diff` (`type: diff` with a string `path` and `newText`).
+fn has_diff(tool_call: &Value) -> bool {
+    tool_call
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("diff")
+                    && item.get("path").is_some_and(Value::is_string)
+                    && item.get("newText").is_some_and(Value::is_string)
+            })
+        })
+}
+
+/// A non-null `rawInput` field of [`THINK_FIELDS`], compared in lower case.
+fn names_think_field(raw_input: Option<&Value>) -> bool {
+    raw_input.and_then(Value::as_object).is_some_and(|raw| {
+        raw.iter()
+            .any(|(k, v)| !v.is_null() && THINK_FIELDS.contains(&k.to_ascii_lowercase().as_str()))
+    })
+}
+
 /// Round 9 (B6): path fields of read and search tools (one path each; `paths` is a list).
 const PATH_FIELDS: &[&str] = &[
     "file_path",
@@ -2182,6 +2213,16 @@ fn classify_permission_scanned(
                 "rawInput changes malformed",
             ),
         }
+    }
+    // P4-7 (#250 review): what the classifier cannot see is never auto-approved. codex-acp
+    // 2.9.0's patch request has neither `rawInput` nor a diff, so an update, a delete and a
+    // move look alike; Gemini CLI 0.72 sends a diff instead (`opaque_requests_never_auto`).
+    if kind == Some("edit") && !shows_raw_input(raw_input) && !has_diff(tool_call) {
+        exclusions.delete_or_move = true;
+    }
+    // Gemini CLI 0.72 sends `Kind.Agent` (remote agent calls) as `think` without `rawInput`.
+    if kind == Some("think") && !names_think_field(raw_input) {
+        exclusions.kind = AutoKind::Other;
     }
     let named_paths = checks.iter().filter(|(_, _, loc)| *loc).count();
     if matches!(kind, Some("edit" | "move" | "delete")) && named_paths == 0 && !has_command {
