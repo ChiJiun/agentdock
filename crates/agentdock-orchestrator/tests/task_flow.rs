@@ -4358,7 +4358,10 @@ async fn retry_after_repair_limit_counts_rounds_again() {
     let done = fx.svc().implementation_done(&task, None).await;
     assert!(done.is_ok(), "\"Done\" after the retry: {done:?}");
     fx.wait_events(&task, "the repair prompt after the retry", |evs| {
-        prompts(evs).len() == prompts_before + 1
+        prompts(evs)
+            .iter()
+            .skip(prompts_before)
+            .any(|p| prompt_text(p).contains("Check: unit"))
     })
     .await;
     let evs = fx.task_events(&task);
