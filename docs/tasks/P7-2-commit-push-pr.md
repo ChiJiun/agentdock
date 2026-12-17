@@ -258,6 +258,7 @@ impl PublishService {
 | `push_without_origin_is_no_remote` | `origin` renamed → `NoRemote`, no events |
 | `push_to_mirror_remote_is_refused` | `remote.origin.mirror=true` → `MirrorRemote`, no events |
 | `push_with_sensitive_file_in_history_refused` | `.env` committed and deleted again after the starting checkpoint → `SensitiveFilesInRange([".env"])`, no events |
+| `push_with_npmrc_in_range_refused` | `.npmrc` committed in the push range (credential-file list from `is_sensitive_path`, P7-1) → `SensitiveFilesInRange([".npmrc"])`, no events; there is no per-file approval |
 | `push_url_differing_from_fetch_url_refused` | `remote set-url --push origin <other>` → `PushUrlDiffers`, no events |
 | `config_changed_after_approval_is_failed_none` | `remote.origin.pushurl` set, or `remote.origin.mirror=true`, between the approval and the push (effect hook `BeforePush`) → `operation.failed{effect: none}` (no push process started), no `outcome_unknown`, the bare repo has no ref and no reflog entry |
 | `push_without_base_checkpoint_refused` | a task in `pr` with no checkpoint carrying a worktree → `NoBase`, no events |
