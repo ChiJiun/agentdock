@@ -1,7 +1,12 @@
-//! Adapter discovery (P3-6). Produces **candidates only**: nothing here writes a file, runs a
-//! program or reads anything except `package.json` files under the npm global roots and the
-//! existence of `node` in absolute `PATH` entries. The user confirms a candidate in the UI and
-//! only then does `save_adapter_file` store it.
+//! Adapter discovery (P3-6). Produces **candidates only**: nothing here writes a file or runs a
+//! program (`npm prefix -g` is deliberately not called: P3-6 and P3-8 require discovery to run
+//! no program). The only files read are `package.json` files under the npm global roots, the
+//! existence of `node` in absolute `PATH` entries, and two kinds of files that locate those
+//! roots: the `prefix` line of the user npmrc and of `<node prefix>/etc/npmrc` (every other line
+//! is dropped as it is read: not returned, not kept, not logged, so an `_authToken` never
+//! leaves the read buffer), and the version directory names below `%NVM_HOME%\installs`
+//! (nvm-windows). Paths on a network share (`\\server\share`, `\\?\UNC\`) are never read. The user confirms a candidate in the UI and only then
+//! does `save_adapter_file` store it.
 //!
 //! Package names for Claude and Codex come from `docs/sources.md`
 //! (`agentclientprotocol/claude-agent-acp` and `agentclientprotocol/codex-acp`).
@@ -14,6 +19,7 @@
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
@@ -23,6 +29,10 @@ use super::{AdapterConfig, Launch};
 
 /// Largest `package.json` read.
 const MAX_PACKAGE_JSON_BYTES: u64 = 256 * 1024;
+/// Largest npmrc read.
+const MAX_NPMRC_BYTES: u64 = 64 * 1024;
+/// Most nvm version directories turned into roots (newest first).
+const MAX_NVM_VERSIONS: usize = 32;
 
 /// Where an agent comes from and how it is started.
 enum Source {
@@ -123,9 +133,17 @@ pub struct Candidate {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoverEnv {
-    /// npm global `node_modules` roots. Relative entries are ignored.
-    ///   Windows: `%APPDATA%\npm\node_modules`, `%NPM_CONFIG_PREFIX%\node_modules`
-    ///   Unix: `$NPM_CONFIG_PREFIX/lib/node_modules` (if set), `$HOME/.npm-global/lib/node_modules`,
+    /// npm global `node_modules` roots, in priority order (earlier roots get the plain id, later
+    /// ones `claude-2`, ...). Relative entries and (Windows) network-share paths are ignored.
+    ///   Both: `$NPM_CONFIG_PREFIX`, then `prefix=` of the user npmrc (`$NPM_CONFIG_USERCONFIG`
+    ///         when absolute, else `%USERPROFILE%\.npmrc` / `$HOME/.npmrc`), then of
+    ///         `<node prefix>/etc/npmrc`, then the prefix of the first `node` on `PATH`
+    ///         (`<dir>\node_modules` on Windows, `<dir>/../lib/node_modules` on Unix)
+    ///   Windows, then: `%NVM_SYMLINK%\node_modules`, `%NVM_HOME%\installs\<version>\node_modules`
+    ///         (newest version first, at most 32; without `NVM_HOME`, the parent of the directory of
+    ///         the `node` on `PATH` when that directory is `.shim`, also reached through the
+    ///         `.nodejs` junction), `%APPDATA%\npm\node_modules`
+    ///   Unix, then: `$HOME/.npm-global/lib/node_modules`,
     ///         `/usr/local/lib/node_modules`, `/usr/lib/node_modules`
     pub npm_global_roots: Vec<PathBuf>,
     /// Split from `PATH`. Relative and empty entries are ignored (they resolve against the
@@ -143,25 +161,63 @@ impl DiscoverEnv {
         Self::from_vars(cfg!(windows), |name| std::env::var_os(name))
     }
 
-    /// `windows` selects the layout; `get` reads one environment variable. Reads no files.
+    /// `windows` selects the layout; `get` reads one environment variable. Reads the npmrc
+    /// `prefix` lines and nvm version directory names described on `npm_global_roots`; runs
+    /// no program.
     pub(crate) fn from_vars(windows: bool, get: impl Fn(&str) -> Option<OsString>) -> Self {
         let var = |name: &str| get(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let path_dirs: Vec<PathBuf> = get("PATH")
+            .map(|p| std::env::split_paths(&p).collect())
+            .unwrap_or_default();
+        let home = if windows { "USERPROFILE" } else { "HOME" };
         let mut roots: Vec<PathBuf> = Vec::new();
+        let local = |p: PathBuf| (p.is_absolute() && !(windows && is_remote_path(&p))).then_some(p);
+        let node = find_node(&path_dirs);
+        let node_prefix = node.as_deref().and_then(|node| node_prefix(windows, node));
+        // npm's order: the environment variable beats the user config, which beats the global one.
+        roots.extend(var("NPM_CONFIG_PREFIX").map(|p| root_for_prefix(windows, &p)));
+        let user_rc = var("NPM_CONFIG_USERCONFIG")
+            .and_then(local)
+            .or_else(|| var(home).and_then(local).map(|h| h.join(".npmrc")));
+        roots.extend(
+            user_rc
+                .and_then(|f| npmrc_prefix(&f))
+                .and_then(local)
+                .map(|p| root_for_prefix(windows, &p)),
+        );
+        roots.extend(
+            node_prefix
+                .as_ref()
+                .and_then(|p| npmrc_prefix(&p.join("etc").join("npmrc")))
+                .and_then(local)
+                .map(|p| root_for_prefix(windows, &p)),
+        );
+        roots.extend(node_prefix.as_ref().map(|p| root_for_prefix(windows, p)));
         if windows {
+            roots.extend(
+                var("NVM_SYMLINK")
+                    .and_then(local)
+                    .map(|d| d.join("node_modules")),
+            );
+            let nvm_home = var("NVM_HOME")
+                .and_then(local)
+                .or_else(|| nvm_home_from_shim(node.as_deref()));
+            roots.extend(
+                nvm_home
+                    .into_iter()
+                    .flat_map(|d| nvm_version_dirs(&d.join("installs")))
+                    .map(|d| d.join("node_modules")),
+            );
             roots.extend(var("APPDATA").map(|d| d.join("npm").join("node_modules")));
-            roots.extend(var("NPM_CONFIG_PREFIX").map(|d| d.join("node_modules")));
         } else {
-            roots.extend(var("NPM_CONFIG_PREFIX").map(|d| d.join("lib").join("node_modules")));
             roots.extend(
                 var("HOME").map(|d| d.join(".npm-global").join("lib").join("node_modules")),
             );
             roots.push(PathBuf::from("/usr/local/lib/node_modules"));
             roots.push(PathBuf::from("/usr/lib/node_modules"));
         }
-        let path_dirs = get("PATH")
-            .map(|p| std::env::split_paths(&p).collect())
-            .unwrap_or_default();
-        let home = if windows { "USERPROFILE" } else { "HOME" };
+        let mut seen = HashSet::new();
+        roots.retain(|r| seen.insert(r.clone()));
         let agent_bin_dirs = var(home)
             .map(|d| d.join(".grok").join("bin"))
             .into_iter()
@@ -172,6 +228,139 @@ impl DiscoverEnv {
             agent_bin_dirs,
         }
     }
+}
+
+/// npm's global prefix for a `node` binary: its directory on Windows, the parent of its `bin`
+/// directory on Unix.
+fn node_prefix(windows: bool, node: &Path) -> Option<PathBuf> {
+    let dir = node.parent()?;
+    if windows {
+        Some(dir.to_path_buf())
+    } else {
+        dir.parent().map(Path::to_path_buf)
+    }
+}
+
+fn root_for_prefix(windows: bool, prefix: &Path) -> PathBuf {
+    if windows {
+        prefix.join("node_modules")
+    } else {
+        prefix.join("lib").join("node_modules")
+    }
+}
+
+/// A Windows network-share path: `\\server\share` or `\\?\UNC\...` (also `//server/share`).
+/// Reading it would reach another machine.
+fn is_remote_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    (text.starts_with("\\\\") && !is_verbatim_drive(&text)) || text.starts_with("//")
+}
+
+/// `\\?\C:\...` is a local path in verbatim form.
+fn is_verbatim_drive(text: &str) -> bool {
+    let rest = text.strip_prefix("\\\\?\\").unwrap_or("");
+    rest.len() >= 2 && rest.as_bytes()[0].is_ascii_alphabetic() && rest.as_bytes()[1] == b':'
+}
+
+/// The nvm-windows home when `NVM_HOME` is unset: the parent of the (canonical) directory of
+/// the `node` found on `PATH` when that directory is named `.shim`. A `.nodejs` junction resolves to `.shim` when the node is canonicalized.
+fn nvm_home_from_shim(node: Option<&Path>) -> Option<PathBuf> {
+    let dir = node?.parent()?;
+    let is_shim = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case(".shim"));
+    let home = dir.parent()?;
+    (is_shim && !is_remote_path(dir)).then(|| home.to_path_buf())
+}
+
+/// Value of the last `prefix=` line of an npmrc, when it is an absolute path. The file is read
+/// line by line and every line whose key is not `prefix` (registry credentials such as
+/// `//host/:_authToken=...` included) is dropped as soon as its key is seen: not returned, not
+/// kept, not logged. `${VAR}` references and `~` are not expanded: such a value is refused.
+/// Quotes (`"` or `'`), a leading UTF-8 BOM and an inline `;` / `#` comment after an unquoted
+/// value are understood. A file over [`MAX_NPMRC_BYTES`] is ignored.
+fn npmrc_prefix(file: &Path) -> Option<PathBuf> {
+    let file = std::fs::File::open(file).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = BufReader::new(file.take(MAX_NPMRC_BYTES + 1));
+    let mut buf = Vec::new();
+    let mut total = 0u64;
+    let mut prefix: Option<String> = None;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_NPMRC_BYTES {
+            return None;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_start_matches('\u{feff}').trim();
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "prefix" {
+            continue;
+        }
+        prefix = Some(unquote_npmrc_value(value.trim()));
+    }
+    let prefix = PathBuf::from(prefix?);
+    (prefix.is_absolute() && !prefix.to_string_lossy().contains("${")).then_some(prefix)
+}
+
+/// `"x"` or `'x'` gives `x` (text after the closing quote is a comment); an unquoted value ends
+/// at the first `;` or `#`.
+fn unquote_npmrc_value(value: &str) -> String {
+    for quote in ['"', '\''] {
+        if let Some(rest) = value.strip_prefix(quote) {
+            return rest.split(quote).next().unwrap_or("").to_string();
+        }
+    }
+    value
+        .split([';', '#'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+/// `vX.Y.Z` / `X.Y.Z` as a sortable triple; anything else is not a node version directory.
+fn parse_node_version(name: &str) -> Option<[u64; 3]> {
+    let name = name.strip_prefix('v').unwrap_or(name);
+    let mut parts = name.split('.');
+    let mut out = [0u64; 3];
+    for slot in &mut out {
+        let part = parts.next()?;
+        if part.is_empty() || part.len() > 9 || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// Real (not symlink / junction) version directories directly below `installs`, newest
+/// first, at most [`MAX_NVM_VERSIONS`]. Only directory names are read.
+fn nvm_version_dirs(installs: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(installs) else {
+        return Vec::new();
+    };
+    let mut found: Vec<([u64; 3], PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let version = parse_node_version(e.file_name().to_str()?)?;
+            Some((version, e.path()))
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0));
+    found.truncate(MAX_NVM_VERSIONS);
+    found.into_iter().map(|(_, p)| p).collect()
 }
 
 /// Looks for the known agents (npm packages below the npm global roots, standalone binaries on
@@ -550,10 +739,10 @@ mod tests {
         assert_eq!(
             env.npm_global_roots,
             [
+                PathBuf::from("D:\\npm-global").join("node_modules"),
                 PathBuf::from("C:\\Users\\測試 user\\AppData\\Roaming")
                     .join("npm")
                     .join("node_modules"),
-                PathBuf::from("D:\\npm-global").join("node_modules"),
             ]
         );
         assert!(env.path_dirs.is_empty());
@@ -698,5 +887,546 @@ mod tests {
             agent_bin_dirs: vec![PathBuf::from("vendor")],
         };
         assert!(discover(&env).is_empty());
+    }
+    fn install_pkg(tmp: &Tmp, root: &str, package: &str, bin: &str, version: &str) {
+        let bin_name = match package {
+            "@google/gemini-cli" => "gemini",
+            other => other.rsplit('/').next().unwrap(),
+        };
+        tmp.write(
+            &format!("{root}/{package}/package.json"),
+            &format!(
+                r#"{{"name":"{package}","version":"{version}","bin":{{"{bin_name}":"{bin}"}}}}"#
+            ),
+        );
+        tmp.write(&format!("{root}/{package}/{bin}"), "");
+    }
+
+    fn owner_pkgs(tmp: &Tmp, root: &str, gemini: &str) {
+        install_pkg(
+            tmp,
+            root,
+            "@agentclientprotocol/claude-agent-acp",
+            "dist/index.js",
+            "0.107.0",
+        );
+        install_pkg(
+            tmp,
+            root,
+            "@agentclientprotocol/codex-acp",
+            "dist/index.js",
+            "2.6.0",
+        );
+        install_pkg(tmp, root, "@google/gemini-cli", "bundle/gemini.js", gemini);
+    }
+
+    /// `from_vars` with a fake environment; `home` fills the host's home variable.
+    fn vars(
+        windows: bool,
+        tmp: &Tmp,
+        pairs: &[(&str, &str)],
+        home: Option<&str>,
+        path: &[&str],
+    ) -> DiscoverEnv {
+        let home_name = if windows { "USERPROFILE" } else { "HOME" };
+        let path_value = std::env::join_paths(path.iter().map(|d| tmp.0.join(d))).unwrap();
+        let pairs: Vec<(String, OsString)> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), tmp.0.join(v).into_os_string()))
+            .chain(home.map(|h| (home_name.to_string(), tmp.0.join(h).into_os_string())))
+            .chain([("PATH".to_string(), path_value)])
+            .collect();
+        DiscoverEnv::from_vars(windows, move |name| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        })
+    }
+
+    fn summary(found: &[Candidate]) -> Vec<(String, String)> {
+        found
+            .iter()
+            .map(|c| (c.suggested.id.clone(), c.suggested.label.clone()))
+            .collect()
+    }
+
+    /// The owner's machine: Node from nvm-windows (global prefix `nvm\installs\v24.21.0`, the
+    /// PATH node is a shim in `nvm\.shim`), an old Gemini CLI under `%APPDATA%\npm`.
+    #[test]
+    fn nvm_installs_and_appdata_are_both_listed() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("nvm/.shim/{}", node_name()), "");
+        owner_pkgs(&tmp, "nvm/installs/v24.21.0/node_modules", "0.60.0");
+        install_pkg(
+            &tmp,
+            "roaming/npm/node_modules",
+            "@google/gemini-cli",
+            "bundle/gemini.js",
+            "0.44.0",
+        );
+        let env = vars(
+            true,
+            &tmp,
+            &[("NVM_HOME", "nvm"), ("APPDATA", "roaming")],
+            None,
+            &["nvm/.shim"],
+        );
+        let found = discover(&env);
+        let got = summary(&found);
+        let ids: Vec<_> = got.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(ids, ["claude", "codex", "gemini", "gemini-2"], "{got:?}");
+        assert!(got[2].1.contains("0.60.0"), "{got:?}");
+        assert!(got[3].1.contains("0.44.0"), "{got:?}");
+        assert!(
+            found[2].source.contains("v24.21.0"),
+            "{:?}",
+            found[2].source
+        );
+        assert!(found[3].source.contains("roaming"), "{:?}", found[3].source);
+    }
+
+    #[test]
+    fn nvm_versions_are_newest_first_and_only_real_version_dirs() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("bin/{}", node_name()), "");
+        for (dir, version) in [
+            ("v22.9.0", "1.0.0"),
+            ("v24.21.0", "2.0.0"),
+            ("v9.1.0", "3.0.0"),
+        ] {
+            install_pkg(
+                &tmp,
+                &format!("nvm/installs/{dir}/node_modules"),
+                "@agentclientprotocol/codex-acp",
+                "dist/index.js",
+                version,
+            );
+        }
+        // Not version directories, or not directories at all.
+        for dir in ["latest", "v24.21", "v24.21.0.1", "v1.x.0", "v-1.0.0"] {
+            install_pkg(
+                &tmp,
+                &format!("nvm/installs/{dir}/node_modules"),
+                "@agentclientprotocol/codex-acp",
+                "dist/index.js",
+                "9.9.9",
+            );
+        }
+        tmp.write("nvm/installs/v30.0.0", "a file, not a directory");
+        let listed = nvm_version_dirs(&tmp.0.join("nvm").join("installs"));
+        assert!(
+            listed.iter().all(|d| !d.ends_with("v30.0.0")),
+            "a file named like a version is not a version directory: {listed:?}"
+        );
+        let env = vars(true, &tmp, &[("NVM_HOME", "nvm")], None, &["bin"]);
+        let got = summary(&discover(&env));
+        let versions: Vec<_> = got.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(versions[0].contains("2.0.0"), "{got:?}");
+        assert!(versions[1].contains("1.0.0"), "{got:?}");
+        assert!(versions[2].contains("3.0.0"), "{got:?}");
+    }
+
+    #[test]
+    fn at_most_32_nvm_versions_are_searched() {
+        let tmp = Tmp::new();
+        for minor in 0..40 {
+            tmp.write(&format!("nvm/installs/v20.{minor}.0/x"), "");
+        }
+        let dirs = nvm_version_dirs(&tmp.0.join("nvm").join("installs"));
+        assert_eq!(dirs.len(), MAX_NVM_VERSIONS);
+        assert!(dirs[0].ends_with("v20.39.0"), "{dirs:?}");
+    }
+
+    #[test]
+    fn nvm_symlink_node_modules_is_a_root() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("bin/{}", node_name()), "");
+        owner_pkgs(&tmp, "nodejs/node_modules", "0.60.0");
+        let env = vars(true, &tmp, &[("NVM_SYMLINK", "nodejs")], None, &["bin"]);
+        assert_eq!(discover(&env).len(), 3);
+    }
+
+    /// A directory created under the current directory and removed on drop; the test only
+    /// reads the current directory and never changes it.
+    struct RelDir(PathBuf);
+
+    impl Drop for RelDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn relative_nvm_variables_are_ignored() {
+        let name = format!("agentdock-rel-nvm-{}", std::process::id());
+        let rel = RelDir(std::env::current_dir().unwrap().join(&name));
+        std::fs::create_dir_all(rel.0.join("installs").join("v1.0.0")).unwrap();
+        let env = DiscoverEnv::from_vars(true, |var| match var {
+            "NVM_HOME" | "NVM_SYMLINK" => Some(name.clone().into()),
+            _ => None,
+        });
+        assert!(env.npm_global_roots.is_empty(), "{env:?}");
+    }
+
+    #[test]
+    fn nvm_variables_do_nothing_off_windows() {
+        let env = DiscoverEnv::from_vars(false, |name| match name {
+            "NVM_HOME" | "NVM_SYMLINK" => Some("/nvm".into()),
+            _ => None,
+        });
+        assert!(
+            env.npm_global_roots.iter().all(|r| !r.starts_with("/nvm")),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn user_npmrc_prefix_is_a_root() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("bin/{}", node_name()), "");
+        owner_pkgs(&tmp, &root_name(&tmp, "custom prefix"), "0.60.0");
+        let prefix = tmp.0.join("custom prefix");
+        tmp.write("home/.npmrc", &format!("prefix={}\n", prefix.display()));
+        let windows = cfg!(windows);
+        let env = vars(windows, &tmp, &[], Some("home"), &["bin"]);
+        assert_eq!(env.npm_global_roots[0], root_for_prefix(windows, &prefix));
+        assert_eq!(discover(&env).len(), 3);
+    }
+
+    /// `<tmp>/<prefix>/node_modules` on Windows, `<tmp>/<prefix>/lib/node_modules` elsewhere,
+    /// relative to `tmp` (the form `install_pkg` wants).
+    fn root_name(_tmp: &Tmp, prefix: &str) -> String {
+        if cfg!(windows) {
+            format!("{prefix}/node_modules")
+        } else {
+            format!("{prefix}/lib/node_modules")
+        }
+    }
+
+    #[test]
+    fn node_prefix_etc_npmrc_prefix_and_node_prefix_are_roots() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("bin/{}", node_name()), "");
+        let windows = cfg!(windows);
+        // The node prefix is `bin` on Windows and the parent of `bin` elsewhere.
+        let node_prefix = if windows { "bin" } else { "." };
+        let own = if windows {
+            "bin/node_modules".to_string()
+        } else {
+            "lib/node_modules".to_string()
+        };
+        install_pkg(
+            &tmp,
+            &own,
+            "@agentclientprotocol/claude-agent-acp",
+            "dist/index.js",
+            "1.0.0",
+        );
+        owner_pkgs(&tmp, &root_name(&tmp, "elsewhere"), "0.60.0");
+        let elsewhere = tmp.0.join("elsewhere");
+        tmp.write(
+            &format!("{node_prefix}/etc/npmrc"),
+            &format!("prefix={}\n", elsewhere.display()),
+        );
+        let env = vars(windows, &tmp, &[], None, &["bin"]);
+        let roots = &env.npm_global_roots;
+        assert_eq!(roots[0], root_for_prefix(windows, &elsewhere), "{roots:?}");
+        assert!(
+            roots[1].ends_with(own.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            "{roots:?}"
+        );
+        let ids: Vec<_> = discover(&env).into_iter().map(|c| c.suggested.id).collect();
+        assert_eq!(ids, ["claude", "claude-2", "codex", "gemini"]);
+    }
+
+    #[test]
+    fn npmrc_prefix_reads_only_the_prefix_line() {
+        let tmp = Tmp::new();
+        let abs = tmp.0.join("p");
+        // The accepted line comes first; every later line must leave it alone.
+        let file = tmp.write(
+            ".npmrc",
+            &format!(
+                "  prefix  =  \"{good}\"  \n; prefix={bad}\n# prefix={bad}\n//host/:prefix={bad}\nprefix_x={bad}\nPREFIX={bad}\n",
+                bad = tmp.0.join("bad").display(),
+                good = abs.display()
+            ),
+        );
+        assert_eq!(npmrc_prefix(&file), Some(abs.clone()));
+        // The last of several `prefix` lines wins (npm's own precedence inside one file).
+        let file = tmp.write(
+            "two/.npmrc",
+            &format!(
+                "prefix={}\nprefix={}\n",
+                tmp.0.join("a").display(),
+                abs.display()
+            ),
+        );
+        assert_eq!(npmrc_prefix(&file), Some(abs));
+    }
+
+    #[test]
+    fn npmrc_prefix_refuses_relative_expanding_or_oversized_values() {
+        let tmp = Tmp::new();
+        for (name, content) in [
+            ("rel", "prefix=npm-global\n".to_string()),
+            ("tilde", "prefix=~/npm\n".to_string()),
+            ("env", format!("prefix={}/${{X}}\n", tmp.0.display())),
+            ("empty", "prefix=\n".to_string()),
+            ("none", "cache=C:\\x\n".to_string()),
+            (
+                "big",
+                format!("{}prefix={}\n", " ".repeat(70 * 1024), tmp.0.display()),
+            ),
+            (
+                "big tail",
+                format!("prefix={}\n{}", tmp.0.display(), "# x\n".repeat(20 * 1024)),
+            ),
+        ] {
+            let file = tmp.write(name, &content);
+            assert_eq!(npmrc_prefix(&file), None, "{name}");
+        }
+        assert_eq!(npmrc_prefix(&tmp.0.join("missing")), None);
+    }
+
+    /// A registry token in the same file is never read into a value, a root, a candidate or
+    /// a `Debug` rendering.
+    #[test]
+    fn npmrc_auth_token_is_never_kept() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("bin/{}", node_name()), "");
+        owner_pkgs(&tmp, &root_name(&tmp, "custom"), "0.60.0");
+        let prefix = tmp.0.join("custom");
+        let secret = "npm_SECRETTOKENVALUE0123456789";
+        tmp.write(
+            "home/.npmrc",
+            &format!(
+                "//registry.npmjs.org/:_authToken={secret}\n_auth={secret}\nprefix={}\n//other/:_authToken={secret}\n",
+                prefix.display()
+            ),
+        );
+        let windows = cfg!(windows);
+        let env = vars(windows, &tmp, &[], Some("home"), &["bin"]);
+        let found = discover(&env);
+        assert_eq!(found.len(), 3);
+        let rendered = format!("{env:?}{found:?}");
+        assert!(!rendered.contains(secret), "{rendered}");
+        // Only a token: no root at all.
+        let only = tmp.write("only/.npmrc", &format!("//r/:_authToken={secret}\n"));
+        assert_eq!(npmrc_prefix(&only), None);
+    }
+
+    #[test]
+    fn relative_home_does_not_read_a_relative_npmrc() {
+        let name = format!("agentdock-rel-home-{}", std::process::id());
+        let rel = RelDir(std::env::current_dir().unwrap().join(&name));
+        let abs = std::env::temp_dir().join("agentdock-never-a-root");
+        std::fs::create_dir_all(&rel.0).unwrap();
+        std::fs::write(rel.0.join(".npmrc"), format!("prefix={}\n", abs.display())).unwrap();
+        let env = DiscoverEnv::from_vars(cfg!(windows), |var| {
+            (var == "USERPROFILE" || var == "HOME").then(|| name.clone().into())
+        });
+        assert!(
+            !env.npm_global_roots.iter().any(|r| r.starts_with(&abs)),
+            "{env:?}"
+        );
+    }
+    #[test]
+    fn npmrc_prefix_understands_bom_quotes_and_inline_comments() {
+        let tmp = Tmp::new();
+        let abs = tmp.0.join("p q");
+        let shown = abs.display();
+        for (name, content) in [
+            ("bom", format!("\u{feff}prefix={shown}\n")),
+            ("double", format!("prefix=\"{shown}\"\n")),
+            ("single", format!("prefix='{shown}'\n")),
+            ("quoted comment", format!("prefix='{shown}' ; why\n")),
+            ("semicolon", format!("prefix={shown} ; why\n")),
+            ("hash", format!("prefix={shown} # why\n")),
+            ("crlf", format!("cache=x\r\nprefix={shown}\r\n")),
+        ] {
+            let file = tmp.write(name, &content);
+            assert_eq!(npmrc_prefix(&file), Some(abs.clone()), "{name}");
+        }
+    }
+
+    #[test]
+    fn npm_config_prefix_comes_before_the_npmrc_and_userconfig_replaces_the_home_file() {
+        let tmp = Tmp::new();
+        let windows = cfg!(windows);
+        let (home_prefix, rc_prefix) = (tmp.0.join("from home"), tmp.0.join("from rc"));
+        tmp.write(
+            "home/.npmrc",
+            &format!("prefix={}\n", home_prefix.display()),
+        );
+        tmp.write("custom.rc", &format!("prefix={}\n", rc_prefix.display()));
+        let env = vars(
+            windows,
+            &tmp,
+            &[("NPM_CONFIG_PREFIX", "env prefix")],
+            Some("home"),
+            &[],
+        );
+        assert_eq!(
+            env.npm_global_roots[0],
+            root_for_prefix(windows, &tmp.0.join("env prefix"))
+        );
+        assert_eq!(
+            env.npm_global_roots[1],
+            root_for_prefix(windows, &home_prefix)
+        );
+        let env = vars(
+            windows,
+            &tmp,
+            &[("NPM_CONFIG_USERCONFIG", "custom.rc")],
+            Some("home"),
+            &[],
+        );
+        assert_eq!(
+            env.npm_global_roots[0],
+            root_for_prefix(windows, &rc_prefix)
+        );
+        assert!(!env
+            .npm_global_roots
+            .contains(&root_for_prefix(windows, &home_prefix)));
+    }
+
+    #[test]
+    fn network_share_paths_are_recognized() {
+        for remote in [
+            "\\\\server\\share\\npm",
+            "\\\\?\\UNC\\server\\share",
+            "//server/share",
+        ] {
+            assert!(is_remote_path(Path::new(remote)), "{remote}");
+        }
+        for local in ["C:\\npm", "\\\\?\\C:\\npm", "D:/npm"] {
+            assert!(!is_remote_path(Path::new(local)), "{local}");
+        }
+    }
+
+    /// `\\server\share` is only an absolute path on Windows, so the end-to-end checks run there
+    /// (the CI `rust-windows` job); the recognizer above is tested everywhere.
+    #[cfg(windows)]
+    #[test]
+    fn network_share_prefix_nvm_home_and_symlink_are_never_read() {
+        let tmp = Tmp::new();
+        tmp.write("home/.npmrc", "prefix=\\\\server\\share\\npm\n");
+        let env = DiscoverEnv::from_vars(true, |name| match name {
+            "USERPROFILE" => Some(tmp.0.join("home").into_os_string()),
+            "NVM_HOME" => Some("\\\\server\\share\\nvm".into()),
+            "NVM_SYMLINK" => Some("\\\\?\\UNC\\server\\share\\nodejs".into()),
+            _ => None,
+        });
+        assert!(env.npm_global_roots.is_empty(), "{env:?}");
+    }
+
+    /// A user config on a network share is skipped and the home `.npmrc` is used instead.
+    #[cfg(windows)]
+    #[test]
+    fn network_share_userconfig_falls_back_to_the_home_npmrc() {
+        let tmp = Tmp::new();
+        let ok = tmp.0.join("ok");
+        tmp.write("home/.npmrc", &format!("prefix={}\n", ok.display()));
+        let env = DiscoverEnv::from_vars(true, |name| match name {
+            "USERPROFILE" => Some(tmp.0.join("home").into_os_string()),
+            "NPM_CONFIG_USERCONFIG" => Some("\\\\server\\share\\.npmrc".into()),
+            _ => None,
+        });
+        assert_eq!(env.npm_global_roots, [ok.join("node_modules")], "{env:?}");
+    }
+
+    /// Directory link: a junction on Windows (no privilege needed), a symlink elsewhere.
+    /// Returns false when it cannot be made and `AGENTDOCK_ALLOW_SYMLINK_SKIP=1` asks to skip.
+    fn link_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .map_err(|e| e.to_string());
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(target, link)
+            .map(|()| true)
+            .map_err(|e| e.to_string());
+        match made {
+            Ok(true) => true,
+            other if std::env::var("AGENTDOCK_ALLOW_SYMLINK_SKIP").as_deref() == Ok("1") => {
+                eprintln!("SKIPPED (directory link): {other:?} (AGENTDOCK_ALLOW_SYMLINK_SKIP=1)");
+                false
+            }
+            other => panic!("cannot create a directory link ({other:?}); set AGENTDOCK_ALLOW_SYMLINK_SKIP=1 to skip"),
+        }
+    }
+
+    #[test]
+    fn linked_nvm_version_dirs_are_not_followed() {
+        let tmp = Tmp::new();
+        tmp.write("real/v1.0.0/node_modules/x", "");
+        tmp.write("nvm/installs/v2.0.0/x", "");
+        std::fs::create_dir_all(tmp.0.join("nvm/installs")).unwrap();
+        if !link_dir(
+            &tmp.0.join("real/v1.0.0"),
+            &tmp.0.join("nvm/installs/v99.0.0"),
+        ) {
+            return;
+        }
+        let dirs = nvm_version_dirs(&tmp.0.join("nvm").join("installs"));
+        assert_eq!(dirs.len(), 1, "{dirs:?}");
+        assert!(dirs[0].ends_with("v2.0.0"), "{dirs:?}");
+    }
+
+    #[test]
+    fn nvm_home_is_found_from_the_shim_directory_without_nvm_home() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("nvm/.shim/{}", node_name()), "");
+        owner_pkgs(&tmp, "nvm/installs/v24.21.0/node_modules", "0.60.0");
+        let env = vars(true, &tmp, &[], None, &["nvm/.shim"]);
+        assert_eq!(discover(&env).len(), 3, "{env:?}");
+        // Not named like the nvm shim directory, or no `installs` next to it: nothing.
+        tmp.write(&format!("other/bin/{}", node_name()), "");
+        owner_pkgs(&tmp, "other/installs/v1.0.0/node_modules", "1.0.0");
+        let env = vars(true, &tmp, &[], None, &["other/bin"]);
+        assert!(discover(&env).is_empty(), "{env:?}");
+        tmp.write(&format!("bare/.shim/{}", node_name()), "");
+        let env = vars(true, &tmp, &[], None, &["bare/.shim"]);
+        assert!(
+            env.npm_global_roots
+                .iter()
+                .all(|r| !r.to_string_lossy().contains("installs")),
+            "{env:?}"
+        );
+    }
+
+    #[test]
+    fn nvm_home_is_found_through_a_nodejs_junction() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("nvm/.shim/{}", node_name()), "");
+        owner_pkgs(&tmp, "nvm/installs/v24.21.0/node_modules", "0.60.0");
+        if !link_dir(&tmp.0.join("nvm/.shim"), &tmp.0.join("nvm/.nodejs")) {
+            return;
+        }
+        let env = vars(true, &tmp, &[], None, &["nvm/.nodejs"]);
+        assert_eq!(discover(&env).len(), 3, "{env:?}");
+    }
+
+    #[test]
+    fn an_explicit_nvm_home_is_not_overridden_by_the_shim_fallback() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("nvm/.shim/{}", node_name()), "");
+        tmp.write("nvm/installs/v1.0.0/x", "");
+        std::fs::create_dir_all(tmp.0.join("empty/installs/v2.0.0")).unwrap();
+        let env = vars(true, &tmp, &[("NVM_HOME", "empty")], None, &["nvm/.shim"]);
+        let nvm_roots: Vec<_> = env
+            .npm_global_roots
+            .iter()
+            .filter(|r| r.to_string_lossy().contains("installs"))
+            .collect();
+        assert_eq!(nvm_roots.len(), 1, "{env:?}");
+        assert!(nvm_roots[0].to_string_lossy().contains("v2.0.0"), "{env:?}");
     }
 }

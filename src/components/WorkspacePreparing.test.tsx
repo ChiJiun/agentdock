@@ -5,7 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { ChangesView } from './ChangesPanel';
-import { ChecksTab } from './ChecksPanel';
+import { CHECKS_POLL_MS, ChecksTab, useChecksPolling } from './ChecksPanel';
 import { CHANGES_POLL_MS } from '../ipc/changes';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
@@ -102,6 +102,57 @@ describe('workspace panel while the worktree is being prepared (U1)', () => {
       expect(page.querySelector('[data-preparing]')).toBeNull();
       await act(async () => { await vi.advanceTimersByTimeAsync(CHANGES_POLL_MS + 10); });
       expect(page.querySelector('.changes-error')?.textContent).toContain(catalogs['en-US']['changes.error.worktree_not_ready']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Checks does not flash the error when preparing turns into running, and shows it if the next poll still fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const Harness = ({ state }: { state: TaskState }) => <ChecksTab taskId="t1" taskState={state} poll={useChecksPolling('t1', true, state)}/>;
+      const view = (state: TaskState) => <LanguageProvider locale="en-US"><Harness state={state}/></LanguageProvider>;
+      const page = document.createElement('div');
+      container = page;
+      document.body.appendChild(page);
+      root = createRoot(page);
+      await act(async () => { root?.render(view('preparing')); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(page.querySelector('[data-preparing]')).not.toBeNull();
+      await act(async () => { root?.render(view('running')); });
+      expect(page.querySelector('.checks-error')).toBeNull();
+      expect(page.querySelector('[data-preparing]')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHECKS_POLL_MS + 10); });
+      expect(page.querySelector('.checks-error')?.textContent).toContain(catalogs['en-US']['checks.error.worktree_not_ready']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Checks judges "preparing" at the start of the request: an answer that arrives after the task started running is still not an error', async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: Array<(error: unknown) => void> = [];
+      tauri.invoke.mockImplementation((command: string) => {
+        if (command === 'checks_list') return new Promise((_resolve, reject) => { pending.push(reject); });
+        return Promise.reject({ code: 'internal', message: 'x' });
+      });
+      const Harness = ({ state }: { state: TaskState }) => <ChecksTab taskId="t1" taskState={state} poll={useChecksPolling('t1', true, state)}/>;
+      const view = (state: TaskState) => <LanguageProvider locale="en-US"><Harness state={state}/></LanguageProvider>;
+      const page = document.createElement('div');
+      container = page;
+      document.body.appendChild(page);
+      root = createRoot(page);
+      await act(async () => { root?.render(view('preparing')); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(pending).toHaveLength(1);
+      await act(async () => { root?.render(view('running')); });
+      await act(async () => { pending[0]!({ code: 'worktree_not_ready', message: 'x' }); await vi.advanceTimersByTimeAsync(0); });
+      expect(page.querySelector('.checks-error')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHECKS_POLL_MS + 10); });
+      expect(pending).toHaveLength(2);
+      await act(async () => { pending[1]!({ code: 'worktree_not_ready', message: 'x' }); await vi.advanceTimersByTimeAsync(0); });
+      expect(page.querySelector('.checks-error')?.textContent).toContain(catalogs['en-US']['checks.error.worktree_not_ready']);
     } finally {
       vi.useRealTimers();
     }

@@ -31,7 +31,7 @@ vi.mock('./components/AcceptanceChecklist', () => ({
   AcceptanceChecklist: ({ taskId, canDefine, checklist, configuredChecks }: { taskId: string; canDefine: boolean; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
     <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
 }));
-const stub = vi.hoisted(() => ({ on: false, props: [] as { onCreated: (id: string, projectId: string) => void; onCancel?: () => void; onBusyChange?: (busy: boolean) => void }[] }));
+const stub = vi.hoisted(() => ({ on: false, props: [] as { onCreated: (id: string, projectId: string, adapterId: string) => void; onCancel?: () => void; onBusyChange?: (busy: boolean) => void }[] }));
 vi.mock('./components/CreateTaskForm', async importOriginal => {
   const actual = await importOriginal<typeof import('./components/CreateTaskForm')>();
   return {
@@ -68,7 +68,7 @@ import App from './App';
 import { demoProjects, demoSessions } from './demo';
 import { DEFAULT_SETTINGS, saveLanguageSettings } from './i18n/language';
 import { t } from './i18n/messages';
-import { RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
+import { LAST_ADAPTER_KEY, RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
 import { TASK_STATES } from './ipc/contract';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
@@ -608,7 +608,7 @@ describe('desktop shell (Tauri mode)', () => {
     const draft = q(page, '[data-testid="stub-draft"]');
     expect(draft).not.toBeNull();
     data.tasks = [...data.tasks, task('t-new', 'p1', 'queued', 'Brand new')];
-    await act(async () => { older.onCreated('t-new', 'p1'); });
+    await act(async () => { older.onCreated('t-new', 'p1', 'claude'); });
     await flush();
     expect(q(page, '[data-testid="stub-form"]')).not.toBeNull();
     expect(q(page, '[data-testid="stub-draft"]')).toBe(draft);
@@ -644,6 +644,159 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '[role="dialog"]')).toBeNull();
     expect(document.activeElement).toBe(q(page, '.task-sidebar .section-label button'));
     expect(document.activeElement?.getAttribute('aria-label')).toBe('Add project');
+  });
+
+  it('closing the form whose opener sits in an inert container falls through to the next usable target', async () => {
+    const page = await render();
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    newTask.focus();
+    await click(newTask);
+    newTask.closest('.session-section')!.setAttribute('inert', '');
+    await escape(q(page, '[role="dialog"]'));
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    expect(document.activeElement).not.toBe(newTask);
+    expect(document.activeElement).toBe(q(page, '.task-sidebar .section-label button'));
+  });
+
+  describe('Try again after a failed first load', () => {
+    let release: Array<(ok: boolean) => void>;
+    let alive: boolean;
+    const slowRetry = () => {
+      const base = tauri.invoke.getMockImplementation();
+      release = [];
+      alive = false;
+      tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+        if (command === 'projects_list' || command === 'tasks_list') {
+          if (alive && command === 'projects_list') {
+            await new Promise<void>((resolve, reject) => { release.push(ok => (ok ? resolve() : reject({ code: 'internal', message: 'still down' }))); });
+          } else if (!alive) throw { code: 'internal', message: 'store down' };
+        }
+        return base?.(command, args);
+      });
+    };
+
+    it('disables the button and says it is reading while the read runs, then shows a new alert when it fails again', async () => {
+      slowRetry();
+      const page = await render();
+      const before = q(page, '[role="alert"]')!;
+      expect(before.textContent).toContain('store down');
+      alive = true;
+      await click(button(page, 'Try again'));
+      const reading = q(page, '.empty-main button') as HTMLButtonElement;
+      expect(reading.disabled).toBe(true);
+      expect(reading.textContent).toBe('Reading projects and tasks…');
+      expect(q(page, '[role="alert"]')).toBeNull();
+      await act(async () => { release[0]!(false); });
+      await flush();
+      const after = q(page, '[role="alert"]')!;
+      expect(after.textContent).toContain('still down');
+      expect(after).not.toBe(before);
+      const again = button(page, 'Try again') as HTMLButtonElement;
+      expect(again.disabled).toBe(false);
+      expect(document.activeElement).toBe(again);
+    });
+
+    it('moves focus to New task once the read succeeds', async () => {
+      slowRetry();
+      const page = await render();
+      alive = true;
+      await click(button(page, 'Try again'));
+      await act(async () => { release[0]!(true); });
+      await flush();
+      expect(q(page, '[role="alert"]')).toBeNull();
+      expect(document.activeElement).toBe(button(page, 'New task'));
+    });
+  });
+
+  it('closing the form whose opener was the page body (nothing focused) still lands on New task', async () => {
+    const page = await render();
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    (document.activeElement as HTMLElement | null)?.blur();
+    expect(document.activeElement).toBe(document.body);
+    await click(newTask);
+    await escape(q(page, '[role="dialog"]'));
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(newTask);
+  });
+
+  describe('the agent used last time', () => {
+    const adapter = (id: string) => ({ id, label: id, launch: { type: 'executable', program: `C:\\bin\\${id}.exe` }, args: [], auth_env_names: [], extra_env: [], client_fs: false });
+    const twoAdapters = () => {
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
+        command === 'adapters_list' ? { version: 1, adapters: [adapter('claude'), adapter('codex')] } : base?.(command, args));
+    };
+
+    it('is preselected in New task, and creating a task remembers the agent that was used', async () => {
+      twoAdapters();
+      window.localStorage.setItem(LAST_ADAPTER_KEY, 'codex');
+      const page = await render();
+      await click(button(page, 'New task'));
+      expect(formSelect(page, 'agent').value).toBe('codex');
+      await typeObjective(page, 'Do the thing');
+      await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create'));
+      expect(calls('task_create')[0]![1]).toMatchObject({ adapterId: 'codex' });
+      expect(window.localStorage.getItem(LAST_ADAPTER_KEY)).toBe('codex');
+    });
+
+    it('a choice other than the preselected one becomes the next preselection', async () => {
+      twoAdapters();
+      const page = await render();
+      await click(button(page, 'New task'));
+      const agent = formSelect(page, 'agent');
+      expect(agent.value).toBe('claude');
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(agent, 'codex');
+        agent.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+      await typeObjective(page, 'Do the thing');
+      await click([...page.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === 'Create'));
+      expect(window.localStorage.getItem(LAST_ADAPTER_KEY)).toBe('codex');
+      await click(button(page, 'New task'));
+      expect(formSelect(page, 'agent').value).toBe('codex');
+    });
+
+    it('is ignored when that agent no longer exists', async () => {
+      twoAdapters();
+      window.localStorage.setItem(LAST_ADAPTER_KEY, 'gone');
+      const page = await render();
+      await click(button(page, 'New task'));
+      expect(formSelect(page, 'agent').value).toBe('claude');
+    });
+  });
+
+  it('a first load that fails shows the failure with a retry in the main area and a hint in the sidebar, not "Reading…"', async () => {
+    const base = tauri.invoke.getMockImplementation();
+    let failing = true;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (failing && (command === 'projects_list' || command === 'tasks_list')) throw { code: 'internal', message: 'store down' };
+      return base?.(command, args);
+    });
+    const page = await render();
+    expect(q(page, '[role="alert"]')?.textContent).toContain('store down');
+    expect(q(page, '.empty-main')!.textContent).toContain('Projects and tasks could not be read yet.');
+    expect(q(page, '.empty-main')!.textContent).not.toContain('Reading projects and tasks');
+    expect(q(page, '.task-sidebar .empty-sidebar')!.textContent).toBe('Projects could not be read.');
+    failing = false;
+    await click(button(page, 'Try again'));
+    expect(q(page, '[role="alert"]')).toBeNull();
+    expect(button(page, 'Alpha repo')).toBeDefined();
+    expect(page.textContent).not.toContain('could not be read yet');
+  });
+
+  it('has the zh-TW text for the failed first load', async () => {
+    saveLanguageSettings({ ...DEFAULT_SETTINGS, global: { ...DEFAULT_SETTINGS.global, uiLocale: 'zh-TW' } });
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'projects_list' || command === 'tasks_list') throw { code: 'internal', message: 'x' };
+      return base?.(command, args);
+    });
+    const page = await render();
+    expect(q(page, '.empty-main')!.textContent).toContain('還沒能讀取專案與任務。');
+    expect(button(page, '重試')).toBeDefined();
+    expect(q(page, '.task-sidebar .empty-sidebar')!.textContent).toBe('無法讀取專案。');
   });
 
   it('while the projects could not be read New task stays enabled and nothing says to add a project first', async () => {

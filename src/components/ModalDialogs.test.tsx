@@ -150,6 +150,97 @@ describe('Workspace trust dialog while trusting', () => {
   });
 });
 
+describe('Workspace trust dialog write feedback and locking', () => {
+  const confirms = () => tauri.invoke.mock.calls.filter(([c]) => c === 'workspace_trust_confirm');
+  const named = (page: HTMLElement, label: string) => [...page.querySelectorAll('button')].find(b => b.textContent === label)!;
+
+  it('two clicks inside one act send workspace_trust_confirm once', async () => {
+    tauri.invoke.mockImplementation((command: string) => command === 'workspace_trust_status'
+      ? Promise.resolve(trustFixture.needs_confirmation)
+      : command === 'workspace_trust_confirm' ? new Promise(() => undefined) : Promise.reject({ code: 'internal', message: command }));
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={vi.fn()}/>);
+    const trust = named(page, 'Trust this workspace');
+    await act(async () => { trust.click(); trust.click(); });
+    expect(confirms()).toHaveLength(1);
+  });
+
+  it('shows progress text and the in-progress label while writing, then puts focus on the dialog content, not on Trust', async () => {
+    let finish: (() => void) | undefined;
+    tauri.invoke.mockImplementation((command: string) => command === 'workspace_trust_status'
+      ? Promise.resolve(trustFixture.needs_confirmation)
+      : command === 'workspace_trust_confirm' ? new Promise<void>(resolve => { finish = resolve; }) : Promise.reject({ code: 'internal', message: command }));
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={vi.fn()}/>);
+    await act(async () => { named(page, 'Trust this workspace').click(); });
+    const live = page.querySelector('[role="status"]')!;
+    expect(live.textContent).toBe('Saving the trust decision…');
+    expect(named(page, 'Trusting…').disabled).toBe(true);
+    const actions = page.querySelector('.dialog-actions')!;
+    expect(actions.getAttribute('aria-busy')).toBe('true');
+    expect(live.closest('[aria-busy="true"]')).toBeNull();
+    await act(async () => { finish?.(); });
+    await wait(0);
+    expect(actions.getAttribute('aria-busy')).toBe('false');
+    expect(page.querySelector('[role="status"]')).toBe(live);
+    expect(live.textContent).toBe('');
+    const trusted = page.querySelector('[role="status"][tabindex="-1"]')!;
+    expect(trusted.textContent).toContain('is trusted');
+    expect(document.activeElement).toBe(trusted);
+  });
+
+  it('after a failed write whose answer is a notice, focus lands on the alert, not on Trust', async () => {
+    tauri.invoke.mockImplementation((command: string) => command === 'workspace_trust_status'
+      ? Promise.resolve(trustFixture.needs_confirmation)
+      : command === 'workspace_trust_confirm' ? Promise.reject({ code: 'trust_required', message: 'first_use' }) : Promise.reject({ code: 'internal', message: command }));
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={vi.fn()}/>);
+    await act(async () => { named(page, 'Trust this workspace').click(); });
+    await wait(0);
+    const alert = page.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(alert.textContent).toContain('Not trusted');
+    expect(document.activeElement).toBe(alert);
+  });
+
+  it('after a digest mismatch, focus waits for the re-read and lands on its alert', async () => {
+    let statusCalls = 0;
+    tauri.invoke.mockImplementation((command: string) => command === 'workspace_trust_status'
+      ? Promise.resolve(trustFixture.needs_confirmation)
+      : command === 'workspace_trust_confirm' ? (statusCalls++, Promise.reject({ code: 'trust_digest_mismatch', message: 'changed' })) : Promise.reject({ code: 'internal', message: command }));
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={vi.fn()}/>);
+    await act(async () => { named(page, 'Trust this workspace').click(); });
+    await wait(0);
+    await wait(0);
+    const alert = page.querySelector<HTMLElement>('[role="alert"]')!;
+    expect(alert).not.toBeNull();
+    expect(document.activeElement).toBe(alert);
+  });
+
+  it('has zh-TW text for the progress state', async () => {
+    tauri.invoke.mockImplementation((command: string) => command === 'workspace_trust_status'
+      ? Promise.resolve(trustFixture.needs_confirmation)
+      : command === 'workspace_trust_confirm' ? new Promise(() => undefined) : Promise.reject({ code: 'internal', message: command }));
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={vi.fn()}/>, 'zh-TW');
+    await act(async () => { named(page, '信任這個工作區').click(); });
+    expect(page.querySelector('[role="status"]')?.textContent).toBe('正在儲存信任決定…');
+    expect(named(page, '信任中…').disabled).toBe(true);
+  });
+
+  it('after a digest mismatch only the write locks the dialog: a re-read that never answers can still be closed', async () => {
+    let statusCalls = 0;
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === 'workspace_trust_status') return ++statusCalls === 1 ? Promise.resolve(trustFixture.needs_confirmation) : new Promise(() => undefined);
+      if (command === 'workspace_trust_confirm') return Promise.reject({ code: 'trust_digest_mismatch', message: 'changed' });
+      return Promise.reject({ code: 'internal', message: command });
+    });
+    const onClose = vi.fn();
+    const page = await open(<WorkspaceTrustDialog projectId="p" onClose={onClose}/>);
+    await act(async () => { named(page, 'Trust this workspace').click(); });
+    await wait(0);
+    expect(statusCalls).toBe(2);
+    expect(named(page, 'Not now').disabled).toBe(false);
+    await key(dialogOf(page), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('Add project dialog shell', () => {
   it('has the dialog contract with label above input, closes on Escape, and returns focus', async () => {
     const onClose = vi.fn();
