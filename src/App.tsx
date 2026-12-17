@@ -144,7 +144,7 @@ function Inspector({ session, project, settings, onClose, taskId, taskState }: {
   const [tab, setTab] = useState<InspectorTab>('changes');
   const tabOrder: InspectorTab[] = ['changes', 'checks', 'context'];
   // Desktop only; polls while the Checks tab is shown (P6-2). Demo mode never calls the backend.
-  const polled = useChecksPolling(isTauri() ? taskId : undefined, isTauri() && tab === 'checks');
+  const polled = useChecksPolling(isTauri() ? taskId : undefined, isTauri() && tab === 'checks', taskState);
   const failed = failedCount(polled.checks);
   function handleTabKeys(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
