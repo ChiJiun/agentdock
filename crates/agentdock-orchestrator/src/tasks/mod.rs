@@ -272,6 +272,8 @@ pub struct TaskTestHooks {
     pub done_before_t13: Option<TestHookFn>,
     /// Awaited when `ensure_implementation_session` returns, whatever it found or did.
     pub ensure_ended: Option<TestHookFn>,
+    /// Awaited when `ensure_implementation_session` starts, before it takes any lock.
+    pub before_ensure: Option<TestHookFn>,
 }
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
