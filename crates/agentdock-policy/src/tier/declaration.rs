@@ -185,6 +185,35 @@ mod tests {
         assert!(decl.is_none());
     }
 
+    /// The last component becomes a link to a folder inside the root between the first path check
+    /// and the open: the open itself must not follow it (nor read what is behind it).
+    #[test]
+    fn declaration_last_component_swapped_to_link_invalid() {
+        let repo = tmp();
+        let dir = repo.path().join(".agentdock");
+        let other = repo.path().join("other");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        std::fs::write(
+            dir.join("policy.json"),
+            br#"{"schema_version": 1, "tier": 4, "reason": "x"}"#,
+        )
+        .unwrap();
+        std::fs::write(other.join("policy.json"), TIER0).unwrap();
+        let scope = WorkspaceScope::new(&[repo.path().to_path_buf()]).unwrap();
+        let mut swapped = false;
+        let (state, decl) = read_declaration_with(&scope, repo.path(), true, &mut |path| {
+            std::fs::remove_file(path).unwrap();
+            link_dir(&other, path);
+            swapped = true;
+        });
+        assert!(swapped);
+        assert_eq!(state.status, DeclarationStatus::Invalid);
+        assert_eq!(state.tier, None);
+        assert_eq!(state.sha256, None);
+        assert!(decl.is_none());
+    }
+
     /// A parent that is a file: Unix reports `NotADirectory` (not `NotFound`), which is not
     /// "nothing is there".
     #[cfg(unix)]

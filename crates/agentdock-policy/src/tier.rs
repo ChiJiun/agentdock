@@ -34,14 +34,18 @@ pub struct TierSuggestion {
 /// read (valid, invalid or too large) is listed first in the evidence; when the evidence is then
 /// over the schema's limit the last detector entry is dropped and `evidence_truncated` is set.
 pub fn combine(detection: &detect::Detection, declaration: &DeclarationState) -> TierSuggestion {
+    // No wildcard arms: a new status must be placed here by the compiler.
     let declared = match declaration.status {
         DeclarationStatus::Valid => declaration.tier,
-        _ => None,
+        DeclarationStatus::Absent
+        | DeclarationStatus::NotReadUntrusted
+        | DeclarationStatus::Invalid
+        | DeclarationStatus::TooLarge => None,
     };
-    let read = matches!(
-        declaration.status,
-        DeclarationStatus::Valid | DeclarationStatus::Invalid | DeclarationStatus::TooLarge
-    );
+    let read = match declaration.status {
+        DeclarationStatus::Valid | DeclarationStatus::Invalid | DeclarationStatus::TooLarge => true,
+        DeclarationStatus::Absent | DeclarationStatus::NotReadUntrusted => false,
+    };
     let mut evidence = Vec::with_capacity(detection.evidence.len() + 1);
     if read {
         evidence.push(TierEvidence {

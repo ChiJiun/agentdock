@@ -168,10 +168,19 @@ fn declaration_that_is_a_directory_is_invalid() {
     assert!(decl.is_none());
 }
 
+/// A directory link: Unix a symlink, Windows a junction (the reparse point a non-admin can
+/// create), so no test here needs the file-symlink privilege.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    junction::create(target, link).unwrap();
+}
+
 /// The declaration (Unix: a symlink; Windows: a junction, the reparse point a non-admin can
 /// create) leads to a valid tier-0 declaration outside the root.
 #[test]
-fn declaration_open_does_not_follow_link() {
+fn declaration_that_is_a_link_is_invalid() {
     let repo = tmp();
     let outside = tmp();
     let tier0 = br#"{"schema_version": 1, "tier": 0, "reason": "Notes."}"#;
@@ -205,6 +214,58 @@ fn declaration_open_does_not_follow_link() {
     let (state, decl) = read(repo.path(), true);
     assert_eq!(state.status, DeclarationStatus::Invalid);
     assert_eq!(state.tier, None);
+    assert_eq!(state.sha256, None);
+    assert!(decl.is_none());
+}
+
+/// The link exists before the read starts (no hook): `.agentdock` leads to a folder inside the
+/// root holding a valid tier 0. The scope check resolves the link, so only the identity check in
+/// `allowed()` (the path must resolve to itself) rejects it.
+#[test]
+fn declaration_behind_link_within_root_invalid() {
+    let repo = tmp();
+    let other = repo.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(
+        other.join("policy.json"),
+        br#"{"schema_version": 1, "tier": 0, "reason": "Notes."}"#,
+    )
+    .unwrap();
+    link_dir(&other, &repo.path().join(".agentdock"));
+    let (state, decl) = read(repo.path(), true);
+    assert_eq!(state.status, DeclarationStatus::Invalid);
+    assert_eq!(state.tier, None);
+    assert_eq!(state.sha256, None);
+    assert!(decl.is_none());
+}
+
+/// A link whose target is gone is still a link: `Invalid`, not `Absent`.
+#[test]
+fn declaration_dangling_link_is_invalid() {
+    let repo = tmp();
+    let gone = repo.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    std::fs::create_dir(repo.path().join(".agentdock")).unwrap();
+    link_dir(&gone, &repo.path().join(".agentdock").join("policy.json"));
+    std::fs::remove_dir(&gone).unwrap();
+    let (state, decl) = read(repo.path(), true);
+    assert_eq!(state.status, DeclarationStatus::Invalid);
+    assert_eq!(state.sha256, None);
+    assert!(decl.is_none());
+}
+
+/// Known residual (PR description): with `.agentdock` itself a dangling link, nothing is found at
+/// `.agentdock/policy.json`, so the result is `Absent`, not `Invalid`. It raises nothing; P2-10b
+/// must warn when a confirmed declaration hash later becomes `Absent` or `Invalid`.
+#[test]
+fn declaration_dangling_parent_link_is_absent() {
+    let repo = tmp();
+    let gone = repo.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    link_dir(&gone, &repo.path().join(".agentdock"));
+    std::fs::remove_dir(&gone).unwrap();
+    let (state, decl) = read(repo.path(), true);
+    assert_eq!(state.status, DeclarationStatus::Absent);
     assert_eq!(state.sha256, None);
     assert!(decl.is_none());
 }
