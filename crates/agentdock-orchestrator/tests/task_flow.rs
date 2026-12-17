@@ -4352,9 +4352,14 @@ async fn retry_after_repair_limit_counts_rounds_again() {
     fx.fail_same_check_twice(&task).await;
     assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
     assert_eq!(fx.count_trigger(&task, "repair_limit_reached"), 1);
+    let n = prompts(&fx.task_events(&task)).len();
     fx.svc().retry(&task).await.unwrap();
     assert_eq!(fx.count_trigger(&task, "retry_requested"), 1);
     fx.wait_task(&task, TaskState::Running).await;
+    fx.wait_events(&task, "the first prompt after the retry", |evs| {
+        prompts(evs).len() > n
+    })
+    .await;
     fx.wait_session(&task, SessionState::Idle).await;
     let prompts_before = prompts(&fx.task_events(&task)).len();
     let done = fx.svc().implementation_done(&task, None).await;
