@@ -344,6 +344,13 @@ pub fn safe_config(empty_hooks_dir: &Path) -> Vec<String> {
         "filter.lfs.smudge=".to_string(),
         "filter.lfs.clean=".to_string(),
         "filter.lfs.required=false".to_string(),
+        // `log` (the P7-2b push range check) and `push` (pack-objects) must see the same history.
+        // A forged `objects/info/commit-graph` or reachability bitmap can make them differ, so
+        // neither is read. Protects against an agent that pushes a file by mistake; it does not
+        // stop one that forges git internals on purpose (P7-2 §11).
+        "core.commitGraph=false".to_string(),
+        "pack.useBitmaps=false".to_string(),
+        "push.useBitmaps=false".to_string(),
     ] {
         out.push("-c".to_string());
         out.push(pair);
@@ -3108,6 +3115,9 @@ mod tests {
             "core.hooksPath=/x/hooks",
             "protocol.ext.allow=never",
             "log.showSignature=false",
+            "core.commitGraph=false",
+            "pack.useBitmaps=false",
+            "push.useBitmaps=false",
         ] {
             assert!(
                 c.windows(2).any(|w| w[0] == "-c" && w[1] == needle),

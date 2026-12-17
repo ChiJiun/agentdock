@@ -112,6 +112,8 @@ For the output-cap test, expose a crate-private `run_with_limits(&self, cwd, arg
 | `fetch.recurseSubmodules` | `false` | same, for fetch |
 | `filter.lfs.process`, `filter.lfs.smudge`, `filter.lfs.clean` | empty | git-lfs never starts (round 9) |
 | `filter.lfs.required` | `false` | a missing filter is not an error |
+| `core.commitGraph` | `false` | `log` and `push` (pack-objects) must see the same history; a forged `objects/info/commit-graph` can hide a parent from `log` (P7-2b) |
+| `pack.useBitmaps`, `push.useBitmaps` | `false` | same, for reachability bitmaps (P7-2b) |
 | `core.sshCommand` | **not overridden** | the user's own SSH setup must keep working (push) |
 
 Global flags allowed before the subcommand (`SAFE_GLOBAL_FLAGS`): `--no-optional-locks`, `--no-pager`, `--literal-pathspecs`, `--glob-pathspecs`, `--noglob-pathspecs`, `--icase-pathspecs`, `--no-replace-objects`, `--no-lazy-fetch`.

@@ -48,7 +48,7 @@ P7-2b new:
 - `crates/agentdock-orchestrator/src/publish_pr.rs` (`PublishService::create_pr`, `reconcile` for `pr_create`)
 - `crates/agentdock-orchestrator/tests/publish_pr.rs`
 
-Modified: `crates/agentdock-integrations/src/git.rs` (or `git/mod.rs`), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/` (P7-2b, after P8-3a's per-project services: new `publish.rs`: `task_commit`, `task_push`, `task_create_pr`, `operation_reconcile`; update `build.rs` and `capabilities/default.json`).
+Modified: `crates/agentdock-integrations/src/git.rs` (or `git/mod.rs`), `crates/agentdock-integrations/src/git/diff.rs` and `crates/agentdock-integrations/tests/git_status_diff.rs` (P7-1 files, changed together: `is_sensitive_path` also matches Windows aliases of a name), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/` (P7-2b, after P8-3a's per-project services: new `publish.rs`: `task_commit`, `task_push`, `task_create_pr`, `operation_reconcile`; update `build.rs` and `capabilities/default.json`).
 
 Open items found in the P7-2a reviews (pushed-this-round contract gap, what is left for P7-2b): README "Existing document issues".
 
@@ -232,6 +232,7 @@ impl PublishService {
 | `range_sensitive_files_reads_every_commit` | `.env` added then deleted in the range → `[".env"]`; a range with only the deletion → `[]`; `a.txt` renamed to `.env` → `[".env"]`; empty range → `[]`; a non-sha id → `BadArgument` |
 | `range_sensitive_files_ignores_replace_refs_and_grafts` | `.env` added then deleted, the adding commit replaced (`git replace`) by one without it → still `[".env"]` (push's pack-objects ignores replace refs); same with a `.git/info/grafts` that skips the adding commit → `[".env"]`. Every wrapper call pins `GIT_NO_REPLACE_OBJECTS=1` and `GIT_GRAFT_FILE=<git exe>/grafts` (never exists), and the log also passes `--no-replace-objects` |
 | `range_sensitive_files_sees_root_commits_despite_show_root_false` | an unrelated history whose root commit adds `.env` and the next commit deletes it; global `log.showRoot=false` (precondition: a plain `git log` shows no file of the root) → still `[".env"]` (`--root`) |
+| `range_sensitive_files_sees_through_a_forged_commit_graph` / `…_and_bitmap` | a `commit-graph` patched so the tip's parent is the base (hiding a commit that added `.env`; control: plain `git log` shows no `.env`), also after `repack -adb`: → `[".env"]`, and `push_ref` sends the real history (the bare repo has the hidden commit), so what `log` checks is what `push` sends |
 | `push_url_must_be_the_fetch_url` | default → `true`; `pushurl` elsewhere → `false`; a second `url` → `false`; a URL as the remote → `BadArgument` |
 | `first_parent_of_child_and_root` | child → its parent; root commit → `None`; `HEAD` (not a full sha) → `BadArgument` |
 
@@ -327,6 +328,7 @@ Strong model implements and reviews. This is AgentDock's first feature with irre
 - Sending the PR body after redaction changed it: the user approved the original; sending a rewrite means sending unapproved content. Refuse instead.
 - `git add .` plus `.gitignore` exceptions missing sensitive files: checking the staged list after `add -A` is the reliable way.
 - Skipping the pre-push checkpoint: the projector rejects `operation.started` under Rule 9 and `execute_guarded` returns `Rejected`. That is intended protection; do not loosen the projector to make tests pass.
+- Reading the sensitive-file check as a guarantee. Threat model (owner decision, P7-2b-1): it protects against an agent that **pushes a file like `.env` by mistake**. It does not stop an agent that forges git internals on purpose. `safe_config` turns off `core.commitGraph`, `pack.useBitmaps` and `push.useBitmaps`, and the wrapper sets `GIT_NO_REPLACE_OBJECTS` / `GIT_GRAFT_FILE`, so `log` and `push` read the same history in the cases found so far. **Residual risk, not handled** (P5-1 residual risk): a rewritten `shallow` file, `objects/info/alternates`, a forged `multi-pack-index`, edited or planted object files, and a secret committed under an ordinary file name. The commit sha is immutable, but how it is read depends on files the agent can write (`shallow`, object and pack files), so "checked against the immutable `expected_sha`" is not a guarantee. Sensitive files get no user-approved exception (owner decision); widening the name list is a separate PR after #172.
 
 ## 12. Reviewer checklist
 

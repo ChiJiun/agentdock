@@ -649,6 +649,121 @@ async fn range_sensitive_files_sees_root_commits_despite_show_root_false() {
     );
 }
 
+/// Patches `objects/info/commit-graph` so `commit`'s first parent is `fake_parent` (what a forged
+/// graph does: `log` walks the graph, pack-objects walks the real history).
+fn forge_commit_graph_parent(repo: &Path, commit: &str, fake_parent: &str) {
+    let path = repo
+        .join(".git")
+        .join("objects")
+        .join("info")
+        .join("commit-graph");
+    let mut b = std::fs::read(&path).unwrap();
+    let chunks = b[6] as usize;
+    let chunk = |id: &[u8; 4]| -> usize {
+        (0..chunks)
+            .map(|i| 8 + i * 12)
+            .find(|&at| &b[at..at + 4] == id)
+            .map(|at| u64::from_be_bytes(b[at + 4..at + 12].try_into().unwrap()) as usize)
+            .unwrap()
+    };
+    let (oidl, cdat) = (chunk(b"OIDL"), chunk(b"CDAT"));
+    let nth = |oid: &str| -> usize {
+        let raw: Vec<u8> = (0..oid.len() / 2)
+            .map(|i| u8::from_str_radix(&oid[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(raw.len(), 20, "SHA-1 repository");
+        (0..)
+            .map(|i| oidl + i * 20)
+            .position(|at| b[at..at + 20] == raw[..])
+            .unwrap()
+    };
+    let (tip_at, parent_idx) = (cdat + nth(commit) * 36 + 20, nth(fake_parent) as u32);
+    b[tip_at..tip_at + 4].copy_from_slice(&parent_idx.to_be_bytes());
+    // git writes the graph read-only.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, b).unwrap();
+}
+
+/// `base`, `leak` (adds `.env`), `mid` (deletes it), `tip`. The commit-graph says `mid`'s parent is
+/// `base`: `log base..tip` reaches `mid` through the graph and never `leak` (a tip named on the
+/// command line is read from the object, so the forged commit has to be one reached by the walk),
+/// while a push of `tip` still sends `leak`. With `commitGraph` / bitmaps off in `safe_config`,
+/// `log` reads the real parents.
+async fn forged_graph_is_seen_through(bitmap: bool) {
+    let f = fx().await;
+    let at = |r: &str| plain(&f.repo, &["rev-parse", r]);
+    let base = at("HEAD");
+    std::fs::write(f.repo.join(".env"), "SECRET=1\n").unwrap();
+    plain(&f.repo, &["add", ".env"]);
+    plain(&f.repo, &["commit", "-q", "-m", "leak"]);
+    let leak = at("HEAD");
+    std::fs::write(f.repo.join("b.txt"), "b\n").unwrap();
+    plain(&f.repo, &["rm", "-q", ".env"]);
+    plain(&f.repo, &["add", "b.txt"]);
+    plain(&f.repo, &["commit", "-q", "-m", "mid"]);
+    let mid = at("HEAD");
+    std::fs::write(f.repo.join("c.txt"), "c\n").unwrap();
+    plain(&f.repo, &["add", "c.txt"]);
+    plain(&f.repo, &["commit", "-q", "-m", "tip"]);
+    let tip = at("HEAD");
+    plain(&f.repo, &["branch", "-f", BRANCH, &tip]);
+    if bitmap {
+        plain(&f.repo, &["repack", "-adbq"]);
+        let packs = f.repo.join(".git").join("objects").join("pack");
+        assert!(
+            std::fs::read_dir(packs).unwrap().any(|e| e
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "bitmap")),
+            "precondition: a bitmap exists"
+        );
+    }
+    plain(&f.repo, &["commit-graph", "write", "--reachable"]);
+    forge_commit_graph_parent(&f.repo, &mid, &base);
+    let plain_log = plain(
+        &f.repo,
+        &[
+            "log",
+            "--name-status",
+            "--format=%H",
+            &format!("{base}..{tip}"),
+        ],
+    );
+    assert!(
+        !plain_log.contains(".env"),
+        "precondition: the forged graph hides the leak from a plain log:\n{plain_log}"
+    );
+    assert_eq!(
+        range_sensitive_files(&f.git, &f.wt, &base, &tip)
+            .await
+            .unwrap(),
+        vec![".env".to_owned()]
+    );
+    // What `log` checks is what `push` sends: the leaking commit does reach the remote.
+    push_ref(&f.git, &f.wt, "origin", BRANCH, &tip)
+        .await
+        .unwrap();
+    let in_bare = Command::new(git_exe())
+        .arg("-C")
+        .arg(&f.bare)
+        .args(["cat-file", "-e", &leak])
+        .status()
+        .unwrap()
+        .success();
+    assert!(in_bare, "precondition: the push carries the hidden commit");
+}
+
+#[tokio::test]
+async fn range_sensitive_files_sees_through_a_forged_commit_graph() {
+    forged_graph_is_seen_through(false).await;
+}
+
+#[tokio::test]
+async fn range_sensitive_files_sees_through_a_forged_commit_graph_and_bitmap() {
+    forged_graph_is_seen_through(true).await;
+}
+
 /// git pushes to every push URL (`pushurl`, or all `url` values, after `pushInsteadOf`), while
 /// `ls-remote` reads the first fetch URL: only one push URL equal to it is accepted.
 #[tokio::test]
