@@ -107,7 +107,7 @@ P8-3b new:
 - `crates/agentdock-orchestrator/tests/review_flow.rs`
 - `src/components/FindingsPanel.tsx`, `src/components/FindingsPanel.test.tsx` (Inspector "Findings" content, UX-64 Blocking/Suggestion tags)
 
-Modified by P8-3b PR 1 (#226), not listed above (CONVENTIONS §0 rule 2 deviation, listed here by the review of #226):
+P8-3b PR 1 (#226) creates and modifies files that the list above does not name (CONVENTIONS §0 rule 2 deviation, listed here by the review of #226); the three new files are created by P8-3b PR 1:
 
 - `crates/agentdock-orchestrator/src/tasks/review_events.rs` (`write_verdict`, `redact_verdict`: the summary and verdict events in one transaction, the findings redacted after JSON decoding), `crates/agentdock-orchestrator/src/tasks/turn_text.rs` (`turn_agent_text`: the agent text of one turn, `agent_message` only) and `crates/agentdock-orchestrator/tests/review_events.rs` (their tests, the reviewer-read-only rule through the real `ApprovalService`, and `turn_agent_text`). Split out of `tasks/review.rs` (the launch, prompt and shutdown flow of PR 2) so that PR 1 holds the pure and store-level parts that need no `TaskService`; `tests/review_flow.rs` stays the end-to-end test of PR 2.
 - `crates/agentdock-orchestrator/src/approvals.rs` and `crates/agentdock-policy/src/rules.rs`, `lib.rs` (`BUILTIN_REVIEWER_READ_ONLY`, `decide_reviewer`, `decide_for_role`): step 1's refusal of every non-`read_only` class sits in `ApprovalService::prepare`, chosen by the session's role (a missing role is refused), instead of a `PermissionHandler` wrapper in the launch path: every launch path goes through `prepare`, so none can forget the wrapper. The decision is still recorded through `ApprovalService`, actor `policy`.
@@ -127,7 +127,7 @@ Modified by the review #169 B3 follow-up (PR #193 and its follow-up, added 2026-
 
 Uses (not modified; created by P3-9, a prerequisite, CONVENTIONS §0 rule 9): P8-3a's `src/components/WorkspaceTrustDialog.tsx`, `src/ipc/trust.ts` and `src-tauri/tests/fixtures/ipc/trust_view.json` (test data of `trusted_status_offers_resume`).
 
-Crate deps used: agentdock-orchestrator: agentdock-acp, agentdock-core, agentdock-integrations, agentdock-policy, agentdock-store, +rand, serde, serde_json, thiserror, tokio, tracing; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri; agentdock-mock-agent: serde_json; agentdock-store: agentdock-core, rusqlite, serde_json
+Crate deps used: agentdock-orchestrator: agentdock-acp, agentdock-core, agentdock-integrations, agentdock-policy, agentdock-store, +rand, serde, serde_json, thiserror, tokio, tracing; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri; agentdock-mock-agent: serde_json; agentdock-store: agentdock-core, rusqlite, serde_json; agentdock-policy: agentdock-core
 
 ## 4. Public types and signatures
 
