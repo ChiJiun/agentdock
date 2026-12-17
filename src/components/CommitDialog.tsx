@@ -209,7 +209,7 @@ export function CommitDialog({ taskId, taskTitle, onClose, onCommitted, onBusyCh
         {loaded.status === 'loading' && <p>{tr('changes.loading')}</p>}
         {failure !== undefined && <>
           <p role="status">{changesText(tr, failure)} {tr('tasks.commit.listFailed')}</p>
-          <button type="button" disabled={busy} onClick={() => setReloads(n => n + 1)}>{tr('tasks.commit.reload')}</button>
+          <button type="button" className="secondary-button small" disabled={busy} onClick={() => setReloads(n => n + 1)}>{tr('tasks.commit.reload')}</button>
         </>}
         {listChanged && <p role="status">{tr('tasks.commit.listChanged')}</p>}
         {loaded.status === 'ok' && <>
@@ -245,7 +245,7 @@ export function CommitDialog({ taskId, taskTitle, onClose, onCommitted, onBusyCh
           <button type="button" className="primary-button" disabled={busy || invalid || loaded.status !== 'ok'} onClick={() => void submit()}>
             {tr(busy ? 'tasks.commit.submitting' : 'tasks.commit.submit')}
           </button>
-          <button type="button" disabled={busy} onClick={onClose}>{tr('projects.cancel')}</button>
+          <button type="button" className="secondary-button" disabled={busy} onClick={onClose}>{tr('projects.cancel')}</button>
         </div>
       </form>
     </section>

@@ -244,13 +244,16 @@ export function ChecksTab(
   const failureText = useFailureText();
   if (taskId === undefined) return <p className="checks-empty">{tr('checks.notLinked')}</p>;
   // Nothing was read yet: say so (or why not) instead of showing an empty list as "no checks".
+  const preparing = poll.failure?.code === 'worktree_not_ready' && (taskState === 'preparing' || taskState === 'queued');
   if (!poll.loaded) {
     return poll.failure
-      ? <div className="checks-error" role="status">{failureText(poll.failure)}</div>
+      ? preparing
+        ? <p className="checks-empty" role="status" data-preparing>{tr('workspace.preparing')}</p>
+        : <div className="checks-error" role="status">{failureText(poll.failure)}</div>
       : <p className="checks-empty">{tr('checks.loading')}</p>;
   }
   return <>
-    {poll.failure && <div className="checks-error" role="status">{failureText(poll.failure)} {tr('checks.stale')}</div>}
+    {poll.failure && !preparing && <div className="checks-error" role="status">{failureText(poll.failure)} {tr('checks.stale')}</div>}
     <ChecksPanel
       checks={poll.checks}
       hold={poll.hold}

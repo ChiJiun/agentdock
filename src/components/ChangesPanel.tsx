@@ -7,6 +7,7 @@ import {
   type UpstreamState,
 } from '../ipc/changes';
 import { ipcErrorCode } from '../ipc/trust';
+import type { TaskState } from '../ipc/contract';
 
 /** Letter and text label per kind (a new kind fails `npm run typecheck` until it has both). */
 const KINDS: Record<ChangeKind, [string, MessageKey]> = {
@@ -100,7 +101,7 @@ function diffLines(text: string): DiffLine[] {
  * through `changes_summary` / `changes_file_diff`. Without a task it says so and calls nothing.
  * Sensitive and binary files are never requested. All content is rendered as text nodes.
  */
-export function ChangesView({ taskId }: { taskId: string | undefined }) {
+export function ChangesView({ taskId, taskState }: { taskId: string | undefined; taskState?: TaskState }) {
   const tr = useT();
   const failureText = useFailureText();
   const { summary, failure } = useChangesSummary(taskId);
@@ -139,7 +140,9 @@ export function ChangesView({ taskId }: { taskId: string | undefined }) {
 
   if (taskId === undefined) return <div className="changes-note">{tr('changes.notLinked')}</div>;
   return <div className="changes-panel">
-    {failure && <div className="changes-error" role="status">{failureText(failure)}{summary && ` ${tr('changes.stale')}`}</div>}
+    {failure && (failure.code === 'worktree_not_ready' && (taskState === 'preparing' || taskState === 'queued')
+      ? <div className="changes-note" role="status" data-preparing>{tr('workspace.preparing')}</div>
+      : <div className="changes-error" role="status">{failureText(failure)}{summary && ` ${tr('changes.stale')}`}</div>)}
     {!summary && !failure && <div className="changes-note">{tr('changes.loading')}</div>}
     {summary && <Summary summary={summary} diff={diff} onSelect={select}/>}
   </div>;

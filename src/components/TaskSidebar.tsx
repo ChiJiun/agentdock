@@ -73,7 +73,11 @@ export function TaskSidebar(props: TaskSidebarProps) {
       <button type="button" className="settings-link" onClick={props.onManageProjects}>{tr('tasks.sidebar.manage')}</button>
     </div>
     <div className="side-section session-section" role="group" aria-label={tr('tasks.sidebar.tasks')}>
-      <button ref={props.newTaskRef} type="button" className="primary-button" onClick={props.onNewTask}><Plus size={14}/> {tr('tasks.sidebar.newTask')}</button>
+      <button ref={props.newTaskRef} type="button" className="primary-button" disabled={props.projects.length === 0}
+        title={props.projects.length === 0 ? tr('tasks.sidebar.newTaskNeedsProject') : undefined}
+        aria-describedby={props.projects.length === 0 ? 'new-task-needs-project' : undefined}
+        onClick={props.onNewTask}><Plus size={14}/> {tr('tasks.sidebar.newTask')}</button>
+      {props.projects.length === 0 && <span id="new-task-needs-project" className="visually-hidden">{tr('tasks.sidebar.newTaskNeedsProject')}</span>}
       {TASK_GROUPS.map(group => <div key={group} data-task-group={group}>
         <div className="section-label"><span>{tr(GROUP_KEYS[group])}</span> <b>{groups[group].length}</b></div>
         {groups[group].map(task => <button

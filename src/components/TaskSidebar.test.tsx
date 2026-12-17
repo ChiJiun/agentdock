@@ -37,6 +37,26 @@ afterEach(() => {
 });
 
 describe('TaskSidebar', () => {
+  it('disables New task and explains why while there is no project', () => {
+    const { page, props } = render({ projects: [], selectedProjectId: null });
+    const button = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('New task'))!;
+    expect(button.disabled).toBe(true);
+    expect(button.title).toBe('Add a project first');
+    const hint = page.querySelector(`#${button.getAttribute('aria-describedby')}`);
+    expect(hint?.textContent).toBe('Add a project first');
+    act(() => button.click());
+    expect(props.onNewTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps New task enabled, without the hint, when a project exists', () => {
+    const { page, props } = render();
+    const button = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent?.includes('New task'))!;
+    expect(button.disabled).toBe(false);
+    expect(button.hasAttribute('aria-describedby')).toBe(false);
+    act(() => button.click());
+    expect(props.onNewTask).toHaveBeenCalledTimes(1);
+  });
+
   it('shows the four groups in the fixed order, each with its count', () => {
     const { page } = render({ tasks: [task('a', 'queued'), task('b', 'running'), task('c', 'completed'), task('d', 'awaiting_approval'), task('e', 'running')] });
     const groups = [...page.querySelectorAll('[data-task-group]')];
