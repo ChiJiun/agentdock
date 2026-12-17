@@ -28,6 +28,8 @@ import { tasksList, type TaskView } from './ipc/tasks';
 
 /** A UI preference only; the registry (`projects_list`) stays the authority. */
 export const SELECTED_PROJECT_KEY = 'agentdock.selectedProject.v1';
+/** The agent of the last task created here; `CreateTaskForm` ignores it when that agent no longer exists. */
+export const LAST_ADAPTER_KEY = 'agentdock.lastAdapter.v1';
 /** One retry after a failed read (startup may not be finished); after that `useStoreChanges`' fallback tick is the only retry. */
 export const RETRY_MS = 1500;
 /** The bell has no source before P8-2 (`attention_list`); it never shows demo items. */
@@ -41,13 +43,20 @@ function storeProject(id: string): void {
   try { window.localStorage.setItem(SELECTED_PROJECT_KEY, id); } catch { /* a preference only */ }
 }
 
+function storedAdapter(): string | null {
+  try { return window.localStorage.getItem(LAST_ADAPTER_KEY); } catch { return null; }
+}
+function storeAdapter(id: string): void {
+  try { window.localStorage.setItem(LAST_ADAPTER_KEY, id); } catch { /* a preference only */ }
+}
+
 type InspectorTab = 'changes' | 'checks' | 'acceptance';
 const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance'];
 
 function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
   const [tab, setTab] = useState<InspectorTab>('changes');
-  const polled = useChecksPolling(task.task_id, tab === 'checks');
+  const polled = useChecksPolling(task.task_id, tab === 'checks', task.state);
   const failed = failedCount(polled.checks);
   const labels: Record<InspectorTab, string> = {
     changes: tr('inspector.changes'),
@@ -68,12 +77,12 @@ function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { 
     event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next]?.focus();
   }
   return <aside className="inspector">
-    <div className="inspector-header"><strong>{tr('inspector.workspace')}</strong><button className="icon-button" onClick={onClose} aria-label={tr('inspector.close')}><PanelRightClose size={17}/></button></div>
+    <div className="inspector-header"><strong>{tr('inspector.workspace')}</strong><button className="icon-button" onClick={onClose} aria-label={tr('inspector.close')} title={tr('inspector.close')}><PanelRightClose size={17}/></button></div>
     <div className="inspector-tabs" role="tablist" aria-label={tr('inspector.tabs')} onKeyDown={handleTabKeys}>
       {TAB_ORDER.map(id => <button key={id} id={`inspector-tab-${id}`} role="tab" tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls="inspector-pane" onClick={() => setTab(id)}>{labels[id]}</button>)}
     </div>
     <div className="inspector-body" id="inspector-pane" role="tabpanel" aria-labelledby={`inspector-tab-${tab}`}>
-      {tab === 'changes' && <ChangesView taskId={task.task_id}/>}
+      {tab === 'changes' && <ChangesView taskId={task.task_id} taskState={task.state}/>}
       {tab === 'checks' && <ChecksTab taskId={task.task_id} taskState={task.state} poll={polled} onOpenSettings={onOpenChecksSettings}/>}
       {tab === 'acceptance' && <AcceptanceChecklist
         key={task.task_id}
@@ -95,8 +104,13 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [projects, setProjects] = useState<ProjectView[]>([]);
   const [tasks, setTasks] = useState<TaskView[]>([]);
   const [loaded, setLoaded] = useState(false);
+  /** True from the press of "Try again" after a failed first load until that read is answered. */
+  const [retrying, setRetrying] = useState(false);
+  const retryButton = useRef<HTMLButtonElement>(null);
+  const wasRetrying = useRef(false);
   const [loadError, setLoadError] = useState<string>();
   const [storedId, setStoredId] = useState<string | null>(storedProject);
+  const [lastAdapter, setLastAdapter] = useState<string | null>(storedAdapter);
   const [taskId, setTaskId] = useState<string | null>(null);
   const [openedFailed, setOpenedFailed] = useState<ReadonlySet<string>>(() => new Set());
   const [addingProject, setAddingProject] = useState(false);
@@ -116,6 +130,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const shell = useRef<HTMLDivElement>(null);
   const taskOpener = useRef<HTMLElement | null>(null);
   const newTaskButton = useRef<HTMLButtonElement>(null);
+  const addProjectButton = useRef<HTMLButtonElement>(null);
   const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
@@ -145,15 +160,26 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       setTasks(t);
       setLoadError(undefined);
       setLoaded(true);
+      setRetrying(false);
     }, (err: unknown) => {
       if (!mounted.current || id < seq.current.applied) return;
       setLoadError(err instanceof Error ? err.message : String((err as { message?: unknown } | null)?.message ?? err));
+      setRetrying(false);
       if (seq.current.retries++ < 1) {
         clearTimeout(retryTimer.current);
         retryTimer.current = setTimeout(refetch, RETRY_MS);
       }
     });
   }, [version, reload, refetch]);
+
+  // The pressed button is gone (success) or was disabled (failure): keep focus somewhere usable.
+  useEffect(() => {
+    if (wasRetrying.current && !retrying) {
+      if (loaded) [newTaskButton.current, addProjectButton.current].find(usable)?.focus();
+      else retryButton.current?.focus();
+    }
+    wasRetrying.current = retrying;
+  }, [retrying, loaded]);
 
   const project = projects.find(p => p.project_id === storedId) ?? projects[0] ?? null;
   const projectTasks = useMemo(() => tasks.filter(t => t.project_id === project?.project_id), [tasks, project]);
@@ -183,16 +209,25 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     setCreatingTask(dialogGen.current);
   };
   /** After a success the opener may be the empty-state button, which the new task removes: focus the sidebar button then. */
+  const usable = (element: HTMLElement | null | undefined): element is HTMLElement =>
+    !!element?.isConnected && element !== document.body && !(element as HTMLButtonElement).disabled && element.closest('[inert]') === null;
+  /** The opener if it can still take focus, else New task, else (it is disabled with no project) the sidebar's Add project. */
+  const refocus = (opener: HTMLElement | null) => {
+    const target = [opener, newTaskButton.current, addProjectButton.current].find(usable);
+    target?.focus();
+  };
   const closeCreateTask = (created = false) => {
     if (createInFlight.current && !created) return;
     dialogGen.current += 1;
     setCreatingTask(null);
     const opener = taskOpener.current;
     taskOpener.current = null;
-    setTimeout(() => { (!created && opener?.isConnected ? opener : newTaskButton.current)?.focus(); }, 0);
+    setTimeout(() => refocus(created ? null : opener), 0);
   };
   /** `gen` is the dialog that sent the request: a result of an older dialog never closes a newer one. */
-  const onCreated = (gen: number, id: string, createdIn: string) => {
+  const onCreated = (gen: number, id: string, createdIn: string, adapterId: string) => {
+    storeAdapter(adapterId);
+    setLastAdapter(adapterId);
     if (gen === dialogGen.current) closeCreateTask(true);
     selectProject(createdIn);
     setTaskId(id);
@@ -218,7 +253,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     setCommit(null);
     const opener = commitOpener.current;
     commitOpener.current = null;
-    setTimeout(() => { (!committed && opener?.isConnected ? opener : newTaskButton.current)?.focus(); }, 0);
+    setTimeout(() => refocus(committed ? null : opener), 0);
   };
   /** `gen` is the dialog that sent the request: the result of an older dialog never closes a newer one. */
   const onCommitted = (gen: number) => {
@@ -227,10 +262,10 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   };
   const onAdded = (view: ProjectView) => { setAddingProject(false); selectProject(view.project_id); refetch(); };
 
-  // While the New task dialog is open, everything outside the topmost dialog is out of reach for pointer and keyboard.
+  // While the New task or Add project dialog is open, everything outside the topmost dialog is out of reach for pointer and keyboard.
   useEffect(() => {
     const root = shell.current;
-    if (creatingTask === null || !root) return;
+    if ((creatingTask === null && !addingProject) || !root) return;
     const top = root.querySelector(addingProject ? '[data-add-project]' : '[data-create-task]');
     const others = [...root.children].filter(child => child !== top) as HTMLElement[];
     const previous = others.map(element => element.inert);
@@ -252,6 +287,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   return <div ref={shell} className="app-shell" style={{ height: 'auto', flex: 1 }}>
     <TaskSidebar
       projects={projects}
+      projectsStatus={!loaded || loadError !== undefined ? (loadError !== undefined ? 'error' : 'loading') : 'ready'}
       selectedProjectId={project?.project_id ?? null}
       tasks={projectTasks}
       selectedTaskId={task?.task_id ?? null}
@@ -261,6 +297,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onAddProject={openAddProject}
       onNewTask={openCreateTask}
       newTaskRef={newTaskButton}
+      addProjectRef={addProjectButton}
       onManageProjects={() => openSettings('projects')}
       onOpenSettings={() => openSettings()}
       settingsRef={settingsButton}
@@ -276,7 +313,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
           <button className="icon-button" onClick={() => setShowInspector(v => !v)} title={tr('header.details')} aria-label={tr('header.details')}><FileDiff size={17}/></button>
         </div>
       </header>
-      {loadError !== undefined && <div className="preview-banner" role="alert"><span>{tr('tasks.shell.loadFailed', { message: loadError })}</span></div>}
+      {loadError !== undefined && !retrying && <div className="preview-banner" role="alert"><span>{tr('tasks.shell.loadFailed', { message: loadError })}</span></div>}
       {task !== null ? <section className="session-content">
         <div className="session-title-row"><div>
           <div className="eyebrow"><span className="eyebrow-marker"/>{project?.name}</div>
@@ -297,6 +334,9 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : loaded && projectTasks.length === 0 ? <>
           <p>{tr('tasks.shell.noTaskInProject')}</p>
           <button type="button" className="primary-button" onClick={openCreateTask}><Plus size={16}/> {tr('tasks.shell.createFirst')}</button>
+        </> : !loaded && (loadError !== undefined || retrying) ? <>
+          <p>{tr('tasks.shell.notLoaded')}</p>
+          <button ref={retryButton} type="button" className="secondary-button" disabled={retrying} onClick={() => { setRetrying(true); refetch(); }}>{tr(retrying ? 'tasks.shell.loading' : 'tasks.shell.retry')}</button>
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
@@ -305,7 +345,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     {creatingTask !== null && <CreateTaskForm
       projects={projects}
       initialProjectId={project?.project_id}
-      onCreated={(id, createdIn) => onCreated(creatingTask, id, createdIn)}
+      initialAdapterId={lastAdapter ?? undefined}
+      onCreated={(id, createdIn, adapterId) => onCreated(creatingTask, id, createdIn, adapterId)}
       addProjectOpen={addingProject}
       onAddProject={openAddProject}
       onCancel={() => closeCreateTask()}
@@ -319,7 +360,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       onCommitted={() => onCommitted(commit.gen)}
       onBusyChange={busy => { commitInFlight.current = busy; }}
     />}
-    {addingProject && <AddProjectDialog onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
+    {addingProject && <AddProjectDialog outsideInert={false} onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;
 }
 

@@ -71,7 +71,7 @@ export function TaskDoneActions({ task, onChanged, onNeedCommit, isSelected }: T
   return <div className="task-done-actions">
     <div className="composer-buttons">
       {done && <button type="button" className="primary-button" disabled={busy} onClick={e => void run(clickDone, e.currentTarget, describeDone)}>{tr('tasks.action.done')}</button>}
-      {rerun && <button type="button" disabled={busy} onClick={e => void run(() => checksRun(id), e.currentTarget, describeRerun)}>{tr('tasks.action.rerunChecks')}</button>}
+      {rerun && <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => checksRun(id), e.currentTarget, describeRerun)}>{tr('tasks.action.rerunChecks')}</button>}
     </div>
     {error !== null && <p role="alert" tabIndex={-1} ref={alertEl}>{error}</p>}
   </div>;

@@ -7,6 +7,7 @@ import {
   type UpstreamState,
 } from '../ipc/changes';
 import { ipcErrorCode } from '../ipc/trust';
+import type { TaskState } from '../ipc/contract';
 
 /** Letter and text label per kind (a new kind fails `npm run typecheck` until it has both). */
 const KINDS: Record<ChangeKind, [string, MessageKey]> = {
@@ -34,6 +35,8 @@ const ERRORS: Record<ChangesErrorCode | StartupCode, MessageKey> = {
 
 type Failure = { code?: string; message: string };
 
+const isPreparing = (state: TaskState | undefined) => state === 'preparing' || state === 'queued';
+
 function toFailure(err: unknown): Failure {
   const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
     ? (err as { message: string }).message : String(err);
@@ -52,18 +55,23 @@ function useFailureText() {
  * Polls `changes_summary` every {@link CHANGES_POLL_MS} while mounted (the Inspector unmounts the
  * view when another tab is chosen). The next poll is scheduled only after the previous answer, so
  * a slow backend never gets overlapping calls; answers after unmount or a task switch are dropped.
+ * A failure remembers whether the task was still being prepared when its request started, so a
+ * "worktree not ready" answer from before the task started running is never shown as an error.
  */
-function useChangesSummary(taskId: string | undefined) {
-  const [state, setState] = useState<{ summary?: ChangesSummary; failure?: Failure }>({});
+function useChangesSummary(taskId: string | undefined, taskState: TaskState | undefined) {
+  const [state, setState] = useState<{ summary?: ChangesSummary; failure?: Failure & { preparing: boolean } }>({});
+  const current = useRef(taskState);
+  current.current = taskState;
   useEffect(() => {
     setState({});
     if (taskId === undefined) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const poll = () => {
+      const preparing = isPreparing(current.current);
       changesSummary(taskId)
         .then(summary => { if (active) setState({ summary }); },
-          (err: unknown) => { if (active) setState(old => ({ summary: old.summary, failure: toFailure(err) })); })
+          (err: unknown) => { if (active) setState(old => ({ summary: old.summary, failure: { ...toFailure(err), preparing } })); })
         .finally(() => { if (active) timer = setTimeout(poll, CHANGES_POLL_MS); });
     };
     poll();
@@ -100,10 +108,13 @@ function diffLines(text: string): DiffLine[] {
  * through `changes_summary` / `changes_file_diff`. Without a task it says so and calls nothing.
  * Sensitive and binary files are never requested. All content is rendered as text nodes.
  */
-export function ChangesView({ taskId }: { taskId: string | undefined }) {
+export function ChangesView({ taskId, taskState }: { taskId: string | undefined; taskState?: TaskState }) {
   const tr = useT();
   const failureText = useFailureText();
-  const { summary, failure } = useChangesSummary(taskId);
+  const { summary, failure: polled } = useChangesSummary(taskId, taskState);
+  // A not-ready answer given while the task was preparing is stale once it is not: wait for the next poll instead of flashing an error.
+  const outdated = polled?.preparing === true && polled.code === 'worktree_not_ready' && !isPreparing(taskState);
+  const failure = outdated ? undefined : polled;
   const [diff, setDiff] = useState<DiffState>();
   const request = useRef(0);
   useEffect(() => {
@@ -139,7 +150,9 @@ export function ChangesView({ taskId }: { taskId: string | undefined }) {
 
   if (taskId === undefined) return <div className="changes-note">{tr('changes.notLinked')}</div>;
   return <div className="changes-panel">
-    {failure && <div className="changes-error" role="status">{failureText(failure)}{summary && ` ${tr('changes.stale')}`}</div>}
+    {failure && (failure.code === 'worktree_not_ready' && isPreparing(taskState)
+      ? <div className="changes-note" role="status" data-preparing>{tr('workspace.preparing')}</div>
+      : <div className="changes-error" role="status">{failureText(failure)}{summary && ` ${tr('changes.stale')}`}</div>)}
     {!summary && !failure && <div className="changes-note">{tr('changes.loading')}</div>}
     {summary && <Summary summary={summary} diff={diff} onSelect={select}/>}
   </div>;
