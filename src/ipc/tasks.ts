@@ -14,7 +14,7 @@ import {
 export const TASK_ERROR_CODES = [
   'transition_refused', 'task_not_found', 'bad_objective', 'project_unavailable', 'adapter_unavailable',
   'commit_message_required', 'checks_running', 'uninterruptible', 'no_live_turn', 'worktree_failed', 'session_failed', 'checks_failed', 'publish_failed', 'internal',
-  'approval_failed', 'guard_failed', 'commit_still_dirty', 'worktree_changed_after_checks', 'unverified_items', 'checks_config_invalid', 'sensitive_files', 'bad_message',
+  'approval_failed', 'guard_failed', 'commit_still_dirty', 'worktree_changed_after_checks', 'unverified_items', 'reviewer_running', 'checks_config_invalid', 'sensitive_files', 'bad_message',
   'git_unavailable', 'worktree_not_ready',
 ] as const;
 export type TaskErrorCode = typeof TASK_ERROR_CODES[number];

@@ -5,8 +5,8 @@ import { isTauri } from './commands';
 // `src-tauri/src/commands/review.rs` is the authority; `REVIEW_ERROR_CODES` is checked against
 // `src-tauri/tests/fixtures/ipc/findings_view.json` (`error_codes`) by `TaskActions.test.tsx`.
 
-/** IPC-only: the codes of `review.rs` that the task commands do not already list (`unverified_items` carries `ids`). */
-export const REVIEW_ERROR_CODES = ['unverified_items'] as const;
+/** IPC-only: the codes of `review.rs` that the task commands do not already list (`unverified_items` carries `ids`, `reviewer_running` carries `close_failed`). */
+export const REVIEW_ERROR_CODES = ['reviewer_running', 'unverified_items'] as const;
 
 function requireTauri(command: string): void {
   if (!isTauri()) throw new Error(`${command} unavailable: not running inside Tauri`);

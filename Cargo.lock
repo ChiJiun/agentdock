@@ -140,6 +140,7 @@ dependencies = [
  "agentdock-store",
  "dunce",
  "junction",
+ "rand",
  "rusqlite",
  "serde",
  "serde_json",
