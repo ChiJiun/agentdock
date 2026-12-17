@@ -530,6 +530,9 @@ pub(crate) struct Out {
     pub git_checks: Vec<String>,
     /// P4-7 Q6, Q10: set on entry of `git_rule`, for every git invocation.
     pub runs_git: bool,
+    /// P4-7 Q11 (#246 review): a `pattern`, `glob` or `include` value with no wildcard, joined
+    /// to its root: a file it names is judged like a checked path for `secret_read` only.
+    pub glob_names: Vec<String>,
 }
 
 impl Default for Out {
@@ -542,6 +545,7 @@ impl Default for Out {
             program_checks: Vec::new(),
             git_checks: Vec::new(),
             runs_git: false,
+            glob_names: Vec::new(),
         }
     }
 }
@@ -1518,6 +1522,9 @@ fn read_like_fields(
                 }
             };
             for g in globs {
+                if !has_glob_chars(g) && matches!(k.as_str(), "pattern" | "glob" | "include") {
+                    out.glob_names.push(join(root.as_deref(), g));
+                }
                 match glob_prefix(g, false) {
                     None => bad_glob(out),
                     // Round 11 (B2): the glob walks its root (or the working directory).
@@ -2292,6 +2299,10 @@ fn classify_permission_scanned(
         paths.push((raw, decision));
     }
     exclusions.runs_git = out.runs_git;
+    // Only a form that can be derived counts here: the glob's root is already a checked path.
+    exclusions.secret_read |= out.glob_names.iter().any(|name| {
+        lexical_form(name, scope, base, platform).is_some_and(|rel| judge_form(Some(rel)))
+    });
 
     Classification {
         class: out.class,
@@ -2323,12 +2334,26 @@ fn names_secret(
     base: &ScopedPath,
     platform: Platform,
 ) -> bool {
-    let judge = |form: Option<String>| match form {
+    canonical.is_some_and(judge_form) || judge_form(lexical_form(raw, scope, base, platform))
+}
+
+/// `None` (cannot be derived) counts as secret; `""` (a scope root) is not judged.
+fn judge_form(form: Option<String>) -> bool {
+    match form {
         None => true,
         Some(rel) => !rel.is_empty() && is_secret_read(&rel),
-    };
+    }
+}
+
+/// The lexical root-relative form of `raw` (see [`names_secret`]).
+fn lexical_form(
+    raw: &str,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+) -> Option<String> {
     let windows = platform == Platform::Windows;
-    let lexical = if is_absolute(raw) {
+    if is_absolute(raw) {
         scope
             .roots()
             .get(base.root_index())
@@ -2345,8 +2370,7 @@ fn names_secret(
                 LexicalResult::Ask(_) | LexicalResult::Deny(_) => None,
             }
         })
-    };
-    canonical.is_some_and(judge) || judge(lexical)
+    }
 }
 
 #[cfg(test)]
