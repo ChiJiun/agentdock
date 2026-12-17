@@ -32,6 +32,11 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 # `rt` (spawn, spawn_blocking for the store and the output governor), `sync` (channels, watch),
 # `time` (flush timer, cancel_ack wait), `macros` (`select!`).
 tokio = { version = "1.54.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+# The per-round verdict nonce (P8-3b, `tasks::verdict::new_nonce`): `random::<u64>()` of the
+# thread-local generator that the operating system seeds. `rand` 0.10.4 is already in Cargo.lock
+# (CONVENTIONS §0 rule 2 (b)); `default-features = false` + `thread_rng` pulls only the crates
+# the lockfile already holds for it (`chacha20`, `getrandom`, `rand_core`).
+rand = { version = "0.10.4", default-features = false, features = ["thread_rng"] }
 # `CancellationToken` taken by CheckService::run / run_all (P6-1 section 9; already in Cargo.lock).
 tokio-util = "0.7.20"
 
