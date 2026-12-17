@@ -23,6 +23,7 @@ pub mod classify;
 pub mod fs_guard;
 pub mod path_scope;
 pub mod rules;
+pub mod rules_edit;
 pub mod tier;
 pub mod trust;
 
@@ -36,8 +37,12 @@ pub use path_scope::{
     AskReason, DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,
 };
 pub use rules::{
-    decide, decide_for_role, decide_reviewer, load_policy, load_policy_file, requires_user,
-    PathVerdict, PolicyDecision, PolicyFile, PolicyFileError, PolicyLoad, PolicyRule, PolicyStatus,
-    RoleUnknown, RuleDecision, BUILTIN_NO_ALLOW_OPTION, BUILTIN_PATH_SCOPE,
-    BUILTIN_REVIEWER_READ_ONLY,
+    auto_approvable, decide, decide_for_role, decide_reviewer, load_policy, load_policy_file,
+    requires_user, PathVerdict, PolicyDecision, PolicyFile, PolicyFileError, PolicyLoad,
+    PolicyRule, PolicyStatus, RoleUnknown, RuleDecision, AUTO_APPROVABLE, BUILTIN_NO_ALLOW_OPTION,
+    BUILTIN_PATH_SCOPE, BUILTIN_REVIEWER_READ_ONLY,
+};
+pub use rules_edit::{
+    load_with_digest, policy_settings_view, ClassSetting, ClassState, PolicyDigest,
+    PolicyFileErrorKind, PolicyFileState, PolicySettingsView,
 };
