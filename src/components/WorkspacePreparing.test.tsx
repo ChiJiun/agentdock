@@ -6,6 +6,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { ChangesView } from './ChangesPanel';
 import { ChecksTab } from './ChecksPanel';
+import { CHANGES_POLL_MS } from '../ipc/changes';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
@@ -73,5 +74,36 @@ describe('workspace panel while the worktree is being prepared (U1)', () => {
     const running = await mount(<ChecksTab taskId="t1" taskState="running" poll={poll}/>);
     expect(running.querySelector('[data-preparing]')).toBeNull();
     expect(running.querySelector('.checks-error')?.textContent).toContain(catalogs['en-US']['checks.error.worktree_not_ready']);
+  });
+
+  it('Checks, already loaded, hides a not-ready failure while preparing and shows it once running', async () => {
+    const poll = { checks: [], hold: null, loaded: true, failure: { code: 'worktree_not_ready', message: 'x' } };
+    const preparing = await mount(<ChecksTab taskId="t1" taskState="preparing" poll={poll}/>);
+    expect(preparing.querySelector('.checks-error')).toBeNull();
+    act(() => root?.unmount());
+    container?.remove();
+    const running = await mount(<ChecksTab taskId="t1" taskState="running" poll={poll}/>);
+    expect(running.querySelector('.checks-error')?.textContent).toContain(catalogs['en-US']['checks.error.worktree_not_ready']);
+  });
+
+  it('Changes does not flash the error when preparing turns into running, and shows it if the next poll still fails', async () => {
+    vi.useFakeTimers();
+    try {
+      const view = (state: TaskState) => <LanguageProvider locale="en-US"><ChangesView taskId="t1" taskState={state}/></LanguageProvider>;
+      const page = document.createElement('div');
+      container = page;
+      document.body.appendChild(page);
+      root = createRoot(page);
+      await act(async () => { root?.render(view('preparing')); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      expect(page.querySelector('[data-preparing]')).not.toBeNull();
+      await act(async () => { root?.render(view('running')); });
+      expect(page.querySelector('.changes-error')).toBeNull();
+      expect(page.querySelector('[data-preparing]')).toBeNull();
+      await act(async () => { await vi.advanceTimersByTimeAsync(CHANGES_POLL_MS + 10); });
+      expect(page.querySelector('.changes-error')?.textContent).toContain(catalogs['en-US']['changes.error.worktree_not_ready']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

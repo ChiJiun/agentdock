@@ -32,6 +32,8 @@ const GROUP_KEYS: Record<TaskGroup, MessageKey> = {
 
 export interface TaskSidebarProps {
   projects: ProjectView[];
+  /** Whether `projects` is known: only a read, error-free and empty list says "add a project first". Default `ready`. */
+  projectsStatus?: 'loading' | 'error' | 'ready';
   selectedProjectId: string | null;
   /** The tasks of the selected project. */
   tasks: TaskView[];
@@ -47,12 +49,16 @@ export interface TaskSidebarProps {
   settingsRef?: Ref<HTMLButtonElement>;
   /** The shell moves focus here when the opener of the New task dialog is gone. */
   newTaskRef?: Ref<HTMLButtonElement>;
+  /** The shell moves focus here when New task is disabled and its opener is gone. */
+  addProjectRef?: Ref<HTMLButtonElement>;
 }
 
 /** Project switcher on top, then the tasks of the selected project in four fixed groups (P8-5 §1). */
 export function TaskSidebar(props: TaskSidebarProps) {
   const tr = useT();
   const groups = groupTasks(props.tasks, props.openedFailed);
+  const status = props.projectsStatus ?? 'ready';
+  const needsProject = status === 'ready' && props.projects.length === 0;
   return <aside className="sidebar task-sidebar">
     <div className="side-heading">
       <div className="product-logo"><Layers3 size={19}/></div>
@@ -60,9 +66,9 @@ export function TaskSidebar(props: TaskSidebarProps) {
     </div>
     <div className="side-section" role="group" aria-label={tr('tasks.sidebar.projects')}>
       <div className="section-label">{tr('tasks.sidebar.projects')}
-        <button type="button" onClick={props.onAddProject} aria-label={tr('tasks.sidebar.addProject')} title={tr('tasks.sidebar.addProject')}><Plus size={14}/></button>
+        <button ref={props.addProjectRef} type="button" onClick={props.onAddProject} aria-label={tr('tasks.sidebar.addProject')} title={tr('tasks.sidebar.addProject')}><Plus size={14}/></button>
       </div>
-      {props.projects.length === 0 && <div className="empty-sidebar">{tr('tasks.sidebar.noProjects')}</div>}
+      {props.projects.length === 0 && status !== 'error' && <div className="empty-sidebar">{tr(status === 'loading' ? 'tasks.shell.loading' : 'tasks.sidebar.noProjects')}</div>}
       {props.projects.map(project => <button
         key={project.project_id}
         type="button"
@@ -73,11 +79,11 @@ export function TaskSidebar(props: TaskSidebarProps) {
       <button type="button" className="settings-link" onClick={props.onManageProjects}>{tr('tasks.sidebar.manage')}</button>
     </div>
     <div className="side-section session-section" role="group" aria-label={tr('tasks.sidebar.tasks')}>
-      <button ref={props.newTaskRef} type="button" className="primary-button" disabled={props.projects.length === 0}
-        title={props.projects.length === 0 ? tr('tasks.sidebar.newTaskNeedsProject') : undefined}
-        aria-describedby={props.projects.length === 0 ? 'new-task-needs-project' : undefined}
+      <button ref={props.newTaskRef} type="button" className="primary-button" disabled={needsProject}
+        title={needsProject ? tr('tasks.sidebar.newTaskNeedsProject') : undefined}
+        aria-describedby={needsProject ? 'new-task-needs-project' : undefined}
         onClick={props.onNewTask}><Plus size={14}/> {tr('tasks.sidebar.newTask')}</button>
-      {props.projects.length === 0 && <span id="new-task-needs-project" className="visually-hidden">{tr('tasks.sidebar.newTaskNeedsProject')}</span>}
+      {needsProject && <span id="new-task-needs-project" className="visually-hidden">{tr('tasks.sidebar.newTaskNeedsProject')}</span>}
       {TASK_GROUPS.map(group => <div key={group} data-task-group={group}>
         <div className="section-label"><span>{tr(GROUP_KEYS[group])}</span> <b>{groups[group].length}</b></div>
         {groups[group].map(task => <button

@@ -629,6 +629,37 @@ describe('desktop shell (Tauri mode)', () => {
     expect(document.activeElement).toBe(button(page, 'New task'));
   });
 
+  it('closing the form when its opener is disabled (the last project went away) focuses the sidebar Add project button', async () => {
+    data = { projects: [project('p1', 'Alpha repo')], tasks: [] };
+    const page = await render();
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    newTask.focus();
+    await click(newTask);
+    data = { projects: [], tasks: [] };
+    await act(async () => { tauri.storeChanged!({ payload: { head_seq: 50 } }); });
+    await flush();
+    expect(newTask.disabled).toBe(true);
+    await escape(q(page, '[role="dialog"]'));
+    await act(async () => { await new Promise(r => setTimeout(r, 5)); });
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    expect(document.activeElement).toBe(q(page, '.task-sidebar .section-label button'));
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Add project');
+  });
+
+  it('while the projects could not be read New task stays enabled and nothing says to add a project first', async () => {
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'projects_list') throw { code: 'internal', message: 'store down' };
+      return base?.(command, args);
+    });
+    const page = await render();
+    expect(q(page, '[role="alert"]')?.textContent).toContain('store down');
+    const newTask = button(page, 'New task') as HTMLButtonElement;
+    expect(newTask.disabled).toBe(false);
+    expect(page.textContent).not.toContain('Add a project first');
+    expect(page.textContent).not.toContain('No project yet.');
+  });
+
   it('"Add project" from the form: Escape closes only the add dialog, focus returns to the form button, Escape then closes the form', async () => {
     data = { projects: [project('p1', 'Alpha repo')], tasks: [] };
     const page = await render();
