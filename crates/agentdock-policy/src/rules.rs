@@ -27,6 +27,30 @@ pub const BUILTIN_REVIEWER_READ_ONLY: &str = "builtin.reviewer_read_only";
 /// the request is denied (P4-3 §5 step 4 "no allow-type option → treat as denied"). Recording
 /// the `Allow` rule's id on a denial would misstate what that rule did.
 pub const BUILTIN_NO_ALLOW_OPTION: &str = "builtin.no_allow_option";
+/// The only classes a policy Allow rule can approve (Q1, P4-7). Order is display order.
+pub const AUTO_APPROVABLE: [PolicyClass; 3] = [
+    PolicyClass::ReadOnly,
+    PolicyClass::WorkspaceEdit,
+    PolicyClass::Command,
+];
+
+/// A `match` with no wildcard arm: a new `PolicyClass` fails to compile here until it is placed.
+pub fn auto_approvable(class: PolicyClass) -> bool {
+    match class {
+        PolicyClass::ReadOnly | PolicyClass::WorkspaceEdit | PolicyClass::Command => true,
+        PolicyClass::ConfigWrite
+        | PolicyClass::ExternalWrite
+        | PolicyClass::PrWrite
+        | PolicyClass::GitPush
+        | PolicyClass::WorktreeRemove
+        | PolicyClass::BranchDelete
+        | PolicyClass::PrMerge
+        | PolicyClass::ForcePush
+        | PolicyClass::DestructiveCommand
+        | PolicyClass::Unclassified => false,
+    }
+}
+
 /// The only `PolicyFile.version` this build reads.
 pub const POLICY_FILE_VERSION: u32 = 1;
 /// At most this many rules per file.
@@ -283,21 +307,22 @@ pub struct PolicyLoad {
 /// [`load_policy_file`] for the approval engine: an invalid file does not turn into "no rules"
 /// when its `Deny` rules can still be read (see [`PolicyStatus`]).
 pub fn load_policy(path: &Path) -> PolicyLoad {
-    let ignored = |error| PolicyLoad {
-        file: PolicyFile::default(),
-        status: PolicyStatus::Ignored { error },
+    match read_policy_bytes(path) {
+        Ok(bytes) => load_policy_bytes(bytes.as_deref()),
+        Err(error) => ignored_load(error),
+    }
+}
+
+/// [`load_policy`] minus the read, so one read can feed both a digest and the load (P4-7 PR 2a).
+/// `None` = no file.
+pub(crate) fn load_policy_bytes(bytes: Option<&[u8]>) -> PolicyLoad {
+    let Some(bytes) = bytes else {
+        return PolicyLoad {
+            file: PolicyFile::default(),
+            status: PolicyStatus::Loaded,
+        };
     };
-    let bytes = match read_policy_bytes(path) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return PolicyLoad {
-                file: PolicyFile::default(),
-                status: PolicyStatus::Loaded,
-            }
-        }
-        Err(error) => return ignored(error),
-    };
-    let error = match serde_json::from_slice::<PolicyFile>(&bytes) {
+    let error = match serde_json::from_slice::<PolicyFile>(bytes) {
         Ok(file) => match validate(&file) {
             Ok(()) => {
                 return PolicyLoad {
@@ -309,8 +334,8 @@ pub fn load_policy(path: &Path) -> PolicyLoad {
         },
         Err(e) => parse_error(&e),
     };
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return ignored(error);
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return ignored_load(error);
     };
     let rules: Vec<PolicyRule> = json
         .get("rules")
@@ -333,8 +358,15 @@ pub fn load_policy(path: &Path) -> PolicyLoad {
     }
 }
 
+pub(crate) fn ignored_load(error: PolicyFileError) -> PolicyLoad {
+    PolicyLoad {
+        file: PolicyFile::default(),
+        status: PolicyStatus::Ignored { error },
+    }
+}
+
 /// `None` when the file does not exist.
-fn read_policy_bytes(path: &Path) -> Result<Option<Vec<u8>>, PolicyFileError> {
+pub(crate) fn read_policy_bytes(path: &Path) -> Result<Option<Vec<u8>>, PolicyFileError> {
     let io = |e: std::io::Error| PolicyFileError::Io(e.kind().to_string());
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -441,6 +473,26 @@ mod tests {
             PolicyClass::DestructiveCommand => 11,
             PolicyClass::Unclassified => 12,
         }
+    }
+
+    #[test]
+    fn auto_approvable_is_exactly_three() {
+        let distinct: std::collections::BTreeSet<_> = ALL.iter().copied().collect();
+        assert_eq!(distinct.len(), 13);
+        let allowed: Vec<_> = ALL
+            .iter()
+            .copied()
+            .filter(|c| auto_approvable(*c))
+            .collect();
+        assert_eq!(allowed, AUTO_APPROVABLE.to_vec());
+        assert_eq!(
+            AUTO_APPROVABLE,
+            [
+                PolicyClass::ReadOnly,
+                PolicyClass::WorkspaceEdit,
+                PolicyClass::Command
+            ]
+        );
     }
 
     #[test]
