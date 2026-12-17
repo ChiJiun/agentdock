@@ -41,6 +41,9 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
   const sending = useRef(false);
   const content = useRef<HTMLDivElement>(null);
   const wasTrusting = useRef(false);
+  const pendingFocus = useRef(false);
+  const alertText = useRef<HTMLParagraphElement>(null);
+  const trustedText = useRef<HTMLParagraphElement>(null);
   const active = useRef(true);
   useEffect(() => {
     active.current = true;
@@ -49,11 +52,17 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     };
   }, []);
 
-  // The Trust button was disabled while writing, so focus fell to <body>: land on the dialog content (never on Trust).
+  // The Trust button was disabled while writing, so focus fell to <body>. When the write ends and the dialog shows its
+  // outcome (not the re-read after a digest mismatch), land on the alert, else on the "trusted" text, else on the
+  // dialog content; never on Trust.
   useEffect(() => {
-    if (wasTrusting.current && !trusting) content.current?.focus();
+    if (wasTrusting.current && !trusting) pendingFocus.current = true;
     wasTrusting.current = trusting;
-  }, [trusting]);
+    if (pendingFocus.current && !trusting && state.kind !== 'loading') {
+      pendingFocus.current = false;
+      (alertText.current ?? trustedText.current ?? content.current)?.focus();
+    }
+  }, [trusting, state]);
 
   const load = useCallback(async (notice?: string) => {
     setState({ kind: 'loading' });
@@ -114,16 +123,15 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     body = <p role="status">{tr('trust.loading')}</p>;
     actions = notNow;
   } else if (state.kind === 'store_unavailable' || state.kind === 'failed') {
-    body = <p role="alert">{tr(state.kind === 'store_unavailable' ? 'trust.storeUnavailable' : 'trust.failed', { message: state.message })}</p>;
+    body = <p role="alert" tabIndex={-1} ref={alertText}>{tr(state.kind === 'store_unavailable' ? 'trust.storeUnavailable' : 'trust.failed', { message: state.message })}</p>;
     actions = <>{checkAgain}{notNow}</>;
   } else {
     const { view, confirmed, notice } = state;
     const trusted = confirmed || view.status === 'trusted';
     body = <>
-      {trusting && <p role="status">{tr('trust.writing')}</p>}
-      {notice !== undefined && <p role="alert">{notice}</p>}
+      {notice !== undefined && <p role="alert" tabIndex={-1} ref={alertText}>{notice}</p>}
       {trusted
-        ? <p role="status">{tr('trust.trusted')}</p>
+        ? <p role="status" tabIndex={-1} ref={trustedText}>{tr('trust.trusted')}</p>
         : view.reason !== undefined && <p>{tr(REASON_KEYS[`trust.reason.${view.reason}`]!)}</p>}
       {view.detected.length === 0
         ? <p>{tr('trust.nothingFound')}</p>
@@ -139,10 +147,11 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
   }
 
   return <ModalDialog titleId="workspace-trust-title" onClose={onClose} canClose={!trusting}>
-    <div className="dialog-body" ref={content} tabIndex={-1} aria-busy={trusting}>
+    <div className="dialog-body" ref={content} tabIndex={-1}>
       <h3 id="workspace-trust-title">{tr('trust.title')}</h3>
+      <p role="status">{trusting ? tr('trust.writing') : ''}</p>
       {body}
-      <div className="composer-buttons dialog-actions">{actions}</div>
+      <div className="composer-buttons dialog-actions" aria-busy={trusting}>{actions}</div>
     </div>
   </ModalDialog>;
 }
