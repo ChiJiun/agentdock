@@ -53,6 +53,7 @@ use agentdock_core::{
     ProjectId, Redaction, ResumePhase, SessionId, SessionOutcome, SessionState, SessionTrigger,
     Sha256Hex, TaskId, TaskState, TaskTrigger, Timestamp, TurnId,
 };
+use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
     classify_permission, decide_for_role, load_policy, requires_user, PathIntent, PathVerdict,
     PolicyClass, PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, RoleUnknown, ScopeDecision,
@@ -1432,6 +1433,15 @@ fn option_kind(kind: PermissionKind) -> Option<AcpPermissionOptionKind> {
     }
 }
 
+/// The tier [`tighten`] applies to the task's requests (P2-10 §5 P2-10b step 5). A read error
+/// counts as `Tier4`: the stricter tier can only send a request to the user.
+pub(crate) fn tier_for_task(store: &Store, task: &TaskId) -> PolicyTier {
+    store.policy_tier_for_task(task).unwrap_or_else(|e| {
+        tracing::warn!(task_id = %task.as_str(), error = %e, "policy tier unreadable; tier 4 applies");
+        PolicyTier::Tier4
+    })
+}
+
 /// §5 steps 3.1–3.5 up to the commit: guards, classification, policy, the payload.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
@@ -1477,13 +1487,17 @@ fn prepare(
     let (class, verdict) = classify_checked(tool_call, scope.as_ref());
     // P8-3b: a `review` session is read-only (`builtin.reviewer_read_only`); a session whose
     // role cannot be read is refused unrecorded, never decided by the ordinary rules.
-    let decision = decide_for_role(
-        own.as_ref().map(|s| s.role),
+    let decision = tighten(
+        decide_for_role(
+            own.as_ref().map(|s| s.role),
+            class,
+            verdict,
+            &policy.load().file,
+        )
+        .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?,
         class,
-        verdict,
-        &policy.load().file,
-    )
-    .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?;
+        tier_for_task(store, task),
+    );
 
     let mut rules = BTreeSet::new();
     let raw_id = tool_call
@@ -2404,6 +2418,36 @@ mod tests {
             timestamp_after(leap, DEFAULT_ACP_TTL).unwrap().to_string(),
             "2028-02-28T12:10:00.000Z"
         );
+    }
+
+    /// P2-10b step 5: an unreadable tier is tier 4 (fail closed), a readable one is used as is.
+    #[test]
+    fn tier_read_error_is_tier4() {
+        let dir = scratch("tier-read-error");
+        let store = Store::open(agentdock_store::OpenOptions {
+            path: dir.join("事件 store.db"),
+            authority: agentdock_core::AuthorityId::local(),
+        })
+        .unwrap();
+        let unknown = TaskId::generate();
+        assert!(store.policy_tier_for_task(&unknown).is_err());
+        assert_eq!(tier_for_task(&store, &unknown), PolicyTier::Tier4);
+
+        let line = include_str!("../../../docs/contracts/fixtures/01-happy-path-pr.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        let created: EventEnvelope = serde_json::from_str(line).unwrap();
+        let task = created.task_id.clone().unwrap();
+        store.replay_fixture_event(created).unwrap();
+        // A task without a registered project reads as tier 2 (P2-9a), not as an error.
+        assert_eq!(
+            store.policy_tier_for_task(&task).unwrap(),
+            PolicyTier::Tier2
+        );
+        assert_eq!(tier_for_task(&store, &task), PolicyTier::Tier2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn scratch(tag: &str) -> PathBuf {

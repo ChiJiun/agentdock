@@ -17,6 +17,9 @@ use agentdock_core::payload::approval::{AcpOutcome, AcpOutcomeKind, ResolvedStat
 use agentdock_core::payload::common::{
     AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind, Interruption,
 };
+use agentdock_core::payload::project::{
+    DeclarationState, DeclarationStatus, PolicyTier, ProjectRegisteredPayload, TierBasis,
+};
 use agentdock_core::payload::{
     ApprovalRequestedPayload, ApprovalResolvedPayload, SessionStateChangedPayload,
     TaskCreatedPayload, TaskStateChangedPayload,
@@ -507,6 +510,56 @@ pub fn append_mixed(
         }
         Ok(())
     })
+}
+
+/// P2-9a `project.registered` (user, no task) with a confirmed `tier`: what
+/// `Store::policy_tier_for_task` reads for the project's tasks.
+pub fn register_project(store: &Store, project: &ProjectId, tier: PolicyTier) {
+    let body = EventBody::ProjectRegistered(ProjectRegisteredPayload {
+        name: "tier test".into(),
+        local_path: format!("C:\\agentdock tier test\\{}", project.as_str()),
+        remote_origin: None,
+        environment_id: "local".into(),
+        default_branch: None,
+        policy_tier: Some(tier),
+        tier_basis: Some(TierBasis {
+            suggested_tier: tier,
+            detector_tier: tier,
+            rules_version: "test".into(),
+            evidence: vec![],
+            evidence_truncated: false,
+            listing_truncated: false,
+            declaration: DeclarationState {
+                status: DeclarationStatus::Absent,
+                tier: None,
+                sha256: None,
+            },
+        }),
+    });
+    store
+        .transact(|tx| {
+            let now = Timestamp::now();
+            let env = EventEnvelope::new_live(
+                store.authority().clone(),
+                Some(project.clone()),
+                None,
+                None,
+                Actor {
+                    kind: ActorKind::User,
+                    id: None,
+                },
+                &body,
+                Redaction {
+                    policy_version: 1,
+                    applied_rules: vec![],
+                },
+                now,
+                now,
+            );
+            tx.append(NewEvent { envelope: env })?;
+            Ok(())
+        })
+        .unwrap();
 }
 
 pub fn all_events(store: &Store) -> Vec<EventEnvelope> {

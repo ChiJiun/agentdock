@@ -14,6 +14,7 @@ use agentdock_acp::{
     AcpConnection, CloseReason, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
 };
 use agentdock_core::payload::common::Interruption;
+use agentdock_core::payload::project::PolicyTier;
 use agentdock_core::payload::TaskCreatedPayload;
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalState, AuthorityId, EventBody,
@@ -2575,6 +2576,76 @@ async fn policy_approval_without_allow_option_names_builtin_rule() {
         agentdock_policy::BUILTIN_NO_ALLOW_OPTION
     );
     assert_ne!(r.payload["policy_rule_id"], "commands");
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+const COMMAND_RULE: &str =
+    r#"{"version": 1, "rules": [{"id": "commands", "class": "command", "decision": "allow"}]}"#;
+
+/// A `command` request under a user Allow rule, in a task whose project has `tier`.
+async fn command_request_at(
+    tag: &str,
+    tier: PolicyTier,
+) -> (H, SessionId, Arc<SessionRuntime>, Turn) {
+    let h = harness(tag, Rules::File(COMMAND_RULE));
+    register_project(&h.env.store, &h.env.project, tier);
+    assert_eq!(h.env.store.policy_tier_for_task(&h.env.task).unwrap(), tier);
+    let handler = rewrite(
+        &h,
+        json!({"toolCallId": "call_1", "title": "Run tests", "kind": "execute",
+               "rawInput": {"command": "cargo test"}}),
+    );
+    let (sid, rt, turn) = start(&h, "permission", &[], "run the tests", Some(handler)).await;
+    (h, sid, rt, turn)
+}
+
+/// README open question 39 / Q2: tier 3 keeps a user's `command` Allow rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier3_command_allow_rule_still_auto() {
+    let (h, sid, rt, turn) = command_request_at("tier3 command", PolicyTier::Tier3).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(printed(&h, &sid).contains("approved"));
+    let evs = h.env.events();
+    assert_eq!(
+        of_type(&evs, "approval.requested")[0].payload["classified_kind"],
+        "command"
+    );
+    let r = the_resolution(&evs);
+    assert_eq!(r.payload["state"], "approved");
+    assert_eq!(r.actor.kind, ActorKind::Policy);
+    assert_eq!(r.payload["policy_rule_id"], "commands");
+    close(&rt, SessionOutcome::Succeeded).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+/// Q2 (2026-12-17): at tier 4 the same rule no longer approves; the request waits for the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier4_command_allow_rule_asks_user() {
+    let (h, sid, rt, turn) = command_request_at("tier4 command", PolicyTier::Tier4).await;
+    let p = pending(&h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::Command));
+    assert!(!p.user_only, "command is not a user-only class");
+    tokio::time::sleep(QUIET).await;
+    assert!(
+        of_type(&h.env.events(), "approval.resolved").is_empty(),
+        "the policy approved a tier-4 command"
+    );
+    assert!(!turn.is_finished(), "the agent got an answer");
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    assert!(printed(&h, &sid).contains("denied"));
+    assert_eq!(the_resolution(&h.env.events()).actor.kind, ActorKind::User);
     close(&rt, SessionOutcome::Cancelled).await;
     assert_replays(&h.env.store);
     h.expiry.abort();

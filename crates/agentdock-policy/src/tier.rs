@@ -74,15 +74,16 @@ pub fn combine(detection: &detect::Detection, declaration: &DeclarationState) ->
     }
 }
 
-/// Tiers 3 and 4: a policy `Approve` for `git_push`, `pr_write` or `external_write` asks the user.
+/// Tiers 3 and 4: a policy `Approve` for `git_push`, `pr_write` or `external_write` asks the user;
+/// tier 4 also asks for `command` (owner decision Q2, 2026-12-17; README open question 39).
 /// Everything else is returned unchanged, so a tier never loosens a decision.
 pub fn tighten(decision: PolicyDecision, class: PolicyClass, tier: PolicyTier) -> PolicyDecision {
     // No wildcard arms: a new class, tier or decision must be placed here by the compiler.
     let gated = match class {
         PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite => true,
+        PolicyClass::Command => tier == PolicyTier::Tier4,
         PolicyClass::ReadOnly
         | PolicyClass::WorkspaceEdit
-        | PolicyClass::Command
         | PolicyClass::ConfigWrite
         | PolicyClass::WorktreeRemove
         | PolicyClass::BranchDelete
@@ -189,7 +190,7 @@ mod tests {
                 let asks = matches!(
                     class,
                     PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite
-                );
+                ) || (class == PolicyClass::Command && tier == PolicyTier::Tier4);
                 let want = if asks {
                     PolicyDecision::AskUser
                 } else {
@@ -202,5 +203,25 @@ mod tests {
             tighten(approve(), PolicyClass::WorkspaceEdit, PolicyTier::Tier4),
             approve()
         );
+    }
+
+    /// Q2: tier 4 asks for a `command` Approve; tier 3 and below keep it.
+    #[test]
+    fn tighten_command_only_at_tier4() {
+        let approve = || PolicyDecision::Approve {
+            rule_id: "user.allow".to_string(),
+        };
+        for tier in PolicyTier::ALL {
+            let want = if tier == PolicyTier::Tier4 {
+                PolicyDecision::AskUser
+            } else {
+                approve()
+            };
+            assert_eq!(
+                tighten(approve(), PolicyClass::Command, tier),
+                want,
+                "{tier:?}"
+            );
+        }
     }
 }
