@@ -87,8 +87,11 @@ pub fn save_adapter_file(path: &Path, file: &AdapterFile) -> Result<(), AdapterE
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate { pub suggested: AdapterConfig, pub source: String /* human-readable where it was found */ }
 pub struct DiscoverEnv {
-    /// npm global node_modules roots. Production fills:
-    ///   Windows: %APPDATA%\npm\node_modules
+    /// npm global node_modules roots. Production fills (alpha.1 fix, see
+    /// docs/compatibility/acp-agents.md "Where discovery looks for npm packages"): `prefix=` of
+    /// the user .npmrc and of <node prefix>/etc/npmrc, the prefix of the first node on PATH, then
+    ///   Windows: %NVM_SYMLINK%\node_modules, %NVM_HOME%\installs\<version>\node_modules
+    ///            (newest first), %APPDATA%\npm\node_modules, %NPM_CONFIG_PREFIX%\node_modules
     ///   Unix: $NPM_CONFIG_PREFIX/lib/node_modules (if set), $HOME/.npm-global/lib/node_modules,
     ///         /usr/local/lib/node_modules, /usr/lib/node_modules
     pub npm_global_roots: Vec<PathBuf>,
