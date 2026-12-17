@@ -18,7 +18,7 @@ Goals:
   - Counts of uncommitted, untracked and ignored entries (WT-7).
   - Changed files relative to the task's starting point (base): kind letter A/M/D/R/?, `+added −removed`, binary or not.
 - Per-file diff: accepts only paths in the current change set; output capped at 512 KiB, marked truncated beyond that.
-- Sensitive files (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*`, `*.pfx`, `*.p12`) show stats only; content is never returned.
+- Sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.keystore`, `*.jks`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa`, `credentials.json`, `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `.git-credentials`, `.dockercfg`, `service-account*.json`, plus `credentials` directly under `.aws/` and `config.json` directly under `.docker/`; common credential files added in the sensitive-path-credentials follow-up, with no exception list) show stats only; content is never returned.
 - Read-only: no Git command here writes the index, refs or working tree (`git status` refreshes the index stat cache; `--no-optional-locks` prevents that).
 
 Non-goals: commit (P7-2), stage/unstage, editing diffs (IA: the review panel is read-only), inline comments (UX-66, after P8), cross-task comparison.
@@ -149,7 +149,7 @@ pub struct ChangesSummary { pub status: WorktreeStatusCounts, pub changes: Chang
    - Tracked: `git diff --numstat -z -M <base or HEAD>` (working tree vs base, staged and unstaged); numstat `-\t-` → binary. Also run `git diff --name-status -z -M <base or HEAD>` for kind letters.
    - Untracked: from status `?` lines; files ≤ 1 MiB are read to count lines (a NUL in the first 8 KiB → binary); over 1 MiB → `added: None`. Before reading, check with the task scope's `WorkspaceScope::check(path, Some(worktree), Read)` (an untracked symlink/junction could point outside the worktree).
    - Unborn branch (no commits): everything is untracked/added; do not call `git diff <HEAD>`.
-   - `sensitive = is_sensitive_path(path)`: compare the file name (case-insensitive) with `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`.
+   - `sensitive = is_sensitive_path(path)`: compare the file name (case-insensitive) with `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`, `*.keystore`, `*.jks`, `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa`, `credentials.json`, `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `.git-credentials`, `.dockercfg`, `service-account*.json`, plus `credentials` directly under `.aws/` and `config.json` directly under `.docker/`. The parent directory name is compared the same way (case-insensitive, trailing dots / spaces ignored). A match is final: no per-file approval or allowlist.
 5. `file_diff`:
    - Recompute `change_set`; `path` must exactly equal some entry's `path` or `old_path` → else `NotChanged` (no arbitrary paths, no `..`).
    - `sensitive` → `Sensitive`; `binary` → `Binary`.

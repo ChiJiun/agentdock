@@ -108,16 +108,26 @@ pub enum DiffError {
 }
 
 /// File name (ASCII case-insensitive) is `.env`, `.env.*`, `*.pem`, `*.key`, `*.pfx`, `*.p12`,
-/// `id_rsa*`, `id_ed25519*` or `id_ecdsa*`. Windows aliases of the same file also count: the name
-/// is tried as written and again without trailing dots / spaces and without a `:stream` suffix
-/// (`.env.`, `.env `, `.env::$DATA`). Folding is only ever used to match more, never to exempt.
+/// `id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa`, `*.keystore`, `*.jks`, `credentials.json`,
+/// `.npmrc`, `.pypirc`, `.netrc`, `_netrc`, `.git-credentials`, `.dockercfg` or
+/// `service-account*.json`; or `credentials` directly under a `.aws` directory, or `config.json`
+/// directly under a `.docker` directory. Windows aliases of the same file also count: the name
+/// (and the parent directory name) is tried as written and again without trailing dots / spaces
+/// and, for the file name, without a `:stream` suffix (`.env.`, `.env `, `.env::$DATA`). Folding
+/// is only ever used to match more, never to exempt. There is no exception list: a match is final.
 pub fn is_sensitive_path(path: &str) -> bool {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    sensitive_name(&name) || sensitive_name(windows_alias_base(&name))
+    let mut parts = path.rsplit(['/', '\\']);
+    let name = parts.next().unwrap_or(path).to_ascii_lowercase();
+    let parent = parts.next().map(str::to_ascii_lowercase);
+    let alias = windows_alias_base(&name);
+    let parent = parent
+        .as_deref()
+        .map(|p| p.trim_end_matches(['.', ' ']))
+        .unwrap_or("");
+    sensitive_name(&name)
+        || sensitive_name(alias)
+        || sensitive_in_dir(parent, &name)
+        || sensitive_in_dir(parent, alias)
 }
 
 fn windows_alias_base(name: &str) -> &str {
@@ -128,12 +138,28 @@ fn windows_alias_base(name: &str) -> &str {
 fn sensitive_name(name: &str) -> bool {
     name == ".env"
         || name.starts_with(".env.")
-        || [".pem", ".key", ".pfx", ".p12"]
+        || [".pem", ".key", ".pfx", ".p12", ".keystore", ".jks"]
             .iter()
             .any(|ext| name.ends_with(ext))
         || ["id_rsa", "id_ed25519", "id_ecdsa"]
             .iter()
             .any(|p| name.starts_with(p))
+        || [
+            "id_dsa",
+            "credentials.json",
+            ".npmrc",
+            ".pypirc",
+            ".netrc",
+            "_netrc",
+            ".git-credentials",
+            ".dockercfg",
+        ]
+        .contains(&name)
+        || (name.starts_with("service-account") && name.ends_with(".json"))
+}
+
+fn sensitive_in_dir(parent: &str, name: &str) -> bool {
+    (parent == ".aws" && name == "credentials") || (parent == ".docker" && name == "config.json")
 }
 
 /// What the diff is taken against.

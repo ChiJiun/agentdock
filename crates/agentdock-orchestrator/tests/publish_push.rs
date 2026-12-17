@@ -1028,6 +1028,25 @@ async fn push_with_sensitive_file_in_history_refused() {
     assert_eq!(fx.bare_ref(), None);
 }
 
+/// A credential file such as `.npmrc` committed in the push range is refused before any event;
+/// there is no per-file approval that lets it through.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_with_npmrc_in_range_refused() {
+    let mut fx = Fx::new("sensitive npmrc").await;
+    let wt = fx.plan.path.clone();
+    fx.worktree_file(".npmrc", "//registry.npmjs.org/:_authToken=x\n");
+    plain(&wt, &["add", "-A"]);
+    plain(&wt, &["commit", "-q", "-m", "add npmrc"]);
+    fx.advance_to_pr().await;
+    let r = fx.refused_push().await;
+    match r {
+        Err(PublishError::SensitiveFilesInRange(files)) => assert_eq!(files, vec![".npmrc"]),
+        other => panic!("expected SensitiveFilesInRange, got {other:?}"),
+    }
+    assert!(fx.new_events().is_empty());
+    assert_eq!(fx.bare_ref(), None);
+}
+
 /// `origin` pushes somewhere else than `ls-remote` (the effect fallback and `reconcile`) reads.
 #[tokio::test(flavor = "multi_thread")]
 async fn push_url_differing_from_fetch_url_refused() {
