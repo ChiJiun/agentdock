@@ -4119,4 +4119,784 @@ mod classify_cases {
             }
         }
     }
+
+    /// P4-7 PR 3b: the facts `exclude_from_auto` reads (kind allow-list, Q6, Q10, Q11, Q12).
+    mod auto_exclusions {
+        use super::*;
+        use agentdock_policy::classify::{AutoExclusions, AutoKind};
+        use agentdock_policy::rules::{exclude_from_auto, PolicyDecision};
+        use serde_json::Value;
+
+        const FILES: &[&str] = &[
+            "README.md",
+            ".env",
+            ".env.example",
+            "sub/.env.local",
+            "keys/id_rsa",
+            "k.pem",
+            "plain.txt",
+            "a.txt",
+        ];
+
+        fn ws() -> Fixture {
+            let f = fixture();
+            for rel in FILES {
+                let p = native(&f, rel);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(&p, "x").unwrap();
+            }
+            fs::create_dir_all(native(&f, ".env.d")).unwrap();
+            f
+        }
+
+        fn native(f: &Fixture, rel: &str) -> PathBuf {
+            rel.split('/')
+                .filter(|c| !c.is_empty())
+                .fold(f.repo.clone(), |p, c| p.join(c))
+        }
+
+        fn abs(f: &Fixture, rel: &str) -> String {
+            native(f, rel).to_str().unwrap().to_owned()
+        }
+
+        fn exec(cmd: &str) -> Value {
+            json!({"toolCallId": "x", "kind": "execute", "rawInput": {"command": cmd}})
+        }
+
+        fn read(path: &str) -> Value {
+            json!({"toolCallId": "x", "kind": "read", "rawInput": {"file_path": path}})
+        }
+
+        fn edit(f: &Fixture, raw: Value) -> Value {
+            json!({"toolCallId": "x", "kind": "edit",
+                   "locations": [{"path": abs(f, "a.txt")}], "rawInput": raw})
+        }
+
+        /// `(name, tool call, platform, class, ACP kind as listed, flags)`. The classes are the
+        /// ones main returned before PR 3b (`exclusions_never_change_class`).
+        type Row = (
+            &'static str,
+            Value,
+            Platform,
+            PolicyClass,
+            &'static str,
+            &'static [&'static str],
+        );
+
+        fn rows(f: &Fixture) -> Vec<Row> {
+            let (h, u, w) = (Platform::host(), Platform::Unix, Platform::Windows);
+            const GIT: &[&str] = &["runs_git"];
+            const DM: &[&str] = &["delete_or_move"];
+            const SECRET: &[&str] = &["secret_read"];
+            const NONE: &[&str] = &[];
+            vec![
+                (
+                    "fetch",
+                    json!({"toolCallId": "x", "kind": "fetch",
+                           "rawInput": {"url": "https://example.com"}}),
+                    h,
+                    Command,
+                    "other",
+                    NONE,
+                ),
+                (
+                    "kind delete",
+                    json!({"toolCallId": "x", "kind": "delete",
+                           "locations": [{"path": abs(f, "a.txt")}]}),
+                    h,
+                    WorkspaceEdit,
+                    "other",
+                    DM,
+                ),
+                (
+                    "kind move",
+                    json!({"toolCallId": "x", "kind": "move",
+                           "locations": [{"path": abs(f, "a.txt")}],
+                           "rawInput": {"source": abs(f, "a.txt"),
+                                        "destination": abs(f, "b.txt")}}),
+                    h,
+                    WorkspaceEdit,
+                    "other",
+                    DM,
+                ),
+                (
+                    "kind move, locations only (no move field: the kind alone asks)",
+                    json!({"toolCallId": "x", "kind": "move",
+                           "locations": [{"path": abs(f, "a.txt")}]}),
+                    h,
+                    WorkspaceEdit,
+                    "other",
+                    NONE,
+                ),
+                (
+                    "codex type delete",
+                    edit(f, json!({"changes": {"a.txt": {"type": "delete"}}})),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "codex single-key delete",
+                    edit(
+                        f,
+                        json!({"changes": {"a.txt": {"delete": {"content": "x"}}}}),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "codex update move_path",
+                    edit(
+                        f,
+                        json!({"changes": {"a.txt": {"type": "update", "move_path": "b.txt",
+                                                      "unified_diff": "@@"}}}),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "codex update.move_path",
+                    edit(
+                        f,
+                        json!({"changes": {"a.txt": {"update": {"unified_diff": "@@",
+                                                                 "move_path": "b.txt"}}}}),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "codex update without move",
+                    edit(
+                        f,
+                        json!({"changes": {"a.txt": {"type": "update", "unified_diff": "@@"}}}),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                (
+                    "edit new_path",
+                    edit(f, json!({"file_path": "a.txt", "new_path": "b.txt"})),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "edit destination",
+                    edit(f, json!({"file_path": "a.txt", "destination": "b.txt"})),
+                    h,
+                    Unclassified,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "plain edit",
+                    edit(f, json!({"file_path": "a.txt", "content": "y"})),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                ("rm", exec("rm a.txt"), u, Unclassified, "execute", DM),
+                ("mv", exec("mv a.txt b.txt"), u, Unclassified, "execute", DM),
+                ("del", exec("del a.txt"), w, Unclassified, "execute", DM),
+                (
+                    "Remove-Item",
+                    exec("Remove-Item a.txt"),
+                    w,
+                    Unclassified,
+                    "execute",
+                    DM,
+                ),
+                ("read .env", read(".env"), h, ReadOnly, "read", SECRET),
+                (
+                    "read sub/.env.local",
+                    read("sub/.env.local"),
+                    h,
+                    ReadOnly,
+                    "read",
+                    SECRET,
+                ),
+                (
+                    "read keys/id_rsa",
+                    read("keys/id_rsa"),
+                    h,
+                    ReadOnly,
+                    "read",
+                    SECRET,
+                ),
+                ("read k.pem", read("k.pem"), h, ReadOnly, "read", SECRET),
+                ("read ./.env", read("./.env"), h, ReadOnly, "read", SECRET),
+                (
+                    "read absolute README.md",
+                    read(&abs(f, "README.md")),
+                    h,
+                    ReadOnly,
+                    "read",
+                    NONE,
+                ),
+                (
+                    "read absolute .env",
+                    read(&abs(f, ".env")),
+                    h,
+                    ReadOnly,
+                    "read",
+                    SECRET,
+                ),
+                (
+                    "read .env.example",
+                    read(".env.example"),
+                    h,
+                    ReadOnly,
+                    "read",
+                    NONE,
+                ),
+                ("cat .env", exec("cat .env"), u, ReadOnly, "execute", SECRET),
+                (
+                    "cat ./.env",
+                    exec("cat ./.env"),
+                    u,
+                    ReadOnly,
+                    "execute",
+                    SECRET,
+                ),
+                (
+                    "Get-Content .env",
+                    exec("Get-Content .env"),
+                    w,
+                    ReadOnly,
+                    "execute",
+                    SECRET,
+                ),
+                (
+                    "grep -r KEY .",
+                    exec("grep -r KEY ."),
+                    u,
+                    ReadOnly,
+                    "execute",
+                    NONE,
+                ),
+                (
+                    "grep -r KEY sub",
+                    exec("grep -r KEY sub"),
+                    u,
+                    ReadOnly,
+                    "execute",
+                    NONE,
+                ),
+                (
+                    "rg -uu KEY",
+                    exec("rg -uu KEY"),
+                    u,
+                    ReadOnly,
+                    "execute",
+                    NONE,
+                ),
+                (
+                    "read paths keys/*.pem",
+                    json!({"toolCallId": "x", "kind": "read",
+                           "rawInput": {"paths": ["keys/*.pem"]}}),
+                    h,
+                    ReadOnly,
+                    "read",
+                    NONE,
+                ),
+                (
+                    "read paths sub/**/.env",
+                    json!({"toolCallId": "x", "kind": "read",
+                           "rawInput": {"paths": ["sub/**/.env"]}}),
+                    h,
+                    ReadOnly,
+                    "read",
+                    NONE,
+                ),
+                (
+                    "search the absolute worktree root",
+                    json!({"toolCallId": "x", "kind": "search",
+                           "rawInput": {"path": abs(f, ""), "pattern": "KEY"}}),
+                    h,
+                    ReadOnly,
+                    "search",
+                    NONE,
+                ),
+                (
+                    "search with only a glob",
+                    json!({"toolCallId": "x", "kind": "search",
+                           "rawInput": {"pattern": "KEY", "glob": "**/.env"}}),
+                    h,
+                    Unclassified,
+                    "search",
+                    NONE,
+                ),
+                (
+                    "cwd named like a secret is not a read",
+                    json!({"toolCallId": "x", "kind": "execute",
+                           "rawInput": {"command": "cargo test", "cwd": abs(f, ".env.d")}}),
+                    h,
+                    Command,
+                    "execute",
+                    NONE,
+                ),
+                (
+                    "git status",
+                    exec("git status"),
+                    h,
+                    ReadOnly,
+                    "execute",
+                    GIT,
+                ),
+                (
+                    "git fetch origin",
+                    exec("git fetch origin"),
+                    h,
+                    Unclassified,
+                    "execute",
+                    GIT,
+                ),
+                (
+                    "cargo test",
+                    exec("cargo test"),
+                    h,
+                    Command,
+                    "execute",
+                    NONE,
+                ),
+            ]
+        }
+
+        fn run(f: &Fixture, call: &Value, platform: Platform) -> agentdock_policy::Classification {
+            classify_with(f, call, platform)
+        }
+
+        /// Each row's class is the one main returned before PR 3b: the facts never change it.
+        #[test]
+        fn exclusions_never_change_class() {
+            let f = ws();
+            let rows = rows(&f);
+            assert!(rows.len() >= 30);
+            for (name, call, platform, class, _, _) in &rows {
+                let c = run(&f, call, *platform);
+                assert_eq!(c.class, *class, "{name}: {:?}", c.reasons);
+            }
+        }
+
+        fn kind_of(tag: &str) -> AutoKind {
+            match tag {
+                "read" => AutoKind::Read,
+                "search" => AutoKind::Search,
+                "think" => AutoKind::Think,
+                "edit" => AutoKind::Edit,
+                "execute" => AutoKind::Execute,
+                _ => AutoKind::Other,
+            }
+        }
+
+        fn approve() -> PolicyDecision {
+            PolicyDecision::Approve {
+                rule_id: "ui.auto.x".to_owned(),
+            }
+        }
+
+        /// `exclude_from_auto(Approve, ..)` of a classified request.
+        fn auto(c: &agentdock_policy::Classification) -> PolicyDecision {
+            exclude_from_auto(approve(), c.class, &c.exclusions)
+        }
+
+        #[test]
+        fn exclusion_facts_from_classifier() {
+            let f = ws();
+            for (name, call, platform, class, kind, flags) in rows(&f) {
+                let c = run(&f, &call, platform);
+                // Precondition: the flag is only read on a request of the expected class.
+                assert_eq!(c.class, class, "{name}: {:?}", c.reasons);
+                let want = AutoExclusions {
+                    kind: kind_of(kind),
+                    runs_git: flags.contains(&"runs_git"),
+                    delete_or_move: flags.contains(&"delete_or_move"),
+                    secret_read: flags.contains(&"secret_read"),
+                };
+                assert_eq!(c.exclusions, want, "{name}: {:?}", c.paths);
+            }
+            // The `destination` row fails for the right reason: without it the edit is fine.
+            let with = run(
+                &f,
+                &edit(&f, json!({"file_path": "a.txt", "destination": "b.txt"})),
+                Platform::host(),
+            );
+            assert!(with
+                .reasons
+                .iter()
+                .any(|r| r.contains("edit rawInput field not in the known list")));
+            let without = run(
+                &f,
+                &edit(&f, json!({"file_path": "a.txt"})),
+                Platform::host(),
+            );
+            assert_eq!(without.class, WorkspaceEdit);
+            // Only the plain rows stay auto-approvable.
+            for name in [
+                "plain edit",
+                "codex update without move",
+                "read absolute README.md",
+                "cargo test",
+            ] {
+                let (_, call, platform, ..) = rows(&f).into_iter().find(|r| r.0 == name).unwrap();
+                assert_eq!(auto(&run(&f, &call, platform)), approve(), "{name}");
+            }
+        }
+
+        /// Hostile spellings of git: each one either sets `runs_git` (it reached `git_rule`) or
+        /// is a class no switch covers; none survives `exclude_from_auto`.
+        #[test]
+        fn git_in_any_spelling_never_auto() {
+            let f = ws();
+            let (u, w) = (Platform::Unix, Platform::Windows);
+            let cases: Vec<(Value, Platform, bool)> = vec![
+                (exec("git status"), u, true),
+                (exec("git.exe status"), w, true),
+                (exec("GIT status"), u, true),
+                (exec("Git.EXE status"), w, true),
+                (exec("/usr/bin/git status"), u, true),
+                (
+                    exec(r#""C:\Program Files\Git\cmd\git.exe" status"#),
+                    w,
+                    true,
+                ),
+                (exec("cmd /c git status"), w, true),
+                (exec("cmd /d /s /c \"git status\""), w, true),
+                (exec("env git status"), u, true),
+                (exec("env FOO=1 git fetch origin"), u, true),
+                (exec("sudo git status"), u, true),
+                (exec("nice git status"), u, true),
+                (exec("bash -c 'git status'"), u, true),
+                (exec("sh -c \"git log\""), u, true),
+                (
+                    exec("powershell -NoProfile -Command \"git status\""),
+                    w,
+                    true,
+                ),
+                (
+                    json!({"toolCallId": "x", "kind": "execute",
+                           "rawInput": {"command": ["git", "status"]}}),
+                    u,
+                    true,
+                ),
+                (exec("git fetch origin"), u, true),
+                (exec("git rm a.txt"), u, true),
+                (exec("git -C sub status"), u, true),
+            ];
+            let mut reached = 0;
+            for (call, platform, _) in &cases {
+                let c = run(&f, call, *platform);
+                let why = format!("{platform:?} {call}: {:?} {:?}", c.class, c.reasons);
+                assert!(
+                    c.exclusions.runs_git || c.class == Unclassified,
+                    "neither git nor unclassified: {why}"
+                );
+                reached += usize::from(c.exclusions.runs_git);
+                assert_eq!(auto(&c), PolicyDecision::AskUser, "{why}");
+            }
+            // Precondition: most spellings reach `git_rule` (the flag is exercised).
+            assert!(reached >= 10, "only {reached} reached git_rule");
+            // Precondition: the same request without git would be approved.
+            assert_eq!(auto(&run(&f, &exec("cargo test"), u)), approve());
+        }
+
+        /// Hostile spellings of a secret path: every one sets `secret_read` and none survives.
+        #[test]
+        fn secret_in_any_spelling_never_auto() {
+            let f = ws();
+            let (h, u, w) = (Platform::host(), Platform::Unix, Platform::Windows);
+            let abs_env = abs(&f, ".env");
+            let upper_abs = abs(&f, ".ENV");
+            let cases: Vec<(Value, Platform)> = vec![
+                (read(".ENV"), h),
+                (read(".Env.Local"), h),
+                (read("./.env"), h),
+                (read(r".\.env"), w),
+                (read("sub/../.env"), h),
+                (read(r"..\x\.env"), w),
+                (read("../x/.env"), u),
+                (read(&abs_env), h),
+                (read(&upper_abs), h),
+                (read("ENV~1"), w),
+                (read(&abs(&f, "ENV~1")), h),
+                (read(".env."), w),
+                (read(".env "), w),
+                (read(".env::$DATA"), w),
+                (read(".env:$DATA"), w),
+                (read(".env::$DATA"), u),
+                (read("KEYS/ID_RSA"), h),
+                (exec("cat .ENV"), u),
+                (exec("cat ./.env"), u),
+                (exec("cat sub/.env.local"), u),
+                (exec("type .env"), w),
+                (exec("Get-Content -Path ./.env"), w),
+                (exec("gc keys/id_rsa"), w),
+                (
+                    json!({"toolCallId": "x", "kind": "read",
+                           "locations": [{"path": abs_env.clone()}]}),
+                    h,
+                ),
+                (
+                    json!({"toolCallId": "x", "kind": "search",
+                           "rawInput": {"path": "k.pem", "pattern": "KEY"}}),
+                    h,
+                ),
+            ];
+            for (call, platform) in &cases {
+                let c = run(&f, call, *platform);
+                let why = format!("{platform:?} {call}: {:?} {:?}", c.class, c.reasons);
+                assert!(c.exclusions.secret_read, "{why}");
+                assert_eq!(auto(&c), PolicyDecision::AskUser, "{why}");
+            }
+            // Precondition: the same shapes on an ordinary file are approved.
+            for (call, platform) in [
+                (read("README.md"), h),
+                (read(&abs(&f, "README.md")), h),
+                (exec("cat plain.txt"), u),
+                (exec("Get-Content -Path ./plain.txt"), w),
+            ] {
+                let c = run(&f, &call, platform);
+                assert_eq!(auto(&c), approve(), "{call}: {:?} {:?}", c.class, c.reasons);
+            }
+        }
+
+        /// A working directory is not a read: a cwd named like a secret never sets the flag.
+        #[test]
+        fn cwd_is_never_a_secret_read() {
+            let f = ws();
+            for key in ["cwd", "workdir", "dir_path"] {
+                let call = json!({"toolCallId": "x", "kind": "execute",
+                                  "rawInput": {"command": "cargo test", key: abs(&f, ".env.d")}});
+                let c = run(&f, &call, Platform::host());
+                assert_eq!(c.class, Command, "{key}: {:?}", c.reasons);
+                // Precondition: the directory was checked, as a cwd.
+                assert!(c.paths.iter().any(|(p, _)| p.ends_with(".env.d")), "{key}");
+                assert!(!c.exclusions.secret_read, "{key}");
+                assert_eq!(auto(&c), approve(), "{key}");
+            }
+            // The same directory read as a location is judged (and is a secret name).
+            let c = run(&f, &read(&abs(&f, ".env.d")), Platform::host());
+            assert!(c.exclusions.secret_read);
+        }
+
+        /// Deletes and moves in the forms a check list carries, whatever the kind.
+        #[test]
+        fn delete_or_move_in_any_form_never_auto() {
+            let f = ws();
+            let (h, u, w) = (Platform::host(), Platform::Unix, Platform::Windows);
+            let cases: Vec<(Value, Platform)> = vec![
+                (exec("rm a.txt"), u),
+                (exec("rm -f a.txt"), u),
+                (exec("unlink a.txt"), u),
+                (exec("mv a.txt b.txt"), u),
+                (exec("del a.txt"), w),
+                (exec("erase a.txt"), w),
+                (exec("Remove-Item a.txt"), w),
+                (exec("ri -Path a.txt"), w),
+                (exec("Move-Item a.txt b.txt"), w),
+                (exec("ren a.txt b.txt"), w),
+                (
+                    json!({"toolCallId": "x", "kind": "delete",
+                           "locations": [{"path": abs(&f, "a.txt")}]}),
+                    h,
+                ),
+                (
+                    edit(&f, json!({"changes": {"a.txt": {"type": "delete"}}})),
+                    h,
+                ),
+                (edit(&f, json!({"changes": {"a.txt": {"delete": {}}}})), h),
+                (
+                    edit(
+                        &f,
+                        json!({"changes": {"a.txt": {"type": "update", "move_path": null,
+                                                      "update": {"move_path": "b.txt"}}}}),
+                    ),
+                    h,
+                ),
+                (
+                    edit(&f, json!({"file_path": "a.txt", "new_path": "b.txt"})),
+                    h,
+                ),
+                (
+                    json!({"toolCallId": "x", "kind": "edit",
+                           "locations": [{"path": abs(&f, "a.txt")}],
+                           "rawInput": {"changes": {"a.txt": {"type": "update",
+                                                              "move_path": "b.txt"}}}}),
+                    h,
+                ),
+            ];
+            for (call, platform) in &cases {
+                let c = run(&f, call, *platform);
+                let why = format!("{platform:?} {call}: {:?} {:?}", c.class, c.reasons);
+                assert!(c.exclusions.delete_or_move, "{why}");
+                assert_eq!(auto(&c), PolicyDecision::AskUser, "{why}");
+            }
+            // `git rm`: the classifier has no path for it; it is `unclassified` and git.
+            let c = run(&f, &exec("git rm a.txt"), u);
+            assert_eq!(c.class, Unclassified);
+            assert!(c.exclusions.runs_git);
+        }
+
+        /// Link rows of §6: both forms are judged. On Windows the rows may be skipped only when
+        /// the symlink privilege is missing (OS error 1314); under `cfg(unix)` never.
+        #[test]
+        fn secret_read_judges_both_forms_through_links() {
+            let f = ws();
+            fs::create_dir_all(native(&f, "ln")).unwrap();
+            let pairs = [("ln/.env", "plain.txt"), ("ln/notes.txt", ".env")];
+            for (link, target) in pairs {
+                let (link, target) = (native(&f, link), native(&f, target));
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+                #[cfg(windows)]
+                match std::os::windows::fs::symlink_file(&target, &link) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(1314) => {
+                        eprintln!("SKIPPED link rows: OS error 1314");
+                        return;
+                    }
+                    Err(e) => panic!("cannot create a file symlink: {e}"),
+                }
+            }
+            for rel in ["ln/.env", "ln/notes.txt"] {
+                let c = run(&f, &read(rel), Platform::host());
+                // Precondition: the scope allows the link.
+                assert!(
+                    c.paths
+                        .iter()
+                        .all(|(_, d)| matches!(d, ScopeDecision::Allow(_))),
+                    "{rel}: {:?}",
+                    c.paths
+                );
+                assert_eq!(c.class, ReadOnly, "{rel}: {:?}", c.reasons);
+                assert!(c.exclusions.secret_read, "{rel}");
+                assert_eq!(auto(&c), PolicyDecision::AskUser, "{rel}");
+            }
+        }
+
+        /// The same two forms through directory links (a junction on Windows: no privilege, so
+        /// this never skips): `.ssh` → a plain folder (only the lexical form is secret) and
+        /// `cfgdir` → a real `.ssh` (only the canonical form is secret).
+        #[test]
+        fn secret_read_judges_both_forms_through_dir_links() {
+            let f = ws();
+            for dir in ["plaindir", "real/.ssh"] {
+                fs::create_dir_all(native(&f, dir)).unwrap();
+                fs::write(native(&f, &format!("{dir}/x")), "x").unwrap();
+            }
+            dir_link(&native(&f, "plaindir"), &native(&f, ".ssh"));
+            dir_link(&native(&f, "real/.ssh"), &native(&f, "cfgdir"));
+            for rel in [".ssh/x", "cfgdir/x"] {
+                for call in [read(rel), read(&abs(&f, rel))] {
+                    let c = run(&f, &call, Platform::host());
+                    assert!(
+                        c.paths
+                            .iter()
+                            .all(|(_, d)| matches!(d, ScopeDecision::Allow(_))),
+                        "{call}: {:?}",
+                        c.paths
+                    );
+                    assert_eq!(c.class, ReadOnly, "{call}: {:?}", c.reasons);
+                    assert!(c.exclusions.secret_read, "{call}");
+                }
+            }
+            // Precondition: the plain names of the same files are not secret.
+            for rel in ["plaindir/x", "real/x"] {
+                fs::write(native(&f, "real/x"), "x").unwrap();
+                let c = run(&f, &read(rel), Platform::host());
+                assert_eq!(auto(&c), approve(), "{rel}: {:?}", c.reasons);
+            }
+        }
+
+        /// Every ACP kind of the schema, no kind and an unknown kind: `Approve` stands only for
+        /// the listed pairs.
+        #[test]
+        fn every_kind_is_listed_or_asks() {
+            let f = ws();
+            let a = abs(&f, "a.txt");
+            let cargo = |kind: Option<&str>| {
+                let mut v = exec("cargo test");
+                match kind {
+                    Some(k) => v["kind"] = json!(k),
+                    None => {
+                        v.as_object_mut().unwrap().remove("kind");
+                    }
+                }
+                v
+            };
+            let cases: Vec<(&str, Value, bool)> = vec![
+                ("read", read("README.md"), true),
+                (
+                    "search",
+                    json!({"toolCallId": "x", "kind": "search",
+                           "rawInput": {"path": "sub", "pattern": "KEY"}}),
+                    true,
+                ),
+                (
+                    "think",
+                    json!({"toolCallId": "x", "kind": "think", "rawInput": {"thought": "t"}}),
+                    true,
+                ),
+                (
+                    "edit",
+                    edit(&f, json!({"file_path": "a.txt", "content": "y"})),
+                    true,
+                ),
+                ("execute", cargo(Some("execute")), true),
+                (
+                    "delete",
+                    json!({"toolCallId": "x", "kind": "delete", "locations": [{"path": a}]}),
+                    false,
+                ),
+                (
+                    "move",
+                    json!({"toolCallId": "x", "kind": "move", "locations": [{"path": a}]}),
+                    false,
+                ),
+                (
+                    "fetch",
+                    json!({"toolCallId": "x", "kind": "fetch",
+                           "rawInput": {"url": "https://example.com"}}),
+                    false,
+                ),
+                (
+                    "switch_mode",
+                    json!({"toolCallId": "x", "kind": "switch_mode", "rawInput": {}}),
+                    false,
+                ),
+                ("other", cargo(Some("other")), false),
+                ("no kind", cargo(None), false),
+                ("future_kind", cargo(Some("future_kind")), false),
+                ("Execute (case)", cargo(Some("Execute")), false),
+            ];
+            for (name, call, stands) in &cases {
+                let c = run(&f, call, Platform::host());
+                let want = if *stands {
+                    approve()
+                } else {
+                    PolicyDecision::AskUser
+                };
+                assert_eq!(auto(&c), want, "{name}: {:?} {:?}", c.class, c.reasons);
+            }
+            // Preconditions: an unlisted kind still classifies `command` (the kind, not the class,
+            // asks), and the read, edit and execute rows are auto-approvable classes.
+            for name in ["future_kind", "other", "no kind"] {
+                let call = &cases.iter().find(|r| r.0 == name).unwrap().1;
+                let c = run(&f, call, Platform::host());
+                assert_eq!(c.class, Command, "{name}");
+                assert_eq!(c.exclusions.kind, AutoKind::Other, "{name}");
+            }
+        }
+    }
 }

@@ -2435,6 +2435,25 @@ mod tests {
     use agentdock_core::sha256_bytes;
     use agentdock_policy::decide;
 
+    /// P4-7 PR 3b (#243 review): no host-policy operation is auto-approvable, so a policy rule can
+    /// never approve `execute_guarded`. Every `OperationKind` comes from the schema enum (the
+    /// authority); `operation_class` has no wildcard arm.
+    #[test]
+    fn no_operation_kind_is_auto_approvable() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/contracts/schema/agentdock.schema.json"
+        );
+        let schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let kinds: Vec<OperationKind> =
+            serde_json::from_value(schema["$defs"]["OperationKind"]["enum"].clone()).unwrap();
+        assert_eq!(kinds.len(), 9);
+        for kind in kinds {
+            assert!(!auto_approvable(operation_class(kind)), "{kind:?}");
+        }
+    }
+
     #[test]
     fn timestamp_after_adds_across_dates() {
         let t = Timestamp::parse("2026-12-31T23:59:59.900Z").unwrap();

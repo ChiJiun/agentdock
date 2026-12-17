@@ -29,7 +29,7 @@ use agentdock_core::{
     Actor, ActorKind, EventBody, EventEnvelope, ProjectId, Redaction, SessionId, SessionRole,
     SessionState, TaskId, Timestamp, TurnId,
 };
-use agentdock_policy::path_scope::lexical::{lexical_check, LexicalResult};
+use agentdock_policy::path_scope::lexical::lexical_relative;
 use agentdock_policy::path_scope::{
     DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,
 };
@@ -321,7 +321,8 @@ impl ClientFsService {
         // fs_guard caller duty 1: a link inside the workspace gives a file two relative forms,
         // and both are judged. No lexical form (no root prefix, not UTF-8) is "", which the
         // guards refuse.
-        let named = lexical_relative(&raw, &self.cwd, scope.roots()).unwrap_or_default();
+        let named =
+            lexical_relative(&raw, &self.cwd, scope.roots(), cfg!(windows)).unwrap_or_default();
         if !is_write && (is_secret_read(&rel) || is_secret_read(&named)) {
             return (Outcome::Denied(FsDenyReason::SecretPath), Some(rel));
         }
@@ -507,34 +508,6 @@ fn relative(scope: &WorkspaceScope, scoped: &ScopedPath) -> Option<String> {
     let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
     let rel = parts?.join("/");
     (!rel.is_empty()).then_some(rel)
-}
-
-/// `raw` relative to the root it names as written (before any link is followed),
-/// `/`-separated: P4-1's lexical components minus those of the session cwd as configured or of
-/// a canonical root (case-folded on Windows). `None` (refused by the caller) when `raw` does not
-/// parse or is below no root as written (it reaches the scope through a link outside it).
-fn lexical_relative(raw: &str, cwd: &Path, roots: &[PathBuf]) -> Option<String> {
-    let LexicalResult::Ok(input) = lexical_check(raw, cfg!(windows)) else {
-        return None;
-    };
-    let fold = |c: &String| {
-        if cfg!(windows) {
-            c.to_uppercase().to_lowercase()
-        } else {
-            c.clone()
-        }
-    };
-    let keys: Vec<String> = input.iter().map(fold).collect();
-    let skip = std::iter::once(cwd)
-        .chain(roots.iter().map(PathBuf::as_path))
-        .filter_map(|root| match lexical_check(root.to_str()?, cfg!(windows)) {
-            LexicalResult::Ok(c) => Some(c.iter().map(fold).collect::<Vec<_>>()),
-            _ => None,
-        })
-        .filter(|root| keys.starts_with(root))
-        .map(|root| root.len())
-        .max()?;
-    Some(input.get(skip..)?.join("/"))
 }
 
 /// A regular file at `path` with no other hard link ([`ClientFsService::read`]).
@@ -745,34 +718,6 @@ mod tests {
         assert_eq!(lines(text, Some(0), Some(2)), "a\r\nb\n");
         assert_eq!(lines(text, Some(9), None), "");
         assert_eq!(lines(text, None, Some(0)), "");
-    }
-
-    #[test]
-    fn lexical_relative_strips_the_root_as_written() {
-        let (cwd, canonical, sep) = if cfg!(windows) {
-            (r"C:\link\ws", r"D:\real\ws", '\\')
-        } else {
-            ("/link/ws", "/real/ws", '/')
-        };
-        let roots = [PathBuf::from(canonical)];
-        let rel = |raw: String| lexical_relative(&raw, Path::new(cwd), &roots);
-        let below =
-            |root: &str, rest: &str| format!("{root}{sep}{}", rest.replace('/', &sep.to_string()));
-        assert_eq!(rel(below(cwd, ".ssh/x")).as_deref(), Some(".ssh/x"));
-        assert_eq!(rel(below(canonical, "a/b")).as_deref(), Some("a/b"));
-        assert_eq!(rel(below(cwd, "a/../.env")).as_deref(), Some(".env"));
-        // Below no root as written (reached through a link outside the scope): refused.
-        let other = if cfg!(windows) { r"E:\other" } else { "/other" };
-        assert_eq!(rel(below(other, ".ssh/x")), None);
-        // The root itself is "", which the guards refuse.
-        assert_eq!(rel(cwd.to_owned()).as_deref(), Some(""));
-        assert_eq!(rel("a\0b".to_owned()), None);
-        if cfg!(windows) {
-            assert_eq!(
-                rel(r"c:\LINK\WS\.SSH\x".to_owned()).as_deref(),
-                Some(".SSH/x")
-            );
-        }
     }
 
     #[test]

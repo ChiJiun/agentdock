@@ -2012,6 +2012,7 @@ const GIT_UNKNOWN: Rule = (Unclassified, "git option or argument not in the know
 /// `--config-env`, `--exec-path`, `--super-prefix`) are `unclassified`; git then reads that
 /// repository's configuration, which may run programs.
 fn git_rule(args: &[String], ctx: &mut Ctx, out: &mut Out) -> Rule {
+    out.runs_git = true;
     let mut audited = true;
     let rule = git_rule_inner(args, ctx, out, &mut audited);
     if !audited && rule.0 < ConfigWrite {
