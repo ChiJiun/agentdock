@@ -85,7 +85,7 @@ pub struct PolicySettingsView {
     pub digest: PolicyDigest,
     /// All 13: [`AUTO_APPROVABLE`] first, then the `PolicyClass` declaration order.
     pub classes: Vec<ClassSetting>,
-    /// Allow rules outside [`AUTO_APPROVABLE`] (Q1): never applied.
+    /// Allow rules outside [`AUTO_APPROVABLE`] (Q1): `decide` stops applying them from PR 3a on.
     pub ignored_rule_ids: Vec<String>,
 }
 
@@ -123,7 +123,8 @@ fn error_kind(error: &PolicyFileError) -> PolicyFileErrorKind {
 }
 
 fn is_ui_rule(rule: &PolicyRule, class: PolicyClass) -> bool {
-    rule.class == class
+    auto_approvable(class)
+        && rule.class == class
         && rule.decision == RuleDecision::Allow
         && rule.created_by_user
         && rule.id == format!("ui.auto.{}", class_name(class))
@@ -193,5 +194,40 @@ pub fn policy_settings_view(
             .filter(|r| r.decision == RuleDecision::Allow && !auto_approvable(r.class))
             .map(|r| r.id.clone())
             .collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No wildcard arm: a new `PolicyClass` fails to compile here until `OTHER_CLASSES` is revisited.
+    fn slot(class: PolicyClass) -> usize {
+        match class {
+            PolicyClass::ReadOnly => 0,
+            PolicyClass::WorkspaceEdit => 1,
+            PolicyClass::Command => 2,
+            PolicyClass::ConfigWrite => 3,
+            PolicyClass::ExternalWrite => 4,
+            PolicyClass::PrWrite => 5,
+            PolicyClass::GitPush => 6,
+            PolicyClass::WorktreeRemove => 7,
+            PolicyClass::BranchDelete => 8,
+            PolicyClass::PrMerge => 9,
+            PolicyClass::ForcePush => 10,
+            PolicyClass::DestructiveCommand => 11,
+            PolicyClass::Unclassified => 12,
+        }
+    }
+
+    #[test]
+    fn auto_and_other_classes_cover_every_class_once() {
+        let mut slots: Vec<usize> = AUTO_APPROVABLE
+            .iter()
+            .chain(OTHER_CLASSES.iter())
+            .map(|c| slot(*c))
+            .collect();
+        slots.sort_unstable();
+        assert_eq!(slots, (0..13).collect::<Vec<_>>());
     }
 }

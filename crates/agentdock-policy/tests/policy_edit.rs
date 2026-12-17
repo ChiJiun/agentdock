@@ -55,7 +55,13 @@ fn load_policy_bytes_matches_load_policy() {
             ])),
             PolicyFileState::DenyRulesOnly,
         ),
-        (Some("not json".to_owned()), PolicyFileState::Ignored),
+        (
+            Some(
+                r#"{"version":1,"rules":[{"id":"a","class":"command","decision":"allow"}"#
+                    .to_owned(),
+            ),
+            PolicyFileState::Ignored,
+        ),
     ];
     for (i, (content, expected)) in cases.iter().enumerate() {
         let path = dir.path().join(format!("p{i}.json"));
@@ -72,7 +78,10 @@ fn load_policy_bytes_matches_load_policy() {
                 assert_eq!(load.file.rules.len(), 1);
                 assert_eq!(load.file.rules[0].id, "d");
             }
-            PolicyStatus::Ignored { .. } => assert!(load.file.rules.is_empty()),
+            PolicyStatus::Ignored { .. } => {
+                assert!(load.file.rules.is_empty());
+                assert_eq!(state_of(&view, PolicyClass::Command), ClassState::Ask);
+            }
             PolicyStatus::Loaded => {}
         }
     }
@@ -146,12 +155,6 @@ fn view_lists_ignored_allow_rules() {
 
 #[test]
 fn view_states_cover_every_class() {
-    let dir = tmp();
-    let view = view_of(&policy_path(dir.path()));
-    assert_eq!(view.file_state, PolicyFileState::Absent);
-    assert_eq!(view.digest.0, "absent");
-    assert_eq!(view.file_error, None);
-    assert!(view.ignored_rule_ids.is_empty());
     let expected = [
         (PolicyClass::ReadOnly, ClassState::Ask),
         (PolicyClass::WorkspaceEdit, ClassState::Ask),
@@ -167,8 +170,71 @@ fn view_states_cover_every_class() {
         (PolicyClass::DestructiveCommand, ClassState::UserOnly),
         (PolicyClass::Unclassified, ClassState::UserOnly),
     ];
-    let got: Vec<_> = view.classes.iter().map(|c| (c.class, c.state)).collect();
-    assert_eq!(got, expected);
+    let dir = tmp();
+    let path = policy_path(dir.path());
+    for content in [None, Some(r#"{"version":1,"rules":[]}"#)] {
+        if let Some(content) = content {
+            std::fs::write(&path, content).unwrap();
+        }
+        let view = view_of(&path);
+        match content {
+            None => {
+                assert_eq!(view.file_state, PolicyFileState::Absent);
+                assert_eq!(view.digest.0, "absent");
+            }
+            Some(_) => {
+                assert_eq!(view.file_state, PolicyFileState::Loaded);
+                assert_eq!(view.digest.0.len(), 64);
+                assert!(view.digest.0.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+        assert_eq!(view.file_error, None);
+        assert!(view.ignored_rule_ids.is_empty());
+        assert!(!view.file_path.starts_with(r"\\?\"));
+        let got: Vec<_> = view.classes.iter().map(|c| (c.class, c.state)).collect();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn auto_state_and_rule_ids() {
+    let dir = tmp();
+    let path = policy_path(dir.path());
+    let not_user_made = r#"{"id":"ui.auto.read_only","class":"read_only","decision":"allow","created_by_user":false}"#;
+    std::fs::write(
+        &path,
+        file(&[
+            rule("ui.auto.command", "command", "allow"),
+            rule("mine", "workspace_edit", "allow"),
+            not_user_made.to_owned(),
+            rule("ui.auto.git_push", "git_push", "allow"),
+            rule("hand-ext", "external_write", "deny"),
+        ]),
+    )
+    .unwrap();
+    let view = view_of(&path);
+    assert_eq!(view.file_state, PolicyFileState::Loaded);
+    let get = |class| view.classes.iter().find(|c| c.class == class).unwrap();
+    let command = get(PolicyClass::Command);
+    assert_eq!(command.state, ClassState::Auto);
+    assert!(command.ui_managed);
+    assert!(command.rule_ids.is_empty());
+    let edit = get(PolicyClass::WorkspaceEdit);
+    assert_eq!(edit.state, ClassState::Auto);
+    assert!(!edit.ui_managed);
+    assert_eq!(edit.rule_ids, vec!["mine".to_owned()]);
+    let read = get(PolicyClass::ReadOnly);
+    assert_eq!(read.state, ClassState::Auto);
+    assert!(!read.ui_managed);
+    assert_eq!(read.rule_ids, vec!["ui.auto.read_only".to_owned()]);
+    let push = get(PolicyClass::GitPush);
+    assert_eq!(push.state, ClassState::NotOffered);
+    assert!(!push.ui_managed);
+    assert_eq!(
+        get(PolicyClass::ExternalWrite).state,
+        ClassState::DeniedByRule
+    );
+    assert_eq!(view.ignored_rule_ids, vec!["ui.auto.git_push".to_owned()]);
 }
 
 #[test]
