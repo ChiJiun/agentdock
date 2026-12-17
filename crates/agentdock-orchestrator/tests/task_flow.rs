@@ -13,10 +13,9 @@
 
 mod common;
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agentdock_acp::Launch;
@@ -246,16 +245,6 @@ async fn protocol_error_interrupts_with_session_unavailable() {
 }
 
 impl Fx {
-    /// A task in `running` whose implementation session is idle after the warm-up turn.
-    async fn running_idle(&self, objective: &str) -> (TaskId, SessionId) {
-        let task = self.create(objective).await;
-        self.wait_task(&task, TaskState::Running).await;
-        self.wait_events(&task, "the first prompt", |evs| !prompts(evs).is_empty())
-            .await;
-        let session = self.wait_session(&task, SessionState::Idle).await;
-        (task, session)
-    }
-
     /// A running task whose agent asks to edit `readme.txt` of the task's own worktree (a user
     /// prompt with `EDIT-PATH:` and `extra` lines): the permission waits for the user and the
     /// task is `awaiting_approval`.
@@ -1698,38 +1687,6 @@ async fn replaced_preparation_stops_without_launching() {
 
 // ---- a2-1: implementation done and verify ------------------------------------------------------
 
-/// `agentdock-test-check` (P6-1a), built once per test process.
-fn check_helper() -> PathBuf {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-        let status = Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "agentdock-integrations"])
-            .args(["--bin", "agentdock-test-check"])
-            .current_dir(&root)
-            .status()
-            .expect("run cargo build --bin agentdock-test-check");
-        assert!(status.success(), "building agentdock-test-check failed");
-        let target = match std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-            Some(dir) if dir.is_absolute() => dir,
-            Some(dir) => root.join(dir),
-            None => root.join("target"),
-        };
-        let mut path = target.join("debug").join("agentdock-test-check");
-        if cfg!(windows) {
-            path.set_extension("exe");
-        }
-        assert!(path.is_file(), "helper not found at {}", path.display());
-        path
-    })
-    .clone()
-}
-
-/// One check of `checks.json` running `agentdock-test-check <args>`.
-fn check_def(name: &str, args: &[&str]) -> serde_json::Value {
-    serde_json::json!({ "name": name, "program": check_helper(), "args": args, "timeout_secs": 120 })
-}
-
 /// A platform this test does not run on.
 fn other_platform() -> CheckPlatform {
     match CheckPlatform::current() {
@@ -1760,12 +1717,6 @@ fn verify_hook(hook: agentdock_orchestrator::tasks::TestHookFn) -> Opts {
 }
 
 impl Fx {
-    /// `<app data>/checks.json` with `defs` for the project.
-    fn write_checks(&self, defs: &[serde_json::Value]) {
-        let file = serde_json::json!({ "version": 1, "projects": { self.project.as_str(): defs } });
-        std::fs::write(self.app_data.join("checks.json"), file.to_string()).unwrap();
-    }
-
     /// A check service over the same store and repository, outside the task service (the
     /// "user ran checks" stand-in of `stale_check_run_never_writes_for_a_newer_round`).
     fn direct_checks(&self) -> CheckService {
@@ -1842,7 +1793,7 @@ async fn happy_path_to_review() {
         .implementation_done(&task, Some("Add done.txt"))
         .await
         .unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     let evs = fx.task_events(&task);
     assert_eq!(
         task_changes(&evs)[2..],
@@ -1904,7 +1855,7 @@ async fn only_other_platform_checks_blocks_in_verifying() {
 
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2029,7 +1980,7 @@ async fn errored_then_rerun_passes_reaches_review() {
 
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     assert_eq!(fx.finished_checks(&task), ["errored", "passed"]);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
@@ -2054,7 +2005,7 @@ async fn cancel_then_rerun_reaches_review() {
 
     fx.write_checks(&[check_def("unit", &["exit", "0"])]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     assert_eq!(fx.finished_checks(&task), ["cancelled", "passed"]);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
@@ -2092,7 +2043,7 @@ async fn latest_failed_stays_verifying() {
         check_def("b", &["exit", "0"]),
     ]);
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2246,7 +2197,7 @@ async fn prompt_during_t13_waits_then_is_refused() {
     let late = late.await.unwrap();
     assert!(matches!(late, Err(TaskError::Transition(_))), "{late:?}");
     assert_eq!(prompts(&fx.task_events(&task)).len(), prompts_before);
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2277,7 +2228,7 @@ async fn changed_worktree_stays_verifying() {
 
     std::fs::remove_file(fx.worktree_of(&task).join("late.txt")).unwrap();
     fx.svc().rerun_checks(&task).await.unwrap();
-    fx.wait_task(&task, TaskState::Review).await;
+    fx.wait_review_settled(&task).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2879,7 +2830,7 @@ impl Fx {
                 .unwrap();
         }
         self.svc().implementation_done(&task, None).await.unwrap();
-        self.wait_task(&task, TaskState::Review).await;
+        self.wait_review_settled(&task).await;
         task
     }
 
@@ -3090,6 +3041,7 @@ async fn accept_without_pr_blocked_by_unreconciled_operation() {
     assert!(fx
         .sessions(&task)
         .iter()
+        .filter(|s| s.role != agentdock_core::SessionRole::Review)
         .all(|s| s.state != SessionState::Closed));
     let ops = fx.store.operations_of(&task).unwrap();
     assert_eq!(ops.len(), 1);

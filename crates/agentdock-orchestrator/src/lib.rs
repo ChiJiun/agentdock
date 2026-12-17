@@ -54,6 +54,8 @@ pub use publish::{PublishError, PublishService};
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
+#[doc(hidden)]
+pub use tasks::ShutdownSite;
 pub use tasks::{
     AdapterLookup, NewTask, ProjectLookup, ProjectServices, TaskDeps, TaskError, TaskService,
     TaskSettings, TaskTestHooks,

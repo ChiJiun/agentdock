@@ -320,6 +320,7 @@ impl Fx {
                 artifacts: self.artifacts.clone(),
                 approvals,
                 trust: self.trust.clone(),
+                redactor: self.redactor.clone(),
                 projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
                 adapters: Arc::new(move |id: &AdapterId| {
                     (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
@@ -438,6 +439,23 @@ impl Fx {
                 .worktree_path
                 .expect("worktree path"),
         )
+    }
+
+    /// Waits until the task is in `review` and its first review round is over: a review session
+    /// exists and every review session is `closed` / `failed`, then (under the task lock, so a
+    /// step 2 that is half done has finished) `reviewer_status` is `None`. Every test that goes
+    /// through T23 waits here (P8-3b: the reviewer starts with T23).
+    pub async fn wait_review_settled(&self, task: &TaskId) {
+        self.wait_task(task, TaskState::Review).await;
+        self.wait_events(task, "the review round to end", |_| {
+            let rows = self.sessions(task);
+            let mut reviewers = rows.iter().filter(|s| s.role == SessionRole::Review);
+            reviewers.clone().next().is_some()
+                && reviewers.all(|s| matches!(s.state, SessionState::Closed | SessionState::Failed))
+        })
+        .await;
+        let status = self.svc().reviewer_status(task).await.unwrap();
+        assert_eq!(status, None, "a reviewer is still registered or open");
     }
 
     pub async fn no_process_left(&self) {
@@ -574,5 +592,55 @@ pub fn issue() -> IssueRow {
         number: 7,
         title: "Parser crash".into(),
         url: "https://github.com/o/r/issues/7".into(),
+    }
+}
+
+/// `agentdock-test-check` (P6-1a), built once per test process.
+pub fn check_helper() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+        let status = Command::new(env!("CARGO"))
+            .args(["build", "-q", "-p", "agentdock-integrations"])
+            .args(["--bin", "agentdock-test-check"])
+            .current_dir(&root)
+            .status()
+            .expect("run cargo build --bin agentdock-test-check");
+        assert!(status.success(), "building agentdock-test-check failed");
+        let target = match std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
+            Some(dir) if dir.is_absolute() => dir,
+            Some(dir) => root.join(dir),
+            None => root.join("target"),
+        };
+        let mut path = target.join("debug").join("agentdock-test-check");
+        if cfg!(windows) {
+            path.set_extension("exe");
+        }
+        assert!(path.is_file(), "helper not found at {}", path.display());
+        path
+    })
+    .clone()
+}
+
+/// One check of `checks.json` running `agentdock-test-check <args>`.
+pub fn check_def(name: &str, args: &[&str]) -> serde_json::Value {
+    serde_json::json!({ "name": name, "program": check_helper(), "args": args, "timeout_secs": 120 })
+}
+
+impl Fx {
+    /// `<app data>/checks.json` with `defs` for the project.
+    pub fn write_checks(&self, defs: &[serde_json::Value]) {
+        let file = serde_json::json!({ "version": 1, "projects": { self.project.as_str(): defs } });
+        std::fs::write(self.app_data.join("checks.json"), file.to_string()).unwrap();
+    }
+
+    /// A task in `running` whose implementation session is idle after the warm-up turn.
+    pub async fn running_idle(&self, objective: &str) -> (TaskId, SessionId) {
+        let task = self.create(objective).await;
+        self.wait_task(&task, TaskState::Running).await;
+        self.wait_events(&task, "the first prompt", |evs| !prompts(evs).is_empty())
+            .await;
+        let session = self.wait_session(&task, SessionState::Idle).await;
+        (task, session)
     }
 }

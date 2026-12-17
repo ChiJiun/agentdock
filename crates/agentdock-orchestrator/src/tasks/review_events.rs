@@ -107,6 +107,9 @@ pub fn redact_verdict(
 /// - `Err(kind)`: a host summary "verdict unparseable: <kind>" (actor orchestrator) and
 ///   `session.review_verdict_recorded{unparseable, error: kind}`.
 ///
+/// A verdict whose category was changed by redaction (it held a secret) is recorded as
+/// `Err(BadJson)`: the categories of a recorded verdict are the ones the parser accepted.
+///
 /// The store refuses a second verdict of the same reviewer, a verdict for a session that is
 /// not a review session or is already closed, and an `agent_generated` summary of another
 /// actor (`TaskError::Store(Rejected)`); the caller rolls the transaction back.
@@ -119,9 +122,19 @@ pub fn write_verdict(
 ) -> Result<VerdictRecorded, TaskError> {
     let (parsed, canonical, rules) = match parsed {
         Ok(verdict) => {
-            let (verdict, rules) = redact_verdict(&verdict, redactor);
+            let original = verdict.clone();
+            let (clean, rules) = redact_verdict(&verdict, redactor);
+            let verdict = clean;
             let canonical = canonical_json(&verdict);
-            if canonical.chars().count() > MAX_TEXT_CHARS {
+            if categories_masked(&original, &verdict) {
+                // A category the redactor changed no longer matches `^[a-z_]{1,40}$`, and a
+                // later round comparison on it would compare masked text: not a verdict.
+                (
+                    Err(ReviewVerdictError::BadJson),
+                    String::new(),
+                    BTreeSet::new(),
+                )
+            } else if canonical.chars().count() > MAX_TEXT_CHARS {
                 (
                     Err(ReviewVerdictError::TooLarge),
                     String::new(),
@@ -197,6 +210,18 @@ pub fn write_verdict(
         }),
     )?;
     Ok(recorded)
+}
+
+/// Some finding's category differs after redaction (a secret in it was masked).
+fn categories_masked(before: &Verdict, after: &Verdict) -> bool {
+    let cats = |v: &Verdict| -> Vec<String> {
+        v.blocking
+            .iter()
+            .chain(&v.suggestions)
+            .map(|f| f.category.clone())
+            .collect()
+    };
+    cats(before) != cats(after)
 }
 
 fn orchestrator() -> Actor {

@@ -29,7 +29,7 @@ use tokio::sync::watch;
 
 use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
-    PhaseExit, ProjectServices, TaskError, TaskGuard, TaskService,
+    PhaseExit, ProjectServices, ShutdownSite, TaskError, TaskGuard, TaskService,
 };
 use crate::session_runtime::{PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime};
 use crate::OrchestratorError;
@@ -104,7 +104,7 @@ fn restored_state(phase: ResumePhase) -> Option<TaskState> {
 }
 
 /// Auth values of the adapter (at least 8 characters), scrubbed from what the session stores.
-fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
+pub(crate) fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
     adapter
         .auth_env_names
         .iter()
@@ -115,8 +115,8 @@ fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
 
 /// One preparation of a task: its `launch_aborts` generation and the receiver of its abort flag.
 pub(crate) struct Prep {
-    generation: u64,
-    abort: watch::Receiver<bool>,
+    pub(crate) generation: u64,
+    pub(crate) abort: watch::Receiver<bool>,
 }
 
 /// What the launch path does after `launch` returned.
@@ -382,7 +382,7 @@ impl TaskService {
     }
 
     /// The worktree as a checked `Cwd` (P5-3 `task_scope`, probed again now).
-    async fn task_cwd(
+    pub(crate) async fn task_cwd(
         &self,
         project: &ProjectServices,
         plan: &WorktreePlan,
@@ -403,7 +403,7 @@ impl TaskService {
     /// (after a restart; it wins over a different adapter of a later session), else, for a
     /// `task.created` written before that field existed, the adapter of the task's latest session.
     /// A `task.created` that does not decode is an error, not a reason to fall back.
-    async fn adapter_of(&self, task: &TaskId) -> Result<Option<AdapterId>, TaskError> {
+    pub(crate) async fn adapter_of(&self, task: &TaskId) -> Result<Option<AdapterId>, TaskError> {
         if let Some(meta) = lock(&self.inner.meta).get(task) {
             return Ok(Some(meta.adapter.clone()));
         }
@@ -539,8 +539,18 @@ impl TaskService {
             }
         };
         self.register_session(task, &rt);
+        // The review round of a task that resumes into `review` (T06) starts under the lock that
+        // wrote T06, like the one after T23.
+        let review = if to == TaskState::Review {
+            self.start_review_locked(&guard, task).await
+        } else {
+            None
+        };
         drop(guard);
         self.kick();
+        if let Some(start) = review {
+            self.spawn_reviewer(task.clone(), start);
+        }
         let prompt = match (to, had_previous) {
             (TaskState::Running, false) => Prompt::First,
             (TaskState::Running, true) => Prompt::Handoff,
@@ -584,7 +594,7 @@ impl TaskService {
         Ok(())
     }
 
-    async fn issue_url(&self, task: &TaskId) -> Result<Option<String>, TaskError> {
+    pub(crate) async fn issue_url(&self, task: &TaskId) -> Result<Option<String>, TaskError> {
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         blocking(move || {
             Ok(store.transact(|tx| {
@@ -601,7 +611,7 @@ impl TaskService {
 
     /// Adds the runtime to `sessions` and starts its unexpected-close watcher. Called under the
     /// task lock, so a phase exit sees the session as registered.
-    fn register_session(&self, task: &TaskId, rt: &Arc<SessionRuntime>) {
+    pub(crate) fn register_session(&self, task: &TaskId, rt: &Arc<SessionRuntime>) {
         lock(&self.inner.sessions).insert(rt.session_id().clone(), Arc::clone(rt));
         self.spawn_watcher(task.clone(), rt);
     }
@@ -710,7 +720,10 @@ impl TaskService {
             }
             let rt = lock(&self.inner.sessions).get(&row.id).cloned();
             let closed = match rt {
-                Some(rt) => rt.shutdown(outcome).await,
+                Some(rt) => {
+                    self.shutdown_session(ShutdownSite::PhaseExit, &rt, outcome)
+                        .await
+                }
                 None if row.state == SessionState::Disconnected => {
                     SessionRuntime::close_disconnected(
                         Arc::clone(&self.inner.deps.store),
@@ -772,7 +785,24 @@ impl TaskService {
             ),
             CloseReason::ShutDown => return Ok(()),
         };
-        let _guard = self.lock_task(task).await;
+        let guard = self.lock_task(task).await;
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let rows = blocking(move || Ok(store.sessions_of(&id)?)).await?;
+        if let Some(reviewer) = rows
+            .iter()
+            .find(|s| s.id == *session && s.role == SessionRole::Review)
+        {
+            return self
+                .reviewer_closed(
+                    &guard,
+                    task,
+                    session,
+                    &reviewer.adapter_id,
+                    interruption,
+                    actor,
+                )
+                .await;
+        }
         let current = self.current_coding_session(task).await?;
         let Some((current, _)) = current.filter(|(id, _)| id == session) else {
             return Ok(());
@@ -899,6 +929,7 @@ mod tests {
                     dir.join("trust.json"),
                     dir.join("rules.json"),
                 )),
+                redactor: Arc::new(agentdock_core::redact::Redactor::new(&[], &[])),
                 projects: Arc::new(|_: &agentdock_core::ProjectId| None),
                 adapters: Arc::new(|_: &AdapterId| None),
             },

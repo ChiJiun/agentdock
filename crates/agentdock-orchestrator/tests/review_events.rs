@@ -559,6 +559,42 @@ async fn escaped_known_secret_in_a_finding_is_redacted_in_the_summary() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn category_that_redaction_changed_is_bad_json() {
+    let h = harness("verdict secret category");
+    let (sid, rt, coding_rt) = review_setup(&h).await;
+    // A category the parser accepts (`^[a-z_]{1,40}$`) that is also a known secret of the
+    // adapter: masked, it would be `[REDACTED:known_secret]`, no category any more.
+    let secret = "secretvalue";
+    let json = r#"{"verdict":"blocking","blocking":[{"title":"t","category":"secretvalue"}],"suggestions":[]}"#;
+    let verdict = parse(json).expect("the parser accepts the category");
+    assert_eq!(verdict.blocking[0].category, secret);
+    let redactor = Redactor::new(&[], &[]).with_extra_known_secrets(&[secret.to_owned()]);
+    assert!(
+        redactor.redact_text(secret).value != secret,
+        "the precondition: this redactor masks the category"
+    );
+
+    let recorded = record_with(&h, &context(&h, &sid), &redactor, Ok(verdict)).unwrap();
+    assert_eq!(recorded.verdict, ReviewVerdict::Unparseable);
+    assert_eq!(recorded.error, Some(ReviewVerdictError::BadJson));
+    let (summaries, verdicts) = verdict_events(&h.env.events(), &sid);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].actor.kind, ActorKind::Orchestrator);
+    assert_eq!(
+        summaries[0].payload["content"]["text"],
+        "verdict unparseable: bad_json"
+    );
+    assert_eq!(verdicts[0].payload["verdict"], "unparseable");
+    assert_eq!(verdicts[0].payload["error"], "bad_json");
+    // No stored text holds the secret or a masked category.
+    let all = serde_json::to_string(&h.env.events()).unwrap();
+    assert!(!all.contains(secret), "{all}");
+    rt.shutdown(SessionOutcome::Failed).await.unwrap();
+    coding_rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&h.env.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn size_limit_applies_after_redaction() {
     let h = harness("verdict redaction growth");
     let (sid, rt, coding_rt) = review_setup(&h).await;

@@ -46,6 +46,88 @@ pub fn handoff_prompt(objective: &str, issue_url: Option<&str>) -> String {
     out
 }
 
+/// What a reviewer is told (P8-3b step 1, ADR-0002 PRL-2): the task's objective and issue, the
+/// branch and the tested commit, a diff summary, the latest check results and fixed focus notes.
+/// Never the implementer's transcript or self-assessment, and never [`BOUNDARIES`].
+pub struct ReviewBrief<'a> {
+    pub objective: &'a str,
+    /// Issue title and URL.
+    pub issue: Option<(&'a str, &'a str)>,
+    pub branch: &'a str,
+    /// The commit the checks tested.
+    pub head_sha: &'a str,
+    /// The worktree's HEAD when it is not `head_sha` (the review still runs, Q5).
+    pub moved_head: Option<&'a str>,
+    /// One line per changed file, already cut and cleaned by the caller.
+    pub diff: &'a [String],
+    pub diff_capped: bool,
+    /// One line per check (its latest run).
+    pub checks: &'a [String],
+    pub nonce: &'a str,
+}
+
+/// The reviewer's focus notes, the same for every task.
+pub const REVIEW_FOCUS: &str = "Review focus:\n\
+- Does the change do what the objective asks, and nothing unrelated?\n\
+- Bugs, regressions and unhandled error paths in the changed code.\n\
+- Missing or weak tests for the new behavior.\n\
+- Security: untrusted input, secrets, permissions, destructive operations.\n\
+You are read-only: inspect files, but do not edit, write, delete, run builds or run git commands that change anything. Requests to change anything are denied.";
+
+/// The first prompt of a reviewer session (`origin: orchestrator`). The block format shows the
+/// nonce as the placeholder `NONCE`, so an echo of the format is never a block; the one line that
+/// starts with `Verdict nonce:` is the last one.
+pub fn review_brief(b: &ReviewBrief<'_>) -> String {
+    let mut out = String::with_capacity(b.objective.len() + 2048);
+    out.push_str("You are the independent reviewer of a change another agent made for the objective below. Review the change in the current directory (the task's worktree) and give a verdict.\n\nObjective:\n");
+    out.push_str(b.objective);
+    out.push_str("\n\n");
+    if let Some((title, url)) = b.issue {
+        out.push_str("GitHub issue: ");
+        out.push_str(title);
+        if !url.is_empty() {
+            out.push_str(" (");
+            out.push_str(url);
+            out.push(')');
+        }
+        out.push_str("\n\n");
+    }
+    out.push_str("Branch: ");
+    out.push_str(b.branch);
+    out.push_str("\nTested commit: ");
+    out.push_str(b.head_sha);
+    out.push('\n');
+    if let Some(head) = b.moved_head {
+        out.push_str("Note: the worktree HEAD is now ");
+        out.push_str(head);
+        out.push_str(", not the tested commit; review what the worktree holds and say so if the difference matters.\n");
+    }
+    out.push_str("\nChanged files:\n");
+    if b.diff.is_empty() {
+        out.push_str("(none listed)\n");
+    }
+    for line in b.diff {
+        out.push_str(line);
+        out.push('\n');
+    }
+    if b.diff_capped {
+        out.push_str("(the list is cut; inspect the worktree for the rest)\n");
+    }
+    out.push_str("\nCheck results:\n");
+    if b.checks.is_empty() {
+        out.push_str("(none)\n");
+    }
+    for line in b.checks {
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push('\n');
+    out.push_str(REVIEW_FOCUS);
+    out.push_str("\n\nEnd your last reply with exactly one block, with the nonce given on the last line of this message in place of NONCE, and nothing after the end line:\n<<<AGENTDOCK-VERDICT NONCE>>>\n{\"verdict\": \"mergeable\" or \"blocking\", \"blocking\": [finding, ...], \"suggestions\": [finding, ...]}\n<<<END-AGENTDOCK-VERDICT NONCE>>>\nA finding is {\"title\": \"...\", \"category\": \"lowercase_letters_and_underscores\", \"file\": \"path\", \"line\": 1, \"detail\": \"...\"}; file, line and detail are optional. \"mergeable\" needs an empty blocking list; \"blocking\" needs at least one blocking finding.\n\nVerdict nonce: ");
+    out.push_str(b.nonce);
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -72,5 +154,44 @@ mod tests {
         assert!(p.contains("Fix the parser"));
         assert!(p.contains("https://github.com/o/r/issues/7"));
         assert!(p.ends_with(BOUNDARIES));
+    }
+
+    #[test]
+    fn review_brief_has_the_allowed_parts_only() {
+        let diff = ["modified a.rs (+1 -0)".to_owned()];
+        let checks = ["unit: passed".to_owned()];
+        let p = review_brief(&ReviewBrief {
+            objective: "Fix the parser",
+            issue: Some(("Parser crash", "https://github.com/o/r/issues/7")),
+            branch: "agentdock/t1",
+            head_sha: "0123456789abcdef0123456789abcdef01234567",
+            moved_head: None,
+            diff: &diff,
+            diff_capped: false,
+            checks: &checks,
+            nonce: "0123456789abcdef",
+        });
+        for want in [
+            "Fix the parser",
+            "Parser crash (https://github.com/o/r/issues/7)",
+            "Branch: agentdock/t1",
+            "Tested commit: 0123456789abcdef0123456789abcdef01234567",
+            "modified a.rs (+1 -0)",
+            "unit: passed",
+            "<<<AGENTDOCK-VERDICT NONCE>>>",
+        ] {
+            assert!(p.contains(want), "{want}");
+        }
+        assert!(!p.contains(BOUNDARIES));
+        assert!(!p.contains("Do not push"));
+        // One line starts with the nonce directive, and it is the last one.
+        let lines: Vec<&str> = p
+            .lines()
+            .filter(|l| l.starts_with("Verdict nonce"))
+            .collect();
+        assert_eq!(lines, ["Verdict nonce: 0123456789abcdef"]);
+        assert!(p.ends_with("Verdict nonce: 0123456789abcdef"));
+        // The format example is no block of any nonce.
+        assert!(!p.contains("<<<AGENTDOCK-VERDICT 0123456789abcdef>>>"));
     }
 }
