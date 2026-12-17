@@ -752,23 +752,34 @@ mod tests {
         let (short, cut) = read_log_tail(&dir, &artifact("sha256/short.log")).unwrap();
         assert_eq!((short.as_slice(), cut), (&b"tiny"[..], false));
         // A link inside the root that points outside it is not followed.
-        if link_file(
-            &dir.join("outside.log"),
-            &dir.join("sha256").join("link.log"),
-        ) {
-            let err = read_log_tail(&dir, &artifact("sha256/link.log")).unwrap_err();
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        std::fs::write(dir.join("elsewhere").join("x.log"), b"outside").unwrap();
+        if link_dir(&dir.join("elsewhere"), &dir.join("sha256").join("jump")) {
+            let err = read_log_tail(&root, &artifact("jump/x.log")).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         } else {
-            eprintln!("skipped: this account cannot create symbolic links");
+            eprintln!("skipped: this account cannot create directory links");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn link_file(target: &Path, link: &Path) -> bool {
+    /// A directory link (a junction when symbolic links are not allowed on Windows).
+    fn link_dir(target: &Path, link: &Path) -> bool {
         #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_file(target, link);
+        {
+            let junction = std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            junction || std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
         #[cfg(unix)]
-        let made = std::os::unix::fs::symlink(target, link);
-        made.is_ok()
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
     }
 }
