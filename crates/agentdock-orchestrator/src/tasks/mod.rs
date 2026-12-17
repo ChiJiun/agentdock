@@ -29,8 +29,11 @@ pub mod pr_phase;
 pub mod projection;
 pub mod prompts;
 mod repair;
+pub mod review_events;
 mod scheduler;
 pub mod stop;
+pub mod turn_text;
+pub mod verdict;
 mod verify;
 
 use std::collections::HashMap;
@@ -156,6 +159,11 @@ pub enum TaskError {
     /// acceptance items (as sets). `ids` are the current ones; nothing was written.
     #[error("the unverified acceptance items changed")]
     UnverifiedItems { ids: Vec<String> },
+    /// A review command (P8-3b) while a reviewer session of the task is open. `close_failed`:
+    /// no review round is in flight, but a review session is still open because its shutdown
+    /// failed; only pause or cancel close it.
+    #[error("the reviewer is still running")]
+    ReviewerRunning { close_failed: bool },
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     /// `stop_turn`: the task's coding session is not running a turn.

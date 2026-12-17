@@ -70,4 +70,49 @@ mod tests {
         ];
         assert_eq!(stop_reason(&history, 3), Some(RepairStopReason::MaxRounds));
     }
+
+    #[test]
+    fn under_limit_continues() {
+        let history = [
+            round(TaskState::Verifying, &["a"]),
+            round(TaskState::Verifying, &["b"]),
+        ];
+        assert_eq!(stop_reason(&history, 3), None);
+        assert_eq!(stop_reason(&[], 3), None);
+    }
+
+    #[test]
+    fn max_rounds_stops() {
+        let history = [
+            round(TaskState::Review, &["a"]),
+            round(TaskState::Review, &["b"]),
+            round(TaskState::Review, &["c"]),
+            round(TaskState::Review, &["d"]),
+        ];
+        assert_eq!(stop_reason(&history, 3), Some(RepairStopReason::MaxRounds));
+        // Exactly `max_rounds` rounds still continue.
+        assert_eq!(stop_reason(&history[..3], 3), None);
+    }
+
+    #[test]
+    fn same_failure_twice_stops() {
+        let history = [
+            round(TaskState::Verifying, &["lint"]),
+            round(TaskState::Verifying, &["unit"]),
+            round(TaskState::Verifying, &["unit"]),
+        ];
+        assert_eq!(
+            stop_reason(&history, 3),
+            Some(RepairStopReason::SameFailureTwice)
+        );
+    }
+
+    #[test]
+    fn same_set_in_different_phase_is_not_repeat() {
+        let history = [
+            round(TaskState::Verifying, &["x"]),
+            round(TaskState::Review, &["x"]),
+        ];
+        assert_eq!(stop_reason(&history, 3), None);
+    }
 }
