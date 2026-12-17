@@ -3240,6 +3240,51 @@ async fn opaque_edit_asks_with_edit_allow() {
     }
 }
 
+/// A Codex patch with a diff of another file is not a visible edit (#252 review): it asks under a
+/// `workspace_edit` Allow rule, and a diff path outside the worktree is denied by the scope.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fake_diff_asks_with_edit_allow() {
+    const HAND: &str = r#"{"version": 1, "rules": [{"id": "edits", "class": "workspace_edit", "decision": "allow"}]}"#;
+    for (file, rule) in [(UI_EDIT, "ui.auto.workspace_edit"), (HAND, "edits")] {
+        let h = harness("fake diff", Rules::File(file));
+        let (rt, sw) = switched(&h).await;
+        std::fs::write(h.env.workdir.join("c.txt"), "c").unwrap();
+        // Precondition: Gemini's edit of the same file is approved.
+        auto(
+            &h,
+            &rt,
+            &sw,
+            gemini_edit(&h.env.workdir.join("a.txt")),
+            rule,
+        )
+        .await;
+        let diff =
+            |path: &str| json!({"type": "diff", "path": path, "oldText": "a", "newText": "b"});
+        let a = abs(&h, "a.txt");
+        let mut fake = codex_patch(&a);
+        fake["content"] = json!([diff(&abs(&h, "c.txt"))]);
+        let c = facts(&h, &fake);
+        assert_eq!(c.class, PolicyClass::WorkspaceEdit);
+        assert!(c.exclusions.delete_or_move);
+        asks(&h, &rt, &sw, fake, WireClass::WorkspaceEdit).await;
+        // A diff of the location next to one outside the worktree.
+        let outside = h.env.dir.path().join("outside.txt");
+        let mut out = codex_patch(&a);
+        out["content"] = json!([diff(&a), diff(&outside.to_string_lossy())]);
+        assert_eq!(facts(&h, &out).class, PolicyClass::Unclassified);
+        *sw.tool_call.lock().unwrap() = out;
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1);
+        assert_eq!(r[before].payload["state"], "denied");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy);
+        assert_eq!(r[before].payload["policy_rule_id"], "builtin.path_scope");
+        assert!(!outside.exists());
+        finish_command_session(h, rt).await;
+    }
+}
+
 /// A think that names no `THINK_FIELDS` (Gemini's `Kind.Agent`, remote agent calls) asks under a
 /// `read_only` Allow rule; Claude's Task and a think with a thought are approved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
