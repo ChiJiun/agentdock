@@ -4,7 +4,10 @@
 import { readFileSync, appendFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-export const AREAS = ['frontend', 'rust', 'deny'];
+// `packets` runs docs/tasks/lint_packets.py (frontend.yml); only the packet files feed it, and it
+// compares them with origin/main, so code changes do not change its result.
+export const AREAS = ['frontend', 'rust', 'deny', 'packets'];
+const PACKETS_DIR = 'docs/tasks/';
 
 // Files outside docs/contracts that tests read; keep in sync with ci-changes.test.mjs.
 export const DOCS_READ_BY_RUST = ['docs/tasks/P5-1-git-cli-wrapper.md'];
@@ -22,7 +25,8 @@ export function areasForPath(path) {
     return p.startsWith('src-tauri/') ? ['frontend', 'rust', 'deny'] : ['rust', 'deny'];
   }
   if (p.startsWith('docs/contracts/')) return ['frontend', 'rust'];
-  if (DOCS_READ_BY_RUST.includes(p)) return ['rust'];
+  if (DOCS_READ_BY_RUST.includes(p)) return p.startsWith(PACKETS_DIR) ? ['rust', 'packets'] : ['rust'];
+  if (p.startsWith(PACKETS_DIR)) return ['packets'];
   if (p.startsWith('docs/') || (p.endsWith('.md') && !p.includes('/'))) return [];
   if (p.startsWith('src-tauri/')) return ['frontend', 'rust'];
   if (p.startsWith('crates/')) return ['rust'];

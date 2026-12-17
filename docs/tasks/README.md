@@ -11,7 +11,7 @@ Status: Proposed. Date: 2026-11-22. Scope: alpha only (issue #51 gates). Line nu
 3. Implement test-first; run every §7 command yourself. Windows-only items are satisfied only by a passing `windows-latest` job that actually ran the named test.
 4. Reviewers (Codex / Claude Code) use the packet's §12 checklist plus CONVENTIONS §6 invariants.
 5. If a packet contradicts an ADR or contract, the ADR/contract wins; write the contradiction in the PR.
-6. After editing any packet or this README, run `python -B -I docs/tasks/lint_packets.py`; it must report 0 violations (CONVENTIONS §0 rule 11). It is not in CI yet.
+6. After editing any packet or this README, run `python -B -I docs/tasks/lint_packets.py`; it must report 0 violations (CONVENTIONS §0 rule 11). CI runs it with `--base origin/main` (job `lint-packets` in `.github/workflows/frontend.yml`) on every pull request that changes `docs/tasks/`.
 7. A packet that creates or moves a UI component also updates [ui-mount-map.md](ui-mount-map.md): every component has a packet that mounts it (screen, condition, entry), or a named later phase and a line in "Not yet covered". The same file maps each P9-2b walkthrough step to its packet, component and IPC command (review round 3 of PR #148).
 
 ## Packet index
