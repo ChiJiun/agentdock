@@ -31,6 +31,8 @@ pub const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 /// One below the schema's `TierBasis.evidence` `maxItems`: one slot is left for the declaration.
 pub const MAX_EVIDENCE: usize = MAX_TIER_EVIDENCE - 1;
 const DEADLINE_EVERY: usize = 1_000;
+/// Top-level keys that override which package a name resolves to.
+const NPM_REPLACEMENTS: [&str; 3] = ["overrides", "resolutions", "pnpm"];
 const NPM_SECTIONS: [&str; 4] = [
     "dependencies",
     "devDependencies",
@@ -507,6 +509,20 @@ fn manifest_kind(rel: &str) -> Option<Ecosystem> {
     }
 }
 
+/// A `.txt` that is, by pip convention, a requirements or constraints file the detector does not
+/// read (`requirements_dev.txt`, `dev-requirements.txt`, `requirements/base.txt`,
+/// `constraints-ci.txt`): never documentation.
+fn requirements_like(rel: &str) -> bool {
+    let name = basename(rel).to_ascii_lowercase();
+    let dirs = rel.rsplit_once('/').map_or("", |(dirs, _)| dirs);
+    name.ends_with(".txt")
+        && (name.contains("requirements")
+            || name.starts_with("constraints")
+            || dirs
+                .split('/')
+                .any(|d| d.eq_ignore_ascii_case("requirements")))
+}
+
 fn wanted_names(rules: &TierRules) -> BTreeSet<(Ecosystem, String)> {
     let mut wanted = BTreeSet::new();
     for signal in rules
@@ -646,11 +662,13 @@ fn manifest_names(ecosystem: Ecosystem, bytes: &[u8]) -> (Vec<String>, bool) {
     (names, decoded && parsed)
 }
 
-/// TOML basic-string `\uXXXX` / `\UXXXXXXXX` escapes decoded anywhere in the text (also in
-/// literal strings and comments: extra names only make the suggestion stricter); any other
-/// escape, `\\` included, is kept as written. The flag is false when a backslash is followed by
-/// anything but `b t n f r " \\`, white space (a line-ending backslash) or a decodable `\u` /
-/// `\U` (a newer TOML edition adds more escapes, such as `\x`): the names are then not trusted.
+/// TOML basic-string `\uXXXX` / `\UXXXXXXXX` (and the newer `\xHH`) escapes decoded anywhere in the
+/// text (also in literal strings and comments: extra names only make the suggestion stricter). A
+/// backslash followed by white space is a line-ending backslash: it and all white space after it
+/// are dropped, so a name split over two lines is joined (`"""async-\` newline `stripe"""`). Any
+/// other escape, `\\` included, is kept as written. The flag is false when the text has a
+/// line-ending backslash or a backslash followed by anything but `b t n f r " \\` or a
+/// decodable `\u` / `\U` / `\x`: the names are then not trusted.
 fn toml_unescape(text: &str) -> (String, bool) {
     let mut known = true;
     let mut out = String::with_capacity(text.len());
@@ -661,6 +679,7 @@ fn toml_unescape(text: &str) -> (String, bool) {
         let digits = match tail.as_bytes().get(1) {
             Some(b'u') => 4,
             Some(b'U') => 8,
+            Some(b'x') => 2,
             _ => 0,
         };
         let decoded = tail
@@ -674,13 +693,18 @@ fn toml_unescape(text: &str) -> (String, bool) {
                 2 + digits
             }
             None => {
-                let next = tail.get(1..).and_then(|t| t.chars().next());
-                known &= next.is_some_and(|c| {
-                    matches!(c, 'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\') || c.is_whitespace()
-                });
-                let used = 1 + next.map_or(0, char::len_utf8);
-                out.push_str(tail.get(..used).unwrap_or_default());
-                used
+                let after = tail.get(1..).unwrap_or_default();
+                let next = after.chars().next();
+                if next.is_some_and(char::is_whitespace) {
+                    known = false;
+                    tail.len() - after.trim_start().len()
+                } else {
+                    known &=
+                        next.is_some_and(|c| matches!(c, 'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\'));
+                    let used = 1 + next.map_or(0, char::len_utf8);
+                    out.push_str(tail.get(..used).unwrap_or_default());
+                    used
+                }
             }
         };
         rest = tail.get(used..).unwrap_or_default();
@@ -737,10 +761,16 @@ struct NpmNames {
     complete: bool,
 }
 
-/// `npm:<name>[@<range>]` adds `<name>`; a spec with `:` or `/` (git, URL, `file:`, a GitHub
-/// shorthand, a path) is not read; `workspace:` names a package of the same repository.
+/// `npm:<name>[@<range>]` (the prefix in any case, as npm reads it) adds `<name>`; a spec with `:`
+/// or `/` (git, URL, `file:`, a GitHub shorthand, a path) or one that names a local path or
+/// tarball without them (`.`, `..\x`, `x-1.tgz`) is not read, and the name its file name starts
+/// with is added; `workspace:` names a package of the same repository.
 fn npm_spec(spec: &str, found: &mut NpmNames) {
-    let range = match spec.strip_prefix("npm:") {
+    let alias = spec
+        .get(..4)
+        .filter(|p| p.eq_ignore_ascii_case("npm:"))
+        .and_then(|_| spec.get(4..));
+    let range = match alias {
         Some(alias) => {
             // A scoped name starts with `@`; the version follows the next `@`.
             let at = alias
@@ -751,9 +781,29 @@ fn npm_spec(spec: &str, found: &mut NpmNames) {
             alias.get(at + 1..).unwrap_or_default()
         }
         None if spec.starts_with("workspace:") => "",
-        None => spec,
+        None => {
+            if npm_local_path(spec) {
+                found.complete = false;
+                found.names.extend(pip_archive_name(spec));
+            }
+            spec
+        }
     };
     found.complete &= !range.contains([':', '/']);
+}
+
+const NPM_ARCHIVES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
+
+/// npm takes a spec that starts with `.`, `~/`, `/` or `\`, a drive letter, or ends in a tarball
+/// extension as a local directory or file.
+fn npm_local_path(spec: &str) -> bool {
+    let lower = spec.to_ascii_lowercase();
+    let mut chars = spec.chars();
+    let drive = chars.next().is_some_and(|c| c.is_ascii_alphabetic()) && chars.next() == Some(':');
+    spec.starts_with(['.', '/', '\\'])
+        || spec.starts_with("~/")
+        || drive
+        || NPM_ARCHIVES.iter().any(|e| lower.ends_with(e))
 }
 
 struct NpmTop<'a>(&'a mut NpmNames);
@@ -770,6 +820,10 @@ impl<'de> Visitor<'de> for NpmTop<'_> {
         while let Some(key) = map.next_key::<String>()? {
             if NPM_SECTIONS.contains(&key.as_str()) {
                 map.next_value_seed(NpmSection(&mut *names))?;
+            } else if NPM_REPLACEMENTS.contains(&key.as_str()) {
+                // These replace what a dependency resolves to (an alias, a path) and are not read.
+                names.complete = false;
+                map.next_value::<IgnoredAny>()?;
             } else {
                 map.next_value::<IgnoredAny>()?;
             }
@@ -1033,6 +1087,8 @@ fn pip_names(text: &str) -> (Vec<String>, bool) {
         }
         joined.push_str(part);
         let line = joined.trim();
+        // pip expands `${VAR}` in a requirements file from its environment.
+        complete &= !line.contains("${");
         if line.starts_with('-') {
             let option = line.split(|c: char| c.is_whitespace() || c == '=').next();
             complete &= option.is_some_and(|o| PIP_OPTIONS.contains(&o));
@@ -1150,6 +1206,7 @@ fn hits(signal: &TierSignal, facts: &RepoFacts) -> Vec<(Option<String>, Option<S
         TierSignal::OnlyDocs { extensions } => {
             let doc = |f: &String| {
                 manifest_kind(f).is_none()
+                    && !requirements_like(f)
                     && extension(f)
                         .is_some_and(|e| extensions.iter().any(|d| e.eq_ignore_ascii_case(d)))
             };
@@ -1476,15 +1533,20 @@ mod tests {
             touch(repo.path(), &format!("f{i:04}.md"));
         }
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut reached = false;
         let facts = with_hooks(repo.path(), deadline, {
             Hooks {
                 before_read_dir: &mut |_| {
                     let left = deadline.saturating_duration_since(Instant::now());
                     std::thread::sleep(left + Duration::from_millis(20));
+                    reached = true;
                 },
                 before_open: &mut |_| {},
             }
         });
+        // The hook runs after the check before `read_dir`: on a machine so slow that the deadline
+        // passed before it, the walk would stop there and this test would prove nothing.
+        assert!(reached, "the deadline passed before the directory was read");
         assert!(facts.files.is_empty(), "{}", facts.files.len());
         assert!(facts.stopped_by_deadline);
         assert!(facts.listing_truncated);
@@ -1561,8 +1623,20 @@ mod tests {
             "u/r",
             "./x",
             "npm:q@git+https://x",
+            // A local path or tarball without `:` or `/` (npm reads these as files).
+            ".",
+            "..",
+            r"..\vendor\stripe",
+            r"\x",
+            "x-1.0.tgz",
+            "X-1.0.TAR.GZ",
+            "x.tar",
+            "C:x",
         ] {
-            let json = format!(r#"{{"dependencies": {{"a": "{spec}"}}}}"#);
+            let json = format!(
+                r#"{{"dependencies": {{"a": "{}"}}}}"#,
+                spec.replace('\\', "\\\\")
+            );
             assert!(!npm_names(json.as_bytes()).1, "{spec}");
         }
 
@@ -1577,12 +1651,24 @@ mod tests {
         // `from_str_radix` alone would take a sign.
         assert_eq!(toml_unescape(r"\u+041"), (r"\u+041".to_string(), false));
         // An escape the known list lacks is not trusted; the known ones are.
-        for unknown in [r"\x71", r"\e", r"a\", r"\é"] {
+        for unknown in [r"\xzz", r"\e", r"a\", r"\é", r"\x7"] {
             assert!(!toml_unescape(unknown).1, "{unknown}");
         }
-        for plain in [r#"\b\t\n\f\r\"\\"#, "a\\\n  b", "C:/x"] {
+        assert_eq!(toml_unescape(r"\x71"), ("q".to_string(), true));
+        for plain in [r#"\b\t\n\f\r\"\\"#, "C:/x"] {
             assert!(toml_unescape(plain).1, "{plain}");
         }
+        // A line-ending backslash drops itself and all white space after it, so a name split over
+        // two lines is joined for the token scan, and the text is not trusted.
+        for split in ["a\\\n  b", "a\\\r\n\t b", "a\\ \n\n b"] {
+            assert_eq!(toml_unescape(split), ("ab".to_string(), false), "{split:?}");
+        }
+        let (names, complete) = manifest_names(
+            Ecosystem::Cargo,
+            b"[dependencies.pay]\npackage = \"\"\"async-\\\n    stripe\"\"\"\n",
+        );
+        assert!(names.iter().any(|n| n == "async-stripe"), "{names:?}");
+        assert!(!complete);
         let (names, complete) =
             manifest_names(Ecosystem::Cargo, b"[dependencies]\n\"\\u0071\" = 1\n");
         assert!(names.iter().any(|n| n == "q"), "{names:?}");

@@ -216,6 +216,12 @@ fn only_docs_false_when_empty_or_truncated() {
         "src/cmakelists.TXT",
         "requirements.txt",
         "py/requirements-dev.txt",
+        "requirements_dev.txt",
+        "dev-requirements.txt",
+        "requirements.dev.txt",
+        "Requirements/base.txt",
+        "py/requirements/base.txt",
+        "constraints-ci.txt",
     ] {
         assert_eq!(
             detect(&facts(&["README.md", other], false), &rules).tier,
@@ -223,10 +229,13 @@ fn only_docs_false_when_empty_or_truncated() {
             "{other}"
         );
     }
-    assert_eq!(
-        detect(&facts(&["README.md", "notes.txt"], false), &rules).tier,
-        PolicyTier::Tier0
-    );
+    for doc in ["notes.txt", "docs/requirements.md", "requirements/README.md"] {
+        assert_eq!(
+            detect(&facts(&["README.md", doc], false), &rules).tier,
+            PolicyTier::Tier0,
+            "{doc}"
+        );
+    }
 
     // The signal itself refuses a truncated listing, also in a rule above tier 2.
     let strict = table(
@@ -688,11 +697,106 @@ fn hostile_manifests_fail_safe() {
             true,
             true,
         ),
-        // An escape outside the known list (a newer TOML edition has `\x`) makes the manifest
-        // incomplete, so the listing counts as truncated.
+        // `\x` (a newer TOML edition) is decoded like `\u`; an escape outside the known list
+        // makes the manifest incomplete, so the listing counts as truncated.
         (
             "Cargo.toml",
-            b"[dependencies]\n\"\\x73tripe\" = \"1\"\n".to_vec(),
+            b"[dependencies]\n\"async-\\x73tripe\" = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"\\q\" = \"1\"\n".to_vec(),
+            false,
+            true,
+        ),
+        // A line-ending backslash in a multi-line basic string joins the lines: Cargo reads the
+        // package name `async-stripe`.
+        (
+            "Cargo.toml",
+            b"[dependencies.pay]\npackage = \"\"\"async-\\\n    stripe\"\"\"\nversion = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies.pay]\r\npackage = \"\"\"async-\\\r\n    stripe\"\"\"\r\nversion = \"1\"\r\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\npay = { package = \"\"\"async-\\\n  stripe\"\"\", version = \"1\" }\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\r\npay = { package = \"\"\"async-\\\r\n  stripe\"\"\", version = \"1\" }\r\n".to_vec(),
+            true,
+            true,
+        ),
+        // npm: the `npm:` prefix in any case, and local paths or tarballs without `:` or `/`.
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "NPM:stripe@^14", "x": "Npm:y"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "stripe-7.0.0.tgz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "STRIPE-7.0.0.TGZ"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "..\\vendor\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "."}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": ".."}}"#.to_vec(),
+            false,
+            true,
+        ),
+        // Keys that change what a name resolves to are not read.
+        (
+            "package.json",
+            br#"{"overrides": {"x": "npm:stripe"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"resolutions": {"x": "npm:stripe"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"pnpm": {"overrides": {"x": "npm:stripe"}}}"#.to_vec(),
+            false,
+            true,
+        ),
+        // pip expands `${VAR}` from its environment.
+        (
+            "requirements.txt",
+            b"flask\n${PKG}\n".to_vec(),
             false,
             true,
         ),
@@ -710,6 +814,29 @@ fn hostile_manifests_fail_safe() {
         };
         assert_eq!(d.tier, want, "{name}: {label}");
         assert_eq!(facts.listing_truncated, truncated, "{name}: {label}");
+    }
+}
+
+/// A tier 4 dependency hidden by a line-ending backslash is found too, in both layouts and with
+/// both line endings.
+#[test]
+fn split_toml_name_still_tier4() {
+    let rules = builtin_tier_rules();
+    for content in [
+        "[dependencies.r]\npackage = \"\"\"openr\\\n   aft\"\"\"\n",
+        "[dependencies.r]\r\npackage = \"\"\"openr\\\r\n   aft\"\"\"\r\n",
+        "[dependencies]\nr = { package = \"\"\"openr\\\naft\"\"\", version = \"0.9\" }\n",
+        "[dependencies]\r\nr = { package = \"\"\"openr\\\r\naft\"\"\", version = \"0.9\" }\r\n",
+    ] {
+        let repo = tmp();
+        write(repo.path(), "Cargo.toml", content.as_bytes());
+        let facts = facts_of(repo.path());
+        assert_eq!(
+            detect(&facts, &rules).tier,
+            PolicyTier::Tier4,
+            "{content:?}"
+        );
+        assert!(facts.listing_truncated, "{content:?}");
     }
 }
 
