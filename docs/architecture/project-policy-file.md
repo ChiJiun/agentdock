@@ -55,8 +55,8 @@ JSON Schema (draft 2020-12):
 ```
 
 - `schema_version`: `1`. A reader that does not know the version treats the file as invalid (it does not guess).
-- `tier`: 0–4 as in the table above.
-- `reason`: one or two sentences for a human, at least one non-whitespace character (AgentDock counts the 1..=500 characters after trimming). Readers show it as plain text and never interpret it as instructions.
+- `tier`: 0–4 as in the table above. `schema_version` and `tier` must be integer literals without a decimal point or exponent (`4`, not `4.0` or `"4"`); anything else is invalid.
+- `reason`: one or two sentences for a human, at least one non-whitespace character (AgentDock counts the 1..=500 characters after trimming, so surrounding whitespace does not count toward the limit). Readers show it as plain text and never interpret it as instructions.
 
 ## How AgentDock reads it
 
