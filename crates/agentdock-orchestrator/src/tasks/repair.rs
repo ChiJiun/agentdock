@@ -80,13 +80,17 @@ fn phase_of(trigger: &str) -> Option<TaskState> {
 }
 
 /// T22, T27 and T38 in `seq` order (the input order does not matter), each with the `seq` at
-/// which the task last entered the phase it left.
+/// which the task last entered the phase it left. A "Retry" (T47, `retry_requested`) starts the
+/// count again: the rounds before the last one never count (owner decision, #227).
 pub(crate) fn round_events(changes: &[StateChange]) -> Vec<RoundEvent> {
     let mut sorted: Vec<&StateChange> = changes.iter().collect();
     sorted.sort_by_key(|c| c.seq);
     let mut entered: BTreeMap<&str, i64> = BTreeMap::new();
     let mut out = Vec::new();
     for c in sorted {
+        if c.trigger == TaskTrigger::RetryRequested.as_str() {
+            out.clear();
+        }
         if let Some(phase) = phase_of(&c.trigger) {
             let window_start = entered.get(c.from.as_str()).copied().unwrap_or(0);
             out.push(RoundEvent {
@@ -239,8 +243,9 @@ fn blocking_categories(
         .unwrap_or_default())
 }
 
-/// One [`Round`] per T22 / T27 / T38 in the task's events, in `seq` order: the repair history
-/// `stop_reason` needs. Built from the store each time, so a restart never resets it. The
+/// One [`Round`] per T22 / T27 / T38 in the task's events after the last Retry (T47), in `seq`
+/// order: the repair history `stop_reason` needs (one history for the verify, review and CI
+/// rounds, so a Retry resets all of them). Built from the store each time, so a restart never resets it. The
 /// failing set is the failed local checks of the verifying round (T22), the categories of the
 /// blocking verdict (T27) or the failed CI checks (T38).
 pub(crate) fn round_history(tx: &Tx<'_>, task: &TaskId) -> Result<Vec<Round>, TaskError> {
@@ -717,6 +722,24 @@ mod tests {
         assert_eq!(got, ["security", "tests"]);
         assert!(categories_of("not json").is_empty());
         assert!(categories_of(r#"{"blocking":[{"title":"x"}]}"#).is_empty());
+    }
+
+    #[test]
+    fn a_retry_starts_the_round_count_again() {
+        let changes = [
+            change(1, "task_scheduled", "queued", "preparing"),
+            change(5, "implementation_done", "running", "verifying"),
+            change(6, "checks_failed", "verifying", "running"),
+            change(7, "implementation_done", "running", "verifying"),
+            change(8, "repair_limit_reached", "verifying", "failed"),
+            change(9, "retry_requested", "failed", "queued"),
+            change(12, "implementation_done", "running", "verifying"),
+            change(13, "checks_failed", "verifying", "running"),
+        ];
+        let rounds = round_events(&changes);
+        assert_eq!(rounds.len(), 1, "{rounds:?}");
+        assert_eq!((rounds[0].seq, rounds[0].window_start), (13, 12));
+        assert_eq!(round_events(&changes[..5]).len(), 1, "before the retry");
     }
 
     #[test]

@@ -4326,3 +4326,36 @@ async fn repair_relaunch_overtaken_leaves_no_orphan_session() {
         assert_replays(&fx.store);
     }
 }
+
+/// Owner decision (#227): a Retry (T47) starts the repair count again. The same check that
+/// ended the task by `repair_limit` (T25) fails once after the retry: that is T22 and a repair
+/// prompt again, not T25 at once (the same failure twice in a row across the retry).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_after_repair_limit_counts_rounds_again() {
+    let fx = Fx::new("repair-retry").await;
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.fail_same_check_twice(&task).await;
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
+    assert_eq!(fx.count_trigger(&task, "repair_limit_reached"), 1);
+    fx.svc().retry(&task).await.unwrap();
+    assert_eq!(fx.count_trigger(&task, "retry_requested"), 1);
+    fx.wait_task(&task, TaskState::Running).await;
+    fx.wait_session(&task, SessionState::Idle).await;
+    let prompts_before = prompts(&fx.task_events(&task)).len();
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "the repair prompt after the retry", |evs| {
+        prompts(evs).len() == prompts_before + 1
+    })
+    .await;
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 2);
+    assert_eq!(
+        fx.count_trigger(&task, "repair_limit_reached"),
+        1,
+        "no second T25"
+    );
+    assert!(prompt_text(prompts(&evs).last().unwrap()).contains("Check: unit"));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
