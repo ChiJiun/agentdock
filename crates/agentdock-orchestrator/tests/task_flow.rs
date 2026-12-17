@@ -3749,11 +3749,13 @@ impl Fx {
     }
 
     /// A task whose failing check `unit` failed twice in a row: the second failure is T25.
+    /// Returns once the session is closed too: T25 is written before the sessions are closed.
     async fn fail_same_check_twice(&self, task: &TaskId) {
         self.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
         self.repair_round(task, 1).await;
         self.svc().implementation_done(task, None).await.unwrap();
         self.wait_task(task, TaskState::Failed).await;
+        self.wait_session(task, SessionState::Closed).await;
     }
 
     /// After "Done" with a failing check held at `verify_before_lock` (`reached`): the agent
