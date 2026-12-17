@@ -1624,13 +1624,25 @@ mod tests {
     #[test]
     fn node_prefix_refuses_a_network_share_node() {
         assert_eq!(
-            node_prefix(true, Path::new("\\\\server\\share\\node.exe")),
+            node_prefix(true, Path::new("//server/share/node.exe")),
             None
         );
         assert_eq!(
-            node_prefix(true, Path::new("\\/server\\share\\node.exe")),
-            None
+            node_prefix(true, Path::new("C:/nodejs/node.exe")),
+            Some(PathBuf::from("C:/nodejs"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn node_prefix_refuses_every_unc_spelling_of_a_node() {
+        for node in [
+            "\\\\server\\share\\node.exe",
+            "\\/server\\share\\node.exe",
+            "/\\server\\share\\node.exe",
+        ] {
+            assert_eq!(node_prefix(true, Path::new(node)), None, "{node}");
+        }
         assert_eq!(
             node_prefix(true, Path::new("\\\\?\\C:\\nodejs\\node.exe")),
             Some(PathBuf::from("\\\\?\\C:\\nodejs"))
