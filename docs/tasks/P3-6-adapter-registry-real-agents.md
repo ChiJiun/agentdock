@@ -87,13 +87,11 @@ pub fn save_adapter_file(path: &Path, file: &AdapterFile) -> Result<(), AdapterE
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate { pub suggested: AdapterConfig, pub source: String /* human-readable where it was found */ }
 pub struct DiscoverEnv {
-    /// npm global node_modules roots. Production fills (alpha.1 fix, see
-    /// docs/compatibility/acp-agents.md "Where discovery looks for npm packages"): `prefix=` of
-    /// the user .npmrc and of <node prefix>/etc/npmrc, the prefix of the first node on PATH, then
-    ///   Windows: %NVM_SYMLINK%\node_modules, %NVM_HOME%\installs\<version>\node_modules
-    ///            (newest first), %APPDATA%\npm\node_modules, %NPM_CONFIG_PREFIX%\node_modules
-    ///   Unix: $NPM_CONFIG_PREFIX/lib/node_modules (if set), $HOME/.npm-global/lib/node_modules,
-    ///         /usr/local/lib/node_modules, /usr/lib/node_modules
+    /// npm global node_modules roots. Production fills them in the order of
+    /// docs/compatibility/acp-agents.md "Where discovery looks for npm packages" (that section
+    /// is the current list; the alpha.1 fix added the npmrc `prefix`, the node prefix and nvm-windows
+    /// places to the original %APPDATA%\npm and $NPM_CONFIG_PREFIX entries; the rule "discovery
+    /// reads files only and runs no program" is unchanged).
     pub npm_global_roots: Vec<PathBuf>,
     pub path_dirs: Vec<PathBuf>,          // split from PATH
 }
