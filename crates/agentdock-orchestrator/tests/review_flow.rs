@@ -210,6 +210,12 @@ async fn brief_has_only_allowed_parts() {
     git_ok(&fx.src, &["config", "user.email", "t@example.invalid"]);
     let task = fx.create_with_issue("SAY: ok", Some(issue())).await;
     fx.wait_task(&task, TaskState::Running).await;
+    // The session is idle before the first prompt too: wait for that prompt, then for its end.
+    fx.wait_events(&task, "the first prompt", |evs| {
+        evs.iter()
+            .any(|e| e.event_type.as_str() == "session.prompt_submitted")
+    })
+    .await;
     fx.wait_session(&task, SessionState::Idle).await;
     // The implementer's transcript: a user prompt and the agent's answer to it.
     fx.svc()
