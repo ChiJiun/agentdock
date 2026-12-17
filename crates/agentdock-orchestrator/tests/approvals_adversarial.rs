@@ -14,6 +14,7 @@ use agentdock_acp::{
     AcpConnection, CloseReason, PermissionKind, PermissionOptionView, PermissionTicket, StopReason,
 };
 use agentdock_core::payload::common::Interruption;
+use agentdock_core::payload::project::PolicyTier;
 use agentdock_core::payload::TaskCreatedPayload;
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalState, AuthorityId, EventBody,
@@ -2578,6 +2579,163 @@ async fn policy_approval_without_allow_option_names_builtin_rule() {
     close(&rt, SessionOutcome::Cancelled).await;
     assert_replays(&h.env.store);
     h.expiry.abort();
+}
+
+const COMMAND_RULE: &str =
+    r#"{"version": 1, "rules": [{"id": "commands", "class": "command", "decision": "allow"}]}"#;
+
+/// A running session under a user `command` Allow rule whose every turn asks to run `cargo test`.
+async fn command_session(tag: &str) -> (H, Arc<SessionRuntime>) {
+    let h = harness(tag, Rules::File(COMMAND_RULE));
+    let handler = rewrite(
+        &h,
+        json!({"toolCallId": "call_1", "title": "Run tests", "kind": "execute",
+               "rawInput": {"command": "cargo test"}}),
+    );
+    let cfg = h.env.config(mock_agent(), "permission", &[]);
+    let rt = launch(&h, cfg, handler).await;
+    h.env.set_running();
+    (h, rt)
+}
+
+fn resolutions(h: &H) -> Vec<EventEnvelope> {
+    of_type(&h.env.events(), "approval.resolved")
+        .into_iter()
+        .cloned()
+        .collect()
+}
+
+/// One turn whose `command` request the policy approves with the `commands` rule.
+async fn auto_approved_turn(h: &H, rt: &Arc<SessionRuntime>) {
+    let before = resolutions(h).len();
+    assert_eq!(
+        finished(prompt(rt, "run the tests")).await.unwrap(),
+        StopReason::EndTurn
+    );
+    let r = resolutions(h);
+    assert_eq!(r.len(), before + 1);
+    let last = r.last().unwrap();
+    assert_eq!(last.payload["state"], "approved");
+    assert_eq!(last.actor.kind, ActorKind::Policy);
+    assert_eq!(last.payload["policy_rule_id"], "commands");
+}
+
+/// One turn whose `command` request waits for the user. The user's Deny succeeds only while the
+/// approval is pending, so a policy resolution (before or after the card is listed) fails here,
+/// and the approval's only resolution names the user.
+async fn user_answered_turn(h: &H, rt: &Arc<SessionRuntime>) {
+    let before = resolutions(h).len();
+    let turn = prompt(rt, "run the tests");
+    let p = pending(h).await;
+    assert_eq!(p.classified_kind, Some(WireClass::Command));
+    assert!(!p.user_only, "command is not a user-only class");
+    assert!(of_type(&h.env.events(), "approval.requested")
+        .iter()
+        .any(|e| e.payload["approval_id"] == p.approval_id.as_str()));
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    finished(turn).await.unwrap();
+    let r = resolutions(h);
+    assert_eq!(r.len(), before + 1);
+    let last = r.last().unwrap();
+    assert_eq!(last.payload["approval_id"], p.approval_id.as_str());
+    assert_eq!(last.payload["state"], "denied");
+    assert_eq!(last.actor.kind, ActorKind::User);
+}
+
+async fn finish_command_session(h: H, rt: Arc<SessionRuntime>) {
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+fn tier_of(h: &H) -> PolicyTier {
+    h.env.store.policy_tier_for_task(&h.env.task).unwrap()
+}
+
+/// Tier 2, and a project without a recorded tier: the `command` rule approves as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier2_unchanged() {
+    let (h, rt) = command_session("tier2 command").await;
+    assert_eq!(tier_of(&h), PolicyTier::Tier2);
+    auto_approved_turn(&h, &rt).await;
+    register_project(&h.env.store, &h.env.project, None);
+    assert_eq!(
+        h.env
+            .store
+            .project(&h.env.project)
+            .unwrap()
+            .unwrap()
+            .policy_tier,
+        PolicyTier::Tier2
+    );
+    auto_approved_turn(&h, &rt).await;
+    finish_command_session(h, rt).await;
+}
+
+/// README open questions 39/40 (Q2): tier 3 keeps a user's `command` Allow rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier3_command_allow_rule_still_auto() {
+    let (h, rt) = command_session("tier3 command").await;
+    register_project(&h.env.store, &h.env.project, Some(PolicyTier::Tier2));
+    change_tier(
+        &h.env.store,
+        &h.env.project,
+        PolicyTier::Tier2,
+        PolicyTier::Tier3,
+    );
+    assert_eq!(tier_of(&h), PolicyTier::Tier3);
+    auto_approved_turn(&h, &rt).await;
+    finish_command_session(h, rt).await;
+}
+
+/// Q2 (coordinator decision, pending owner confirmation): at tier 4 the rule that approved the
+/// same request at tier 3 no longer does; the request waits for the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier4_command_allow_rule_asks_user() {
+    let (h, rt) = command_session("tier4 command").await;
+    register_project(&h.env.store, &h.env.project, Some(PolicyTier::Tier2));
+    change_tier(
+        &h.env.store,
+        &h.env.project,
+        PolicyTier::Tier2,
+        PolicyTier::Tier3,
+    );
+    assert_eq!(tier_of(&h), PolicyTier::Tier3);
+    auto_approved_turn(&h, &rt).await;
+    change_tier(
+        &h.env.store,
+        &h.env.project,
+        PolicyTier::Tier3,
+        PolicyTier::Tier4,
+    );
+    assert_eq!(tier_of(&h), PolicyTier::Tier4);
+    user_answered_turn(&h, &rt).await;
+    finish_command_session(h, rt).await;
+}
+
+/// P2-10b step 5 on the real path: a tier that cannot be read is tier 4, so the request the
+/// `command` rule approved a moment ago now waits for the user.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tier_read_error_is_tier4() {
+    let (h, rt) = command_session("tier read error").await;
+    register_project(&h.env.store, &h.env.project, Some(PolicyTier::Tier2));
+    assert_eq!(tier_of(&h), PolicyTier::Tier2);
+    auto_approved_turn(&h, &rt).await;
+    corrupt_tier(
+        &h.env.dir.path().join("app data").join("事件 store.db"),
+        &h.env.project,
+    );
+    assert!(h.env.store.policy_tier_for_task(&h.env.task).is_err());
+    user_answered_turn(&h, &rt).await;
+    finish_command_session(h, rt).await;
 }
 
 /// A policy file that fails validation keeps its Deny rules (stricter than the user's file),

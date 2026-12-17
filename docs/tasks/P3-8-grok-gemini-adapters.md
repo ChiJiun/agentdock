@@ -138,7 +138,7 @@ Standard model. The owner runs the real E2E; the matrix rows stay `not run` unti
 - [ ] Do Gemini and Grok start only through an absolute `node` + `.js` inside `node_modules`, or an absolute real executable (never a `.cmd`/`.ps1` shim, never a shell)?
 - [ ] Are the ACP switches (`--acp`, `agent stdio`) in `args` of the suggestion, matching the cited official pages?
 - [ ] Do `auth_env_names` hold names only, with no value invented, and do the same names stay refused in `extra_env`?
-- [ ] Does discovery still only read files, skip relative `PATH` and vendor entries, and run no program?
+- [ ] Does discovery still only read files (the npm roots, the `prefix` line of an npmrc and nvm version directory names), skip relative `PATH` and vendor entries, and run no program (`npm prefix -g` is not called)?
 - [ ] Are the eight new E2E tests `#[ignore]`, failing (not passing) when configuration is missing, and absent from CI?
 - [ ] Are all new matrix rows `not run`, with every volatile fact carrying a source URL and the 2026-12-03 check date, and unverified facts marked as such?
 - [ ] Is `src-tauri`, `agentdock-orchestrator` and `agentdock-policy` untouched?

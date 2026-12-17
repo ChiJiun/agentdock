@@ -74,15 +74,22 @@ pub fn combine(detection: &detect::Detection, declaration: &DeclarationState) ->
     }
 }
 
-/// Tiers 3 and 4: a policy `Approve` for `git_push`, `pr_write` or `external_write` asks the user.
-/// Everything else is returned unchanged, so a tier never loosens a decision.
+/// Tiers 3 and 4: a policy `Approve` for `git_push`, `pr_write` or `external_write` asks the user;
+/// tier 4 also asks for `command` (coordinator decision Q2, pending owner confirmation; README open
+/// questions 39 and 40). Everything else is returned unchanged, so a tier never loosens a decision.
 pub fn tighten(decision: PolicyDecision, class: PolicyClass, tier: PolicyTier) -> PolicyDecision {
     // No wildcard arms: a new class, tier or decision must be placed here by the compiler.
     let gated = match class {
-        PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite => true,
+        PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite => match tier {
+            PolicyTier::Tier3 | PolicyTier::Tier4 => true,
+            PolicyTier::Tier0 | PolicyTier::Tier1 | PolicyTier::Tier2 => false,
+        },
+        PolicyClass::Command => match tier {
+            PolicyTier::Tier4 => true,
+            PolicyTier::Tier0 | PolicyTier::Tier1 | PolicyTier::Tier2 | PolicyTier::Tier3 => false,
+        },
         PolicyClass::ReadOnly
         | PolicyClass::WorkspaceEdit
-        | PolicyClass::Command
         | PolicyClass::ConfigWrite
         | PolicyClass::WorktreeRemove
         | PolicyClass::BranchDelete
@@ -91,12 +98,8 @@ pub fn tighten(decision: PolicyDecision, class: PolicyClass, tier: PolicyTier) -
         | PolicyClass::DestructiveCommand
         | PolicyClass::Unclassified => false,
     };
-    let strict = match tier {
-        PolicyTier::Tier3 | PolicyTier::Tier4 => true,
-        PolicyTier::Tier0 | PolicyTier::Tier1 | PolicyTier::Tier2 => false,
-    };
     match decision {
-        PolicyDecision::Approve { .. } if gated && strict => PolicyDecision::AskUser,
+        PolicyDecision::Approve { .. } if gated => PolicyDecision::AskUser,
         PolicyDecision::Approve { .. } | PolicyDecision::Deny { .. } | PolicyDecision::AskUser => {
             decision
         }
@@ -189,7 +192,7 @@ mod tests {
                 let asks = matches!(
                     class,
                     PolicyClass::GitPush | PolicyClass::PrWrite | PolicyClass::ExternalWrite
-                );
+                ) || (class == PolicyClass::Command && tier == PolicyTier::Tier4);
                 let want = if asks {
                     PolicyDecision::AskUser
                 } else {
@@ -202,5 +205,25 @@ mod tests {
             tighten(approve(), PolicyClass::WorkspaceEdit, PolicyTier::Tier4),
             approve()
         );
+    }
+
+    /// Q2: tier 4 asks for a `command` Approve; tier 3 and below keep it.
+    #[test]
+    fn tighten_tier4_asks_for_command() {
+        let approve = || PolicyDecision::Approve {
+            rule_id: "user.allow".to_string(),
+        };
+        for tier in PolicyTier::ALL {
+            let want = if tier == PolicyTier::Tier4 {
+                PolicyDecision::AskUser
+            } else {
+                approve()
+            };
+            assert_eq!(
+                tighten(approve(), PolicyClass::Command, tier),
+                want,
+                "{tier:?}"
+            );
+        }
     }
 }
