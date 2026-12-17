@@ -229,7 +229,11 @@ fn only_docs_false_when_empty_or_truncated() {
             "{other}"
         );
     }
-    for doc in ["notes.txt", "docs/requirements.md", "requirements/README.md"] {
+    for doc in [
+        "notes.txt",
+        "docs/requirements.md",
+        "requirements/README.md",
+    ] {
         assert_eq!(
             detect(&facts(&["README.md", doc], false), &rules).tier,
             PolicyTier::Tier0,
@@ -759,6 +763,25 @@ fn hostile_manifests_fail_safe() {
         (
             "package.json",
             br#"{"dependencies": {"pay": "..\\vendor\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        // A path with `/` or a drive letter: the name its last component starts with is counted.
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "~/vendor/stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "C:\\vendor\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "/opt/stripe-1.tar"}}"#.to_vec(),
             true,
             true,
         ),
