@@ -160,6 +160,7 @@ impl TaskService {
 | `no_checks_cannot_complete` | `NoChecks` → `accept_ci` returns the projector rejection (`ci_checks_passed`) and the UI message; the watcher is still running afterwards |
 | `gh_outage_backs_off` | three consecutive `GhError`s → `Unavailable{3}`, next delay 240 s (fake clock) |
 | `restart_in_ci_marks_unknown_then_repolls` | crash with a running CI check → recovery `outcome_unknown`; resume (T44 → T08) → new `check.started` for the same key with a new id |
+| `ci_round_history_from_real_events` | acceptance for the T38 part of `round_history`: failed CI checks recorded through the real CI path (`check.started{origin: ci}` / `check.finished{failed}`, then T38) → `round_history` has a `Ci` round whose `failing` is those check names, and a second identical failure makes `stop_reason` return `SameFailureTwice`; P8-3a only tests the pure scan of T38 events, which would pass vacuously |
 | `repair_count_survives_restart` | two failed rounds recorded (one verifying failure in `verifying` and one CI failure), then the store is reopened and a new `TaskService` / `CiWatcher` built: the next CI failure counts as round 3 (rounds from `verifying` and `review` included), so with `max_repair_rounds: 3` it writes T42, not T38 |
 | `stale_ci_from_previous_round_ignored` | checks finished before the latest entry into `ci` do not count for `ci_checks_passed` (port of PR #29 line 164) |
 

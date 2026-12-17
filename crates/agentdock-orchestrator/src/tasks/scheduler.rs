@@ -115,8 +115,8 @@ fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
 
 /// One preparation of a task: its `launch_aborts` generation and the receiver of its abort flag.
 pub(crate) struct Prep {
-    generation: u64,
-    abort: watch::Receiver<bool>,
+    pub(super) generation: u64,
+    pub(super) abort: watch::Receiver<bool>,
 }
 
 /// What the launch path does after `launch` returned.
@@ -238,11 +238,64 @@ impl TaskService {
             .is_some_and(|(g, abort)| *g == generation && !*abort.borrow())
     }
 
+    /// The trust gate of every launch path (`prepare`, the repair relaunch): `before_trust_check`,
+    /// then `check_before_launch` and the agent-config paths (P4-6b) read in one step, so the
+    /// paths ACP fs writes may never change are the rules the user just trusted. Any `Err` (also
+    /// an unreadable trust store) fails closed: the task pauses (`SafetyPause`,
+    /// `workspace_trust_required`, `expected`) and `None` comes back, so the caller launches
+    /// nothing.
+    pub(super) async fn trusted_agent_config(
+        &self,
+        task: &TaskId,
+        generation: u64,
+        expected: TaskState,
+        root: std::path::PathBuf,
+        wt: std::path::PathBuf,
+    ) -> Result<Option<Vec<String>>, TaskError> {
+        if let Some(hook) = &self.inner.hooks.before_trust_check {
+            hook().await;
+        }
+        let trust = Arc::clone(&self.inner.deps.trust);
+        let checked = blocking(move || {
+            Ok(trust
+                .check_before_launch(&root, &wt)
+                .and_then(|()| trust.agent_config_paths()))
+        })
+        .await?;
+        match checked {
+            Ok(paths) => Ok(Some(paths)),
+            Err(e) => {
+                tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the launch");
+                self.phase_exit(
+                    task,
+                    PhaseExit::SafetyPause {
+                        reason: InterruptionReason::WorkspaceTrustRequired,
+                        expected,
+                        launch: Some(generation),
+                    },
+                )
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Takes the task lock for one side effect of preparation `generation`; `None` when that
     /// preparation is no longer the current one (it then stops without touching the task).
-    async fn lock_current(&self, task: &TaskId, generation: u64) -> Option<TaskGuard> {
+    pub(super) async fn lock_current(&self, task: &TaskId, generation: u64) -> Option<TaskGuard> {
         let guard = self.lock_task(task).await;
         self.is_current_launch(&guard, generation).then_some(guard)
+    }
+
+    /// The task's preparation slot: held from the moment a launch path closes the earlier run's
+    /// sessions to its end (`prepare`, `ensure_implementation_session`), taken before the task
+    /// lock.
+    pub(super) fn prep_slot(&self, task: &TaskId) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(
+            lock(&self.inner.prep_locks)
+                .entry(task.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Removes the entry only if it still holds `generation`.
@@ -285,12 +338,7 @@ impl TaskService {
         // An older preparation that is still running may hold a launched session it has not
         // handed over (it closes that session itself once it sees it was replaced). Superseding
         // it before then would be refused by the store, so wait for it to end.
-        let prep_lock = Arc::clone(
-            lock(&self.inner.prep_locks)
-                .entry(task.clone())
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        );
-        let _prep_slot = prep_lock.lock_owned().await;
+        let _prep_slot = self.prep_slot(task).lock_owned().await;
         {
             let Some(_guard) = self.lock_current(task, generation).await else {
                 return Ok(());
@@ -310,35 +358,17 @@ impl TaskService {
                     .await
             }
         };
-        if let Some(hook) = &self.inner.hooks.before_trust_check {
-            hook().await;
-        }
-        let trust = Arc::clone(&self.inner.deps.trust);
-        let (root, wt) = (created.plan.repo.as_path().to_path_buf(), cwd.clone());
-        // The rules are read in the same step as the trust check: the paths ACP fs writes may never
-        // change (P4-6b) are the rules the user just trusted.
-        let checked = blocking(move || {
-            Ok(trust
-                .check_before_launch(&root, &wt)
-                .and_then(|()| trust.agent_config_paths()))
-        })
-        .await?;
-        let agent_config_paths = match checked {
-            Ok(paths) => paths,
-            Err(e) => {
-                // Fail closed: every `Err` (also an unreadable trust store) means no launch.
-                tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the launch");
-                return self
-                    .phase_exit(
-                        task,
-                        PhaseExit::SafetyPause {
-                            reason: InterruptionReason::WorkspaceTrustRequired,
-                            expected: TaskState::Preparing,
-                            launch: Some(generation),
-                        },
-                    )
-                    .await;
-            }
+        let Some(agent_config_paths) = self
+            .trusted_agent_config(
+                task,
+                generation,
+                TaskState::Preparing,
+                created.plan.repo.as_path().to_path_buf(),
+                cwd.clone(),
+            )
+            .await?
+        else {
+            return Ok(());
         };
 
         let Some(adapter_id) = self.adapter_of(task).await? else {
@@ -400,7 +430,7 @@ impl TaskService {
     }
 
     /// The worktree as a checked `Cwd` (P5-3 `task_scope`, probed again now).
-    async fn task_cwd(
+    pub(super) async fn task_cwd(
         &self,
         project: &ProjectServices,
         plan: &WorktreePlan,
@@ -421,7 +451,7 @@ impl TaskService {
     /// (after a restart; it wins over a different adapter of a later session), else, for a
     /// `task.created` written before that field existed, the adapter of the task's latest session.
     /// A `task.created` that does not decode is an error, not a reason to fall back.
-    async fn adapter_of(&self, task: &TaskId) -> Result<Option<AdapterId>, TaskError> {
+    pub(super) async fn adapter_of(&self, task: &TaskId) -> Result<Option<AdapterId>, TaskError> {
         if let Some(meta) = lock(&self.inner.meta).get(task) {
             return Ok(Some(meta.adapter.clone()));
         }
@@ -605,7 +635,7 @@ impl TaskService {
         Ok(())
     }
 
-    async fn issue_url(&self, task: &TaskId) -> Result<Option<String>, TaskError> {
+    pub(super) async fn issue_url(&self, task: &TaskId) -> Result<Option<String>, TaskError> {
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         blocking(move || {
             Ok(store.transact(|tx| {
@@ -622,7 +652,7 @@ impl TaskService {
 
     /// Adds the runtime to `sessions` and starts its unexpected-close watcher. Called under the
     /// task lock, so a phase exit sees the session as registered.
-    fn register_session(&self, task: &TaskId, rt: &Arc<SessionRuntime>) {
+    pub(super) fn register_session(&self, task: &TaskId, rt: &Arc<SessionRuntime>) {
         lock(&self.inner.sessions).insert(rt.session_id().clone(), Arc::clone(rt));
         self.spawn_watcher(task.clone(), rt);
     }
@@ -910,6 +940,7 @@ mod tests {
             TaskDeps {
                 store: Arc::clone(&store),
                 artifacts: Arc::new(ArtifactStore::open(&dir.join("artifacts")).unwrap()),
+                redactor: Arc::new(agentdock_core::redact::Redactor::new(&[], &[])),
                 approvals: Arc::new(ApprovalService::new(
                     Arc::clone(&store),
                     dir.join("policy.json"),
