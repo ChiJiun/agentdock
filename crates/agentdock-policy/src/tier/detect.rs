@@ -772,8 +772,9 @@ struct NpmNames {
 /// same repository. Any other spec is complete only when `npm_registry_spec` accepts it; the rest
 /// (path, tarball, `file:`, `link:`, git, URL, GitHub shorthand) is not read, and the name its
 /// last path component starts with is added (a `file:` or `link:` prefix is dropped first).
+/// The `npm:` and `workspace:` prefixes are matched on the text as written: npm-package-arg does
+/// not trim before it looks for them, so ` npm:x/y` is a directory there.
 fn npm_spec(spec: &str, found: &mut NpmNames) {
-    let spec = spec.trim();
     let alias = spec
         .get(..4)
         .filter(|p| p.eq_ignore_ascii_case("npm:"))
@@ -789,52 +790,94 @@ fn npm_spec(spec: &str, found: &mut NpmNames) {
         found.complete &= range.is_empty() || npm_registry_spec(range);
     } else if spec.starts_with("workspace:") {
     } else if !npm_registry_spec(spec) {
+        let spec = spec.trim_matches([' ', '\t']);
         found.complete = false;
         let prefix = spec
             .get(..5)
             .filter(|p| p.eq_ignore_ascii_case("file:") || p.eq_ignore_ascii_case("link:"));
         let rest = prefix.and_then(|_| spec.get(5..)).unwrap_or(spec);
-        found.names.extend(
-            pip_archive_name(rest).or_else(|| Some(rest.to_string()).filter(|r| !r.is_empty())),
-        );
+        match pip_archive_name(rest) {
+            Some(name) => found.names.push(name),
+            None => found.names.extend(bare_names(rest)),
+        }
     }
 }
 
-const NPM_ARCHIVES: [&str; 3] = [".tgz", ".tar.gz", ".tar"];
+/// A spec that is not a path (`stripe-7.0.0.tar_gz`, `stripe.tar-gz`): the whole text, the part
+/// before the first `.` and the part before the first `-<digit>`. Extra names only make the
+/// suggestion stricter.
+fn bare_names(spec: &str) -> Vec<String> {
+    let digit = spec
+        .as_bytes()
+        .windows(2)
+        .position(|w| matches!(w, [b'-', d] if d.is_ascii_digit()));
+    let cuts = [spec.find('.'), digit];
+    let mut names = vec![spec.to_string()];
+    names.extend(
+        cuts.into_iter()
+            .flatten()
+            .filter_map(|i| spec.get(..i))
+            .map(str::to_string),
+    );
+    names.retain(|n| !n.is_empty());
+    names
+}
 
 /// An allow-list: true only for what npm resolves from the registry by name, which is a dist-tag
 /// or a semver range (npm-package-arg, node-semver). Everything else is a path, a tarball or a
 /// source npm fetches elsewhere. npm-package-arg decides by exclusion (any `\` means a file on
-/// Windows, a `.tgz` name means a tarball), so this never lists the other forms; a spec this does
-/// not recognise is not trusted.
-/// - dist-tag: starts with a letter or digit, then only `[A-Za-z0-9._-]` (no `/ \ : @ #`).
-/// - range: `||`-separated sets of white-space separated comparators, each an optional operator
-///   (`^ ~ ~> >= <= > < =`), then a version of `[0-9A-Za-z.+-]` or `x` / `X` / `*` parts that starts
-///   with a digit, `v`, `x`, `X` or `*`; a lone `-` joins a hyphen range.
-///
-/// A tarball extension is refused first (`x.tar` would read as a range).
+/// Windows, `/[.](?:tgz|tar.gz|tar)$/i` means a tarball, where the middle `.` of `tar.gz` is not
+/// escaped and so matches any character in npm 10), so this never lists the other forms; a spec
+/// this does not recognise is not trusted. Every class below is ASCII only, so any other character
+/// (a Unicode space included) fails by construction; the text is trimmed and split on `' '` and
+/// `'\t'` only (npm trims with JavaScript's wider set).
+/// - A `.tar` or `.tgz` anywhere (in any case) is refused first, whichever branch it would match.
+/// - dist-tag: `^[A-Za-z][A-Za-z0-9_-]*$`; no `.`, so no file extension can be spelled.
+/// - range: `||`-separated sets of comparators; each is an optional operator (`^ ~ ~> >= <= > < =`),
+///   an optional `v`, and a strict node-semver version: one to three dot-separated parts, each
+///   digits or `x` `X` `*`, then an optional `-prerelease` and `+build` of `.`-separated
+///   `[0-9A-Za-z-]+` identifiers. A lone `-` joins a hyphen range.
 fn npm_registry_spec(spec: &str) -> bool {
-    let spec = spec.trim();
+    let spec = spec.trim_matches([' ', '\t']);
     let lower = spec.to_ascii_lowercase();
-    if NPM_ARCHIVES.iter().any(|e| lower.ends_with(e)) {
+    if spec.is_empty() || lower.contains(".tar") || lower.contains(".tgz") {
         return false;
     }
-    let dist_tag = spec.starts_with(|c: char| c.is_ascii_alphanumeric())
+    let dist_tag = spec.starts_with(|c: char| c.is_ascii_alphabetic())
         && spec
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    let comparator = |c: &str| {
-        let version = c.trim_start_matches(['^', '~', '>', '<', '=']);
-        version.starts_with(|v: char| v.is_ascii_digit() || matches!(v, 'v' | 'x' | 'X' | '*'))
-            && version
-                .chars()
-                .all(|v| v.is_ascii_alphanumeric() || matches!(v, '.' | '+' | '-' | '*'))
-    };
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'));
     let range = spec.split("||").all(|set| {
-        let words: Vec<&str> = set.split_whitespace().collect();
-        words.iter().any(|w| *w != "-") && words.iter().all(|w| *w == "-" || comparator(w))
+        let words: Vec<&str> = set.split([' ', '\t']).filter(|w| !w.is_empty()).collect();
+        words.iter().any(|w| *w != "-") && words.iter().all(|w| *w == "-" || npm_comparator(w))
     });
     dist_tag || range
+}
+
+fn npm_comparator(word: &str) -> bool {
+    let version = word.trim_start_matches(['^', '~', '>', '<', '=']);
+    let version = version.strip_prefix('v').unwrap_or(version);
+    let (version, build) = version
+        .split_once('+')
+        .map_or((version, None), |(v, b)| (v, Some(b)));
+    let (core, pre) = version
+        .split_once('-')
+        .map_or((version, None), |(c, p)| (c, Some(p)));
+    let ids = |list: Option<&str>| {
+        list.is_none_or(|l| {
+            l.split('.').all(|id| {
+                !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            })
+        })
+    };
+    let parts: Vec<&str> = core.split('.').collect();
+    (1..=3).contains(&parts.len())
+        && parts.iter().all(|p| {
+            matches!(*p, "x" | "X" | "*")
+                || (!p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+        })
+        && ids(pre)
+        && ids(build)
 }
 
 struct NpmTop<'a>(&'a mut NpmNames);
@@ -1638,6 +1681,24 @@ mod tests {
         assert_ne!(builtin_tier_rules().version, 0);
     }
 
+    /// Differential helper against npm-package-arg: reads a JSON array of specs from
+    /// `AGENTDOCK_NPA_IN` and writes the ones `npm_names` calls complete to `AGENTDOCK_NPA_OUT`.
+    #[test]
+    #[ignore = "helper for the npm-package-arg comparison; needs AGENTDOCK_NPA_IN and AGENTDOCK_NPA_OUT"]
+    fn npm_spec_complete_dump() {
+        let input = std::env::var("AGENTDOCK_NPA_IN").expect("AGENTDOCK_NPA_IN");
+        let output = std::env::var("AGENTDOCK_NPA_OUT").expect("AGENTDOCK_NPA_OUT");
+        let specs: Vec<String> = serde_json::from_slice(&std::fs::read(input).unwrap()).unwrap();
+        let complete: Vec<&String> = specs
+            .iter()
+            .filter(|s| {
+                let json = serde_json::json!({ "dependencies": { "x": s } }).to_string();
+                npm_names(json.as_bytes()).1
+            })
+            .collect();
+        std::fs::write(output, serde_json::to_vec(&complete).unwrap()).unwrap();
+    }
+
     #[test]
     fn npm_registry_spec_is_an_allow_list() {
         for ok in [
@@ -1657,7 +1718,13 @@ mod tests {
             "latest",
             "next",
             "beta-2",
-            "a_b.c",
+            "a_b",
+            "Latest-2_x",
+            "\t1.0.0\t",
+            "1.0.0\t||\t2",
+            "=v1.2.3",
+            ">=1.2.3-rc.1 <2.0.0-0",
+            "1.2.3+20240101",
         ] {
             assert!(npm_registry_spec(ok), "{ok}");
         }
@@ -1675,6 +1742,36 @@ mod tests {
             "~/x",
             "a/b",
             "a:b",
+            "x.tar-gz",
+            "1.2.3-a.tar",
+            "1.2.3-a.tgz",
+            "1.2.3-beta.TAR_GZ",
+            "1.2.3+x.tar",
+            "\u{e9}",
+            "\u{e9}a",
+            "x.tar_gz",
+            "stripe-7.0.0.tar_gz",
+            "stripe.tar-gz",
+            "STRIPE.TAR_GZ",
+            "stripe.tarXgz",
+            "1.tarxgz",
+            "1.0.0.tar+gz",
+            "1.0.0.tgz",
+            "1.2.3.4",
+            "1.2.3.4.5",
+            "latest.1",
+            "a_b.c",
+            "1v",
+            "1..2",
+            "1.2.3-",
+            "1.2.3-a..b",
+            "1.2.3+",
+            "1.2.3-a_b",
+            "1.0.0\u{a0}",
+            "\u{a0}1.0.0",
+            "1.0.0\u{2003}|| 2",
+            "1.0.0\n",
+            "1.0.0\r",
             "x.tar",
             "x.tar ",
             " x.TGZ ",
