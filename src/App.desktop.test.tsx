@@ -55,6 +55,11 @@ vi.mock('./components/CommitDialog', async importOriginal => {
     },
   };
 });
+vi.mock('./hooks/useUpdateCheck', async importOriginal => {
+  const actual = await importOriginal<typeof import('./hooks/useUpdateCheck')>();
+  // A real 10 s wait would make the mount test slow; the delay itself is tested in UpdateBanner.test.tsx.
+  return { ...actual, useUpdateCheck: (timings: Parameters<typeof actual.useUpdateCheck>[0] = {}) => actual.useUpdateCheck({ firstDelayMs: 30, ...timings }) };
+});
 vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => <div data-testid="adapters"/> }));
 
 import { StrictMode, act } from 'react';
@@ -154,6 +159,41 @@ afterEach(() => {
 });
 
 describe('desktop shell (Tauri mode)', () => {
+  it('shows the update bar inside the main area when the automatic check finds a newer version', async () => {
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'update_settings_get') return { update_auto_check: true };
+      if (command === 'update_check') return { current: '0.1.0-alpha.0', latest: '0.1.0-alpha.1', tag: 'v0.1.0-alpha.1', available: true };
+      return base?.(command, args);
+    });
+    const page = await render();
+    for (let i = 0; i < 100 && q(page, 'main.main [data-update-banner]') === null; i++) await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    const bar = q(page, 'main.main [data-update-banner]');
+    expect(bar?.textContent).toContain('AgentDock 0.1.0-alpha.1 is available');
+  });
+
+  it('the update dialog and another modal never open together, in either order', async () => {
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'update_settings_get') return { update_auto_check: true };
+      if (command === 'update_check') return { current: '0.1.0-alpha.0', latest: '0.1.0-alpha.1', tag: 'v0.1.0-alpha.1', available: true };
+      return base?.(command, args);
+    });
+    const page = await render();
+    for (let i = 0; i < 100 && q(page, 'main.main [data-update-banner]') === null; i++) await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    // A modal is open: the bar's Update waits.
+    await click(button(page, 'New task'));
+    expect(q(page, '[role="dialog"] textarea')).not.toBeNull();
+    expect(button(page, 'Update')?.disabled).toBe(true);
+    await escape(q(page, '[role="dialog"] textarea'));
+    expect(button(page, 'Update')?.disabled).toBe(false);
+    // The update dialog is open: New task cannot open over it.
+    await click(button(page, 'Update'));
+    expect(q(page, '[data-update-dialog]')).not.toBeNull();
+    await click(button(page, 'New task'));
+    expect(q(page, '[role="dialog"] textarea')).toBeNull();
+  });
+
   it('shows no demo data at all', async () => {
     const page = await render();
     await click(button(page, 'Session monitor, decisions needing attention: 0'));
@@ -991,6 +1031,60 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
     expect(dialogs(page)).toHaveLength(1);
     expect(q(page, '[role="dialog"][aria-labelledby="create-task-title"]')).not.toBeNull();
     expect(calls('task_done')).toEqual([]);
+  });
+
+  /** The update bar is up (the automatic check found a newer version). */
+  async function withUpdateBar() {
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (c: string, a?: Record<string, unknown>) => {
+      if (c === 'update_settings_get') return { update_auto_check: true };
+      if (c === 'update_check') return { current: '0.1.0-alpha.0', latest: '0.1.0-alpha.1', tag: 'v0.1.0-alpha.1', available: true };
+      return base(c, a);
+    });
+    const page = await render();
+    for (let i = 0; i < 100 && q(page, '[data-update-banner]') === null; i++) await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    expect(q(page, '[data-update-banner]')).not.toBeNull();
+    return page;
+  }
+  const updateButton = (page: HTMLElement) => button(page, 'Update') as HTMLButtonElement;
+
+  it('a dirty summary that arrives while the update dialog is open opens no commit dialog', async () => {
+    const summaries = pendingSummaries();
+    const page = await withUpdateBar();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Done — run checks'));
+    await click(updateButton(page));
+    expect(q(page, '[data-update-dialog]')).not.toBeNull();
+    await summaries.release(0);
+    expect(q(page, '[data-commit-dialog]')).toBeNull();
+    expect(dialog(page)).toBeNull();
+    expect(q(page, '[data-update-dialog]')).not.toBeNull();
+    expect(calls('task_done')).toEqual([]);
+  });
+
+  it('the bar\'s Update is disabled while the commit dialog is open', async () => {
+    dirty = true;
+    const page = await withUpdateBar();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(updateButton(page).disabled).toBe(false);
+    await click(button(page, 'Done — run checks'));
+    await flush();
+    expect(q(page, '[data-commit-dialog]')).not.toBeNull();
+    expect(updateButton(page).disabled).toBe(true);
+  });
+
+  it('the bar\'s Update is disabled while the Add project dialog is open, and Add project does not open over the update dialog', async () => {
+    const page = await withUpdateBar();
+    expect(updateButton(page).disabled).toBe(false);
+    await click(button(page, 'Add project'));
+    expect(q(page, '[role="dialog"][aria-labelledby="add-project-title"]')).not.toBeNull();
+    expect(updateButton(page).disabled).toBe(true);
+    await escape(q(page, '[role="dialog"]'));
+    expect(q(page, '[role="dialog"]')).toBeNull();
+    await click(updateButton(page));
+    expect(q(page, '[data-update-dialog]')).not.toBeNull();
+    await click(button(page, 'Add project'));
+    expect(dialogs(page)).toHaveLength(1);
   });
 
   it('a dirty summary that arrives while Settings is open opens no commit dialog on top of it', async () => {
