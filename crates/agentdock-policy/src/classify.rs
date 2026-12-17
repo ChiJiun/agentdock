@@ -287,7 +287,8 @@
 //! `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
 //! `git -C`, `rawInput.cwd`
 //! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
-//! `move_path`) of `rawInput.changes`, and every `locations[].path` are checked
+//! every move destination, nested ones included) of `rawInput.changes`, and every
+//! `locations[].path` are checked
 //! with [`WorkspaceScope::check`]. A malformed field is `unclassified`. On Windows the paths are
 //! the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
@@ -476,8 +477,9 @@ pub struct AutoExclusions {
     pub kind: AutoKind,
     /// Some segment entered `git_rule` (any git invocation, whatever its class).
     pub runs_git: bool,
-    /// A checked path with `PathIntent::Delete`, or a move field (`changes[*].move_path`,
-    /// `changes[*].update.move_path`, a `rawInput` key in `MOVE_DESTINATIONS`); never the kind.
+    /// A checked path with `PathIntent::Delete`, or a non-null move field (`move_path` or a
+    /// `MOVE_DESTINATIONS` key of a `changes` entry or of its `add`, `update` or `delete`
+    /// object, a `rawInput` key in `MOVE_DESTINATIONS`); never the kind.
     pub delete_or_move: bool,
     /// `is_secret_read` on a root-relative form (canonical or lexical) of a checked path that is
     /// not `PathIntent::Cwd`; a path with no lexical form counts as secret.
@@ -1580,6 +1582,25 @@ fn change_entry_known(change: &serde_json::Map<String, Value>) -> bool {
     keys_ok && type_ok && inner_ok
 }
 
+/// Every non-null move destination of a Codex `changes` entry: `move_path` or a key in
+/// `MOVE_DESTINATIONS`, at the top level and inside each of `add`, `update` and `delete`
+/// (whichever are objects). Only `move_path` is in the known lists; the others already make
+/// the entry `unclassified` and are still checked.
+fn change_destinations(change: &serde_json::Map<String, Value>) -> Vec<&Value> {
+    let inner = ["add", "update", "delete"]
+        .into_iter()
+        .filter_map(|k| change.get(k).and_then(Value::as_object));
+    std::iter::once(change)
+        .chain(inner)
+        .flat_map(|obj| {
+            std::iter::once("move_path")
+                .chain(MOVE_DESTINATIONS.iter().copied())
+                .filter_map(|k| obj.get(k))
+        })
+        .filter(|v| !v.is_null())
+        .collect()
+}
+
 /// Round 12 (B3): a fetch tool's `rawInput` (Claude Code `WebFetch`): an object whose fields are
 /// `url` and `prompt` only (names compared in lower case), with exactly one `url`, a string that
 /// starts with `http://` or `https://` (scheme in any case) and a host; `prompt` is a string or
@@ -2107,27 +2128,44 @@ fn classify_permission_scanned(
                         PathIntent::Write
                     };
                     checks.push((p.clone(), intent, true));
-                    let nested = change.get("update").and_then(Value::as_object);
-                    let moved = change
-                        .get("move_path")
-                        .or_else(|| nested.and_then(|u| u.get("move_path")));
-                    exclusions.delete_or_move |= [
-                        change.get("move_path"),
-                        nested.and_then(|u| u.get("move_path")),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .any(|v| !v.is_null());
-                    match moved {
-                        None | Some(Value::Null) => {}
-                        Some(Value::String(to)) => {
-                            checks.push((to.clone(), PathIntent::Write, true))
-                        }
-                        Some(_) => out.raise(
+                    // Every non-null destination, in every position, is written (#246 review:
+                    // a null top-level `move_path` once hid `update.move_path` from the scope).
+                    let destinations = change_destinations(change);
+                    exclusions.delete_or_move |= !destinations.is_empty();
+                    let add_or_delete = matches!(
+                        change.get("type").and_then(Value::as_str),
+                        Some("add" | "delete")
+                    ) || change.contains_key("add")
+                        || change.contains_key("delete");
+                    if !destinations.is_empty() && add_or_delete {
+                        out.raise(
                             &top,
                             PolicyClass::Unclassified,
-                            "rawInput changes malformed",
-                        ),
+                            "move destination on an add or delete change",
+                        );
+                    }
+                    let mut named: Vec<&str> = Vec::new();
+                    for to in destinations {
+                        match to {
+                            Value::String(to) if !to.is_empty() => {
+                                checks.push((to.clone(), PathIntent::Write, true));
+                                if !named.contains(&to.as_str()) {
+                                    named.push(to);
+                                }
+                            }
+                            _ => out.raise(
+                                &top,
+                                PolicyClass::Unclassified,
+                                "rawInput changes malformed",
+                            ),
+                        }
+                    }
+                    if named.len() > 1 {
+                        out.raise(
+                            &top,
+                            PolicyClass::Unclassified,
+                            "changes entry with more than one move destination",
+                        );
                     }
                 }
             }

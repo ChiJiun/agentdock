@@ -2066,4 +2066,291 @@ mod classify_hostile {
             ),
         ]);
     }
+
+    /// Move destinations of a Codex `changes` entry, in every position the entry may carry one
+    /// (top level, and inside `add`, `update` and `delete`): each non-null one is checked as a
+    /// written path, and a malformed or contradictory one is `unclassified`. Every row has a
+    /// precondition: the same shape with an ordinary destination inside the workspace.
+    mod codex_move_destinations {
+        use std::fs;
+        use std::path::PathBuf;
+
+        use agentdock_policy::classify::{
+            classify_permission_with_path, Classification, Platform, PolicyClass,
+        };
+        use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
+        use agentdock_policy::rules::{exclude_from_auto, PolicyDecision};
+        use serde_json::{json, Value};
+
+        use super::PLATFORMS;
+
+        struct Ws {
+            _tmp: tempfile::TempDir,
+            repo: PathBuf,
+            outside: PathBuf,
+            scope: WorkspaceScope,
+            base: ScopedPath,
+        }
+
+        fn ws() -> Ws {
+            let tmp = tempfile::Builder::new()
+                .prefix("agent dock 測試-")
+                .tempdir()
+                .unwrap();
+            let root = dunce::canonicalize(tmp.path()).unwrap();
+            let repo = root.join("repo");
+            let outside = root.join("outside");
+            fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(repo.join("a.txt"), "x").unwrap();
+            let scope = WorkspaceScope::new(std::slice::from_ref(&repo)).unwrap();
+            let base = match scope.check(repo.to_str().unwrap(), None, PathIntent::Cwd) {
+                ScopeDecision::Allow(p) => p,
+                other => panic!("repo root not allowed: {other:?}"),
+            };
+            Ws {
+                _tmp: tmp,
+                repo,
+                outside,
+                scope,
+                base,
+            }
+        }
+
+        /// An edit of `a.txt` whose only change entry is `change`.
+        fn run(w: &Ws, change: &Value, platform: Platform) -> Classification {
+            let call = json!({"toolCallId": "x", "kind": "edit",
+                              "locations": [{"path": w.repo.join("a.txt").to_str().unwrap()}],
+                              "rawInput": {"changes": {"a.txt": change}}});
+            let path = std::env::join_paths([&w.outside]).unwrap();
+            classify_permission_with_path(&call, &w.scope, &w.base, platform, Some(&path))
+        }
+
+        fn decision<'a>(c: &'a Classification, raw: &str) -> Option<&'a ScopeDecision> {
+            c.paths.iter().find(|(p, _)| p == raw).map(|(_, d)| d)
+        }
+
+        /// Destinations outside the workspace, in the spellings of the host.
+        fn outside(w: &Ws) -> Vec<String> {
+            let mut v = vec![
+                w.outside.join("x.txt").to_str().unwrap().to_owned(),
+                "../../x".to_owned(),
+                "../outside/x.txt".to_owned(),
+            ];
+            if cfg!(windows) {
+                let drive = w.repo.to_str().unwrap().chars().next().unwrap();
+                let other = if drive.eq_ignore_ascii_case(&'Z') {
+                    'Y'
+                } else {
+                    'Z'
+                };
+                v.extend([
+                    r"..\..\x".to_owned(),
+                    r"..\outside\x.txt".to_owned(),
+                    r"\\server\share\x".to_owned(),
+                    format!(r"\\?\{}", w.outside.join("x.txt").to_str().unwrap()),
+                    format!(r"{other}:\x"),
+                    format!("{other}:x"),
+                ]);
+            } else {
+                v.extend(["//server/share/x".to_owned(), "/x".to_owned()]);
+            }
+            v
+        }
+
+        /// The change shapes that carry a destination `d` in one position.
+        fn shapes(d: &Value) -> Vec<(&'static str, Value)> {
+            vec![
+                (
+                    "null top, update.move_path",
+                    json!({"type": "update", "move_path": null, "update": {"move_path": d}}),
+                ),
+                (
+                    "untagged null top, update.move_path",
+                    json!({"move_path": null, "update": {"move_path": d}}),
+                ),
+                (
+                    "update.move_path with a diff",
+                    json!({"update": {"unified_diff": "@@", "move_path": d}}),
+                ),
+                ("top move_path", json!({"type": "update", "move_path": d})),
+                (
+                    "add.move_path",
+                    json!({"add": {"content": "x", "move_path": d}}),
+                ),
+                (
+                    "null top, add.move_path",
+                    json!({"move_path": null, "add": {"move_path": d}}),
+                ),
+                ("delete.move_path", json!({"delete": {"move_path": d}})),
+                (
+                    "typed delete, delete.move_path",
+                    json!({"type": "delete", "delete": {"move_path": d}}),
+                ),
+            ]
+        }
+
+        /// The shapes a move may legitimately use (an update), against those it may not.
+        fn legit(name: &str) -> bool {
+            !name.contains("add") && !name.contains("delete")
+        }
+
+        #[test]
+        fn every_destination_outside_is_checked_and_unclassified() {
+            let w = ws();
+            let mut rows = 0;
+            for d in outside(&w) {
+                for (name, change) in shapes(&json!(d)) {
+                    for p in PLATFORMS {
+                        let c = run(&w, &change, p);
+                        let why = format!("{name} {d} {p:?}: {:?} {:?}", c.class, c.reasons);
+                        assert_eq!(c.class, PolicyClass::Unclassified, "{why}");
+                        assert!(
+                            decision(&c, &d).is_some_and(|x| !matches!(x, ScopeDecision::Allow(_))),
+                            "destination not checked or allowed: {why} {:?}",
+                            c.paths
+                        );
+                        assert!(c.exclusions.delete_or_move, "{why}");
+                        let approve = PolicyDecision::Approve {
+                            rule_id: "ui.auto.x".to_owned(),
+                        };
+                        assert_eq!(
+                            exclude_from_auto(approve, c.class, &c.exclusions),
+                            PolicyDecision::AskUser,
+                            "{why}"
+                        );
+                        rows += 1;
+                    }
+                }
+            }
+            assert!(rows >= 80, "{rows}");
+        }
+
+        /// Precondition of the table above: an update moving to `b.txt` is an ordinary edit,
+        /// with `b.txt` checked and allowed; an add or delete carrying one is not.
+        #[test]
+        fn inside_destination_is_an_edit_only_on_an_update() {
+            let w = ws();
+            for (name, change) in shapes(&json!("b.txt")) {
+                for p in PLATFORMS {
+                    let c = run(&w, &change, p);
+                    let why = format!("{name} {p:?}: {:?} {:?}", c.class, c.reasons);
+                    assert!(
+                        matches!(decision(&c, "b.txt"), Some(ScopeDecision::Allow(_))),
+                        "{why} {:?}",
+                        c.paths
+                    );
+                    assert!(c.exclusions.delete_or_move, "{why}");
+                    let want = if legit(name) {
+                        PolicyClass::WorkspaceEdit
+                    } else {
+                        PolicyClass::Unclassified
+                    };
+                    assert_eq!(c.class, want, "{why}");
+                }
+            }
+        }
+
+        /// Two destinations in one entry: checked both, and `unclassified` unless they agree.
+        #[test]
+        fn top_and_nested_destinations_must_agree() {
+            let w = ws();
+            let out = w.outside.join("x.txt").to_str().unwrap().to_owned();
+            for (top, nested) in [
+                ("b.txt", "c.txt"),
+                ("b.txt", out.as_str()),
+                (out.as_str(), "b.txt"),
+            ] {
+                let change = json!({"type": "update", "move_path": top,
+                                    "update": {"move_path": nested}});
+                let c = run(&w, &change, Platform::host());
+                let why = format!("{top} {nested}: {:?} {:?}", c.class, c.reasons);
+                assert_eq!(c.class, PolicyClass::Unclassified, "{why}");
+                assert!(decision(&c, top).is_some(), "{why} {:?}", c.paths);
+                assert!(decision(&c, nested).is_some(), "{why} {:?}", c.paths);
+                assert!(c.exclusions.delete_or_move, "{why}");
+            }
+            let same = json!({"type": "update", "move_path": "b.txt",
+                              "update": {"move_path": "b.txt"}});
+            let c = run(&w, &same, Platform::host());
+            assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{:?}", c.reasons);
+        }
+
+        /// Every other move field (`MOVE_DESTINATIONS` of a move tool) is outside the known
+        /// lists of a change entry, wherever it appears; it is still checked.
+        #[test]
+        fn other_destination_keys_are_unclassified_and_checked() {
+            let w = ws();
+            let out = w.outside.join("x.txt").to_str().unwrap().to_owned();
+            for key in ["new_path", "newPath", "destination", "target"] {
+                for d in ["b.txt", out.as_str()] {
+                    let mut top = json!({"type": "update"});
+                    top[key] = json!(d);
+                    let mut rows = vec![("top", top)];
+                    for inner in ["update", "add", "delete"] {
+                        let mut change = json!({inner: {}});
+                        change[inner][key] = json!(d);
+                        rows.push((inner, change));
+                    }
+                    for (pos, change) in rows {
+                        let c = run(&w, &change, Platform::host());
+                        let why = format!("{key} in {pos} = {d}: {:?} {:?}", c.class, c.reasons);
+                        assert_eq!(c.class, PolicyClass::Unclassified, "{why}");
+                        assert!(decision(&c, d).is_some(), "{why} {:?}", c.paths);
+                        assert!(c.exclusions.delete_or_move, "{why}");
+                    }
+                }
+            }
+        }
+
+        /// A destination that is not a non-empty string is `unclassified`, in every position,
+        /// also behind a null top-level `move_path`.
+        #[test]
+        fn malformed_destinations_are_unclassified() {
+            let w = ws();
+            let bad = [
+                json!(""),
+                json!(3),
+                json!(true),
+                json!([]),
+                json!(["b.txt"]),
+                json!({}),
+                json!({"path": "b.txt"}),
+            ];
+            let mut rows = 0;
+            for d in &bad {
+                for (name, change) in shapes(d) {
+                    let c = run(&w, &change, Platform::host());
+                    let why = format!("{name} {d}: {:?} {:?}", c.class, c.reasons);
+                    assert_eq!(c.class, PolicyClass::Unclassified, "{why}");
+                    // For the reason the field is malformed, not only because the scope
+                    // refuses what it names (`""` is refused there as well).
+                    assert!(
+                        c.reasons
+                            .iter()
+                            .any(|r| r.contains("rawInput changes malformed")),
+                        "{why}"
+                    );
+                    assert!(c.exclusions.delete_or_move, "{why}");
+                    rows += 1;
+                }
+            }
+            assert_eq!(rows, bad.len() * shapes(&json!(null)).len());
+            // A null destination is no destination.
+            for (name, change) in shapes(&json!(null)) {
+                let c = run(&w, &change, Platform::host());
+                if !name.contains("delete") {
+                    assert!(!c.exclusions.delete_or_move, "{name}: {:?}", c.reasons);
+                }
+                if legit(name) {
+                    assert_eq!(
+                        c.class,
+                        PolicyClass::WorkspaceEdit,
+                        "{name}: {:?}",
+                        c.reasons
+                    );
+                }
+            }
+        }
+    }
 }
