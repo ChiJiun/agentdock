@@ -231,7 +231,7 @@ fn only_docs_false_when_empty_or_truncated() {
     }
     for doc in [
         "notes.txt",
-        "docs/requirements.md",
+        "manual/requirements.md",
         "requirements/README.md",
     ] {
         assert_eq!(
