@@ -188,42 +188,6 @@ async fn prompt_turn_events_in_order() {
     assert_replays(&env.store);
 }
 
-/// P4-6a: until P4-6b routes `fs/*` to `ClientFsService`, a session that advertises ACP fs
-/// answers every request `-32603`, reads and writes nothing, and records nothing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fs_request_refused_until_p4_6b() {
-    let env = Env::new("fs refused");
-    let handler = FakeHandler::new(Mode::Passive, &env.store);
-    let target = env.workdir.join("input.txt");
-    std::fs::write(&target, "original").unwrap();
-    let arg = target.to_string_lossy().into_owned();
-    let mut cfg = env.config(mock_agent(), "fs-client", &["--arg", &arg]);
-    cfg.client_fs = true;
-    let sid = cfg.session_id.clone();
-    let rt = launch(&env, cfg, &handler).await;
-    // Generous bound: an fs request left unanswered must fail the test, not hang it.
-    let (_, stop) =
-        tokio::time::timeout(Duration::from_secs(60), rt.prompt("go", PromptOrigin::User))
-            .await
-            .expect("the fs requests were never answered")
-            .unwrap();
-    assert_eq!(stop, StopReason::EndTurn);
-
-    let evs = env.events();
-    let ses = of_session(&evs, &sid);
-    let advertised = &ses[1].payload["snapshot"]["client_advertised"];
-    assert_eq!(advertised["fs_read_text_file"], true, "{advertised}");
-    assert_eq!(advertised["fs_write_text_file"], true, "{advertised}");
-    assert_eq!(delta_text(&ses), "read=error -32603 write=error -32603");
-    assert!(!types(&ses).contains(&"session.client_method_handled".to_owned()));
-    assert!(!std::path::Path::new(&format!("{arg}.out")).exists());
-    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
-    assert!(handler.calls().is_empty());
-
-    rt.shutdown(SessionOutcome::Succeeded).await.unwrap();
-    assert_replays(&env.store);
-}
-
 /// Values of the host environment that must never appear in a stored error.
 fn env_values() -> Vec<String> {
     ["PATH", "HOME", "USERPROFILE", "TEMP", "TMPDIR"]

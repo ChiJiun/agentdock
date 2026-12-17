@@ -199,6 +199,20 @@ impl TrustGate {
         }
     }
 
+    /// The workspace-relative paths of the effective rules, for `ClientFsService` (P4-6b): an
+    /// ACP fs write never changes them. An unreadable user rules file is `Err` (the launch is
+    /// refused, as in [`TrustGate::check_before_launch`]).
+    pub fn agent_config_paths(&self) -> Result<Vec<String>, TrustError> {
+        let (rules, _, error) = load_rules(&self.rules_file);
+        match error {
+            Some(error) => Err(TrustError::Store(format!(
+                "{}: {error}; fix or remove the file",
+                self.rules_file.display()
+            ))),
+            None => Ok(crate::client_fs::agent_config_paths(&rules)),
+        }
+    }
+
     fn guard(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -411,6 +425,24 @@ mod tests {
             Err(TrustError::Required { reason, .. }) => reason,
             other => panic!("expected Err(Required), got {other:?}"),
         }
+    }
+
+    /// P4-6b: the paths an ACP fs write may never change are the effective rules without the
+    /// instruction rules; a user rules file that does not parse is an error, not an empty list.
+    #[test]
+    fn agent_config_paths_are_the_effective_rules_and_fail_closed() {
+        let f = fixture();
+        let paths = f.gate.agent_config_paths().unwrap();
+        assert!(
+            paths.contains(&".claude/settings.json".to_owned()),
+            "{paths:?}"
+        );
+        assert!(!paths.contains(&"AGENTS.md".to_owned()), "{paths:?}");
+        f.data.write("trust-rules.json", "{ not json");
+        assert!(matches!(
+            f.gate.agent_config_paths(),
+            Err(TrustError::Store(_))
+        ));
     }
 
     #[test]

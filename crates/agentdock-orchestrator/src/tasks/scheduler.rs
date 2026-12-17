@@ -321,21 +321,31 @@ impl TaskService {
         }
         let trust = Arc::clone(&self.inner.deps.trust);
         let (root, wt) = (created.plan.repo.as_path().to_path_buf(), cwd.clone());
-        let checked = blocking(move || Ok(trust.check_before_launch(&root, &wt))).await?;
-        if let Err(e) = checked {
-            // Fail closed: every `Err` (also an unreadable trust store) means no launch.
-            tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the launch");
-            return self
-                .phase_exit(
-                    task,
-                    PhaseExit::SafetyPause {
-                        reason: InterruptionReason::WorkspaceTrustRequired,
-                        expected: TaskState::Preparing,
-                        launch: Some(generation),
-                    },
-                )
-                .await;
-        }
+        // The rules are read in the same step as the trust check: the paths ACP fs writes may never
+        // change (P4-6b) are the rules the user just trusted.
+        let checked = blocking(move || {
+            Ok(trust
+                .check_before_launch(&root, &wt)
+                .and_then(|()| trust.agent_config_paths()))
+        })
+        .await?;
+        let agent_config_paths = match checked {
+            Ok(paths) => paths,
+            Err(e) => {
+                // Fail closed: every `Err` (also an unreadable trust store) means no launch.
+                tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the launch");
+                return self
+                    .phase_exit(
+                        task,
+                        PhaseExit::SafetyPause {
+                            reason: InterruptionReason::WorkspaceTrustRequired,
+                            expected: TaskState::Preparing,
+                            launch: Some(generation),
+                        },
+                    )
+                    .await;
+            }
+        };
 
         let Some(adapter_id) = self.adapter_of(task).await? else {
             return self
@@ -364,7 +374,15 @@ impl TaskService {
             // Cancelled or paused during the preparation: that phase exit owns the task now.
             return Ok(());
         }
-        let cfg = self.session_config(task, &adapter_id, &adapter, role, previous.clone(), cwd);
+        let cfg = self.session_config(
+            task,
+            &adapter_id,
+            &adapter,
+            role,
+            previous.clone(),
+            cwd,
+            agent_config_paths,
+        );
         match self.launch(cfg, prep.abort).await {
             Err(OrchestratorError::Aborted) => Ok(()),
             Err(e) => {
@@ -425,6 +443,7 @@ impl TaskService {
 
     /// One helper builds every launch's `SessionConfig` (primary, repair; P8-3b's reviewer):
     /// the per-adapter values are copied from the adapter's configuration.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn session_config(
         &self,
         task: &TaskId,
@@ -433,6 +452,7 @@ impl TaskService {
         role: SessionRole,
         supersedes: Option<SessionId>,
         cwd: std::path::PathBuf,
+        agent_config_paths: Vec<String>,
     ) -> SessionConfig {
         SessionConfig {
             task_id: task.clone(),
@@ -449,6 +469,7 @@ impl TaskService {
             supersedes_session_id: supersedes,
             permission_mode: adapter.permission_mode.clone(),
             client_fs: adapter.client_fs,
+            agent_config_paths,
         }
     }
 
