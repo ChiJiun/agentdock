@@ -1,7 +1,10 @@
 //! Prompt templates the orchestrator sends (P8-3 §1 "Run", §5 steps 5.5 and 7).
 //!
 //! Pure text building: no I/O. The objective and issue are user input and are passed through
-//! as they are (the session runtime redacts every prompt before it is stored).
+//! as they are (the session runtime redacts every prompt before it is stored). What is sent to
+//! the agent is not redacted by the runtime, so [`repair_section`] redacts the logs it quotes.
+
+use agentdock_core::redact::Redactor;
 
 /// The fixed instruction block of every orchestrator prompt to a coding session.
 pub const BOUNDARIES: &str = "Rules for this task:\n\
@@ -46,6 +49,75 @@ pub fn handoff_prompt(objective: &str, issue_url: Option<&str>) -> String {
     out
 }
 
+/// Bytes of a check's log that [`repair_section`] quotes: the last ones (P8-3 §1 "Repair loop").
+pub const REPAIR_LOG_TAIL_BYTES: usize = 8 * 1024;
+
+/// One failed check of a verifying round, as the repair prompt names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedCheck {
+    pub name: String,
+    pub exit_code: Option<i64>,
+    /// The check's stored log (already redacted when it was stored); `None` when it cannot be
+    /// read. Only its last [`REPAIR_LOG_TAIL_BYTES`] bytes are quoted.
+    pub log: Option<Vec<u8>>,
+    /// The stored log is longer than `log` (the reader already cut it to the last
+    /// [`REPAIR_LOG_TAIL_BYTES`] bytes): the prompt says so and the cut is aligned to a
+    /// character.
+    pub truncated: bool,
+}
+
+/// The last [`REPAIR_LOG_TAIL_BYTES`] bytes of `log` as text with `\n` line ends, starting at a
+/// character boundary, and whether anything was cut (`truncated`: the reader cut already).
+fn log_tail(log: &[u8], truncated: bool) -> (String, bool) {
+    let cut = log.len().saturating_sub(REPAIR_LOG_TAIL_BYTES);
+    let mut start = cut;
+    if cut > 0 || truncated {
+        while start < log.len() && log.get(start).is_some_and(|b| b & 0xC0 == 0x80) {
+            start += 1;
+        }
+    }
+    let tail = log.get(start..).unwrap_or_default();
+    let text = String::from_utf8_lossy(tail)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    (text, cut > 0 || truncated)
+}
+
+/// The part of a repair prompt that names the failed checks (T22; P8-3b's T27 and P8-4's T38
+/// prompts add their own text through the same relaunch path). Each check: its name, exit code
+/// and the redacted last [`REPAIR_LOG_TAIL_BYTES`] bytes of its log. The tail is cut first (the
+/// stored log was redacted whole when it was written, so a cut cannot split a secret) and
+/// redacted again here: what reaches the agent is never the raw log.
+pub fn repair_section(redactor: &Redactor, failed: &[FailedCheck]) -> String {
+    let mut out = String::from(
+        "These checks failed on your last change. Fix the cause in the current directory and say \
+         when you are done again; do not disable, skip or weaken a check.",
+    );
+    for check in failed {
+        out.push_str("\n\nCheck: ");
+        out.push_str(&redactor.redact_text(&check.name).value);
+        out.push_str("\nExit code: ");
+        match check.exit_code {
+            Some(code) => out.push_str(&code.to_string()),
+            None => out.push_str("unknown"),
+        }
+        match &check.log {
+            Some(log) => {
+                let (tail, cut) = log_tail(log, check.truncated);
+                out.push_str(if cut {
+                    "\nLast part of its log (redacted, cut to the last 8192 bytes):\n--- log ---\n"
+                } else {
+                    "\nIts log (redacted):\n--- log ---\n"
+                });
+                out.push_str(&redactor.redact_text(&tail).value);
+                out.push_str("\n--- end of log ---");
+            }
+            None => out.push_str("\nIts log is not available."),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -72,5 +144,144 @@ mod tests {
         assert!(p.contains("Fix the parser"));
         assert!(p.contains("https://github.com/o/r/issues/7"));
         assert!(p.ends_with(BOUNDARIES));
+    }
+
+    fn check(name: &str, log: Option<Vec<u8>>) -> FailedCheck {
+        FailedCheck {
+            name: name.into(),
+            exit_code: Some(3),
+            log,
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn repair_section_quotes_only_the_redacted_tail() {
+        let secret = format!("ghp_{}", "0".repeat(36));
+        let mut log = b"HEAD-MARK ".to_vec();
+        log.extend(std::iter::repeat_n(b'x', 20_000));
+        log.extend(format!(" token={secret} END-MARK").bytes());
+        let text = repair_section(&Redactor::new(&[], &[]), &[check("unit", Some(log))]);
+        assert!(text.contains("Check: unit\nExit code: 3\n"));
+        assert!(text.contains("END-MARK"), "the end of the log is kept");
+        assert!(!text.contains("HEAD-MARK"), "the head of a long log is cut");
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("[REDACTED"), "{text}");
+        let quoted = text.split("--- log ---\n").nth(1).unwrap();
+        assert!(
+            quoted.len() < REPAIR_LOG_TAIL_BYTES + 128,
+            "{}",
+            quoted.len()
+        );
+    }
+
+    #[test]
+    fn repair_section_redacts_the_name_and_survives_a_missing_log() {
+        let secret = format!("ghp_{}", "0".repeat(36));
+        let mut unknown = check(&format!("lint {secret}"), None);
+        unknown.exit_code = None;
+        let text = repair_section(&Redactor::new(&[], &[]), &[unknown]);
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("Exit code: unknown"));
+        assert!(text.contains("Its log is not available."));
+    }
+
+    #[test]
+    fn repair_log_tail_starts_on_a_character_boundary() {
+        let log: Vec<u8> = "你好".repeat(5_000).into_bytes();
+        let (tail, cut) = log_tail(&log, false);
+        assert!(cut);
+        assert!(!tail.contains('\u{FFFD}'));
+        assert!(tail.len() <= REPAIR_LOG_TAIL_BYTES);
+        assert!(tail.len() > REPAIR_LOG_TAIL_BYTES - 3);
+        let (short, cut) = log_tail(b"short", false);
+        assert_eq!((short.as_str(), cut), ("short", false));
+    }
+
+    /// The reader hands over exactly the last 8192 bytes of a longer log: the cut can land in the
+    /// middle of a character, and the section then says the log was cut.
+    #[test]
+    fn a_reader_cut_is_aligned_and_marked() {
+        let whole: Vec<u8> = "你好".repeat(5_000).into_bytes();
+        let mut log = whole
+            .get(whole.len() - REPAIR_LOG_TAIL_BYTES..)
+            .unwrap()
+            .to_vec();
+        assert!(
+            log.first().is_some_and(|b| b & 0xC0 == 0x80),
+            "starts inside a character"
+        );
+        let mut unit = check("unit", Some(std::mem::take(&mut log)));
+        unit.truncated = true;
+        let text = repair_section(&Redactor::new(&[], &[]), &[unit]);
+        assert!(text.contains("cut to the last 8192 bytes"), "{text}");
+        assert!(!text.contains('\u{FFFD}'), "{text}");
+    }
+
+    /// A known secret (not a pattern the default rules know) is redacted from the quoted tail,
+    /// also when it lay across the cut: the stored log was redacted whole before it was cut.
+    #[test]
+    fn a_known_secret_across_the_cut_is_not_quoted() {
+        let secret = "known-app-secret-0123456789";
+        let redactor = Redactor::new(&[secret.to_owned()], &[]);
+        let whole = format!(
+            "{}{secret}{}",
+            "a".repeat(REPAIR_LOG_TAIL_BYTES + 10),
+            "b".repeat(REPAIR_LOG_TAIL_BYTES - 10)
+        );
+        assert!(whole.len() - REPAIR_LOG_TAIL_BYTES > whole.find(secret).unwrap());
+        assert!(whole.len() - REPAIR_LOG_TAIL_BYTES < whole.find(secret).unwrap() + secret.len());
+        let raw_tail = &whole.as_bytes()[whole.len() - REPAIR_LOG_TAIL_BYTES..];
+        assert!(
+            String::from_utf8_lossy(raw_tail).contains("0123456789"),
+            "a cut of the unredacted log would leave a piece of the secret"
+        );
+        let stored = redactor.redact_text(&whole).value;
+        let bytes = stored.as_bytes();
+        let log = bytes[bytes.len().saturating_sub(REPAIR_LOG_TAIL_BYTES)..].to_vec();
+        let mut unit = check("unit", Some(log));
+        unit.truncated = true;
+        let text = repair_section(&redactor, &[unit]);
+        assert!(!text.contains("known-app"), "{text}");
+        assert!(!text.contains("0123456789"), "{text}");
+        let fresh = format!("start {secret} end");
+        let text = repair_section(&redactor, &[check("unit", Some(fresh.into_bytes()))]);
+        assert!(
+            !text.contains(secret) && text.contains("[REDACTED"),
+            "{text}"
+        );
+        let defaults = repair_section(
+            &Redactor::new(&[], &[]),
+            &[check("unit", Some(format!("x {secret}").into_bytes()))],
+        );
+        assert!(
+            defaults.contains(secret),
+            "the default rules alone do not know it"
+        );
+    }
+
+    /// No `\r` reaches the agent, also when a CRLF straddles the cut or ends the log.
+    #[test]
+    fn carriage_returns_never_reach_the_prompt() {
+        let tail_end = b"\r\nend\r\n";
+        for (prefix, first) in [(&b"head\r"[..], &b"\n"[..]), (&b"head"[..], &b"\r\n"[..])] {
+            let mut body = first.to_vec();
+            body.extend(std::iter::repeat_n(
+                b'x',
+                REPAIR_LOG_TAIL_BYTES - first.len() - tail_end.len(),
+            ));
+            body.extend_from_slice(tail_end);
+            assert_eq!(body.len(), REPAIR_LOG_TAIL_BYTES);
+            let mut whole = prefix.to_vec();
+            whole.extend_from_slice(&body);
+            let (tail, cut) = log_tail(&whole, false);
+            assert!(cut);
+            assert!(!tail.contains('\r'), "{tail:?}");
+            assert!(tail.ends_with("\nend\n"));
+            let (tail, _) = log_tail(&body, true);
+            assert!(!tail.contains('\r'), "{tail:?}");
+        }
+        let (lone, _) = log_tail(b"progress 1\rprogress 2\r\n", false);
+        assert_eq!(lone, "progress 1\nprogress 2\n");
     }
 }
