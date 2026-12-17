@@ -19,10 +19,12 @@ A small, machine-readable file that lets a repository say how careful an agent-d
 | 0 | Personal website, notes, documentation only | Same as tier 2 in alpha (direct push to the default branch is a V1 item) |
 | 1 | Personal tool | Same as tier 2 in alpha (the alpha detector has no tier-1 rule; only a declaration or the user picks it) |
 | 2 | Team product (default when nothing is known) | Today's defaults: pushes only to the task's own branch, fast-forward only, only commits whose checks passed; PR + CI |
-| 3 | Touches money, permissions or personal data | Tier 2, and policy rules can no longer auto-approve `git_push`, PR writes or external writes: each one asks the user. A user Allow rule for commands still auto-approves in alpha (AgentDock README open question 39) |
-| 4 | Distributed system or protocol core | Tier 3, plus a "get a design review before merging" notice on the project's tier badge and in the create-task form (a notice only, no merge gate) |
+| 3 | Touches money, permissions or personal data | Tier 2, and `git_push`, PR writes and external writes always ask the user, even when a policy Allow rule matches. A policy Allow rule (or the P4-7 switch) for `command` still auto-approves (AgentDock README open question 39) |
+| 4 | Distributed system or protocol core | Tier 3, and `command` also always asks, even when a policy Allow rule matches (P4-7 Q2, decided by the coordinator, pending owner confirmation; README open questions 39 and 40); plus a "get a design review before merging" notice on the project's tier badge and in the create-task form (a notice only, no merge gate) |
 
 A tier never makes AgentDock less strict than tier 2's defaults in alpha.
+
+Until P2-10b merges, nothing writes a project's tier (no command appends `project.policy_tier_changed`), so every project reads as tier 2 and the tier 3 and tier 4 rows above never trigger in alpha. The enforcement (`tighten` at every approval decision) is wired before that, so it applies as soon as a tier can be set.
 
 Scope (AgentDock ADR-0002 APR-11): the tier changes only approval requests that reach AgentDock (ACP permission requests) and operations AgentDock runs itself (`execute_guarded`). It does not change an agent runtime's own permission settings; an agent in its own bypass or full-access mode is not governed by it.
 
@@ -81,6 +83,6 @@ Because agents can edit repository files, the file is treated as untrusted input
 ## Snippet for any repository's `AGENTS.md`
 
 ```markdown
-- Policy tier: see `.agentdock/policy.json` (format: AgentDock `docs/architecture/project-policy-file.md`). Treat tier 3 and 4 as "ask a human before pushing, opening PRs or writing outside the repository".
+- Policy tier: see `.agentdock/policy.json` (format: AgentDock `docs/architecture/project-policy-file.md`). Treat tier 3 as "ask a human before pushing, opening PRs or writing outside the repository", and tier 4 as the same plus "ask a human before running commands".
 - Agents must not edit `.agentdock/policy.json`; changes need a human.
 ```
