@@ -37,7 +37,7 @@ Log in with each agent's own tool in a terminal (Claude Code login; Codex login 
 
 ## 3. Create the adapters file for the test
 
-Either use the app's discovery (it only suggests; you confirm and it writes `adapters.json` in the app data directory) and copy that file, or write one by hand. Paths must be absolute and exist. Windows example (adjust the user name and versions):
+Either use the app's discovery (it only suggests, and it also looks in nvm-windows installs and the npm `prefix` setting: `docs/compatibility/acp-agents.md` "Where discovery looks for npm packages"; you confirm and it writes `adapters.json` in the app data directory) and copy that file, or write one by hand. Paths must be absolute and exist. Windows example (adjust the user name and versions):
 
 ```json
 {
