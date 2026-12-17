@@ -165,6 +165,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
     if (failedTaskId !== null) setOpenedFailed(old => old.has(failedTaskId) ? old : new Set(old).add(failedTaskId));
   }, [failedTaskId]);
 
+  /** Same rule as New task and the commit dialog: no second modal over the update confirm dialog. */
+  const openAddProject = () => { if (!isUpdateDialogOpen()) setAddingProject(true); };
   const selectProject = (id: string) => { storeProject(id); setStoredId(id); setTaskId(null); };
   const openSettings = (section?: string) => {
     setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(false);
@@ -256,7 +258,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       openedFailed={openedFailed}
       onSelectProject={selectProject}
       onSelectTask={setTaskId}
-      onAddProject={() => setAddingProject(true)}
+      onAddProject={openAddProject}
       onNewTask={openCreateTask}
       newTaskRef={newTaskButton}
       onManageProjects={() => openSettings('projects')}
@@ -291,7 +293,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         <Bot size={32}/>
         {loaded && project === null ? <>
           <h1>{tr('tasks.shell.noProjectTitle')}</h1><p>{tr('tasks.shell.noProjectHelp')}</p>
-          <button type="button" className="primary-button" onClick={() => setAddingProject(true)}><Plus size={16}/> {tr('tasks.sidebar.addProject')}</button>
+          <button type="button" className="primary-button" onClick={openAddProject}><Plus size={16}/> {tr('tasks.sidebar.addProject')}</button>
         </> : loaded && projectTasks.length === 0 ? <>
           <p>{tr('tasks.shell.noTaskInProject')}</p>
           <button type="button" className="primary-button" onClick={openCreateTask}><Plus size={16}/> {tr('tasks.shell.createFirst')}</button>
@@ -305,7 +307,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       initialProjectId={project?.project_id}
       onCreated={(id, createdIn) => onCreated(creatingTask, id, createdIn)}
       addProjectOpen={addingProject}
-      onAddProject={() => setAddingProject(true)}
+      onAddProject={openAddProject}
       onCancel={() => closeCreateTask()}
       onBusyChange={busy => { createInFlight.current = busy; }}
     />}

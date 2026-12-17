@@ -5,10 +5,10 @@ import { updateCheck, updateSettingsGet, type UpdateStatus } from '../ipc/update
 /** About 10 s after start, then every 24 h while the app stays open (P9-4). */
 export const FIRST_CHECK_DELAY_MS = 10_000;
 export const CHECK_INTERVAL_MS = 24 * 60 * 60 * 1000;
-/** Fired by the Settings switch so the running hook follows it without a restart. */
 /** Reading the setting is retried while the backend starts (`starting`), then given up (stays off). */
 export const SETTINGS_RETRY_MS = 1_500;
 export const SETTINGS_READ_ATTEMPTS = 40;
+/** Fired by the Settings switch so the running hook follows it without a restart. */
 export const AUTO_CHECK_EVENT = 'agentdock-update-auto-check';
 
 export function announceAutoCheck(enabled: boolean): void {
@@ -32,22 +32,25 @@ export function useUpdateCheck(timings: UpdateCheckTimings = {}): { available: U
     if (!isTauri()) return;
     let live = true;
     let attempts = 0;
+    // Bumped by the Settings switch: a read issued before it is outdated, whether it succeeds or fails.
+    let choice = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     // The workspace mounts while the backend is still `starting`, and the setting cannot be read
     // then. A failed read never means "on": retry a limited number of times, and if it still
     // fails, stay off (fail closed) rather than call gh against the user's choice.
     const read = () => {
+      const issued = choice;
       updateSettingsGet().then(
-        s => { if (live) setAuto(s.update_auto_check); },
+        s => { if (live && issued === choice) setAuto(s.update_auto_check); },
         () => {
-          if (!live) return;
+          if (!live || issued !== choice) return;
           if (++attempts >= SETTINGS_READ_ATTEMPTS) { setAuto(false); return; }
           timer = setTimeout(read, SETTINGS_RETRY_MS);
         },
       );
     };
     read();
-    const follow = (event: Event) => { attempts = SETTINGS_READ_ATTEMPTS; clearTimeout(timer); setAuto((event as CustomEvent<boolean>).detail === true); };
+    const follow = (event: Event) => { choice += 1; attempts = SETTINGS_READ_ATTEMPTS; clearTimeout(timer); setAuto((event as CustomEvent<boolean>).detail === true); };
     window.addEventListener(AUTO_CHECK_EVENT, follow);
     return () => { live = false; clearTimeout(timer); window.removeEventListener(AUTO_CHECK_EVENT, follow); };
   }, []);

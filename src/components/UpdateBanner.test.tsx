@@ -203,6 +203,56 @@ describe('UpdateBanner (P9-4)', () => {
       expect(calls('update_check')).toBe(0);
     });
 
+    it('a read that is still running when the switch is turned off cannot turn it back on', async () => {
+      let answer: (() => void) | undefined;
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') {
+          await new Promise<void>(resolve => { answer = resolve; });
+          return { update_auto_check: true };
+        }
+        return base?.(command, args);
+      });
+      await mount();
+      act(() => announceAutoCheck(false));
+      await act(async () => { answer?.(); });
+      await advance(FIRST_CHECK_DELAY_MS + CHECK_INTERVAL_MS);
+      expect(calls('update_check')).toBe(0);
+    });
+
+    it('a read that fails after the switch was changed neither retries nor undoes the choice', async () => {
+      let fail: (() => void) | undefined;
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') {
+          await new Promise<void>((_, reject) => { fail = () => reject({ code: 'starting', message: 'x' }); });
+        }
+        return base?.(command, args);
+      });
+      await mount();
+      act(() => announceAutoCheck(true));
+      await act(async () => { fail?.(); });
+      await advance(SETTINGS_RETRY_MS * 5);
+      expect(calls('update_settings_get')).toBe(1);
+      // The failed old read must not undo the user's "on" either.
+      await advance(FIRST_CHECK_DELAY_MS);
+      expect(calls('update_check')).toBe(1);
+    });
+
+    it('unmounting while a retry is waiting stops the reads', async () => {
+      const base = tauri.invoke.getMockImplementation();
+      tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+        if (command === 'update_settings_get') throw { code: 'starting', message: 'x' };
+        return base?.(command, args);
+      });
+      await mount();
+      expect(calls('update_settings_get')).toBe(1);
+      act(() => root?.unmount());
+      await advance(SETTINGS_RETRY_MS * 5);
+      expect(calls('update_settings_get')).toBe(1);
+      root = createRoot(container!);
+    });
+
     it('a user action (the follow event) stops the retries and decides the setting', async () => {
       const base = tauri.invoke.getMockImplementation();
       tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
