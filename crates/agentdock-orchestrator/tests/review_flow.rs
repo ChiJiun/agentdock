@@ -242,7 +242,7 @@ async fn brief_has_only_allowed_parts() {
         .any(|p| p.contains("transcript-only-xyz")));
     assert!(impl_prompts[0].contains(agentdock_orchestrator::tasks::prompts::BOUNDARIES));
     let reviewer = reviewers(&fx, &task)[0].id.clone();
-    let brief = prompt_text(&of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
+    let brief = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
     let tested = evs
         .iter()
         .filter(|e| e.event_type.as_str() == "task.checkpoint_recorded")
@@ -453,7 +453,7 @@ async fn nonce_from_previous_round_rejected() {
     fx.wait_review_settled(&task).await;
     let reviewer = reviewers(&fx, &task)[0].id.clone();
     let evs = fx.task_events(&task);
-    let brief = prompt_text(&of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
+    let brief = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
     assert!(
         !brief.contains("0123456789abcdef"),
         "the block's nonce is not this round's"
@@ -651,9 +651,10 @@ async fn reviewer_protocol_error_interrupts_review_turn_first() {
 
 /// L7: the reviewer's turn ended normally and a valid `mergeable` block is stored, then its
 /// process dies before step 2 takes the lock. `prompt` returned `Ok`, but the stored session is
-/// `disconnected`: nothing is recorded and the watcher writes T30.
+/// `disconnected`: nothing is recorded and the watcher writes T30. Here the watcher takes the
+/// lock first, so step 2 meets a task that already left `review` (the stale arm answers).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn reviewer_exit_between_turn_end_and_lock_interrupts_review() {
+async fn reviewer_exit_between_turn_end_and_lock_interrupts_review_watcher_first() {
     let (before_lock, after_unlock) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let hooks = TaskTestHooks {
         review_turn_before_lock: Some(before_lock.clone()),
@@ -692,6 +693,57 @@ async fn reviewer_exit_between_turn_end_and_lock_interrupts_review() {
         "a valid block on a disconnected session is not recorded"
     );
     assert!(of_session(&evs, &reviewer, "session.summary_recorded").is_empty());
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Same as above, but step 2 takes the lock first: the task is still in `review`, so only the
+/// stored `disconnected` state (rows (a) and (a'')) keeps step 2 from recording the block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_exit_between_turn_end_and_lock_interrupts_review_turn_first() {
+    let (before_lock, after_unlock, watcher) = (
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+        Arc::new(Notify::new()),
+    );
+    let hooks = TaskTestHooks {
+        review_turn_before_lock: Some(before_lock.clone()),
+        review_turn_after_unlock: Some(after_unlock.clone()),
+        watcher_before_lock: Some(watcher.clone()),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-between2", opts(verdict_edit(MERGEABLE), hooks)).await;
+    let task = to_review(&fx).await;
+    fx.wait_events(&task, "the reviewer's turn end", |evs| {
+        reviewers(&fx, &task)
+            .first()
+            .is_some_and(|r| session_change(evs, &r.id, "active", "idle").is_some())
+    })
+    .await;
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    force_kill_image(&fx.exe);
+    fx.wait_events(&task, "the reviewer's exit", |evs| {
+        session_change(evs, &reviewer, "idle", "disconnected").is_some()
+    })
+    .await;
+    // Precondition: the task is still in review and the watcher has not written T30.
+    assert_eq!(fx.state(&task), TaskState::Review);
+    assert!(interruptions(&fx.task_events(&task)).is_empty());
+    before_lock.notify_one();
+    seen(&after_unlock).await;
+    let evs = fx.task_events(&task);
+    assert!(
+        of_session(&evs, &reviewer, "session.review_verdict_recorded").is_empty(),
+        "a valid block on a disconnected session is not recorded"
+    );
+    assert!(of_session(&evs, &reviewer, "session.summary_recorded").is_empty());
+    assert!(interruptions(&evs).is_empty());
+    watcher.notify_one();
+    watcher.notify_one();
+    fx.wait_events(&task, "T30", |evs| !interruptions(evs).is_empty())
+        .await;
+    assert_eq!(interruptions(&fx.task_events(&task)).len(), 1);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -1189,18 +1241,30 @@ async fn stale_reviewer_trust_refusal_writes_nothing() {
         })),
         ..TaskTestHooks::default()
     };
-    let fx = Fx::with("rv-stale-trust", opts(verdict_edit(MERGEABLE), hooks)).await;
+    let fx = Fx::with(
+        "rv-stale-trust",
+        opts(reviewer_edit(&["--scenario", "slow"]), hooks),
+    )
+    .await;
     let task = to_review(&fx).await;
     seen(&reached).await;
     // The first round is held before its trust check; a pause and a resume start a second one.
     fx.svc().pause(&task).await.unwrap();
     fx.svc().resume(&task).await.unwrap();
-    fx.wait_review_settled(&task).await;
+    // The second round's reviewer is mid-turn (slow): its registration is what the stale round
+    // must not remove.
+    fx.wait_events(&task, "the second reviewer's turn", |evs| {
+        reviewers(&fx, &task)
+            .last()
+            .is_some_and(|r| session_change(evs, &r.id, "idle", "active").is_some())
+    })
+    .await;
     assert_eq!(
         launches.load(Ordering::SeqCst),
         1,
         "the second round launched its reviewer"
     );
+    assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), Some(false));
     let t30s = interruptions(&fx.task_events(&task)).len();
     // The first round now meets a trust refusal.
     std::fs::write(fx.worktree_of(&task).join(".mcp.json"), "{}\n").unwrap();
@@ -1225,7 +1289,11 @@ async fn stale_reviewer_trust_refusal_writes_nothing() {
     );
     assert_eq!(interruptions(&fx.task_events(&task)).len(), t30s);
     assert_eq!(fx.state(&task), TaskState::Review);
-    assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), None);
+    assert_eq!(
+        fx.svc().reviewer_status(&task).await.unwrap(),
+        Some(false),
+        "the newer round's registration is still there"
+    );
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
