@@ -17,6 +17,10 @@ use agentdock_core::payload::approval::{AcpOutcome, AcpOutcomeKind, ResolvedStat
 use agentdock_core::payload::common::{
     AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind, Interruption,
 };
+use agentdock_core::payload::project::{
+    DeclarationState, DeclarationStatus, PolicyTier, ProjectPolicyTierChangedPayload,
+    ProjectRegisteredPayload, TierBasis,
+};
 use agentdock_core::payload::{
     ApprovalRequestedPayload, ApprovalResolvedPayload, SessionStateChangedPayload,
     TaskCreatedPayload, TaskStateChangedPayload,
@@ -507,6 +511,91 @@ pub fn append_mixed(
         }
         Ok(())
     })
+}
+
+fn tier_basis(tier: PolicyTier) -> TierBasis {
+    TierBasis {
+        suggested_tier: tier,
+        detector_tier: tier,
+        rules_version: "test".into(),
+        evidence: vec![],
+        evidence_truncated: false,
+        listing_truncated: false,
+        declaration: DeclarationState {
+            status: DeclarationStatus::Absent,
+            tier: None,
+            sha256: None,
+        },
+    }
+}
+
+/// One user event of a project (no task).
+fn append_project_event(store: &Store, project: &ProjectId, body: EventBody) {
+    store
+        .transact(|tx| {
+            let now = Timestamp::now();
+            let env = EventEnvelope::new_live(
+                store.authority().clone(),
+                Some(project.clone()),
+                None,
+                None,
+                Actor {
+                    kind: ActorKind::User,
+                    id: None,
+                },
+                &body,
+                Redaction {
+                    policy_version: 1,
+                    applied_rules: vec![],
+                },
+                now,
+                now,
+            );
+            tx.append(NewEvent { envelope: env })?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// P2-9a `project.registered`, with a confirmed `tier` or without one (which reads as tier 2):
+/// what `Store::policy_tier_for_task` reads for the project's tasks.
+pub fn register_project(store: &Store, project: &ProjectId, tier: Option<PolicyTier>) {
+    let body = EventBody::ProjectRegistered(ProjectRegisteredPayload {
+        name: "tier test".into(),
+        local_path: format!("C:\\agentdock tier test\\{}", project.as_str()),
+        remote_origin: None,
+        environment_id: "local".into(),
+        default_branch: None,
+        policy_tier: tier,
+        tier_basis: tier.map(tier_basis),
+    });
+    append_project_event(store, project, body);
+}
+
+/// P2-9a `project.policy_tier_changed` by the user.
+pub fn change_tier(store: &Store, project: &ProjectId, from: PolicyTier, to: PolicyTier) {
+    let body = EventBody::ProjectPolicyTierChanged(ProjectPolicyTierChangedPayload {
+        from,
+        to,
+        basis: tier_basis(to),
+    });
+    append_project_event(store, project, body);
+}
+
+/// Writes `policy_tier = 9` through a second connection to the store file, past the column's
+/// `CHECK (policy_tier BETWEEN 0 AND 4)`: the store's tier read then fails for the project's tasks.
+pub fn corrupt_tier(db: &Path, project: &ProjectId) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.busy_timeout(Duration::from_secs(10)).unwrap();
+    conn.execute_batch("PRAGMA ignore_check_constraints = ON;")
+        .unwrap();
+    let changed = conn
+        .execute(
+            "UPDATE projects SET policy_tier = 9 WHERE project_id = ?1",
+            [project.as_str()],
+        )
+        .unwrap();
+    assert_eq!(changed, 1, "the project row exists");
 }
 
 pub fn all_events(store: &Store) -> Vec<EventEnvelope> {
