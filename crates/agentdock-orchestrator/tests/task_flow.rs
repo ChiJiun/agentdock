@@ -142,6 +142,8 @@ struct Opts {
     hooks: TaskTestHooks,
     permission_mode: Option<String>,
     client_fs: bool,
+    /// Known secrets of the app's redactor (the session runtime's own redaction does not know them).
+    secrets: Vec<String>,
 }
 
 impl Default for Opts {
@@ -153,6 +155,7 @@ impl Default for Opts {
             hooks: TaskTestHooks::default(),
             permission_mode: None,
             client_fs: false,
+            secrets: Vec::new(),
         }
     }
 }
@@ -201,7 +204,7 @@ impl Fx {
         git_ok(&src, &["commit", "-q", "-m", "init"]);
 
         let app_data = base.join("app data");
-        let redactor = Arc::new(Redactor::new(&[], &[]));
+        let redactor = Arc::new(Redactor::new(&opts.secrets, &[]));
         let git = Git::discover(
             None,
             &path_dirs(),
@@ -4460,7 +4463,9 @@ fn hooks(hooks: TaskTestHooks) -> Opts {
 impl Fx {
     /// Replaces the stored log of the task's failed check with one longer than the quoted tail
     /// that holds `secret` unredacted: a resend reads the log again, so it must cut and redact
-    /// it again (a stored log was already redacted once, which a test could not tell apart).
+    /// it again (a stored log was already redacted once, which a test could not tell apart). The
+    /// secret is known only to the app's redactor: the session runtime, which redacts the stored
+    /// prompt with the default rules, would hide a missing redaction of a pattern it knows.
     fn plant_log(&self, task: &TaskId, secret: &str) {
         let evs = self.task_events(task);
         let finished = find(&evs, |e| e.event_type.as_str() == "check.finished").unwrap();
@@ -4503,12 +4508,16 @@ fn with_failures(evs: &[EventEnvelope]) -> usize {
 async fn undelivered_repair_prompt_is_resent_once_on_resume() {
     for busy in [false, true] {
         let (reached, release, hold) = gate_first();
+        let secret = "known-app-secret-0123456789";
         let fx = Fx::with(
             &format!("repair-resend-{busy}"),
-            hooks(TaskTestHooks {
-                ensure_ended: Some(hold),
-                ..TaskTestHooks::default()
-            }),
+            Opts {
+                secrets: vec![secret.to_owned()],
+                ..hooks(TaskTestHooks {
+                    ensure_ended: Some(hold),
+                    ..TaskTestHooks::default()
+                })
+            },
         )
         .await;
         fx.write_checks(&[failing_check("unit", &[say("broke")], 3)]);
@@ -4517,8 +4526,7 @@ async fn undelivered_repair_prompt_is_resent_once_on_resume() {
         tokio::time::timeout(LONG, reached.notified())
             .await
             .expect("T22 written, the prompt not sent yet");
-        let secret = format!("ghp_{}", "0".repeat(36));
-        fx.plant_log(&task, &secret);
+        fx.plant_log(&task, secret);
         if busy {
             fx.svc().prompt(&task, "TICKS: 600 100").await.unwrap();
             fx.wait_session(&task, SessionState::Active).await;
@@ -4536,9 +4544,10 @@ async fn undelivered_repair_prompt_is_resent_once_on_resume() {
         assert!(text.contains("SAY: ok") && text.contains("Check: unit\nExit code: 3\n"));
         assert!(text.contains("END-MARK") && text.contains("cut to the last 8192 bytes"));
         assert!(
-            !text.contains("HEAD-MARK") && !text.contains(&secret),
+            !text.contains("HEAD-MARK") && !text.contains(secret),
             "{text}"
         );
+        assert!(text.contains("token=[REDACTED"), "{text}");
         let evs = fx.task_events(&task);
         assert_eq!(with_failures(&evs), 1, "busy: {busy}");
         assert_eq!(fx.count_trigger(&task, "checks_failed"), 1, "no new round");
