@@ -688,6 +688,14 @@ fn hostile_manifests_fail_safe() {
             true,
             true,
         ),
+        // An escape outside the known list (a newer TOML edition has `\x`) makes the manifest
+        // incomplete, so the listing counts as truncated.
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"\\x73tripe\" = \"1\"\n".to_vec(),
+            false,
+            true,
+        ),
     ];
     for (name, content, stripe, truncated) in cases {
         let repo = tmp();

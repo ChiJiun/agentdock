@@ -630,8 +630,8 @@ fn manifest_names(ecosystem: Ecosystem, bytes: &[u8]) -> (Vec<String>, bool) {
     };
     if ecosystem == Ecosystem::Cargo {
         // The line scanner reads escaped names undecoded; only the token scan sees them.
-        let unescaped = toml_unescape(&text);
-        parsed &= unescaped == text;
+        let (unescaped, known) = toml_unescape(&text);
+        parsed &= known && unescaped == text;
         text = unescaped;
     }
     let part = |c: char| {
@@ -647,8 +647,11 @@ fn manifest_names(ecosystem: Ecosystem, bytes: &[u8]) -> (Vec<String>, bool) {
 
 /// TOML basic-string `\uXXXX` / `\UXXXXXXXX` escapes decoded anywhere in the text (also in
 /// literal strings and comments: extra names only make the suggestion stricter); any other
-/// escape, `\\` included, is kept as written.
-fn toml_unescape(text: &str) -> String {
+/// escape, `\\` included, is kept as written. The flag is false when a backslash is followed by
+/// anything but `b t n f r " \\`, white space (a line-ending backslash) or a decodable `\u` /
+/// `\U` (a newer TOML edition adds more escapes, such as `\x`): the names are then not trusted.
+fn toml_unescape(text: &str) -> (String, bool) {
+    let mut known = true;
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('\\') {
@@ -671,6 +674,9 @@ fn toml_unescape(text: &str) -> String {
             }
             None => {
                 let next = tail.get(1..).and_then(|t| t.chars().next());
+                known &= next.is_some_and(|c| {
+                    matches!(c, 'b' | 't' | 'n' | 'f' | 'r' | '"' | '\\') || c.is_whitespace()
+                });
                 let used = 1 + next.map_or(0, char::len_utf8);
                 out.push_str(tail.get(..used).unwrap_or_default());
                 used
@@ -679,7 +685,7 @@ fn toml_unescape(text: &str) -> String {
         rest = tail.get(used..).unwrap_or_default();
     }
     out.push_str(rest);
-    out
+    (out, known)
 }
 
 /// UTF-8 (optional BOM) or UTF-16 with a BOM (pip accepts it); lossy with `false` otherwise.
@@ -1552,10 +1558,23 @@ mod tests {
             assert!(!npm_names(json.as_bytes()).1, "{spec}");
         }
 
-        assert_eq!(toml_unescape(r"a\u0062c\U00000064\\u0065"), r"abcd\\u0065");
-        assert_eq!(toml_unescape(r"\u00zz\U1"), r"\u00zz\U1");
+        assert_eq!(
+            toml_unescape(r"a\u0062c\U00000064\\u0065"),
+            (r"abcd\\u0065".to_string(), true)
+        );
+        assert_eq!(
+            toml_unescape(r"\u00zz\U1"),
+            (r"\u00zz\U1".to_string(), false)
+        );
         // `from_str_radix` alone would take a sign.
-        assert_eq!(toml_unescape(r"\u+041"), r"\u+041");
+        assert_eq!(toml_unescape(r"\u+041"), (r"\u+041".to_string(), false));
+        // An escape the known list lacks is not trusted; the known ones are.
+        for unknown in [r"\x71", r"\e", r"a\", r"\é"] {
+            assert!(!toml_unescape(unknown).1, "{unknown}");
+        }
+        for plain in [r#"\b\t\n\f\r\"\\"#, "a\\\n  b", "C:/x"] {
+            assert!(toml_unescape(plain).1, "{plain}");
+        }
         let (names, complete) =
             manifest_names(Ecosystem::Cargo, b"[dependencies]\n\"\\u0071\" = 1\n");
         assert!(names.iter().any(|n| n == "q"), "{names:?}");
