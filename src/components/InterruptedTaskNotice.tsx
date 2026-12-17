@@ -55,9 +55,9 @@ export function InterruptedTaskNotice({ task, onChanged }: { task: TaskView; onC
     <p>{tr(REASON_KEYS[reason])}</p>
     <div className="composer-buttons">
       {reason === 'workspace_trust_required' &&
-        <button type="button" ref={reviewButton} disabled={busy} onClick={() => setDialogFor(task.task_id)}>{tr('tasks.action.reviewTrust')}</button>}
+        <button type="button" className="secondary-button" ref={reviewButton} disabled={busy} onClick={() => setDialogFor(task.task_id)}>{tr('tasks.action.reviewTrust')}</button>}
       <button type="button" className="primary-button" disabled={busy} onClick={e => void resume(e.currentTarget)}>{tr('tasks.action.resume')}</button>
-      <button type="button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>
+      <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>
     </div>
     {error !== null && <p role="alert" tabIndex={-1} ref={alertEl}>{error}</p>}
     {dialogOpen &&

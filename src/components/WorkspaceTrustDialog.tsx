@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ModalDialog } from './ModalDialog';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import {
@@ -85,9 +86,9 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     }
   };
 
-  const checkAgain = <button type="button" onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
-  const notNow = <button type="button" onClick={onClose}>{tr('trust.notNow')}</button>;
-  const resume = onResume ? <button type="button" onClick={onResume}>{tr('trust.resume')}</button> : null;
+  const checkAgain = <button type="button" className="secondary-button" onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
+  const notNow = <button type="button" className="secondary-button" onClick={onClose}>{tr('trust.notNow')}</button>;
+  const resume = onResume ? <button type="button" className="secondary-button" onClick={onResume}>{tr('trust.resume')}</button> : null;
 
   let body;
   let actions;
@@ -118,13 +119,13 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
       </>;
   }
 
-  return <div className="switcher-backdrop">
-    <section className="switcher" role="dialog" aria-modal="true" aria-labelledby="workspace-trust-title">
-      <h2 id="workspace-trust-title">{tr('trust.title')}</h2>
+  return <ModalDialog titleId="workspace-trust-title" onClose={onClose}>
+    <div className="dialog-body">
+      <h3 id="workspace-trust-title">{tr('trust.title')}</h3>
       {body}
-      <div className="composer-buttons">{actions}</div>
-    </section>
-  </div>;
+      <div className="composer-buttons dialog-actions">{actions}</div>
+    </div>
+  </ModalDialog>;
 }
 
 const REASON_KEYS: Record<string, MessageKey> = {

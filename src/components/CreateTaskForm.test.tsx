@@ -162,12 +162,14 @@ describe('CreateTaskForm', () => {
     await adapterTest('claude');
     const { page } = await render();
     const agent = select(page, 'agent');
-    expect(agent.value).toBe('claude');
-    expect(page.querySelector('.adapter-warning')!.textContent).toContain('last connection test of this agent failed');
-    expect([...agent.options].map(o => o.textContent)).toEqual(['Claude (test failed)', 'Codex (not tested)']);
-    await choose(agent, 'codex');
     expect(agent.value).toBe('codex');
     expect(page.querySelector('.adapter-warning')!.textContent).toContain('has not been tested');
+    expect([...agent.options].map(o => o.textContent)).toEqual(['Claude (test failed)', 'Codex (not tested)']);
+    await choose(agent, 'claude');
+    expect(agent.value).toBe('claude');
+    expect(page.querySelector('.adapter-warning')!.textContent).toContain('last connection test of this agent failed');
+    await choose(agent, 'codex');
+    expect(agent.value).toBe('codex');
     await typeObjective(page, 'Use codex');
     await act(async () => { createButton(page).click(); });
     expect(calls()).toEqual([{ projectId: 'p1', adapterId: 'codex', objective: 'Use codex' }]);
@@ -177,6 +179,55 @@ describe('CreateTaskForm', () => {
     const { page } = await render();
     expect(page.querySelector('.adapter-warning')).toBeNull();
     expect([...select(page, 'agent').options][0]!.textContent).toBe('Claude (test passed)');
+  });
+
+  it('preselects the agent whose test passed over an untested one that comes first', async () => {
+    forgetAdapterReports(['claude']);
+    await adapterTest('codex');
+    const { page } = await render();
+    expect(select(page, 'agent').value).toBe('codex');
+    expect(page.querySelector('.adapter-warning')).toBeNull();
+  });
+
+  it('preselects the first untested agent when none has passed, skipping a failed one', async () => {
+    reports.claude = report('claude', { stage: 'initialize', error_code: 'protocol_error' });
+    await adapterTest('claude');
+    const { page } = await render();
+    expect(select(page, 'agent').value).toBe('codex');
+    forgetAdapterReports(['claude']);
+    act(() => root?.unmount());
+    page.remove();
+    const untested = await render();
+    expect(select(untested.page, 'agent').value).toBe('claude');
+  });
+
+  it('preselects nothing when every agent failed, keeps Create disabled and points to Settings', async () => {
+    reports.claude = report('claude', { stage: 'initialize', error_code: 'protocol_error' });
+    reports.codex = report('codex', { stage: 'initialize', error_code: 'protocol_error' });
+    await adapterTest('claude');
+    await adapterTest('codex');
+    const { page } = await render();
+    const agent = select(page, 'agent');
+    expect(agent.value).toBe('');
+    expect(createButton(page).disabled).toBe(true);
+    await typeObjective(page, 'Go');
+    expect(createButton(page).disabled).toBe(true);
+    expect(page.querySelector('.adapter-warning')!.textContent).toContain('Settings → Agents');
+    await choose(agent, 'codex');
+    expect(createButton(page).disabled).toBe(false);
+  });
+
+  it('keeps the last used agent when it is usable, and drops it when its test failed', async () => {
+    forgetAdapterReports(['claude']);
+    await adapterTest('codex');
+    const kept = await render({ initialAdapterId: 'claude' });
+    expect(select(kept.page, 'agent').value).toBe('claude');
+    act(() => root?.unmount());
+    kept.page.remove();
+    reports.claude = report('claude', { stage: 'initialize', error_code: 'protocol_error' });
+    await adapterTest('claude');
+    const dropped = await render({ initialAdapterId: 'claude' });
+    expect(select(dropped.page, 'agent').value).toBe('codex');
   });
 
   it('preselects initialAdapterId', async () => {

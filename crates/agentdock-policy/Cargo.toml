@@ -31,6 +31,11 @@ libc = "0.2.191"
 [dev-dependencies]
 tempfile = "3.27.0"
 
+[target.'cfg(unix)'.dev-dependencies]
+# Safe mkfifo for the tier detector's FIFO tests (already in Cargo.lock through process-wrap,
+# CONVENTIONS rule 2 (b)); replaces running the system `mkfifo` tool.
+nix = { version = "0.31.4", default-features = false, features = ["fs"] }
+
 [target.'cfg(windows)'.dev-dependencies]
 # Creates NTFS junctions for the adversarial tests only (P4-1 section 9: latest 1.x, tests only).
 junction = { version = "1.4.2", default-features = false }
