@@ -4611,6 +4611,78 @@ mod classify_cases {
                     "edit",
                     NONE,
                 ),
+                (
+                    "gemini edit, text then diff",
+                    with_content(
+                        codex_patch(f, "a.txt"),
+                        json!([text_content()[0], diff_content(f, "a.txt")[0]]),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                (
+                    "gemini edit, relative location, absolute diff",
+                    with_content(
+                        json!({"toolCallId": "x", "kind": "edit",
+                               "locations": [{"path": "a.txt"}]}),
+                        diff_content(f, "a.txt"),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                (
+                    "gemini edit, absolute location, relative diff",
+                    with_content(
+                        codex_patch(f, "a.txt"),
+                        json!([{"type": "diff", "path": "a.txt", "newText": "y"}]),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                (
+                    "edit, diff of another file in the workspace",
+                    with_content(codex_patch(f, "a.txt"), diff_content(f, "README.md")),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "edit, diff path a number",
+                    with_content(
+                        codex_patch(f, "1"),
+                        json!([{"type": "diff", "path": 1, "newText": "y"}]),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "edit, null rawInput fields, no diff",
+                    edit(f, json!({"file_path": null, "content": null})),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                (
+                    "edit, diff of type Diff",
+                    with_content(
+                        codex_patch(f, "a.txt"),
+                        json!([{"type": "Diff", "path": abs(f, "a.txt"), "newText": "y"}]),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
             ]
         }
 
@@ -4622,7 +4694,11 @@ mod classify_cases {
         }
 
         fn diff_content(f: &Fixture, rel: &str) -> Value {
-            json!([{"type": "diff", "path": abs(f, rel), "oldText": "x", "newText": "y"}])
+            diff_at(&abs(f, rel))
+        }
+
+        fn diff_at(path: &str) -> Value {
+            json!([{"type": "diff", "path": path, "oldText": "x", "newText": "y"}])
         }
 
         fn text_content() -> Value {
@@ -5085,7 +5161,7 @@ mod classify_cases {
         }
 
         /// A request whose input the classifier cannot see is never auto-approved: an edit with
-        /// neither `rawInput` nor a diff (Codex), a think naming no `THINK_FIELDS` (Gemini's
+        /// neither `rawInput` nor a diff of its location (Codex), a think naming no `THINK_FIELDS` (Gemini's
         /// agent call). The class stays; only `Approve` turns into `AskUser`.
         #[test]
         fn opaque_requests_never_auto() {
@@ -5101,6 +5177,9 @@ mod classify_cases {
             // edit (no rawInput, a diff) included.
             for name in [
                 "gemini edit with a diff",
+                "gemini edit, text then diff",
+                "gemini edit, relative location, absolute diff",
+                "gemini edit, absolute location, relative diff",
                 "claude edit with a diff",
                 "plain edit",
                 "think with a thought",
@@ -5115,6 +5194,10 @@ mod classify_cases {
                 "codex patch request (move source)",
                 "edit, empty rawInput, no diff",
                 "edit, text content only",
+                "edit, diff of another file in the workspace",
+                "edit, diff path a number",
+                "edit, null rawInput fields, no diff",
+                "edit, diff of type Diff",
                 "gemini agent call (think, no rawInput)",
                 "think, empty rawInput",
                 "think, null field only",
@@ -5135,6 +5218,41 @@ mod classify_cases {
                 json!([{"type": "content", "path": abs(&f, "a.txt"), "newText": "y"}]),
             );
             assert!(run(&f, &other, Platform::host()).exclusions.delete_or_move);
+            // #252 review: a diff path is checked by P4-1 like a location, alone or next to a
+            // diff of the location. Outside the workspace, or empty, it is `unclassified`.
+            let outside = f.outside.join("secret.txt").to_str().unwrap().to_owned();
+            let a = diff_content(&f, "a.txt")[0].clone();
+            for (name, content) in [
+                ("outside", diff_at(&outside)),
+                ("empty", diff_at("")),
+                ("location and outside", json!([a, diff_at(&outside)[0]])),
+                ("location and empty", json!([a, diff_at("")[0]])),
+            ] {
+                let c = run(
+                    &f,
+                    &with_content(codex_patch(&f, "a.txt"), content),
+                    Platform::host(),
+                );
+                assert_eq!(c.class, Unclassified, "{name}: {:?}", c.reasons);
+                assert!(
+                    c.paths.iter().any(|(_, d)| denied(d)),
+                    "{name}: {:?}",
+                    c.paths
+                );
+                assert_eq!(auto(&c), PolicyDecision::AskUser, "{name}");
+            }
+            // The same holds when `rawInput` shows the edit (Claude's shape).
+            let claude = with_content(
+                edit(
+                    &f,
+                    json!({"file_path": abs(&f, "a.txt"), "old_string": "x",
+                                "new_string": "y"}),
+                ),
+                json!([a, diff_at(&outside)[0]]),
+            );
+            let c = run(&f, &claude, Platform::host());
+            assert_eq!(c.class, Unclassified, "{:?}", c.reasons);
+            assert_eq!(auto(&c), PolicyDecision::AskUser);
             // Think field names are compared in lower case, as `read_like_fields` does.
             let upper = json!({"toolCallId": "x", "kind": "think", "rawInput": {"Prompt": "p"}});
             let c = run(&f, &upper, Platform::host());
