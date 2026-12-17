@@ -475,6 +475,11 @@ impl TaskService {
             hook().await;
         }
         if results.iter().any(|r| r.state == CheckFinishState::Failed) {
+            // "Cancel" of the Checks tab stops the run: what it had found writes nothing, like
+            // an `errored` / `cancelled` run (the user re-runs or continues by hand).
+            if slot.cancel.is_cancelled() {
+                return Ok(());
+            }
             return self.repair(slot, round, &results).await;
         }
         let passed =

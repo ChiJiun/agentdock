@@ -238,6 +238,48 @@ impl TaskService {
             .is_some_and(|(g, abort)| *g == generation && !*abort.borrow())
     }
 
+    /// The trust gate of every launch path (`prepare`, the repair relaunch): `before_trust_check`,
+    /// then `check_before_launch` and the agent-config paths (P4-6b) read in one step, so the
+    /// paths ACP fs writes may never change are the rules the user just trusted. Any `Err` (also
+    /// an unreadable trust store) fails closed: the task pauses (`SafetyPause`,
+    /// `workspace_trust_required`, `expected`) and `None` comes back, so the caller launches
+    /// nothing.
+    pub(super) async fn trusted_agent_config(
+        &self,
+        task: &TaskId,
+        generation: u64,
+        expected: TaskState,
+        root: std::path::PathBuf,
+        wt: std::path::PathBuf,
+    ) -> Result<Option<Vec<String>>, TaskError> {
+        if let Some(hook) = &self.inner.hooks.before_trust_check {
+            hook().await;
+        }
+        let trust = Arc::clone(&self.inner.deps.trust);
+        let checked = blocking(move || {
+            Ok(trust
+                .check_before_launch(&root, &wt)
+                .and_then(|()| trust.agent_config_paths()))
+        })
+        .await?;
+        match checked {
+            Ok(paths) => Ok(Some(paths)),
+            Err(e) => {
+                tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the launch");
+                self.phase_exit(
+                    task,
+                    PhaseExit::SafetyPause {
+                        reason: InterruptionReason::WorkspaceTrustRequired,
+                        expected,
+                        launch: Some(generation),
+                    },
+                )
+                .await?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Takes the task lock for one side effect of preparation `generation`; `None` when that
     /// preparation is no longer the current one (it then stops without touching the task).
     pub(super) async fn lock_current(&self, task: &TaskId, generation: u64) -> Option<TaskGuard> {
@@ -316,35 +358,17 @@ impl TaskService {
                     .await
             }
         };
-        if let Some(hook) = &self.inner.hooks.before_trust_check {
-            hook().await;
-        }
-        let trust = Arc::clone(&self.inner.deps.trust);
-        let (root, wt) = (created.plan.repo.as_path().to_path_buf(), cwd.clone());
-        // The rules are read in the same step as the trust check: the paths ACP fs writes may never
-        // change (P4-6b) are the rules the user just trusted.
-        let checked = blocking(move || {
-            Ok(trust
-                .check_before_launch(&root, &wt)
-                .and_then(|()| trust.agent_config_paths()))
-        })
-        .await?;
-        let agent_config_paths = match checked {
-            Ok(paths) => paths,
-            Err(e) => {
-                // Fail closed: every `Err` (also an unreadable trust store) means no launch.
-                tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the launch");
-                return self
-                    .phase_exit(
-                        task,
-                        PhaseExit::SafetyPause {
-                            reason: InterruptionReason::WorkspaceTrustRequired,
-                            expected: TaskState::Preparing,
-                            launch: Some(generation),
-                        },
-                    )
-                    .await;
-            }
+        let Some(agent_config_paths) = self
+            .trusted_agent_config(
+                task,
+                generation,
+                TaskState::Preparing,
+                created.plan.repo.as_path().to_path_buf(),
+                cwd.clone(),
+            )
+            .await?
+        else {
+            return Ok(());
         };
 
         let Some(adapter_id) = self.adapter_of(task).await? else {

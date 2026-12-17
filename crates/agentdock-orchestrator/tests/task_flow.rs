@@ -4249,7 +4249,14 @@ async fn repair_relaunch_copies_adapter_config() {
     for l in &launched {
         assert_eq!(l.permission_mode.as_deref(), Some("plan"));
         assert!(l.client_fs);
+        assert!(l.agent_config_paths.contains(&".mcp.json".to_owned()));
+        assert!(l.agent_config_paths.contains(&".claude/hooks".to_owned()));
+        assert!(!l.agent_config_paths.contains(&"AGENTS.md".to_owned()));
     }
+    // The relaunch is the repair path, not a pause and resume.
+    let evs = fx.task_events(&task);
+    assert!(task_change_to(&evs, "interrupted").is_none());
+    assert_eq!(fx.count_trigger(&task, "resume_requested"), 0);
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -4348,7 +4355,8 @@ async fn retry_after_repair_limit_counts_rounds_again() {
     fx.wait_task(&task, TaskState::Running).await;
     fx.wait_session(&task, SessionState::Idle).await;
     let prompts_before = prompts(&fx.task_events(&task)).len();
-    fx.svc().implementation_done(&task, None).await.unwrap();
+    let done = fx.svc().implementation_done(&task, None).await;
+    assert!(done.is_ok(), "\"Done\" after the retry: {done:?}");
     fx.wait_events(&task, "the repair prompt after the retry", |evs| {
         prompts(evs).len() == prompts_before + 1
     })
@@ -4362,6 +4370,63 @@ async fn retry_after_repair_limit_counts_rounds_again() {
     );
     assert!(prompt_text(prompts(&evs).last().unwrap()).contains("Check: unit"));
     fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// "Cancel" of the Checks tab on a run that already has a `failed` check: nothing is written (no
+/// T22, no T25) and the task stays `verifying`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_run_with_a_failed_check_writes_nothing() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-cancelled-run", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the run ended");
+    assert_eq!(fx.finished_checks(&task), ["failed"]);
+    assert!(
+        fx.svc().cancel_checks(&task),
+        "the run was still registered"
+    );
+    release.notify_one();
+    fx.wait_no_run(&task).await;
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 0);
+    assert_eq!(fx.count_trigger(&task, "repair_limit_reached"), 0);
+    assert_eq!(prompts(&fx.task_events(&task)).len(), 1, "no repair prompt");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A relaunch whose launch fails (not an abort): the task fails (T15, `launch_failed`,
+/// orchestrator) after T22, with no new session left running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_launch_failure_fails_task() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-launch-fails", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    fx.adapter.lock().unwrap().launch = Launch::Executable {
+        program: fx.dir.path().join("no such agent.exe"),
+    };
+    release.notify_one();
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let t22 = find(&evs, |e| {
+        is_task_change(e) && e.payload["trigger"] == "checks_failed"
+    })
+    .unwrap();
+    let t15 = task_change_to(&evs, "failed").unwrap();
+    assert_eq!(t15.payload["from"], "running");
+    assert_eq!(t15.payload["failure"]["code"], "launch_failed");
+    assert_eq!(t15.actor.kind.as_str(), "orchestrator");
+    assert!(t22.seq < t15.seq);
+    assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }

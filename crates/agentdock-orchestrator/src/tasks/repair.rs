@@ -24,9 +24,10 @@ use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::ArtifactRef;
 use agentdock_core::payload::CheckFinishedPayload;
 use agentdock_core::{
-    ActorKind, CheckOrigin, InterruptionReason, SessionOutcome, SessionRole, SessionState, TaskId,
-    TaskState, TaskTrigger,
+    ActorKind, CheckOrigin, SessionOutcome, SessionRole, SessionState, TaskId, TaskState,
+    TaskTrigger,
 };
+use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Tx;
 
 use super::prompts::{self, FailedCheck, REPAIR_LOG_TAIL_BYTES};
@@ -281,23 +282,33 @@ fn stop_message(reason: RepairStopReason, max: u8, failing: &BTreeSet<String>) -
 // ---- reading a check's log ----------------------------------------------------------------------
 
 /// The last [`REPAIR_LOG_TAIL_BYTES`] bytes of a stored check log and whether the log is longer.
-/// The artifact path must be relative and made of plain components; the file is opened first, so
-/// what is checked (a regular file, inside the artifact root once links are resolved) is what is
-/// read: nothing outside the artifact root is ever read.
+/// The artifact path must be relative and made of plain components, and `agentdock-policy`'s
+/// scope check (CONVENTIONS §6 rule 4, as `read_log` of the Checks tab) must allow reading it
+/// under the artifact root; the opened file must be a regular file. A link swapped in between
+/// the scope check and the open is not detected (a known gap: only a writer of the artifact
+/// directory could do it, and the root is the app's own data).
 fn read_log_tail(root: &Path, artifact: &ArtifactRef) -> std::io::Result<(Vec<u8>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
     let relative = Path::new(&artifact.path);
     let plain = relative
         .components()
         .all(|c| matches!(c, Component::Normal(_)));
     if !plain || artifact.path.is_empty() {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+        return Err(invalid());
     }
-    let path = root.join(relative);
-    let mut file = std::fs::File::open(&path)?;
+    let scope = WorkspaceScope::new(&[root.to_path_buf()]).map_err(|_| invalid())?;
+    // The scope's canonical root, not the configured one (8.3 names and junctions on Windows).
+    let canonical = scope.roots().first().ok_or_else(invalid)?;
+    let joined = canonical.join(relative);
+    let target = joined.to_str().ok_or_else(invalid)?;
+    let ScopeDecision::Allow(path) = scope.check(target, None, PathIntent::Read) else {
+        return Err(invalid());
+    };
+    let mut file = std::fs::File::open(path.as_path())?;
     let meta = file.metadata()?;
-    if !meta.is_file() || !std::fs::canonicalize(&path)?.starts_with(std::fs::canonicalize(root)?) {
-        return Err(std::io::ErrorKind::InvalidInput.into());
+    if !meta.is_file() {
+        return Err(invalid());
     }
     let len = meta.len();
     let tail = u64::try_from(REPAIR_LOG_TAIL_BYTES).unwrap_or(u64::MAX);
@@ -392,7 +403,12 @@ impl TaskService {
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         let root = self.inner.deps.artifacts.root().to_path_buf();
         blocking(move || {
-            let rows = store.checks_of(&id)?;
+            // A store error here must not leave the task in `verifying` with no reason: the
+            // prompt then names the checks by id and says their logs are not available.
+            let rows = store.checks_of(&id).unwrap_or_else(|e| {
+                tracing::warn!(task_id = %id.as_str(), error = %e, "check rows unreadable for a repair prompt");
+                Vec::new()
+            });
             Ok(failed
                 .into_iter()
                 .map(|r| {
@@ -562,26 +578,18 @@ impl TaskService {
                 return Ok(Ensured::Stopped);
             }
         };
-        if let Some(hook) = &self.inner.hooks.before_trust_check {
-            hook().await;
-        }
-        let trust = Arc::clone(&self.inner.deps.trust);
-        let (root, wt) = (plan.repo.as_path().to_path_buf(), cwd.clone());
-        let checked = blocking(move || Ok(trust.check_before_launch(&root, &wt))).await?;
-        if let Err(e) = checked {
-            // Fail closed: every `Err` (also an unreadable trust store) means no launch.
-            tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the relaunch");
-            self.phase_exit(
+        let Some(agent_config_paths) = self
+            .trusted_agent_config(
                 task,
-                PhaseExit::SafetyPause {
-                    reason: InterruptionReason::WorkspaceTrustRequired,
-                    expected,
-                    launch: Some(generation),
-                },
+                generation,
+                expected,
+                plan.repo.as_path().to_path_buf(),
+                cwd.clone(),
             )
-            .await?;
+            .await?
+        else {
             return Ok(Ensured::Stopped);
-        }
+        };
         let Some(adapter_id) = self.adapter_of(task).await? else {
             fail(
                 "adapter_unavailable",
@@ -607,7 +615,15 @@ impl TaskService {
         } else {
             SessionRole::Primary
         };
-        let cfg = self.session_config(task, &adapter_id, &adapter, role, previous, cwd);
+        let cfg = self.session_config(
+            task,
+            &adapter_id,
+            &adapter,
+            role,
+            previous,
+            cwd,
+            agent_config_paths,
+        );
         let rt = match self.launch(cfg, prep.abort).await {
             Ok(rt) => rt,
             Err(crate::OrchestratorError::Aborted) => return Ok(Ensured::Stopped),
