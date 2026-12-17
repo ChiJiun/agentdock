@@ -4080,6 +4080,13 @@ async fn config_changed_during_run_blocks_relaunch() {
     assert!(derive_attention(&input, true)
         .iter()
         .any(|i| i.task_id == task && i.reason == AttentionReason::SafetyStop));
+    // Owner decision (#227): after the confirm, the resumed session gets the failures.
+    confirm_trust(&fx.trust, &fx.src, Some(&fx.worktree_of(&task)));
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_events(&task, "the handoff", |evs| prompts(evs).len() == 2)
+        .await;
+    let text = prompt_text(prompts(&fx.task_events(&task))[1]);
+    assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -4437,6 +4444,216 @@ async fn repair_relaunch_launch_failure_fails_task() {
     assert_eq!(t15.actor.kind.as_str(), "orchestrator");
     assert!(t22.seq < t15.seq);
     assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- resending an undelivered repair prompt (owner decision, #227) ---------------------------
+
+fn hooks(hooks: TaskTestHooks) -> Opts {
+    Opts {
+        hooks,
+        ..Opts::default()
+    }
+}
+
+impl Fx {
+    /// Replaces the stored log of the task's failed check with one longer than the quoted tail
+    /// that holds `secret` unredacted: a resend reads the log again, so it must cut and redact
+    /// it again (a stored log was already redacted once, which a test could not tell apart).
+    fn plant_log(&self, task: &TaskId, secret: &str) {
+        let evs = self.task_events(task);
+        let finished = find(&evs, |e| e.event_type.as_str() == "check.finished").unwrap();
+        let path = finished.payload["artifact"]["path"].as_str().unwrap();
+        let log = format!(
+            "HEAD-MARK\n{}\ntoken={secret}\nEND-MARK\n",
+            "x".repeat(20_000)
+        );
+        std::fs::write(self.artifacts.root().join(path), log).unwrap();
+    }
+
+    /// Pause, resume, and the prompt that follows the resume.
+    async fn resume_and_handoff(&self, task: &TaskId) -> EventEnvelope {
+        self.svc().pause(task).await.unwrap();
+        self.resume_handoff(task).await
+    }
+
+    /// Resume a paused task; the prompt that follows the resume.
+    async fn resume_handoff(&self, task: &TaskId) -> EventEnvelope {
+        let n = prompts(&self.task_events(task)).len();
+        self.svc().resume(task).await.unwrap();
+        self.wait_events(task, "the handoff", |evs| prompts(evs).len() == n + 1)
+            .await;
+        prompts(&self.task_events(task))[n].clone()
+    }
+}
+
+fn with_failures(evs: &[EventEnvelope]) -> usize {
+    prompts(evs)
+        .iter()
+        .filter(|p| prompt_text(p).contains("Check: unit"))
+        .count()
+}
+
+/// The repair prompt never reached the agent: the task was paused before it was sent, or the
+/// agent was busy with a user turn (a user prompt is not a delivery). The resumed session's
+/// handoff carries the failures once, cut and redacted like the original, with no new round;
+/// the next resume, after that delivery, does not repeat them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_repair_prompt_is_resent_once_on_resume() {
+    for busy in [false, true] {
+        let (reached, release, hold) = gate_first();
+        let fx = Fx::with(
+            &format!("repair-resend-{busy}"),
+            hooks(TaskTestHooks {
+                ensure_ended: Some(hold),
+                ..TaskTestHooks::default()
+            }),
+        )
+        .await;
+        fx.write_checks(&[failing_check("unit", &[say("broke")], 3)]);
+        let (task, _) = fx.running_idle("SAY: ok").await;
+        fx.svc().implementation_done(&task, None).await.unwrap();
+        tokio::time::timeout(LONG, reached.notified())
+            .await
+            .expect("T22 written, the prompt not sent yet");
+        let secret = format!("ghp_{}", "0".repeat(36));
+        fx.plant_log(&task, &secret);
+        if busy {
+            fx.svc().prompt(&task, "TICKS: 600 100").await.unwrap();
+            fx.wait_session(&task, SessionState::Active).await;
+            release.notify_one();
+            fx.svc().pause(&task).await.unwrap();
+        } else {
+            fx.svc().pause(&task).await.unwrap();
+            release.notify_one();
+        }
+        let handoff = fx.resume_handoff(&task).await;
+        let new = fx.sessions(&task).last().unwrap().id.clone();
+        assert_eq!(handoff.session_id.as_ref(), Some(&new), "busy: {busy}");
+        assert_eq!(handoff.payload["origin"], "handoff");
+        let text = prompt_text(&handoff);
+        assert!(text.contains("SAY: ok") && text.contains("Check: unit\nExit code: 3\n"));
+        assert!(text.contains("END-MARK") && text.contains("cut to the last 8192 bytes"));
+        assert!(
+            !text.contains("HEAD-MARK") && !text.contains(&secret),
+            "{text}"
+        );
+        let evs = fx.task_events(&task);
+        assert_eq!(with_failures(&evs), 1, "busy: {busy}");
+        assert_eq!(fx.count_trigger(&task, "checks_failed"), 1, "no new round");
+
+        fx.wait_session(&task, SessionState::Idle).await;
+        let again = fx.resume_and_handoff(&task).await;
+        assert!(!prompt_text(&again).contains("Check:"), "sent once");
+        assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
+/// A repair prompt the live session received is not sent again by a later resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivered_repair_prompt_is_not_resent() {
+    let fx = Fx::new("repair-delivered").await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.repair_round(&task, 1).await;
+    let handoff = fx.resume_and_handoff(&task).await;
+    assert_eq!(handoff.payload["origin"], "handoff");
+    assert!(!prompt_text(&handoff).contains("Check:"));
+    assert_eq!(with_failures(&fx.task_events(&task)), 1);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The app stopped after T22 and before the repair prompt was sent: the session relaunched by
+/// the resume after the restart gets the failures with its handoff.
+#[test]
+fn undelivered_repair_prompt_is_resent_after_restart() {
+    let rt = runtime();
+    let (reached, _release, hold) = gate_first();
+    let (mut fx, task, old) = rt.block_on(async {
+        let fx = Fx::with(
+            "repair-resend-restart",
+            hooks(TaskTestHooks {
+                ensure_ended: Some(hold),
+                ..TaskTestHooks::default()
+            }),
+        )
+        .await;
+        fx.write_checks(&[failing_check("unit", &[say("unit-broke")], 1)]);
+        let (task, old) = fx.running_idle("SAY: ok").await;
+        fx.svc().implementation_done(&task, None).await.unwrap();
+        tokio::time::timeout(LONG, reached.notified())
+            .await
+            .expect("T22 written, the prompt not sent yet");
+        (fx, task, old)
+    });
+    fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        fx.no_process_left().await;
+        fx.restart(TaskTestHooks::default());
+        assert_eq!(fx.state(&task), TaskState::Interrupted);
+        fx.svc().resume(&task).await.unwrap();
+        fx.wait_events(&task, "the handoff", |evs| prompts(evs).len() == 2)
+            .await;
+        let evs = fx.task_events(&task);
+        let handoff = prompts(&evs)[1];
+        assert_eq!(handoff.payload["origin"], "handoff");
+        assert_ne!(handoff.session_id.as_ref(), Some(&old));
+        let text = prompt_text(handoff);
+        assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
+        assert!(text.contains("unit-broke"), "{text}");
+        assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    });
+}
+
+/// The round's own send, overtaken by a pause and resume whose handoff resent the failures,
+/// stops at the round check: it neither relaunches nor prompts. The resumed session is made
+/// `disconnected` first, so a send without the check would relaunch it before `ensure_ended`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_repair_send_never_reaches_the_resumed_session() {
+    let (reached, release, hold) = gate_first();
+    let ended = Count::default();
+    let watcher = Arc::new(Notify::new());
+    let fx = Fx::with(
+        "repair-stale-send",
+        hooks(TaskTestHooks {
+            before_ensure: Some(hold),
+            ensure_ended: Some(ended.hook()),
+            watcher_before_lock: Some(watcher.clone()),
+            ..TaskTestHooks::default()
+        }),
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("T22 written, the send held");
+    let handoff = fx.resume_and_handoff(&task).await;
+    assert!(prompt_text(&handoff).contains("Check: unit"));
+    let new = fx.wait_session(&task, SessionState::Idle).await;
+    force_kill_image(&fx.exe);
+    fx.wait_events(&task, "the resumed session disconnected", |evs| {
+        session_change(evs, &new, "idle", "disconnected").is_some()
+    })
+    .await;
+    release.notify_one();
+    ended.wait(1).await;
+    assert_eq!(fx.launched.lock().unwrap().len(), 2, "no relaunch");
+    assert_eq!(prompts(&fx.task_events(&task)).len(), 2, "no prompt");
+    watcher.notify_one();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }

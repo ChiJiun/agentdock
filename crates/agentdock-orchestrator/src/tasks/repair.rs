@@ -13,8 +13,9 @@
 //!   [`stop_reason`](super::stop_reason) with the result, under the lock, before it writes.
 //! - [`TaskService::send_to_implementation`]: after the caller wrote T27 / T38 (task `running`)
 //!   and released the lock, hands `body` to the implementation session, relaunching it first
-//!   when needed ([`TaskService::ensure_implementation_session`]). Never call either while
-//!   holding a [`TaskGuard`].
+//!   when needed ([`TaskService::ensure_implementation_session`]); it passes the `seq` of the
+//!   transition it wrote, and sends nothing once the task changed state after it. Never call
+//!   either while holding a [`TaskGuard`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
@@ -138,15 +139,22 @@ fn state_changes(tx: &Tx<'_>, task: &TaskId) -> Result<Vec<StateChange>, TaskErr
     Ok(out)
 }
 
-/// The names of the checks of `origin` whose **latest** run started in `(after, before)` is
-/// `failed` (the same "latest run of each name" `local_checks_passed` uses).
-pub(crate) fn failed_check_names(
+/// The latest run of one check name: what a repair prompt quotes of it.
+struct LatestRun {
+    state: String,
+    exit_code: Option<i64>,
+    artifact: Option<ArtifactRef>,
+}
+
+/// The latest run of each check name of `origin` started in `(after, before)` (the same "latest
+/// run of each name" `local_checks_passed` uses).
+fn latest_runs(
     tx: &Tx<'_>,
     task: &TaskId,
     origin: CheckOrigin,
     after: i64,
     before: i64,
-) -> Result<BTreeSet<String>, TaskError> {
+) -> Result<BTreeMap<String, LatestRun>, TaskError> {
     let origin = match origin {
         CheckOrigin::Local => "local",
         CheckOrigin::Ci => "ci",
@@ -154,27 +162,112 @@ pub(crate) fn failed_check_names(
     let mut stmt = tx
         .sql()
         .prepare(
-            "SELECT name, state FROM checks WHERE task_id = ?1 AND origin = ?2 \
-             AND started_seq > CAST(?3 AS INTEGER) AND started_seq < CAST(?4 AS INTEGER) \
-             ORDER BY started_seq",
+            "SELECT name, state, exit_code, artifact_json FROM checks WHERE task_id = ?1 \
+             AND origin = ?2 AND started_seq > CAST(?3 AS INTEGER) \
+             AND started_seq < CAST(?4 AS INTEGER) ORDER BY started_seq",
         )
         .map_err(sqlite!())?;
     let bounds = (after.to_string(), before.to_string());
     let rows = stmt
         .query_map([task.as_str(), origin, &bounds.0, &bounds.1], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            let artifact: Option<String> = r.get(3)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                LatestRun {
+                    state: r.get(1)?,
+                    exit_code: r.get(2)?,
+                    artifact: artifact.and_then(|a| serde_json::from_str(&a).ok()),
+                },
+            ))
         })
         .map_err(sqlite!())?;
-    let mut latest: BTreeMap<String, String> = BTreeMap::new();
+    let mut latest = BTreeMap::new();
     for row in rows {
-        let (name, state) = row.map_err(sqlite!())?;
-        latest.insert(name, state);
+        let (name, run) = row.map_err(sqlite!())?;
+        latest.insert(name, run);
     }
-    Ok(latest
+    Ok(latest)
+}
+
+/// The names of the checks of `origin` whose **latest** run started in `(after, before)` is
+/// `failed`.
+pub(crate) fn failed_check_names(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    origin: CheckOrigin,
+    after: i64,
+    before: i64,
+) -> Result<BTreeSet<String>, TaskError> {
+    Ok(latest_runs(tx, task, origin, after, before)?
         .into_iter()
-        .filter(|(_, state)| state == "failed")
+        .filter(|(_, run)| run.state == "failed")
         .map(|(name, _)| name)
         .collect())
+}
+
+/// The `seq` of the task's latest `task.state_changed` (0: none).
+fn last_change_seq(tx: &Tx<'_>, task: &TaskId) -> Result<i64, TaskError> {
+    tx.sql()
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM events \
+             WHERE task_id = ?1 AND type = 'task.state_changed'",
+            [task.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(sqlite!())
+}
+
+/// The failed local checks of the task's latest round when no prompt of the orchestrator
+/// (`origin` `orchestrator` or `handoff`) was submitted after it, i.e. the repair prompt never
+/// reached an agent (the session was busy or closed, the task was paused, the app stopped).
+/// Read from the events alone: an unsent prompt writes nothing, a sent one is
+/// `session.prompt_submitted` (persist_then_act). `None` for a delivered round and for a T27 /
+/// T38 round (their text belongs to P8-3b / P8-4); a Retry (T47) leaves no round to resend.
+fn undelivered_checks(
+    tx: &Tx<'_>,
+    task: &TaskId,
+) -> Result<Option<Vec<(String, LatestRun)>>, TaskError> {
+    let Some(round) = round_events(&state_changes(tx, task)?).pop() else {
+        return Ok(None);
+    };
+    if round.phase != TaskState::Verifying {
+        return Ok(None);
+    }
+    let delivered: bool = tx
+        .sql()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 \
+             AND type = 'session.prompt_submitted' AND seq > CAST(?2 AS INTEGER) \
+             AND json_extract(envelope_json, '$.payload.origin') IN ('orchestrator', 'handoff'))",
+            [task.as_str(), &round.seq.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(sqlite!())?;
+    if delivered {
+        return Ok(None);
+    }
+    let runs = latest_runs(tx, task, CheckOrigin::Local, round.window_start, round.seq)?;
+    Ok(Some(
+        runs.into_iter()
+            .filter(|(_, run)| run.state == "failed")
+            .collect(),
+    ))
+}
+
+/// One failed check as the repair prompt names it, its log read from the stored artifact.
+fn failed_check(
+    root: &Path,
+    name: String,
+    exit_code: Option<i64>,
+    artifact: Option<&ArtifactRef>,
+) -> FailedCheck {
+    let read = artifact.and_then(|a| read_log_tail(root, a).ok());
+    FailedCheck {
+        name,
+        exit_code,
+        truncated: read.as_ref().is_some_and(|(_, cut)| *cut),
+        log: read.map(|(bytes, _)| bytes),
+    }
 }
 
 /// The finding categories of a verdict summary (P8-3b writes the verdict's canonical JSON,
@@ -334,6 +427,7 @@ impl TaskService {
         results: &[CheckFinishedPayload],
     ) -> Result<(), TaskError> {
         let task = slot.task_id().clone();
+        let cancel = slot.cancel_token();
         let failed = self.failed_checks_of(&task, results).await?;
         let guard = self.lock_task(&task).await;
         let max = self.inner.settings.max_repair_rounds;
@@ -341,7 +435,13 @@ impl TaskService {
         let decided = blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
-                if row.state != TaskState::Verifying || verifying_round(tx, &id)? != Some(round) {
+                // "Cancel" of the Checks tab writes nothing for the run, decided here so that a
+                // cancel before T22 always wins (#227 review round 3): the task stays
+                // `verifying` and the user runs the checks again (`rerun_checks`).
+                if cancel.is_cancelled()
+                    || row.state != TaskState::Verifying
+                    || verifying_round(tx, &id)? != Some(round)
+                {
                     return Ok(None);
                 }
                 let failing = failed_check_names(tx, &id, CheckOrigin::Local, round, i64::MAX)?;
@@ -359,34 +459,65 @@ impl TaskService {
                     TaskTrigger::ChecksFailed,
                 );
                 transition(tx, &store, &id, p, ActorKind::Orchestrator, None)?;
-                Ok(Some(Ok(())))
+                Ok(Some(Ok(last_change_seq(tx, &id)?)))
             })
         })
         .await?;
         // `None`: the run belongs to a round the task has left. `Some(Err)`: the stop condition
-        // holds, T25 goes through the phase exit. `Some(Ok)`: T22 was written.
+        // holds, T25 goes through the phase exit. `Some(Ok(seq))`: T22 was written at `seq`.
         let repaired = match decided {
-            None => false,
+            None => None,
             Some(Err(message)) => {
                 let exit = PhaseExit::Fail {
                     failure: failure("repair_limit", message),
                     launch: None,
                 };
                 self.phase_exit_locked(&guard, &task, exit).await?;
-                false
+                None
             }
-            Some(Ok(())) => true,
+            Some(Ok(seq)) => Some(seq),
         };
         drop(guard);
         // The run is decided: a later "Done" must be able to claim the task's check slot.
         drop(slot);
         self.kick();
-        if repaired {
+        if let Some(seq) = repaired {
             let body = prompts::repair_section(&self.inner.deps.redactor, &failed);
-            self.send_to_implementation(&task, TaskState::Running, &body)
+            self.send_to_implementation(&task, TaskState::Running, seq, &body)
                 .await?;
         }
         Ok(())
+    }
+
+    /// Owner decision (#227, "resend the failures"): the repair section that the first prompt of
+    /// a resumed or relaunched session carries when the latest round's repair prompt never
+    /// reached an agent ([`undelivered_checks`]). Built as [`TaskService::repair`] builds it:
+    /// each log read again from its artifact, cut to its last 8 KiB and redacted with the app's
+    /// redactor. It writes nothing, so the round count is unchanged. A store error is logged and
+    /// the handoff goes alone, as before.
+    pub(crate) async fn undelivered_repair(&self, task: &TaskId) -> Option<String> {
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let root = self.inner.deps.artifacts.root().to_path_buf();
+        let read = blocking(move || {
+            let Some(runs) = run_tx(&store, |tx| undelivered_checks(tx, &id))? else {
+                return Ok(None);
+            };
+            Ok(Some(
+                runs.into_iter()
+                    .map(|(name, run)| {
+                        failed_check(&root, name, run.exit_code, run.artifact.as_ref())
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+        })
+        .await;
+        match read {
+            Ok(failed) => failed.map(|f| prompts::repair_section(&self.inner.deps.redactor, &f)),
+            Err(e) => {
+                tracing::warn!(task_id = %task.as_str(), error = %e, "undelivered repair prompt not read");
+                None
+            }
+        }
     }
 
     /// The failed checks of `results` with name, exit code and the tail of their stored log.
@@ -404,7 +535,8 @@ impl TaskService {
         let root = self.inner.deps.artifacts.root().to_path_buf();
         blocking(move || {
             // A store error here must not leave the task in `verifying` with no reason: the
-            // prompt then names the checks by id and says their logs are not available.
+            // prompt then names the checks by their id (the logs are still read from the run's
+            // artifacts).
             let rows = store.checks_of(&id).unwrap_or_else(|e| {
                 tracing::warn!(task_id = %id.as_str(), error = %e, "check rows unreadable for a repair prompt");
                 Vec::new()
@@ -412,19 +544,11 @@ impl TaskService {
             Ok(failed
                 .into_iter()
                 .map(|r| {
-                    let read = r
-                        .artifact
-                        .as_ref()
-                        .and_then(|a| read_log_tail(&root, a).ok());
-                    FailedCheck {
-                        name: rows
-                            .iter()
-                            .find(|row| row.id == r.check_id)
-                            .map_or_else(|| r.check_id.as_str().to_owned(), |row| row.name.clone()),
-                        exit_code: r.exit_code,
-                        truncated: read.as_ref().is_some_and(|(_, cut)| *cut),
-                        log: read.map(|(bytes, _)| bytes),
-                    }
+                    let name = rows
+                        .iter()
+                        .find(|row| row.id == r.check_id)
+                        .map_or_else(|| r.check_id.as_str().to_owned(), |row| row.name.clone());
+                    failed_check(&root, name, r.exit_code, r.artifact.as_ref())
                 })
                 .collect())
         })
@@ -435,14 +559,19 @@ impl TaskService {
     /// `body` and the fixed boundaries), or, when it had to be relaunched, a new `repair` session
     /// whose first prompt (`origin: handoff`) repeats the objective before `body`. The turn
     /// runs in the background; this call never holds the task lock and returns once the prompt
-    /// is handed to the runtime. `expected`: the state the caller left the task in (`running`).
+    /// is handed to the runtime. `expected`: the state the caller left the task in (`running`);
+    /// `round`: the `seq` of the T22 / T27 / T38 it wrote.
     pub(crate) async fn send_to_implementation(
         &self,
         task: &TaskId,
         expected: TaskState,
+        round: i64,
         body: &str,
     ) -> Result<(), TaskError> {
-        let (rt, relaunched) = match self.ensure_implementation_session(task, expected).await? {
+        let ensured = self
+            .ensure_implementation_session(task, expected, round)
+            .await?;
+        let (rt, relaunched) = match ensured {
             Ensured::Live(rt) => (rt, false),
             Ensured::Relaunched(rt) => (rt, true),
             Ensured::Stopped => return Ok(()),
@@ -470,10 +599,13 @@ impl TaskService {
     /// Must be called **without** the task lock: the launch runs outside it and is abortable
     /// through `launch_aborts` (a cancel or pause meanwhile stops it, row H7).
     ///
-    /// Under the lock the task must be in `expected`; a registered, idle coding session is
-    /// returned as it is. Otherwise a `launch_aborts` entry is registered under that same lock,
-    /// then, again under the lock and only while that entry is current: every session of the
-    /// task that is neither closed nor failed is closed (`superseded`, §5A row H9). Only then,
+    /// Under the lock the task must be in `expected` with no state change after `round` (a
+    /// pause and resume since then hands the round's prompt to the resumed session's handoff,
+    /// [`TaskService::undelivered_repair`], so it is never sent twice); a registered, idle
+    /// coding session is returned as it is. Otherwise a `launch_aborts` entry is registered
+    /// under that same lock, then, again under the lock and only while that entry is current:
+    /// every session of the task that is neither closed nor failed is closed (`superseded`,
+    /// §5A row H9). Only then,
     /// without the lock: `TrustGate::check_before_launch` (any `Err` is a `SafetyPause`
     /// `workspace_trust_required` with `expected`, the task is `interrupted`), then the launch
     /// of a `repair` session that supersedes the previous coding session. After it returned,
@@ -484,21 +616,32 @@ impl TaskService {
         &self,
         task: &TaskId,
         expected: TaskState,
+        round: i64,
     ) -> Result<Ensured, TaskError> {
-        let result = self.ensure_inner(task, expected).await;
+        if let Some(hook) = &self.inner.hooks.before_ensure {
+            hook().await;
+        }
+        let result = self.ensure_inner(task, expected, round).await;
         if let Some(hook) = &self.inner.hooks.ensure_ended {
             hook().await;
         }
         result
     }
 
-    async fn ensure_inner(&self, task: &TaskId, expected: TaskState) -> Result<Ensured, TaskError> {
+    async fn ensure_inner(
+        &self,
+        task: &TaskId,
+        expected: TaskState,
+        round: i64,
+    ) -> Result<Ensured, TaskError> {
         // Lock order as in `prepare`: the preparation slot first, then the task lock.
         let _prep_slot = self.prep_slot(task).lock_owned().await;
         let prep = {
             let guard = self.lock_task(task).await;
             let row = self.row(task).await?;
-            if row.state != expected {
+            let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+            let last = blocking(move || run_tx(&store, |tx| last_change_seq(tx, &id))).await?;
+            if row.state != expected || last != round {
                 return Ok(Ensured::Stopped);
             }
             let current = self.current_coding_session(task).await?;
@@ -797,7 +940,13 @@ mod tests {
             let err = read_log_tail(&root, &artifact("jump/x.log")).unwrap_err();
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         } else {
-            eprintln!("skipped: this account cannot create directory links");
+            // P4-1 convention: never a silent pass; a skip is asked for, and never in CI.
+            assert!(
+                std::env::var("AGENTDOCK_ALLOW_SYMLINK_SKIP").as_deref() == Ok("1")
+                    && std::env::var_os("CI").is_none(),
+                "cannot create a directory link; set AGENTDOCK_ALLOW_SYMLINK_SKIP=1 (not in CI)"
+            );
+            eprintln!("SKIPPED (directory link): AGENTDOCK_ALLOW_SYMLINK_SKIP=1");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
