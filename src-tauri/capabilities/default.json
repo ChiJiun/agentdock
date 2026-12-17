@@ -49,6 +49,8 @@
     "allow-update-check",
     "allow-update-install",
     "allow-update-settings-get",
-    "allow-update-settings-set"
+    "allow-update-settings-set",
+    "allow-policy-settings-load",
+    "allow-policy-settings-save"
   ]
 }

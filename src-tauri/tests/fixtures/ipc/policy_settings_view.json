@@ -1,0 +1,31 @@
+{
+  "view": {
+    "file_state": "loaded",
+    "file_path": "C:\\app data\\policy.json",
+    "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "classes": [
+      {"class": "read_only", "state": "auto", "ui_managed": true, "rule_ids": []},
+      {"class": "workspace_edit", "state": "ask", "ui_managed": false, "rule_ids": []},
+      {"class": "command", "state": "auto", "ui_managed": false, "rule_ids": ["my-allow"]},
+      {"class": "config_write", "state": "user_only", "ui_managed": false, "rule_ids": []},
+      {"class": "external_write", "state": "not_offered", "ui_managed": false, "rule_ids": []},
+      {"class": "pr_write", "state": "not_offered", "ui_managed": false, "rule_ids": []},
+      {"class": "git_push", "state": "denied_by_rule", "ui_managed": false, "rule_ids": ["my-deny"]},
+      {"class": "worktree_remove", "state": "user_only", "ui_managed": false, "rule_ids": []},
+      {"class": "branch_delete", "state": "user_only", "ui_managed": false, "rule_ids": []},
+      {"class": "pr_merge", "state": "user_only", "ui_managed": false, "rule_ids": []},
+      {"class": "force_push", "state": "user_only", "ui_managed": false, "rule_ids": []},
+      {"class": "destructive_command", "state": "user_only", "ui_managed": false, "rule_ids": []},
+      {"class": "unclassified", "state": "user_only", "ui_managed": false, "rule_ids": []}
+    ],
+    "ignored_rule_ids": ["push-ok"]
+  },
+  "states": ["auto", "ask", "denied_by_rule", "user_only", "not_offered"],
+  "file_states": ["absent", "loaded", "deny_rules_only", "ignored"],
+  "file_errors": ["io", "parse", "version", "too_many_rules", "bad_id", "duplicate_id", "reserved_prefix", "allow_for_user_only_class"],
+  "error_codes": [
+    "starting", "startup_failed", "policy_changed_on_disk", "policy_file_invalid", "policy_unknown_fields",
+    "class_not_auto_approvable", "policy_duplicate_toggle", "class_has_hand_written_rule", "policy_reserved_id",
+    "loosen_not_confirmed", "policy_too_many_rules", "policy_write_failed"
+  ]
+}
