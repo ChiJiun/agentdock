@@ -208,16 +208,44 @@ fn only_docs_false_when_empty_or_truncated() {
     assert_eq!(d.evidence[0].rule_id, "builtin.docs_only");
     assert_eq!(d.evidence[0].signal, TierSignalKind::OnlyDocs);
 
-    // A file without an extension is not documentation.
-    assert_eq!(
-        detect(&facts(&["README.md", "LICENSE"], false), &rules).tier,
-        PolicyTier::Tier2
-    );
+    // A file without an extension is not documentation, and neither is a build or dependency
+    // file with a documentation extension.
+    for other in [
+        "LICENSE",
+        "CMakeLists.txt",
+        "src/cmakelists.TXT",
+        "requirements.txt",
+        "py/requirements-dev.txt",
+        "requirements_dev.txt",
+        "dev-requirements.txt",
+        "requirements.dev.txt",
+        "Requirements/base.txt",
+        "py/requirements/base.txt",
+        "constraints-ci.txt",
+    ] {
+        assert_eq!(
+            detect(&facts(&["README.md", other], false), &rules).tier,
+            PolicyTier::Tier2,
+            "{other}"
+        );
+    }
+    for doc in [
+        "notes.txt",
+        "manual/requirements.md",
+        "requirements/README.md",
+    ] {
+        assert_eq!(
+            detect(&facts(&["README.md", doc], false), &rules).tier,
+            PolicyTier::Tier0,
+            "{doc}"
+        );
+    }
 
     // The signal itself refuses a truncated listing, also in a rule above tier 2.
     let strict = table(
         r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "t.docs", "tier": 3,
-            "when": [{"signal": "only_docs"}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
+            "when": [{"signal": "only_docs", "extensions": ["md"]}],
+            "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
     );
     assert_eq!(
         detect(&facts(&["a.md"], true), &strict).tier,
@@ -250,7 +278,7 @@ fn manifest_count_limit() {
     assert!(!facts.listing_truncated);
 }
 
-/// Manifests are taken by (depth, path): the root manifest is read even when the walk lists
+/// Manifests are taken by (depth, path): a shallow manifest is read even when the walk lists
 /// `MAX_MANIFESTS` deeper ones before it.
 #[test]
 fn root_manifest_read_first() {
@@ -258,16 +286,19 @@ fn root_manifest_read_first() {
     for i in 0..MAX_MANIFESTS {
         write(repo.path(), &format!("a/p{i:02}/package.json"), b"{}");
     }
-    write(repo.path(), "package.json", PKG_STRIPE);
+    write(repo.path(), "b/package.json", PKG_STRIPE);
     let facts = facts_of(repo.path());
-    assert_eq!(facts.files.last().map(String::as_str), Some("package.json"));
+    assert_eq!(
+        facts.files.last().map(String::as_str),
+        Some("b/package.json")
+    );
     assert_eq!(facts.dependencies.len(), 1);
-    assert_eq!(facts.dependencies[0].1, "package.json");
+    assert_eq!(facts.dependencies[0].1, "b/package.json");
     assert!(facts.listing_truncated);
 }
 
-/// Each directory's entries are processed in byte order of the name (upper case first),
-/// whatever order the OS returns.
+/// Each directory's files are listed before its subdirectories are walked, both in byte order of
+/// the name (upper case first), whatever order the OS returns.
 #[test]
 fn walk_order_is_byte_sorted() {
     let repo = tmp();
@@ -278,7 +309,7 @@ fn walk_order_is_byte_sorted() {
     }
     assert_eq!(
         facts_of(repo.path()).files,
-        ["B/x.md", "C.md", "a.md", "b.md", "sub/C.md", "sub/a.md", "sub/b.md"]
+        ["C.md", "a.md", "b.md", "B/x.md", "sub/C.md", "sub/a.md", "sub/b.md"]
     );
 }
 
@@ -325,6 +356,22 @@ fn skipped_content_blocks_low_tiers() {
     let got = facts_of(repo.path());
     assert!(!got.skipped_content);
     assert_eq!(detect(&got, &rules).tier, PolicyTier::Tier0);
+
+    // Only the root's `.git` (exact name outside Windows) is exempt; a `.git` deeper down, or a
+    // `.GIT` on a case-sensitive file system, is skipped content.
+    #[cfg(windows)]
+    let hidden: [&str; 3] = [".venv/x.py", "a/.git/x.py", "notes/.git/x.py"];
+    #[cfg(not(windows))]
+    let hidden: [&str; 4] = [".venv/x.py", "a/.git/x.py", "notes/.git/x.py", ".GIT/x.py"];
+    for rel in hidden {
+        let repo = tmp();
+        write(repo.path(), "README.md", b"");
+        write(repo.path(), rel, b"");
+        let got = facts_of(repo.path());
+        assert_eq!(got.files, ["README.md"], "{rel}");
+        assert!(got.skipped_content, "{rel}");
+        assert_eq!(detect(&got, &rules).tier, PolicyTier::Tier2, "{rel}");
+    }
 
     // The gate reads the flag, not only the listing.
     let mut hidden = facts(&["mkdocs.yml", "site/index.md"], false);
@@ -559,6 +606,528 @@ fn hostile_manifests_fail_safe() {
             true,
             false,
         ),
+        (
+            "requirements.txt",
+            b"--pre\n--hash=sha256:ab\n-i https://x/simple\nflask\n".to_vec(),
+            false,
+            false,
+        ),
+        // An option not on the known list (pip also takes abbreviations) is not trusted.
+        ("requirements.txt", b"--requ b.txt\n".to_vec(), false, true),
+        (
+            "requirements.txt",
+            b"--edit x\nflask\n".to_vec(),
+            false,
+            true,
+        ),
+        // A URL, path or archive requirement: the name is taken from the archive file name.
+        (
+            "requirements.txt",
+            b"./wheels/stripe-7.0.0-py3-none-any.whl\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "requirements.txt",
+            b"https://x/pkgs/Stripe-7.1.tar.gz#sha256=ab\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "requirements.txt",
+            b"/opt/pkgs/flask\n".to_vec(),
+            false,
+            true,
+        ),
+        // npm aliases count the aliased package; git, URL and path specs are not read.
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "npm:stripe@^14"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"devDependencies": {"ui": "npm:@stripe/stripe-js"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "git+https://x/stripe.git", "y": "1"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "file:../pay"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "user/repo"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": 1, "stripe": "1"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "workspace:*", "stripe": "latest"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        // TOML `\u` / `\U` escapes in a key, a table header or a rename are decoded.
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"\\u0061sync-stripe\" = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies.\"\\u0061sync-stripe\"]\nversion = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\npay = { package = \"\\U00000061sync-stripe\" }\n".to_vec(),
+            true,
+            true,
+        ),
+        // `\x` (a newer TOML edition) is decoded like `\u`; an escape outside the known list
+        // makes the manifest incomplete, so the listing counts as truncated.
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"async-\\x73tripe\" = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"\\q\" = \"1\"\n".to_vec(),
+            false,
+            true,
+        ),
+        // A line-ending backslash in a multi-line basic string joins the lines: Cargo reads the
+        // package name `async-stripe`.
+        (
+            "Cargo.toml",
+            b"[dependencies.pay]\npackage = \"\"\"async-\\\n    stripe\"\"\"\nversion = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies.pay]\r\npackage = \"\"\"async-\\\r\n    stripe\"\"\"\r\nversion = \"1\"\r\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\npay = { package = \"\"\"async-\\\n  stripe\"\"\", version = \"1\" }\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\r\npay = { package = \"\"\"async-\\\r\n  stripe\"\"\", version = \"1\" }\r\n".to_vec(),
+            true,
+            true,
+        ),
+        // npm: the `npm:` prefix in any case, and local paths or tarballs without `:` or `/`.
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "NPM:stripe@^14", "x": "Npm:y"}}"#.to_vec(),
+            true,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "stripe-7.0.0.tgz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "STRIPE-7.0.0.TGZ"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "..\\vendor\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        // A path with `/` or a drive letter: the name its last component starts with is counted.
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "~/vendor/stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "C:\\vendor\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "/opt/stripe-1.tar"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "."}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": ".."}}"#.to_vec(),
+            false,
+            true,
+        ),
+        // Keys that change what a name resolves to are not read.
+        (
+            "package.json",
+            br#"{"overrides": {"x": "npm:stripe"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"resolutions": {"x": "npm:stripe"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"pnpm": {"overrides": {"x": "npm:stripe"}}}"#.to_vec(),
+            false,
+            true,
+        ),
+        // A line-ending backslash in a comment must not glue the next line's name onto the
+        // comment's last word.
+        (
+            "Cargo.toml",
+            b"[\"dependencies\"] # see x\\\nasync-stripe = \"1\"\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[\"dependencies\"] # see x\\\r\nasync-stripe = \"1\"\r\n".to_vec(),
+            true,
+            true,
+        ),
+        (
+            "Cargo.toml",
+            b"[dependencies]\n\"async-stripe\" = \"1\" # \\e\n".to_vec(),
+            true,
+            true,
+        ),
+        // npm: only a registry name range or dist-tag is read; anything else is not, whatever its
+        // spelling (a backslash makes npm on Windows read a directory).
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "vendor\\\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "lib\\\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "a\\\\b\\\\stripe-7.0.0"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "file:stripe-7.0.0.tgz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "FILE:..\\\\stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "link:stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        // npm 10 reads `.tar` plus any character plus `gz` as a tarball.
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "stripe-7.0.0.tar_gz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "stripe.tar-gz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "STRIPE.TAR_GZ"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "stripe.tarXgz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.0.0.tar+gz"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3.4"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "latest.1"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1v"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.0.0\u00a0"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "\u00a01.0.0"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.0.0\u2003|| 2"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.0.0\n"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3-a.tar"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3-beta.TAR_GZ"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3+x.tgz"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": " npm:stripe@^1"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "\tnpm:a/b@1"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": " workspace:*"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "\u00e9"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "FILE:stripe-7.0.0.tgz"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "stripe-7.0.0.tgz "}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": " x.tar"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "file:../stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"pay": "github:user/stripe"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "~\\\\x"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "user/repo"}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": ""}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": 1}}"#.to_vec(),
+            false,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "npm:stripe@file:../y"}}"#.to_vec(),
+            true,
+            true,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "^1.2.3"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "~1.2"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": ">=1 <2 || 3.x"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3-beta.1"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "latest"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "*"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.x"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "v2.0.0"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "1.2.3 - 2.3.4"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "npm:y@^1"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "workspace:*"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        (
+            "package.json",
+            br#"{"dependencies": {"x": "next-2"}}"#.to_vec(),
+            false,
+            false,
+        ),
+        // pip expands `${VAR}` from its environment.
+        (
+            "requirements.txt",
+            b"flask\n${PKG}\n".to_vec(),
+            false,
+            true,
+        ),
     ];
     for (name, content, stripe, truncated) in cases {
         let repo = tmp();
@@ -573,6 +1142,31 @@ fn hostile_manifests_fail_safe() {
         };
         assert_eq!(d.tier, want, "{name}: {label}");
         assert_eq!(facts.listing_truncated, truncated, "{name}: {label}");
+    }
+}
+
+/// A tier 4 dependency hidden by a line-ending backslash is found too, in both layouts and with
+/// both line endings.
+#[test]
+fn split_toml_name_still_tier4() {
+    let rules = builtin_tier_rules();
+    for content in [
+        "[dependencies.r]\npackage = \"\"\"openr\\\n   aft\"\"\"\n",
+        "[dependencies.r]\r\npackage = \"\"\"openr\\\r\n   aft\"\"\"\r\n",
+        "[dependencies]\nr = { package = \"\"\"openr\\\naft\"\"\", version = \"0.9\" }\n",
+        "[dependencies]\r\nr = { package = \"\"\"openr\\\r\naft\"\"\", version = \"0.9\" }\r\n",
+        "[\"dependencies\"] # see x\\\nopenraft = \"1\"\n",
+        "[\"dependencies\"] # see x\\\r\nopenraft = \"1\"\r\n",
+    ] {
+        let repo = tmp();
+        write(repo.path(), "Cargo.toml", content.as_bytes());
+        let facts = facts_of(repo.path());
+        assert_eq!(
+            detect(&facts, &rules).tier,
+            PolicyTier::Tier4,
+            "{content:?}"
+        );
+        assert!(facts.listing_truncated, "{content:?}");
     }
 }
 
@@ -640,9 +1234,7 @@ fn symlink_not_followed() {
 fn fifo_in_walk_is_skipped() {
     let repo = tmp();
     let fifo = repo.path().join("package.json");
-    // mkfifo through libc would need unsafe; the system `mkfifo` tool is not a repository file.
-    let status = std::process::Command::new("mkfifo").arg(&fifo).status();
-    assert!(status.unwrap().success());
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
     let facts = facts_of(repo.path());
     assert!(facts.files.is_empty());
     assert!(facts.skipped_content);
@@ -694,7 +1286,7 @@ fn strictest_rule_wins_all_evidence_listed() {
     assert_eq!(d.evidence[1].detail.as_deref(), Some("pip: stripe"));
     assert_eq!(d.evidence[1].signal, TierSignalKind::Dependency);
     assert_eq!(d.evidence[2].path.as_deref(), Some("mkdocs.yml"));
-    assert_eq!(d.rules_version, "builtin-1");
+    assert_eq!(d.rules_version, "builtin-2");
 
     // requirements.txt is in static_site's `unless`: a Python project with MkDocs is not a site.
     let repo = tmp();
@@ -822,7 +1414,8 @@ fn unknown_signal_or_field_rejected() {
     for bad in [
         r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "author_count"}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
         r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 5, "when": [], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
-        r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "only_docs", "x": 1}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
+        r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "only_docs", "extensions": ["md"], "x": 1}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
+        r#"{"version": 1, "skip_dirs": [], "rules": [{"id": "a", "tier": 1, "when": [{"signal": "only_docs"}], "message": {"en_us": "x", "zh_tw": "x"}}]}"#,
         r#"{"version": 1, "skip_dirs": [], "rules": [], "extra": 1}"#,
     ] {
         assert!(serde_json::from_str::<TierRules>(bad).is_err(), "{bad}");
@@ -871,8 +1464,8 @@ fn skip_dirs_not_listed() {
 #[test]
 fn rule_table_valid_and_versioned() {
     let rules = builtin_tier_rules();
-    assert_eq!(rules.version, 1);
-    assert_eq!(rules_version(&rules), "builtin-1");
+    assert_eq!(rules.version, 2);
+    assert_eq!(rules_version(&rules), "builtin-2");
     assert_eq!(rules.rules.len(), 6);
     let mut ids: Vec<&str> = rules.rules.iter().map(|r| r.id.as_str()).collect();
     ids.sort();
