@@ -1,6 +1,6 @@
 # P4-8: Approval modes — ask / auto / skip confirmations (per project and per task, switchable mid-task)
 
-> **繁中摘要**：擁有者（2026-12-18）要求權限設計比照 Claude Code，能選自動，或略過確認而自動執行一切任務、不必逐一確認（原文逐字引用在 §1）。本包新增 AgentDock 自己的三段「核准模式」：`ask`（每次詢問）、`auto`（自動，依類別；即現行 P4-7 行為）、`skip_confirmations`（略過確認）。模式是 task 的一級狀態：專案有預設值、建立 task 時可改、task 執行中可切換，每次設定與切換都寫成事件，畫面持續顯示目前模式。略過確認由 **AgentDock 後端** 代為核准每個權限請求並逐筆寫 `approval.resolved{actor: policy, policy_rule_id: builtin.mode.skip_confirmations, approval_mode: skip_confirmations}`；agent 仍以一般模式啟動，`FORBIDDEN_PERMISSION_MODES` 不變。這會推翻 ADR-0002 APR-1／APR-10／PRL-1、ADR-0003 的 user-only 規則與 P4-7 non-goal（:55），所以 **PR 0 是 ADR-0007**（擁有者已於 2026-12-18 核可，隨本 PR 合併生效），其後才動契約、引擎與 UI。提問卡（`request_kind: question`）在略過模式下照樣出卡、policy 永不代答；但 main 上沒有任何程式產生提問卡（P4-5a 未做），所以本包另加「形狀像選擇題就 fail closed 出卡」的保護，並把 store 補上「policy 不得以 approved／denied 結案提問卡」。所有模式讀取失敗一律當 `ask`。擁有者 2026-12-18 對 O1–O7 全部「照建議」：略過模式下 AgentDock 自己的 commit／push 機密檔檢查與 client fs 的 `SecretPath`／`WorkspaceScope` 拒絕都保留；`secret_read` 這張卡在略過模式自動核准；D7 的自動拒絕清單接受；只提供 `allow_always` 的請求照樣出卡；接受 Q-shape 過渡（S0 實測若漏判，改成 P4-5a 先完成）；**排進 `v0.1.0-alpha.2`**；ADR-0007 核可。共 10 個 PR（PR 0、1a、1b、1c、2、3a、3b、4、5a、5b；PR 1a 與模式無關，可獨立先行），每個約 400 行以內。
+> **繁中摘要**：擁有者（2026-12-18）要求權限設計比照 Claude Code，能選自動，或略過確認而自動執行一切任務、不必逐一確認（原文逐字引用在 §1）。本包新增 AgentDock 自己的三段「核准模式」：`ask`（每次詢問）、`auto`（自動，依類別；即現行 P4-7 行為）、`skip_confirmations`（略過確認）。模式是 task 的一級狀態：專案有預設值、建立 task 時可改、task 執行中可切換，每次設定與切換都寫成事件，畫面持續顯示目前模式。略過確認由 **AgentDock 後端** 代為核准每個權限請求並逐筆寫 `approval.resolved{actor: policy, policy_rule_id: builtin.mode.skip_confirmations, approval_mode: skip_confirmations}`；agent 仍以一般模式啟動，`FORBIDDEN_PERMISSION_MODES` 不變。這會推翻 ADR-0002 APR-1／APR-10／PRL-1、ADR-0003 的 user-only 規則與 P4-7 non-goal（:55），所以 **PR 0 是 ADR-0007**（擁有者已於 2026-12-18 核可，隨本 PR 合併生效；核可後依第 1、2 輪 review 修訂的部分標為協調者代決），其後才動契約、引擎與 UI。提問卡（`request_kind: question`）在略過模式下照樣出卡、policy 永不代答；但 main 上沒有任何程式產生提問卡（P4-5a 未做），所以本包另加「形狀像選擇題就 fail closed 出卡」的保護，並把 store 補上「policy 不得以 approved／denied 結案提問卡」。所有模式讀取失敗一律當 `ask`。略過模式下仍會出卡或拒絕的情況，不只提問卡：Q-shape、只提供「一律允許」的請求、路徑太多或太長而無法檢查（`paths_unchecked`）、AgentDock 自己的 `default_branch_push`（X1）、agent 自己執行的一般 `git push` 而專案要求走 PR（X2，擁有者定案）、已結束 task 的清理（D11）；`policy.json` 讀不到時略過模式降成 `auto`；agent 寫入 AgentDock 自己的 app data 檔案（含 `policy.json`、事件資料庫）在所有模式都被拒絕。略過模式會自動核准：agent 自己的 force push，以及 tier 0（`direct`）專案中 agent 自己推到預設分支（擁有者 2026-12-18 定案，O8）；worktree 外與其他 task worktree 的寫入請求；`secret_read`、`destructive_command`、無法辨識的指令等。擁有者 2026-12-18 對 O1–O7 全部「照建議」：略過模式下 AgentDock 自己的 commit／push 機密檔檢查與 client fs 的 `SecretPath`／`WorkspaceScope` 拒絕都保留；`secret_read` 這張卡在略過模式自動核准；D7 的自動拒絕清單接受；只提供 `allow_always` 的請求照樣出卡；接受 Q-shape 過渡（S0 實測若漏判，改成 P4-5a 先完成）；**排進 `v0.1.0-alpha.2`**；ADR-0007 核可。共 10 個 PR（PR 0、1a、1b、1c、2、3a、3b、4、5a、5b；PR 1a 與模式無關，可獨立先行），每個約 400 行以內。
 
 Issues: #8, #51 (new issue to open: "Three-level approval modes") | Gate (#51): G5, G7 (host policy); this packet amends the definitions of G5 and G7, see "Documents changed by PR 0" in §1 | Model tier: **PR 1a, 1b, 1c, 2, 3a, 3b: St; PR 0, 4, 5a, 5b: S/R**
 
@@ -17,6 +17,7 @@ Release target (Owner decision 2026-12-18, O6): **`v0.1.0-alpha.2`**. PR 3a must
 | PR 2 | `feat/p4-8-2-apply-mode` | `agentdock-policy`: `apply_mode` in `mode.rs`, `FinalDecision`, `PathVerdict.deny_scope_only`, `DenyReason` classification | PR 1b | ~380 |
 | PR 3a | `feat/p4-8-3a-engine-mode` | orchestrator: read the mode inside the `record()` tx, apply `apply_mode` at both call sites, fail closed, feed `FinalDecision` into `resolve_locked` | PR 1c, PR 2, S0 (and P4-5a first if S0 finds a missed question, O5) | ~400 |
 | PR 3b | `feat/p4-8-3b-set-mode` | orchestrator: `ApprovalService::set_mode` (single writer, batch approval of pending cards only when switching to skip, invalidate unused grants on tightening), task creation carries the mode | PR 3a | ~400 |
+| PR 3a / 3b split | — | If PR 3a or PR 3b exceeds about 400 lines (CONVENTIONS rule 5 counts tests), split at the named seams: 3a-1 mode read, fail closed and the two call sites with `apply_mode`; 3a-2 the adversarial tests of §6 PR 3a; 3b-1 `set_mode` and the batch resolve; 3b-2 the tightening and grant invalidation | — | — |
 | PR 4 | `feat/p4-8-4-ipc` | `task_create` requires a mode, `task_set_approval_mode`, `project_set_approval_mode`, `TaskView` / `ProjectView` fields, backend loosening confirmation | PR 3b | ~350 |
 | PR 5a | `feat/p4-8-5a-mode-ui` | create form, header chip and switch control, skip-mode banner, confirmation dialog, i18n | PR 4 | ~400 |
 | PR 5b | `feat/p4-8-5b-project-default-and-log` | project default in Settings → Projects, transcript auto-approval row and mode-change row, #257 wording fix | PR 5a, #257 merged | ~350 |
@@ -43,8 +44,12 @@ Release target (Owner decision 2026-12-18, O6): **`v0.1.0-alpha.2`**. PR 3a must
 | O3 | The auto-deny list of D7 is accepted: structural path denials (`DeleteRoot`, UNC and the other structural reasons), user-written Deny rules, and reviewer read-only denial stay denied in skip mode. |
 | O4 | A request that offers only `allow_always` (no `allow_once`) still shows a card in skip mode (option A). |
 | O5 | The Q-shape transition is accepted (option A, §5): until P4-5a exists, choice-shaped requests ask. If the S0 measurement of §2 shows that Claude Code or Codex clarification questions go through `request_permission` and the shape test misses them, the answer becomes B automatically: P4-5a is completed first, before skip mode ships. |
-| O6 | **P4-8 is scheduled into `v0.1.0-alpha.2`** (the draft recommended "after alpha"; the owner decision wins). G5 is rewritten as in "Documents changed by PR 0" below. |
+| O6 | **P4-8 is scheduled into `v0.1.0-alpha.2`** (the draft first said after alpha; the last open question recommended alpha.2 and the owner answered "all as recommended"). G5 is rewritten as in "Documents changed by PR 0" below. |
 | O7 | ADR-0007 is approved (it overturns APR-1 / APR-10 / PRL-1, the user-only rule of ADR-0003 and PRD lines 38 and 58). |
+| O8 | **Round-2 owner decision.** In skip mode an agent's own force push, and an agent's own push to the default branch in a tier-0 (`direct`) project, are auto-approved. Only AgentDock's own guarded `default_branch_push` is human-approved in every mode (OQ-7 = A). Nothing in the documents may say that pushing to the default branch always needs the user. |
+| O9 | **Round-2 owner decision.** X2 is final: when the project's effective delivery is `pr_required`, an agent's own ordinary `git push` (source `acp_permission`) shows a card in skip mode. AgentDock's own push of the task branch is approved. |
+| O10 | **Round-2 owner decision.** When AgentDock cannot see clearly, it shows a card: `paths_unchecked` (too many, too long or too deep paths, or paths that cannot be inspected) shows a card in all three modes; when `policy.json` is in status `Ignored` (unreadable, too large, not JSON) the effective mode drops from skip to `auto` and the user is told; the batch recompute on a switch applies the same rule. |
+| O11 | **Round-2 owner decision.** An agent's write to AgentDock's own control files (files under the app data root: `policy.json`, the event database, other app data files) is refused in all three modes, as a structural denial. |
 
 ### Goals
 
@@ -78,13 +83,13 @@ Release target (Owner decision 2026-12-18, O6): **`v0.1.0-alpha.2`**. PR 3a must
 | D2 | A project default affects only tasks created afterwards, never existing tasks | Same as changing Claude Code settings not affecting a running session |
 | D3 | Tier 3 / 4 projects cap the effective mode at `auto` (`effective = tier∈{3,4} && mode==skip ? auto : mode`); store M3 checks the tier as well; a tier read error counts as tier 4 | Keeps "a tier only tightens"; alpha projects are tier 2 (`P4-7…md:97`), so it does not trigger in practice |
 | D4 | Switching **to `skip_confirmations`** (effective mode skip, not capped by tier) approves the task's pending non-question, non-exception cards in the same tx; the confirmation dialog shows the count. A switch ask→auto does **not** approve pending cards (they stay pending) | The owner's "no approval card at all"; keeps M5 consistent |
-| D5 | Tightening never withdraws already-resolved requests; host grants that the new mode would not approve and that have not Started are recorded `invalidated` in the same tx (adversarial review C5 unified the scope) | PRL-4 "tightening applies immediately" |
+| D5 | (a tier raised to 3 / 4 after an approval and before Start does not invalidate an already approved skip grant; P2-10b is told in §11) Tightening never withdraws already-resolved requests; host grants that the new mode would not approve and that have not Started are recorded `invalidated` in the same tx (adversarial review C5 unified the scope) | PRL-4 "tightening applies immediately" |
 | D6 | The mode survives a restart; pending cards are still invalidated by recovery, never approved after a restart | The owner wants "switch back at any time", not "reset on restart"; a crash is never replayed |
-| D7 | Denials that skip mode keeps: structural path Deny (`DeleteRoot`, `UncPath`, `AlternateDataStream`, `NulByte`, `DevicePath`, `ReservedDeviceName`, `TooLong`, `TrailingDotOrSpace`, `NotAbsolute`, `RootMissing`), user-written Deny rules, reviewer read-only Deny, no allow option | None of them is a card, so keeping them does not break "no cards"; `DeleteRoot` can delete the project root and UNC carries NTLM leakage risk. Accepted by the owner (O3) |
+| D7 | Denials that skip mode keeps: structural path Deny (`DeleteRoot`, `UncPath`, `AlternateDataStream`, `NulByte`, `DevicePath`, `ReservedDeviceName`, `TooLong`, `TrailingDotOrSpace`, `NotAbsolute`, `RootMissing`, and the new `ControlFile`, O11), user-written Deny rules, reviewer read-only Deny, no allow option | None of them is a card, so keeping them does not break "no cards"; `DeleteRoot` can delete the project root and UNC carries NTLM leakage risk. Accepted by the owner (O3) |
 | D8 | In skip mode the second attempt of a superseded operation (checkpoint-and-replay Rule 5, `docs/contracts/checkpoint-and-replay.md:104`) is also auto-approved, but `approval.requested` carries `supersedes_operation_id` and the timeline marks it as a retry | The owner's decision 2 says "everything"; the evidence checks are unchanged |
 | D9 | Any switch to a looser mode (including at task creation and when changing the project default) needs a backend confirmation flag; tightening does not | PRL-4, adversarial review A3 |
 | D10 | `pr_merge` (host_policy) is auto-approved in skip mode (alpha implements no merge, CONVENTIONS §6 item 8, so D10 can only trigger once a merge exists, in V1) | The owner's decision 2 says "everything"; PRD line 38 "no auto-merge" is amended by ADR-0007 to "needs a human by default; skip mode lets AgentDock merge a PR to the default branch without a per-request confirmation"; a merge still needs someone or a flow to start it, and the evidence checks are unchanged |
-| D11 | `branch_delete` and `worktree_remove` cleanup approvals raised after a task is terminal (`lifecycle.rs` about 1441–1452) always show a card: a terminal task cannot switch its mode, so "switch back at any time" would not hold for irreversible cleanup (#37 is V1; alpha does not reach it) | Keeps the owner's decision 3 true |
+| D11 | `branch_delete` and `worktree_remove` cleanup approvals raised after a task is terminal (the store's ended-task branch, `crates/agentdock-store/src/projector/lifecycle.rs` about 1441–1458) show a card: a terminal task cannot switch its mode, so "switch back at any time" would not hold for irreversible cleanup (#37 is V1; alpha does not reach it). Mechanism: `ModeInputs.task_terminal` and `operation_kind` (read in the `record()` tx) for `apply_mode`, and store rule M2 (a skip approval is refused on a terminal task) as the second wall; tests `skip_terminal_cleanup_asks` and the M2 pair of PR 1c; mutation M-19 | Keeps the owner's decision 3 true |
 
 ### Documents changed by PR 0
 
@@ -103,9 +108,9 @@ Rule for every edit: the merged text stays; add a "superseded by ADR-0007" or "N
 
 ### What skip mode approves (stated, not only what it keeps)
 
-Because the owner's decision 2 says "no exception", a skip-mode task approves, per request and recorded: writes and link escapes (junction or symbolic link) outside the worktree, including into other tasks' worktrees, when they arrive as agent tool permission requests (scope-only path denials and path `Ask`, for example 8.3 short names); force push and branch deletion requested by the agent; merge (D10, V1); `secret_read` (O2a). Structural path denials (D7), the user's own Deny rules, reviewer read-only and AgentDock's own secret-file and fs-scope checks still refuse. Documents that claim otherwise (P5-5 D, README alpha table row 9 and G7, PRD line 106, `states-and-indicators.md` lines 145, 176, 183, UX-76) get a note: the claim holds in `ask` and `auto`.
+Because the owner's decision 2 says "no exception", a skip-mode task approves, per request and recorded: writes and link escapes (junction or symbolic link) outside the worktree, including into other tasks' worktrees, when they arrive as agent tool permission requests (scope-only path denials and path `Ask`, for example 8.3 short names); the agent's own force push (O8); in a tier-0 `direct` project the agent's own push to the default branch (O8, from V1); branch deletion and `worktree_remove` that the agent requests, `destructive_command` (for example `rm -rf`, `git reset --hard`, `git clean -fdx`), `config_write`, `external_write`, `pr_write`, a merge (D10, V1), `secret_read` (O2a) and any command the classifier cannot recognize (`unclassified`). It does **not** approve: question cards, Q-shape requests, `allow_always`-only requests, requests with `paths_unchecked`, AgentDock's own guarded `default_branch_push`, an agent's ordinary `git push` in a `pr_required` project (X2), cleanup of a terminal task (D11), structural path denials (D7, including writes to AgentDock's control files, O11), the user's own Deny rules, reviewer read-only denials, and AgentDock's own secret-file and fs-scope checks. Documents that claim otherwise (P5-5 D, README alpha table row 9 and G7, PRD line 106, `states-and-indicators.md` lines 145, 176, 183, UX-76) get a note: the claim holds in `ask` and `auto`.
 
-Two cases still show a card in skip mode although they are not questions; both are written into the decision table, ADR-0007 §4 and the skip banner: **X1** `default_branch_push` is never approved by policy (OQ-7); **X2** an agent's own `git_push` command (source `acp_permission`) when the effective delivery is `pr_required` (a coordinator decision, pending owner confirmation).
+Skip mode still shows a card, or refuses, in these cases that are not questions; each has a mechanism and a named test (§5 decision table, §6): **X1** AgentDock's own guarded `default_branch_push` is never approved by policy (OQ-7; input `operation_kind`; store M3; enforced by the P2-11 PR 8a tests, because the kind does not exist before that PR); **X2** an agent's own `git push` (source `acp_permission`) when the effective delivery is `pr_required` (O9); **D11** terminal-task cleanup; **`paths_unchecked`** (O10); **policy.json Ignored** (O10: skip is treated as `auto`); **control files** (O11: refused). Limits that stay: an agent's push that the classifier does not recognize as `git_push` (an unrecognized program, or a path that makes the request `unclassified`) is approved as any `unclassified` request; X2 applies only to a push the classifier recognizes.
 
 ### Known limitations (the screen and the release notes say so)
 
@@ -125,7 +130,7 @@ Two cases still show a card in skip mode although they are not questions; both a
 - Interaction with P2-10b (wave 14, writes the project tier): the tier cap of D3 only triggers after P2-10b merges.
 - Cross-packet requirements from P2-11 (workflow profiles), applied by this packet (X1 is an owner decision; X2's shape is a coordinator decision):
   - **X1** (Owner decision 2026-12-18, OQ-7 = A): the M3 exception ("policy may approve human-only kinds in skip mode") excludes `default_branch_push`; that kind is human-only in every mode. See the decision-table row and store rule M3.
-  - **X2** (coordinator decision 2026-12-18, **pending owner confirmation**; open question 43 in `docs/tasks/README.md`): a request whose source is `acp_permission` (a command the agent runs itself, classified as `git_push`) is never auto-approved when the effective delivery is `pr_required`; in skip mode it shows a card instead of being refused. It does **not** apply to `host_policy` pushes: AgentDock's own push of the task branch to open a PR is approved in skip as the decision table says. `ModeInputs` carries `source` and `delivery_pr_required`. **Fail closed:** a Legacy task, an unreadable workflow, a read error, and every project before P2-11 PR 4a ships (alpha.2) count as `pr_required`, so `delivery_pr_required` is true. Force push and other classes are not covered by X2 (owner decision 2, "no exception"); P2-11 and ADR-0008 state that limit.
+  - **X2** (Owner decision 2026-12-18, O9): a request whose source is `acp_permission` (a command the agent runs itself, classified as `git_push`) is not auto-approved when the effective delivery is `pr_required`; in skip mode it shows a card (not a refusal). It does **not** apply to `host_policy` pushes: AgentDock's own push of the task branch to open a PR is approved in skip as the decision table says. It applies only to a push the classifier recognizes as class `git_push`; a force push (class `force_push`, O8) and an unrecognized program are not covered. `ModeInputs` carries `source` and `delivery_pr_required`. **Fail closed:** a Legacy task, an unreadable workflow, a read error, and every project during alpha.2 (P2-11 PR 4a is V1, so no workflow exists yet) count as `pr_required`, so `delivery_pr_required` is the constant `true` in alpha.2: every `git push` the agent runs itself shows a card in skip mode, including a push of the task branch. Legacy and unreadable cases are tested by P2-11 PR 4a.
   - If P2-11 merges first, these items are applied when PR 2 and PR 3a of this packet are written; if this packet merges first, P2-11 syncs to it.
 
 ## 3. Files
@@ -140,6 +145,8 @@ rg -n "request_kind" crates src docs/contracts
 rg -n "resolve_locked\(|resolve_in_tx\(" crates/agentdock-orchestrator
 rg -n "fn task_create|taskCreate\(" src-tauri src
 rg -n "DenyReason::" crates
+rg -n "IpcErrorCode|_ERROR_CODES" src src-tauri
+rg -n "approval_mode_stale|task_terminal" src src-tauri
 ```
 
 Crate deps used: agentdock-core: serde, serde_json; agentdock-policy: agentdock-core; agentdock-store: agentdock-core, rusqlite; agentdock-orchestrator: agentdock-core, agentdock-policy, agentdock-store; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri
@@ -153,12 +160,12 @@ Crate deps used: agentdock-core: serde, serde_json; agentdock-policy: agentdock-
 **Store** (PR 1a, 1b, 1c)
 
 - New: `crates/agentdock-store/src/migrations/0007_approval_mode.sql` (takes the next free number when it merges).
-- Modified: `crates/agentdock-store/src/projector/apply.rs` (`task_created` line 350 writes `approval_mode` and `approval_mode_source`; `project_registered`, lines 272–288, writes `approval_mode = 'auto'` so rebuilds do not leave NULL; two new apply functions, lines 648–657), `crates/agentdock-store/src/projector/lifecycle.rs` (lines 67–85, new event rules near line 403, M1–M6 and Q1 at lines 1490–1545), `crates/agentdock-store/src/projector/mod.rs` (`TaskRow`, lines 91–103), `crates/agentdock-store/src/projects.rs` (`ProjectRow`, lines 14–25; plus a new **Tx-level** read of the task mode and project tier, because `Store::policy_tier_for_task` (`projects.rs` 89) takes the store lock itself and must not be called inside `record()`'s tx), `crates/agentdock-store/tests/contract_mutations.rs` (e13 line 207, b3a line 229, `policy_answers_question` near line 2450), `crates/agentdock-store/tests/contract_fixtures.rs`, `crates/agentdock-store/tests/project_registry.rs`.
+- Modified: `crates/agentdock-store/src/projector/apply.rs` (`task_created` line 350 writes `approval_mode` and `approval_mode_source`; `project_registered`, lines 272–288, writes `approval_mode = 'auto'` so rebuilds do not leave NULL; two new apply functions added next to the existing event arms; the `approval.resolved` UPDATE at lines 648–657 is not the place for them), `crates/agentdock-store/src/projector/lifecycle.rs` (lines 67–85, new event rules near line 403, M1–M6 and Q1 at lines 1490–1545), `crates/agentdock-store/src/projector/mod.rs` (`TaskRow`, lines 91–103), `crates/agentdock-store/src/projects.rs` (`ProjectRow`, lines 14–25; plus a new **Tx-level** read of the task mode and project tier, because `Store::policy_tier_for_task` (`projects.rs` 89) takes the store lock itself and must not be called inside `record()`'s tx), `crates/agentdock-store/tests/contract_mutations.rs` (e13 line 207, b3a line 229, `policy_answers_question` near line 2450), `crates/agentdock-store/tests/contract_fixtures.rs`, `crates/agentdock-store/tests/project_registry.rs`.
 
 **Policy** (PR 2)
 
 - New: `crates/agentdock-policy/src/mode.rs`.
-- Modified: `crates/agentdock-policy/src/rules.rs` (`PathVerdict`, lines 117–137), `crates/agentdock-policy/src/path_scope.rs` (`DenyReason::is_scope_reason`, lines 141–156), `crates/agentdock-policy/src/lib.rs` (export).
+- Modified: `crates/agentdock-policy/src/rules.rs` (`PathVerdict`, lines 117–137), `crates/agentdock-policy/src/path_scope.rs` (`DenyReason::is_scope_reason`, lines 141–156; new structural `DenyReason::ControlFile` and the `protected_roots` input of the scope: the app data root minus the worktree root, so files such as `policy.json` and the event database are covered and worktrees are not; the PR 2 description records where the worktree root lives on the owner's machine; test `worktree_under_app_data_is_not_control_file`), `crates/agentdock-policy/src/classify.rs` (new `Classification.paths_unchecked` set where the classifier returns `Unclassified` with empty paths because there are too many, too long, too deep or uninspectable paths, `classify.rs` 2279–2302, and `Classification.base_class`, the class before the path-check escalation at 2335–2341), `crates/agentdock-policy/src/lib.rs` (export).
 
 **Orchestrator** (PR 3a, 3b)
 
@@ -167,11 +174,12 @@ Crate deps used: agentdock-core: serde, serde_json; agentdock-policy: agentdock-
 
 **Tauri and frontend** (PR 4, 5a, 5b)
 
-- Modified: `src-tauri/src/commands/tasks.rs` (lines 364–380: `task_create` requires the mode plus `confirm_loosening`; new `task_set_approval_mode`), `src-tauri/src/commands/projects.rs` (new `project_set_approval_mode`).
+- Modified: `src-tauri/src/commands/tasks.rs` (lines 364–380: `task_create` requires the mode plus `confirm_loosening`; new `task_set_approval_mode` with `dry_run`), `src-tauri/src/commands/projects.rs` (new `project_set_approval_mode`).
 - Modified (CONVENTIONS rule 8, three registrations): `src-tauri/build.rs`, `src-tauri/capabilities/default.json`, `src-tauri/src/lib.rs`, `src-tauri/tests/command_registration.rs`; `src/ipc/contract.ts`, `src/ipc/contract.test.ts` and the IPC fixtures under `src-tauri/tests/fixtures/ipc/`.
 - Modified: `src/ipc/tasks.ts` (lines 22–30, 70), `src/ipc/projects.ts` (lines 15–22), `src/components/CreateTaskForm.tsx` (lines 197–243), `src/DesktopApp.tsx` (lines 318–324), `src/components/ProjectList.tsx` (lines 81–84), `src/i18n/messages.ts` (en and zh), `src/styles.css`, and the matching `*.test.tsx`.
 - New: `src/components/ApprovalModeControl.tsx`, `src/components/ApprovalModeBanner.tsx`.
-- PR 5b: #257's `src/components/PolicySettings.tsx` wording `approvals.scope.global` / `approvals.scope.outside` (`messages.ts` lines 413, 416, 1249, 1252); the TranscriptView render points (whether approval / task events are already rendered is unverified; check before PR 5b starts).
+- PR 5a registers, in `docs/tasks/ui-mount-map.md` "Not yet covered", that the Policy-not-enforced note of #26 (UX F8, README V1 list) does not exist yet and must pick its sentence by AgentDock mode when it is built; PR 5a only adds the i18n key `approvalMode.policyNotEnforced.skipSentence` (en and zh).
+- PR 5b: #257's `src/components/PolicySettings.tsx` wording `approvals.scope.global` / `approvals.scope.outside` (`messages.ts` lines 413, 416, 1249, 1252 are line numbers on the #257 branch, not on `ec321a4`, where those lines hold other keys; re-find them after #257 merges); the TranscriptView render points (whether approval / task events are already rendered is unverified; check before PR 5b starts).
 
 ## 4. Public types and signatures
 
@@ -209,20 +217,38 @@ pub struct ApprovalResolvedPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode_change_seq: Option<i64>,          // only present for a batch approval caused by a switch
 }
-// approval.requested gains an optional supersedes_operation_id (D8; host_policy only)
+// approval.requested gains an optional supersedes_operation_id (D8; host_policy only) and one optional object `recompute`
+// (schema $defs ApprovalRecomputeInputs, the single source, CONVENTIONS rule 10 (a); written by the orchestrator's code, the event actor is unchanged:
+// adapter for ACP requests, orchestrator for host operations). The existing ApprovalRequestedPayload.source: ApprovalSource (payload/approval.rs:39) is reused.
+pub struct ApprovalRecomputeInputs {
+    pub base_class: PolicyClass,        // class before the path-check escalation (user_deny_rule input)
+    pub path_verdict: PathVerdictSummary, // { any_deny, any_ask, deny_scope_only } ; host_policy requests carry PathVerdict::default()
+    pub paths_unchecked: bool,
+    pub auto_exclusions: Vec<AutoExclusion>,
+    pub question_shaped: bool,
+    pub acp_kind: Option<String>,       // the ACP tool kind (switch_mode is the Q-shape condition 3); AcpPermissionContext does not record it today
+    pub delivery_pr_required: bool,
+    pub operation_kind: Option<OperationKind>, // host_policy only
+}
 
 // agentdock-policy/src/mode.rs
 pub const BUILTIN_MODE_SKIP: &str = "builtin.mode.skip_confirmations";
 
 pub struct ModeInputs {
     pub class: PolicyClass,
+    pub base_class: PolicyClass,   // see ApprovalRecomputeInputs
     pub question: bool,            // request_kind == Question (always false before P4-5a)
     pub question_shaped: bool,     // §5 Q-shape
-    pub source: RequestSource,     // AcpPermission | HostPolicy (X2 applies only to AcpPermission)
-    pub delivery_pr_required: bool,// X2 input; true when delivery is pr_required or cannot be read (fail closed; always true before P2-11 PR 4a)
-    pub user_deny_rule: Option<String>, // id of a user-written Deny rule for the class, computed ignoring the path verdict (§5 decision chain)
+    pub source: ApprovalSource,    // existing type; X2 applies only to the ACP source
+    pub operation_kind: Option<OperationKind>, // host_policy only; X1 (DefaultBranchPush) and D11 (BranchDelete / WorktreeRemove)
+    pub task_terminal: bool,       // read in the record() tx; D11
+    pub delivery_pr_required: bool,// X2 input; true when delivery is pr_required or cannot be read (fail closed; the constant true in alpha.2)
+    pub paths_unchecked: bool,     // O10
+    pub policy_file_ignored: bool, // PolicyStatus::Ignored (O10): the caller lowers skip to auto and warns; also set by the batch recompute
+    pub user_deny_rule: Option<String>, // first user-written Deny rule found for `class` OR `base_class`, evaluated ignoring the path verdict
     pub allow_once_offered: bool,  // judged on the options that were recorded (P4-7 A10)
     pub path_deny_scope_only: bool,// every deny reason is scope-type (the same field as PathVerdict.deny_scope_only)
+    pub path_deny_control_file: bool, // a path is under protected_roots (O11)
     pub deny_rule_id: Option<String>, // rule id when base is Deny
 }
 
@@ -246,9 +272,11 @@ impl DenyReason { pub fn is_scope_reason(&self) -> bool; } // no wildcard arm: O
 pub enum SetModeError { NotFound, Terminal, StaleFrom { current: ApprovalMode }, SameMode, LooseningNotConfirmed, Store(..) }
 impl ApprovalService {
     pub async fn set_mode(&self, task: &TaskId, expected_from: ApprovalMode, to: ApprovalMode,
-                          confirm_loosening: bool) -> Result<SetModeOutcome, SetModeError>;
+                          confirm_loosening: bool, dry_run: bool) -> Result<SetModeResult, SetModeError>; // dry_run writes no event
 }
+pub enum SetModeResult { Applied(SetModeOutcome), Preview(SetModePreview) }
 pub struct SetModeOutcome { pub mode_change_seq: i64, pub auto_resolved: u32, pub invalidated_grants: u32 }
+pub struct SetModePreview { pub would_resolve: u32 } // fills the {n} of UX-97
 ```
 
 ```rust
@@ -256,7 +284,7 @@ pub struct SetModeOutcome { pub mode_change_seq: i64, pub auto_resolved: u32, pu
 #[tauri::command] pub async fn task_create(.., project_id, adapter_id, objective,
     approval_mode: ApprovalMode, confirm_loosening: bool) -> Result<TaskId, IpcError>; // the mode is required; the return type stays TaskId as on main (src-tauri/src/commands/tasks.rs 364–369)
 #[tauri::command] pub async fn task_set_approval_mode(.., task_id, expected_from: ApprovalMode,
-    to: ApprovalMode, confirm_loosening: bool) -> Result<TaskView, IpcError>;
+    to: ApprovalMode, confirm_loosening: bool, dry_run: bool) -> Result<SetModeIpcResult, IpcError>; // dry_run: Preview {would_resolve}; otherwise the new TaskView
 #[tauri::command] pub async fn project_set_approval_mode(.., project_id, expected_from: ApprovalMode,
     to: ApprovalMode, confirm_loosening: bool) -> Result<ProjectView, IpcError>;
 // TaskView gains approval_mode, effective_approval_mode, approval_mode_capped_by_tier; ProjectView gains approval_mode
@@ -286,14 +314,15 @@ No `NOT NULL DEFAULT 'auto'`: a default would hide a bug where apply forgets to 
 
 ```
 base  = exclude_from_auto(tighten(decide_for_role(..), class, tier), class, &exclusions)   // unchanged
-mode  = effective_mode(read_mode_in_tx(task) /* failure -> Ask */, tier /* failure -> Tier4 */)
+mode  = effective_mode(read_mode_in_tx(task) /* failure -> Ask */, tier /* failure -> Tier4 */, policy_status /* Ignored -> skip becomes Auto, with one warn and a notice */)
 final = apply_mode(base, mode, &inputs)                                                    // FinalDecision
 Q5    = if final is Approve and !allow_once_offered -> AskUser                              // existing approvals.rs:1647–1658, moved inside apply_mode
 ```
 
 - ACP path: `prepare` (outside the lock) computes only `base` and `ModeInputs`; `record()` (inside the lock, in the `BEGIN IMMEDIATE` tx) reads the mode and tier, applies `apply_mode`, and writes `approval.requested` in the same tx; anything other than `AskUser` then goes to `resolve_locked`.
 - Guarded path: the outer `tighten(decide(..))` at `guarded.rs:584` applies `apply_mode` inside the tx in the same way, with `source = HostPolicy`; the tier and mode are read inside that tx too.
-- `user_deny_rule`: on main `decide` returns `Deny{builtin.path_scope}` as soon as `paths.any_deny` is set (`rules.rs` 142–169), before it looks at the user's Deny rules, so the base alone cannot show whether the user also wrote a Deny rule. `prepare` therefore computes `user_deny_rule` separately, with a helper that evaluates the class and file against the rules while ignoring the path verdict (for example `decide(class, PathVerdict::default(), file)` read for `Deny`). `apply_mode` checks it before it may turn a scope-only path Deny into an approval.
+- `user_deny_rule` (round-2 fix): on main `decide` returns `Deny{builtin.path_scope}` as soon as `paths.any_deny` is set (`rules.rs` 142–169), before it looks at the user's Deny rules, and the classifier raises the class of any request with a path P4-1 refuses to `Unclassified` (`classify.rs` 2335–2341; `Unclassified` is the largest class, 333–348, 570–579). So a user rule `{class: workspace_edit, decision: deny}` can never match the classified class of an out-of-worktree edit. `prepare` therefore evaluates the user's Deny rules (ignoring the path verdict) for **both** `class` and `Classification.base_class` and reports the first hit as `user_deny_rule`; `apply_mode` denies when it is `Some` before it may turn a scope-only path Deny into an approval. The tests run the real `classify` and `ApprovalService` and assert that the recorded `classified_kind` is `unclassified` (§6).
+- `policy_file_ignored` (O10): on main an unreadable, too large or non-JSON `policy.json` is status `Ignored` and the engine uses `PolicyFile::default()`, which silently loses the user's Deny rules (`rules.rs` 348–351, 415–420). In skip mode that would turn the "user Deny stays denied" row into an approval, so `effective_mode` lowers skip to `auto` for that request and the orchestrator writes one warn and sets a task notice; the batch recompute of a switch to skip applies the same rule (those pending cards stay pending).
 - `resolve_locked(.., ActorKind::Policy, ..)` accepts only a `FinalDecision`; expiry and `builtin.no_allow_option` use named constructors.
 
 ### Decision table (`apply_mode`)
@@ -308,14 +337,17 @@ Q5    = if final is Approve and !allow_once_offered -> AskUser                  
 | the same three classes without an Allow rule | card | card | approve (skip) |
 | `AutoExclusions`: git, fetch, delete or move, `diff_not_allowed` (including a Codex patch whose input cannot be seen) | card | card | approve (skip) |
 | `secret_read` exclusion | card | card | approve (skip) — **Owner decision 2026-12-18 (O2a)** |
-| config_write, external_write, pr_write, git_push **from `source == HostPolicy`** (AgentDock's own push of the task branch) | card | card | approve (skip) |
-| **X2 (coordinator decision)**: class git_push with `source == AcpPermission` and `delivery_pr_required` | card | card | **card** (not a refusal; the banner and ADR-0007 §4 say so) |
-| **X1 (OQ-7)**: `default_branch_push` (host_policy, human-only) | card | card | **card** (policy never approves it; store M3 excludes it) |
-| pr_merge, force_push, branch_delete, worktree_remove, destructive_command, unclassified (not `default_branch_push`; terminal-task cleanup is the next row) | card | card | approve (skip), store M3 allows it |
-| `branch_delete` / `worktree_remove` cleanup approvals of a terminal task (D11) | card | card | **card** |
+| config_write, external_write, pr_write from either source; `git_push` from `source == HostPolicy` (AgentDock's own push of the task branch); `git_push` from `AcpPermission` when `delivery_pr_required` is false (a tier-0 `direct` project, V1; **Owner decision O8**) | card | card | approve (skip) |
+| **X2 (Owner decision O9)**: class git_push with `source == AcpPermission` and `delivery_pr_required` (alpha.2: always) | card | card | **card** (not a refusal; the banner and ADR-0007 §4 say so) |
+| **X1 (OQ-7)**: `operation_kind == DefaultBranchPush` (AgentDock's guarded push, host_policy, human-only) | card | card | **card** (policy never approves it; `ModeInputs.operation_kind`; store M3 excludes it; the kind and its tests arrive with P2-11 PR 8a) |
+| pr_merge, force_push (**the agent's own force push is approved: Owner decision O8**), branch_delete, worktree_remove, destructive_command, unclassified (not `DefaultBranchPush`; terminal-task cleanup is the next row; not `paths_unchecked`, which is the row after) | card | card | approve (skip), store M3 allows it |
+| `branch_delete` / `worktree_remove` cleanup approvals with `task_terminal == true` (D11; mechanism: `ModeInputs.task_terminal` + `operation_kind`, store M2) | card | card | **card** |
+| `paths_unchecked == true` (too many, too long, too deep or uninspectable paths; the classifier then returns `Unclassified` with empty paths, so no structural denial can be seen; **Owner decision O10**) | card | card | **card** |
+| `path_deny_control_file == true` (a path under `protected_roots`: `policy.json`, the event database, other app data files; **Owner decision O11**) | deny (`builtin.control_file`) | deny | **deny** (structural, like D7) |
+| `policy_file_ignored == true` (O10) | as above | as above | evaluated as `auto` (notice shown) |
 | path `any_ask` (for example an 8.3 short name) | card | card | approve (skip) |
-| path Deny whose reasons are **all** scope-type (`OutsideRoots`, `ResolvesOutsideRoots`, `ParentEscapesRoot`) and `user_deny_rule` is `None` | deny | deny | **approve (skip)** (owner decision 2): writes and link escapes outside the worktree, also into other tasks' worktrees, are approved |
-| the same scope-only path Deny and `user_deny_rule` is `Some` (the user also wrote a Deny rule for the class) | deny | deny | **deny** (O3 / D7; `deny_rule_id` reports the user rule) |
+| path Deny whose reasons are **all** scope-type (`OutsideRoots`, `ResolvesOutsideRoots`, `ParentEscapesRoot`) and `user_deny_rule` is `None` | deny | deny | **approve (skip)** (owner decision 2): writes and link escapes outside the worktree, also into other tasks' worktrees, are approved (not control files, which are the structural row) |
+| the same scope-only path Deny and `user_deny_rule` is `Some` (a user Deny rule for the classified class **or** the base class) | deny | deny | **deny** (O3 / D7; `deny_rule_id` reports the user rule) |
 | path Deny with any structural reason (D7 list) | deny | deny | deny |
 | user-written Deny rule (no path deny) | deny | deny | deny (D7) |
 | reviewer that is not read_only (`builtin.reviewer_read_only`) | deny | deny | deny (D7) |
@@ -329,7 +361,7 @@ Q5    = if final is Approve and !allow_once_offered -> AskUser                  
 
 1. **two or more `allow_once` options, or the same allow-type kind appearing two or more times** among the recorded options (coordinator decision after round-1 review B1). The standard permission shape `[allow_once, allow_always, reject_once]` (fixture `01-happy-path-pr.jsonl` line 12, P4-5 lines 182 and 251) is **not** Q-shaped: it has one `allow_once` and one `allow_always`, which P4-5's `allow_always_forces_permission` also treats as a permission request;
 2. it matches the store's question shape (`lifecycle.rs:1403–1424`): class `read_only` or `unclassified`, two or more options, all `allow_once`;
-3. the ACP `kind` is `switch_mode` (plan confirmation, for example ExitPlanMode); whether it actually occurs is decided by S0.
+3. the ACP `kind` is `switch_mode` (plan confirmation, for example ExitPlanMode); `AcpPermissionContext` does not record the ACP kind today (`payload/common.rs` 213–216), so `ApprovalRecomputeInputs.acp_kind` and `question_shaped` carry it and the batch recompute reads only those; whether the kind actually occurs is decided by S0.
 
 S0 records both directions: a clarification question that the shape test misses (O5 then makes P4-5a come first), and an ordinary edit or execute request that the shape test wrongly catches (the shape rule is fixed before PR 3a merges; the PR 3a description lists the Claude Code and Codex option sets that were seen).
 
@@ -340,8 +372,8 @@ Mode `ask`: every `Approve` becomes `AskUser` (including `ui.auto.*`). Mode `aut
 1. Take `ApprovalService.lock` (`approvals.rs:656–658`) and open a `BEGIN IMMEDIATE` tx.
 2. Read the projection: the task exists and is not terminal; `expected_from == current`, else `StaleFrom`; `to != current`, else `SameMode`; `to > current && !confirm_loosening` gives `LooseningNotConfirmed`.
 3. Write `task.approval_mode_changed{from, to}` (actor user) and obtain `mode_change_seq`.
-4. **Switching to skip** (`effective(to) == skip_confirmations`; a switch ask→auto, or one capped by tier 3 / 4 to an effective `auto`, approves nothing and pending cards stay pending): list every pending `approval.requested` of the task; **from the committed payload** (class, options, `request_kind`, path verdict summary, source) recompute `ModeInputs` and base, and apply `apply_mode(.., effective(to), ..)`; every result that is Approve is resolved in the same tx with `resolve_in_tx(Approved, Policy, rule, approval_mode=to, mode_change_seq)`. It does not depend on the in-memory `Live` (adversarial review C3). The recompute uses the committed payload **and the current `policy.json`** (user Deny rules, `ui.auto.*`), read in the same tx; it is not "payload only". A request whose payload is insufficient to recompute (for example no path verdict) stays pending.
-   - For this PR 1b makes `approval.requested` record the minimum fields needed to recompute: `path_verdict: {any_deny, any_ask, deny_scope_only}`, `auto_exclusions`, `question_shaped`, `source`, `delivery_pr_required` (written only by the orchestrator; listed in §4 and in the PR 1b row). These are contract fields and belong to PR 1b.
+4. **Switching to skip** (`effective(to) == skip_confirmations`; a switch ask→auto, or one capped by tier 3 / 4 to an effective `auto`, approves nothing and pending cards stay pending): list every pending `approval.requested` of the task; **from the committed payload** (class, options, `request_kind`, path verdict summary, source) recompute `ModeInputs` and base, and apply `apply_mode(.., effective(to), ..)`; every result that is Approve is resolved in the same tx with `resolve_in_tx(Approved, Policy, rule, approval_mode=to, mode_change_seq)`. It does not depend on the in-memory `Live` (adversarial review C3). A `host_policy` card carries `PathVerdict::default()` in `ApprovalRecomputeInputs`, so it can be recomputed. The recompute uses the committed payload **and the current `policy.json`** (user Deny rules, `ui.auto.*`), read in the same tx; it is not "payload only". A request whose payload is insufficient to recompute (for example no path verdict) stays pending.
+   - For this PR 1b makes `approval.requested` record the minimum fields needed to recompute: `path_verdict: {any_deny, any_ask, deny_scope_only}`, `auto_exclusions`, `question_shaped`, `acp_kind`, `paths_unchecked`, `base_class`, `delivery_pr_required`, `operation_kind` (type `ApprovalRecomputeInputs`, §4; computed by the orchestrator's code, the event actor is unchanged: adapter for ACP requests, orchestrator for host operations; the validator must not add an actor rule for them). These are contract fields and belong to PR 1b.
 5. **Tightening**: pending cards stay as they are; unused host grants (not yet Started) that the new mode would not approve are recorded `invalidated` in the same tx (actor orchestrator, the `unused_grant` path).
 6. Only after commit is each agent answered one by one (`approvals.rs:1863–1878`); a host op's `wait_resolution` (`guarded.rs:533–557`) wakes by itself.
 7. **Single writer** (adversarial review C2): `TaskApprovalModeChanged` is built only in `set_mode` in `approvals.rs`; a static test scans the whole workspace.
@@ -354,12 +386,12 @@ Mode `ask`: every `Approve` becomes `AskUser` (including `ui.auto.*`). Mode `aut
 
 | ID | Rule | Where |
 | --- | --- | --- |
-| Q1 | When `a.question` is set, `approved`, `denied` and `refusal denied` may be written only by user; policy may write only `expired`, orchestrator only `cancelled` | `lifecycle.rs` near 1510 (PR 1a) |
+| Q1 | When `a.question` is set, `approved`, `denied` and `refusal denied` may be written only by user. Every other state keeps main's actor table (including the orchestrator's and recovery's `invalidated` when the session is gone, and the orchestrator's `expired`). On main `policy_denies_question` and `policy_refusal_denied_question` are already refused for other reasons, so they are regression tests, not evidence for Q1; Q1's evidence is `policy_approves_question_ui_auto` and `policy_approves_question_skip` (they pass on main today and must fail after the mutation "delete Q1") | `lifecycle.rs` near 1510 (PR 1a) |
 | M0 | `task.approval_mode_changed` / `project.approval_mode_changed`: actor user only; `from` equals the current projected value (a project that was registered or rebuilt reads `auto`, never NULL); `from != to`; the task is not terminal, the project is not removed | `lifecycle.rs` near 403 and 610–620 (PR 1b) |
 | M1 | When the task mode is `ask` (or NULL / unparseable, which counts as `ask`), policy may not write `approved` | PR 1c |
-| M2 | `policy_rule_id == builtin.mode.skip_confirmations` implies the task mode is `skip_confirmations` and the project tier is not 3 / 4; when `source == acp_permission`, the chosen option's **kind** (judged from the recorded options, not the agent-supplied `option_id`) must be `allow_once`; for `host_policy` (no `acp_outcome`) the scope must be `once`. Store-side `policy_tier` NULL reads as 2 (0006: before P2-10b every project is tier 2); an unreadable tier counts as "not skip" | PR 1c |
-| M3 | The human-only refusal at `lifecycle.rs:1514–1530` becomes: refuse as before unless actor == policy **and** rule == skip **and** M2 holds; **P2-11 X1 (OQ-7): `default_branch_push` is never covered by this exception** | PR 1c |
-| M4 | A policy `approved` / `denied` must carry `approval_mode`, equal to the projected mode at the time of application, **only** when the task's `approval_mode_source` is not NULL (its `task.created` carried the mode) **or** `policy_rule_id == builtin.mode.skip_confirmations` (the second case has no exemption). An old task (`approval_mode_source` NULL, read as `auto`, D1) may omit it, so alpha.0 / alpha.1 databases (policy `denied` with `builtin.path_scope`, `builtin.no_allow_option`, `builtin.reviewer_read_only`, and approvals from hand-written Allow rules) replay and rebuild unchanged | PR 1c |
+| M2 | `policy_rule_id == builtin.mode.skip_confirmations` implies the task mode is `skip_confirmations` and the project tier is not 3 / 4; when `source == acp_permission`, the chosen option's **kind** (judged from the recorded options, not the agent-supplied `option_id`) must be `allow_once`; for `host_policy` (no `acp_outcome`) the scope must be `once`; **the task must not be terminal** (D11, second wall). Store-side `policy_tier` NULL reads as 2 (0006: before P2-10b every project is tier 2); an unreadable tier counts as "not skip" | PR 1c |
+| M3 | The human-only refusal at `lifecycle.rs:1514–1530` becomes: refuse as before unless actor == policy **and** rule == skip **and** M2 holds; **P2-11 X1 (OQ-7): the kind `default_branch_push` is never covered by this exception** | PR 1c |
+| M4 | A policy `approved` / `denied` must carry `approval_mode`, equal to the projected mode at the time of application, **only** when the task's `approval_mode_source` is not NULL (its `task.created` carried the mode) **or** `policy_rule_id == builtin.mode.skip_confirmations` (the second case has no exemption); M4 applies to `approved` and `denied` only, not to `refusal denied` or `cancelled`. An old task (`approval_mode_source` NULL, read as `auto`, D1) may omit it, so alpha.0 / alpha.1 databases (policy `denied` with `builtin.path_scope`, `builtin.no_allow_option`, `builtin.reviewer_read_only`, and approvals from hand-written Allow rules) replay and rebuild unchanged | PR 1c |
 | M5 | When `mode_change_seq` is present it must be a `task.approval_mode_changed` of the same task with `to == skip_confirmations` (consistent with D4 and step 4 of Switching: only a switch to skip batch-approves) | PR 1c |
 | M6 | When the projected mode is NULL or unparseable, M1 treats it as `ask` and M2 / M3 treat it as "not skip" | PR 1c |
 
@@ -367,13 +399,14 @@ All rules read only the projection "at the time of application" (CONVENTIONS rul
 
 ### UI (PR 5a, 5b)
 
-- **Create form**: `CreateTaskForm.tsx` gets a three-way field between the agent (206–220) and the objective (221–235) (`adapter-field` layout), defaulting to the project default; `approval_mode_source` depends on whether the user changed it. Choosing `skip_confirmations` opens a `ModalDialog` before submit, with "Cancel" as the default button. The `{n}` of `approvalMode.confirm.body` comes from the backend: `task_set_approval_mode` accepts `dry_run: true` and returns the number of pending cards that would be approved (the frontend never recomputes Q-shape).
+- **Create form**: `CreateTaskForm.tsx` gets a three-way field between the agent (206–220) and the objective (221–235) (`adapter-field` layout), defaulting to the project default; `approval_mode_source` depends on whether the user changed it. Choosing `skip_confirmations` opens a `ModalDialog` before submit, with "Cancel" as the default button. The `{n}` of `approvalMode.confirm.body` comes from the backend: `task_set_approval_mode` accepts `dry_run: true`, writes no event and returns `SetModePreview { would_resolve }` (the frontend never recomputes Q-shape). Test in PR 4.
 - **Header**: next to `session-summary` at `DesktopApp.tsx:318–322` a persistent chip (reusing `.mode-pill`); a new `ApprovalModeControl` does the switching (`useTaskActionRunner`, `TaskActions.tsx:19–80`). It is independent of `TaskActions`, which returns `null` for terminal states (`:133`); in a terminal state the chip is still shown but cannot be switched. The chip's shape and text carry the mode, not only colour; the sidebar row's accessible name includes the mode.
 - **Skip-mode banner**: at the top of `.session-content`, in the `preview-banner` style, `role="status"`, not dismissible. `ApprovalBanner` is not used (it appears only when a card exists and holds the only assertive region).
 - **Tier cap**: when `approval_mode_capped_by_tier`, the chip shows `approvalMode.capped` next to it.
 - **Project default** (PR 5b): a menu next to `policy_tier` in each row of `ProjectList.tsx:81–84`; not on #257's Approvals page (that page is global).
 - **Timeline** (PR 5b): one row per mode switch; an approval with `policy_rule_id == builtin.mode.skip_confirmations` shows a compact row "Approved automatically (Skip confirmations): {title}"; a supersede retry is marked "retry".
-- **Policy-not-enforced note (PR 5a; `states-and-indicators.md` §9, UX-76):** the indications (chip, persistent note, sidebar glyph and the rest of rule 3) show in all three modes. When the AgentDock mode is `skip_confirmations`, the note's sentence "AgentDock still asks before the operations it performs itself" is replaced by the skip wording ("AgentDock approves the operations it performs itself on your behalf and records each one"). A Vitest covers: agent in bypass plus skip shows the replaced sentence and still shows the chip; agent in bypass plus ask or auto keeps the original sentence.
+- **Policy-not-enforced note:** the persistent note and chip of UX-76 (#26, UX F8 / §9) do not exist on main ("Policy not enforced" appears only in `AdapterSettings.tsx` 396). PR 5a therefore only adds the i18n key `approvalMode.policyNotEnforced.skipSentence` ("AgentDock approves the operations it performs itself on your behalf and records each one; pushing to the default branch and cleaning up a finished task still ask" / the zh equivalent) and registers the open item in `docs/tasks/ui-mount-map.md` "Not yet covered"; the component and its Vitest belong to the #26 packet.
+- Antigravity: the owner asked to align the UI with Antigravity where possible. Antigravity offers permission presets at global, project and conversation level (including a "Turbo" preset, selected in the composer), see P8-8 "Deviations from Antigravity" row 2 (PR #263). This packet's three modes with a project default, a per-task choice and a header chip correspond to those levels; the chip sits in the task header, not in the composer, and the exception list of skip mode (cards that stay) is AgentDock's own. Not re-verified against the current Antigravity UI.
 - The text is distinguished from `SessionConfigBadge` (the mode the agent itself reports): always written "AgentDock approval mode".
 - The mode lives only in the store projection; the frontend writes no local settings (adversarial review A4).
 
@@ -388,7 +421,7 @@ Copy drafts (these are product strings, so the zh-TW column stays in Chinese; ad
 | `approvalMode.desc.ask` | 每個權限請求都等你決定。 | Every permission request waits for you. |
 | `approvalMode.desc.auto` | 依「設定 → 核准」開啟的類別自動核准；推送、刪除、強制推送等其餘請求仍會詢問。 | Approves the categories turned on in Settings → Approvals; push, delete, force push and everything else still asks. |
 | `approvalMode.desc.skip` | AgentDock 會自動核准這個任務的權限請求，包含強制推送、刪除分支、merge，並逐筆記在事件紀錄。 | AgentDock approves this task's permission requests, including force push, branch deletion and merge, and records each one. |
-| `approvalMode.banner.skip` | 略過確認已開啟。仍會停下來問你：看起來像選擇題的請求、只提供「一律允許」的請求。仍會直接拒絕：刪除專案根目錄、網路路徑等格式不安全的路徑、你自己寫的拒絕規則。agent 透過 AgentDock 檔案介面寫檔仍限 worktree 內、讀取疑似機密檔仍會被拒；commit 或 push 含疑似機密檔仍會被擋。agent 自己發出的讀檔請求（包含 .env、金鑰）會自動核准。推送到預設分支永遠要你核准；agent 自己執行 git push 而專案要求走 PR 時，也會停下來問你。agent 自己執行的程式本來就不經 AgentDock 攔截。 | Skip confirmations is on. Still asks you: requests that look like a choice, and requests that only offer "always allow". Still refused: deleting the project root, network and other unsafe path forms, and your own deny rules. Writes through AgentDock's file interface stay inside the worktree and reads of likely secret files through it are still refused; commits or pushes with likely secrets are still blocked. File reads the agent requests itself (including .env and keys) are approved automatically. Pushing to the default branch always needs your approval; when the agent runs `git push` itself in a project that requires a pull request, it also stops and asks you. What the agent runs on its own was never intercepted by AgentDock. |
+| `approvalMode.banner.skip` | 略過確認已開啟。仍會停下來問你：看起來像選擇題的請求、只提供「一律允許」的請求、路徑太多或太長而無法檢查的請求、AgentDock 自己推送到預設分支、agent 自己執行 git push 而專案要求走 PR 時、已結束 task 的清理。仍會直接拒絕：刪除專案根目錄、網路路徑等格式不安全的路徑、AgentDock 自己的設定與資料檔、你自己寫的拒絕規則；若設定檔 policy.json 讀不到，會改用「自動」模式。會自動核准：agent 自己的強制推送、tier 0 專案中 agent 自己推到預設分支、agent 自己發出的寫檔請求（包含 worktree 外與其他任務的 worktree）與讀檔請求（包含 .env、金鑰）、無法辨識的指令。agent 透過 AgentDock 檔案介面寫檔仍限 worktree 內、讀取疑似機密檔仍會被拒；commit 或 push 含疑似機密檔仍會被擋。agent 自己執行的程式本來就不經 AgentDock 攔截。 | Skip confirmations is on. Still asks you: requests that look like a choice, requests that only offer "always allow", requests with too many or too long paths to check, AgentDock's own push to the default branch, an agent's own `git push` when the project requires a pull request, and cleanup of a finished task. Still refused: deleting the project root, network and other unsafe path forms, AgentDock's own settings and data files, and your own deny rules; if the policy.json file cannot be read, "Auto" is used instead. Approved automatically: the agent's own force push, the agent's own push to the default branch in a tier-0 project, the agent's own write requests (including outside the worktree and into other tasks' worktrees) and read requests (including .env and keys), and commands AgentDock cannot recognize. Writes through AgentDock's file interface stay inside the worktree and reads of likely secret files through it are still refused; commits or pushes with likely secrets are still blocked. What the agent runs on its own was never intercepted by AgentDock. |
 | `approvalMode.noQuestions` | 這個 agent 尚未支援提問卡；需求不明確時，它會直接在對話中問你，或以選擇題請求的形式停下來。 | This agent has no question cards yet; when unsure it asks in the conversation or stops on a choice-style request. |
 | `approvalMode.confirm.title` | 切換為「略過確認」？ | Switch to "Skip confirmations"? |
 | `approvalMode.confirm.body` | 之後的權限請求，以及目前 {n} 張待核准卡，會自動核准，效果可能無法復原。可隨時切回。 | Future requests and the {n} pending cards will be approved automatically; their effects may not be reversible. You can switch back at any time. |
@@ -403,7 +436,8 @@ Forbidden wording: "全部存取", "full access", "bypass". #257's `approvals.sc
 
 ### PR 1a
 
-- `policy_approves_question_ui_auto`, `policy_approves_question_skip`, `policy_denies_question`, `policy_refusal_denied_question` are all refused (precondition: the same question answered by user as `answered` is accepted; the same-shaped non-question read_only approved by policy is accepted).
+- `policy_approves_question_ui_auto` and `policy_approves_question_skip` are refused (precondition: the same question answered by user as `answered` is accepted; the same-shaped non-question read_only approved by policy is accepted). These two are the evidence for Q1: they pass on main and must fail after deleting Q1. `policy_denies_question` and `policy_refusal_denied_question` are refused on main already (all options are `allow_once`; refusal is not allowed on a question) and are kept as regression tests only.
+- `orchestrator_invalidates_question_when_session_gone_accepted` (precondition: the same event by policy is refused).
 - The same set of mutations in `validate_fixtures.py`.
 - The existing `policy_answers_question` (`contract_mutations.rs:2450`) is still refused.
 
@@ -418,9 +452,11 @@ Forbidden wording: "全部存取", "full access", "bypass". #257's `approvals.sc
 
 ### PR 1c (paired tests, adversarial review E1)
 
-- Old fixture 14 (`seq 59`, policy `approved` without `approval_mode`) still replays; a new task's policy `approved` without `approval_mode` is refused; `builtin.mode.skip_confirmations` without `approval_mode` is refused even on an old task (M4).
+- Old fixture 14 (`seq 59` is `cancelled{refusal: denied}`, not an approval) still replays and M4 does not touch it; the evidence for M4's old-data boundary is fixture 17 (a policy `approved` and a policy `denied` without `approval_mode` on an old task); a new task's policy `approved` without `approval_mode` is refused; `builtin.mode.skip_confirmations` without `approval_mode` is refused even on an old task (M4).
 - `host_policy` `pr_merge` (e13): `approved{policy, skip}` after `mode_changed→skip` accepted, the same in `auto` refused (M2 uses scope `once`, not `acp_outcome`).
 - `mode_change_seq` on an ask→auto switch is refused (M5).
+- `terminal_task_skip_approval_refused` (D11, M2; precondition: the same approval on a non-terminal task is accepted).
+- `task_created_with_mode_but_without_source_refused` and the reverse (the schema requires `approval_mode` and `approval_mode_source` together; mutation: allow one without the other).
 
 The same human-only (force_push) `approved{policy, builtin.mode.skip_confirmations, approval_mode: skip, option allow_once}`:
 
@@ -435,7 +471,7 @@ The same human-only (force_push) `approved{policy, builtin.mode.skip_confirmatio
 ### PR 2
 
 - A table test covers every row of the §5 decision table.
-- Property test (13 classes × 3 base kinds × 3 modes × `ModeInputs` combinations): **for a request that is not a question and not Q-shaped, skip is never stricter than auto** (strictness Deny > AskUser > Approve; X1, X2, D11, `user_deny_rule` and structural denials apply to both modes, so they do not break it); ask never Approves; auto output == base (except Q5); skip never returns AskUser when the request is not a question, not Q-shape, has allow_once, and base is not a structural / hand-written / reviewer / no-allow Deny; a question is AskUser in every mode; structural Deny is Deny in every mode; Approve in any mode needs `allow_once_offered`.
+- Property test (13 classes × 3 base kinds × 3 modes × `ModeInputs` combinations): **for a request that is not a question, not Q-shaped, not X1 (`DefaultBranchPush`), not X2 (`AcpPermission` `git_push` with `delivery_pr_required`), not D11 (`task_terminal` cleanup), not `allow_always`-only, not `paths_unchecked` and not a control-file path, skip never returns AskUser and is never stricter than auto** (strictness Deny > AskUser > Approve); **reverse property:** X1, X2, D11, `paths_unchecked` and `allow_always`-only are AskUser in skip, and the same request with `source = HostPolicy` (X2), `delivery_pr_required = false` (X2), `task_terminal = false` (D11) or a normal path count is Approve (precondition of each pair); a control-file path is Deny in every mode; ask never Approves; auto output == base (except Q5); skip never returns AskUser when the request is not a question, not Q-shape, has allow_once, and base is not a structural / hand-written / reviewer / no-allow Deny; a question is AskUser in every mode; structural Deny is Deny in every mode; Approve in any mode needs `allow_once_offered`.
 - `apply_mode` level pair: `user_deny_rule: Some` turns the scope-only Deny row into deny in all three modes (precondition: `None` approves in skip).
 - Mixed reasons (adversarial review E2): OutsideRoots + DeleteRoot, OutsideRoots + UNC, rename with source inside and target outside, a second path `RootMissing`: `deny_scope_only` is correct.
 - `is_scope_reason` enumerates every `DenyReason`.
@@ -448,8 +484,14 @@ The same human-only (force_push) `approved{policy, builtin.mode.skip_confirmatio
 - `prepare_then_switch_uses_new_mode`: switching to skip after prepare finishes and before record is recorded as a skip approval; the opposite direction shows a card.
 - `skip_force_push_writes_policy_mode_event`: `approval.resolved{actor policy, builtin.mode.skip_confirmations, approval_mode skip}`, commit before answer.
 - `skip_choice_shaped_asks`: an unclassified request `[allow_once, allow_once, reject_once]` shows a card in skip (precondition: a single allow_once of the same class is auto-approved).
+- `skip_switch_mode_asks`: ACP kind `switch_mode` with options `[allow_once, reject_once]` shows a card in skip (precondition: the same options with kind `execute` are approved in skip). Mutation "remove Q-shape condition 3" must fail it.
+- `skip_too_many_paths_with_delete_root_not_approved`, `skip_too_long_path_not_approved` (precondition: the same DeleteRoot request with a normal number of paths is denied; the same request without the extra paths approves where it should), through the real `classify` and `ApprovalService`. Mutation M-18.
+- `skip_policy_file_ignored_does_not_approve` (precondition: with a readable file the same scope-only request is approved in skip, and a user Deny rule denies it); the same for the batch recompute of a switch.
+- `skip_write_to_agentdock_policy_file_denies` and `control_files_denied_in_all_modes` (precondition: the same write to another path outside the worktree is approved in skip and denied in ask / auto); `worktree_under_app_data_is_not_control_file` (PR 2). Mutation M-21.
+- `skip_terminal_cleanup_asks` (precondition: the same `branch_delete` for a non-terminal task is approved). Mutation M-19.
+- `skip_force_push_approves` and `skip_tier0_direct_agent_push_approves` (O8; the second needs `delivery_pr_required == false`, a test input in alpha.2).
 - `skip_standard_options_approves`: the options of fixture `01-happy-path-pr.jsonl` line 12, `[allow_once, allow_always, reject_once]` (precondition: assert that these options were recorded on `approval.requested`), are approved in skip; paired with `skip_choice_shaped_asks`.
-- `skip_scope_deny_with_user_deny_rule_denies`: a `{class: workspace_edit, decision: deny}` rule plus an OutsideRoots path is denied in skip (precondition: the same request without that rule is approved in skip).
+- `skip_scope_deny_with_user_deny_rule_denies`: a `{class: workspace_edit, decision: deny}` rule plus an edit outside the worktree is denied in skip. It runs the real `classify` and `ApprovalService` (not a hand-built `ModeInputs`) and asserts that the recorded `classified_kind` of the request is `unclassified`; precondition: the same request without that rule is approved in skip. Mutation: look up the rules by the classified class only (M-16) must fail it.
 - `skip_agent_git_push_pr_required_asks` (X2): an `acp_permission` `git push` with `delivery_pr_required` shows a card in skip; `skip_host_task_branch_push_approves` (the `host_policy` push of the task branch in the same setup is approved); `delivery_pr_required_defaults_true_when_unreadable` (Legacy, unreadable, and before P2-11).
 - `skip_default_branch_push_asks` (X1).
 - `skip_allow_always_only_asks` (O4 = A).
@@ -497,13 +539,17 @@ The same human-only (force_push) `approved{policy, builtin.mode.skip_confirmatio
 | M-2 | A new event's mode is required; an apply that forgets it is caught | round-trip tests (PR 1b, PR 4) | delete the apply line that writes the column; change the migration back to `DEFAULT 'auto'` |
 | M-3 | Skip mode is the only path for policy to approve a human-only kind, and only when the projection is skip, tier <= 2 and `allow_once` is chosen | PR 1c paired tests | make the M3 mode check always true; always false (a test fails in each direction) |
 | M-4 | Policy never closes a question card (approved / denied / refusal denied / answered) | the four mutations of PR 1a | delete Q1; check only the skip rule id |
-| M-5 | In skip, a choice-shaped request always shows a card | `skip_choice_shaped_asks` (precondition: a single allow_once is auto-approved) | `question_shaped` always false |
+| M-5 | In skip, a choice-shaped request shows a card | `skip_choice_shaped_asks`, `skip_switch_mode_asks`, and a PR 3b test (a pending `switch_mode` card stays pending after a switch to skip) | `question_shaped` always false; remove Q-shape condition 3 |
 | M-6 | The mode is read inside the `record()` tx | `prepare_then_switch_uses_new_mode` | read the mode in `prepare` |
 | M-7 | Loosening needs backend confirmation (three IPCs) | PR 3b / PR 4 negative tests (precondition: success with the flag) | check only in the frontend |
 | M-8 | A switch and its batch resolves are atomic; recompute reads only committed payloads | injected tx failure test; clear-`Live` test | split into two txs; take inputs from `Live` |
 | M-9 | The mode events have a single writer | static scan + parallel `set_mode` | add a second writer in `TaskService` |
 | M-10 | Structural path Deny is unchanged in every mode; `deny_scope_only` uses all, not any | PR 2 mixed-reason tests | `all` to `any`; add a wildcard to `is_scope_reason` |
-| M-16 | A user-written Deny rule is never turned into an approval by the scope-only path Deny exception | `skip_scope_deny_with_user_deny_rule_denies` (precondition: approved without the rule) | `apply_mode` looks only at `deny_rule_id` / the base Deny reason; ignore `user_deny_rule` |
+| M-16 | A user-written Deny rule is not turned into an approval by the scope-only path Deny exception | `skip_scope_deny_with_user_deny_rule_denies` through the real classifier (precondition: approved without the rule; `classified_kind == unclassified`) | `apply_mode` looks only at `deny_rule_id`; ignore `user_deny_rule`; look up the rules by the classified class only |
+| M-18 | A request whose paths could not be checked is never approved in skip | `skip_too_many_paths_*`, `skip_too_long_path_*` (precondition: the normal-count request is denied) | ignore `paths_unchecked` |
+| M-19 | Terminal-task cleanup is not approved in skip | `skip_terminal_cleanup_asks`, `terminal_task_skip_approval_refused` | drop `task_terminal` from `apply_mode`; drop the M2 terminal check |
+| M-20 | An unreadable `policy.json` never leaves skip approving | `skip_policy_file_ignored_does_not_approve` | treat status `Ignored` like `Loaded` |
+| M-21 | Writes to AgentDock's control files are refused in every mode | `skip_write_to_agentdock_policy_file_denies`, `control_files_denied_in_all_modes` | drop `protected_roots`; make `ControlFile` a scope reason |
 | M-17 | An agent's own `git_push` with `delivery_pr_required` is a card in skip, AgentDock's task-branch push is not; the input fails closed to true | PR 3a X2 pair and the default-true test | ignore `source`; default `delivery_pr_required` to false on read errors |
 | M-11 | Only `allow_once` is chosen | `skip_allow_always_only_asks`; store rule M2 | move Q5 out of the skip branch |
 | M-12 | The agent never enters its native skip mode | `skip_never_sends_set_mode`, the existing forbidden-modes test | send `bypassPermissions` in skip |
@@ -582,5 +628,5 @@ PR 1a, 1b, 1c, 2, 3a, 3b: strong model to implement and strong model to review (
 - [ ] The wording contains no forbidden term and states only protections that hold; en and zh are complete.
 - [ ] The chip is persistent, the skip banner cannot be dismissed, the confirmation defaults to "Cancel".
 - [ ] The S0 record is attached to PR 3a; the PR 5b description has the real-machine event export.
-- [ ] X1 and X2 from P2-11 are reflected in `apply_mode`, M3 and the decision table; X2 is marked as a coordinator decision pending owner confirmation, not as owner-approved.
+- [ ] X1 and X2 from P2-11 are reflected in `apply_mode`, M3 and the decision table; X2 is marked as an owner decision (O9) with the alpha.2 constant-true limit stated.
 - [ ] Each PR is at most about 400 lines; the §3 searches were re-run on the current main.
