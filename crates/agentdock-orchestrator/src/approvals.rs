@@ -58,10 +58,10 @@ use agentdock_policy::rules::exclude_from_auto;
 use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
     auto_approvable, classify_permission, decide_for_role, load_policy, load_with_digest,
-    policy_settings_view, requires_user, save_toggles, ClassState, PathIntent, PathVerdict,
-    PolicyClass, PolicyDecision, PolicyDigest, PolicyEditError, PolicyFile, PolicyLoad,
-    PolicySettingsView, PolicyStatus, RoleUnknown, RuleDecision, ScopeDecision, ScopedPath,
-    WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
+    policy_settings_view, requires_user, save_toggles, PathIntent, PathVerdict, PolicyClass,
+    PolicyDecision, PolicyDigest, PolicyEditError, PolicyFile, PolicyLoad, PolicySettingsView,
+    PolicyStatus, RoleUnknown, RuleDecision, ScopeDecision, ScopedPath, WorkspaceScope,
+    BUILTIN_NO_ALLOW_OPTION,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
@@ -669,12 +669,13 @@ pub struct ApprovalService {
     pub(crate) in_flight: crate::guarded::Registry,
     /// Serializes [`ApprovalService::save_policy_settings`] (P4-7 PR 4): two saves never write
     /// `policy.json` at the same time, so the second one sees the first one's digest.
-    policy_save: tokio::sync::Mutex<()>,
+    policy_save: Arc<tokio::sync::Mutex<()>>,
     #[cfg(test)]
     save_probe: Arc<SaveProbe>,
 }
 
-/// What `saves_are_serialized` observes of [`ApprovalService::save_policy_settings`].
+/// What `saves_are_serialized` observes of [`ApprovalService::save_policy_settings`], and the
+/// hold that keeps the first job before `save_toggles` until a second save has entered.
 #[cfg(test)]
 #[derive(Default)]
 struct SaveProbe {
@@ -684,6 +685,48 @@ struct SaveProbe {
     max_active: std::sync::atomic::AtomicUsize,
     /// Saves finished before each call began, in call order.
     completed_at_entry: Mutex<Vec<usize>>,
+    /// Set by the tests that need the hold; other saves run straight through.
+    hold: std::sync::atomic::AtomicBool,
+    wake: std::sync::Mutex<()>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl SaveProbe {
+    fn notify(&self) {
+        drop(lock(&self.wake));
+        self.changed.notify_all();
+    }
+
+    /// Holds a job until a second save has entered, then gives a second job `grace` to become
+    /// active; with the service lock it never does, without it the wait ends at once.
+    fn hold_job(&self, grace: Duration) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.hold.load(SeqCst) {
+            return;
+        }
+        let guard = lock(&self.wake);
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, Duration::from_secs(10), |_| {
+                self.entered.load(SeqCst) < 2
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            self.changed
+                .wait_timeout_while(guard, grace, |_| self.active.load(SeqCst) < 2)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
+/// The wire names of `classes` (the `snake_case` serde form the policy file uses).
+fn class_names(classes: &[PolicyClass]) -> Vec<String> {
+    classes
+        .iter()
+        .filter_map(|class| serde_json::to_value(class).ok())
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// The ACP outcomes of the §5 step 4 table this service decides (cancel and close are §5A).
@@ -1663,7 +1706,7 @@ impl ApprovalService {
             task_gens: Mutex::new(HashMap::new()),
             cancelled_turns: Mutex::new(HashMap::new()),
             in_flight: crate::guarded::Registry::default(),
-            policy_save: tokio::sync::Mutex::new(()),
+            policy_save: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(test)]
             save_probe: Arc::default(),
         }
@@ -1734,20 +1777,34 @@ impl ApprovalService {
             let probe = &self.save_probe;
             lock(&probe.completed_at_entry).push(probe.completed.load(SeqCst));
             probe.entered.fetch_add(1, SeqCst);
+            probe.notify();
         }
-        let _one_at_a_time = self.policy_save.lock().await;
+        let one_at_a_time = Arc::clone(&self.policy_save).lock_owned().await;
         let path = path.clone();
-        let before_digest = expected.0.clone();
-        let requested = toggles.clone();
+        let expected_digest = expected.0.clone();
+        let mut loosened: Vec<String> = class_names(&confirm_loosen);
+        loosened.sort();
+        loosened.dedup();
+        let mut requested_off: Vec<String> = class_names(
+            &toggles
+                .iter()
+                .filter(|t| !t.1)
+                .map(|t| t.0)
+                .collect::<Vec<_>>(),
+        );
+        requested_off.sort();
+        requested_off.dedup();
         #[cfg(test)]
         let probe = Arc::clone(&self.save_probe);
         let job = move || {
+            let _one_at_a_time = one_at_a_time;
             #[cfg(test)]
             let _active = {
                 use std::sync::atomic::Ordering::SeqCst;
                 let now = probe.active.fetch_add(1, SeqCst) + 1;
                 probe.max_active.fetch_max(now, SeqCst);
-                std::thread::sleep(Duration::from_millis(50));
+                probe.notify();
+                probe.hold_job(Duration::from_millis(300));
                 struct Done(Arc<SaveProbe>);
                 impl Drop for Done {
                     fn drop(&mut self) {
@@ -1756,39 +1813,24 @@ impl ApprovalService {
                 }
                 Done(Arc::clone(&probe))
             };
-            let (load, digest) = load_with_digest(&path);
-            let before = policy_settings_view(&path, &load, &digest);
-            let result = save_toggles(&path, &toggles, &expected, &confirm_loosen);
-            (before, result)
+            save_toggles(&path, &toggles, &expected, &confirm_loosen)
         };
         let outcome = tokio::task::spawn_blocking(job).await;
         #[cfg(test)]
         self.save_probe
             .completed
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let (before, result) = outcome.map_err(|_| PolicyEditError::Write)?;
+        let result = outcome.map_err(|_| PolicyEditError::Write)?;
         if let Ok(after) = &result {
-            let was_auto = |class: PolicyClass| {
-                before
-                    .classes
-                    .iter()
-                    .any(|c| c.class == class && c.state == ClassState::Auto)
-            };
-            let names = |on: bool| -> Vec<String> {
-                requested
-                    .iter()
-                    .filter(|(class, want)| *want == on && was_auto(*class) != on)
-                    .filter_map(|(class, _)| serde_json::to_value(class).ok())
-                    .filter_map(|v| v.as_str().map(str::to_owned))
-                    .collect()
-            };
-            tracing::info!(
-                before = %before_digest,
-                after = %after.digest.0,
-                loosened = ?names(true),
-                tightened = ?names(false),
-                "policy settings saved"
-            );
+            if after.digest.0 != expected_digest {
+                tracing::info!(
+                    before = %expected_digest,
+                    after = %after.digest.0,
+                    loosened = ?loosened,
+                    requested_off = ?requested_off,
+                    "policy settings saved"
+                );
+            }
         }
         result
     }
@@ -2763,14 +2805,16 @@ mod tests {
     }
 
     /// P4-7 PR 4 (Q4): a save logs the two digests and the class names; no rule id and no text of
-    /// the file. Precondition: the file holds hand-written rules whose ids and text would show.
+    /// the file. `loosened` is the confirmed set and `requested_off` the classes asked off (a class
+    /// that was not auto is listed too), both from the request: the save reads the file once. Precondition: the file holds hand-written rules
+    /// whose ids and text would show, and the file changes.
     #[test]
     fn save_log_has_no_content() {
         let dir = scratch("save-log");
         let text = r#"{"version": 1, "rules": [
             {"id": "my-secret-deny-id", "class": "git_push", "decision": "deny"},
             {"id": "ui.auto.workspace_edit", "class": "workspace_edit", "decision": "allow", "created_by_user": true}]}"#;
-        let (svc, _) = settings_service(&dir, Some(text));
+        let (svc, path) = settings_service(&dir, Some(text));
         let before = svc.policy_settings();
         // Precondition: the view shows the hand-written rule, so a log that copied it would be seen.
         assert!(before
@@ -2785,6 +2829,7 @@ mod tests {
                 vec![
                     (PolicyClass::ReadOnly, true),
                     (PolicyClass::WorkspaceEdit, false),
+                    (PolicyClass::Command, false),
                 ],
                 before.digest.clone(),
                 vec![PolicyClass::ReadOnly],
@@ -2792,12 +2837,20 @@ mod tests {
         });
         let after = result.unwrap();
         assert_ne!(after.digest, before.digest);
+        assert_ne!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "the file was rewritten"
+        );
         assert_eq!(events.len(), 1, "{events:?}");
         let e = &events[0];
         assert!(e.contains(&format!("before={};", before.digest.0)), "{e}");
         assert!(e.contains(&format!("after={};", after.digest.0)), "{e}");
         assert!(e.contains(r#"loosened=["read_only"];"#), "{e}");
-        assert!(e.contains(r#"tightened=["workspace_edit"];"#), "{e}");
+        assert!(
+            e.contains(r#"requested_off=["command", "workspace_edit"];"#),
+            "{e}"
+        );
         for content in [
             "my-secret-deny-id",
             "ui.auto",
@@ -2810,15 +2863,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A save that leaves the file as it was is not logged (nothing was saved). Precondition: the
+    /// call succeeds, the digest and the bytes are the same, and a changing save does log.
+    #[test]
+    fn unchanged_save_is_not_logged() {
+        let dir = scratch("save-unchanged");
+        let (svc, path) = settings_service(&dir, Some(r#"{"version": 1, "rules": []}"#));
+        let before = svc.policy_settings();
+        let bytes = std::fs::read(&path).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (result, events) = logged(|| {
+            rt.block_on(svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, false)],
+                before.digest.clone(),
+                vec![],
+            ))
+        });
+        assert_eq!(result.unwrap().digest, before.digest);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(events, Vec::<String>::new());
+        let (changed, events) = logged(|| {
+            rt.block_on(svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, true)],
+                before.digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            ))
+        });
+        assert_ne!(changed.unwrap().digest, before.digest);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The service lock lives as long as the blocking job: a save whose future is dropped while
+    /// its job runs still keeps the next save out. Precondition: the first job really started
+    /// (it wrote the file the second save then saw changed).
+    #[test]
+    fn cancelled_save_keeps_the_lock_until_its_job_ends() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = scratch("save-cancel");
+        let (svc, path) = settings_service(&dir, None);
+        let digest = svc.policy_settings().digest;
+        svc.save_probe.hold.store(true, SeqCst);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let save = || {
+            svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, true)],
+                digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            )
+        };
+        let (second, _) = logged(|| {
+            rt.block_on(async {
+                let mut first = Box::pin(save());
+                tokio::select! {
+                    biased;
+                    _ = &mut first => panic!("the first save finished at once"),
+                    () = tokio::task::yield_now() => {}
+                }
+                drop(first);
+                save().await
+            })
+        });
+        let probe = &svc.save_probe;
+        assert_eq!(probe.entered.load(SeqCst), 2);
+        assert!(
+            path.exists(),
+            "the cancelled save's job still wrote the file"
+        );
+        assert_eq!(second, Err(PolicyEditError::ChangedOnDisk));
+        assert_eq!(probe.max_active.load(SeqCst), 1, "two jobs overlapped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// P4-7 PR 4: two saves with the same digest never write at the same time; the second sees
-    /// the first one's file and gets `ChangedOnDisk`. Precondition: both saves began before
-    /// either finished, and the file really changed.
+    /// the first one's file and gets `ChangedOnDisk`. Precondition: the first job is held before
+    /// `save_toggles` until the second save has entered, and the file really changed.
     #[test]
     fn saves_are_serialized() {
         use std::sync::atomic::Ordering::SeqCst;
         let dir = scratch("save-serial");
         let (svc, path) = settings_service(&dir, None);
         let digest = svc.policy_settings().digest;
+        svc.save_probe.hold.store(true, SeqCst);
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
