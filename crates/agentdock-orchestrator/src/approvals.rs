@@ -1553,6 +1553,7 @@ fn prepare(
                 own.as_ref().map(|s| s.role),
                 class,
                 verdict,
+                &exclusions,
                 &policy.load().file,
             )
             .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?,

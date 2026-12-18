@@ -487,15 +487,17 @@ pub struct AutoExclusions {
     /// A checked path with `PathIntent::Delete`, or a non-null move field (`move_path` or a
     /// `MOVE_DESTINATIONS` key of a `changes` entry or of its `add`, `update` or `delete`
     /// object, a `rawInput` key in `MOVE_DESTINATIONS`), or a `kind: edit` with neither a
-    /// non-null `rawInput` value nor a diff in `content`; never the kind alone.
+    /// non-null `rawInput` value nor a `content` diff of one of its locations (`has_diff`);
+    /// never the kind alone.
     pub delete_or_move: bool,
     /// `is_secret_read` on a root-relative form (canonical or lexical) of a checked path that is
     /// not `PathIntent::Cwd`; a path with no lexical form counts as secret.
     pub secret_read: bool,
     /// A string `path` of a `content` diff that P4-1 does not `Allow`, that is protected
     /// configuration, that starts with `~` or has braces, or that P4-1 is not asked about (too
-    /// long, too deep, over [`MAX_CHECKED_PATHS`]). Review of #254: these never change the class,
-    /// so a user Deny rule of the class still matches.
+    /// long, too deep, over [`MAX_CHECKED_PATHS`]); or any `content` diff under a `kind` other
+    /// than `edit` (review of #256). Review of #254: these never change the class, so a user
+    /// Deny rule of the class still matches; a `review` session denies (`decide_reviewer`).
     pub diff_not_allowed: bool,
 }
 
@@ -2387,6 +2389,17 @@ fn classify_permission_scanned(
         }
         paths.push((raw, decision));
     }
+    // #256 review: no known adapter sends a diff under another kind than `edit`, and the loop
+    // below does not scan directories as the location loop does for reads and searches.
+    exclusions.diff_not_allowed |= kind != Some("edit")
+        && tool_call
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+            });
     // #254 review: a diff path P4-1 does not allow is an exclusion and a `paths` entry (a `Deny`
     // is `builtin.path_scope`, an `Ask` asks), never a class: the user's Deny rules still match.
     if checked + diffs.len() > MAX_CHECKED_PATHS {
