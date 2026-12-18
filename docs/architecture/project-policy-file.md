@@ -71,6 +71,10 @@ JSON Schema (draft 2020-12):
 
 Because agents can edit repository files, the file is treated as untrusted input: it can only ever raise the suggestion that the user then confirms.
 
+## Declaration v2 (planned, P2-11; Note 2026-12-18)
+
+[ADR-0008](../decisions/0008-workflow-profiles-and-default-branch-push.md) plans `schema_version: 2` with one optional `workflow` object: `profile` (a built-in profile id), `formal_paths` (at most 32 root-relative globs naming TLA+ model files and the files formal checks read) and `formal_code_paths` (at most 32 globs naming the code the model describes). Version 1 files stay valid. A v2 file can only make things stricter: a stricter profile is suggested, a looser one is ignored; more paths only add acknowledgement requirements; it can never name a program, a check, a reviewer adapter, a push target or an approval mode. Unknown keys are still rejected, the 16 KiB limit, the project-root-only read and the workspace-trust gate are unchanged. Nothing in this section is implemented yet.
+
 ## Alternatives considered
 
 | Option | Why not chosen for v1 |

@@ -1,0 +1,98 @@
+# ADR-0008: Workflow profiles, reviewer from another adapter, and default-branch push as a human-only operation
+
+Date: 2026-12-18
+Status: Accepted by the owner on 2026-12-18 ("全部照建議", Owner decision 2026-12-18; answers OQ-1, OQ-2, OQ-3, OQ-7, OQ-9, OQ-10, OQ-11); takes effect when the PR that adds it is merged. Nothing here is implemented: the work is the PRs of [P2-11](../tasks/P2-11-workflow-profiles.md). Until they merge, the code and the contracts behave as described in ADR-0002, ADR-0003 and the P7-2 / P8-3 packets.
+Related: [ADR-0002](0002-source-reuse.md) (PRL-1, PRL-4, APR-11), [ADR-0003](0003-task-session-event-contracts.md) (§6), [P2-10](../tasks/P2-10-project-policy-tier.md), [P2-11](../tasks/P2-11-workflow-profiles.md), [P7-2](../tasks/P7-2-commit-push-pr.md), [P8-3](../tasks/P8-3-orchestrator-local-phases.md), [P6-1](../tasks/P6-1-check-runner.md), [`state-machines.md`](../contracts/state-machines.md), [`checkpoint-and-replay.md`](../contracts/checkpoint-and-replay.md), [`project-policy-file.md`](../architecture/project-policy-file.md)
+
+> This ADR records decisions and the rules they add. It changes no code, schema or contract file; those changes are in the P2-11 PRs. Approval modes (ask / auto / skip confirmations) are a separate decision, ADR-0007 (P4-8); this ADR never writes or decides an approval mode.
+
+## Context
+
+- On 2026-12-18 the owner asked for workflows that fit different kinds of projects: "automatically design a policy per project type, for example some may need TLA+ review and some may just push directly" (verbatim in P2-11 §0), plus several agents collaborating in one project.
+- Today there is one workflow for every project (P8-3 / P7-2): the task works on its own branch, a fresh reviewer session of the **same adapter** may review (P8-3 non-goal "review by a different adapter than the user picks"), the user decides T28 / T29, and a push only goes to the task's own branch (P7-2a). P2-10 gives a project a tier 0 to 4 that only tightens approvals.
+- A project that handles money or a protocol core wants stricter gates (an independent reviewer, a TLA+ model check); a personal site may want to push straight to its default branch. Both need rules in the backend, not in prompts.
+
+## Decision
+
+### 1. A profile is a value per dimension; the tier gives a floor
+
+A project selects one of five built-in profiles (`direct`, `solo`, `team`, `sensitive`, `formal`; data, versioned, en-US and zh-TW text). A profile fixes `review` (`none` < `ai_review` < `independent_review` < `formal_model`) and `delivery` (`direct_push_allowed` < `pr_required`), and the project adds only `required_checks`, roles (implementer default, reviewer, optional second opinion), `formal_paths` and `formal_code_paths`. Every dimension is monotone: the effective value is never looser than the floor of the project's effective tier, enforced when the selection is written (rejected) **and** every time a decision is made (clamped). A tier read error counts as tier 4.
+
+Tier floors (Owner decision 2026-12-18, OQ-2 = A): tier 0 `none` / `direct_push_allowed`; tier 1 `none` / `pr_required`; tiers 2, 3, 4 `ai_review` / `pr_required`. Floors are lower than the suggested profiles on purpose, so a tier-3 or tier-4 project with one installed adapter can still finish a task. Only **tier 0** may push directly (OQ-1 = A); a tier-1 project never can.
+
+Selection is suggestion plus user confirmation: AgentDock suggests the stricter of the tier's profile and a valid repository declaration (`.agentdock/policy.json` v2, which can only make things stricter); only a user event writes the selection; choosing a looser profile needs the same second confirmation as lowering a tier; `direct` is never suggested and needs an explicit checkbox naming the remote and branch. A project with no selection uses `team` clamped by the floor.
+
+### 2. Three origins of a task, and an epoch event
+
+A task is `Legacy` when it was created before the log's `workflow.epoch_started` event (every alpha.0 / alpha.1 log): it keeps exactly today's T28 / T29 conditions, replays byte-identically, and can never push to the default branch. A task created after the epoch carries a `workflow` snapshot (`Snapshot`); if that snapshot cannot be read (missing column, parse failure, unknown profile, version or enum value, digest mismatch) the task is `Unreadable` and is read as the strictest values (`formal_model`, `pr_required`). A missing or unreadable value is never read as `team`. The snapshot is taken at creation; a project change affects only later tasks; a running task can only be tightened, by a user event.
+
+### 3. An AI verdict never approves
+
+Review levels only decide what must exist before the **user's** T28 / T29 is accepted. The store enforces the condition `workflow_gates_satisfied` for non-`Legacy` tasks (the gates live in `agentdock-core`; the orchestrator pre-checks and returns a typed error, but the store is the authority). A `mergeable` verdict, an agent message or a second-opinion verdict never satisfies a gate by itself where this ADR says otherwise.
+
+- **Reviewer failure exits (OQ-9 = B).** When the reviewer cannot produce a parsed verdict the task offers Rerun review, Pick another reviewer, Send back and Cancel. In addition the user may waive the `ai_review` gate for that head with the user-only event `task.review_gate_waived{head_sha, reason}`, accepted only when the effective review is exactly `ai_review` and at least two reviewer rounds at that head ended without a parsed verdict. The waiver clears only the verdict condition at that head, is shown on the task and in the PR body, and never applies to `independent_review` or `formal_model`.
+- **Independent review** means a primary verdict at the current head from a session of a **different adapter** than every implementation and repair session of the task ("different agent program", not "different provider"). A second opinion is advisory and never satisfies a gate.
+- This **supersedes the P8-3 non-goal "review by a different adapter than the user picks"** (P8-3 line 80) for review sessions only. Reviewer sessions keep the P8-3b rules: fresh, read-only, no inherited permission mode, never an agent bypass mode. Sending the brief to another adapter is a data-sharing decision the profile dialog states.
+
+### 4. TLA+ is a check gate, not a certificate
+
+`formal_model` adds four gate categories of configured checks (proof, witness, mutation, conformance). Each needs at least one run on this platform at the current head whose exit code **and output** met the configured expectation (a missing category blocks, never passes); every file a formal check reads must lie under `formal_paths`, so changing it needs the user's acknowledgement; a change to the modelled code (`formal_code_paths`) without a model change also needs acknowledgement. `checks.json` stays in app data, never in the repository. AgentDock does not run TLC for the user, does not certify that a model is correct, and the UI says "TLC checks passed", never "verified".
+
+### 5. Direct push is a new human-only kind
+
+A new guarded operation kind `default_branch_push` is added to the human-only kinds. It is a fast-forward push of the tested commit only, to the registered remote (URL re-checked before the start transaction and again before spawning) and its current default branch (symref re-checked), only from state `pr`, only when the task's effective `delivery` is `direct_push_allowed`, with no force flag, never replayed after a crash, reconciled read-only. The store enforces this independently at `operation.started` (rules DP1–DP6); the approver must be actor `user`. Success moves the task `pr → completed`. This **amends the P7-2a invariant** "pushes only the task's own branch" to "the task branch, or, only for the human-only `default_branch_push` under a `direct_push_allowed` effective workflow, the registered remote's current default branch, fast-forward only". The old function that pushes the task branch keeps refusing every other ref.
+
+**`default_branch_push` is never approved by policy in any approval mode** (Owner decision 2026-12-18, OQ-7 = A). ADR-0007's skip-confirmations exception does not cover it; the P4-8 packet records this as X1.
+
+### 6. Delivery scope: what is and is not enforced (D23)
+
+`delivery` binds (a) every push AgentDock executes (enforced by the store) and (b) agent-run commands that the classifier recognizes as `git_push`: with an effective `pr_required`, P4-8's `apply_mode` never auto-approves class `git_push` in any mode (cross-packet change X2). It **cannot** stop an agent in `skip_confirmations` mode from pushing through a program the classifier does not recognize (`unclassified` is auto-approved there). The profile dialog, the task view and this ADR say so, and recommend server-side branch protection for `pr_required` projects: that is the only complete wall.
+
+### 7. Other consequences
+
+- CONVENTIONS §6 item 8 keeps its meaning: no automatic merge and no force push; a user-approved fast-forward to the default branch is not a merge.
+- G7 is extended to "every workflow dimension only tightens relative to the tier floor".
+- An `independent_review` or `formal_model` task cannot be created when fewer than two installed adapters pass the trust gate; the dialog offers lowering the project profile to the floor, with confirmation.
+- The worktree is not a profile dimension (OQ-10 = A): one worktree and branch per task as today; worktree removal (#37) stays V1.
+- Max repair rounds and max parallel tasks stay global.
+
+## What this ADR supersedes (annotations, nothing is deleted)
+
+- P8-3 non-goal line 80 (reviewer by a different adapter), for review sessions only.
+- P7-2a push invariant (P7-2 lines 17–18) and its non-goal "pushing any ref other than the task branch" (P7-2 line 27), for the human-only `default_branch_push` only.
+- README "Not yet covered" and V1 lines about "tier 0 direct push" are now planned as P2-11 PR 8a / 8b.
+- CONVENTIONS §6 item 8 is clarified (above), not changed.
+
+## Guarantees and limits
+
+| Claim the UI may make | Mechanism | What it does not cover |
+| --- | --- | --- |
+| A task's gates are never looser than its tier floor | write-time rejection and read-time clamp in `agentdock-core`; store rule W2 | A tier lowered later does not lower an explicit stricter selection |
+| Existing logs replay unchanged | `Legacy` origin before the epoch; byte-identical fixture test | New tasks after the epoch are stricter than today (`team` needs a verdict) |
+| An AI verdict never approves | gates only precondition the user's T28 / T29 | The user can waive the `ai_review` verdict condition after two failed rounds (OQ-9 = B), visibly |
+| Independent review used a different agent program | `adapter_id` comparison over every implementation / repair session | Two adapters running the same model vendor still count as independent |
+| Formal checks passed at this head | exit code and output expectations, inputs under `formal_paths`, acknowledgement of changes | That the model matches the code or is correct |
+| A default-branch push is human-approved, fast-forward only, to the registered remote and branch | `default_branch_push` human-only, DP1–DP6, URL and symref re-check | A remote changed by another process between the last check and the push (the window is narrowed, not closed); server-side rules are the only complete wall |
+| AgentDock's own pushes follow `delivery` | store enforcement | An agent in skip mode running an unrecognized program |
+
+## Alternatives considered
+
+1. **Treat old data as `team`.** Rejected: `team` is stricter than today, so alpha.0 logs that reached T29 without a verdict would fail replay.
+2. **Read a missing or unreadable snapshot as `team`.** Rejected: it would loosen tier-3 and tier-4 tasks after a downgrade or a bad row; the strictest value is used instead.
+3. **Let `pr_required` be enforced only by the profile dialog.** Rejected: an agent-run `git push` and a skip-mode agent need backend rules and honest disclosure (§6).
+4. **Allow direct push through `push_ref` by loosening the task-branch check.** Rejected: it would remove the old guarantee and its regression test; a separate function keeps both.
+5. **Let policy approve `default_branch_push` in skip mode (OQ-7 B).** Rejected by the owner: it would create an auto-approval path to the default branch.
+6. **A profile dimension for worktree behaviour (OQ-10 B).** Not chosen: per-task isolation already exists.
+7. **Projects without an explicit selection keep today's behaviour, no gate (OQ-9 option C).** Rejected: it would make the tier-2 floor meaningless for unselected projects. The waiver is limited to `ai_review`; `independent_review` and `formal_model` exist to be stricter than that.
+
+## Consequences
+
+- P2-11 PR 1 to 8b (contract, store, policy library, service and snapshot, commands, UI, `checks.json` v2, formal gate, reviewer roles, direct-push contract and execution). PR 1 to 3 have no runtime effect until PR 4a, which needs P2-10b PR 1 and the reviewer launch of P8-3b-2 (PR #233).
+- `team` is stricter than today for projects that never choose a profile once PR 4a ships; release notes must say so.
+- A downgrade after PR 4a marks newer snapshots `Unreadable` (strictest); those tasks can be sent back or cancelled, or finished after upgrading again.
+- The P4-8 packet applies X1 and X2.
+
+## Sources
+
+- Owner requests and answers, 2026-12-18 (conversation record; summarized in P2-11 §0 and "Owner decisions").
+- [P2-11](../tasks/P2-11-workflow-profiles.md) §1, §4, §5 and its adversarial-review table; ADR-0002 and ADR-0003 as cited above.
