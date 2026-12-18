@@ -296,8 +296,9 @@
 //! whose `path` is not a string does not count (it is no diff of a location) and is not
 //! checked, and a diff path never changes the class (review of #254: a user Deny rule of the
 //! class must still match); what P4-1 does not `Allow` is in `paths` and sets
-//! [`AutoExclusions::diff_not_allowed`]. On Windows the paths are
-//! the union of the POSIX and PowerShell readings. Relative paths
+//! [`AutoExclusions::diff_not_allowed`]. Under a kind other than `edit`, any `content` diff
+//! sets `diff_not_allowed` (review of #256), a diff whose `path` is not a string included. On
+//! Windows the paths are the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
 //! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. (Round 8: a command line is one
 //! command, and redirections and globs are outside the allowlist.) Every path P4-1 does not
@@ -2421,6 +2422,10 @@ fn classify_permission_scanned(
                 || raw.starts_with('~')
                 || raw.contains(['{', '}']);
             let canonical = allowed.map(|p| root_relative(scope, p));
+            // A record of the fact, no decision: `secret_read` only matters to `read_only`
+            // auto-approval (`auto_stands`), which `kind: edit` never gets, and any other kind
+            // with a diff has `diff_not_allowed` set above. A diff that writes a secret file
+            // is not held back: Q11 covers reads only, so `workspace_edit` approves `.env`.
             exclusions.secret_read |= names_secret(canonical, raw, scope, base, platform);
             paths.push((raw.to_owned(), decision));
         }
