@@ -3331,6 +3331,45 @@ async fn user_deny_wins_over_ask_diff_path() {
     finish_command_session(h, rt).await;
 }
 
+/// Review of #256: a `review` session's read that carries a diff is denied by
+/// `builtin.reviewer_read_only` (as after #254); its plain read is approved by the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_read_with_diff_is_denied() {
+    let h = harness("reviewer diff", Rules::File(UI_READ));
+    std::fs::write(h.env.workdir.join("README.md"), "# readme").unwrap();
+    let read = call(Some("read"), &[abs(&h, "README.md")], json!({}));
+    let sw = Arc::new(Switch {
+        inner: Arc::clone(&h.svc),
+        tool_call: Mutex::new(read.clone()),
+        options: Mutex::new(None),
+    });
+    let mut cfg = h.env.config(mock_agent(), "permission", &[]);
+    cfg.role = SessionRole::Review;
+    let rt = launch(&h, cfg, Arc::clone(&sw) as Arc<dyn PermissionHandler>).await;
+    h.env.set_running();
+    auto(&h, &rt, &sw, read.clone(), "ui.auto.read_only").await;
+    let deep = h.env.workdir.join("new_a").join("new_b").join("x.txt");
+    for path in [abs(&h, "README.md"), deep.to_string_lossy().into_owned()] {
+        let mut with_diff = read.clone();
+        with_diff["content"] = json!([{"type": "diff", "path": path, "newText": "b"}]);
+        let c = facts(&h, &with_diff);
+        assert_eq!(c.class, PolicyClass::ReadOnly, "{:?}", c.reasons);
+        assert!(c.exclusions.diff_not_allowed);
+        *sw.tool_call.lock().unwrap() = with_diff.clone();
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{with_diff}");
+        assert_eq!(r[before].payload["state"], "denied", "{with_diff}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{with_diff}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "builtin.reviewer_read_only",
+            "{with_diff}"
+        );
+    }
+    finish_command_session(h, rt).await;
+}
+
 /// A think that names no `THINK_FIELDS` (Gemini's `Kind.Agent`, remote agent calls) asks under a
 /// `read_only` Allow rule; Claude's Task and a think with a thought are approved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
