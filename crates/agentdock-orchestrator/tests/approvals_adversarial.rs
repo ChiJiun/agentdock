@@ -3332,7 +3332,10 @@ async fn user_deny_wins_over_ask_diff_path() {
 }
 
 /// Review of #256: a `review` session's read that carries a diff is denied by
-/// `builtin.reviewer_read_only` (as after #254); its plain read is approved by the rule.
+/// `builtin.reviewer_read_only` whenever the request has `diff_not_allowed`. A diff under a kind
+/// other than `edit` always sets it, whatever its path, which is stricter than #254 (there only
+/// a diff path that P4-1 did not allow made the request `unclassified`); its plain read is
+/// approved by the rule.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reviewer_read_with_diff_is_denied() {
     let h = harness("reviewer diff", Rules::File(UI_READ));

@@ -4702,6 +4702,21 @@ mod classify_cases {
                     "edit",
                     NONE,
                 ),
+                // Known limitation (review of #256): a diff names no location, so the request is
+                // `unclassified` ("edit or delete without a path") and a user Deny rule of
+                // `workspace_edit` does not match it: it asks instead of being denied.
+                (
+                    "known limitation: edit with a diff and no location",
+                    with_content(
+                        json!({"toolCallId": "x", "title": "Edit files", "kind": "edit",
+                               "status": "pending"}),
+                        diff_content(f, "a.txt"),
+                    ),
+                    h,
+                    Unclassified,
+                    "edit",
+                    DM,
+                ),
                 (
                     "edit, null rawInput fields, no diff",
                     edit(f, json!({"file_path": null, "content": null})),
@@ -5236,6 +5251,19 @@ mod classify_cases {
             ] {
                 assert_eq!(auto(&row(name)), approve(), "{name}");
             }
+            // Known limitation (review of #256), locked so that a change is noticed: a diff and
+            // no location is `unclassified`, so the user's `workspace_edit` Deny rule misses it
+            // and the request asks (P4-7 packet §1 Note).
+            let diff_only = row("known limitation: edit with a diff and no location");
+            assert_eq!(auto(&diff_only), PolicyDecision::AskUser);
+            assert!(
+                !matches!(
+                    engine(&diff_only, &rule_file("deny")),
+                    PolicyDecision::Deny { .. }
+                ),
+                "{:?}",
+                diff_only.reasons
+            );
             for name in [
                 "codex patch request (update)",
                 "codex patch request (delete)",
