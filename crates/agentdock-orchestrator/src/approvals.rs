@@ -1763,6 +1763,8 @@ impl ApprovalService {
     /// confirmed). One save at a time; the log has the two digests and class names only, never a
     /// rule id or file text (Q4: no event; no `tracing` subscriber is installed in alpha, so this
     /// is not an audit trail). `Fixed` rules (tests) have no file: `Err(Write)`, nothing written.
+    /// If the returned future is dropped (cancelled) while the job runs, the job may still write
+    /// the file, but nothing is logged (the log is written after the job returns).
     pub async fn save_policy_settings(
         &self,
         toggles: Vec<(PolicyClass, bool)>,
@@ -2807,8 +2809,9 @@ mod tests {
 
     /// P4-7 PR 4 (Q4): a save logs the two digests and the class names; no rule id and no text of
     /// the file. `loosened` is the confirmed set and `requested_off` the classes asked off (a class
-    /// that was not auto is listed too), both from the request: the save reads the file once. Precondition: the file holds hand-written rules
-    /// whose ids and text would show, and the file changes.
+    /// that was not auto is listed too), both from the request: the save reads the file once.
+    /// Precondition: the file holds hand-written rules whose ids and text would show, and the
+    /// file changes.
     #[test]
     fn save_log_has_no_content() {
         let dir = scratch("save-log");

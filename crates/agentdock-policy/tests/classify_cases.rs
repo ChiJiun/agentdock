@@ -4702,6 +4702,21 @@ mod classify_cases {
                     "edit",
                     NONE,
                 ),
+                // Known limitation (review of #256): a diff names no location, so the request is
+                // `unclassified` ("edit, delete or move without locations") and a user Deny rule of
+                // `workspace_edit` does not match it: it asks instead of being denied.
+                (
+                    "known limitation: edit with a diff and no location",
+                    with_content(
+                        json!({"toolCallId": "x", "title": "Edit files", "kind": "edit",
+                               "status": "pending"}),
+                        diff_content(f, "a.txt"),
+                    ),
+                    h,
+                    Unclassified,
+                    "edit",
+                    DM,
+                ),
                 (
                     "edit, null rawInput fields, no diff",
                     edit(f, json!({"file_path": null, "content": null})),
@@ -5236,6 +5251,17 @@ mod classify_cases {
             ] {
                 assert_eq!(auto(&row(name)), approve(), "{name}");
             }
+            // Known limitation (review of #256), locked so that a change is noticed: a diff and
+            // no location is `unclassified`, so the user's `workspace_edit` Deny rule misses it
+            // and the request asks (P4-7 packet §1 Note).
+            let diff_only = row("known limitation: edit with a diff and no location");
+            assert_eq!(auto(&diff_only), PolicyDecision::AskUser);
+            assert_eq!(
+                engine(&diff_only, &rule_file("deny")),
+                PolicyDecision::AskUser,
+                "{:?}",
+                diff_only.reasons
+            );
             for name in [
                 "codex patch request (update)",
                 "codex patch request (delete)",
@@ -5429,7 +5455,12 @@ mod classify_cases {
         }
 
         /// Review of #256: a reviewer's `read_only` request with a diff is denied by
-        /// `builtin.reviewer_read_only`, as #254 did by making it `unclassified`.
+        /// `builtin.reviewer_read_only`. After #254 a diff path went through every location
+        /// check, so any reason that makes a location unclassified (for example P4-1 not allowing
+        /// it, protected configuration, a leading `~` or braces, a path too long or too deep, too
+        /// many paths, or for read and search a path that cannot be inspected) made such a
+        /// request `unclassified`, so denied; now any diff under a kind other than edit is
+        /// denied, which is stricter.
         #[test]
         fn reviewer_denies_reads_with_diffs() {
             use agentdock_core::SessionRole;
