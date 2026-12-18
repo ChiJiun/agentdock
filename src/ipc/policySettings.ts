@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { POLICY_CLASSES, type PolicyClass } from './contract';
 import { isTauri } from './commands';
+import { ipcErrorCode } from './trust';
 
 // Settings → Approvals (P4-7 PR 4): the types and IPC-only value sets of `policy_settings_load` and
 // `policy_settings_save` (src-tauri/src/commands/policy_settings.rs). PR 5a adds the invoke wrappers
@@ -52,7 +53,10 @@ export interface ClassToggle {
 const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
 const has = <T extends string>(list: readonly T[], v: unknown): v is T => typeof v === 'string' && (list as readonly string[]).includes(v);
 
-/** Every class exactly once: a missing class would silently hide a row. */
+/**
+ * Every class exactly once, and a state the file state allows: a view that contradicts the loader's rules (an Allow in a file
+ * whose Allow rules are dropped, a denial without a rule id) would make the screen say two things at once, so it is refused.
+ */
 export function isPolicySettingsView(v: unknown): v is PolicySettingsView {
   if (typeof v !== 'object' || v === null) return false;
   const o = v as Record<string, unknown>;
@@ -67,8 +71,21 @@ export function isPolicySettingsView(v: unknown): v is PolicySettingsView {
     if (!has(POLICY_CLASSES, r.class) || seen.has(r.class)) return false;
     seen.add(r.class);
     if (!has(POLICY_CLASS_STATES, r.state) || typeof r.ui_managed !== 'boolean' || !isStringList(r.rule_ids)) return false;
+    if (!consistent(o.file_state, r.state, r.ui_managed, r.rule_ids)) return false;
   }
   return true;
+}
+
+/** `class_setting` in `rules_edit.rs`: the states a file state can produce. */
+function consistent(file: PolicyFileState, state: PolicyClassState, uiManaged: boolean, ruleIds: string[]): boolean {
+  if (state === 'denied_by_rule' && ruleIds.length === 0) return false;
+  if ((state === 'user_only' || state === 'not_offered') && ruleIds.length > 0) return false;
+  switch (file) {
+    case 'absent': return state !== 'auto' && state !== 'denied_by_rule' && !uiManaged && ruleIds.length === 0;
+    case 'deny_rules_only': return state !== 'auto';
+    case 'ignored': return state !== 'auto' && state !== 'denied_by_rule';
+    case 'loaded': return true;
+  }
 }
 
 function requireTauri(command: string): void {
@@ -83,10 +100,22 @@ export async function policySettingsLoad(): Promise<PolicySettingsView> {
   return result;
 }
 
-/** Saves toggles against `digest`; `confirmLoosen` is camelCase on the wire (a snake_case key is refused). */
-export async function policySettingsSave(toggles: ClassToggle[], digest: string, confirmLoosen: PolicyClass[]): Promise<PolicySettingsView> {
+export type PolicySettingsSaveResult = { ok: true; value: PolicySettingsView } | { ok: false; error: PolicySettingsErrorCode };
+
+/**
+ * Saves toggles against `digest`; `confirmLoosen` is camelCase on the wire (a snake_case key is refused). A code of
+ * `POLICY_SETTINGS_ERROR_CODES` comes back as `{ ok: false }`, anything else throws (the `approvalResolve` pattern).
+ */
+export async function policySettingsSave(toggles: ClassToggle[], digest: string, confirmLoosen: PolicyClass[]): Promise<PolicySettingsSaveResult> {
   requireTauri('policy_settings_save');
-  const result: unknown = await invoke('policy_settings_save', { toggles, digest, confirmLoosen });
+  let result: unknown;
+  try {
+    result = await invoke('policy_settings_save', { toggles, digest, confirmLoosen });
+  } catch (err) {
+    const code = ipcErrorCode(err);
+    if (has(POLICY_SETTINGS_ERROR_CODES, code)) return { ok: false, error: code };
+    throw err;
+  }
   if (!isPolicySettingsView(result)) throw new Error('policy_settings_save returned an unexpected shape');
-  return result;
+  return { ok: true, value: result };
 }

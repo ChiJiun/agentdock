@@ -8,7 +8,8 @@ import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/policy_settings_view.json';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
-import { POLICY_SETTINGS_ERROR_CODES, isPolicySettingsView, type ClassSetting, type PolicySettingsView } from '../ipc/policySettings';
+import { catalogs } from '../i18n/messages';
+import { POLICY_CLASS_STATES, POLICY_FILE_ERROR_KINDS, POLICY_FILE_STATES, POLICY_SETTINGS_ERROR_CODES, isPolicySettingsView, type ClassSetting, type PolicySettingsView } from '../ipc/policySettings';
 import { PolicySettings, canEnableSwitch } from './PolicySettings';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -23,6 +24,29 @@ function viewWith(edit: (v: PolicySettingsView) => void): PolicySettingsView {
   const v = baseView();
   edit(v);
   return v;
+}
+/** A view the loader can produce for a file that does not read cleanly: no Allow survives, and `ignored` keeps no Deny either. */
+function broken(file_state: 'deny_rules_only' | 'ignored', file_error: PolicySettingsView['file_error']): PolicySettingsView {
+  return viewWith(v => {
+    v.file_state = file_state;
+    v.file_error = file_error;
+    for (const c of v.classes) {
+      if (c.state === 'auto' || (file_state === 'ignored' && c.state === 'denied_by_rule')) Object.assign(c, { state: 'ask', ui_managed: false, rule_ids: [] });
+    }
+  });
+}
+function absentView(): PolicySettingsView {
+  return viewWith(v => {
+    v.file_state = 'absent';
+    v.ignored_rule_ids = [];
+    for (const c of v.classes) Object.assign(c, { state: c.state === 'user_only' || c.state === 'not_offered' ? c.state : 'ask', ui_managed: false, rule_ids: [] });
+  });
+}
+function unmount() {
+  act(() => root?.unmount());
+  container?.remove();
+  root = undefined;
+  container = undefined;
 }
 const plain = (s: string) => s.replace(/`/g, '');
 
@@ -90,32 +114,96 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
     expect(row.querySelector('[data-state-text]')?.textContent).toBe('Always denied by your rule no-edit');
   });
 
-  it('every disabled switch points aria-describedby at visible text that says why', async () => {
+  it('every disabled switch points aria-describedby at its own reason element, and that text is visible', async () => {
     const variants: PolicySettingsView[] = [
       baseView(),
       viewWith(v => { Object.assign(setting(v, 'workspace_edit'), { state: 'denied_by_rule', rule_ids: ['no-edit'] }); }),
-      viewWith(v => { v.file_state = 'ignored'; v.file_error = 'parse'; }),
-      viewWith(v => { v.file_state = 'absent'; for (const c of v.classes) { c.state = c.state === 'auto' ? 'ask' : c.state; c.rule_ids = []; } }),
+      broken('ignored', 'parse'),
+      absentView(),
     ];
     for (const view of variants) {
       await mount(view);
       expect(switches()).toHaveLength(3);
       for (const s of switches()) {
         expect(s.disabled).toBe(true);
+        const row = s.closest('[data-policy-row]')!;
         const ids = (s.getAttribute('aria-describedby') ?? '').split(/\s+/).filter(Boolean);
         expect(ids.length, 'aria-describedby').toBeGreaterThan(0);
+        expect(document.getElementById(ids[0]!), 'first id is the row reason').toBe(row.querySelector('[data-reason]'));
         for (const id of ids) {
           const target = document.getElementById(id);
           expect(target, id).not.toBeNull();
+          expect(row.contains(target)).toBe(true);
           expect(target!.hidden).toBe(false);
           expect(target!.textContent).toMatch(/\S/);
         }
       }
-      act(() => root?.unmount());
-      container?.remove();
-      root = undefined;
-      container = undefined;
+      unmount();
     }
+  });
+
+  describe.each([
+    ['en-US', {
+      file: 'policy.json could not be read cleanly, so nothing can be changed here.',
+      deny: 'Denied by your rule no-edit; edit policy.json to change it.',
+      allow: 'Allowed by your rule my-allow; edit policy.json to change it',
+      notManaged: 'This setting is not managed by this screen; edit policy.json to change it.',
+      viewOnly: 'This version only shows these settings; changing them here is not available yet.',
+    }],
+    ['zh-TW', {
+      file: 'policy.json 無法正常讀取，所以這裡不能變更任何設定。',
+      deny: '被你的規則 no-edit 拒絕；要改請編輯 policy.json。',
+      allow: '由你的規則 my-allow 允許；要改請編輯 policy.json',
+      notManaged: '這項設定不由這個畫面管理；要改請編輯 policy.json。',
+      viewOnly: '這個版本只顯示這些設定，還不能在這裡變更。',
+    }],
+  ] as const)('reason text in %s', (locale, r) => {
+    const described = (cls: string) => {
+      const s = container!.querySelector<HTMLInputElement>(`[data-policy-row="${cls}"] input`)!;
+      return document.getElementById(s.getAttribute('aria-describedby')!.split(/\s+/)[0]!)!.textContent;
+    };
+
+    it('the element aria-describedby names says why, per reason', async () => {
+      await mount(viewWith(v => {
+        Object.assign(setting(v, 'workspace_edit'), { state: 'denied_by_rule', rule_ids: ['no-edit'] });
+        Object.assign(setting(v, 'read_only'), { state: 'user_only', ui_managed: false, rule_ids: [] });
+      }), locale);
+      expect(described('read_only')).toBe(r.notManaged);
+      expect(described('workspace_edit')).toBe(r.deny);
+      expect(described('command')).toBe(r.allow);
+      unmount();
+      await mount(broken('ignored', 'parse'), locale);
+      for (const cls of ['read_only', 'workspace_edit', 'command']) expect(described(cls)).toBe(r.file);
+      unmount();
+      await mount(baseView(), locale);
+      expect(described('read_only')).toBe(r.viewOnly);
+    });
+
+    it('a broken file outranks a Deny rule', async () => {
+      const view = broken('deny_rules_only', 'parse');
+      Object.assign(setting(view, 'workspace_edit'), { state: 'denied_by_rule', rule_ids: ['no-edit'] });
+      await mount(view, locale);
+      expect(described('workspace_edit')).toBe(r.file);
+      expect(described('workspace_edit')).not.toBe(r.deny);
+      // the state text still names the rule
+      expect(container!.querySelector('[data-policy-row="workspace_edit"] [data-state-text]')?.textContent).toContain('no-edit');
+    });
+  });
+
+  it('checked follows state alone, whatever ui_managed and rule_ids say', async () => {
+    await mount(viewWith(v => {
+      Object.assign(setting(v, 'read_only'), { state: 'ask', ui_managed: true, rule_ids: ['x'] });
+      Object.assign(setting(v, 'workspace_edit'), { state: 'auto', ui_managed: false, rule_ids: ['y'] });
+      Object.assign(setting(v, 'command'), { state: 'auto', ui_managed: false, rule_ids: [] });
+    }));
+    expect(switches().map(s => s.checked)).toEqual([false, true, true]);
+  });
+
+  it('a contradictory view is refused: the screen shows the load error, not two reasons at once', async () => {
+    const auto = (v: PolicySettingsView) => Object.assign(setting(v, 'read_only'), { state: 'auto' });
+    await mount(viewWith(v => { v.file_state = 'ignored'; auto(v); }));
+    expect(container!.querySelector('[role="alert"]')).not.toBeNull();
+    expect(switches()).toHaveLength(0);
   });
 
   it('the reason text names your rule, the broken file, or the read-only version', async () => {
@@ -125,27 +213,26 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
     expect(reason('command')).toBe('Allowed by your rule my-allow; edit policy.json to change it');
   });
 
-  it('canEnableSwitch: enabled only for loaded/absent with ask, or auto managed by the screen with no hand-written rule', () => {
-    const cls = (state: ClassSetting['state'], ui_managed: boolean, rule_ids: string[]): ClassSetting => ({ class: 'command', state, ui_managed, rule_ids });
-    const table: Array<[PolicySettingsView['file_state'], ClassSetting, boolean]> = [
-      ['loaded', cls('ask', false, []), true],
-      ['absent', cls('ask', false, []), true],
-      ['loaded', cls('auto', true, []), true],
-      ['absent', cls('auto', true, []), true],
-      ['loaded', cls('auto', true, ['my-allow']), false],
-      ['loaded', cls('auto', false, ['my-allow']), false],
-      ['loaded', cls('auto', false, []), false],
-      ['loaded', cls('denied_by_rule', false, ['my-deny']), false],
-      ['loaded', cls('user_only', false, []), false],
-      ['loaded', cls('not_offered', false, []), false],
-      ['deny_rules_only', cls('ask', false, []), false],
-      ['deny_rules_only', cls('auto', true, []), false],
-      ['ignored', cls('ask', false, []), false],
-      ['ignored', cls('auto', true, []), false],
-    ];
-    for (const [file_state, c, expected] of table) {
-      expect(canEnableSwitch(file_state, c), `${file_state} ${c.state} ui=${c.ui_managed} ids=${c.rule_ids.join()}`).toBe(expected);
+  it('canEnableSwitch over every file state × state × ui_managed × rule_ids', () => {
+    let enabled = 0;
+    let cases = 0;
+    for (const file of POLICY_FILE_STATES) {
+      for (const state of POLICY_CLASS_STATES) {
+        for (const ui_managed of [false, true]) {
+          for (const rule_ids of [[], ['r1']]) {
+            const readable = file === 'loaded' || file === 'absent';
+            const expected = readable && (state === 'ask' || (state === 'auto' && ui_managed && rule_ids.length === 0));
+            const got = canEnableSwitch(file, { class: 'command', state, ui_managed, rule_ids });
+            expect(got, `${file} ${state} ui=${ui_managed} ids=${rule_ids.length}`).toBe(expected);
+            cases += 1;
+            if (got) enabled += 1;
+          }
+        }
+      }
     }
+    expect(cases).toBe(4 * 5 * 2 * 2);
+    // precondition: both outcomes occur (ask x 2 files x 4 combos = 8, auto + ui_managed + no ids x 2 files = 2)
+    expect(enabled).toBe(10);
   });
 
   it('banner for deny_rules_only and ignored: kind, path, Copy path, Reload, and no Reset', async () => {
@@ -155,9 +242,10 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
     ] as const) {
       const writeText = vi.fn().mockResolvedValue(undefined);
       Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
-      await mount(viewWith(v => { v.file_state = file_state; v.file_error = 'parse'; }));
+      await mount(broken(file_state, 'parse'));
       expect(text()).toContain(banner);
-      expect(text()).toContain('Reason: parse');
+      expect(text()).toContain('Reason: the file is not valid JSON or does not have the expected structure');
+      expect(text()).not.toMatch(/Reason: parse/);
       expect(container!.querySelector('code')?.textContent).toBe('C:\\app data\\policy.json');
       expect([...container!.querySelectorAll('button')].some(b => /reset|重設/i.test(b.textContent ?? ''))).toBe(false);
       await act(async () => button('Copy path')!.click());
@@ -180,7 +268,7 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
     act(() => root?.unmount());
     container?.remove();
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: vi.fn().mockRejectedValue(new Error('denied')) }, configurable: true });
-    await mount(viewWith(v => { v.file_state = 'ignored'; v.file_error = 'io'; }));
+    await mount(broken('ignored', 'io'));
     await act(async () => button('Copy path')!.click());
     expect(text()).toContain('Could not copy the path.');
   });
@@ -216,6 +304,71 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
     await act(async () => root?.render(<LanguageProvider locale="en-US"><PolicySettings/></LanguageProvider>));
     expect(text()).toContain('Loading…');
     expect(switches()).toHaveLength(0);
+  });
+
+  it('every file error kind has its own English and Chinese text, never the raw identifier', () => {
+    const seen = new Set<string>();
+    for (const kind of POLICY_FILE_ERROR_KINDS) {
+      for (const locale of ['en-US', 'zh-TW'] as const) {
+        const text = (catalogs[locale] as Readonly<Record<string, string>>)[`approvals.fileError.${kind}`];
+        expect(text, `${locale} ${kind}`).toMatch(/\S/);
+        expect(text).not.toBe(kind);
+        if (locale === 'zh-TW') expect(text).toMatch(/[\u4e00-\u9fff]/);
+        seen.add(`${locale} ${text}`);
+      }
+    }
+    expect(seen.size).toBe(POLICY_FILE_ERROR_KINDS.length * 2);
+  });
+
+  it('the banner shows a localized text for each file error kind', async () => {
+    for (const kind of POLICY_FILE_ERROR_KINDS) {
+      await mount(broken('ignored', kind), 'zh-TW');
+      expect(text()).toContain('原因：');
+      expect(text()).toContain('檔案：');
+      expect(text()).not.toContain(kind === 'io' ? '原因：io' : kind);
+      unmount();
+    }
+  });
+
+  it('colons come from the strings: full-width in Chinese', async () => {
+    await mount(baseView(), 'zh-TW');
+    expect(container!.querySelector('[data-policy-other="config_write"]')?.textContent).toBe('修改設定檔：只有你能核准');
+    unmount();
+    await mount(baseView(), 'en-US');
+    expect(container!.querySelector('[data-policy-other="config_write"]')?.textContent).toBe('Change configuration files: Only you can approve this');
+  });
+
+  describe('focus after Reload', () => {
+    it('success: focus ends on the section, not on body', async () => {
+      await mount(broken('ignored', 'parse'));
+      const reload = button('Reload')!;
+      reload.focus();
+      expect(document.activeElement).toBe(reload);
+      await act(async () => reload.click());
+      expect(container!.querySelector('[data-policy-settings]')).toBe(document.activeElement);
+      expect(document.activeElement).not.toBe(document.body);
+    });
+
+    it('failure: focus moves to the alert', async () => {
+      await mount(broken('ignored', 'parse'));
+      const reload = button('Reload')!;
+      reload.focus();
+      tauri.invoke.mockReset();
+      tauri.invoke.mockRejectedValue(new Error('boom'));
+      await act(async () => reload.click());
+      const alert = container!.querySelector<HTMLElement>('[role="alert"]')!;
+      expect(alert).not.toBeNull();
+      expect(document.activeElement).toBe(alert);
+    });
+
+    it('the first load does not take focus', async () => {
+      const outside = document.createElement('button');
+      document.body.appendChild(outside);
+      outside.focus();
+      await mount(baseView());
+      expect(document.activeElement).toBe(outside);
+      outside.remove();
+    });
   });
 
   describe.each([

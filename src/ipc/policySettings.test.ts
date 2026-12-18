@@ -51,6 +51,24 @@ describe('policy settings IPC (P4-7 PR 4)', () => {
     expect(bad(v => { v.classes[0].rule_ids = [null]; })).toBe(false);
     expect(bad(v => { v.classes.pop(); })).toBe(false);
     expect(bad(v => { v.classes.push({ ...v.classes[0] }); })).toBe(false);
+    // one class replaced by another: still 13 entries, `command` twice and `config_write` missing
+    expect(bad(v => { v.classes[3].class = 'command'; })).toBe(false);
+  });
+
+  it('views that contradict the loader are refused', () => {
+    const bad = (edit: (v: Record<string, any>) => void) => {
+      const v = view() as unknown as Record<string, any>;
+      edit(v);
+      return isPolicySettingsView(v);
+    };
+    const cls = (v: Record<string, any>, name: string) => v.classes.find((c: any) => c.class === name);
+    expect(bad(v => { v.file_state = 'ignored'; })).toBe(false);          // the fixture has auto and denied rows
+    expect(bad(v => { v.file_state = 'deny_rules_only'; })).toBe(false);  // auto rows
+    expect(bad(v => { v.file_state = 'absent'; })).toBe(false);
+    expect(bad(v => { cls(v, 'git_push').rule_ids = []; })).toBe(false);  // denied without a rule id
+    expect(bad(v => { cls(v, 'config_write').rule_ids = ['x']; })).toBe(false);
+    // contradiction-free files of each kind pass
+    expect(bad(v => { v.file_state = 'deny_rules_only'; cls(v, 'read_only').state = 'ask'; cls(v, 'command').state = 'ask'; cls(v, 'command').rule_ids = []; })).toBe(true);
   });
 
   describe('invoke wrappers', () => {
@@ -85,6 +103,26 @@ describe('policy settings IPC (P4-7 PR 4)', () => {
       expect(Object.keys(args as object).sort()).toEqual(['confirmLoosen', 'digest', 'toggles']);
       expect(args).toEqual({ toggles: [{ class: 'command', auto: true }], digest: 'd1', confirmLoosen: ['command'] });
       expect('confirm_loosen' in (args as object)).toBe(false);
+    });
+
+    it('save_returns_ok_with_the_view', async () => {
+      tauri.invoke.mockResolvedValue(fixture.view);
+      await expect(policySettingsSave([], 'd1', [])).resolves.toEqual({ ok: true, value: fixture.view });
+    });
+
+    it('save_returns_ok_false_for_a_known_code_and_throws_for_anything_else', async () => {
+      for (const code of POLICY_SETTINGS_ERROR_CODES) {
+        tauri.invoke.mockRejectedValueOnce({ code, message: 'x' });
+        await expect(policySettingsSave([], 'd1', [])).resolves.toEqual({ ok: false, error: code });
+      }
+      const unknown = { code: 'not_a_policy_code', message: 'x' };
+      tauri.invoke.mockRejectedValueOnce(unknown);
+      await expect(policySettingsSave([], 'd1', [])).rejects.toBe(unknown);
+      const plain = new Error('boom');
+      tauri.invoke.mockRejectedValueOnce(plain);
+      await expect(policySettingsSave([], 'd1', [])).rejects.toBe(plain);
+      tauri.invoke.mockResolvedValueOnce({ file_state: 'loaded' });
+      await expect(policySettingsSave([], 'd1', [])).rejects.toThrow(/unexpected shape/);
     });
   });
 });

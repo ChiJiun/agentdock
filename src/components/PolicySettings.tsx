@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useId, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import type { PolicyClass } from '../ipc/contract';
-import { policySettingsLoad, type ClassSetting, type PolicyFileState, type PolicySettingsView } from '../ipc/policySettings';
+import { policySettingsLoad, type ClassSetting, type PolicyFileErrorKind, type PolicyFileState, type PolicySettingsView } from '../ipc/policySettings';
 
 /** Display order of the three switch rows; the backend's `AUTO_APPROVABLE` (agentdock-policy `rules.rs`) is the authority. */
 const SWITCH_CLASSES = ['read_only', 'workspace_edit', 'command'] as const satisfies readonly PolicyClass[];
@@ -17,6 +17,12 @@ const CLASS_LABEL: Record<PolicyClass, MessageKey> = {
 };
 const ROW_TEXT: Record<typeof SWITCH_CLASSES[number], MessageKey> = {
   read_only: 'approvals.row.read_only', workspace_edit: 'approvals.row.workspace_edit', command: 'approvals.row.command',
+};
+
+const FILE_ERROR_TEXT: Record<PolicyFileErrorKind, MessageKey> = {
+  io: 'approvals.fileError.io', parse: 'approvals.fileError.parse', version: 'approvals.fileError.version',
+  too_many_rules: 'approvals.fileError.too_many_rules', bad_id: 'approvals.fileError.bad_id', duplicate_id: 'approvals.fileError.duplicate_id',
+  reserved_prefix: 'approvals.fileError.reserved_prefix', allow_for_user_only_class: 'approvals.fileError.allow_for_user_only_class',
 };
 
 const fileReadable = (file: PolicyFileState): boolean => file === 'loaded' || file === 'absent';
@@ -58,6 +64,10 @@ export function PolicySettings(): ReactElement {
   const [load, setLoad] = useState<Load>({ kind: 'loading' });
   const [copy, setCopy] = useState<Copy>('idle');
   const seq = useRef(0);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const alertRef = useRef<HTMLParagraphElement>(null);
+  /** Set by the Reload buttons only: the button unmounts while loading, so focus is put back when the load ends. */
+  const wantFocus = useRef(false);
   const reload = useCallback(() => {
     const mine = ++seq.current;
     setLoad({ kind: 'loading' });
@@ -72,6 +82,14 @@ export function PolicySettings(): ReactElement {
     return () => { seq.current += 1; };
   }, [reload]);
 
+  useEffect(() => {
+    if (!wantFocus.current || load.kind === 'loading') return;
+    wantFocus.current = false;
+    const active = document.activeElement;
+    if (active !== null && active !== document.body && rootRef.current?.contains(active) !== true) return;
+    (load.kind === 'error' ? alertRef.current : rootRef.current)?.focus();
+  }, [load]);
+
   async function copyPath(path: string) {
     try {
       await navigator.clipboard.writeText(path);
@@ -81,9 +99,10 @@ export function PolicySettings(): ReactElement {
     }
   }
 
-  const reloadButton = <button type="button" onClick={reload}>{tr('approvals.reload')}</button>;
-  if (load.kind === 'loading') return <p data-policy-settings role="status">{tr('approvals.loading')}</p>;
-  if (load.kind === 'error') return <div data-policy-settings><p role="alert">{tr('approvals.loadFailed')}</p>{reloadButton}</div>;
+  const reloadButton = <button type="button" onClick={() => { wantFocus.current = true; reload(); }}>{tr('approvals.reload')}</button>;
+  const shell = (children: ReactNode) => <div data-policy-settings role="region" aria-label={tr('settings.section.approvals')} tabIndex={-1} ref={rootRef}>{children}</div>;
+  if (load.kind === 'loading') return shell(<p role="status">{tr('approvals.loading')}</p>);
+  if (load.kind === 'error') return shell(<><p role="alert" tabIndex={-1} ref={alertRef}>{tr('approvals.loadFailed')}</p>{reloadButton}</>);
 
   const { view } = load;
   const byClass = new Map(view.classes.map(c => [c.class, c]));
@@ -91,11 +110,11 @@ export function PolicySettings(): ReactElement {
   const otherRows = view.classes.filter(c => !isSwitchClass(c.class));
   const banner = view.file_state === 'deny_rules_only' || view.file_state === 'ignored' ? view.file_state : null;
 
-  return <div data-policy-settings>
+  return shell(<>
     {banner !== null && <div role="status" data-policy-banner>
       <p><strong>{tr(banner === 'ignored' ? 'approvals.banner.ignored' : 'approvals.banner.deny_rules_only')}</strong></p>
-      {view.file_error !== undefined && <p>{tr('approvals.banner.reason', { kind: view.file_error })}</p>}
-      <p>{tr('approvals.banner.path')}: <code>{view.file_path}</code></p>
+      {view.file_error !== undefined && <p>{tr('approvals.banner.reason', { kind: tr(FILE_ERROR_TEXT[view.file_error]) })}</p>}
+      <p>{tr('approvals.banner.path')} <code>{view.file_path}</code></p>
       <div className="update-settings-row">
         <button type="button" onClick={() => { void copyPath(view.file_path); }}>{tr('approvals.copyPath')}</button>
         {reloadButton}
@@ -132,7 +151,7 @@ export function PolicySettings(): ReactElement {
     </ul>
     <h4>{tr('approvals.asks.title')}</h4>
     <ul>
-      {otherRows.map(s => <li key={s.class} data-policy-other={s.class}>{tr(CLASS_LABEL[s.class])}: {stateText(tr, s)}</li>)}
+      {otherRows.map(s => <li key={s.class} data-policy-other={s.class}>{tr('approvals.other.row', { label: tr(CLASS_LABEL[s.class]), state: stateText(tr, s) })}</li>)}
     </ul>
-  </div>;
+  </>);
 }
