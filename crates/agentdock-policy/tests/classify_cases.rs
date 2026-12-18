@@ -4665,6 +4665,44 @@ mod classify_cases {
                     DM,
                 ),
                 (
+                    "edit, string location, diff path a number",
+                    with_content(
+                        json!({"toolCallId": "x", "kind": "edit",
+                               "locations": [{"path": "a.txt"}]}),
+                        json!([{"type": "diff", "path": 1, "newText": "y"}]),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    DM,
+                ),
+                // Known limitation (review of #254): a Codex-shaped delete or move with a diff of
+                // its own location looks like a visible edit; the adapter's diff is trusted.
+                (
+                    "known limitation: codex patch with a diff of its location",
+                    with_content(codex_patch(f, "README.md"), diff_content(f, "README.md")),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                // Known limitation (review of #256): with several locations, a diff of any one of
+                // them is enough, whatever happens to the others.
+                (
+                    "known limitation: codex patch of two files with a diff of one",
+                    with_content(
+                        json!({"toolCallId": "x", "title": "Edit files", "kind": "edit",
+                               "status": "pending",
+                               "locations": [{"path": abs(f, "a.txt")},
+                                             {"path": abs(f, "README.md")}]}),
+                        diff_content(f, "a.txt"),
+                    ),
+                    h,
+                    WorkspaceEdit,
+                    "edit",
+                    NONE,
+                ),
+                (
                     "edit, null rawInput fields, no diff",
                     edit(f, json!({"file_path": null, "content": null})),
                     h,
@@ -4784,6 +4822,7 @@ mod classify_cases {
                     runs_git: flags.contains(&"runs_git"),
                     delete_or_move: flags.contains(&"delete_or_move"),
                     secret_read: flags.contains(&"secret_read"),
+                    diff_not_allowed: flags.contains(&"diff_not_allowed"),
                 };
                 assert_eq!(c.exclusions, want, "{name}: {:?}", c.paths);
             }
@@ -5161,8 +5200,9 @@ mod classify_cases {
         }
 
         /// A request whose input the classifier cannot see is never auto-approved: an edit with
-        /// neither `rawInput` nor a diff of its location (Codex), a think naming no `THINK_FIELDS` (Gemini's
-        /// agent call). The class stays; only `Approve` turns into `AskUser`.
+        /// neither `rawInput` nor a diff of its location (Codex), a think naming no
+        /// `THINK_FIELDS` (Gemini's agent call). The class stays, diff paths the scope does not
+        /// allow included (review of #254); only `Approve` turns into `AskUser`.
         #[test]
         fn opaque_requests_never_auto() {
             let f = ws();
@@ -5188,6 +5228,14 @@ mod classify_cases {
             ] {
                 assert_eq!(auto(&row(name)), approve(), "{name}");
             }
+            // Known limitation (review of #254), locked so that a change is noticed: the request
+            // is approved although Codex may delete or move README.md (P4-7 packet §1 Note).
+            for name in [
+                "known limitation: codex patch with a diff of its location",
+                "known limitation: codex patch of two files with a diff of one",
+            ] {
+                assert_eq!(auto(&row(name)), approve(), "{name}");
+            }
             for name in [
                 "codex patch request (update)",
                 "codex patch request (delete)",
@@ -5196,6 +5244,7 @@ mod classify_cases {
                 "edit, text content only",
                 "edit, diff of another file in the workspace",
                 "edit, diff path a number",
+                "edit, string location, diff path a number",
                 "edit, null rawInput fields, no diff",
                 "edit, diff of type Diff",
                 "gemini agent call (think, no rawInput)",
@@ -5219,7 +5268,8 @@ mod classify_cases {
             );
             assert!(run(&f, &other, Platform::host()).exclusions.delete_or_move);
             // #252 review: a diff path is checked by P4-1 like a location, alone or next to a
-            // diff of the location. Outside the workspace, or empty, it is `unclassified`.
+            // diff of the location. Outside the workspace, or empty, P4-1 denies it; review of
+            // #254: the class stays and `diff_not_allowed` is set.
             let outside = f.outside.join("secret.txt").to_str().unwrap().to_owned();
             let a = diff_content(&f, "a.txt")[0].clone();
             for (name, content) in [
@@ -5233,7 +5283,8 @@ mod classify_cases {
                     &with_content(codex_patch(&f, "a.txt"), content),
                     Platform::host(),
                 );
-                assert_eq!(c.class, Unclassified, "{name}: {:?}", c.reasons);
+                assert_eq!(c.class, WorkspaceEdit, "{name}: {:?}", c.reasons);
+                assert!(c.exclusions.diff_not_allowed, "{name}");
                 assert!(
                     c.paths.iter().any(|(_, d)| denied(d)),
                     "{name}: {:?}",
@@ -5251,12 +5302,257 @@ mod classify_cases {
                 json!([a, diff_at(&outside)[0]]),
             );
             let c = run(&f, &claude, Platform::host());
-            assert_eq!(c.class, Unclassified, "{:?}", c.reasons);
+            assert_eq!(c.class, WorkspaceEdit, "{:?}", c.reasons);
+            assert!(c.exclusions.diff_not_allowed);
             assert_eq!(auto(&c), PolicyDecision::AskUser);
             // Think field names are compared in lower case, as `read_like_fields` does.
             let upper = json!({"toolCallId": "x", "kind": "think", "rawInput": {"Prompt": "p"}});
             let c = run(&f, &upper, Platform::host());
             assert_eq!((c.class, auto(&c)), (ReadOnly, approve()));
+        }
+
+        fn rule_file(decision: &str) -> agentdock_policy::rules::PolicyFile {
+            serde_json::from_value(json!({"version": 1, "rules": [
+                {"id": "edits", "class": "workspace_edit", "decision": decision}]}))
+            .unwrap()
+        }
+
+        /// The engine's order for one request: `decide`, then `exclude_from_auto`.
+        fn engine(
+            c: &agentdock_policy::Classification,
+            file: &agentdock_policy::rules::PolicyFile,
+        ) -> PolicyDecision {
+            use agentdock_policy::rules::{decide, PathVerdict};
+            exclude_from_auto(
+                decide(c.class, PathVerdict::of(&c.paths), file),
+                c.class,
+                &c.exclusions,
+            )
+        }
+
+        /// Gemini's edit of `a.txt` with one more `content` item per case. A diff path the
+        /// scope does not allow (or does not check) never makes the user's `workspace_edit` Deny
+        /// rule miss, and never lets the Allow rule approve.
+        fn odd_diffs(f: &Fixture) -> Vec<(&'static str, Value, Option<&'static str>)> {
+            let outside = f.outside.join("secret.txt").to_str().unwrap().to_owned();
+            let diff = |p: &str| diff_at(p)[0].clone();
+            let long = format!("{}x.txt", "d/".repeat(300));
+            let many: Vec<Value> = (0..300).map(|_| diff(&abs(f, "a.txt"))).collect();
+            vec![
+                ("ask", diff(&abs(f, "new_a/new_b/x.txt")), None),
+                ("outside", diff(&outside), Some("builtin.path_scope")),
+                ("empty", diff(""), Some("builtin.path_scope")),
+                ("protected", diff(&abs(f, ".git/config")), None),
+                ("tilde", diff("~a.txt"), None),
+                ("braces", diff("{a,b}.txt"), None),
+                ("too long", diff(&long), None),
+                ("over the path cap", Value::Array(many), None),
+            ]
+        }
+
+        fn with_odd_diff(f: &Fixture, extra: &Value) -> Value {
+            let mut items = diff_content(f, "a.txt").as_array().unwrap().clone();
+            match extra {
+                Value::Array(more) => items.extend(more.iter().cloned()),
+                one => items.push(one.clone()),
+            }
+            with_content(gemini_edit(f, "a.txt"), Value::Array(items))
+        }
+
+        /// Review of #254: a diff path checks never change the class, so a user Deny rule for
+        /// `workspace_edit` still denies.
+        #[test]
+        fn user_deny_wins_over_diff_path_checks() {
+            let f = ws();
+            let (deny, allow) = (rule_file("deny"), rule_file("allow"));
+            // Preconditions: Gemini's own edit is denied by the Deny rule, approved by the Allow.
+            let plain = run(&f, &gemini_edit(&f, "a.txt"), Platform::host());
+            let edits = |id: &str| PolicyDecision::Deny {
+                rule_id: id.to_owned(),
+            };
+            assert_eq!(engine(&plain, &deny), edits("edits"));
+            assert_eq!(
+                engine(&plain, &allow),
+                PolicyDecision::Approve {
+                    rule_id: "edits".to_owned()
+                }
+            );
+            for (name, extra, builtin) in odd_diffs(&f) {
+                let c = run(&f, &with_odd_diff(&f, &extra), Platform::host());
+                assert_eq!(
+                    engine(&c, &deny),
+                    edits(builtin.unwrap_or("edits")),
+                    "{name}: {:?}",
+                    c.reasons
+                );
+                assert_eq!(c.class, WorkspaceEdit, "{name}: {:?}", c.reasons);
+                assert!(c.exclusions.diff_not_allowed, "{name}");
+                assert!(
+                    !matches!(engine(&c, &allow), PolicyDecision::Approve { .. }),
+                    "{name}"
+                );
+            }
+        }
+
+        /// Review of #256: a `content` diff under any kind but `edit` (no known adapter sends one)
+        /// sets `diff_not_allowed`, whatever its path: the diff loop does not scan directories
+        /// as the location loop does for reads and searches. The class stays.
+        #[test]
+        fn diff_outside_edit_never_auto() {
+            let f = ws();
+            let readme = abs(&f, "README.md");
+            for (kind, raw) in [
+                ("read", json!({})),
+                ("search", json!({"pattern": "x"})),
+                ("think", json!({"thought": "t"})),
+                ("execute", json!({"command": "cargo test"})),
+            ] {
+                let base = json!({"toolCallId": "x", "kind": kind,
+                                  "locations": [{"path": readme}], "rawInput": raw});
+                // Precondition: without the diff the request is approved.
+                let plain = run(&f, &base, Platform::host());
+                assert_eq!(auto(&plain), approve(), "{kind}: {:?}", plain.reasons);
+                for content in [
+                    diff_content(&f, "README.md"),
+                    json!([{"type": "diff", "path": 1, "newText": "y"}]),
+                ] {
+                    let c = run(&f, &with_content(base.clone(), content), Platform::host());
+                    assert_eq!(c.class, plain.class, "{kind}: {:?}", c.reasons);
+                    assert!(c.exclusions.diff_not_allowed, "{kind}");
+                    assert_eq!(auto(&c), PolicyDecision::AskUser, "{kind}");
+                }
+            }
+            // Gemini's edit (`kind: edit`) with the same diff stays approved.
+            let g = run(&f, &gemini_edit(&f, "README.md"), Platform::host());
+            assert!(!g.exclusions.diff_not_allowed);
+            assert_eq!(auto(&g), approve());
+        }
+
+        /// Review of #256: a reviewer's `read_only` request with a diff is denied by
+        /// `builtin.reviewer_read_only`, as #254 did by making it `unclassified`.
+        #[test]
+        fn reviewer_denies_reads_with_diffs() {
+            use agentdock_core::SessionRole;
+            use agentdock_policy::rules::{decide_for_role, PathVerdict, PolicyFile};
+            let f = ws();
+            let allow: PolicyFile = serde_json::from_value(json!({"version": 1, "rules": [
+                {"id": "reads", "class": "read_only", "decision": "allow"}]}))
+            .unwrap();
+            let reviewer = |c: &agentdock_policy::Classification| {
+                exclude_from_auto(
+                    decide_for_role(
+                        Some(SessionRole::Review),
+                        c.class,
+                        PathVerdict::of(&c.paths),
+                        &c.exclusions,
+                        &allow,
+                    )
+                    .unwrap(),
+                    c.class,
+                    &c.exclusions,
+                )
+            };
+            let read = json!({"toolCallId": "x", "kind": "read",
+                              "locations": [{"path": abs(&f, "README.md")}]});
+            // Precondition: the reviewer's plain read is approved by the rule.
+            let plain = run(&f, &read, Platform::host());
+            assert_eq!(
+                reviewer(&plain),
+                PolicyDecision::Approve {
+                    rule_id: "reads".to_owned()
+                }
+            );
+            for (name, path) in [
+                ("ask", abs(&f, "new_a/new_b/x.txt")),
+                ("protected", abs(&f, ".git/config")),
+                ("tilde", "~a.txt".to_owned()),
+                ("in the worktree", abs(&f, "README.md")),
+            ] {
+                let c = run(
+                    &f,
+                    &with_content(read.clone(), diff_at(&path)),
+                    Platform::host(),
+                );
+                assert_eq!(c.class, ReadOnly, "{name}: {:?}", c.reasons);
+                assert_eq!(
+                    reviewer(&c),
+                    PolicyDecision::Deny {
+                        rule_id: "builtin.reviewer_read_only".to_owned()
+                    },
+                    "{name}"
+                );
+            }
+        }
+
+        /// The negative rows of #254 (a diff outside the worktree, an empty one, a diff of
+        /// another file) never become an auto-approval, in Codex's or Claude's shape.
+        #[test]
+        fn fake_diffs_never_auto() {
+            let f = ws();
+            // A diff path is judged by Q11 too (as in #254): a read that carries a diff of `.env`.
+            let read_with = |rel: &str| {
+                with_content(
+                    json!({"toolCallId": "x", "kind": "read",
+                           "locations": [{"path": abs(&f, "README.md")}]}),
+                    diff_content(&f, rel),
+                )
+            };
+            let plain = run(&f, &read_with("README.md"), Platform::host());
+            assert_eq!(plain.class, ReadOnly, "{:?}", plain.reasons);
+            assert!(!plain.exclusions.secret_read);
+            let secret = run(&f, &read_with(".env"), Platform::host());
+            assert_eq!(secret.class, ReadOnly, "{:?}", secret.reasons);
+            assert!(secret.exclusions.secret_read);
+            assert_eq!(auto(&secret), PolicyDecision::AskUser);
+            let allow = rule_file("allow");
+            let outside = f.outside.join("secret.txt").to_str().unwrap().to_owned();
+            let a = diff_content(&f, "a.txt")[0].clone();
+            let claude = edit(
+                &f,
+                json!({"file_path": abs(&f, "a.txt"), "old_string": "x", "new_string": "y"}),
+            );
+            let codex = codex_patch(&f, "a.txt");
+            // Precondition: both shapes are approved with a diff of their location.
+            for shape in [&codex, &claude] {
+                let ok = run(
+                    &f,
+                    &with_content(shape.clone(), json!([a])),
+                    Platform::host(),
+                );
+                assert!(
+                    matches!(engine(&ok, &allow), PolicyDecision::Approve { .. }),
+                    "{shape}"
+                );
+            }
+            // A diff of another file counts only against Codex's shape (Claude's `rawInput` shows
+            // the edit; that diff's path is still checked by the scope).
+            for (name, content, shapes) in [
+                ("outside", diff_at(&outside), vec![&codex, &claude]),
+                ("empty", diff_at(""), vec![&codex, &claude]),
+                ("another file", diff_content(&f, "README.md"), vec![&codex]),
+                (
+                    "location and outside",
+                    json!([a, diff_at(&outside)[0]]),
+                    vec![&codex, &claude],
+                ),
+                (
+                    "location and empty",
+                    json!([a, diff_at("")[0]]),
+                    vec![&codex, &claude],
+                ),
+            ] {
+                for shape in shapes {
+                    let c = run(
+                        &f,
+                        &with_content(shape.clone(), content.clone()),
+                        Platform::host(),
+                    );
+                    assert!(
+                        !matches!(engine(&c, &allow), PolicyDecision::Approve { .. }),
+                        "{name}: {shape}"
+                    );
+                }
+            }
         }
     }
 }

@@ -3271,7 +3271,8 @@ async fn fake_diff_asks_with_edit_allow() {
         let outside = h.env.dir.path().join("outside.txt");
         let mut out = codex_patch(&a);
         out["content"] = json!([diff(&a), diff(&outside.to_string_lossy())]);
-        assert_eq!(facts(&h, &out).class, PolicyClass::Unclassified);
+        // Review of #254: the class stays; the scope's Deny is the built-in rule.
+        assert_eq!(facts(&h, &out).class, PolicyClass::WorkspaceEdit);
         *sw.tool_call.lock().unwrap() = out;
         let before = resolutions(&h).len();
         finished(prompt(&rt, "go")).await.unwrap();
@@ -3283,6 +3284,90 @@ async fn fake_diff_asks_with_edit_allow() {
         assert!(!outside.exists());
         finish_command_session(h, rt).await;
     }
+}
+
+/// Review of #254: a diff path the scope answers `Ask` (a missing parent chain) does not change
+/// the class, so the user's `workspace_edit` Deny rule still denies Gemini's edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_deny_wins_over_ask_diff_path() {
+    let h = harness(
+        "deny edit diff",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "no-edits", "class": "workspace_edit", "decision": "deny"}]}"#,
+        ),
+    );
+    let (rt, sw) = switched(&h).await;
+    let deep = h.env.workdir.join("new_a").join("new_b").join("x.txt");
+    let plain = gemini_edit(&h.env.workdir.join("a.txt"));
+    let mut odd = plain.clone();
+    odd["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "diff", "path": deep.to_string_lossy(), "newText": "b"}));
+    // Precondition: the extra diff path is an `Ask` of the scope.
+    let c = facts(&h, &odd);
+    assert!(
+        c.paths
+            .iter()
+            .any(|(_, d)| matches!(d, ScopeDecision::Ask(_))),
+        "{:?}",
+        c.paths
+    );
+    assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{:?}", c.reasons);
+    for tool_call in [plain, odd] {
+        *sw.tool_call.lock().unwrap() = tool_call.clone();
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{tool_call}");
+        assert_eq!(r[before].payload["state"], "denied", "{tool_call}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{tool_call}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "no-edits",
+            "{tool_call}"
+        );
+    }
+    assert!(!deep.exists());
+    finish_command_session(h, rt).await;
+}
+
+/// Review of #256: a `review` session's read that carries a diff is denied by
+/// `builtin.reviewer_read_only` (as after #254); its plain read is approved by the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_read_with_diff_is_denied() {
+    let h = harness("reviewer diff", Rules::File(UI_READ));
+    std::fs::write(h.env.workdir.join("README.md"), "# readme").unwrap();
+    let read = call(Some("read"), &[abs(&h, "README.md")], json!({}));
+    let sw = Arc::new(Switch {
+        inner: Arc::clone(&h.svc),
+        tool_call: Mutex::new(read.clone()),
+        options: Mutex::new(None),
+    });
+    let mut cfg = h.env.config(mock_agent(), "permission", &[]);
+    cfg.role = SessionRole::Review;
+    let rt = launch(&h, cfg, Arc::clone(&sw) as Arc<dyn PermissionHandler>).await;
+    h.env.set_running();
+    auto(&h, &rt, &sw, read.clone(), "ui.auto.read_only").await;
+    let deep = h.env.workdir.join("new_a").join("new_b").join("x.txt");
+    for path in [abs(&h, "README.md"), deep.to_string_lossy().into_owned()] {
+        let mut with_diff = read.clone();
+        with_diff["content"] = json!([{"type": "diff", "path": path, "newText": "b"}]);
+        let c = facts(&h, &with_diff);
+        assert_eq!(c.class, PolicyClass::ReadOnly, "{:?}", c.reasons);
+        assert!(c.exclusions.diff_not_allowed);
+        *sw.tool_call.lock().unwrap() = with_diff.clone();
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{with_diff}");
+        assert_eq!(r[before].payload["state"], "denied", "{with_diff}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{with_diff}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "builtin.reviewer_read_only",
+            "{with_diff}"
+        );
+    }
+    finish_command_session(h, rt).await;
 }
 
 /// A think that names no `THINK_FIELDS` (Gemini's `Kind.Agent`, remote agent calls) asks under a
