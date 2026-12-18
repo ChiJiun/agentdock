@@ -244,7 +244,7 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
       Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
       await mount(broken(file_state, 'parse'));
       expect(text()).toContain(banner);
-      expect(text()).toContain('Reason: the file is not valid JSON or does not have the expected structure');
+      expect(text()).toContain('Reason: the file is not valid JSON, does not have the expected structure, or is too large');
       expect(text()).not.toMatch(/Reason: parse/);
       expect(container!.querySelector('code')?.textContent).toBe('C:\\app data\\policy.json');
       expect([...container!.querySelectorAll('button')].some(b => /reset|重設/i.test(b.textContent ?? ''))).toBe(false);
@@ -359,6 +359,40 @@ describe('PolicySettings (P4-7 PR 5a, read-only)', () => {
       const alert = container!.querySelector<HTMLElement>('[role="alert"]')!;
       expect(alert).not.toBeNull();
       expect(document.activeElement).toBe(alert);
+    });
+
+    it('the first load with focus on body leaves it on body', async () => {
+      (document.activeElement as HTMLElement | null)?.blur();
+      expect(document.activeElement).toBe(document.body);
+      await mount(baseView());
+      expect(switches()).toHaveLength(3);
+      expect(document.activeElement).toBe(document.body);
+    });
+
+    it('a Reload does not pull focus back from a button the user moved to meanwhile', async () => {
+      await mount(broken('ignored', 'parse'));
+      const outside = document.createElement('button');
+      document.body.appendChild(outside);
+      const reload = button('Reload')!;
+      reload.focus();
+      let finish: (v: PolicySettingsView) => void = () => undefined;
+      tauri.invoke.mockReset();
+      tauri.invoke.mockImplementation(() => new Promise<PolicySettingsView>(resolve => { finish = resolve; }));
+      await act(async () => reload.click());
+      outside.focus();
+      await act(async () => finish(baseView()));
+      expect(switches()).toHaveLength(3);
+      expect(document.activeElement).toBe(outside);
+      outside.remove();
+    });
+
+    it('the Codex note is part of the workspace_edit switch description only', async () => {
+      await mount(baseView());
+      const note = container!.querySelector('[data-codex-note]')!;
+      const described = (cls: string) => container!.querySelector(`[data-policy-row="${cls}"] input`)!.getAttribute('aria-describedby')!.split(/\s+/);
+      expect(described('workspace_edit')).toContain(note.id);
+      expect(described('read_only')).not.toContain(note.id);
+      expect(described('command')).not.toContain(note.id);
     });
 
     it('the first load does not take focus', async () => {

@@ -100,12 +100,13 @@ export function PolicySettings(): ReactElement {
   }
 
   const reloadButton = <button type="button" onClick={() => { wantFocus.current = true; reload(); }}>{tr('approvals.reload')}</button>;
-  const shell = (children: ReactNode) => <div data-policy-settings role="region" aria-label={tr('settings.section.approvals')} tabIndex={-1} ref={rootRef}>{children}</div>;
+  const shell = (children: ReactNode) => <div data-policy-settings role="region" aria-labelledby="settings-section-title" tabIndex={-1} ref={rootRef}>{children}</div>;
   if (load.kind === 'loading') return shell(<p role="status">{tr('approvals.loading')}</p>);
   if (load.kind === 'error') return shell(<><p role="alert" tabIndex={-1} ref={alertRef}>{tr('approvals.loadFailed')}</p>{reloadButton}</>);
 
   const { view } = load;
   const byClass = new Map(view.classes.map(c => [c.class, c]));
+  const codexId = `${uid}-codex-note`;
   const switchRows = SWITCH_CLASSES.map(c => byClass.get(c)).filter((c): c is ClassSetting => c !== undefined);
   const otherRows = view.classes.filter(c => !isSwitchClass(c.class));
   const banner = view.file_state === 'deny_rules_only' || view.file_state === 'ignored' ? view.file_state : null;
@@ -139,12 +140,12 @@ export function PolicySettings(): ReactElement {
         return <li key={cls} data-policy-row={cls}>
           <div className="update-settings-switch">
             {/* PR 5b enables it with canEnableSwitch(); in this PR nothing can change, so it is always disabled. */}
-            <input id={switchId} type="checkbox" role="switch" checked={s.state === 'auto'} disabled aria-describedby={`${reasonId} ${textId}`} onChange={() => undefined}/>
+            <input id={switchId} type="checkbox" role="switch" checked={s.state === 'auto'} disabled aria-describedby={cls === 'workspace_edit' ? `${reasonId} ${textId} ${codexId}` : `${reasonId} ${textId}`} onChange={() => undefined}/>
             <label htmlFor={switchId}>{tr(CLASS_LABEL[cls])}</label>
             <strong data-state-text>{stateText(tr, s)}</strong>
           </div>
           <p id={textId} data-row-text>{tr(ROW_TEXT[cls])}</p>
-          {cls === 'workspace_edit' && <p data-codex-note>{tr('approvals.row.workspace_edit.codex')}</p>}
+          {cls === 'workspace_edit' && <p id={codexId} data-codex-note>{tr('approvals.row.workspace_edit.codex')}</p>}
           <p id={reasonId} data-reason>{reasonText(tr, view.file_state, s)}</p>
         </li>;
       })}

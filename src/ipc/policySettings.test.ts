@@ -67,6 +67,25 @@ describe('policy settings IPC (P4-7 PR 4)', () => {
     expect(bad(v => { v.file_state = 'absent'; })).toBe(false);
     expect(bad(v => { cls(v, 'git_push').rule_ids = []; })).toBe(false);  // denied without a rule id
     expect(bad(v => { cls(v, 'config_write').rule_ids = ['x']; })).toBe(false);
+    // each refusing condition on its own: the only contradiction in an otherwise valid absent / ignored view
+    const asAbsent = (v: Record<string, any>) => {
+      v.file_state = 'absent';
+      v.ignored_rule_ids = [];
+      for (const c of v.classes) Object.assign(c, { state: c.state === 'user_only' || c.state === 'not_offered' ? c.state : 'ask', ui_managed: false, rule_ids: [] });
+    };
+    expect(bad(v => { asAbsent(v); })).toBe(true);
+    expect(bad(v => { asAbsent(v); cls(v, 'read_only').ui_managed = true; })).toBe(false);
+    expect(bad(v => { asAbsent(v); cls(v, 'read_only').rule_ids = ['x']; })).toBe(false);
+    expect(bad(v => { asAbsent(v); Object.assign(cls(v, 'pr_merge'), { state: 'denied_by_rule', rule_ids: ['d'] }); })).toBe(false);
+    expect(bad(v => { asAbsent(v); cls(v, 'read_only').state = 'auto'; })).toBe(false);
+    const asIgnored = (v: Record<string, any>) => {
+      asAbsent(v);
+      v.file_state = 'ignored';
+      v.file_error = 'parse';
+    };
+    expect(bad(v => { asIgnored(v); })).toBe(true);
+    expect(bad(v => { asIgnored(v); Object.assign(cls(v, 'git_push'), { state: 'denied_by_rule', rule_ids: ['d'] }); })).toBe(false);
+    expect(bad(v => { asIgnored(v); cls(v, 'read_only').state = 'auto'; })).toBe(false);
     // contradiction-free files of each kind pass
     expect(bad(v => { v.file_state = 'deny_rules_only'; cls(v, 'read_only').state = 'ask'; cls(v, 'command').state = 'ask'; cls(v, 'command').rule_ids = []; })).toBe(true);
   });
