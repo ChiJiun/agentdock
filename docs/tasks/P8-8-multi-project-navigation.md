@@ -20,7 +20,7 @@ Owner direction, 2026-12-18 (verbatim): 「還有我希望UI設計與界面功�
 | ID | Decision |
 | --- | --- |
 | OQ-8 | Schedule as drafted: C1, C2a, C2b, C3 in `v0.1.0-alpha.2` (P8-8a); C4 and C5 in V1 (P8-8b). |
-| OQ-11 | The owner's two requirement sentences are read as in P2-11 §0 (all three interpretations confirmed); for this packet, "align with Antigravity" means interaction patterns, layout and feature set, never its brand or assets. |
+| OQ-11 | The owner's two requirement sentences are read as in P2-11 §0 (all three interpretations confirmed). The boundary that "align with Antigravity" means interaction patterns, layout and feature set and **not** its brand, assets, colours or typography is a **coordinator design** (conservative against trademark and trade-dress risk; AGENTS.md itself only bans Claude/Anthropic brand assets); visual style is left to the UX audit and AgentDock's own tokens. The owner can widen it. |
 | OQ-12 | **A**: keep every deviation of the table "Deviations from Antigravity" below (no approve shortcut, no Turbo-like picker or Remote Agents, ACP only, `Ctrl+J` / `Ctrl+/` / `Alt+1…9` kept, no Ctrl+Alt bindings). Rows 1–4 are safety or architecture limits and stay in every option. |
 
 ### Goals
@@ -73,6 +73,7 @@ Owner decision 2026-12-18, OQ-12 = A: every row is kept.
 | 12 | Inbox Mode with Inbox / Resolved and 7-day auto-resolve (media only) | Items leave when their attention clears; no Resolved section, no time-based resolution | Details 未查證; attention is derived from events (P8-1) |
 | 13 | No top-bar inbox documented in 2.x | P8-2's top-bar popover stays next to the sidebar Inbox mode | Already specified; reachable while the sidebar is collapsed (`information-architecture.md` §3) |
 | 14 | Archive from the sidebar on hover (changelog v2.35.x, v2.28.2) | Not in P8-8 (V2) | Archive semantics (`states-and-indicators.md` §5) are not implemented |
+| 15 | A parent conversation keeps showing "working" while a child or reviewer runs | `review` is always in the "needs you" group in alpha.2 (`groupTasks.ts` `BY_STATE.review`); no rule change in C2a | Not changing grouping rules in this packet; revisit with P8-1's attention reasons |
 
 ### Related follow-ups (out of scope; one line each)
 
@@ -92,14 +93,16 @@ Owner decision 2026-12-18, OQ-12 = A: every row is kept.
 - P8-8b: P8-8a, P8-2, P2-11.
 - C1, C2a, C3: none. C2b: C2a. C4: C1, and P8-2 or its reason labels. C5: P2-11 PR 4a, P2-10b PR 1, C2b (row menu entry); the approval-mode row shows "not available" until P4-8 PR 5a.
 - C2a rewrites `TaskSidebar.tsx`, which P2-10b PR 2 also edits (tier badge in the project switcher, `TierUpgradeNotice` above "Needs you"): the second to merge rebases and keeps both.
-- Sizes: C1 ~120, C2a ~380, C2b ~300, C3 ~350, C4 ~300, C5 ~300. alpha.2 candidates: C1, C2a, C2b, C3; V1: C4, C5 (OQ-8). A UX-audit pass before C2a and C4 merge.
+- Sizes: C1 ~120, C2a ~380, C2b ~300, C3 ~350, C4 ~300, C5 ~300. alpha.2 (OQ-8): C1, C2a, C2b, C3; V1: C4, C5. A UX-audit pass before C2a and C4 merge.
 - Model tier: C1 standard to implement, strong to review (contract). C2a–C5 standard to implement (UI wiring); C3 strong to review (focus and keyboard rules).
 
 ## 3. Files
 
 Summary only; the full list is written when each PR is opened (CONVENTIONS rule 6).
 
-Crate deps used: agentdock-core: serde; src-tauri: agentdock-core, serde, tauri
+Crate deps used: agentdock-core: serde; agentdock-store: agentdock-core; src-tauri: agentdock-core, serde, tauri
+
+C1 also touches `crates/agentdock-store/src/attention_input.rs` and `TaskFact` in `attention.rs` 126–135 (neither carries `project_id` today) and creates the attention IPC fixture (main has none; name it `src-tauri/tests/fixtures/ipc/attention_items.json`).
 
 - C1: `crates/agentdock-core/src/attention.rs`, `docs/contracts/schema/agentdock.schema.json`, `src-tauri/tests/fixtures/ipc/` attention fixture, `src/ipc/contract.ts`, `src/ipc/contract.test.ts`.
 - C2a: `src/components/TaskSidebar.tsx` (+ test), `src/lib/groupTasks.ts` (per-project use only, no rule change), new `src/lib/sidebarPrefs.ts` (+ test), `src/DesktopApp.tsx`, `src/i18n/messages.ts`, `src/styles.css`, `docs/tasks/ui-mount-map.md` (rule 7), `docs/ux/information-architecture.md`.
@@ -130,7 +133,7 @@ Each PR below states the Antigravity behaviour it aligns with, its scope and its
   - The sidebar becomes one ARIA `tree` (`accessibility.md` §2 "Sidebar tree"): level 1 projects (registration order until C2b), level 2 AgentDock's four status groups (names from P8-5; Antigravity's group names are 未查證), level 3 tasks. Several projects may be expanded at once; tasks of a collapsed project are not rendered. Expanded state is stored per project in `localStorage` key `agentdock.sidebar.v1`; an unreadable value falls back to defaults and never throws.
   - A collapsed project row shows non-zero counts for `needs_you`, `running`, `queued` (AgentDock addition, §1 "Deviations from Antigravity" row 11).
   - Each task row shows a glyph **and** status text (never colour alone): waiting for you (`needs_you` group); working (`running` group, `attention_reason` `agent_working` or null); background step (`workflow_step`, e.g. checks running); queued. Accessible name: title, status text, project name.
-  - "Parent stays working while a child runs": the row follows `TaskView.attention_reason`. Whether P8-1 reports `agent_working` for a `review` task while its reviewer session runs is 未查證 on the AgentDock side (§11 "Unverified"); if it does not, C2a shows the group status and records the gap — no new IPC in C2a.
+  - **Not aligned in alpha.2 (deviation, added to the table above as row 15):** `groupTasks.ts` maps `review` to `needs_you` by state (`BY_STATE.review`), and C2a changes no rule, so "parent stays working while its reviewer runs" cannot be shown; the row follows the state group. "Parent stays working while a child runs": the row follows `TaskView.attention_reason`. Whether P8-1 reports `agent_working` for a `review` task while its reviewer session runs is 未查證 on the AgentDock side (§11 "Unverified"); if it does not, C2a shows the group status and records the gap — no new IPC in C2a.
   - Selecting a task under another project also selects that project. "+" (add project) and "Manage projects" stay.
 - Keyboard and focus (`accessibility.md` §2): roving tabindex (the sidebar is one Tab stop); ↑/↓, Home/End; → expands or enters, ← collapses or moves to the parent; Enter opens a task (focus to the task heading, current rule) or toggles a project; focus is restored by id across live updates.
 - Tests (`TaskSidebar.test.tsx`): `tree_roles_levels_and_expanded`, `collapsed_project_renders_no_task_rows`, `collapsed_counts_equal_expanded_groups` (fixture with ≥ 3 projects, compared with `groupTasks`), `arrow_keys_move_expand_collapse`, `focus_kept_by_id_on_live_update`, `status_has_text_not_colour_only`, `expanded_state_persisted_and_bad_storage_ignored`, `labels_in_both_locales`.
@@ -205,6 +208,7 @@ C1: standard model to implement, strong model to review (contract field). C2a, C
 - Adding a shortcut that approves, denies or loosens anything (deviation row 1); `accessibility.md` §1 forbids approving by a stray keystroke.
 - Counting from a second source: collapsed counts come from `groupTasks` over `tasks_list`, the same function as the expanded groups, never from a separate backend count.
 - Handling shortcuts during IME composition, while a modal dialog is open, or for Alt+↑/↓ inside a `select` or an open listbox.
+- Merging C3 without the manual evidence: the WebView2 plus zh-TW IME check of Ctrl+Shift+K and the Alt / Alt+Shift bindings is a **merge condition for C3** (paste the build SHA and the result into the PR), not a follow-up.
 - Assuming WebView2 delivers Ctrl+Shift+K and the Alt / Alt+Shift combinations, or that Alt+Shift+key does not switch the Windows input language: both are measured by hand on the owner's machine.
 - Changing a UX doc's behaviour in code without editing that doc in the same PR.
 

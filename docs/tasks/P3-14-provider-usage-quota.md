@@ -53,18 +53,18 @@ Requirement (owner, 2026-12-18, verbatim, zh-TW): 「所以哪些是可以直接
 
 Summary only; the full list is written when each PR is opened (CONVENTIONS rule 6: re-run the searches first).
 
-Crate deps used: agentdock-core: serde, serde_json; agentdock-acp: agent-client-protocol; agentdock-orchestrator: agentdock-core, agentdock-acp; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri
+Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core; agentdock-acp: agent-client-protocol; agentdock-orchestrator: agentdock-core, agentdock-acp; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri
 
-- B0 (modified): `crates/agentdock-orchestrator/src/acp_map.rs` (only if the spike shows a rejection), a capability test under `crates/agentdock-orchestrator/tests/`, a `crates/agentdock-mock-agent` scenario that declares `quota: {}`.
+- B0 (modified): `crates/agentdock-orchestrator/src/acp_map.rs` (the strip of deny-listed keys from `acp_agent_capabilities` is **unconditional**, so that no adapter that ever adds such a key can make the capabilities event fail; the spike only records evidence), a capability test under `crates/agentdock-orchestrator/tests/`, a `crates/agentdock-mock-agent` scenario that declares `quota: {}`.
 - B1: new `src/ipc/usage.ts`, `src/components/UsagePopover.tsx` (+ test), `src/components/ContextMeter.tsx` (+ test), `src-tauri/src/commands/usage.rs` (`usage_latest_by_adapter`, read-only projection) + IPC fixture + rule-8 registration files; modified: the `crates/agentdock-store` query module for the latest `usage.reported` per session / adapter, `src/i18n/messages.ts`, and the mount point named in `docs/tasks/ui-mount-map.md` (status bar or sidebar footer, decided by the UX audit).
-- B2: new `docs/decisions/0009-provider-reported-quota.md` (added by this docs PR); schema `$defs/ProviderQuotaObservation` and event `quota.reported` (actor adapter); `session.capabilities_detected.features.provider_quota_status: bool`. Deny-list changes, in **both** places with the same rule:
+- B2: new `docs/decisions/0009-provider-reported-quota.md` (added by this docs PR); the scope exception is a **positive allow-list**: `ProviderQuotaObservation` is a closed schema (`additionalProperties: false`) and the runtime decodes it into a fixed struct with `deny_unknown_fields`; the only names allowed through the deny-list in that payload are the exact keys `used_percent` and the schema's own field names, so `available_percent`, `free_pct` and `unused_percent` are rejected; schema `$defs/ProviderQuotaObservation` and event `quota.reported` (actor adapter); `session.capabilities_detected.features.provider_quota_status: bool`. Deny-list changes, in **both** places with the same rule:
   - `docs/contracts/validate_fixtures.py` `FORBIDDEN_NAME` (line 44);
   - runtime `crates/agentdock-core/src/payload/common.rs` (`is_forbidden_quota_name`, `forbidden_quota_key`) and `crates/agentdock-core/src/payload/mod.rs` (`decode_body` 207: pass the event type so the exception is scoped);
   - rule: `remaining|_left|left_|balance|allowance` stay forbidden everywhere, including inside the quota payload; `quota|percent|pct` are allowed only (a) inside the payload of `quota.reported` (keys of `ProviderQuotaObservation`), (b) the single key `features.provider_quota_status` of `session.capabilities_detected`, (c) `on_quota_reset` as today;
   - tests in `crates/agentdock-core/tests/payload_rules.rs`: `quota_key_outside_quota_event_still_rejected`, `remaining_percent_inside_quota_event_rejected`, `provider_quota_status_only_on_capabilities_features`, plus a validator mutation adding `remaining_percent` that must still fail;
   - ADR-0003 §7 (lines 73–78) and rejected alternative 8 (line 125) get a superseded note (added by this docs PR); CONVENTIONS §6 item 7 and `docs/PRD.md` 30, 80, 110 likewise; B2 changes the validator and runtime to match.
 - B3: `crates/agentdock-acp` (`client.rs`, `client/events.rs`): either upgrade `agent-client-protocol` (pinned `=5.6.1`, schema crate `1.22.0` in `Cargo.lock`) to a release whose schema crate is ≥ 1.23.0 with feature `unstable_quota` (**needs audit**), or handle the two methods as raw JSON-RPC extension messages; D17 decides by spike. `crates/agentdock-orchestrator/src/session_runtime.rs` (record `quota.reported`, map `-32003`).
-- B4: `UsagePopover` gains the quota section; per-adapter latest observation; the Claude hide gate (OQ-5).
+- B4: `UsagePopover` gains the quota section; per-adapter latest observation; the Claude hide gate (OQ-5) is applied **in the Rust view model**: for a hidden adapter the IPC returns only a "hidden for this adapter" marker and no value, so no frontend can show it (events are still recorded). Mount point for B1: `src/DesktopApp.tsx` (status area), recorded in `docs/tasks/ui-mount-map.md`; `ContextMeter` takes its per-session values from `usage_latest_by_session`, `UsagePopover` from `usage_latest_by_adapter` (both read-only IPC with an IPC fixture; the store query module is `crates/agentdock-store/src/usage.rs`). Also edit `docs/ux/states-and-indicators.md` lines 149–153 ("Remaining quota: unknown" becomes "Used: unknown" when the agent does not report) and `docs/release/known-limitations.md` line 31.
 
 ## 4. Public types and signatures
 
@@ -130,7 +130,7 @@ P3-14a: standard model to implement, strong model to review (the B0 fix touches 
 
 ## 11. Common mistakes and pitfalls
 
-- `usage_update.cost` and `_meta.quota` (Claude prompt response, Gemini) are token counts or local estimates, not quota. Never map them to `quota.reported`.
+- `usage_update.cost` (`{amount, currency}`, `docs/contracts/acp-capabilities.md` 28, ADR-0003 §7) is an amount or credits that may be the agent's own estimate; `_meta.quota` (Claude prompt response, Gemini) holds token counts. Neither is a quota. Never map them to `quota.reported`.
 - Changing only `validate_fixtures.py`: the runtime deny-list in `common.rs` rejects the same keys and must change with the same scoped rule.
 - Showing `0%` for a missing field, or `100 - usedPercent` as "remaining" (OQ-4 = A forbids it).
 - Showing Claude's quota in the UI before the owner lifts OQ-5, or dropping Claude's events to implement the hide (the gate is presentation-only).

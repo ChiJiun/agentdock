@@ -1,7 +1,7 @@
 # ADR-0008: Workflow profiles, reviewer from another adapter, and default-branch push as a human-only operation
 
 Date: 2026-12-18
-Status: Accepted by the owner on 2026-12-18 ("全部照建議", Owner decision 2026-12-18; answers OQ-1, OQ-2, OQ-3, OQ-7, OQ-9, OQ-10, OQ-11); takes effect when the PR that adds it is merged. Nothing here is implemented: the work is the PRs of [P2-11](../tasks/P2-11-workflow-profiles.md). Until they merge, the code and the contracts behave as described in ADR-0002, ADR-0003 and the P7-2 / P8-3 packets.
+Status: Accepted by the owner on 2026-12-18 ("全部照建議", Owner decision 2026-12-18; answers OQ-1, OQ-2, OQ-3, OQ-7, OQ-9, OQ-10, OQ-11); takes effect when the PR that adds it is merged. **What the owner decided and what is a coordinator decision:** the owner decided OQ-1, OQ-2, OQ-3 (this ADR's approval covers: the P8-3 non-goal superseded for review sessions, the amended P7-2a push invariant, and the delivery scope of D23), OQ-7, OQ-9 = B and OQ-10. The remaining points are **coordinator decisions the owner can overturn** (P2-11 D1 to D31): independence means a different adapter (D13), a second opinion is advisory (D14), `direct` is never suggested (D22), refusing `independent_review` and `formal_model` tasks with fewer than two trusted adapters (D27), the TLA+ gate rules of §4 (D7, D8, D25), the epoch design (D24), the deviation from PRL-4 in §2 (D31), and the **shape of X2** in §6 (a card instead of approval or refusal, with its limits). Nothing here is implemented: the work is the PRs of [P2-11](../tasks/P2-11-workflow-profiles.md). Until they merge, the code and the contracts behave as described in ADR-0002, ADR-0003 and the P7-2 / P8-3 packets.
 Related: [ADR-0002](0002-source-reuse.md) (PRL-1, PRL-4, APR-11), [ADR-0003](0003-task-session-event-contracts.md) (§6), [P2-10](../tasks/P2-10-project-policy-tier.md), [P2-11](../tasks/P2-11-workflow-profiles.md), [P7-2](../tasks/P7-2-commit-push-pr.md), [P8-3](../tasks/P8-3-orchestrator-local-phases.md), [P6-1](../tasks/P6-1-check-runner.md), [`state-machines.md`](../contracts/state-machines.md), [`checkpoint-and-replay.md`](../contracts/checkpoint-and-replay.md), [`project-policy-file.md`](../architecture/project-policy-file.md)
 
 > This ADR records decisions and the rules they add. It changes no code, schema or contract file; those changes are in the P2-11 PRs. Approval modes (ask / auto / skip confirmations) are a separate decision, ADR-0007 (P4-8); this ADR never writes or decides an approval mode.
@@ -24,13 +24,15 @@ Selection is suggestion plus user confirmation: AgentDock suggests the stricter 
 
 ### 2. Three origins of a task, and an epoch event
 
+**Deviation from ADR-0002 PRL-4** ("Policy is snapshotted when a loop starts; relaxing needs confirmation, tightening applies immediately"): a project-level tightening does not reach a task that is already running, because the task keeps its snapshot; the user can tighten that task by hand (`task.workflow_tightened`) and the tier floor is re-applied at every decision, so a tier raise does apply at once. PRL-4 carries a note pointing here. Reason: gates must not change under a review already in progress. The alternative of computing `max(snapshot, tightened, current project selection, floor)` was considered and not chosen for V1.
+
 A task is `Legacy` when it was created before the log's `workflow.epoch_started` event (every alpha.0 / alpha.1 log): it keeps exactly today's T28 / T29 conditions, replays byte-identically, and can never push to the default branch. A task created after the epoch carries a `workflow` snapshot (`Snapshot`); if that snapshot cannot be read (missing column, parse failure, unknown profile, version or enum value, digest mismatch) the task is `Unreadable` and is read as the strictest values (`formal_model`, `pr_required`). A missing or unreadable value is never read as `team`. The snapshot is taken at creation; a project change affects only later tasks; a running task can only be tightened, by a user event.
 
 ### 3. An AI verdict never approves
 
-Review levels only decide what must exist before the **user's** T28 / T29 is accepted. The store enforces the condition `workflow_gates_satisfied` for non-`Legacy` tasks (the gates live in `agentdock-core`; the orchestrator pre-checks and returns a typed error, but the store is the authority). A `mergeable` verdict, an agent message or a second-opinion verdict never satisfies a gate by itself where this ADR says otherwise.
+Review levels only decide what must exist before the **user's** T28 / T29 is accepted. An AI verdict never approves: a primary `mergeable` verdict only satisfies a precondition of the user's T28 / T29; agent messages and a second-opinion verdict never satisfy any gate. The store enforces the condition `workflow_gates_satisfied` for non-`Legacy` tasks (the gates live in `agentdock-core`; the orchestrator pre-checks and returns a typed error, but the store is the authority). 
 
-- **Reviewer failure exits (OQ-9 = B).** When the reviewer cannot produce a parsed verdict the task offers Rerun review, Pick another reviewer, Send back and Cancel. In addition the user may waive the `ai_review` gate for that head with the user-only event `task.review_gate_waived{head_sha, reason}`, accepted only when the effective review is exactly `ai_review` and at least two reviewer rounds at that head ended without a parsed verdict. The waiver clears only the verdict condition at that head, is shown on the task and in the PR body, and never applies to `independent_review` or `formal_model`.
+- **Reviewer failure exits (OQ-9 = B).** When the reviewer cannot produce a parsed verdict the task offers Rerun review, Pick another reviewer, Send back and Cancel. In addition the user may waive the `ai_review` gate for that head with the user-only event `task.review_gate_waived{head_sha, reason}`, accepted only when the effective review is exactly `ai_review` and at least two `session.review_verdict_recorded{verdict: unparseable}` events from distinct review sessions of the task carry that head (main's event, written by P8-3b; a session closed by pause, cancel or replacement leaves none and does not count). The waiver clears only the verdict condition at that head, is shown on the task and in the PR body, and never applies to `independent_review` or `formal_model`.
 - **Independent review** means a primary verdict at the current head from a session of a **different adapter** than every implementation and repair session of the task ("different agent program", not "different provider"). A second opinion is advisory and never satisfies a gate.
 - This **supersedes the P8-3 non-goal "review by a different adapter than the user picks"** (P8-3 line 80) for review sessions only. Reviewer sessions keep the P8-3b rules: fresh, read-only, no inherited permission mode, never an agent bypass mode. Sending the brief to another adapter is a data-sharing decision the profile dialog states.
 
@@ -46,11 +48,17 @@ A new guarded operation kind `default_branch_push` is added to the human-only ki
 
 ### 6. Delivery scope: what is and is not enforced (D23)
 
-`delivery` binds (a) every push AgentDock executes (enforced by the store) and (b) agent-run commands that the classifier recognizes as `git_push`: with an effective `pr_required`, P4-8's `apply_mode` never auto-approves class `git_push` in any mode (cross-packet change X2). It **cannot** stop an agent in `skip_confirmations` mode from pushing through a program the classifier does not recognize (`unclassified` is auto-approved there). The profile dialog, the task view and this ADR say so, and recommend server-side branch protection for `pr_required` projects: that is the only complete wall.
+`delivery` binds (a) every push AgentDock executes (enforced by the store) and (b) a `git push` command that the agent runs itself and the classifier recognizes as class `git_push` (request source `acp_permission`): with an effective `pr_required`, P4-8's `apply_mode` does not auto-approve it in any mode, and in skip mode it shows a card (cross-packet change X2). **The "card instead of refusal" shape of X2 is a coordinator decision pending the owner's confirmation** (README open question 43); it is not part of what the owner approved in this ADR. X2 does not affect AgentDock's own push of the task branch (source `host_policy`), which skip mode approves. The input is fail closed: `effective_delivery` returns `pr_required` for `Legacy`, `Unreadable`, a read error, a missing epoch and every project before P2-11 PR 4a.
+
+X2 is **not total**, and the UI, the profile dialog and this ADR say so:
+
+- It does not cover class `force_push` or a `gh api` ref update: P4-8 (owner decision 2, "no exception") approves those in skip mode, so in a `pr_required` project an agent's `git push --force origin HEAD:main` is auto-approved in skip mode.
+- It does not apply to a `direct_push_allowed` project: an agent's own `git push origin HEAD:main` is approved in skip mode as before. `default_branch_push` is the only way **AgentDock itself** offers to reach the default branch (human-approved, tested commit, fast-forward only), but in skip mode it is not the only way an agent can. This sits uneasily with the intent of OQ-7 and of rejected alternative 5 below; it is listed for the owner to confirm, and server-side branch protection is the only complete wall.
+- It cannot stop an agent in `skip_confirmations` mode from pushing through a program the classifier does not recognize (`unclassified` is approved there).
 
 ### 7. Other consequences
 
-- CONVENTIONS §6 item 8 keeps its meaning: no automatic merge and no force push; a user-approved fast-forward to the default branch is not a merge.
+- CONVENTIONS §6 item 8 keeps its meaning for what **AgentDock itself executes**: it performs no automatic merge and no force push; a user-approved fast-forward to the default branch is not a merge. Commands the agent runs, and approvals in `skip_confirmations` mode, follow ADR-0007 (which can approve an agent's force push and merge request), see §6.
 - G7 is extended to "every workflow dimension only tightens relative to the tier floor".
 - An `independent_review` or `formal_model` task cannot be created when fewer than two installed adapters pass the trust gate; the dialog offers lowering the project profile to the floor, with confirmation.
 - The worktree is not a profile dimension (OQ-10 = A): one worktree and branch per task as today; worktree removal (#37) stays V1.
@@ -59,6 +67,7 @@ A new guarded operation kind `default_branch_push` is added to the human-only ki
 ## What this ADR supersedes (annotations, nothing is deleted)
 
 - P8-3 non-goal line 80 (reviewer by a different adapter), for review sessions only.
+- ADR-0002 PRL-4 ("tightening applies immediately"): deviated from for a project-level tightening of a running task, see §2.
 - P7-2a push invariant (P7-2 lines 17–18) and its non-goal "pushing any ref other than the task branch" (P7-2 line 27), for the human-only `default_branch_push` only.
 - README "Not yet covered" and V1 lines about "tier 0 direct push" are now planned as P2-11 PR 8a / 8b.
 - CONVENTIONS §6 item 8 is clarified (above), not changed.
@@ -73,7 +82,9 @@ A new guarded operation kind `default_branch_push` is added to the human-only ki
 | Independent review used a different agent program | `adapter_id` comparison over every implementation / repair session | Two adapters running the same model vendor still count as independent |
 | Formal checks passed at this head | exit code and output expectations, inputs under `formal_paths`, acknowledgement of changes | That the model matches the code or is correct |
 | A default-branch push is human-approved, fast-forward only, to the registered remote and branch | `default_branch_push` human-only, DP1–DP6, URL and symref re-check | A remote changed by another process between the last check and the push (the window is narrowed, not closed); server-side rules are the only complete wall |
-| AgentDock's own pushes follow `delivery` | store enforcement | An agent in skip mode running an unrecognized program |
+| AgentDock's own pushes follow `delivery` | store enforcement | An agent in skip mode: an unrecognized program, a force push, or any push in a `direct` project |
+| An agent's own recognized `git push` asks in a `pr_required` project in skip mode | X2 (coordinator decision, pending owner), fail-closed `effective_delivery` | `force_push`, `direct` projects, unrecognized programs |
+| A project tightening reaches running tasks | Not claimed: a running task keeps its snapshot (deviation from PRL-4) | Use `task.workflow_tightened`; a tier raise does apply |
 
 ## Alternatives considered
 
