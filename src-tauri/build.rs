@@ -51,6 +51,8 @@ fn main() {
             "update_install",
             "update_settings_get",
             "update_settings_set",
+            "policy_settings_load",
+            "policy_settings_save",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }

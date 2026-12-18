@@ -57,9 +57,11 @@ use agentdock_policy::classify::AutoExclusions;
 use agentdock_policy::rules::exclude_from_auto;
 use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
-    auto_approvable, classify_permission, decide_for_role, load_policy, requires_user, PathIntent,
-    PathVerdict, PolicyClass, PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, RoleUnknown,
-    RuleDecision, ScopeDecision, ScopedPath, WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
+    auto_approvable, classify_permission, decide_for_role, load_policy, load_with_digest,
+    policy_settings_view, requires_user, save_toggles, ClassState, PathIntent, PathVerdict,
+    PolicyClass, PolicyDecision, PolicyDigest, PolicyEditError, PolicyFile, PolicyLoad,
+    PolicySettingsView, PolicyStatus, RoleUnknown, RuleDecision, ScopeDecision, ScopedPath,
+    WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
@@ -665,6 +667,23 @@ pub struct ApprovalService {
     cancelled_turns: Mutex<HashMap<SessionId, TurnId>>,
     /// Operations `execute_guarded` has started and not finished (P4-3b, [`crate::guarded`]).
     pub(crate) in_flight: crate::guarded::Registry,
+    /// Serializes [`ApprovalService::save_policy_settings`] (P4-7 PR 4): two saves never write
+    /// `policy.json` at the same time, so the second one sees the first one's digest.
+    policy_save: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    save_probe: Arc<SaveProbe>,
+}
+
+/// What `saves_are_serialized` observes of [`ApprovalService::save_policy_settings`].
+#[cfg(test)]
+#[derive(Default)]
+struct SaveProbe {
+    entered: std::sync::atomic::AtomicUsize,
+    completed: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicUsize,
+    max_active: std::sync::atomic::AtomicUsize,
+    /// Saves finished before each call began, in call order.
+    completed_at_entry: Mutex<Vec<usize>>,
 }
 
 /// The ACP outcomes of the §5 step 4 table this service decides (cancel and close are §5A).
@@ -1644,6 +1663,9 @@ impl ApprovalService {
             task_gens: Mutex::new(HashMap::new()),
             cancelled_turns: Mutex::new(HashMap::new()),
             in_flight: crate::guarded::Registry::default(),
+            policy_save: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            save_probe: Arc::default(),
         }
     }
 
@@ -1669,6 +1691,106 @@ impl ApprovalService {
     /// UI to say why rules do not apply (P4-4 shows it).
     pub fn policy_status(&self) -> PolicyStatus {
         self.rules.load_unlogged().status
+    }
+
+    /// What Settings → Approvals shows: one read of `policy.json` feeds the digest and the rules
+    /// (P4-7 PR 4). Rules given directly (tests) have no file: `Loaded`, an empty path.
+    pub fn policy_settings(&self) -> PolicySettingsView {
+        match &*self.rules {
+            RuleSource::File(path) => {
+                let (load, digest) = load_with_digest(path);
+                policy_settings_view(path, &load, &digest)
+            }
+            RuleSource::Fixed(file) => {
+                let load = PolicyLoad {
+                    file: file.clone(),
+                    status: PolicyStatus::Loaded,
+                };
+                policy_settings_view(
+                    std::path::Path::new(""),
+                    &load,
+                    &PolicyDigest("fixed".to_owned()),
+                )
+            }
+        }
+    }
+
+    /// Applies `toggles` to `policy.json` ([`save_toggles`]: atomic, digest lock, loosening
+    /// confirmed). One save at a time; the log has the two digests and class names only, never a
+    /// rule id or file text (Q4: no event; no `tracing` subscriber is installed in alpha, so this
+    /// is not an audit trail). `Fixed` rules (tests) have no file: `Err(Write)`, nothing written.
+    pub async fn save_policy_settings(
+        &self,
+        toggles: Vec<(PolicyClass, bool)>,
+        expected: PolicyDigest,
+        confirm_loosen: Vec<PolicyClass>,
+    ) -> Result<PolicySettingsView, PolicyEditError> {
+        let RuleSource::File(path) = &*self.rules else {
+            return Err(PolicyEditError::Write);
+        };
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let probe = &self.save_probe;
+            lock(&probe.completed_at_entry).push(probe.completed.load(SeqCst));
+            probe.entered.fetch_add(1, SeqCst);
+        }
+        let _one_at_a_time = self.policy_save.lock().await;
+        let path = path.clone();
+        let before_digest = expected.0.clone();
+        let requested = toggles.clone();
+        #[cfg(test)]
+        let probe = Arc::clone(&self.save_probe);
+        let job = move || {
+            #[cfg(test)]
+            let _active = {
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = probe.active.fetch_add(1, SeqCst) + 1;
+                probe.max_active.fetch_max(now, SeqCst);
+                std::thread::sleep(Duration::from_millis(50));
+                struct Done(Arc<SaveProbe>);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        self.0.active.fetch_sub(1, SeqCst);
+                    }
+                }
+                Done(Arc::clone(&probe))
+            };
+            let (load, digest) = load_with_digest(&path);
+            let before = policy_settings_view(&path, &load, &digest);
+            let result = save_toggles(&path, &toggles, &expected, &confirm_loosen);
+            (before, result)
+        };
+        let outcome = tokio::task::spawn_blocking(job).await;
+        #[cfg(test)]
+        self.save_probe
+            .completed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (before, result) = outcome.map_err(|_| PolicyEditError::Write)?;
+        if let Ok(after) = &result {
+            let was_auto = |class: PolicyClass| {
+                before
+                    .classes
+                    .iter()
+                    .any(|c| c.class == class && c.state == ClassState::Auto)
+            };
+            let names = |on: bool| -> Vec<String> {
+                requested
+                    .iter()
+                    .filter(|(class, want)| *want == on && was_auto(*class) != on)
+                    .filter_map(|(class, _)| serde_json::to_value(class).ok())
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            };
+            tracing::info!(
+                before = %before_digest,
+                after = %after.digest.0,
+                loosened = ?names(true),
+                tightened = ?names(false),
+                "policy settings saved"
+            );
+        }
+        result
     }
 
     fn generation(&self, session: &SessionId, task: &TaskId) -> (u64, u64) {
@@ -2618,6 +2740,107 @@ mod tests {
         let (load, events) = logged(|| RuleSource::File(path.clone()).load());
         assert_eq!(load.file.rules.len(), 2);
         assert_eq!(events, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn settings_service(dir: &std::path::Path, policy: Option<&str>) -> (ApprovalService, PathBuf) {
+        let store = Store::open(agentdock_store::OpenOptions {
+            path: dir.join("事件 store.db"),
+            authority: agentdock_core::AuthorityId::local(),
+        })
+        .unwrap();
+        let path = dir.join("policy.json");
+        if let Some(text) = policy {
+            std::fs::write(&path, text).unwrap();
+        }
+        let svc = ApprovalService::new(
+            Arc::new(store),
+            path.clone(),
+            Arc::new(SystemClock),
+            DEFAULT_ACP_TTL,
+        );
+        (svc, path)
+    }
+
+    /// P4-7 PR 4 (Q4): a save logs the two digests and the class names; no rule id and no text of
+    /// the file. Precondition: the file holds hand-written rules whose ids and text would show.
+    #[test]
+    fn save_log_has_no_content() {
+        let dir = scratch("save-log");
+        let text = r#"{"version": 1, "rules": [
+            {"id": "my-secret-deny-id", "class": "git_push", "decision": "deny"},
+            {"id": "ui.auto.workspace_edit", "class": "workspace_edit", "decision": "allow", "created_by_user": true}]}"#;
+        let (svc, _) = settings_service(&dir, Some(text));
+        let before = svc.policy_settings();
+        // Precondition: the view shows the hand-written rule, so a log that copied it would be seen.
+        assert!(before
+            .classes
+            .iter()
+            .any(|c| c.rule_ids == ["my-secret-deny-id"]));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (result, events) = logged(|| {
+            rt.block_on(svc.save_policy_settings(
+                vec![
+                    (PolicyClass::ReadOnly, true),
+                    (PolicyClass::WorkspaceEdit, false),
+                ],
+                before.digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            ))
+        });
+        let after = result.unwrap();
+        assert_ne!(after.digest, before.digest);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let e = &events[0];
+        assert!(e.contains(&format!("before={};", before.digest.0)), "{e}");
+        assert!(e.contains(&format!("after={};", after.digest.0)), "{e}");
+        assert!(e.contains(r#"loosened=["read_only"];"#), "{e}");
+        assert!(e.contains(r#"tightened=["workspace_edit"];"#), "{e}");
+        for content in [
+            "my-secret-deny-id",
+            "ui.auto",
+            "git_push",
+            "decision",
+            "version",
+        ] {
+            assert!(!e.contains(content), "{content} in {e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P4-7 PR 4: two saves with the same digest never write at the same time; the second sees
+    /// the first one's file and gets `ChangedOnDisk`. Precondition: both saves began before
+    /// either finished, and the file really changed.
+    #[test]
+    fn saves_are_serialized() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = scratch("save-serial");
+        let (svc, path) = settings_service(&dir, None);
+        let digest = svc.policy_settings().digest;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let save = || {
+            svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, true)],
+                digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            )
+        };
+        // Under `logged`, like `save_log_has_no_content`: a subscriber-less run of the `info!`
+        // callsite on another test thread would cache "never" for the other test.
+        let ((a, b), _) = logged(|| rt.block_on(async { tokio::join!(save(), save()) }));
+        let probe = &svc.save_probe;
+        assert_eq!(probe.entered.load(SeqCst), 2);
+        assert_eq!(*lock(&probe.completed_at_entry), vec![0, 0]);
+        assert!(path.exists(), "the winning save wrote the file");
+        let mut results = [a, b];
+        results.sort_by_key(Result::is_err);
+        assert!(results[0].is_ok(), "{results:?}");
+        assert_eq!(results[1], Err(PolicyEditError::ChangedOnDisk));
+        assert_eq!(probe.max_active.load(SeqCst), 1, "two saves overlapped");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

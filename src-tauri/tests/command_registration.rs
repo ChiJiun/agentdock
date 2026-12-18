@@ -57,6 +57,8 @@ const COMMANDS: &[&str] = &[
     "update_install",
     "update_settings_get",
     "update_settings_set",
+    "policy_settings_load",
+    "policy_settings_save",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");

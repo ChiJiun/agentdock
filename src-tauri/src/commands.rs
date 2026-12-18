@@ -8,6 +8,7 @@ pub mod changes;
 pub mod checks;
 pub mod environment;
 pub mod legacy_data;
+pub mod policy_settings;
 pub mod projects;
 pub mod review;
 pub mod session_config;
