@@ -76,6 +76,7 @@ Tier: **S** = standard model is enough; **S/R** = standard model implements, str
 | [P9-3](P9-3-first-run-onboarding.md) | First-run onboarding (environment → agent → project → first task) | #2, #51 | G1 | S |
 | [P9-4](P9-4-in-app-update-check.md) | In-app update check (the user's `gh`, SHA-256 check, NSIS installer; owner decision 2026-12-16, not the Tauri updater) | #51 | G9 | S/R |
 | [P4-7](P4-7-policy-auto-approve-settings.md) | Auto-approve settings by class (Settings → Approvals: `read_only`, `workspace_edit`, `command` only), engine allow-list, tier wiring split out of P2-10b (owner decision 2026-12-17, moved from V1) | #8, #51 | G7 | PR 1–3c: St; PR 4–5b: S/R |
+| [P3-13](P3-13-opencode-adapter-experimental.md) | opencode (`opencode acp`) adapter, **experimental** (V2 >= 2.6.0, arguments fixed to `acp`, injected "ask for every tool" config; V1 candidate after alpha, 協調者代決，待擁有者確認) | #6, #42, #8 | — | PR 1: S/R; PR 2: St |
 
 Honest note on tiers: "S" means the packet's rules are fully tabulated, not that the area is trivial. Every packet touching process lifetime, event ordering, approvals or Git writes is **St**; do not downgrade it to save cost.
 
@@ -368,6 +369,10 @@ graph LR
   P2_9a --> P4_7
   P2_10a --> P4_7
   P3_11 --> P4_7
+  P3_8 --> P3_13[P3-13]
+  P3_11 --> P3_13
+  P3_12 --> P3_13
+  P4_7 --> P3_13
 ```
 
 The graph has exactly one edge per prerequisite in each packet's §2 (`docs/tasks/lint_packets.py` check `graph`, CONVENTIONS §0 rule 11): when a §2 changes, the graph changes in the same PR. `P8_3` stands for all three sub-PRs: P3-9 and P2-8b gate P8-3a; P2-8c and P6-3 gate P8-3c and P8-3b (P6-3 also gates P8-5a); P8-3c (added 2026-12-10) comes before P8-3b, which extends its review IPC files (inside one packet, so the graph has no separate node); P4-5b needs P8-3a. Of the 2026-12-08 packets, P3-12 and P8-6a need only P8-3a (the edge is drawn from `P8_3`; P8-6a PR 1 may even start before P8-3a merges, P8-6 §2 "Early start"). **Since 2026-12-10 (core preview split)** P8-5a needs only P8-3a (the `P8_3` edge), P2-9b, P3-11, P8-6a and, since 2026-12-15, P6-3 (`AcceptanceChecklist` moved back from P8-5c): the `P8_4 --> P8_5a` edge is gone, and the surfaces that needed P8-3b and P8-4 moved to the new **P8-5c**, which needs P8-5a, P8-3b (`FindingsPanel`, through the `P8_3` edge), P8-4 (`PrPhasePanel`, review round 2), and which P9-2b needs for its review / PR / CI step; `P8_6a --> P8_2` records that P8-2's store-changed part moved to P8-6a (P8-2 is still in the lint script's `FROZEN` table, so its §2 is not compared with the graph; README open question 31).
@@ -398,6 +403,7 @@ Waves of packets that can be worked on at the same time once the previous wave i
 | 15 | P9-2b | the owner runs the real-agent walkthrough on Windows |
 | 16 | P9-1 | the workflow can land earlier; the v0.1.0-alpha tag waits for P9-2b. Exception: the core preview tag `v0.1.0-alpha.0` (owner decision 2026-12-10, "Core preview slice") |
 | 17 | P8-7, P9-4 | beta; after the alpha release. P9-4 (owner decision 2026-12-16) is in-app update; it needs P9-1 (wave 16) and the UI of wave 13, and is not an alpha gate |
+| 18 | P3-13 | V1 candidate after the alpha release (協調者代決，待擁有者確認, 2026-12-18); experimental, not an alpha gate; needs P3-12 (wave 12) and P4-7 (wave 10) |
 
 Critical path (2026-12-08, revised 2026-12-09 and 2026-12-10): P1-1 → P2-1 → P2-2 → P2-4 → P2-5 → P2-6 → P3-7 → P4-3a → P4-3b → P7-2a → P8-3a → P8-6a (or P8-3b, P8-4; same wave) → P8-5a (or, for P8-5c, P8-3b and P8-4 directly) → P8-6b (or P8-5b, P8-5c, P9-3, P2-10b; same wave) → P9-2b → P9-1 (tag). Strong-model capacity should go here first. Before 2026-12-08 the path ended P7-2a → P7-2b → P8-4 → P9-1; from review round 2 until 2026-12-10 P8-5a mounted P8-3b's `FindingsPanel` and P8-4's `PrPhasePanel`, so P8-3b and P8-4 had no slack. Since the 2026-12-10 split P8-5a no longer waits for them: they feed only P8-5c (wave 14), so P8-3b, P8-4 and P7-2b (wave 11, before P8-4) gain one wave of slack, while P8-6a (needed by P8-5a in wave 13) keeps none. Every wave-14 packet is needed by P9-2b in wave 15, so P8-5c and P2-10b have no slack either. **Core preview path** (tag `v0.1.0-alpha.0`, "Core preview slice" below): P8-3a sub-PR a1 (#169) → a3-1 → a3-2 → P8-5a PR 1 → P8-6b or P8-5b PR 1 → packaging → the owner's check; P2-9b, P8-6a PR 1 and P8-3a a2-1 run beside it, P8-6a PR 2 follows a3-1, and P8-3c follows a2-1 and a3-2 (optional for the tag: without it a task that reaches `review` can only be paused or cancelled). The new alpha packets outside the path have slack (the wave table gives the earliest wave; this is the latest before a later packet waits): P1-4 and P5-5 are needed only by P9-2b (wave 15); P3-11 (wave 8) by P6-4 (wave 9), P9-2a (wave 12) and P8-5a (wave 13), so in practice by wave 12 as long as P6-4 keeps its own slack; P2-9b (wave 8) by P6-4 (wave 9) and P8-5a (wave 13); P6-4 (wave 9) by P9-3 (wave 14, its "Set up checks" step, review round 3); P2-10a (wave 9) by P2-10b (wave 14). P2-9a (wave 7) gates P2-9b → P8-5a, so a slipping contract PR can become critical.
 
