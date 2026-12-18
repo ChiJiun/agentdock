@@ -1,4 +1,6 @@
-import type { PolicyClass } from './contract';
+import { invoke } from '@tauri-apps/api/core';
+import { POLICY_CLASSES, type PolicyClass } from './contract';
+import { isTauri } from './commands';
 
 // Settings → Approvals (P4-7 PR 4): the types and IPC-only value sets of `policy_settings_load` and
 // `policy_settings_save` (src-tauri/src/commands/policy_settings.rs). PR 5a adds the invoke wrappers
@@ -45,4 +47,46 @@ export interface PolicySettingsView {
 export interface ClassToggle {
   class: PolicyClass;
   auto: boolean;
+}
+
+const isStringList = (v: unknown): v is string[] => Array.isArray(v) && v.every((x) => typeof x === 'string');
+const has = <T extends string>(list: readonly T[], v: unknown): v is T => typeof v === 'string' && (list as readonly string[]).includes(v);
+
+/** Every class exactly once: a missing class would silently hide a row. */
+export function isPolicySettingsView(v: unknown): v is PolicySettingsView {
+  if (typeof v !== 'object' || v === null) return false;
+  const o = v as Record<string, unknown>;
+  if (!has(POLICY_FILE_STATES, o.file_state)) return false;
+  if (o.file_error !== undefined && !has(POLICY_FILE_ERROR_KINDS, o.file_error)) return false;
+  if (typeof o.file_path !== 'string' || typeof o.digest !== 'string' || !isStringList(o.ignored_rule_ids)) return false;
+  if (!Array.isArray(o.classes) || o.classes.length !== POLICY_CLASSES.length) return false;
+  const seen = new Set<string>();
+  for (const c of o.classes as unknown[]) {
+    if (typeof c !== 'object' || c === null) return false;
+    const r = c as Record<string, unknown>;
+    if (!has(POLICY_CLASSES, r.class) || seen.has(r.class)) return false;
+    seen.add(r.class);
+    if (!has(POLICY_CLASS_STATES, r.state) || typeof r.ui_managed !== 'boolean' || !isStringList(r.rule_ids)) return false;
+  }
+  return true;
+}
+
+function requireTauri(command: string): void {
+  if (!isTauri()) throw new Error(`${command} unavailable: not running inside Tauri`);
+}
+
+/** Reads the global `policy.json` as a view. No arguments. Rejects with `{ code }` (`POLICY_SETTINGS_ERROR_CODES`). */
+export async function policySettingsLoad(): Promise<PolicySettingsView> {
+  requireTauri('policy_settings_load');
+  const result: unknown = await invoke('policy_settings_load');
+  if (!isPolicySettingsView(result)) throw new Error('policy_settings_load returned an unexpected shape');
+  return result;
+}
+
+/** Saves toggles against `digest`; `confirmLoosen` is camelCase on the wire (a snake_case key is refused). */
+export async function policySettingsSave(toggles: ClassToggle[], digest: string, confirmLoosen: PolicyClass[]): Promise<PolicySettingsView> {
+  requireTauri('policy_settings_save');
+  const result: unknown = await invoke('policy_settings_save', { toggles, digest, confirmLoosen });
+  if (!isPolicySettingsView(result)) throw new Error('policy_settings_save returned an unexpected shape');
+  return result;
 }
