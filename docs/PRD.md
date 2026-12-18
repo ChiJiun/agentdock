@@ -96,14 +96,14 @@ AgentDock must support **switching the language of the entire developer-facing w
 
 - Reimplementing Claude Code, Codex, or Octomind internals.
 - Full IDE or cross-platform mobile client.
-- Autonomous merge to protected/default branches. *Note 2026-12-18: unchanged as a non-goal for AgentDock acting on its own; the user's explicit `skip_confirmations` mode ([ADR-0007](decisions/0007-approval-modes.md)) is an advance authorization, not autonomy.*
+- Autonomous merge to protected/default branches. *Note 2026-12-18 ([ADR-0007](decisions/0007-approval-modes.md)): in the user's explicit `skip_confirmations` mode AgentDock can merge a PR to the default branch without a per-request confirmation (recorded per request; alpha implements no merge, so this can only trigger from V1). Pushing directly to the default branch always needs the user's approval.*
 - Guaranteed 24/7 cloud infrastructure or exact subscription quota measurement.
 - Rebranding or copying proprietary Claude UI artwork/assets.
 
 ## 9. Success gates
 
 - Two independently configured agents can complete a scripted task end-to-end.
-- Concurrent tasks in distinct worktrees cannot accidentally overwrite each other.
+- Concurrent tasks in distinct worktrees cannot accidentally overwrite each other. *Note 2026-12-18 ([ADR-0007](decisions/0007-approval-modes.md)): this guarantee holds in the `ask` and `auto` approval modes; in `skip_confirmations` a tool permission request that writes outside a task's worktree, including into another task's worktree, is approved and recorded.*
 - Denied tool action does not execute, including after UI reload.
 - Session timeline survives desktop restart; unavailable agent resumption is shown explicitly.
 - One human-approved Issue → PR → CI demonstration with logs. *Note 2026-12-18: this demonstration is run in `ask` or `auto` mode; `skip_confirmations` ([ADR-0007](decisions/0007-approval-modes.md)) is recorded per request but is not the basis of the human-approval claim.*

@@ -56,7 +56,7 @@ Non-goals:
 - No per-project rules (Q7): rules are global, as today. Tier and workspace trust stay the per-project controls.
 - No Deny rule editing: hand-written Deny rules are kept, shown, and disable the switch of their class.
 - No "Reset" of a broken file (Q8): resetting would delete the user's hand-written Deny rules.
-- No new event type for rule changes (Q4): the contract is not changed (CONVENTIONS §0 rule 4). *Note 2026-12-18: three approval modes (ask / auto / skip confirmations) come from [P4-8](P4-8-approval-modes.md), which is not in P4-7's scope; P4-7 itself still has no bypass switch and its code invariants are unchanged.*
+- No new event type for rule changes (Q4): the contract is not changed (CONVENTIONS §0 rule 4).
 - No snapshot of the rules per task or per loop (see Deviations).
 - No change to `requires_user` (`rules.rs` 85) or to `PolicyClass::user_only` (`crates/agentdock-policy/src/classify.rs` 343).
 
