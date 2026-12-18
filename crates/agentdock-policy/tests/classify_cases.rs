@@ -5455,10 +5455,12 @@ mod classify_cases {
         }
 
         /// Review of #256: a reviewer's `read_only` request with a diff is denied by
-        /// `builtin.reviewer_read_only`. After #254 a diff path that P4-1 did not allow, that was
-        /// protected configuration, that had a leading `~` or braces, or that was too long, too
-        /// deep or over `MAX_CHECKED_PATHS` made the request `unclassified`, so denied; now every
-        /// diff that sets `diff_not_allowed` is denied.
+        /// `builtin.reviewer_read_only`. After #254 a diff path went through every location
+        /// check, so any reason that makes a location unclassified (for example P4-1 not allowing
+        /// it, protected configuration, a leading `~` or braces, a path too long or too deep, too
+        /// many paths, or for read and search a path that cannot be inspected) made such a
+        /// request `unclassified`, so denied; now any diff under a kind other than edit is
+        /// denied, which is stricter.
         #[test]
         fn reviewer_denies_reads_with_diffs() {
             use agentdock_core::SessionRole;

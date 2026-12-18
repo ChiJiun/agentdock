@@ -217,10 +217,11 @@ fn auto_stands(class: PolicyClass, ex: &AutoExclusions) -> bool {
 /// before any user rule or path check is consulted. An allow-list, not a list of denied classes:
 /// a class added later is denied for a reviewer until someone decides otherwise. A `read_only`
 /// request goes through [`decide`] unchanged, unless `ex.diff_not_allowed`: then it is denied
-/// as well (review of #256). After #254 only a diff path that P4-1 did not allow made such a
-/// request `unclassified`, so denied; now every `read_only` request with `diff_not_allowed` is
-/// denied, and a diff under a kind other than `edit` always sets it, whatever its path
-/// (`diff_outside_edit_never_auto`), which is stricter than #254.
+/// as well (review of #256). After #254 a diff path went through every location check, so any
+/// reason that makes a location unclassified (for example P4-1 not allowing it, protected
+/// configuration, a leading `~` or braces, a path too long or too deep, too many paths, or for
+/// read and search a path that cannot be inspected) made such a request `unclassified`, so
+/// denied; now any diff under a kind other than edit is denied, which is stricter.
 pub fn decide_reviewer(
     class: PolicyClass,
     paths: PathVerdict,
