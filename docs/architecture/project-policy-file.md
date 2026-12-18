@@ -24,6 +24,8 @@ A small, machine-readable file that lets a repository say how careful an agent-d
 
 A tier never makes AgentDock less strict than tier 2's defaults in alpha.
 
+Note 2026-12-18 ([ADR-0007](../decisions/0007-approval-modes.md), P4-8): a project of tier 3 or 4 caps the task approval mode at `auto`; `skip_confirmations` does not apply there, and a tier read error counts as tier 4. A tier still only tightens.
+
 Until P2-10b merges, nothing writes a project's tier (no command appends `project.policy_tier_changed`), so every project reads as tier 2 and the tier 3 and tier 4 rows above never trigger in alpha. The enforcement (`tighten` at every approval decision) is wired before that, so it applies as soon as a tier can be set.
 
 Scope (AgentDock ADR-0002 APR-11): the tier changes only approval requests that reach AgentDock (ACP permission requests) and operations AgentDock runs itself (`execute_guarded`). It does not change an agent runtime's own permission settings; an agent in its own bypass or full-access mode is not governed by it.

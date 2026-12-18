@@ -118,7 +118,7 @@ End-to-end status as each PR description reports it (all four PRs are OPEN and u
 
 ### Approval policy (from PR #6 `approval-rules`, head `39514c18`)
 
-- APR-1. Policy runs in the Rust backend before any auto-approve or "full access" path. An extension may tighten (ask/deny) but never approve.
+- APR-1. Policy runs in the Rust backend before any auto-approve or "full access" path. An extension may tighten (ask/deny) but never approve. *Note 2026-12-18: superseded in part by [ADR-0007](0007-approval-modes.md): "never approve" now applies to extensions only; the AgentDock backend may approve under the skip-confirmations rules of that ADR.*
 - APR-2. **Fail closed.** Evaluator timeout, exception, or input above a size cap (Acpira: 16 KiB) results in "ask", never "allow". (Acpira treated a hook timeout as "no opinion", which made a slow rule an approval.)
 - APR-3. Bounded evaluation time on hostile input: e.g. `'echo ' + 'git '.repeat(30000) + '; gh pr merge 6 --squash --auto'` and glob `*a*a*a*a*a*a*a*a*a*ab` against 40 `a` characters must finish within a fixed budget; no backtracking regex in the policy path.
 - APR-4. Relative targets resolve against the session cwd plus `cd`/`pushd`/`Set-Location` within the same command line; an unknown directory (`cd $DIR`, `cd -`) on a write/delete gives "ask".
@@ -127,7 +127,7 @@ End-to-end status as each PR description reports it (all four PRs are OPEN and u
 - APR-7. An execute request whose command cannot be recovered gives "ask".
 - APR-8. GitHub writes outside `gh`: `curl`/`wget`/`Invoke-RestMethod` non-GET to `api.github.com`; read-only `gh api graphql` queries pass; repo allow-lists keep the host (GitHub Enterprise is a different repo).
 - APR-9. Project-level config (editable by the agent) can only add rules; user-level config is the only place to relax; policy files themselves are protected.
-- APR-10. Default "ask" set: delete files, discard changes, push, force push, branch/tag delete, config files, `gh pr merge` (auto, squash, rebase), repo delete, foreign repo.
+- APR-10. Default "ask" set: delete files, discard changes, push, force push, branch/tag delete, config files, `gh pr merge` (auto, squash, rebase), repo delete, foreign repo. *Note 2026-12-18: per [ADR-0007](0007-approval-modes.md) this default ask set applies to the `ask` and `auto` approval modes; in `skip_confirmations` the listed categories are approved except for the cases that ADR keeps (questions, `allow_always`-only requests, structural path denials, AgentDock's own secret-file and fs-scope checks).*
 - APR-11. **Honest scope.** Agent-native bypass modes (Claude Code `bypassPermissions`, Codex full access) never send permission requests; the UI must say AgentDock does not enforce policy in those modes (PRD: no misleading capability claims). Command parsing is defense in depth; the hard guarantee applies only to operations AgentDock itself performs.
 
 ### Worktree per task (from PR #5 `worktree-sessions`, head `5d5080fb`)
@@ -147,7 +147,7 @@ End-to-end status as each PR description reports it (all four PRs are OPEN and u
 
 ### Review/PR/CI loop (from PR #4 `pr-loop`, head `a92cf8af`; four review rounds, five commits)
 
-- PRL-1. Merge only when the latest review round is "mergeable" **and** the reviewed SHA equals the PR head **and** the reviewed base equals the current base; merge with `gh pr merge --merge --match-head-commit <sha>` and then confirm the PR state is `MERGED`. Human approval stays mandatory in AgentDock (PRD: no auto-merge).
+- PRL-1. Merge only when the latest review round is "mergeable" **and** the reviewed SHA equals the PR head **and** the reviewed base equals the current base; merge with `gh pr merge --merge --match-head-commit <sha>` and then confirm the PR state is `MERGED`. Human approval stays mandatory in AgentDock (PRD: no auto-merge). *Note 2026-12-18: superseded in part by [ADR-0007](0007-approval-modes.md): a merge needs a human by default; in `skip_confirmations` mode it is the user's advance authorization, recorded per request, and the evidence checks (reviewed SHA equals head, base unchanged) still apply.*
 - PRL-2. Every round uses a fresh reviewer session (not a fork) whose brief holds only PR URL/branch/head, the original requirement and the reviewer focus notes; the verdict block is nonce-delimited and exactly one block is accepted.
 - PRL-3. Mandatory stop conditions come from one pure function over raw facts: max rounds, same issue category in two consecutive rounds, same CI check failing twice, reviewer conflict, history rewrite (compare not `ahead`/`identical`, or compare failure). All true conditions are shown together; consent tokens are narrow (per round, per head, per SHA range); resuming requires explicit confirmation.
 - PRL-4. Policy is snapshotted when a loop starts; relaxing settings needs confirmation, tightening applies immediately.

@@ -98,7 +98,7 @@ A green proof run is evidence only if the dangerous states were reached:
 | Model element | AgentDock runtime counterpart | Mapping risk |
 | --- | --- | --- |
 | `head[t]` | Host-observed task/worktree/integration-tree head | UI may show a stale head; host observation is authoritative |
-| `GrantApproval` | Host/user approval decision with fingerprint | An agent message must never create approval |
+| `GrantApproval` | Host/user approval decision with fingerprint | An agent message must never create approval *Note 2026-12-18: also covers the mode-driven policy approval of P4-8 (ADR-0007); the model does not separate actor, class or mode and does not cover mode switching.* |
 | `RecordEvidence` | Runner-observed check/review/CI evidence | Agent self-report is not evidence |
 | `Claim` | Durable integration-owner claim | Claim expiry/restart recovery must be explicit |
 | `Start` | Guarded execution start after policy approval | Must consume approval atomically with start intent |

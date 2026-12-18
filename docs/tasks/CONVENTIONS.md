@@ -134,14 +134,14 @@ agentdock-mock-agent → serde_json only (raw NDJSON; no SDK, no other agentdock
 
 ## 6. Global safety invariants (no packet may break them)
 
-1. **Agent text never authorizes anything.** Only `user` or `policy` actors approve/deny; only orchestrator/integration write operation or check results (ADR-0003 §6; `docs/contracts/checkpoint-and-replay.md` Rule 11).
+1. **Agent text never authorizes anything.** Only `user` or `policy` actors approve/deny; only orchestrator/integration write operation or check results (ADR-0003 §6; `docs/contracts/checkpoint-and-replay.md` Rule 11). *Note 2026-12-18: automatic approvals of the `skip_confirmations` mode are actor `policy` with rule id `builtin.mode.skip_confirmations`, never `user` ([ADR-0007](../decisions/0007-approval-modes.md)).*
 2. **Persist before acting.** Events that authorize a side effect are committed before the effect (`persist_then_act`); state changes are committed before the UI is told (`persist_then_report`).
 3. **No automatic replay of non-repeatable operations after a crash** (push, PR, merge, delete, destructive command).
 4. **Every path goes through the `agentdock-policy` scope check** (P4-1) before it is read, written or used as a child cwd; no hand-written `starts_with` comparisons.
 5. **Child process environments use an allow-list**; never inherit the whole environment. Variables that retarget Git/GitHub (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GH_HOST`, `GH_REPO` …) are removed. Exception (owner decision 2026-12-16, P9-4): the hash-verified AgentDock installer launched by `update_install` inherits AgentDock's own environment minus the Git/GitHub retargeting variables, because NSIS `/R` relaunches the app with the installer's environment; see P9-4 §11.
 6. **Never read, log or return** `.env`, credentials, SSH private keys or tokens. Redact before writing events (P2-7).
 7. **Never claim what is not true**: no subscription quota display; when an agent runs in its own bypass/full-access mode the UI says "Policy not enforced" (`docs/ux/states-and-indicators.md` §9); an external session is called reattachable only when its capability says so.
-8. No automatic merge, force push, branch or worktree deletion; these are single operations a user explicitly approves, and alpha implements no merge.
+8. No automatic merge, force push, branch or worktree deletion; these are single operations a user explicitly approves, and alpha implements no merge. *Note 2026-12-18: "a user explicitly approves" is satisfied in the `skip_confirmations` approval mode by the user's advance authorization, recorded on every request as `approval.resolved{actor: policy, approval_mode}`; the default is still per-operation approval ([ADR-0007](../decisions/0007-approval-modes.md)).*
 
 ## 7. Windows pitfalls (check in every packet)
 
