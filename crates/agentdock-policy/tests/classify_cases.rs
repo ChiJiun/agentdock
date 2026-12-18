@@ -4703,7 +4703,7 @@ mod classify_cases {
                     NONE,
                 ),
                 // Known limitation (review of #256): a diff names no location, so the request is
-                // `unclassified` ("edit or delete without a path") and a user Deny rule of
+                // `unclassified` ("edit, delete or move without locations") and a user Deny rule of
                 // `workspace_edit` does not match it: it asks instead of being denied.
                 (
                     "known limitation: edit with a diff and no location",
@@ -5256,11 +5256,9 @@ mod classify_cases {
             // and the request asks (P4-7 packet §1 Note).
             let diff_only = row("known limitation: edit with a diff and no location");
             assert_eq!(auto(&diff_only), PolicyDecision::AskUser);
-            assert!(
-                !matches!(
-                    engine(&diff_only, &rule_file("deny")),
-                    PolicyDecision::Deny { .. }
-                ),
+            assert_eq!(
+                engine(&diff_only, &rule_file("deny")),
+                PolicyDecision::AskUser,
                 "{:?}",
                 diff_only.reasons
             );
@@ -5457,7 +5455,10 @@ mod classify_cases {
         }
 
         /// Review of #256: a reviewer's `read_only` request with a diff is denied by
-        /// `builtin.reviewer_read_only`, as #254 did by making it `unclassified`.
+        /// `builtin.reviewer_read_only`. After #254 a diff path that P4-1 did not allow, that was
+        /// protected configuration, that had a leading `~` or braces, or that was too long, too
+        /// deep or over `MAX_CHECKED_PATHS` made the request `unclassified`, so denied; now every
+        /// diff that sets `diff_not_allowed` is denied.
         #[test]
         fn reviewer_denies_reads_with_diffs() {
             use agentdock_core::SessionRole;
