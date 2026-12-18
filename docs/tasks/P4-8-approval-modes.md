@@ -67,7 +67,7 @@ Release target (Owner decision 2026-12-18, O6): **`v0.1.0-alpha.2`**. PR 3a must
 
 - Never put the agent into its own skip mode; never call `session/set_mode` to change a permission mode; `FORBIDDEN_PERMISSION_MODES` is not shortened (APR-11, P3-10 line 123).
 - `AUTO_APPROVABLE` (still 3 classes), `requires_user`, `tighten`, `exclude_from_auto` and `decide*` are not changed; `auto_approvable_is_exactly_three`, `tighten_never_loosens` and `decide_call_sites.rs` pass unchanged. Skip mode is a separate outer layer, not a loosening of existing functions.
-- `actor: user` is never used for an automatic approval (P4-7 A4, CONVENTIONS line 137).
+- `actor: user` is not used for an automatic approval: `resolve_locked(.., ActorKind::Policy, ..)` takes only a `FinalDecision` (§5), and the store accepts a skip approval only from actor `policy` (M1); tests `skip_approval_is_written_by_policy_actor` (PR 3a) and the M1 pair of PR 1c (P4-7 A4, CONVENTIONS line 137).
 - AgentDock's own protections stay as they are, by owner decision O1 and O2(b): the `commit_all` refusal of secret files (`crates/agentdock-integrations/src/git/write.rs`), the pre-push `range_sensitive_files` / `SensitiveFilesInRange`, and the ACP client fs `WorkspaceScope` / `SecretPath` (`client_fs.rs`). They are not approval cards.
 - Policy never answers a question card (P4-5 lines 19–20).
 - No new `ActorKind` (coordinator decision: keep `policy` + a reserved rule id + the `approval_mode` field; the alternative `ActorKind::Mode` would touch every actor allow-table).
@@ -80,7 +80,7 @@ Release target (Owner decision 2026-12-18, O6): **`v0.1.0-alpha.2`**. PR 3a must
 | ID | Decision | Reason |
 | --- | --- | --- |
 | D1 | Old events and rows are always read as `auto` (migration backfill for existing rows; the projector writes `auto` explicitly for an old `task.created` and for **every `project.registered`**, so a rebuild gives the same result); new events always carry the mode. The projector also records whether the `task.created` carried the mode (`approval_mode_source` NULL means an old task); M4 uses that boundary | Old replays keep their behaviour; rebuild equals append |
-| D2 | A project default affects only tasks created afterwards, never existing tasks | Same as changing Claude Code settings not affecting a running session |
+| D2 | A project default affects only tasks created afterwards: the task mode is read from the task row, never from the project; test `project_default_change_leaves_existing_task_mode` (PR 3b) | Same as changing Claude Code settings not affecting a running session |
 | D3 | Tier 3 / 4 projects cap the effective mode at `auto` (`effective = tier∈{3,4} && mode==skip ? auto : mode`); store M3 checks the tier as well; a tier read error counts as tier 4 | Keeps "a tier only tightens"; alpha projects are tier 2 (`P4-7…md:97`), so it does not trigger in practice |
 | D4 | Switching **to `skip_confirmations`** (effective mode skip, not capped by tier) approves the task's pending non-question, non-exception cards in the same tx; the confirmation dialog shows the count. A switch ask→auto does **not** approve pending cards (they stay pending) | The owner's "no approval card at all"; keeps M5 consistent |
 | D5 | (a tier raised to 3 / 4 after an approval and before Start does not invalidate an already approved skip grant; P2-10b is told in §11) Tightening never withdraws already-resolved requests; host grants that the new mode would not approve and that have not Started are recorded `invalidated` in the same tx (adversarial review C5 unified the scope) | PRL-4 "tightening applies immediately" |
@@ -407,7 +407,7 @@ All rules read only the projection "at the time of application" (CONVENTIONS rul
 - **Timeline** (PR 5b): one row per mode switch; an approval with `policy_rule_id == builtin.mode.skip_confirmations` shows a compact row "Approved automatically (Skip confirmations): {title}"; a supersede retry is marked "retry".
 - **Policy-not-enforced note:** the persistent note and chip of UX-76 (#26, UX F8 / §9) do not exist on main ("Policy not enforced" appears only in `AdapterSettings.tsx` 396). PR 5a therefore only adds the i18n key `approvalMode.policyNotEnforced.skipSentence` ("AgentDock approves the operations it performs itself on your behalf and records each one; pushing to the default branch and cleaning up a finished task still ask" / the zh equivalent) and registers the open item in `docs/tasks/ui-mount-map.md` "Not yet covered"; the component and its Vitest belong to the #26 packet.
 - Antigravity: the owner asked to align the UI with Antigravity where possible. Antigravity offers permission presets at global, project and conversation level (including a "Turbo" preset, selected in the composer), see P8-8 "Deviations from Antigravity" row 2 (PR #263). This packet's three modes with a project default, a per-task choice and a header chip correspond to those levels; the chip sits in the task header, not in the composer, and the exception list of skip mode (cards that stay) is AgentDock's own. Not re-verified against the current Antigravity UI.
-- The text is distinguished from `SessionConfigBadge` (the mode the agent itself reports): always written "AgentDock approval mode".
+- The text is distinguished from `SessionConfigBadge` (the mode the agent itself reports): the label text is the i18n key `approvalMode.label` ("AgentDock approval mode"); Vitest `approval_mode_chip_uses_agentdock_label` (PR 5a).
 - The mode lives only in the store projection; the frontend writes no local settings (adversarial review A4).
 
 Copy drafts (these are product strings, so the zh-TW column stays in Chinese; adjusted by the O1–O5 answers above; the banner now also names the refused secret-file reads of O2b):
@@ -419,13 +419,13 @@ Copy drafts (these are product strings, so the zh-TW column stays in Chinese; ad
 | `approvalMode.auto` | 自動（依類別） | Auto (by category) |
 | `approvalMode.skip` | 略過確認 | Skip confirmations |
 | `approvalMode.desc.ask` | 每個權限請求都等你決定。 | Every permission request waits for you. |
-| `approvalMode.desc.auto` | 依「設定 → 核准」開啟的類別自動核准；推送、刪除、強制推送等其餘請求仍會詢問。 | Approves the categories turned on in Settings → Approvals; push, delete, force push and everything else still asks. |
+| `approvalMode.desc.auto` | 依「設定 → 核准」開啟的類別自動核准；推送、刪除、強制推送等其餘請求仍會詢問。 | Approves the categories turned on in Settings → Approvals; a request that no Allow rule covers (push, delete, force push, git and the other `AutoExclusions`) still asks. |
 | `approvalMode.desc.skip` | AgentDock 會自動核准這個任務的權限請求，包含強制推送、刪除分支、merge，並逐筆記在事件紀錄。 | AgentDock approves this task's permission requests, including force push, branch deletion and merge, and records each one. |
 | `approvalMode.banner.skip` | 略過確認已開啟。仍會停下來問你：看起來像選擇題的請求、只提供「一律允許」的請求、路徑太多或太長而無法檢查的請求、AgentDock 自己推送到預設分支、agent 自己執行 git push 而專案要求走 PR 時、已結束 task 的清理。仍會直接拒絕：刪除專案根目錄、網路路徑等格式不安全的路徑、AgentDock 自己的設定與資料檔、你自己寫的拒絕規則；若設定檔 policy.json 讀不到，會改用「自動」模式。會自動核准：agent 自己的強制推送、tier 0 專案中 agent 自己推到預設分支、agent 自己發出的寫檔請求（包含 worktree 外與其他任務的 worktree）與讀檔請求（包含 .env、金鑰）、無法辨識的指令。agent 透過 AgentDock 檔案介面寫檔仍限 worktree 內、讀取疑似機密檔仍會被拒；commit 或 push 含疑似機密檔仍會被擋。agent 自己執行的程式本來就不經 AgentDock 攔截。 | Skip confirmations is on. Still asks you: requests that look like a choice, requests that only offer "always allow", requests with too many or too long paths to check, AgentDock's own push to the default branch, an agent's own `git push` when the project requires a pull request, and cleanup of a finished task. Still refused: deleting the project root, network and other unsafe path forms, AgentDock's own settings and data files, and your own deny rules; if the policy.json file cannot be read, "Auto" is used instead. Approved automatically: the agent's own force push, the agent's own push to the default branch in a tier-0 project, the agent's own write requests (including outside the worktree and into other tasks' worktrees) and read requests (including .env and keys), and commands AgentDock cannot recognize. Writes through AgentDock's file interface stay inside the worktree and reads of likely secret files through it are still refused; commits or pushes with likely secrets are still blocked. What the agent runs on its own was never intercepted by AgentDock. |
 | `approvalMode.noQuestions` | 這個 agent 尚未支援提問卡；需求不明確時，它會直接在對話中問你，或以選擇題請求的形式停下來。 | This agent has no question cards yet; when unsure it asks in the conversation or stops on a choice-style request. |
 | `approvalMode.confirm.title` | 切換為「略過確認」？ | Switch to "Skip confirmations"? |
 | `approvalMode.confirm.body` | 之後的權限請求，以及目前 {n} 張待核准卡，會自動核准，效果可能無法復原。可隨時切回。 | Future requests and the {n} pending cards will be approved automatically; their effects may not be reversible. You can switch back at any time. |
-| `approvalMode.tightened` | 已切換為「{mode}」。已核准的動作不會撤回。 | Switched to "{mode}". Actions already approved are not undone. |
+| `approvalMode.tightened` | 已切換為「{mode}」。已核准的動作不會撤回。 | Switched to "{mode}". Actions already approved are not undone (D5: tightening does not withdraw resolved requests; test `tighten_does_not_withdraw_resolved_approvals`, PR 3b). |
 | `approvalMode.capped` | 此專案為 Tier {tier}，略過確認不適用，依「自動」處理。 | This project is Tier {tier}; Skip confirmations does not apply and Auto is used. |
 | `approvalMode.changed` | 核准模式已從「{from}」改為「{to}」 | Approval mode changed from "{from}" to "{to}" |
 | `approvalMode.autoApproved` | 已自動核准（略過確認）：{title} | Approved automatically (Skip confirmations): {title} |
@@ -493,9 +493,10 @@ The same human-only (force_push) `approved{policy, builtin.mode.skip_confirmatio
 - `skip_standard_options_approves`: the options of fixture `01-happy-path-pr.jsonl` line 12, `[allow_once, allow_always, reject_once]` (precondition: assert that these options were recorded on `approval.requested`), are approved in skip; paired with `skip_choice_shaped_asks`.
 - `skip_scope_deny_with_user_deny_rule_denies`: a `{class: workspace_edit, decision: deny}` rule plus an edit outside the worktree is denied in skip. It runs the real `classify` and `ApprovalService` (not a hand-built `ModeInputs`) and asserts that the recorded `classified_kind` of the request is `unclassified`; precondition: the same request without that rule is approved in skip. Mutation: look up the rules by the classified class only (M-16) must fail it.
 - `skip_agent_git_push_pr_required_asks` (X2): an `acp_permission` `git push` with `delivery_pr_required` shows a card in skip; `skip_host_task_branch_push_approves` (the `host_policy` push of the task branch in the same setup is approved); `delivery_pr_required_defaults_true_when_unreadable` (Legacy, unreadable, and before P2-11).
-- `skip_default_branch_push_asks` (X1).
+- `skip_default_branch_push_asks` (X1): this test arrives with P2-11 PR 8a, when the `DefaultBranchPush` kind exists; until then X1 is stated in the packet and enforced by store rule M3's text only, which is a **Known limitation of alpha.2** (no kind, so nothing to approve).
 - `skip_allow_always_only_asks` (O4 = A).
 - `skip_scope_deny_approves`, `skip_delete_root_denies`, `skip_hand_deny_rule_denies`, `skip_reviewer_write_denies`.
+- `skip_approval_is_written_by_policy_actor`: the automatic approval event has actor `policy` (precondition: a user-resolved approval has actor `user`).
 - `skip_never_sends_set_mode`: skip never calls `session/set_mode`; `forbidden_modes_are_refused_even_when_offered` still passes.
 - `skip_host_push_requires_checks`: Start does not happen when checks have not passed (precondition: with checks passed the same flow Starts, and `approval.resolved{policy, builtin.mode.skip_confirmations}` has been written in both runs).
 - `commit_all_secret_refusal_unchanged_in_skip` and `range_sensitive_files_unchanged_in_skip` (O1 = keep).
@@ -506,6 +507,7 @@ The same human-only (force_push) `approved{policy, builtin.mode.skip_confirmatio
 
 ### PR 3b (adversarial)
 
+- `project_default_change_leaves_existing_task_mode` and `tighten_does_not_withdraw_resolved_approvals` (each with the opposite case as precondition: a task created after the change takes the new default).
 - Switch ask→auto with a pending card: nothing is approved, the card stays pending and `set_mode` succeeds.
 - Switch to skip: the mode event and the pending resolves are in the same tx; after an injected tx failure neither exists (precondition: at least one pending card existed before the switch, and the seq order is asserted).
 - When switching to skip, Q-shape / question / allow_always-only pending cards stay pending.
@@ -524,6 +526,8 @@ The same human-only (force_push) `approved{policy, builtin.mode.skip_confirmatio
 - Round trip: IPC `ask` → event → TaskRow → `apply_mode`, with `ui.auto.command` still showing a card (A2).
 
 ### PR 5a / 5b (Vitest)
+
+- `approval_mode_chip_uses_agentdock_label`: the chip text is the `approvalMode.label` string, not the agent's `SessionConfigBadge` text (precondition: the badge keeps its own text).
 
 - The chip shows in all three modes and a terminal state cannot be switched; in skip the banner appears and has no close button; ask / auto have no banner.
 - The dialog for switching to skip has default focus on "Cancel"; after cancel no IPC is sent.

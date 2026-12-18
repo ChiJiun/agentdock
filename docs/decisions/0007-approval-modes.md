@@ -20,7 +20,7 @@ Related: [ADR-0002](0002-source-reuse.md) (APR-1, APR-10, APR-11, PRL-1, PRL-4),
 
 `ApprovalMode` has three values, from strict to loose: `ask` < `auto` < `skip_confirmations`.
 
-- `ask`: every permission request waits for the user (an auto-approve rule never approves).
+- `ask`: every permission request that policy does not deny waits for the user; no rule approves (mechanism: `apply_mode` returns AskUser for an Approve in `ask`; property test "ask never Approves", P4-8 PR 2).
 - `auto`: today's P4-7 behaviour, unchanged: the three switched-on categories are approved, everything else asks.
 - `skip_confirmations`: the AgentDock backend approves every permission request on the user's behalf, except the cases of §4 and §5, and records each one.
 
@@ -32,7 +32,7 @@ Skip confirmations is AgentDock's decision, not the agent's. AgentDock does not 
 
 ### 3. Every automatic approval is recorded, by `policy`
 
-Each request still writes `approval.requested` first. The automatic answer is `approval.resolved{actor: policy, policy_rule_id: builtin.mode.skip_confirmations, approval_mode: skip_confirmations}`, committed before the agent is answered, choosing only `allow_once` (never `allow_always`, which would leave a permanent grant in the agent). Actor `user` is never used for an automatic approval, and no new `ActorKind` is added. When a switch to skip confirmations happens, the task's pending approvable cards are approved in the same transaction as the mode event (`mode_change_seq` links them).
+Each request still writes `approval.requested` first. The automatic answer is `approval.resolved{actor: policy, policy_rule_id: builtin.mode.skip_confirmations, approval_mode: skip_confirmations}`, committed before the agent is answered, choosing only `allow_once` (never `allow_always`, which would leave a permanent grant in the agent). Actor `user` is not used for an automatic approval, and no new `ActorKind` is added (store rule M1; tests `skip_approval_is_written_by_policy_actor` and the M1 pair of PR 1c). When a switch to skip confirmations happens, the task's pending approvable cards are approved in the same transaction as the mode event (`mode_change_seq` links them).
 
 ### 4. What skip confirmations still shows or refuses, and what it approves
 
@@ -79,7 +79,7 @@ The store accepts a policy `approved` for a human-only kind or class only when a
 
 | Claim the UI may make | Mechanism | What it does not cover |
 | --- | --- | --- |
-| The current mode is always shown, and every switch is in the event log | Store projection; `task.approval_mode_changed`; a persistent chip | The `ui.auto.*` switches have no event, so an `auto` approval cannot reconstruct their state |
+| The current mode is shown by a persistent chip (UX-96; Vitest in P4-8 PR 5a) and every switch is in the event log | Store projection; `task.approval_mode_changed`; a persistent chip | The `ui.auto.*` switches have no event, so an `auto` approval cannot reconstruct their state |
 | In skip mode every permission request is answered by AgentDock and recorded | `approval.resolved{policy, builtin.mode.skip_confirmations, approval_mode}` committed before the answer | Requests that never reach AgentDock (the agent's own tools and child processes) |
 | The agent is not put into its own bypass mode | `FORBIDDEN_PERMISSION_MODES`; no `session/set_mode` in skip | An agent whose native mode the user sets in the agent itself |
 | Questions, choice-shaped requests (not the standard `[allow_once, allow_always, reject_once]` shape), `allow_always`-only requests, `paths_unchecked`, AgentDock's own `default_branch_push` (X1), an agent's own ordinary `git push` in a `pr_required` project (X2) and terminal-task cleanup (D11) wait for the user | Store rule Q1 and M2/M3, Q-shape, Q5, the `apply_mode` inputs above; tests named in §4 | An agent that asks in plain conversation text (it simply stops in the transcript) |
