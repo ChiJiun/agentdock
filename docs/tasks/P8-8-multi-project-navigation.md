@@ -21,7 +21,7 @@ Owner direction, 2026-12-18 (verbatim): 「還有我希望UI設計與界面功�
 | --- | --- |
 | OQ-8 | Schedule as drafted: C1, C2a, C2b, C3 in `v0.1.0-alpha.2` (P8-8a); C4 and C5 in V1 (P8-8b). |
 | OQ-11 | The owner's two requirement sentences are read as in P2-11 §0 (all three interpretations confirmed). The boundary that "align with Antigravity" means interaction patterns, layout and feature set and **not** its brand, assets, colours or typography is a **coordinator design** (conservative against trademark and trade-dress risk; AGENTS.md itself only bans Claude/Anthropic brand assets); visual style is left to the UX audit and AgentDock's own tokens. The owner can widen it. |
-| OQ-12 | **A**: keep every deviation of the table "Deviations from Antigravity" below (no approve shortcut, no Turbo-like picker or Remote Agents, ACP only, `Ctrl+J` / `Ctrl+/` / `Alt+1…9` kept, no Ctrl+Alt bindings). Rows 1–4 are safety or architecture limits and stay in every option. |
+| OQ-12 | **A**: keep every deviation of the table "Deviations from Antigravity" below (no approve shortcut; P8-8 adds no Turbo-like picker or Remote Agents, and the per-task approval mode is P4-8's, whose `skip_confirmations` is the Turbo-like choice; ACP only, `Ctrl+J` / `Ctrl+/` / `Alt+1…9` kept, no Ctrl+Alt bindings). Rows 1–4 are safety or architecture limits and stay in every option. |
 
 ### Goals
 
@@ -55,7 +55,7 @@ Owner direction, 2026-12-18 (verbatim): 「還有我希望UI設計與界面功�
 
 ### Deviations from Antigravity (intentional)
 
-Owner decision 2026-12-18, OQ-12 = A: every row is kept.
+Owner decision 2026-12-18, OQ-12 = A: rows 1–14 (the draft's table) are kept. Row 15 was added by the coordinator after review round 1; it is not in the scope of OQ-12 (README item 43).
 
 | # | Antigravity (source) | AgentDock | Reason |
 | --- | --- | --- | --- |
@@ -73,7 +73,7 @@ Owner decision 2026-12-18, OQ-12 = A: every row is kept.
 | 12 | Inbox Mode with Inbox / Resolved and 7-day auto-resolve (media only) | Items leave when their attention clears; no Resolved section, no time-based resolution | Details 未查證; attention is derived from events (P8-1) |
 | 13 | No top-bar inbox documented in 2.x | P8-2's top-bar popover stays next to the sidebar Inbox mode | Already specified; reachable while the sidebar is collapsed (`information-architecture.md` §3) |
 | 14 | Archive from the sidebar on hover (changelog v2.35.x, v2.28.2) | Not in P8-8 (V2) | Archive semantics (`states-and-indicators.md` §5) are not implemented |
-| 15 | A parent conversation keeps showing "working" while a child or reviewer runs | `review` is always in the "needs you" group in alpha.2 (`groupTasks.ts` `BY_STATE.review`); no rule change in C2a | Not changing grouping rules in this packet; revisit with P8-1's attention reasons |
+| 15 (coordinator decision 2026-12-18, pending owner) | A parent conversation keeps showing "working" while a child or reviewer runs | `review` is always in the "needs you" group in alpha.2 (`groupTasks.ts` `BY_STATE.review`); no rule change in C2a | Not changing grouping rules in this packet; revisit with P8-1's attention reasons |
 
 ### Related follow-ups (out of scope; one line each)
 

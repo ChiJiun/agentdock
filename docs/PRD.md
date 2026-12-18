@@ -27,7 +27,7 @@ This product is not a Claude/Anthropic clone and should not copy protected asset
 4. See tool calls, diffs, tests, approvals and PR/CI states without losing chat context.
 5. Assign separate agents for implementation and independent review.
 6. Continue remote work after the desktop UI disconnects, without replaying non-idempotent operations.
-7. Track per-task API cost where measurable; indicate subscription quota as unknown when the provider does not expose it. *Note 2026-12-18: subscription quota is shown when the agent reports it over ACP (used percentage only), otherwise unknown ([ADR-0009](decisions/0009-provider-reported-quota.md)).*
+7. Track per-task API cost where measurable; indicate subscription quota as unknown when the provider does not expose it. *Note 2026-12-18: planned (P3-14b, V1; not implemented in alpha): subscription quota will be shown when the agent reports it over ACP (used percentage only), otherwise unknown; Claude's quota is hidden (owner decision OQ-5) ([ADR-0009](decisions/0009-provider-reported-quota.md)).*
 
 ## 5. UX information architecture
 

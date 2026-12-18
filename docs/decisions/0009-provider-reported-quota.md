@@ -32,9 +32,9 @@ A new event `quota.reported` (actor adapter) carries a `ProviderQuotaObservation
 
 - **V1 coverage is limited and stated in the UI:** only agents that report over ACP show quota (today possibly claude-agent-acp and codex-acp); Antigravity, Grok Build, opencode and Gemini CLI show "Not reported by this agent" (OQ-6 = A). Provider-specific readers (Codex App Server `account/rateLimits/read`, `agy usage --json`, OpenCode Go `/v1/usage`, xAI billing) are not built before V2, and none may read credentials.
 - **Claude's quota is hidden in the UI until the terms are clarified** (Owner decision 2026-12-18, OQ-5). Anthropic's Agent SDK documentation says third parties may not offer claude.ai login or rate limits without prior approval. AgentDock only displays what the user's own claude-agent-acp sends and offers no login, but the owner chose to hide it until the reading is settled. The hide is applied in the Rust view model (the IPC returns only a "hidden" marker for that adapter, never the value): the contract and transport still record Claude's events, and lifting the gate is a later owner decision. **The "hide in the view model while still recording and requesting `quota/status`" shape is a coordinator design, not a wording the owner approved**: the owner's OQ-5 answer was "hide Claude's quota until the terms are clarified".
+- ACP quota is unstable (spec opened 2026-12-07). This ADR is written against the ACP schema crate `1.22.0` currently locked and the RFD as read on 2026-12-18; the parser must ignore unknown fields and accept a missing pool list.
 
 **Status of the points in this ADR:** the owner decided OQ-4 (used percent only), OQ-5 (hide Claude), OQ-6 (V1 shows "not reported") and approved the reversal of ADR-0003 §7 for what the agent reports; the closed-schema allow-list, the 15-minute staleness rule, the hide-in-view-model mechanism and the choice between a crate upgrade and raw JSON-RPC are coordinator decisions.
-- ACP quota is unstable (spec opened 2026-12-07). This ADR is written against the ACP schema crate `1.22.0` currently locked and the RFD as read on 2026-12-18; the parser must ignore unknown fields and accept a missing pool list.
 
 ## What this ADR supersedes (annotations, nothing is deleted)
 
@@ -61,7 +61,7 @@ A new event `quota.reported` (actor adapter) carries a `ProviderQuotaObservation
 3. **Read each provider's own CLI or API outside ACP (OQ-6 B).** Not in V1: needs per-provider verification and risks credential handling; revisit when ACP quota leaves Draft.
 4. **Call non-public usage endpoints with the user's token, as some third-party tools do.** Rejected: credential handling and terms risk.
 5. **Show Claude's quota anyway, or ask Anthropic first (OQ-5 alternatives).** Not chosen: the owner chose to hide it until clarified.
-6. **Map `usage_update.cost` to quota.** Rejected: it is a token count or a local estimate.
+6. **Map `usage_update.cost` to quota.** Rejected: `usage_update.cost` is an amount or credits, possibly the agent's own estimate, not a quota percentage of a plan (§2); it is shown as cost, not as quota.
 
 ## Consequences
 
