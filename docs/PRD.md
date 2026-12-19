@@ -35,7 +35,7 @@ This product is not a Claude/Anthropic clone and should not copy protected asset
 - **Project**: repository metadata, branches, worktrees, tasks and sessions.
 - **Session**: model/agent label, conversation stream, tool events, plan, approval prompts, task status, steer/cancel.
 - **Review drawer**: changed file list, diff, tests, reviewer findings, comment-to-agent.
-- **GitHub**: Issue/PR links, checks, remote status; do not auto-merge. *Note 2026-12-18: "do not auto-merge" holds by default; in the `skip_confirmations` approval mode a merge is approved in advance by the user and recorded per request ([ADR-0007](decisions/0007-approval-modes.md)).*
+- **GitHub**: Issue/PR links, checks, remote status; do not auto-merge. *Note 2026-12-18: "do not auto-merge" holds by default; in the `skip_confirmations` approval mode a merge is approved in advance by the user and recorded per request ([ADR-0007](decisions/0007-approval-modes.md)). Approving a merge in skip mode is P4-8 D10, a coordinator decision the owner can overturn; alpha implements no merge.*
 - **Settings**: agent adapters, accounts, providers, workspace scopes, budget, optional SSH targets.
 - **Session Sentinel (navigation bell)**: cross-project attention inbox with concise event-derived summaries, decision prompts, and navigation to the relevant session. Inspired by the existing Acpira fork's notification bell / Ctrl+K switcher PR #7, expanded into an evidence-driven Monitor; see [Issue #15](https://github.com/ChiJiun/agentdock/issues/15).
 
@@ -96,7 +96,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 
 - Reimplementing Claude Code, Codex, or Octomind internals.
 - Full IDE or cross-platform mobile client.
-- Autonomous merge to protected/default branches. *Note 2026-12-18 ([ADR-0007](decisions/0007-approval-modes.md)): in the user's explicit `skip_confirmations` mode AgentDock can merge a PR to the default branch without a per-request confirmation (recorded per request; alpha implements no merge, so this can only trigger from V1). AgentDock's own guarded push to the default branch (P2-11 `default_branch_push`) is human-approved in every mode (mechanism: `HUMAN_ONLY_KINDS` and the exclusion in store rule M3; the test arrives with P2-11 PR 8a, before then the kind does not exist); an agent's own force push and its own push to the default branch in a tier-0 `direct` project are approved in skip mode (owner decision O8, ADR-0007 §4).*
+- Autonomous merge to protected/default branches. *Note 2026-12-18 ([ADR-0007](decisions/0007-approval-modes.md)): in the user's explicit `skip_confirmations` mode AgentDock can merge a PR to the default branch without a per-request confirmation (recorded per request; alpha implements no merge, so this can only trigger from V1). AgentDock's own guarded push to the default branch (P2-11 `default_branch_push`) is human-approved in every mode (mechanism: `HUMAN_ONLY_KINDS` and the exclusion in store rule M3; the test arrives with P2-11 PR 8a, before then the kind does not exist); an agent's own force push and (from V1) its own push to the default branch in a tier-0 `direct` project are approved in skip mode (owner decision O8, ADR-0007 §4).*
 - Guaranteed 24/7 cloud infrastructure or exact subscription quota measurement.
 - Rebranding or copying proprietary Claude UI artwork/assets.
 
