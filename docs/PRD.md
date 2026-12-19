@@ -63,7 +63,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 ### V1.0 — complete SDLC & remote execution
 
 - Worktree-per-task, naming rules, safe cleanup with explicit confirmation.
-- Issue → Plan → Branch/Worktree → Implementation → Verify → Independent Review → PR → CI. *Note 2026-12-18 ([ADR-0008](decisions/0008-workflow-profiles-and-default-branch-push.md)): this is the default flow; a project's workflow profile may shorten it (`direct`: no review and a human-approved push to the default branch, tier 0 only; `solo` and `team`: a review by the same adapter), or lengthen it (independent review, TLA+ gate).*
+- Issue → Plan → Branch/Worktree → Implementation → Verify → Independent Review → PR → CI. *Note 2026-12-18 ([ADR-0008](decisions/0008-workflow-profiles-and-default-branch-push.md)): this is the default flow; a project's workflow profile may shorten it (`direct`: no review and a human-approved push to the default branch, which AgentDock offers only at tier 0 (in skip mode an agent's own commands are covered by ADR-0008 §6); `solo` and `team`: a review by the same adapter), or lengthen it (independent review, TLA+ gate).*
 - GitHub authenticated operations with least privilege and audit trail.
 - Rust remote worker over authenticated SSH with durable task state and reconnect semantics.
 - Clear distinction between view restoration, actual agent session reattach, task resume.
