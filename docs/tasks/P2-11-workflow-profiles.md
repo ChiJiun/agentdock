@@ -130,7 +130,7 @@ PR table. Sizes are estimates of changed lines including tests and excluding fix
 | PR 6b | formal gate | PR 4b, PR 6a | ~400 |
 | PR 7 | reviewer roles | PR 4b, #233 | ~350 |
 | PR 8a-1 | direct-push contract and store: kind `default_branch_push`, identity, `HUMAN_ONLY_KINDS`, DP1–DP6, T48, the store tests of §6 and `m3_skip_approval_of_default_branch_push_refused` | PR 4b, P7-2a, P2-10b PR 2, P4-8 PR 1c | ~400 (code ~170, tests ~230) |
-| PR 8a-2 | the X1 arm in P4-8's `mode.rs` and the X1 row and cases of P4-8 PR 2a's decision-table test and reverse property, the X2 wiring in `approvals.rs`, `skip_default_branch_push_asks`, `x2_agent_push_asks_host_push_approves`, the four `x2_limit_*` tests | PR 8a-1, P4-8 PR 2a, 3a, 3d | ~350 (code ~50, tests ~300) |
+| PR 8a-2 | the X1 arm in P4-8's `mode.rs` and the X1 row and cases of P4-8 PR 2a's decision-table test and reverse property, the X2 wiring in `approvals.rs`, `skip_default_branch_push_asks`, `x2_agent_push_asks_host_push_approves`, the four `x2_limit_*` tests | PR 8a-1, P4-8 PR 2a, 3a, 3d | ~370 (code ~50, tests ~320, including the X1 row and cases added to P4-8 PR 2a's tests) |
 | PR 8b | direct push execution | PR 8a-2 | ~400 (seam: wrapper and `write.rs` / guarded sequence, command and UI) |
 
 - Prerequisites: P2-10b, P8-3, P6-1b, P7-2a (the PR-level detail follows).
