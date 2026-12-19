@@ -14,7 +14,7 @@ Status: Accepted for implementation 2026-12-18 (docs only so far; nothing here i
 | 3 | 直接 push 沒有 store 獨立防線；與 P4-8 M3 交互後被自動核准 | PR 8a store 規則 DP1–DP6（§5 step 8）；`default_branch_push` 加入 `HUMAN_ONLY_KINDS`（`lifecycle.rs` 66–71 與 `validate_fixtures.py`）；明文 P4-8 M3 例外不涵蓋它；OQ-7 建議改 A | 包內處理＋OQ-7＋跨包同步 X1 |
 | 4 | 沒有比對註冊的 remote；`default_branch` 可能過時 | start 前比對正規化的 `remote get-url origin` 與 `remote_origin`（`RemoteChanged`）；`ls-remote --symref origin HEAD` 確認預設分支（`DefaultBranchChanged`），PR 8b 擴充 wrapper 的 `ls-remote` 旗標（已查證目前只允許 `--refs`）；spawn 前再讀一次 URL；負向測試 `direct_push_remote_url_changed_refused`、`direct_push_default_branch_changed_refused` | 包內處理（殘餘競態列 Risks） |
 | 5 | TLA+ 關卡會空洞通過、規則與範例矛盾 | `expect_output`（regex＋`min_matches`，formal check 必填）；取消「不得預期 `[0]`」規則；`inputs` 必須落在 `formal_paths`，否則載入拒絕；新增 `formal_code_paths`；conformance 以輸出要求測試數 > 0（§5 step 6a/6b、§6） | 包內處理 |
-| 6 | `pr_required` 擋不住 agent 自己 push | 兩者都做：P4-8 `apply_mode` 在有效 delivery 為 `pr_required` 時 `git_push` 類別不自動核准（跨包同步 X2）＋UI／ADR-0008 明寫無法辨識的程式擋不住（§1 "Delivery scope"、D23） | 包內處理＋跨包同步 X2 |
+| 6 | `pr_required` 擋不住 agent 自己 push | 兩者都做：P4-8 `apply_mode` 在有效 delivery 為 `pr_required` 時 `git_push` 類別不自動核准（略過模式出卡；盡力而為，ADR-0007 §4）（跨包同步 X2）＋UI／ADR-0008 明寫無法辨識的程式擋不住（§1 "Delivery scope"、D23） | 包內處理＋跨包同步 X2 |
 | 7 | B2 漏了 runtime quota 黑名單；`agentCapabilities` 的 `quota` 可能讓今天的事件被拒 | 新增 B0（實測＋必要時修 `acp_map.rs`）；B2 檔案補 `payload/common.rs`、`payload/mod.rs`、`tests/payload_rules.rs`，例外只限 `$defs/ProviderQuotaObservation` 與一個 capability 旗標（P3-14） | 包內處理（實測待做） |
 | 8 | 手動驗收用本機 bare remote，wrapper 禁止 `file` 傳輸 | 改為擁有者建立的拋棄式 GitHub repo＋CI fake git recorder；驗收證據列出 SHA 與指令輸出（§7） | 包內處理 |
 
