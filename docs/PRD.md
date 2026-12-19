@@ -55,7 +55,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 - Live agent output + typed tool event timeline; start, cancel, recover persisted UI history.
 - Capability-based feature display: never claim external agent session resume if unavailable.
 - Approval prompt with deny/approve; enforcement on actions the workbench controls.
-- Local Git diff and test results; no automatic push. *Note 2026-12-18: no automatic push by default; in the `skip_confirmations` approval mode a push is approved in advance by the user and recorded per request, except AgentDock's own `default_branch_push` (X1) and an agent's own ordinary `git push` in a `pr_required` project (X2, a card) ([ADR-0007](decisions/0007-approval-modes.md)).*
+- Local Git diff and test results; no automatic push. *Note 2026-12-18: no automatic push by default; in the `skip_confirmations` approval mode a push is approved in advance by the user and recorded per request, except AgentDock's own `default_branch_push` (X1); for an agent's own ordinary `git push` in a `pr_required` project AgentDock tries to show a card (X2, best effort) ([ADR-0007](decisions/0007-approval-modes.md)).*
 - SQLite schema with migrations for projects, tasks, sessions, events and approvals.
 - Basic Windows installer/dev flow, logging, accessible keyboard navigation, dark/light themes.
 - Session Sentinel preview UI: bell count represents **human-required decisions**, not ordinary active agents; grouped items navigate to sessions. In the MVP preview, summaries are deterministic and demo-labelled. Live summaries require trusted event sources and policy-controlled decisions.
