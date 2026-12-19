@@ -35,7 +35,7 @@ This product is not a Claude/Anthropic clone and should not copy protected asset
 - **Project**: repository metadata, branches, worktrees, tasks and sessions.
 - **Session**: model/agent label, conversation stream, tool events, plan, approval prompts, task status, steer/cancel.
 - **Review drawer**: changed file list, diff, tests, reviewer findings, comment-to-agent.
-- **GitHub**: Issue/PR links, checks, remote status; do not auto-merge.
+- **GitHub**: Issue/PR links, checks, remote status; do not auto-merge. *Note 2026-12-18: "do not auto-merge" holds by default; in the `skip_confirmations` approval mode a merge is approved in advance by the user and recorded per request ([ADR-0007](decisions/0007-approval-modes.md)). Approving a merge in skip mode is P4-8 D10, a coordinator decision the owner can overturn; alpha implements no merge.*
 - **Settings**: agent adapters, accounts, providers, workspace scopes, budget, optional SSH targets.
 - **Session Sentinel (navigation bell)**: cross-project attention inbox with concise event-derived summaries, decision prompts, and navigation to the relevant session. Inspired by the existing Acpira fork's notification bell / Ctrl+K switcher PR #7, expanded into an evidence-driven Monitor; see [Issue #15](https://github.com/ChiJiun/agentdock/issues/15).
 
@@ -55,7 +55,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 - Live agent output + typed tool event timeline; start, cancel, recover persisted UI history.
 - Capability-based feature display: never claim external agent session resume if unavailable.
 - Approval prompt with deny/approve; enforcement on actions the workbench controls.
-- Local Git diff and test results; no automatic push.
+- Local Git diff and test results; no automatic push. *Note 2026-12-18: no automatic push by default; in the `skip_confirmations` approval mode a push is approved in advance by the user and recorded per request, except AgentDock's own `default_branch_push` (X1); for an agent's own ordinary `git push` in a `pr_required` project AgentDock tries to show a card (X2, best effort) ([ADR-0007](decisions/0007-approval-modes.md)).*
 - SQLite schema with migrations for projects, tasks, sessions, events and approvals.
 - Basic Windows installer/dev flow, logging, accessible keyboard navigation, dark/light themes.
 - Session Sentinel preview UI: bell count represents **human-required decisions**, not ordinary active agents; grouped items navigate to sessions. In the MVP preview, summaries are deterministic and demo-labelled. Live summaries require trusted event sources and policy-controlled decisions.
@@ -96,17 +96,17 @@ AgentDock must support **switching the language of the entire developer-facing w
 
 - Reimplementing Claude Code, Codex, or Octomind internals.
 - Full IDE or cross-platform mobile client.
-- Autonomous merge to protected/default branches.
+- Autonomous merge to protected/default branches. *Note 2026-12-18 ([ADR-0007](decisions/0007-approval-modes.md)): in the user's explicit `skip_confirmations` mode AgentDock can merge a PR to the default branch without a per-request confirmation (recorded per request; alpha implements no merge, so this can only trigger from V1). AgentDock's own guarded push to the default branch (P2-11 `default_branch_push`) is human-approved in every mode (mechanism: `HUMAN_ONLY_KINDS` and the exclusion in store rule M3; the test arrives with P2-11 PR 8a, before then the kind does not exist); an agent's own force push and (from V1) its own push to the default branch in a tier-0 `direct` project are approved in skip mode (owner decision O8, ADR-0007 §4).*
 - Guaranteed 24/7 cloud infrastructure or exact subscription quota measurement.
 - Rebranding or copying proprietary Claude UI artwork/assets.
 
 ## 9. Success gates
 
 - Two independently configured agents can complete a scripted task end-to-end.
-- Concurrent tasks in distinct worktrees cannot accidentally overwrite each other.
+- Concurrent tasks in distinct worktrees cannot accidentally overwrite each other. *Note 2026-12-18 ([ADR-0007](decisions/0007-approval-modes.md)): this guarantee holds in the `ask` and `auto` approval modes; in `skip_confirmations` a tool permission request that writes outside a task's worktree, including into another task's worktree, is approved and recorded.*
 - Denied tool action does not execute, including after UI reload.
 - Session timeline survives desktop restart; unavailable agent resumption is shown explicitly.
-- One human-approved Issue → PR → CI demonstration with logs.
+- One human-approved Issue → PR → CI demonstration with logs. *Note 2026-12-18: this demonstration is run in `ask` or `auto` mode; `skip_confirmations` ([ADR-0007](decisions/0007-approval-modes.md)) is recorded per request but is not the basis of the human-approval claim.*
 - No unsupported claims about real remaining subscription quota.
 
 See [roadmap.md](roadmap.md) for sequencing and concrete tests.

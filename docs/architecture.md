@@ -95,7 +95,7 @@ ACP stable v1 is the first target; v2 was published as a draft in July 2026. Neg
 
 - Tauri capabilities narrow the frontend exposure; **custom Rust commands still must enforce authorization**.
 - Explicit workspace path checks (including symlink resolution), process environment allowlist, no secret logging.
-- Approval for push/merge/destructive config/branch operations. No implicit approval from an LLM message.
+- Approval for push/merge/destructive config/branch operations. No implicit approval from an LLM message. *Note 2026-12-18: in the `skip_confirmations` approval mode the backend approves on the user's advance authorization and records each approval; an LLM message still never approves ([ADR-0007](decisions/0007-approval-modes.md)).*
 - Permissions and environment scopes should be reduced for delegate agents.
 - Treat README, AGENTS.md, tool outputs and issue content as untrusted data unless user-approved as project instructions.
 - SSH host key verification, restricted remote workspaces, bounded CPU/RAM/concurrency.
