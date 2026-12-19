@@ -1,10 +1,10 @@
 # P8-8: Multi-project navigation, aligned with Google Antigravity's interaction patterns — project tree, quick switching, cross-project inbox, project page
 
-> **繁中摘要**：多專案切換（P8-8，依擁有者 12-18「UI 設計與界面功能盡量先以對齊 Antigravity 為路線」）：側欄改成專案樹（專案底下依狀態分組的 task、收合時顯示數量、Pinned 與手動排序）、Ctrl+K／Ctrl+Shift+K／Alt+↑↓ 快速切換、側欄的跨專案「需要你」Inbox 模式、專案頁；每個 PR 附 Antigravity 官方來源，只對齊互動模式、版面與功能，不複製 Google／Antigravity 的品牌、圖示、配色、素材或程式碼；有意不同處（核准較嚴、無核准快捷鍵、不做雲端 Remote Agents、只走 ACP 等）列在 §1「Deviations from Antigravity」，未查證的 Antigravity 細節列在 §11「Unverified」、不當規格。擁有者兩段需求原文已逐字引用於 §1。擁有者 2026-12-18 定案（全部照建議）：OQ-11 三個解讀都確認；OQ-12 A 保留「Deviations from Antigravity」的全部偏離；OQ-8 排程：alpha.2 做 C1、C2a、C2b、C3（P8-8a），C4、C5（P8-8b）在 V1。本包共 6 個 PR（C1、C2a、C2b、C3、C4、C5），分成 P8-8a（C1、C2a、C2b、C3，`v0.1.0-alpha.2`）與 P8-8b（C4、C5，V1）。
+> **繁中摘要**：多專案切換（P8-8，依擁有者 12-18「UI 設計與界面功能盡量先以對齊 Antigravity 為路線」）：側欄改成專案樹（專案底下依狀態分組的 task、收合時顯示數量、Pinned 與手動排序）、Ctrl+K／Ctrl+Shift+K／Alt+↑↓ 快速切換、側欄的跨專案「需要你」Inbox 模式、專案頁；每個 PR 附 Antigravity 官方來源，只對齊互動模式、版面與功能，不複製 Google／Antigravity 的品牌、圖示、配色、素材或程式碼；有意不同處（核准較嚴、無核准快捷鍵、不做雲端 Remote Agents、只走 ACP 等）列在 §1「Deviations from Antigravity」，未查證的 Antigravity 細節列在 §11「Unverified」、不當規格。擁有者兩段需求原文已逐字引用於 §1。擁有者 2026-12-18 定案（全部照建議）：OQ-11 三個解讀都確認；OQ-12 A 保留「Deviations from Antigravity」草稿第 1–14 列的偏離；第 15 列（review 中的 task 一律在「需要你」群組，alpha.2 不對齊「子 agent 執行時父對話仍顯示 working」）是第 1 輪 review 後新增，擁有者 2026-12-19 核可「alpha.2 先接受」；OQ-8 排程：alpha.2 做 C1、C2a、C2b、C3（P8-8a），C4、C5（P8-8b）在 V1。本包共 6 個 PR（C1、C2a、C2b、C3、C4、C5），分成 P8-8a（C1、C2a、C2b、C3，`v0.1.0-alpha.2`）與 P8-8b（C4、C5，V1）。
 
 Issues: #51, new issue to open: "Multi-project navigation" | Gate (#51): none (UI and one backend field) | Model tier: **C1: S/R; C2a, C2b, C4, C5: S; C3: S with a strong review of focus and keyboard rules**
 
-Status: Accepted for implementation 2026-12-18 (docs only so far; nothing here is implemented). Split from the same draft as P2-11 and P3-14; the owner answered OQ-8, OQ-11 and OQ-12 with "全部照建議" (Owner decision 2026-12-18). Line numbers refer to `origin/main` `ec321a4`. The Antigravity sources were collected on 2026-12-17 against App v2.41.2 (no App installed) and were not re-fetched. Re-run the CONVENTIONS §0 rule 6 searches before implementing.
+Status: Accepted for implementation 2026-12-18 (docs only so far; nothing here is implemented). Split from the same draft as P2-11 and P3-14; the owner answered OQ-8, OQ-11 and OQ-12 with "全部照建議" (Owner decision 2026-12-18) and accepted deviation row 15 for alpha.2 on 2026-12-19 ("alpha.2 先接受"). Line numbers refer to `origin/main` `ec321a4`. The Antigravity sources were collected on 2026-12-17 against App v2.41.2 (no App installed) and were not re-fetched. Re-run the CONVENTIONS §0 rule 6 searches before implementing.
 
 | Sub-packet | PRs | Release | Needs |
 | --- | --- | --- | --- |
@@ -21,7 +21,7 @@ Owner direction, 2026-12-18 (verbatim): 「還有我希望UI設計與界面功�
 | --- | --- |
 | OQ-8 | Schedule as drafted: C1, C2a, C2b, C3 in `v0.1.0-alpha.2` (P8-8a); C4 and C5 in V1 (P8-8b). |
 | OQ-11 | The owner's two requirement sentences are read as in P2-11 §0 (all three interpretations confirmed). The boundary that "align with Antigravity" means interaction patterns, layout and feature set and **not** its brand, assets, colours or typography is a **coordinator design** (conservative against trademark and trade-dress risk; AGENTS.md itself only bans Claude/Anthropic brand assets); visual style is left to the UX audit and AgentDock's own tokens. The owner can widen it. |
-| OQ-12 | **A**: keep every deviation of the table "Deviations from Antigravity" below (no approve shortcut; P8-8 adds no Turbo-like picker or Remote Agents, and the per-task approval mode is P4-8's, whose `skip_confirmations` is the Turbo-like choice; ACP only, `Ctrl+J` / `Ctrl+/` / `Alt+1…9` kept, no Ctrl+Alt bindings). Rows 1–4 are safety or architecture limits and stay in every option. |
+| OQ-12 | **A**: keep rows 1–14 of the table "Deviations from Antigravity" below (the draft's rows); row 15 (added after review round 1): "alpha.2 先接受" (2026-12-19) (no approve shortcut; P8-8 adds no Turbo-like picker or Remote Agents, and the per-task approval mode is P4-8's, whose `skip_confirmations` is the Turbo-like choice; ACP only, `Ctrl+J` / `Ctrl+/` / `Alt+1…9` kept, no Ctrl+Alt bindings). Rows 1–4 are safety or architecture limits and stay in every option. |
 
 ### Goals
 
@@ -55,7 +55,7 @@ Owner direction, 2026-12-18 (verbatim): 「還有我希望UI設計與界面功�
 
 ### Deviations from Antigravity (intentional)
 
-Owner decision 2026-12-18, OQ-12 = A: rows 1–14 (the draft's table) are kept. Row 15 was added by the coordinator after review round 1; it is not in the scope of OQ-12 (README item 43).
+Owner decision 2026-12-18, OQ-12 = A: rows 1–14 (the draft's table) are kept. Row 15 was added after review round 1; the owner accepted it for alpha.2 on 2026-12-19 ("alpha.2 先接受").
 
 | # | Antigravity (source) | AgentDock | Reason |
 | --- | --- | --- | --- |
@@ -73,7 +73,7 @@ Owner decision 2026-12-18, OQ-12 = A: rows 1–14 (the draft's table) are kept. 
 | 12 | Inbox Mode with Inbox / Resolved and 7-day auto-resolve (media only) | Items leave when their attention clears; no Resolved section, no time-based resolution | Details 未查證; attention is derived from events (P8-1) |
 | 13 | No top-bar inbox documented in 2.x | P8-2's top-bar popover stays next to the sidebar Inbox mode | Already specified; reachable while the sidebar is collapsed (`information-architecture.md` §3) |
 | 14 | Archive from the sidebar on hover (changelog v2.35.x, v2.28.2) | Not in P8-8 (V2) | Archive semantics (`states-and-indicators.md` §5) are not implemented |
-| 15 (coordinator decision 2026-12-18, pending owner) | A parent conversation keeps showing "working" while a child or reviewer runs | `review` is always in the "needs you" group in alpha.2 (`groupTasks.ts` `BY_STATE.review`); no rule change in C2a | Not changing grouping rules in this packet; revisit with P8-1's attention reasons |
+| 15 (owner accepted for alpha.2, 2026-12-19) | A parent conversation keeps showing "working" while a child or reviewer runs | `review` is always in the "needs you" group in alpha.2 (`groupTasks.ts` `BY_STATE.review`); no rule change in C2a | Not changing grouping rules in this packet; revisit with P8-1's attention reasons |
 
 ### Related follow-ups (out of scope; one line each)
 
@@ -93,18 +93,19 @@ Owner decision 2026-12-18, OQ-12 = A: rows 1–14 (the draft's table) are kept. 
 - P8-8b: P8-8a, P8-2, P2-11.
 - C1, C2a, C3: none. C2b: C2a. C4: C1, and P8-2 or its reason labels. C5: P2-11 PR 4a, P2-10b PR 1, C2b (row menu entry); the approval-mode row shows "not available" until P4-8 PR 5a.
 - C2a rewrites `TaskSidebar.tsx`, which P2-10b PR 2 also edits (tier badge in the project switcher, `TierUpgradeNotice` above "Needs you"): the second to merge rebases and keeps both.
-- Sizes: C1 ~120, C2a ~380, C2b ~300, C3 ~350, C4 ~300, C5 ~300. alpha.2 (OQ-8): C1, C2a, C2b, C3; V1: C4, C5. A UX-audit pass before C2a and C4 merge.
+- Sizes: C1 ~250 (mostly the 15 expected fixtures), C2a ~380, C2b ~300, C3 ~350, C4 ~300, C5 ~300. alpha.2 (OQ-8): C1, C2a, C2b, C3; V1: C4, C5. A UX-audit pass before C2a and C4 merge.
 - Model tier: C1 standard to implement, strong to review (contract). C2a–C5 standard to implement (UI wiring); C3 strong to review (focus and keyboard rules).
 
 ## 3. Files
 
-Summary only; the full list is written when each PR is opened (CONVENTIONS rule 6).
+C2a–C5 list their files below; each PR re-runs the ripple searches of CONVENTIONS rule 6 on the current main before it starts. C1 changes a contract type, so its search and known hits are listed here.
 
 Crate deps used: agentdock-core: serde; agentdock-store: agentdock-core; src-tauri: agentdock-core, serde, tauri
 
 C1 also touches `crates/agentdock-store/src/attention_input.rs` and `TaskFact` in `attention.rs` 126–135 (neither carries `project_id` today) and creates the attention IPC fixture (main has none; name it `src-tauri/tests/fixtures/ipc/attention_items.json`).
 
-- C1: `crates/agentdock-core/src/attention.rs`, `docs/contracts/schema/agentdock.schema.json`, `src-tauri/tests/fixtures/ipc/` attention fixture, `src/ipc/contract.ts`, `src/ipc/contract.test.ts`.
+- C1 ripple search: `rg -n "AttentionItem|\"attention\"" crates src-tauri src docs/contracts`. Known hits on `ec321a4`: `crates/agentdock-core/src/attention.rs`; `crates/agentdock-store/src/attention_input.rs`; `crates/agentdock-store/tests/attention_fixtures.rs` (compares derived items with `expected.json`); the `attention` arrays of the 15 `docs/contracts/fixtures/*.expected.json`; `docs/contracts/validate_fixtures.py` (`Replay.attention` re-derives the items) and `docs/contracts/generate_fixtures.py`; `docs/contracts/attention.md`; `docs/contracts/schema/agentdock.schema.json` 682–694; `src-tauri/src/commands/attention.rs` and `src-tauri/src/commands/tasks.rs`.
+- C1 files: all the hits above, plus `src-tauri/tests/fixtures/ipc/` attention fixture, `src/ipc/contract.ts`, `src/ipc/contract.test.ts`. `project_id` is **required** in the schema (like `task_id`; `AttentionItem` has `additionalProperties: false` and `required: [kind, reason, task_id]`), so the 15 expected fixtures, the Python re-derivation and the Rust derivation all add it in this PR. Reason: one meaning in every layer; an optional field would let the fixtures and the IPC disagree.
 - C2a: `src/components/TaskSidebar.tsx` (+ test), `src/lib/groupTasks.ts` (per-project use only, no rule change), new `src/lib/sidebarPrefs.ts` (+ test), `src/DesktopApp.tsx`, `src/i18n/messages.ts`, `src/styles.css`, `docs/tasks/ui-mount-map.md` (rule 7), `docs/ux/information-architecture.md`.
 - C2b: the same sidebar files, `docs/ux/accessibility.md` §1.
 - C3: new `src/components/QuickSwitcher.tsx` (+ test; desktop data, not the demo `SessionSwitcher`), new `src/lib/shortcuts.ts` (+ test), `src/DesktopApp.tsx`, `src/i18n/messages.ts`, `docs/ux/accessibility.md` §1, `docs/ux/flows.md` F3, `docs/tasks/ui-mount-map.md`, `docs/tasks/README.md` ("Not yet covered" `SessionSwitcher` line).
@@ -113,8 +114,8 @@ C1 also touches `crates/agentdock-store/src/attention_input.rs` and `TaskFact` i
 
 ## 4. Public types and signatures
 
-- `AttentionItem` (`crates/agentdock-core/src/attention.rs` 187–195) gains `project_id` (C1); schema `$defs`, IPC fixture and the `src/ipc/contract.ts` mirror follow. No other contract change.
-- Sidebar preferences in `localStorage` key `agentdock.sidebar.v1` (C2a, C2b): expanded state per project, pinned ids, manual project order, project order mode (Manual / Registration order), "Show done tasks". An unreadable value falls back to defaults and never throws; pins of removed projects or tasks are dropped on load. The frontend never stores approval state here.
+- `AttentionItem` (`crates/agentdock-core/src/attention.rs` 187–195) gains a required `project_id` (C1); schema `$defs`, the contract fixtures, the IPC fixture and the `src/ipc/contract.ts` mirror follow. No other contract change.
+- Sidebar preferences in `localStorage` key `agentdock.sidebar.v1` (C2a, C2b): expanded state per project, pinned ids, manual project order, project order mode (Manual / Registration order), "Show done tasks". An unreadable value falls back to defaults and never throws; pins of removed projects or tasks are dropped on load. The key holds only the fields listed here; approval state is not stored in it (`sidebar_prefs_hold_only_listed_fields`).
 - `src/lib/shortcuts.ts` (C3): a table of `{ keys, action, ariaKeyshortcuts }` for Ctrl+K, Ctrl+Shift+K, Alt+↑/↓, Alt+Shift+P, Alt+Shift+↑/↓, Alt+1…9, Ctrl+J, Ctrl+Shift+J, Ctrl+/, Ctrl+B; each is also written to `aria-keyshortcuts` and the tooltip.
 - No new Tauri command in C1–C4; C5 adds a read-only worktree-table command only if no existing command returns it.
 
@@ -122,13 +123,13 @@ C1 also touches `crates/agentdock-store/src/attention_input.rs` and `TaskFact` i
 
 Each PR below states the Antigravity behaviour it aligns with, its scope and its named tests; the tests are written before the code.
 
-### C1 — backend: project on attention items (~120 lines).
+### C1 — backend: project on attention items (~250 lines, mostly fixtures).
 - Aligns with: one "needs you" list across projects — the 1.x Inbox that gathered conversations from every workspace and showed whether each waits for approval ((official, archived) https://web.archive.org/web/20251201153622/https://codelabs.developers.google.com/getting-started-google-antigravity ), and the 2.x sidebar **Inbox Mode** (name in a changelog fix entry). Each item must carry its project.
-- Scope: `AttentionItem` gains `project_id` (`attention.rs`, schema `$defs`, IPC fixture, `src/ipc/contract.ts` mirror). Rev 2's per-project count field on `project_list` is **dropped**: the sidebar derives counts from `tasks_list` with `groupTasks`, so a collapsed count always equals the size of the expanded group (one function, no second source).
-- Tests: `attention_item_has_project_id` (Rust, one case per `AttentionReason`), IPC fixture round trip, `contract.test.ts` mirror.
+- Scope: `AttentionItem` gains a required `project_id` (`attention.rs`, `attention_input.rs`, schema `$defs`, the 15 contract fixtures and both fixture scripts, IPC fixture, `src/ipc/contract.ts` mirror; §3 lists the search). Rev 2's per-project count field on `project_list` is **dropped**: the sidebar derives counts from `tasks_list` with `groupTasks`, so a collapsed count always equals the size of the expanded group (one function, no second source).
+- Tests: `attention_item_has_project_id` (Rust, one case per `AttentionReason`), `attention_fixtures` and `validate_fixtures.py` pass with `project_id` in every expected item (precondition: removing it from one expected item makes both fail), IPC fixture round trip, `contract.test.ts` mirror.
 
 ### C2a — sidebar: project tree, status groups, live status (~380 lines).
-- Aligns with: 2.x sidebar **Projects** with each project's conversations nested below it ((official) https://codelabs.developers.google.com/getting-started-google-antigravity?hl=en ); conversations **grouped by status** (changelog v2.39.0, features); status icons that tell apart "agent working", "running a background command" and "waiting for you", with the parent staying "working" while a sub-agent still runs (changelog v2.28.0).
+- Aligns with: 2.x sidebar **Projects** with each project's conversations nested below it ((official) https://codelabs.developers.google.com/getting-started-google-antigravity?hl=en ); conversations **grouped by status** (changelog v2.39.0, features); status icons that tell apart "agent working", "running a background command" and "waiting for you", with the parent staying "working" while a sub-agent still runs (changelog v2.28.0; not aligned in alpha.2, deviation row 15).
 - Scope:
   - The sidebar becomes one ARIA `tree` (`accessibility.md` §2 "Sidebar tree"): level 1 projects (registration order until C2b), level 2 AgentDock's four status groups (names from P8-5; Antigravity's group names are 未查證), level 3 tasks. Several projects may be expanded at once; tasks of a collapsed project are not rendered. Expanded state is stored per project in `localStorage` key `agentdock.sidebar.v1`; an unreadable value falls back to defaults and never throws.
   - A collapsed project row shows non-zero counts for `needs_you`, `running`, `queued` (AgentDock addition, §1 "Deviations from Antigravity" row 11).
@@ -136,7 +137,7 @@ Each PR below states the Antigravity behaviour it aligns with, its scope and its
   - **Not aligned in alpha.2 (deviation, added to the table above as row 15):** `groupTasks.ts` maps `review` to `needs_you` by state (`BY_STATE.review`), and C2a changes no rule, so "parent stays working while its reviewer runs" cannot be shown; the row follows the state group. "Parent stays working while a child runs": the row follows `TaskView.attention_reason`. Whether P8-1 reports `agent_working` for a `review` task while its reviewer session runs is 未查證 on the AgentDock side (§11 "Unverified"); if it does not, C2a shows the group status and records the gap — no new IPC in C2a.
   - Selecting a task under another project also selects that project. "+" (add project) and "Manage projects" stay.
 - Keyboard and focus (`accessibility.md` §2): roving tabindex (the sidebar is one Tab stop); ↑/↓, Home/End; → expands or enters, ← collapses or moves to the parent; Enter opens a task (focus to the task heading, current rule) or toggles a project; focus is restored by id across live updates.
-- Tests (`TaskSidebar.test.tsx`): `tree_roles_levels_and_expanded`, `collapsed_project_renders_no_task_rows`, `collapsed_counts_equal_expanded_groups` (fixture with ≥ 3 projects, compared with `groupTasks`), `arrow_keys_move_expand_collapse`, `focus_kept_by_id_on_live_update`, `status_has_text_not_colour_only`, `expanded_state_persisted_and_bad_storage_ignored`, `labels_in_both_locales`.
+- Tests (`TaskSidebar.test.tsx`): `tree_roles_levels_and_expanded`, `collapsed_project_renders_no_task_rows`, `collapsed_counts_equal_expanded_groups` (fixture with ≥ 3 projects, compared with `groupTasks`), `arrow_keys_move_expand_collapse`, `focus_kept_by_id_on_live_update`, `status_has_text_not_colour_only`, `expanded_state_persisted_and_bad_storage_ignored`, `sidebar_prefs_hold_only_listed_fields` (the stored JSON has exactly the listed keys; precondition: every listed key is written after a pin, a reorder and an expand), `labels_in_both_locales`.
 
 ### C2b — Pinned, manual order, "Customize sidebar" (~300 lines).
 - Aligns with: a **Pinned** section holding pinned projects and conversations, and a **Customize Sidebar** menu including **Manual Order** (changelog v2.39.0, features); pin/unpin with `Alt+Shift+P` and reorder sidebar rows with `Alt+Shift+↑/↓` (cheatsheet).
@@ -164,8 +165,8 @@ Each PR below states the Antigravity behaviour it aligns with, its scope and its
 
 ### C5 — Project page (~300 lines).
 - Aligns with: a project as the unit of settings, with its own permission preset defaulting to **Inherit Global** ((official) https://antigravity.google/docs/projects , https://antigravity.google/docs/settings ); three scopes global / project / conversation (https://antigravity.google/docs/permissions ); untrusted folders open in **Restricted Mode** until trusted (https://antigravity.google/docs/workspace-trust ).
-- Scope (read-mostly; every value names its source): workflow profile (P2-11, effective values with source `selected` / `raised_by_tier` / `default_team` / `unreadable`); tier and its source; approval-mode default labelled "project setting" or "inherited from global" (after P4-8; values and writer stay P4-8's); default implementer and reviewer; workspace trust (P3-9 `workspace_trust_status`); read-only worktree table (task, branch, state, path, dirty) (`information-architecture.md` 67–68). Entries: the sidebar project row menu "Project settings" and the Settings → Projects row. Changes go through the existing dialogs (tier, profile), never inline edits. Removal buttons are not shown until #37 (OQ-10).
-- Tests: `project_page_shows_source_for_each_value`, `inherited_vs_project_value_labelled`, `worktree_table_read_only_no_remove`, `reachable_from_sidebar_and_settings`, `labels_in_both_locales`.
+- Scope (read-mostly; every value names its source): workflow profile (P2-11, effective values with source `selected` / `raised_by_tier` / `default_team` / `unreadable`); tier and its source; approval-mode default labelled "project setting" (after P4-8; values and writer stay P4-8's; P4-8 has no global level, a project that never chose reads `auto`); default implementer and reviewer; workspace trust (P3-9 `workspace_trust_status`); read-only worktree table (task, branch, state, path, dirty) (`information-architecture.md` 67–68). Entries: the sidebar project row menu "Project settings" and the Settings → Projects row. Changes go through the existing dialogs (tier, profile), never inline edits. Removal buttons are not shown until #37 (OQ-10).
+- Tests: `project_page_shows_source_for_each_value`, `approval_mode_default_labelled_project_setting`, `worktree_table_read_only_no_remove`, `reachable_from_sidebar_and_settings`, `labels_in_both_locales`.
 
 ## 6. Tests to write first
 

@@ -8,7 +8,7 @@ Status: Accepted for implementation 2026-12-18 (docs only so far; nothing here i
 
 | Sub-packet | Content | Release | Needs |
 | --- | --- | --- | --- |
-| P3-14a | B0 (capability event is accepted, fix if not) and B1 (context and cost display), no ADR | `v0.1.0-alpha.2` (Owner decision 2026-12-18, OQ-8) | P3-5b, P3-7 |
+| P3-14a | B0 (unconditional strip of deny-listed capability keys; the spike records evidence) and B1 (context and cost display), no ADR | `v0.1.0-alpha.2` (Owner decision 2026-12-18, OQ-8) | P3-5b, P3-7 |
 | P3-14b | B2 (ADR-0009 contract and deny-list scope), B3 (ACP quota transport), B4 (quota in the UI) | V1 | P3-14a, P3-4 |
 
 ## 1. Goal and non-goals
@@ -51,7 +51,7 @@ Requirement (owner, 2026-12-18, verbatim, zh-TW): 「所以哪些是可以直接
 
 ## 3. Files
 
-Summary only; the full list is written when each PR is opened (CONVENTIONS rule 6: re-run the searches first).
+The files known on `ec321a4` are listed below; each PR re-runs the CONVENTIONS rule 6 searches on the current main before it starts and stops under rule 2 if a hit falls outside this list.
 
 Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core; agentdock-acp: agent-client-protocol; agentdock-orchestrator: agentdock-core, agentdock-acp; src-tauri: agentdock-orchestrator, agentdock-core, serde, tauri
 
@@ -98,10 +98,10 @@ No field named `remaining`, `balance`, `allowance` or `_left` exists anywhere, i
 
 - Schema / validator and runtime decode: `quota.reported` with `source` other than `provider_reported` rejected; a meter without `used_percent` accepted (schema and runtime agree) and shown as Unknown, not 0; mutation `remaining_percent` rejected; mutation actor `orchestrator` rejected; a `quota` key on any other event rejected.
 - B2 (guarantee tests): `quota_payload_with_currency_field_rejected` (the closed schema has no currency or money field; credits stay credits), `usage_update_cost_not_mapped_to_quota` (a `usage_update.cost` never produces `quota.reported`; precondition: a real `quota/status` does), `no_rate_limit_reset_credit_consume_call` (a static scan: the method name `account/rateLimitResetCredit/consume` appears in no non-test source).
-- B3: `provider_quota_status_computed_before_strip` (a mock agent that declares `quota` yields `features.provider_quota_status == true` and no `quota` key in the stored capabilities; precondition: a mock without the key yields `false`).
-- B4: `claude_quota_hidden_in_view_model_returns_marker_only` (the IPC value for the Claude adapter has no number; precondition: another adapter returns its percent), `not_reported_never_renders_zero` (no capability renders "Not reported by this agent" and not `0%`), `cost_label_is_estimate_not_bill` (the cost tag text for Claude Code is "Estimated by the agent"; the string "Billed" does not occur in the i18n files).
+- B3: `no_credential_or_private_usage_endpoint_access` (a static scan of non-test sources in `crates/` and `src-tauri/src/`: none of `oauth/usage`, `backend-api/wham/usage`, `retrieveUserQuota`, `.credentials.json`, `keyring`, `security find-generic-password`, `CredRead` occurs, except in files that name secret paths in order to refuse them (allow-listed by path; today `crates/agentdock-integrations/src/git/diff.rs` 111–148, which names `credentials.json` without the leading dot); precondition: the scan fails when one of these strings is put in a temporary non-test file), `provider_quota_status_computed_before_strip` (a mock agent that declares `quota` yields `features.provider_quota_status == true` and no `quota` key in the stored capabilities; precondition: a mock without the key yields `false`).
+- B4: `claude_quota_hidden_in_view_model_returns_marker_only` (the IPC value for the Claude adapter has no number; precondition: another adapter returns its percent), `not_reported_never_renders_zero` (no capability renders "Not reported by this agent" and not `0%`).
 - B0: `capabilities_with_quota_key_is_recorded` with a mock agent (P3-3) that declares `quota: {}` (precondition: the same mock without the key records the event).
-- B1: `context_meter_shows_unknown_when_no_usage`, `usage_latest_by_session_ipc_fixture_round_trip`, `usage_latest_by_adapter_ipc_fixture_round_trip` (precondition: with a recorded `usage.reported` the meter shows the value and its source tag).
+- B1: `cost_label_is_estimate_not_bill` (the cost tag text for Claude Code is "Estimated by the agent"; the string "Billed" does not occur in the i18n files), `context_meter_shows_unknown_when_no_usage`, `usage_latest_by_session_ipc_fixture_round_trip`, `usage_latest_by_adapter_ipc_fixture_round_trip` (precondition: with a recorded `usage.reported` the meter shows the value and its source tag).
 - ACP: a mock agent (P3-3) that declares quota and sends `quota/status_update` produces one event per update; a mock without the capability produces no event and the UI says "Not reported"; `-32003` with and without `resetsAt` gives `retry_hint` provider_reported / unknown.
 - UI: empty pools show "Unknown"; stale (> 15 min) shows the time with the value greyed; never renders `0%` for a missing field (the test asserts the absence of the string); adapters without the capability show "Not reported by this agent"; the Claude adapter's quota section is hidden (precondition: the same data for another adapter is shown); `cost` of Claude Code is tagged "Estimated by the agent".
 
@@ -138,7 +138,7 @@ P3-14a: standard model to implement, strong model to review (the B0 fix touches 
 - `usage_update.cost` (`{amount, currency}`, `docs/contracts/acp-capabilities.md` 28, ADR-0003 §7) is an amount or credits that may be the agent's own estimate; `_meta.quota` (Claude prompt response, Gemini) holds token counts. Neither is a quota. Never map them to `quota.reported`.
 - Changing only `validate_fixtures.py`: the runtime deny-list in `common.rs` rejects the same keys and must change with the same scoped rule.
 - Showing `0%` for a missing field, or `100 - usedPercent` as "remaining" (OQ-4 = A forbids it).
-- Showing Claude's quota in the UI before the owner lifts OQ-5, or dropping Claude's events to implement the hide (the gate is presentation-only).
+- Showing Claude's quota in the UI before the owner lifts OQ-5, or dropping Claude's events to implement the hide (the gate is in the Rust view model, the IPC returns no number for Claude; events are still written).
 - Codex App Server sends partial `account/rateLimits/updated`; out of scope, but if ever added it must merge with the last full read.
 - ACP quota is unstable; the parser must ignore unknown fields and accept a missing pool list.
 - Assuming the B0 result: whether today's event is rejected has not been observed.

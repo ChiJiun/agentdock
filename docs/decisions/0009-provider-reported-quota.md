@@ -38,7 +38,7 @@ A new event `quota.reported` (actor adapter) carries a `ProviderQuotaObservation
 
 ## What this ADR supersedes (annotations, nothing is deleted)
 
-- ADR-0003 §7: "There is **no field for remaining subscription quota** anywhere in the contract" now reads "no field for **remaining** quota; a provider-reported used percentage exists in `quota.reported`".
+- ADR-0003 §7: "There is **no field for remaining subscription quota** anywhere in the contract" now reads "no field for **remaining** quota; a provider-reported used percentage is planned in `quota.reported` (P3-14b, V1; not implemented in alpha)".
 - ADR-0003 rejected alternative 8 ("Model quota as remaining % with a disclaimer"): still rejected for `remaining`; superseded for the used percentage that the agent itself reports.
 - CONVENTIONS §6 item 7 "no subscription quota display" becomes "no quota value that the provider did not report".
 - PRD lines 30, 80 and 110: "unknown unless the provider exposes it" is now "shown when the agent reports it over ACP; otherwise unknown".
@@ -48,11 +48,11 @@ A new event `quota.reported` (actor adapter) carries a `ProviderQuotaObservation
 
 | Claim the UI may make | Mechanism | What it does not cover |
 | --- | --- | --- |
-| A quota number was reported by this agent over ACP at this time | `quota.reported` with `source: provider_reported`, `observed_at`, session id | Whether the agent's own number is correct |
-| Unknown is never shown as 0 | optional meter values, absence test in the UI | |
-| No remaining or money value is derived | deny-list in validator and runtime | |
-| Agents that do not report show "Not reported by this agent" | capability flag `provider_quota_status` | A quota the user can see elsewhere (the agent's own screen) |
-| Nothing was read from credentials or non-public endpoints | no such code path; review checklist | Anything the agent does itself |
+| A quota number was reported by this agent over ACP at this time | `quota.reported` with `source: provider_reported`, `observed_at`, session id; P3-14 §6 schema test (other `source` values rejected) | Whether the agent's own number is correct |
+| Unknown is never shown as 0 | optional meter values; `not_reported_never_renders_zero` and the P3-14 §6 UI absence test | A stale value shows its time, greyed, not Unknown |
+| No remaining or money value is derived | deny-list in validator and runtime; `quota_payload_with_currency_field_rejected`, mutation `remaining_percent` rejected, `usage_update_cost_not_mapped_to_quota` | The deny-list is a name check (ADR-0003 §7) |
+| Agents that do not report show "Not reported by this agent" | capability flag `provider_quota_status`; `provider_quota_status_computed_before_strip`, `not_reported_never_renders_zero` | A quota the user can see elsewhere (the agent's own screen) |
+| AgentDock's own code reads no credential file and calls no non-public usage endpoint | static scan `no_credential_or_private_usage_endpoint_access` (P3-14 §6, B3), which fails when a planted marker string is in a non-test source | A name the scan list does not contain (the list is reviewed with each B3 / B4 PR); anything the agent does itself |
 
 ## Alternatives considered
 
