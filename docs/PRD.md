@@ -27,7 +27,7 @@ This product is not a Claude/Anthropic clone and should not copy protected asset
 4. See tool calls, diffs, tests, approvals and PR/CI states without losing chat context.
 5. Assign separate agents for implementation and independent review.
 6. Continue remote work after the desktop UI disconnects, without replaying non-idempotent operations.
-7. Track per-task API cost where measurable; indicate subscription quota as unknown when the provider does not expose it.
+7. Track per-task API cost where measurable; indicate subscription quota as unknown when the provider does not expose it. *Note 2026-12-18: planned (P3-14b, V1; not implemented in alpha): subscription quota will be shown when the agent reports it over ACP (used percentage only), otherwise unknown; Claude's quota is hidden (owner decision OQ-5) ([ADR-0009](decisions/0009-provider-reported-quota.md)).*
 
 ## 5. UX information architecture
 
@@ -63,7 +63,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 ### V1.0 — complete SDLC & remote execution
 
 - Worktree-per-task, naming rules, safe cleanup with explicit confirmation.
-- Issue → Plan → Branch/Worktree → Implementation → Verify → Independent Review → PR → CI.
+- Issue → Plan → Branch/Worktree → Implementation → Verify → Independent Review → PR → CI. *Note 2026-12-18 ([ADR-0008](decisions/0008-workflow-profiles-and-default-branch-push.md)): this is the default flow; a project's workflow profile may shorten it (`direct`: no review and a human-approved push to the default branch, which AgentDock offers only at tier 0 (in skip mode an agent's own commands are covered by ADR-0008 §6); `solo` and `team`: a review by the same adapter), or lengthen it (independent review, TLA+ gate).*
 - GitHub authenticated operations with least privilege and audit trail.
 - Rust remote worker over authenticated SSH with durable task state and reconnect semantics.
 - Clear distinction between view restoration, actual agent session reattach, task resume.
@@ -77,7 +77,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 - Role-based executor/explorer/advisor/reviewer/progress model configuration.
 - Manual advisor, then policy-constrained automatic escalation; no unbounded recursion or retries.
 - Event-driven background status reporting; polls should not incur model fees.
-- Token/cache statistics and controllable API budgets; subscription quotas marked unknown.
+- Token/cache statistics and controllable API budgets; subscription quotas marked unknown. *Note 2026-12-18: quota is marked unknown unless the agent reports it over ACP ([ADR-0009](decisions/0009-provider-reported-quota.md)).*
 - Scheduler, bounded concurrency, resume on provider throttling, explicit task deadlines.
 - Orchestration beyond `single` follows the orchestration axis of [ADR-0005](decisions/0005-model-tiers.md) (an explicit `parallel` switch with a visible cost warning; no hidden routing; automatic escalation only as the bounded V2 option). [Copilot Fusion research](research/copilot-fusion.md) (Single, Cascade, Critique) is background for that axis. Provider-owned Fusion tiers may be offered only through a supported SDK adapter and labelled provider-managed. Do not claim vendor internals are configurable.
 - Objective benchmarks comparing baseline with orchestrated agent configurations.
@@ -107,7 +107,7 @@ AgentDock must support **switching the language of the entire developer-facing w
 - Denied tool action does not execute, including after UI reload.
 - Session timeline survives desktop restart; unavailable agent resumption is shown explicitly.
 - One human-approved Issue → PR → CI demonstration with logs.
-- No unsupported claims about real remaining subscription quota.
+- No unsupported claims about real remaining subscription quota. *Note 2026-12-18: unchanged in spirit: only quota the agent itself reported is shown, never a derived remaining value ([ADR-0009](decisions/0009-provider-reported-quota.md)).*
 
 See [roadmap.md](roadmap.md) for sequencing and concrete tests.
 
