@@ -150,11 +150,10 @@ fn is_network_path(path: &Path) -> bool {
     sep(chars.next()) && sep(chars.next()) && !drive
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn network_and_device_paths_are_not_searched() {
         for remote in [
