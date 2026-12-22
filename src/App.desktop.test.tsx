@@ -25,13 +25,13 @@ vi.mock('./components/ApprovalCard', () => ({
 vi.mock('./components/ChangesPanel', () => ({
   ChangesView: ({ taskId, refreshKey }: { taskId?: string; refreshKey?: string }) => <div data-testid="changes" data-task={taskId} data-refresh={refreshKey}/>,
 }));
-const checksStub = vi.hoisted(() => ({ checks: [] as { check_id: string; state: string }[], enabled: {} as Record<string, boolean> }));
+const checksStub = vi.hoisted(() => ({ checks: [] as { check_id: string; state: string }[], enabled: {} as Record<string, boolean>, loaded: true }));
 vi.mock('./components/ChecksPanel', () => ({
   ChecksTab: ({ taskId, taskState }: { taskId?: string; taskState: string }) => <div data-testid="checks" data-task={taskId} data-state={taskState}/>,
   failedCount: () => 0,
   useChecksPolling: (taskId: string, enabled: boolean) => {
     checksStub.enabled[taskId] = enabled;
-    return { checks: checksStub.checks, loaded: true };
+    return { checks: checksStub.checks, loaded: checksStub.loaded };
   },
 }));
 vi.mock('./components/AcceptanceChecklist', () => ({
@@ -1434,7 +1434,7 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
   describe('when the Changes tab is told to read again', () => {
     const refreshKey = (page: HTMLElement) => q(page, '[data-testid="changes"]')!.getAttribute('data-refresh');
     const storeChanged = async (head: number) => { await act(async () => { tauri.storeListeners.forEach(cb => cb({ payload: { head_seq: head } })); }); await flush(); };
-    afterEach(() => { checksStub.checks = []; });
+    afterEach(() => { checksStub.checks = []; checksStub.loaded = true; });
 
     it('after a state change, but not after another store change', async () => {
       const page = await render();
@@ -1475,6 +1475,39 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
       checksStub.checks = [{ check_id: 'c1', state: 'failed' }];
       await storeChanged(7);
       expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('not when a check starts, only when it ends', async () => {
+      const page = await render();
+      await click(sidebarTask(page, 'Add tests'));
+      const before = refreshKey(page);
+      checksStub.checks = [{ check_id: 'c1', state: 'running' }];
+      await storeChanged(7);
+      expect(refreshKey(page)).toBe(before);
+      checksStub.checks = [{ check_id: 'c1', state: 'passed' }];
+      await storeChanged(8);
+      expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('when a check started and ended between two polls', async () => {
+      checksStub.checks = [{ check_id: 'c1', state: 'failed' }];
+      const page = await render();
+      await click(sidebarTask(page, 'Add tests'));
+      const before = refreshKey(page);
+      checksStub.checks = [{ check_id: 'c1', state: 'failed' }, { check_id: 'c2', state: 'errored' }];
+      await storeChanged(7);
+      expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('not when the first list of checks arrives', async () => {
+      checksStub.loaded = false;
+      const page = await render();
+      await click(sidebarTask(page, 'Add tests'));
+      const before = refreshKey(page);
+      checksStub.loaded = true;
+      checksStub.checks = [{ check_id: 'c1', state: 'failed' }];
+      await storeChanged(7);
+      expect(refreshKey(page)).toBe(before);
     });
   });
 

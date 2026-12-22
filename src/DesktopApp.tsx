@@ -60,7 +60,10 @@ function DesktopInspector({ task, commitEpoch, onClose, onChanged, onOpenChecksS
   const polled = useChecksPolling(task.task_id, tab === 'checks' || verifying, task.state);
   const failed = failedCount(polled.checks);
   // A check that ends without a state change (failed, held) is seen only here. Not the store version: other tasks bump it constantly.
-  const runningChecks = verifying ? polled.checks.filter(c => c.state === 'running').map(c => c.check_id).join() : '';
+  const finished = verifying && polled.loaded ? polled.checks.filter(c => c.state !== 'running').map(c => c.check_id).join() : undefined;
+  // The first list is a baseline: counting it would drop the changes read already in flight.
+  const [ends, setEnds] = useState({ finished, count: 0 });
+  if (ends.finished !== finished) setEnds({ finished, count: ends.count + (ends.finished !== undefined && finished !== undefined ? 1 : 0) });
   const labels: Record<InspectorTab, string> = {
     changes: tr('inspector.changes'),
     checks: failed > 0 ? tr('inspector.checksFailed', { count: failed }) : tr('inspector.checks'),
@@ -85,7 +88,7 @@ function DesktopInspector({ task, commitEpoch, onClose, onChanged, onOpenChecksS
       {TAB_ORDER.map(id => <button key={id} id={`inspector-tab-${id}`} role="tab" tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls="inspector-pane" onClick={() => setTab(id)}>{labels[id]}</button>)}
     </div>
     <div className="inspector-body" id="inspector-pane" role="tabpanel" aria-labelledby={`inspector-tab-${tab}`}>
-      {tab === 'changes' && <ChangesView taskId={task.task_id} taskState={task.state} refreshKey={`${task.state}|${commitEpoch}|${runningChecks}`}/>}
+      {tab === 'changes' && <ChangesView taskId={task.task_id} taskState={task.state} refreshKey={`${task.state}|${commitEpoch}|${ends.count}`}/>}
       {tab === 'checks' && <ChecksTab taskId={task.task_id} taskState={task.state} poll={polled} onOpenSettings={onOpenChecksSettings}/>}
       {tab === 'acceptance' && <AcceptanceChecklist
         key={task.task_id}

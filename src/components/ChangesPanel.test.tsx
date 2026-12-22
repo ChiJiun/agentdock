@@ -461,11 +461,11 @@ describe('ChangesPanel refreshKey', () => {
     const old = pending();
     const page = await show(view('a'));
     await show(view('b'));
-    summaryReply = async () => summary();
+    const next = pending();
     await old.reject({ code: code('git_failed'), message: '' });
-    await flush();
-    expect(page.textContent).not.toContain(en['changes.error.git_failed']);
+    expect(page.querySelector('.changes-error')).toBeNull();
     expect(count()).toBe(2);
+    await next.resolve(summary());
   });
 
   it('reads once when the task and the key change together, and not for an unchanged key', async () => {
