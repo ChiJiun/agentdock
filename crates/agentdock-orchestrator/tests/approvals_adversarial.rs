@@ -3328,6 +3328,45 @@ async fn antigravity_edit_approved_with_ui_edit() {
     finish_command_session(h, rt).await;
 }
 
+/// Review of #267: an Antigravity edit or delete without all three fields, or beside another
+/// field, asks under the screen's `workspace_edit` rule. A `Path` outside the worktree is denied
+/// by the scope, complete or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_partial_edit_asks_with_ui_edit() {
+    let h = harness("agy partial edit", Rules::File(UI_EDIT));
+    let (rt, sw) = switched(&h).await;
+    let a = abs(&h, "a.txt");
+    let outside = h.env.dir.path().join("outside.txt");
+    let outside = outside.to_string_lossy();
+    // Precondition: the same rule approves the complete shape.
+    auto(&h, &rt, &sw, agy_edit(&a), "ui.auto.workspace_edit").await;
+    for raw in [
+        json!({"Path": a}),
+        json!({"Path": a, "Target": "a"}),
+        json!({"Path": a, "Target": outside}),
+        json!({"Path": a, "Replacement": "b"}),
+        json!({"Target": "a", "Replacement": "b"}),
+        json!({"Path": a, "Target": "a", "Replacement": "b", "file_path": a}),
+    ] {
+        for kind in ["edit", "delete"] {
+            let mut partial = agy_edit(&a);
+            partial["kind"] = json!(kind);
+            partial["rawInput"] = raw.clone();
+            asks(&h, &rt, &sw, partial, WireClass::Unclassified).await;
+        }
+    }
+    let mut escape = agy_edit(&a);
+    escape["rawInput"] = json!({"Path": outside});
+    *sw.tool_call.lock().unwrap() = escape;
+    let before = resolutions(&h).len();
+    finished(prompt(&rt, "go")).await.unwrap();
+    let r = resolutions(&h);
+    assert_eq!(r.len(), before + 1);
+    assert_eq!(r[before].payload["state"], "denied");
+    assert_eq!(r[before].payload["policy_rule_id"], "builtin.path_scope");
+    finish_command_session(h, rt).await;
+}
+
 /// Review of #254: a diff path the scope answers `Ask` (a missing parent chain) does not change
 /// the class, so the user's `workspace_edit` Deny rule still denies Gemini's edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

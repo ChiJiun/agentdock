@@ -1315,9 +1315,9 @@ const MOVE_OTHER: &[&str] = &["path", "file_path"];
 
 /// Round 8 (N6): `rawInput` fields of an ACP edit or delete tool (Claude Code `Edit`,
 /// `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI `replace`, `write_file`; Codex `changes`;
-/// Antigravity CLI 1.5.30 `Path`, `Target` (the old text), `Replacement`; the last two only as
-/// strings beside a string `Path`). Compared in exact case: a lower-case `target` is a move
-/// destination. Any other field is `unclassified`; `new_path` is a written path.
+/// Antigravity CLI 1.5.30 [`ANTIGRAVITY_EDIT_FIELDS`]). Compared in exact case: a lower-case
+/// `target` is a move destination. Any other field is `unclassified`; `new_path` is a written
+/// path.
 const EDIT_FIELDS: &[&str] = &[
     "file_path",
     "path",
@@ -1339,6 +1339,12 @@ const EDIT_FIELDS: &[&str] = &[
     "Target",
     "Replacement",
 ];
+
+/// Antigravity CLI 1.5.30's edit: `Path`, `Target` (the old text) and `Replacement`. Known only as
+/// a whole: when one is present, all three are strings and there is no other field. `Target` is
+/// not checked as a path, so in any other shape, where it might be one, the call is
+/// `unclassified`. `Path` goes to P4-1 in every shape.
+const ANTIGRAVITY_EDIT_FIELDS: [&str; 3] = ["Path", "Target", "Replacement"];
 
 /// Round 8 (B3): `rawInput` fields that write. Under a kind other than edit, delete or move
 /// they are `unclassified`.
@@ -2108,19 +2114,22 @@ fn classify_permission_scanned(
                     "edit rawInput field not in the known list",
                 );
             }
-            for value in ["Target", "Replacement"].iter().filter_map(|k| raw.get(*k)) {
-                if !value.is_string() {
+            let agy = ANTIGRAVITY_EDIT_FIELDS;
+            if agy.iter().any(|k| raw.contains_key(*k)) {
+                if !agy
+                    .iter()
+                    .all(|k| raw.get(*k).is_some_and(Value::is_string))
+                {
                     out.raise(
                         &top,
                         PolicyClass::Unclassified,
-                        "rawInput Target or Replacement malformed",
+                        "rawInput Path, Target and Replacement not all strings",
                     );
-                }
-                if !raw.get("Path").is_some_and(Value::is_string) {
+                } else if raw.len() != agy.len() {
                     out.raise(
                         &top,
                         PolicyClass::Unclassified,
-                        "rawInput Target or Replacement without a string Path",
+                        "rawInput Path, Target and Replacement beside another field",
                     );
                 }
             }

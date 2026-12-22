@@ -4212,30 +4212,39 @@ mod classify_cases {
                     c.reasons
                 );
             }
-            let without_path = "rawInput Target or Replacement without a string Path";
-            let malformed = "rawInput Target or Replacement malformed";
+            let partial = "rawInput Path, Target and Replacement not all strings";
+            let mixed = "rawInput Path, Target and Replacement beside another field";
             let leading = "path with a leading ~ or braces";
+            let with = |key: &str, value: serde_json::Value| {
+                let mut raw = agy(&b);
+                raw[key] = value;
+                raw
+            };
             for (raw, reason) in [
                 (json!({"Path": 42}), "rawInput path malformed"),
                 (agy("~/x"), leading),
                 (agy("{a,b}"), leading),
-                (json!({"Target": "x"}), without_path),
-                (json!({"Replacement": "y"}), without_path),
-                (json!({"file_path": a, "Target": outside}), without_path),
-                (json!({"Path": null, "Target": "x"}), without_path),
-                (json!({"Path": 42, "Target": "x"}), without_path),
-                (
-                    json!({"Path": b, "Target": {"x": outside}, "Replacement": "y"}),
-                    malformed,
-                ),
-                (
-                    json!({"Path": b, "Target": "x", "Replacement": {"x": outside}}),
-                    malformed,
-                ),
-                (
-                    json!({"Path": b, "Target": null, "Replacement": "y"}),
-                    malformed,
-                ),
+                // Every proper subset, the path inside the worktree.
+                (json!({"Path": b}), partial),
+                (json!({"Path": a}), partial),
+                (json!({"Target": "x"}), partial),
+                (json!({"Replacement": "y"}), partial),
+                (json!({"Path": b, "Target": "x"}), partial),
+                (json!({"Path": b, "Target": outside}), partial),
+                (json!({"Path": b, "Replacement": "y"}), partial),
+                (json!({"Target": "x", "Replacement": "y"}), partial),
+                (json!({"Path": null}), partial),
+                (json!({"file_path": a, "Path": b}), partial),
+                (json!({"file_path": a, "Target": outside}), partial),
+                (with("Path", json!(null)), partial),
+                (with("Path", json!(42)), partial),
+                (with("Target", json!({"x": outside})), partial),
+                (with("Target", json!(null)), partial),
+                (with("Replacement", json!({"x": outside})), partial),
+                (with("Replacement", json!(null)), partial),
+                (with("file_path", json!(a)), mixed),
+                (with("content", json!("y")), mixed),
+                (with("old_string", json!(null)), mixed),
             ] {
                 for kind in ["edit", "delete"] {
                     let c = call(Some(kind), &a, raw.clone(), platform);
