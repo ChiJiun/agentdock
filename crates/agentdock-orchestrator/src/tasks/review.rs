@@ -28,8 +28,8 @@ use super::turn_text::turn_agent_text;
 use super::verdict::new_nonce;
 use super::verify::shown_path;
 use super::{
-    blocking, change, lock, phase_left, run_tx, transition, PhaseExit, ProjectServices,
-    ReviewFault, ShutdownSite, TaskError, TaskGuard, TaskService,
+    blocking, change, lock, phase_left, run_tx, transition, ProjectServices, ReviewFault,
+    ShutdownSite, TaskError, TaskGuard, TaskService,
 };
 use crate::approvals::CancelActor;
 use crate::publish::tested_checkpoint;
@@ -409,32 +409,20 @@ impl TaskService {
             .collect_brief(&project, &row, &plan.branch, &nonce, &head_sha)
             .await?;
 
-        if let Some(hook) = &self.inner.hooks.before_trust_check {
-            hook().await;
-        }
-        let trust = Arc::clone(&self.inner.deps.trust);
-        let (root, wt) = (plan.repo.as_path().to_path_buf(), cwd.clone());
-        let checked = blocking(move || {
-            Ok(trust
-                .check_before_launch(&root, &wt)
-                .and_then(|()| trust.agent_config_paths()))
-        })
-        .await?;
-        let agent_config_paths = match checked {
-            Ok(paths) => paths,
-            Err(e) => {
-                // Fail closed, as the coding launch does; a refusal that a newer round overtook
-                // writes nothing (`launch: Some(generation)`).
-                tracing::error!(task_id = %task.as_str(), error = %e, "workspace trust refused the reviewer launch");
-                let exit = PhaseExit::SafetyPause {
-                    reason: InterruptionReason::WorkspaceTrustRequired,
-                    expected: TaskState::Review,
-                    launch: Some(generation),
-                };
-                let paused = self.phase_exit(task, exit).await;
-                self.drop_round(task, generation).await;
-                return paused.map(|()| None);
-            }
+        // Fail closed, as the coding launch does; a refusal that a newer round overtook writes
+        // nothing.
+        let Some(agent_config_paths) = self
+            .trusted_agent_config(
+                task,
+                generation,
+                TaskState::Review,
+                plan.repo.as_path().to_path_buf(),
+                cwd.clone(),
+            )
+            .await?
+        else {
+            self.drop_round(task, generation).await;
+            return Ok(None);
         };
 
         let adapter_id = self
@@ -539,11 +527,16 @@ impl TaskService {
                 None => latest.push(c),
             }
         }
+        // What is sent to an agent is not redacted by the runtime (as `prompts::repair_section`).
+        let redactor = &self.inner.deps.redactor;
         let check_lines: Vec<String> = latest
             .iter()
-            .map(|c| match c.exit_code {
-                Some(code) => format!("{}: {:?} (exit {code})", c.name, c.state),
-                None => format!("{}: {:?}", c.name, c.state),
+            .map(|c| {
+                let name = redactor.redact_text(&c.name).value;
+                match c.exit_code {
+                    Some(code) => format!("{name}: {:?} (exit {code})", c.state),
+                    None => format!("{name}: {:?}", c.state),
+                }
             })
             .collect();
         let moved = self

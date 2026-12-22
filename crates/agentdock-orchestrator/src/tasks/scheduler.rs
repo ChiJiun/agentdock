@@ -238,10 +238,10 @@ impl TaskService {
             .is_some_and(|(g, abort)| *g == generation && !*abort.borrow())
     }
 
-    /// The trust gate of every launch path (`prepare`, the repair relaunch): `before_trust_check`,
-    /// then `check_before_launch` and the agent-config paths (P4-6b) read in one step, so the
-    /// paths ACP fs writes may never change are the rules the user just trusted. Any `Err` (also
-    /// an unreadable trust store) fails closed: the task pauses (`SafetyPause`,
+    /// The trust gate of every launch path (`prepare`, the repair relaunch, the reviewer):
+    /// `before_trust_check`, then `check_before_launch` and the agent-config paths (P4-6b) read in
+    /// one step, so the paths ACP fs writes may never change are the rules the user just trusted.
+    /// Any `Err` (also an unreadable trust store) fails closed: the task pauses (`SafetyPause`,
     /// `workspace_trust_required`, `expected`) and `None` comes back, so the caller launches
     /// nothing.
     pub(super) async fn trusted_agent_config(

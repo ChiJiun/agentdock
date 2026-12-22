@@ -1509,6 +1509,105 @@ async fn unreadable_change_list_is_not_reported_as_empty() {
     assert_replays(&fx.store);
 }
 
+/// What reaches the reviewer as its brief is redacted with the app's redactor, as a repair prompt
+/// is: the runtime redacts only what it stores, and it does not know the app's known secrets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_secret_in_a_check_name_is_not_in_the_brief() {
+    let secret = "known-app-secret-0123456789";
+    let fx = Fx::with(
+        "rv-brief-secret",
+        Opts {
+            secrets: vec![secret.to_owned()],
+            ..opts(verdict_edit(MERGEABLE), TaskTestHooks::default())
+        },
+    )
+    .await;
+    fx.write_checks(&[check_def(&format!("unit {secret}"), &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_review_settled(&task).await;
+    assert!(
+        fx.store.checks_of(&task).unwrap()[0].name.contains(secret),
+        "precondition: the stored name still holds the value"
+    );
+    let evs = fx.task_events(&task);
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    let brief = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
+    assert!(!brief.contains(secret), "{brief}");
+    assert!(brief.contains("unit [REDACTED"), "{brief}");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// T22 and the review round together: the repair prompt of a round the user already fixed is
+/// still on its way when the reviewer runs. It reaches nobody and does not abort the reviewer;
+/// the reviewer is briefed with the latest run of each check; and a resume into `review` starts a
+/// new reviewer without handing the old failure to the coding session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_repair_send_does_not_disturb_the_review_round() {
+    let (send_held, release_send, before_ensure) = gate_nth(1);
+    let send_ended = Arc::new(Notify::new());
+    let ended = Arc::clone(&send_ended);
+    let turn = Arc::new(Notify::new());
+    let hooks = TaskTestHooks {
+        before_ensure: Some(before_ensure),
+        ensure_ended: Some(Arc::new(move || {
+            ended.notify_one();
+            Box::pin(async {})
+        })),
+        review_turn_before_lock: Some(Arc::clone(&turn)),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-after-repair", opts(verdict_edit(MERGEABLE), hooks)).await;
+    fx.write_checks(&[check_def("unit", &["exit", "1"])]);
+    let (task, coding) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    seen(&send_held).await;
+    assert_eq!(fx.state(&task), TaskState::Running, "T22 is written");
+
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "the reviewer's brief", |evs| prompts(evs).len() == 2)
+        .await;
+    release_send.notify_one();
+    seen(&send_ended).await;
+    assert_eq!(
+        fx.svc().reviewer_status(&task).await.unwrap(),
+        Some(false),
+        "the review round is still registered"
+    );
+    turn.notify_one();
+    fx.wait_review_settled(&task).await;
+
+    let evs = fx.task_events(&task);
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    assert_eq!(verdict_of(&fx, &task, &reviewer).len(), 1);
+    assert_eq!(
+        of_session(&evs, &coding, "session.prompt_submitted").len(),
+        1,
+        "the repair prompt was not sent"
+    );
+    let brief = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
+    assert!(brief.contains("unit: Passed"), "{brief}");
+    assert!(!brief.contains("unit: Failed"), "{brief}");
+
+    turn.notify_one();
+    fx.svc().pause(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_events(&task, "the second reviewer's verdict", |evs| {
+        of_type(evs, "session.review_verdict_recorded").len() == 2
+    })
+    .await;
+    fx.wait_review_settled(&task).await;
+    let evs = fx.task_events(&task);
+    let all = prompts(&evs);
+    assert_eq!(all.len(), 3, "the first prompt and one brief per reviewer");
+    assert!(all.iter().all(|p| !prompt_text(p).contains("Check: unit")));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
 /// The adapter's own secret reaches the verdict through a JSON escape (the delta's text never
 /// holds it), so only the redactor of the verdict transaction can mask it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

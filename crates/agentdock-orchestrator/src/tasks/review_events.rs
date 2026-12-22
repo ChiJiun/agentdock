@@ -291,4 +291,24 @@ mod tests {
             );
         }
     }
+
+    /// The repair history (`repair::round_history`) reads the blocking categories of a T27 round
+    /// from the summary text written here: both sides of that format in one test.
+    #[test]
+    fn the_repair_history_reads_the_categories_of_the_canonical_json() {
+        let finding = |category: &str| Finding {
+            title: "t".into(),
+            category: category.into(),
+            file: None,
+            line: None,
+            detail: String::new(),
+        };
+        let verdict = Verdict {
+            verdict: ReviewVerdict::Blocking,
+            blocking: vec![finding("security"), finding("tests"), finding("tests")],
+            suggestions: vec![finding("style")],
+        };
+        let got = super::super::repair::categories_of(&canonical_json(&verdict));
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["security", "tests"]);
+    }
 }
