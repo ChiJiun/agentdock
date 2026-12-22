@@ -1285,8 +1285,9 @@ fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPat
 /// directory (`cwd`, `workdir`, Gemini CLI's `dir_path`, resolved against its target directory)
 /// and fields that do not change what runs (Claude Code's `description`, `timeout`,
 /// `run_in_background`, `dangerouslyDisableSandbox` when `false`; Codex's `timeout_ms`; Gemini
-/// CLI's `is_background`, `delay_ms`; Antigravity's `WaitMsBeforeAsync`, `toolSummary`). Exact
-/// case: Antigravity's `SafeToAutoRun` is the agent's own judgement and stays unknown.
+/// CLI's `is_background`, `delay_ms`; Antigravity's `WaitMsBeforeAsync` when a number and
+/// `toolSummary` when a string). Exact case: Antigravity's `SafeToAutoRun` is the agent's own
+/// judgement and stays unknown.
 const COMMAND_FIELDS: &[&str] = &[
     "command",
     "cmd",
@@ -1314,9 +1315,9 @@ const MOVE_OTHER: &[&str] = &["path", "file_path"];
 
 /// Round 8 (N6): `rawInput` fields of an ACP edit or delete tool (Claude Code `Edit`,
 /// `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI `replace`, `write_file`; Codex `changes`;
-/// Antigravity CLI 1.5.30 `Path`, `Target` (the old text), `Replacement`). Compared in exact
-/// case: a lower-case `target` is a move destination. Any other field is `unclassified`;
-/// `new_path` is a written path.
+/// Antigravity CLI 1.5.30 `Path`, `Target` (the old text), `Replacement`; the last two only as
+/// strings beside a string `Path`). Compared in exact case: a lower-case `target` is a move
+/// destination. Any other field is `unclassified`; `new_path` is a written path.
 const EDIT_FIELDS: &[&str] = &[
     "file_path",
     "path",
@@ -1912,6 +1913,15 @@ fn classify_permission_scanned(
                     "rawInput field not in the known list",
                 );
             }
+            if raw.get("WaitMsBeforeAsync").is_some_and(|v| !v.is_number())
+                || raw.get("toolSummary").is_some_and(|v| !v.is_string())
+            {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "rawInput WaitMsBeforeAsync or toolSummary malformed",
+                );
+            }
         }
     }
     for source in sources {
@@ -2097,6 +2107,22 @@ fn classify_permission_scanned(
                     PolicyClass::Unclassified,
                     "edit rawInput field not in the known list",
                 );
+            }
+            for value in ["Target", "Replacement"].iter().filter_map(|k| raw.get(*k)) {
+                if !value.is_string() {
+                    out.raise(
+                        &top,
+                        PolicyClass::Unclassified,
+                        "rawInput Target or Replacement malformed",
+                    );
+                }
+                if !raw.get("Path").is_some_and(Value::is_string) {
+                    out.raise(
+                        &top,
+                        PolicyClass::Unclassified,
+                        "rawInput Target or Replacement without a string Path",
+                    );
+                }
             }
             match raw.get("new_path") {
                 None | Some(Value::Null) => {}

@@ -4212,6 +4212,45 @@ mod classify_cases {
                     c.reasons
                 );
             }
+            let without_path = "rawInput Target or Replacement without a string Path";
+            let malformed = "rawInput Target or Replacement malformed";
+            let leading = "path with a leading ~ or braces";
+            for (raw, reason) in [
+                (json!({"Path": 42}), "rawInput path malformed"),
+                (agy("~/x"), leading),
+                (agy("{a,b}"), leading),
+                (json!({"Target": "x"}), without_path),
+                (json!({"Replacement": "y"}), without_path),
+                (json!({"file_path": a, "Target": outside}), without_path),
+                (json!({"Path": null, "Target": "x"}), without_path),
+                (json!({"Path": 42, "Target": "x"}), without_path),
+                (
+                    json!({"Path": b, "Target": {"x": outside}, "Replacement": "y"}),
+                    malformed,
+                ),
+                (
+                    json!({"Path": b, "Target": "x", "Replacement": {"x": outside}}),
+                    malformed,
+                ),
+                (
+                    json!({"Path": b, "Target": null, "Replacement": "y"}),
+                    malformed,
+                ),
+            ] {
+                for kind in ["edit", "delete"] {
+                    let c = call(Some(kind), &a, raw.clone(), platform);
+                    assert_eq!(
+                        c.class, Unclassified,
+                        "{platform:?} {kind} {raw}: {:?}",
+                        c.reasons
+                    );
+                    assert!(
+                        c.reasons.iter().any(|r| r.contains(reason)),
+                        "{platform:?} {kind} {raw}: {:?}",
+                        c.reasons
+                    );
+                }
+            }
             for kind in [Some("think"), None, Some("future_kind"), Some("execute")] {
                 let c = call(kind, &a, agy(&b), platform);
                 assert_eq!(
@@ -4268,6 +4307,26 @@ mod classify_cases {
                         .iter()
                         .any(|r| r.contains("rawInput field not in the known list")),
                     "{platform:?} {key}: {:?}",
+                    c.reasons
+                );
+            }
+            for (key, value) in [
+                ("WaitMsBeforeAsync", json!({"x": 1})),
+                ("WaitMsBeforeAsync", json!("5000")),
+                ("WaitMsBeforeAsync", json!(null)),
+                ("toolSummary", json!({"x": "s"})),
+                ("toolSummary", json!(1)),
+                ("toolSummary", json!(null)),
+            ] {
+                let mut raw = agy(json!("ls"));
+                raw[key] = value;
+                let c = run_on(&f, platform, raw.clone());
+                assert_eq!(c.class, Unclassified, "{platform:?} {raw}: {:?}", c.reasons);
+                assert!(
+                    c.reasons
+                        .iter()
+                        .any(|r| r.contains("rawInput WaitMsBeforeAsync or toolSummary malformed")),
+                    "{platform:?} {raw}: {:?}",
                     c.reasons
                 );
             }

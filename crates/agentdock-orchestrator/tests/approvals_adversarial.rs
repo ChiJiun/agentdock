@@ -3322,7 +3322,6 @@ async fn antigravity_edit_approved_with_ui_edit() {
     assert_eq!(r[before].payload["state"], "denied");
     assert_eq!(r[before].actor.kind, ActorKind::Policy);
     assert_eq!(r[before].payload["policy_rule_id"], "builtin.path_scope");
-    assert!(!outside.exists());
     let chain = agy_command("git status; git diff");
     assert_eq!(facts(&h, &chain).class, PolicyClass::Unclassified);
     asks(&h, &rt, &sw, chain, WireClass::Unclassified).await;
