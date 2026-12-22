@@ -29,6 +29,7 @@ pub enum Scenario {
     Oversize,
     UnknownNotification,
     PromptError,
+    PromptAuthRequired,
     Stubborn,
     OrphanStdio,
     SleepForever,
@@ -63,6 +64,7 @@ impl Scenario {
             "oversize" => Self::Oversize,
             "unknown-notification" => Self::UnknownNotification,
             "prompt-error" => Self::PromptError,
+            "prompt-auth-required" => Self::PromptAuthRequired,
             "stubborn" => Self::Stubborn,
             "orphan-stdio" => Self::OrphanStdio,
             "sleep-forever" => Self::SleepForever,
@@ -183,6 +185,15 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
             echo(id, text);
         }
         Scenario::PromptError => send(&wire::error(id, -32603, "boom")),
+        Scenario::PromptAuthRequired => {
+            send(&wire::text_chunk("Failed to authenticate"));
+            let token = format!("ghp_{}", "0".repeat(FAKE_TOKEN_ZEROS));
+            send(&wire::error(
+                id,
+                -32000,
+                &format!("Authentication required: token {token}"),
+            ));
+        }
         Scenario::Stubborn => {
             let pid = spawn_grandchild(false);
             send(&wire::text_chunk(&format!("grandchild pid {pid}")));
@@ -1157,6 +1168,7 @@ mod tests {
             "oversize",
             "unknown-notification",
             "prompt-error",
+            "prompt-auth-required",
             "stubborn",
             "orphan-stdio",
             "sleep-forever",

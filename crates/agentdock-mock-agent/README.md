@@ -37,6 +37,7 @@ Each row lists only what differs from `echo`.
 | `oversize` | on prompt: 64 MiB of `A` (1 MiB per write) without newline, then sleep | oversized line (ADR-0002 S3) |
 | `unknown-notification` | on prompt: `_vendor/ping` notification, a text update carrying `_meta`, then a normal `echo` reply | ADR-0002 S5 |
 | `prompt-error` | prompt answers JSON-RPC error `-32603 boom` | error handling |
+| `prompt-auth-required` | on prompt: text `Failed to authenticate`, then the prompt answers JSON-RPC error `-32000 Authentication required: token ghp_` + 36 × `0` (fake token) | sign-in stop during a turn (alpha.2 acceptance item 6) |
 | `stubborn` | ignores stdin EOF (sleeps 600 s after the main loop ends); on prompt starts itself with `--scenario sleep-forever` as a grandchild (stdio null) and sends text `grandchild pid <pid>`, then `end_turn` | P3-2 / P3-4 process tree |
 | `orphan-stdio` | on prompt: starts a grandchild that **inherits stdout**, sends text `grandchild pid <pid>`, answers `end_turn`, exits 0 after 100 ms | bounded shutdown |
 | `sleep-forever` | never reads stdin, sleeps 600 s | grandchild of `stubborn` / `orphan-stdio` |

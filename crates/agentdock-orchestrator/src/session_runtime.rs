@@ -85,6 +85,8 @@ use crate::error::OrchestratorError;
 const TICK: Duration = Duration::from_millis(50);
 /// Consecutive `session/update`s handled in one blocking call.
 const UPDATE_BATCH: usize = 256;
+/// ACP `auth_required` (JSON-RPC error code), as in `agentdock_acp`'s adapter probe.
+const ACP_AUTH_REQUIRED: i64 = -32000;
 
 pub type BoxFut<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -1307,8 +1309,16 @@ impl EventLoop {
                 let reason = CloseReason::ProtocolError(
                     "agent answered session/prompt with an error".into(),
                 );
+                // ACP `auth_required`: the task is interrupted for a sign-in (attention.md rule 5).
+                let code = match &e {
+                    AcpError::Agent {
+                        code: ACP_AUTH_REQUIRED,
+                        ..
+                    } => "auth_required",
+                    _ => "prompt_failed",
+                };
                 let failure = Failure {
-                    code: "prompt_failed".into(),
+                    code: code.into(),
                     message: Some(message.clone()),
                 };
                 self.on_closed(reason, Some((failure, rules))).await;

@@ -802,6 +802,68 @@ async fn protocol_error_interrupts_with_session_unavailable() {
     assert!(!evs
         .iter()
         .any(|e| e.payload["interruption"]["reason"] == "adapter_disconnected"));
+    assert_eq!(s13.payload["error"]["code"], "line_too_long");
+    assert!(s13.payload["error"].get("message").is_none());
+    assert!(t14.payload["interruption"].get("detail").is_none());
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Alpha.1 acceptance item 6: an agent that answers `session/prompt` with ACP `auth_required`
+/// (-32000) interrupts the task with `auth_required`, and the agent's redacted error text
+/// reaches `interruption.detail` with the rules that fired on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_auth_error_interrupts_with_auth_required_and_detail() {
+    let fx = Fx::new("prompt-auth").await;
+    fx.set_scenario("prompt-auth-required");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s13 = session_change(&evs, &session, "active", "failed").expect("S13");
+    assert_eq!(s13.payload["error"]["code"], "auth_required");
+    let s13_message = s13.payload["error"]["message"].as_str().unwrap();
+    assert!(
+        s13_message.contains("Authentication required"),
+        "{s13_message}"
+    );
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert!(s13.seq < t14.seq);
+    let interruption = &t14.payload["interruption"];
+    assert_eq!(interruption["reason"], "auth_required");
+    let detail = interruption["detail"].as_str().unwrap();
+    assert!(detail.contains("Authentication required"), "{detail}");
+    assert!(detail.contains("[REDACTED:"), "{detail}");
+    let token = format!("ghp_{}", "0".repeat(36));
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains(&token), "{json}");
+    }
+    let rules = &t14.redaction.applied_rules;
+    assert!(!s13.redaction.applied_rules.is_empty());
+    for rule in &s13.redaction.applied_rules {
+        assert!(rules.contains(rule), "{rules:?}");
+    }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A prompt error that is not `auth_required` keeps `session_unavailable` and still carries the
+/// agent's error text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_error_interrupt_carries_detail() {
+    let fx = Fx::new("prompt-error").await;
+    fx.set_scenario("prompt-error");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s13 = session_change(&evs, &session, "active", "failed").expect("S13");
+    assert_eq!(s13.payload["error"]["code"], "prompt_failed");
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert_eq!(t14.payload["interruption"]["reason"], "session_unavailable");
+    let detail = t14.payload["interruption"]["detail"].as_str().unwrap();
+    assert!(detail.contains("-32603"), "{detail}");
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }

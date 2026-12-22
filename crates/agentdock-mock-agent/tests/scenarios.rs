@@ -779,6 +779,20 @@ fn prompt_error_answers_internal_error() {
 }
 
 #[test]
+fn prompt_auth_required_sends_text_then_auth_error() {
+    let mut c = start("prompt-auth-required");
+    open_turn(&mut c, "go");
+    let got = c.read_until(|v| is_response_to(v, 3));
+    assert_eq!(chunk_texts(&got), ["Failed to authenticate"]);
+    let v = got.last().unwrap();
+    assert_eq!(v["error"]["code"], -32000);
+    assert_eq!(
+        v["error"]["message"],
+        format!("Authentication required: token ghp_{}", "0".repeat(36))
+    );
+}
+
+#[test]
 fn early_update_follows_session_new_response() {
     let mut c = start("early-update");
     send_raw(&mut c, INIT);
