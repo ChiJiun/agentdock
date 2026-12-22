@@ -161,4 +161,47 @@ describe('AcceptanceChecklist', () => {
     expect(tauri.invoke).toHaveBeenCalledWith('acceptance_define', { taskId: 'tsk_1', input: { lines: 'New' } });
     expect(row(page, 'ac_1').textContent).toContain('Not yet verified');
   });
+
+  async function typeText(area: HTMLTextAreaElement, value: string) {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, value);
+      area.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+
+  it('clears the input after the checklist was defined', async () => {
+    tauri.invoke.mockResolvedValue(checklist);
+    const { page } = await render({ checklist: undefined, canDefine: true });
+    const area = page.querySelector('textarea')!;
+    await typeText(area, 'A\nB');
+    expect(area.value).toBe('A\nB');
+    await click(buttons(page, 'Define checklist')[0]);
+    expect(tauri.invoke).toHaveBeenCalledWith('acceptance_define', { taskId: 'tsk_1', input: { lines: 'A\nB' } });
+    expect(area.value).toBe('');
+  });
+
+  it('keeps the input when defining failed', async () => {
+    tauri.invoke.mockRejectedValue({ code: 'internal', message: 'x' });
+    const { page } = await render({ checklist: undefined, canDefine: true });
+    const area = page.querySelector('textarea')!;
+    await typeText(area, 'A\nB');
+    await click(buttons(page, 'Define checklist')[0]);
+    expect(page.querySelector('[role="alert"]')).not.toBeNull();
+    expect(area.value).toBe('A\nB');
+  });
+
+  it('uses the app form styles and visible labels for the inputs', async () => {
+    const { page } = await render({ canDefine: true });
+    const en = catalogs['en-US'];
+    const area = page.querySelector('textarea')!;
+    expect(area.closest('.adapter-manual')).not.toBeNull();
+    expect(area.parentElement!.matches('label.adapter-field')).toBe(true);
+    expect(area.parentElement!.firstChild!.textContent).toBe(en['acceptance.input.lines']);
+    const radios = [...page.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+    expect(radios).toHaveLength(2);
+    for (const radio of radios) expect(radio.closest('fieldset')?.querySelector('legend')?.textContent).toBe(en['acceptance.input.format']);
+    await click(radios[1]);
+    expect(area.parentElement!.firstChild!.textContent).toBe(en['acceptance.input.json']);
+    expect(buttons(page, 'Define checklist')[0]!.classList.contains('secondary-button')).toBe(true);
+  });
 });

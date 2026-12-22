@@ -185,6 +185,26 @@ describe('InterruptedTaskNotice', () => {
     expect(onChanged).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['en-US', 'zh-TW'] as const)('after the write the focus is on the "trusted" text, not on "Resume task" (%s)', async locale => {
+    let finish: () => void = () => {};
+    answer(async () => trust.needs_confirmation, () => new Promise<void>(r => { finish = r; }));
+    const t = catalogs[locale];
+    const { page } = await render(interrupted(TRUST), vi.fn(), locale);
+    await click(button(page, t['tasks.action.reviewTrust']));
+    const dialog = page.querySelector('[role="dialog"]') as HTMLElement;
+    const trustNode = button(dialog, t['trust.trust'])!;
+    await click(trustNode);
+    expect(trustNode.disabled).toBe(true);
+    expect(trustNode.textContent).toBe(t['trust.trusting']);
+    await act(async () => { finish(); });
+    expect(trustNode.isConnected).toBe(false);
+    const resume = button(dialog, t['trust.resume']);
+    expect(resume).toBeDefined();
+    expect(resume).not.toBe(trustNode);
+    expect(document.activeElement?.textContent).toBe(t['trust.trusted']);
+    expect(document.activeElement?.tagName).not.toBe('BUTTON');
+  });
+
   it('reopen_after_close_rescans', async () => {
     answer(async () => trust.needs_confirmation);
     const { page } = await render(interrupted(TRUST));
