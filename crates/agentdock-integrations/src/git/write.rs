@@ -276,6 +276,20 @@ pub async fn push_url_is_fetch_url(
     Ok(push == [first_line(&fetch).as_str()])
 }
 
+/// The fetch URL of `remote` after `insteadOf` (P7-2b-2: which GitHub repository `origin` is);
+/// read-only. It may carry credentials: parse it, never log, show or store it.
+pub async fn remote_url(
+    git: &Git,
+    worktree: &ScopedPath,
+    remote: &str,
+) -> Result<String, WriteError> {
+    check_remote(git, worktree, remote).await?;
+    let out = git
+        .run_ok(worktree, &["remote", "get-url", remote], TIMEOUT_DEFAULT)
+        .await?;
+    Ok(first_line(&out))
+}
+
 /// First parent of the commit `sha` (`None` for a root commit); read-only.
 pub async fn first_parent(
     git: &Git,

@@ -18,6 +18,9 @@
 //! `copy_self` (P9-4): a file name; the fake copies its own executable under that name into the
 //! `--dir` directory (a stand-in installer that logs how it was started, see `write_files`).
 //!
+//! `copy_body_file` (P7-2b): a file name; the file named by `--body-file` is copied under that
+//! name next to the fake's executable (what `gh pr create` would have sent).
+//!
 //! `pid_tree: true` (P7-3 review round 3: the kill is proved by observable state, not by a
 //! time window): as soon as the rule is chosen, before logging or anything else, the process
 //! writes `started.pid`, then starts a grandchild (itself with [`GRANDCHILD_ARG`]) that writes
@@ -141,6 +144,14 @@ fn run() -> i32 {
             .and_then(|i| argv.get(i + 1)),
     ) {
         let _ = std::fs::copy(&exe, Path::new(target).join(name));
+    }
+    if let (Some(name), Some(body)) = (
+        rule.get("copy_body_file").and_then(Value::as_str),
+        argv.iter()
+            .position(|a| a == "--body-file")
+            .and_then(|i| argv.get(i + 1)),
+    ) {
+        let _ = std::fs::copy(body, dir.join(name));
     }
     let stdout = rule.get("stdout").and_then(Value::as_str).unwrap_or("");
     {
