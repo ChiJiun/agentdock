@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it as baseIt, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -26,6 +26,9 @@ import { DELIVERIES, isTranscriptPage, NOTICE_CODES, TRANSCRIPT_ITEM_KINDS, type
 import { SHORTENED } from '../lib/transcriptState';
 import { DELIVERY_REFRESH_MS, TranscriptView } from './TranscriptView';
 import { simPage, wholeItems, type SimEvent } from './transcriptSim';
+import { trackTest, trackedTestSettled } from '../testing/trackedTest';
+
+const it = (name: string, fn: () => unknown, timeout?: number) => baseIt(name, trackTest(fn), timeout);
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const internals = window as unknown as Record<string, unknown>;
@@ -87,12 +90,16 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  act(() => root?.unmount());
-  root = undefined;
-  container?.remove();
-  container = undefined;
-  delete internals.__TAURI_INTERNALS__;
+afterEach(async () => {
+  try {
+    await trackedTestSettled();
+  } finally {
+    act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    delete internals.__TAURI_INTERNALS__;
+  }
 });
 
 describe('TranscriptView items (fixture transcript_page.json)', () => {
