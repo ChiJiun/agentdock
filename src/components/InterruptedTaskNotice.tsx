@@ -53,6 +53,7 @@ export function InterruptedTaskNotice({ task, onChanged }: { task: TaskView; onC
   };
   return <section className="interrupted-notice" role="region" aria-label={tr('tasks.interrupted.title')}>
     <p>{tr(REASON_KEYS[reason])}</p>
+    {task.interruption?.detail !== undefined && <p className="interrupted-detail">{tr('tasks.interrupted.detail', { detail: task.interruption.detail })}</p>}
     <div className="composer-buttons">
       {reason === 'workspace_trust_required' &&
         <button type="button" className="secondary-button" ref={reviewButton} disabled={busy} onClick={() => setDialogFor(task.task_id)}>{tr('tasks.action.reviewTrust')}</button>}

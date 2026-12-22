@@ -1577,6 +1577,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .approval-card h3 { margin: 0; font-size: 14px; }
 .approval-card h3:focus-visible { outline: 2px solid #b4d6a5; outline-offset: 3px; }
 .approval-title { margin: 0; color: #a5b6aa; overflow-wrap: anywhere; }
+.interrupted-detail { overflow-wrap: anywhere; }
 .approval-title-text { padding: 0 4px; border: 1px dashed #5f6d63; border-radius: 3px; color: #dfe7e1; }
 .approval-warning { margin: 0; padding: 4px 8px; border-left: 3px solid #e0a95b; border-radius: 3px; background: #2a2418; color: #f0dcae; font-size: 12px; }
 .approval-command { margin: 0; padding: 8px 10px; border-radius: 6px; background: #101313; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }

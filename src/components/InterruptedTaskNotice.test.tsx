@@ -119,6 +119,27 @@ describe('InterruptedTaskNotice', () => {
     }
   });
 
+  it('agent_detail_is_shown_as_plain_text_below_the_reason', async () => {
+    const withDetail = fixture.view_with_detail as TaskView;
+    const detail = withDetail.interruption!.detail!;
+    const { page } = await render(withDetail, vi.fn(), 'zh-TW');
+    const lines = [...page.querySelectorAll('p')].map(p => p.textContent);
+    expect(lines.slice(0, 2)).toEqual(['已中斷：agent 需要你重新登入。', `agent 回報：${detail}`]);
+    expect(button(page, '繼續任務')).toBeDefined();
+    expect(button(page, '取消任務')).toBeDefined();
+    await rerender({ ...withDetail, interruption: { ...withDetail.interruption!, detail: '<img src=x onerror=alert(1)>' } });
+    expect(page.querySelector('img')).toBeNull();
+    expect(page.textContent).toContain('The agent reported: <img src=x onerror=alert(1)>');
+  });
+
+  it('no_detail_line_without_detail', async () => {
+    const { page } = await render(interrupted('auth_required'));
+    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual(['Interrupted: the agent needs you to sign in.']);
+    expect(page.textContent).not.toContain('The agent reported');
+    expect(button(page, 'Resume task')).toBeDefined();
+    expect(button(page, 'Cancel task')).toBeDefined();
+  });
+
   it('renders_nothing_unless_interrupted', async () => {
     for (const state of TASK_STATES.filter(s => s !== 'interrupted')) {
       for (const interruption of [null, { reason: 'user_paused' as const, phase: RESUME_PHASES[0] }]) {
