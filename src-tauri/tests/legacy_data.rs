@@ -1,12 +1,14 @@
 //! P1-4 legacy data tests: `DataDirs` built directly over temporary directories (a space and CJK
 //! characters in every path), no Tauri runtime, never the user's real app data folders.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 
 use agentdock_desktop::data_dir::{
@@ -20,6 +22,55 @@ const LOCK: &str = "agentdock.sqlite3.lock";
 /// The empty file both decisions hold a lock on (review r2: one decision across processes).
 const DECISION_LOCK: &str = ".legacy-import.lock";
 
+/// On Linux a spawned child holds a copy of every open descriptor until it execs, and a `flock`
+/// outlives the closing of the file that took it while a copy remains. A test thread spawning the
+/// child of `two_processes_never_interleave` could so keep another test's already released
+/// decision lock, and that test's next call failed with `InProgress` (flaky
+/// `skip_keeps_a_database_that_appeared_after_a_failed_rename`). Every fixture holds the read side
+/// for its whole life and the spawn takes the write side, so no lock-taking call overlaps a spawn.
+static SPAWN_GATE: RwLock<()> = RwLock::new(());
+
+thread_local! {
+    /// Fixtures alive on this thread (a test may hold two); only the first takes the read side, so
+    /// a waiting writer never blocks a second fixture of a thread that already holds it.
+    static GATE_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static GATE_READ: RefCell<Option<RwLockReadGuard<'static, ()>>> = const { RefCell::new(None) };
+}
+
+fn gate_read() -> RwLockReadGuard<'static, ()> {
+    SPAWN_GATE.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn gate_enter() {
+    GATE_DEPTH.with(|d| {
+        if d.get() == 0 {
+            GATE_READ.with(|g| *g.borrow_mut() = Some(gate_read()));
+        }
+        d.set(d.get() + 1);
+    });
+}
+
+fn gate_leave() {
+    GATE_DEPTH.with(|d| {
+        d.set(d.get() - 1);
+        if d.get() == 0 {
+            GATE_READ.with(|g| *g.borrow_mut() = None);
+        }
+    });
+}
+
+/// Spawns with no other fixture alive. The caller's own fixture may exist but must hold no lock.
+fn spawn_alone(cmd: &mut Command) -> io::Result<Child> {
+    let mine = GATE_READ.with(|g| g.borrow_mut().take());
+    drop(mine);
+    let child = {
+        let _write = SPAWN_GATE.write().unwrap_or_else(|e| e.into_inner());
+        cmd.spawn()
+    };
+    GATE_READ.with(|g| *g.borrow_mut() = Some(gate_read()));
+    child
+}
+
 struct Fixture {
     root: PathBuf,
     dirs: DataDirs,
@@ -27,6 +78,7 @@ struct Fixture {
 
 impl Fixture {
     fn new(tag: &str) -> Self {
+        gate_enter();
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
@@ -73,6 +125,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
+        gate_leave();
     }
 }
 
@@ -972,18 +1025,19 @@ fn two_processes_never_interleave() {
     let spec = serde_json::json!({
         "data": fx.data(), "legacy": fx.legacy(), "ready": ready, "go": go,
     });
-    let child = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "child_copies_and_waits_before_the_database",
-            "--ignored",
-            "--test-threads=1",
-        ])
-        .env(CHILD_ENV, spec.to_string())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = spawn_alone(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "child_copies_and_waits_before_the_database",
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(CHILD_ENV, spec.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    )
+    .unwrap();
     let mut guard = ChildGuard {
         child: Some(child),
         go: go.clone(),

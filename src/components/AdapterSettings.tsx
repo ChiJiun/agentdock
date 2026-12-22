@@ -85,6 +85,48 @@ export function planSave(current: AdapterFile, next: AdapterFile): { changed: Ad
   };
 }
 
+/** Path text for comparing two launches: slashes unified, `\\?\` dropped, case folded for Windows paths. */
+export function normalizePath(path: string): string {
+  const windows = /^[A-Za-z]:|^\\/u.test(path);
+  const plain = path.replace(/^\\\\\?\\/u, '').replace(/\\/gu, '/').replace(/\/+$/u, '');
+  return windows ? plain.toLowerCase() : plain;
+}
+
+/** What a launch starts: the script for `node_script` (the Node path is not part of the identity), the program otherwise. */
+export const launchKey = (launch: Launch) =>
+  launch.type === 'executable' ? `exe:${normalizePath(launch.program)}` : `node:${normalizePath(launch.script)}`;
+
+const baseId = (id: string) => id.replace(/-\d+$/u, '');
+
+/**
+ * A detected agent is the saved one when it starts the same program or script (P3-6 numbers detected ids
+ * by search order, so the same id can name another install after the search order changes).
+ */
+export const isAdded = (saved: AdapterConfig[], candidate: AdapterConfig) =>
+  saved.some(a => launchKey(a.launch) === launchKey(candidate.launch));
+
+/** The candidate keeps its id unless another saved adapter owns it; then the next unused `<id>-N`. */
+export function freeId(saved: AdapterConfig[], id: string): string {
+  const used = new Set(saved.map(a => a.id));
+  if (!used.has(id)) return id;
+  const base = baseId(id);
+  for (let n = 2; ; n += 1) {
+    if (!used.has(`${base}-${n}`)) return `${base}-${n}`;
+  }
+}
+
+/**
+ * The detected Node script that replaces a saved `.cmd` shim: same package (same id base) installed
+ * under the node_modules next to the shim, so a saved adapter never moves to another version.
+ */
+export function replacementFor(config: AdapterConfig, candidates: Candidate[]): Candidate | undefined {
+  if (config.launch.type !== 'executable') return candidates.find(c => launchKey(c.suggested.launch) === launchKey(config.launch));
+  const dir = normalizePath(config.launch.program).replace(/\/[^/]*$/u, '');
+  return candidates.find(c => c.suggested.launch.type === 'node_script'
+    && baseId(c.suggested.id) === baseId(config.id)
+    && normalizePath(c.suggested.launch.script).startsWith(`${dir}/node_modules/`));
+}
+
 const launchText = (launch: Launch) => launch.type === 'executable' ? launch.program : `${launch.node} ${launch.script}`;
 
 /**
@@ -258,8 +300,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
       {file.adapters.map(cfg => {
         const report = reports[cfg.id];
         const failure = rowFailures[cfg.id];
-        const nodeScript = failure?.code === 'adapter_shim'
-          ? candidates?.find(c => c.suggested.id === cfg.id && c.suggested.launch.type === 'node_script') : undefined;
+        const nodeScript = failure?.code === 'adapter_shim' && candidates ? replacementFor(cfg, candidates) : undefined;
         const busy = testing[cfg.id] === true;
         return <li key={cfg.id} className="adapter-row" data-adapter-id={cfg.id}>
           <div className="adapter-row-head">
@@ -301,12 +342,12 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
     {candidates?.length === 0 && <p className="adapter-help">{tr('adapters.nothingDetected')}</p>}
     {candidates !== undefined && candidates.length > 0 && <ul className="adapter-list">
       {candidates.map(c => {
-        const added = file?.adapters.some(a => a.id === c.suggested.id) === true;
+        const added = file !== undefined && isAdded(file.adapters, c.suggested);
         return <li key={c.suggested.id} className="adapter-row" data-candidate-id={c.suggested.id}>
           <div className="adapter-row-head"><strong>{c.suggested.label}</strong> <small>{c.source}</small></div>
           <code className="adapter-launch">{launchText(c.suggested.launch)}</code>
           <div className="adapter-actions">
-            <button type="button" disabled={added || !file || locked} onClick={() => void propose(append(c.suggested))}>
+            <button type="button" disabled={added || !file || locked} onClick={() => void propose(current => isAdded(current.adapters, c.suggested) ? current : append({ ...c.suggested, id: freeId(current.adapters, c.suggested.id) })(current))}>
               {added ? tr('adapters.detected.added') : tr('adapters.detected.add')}
             </button>
           </div>

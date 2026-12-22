@@ -129,6 +129,8 @@ pub struct Opts {
     pub hooks: TaskTestHooks,
     pub permission_mode: Option<String>,
     pub client_fs: bool,
+    /// Known secrets of the app's redactor (the session runtime's own redaction does not know them).
+    pub secrets: Vec<String>,
     /// Names of the environment variables the adapter's `auth_env_names` lists.
     pub auth_env_names: Vec<String>,
 }
@@ -142,6 +144,7 @@ impl Default for Opts {
             hooks: TaskTestHooks::default(),
             permission_mode: None,
             client_fs: false,
+            secrets: Vec::new(),
             auth_env_names: vec![],
         }
     }
@@ -191,7 +194,7 @@ impl Fx {
         git_ok(&src, &["commit", "-q", "-m", "init"]);
 
         let app_data = base.join("app data");
-        let redactor = Arc::new(Redactor::new(&[], &[]));
+        let redactor = Arc::new(Redactor::new(&opts.secrets, &[]));
         let git = Git::discover(
             None,
             &path_dirs(),

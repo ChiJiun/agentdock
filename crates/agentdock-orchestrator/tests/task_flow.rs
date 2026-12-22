@@ -29,7 +29,7 @@ use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
     ApprovalService, NewTask, SessionConfig, SystemClock, TaskError, TaskTestHooks, DEFAULT_ACP_TTL,
 };
-use common::{all_events, assert_replays, image_running, ADAPTER};
+use common::{all_events, assert_replays, force_kill_image, image_running, ADAPTER};
 use tokio::sync::Notify;
 
 use common::task_fx::*;
@@ -1136,8 +1136,11 @@ async fn session_outcome_follows_task_end() {
     fx.svc().cancel(&cancelled).await.unwrap();
     let (paused, s2) = fx.running_idle("SAY: b").await;
     fx.svc().pause(&paused).await.unwrap();
+    // The third task ends by the repair limit (T25): the same check fails twice in a row.
+    let (failed, s3) = fx.running_idle("SAY: c").await;
+    fx.fail_same_check_twice(&failed).await;
     let evs = all_events(&fx.store);
-    for (session, outcome) in [(&s1, "cancelled"), (&s2, "abandoned")] {
+    for (session, outcome) in [(&s1, "cancelled"), (&s2, "abandoned"), (&s3, "failed")] {
         let close = session_change(&evs, session, "idle", "closed").unwrap();
         assert_eq!(close.payload["outcome"], outcome);
     }
@@ -2016,10 +2019,11 @@ async fn cancel_then_rerun_reaches_review() {
     assert_replays(&fx.store);
 }
 
-/// The latest run of a name decides: `a` passed, then failed (and `b`, errored before, passed)
-/// stays `verifying`; fixing `a` then reaches `review`.
+/// The latest run of a name decides: `a` passed, then errored (and `b`, errored before, passed)
+/// stays `verifying`; fixing `a` then reaches `review`. (A `failed` check sends the task back
+/// since a2-2: `failing_check_sends_back_then_passes`.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn latest_failed_stays_verifying() {
+async fn latest_errored_stays_verifying() {
     let (reached, hook) = signal();
     let fx = Fx::with("latest-failed", verify_hook(hook)).await;
     fx.write_checks(&[check_def("a", &["exit", "0"]), missing_program(&fx, "b")]);
@@ -2029,15 +2033,12 @@ async fn latest_failed_stays_verifying() {
     assert_eq!(fx.finished_checks(&task), ["passed", "errored"]);
     assert_eq!(fx.state(&task), TaskState::Verifying);
 
-    fx.write_checks(&[
-        check_def("a", &["exit", "1"]),
-        check_def("b", &["exit", "0"]),
-    ]);
+    fx.write_checks(&[missing_program(&fx, "a"), check_def("b", &["exit", "0"])]);
     fx.svc().rerun_checks(&task).await.unwrap();
     fx.wait_run_decided(&reached, &task).await;
     assert_eq!(
         fx.finished_checks(&task),
-        ["passed", "errored", "failed", "passed"]
+        ["passed", "errored", "errored", "passed"]
     );
     assert_eq!(fx.state(&task), TaskState::Verifying);
     assert!(task_change_to(&fx.task_events(&task), "review").is_none());
@@ -2991,25 +2992,15 @@ async fn accept_without_pr_outside_review_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn accept_without_pr_blocked_by_unreconciled_operation() {
     use agentdock_core::{OperationKind, ReconcileStrategy};
-    use agentdock_orchestrator::{EffectOutcome, GuardError, OperationRequest};
-    use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+    use agentdock_orchestrator::{EffectOutcome, GuardError, OperationRequest, UserDecision};
     let fx = Fx::new("accept-unreconciled").await;
     let task = fx.review_task(None).await;
-    let approvals = ApprovalService::new(
+    let approvals = Arc::new(ApprovalService::new(
         fx.store.clone(),
         fx.app_data.join("policy.json"),
         Arc::new(SystemClock),
         DEFAULT_ACP_TTL,
-    )
-    .with_unchecked_policy_for_tests(PolicyFile {
-        version: 1,
-        rules: vec![PolicyRule {
-            id: "allow-pr-write".into(),
-            class: PolicyClass::PrWrite,
-            decision: RuleDecision::Allow,
-            created_by_user: true,
-        }],
-    });
+    ));
     let request = OperationRequest {
         task_id: task.clone(),
         kind: OperationKind::PrComment,
@@ -3022,13 +3013,34 @@ async fn accept_without_pr_blocked_by_unreconciled_operation() {
         return_state: None,
         supersedes_operation_id: None,
     };
-    let r = approvals
-        .execute_guarded(request, || async {
+    // No policy rule approves a PR write (P4-7 Q1): the user does.
+    let svc = Arc::clone(&approvals);
+    let run = tokio::spawn(async move {
+        svc.execute_guarded(request, || async {
             EffectOutcome::Unknown {
                 error: "simulated".into(),
             }
         })
-        .await;
+        .await
+    });
+    let deadline = Instant::now() + LONG;
+    let p = loop {
+        if let Some(p) = approvals.pending(&task).await.unwrap().pop() {
+            break p;
+        }
+        assert!(Instant::now() < deadline, "no approval was requested");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    approvals
+        .resolve_by_user(
+            &task,
+            &p.approval_id,
+            UserDecision::Approve,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+    let r = run.await.unwrap();
     assert!(matches!(r, Err(GuardError::OutcomeUnknown)), "{r:?}");
     assert_eq!(fx.state(&task), TaskState::Review);
     let before = fx.event_count();
@@ -3095,6 +3107,964 @@ async fn accept_without_pr_rechecks_inside_the_t29_transaction() {
         .await
         .unwrap();
     assert_eq!(fx.state(&task), TaskState::Completed);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- a2-2: the repair loop ---------------------------------------------------------------------
+
+/// `echo <text>` as one step of a [`failing_check`] script (the same on `cmd` and `sh`).
+fn say(text: &str) -> String {
+    format!("echo {text}")
+}
+
+/// A check that runs `steps` through the platform shell and exits with `code`.
+fn failing_check(name: &str, steps: &[String], code: u8) -> serde_json::Value {
+    let (shell, flag, join, exit) = if cfg!(windows) {
+        (
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".into()),
+            "/C",
+            "& ",
+            format!("exit /b {code}"),
+        )
+    } else {
+        ("/bin/sh".to_owned(), "-c", "; ", format!("exit {code}"))
+    };
+    let mut script = steps.to_vec();
+    script.push(exit);
+    check_def(name, &["exec", &shell, flag, &script.join(join)])
+}
+
+impl Fx {
+    fn count_trigger(&self, task: &TaskId, trigger: &str) -> usize {
+        self.task_events(task)
+            .iter()
+            .filter(|e| is_task_change(e) && e.payload["trigger"] == trigger)
+            .count()
+    }
+
+    /// "Done" on a clean worktree, then waits until the `n`-th repair prompt was submitted and its
+    /// turn ended (the session is idle again).
+    async fn repair_round(&self, task: &TaskId, n: usize) {
+        self.svc().implementation_done(task, None).await.unwrap();
+        self.wait_events(task, "the repair prompt", |evs| prompts(evs).len() == n + 1)
+            .await;
+        assert_eq!(self.count_trigger(task, "checks_failed"), n);
+        self.wait_session(task, SessionState::Idle).await;
+    }
+
+    /// A task whose failing check `unit` failed twice in a row: the second failure is T25.
+    /// Returns once the session is closed too: T25 is written before the sessions are closed.
+    async fn fail_same_check_twice(&self, task: &TaskId) {
+        self.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+        self.repair_round(task, 1).await;
+        self.svc().implementation_done(task, None).await.unwrap();
+        self.wait_task(task, TaskState::Failed).await;
+        self.wait_session(task, SessionState::Closed).await;
+    }
+
+    /// After "Done" with a failing check held at `verify_before_lock` (`reached`): the agent
+    /// process dies, so the repair needs a relaunch. Returns once the old session is
+    /// `disconnected` (the task is still `verifying`, no T22 yet).
+    async fn failed_run_with_dead_agent(&self, reached: &Notify, task: &TaskId, old: &SessionId) {
+        self.svc().implementation_done(task, None).await.unwrap();
+        tokio::time::timeout(LONG, reached.notified())
+            .await
+            .expect("the run ended");
+        assert_eq!(self.finished_checks(task), ["failed"]);
+        force_kill_image(&self.exe);
+        self.wait_events(task, "the old session disconnected", |evs| {
+            session_change(evs, old, "idle", "disconnected").is_some()
+        })
+        .await;
+        assert_eq!(self.state(task), TaskState::Verifying);
+        assert_eq!(self.count_trigger(task, "checks_failed"), 0);
+    }
+}
+
+/// §6 `failing_check_sends_back_then_passes` (G8 "test failure repair"): T22, a repair prompt
+/// with the check name and exit code to the same (live) session, then a passing run reaches
+/// `review`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failing_check_sends_back_then_passes() {
+    let fx = Fx::new("repair-passes").await;
+    fx.write_checks(&[failing_check("unit", &[say("unit-broke")], 1)]);
+    let (task, session) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+        .await;
+    assert_eq!(fx.finished_checks(&task), ["failed"]);
+    let evs = fx.task_events(&task);
+    let t22 = find(&evs, |e| {
+        is_task_change(e) && e.payload["trigger"] == "checks_failed"
+    })
+    .unwrap();
+    assert_eq!(t22.payload["from"], "verifying");
+    assert_eq!(t22.payload["to"], "running");
+    assert_eq!(t22.actor.kind.as_str(), "orchestrator");
+    let repair = prompts(&evs)[1];
+    assert!(t22.seq < repair.seq);
+    assert_eq!(repair.session_id.as_ref(), Some(&session));
+    assert_eq!(repair.payload["origin"], "orchestrator");
+    let text = prompt_text(repair);
+    assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
+    assert!(text.contains("unit-broke"), "{text}");
+    assert!(text.contains("Do not push"), "{text}");
+    assert_eq!(fx.launched.lock().unwrap().len(), 1, "no relaunch needed");
+
+    fx.wait_session(&task, SessionState::Idle).await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_review_settled(&task).await;
+    assert_eq!(fx.finished_checks(&task), ["failed", "passed"]);
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        task_changes(&evs)[2..],
+        [
+            tc("running", "verifying", "implementation_done", "user"),
+            tc("verifying", "running", "checks_failed", "orchestrator"),
+            tc("running", "verifying", "implementation_done", "user"),
+            tc("verifying", "review", "checks_passed", "orchestrator"),
+        ]
+    );
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Only the `failed` checks of the run are quoted: an `errored` one is not the agent's to fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_prompt_names_only_failed_checks() {
+    let fx = Fx::new("repair-names").await;
+    fx.write_checks(&[
+        failing_check("lint", &[say("lint-broke")], 2),
+        missing_program(&fx, "toolchain"),
+    ]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+        .await;
+    assert_eq!(fx.finished_checks(&task), ["failed", "errored"]);
+    let text = prompt_text(prompts(&fx.task_events(&task))[1]);
+    assert!(text.contains("Check: lint\nExit code: 2\n"), "{text}");
+    assert!(!text.contains("toolchain"), "{text}");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The repair prompt quotes the end of the stored (redacted) log and nothing of its start; the
+/// stored log really is longer than the quoted part and really has the secret redacted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_prompt_has_only_the_log_tail() {
+    let fx = Fx::new("repair-tail").await;
+    let secret = format!("ghp_{}", "0".repeat(36));
+    let steps = [
+        say("HEAD-MARK"),
+        format!("{} print 20000", check_helper().display()),
+        say(&format!("token={secret}")),
+        say("END-MARK"),
+    ];
+    fx.write_checks(&[failing_check("unit", &steps, 3)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+        .await;
+    let evs = fx.task_events(&task);
+    let finished = find(&evs, |e| e.event_type.as_str() == "check.finished").unwrap();
+    let path = finished.payload["artifact"]["path"].as_str().unwrap();
+    assert!(
+        finished.payload["artifact"]["bytes"].as_u64().unwrap() > 8 * 1024,
+        "the log is longer than the quoted tail"
+    );
+    let stored = std::fs::read_to_string(fx.artifacts.root().join(path)).unwrap();
+    assert!(stored.contains("HEAD-MARK") && stored.contains("END-MARK"));
+    assert!(!stored.contains(&secret) && stored.contains("[REDACTED"));
+
+    let text = prompt_text(prompts(&evs)[1]);
+    assert!(text.contains("Exit code: 3"), "{text}");
+    assert!(text.contains("END-MARK"), "the end of the log is quoted");
+    assert!(text.contains("cut to the last 8192 bytes"), "{text}");
+    assert!(!text.contains("HEAD-MARK"), "the start of the log is not");
+    assert!(!text.contains(&secret), "{text}");
+    let quoted = text
+        .split("--- log ---\n")
+        .nth(1)
+        .and_then(|rest| rest.split("--- end of log ---").next())
+        .unwrap();
+    assert!(quoted.len() < 8 * 1024 + 256, "{}", quoted.len());
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// ADR-0002 PRL-3 through the events: the same failing check set twice in a row is T25
+/// (`repair_limit_reached`, failure `repair_limit`) at the second failure, with no second repair
+/// prompt; the implementation session closes with outcome `failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn same_failure_twice_fails_task() {
+    let fx = Fx::new("repair-same").await;
+    let (task, session) = fx.running_idle("SAY: ok").await;
+    fx.fail_same_check_twice(&task).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
+    assert_eq!(prompts(&evs).len(), 2, "no repair prompt after the stop");
+    let t25 = task_change_to(&evs, "failed").unwrap();
+    assert_eq!(t25.payload["from"], "verifying");
+    assert_eq!(t25.payload["trigger"], "repair_limit_reached");
+    assert_eq!(t25.actor.kind.as_str(), "orchestrator");
+    assert_eq!(t25.payload["failure"]["code"], "repair_limit");
+    let message = t25.payload["failure"]["message"].as_str().unwrap();
+    assert!(message.contains("twice in a row") && message.contains("unit"));
+    let closed = session_change(&evs, &session, "idle", "closed").unwrap();
+    assert_eq!(closed.payload["outcome"], "failed");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// More than `max_repair_rounds` (3) rounds: three different failures are repaired, the fourth
+/// is T25. The current round counts (a history without it would allow a fourth repair).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_round_limit_fails_task() {
+    let fx = Fx::new("repair-max").await;
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    for (n, name) in ["a", "b", "c"].into_iter().enumerate() {
+        fx.write_checks(&[failing_check(name, &[say("broke")], 1)]);
+        fx.repair_round(&task, n + 1).await;
+    }
+    assert_eq!(fx.state(&task), TaskState::Running);
+    fx.write_checks(&[failing_check("d", &[say("broke")], 1)]);
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 3);
+    assert_eq!(prompts(&evs).len(), 4, "the fourth failure sends nothing");
+    let t25 = task_change_to(&evs, "failed").unwrap();
+    assert_eq!(t25.payload["trigger"], "repair_limit_reached");
+    assert_eq!(t25.payload["failure"]["code"], "repair_limit");
+    assert!(t25.payload["failure"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("more than 3 repair rounds"));
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A run that a pause and resume overtook never repairs (or fails) the newer round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_failed_run_never_repairs_a_newer_round() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-stale", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the first run's checks ended");
+    assert_eq!(fx.finished_checks(&task), ["failed"]);
+    fx.svc().pause(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Verifying).await;
+    let before = prompts(&fx.task_events(&task)).len();
+    release.notify_one();
+    fx.wait_no_run(&task).await;
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 0);
+    assert_eq!(
+        prompts(&fx.task_events(&task)).len(),
+        before,
+        "no repair prompt"
+    );
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §5A row H9 for the repair relaunch: the agent died while `verifying`, so T22 needs a new
+/// session. The old one is closed (`superseded`) before the new `session.created`, which names
+/// it as `supersedes_session_id`; the first prompt of the new session repeats the objective.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_closes_the_old_session_first() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-relaunch", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    release.notify_one();
+    fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+        .await;
+    let evs = fx.task_events(&task);
+    let launched = fx.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 2);
+    assert_eq!(launched[1].role, SessionRole::Repair);
+    assert_eq!(launched[1].supersedes.as_ref(), Some(&old));
+    let t22 = find(&evs, |e| {
+        is_task_change(e) && e.payload["trigger"] == "checks_failed"
+    })
+    .unwrap();
+    let closed = session_change(&evs, &old, "disconnected", "closed").unwrap();
+    assert_eq!(closed.payload["outcome"], "superseded");
+    let created = find(&evs, |e| {
+        e.event_type.as_str() == "session.created"
+            && e.session_id.as_ref() == Some(&launched[1].session)
+    })
+    .unwrap();
+    assert_eq!(created.payload["supersedes_session_id"], old.as_str());
+    assert!(t22.seq < closed.seq && closed.seq < created.seq);
+    let repair = prompts(&evs)[1];
+    assert!(created.seq < repair.seq);
+    assert_eq!(repair.session_id.as_ref(), Some(&launched[1].session));
+    assert_eq!(repair.payload["origin"], "handoff");
+    let text = prompt_text(repair);
+    assert!(text.contains("SAY: ok"), "the objective again: {text}");
+    assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert!(task_change_to(&evs, "interrupted").is_none());
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §6 `config_changed_during_run_blocks_relaunch`: the project config in the worktree changed
+/// after the trust was confirmed, so the repair relaunch pauses the task (T14,
+/// `workspace_trust_required`, orchestrator, never armed) instead of launching. The old session
+/// was closed first; no new session exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn config_changed_during_run_blocks_relaunch() {
+    let (reached, release, hook) = gate_first();
+    let trust_checks = Count::default();
+    let fx = Fx::with(
+        "repair-untrusted",
+        Opts {
+            hooks: TaskTestHooks {
+                verify_before_lock: Some(hook),
+                before_trust_check: Some(trust_checks.hook()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    assert_eq!(
+        trust_checks.0.load(Ordering::SeqCst),
+        1,
+        "the first launch passed the gate"
+    );
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    std::fs::write(fx.worktree_of(&task).join(".mcp.json"), "{}\n").unwrap();
+    release.notify_one();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    assert_eq!(
+        trust_checks.0.load(Ordering::SeqCst),
+        2,
+        "the relaunch asked the gate"
+    );
+    let evs = fx.task_events(&task);
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert_eq!(t14.payload["from"], "running");
+    assert_eq!(
+        t14.payload["interruption"]["reason"],
+        "workspace_trust_required"
+    );
+    assert_eq!(t14.payload["interruption"]["auto_resume_armed"], false);
+    assert_eq!(t14.actor.kind.as_str(), "orchestrator");
+    assert_eq!(fx.launched.lock().unwrap().len(), 1, "no new launch");
+    assert_eq!(
+        evs.iter()
+            .filter(|e| e.event_type.as_str() == "session.created")
+            .count(),
+        1
+    );
+    let closed = session_change(&evs, &old, "disconnected", "closed").unwrap();
+    assert_eq!(closed.payload["outcome"], "superseded");
+    assert!(closed.seq < t14.seq);
+    assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
+    let input = fx.store.attention_input().unwrap();
+    assert!(derive_attention(&input, true)
+        .iter()
+        .any(|i| i.task_id == task && i.reason == AttentionReason::SafetyStop));
+    // Owner decision (#227): after the confirm, the resumed session gets the failures.
+    confirm_trust(&fx.trust, &fx.src, Some(&fx.worktree_of(&task)));
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_events(&task, "the handoff", |evs| prompts(evs).len() == 2)
+        .await;
+    let text = prompt_text(prompts(&fx.task_events(&task))[1]);
+    assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §5A rule 6, row H7 for the repair relaunch: a cancel while the new session is still
+/// `starting` returns at once and ends the launch (`launch_failed`, outcome `cancelled`), with
+/// no T14 and no process left.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_during_repair_launch_is_not_blocked() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with(
+        "repair-launch-cancel",
+        Opts {
+            hooks: TaskTestHooks {
+                verify_before_lock: Some(hook),
+                edit_launch: Some(long_init()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    fx.set_scenario("hang-init");
+    release.notify_one();
+    let starting = fx.wait_session(&task, SessionState::Starting).await;
+    assert_ne!(starting, old);
+    assert_eq!(fx.state(&task), TaskState::Running);
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), fx.svc().cancel(&task))
+        .await
+        .expect("cancel is not blocked by the launch")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    fx.wait_events(&task, "S03", |evs| {
+        session_change(evs, &starting, "starting", "failed").is_some()
+    })
+    .await;
+    let evs = fx.task_events(&task);
+    let t16 = task_change_to(&evs, "cancelled").unwrap();
+    assert_eq!(t16.payload["from"], "running");
+    assert_eq!(t16.actor.kind.as_str(), "user");
+    let s03 = session_change(&evs, &starting, "starting", "failed").unwrap();
+    assert_eq!(s03.payload["trigger"], "launch_failed");
+    assert_eq!(s03.payload["outcome"], "cancelled");
+    assert!(task_change_to(&evs, "interrupted").is_none());
+    assert!(task_change_to(&evs, "failed").is_none());
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A trust refusal that comes after the user cancelled writes nothing (the `SafetyPause` only
+/// applies to a task still in `expected`): no T14, no event after the cancel's, no launch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relaunch_trust_refusal_after_cancel_writes_nothing() {
+    let (reached, release, hook) = gate_first();
+    let (trust_reached, trust_release, trust_hook) = gate_nth(2);
+    let ended = Count::default();
+    let fx = Fx::with(
+        "repair-trust-after-cancel",
+        Opts {
+            hooks: TaskTestHooks {
+                verify_before_lock: Some(hook),
+                before_trust_check: Some(trust_hook),
+                ensure_ended: Some(ended.hook()),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    std::fs::write(fx.worktree_of(&task).join(".mcp.json"), "{}\n").unwrap();
+    release.notify_one();
+    tokio::time::timeout(LONG, trust_reached.notified())
+        .await
+        .expect("the relaunch reached the trust gate");
+    fx.svc().cancel(&task).await.unwrap();
+    let after_cancel = fx.task_events(&task).last().unwrap().seq;
+    trust_release.notify_one();
+    ended.wait(1).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        evs.last().unwrap().seq,
+        after_cancel,
+        "{:#?}",
+        summary(&evs)
+    );
+    assert_eq!(fx.state(&task), TaskState::Cancelled);
+    assert!(task_change_to(&evs, "interrupted").is_none());
+    assert_eq!(fx.launched.lock().unwrap().len(), 1);
+    assert_replays(&fx.store);
+}
+
+/// §5A rule 6 for the prompt: while the repair turn runs (`TICKS` from the quoted log), a pause
+/// is not blocked by it. The repair prompt is not held under the task lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_prompt_does_not_hold_the_task_lock() {
+    let fx = Fx::new("repair-lock").await;
+    fx.write_checks(&[failing_check("unit", &[say("TICKS: 100 100")], 1)]);
+    let (task, session) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+        .await;
+    assert!(prompt_text(prompts(&fx.task_events(&task))[1]).contains("\nTICKS: 100 100\n"));
+    assert_eq!(
+        fx.sessions(&task).last().unwrap().state,
+        SessionState::Active,
+        "the repair turn is still running"
+    );
+    let started = Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), fx.svc().pause(&task))
+        .await
+        .expect("pause is not blocked by the repair turn")
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let evs = fx.task_events(&task);
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert_eq!(t14.payload["interruption"]["reason"], "user_paused");
+    let closed = session_change(&evs, &session, "active", "closed")
+        .or_else(|| session_change(&evs, &session, "idle", "closed"))
+        .unwrap();
+    assert_eq!(closed.payload["outcome"], "abandoned");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// §6 `session_config_copied_from_adapter`, the repair relaunch path (`repair.rs`, not the
+/// scheduler's `prepare`): the `repair` session of a T22 whose implementation session is gone
+/// carries the adapter's permission mode and `client_fs`, like the primary one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_copies_adapter_config() {
+    let (reached, release, hook) = gate_first();
+    // The mock answers no `session/set_mode`: the launch itself runs without the copied values.
+    let strip: Arc<dyn Fn(&mut SessionConfig) + Send + Sync> = Arc::new(|cfg| {
+        cfg.permission_mode = None;
+        cfg.client_fs = false;
+    });
+    let fx = Fx::with(
+        "repair-config",
+        Opts {
+            permission_mode: Some("plan".into()),
+            client_fs: true,
+            hooks: TaskTestHooks {
+                verify_before_lock: Some(hook),
+                edit_launch: Some(strip),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    release.notify_one();
+    fx.wait_events(&task, "the repair prompt", |evs| prompts(evs).len() == 2)
+        .await;
+    let launched = fx.launched.lock().unwrap().clone();
+    assert_eq!(launched.len(), 2, "the repair needed a relaunch");
+    assert_eq!(launched[0].role, SessionRole::Primary);
+    assert_eq!(launched[1].role, SessionRole::Repair);
+    assert_eq!(launched[1].supersedes.as_ref(), Some(&old));
+    for l in &launched {
+        assert_eq!(l.permission_mode.as_deref(), Some("plan"));
+        assert!(l.client_fs);
+        assert!(l.agent_config_paths.contains(&".mcp.json".to_owned()));
+        assert!(l.agent_config_paths.contains(&".claude/hooks".to_owned()));
+        assert!(!l.agent_config_paths.contains(&"AGENTS.md".to_owned()));
+    }
+    // The relaunch is the repair path, not a pause and resume.
+    let evs = fx.task_events(&task);
+    assert!(task_change_to(&evs, "interrupted").is_none());
+    assert_eq!(fx.count_trigger(&task, "resume_requested"), 0);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+impl Fx {
+    /// A repair relaunch held right after its launch succeeded (`after_launch_ok`, second call):
+    /// the new session is `idle` but not handed over. Returns once the task is `running` (T22
+    /// written) and the hold was reached.
+    async fn relaunch_held_after_launch(
+        &self,
+        (reached, release): (&Notify, &Notify),
+        task: &TaskId,
+        old: &SessionId,
+        held: &Notify,
+    ) -> SessionId {
+        self.failed_run_with_dead_agent(reached, task, old).await;
+        release.notify_one();
+        tokio::time::timeout(LONG, held.notified())
+            .await
+            .expect("the relaunch reached after_launch_ok");
+        assert_eq!(self.state(task), TaskState::Running);
+        let new = self.wait_session(task, SessionState::Idle).await;
+        assert_ne!(&new, old);
+        assert_eq!(self.launched.lock().unwrap().len(), 2);
+        new
+    }
+}
+
+/// The relaunch's orphan guard: a cancel or a pause that lands after the new session launched
+/// but before it was handed over leaves no session behind: it is shut down with the outcome of
+/// the state the task is in, never registered, and no repair prompt reaches it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_overtaken_leaves_no_orphan_session() {
+    for (kind, outcome, state) in [
+        ("cancel", "cancelled", TaskState::Cancelled),
+        ("pause", "abandoned", TaskState::Interrupted),
+    ] {
+        let (reached, release, hook) = gate_first();
+        let (held, release_held, hold) = gate_nth(2);
+        let fx = Fx::with(
+            &format!("repair-orphan-{kind}"),
+            Opts {
+                hooks: TaskTestHooks {
+                    verify_before_lock: Some(hook),
+                    after_launch_ok: Some(hold),
+                    ..TaskTestHooks::default()
+                },
+                ..Opts::default()
+            },
+        )
+        .await;
+        fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+        let (task, old) = fx.running_idle("SAY: ok").await;
+        let new = fx
+            .relaunch_held_after_launch((&reached, &release), &task, &old, &held)
+            .await;
+        if kind == "cancel" {
+            fx.svc().cancel(&task).await.unwrap();
+        } else {
+            fx.svc().pause(&task).await.unwrap();
+        }
+        assert_eq!(fx.state(&task), state);
+        let evs = fx.task_events(&task);
+        assert!(
+            session_change(&evs, &new, "idle", "closed").is_none(),
+            "the held relaunch still owns the new session"
+        );
+        release_held.notify_one();
+        fx.wait_events(&task, "the new session closed", |evs| {
+            session_change(evs, &new, "idle", "closed").is_some()
+        })
+        .await;
+        let evs = fx.task_events(&task);
+        let closed = session_change(&evs, &new, "idle", "closed").unwrap();
+        assert_eq!(closed.payload["outcome"], outcome, "{kind}");
+        assert_eq!(prompts(&evs).len(), 1, "{kind}: no repair prompt was sent");
+        assert_eq!(fx.state(&task), state);
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
+/// Owner decision (#227): a Retry (T47) starts the repair count again. The same check that
+/// ended the task by `repair_limit` (T25) fails once after the retry: that is T22 and a repair
+/// prompt again, not T25 at once (the same failure twice in a row across the retry).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_after_repair_limit_counts_rounds_again() {
+    let fx = Fx::new("repair-retry").await;
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.fail_same_check_twice(&task).await;
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
+    assert_eq!(fx.count_trigger(&task, "repair_limit_reached"), 1);
+    let n = prompts(&fx.task_events(&task)).len();
+    fx.svc().retry(&task).await.unwrap();
+    assert_eq!(fx.count_trigger(&task, "retry_requested"), 1);
+    fx.wait_task(&task, TaskState::Running).await;
+    fx.wait_events(&task, "the first prompt after the retry", |evs| {
+        prompts(evs).len() > n
+    })
+    .await;
+    fx.wait_session(&task, SessionState::Idle).await;
+    let prompts_before = prompts(&fx.task_events(&task)).len();
+    let done = fx.svc().implementation_done(&task, None).await;
+    assert!(done.is_ok(), "\"Done\" after the retry: {done:?}");
+    fx.wait_events(&task, "the repair prompt after the retry", |evs| {
+        prompts(evs)
+            .iter()
+            .skip(prompts_before)
+            .any(|p| prompt_text(p).contains("Check: unit"))
+    })
+    .await;
+    let evs = fx.task_events(&task);
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 2);
+    assert_eq!(
+        fx.count_trigger(&task, "repair_limit_reached"),
+        1,
+        "no second T25"
+    );
+    assert!(prompt_text(prompts(&evs).last().unwrap()).contains("Check: unit"));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// "Cancel" of the Checks tab on a run that already has a `failed` check: nothing is written (no
+/// T22, no T25) and the task stays `verifying`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_run_with_a_failed_check_writes_nothing() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-cancelled-run", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("the run ended");
+    assert_eq!(fx.finished_checks(&task), ["failed"]);
+    assert!(
+        fx.svc().cancel_checks(&task),
+        "the run was still registered"
+    );
+    release.notify_one();
+    fx.wait_no_run(&task).await;
+    assert_eq!(fx.state(&task), TaskState::Verifying);
+    assert_eq!(fx.count_trigger(&task, "checks_failed"), 0);
+    assert_eq!(fx.count_trigger(&task, "repair_limit_reached"), 0);
+    assert_eq!(prompts(&fx.task_events(&task)).len(), 1, "no repair prompt");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A relaunch whose launch fails (not an abort): the task fails (T15, `launch_failed`,
+/// orchestrator) after T22, with no new session left running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_launch_failure_fails_task() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-launch-fails", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    fx.adapter.lock().unwrap().launch = Launch::Executable {
+        program: fx.dir.path().join("no such agent.exe"),
+    };
+    release.notify_one();
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let t22 = find(&evs, |e| {
+        is_task_change(e) && e.payload["trigger"] == "checks_failed"
+    })
+    .unwrap();
+    let t15 = task_change_to(&evs, "failed").unwrap();
+    assert_eq!(t15.payload["from"], "running");
+    assert_eq!(t15.payload["failure"]["code"], "launch_failed");
+    assert_eq!(t15.actor.kind.as_str(), "orchestrator");
+    assert!(t22.seq < t15.seq);
+    assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- resending an undelivered repair prompt (owner decision, #227) ---------------------------
+
+fn hooks(hooks: TaskTestHooks) -> Opts {
+    Opts {
+        hooks,
+        ..Opts::default()
+    }
+}
+
+impl Fx {
+    /// Replaces the stored log of the task's failed check with one longer than the quoted tail
+    /// that holds `secret` unredacted: a resend reads the log again, so it must cut and redact
+    /// it again (a stored log was already redacted once, which a test could not tell apart). The
+    /// secret is known only to the app's redactor: the session runtime, which redacts the stored
+    /// prompt with the default rules, would hide a missing redaction of a pattern it knows.
+    fn plant_log(&self, task: &TaskId, secret: &str) {
+        let evs = self.task_events(task);
+        let finished = find(&evs, |e| e.event_type.as_str() == "check.finished").unwrap();
+        let path = finished.payload["artifact"]["path"].as_str().unwrap();
+        let log = format!(
+            "HEAD-MARK\n{}\ntoken={secret}\nEND-MARK\n",
+            "x".repeat(20_000)
+        );
+        std::fs::write(self.artifacts.root().join(path), log).unwrap();
+    }
+
+    /// Pause, resume, and the prompt that follows the resume.
+    async fn resume_and_handoff(&self, task: &TaskId) -> EventEnvelope {
+        self.svc().pause(task).await.unwrap();
+        self.resume_handoff(task).await
+    }
+
+    /// Resume a paused task; the prompt that follows the resume.
+    async fn resume_handoff(&self, task: &TaskId) -> EventEnvelope {
+        let n = prompts(&self.task_events(task)).len();
+        self.svc().resume(task).await.unwrap();
+        self.wait_events(task, "the handoff", |evs| prompts(evs).len() == n + 1)
+            .await;
+        prompts(&self.task_events(task))[n].clone()
+    }
+}
+
+fn with_failures(evs: &[EventEnvelope]) -> usize {
+    prompts(evs)
+        .iter()
+        .filter(|p| prompt_text(p).contains("Check: unit"))
+        .count()
+}
+
+/// The repair prompt never reached the agent: the task was paused before it was sent, or the
+/// agent was busy with a user turn (a user prompt is not a delivery). The resumed session's
+/// handoff carries the failures once, cut and redacted like the original, with no new round;
+/// the next resume, after that delivery, does not repeat them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_repair_prompt_is_resent_once_on_resume() {
+    for busy in [false, true] {
+        let (reached, release, hold) = gate_first();
+        let secret = "known-app-secret-0123456789";
+        let fx = Fx::with(
+            &format!("repair-resend-{busy}"),
+            Opts {
+                secrets: vec![secret.to_owned()],
+                ..hooks(TaskTestHooks {
+                    ensure_ended: Some(hold),
+                    ..TaskTestHooks::default()
+                })
+            },
+        )
+        .await;
+        fx.write_checks(&[failing_check("unit", &[say("broke")], 3)]);
+        let (task, _) = fx.running_idle("SAY: ok").await;
+        fx.svc().implementation_done(&task, None).await.unwrap();
+        tokio::time::timeout(LONG, reached.notified())
+            .await
+            .expect("T22 written, the prompt not sent yet");
+        fx.plant_log(&task, secret);
+        if busy {
+            fx.svc().prompt(&task, "TICKS: 600 100").await.unwrap();
+            fx.wait_session(&task, SessionState::Active).await;
+            release.notify_one();
+            fx.svc().pause(&task).await.unwrap();
+        } else {
+            fx.svc().pause(&task).await.unwrap();
+            release.notify_one();
+        }
+        let handoff = fx.resume_handoff(&task).await;
+        let new = fx.sessions(&task).last().unwrap().id.clone();
+        assert_eq!(handoff.session_id.as_ref(), Some(&new), "busy: {busy}");
+        assert_eq!(handoff.payload["origin"], "handoff");
+        let text = prompt_text(&handoff);
+        assert!(text.contains("SAY: ok") && text.contains("Check: unit\nExit code: 3\n"));
+        assert!(text.contains("END-MARK") && text.contains("cut to the last 8192 bytes"));
+        assert!(
+            !text.contains("HEAD-MARK") && !text.contains(secret),
+            "{text}"
+        );
+        assert!(text.contains("token=[REDACTED"), "{text}");
+        let evs = fx.task_events(&task);
+        assert_eq!(with_failures(&evs), 1, "busy: {busy}");
+        assert_eq!(fx.count_trigger(&task, "checks_failed"), 1, "no new round");
+
+        fx.wait_session(&task, SessionState::Idle).await;
+        let again = fx.resume_and_handoff(&task).await;
+        assert!(!prompt_text(&again).contains("Check:"), "sent once");
+        assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
+/// A repair prompt the live session received is not sent again by a later resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delivered_repair_prompt_is_not_resent() {
+    let fx = Fx::new("repair-delivered").await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.repair_round(&task, 1).await;
+    let handoff = fx.resume_and_handoff(&task).await;
+    assert_eq!(handoff.payload["origin"], "handoff");
+    assert!(!prompt_text(&handoff).contains("Check:"));
+    assert_eq!(with_failures(&fx.task_events(&task)), 1);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The app stopped after T22 and before the repair prompt was sent: the session relaunched by
+/// the resume after the restart gets the failures with its handoff.
+#[test]
+fn undelivered_repair_prompt_is_resent_after_restart() {
+    let rt = runtime();
+    let (reached, _release, hold) = gate_first();
+    let (mut fx, task, old) = rt.block_on(async {
+        let fx = Fx::with(
+            "repair-resend-restart",
+            hooks(TaskTestHooks {
+                ensure_ended: Some(hold),
+                ..TaskTestHooks::default()
+            }),
+        )
+        .await;
+        fx.write_checks(&[failing_check("unit", &[say("unit-broke")], 1)]);
+        let (task, old) = fx.running_idle("SAY: ok").await;
+        fx.svc().implementation_done(&task, None).await.unwrap();
+        tokio::time::timeout(LONG, reached.notified())
+            .await
+            .expect("T22 written, the prompt not sent yet");
+        (fx, task, old)
+    });
+    fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        fx.no_process_left().await;
+        fx.restart(TaskTestHooks::default());
+        assert_eq!(fx.state(&task), TaskState::Interrupted);
+        fx.svc().resume(&task).await.unwrap();
+        fx.wait_events(&task, "the handoff", |evs| prompts(evs).len() == 2)
+            .await;
+        let evs = fx.task_events(&task);
+        let handoff = prompts(&evs)[1];
+        assert_eq!(handoff.payload["origin"], "handoff");
+        assert_ne!(handoff.session_id.as_ref(), Some(&old));
+        let text = prompt_text(handoff);
+        assert!(text.contains("Check: unit\nExit code: 1\n"), "{text}");
+        assert!(text.contains("unit-broke"), "{text}");
+        assert_eq!(fx.count_trigger(&task, "checks_failed"), 1);
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    });
+}
+
+/// The round's own send, overtaken by a pause and resume whose handoff resent the failures,
+/// stops at the round check: it neither relaunches nor prompts. The resumed session is made
+/// `disconnected` first, so a send without the check would relaunch it before `ensure_ended`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_repair_send_never_reaches_the_resumed_session() {
+    let (reached, release, hold) = gate_first();
+    let ended = Count::default();
+    let watcher = Arc::new(Notify::new());
+    let fx = Fx::with(
+        "repair-stale-send",
+        hooks(TaskTestHooks {
+            before_ensure: Some(hold),
+            ensure_ended: Some(ended.hook()),
+            watcher_before_lock: Some(watcher.clone()),
+            ..TaskTestHooks::default()
+        }),
+    )
+    .await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .expect("T22 written, the send held");
+    let handoff = fx.resume_and_handoff(&task).await;
+    assert!(prompt_text(&handoff).contains("Check: unit"));
+    let new = fx.wait_session(&task, SessionState::Idle).await;
+    force_kill_image(&fx.exe);
+    fx.wait_events(&task, "the resumed session disconnected", |evs| {
+        session_change(evs, &new, "idle", "disconnected").is_some()
+    })
+    .await;
+    release.notify_one();
+    ended.wait(1).await;
+    assert_eq!(fx.launched.lock().unwrap().len(), 2, "no relaunch");
+    assert_eq!(prompts(&fx.task_events(&task)).len(), 2, "no prompt");
+    watcher.notify_one();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }

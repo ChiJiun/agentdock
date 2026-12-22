@@ -44,6 +44,16 @@ pub(crate) struct CheckRunSlot {
     cancel: CancellationToken,
 }
 
+impl CheckRunSlot {
+    pub(super) fn task_id(&self) -> &TaskId {
+        &self.task
+    }
+
+    pub(super) fn cancel_token(&self) -> CancellationToken {
+        self.cancel.clone()
+    }
+}
+
 impl Drop for CheckRunSlot {
     fn drop(&mut self) {
         let mut runs = lock(&self.service.inner.check_runs);
@@ -133,7 +143,7 @@ fn record_verifying_checkpoint(
 }
 
 /// `tasks.entered_verifying_seq`: the round of `verifying` the task is in.
-fn verifying_round(tx: &Tx<'_>, task: &TaskId) -> Result<Option<i64>, TaskError> {
+pub(super) fn verifying_round(tx: &Tx<'_>, task: &TaskId) -> Result<Option<i64>, TaskError> {
     tx.sql()
         .query_row(
             "SELECT entered_verifying_seq FROM tasks WHERE task_id = ?1",
@@ -452,9 +462,10 @@ impl TaskService {
     }
 
     /// §5 step 7 / §1 "Verify": every check of this run passed (at least one) → T23, provided the
-    /// worktree is still the commit the `verifying` checkpoint recorded. No runnable check
-    /// (BLOCKED), `errored` / `cancelled` only, or a `failed` one (repair is a2-2) → the task
-    /// stays `verifying` and nothing is written.
+    /// worktree is still the commit the `verifying` checkpoint recorded. A `failed` check →
+    /// the repair loop (`repair`: T22, or T25 at the stop condition). No runnable check
+    /// (BLOCKED) or `errored` / `cancelled` only → the task stays `verifying` and nothing is
+    /// written.
     async fn verify(
         &self,
         project: Arc<ProjectServices>,
@@ -470,6 +481,11 @@ impl TaskService {
             .await?;
         if let Some(hook) = &self.inner.hooks.verify_before_lock {
             hook().await;
+        }
+        if results.iter().any(|r| r.state == CheckFinishState::Failed) {
+            // A run cancelled in the Checks tab writes nothing: `repair` decides it in the
+            // transaction that would write T22.
+            return self.repair(slot, round, &results).await;
         }
         let passed =
             !results.is_empty() && results.iter().all(|r| r.state == CheckFinishState::Passed);

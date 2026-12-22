@@ -42,6 +42,7 @@ use agentdock_core::{
     EventBody, EventEnvelope, OperationId, OperationKind, OperationState, ProjectId,
     ReconcileStrategy, Repeatability, TaskId, TaskState, TaskTrigger,
 };
+use agentdock_policy::tier::tighten;
 use agentdock_policy::{decide, PathVerdict, PolicyDecision};
 use agentdock_store::{Store, StreamItem, Tx};
 use serde_json::Value;
@@ -50,7 +51,7 @@ use tokio::task::{AbortHandle, JoinError, JoinHandle};
 
 use crate::approvals::{
     back_state, blocking, operation_class, read_record, resolved, run_tx, store_error, task_change,
-    timestamp_after, ApprovalError, ApprovalService, Outcome, Writer,
+    tier_for_task, timestamp_after, ApprovalError, ApprovalService, Outcome, Writer,
 };
 use crate::bound::{bound_within, ERROR_MESSAGE, TEXT};
 
@@ -577,11 +578,13 @@ impl ApprovalService {
         let project = {
             let _serial = self.lock.lock().await;
             let (store, rules) = (Arc::clone(&self.store), Arc::clone(&self.rules));
+            let task = task.clone();
             let (project, decision) = blocking(move || {
-                let decision = decide(
-                    operation_class(kind),
-                    PathVerdict::default(),
-                    &rules.load().file,
+                let class = operation_class(kind);
+                let decision = tighten(
+                    decide(class, PathVerdict::default(), &rules.load().file),
+                    class,
+                    tier_for_task(&store, &task),
                 );
                 run_tx(&store, |tx| record_in_tx(tx, &store, &p)).map(|project| (project, decision))
             })

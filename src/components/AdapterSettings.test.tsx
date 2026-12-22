@@ -7,7 +7,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.json';
 import previewFixture from '../../src-tauri/tests/fixtures/ipc/launch_preview.json';
-import { AdapterSettings, ADAPTER_ERRORS, REPORT_ERRORS, planSave } from './AdapterSettings';
+import { AdapterSettings, ADAPTER_ERRORS, REPORT_ERRORS, isAdded, normalizePath, planSave } from './AdapterSettings';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
@@ -336,6 +336,67 @@ describe('AdapterSettings', () => {
     expect(saved.shownDigests).toEqual({ codex: preview.digest });
   });
 
+  it('a detected install with the id of another saved install is added under a free id; the saved one shows as added', async () => {
+    const gemini = (id: string, label: string, script: string): Candidate => ({
+      suggested: { id, label, launch: { type: 'node_script', node: 'C:\\nodejs\\node.exe', script }, args: ['--acp'], auth_env_names: [], extra_env: [], client_fs: false },
+      source: label,
+    });
+    const nvm = 'C:\\Users\\u\\AppData\\Local\\nvm\\installs\\v24.21.0\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js';
+    const roaming = 'C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js';
+    const saved: AdapterConfig = { ...claude, id: 'gemini', label: 'Gemini CLI (0.44.0)', args: ['--acp'], launch: { type: 'node_script', node: 'C:\\nodejs\\node.exe', script: roaming.toUpperCase().replace('NODE_MODULES', 'node_modules') } };
+    backend({
+      adapters_list: () => ({ version: 1, adapters: [structuredClone(saved)] }),
+      adapters_discover: () => [gemini('gemini', 'Gemini CLI (0.60.0)', nvm), gemini('gemini-2', 'Gemini CLI (0.44.0)', roaming)],
+    });
+    const page = await render();
+    expect(button(candidate(page, 'gemini-2'), 'Already added').disabled).toBe(true);
+    await click(button(candidate(page, 'gemini'), 'Add'));
+    const config = calls('adapter_launch_preview')[0]!.config as AdapterConfig;
+    expect(config.label).toBe('Gemini CLI (0.60.0)');
+    expect(config.id).toBe('gemini-2');
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    const file = calls('adapters_save')[0]!.file as { adapters: AdapterConfig[] };
+    expect(file.adapters.map(a => a.id)).toEqual(['gemini', 'gemini-2']);
+    expect(file.adapters[0]).toEqual(saved);
+  });
+
+  it('a launch already saved by another window when Add is pressed is not saved twice', async () => {
+    let listed = 0;
+    backend({
+      adapters_list: () => {
+        listed += 1;
+        return { version: 1, adapters: [structuredClone(claude), ...(listed > 1 ? [{ ...structuredClone(detected.suggested), id: 'codex-other' }] : [])] };
+      },
+      adapters_discover: () => [detected],
+    });
+    const page = await render();
+    await click(button(candidate(page, 'codex'), 'Add'));
+    expect(calls('adapter_launch_preview')).toEqual([]);
+    expect(page.querySelector('[data-launch-preview]')).toBeNull();
+    expect(page.textContent).toContain(en['adapters.noChanges']);
+    expect(calls('adapters_save')).toEqual([]);
+  });
+
+  it('a verbatim \\\\?\\ path and the plain path are the same launch', () => {
+    expect(normalizePath('\\\\?\\C:\\Npm\\x.js')).toBe(normalizePath('c:/npm/x.js'));
+    const saved: AdapterConfig = { ...claude, launch: { type: 'executable', program: 'C:\\x\\a.exe' } };
+    expect(isAdded([saved], { ...saved, id: 'other', launch: { type: 'executable', program: '\\\\?\\C:\\x\\a.exe' } })).toBe(true);
+    expect(isAdded([saved], { ...saved, id: 'other', launch: { type: 'executable', program: 'C:\\x\\b.exe' } })).toBe(false);
+  });
+
+  it('the Node script offered for a shim is the one installed beside it, never another version', async () => {
+    const shim: AdapterConfig = { ...claude, launch: { type: 'executable', program: 'C:\\old\\claude-agent-acp.cmd' } };
+    const elsewhere: Candidate = { suggested: { ...claude, permission_mode: undefined }, source: 'npm global' };
+    backend({
+      adapters_list: () => ({ version: 1, adapters: [shim] }),
+      adapters_discover: () => [elsewhere],
+      adapter_test: () => { throw { code: 'adapter_shim', message: 'shim' }; },
+    });
+    const page = await render();
+    await testConnection(page);
+    expect([...row(page).querySelectorAll('button')].map(b => b.textContent)).not.toContain('Use the detected Node script');
+  });
+
   it('maps cwd_rule to zh-TW', async () => {
     backend({ adapters_discover: () => [detected] });
     const page = await render('zh-TW');
@@ -417,7 +478,7 @@ describe('AdapterSettings', () => {
     let stored: AdapterConfig[] = [structuredClone(claude)];
     backend({ adapters_discover: () => [detected], adapters_list: () => ({ version: 1, adapters: structuredClone(stored) }) });
     const page = await render();
-    stored = [...stored, { ...detected.suggested, id: 'gemini', label: 'Gemini' }];
+    stored = [...stored, { ...detected.suggested, id: 'gemini', label: 'Gemini', launch: { type: 'executable', program: 'C:\\npm\\gemini.exe' } }];
     await click(button(candidate(page, 'codex'), 'Add'));
     await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
     const saved = calls('adapters_save')[0]!;
@@ -430,7 +491,7 @@ describe('AdapterSettings', () => {
     backend({
       adapters_discover: () => [detected],
       adapters_list: () => ({ version: 1, adapters: structuredClone(stored) }),
-      adapters_save: () => { stored = [...stored, { ...detected.suggested, id: 'gemini', label: 'Gemini' }]; throw { code: 'launch_preview_changed', message: 'x' }; },
+      adapters_save: () => { stored = [...stored, { ...detected.suggested, id: 'gemini', label: 'Gemini', launch: { type: 'executable', program: 'C:\\npm\\gemini.exe' } }]; throw { code: 'launch_preview_changed', message: 'x' }; },
     });
     const page = await render();
     await click(button(candidate(page, 'codex'), 'Add'));

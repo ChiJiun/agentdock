@@ -91,6 +91,8 @@ pub struct DiscoverEnv {
     ///   Windows: %APPDATA%\npm\node_modules
     ///   Unix: $NPM_CONFIG_PREFIX/lib/node_modules (if set), $HOME/.npm-global/lib/node_modules,
     ///         /usr/local/lib/node_modules, /usr/lib/node_modules
+    /// From alpha.1 the actual order is the one in docs/compatibility/acp-agents.md "Where
+    /// discovery looks for npm packages" (npmrc prefix, node prefix and nvm-windows added).
     pub npm_global_roots: Vec<PathBuf>,
     pub path_dirs: Vec<PathBuf>,          // split from PATH
 }

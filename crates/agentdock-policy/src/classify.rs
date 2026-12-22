@@ -3,7 +3,10 @@
 //! [`classify_permission`] turns an ACP `session/request_permission` `toolCall` into the
 //! contract's [`PolicyClass`] and checks every path it names with the P4-1 workspace scope.
 //! It looks only at `kind`, `rawInput` (the command) and `locations`; the agent-written `title` is
-//! used for the approval fingerprint and never for the class.
+//! used for the approval fingerprint and never for the class. `content` is read only for its
+//! diffs, and never for the class: each diff's string path is checked by P4-1 into
+//! [`Classification::paths`] and [`AutoExclusions::diff_not_allowed`], and a diff of a location
+//! is an auto-approval fact.
 //!
 //! # How a command is classified
 //!
@@ -287,14 +290,20 @@
 //! `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
 //! `git -C`, `rawInput.cwd`
 //! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
-//! `move_path`) of `rawInput.changes`, and every `locations[].path` are checked
-//! with [`WorkspaceScope::check`]. A malformed field is `unclassified`. On Windows the paths are
-//! the union of the POSIX and PowerShell readings. Relative paths
+//! every move destination, nested ones included) of `rawInput.changes`, every
+//! `locations[].path` and the `path` of every `content` diff are checked
+//! with [`WorkspaceScope::check`]. A malformed field is `unclassified`, except a diff: a diff
+//! whose `path` is not a string does not count (it is no diff of a location) and is not
+//! checked, and a diff path never changes the class (review of #254: a user Deny rule of the
+//! class must still match); what P4-1 does not `Allow` is in `paths` and sets
+//! [`AutoExclusions::diff_not_allowed`]. Under a kind other than `edit`, any `content` diff
+//! sets `diff_not_allowed` (review of #256), a diff whose `path` is not a string included. On
+//! Windows the paths are the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
 //! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. (Round 8: a command line is one
 //! command, and redirections and globs are outside the allowlist.) Every path P4-1 does not
-//! `Allow` makes the call `unclassified` (round 8). Writes to protected configuration
-//! (anything under or named
+//! `Allow`, a diff path excepted, makes the call `unclassified` (round 8). Writes to protected
+//! configuration (anything under or named
 //! `.git`, any file named `config`, `HEAD` or `commondir` (a directory with `objects` and `refs`
 //! is a repository git may be pointed at), `.github/workflows/`, any `policy.json`, and link
 //! targets among them) are at least [`PolicyClass::ConfigWrite`] (APR-9, APR-10); round 8:
@@ -309,6 +318,8 @@ use agentdock_core::ids::Sha256Hex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::fs_guard::is_secret_read;
+use crate::path_scope::lexical::{lexical_check, lexical_relative, LexicalResult};
 use crate::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
 
 mod rules;
@@ -437,6 +448,58 @@ pub struct Classification {
     pub paths: Vec<(String, ScopeDecision)>,
     /// `acp_permission_fingerprint(toolCallId, title)`.
     pub fingerprint: Sha256Hex,
+    /// P4-7 PR 3b: facts for `rules::exclude_from_auto` only; they never change `class`.
+    pub exclusions: AutoExclusions,
+}
+
+/// The ACP `kind` as the auto-approval path lists it (P4-7). `Other` = absent, `other`, `fetch`,
+/// `delete`, `move`, `switch_mode` and every string not listed here (fail closed for kinds added
+/// to ACP later), and a `think` whose `rawInput` names no `THINK_FIELDS` value.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AutoKind {
+    Read,
+    Search,
+    Think,
+    Edit,
+    Execute,
+    #[default]
+    Other,
+}
+
+impl AutoKind {
+    fn of(kind: Option<&str>) -> Self {
+        match kind {
+            Some("read") => Self::Read,
+            Some("search") => Self::Search,
+            Some("think") => Self::Think,
+            Some("edit") => Self::Edit,
+            Some("execute") => Self::Execute,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// What a request does that an auto-approval of its class must not cover (P4-7 Q6, Q10–Q12).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoExclusions {
+    pub kind: AutoKind,
+    /// Some segment entered `git_rule` (any git invocation, whatever its class).
+    pub runs_git: bool,
+    /// A checked path with `PathIntent::Delete`, or a non-null move field (`move_path` or a
+    /// `MOVE_DESTINATIONS` key of a `changes` entry or of its `add`, `update` or `delete`
+    /// object, a `rawInput` key in `MOVE_DESTINATIONS`), or a `kind: edit` with neither a
+    /// non-null `rawInput` value nor a `content` diff of one of its locations (`has_diff`);
+    /// never the kind alone.
+    pub delete_or_move: bool,
+    /// `is_secret_read` on a root-relative form (canonical or lexical) of a checked path that is
+    /// not `PathIntent::Cwd`; a path with no lexical form counts as secret.
+    pub secret_read: bool,
+    /// A string `path` of a `content` diff that P4-1 does not `Allow`, that is protected
+    /// configuration, that starts with `~` or has braces, or that P4-1 is not asked about (too
+    /// long, too deep, over [`MAX_CHECKED_PATHS`]); or any `content` diff under a `kind` other
+    /// than `edit` (review of #256). Review of #254: these never change the class, so a user
+    /// Deny rule of the class still matches; a `review` session denies (`decide_reviewer`).
+    pub diff_not_allowed: bool,
 }
 
 /// Per-level state while classifying.
@@ -481,6 +544,11 @@ pub(crate) struct Out {
     /// Round 10 (B2): working directories of `read_only` git commands; a workspace root that
     /// holds the directory must have `.git` itself (git would otherwise search above it).
     pub git_checks: Vec<String>,
+    /// P4-7 Q6, Q10: set on entry of `git_rule`, for every git invocation.
+    pub runs_git: bool,
+    /// P4-7 Q11 (#246 review): a `pattern`, `glob` or `include` value with no wildcard, joined
+    /// to its root: a file it names is judged like a checked path for `secret_read` only.
+    pub glob_names: Vec<String>,
 }
 
 impl Default for Out {
@@ -492,6 +560,8 @@ impl Default for Out {
             dir_checks: Vec::new(),
             program_checks: Vec::new(),
             git_checks: Vec::new(),
+            runs_git: false,
+            glob_names: Vec::new(),
         }
     }
 }
@@ -770,6 +840,7 @@ pub(crate) fn analyze_text(
                 out.git_checks.push(p);
             }
         }
+        out.runs_git |= sub.runs_git;
     }
     class
 }
@@ -1325,6 +1396,66 @@ const SEARCH_FIELDS: &[&str] = &[
 /// in lower case. None names a path.
 const THINK_FIELDS: &[&str] = &["todos", "thought", "description", "prompt", "subagent_type"];
 
+/// `rawInput` is an object with a non-null value.
+fn shows_raw_input(raw_input: Option<&Value>) -> bool {
+    raw_input
+        .and_then(Value::as_object)
+        .is_some_and(|raw| raw.values().any(|v| !v.is_null()))
+}
+
+/// `content` holds an ACP `Diff` (`type: diff` with a string `path` and `newText`) of a location:
+/// its path has the [`lexical_form`] of a `locations[].path` (#252 review: a diff of another file
+/// shows nothing of the request).
+fn has_diff(
+    tool_call: &Value,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+) -> bool {
+    let form = |p: &str| lexical_form(p, scope, base, platform);
+    let located: HashSet<String> = tool_call
+        .get("locations")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|l| l.get("path").and_then(Value::as_str))
+        .filter_map(form)
+        .collect();
+    tool_call
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("diff")
+                    && item.get("newText").is_some_and(Value::is_string)
+                    && item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(form)
+                        .is_some_and(|d| located.contains(&d))
+            })
+        })
+}
+
+/// The `path` of every `content` item of `type: diff` (written by the tool).
+fn diff_paths(tool_call: &Value) -> impl Iterator<Item = &str> {
+    tool_call
+        .get("content")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+        .filter_map(|item| item.get("path").and_then(Value::as_str))
+}
+
+/// A non-null `rawInput` field of [`THINK_FIELDS`], compared in lower case.
+fn names_think_field(raw_input: Option<&Value>) -> bool {
+    raw_input.and_then(Value::as_object).is_some_and(|raw| {
+        raw.iter()
+            .any(|(k, v)| !v.is_null() && THINK_FIELDS.contains(&k.to_ascii_lowercase().as_str()))
+    })
+}
+
 /// Round 9 (B6): path fields of read and search tools (one path each; `paths` is a list).
 const PATH_FIELDS: &[&str] = &[
     "file_path",
@@ -1467,6 +1598,9 @@ fn read_like_fields(
                 }
             };
             for g in globs {
+                if !has_glob_chars(g) && matches!(k.as_str(), "pattern" | "glob" | "include") {
+                    out.glob_names.push(join(root.as_deref(), g));
+                }
                 match glob_prefix(g, false) {
                     None => bad_glob(out),
                     // Round 11 (B2): the glob walks its root (or the working directory).
@@ -1529,6 +1663,25 @@ fn change_entry_known(change: &serde_json::Map<String, Value>) -> bool {
             Some(_) => false,
         });
     keys_ok && type_ok && inner_ok
+}
+
+/// Every non-null move destination of a Codex `changes` entry: `move_path` or a key in
+/// `MOVE_DESTINATIONS`, at the top level and inside each of `add`, `update` and `delete`
+/// (whichever are objects). Only `move_path` is in the known lists; the others already make
+/// the entry `unclassified` and are still checked.
+fn change_destinations(change: &serde_json::Map<String, Value>) -> Vec<&Value> {
+    let inner = ["add", "update", "delete"]
+        .into_iter()
+        .filter_map(|k| change.get(k).and_then(Value::as_object));
+    std::iter::once(change)
+        .chain(inner)
+        .flat_map(|obj| {
+            std::iter::once("move_path")
+                .chain(MOVE_DESTINATIONS.iter().copied())
+                .filter_map(|k| obj.get(k))
+        })
+        .filter(|v| !v.is_null())
+        .collect()
 }
 
 /// Round 12 (B3): a fetch tool's `rawInput` (Claude Code `WebFetch`): an object whose fields are
@@ -1797,6 +1950,10 @@ fn classify_permission_scanned(
 
     // The kind is agent-provided too: it can raise the class, never lower the command's.
     let kind = tool_call.get("kind").and_then(Value::as_str);
+    let mut exclusions = AutoExclusions {
+        kind: AutoKind::of(kind),
+        ..AutoExclusions::default()
+    };
     // Round 7: `workspace_edit` comes only from edit / delete / move tools that name their
     // paths in `locations`; a command under such a kind is not one.
     if matches!(kind, Some("edit" | "delete" | "move")) {
@@ -1908,6 +2065,10 @@ fn classify_permission_scanned(
     // File tools name their target in rawInput too (Claude Code: `file_path`, `notebook_path`,
     // search `path`); check it like a location.
     if let Some(raw) = raw_input.and_then(Value::as_object) {
+        // P4-7 Q12: a move field under any kind (`new_path` included).
+        exclusions.delete_or_move |= raw
+            .iter()
+            .any(|(k, v)| MOVE_DESTINATIONS.contains(&k.as_str()) && !v.is_null());
         let edit_kind = matches!(kind, Some("edit" | "delete" | "move"));
         // Round 8 (B3): write fields only under edit, delete and move.
         if !edit_kind && raw.keys().any(|k| WRITE_FIELDS.contains(&k.as_str())) {
@@ -2050,20 +2211,44 @@ fn classify_permission_scanned(
                         PathIntent::Write
                     };
                     checks.push((p.clone(), intent, true));
-                    let nested = change.get("update").and_then(Value::as_object);
-                    let moved = change
-                        .get("move_path")
-                        .or_else(|| nested.and_then(|u| u.get("move_path")));
-                    match moved {
-                        None | Some(Value::Null) => {}
-                        Some(Value::String(to)) => {
-                            checks.push((to.clone(), PathIntent::Write, true))
-                        }
-                        Some(_) => out.raise(
+                    // Every non-null destination, in every position, is written (#246 review:
+                    // a null top-level `move_path` once hid `update.move_path` from the scope).
+                    let destinations = change_destinations(change);
+                    exclusions.delete_or_move |= !destinations.is_empty();
+                    let add_or_delete = matches!(
+                        change.get("type").and_then(Value::as_str),
+                        Some("add" | "delete")
+                    ) || change.contains_key("add")
+                        || change.contains_key("delete");
+                    if !destinations.is_empty() && add_or_delete {
+                        out.raise(
                             &top,
                             PolicyClass::Unclassified,
-                            "rawInput changes malformed",
-                        ),
+                            "move destination on an add or delete change",
+                        );
+                    }
+                    let mut named: Vec<&str> = Vec::new();
+                    for to in destinations {
+                        match to {
+                            Value::String(to) if !to.is_empty() => {
+                                checks.push((to.clone(), PathIntent::Write, true));
+                                if !named.contains(&to.as_str()) {
+                                    named.push(to);
+                                }
+                            }
+                            _ => out.raise(
+                                &top,
+                                PolicyClass::Unclassified,
+                                "rawInput changes malformed",
+                            ),
+                        }
+                    }
+                    if named.len() > 1 {
+                        out.raise(
+                            &top,
+                            PolicyClass::Unclassified,
+                            "changes entry with more than one move destination",
+                        );
                     }
                 }
             }
@@ -2074,6 +2259,12 @@ fn classify_permission_scanned(
             ),
         }
     }
+    // #252 review: a diff's path is written; P4-1 checks it below, apart from `checks`.
+    let diffs: Vec<&str> = diff_paths(tool_call).collect();
+    // Gemini CLI 0.72 sends `Kind.Agent` (remote agent calls) as `think` without `rawInput`.
+    if kind == Some("think") && !names_think_field(raw_input) {
+        exclusions.kind = AutoKind::Other;
+    }
     let named_paths = checks.iter().filter(|(_, _, loc)| *loc).count();
     if matches!(kind, Some("edit" | "move" | "delete")) && named_paths == 0 && !has_command {
         out.raise(
@@ -2083,16 +2274,17 @@ fn classify_permission_scanned(
         );
     }
     checks.extend(command_paths.into_iter().map(|(p, i)| (p, i, false)));
+    let checked =
+        checks.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len();
     // Round 6: over the cap, nothing is handed to P4-1 or the file system.
-    if checks.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len()
-        > MAX_CHECKED_PATHS
-    {
+    if checked > MAX_CHECKED_PATHS {
         out.raise(&top, PolicyClass::Unclassified, "too many paths");
         return Classification {
             class: out.class,
             reasons: dedup(out.reasons),
             paths: Vec::new(),
             fingerprint,
+            exclusions: AutoExclusions::default(),
         };
     }
     // Round 7: a path too long or too deep is not handed to P4-1 or the file system.
@@ -2107,7 +2299,18 @@ fn classify_permission_scanned(
             reasons: dedup(out.reasons),
             paths: Vec::new(),
             fingerprint,
+            exclusions: AutoExclusions::default(),
         };
+    }
+    // P4-7 (#250 review): what the classifier cannot see is never auto-approved. codex-acp
+    // 2.9.0's patch request has neither `rawInput` nor a diff, so an update, a delete and a
+    // move look alike; Gemini CLI 0.72 sends a diff of its location instead
+    // (`opaque_requests_never_auto`). Below the cap (#254 review: locations × diffs).
+    if kind == Some("edit")
+        && !shows_raw_input(raw_input)
+        && !has_diff(tool_call, scope, base, platform)
+    {
+        exclusions.delete_or_move = true;
     }
     check_dirs(&mut out, &top, scope, base);
     check_programs(&mut out, &top, scope, base, path_var);
@@ -2176,14 +2379,129 @@ fn classify_permission_scanned(
                 out.raise(&top, PolicyClass::DestructiveCommand, "deletes a directory");
             }
         }
+        // P4-7 Q11, Q12: facts only; the class above is final.
+        exclusions.delete_or_move |= intent == PathIntent::Delete;
+        if intent != PathIntent::Cwd {
+            let canonical = match &decision {
+                ScopeDecision::Allow(p) => Some(root_relative(scope, p)),
+                _ => None,
+            };
+            exclusions.secret_read |= names_secret(canonical, &raw, scope, base, platform);
+        }
         paths.push((raw, decision));
     }
+    // #256 review: no known adapter sends a diff under another kind than `edit`, and the loop
+    // below does not scan directories as the location loop does for reads and searches.
+    exclusions.diff_not_allowed |= kind != Some("edit")
+        && tool_call
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+            });
+    // #254 review: a diff path P4-1 does not allow is an exclusion and a `paths` entry (a `Deny`
+    // is `builtin.path_scope`, an `Ask` asks), never a class: the user's Deny rules still match.
+    if checked + diffs.len() > MAX_CHECKED_PATHS {
+        exclusions.diff_not_allowed = true;
+    } else {
+        for raw in diffs {
+            if path_too_large(raw) {
+                exclusions.diff_not_allowed = true;
+                continue;
+            }
+            let decision = scope.check(raw, Some(base), PathIntent::Write);
+            let allowed = match &decision {
+                ScopeDecision::Allow(p) => Some(p),
+                _ => None,
+            };
+            exclusions.diff_not_allowed |= allowed
+                .is_none_or(|p| is_policy_file(&p.as_path().to_string_lossy()))
+                || is_policy_file(raw)
+                || raw.starts_with('~')
+                || raw.contains(['{', '}']);
+            let canonical = allowed.map(|p| root_relative(scope, p));
+            // A record of the fact, no decision: `secret_read` only matters to `read_only`
+            // auto-approval (`auto_stands`), which `kind: edit` never gets, and any other kind
+            // with a diff has `diff_not_allowed` set above. A diff that writes a secret file
+            // is not held back: Q11 covers reads only, so `workspace_edit` approves `.env`.
+            exclusions.secret_read |= names_secret(canonical, raw, scope, base, platform);
+            paths.push((raw.to_owned(), decision));
+        }
+    }
+    exclusions.runs_git = out.runs_git;
+    // Only a form that can be derived counts here: the glob's root is already a checked path.
+    exclusions.secret_read |= out.glob_names.iter().any(|name| {
+        lexical_form(name, scope, base, platform).is_some_and(|rel| judge_form(Some(rel)))
+    });
 
     Classification {
         class: out.class,
         reasons: dedup(out.reasons),
         paths,
         fingerprint,
+        exclusions,
+    }
+}
+
+/// `p` relative to the scope root that holds it, `/`-separated (`""` for the root itself);
+/// `None` when it cannot be derived (not below the root, not UTF-8).
+fn root_relative(scope: &WorkspaceScope, p: &ScopedPath) -> Option<String> {
+    let root = scope.roots().get(p.root_index())?;
+    let rel = p.as_path().strip_prefix(root).ok()?;
+    let parts: Option<Vec<&str>> = rel.components().map(|c| c.as_os_str().to_str()).collect();
+    Some(parts?.join("/"))
+}
+
+/// P4-7 Q11: `is_secret_read` on both root-relative forms of a checked path (`fs_guard` caller
+/// duty 1), never on the raw string (it fails closed on every absolute path). `canonical` is
+/// `Some` for an `Allow`ed path. An empty form (the path is a scope root) is not judged (the
+/// folder-search gap of the packet); a form that cannot be derived counts as secret. The lexical
+/// form strips the root holding the canonical `base`, so both forms are root-relative.
+fn names_secret(
+    canonical: Option<Option<String>>,
+    raw: &str,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+) -> bool {
+    canonical.is_some_and(judge_form) || judge_form(lexical_form(raw, scope, base, platform))
+}
+
+/// `None` (cannot be derived) counts as secret; `""` (a scope root) is not judged.
+fn judge_form(form: Option<String>) -> bool {
+    match form {
+        None => true,
+        Some(rel) => !rel.is_empty() && is_secret_read(&rel),
+    }
+}
+
+/// The lexical root-relative form of `raw` (see [`names_secret`]).
+fn lexical_form(
+    raw: &str,
+    scope: &WorkspaceScope,
+    base: &ScopedPath,
+    platform: Platform,
+) -> Option<String> {
+    let windows = platform == Platform::Windows;
+    if is_absolute(raw) {
+        scope
+            .roots()
+            .get(base.root_index())
+            .and_then(|root| lexical_relative(raw, root, scope.roots(), windows))
+    } else {
+        root_relative(scope, base).and_then(|prefix| {
+            let joined = if prefix.is_empty() {
+                raw.to_owned()
+            } else {
+                format!("{prefix}/{raw}")
+            };
+            match lexical_check(&joined, windows) {
+                LexicalResult::Ok(c) => Some(c.join("/")),
+                LexicalResult::Ask(_) | LexicalResult::Deny(_) => None,
+            }
+        })
     }
 }
 

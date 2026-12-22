@@ -13,6 +13,10 @@
 //! - Every task end (pause, cancel, fail, abandon) goes through [`TaskService::phase_exit`]
 //!   ([`phase_exit`]), which follows P4-3 §5A row H0 and defines no order of its own.
 //!
+//! - Checks that failed send the task back (`repair`, T22) with the redacted tail of each log,
+//!   up to `max_repair_rounds` or the same failure twice (T25); the round history is read from
+//!   the events ([`repair`]), never kept in memory.
+//!
 //! The planner of #145 (`PhasePlanner`, `PlannedExit`) only plans PR/CI transitions; repair and
 //! stop decisions of `TaskService` never use its in-memory history.
 
@@ -24,6 +28,7 @@ pub mod pr_ci_flow;
 pub mod pr_phase;
 pub mod projection;
 pub mod prompts;
+mod repair;
 mod review;
 pub mod review_events;
 mod scheduler;
@@ -274,6 +279,10 @@ pub struct TaskTestHooks {
     pub skip_shutdown: Option<ShutdownHookFn>,
     /// Asked at each [`ReviewFault`] point of a review round; `true` makes that step fail.
     pub review_fault: Option<ReviewFaultFn>,
+    /// Awaited when `ensure_implementation_session` returns, whatever it found or did.
+    pub ensure_ended: Option<TestHookFn>,
+    /// Awaited when `ensure_implementation_session` starts, before it takes any lock.
+    pub before_ensure: Option<TestHookFn>,
 }
 
 /// Where a shutdown is about to run (the argument of [`TaskTestHooks::skip_shutdown`]).
@@ -341,10 +350,12 @@ pub struct TaskDeps {
     pub artifacts: Arc<ArtifactStore>,
     pub approvals: Arc<ApprovalService>,
     pub trust: Arc<TrustGate>,
-    /// The app's redactor; P8-3b writes a verdict through it plus the adapter's known secrets.
-    pub redactor: Arc<Redactor>,
     pub projects: ProjectLookup,
     pub adapters: AdapterLookup,
+    /// The app's redactor (known secrets, home directories): what leaves for an agent as a
+    /// repair prompt is redacted with it, the same one the stored logs were redacted with. P8-3b
+    /// writes a verdict through it plus the adapter's known secrets.
+    pub redactor: Arc<Redactor>,
 }
 
 /// What `create` was given, kept for this process.

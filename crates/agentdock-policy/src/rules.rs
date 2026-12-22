@@ -8,14 +8,16 @@
 //!   policy: a file with an `Allow` rule for one is refused at load, and [`decide`] ignores such a
 //!   rule if it reaches it anyway.
 //! - Any `Ask` path (P4-1) means the user decides; only a `Deny` may settle it without the user.
-//! - `git_push` is approved only by a rule the user created (`created_by_user`).
+//! - Only an `Allow` rule of an [`AUTO_APPROVABLE`] class approves anything (P4-7 Q1). An `Allow`
+//!   rule of any other class (`git_push`, `pr_write`, `external_write`) is ignored, not an error:
+//!   the file's other rules still apply. `created_by_user` no longer changes a decision.
 
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use agentdock_core::SessionRole;
 
-use crate::classify::PolicyClass;
+use crate::classify::{AutoExclusions, AutoKind, PolicyClass};
 use crate::path_scope::ScopeDecision;
 
 /// The rule id of the built-in deny for a path P4-1 refused (`any_deny`).
@@ -27,6 +29,30 @@ pub const BUILTIN_REVIEWER_READ_ONLY: &str = "builtin.reviewer_read_only";
 /// the request is denied (P4-3 §5 step 4 "no allow-type option → treat as denied"). Recording
 /// the `Allow` rule's id on a denial would misstate what that rule did.
 pub const BUILTIN_NO_ALLOW_OPTION: &str = "builtin.no_allow_option";
+/// The only classes a policy Allow rule can approve (Q1, P4-7). Order is display order.
+pub const AUTO_APPROVABLE: [PolicyClass; 3] = [
+    PolicyClass::ReadOnly,
+    PolicyClass::WorkspaceEdit,
+    PolicyClass::Command,
+];
+
+/// A `match` with no wildcard arm: a new `PolicyClass` fails to compile here until it is placed.
+pub fn auto_approvable(class: PolicyClass) -> bool {
+    match class {
+        PolicyClass::ReadOnly | PolicyClass::WorkspaceEdit | PolicyClass::Command => true,
+        PolicyClass::ConfigWrite
+        | PolicyClass::ExternalWrite
+        | PolicyClass::PrWrite
+        | PolicyClass::GitPush
+        | PolicyClass::WorktreeRemove
+        | PolicyClass::BranchDelete
+        | PolicyClass::PrMerge
+        | PolicyClass::ForcePush
+        | PolicyClass::DestructiveCommand
+        | PolicyClass::Unclassified => false,
+    }
+}
+
 /// The only `PolicyFile.version` this build reads.
 pub const POLICY_FILE_VERSION: u32 = 1;
 /// At most this many rules per file.
@@ -112,8 +138,8 @@ impl PathVerdict {
 
 /// Pure. Order: built-in deny (`paths.any_deny` → `Deny{builtin.path_scope}`) → user Deny rules →
 /// `requires_user(class)` or `paths.any_ask` → AskUser (no Allow rule is consulted) → user Allow
-/// rules (GitPush only if `created_by_user`) → AskUser. Invalid file content was already rejected
-/// at load.
+/// rules, only for an [`auto_approvable`] class (Q1) → AskUser. Invalid file content was already
+/// rejected at load.
 pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> PolicyDecision {
     if paths.any_deny {
         return PolicyDecision::Deny {
@@ -133,8 +159,7 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
     if requires_user(class) || paths.any_ask {
         return PolicyDecision::AskUser;
     }
-    match of_class(RuleDecision::Allow).find(|r| class != PolicyClass::GitPush || r.created_by_user)
-    {
+    match of_class(RuleDecision::Allow).find(|_| auto_approvable(class)) {
         Some(rule) => PolicyDecision::Approve {
             rule_id: rule.id.clone(),
         },
@@ -142,16 +167,68 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
     }
 }
 
+/// P4-7 PR 3b. Non-loosening like `tier::tighten`: only `Approve` can change, and only to
+/// `AskUser`. `Approve` stands only for the (class, kind) pairs (ReadOnly, Read | Search | Think |
+/// Execute), (WorkspaceEdit, Edit), (Command, Execute) when the class has no flag: ReadOnly needs
+/// `!runs_git && !secret_read` (Q6, Q11), Command `!runs_git` (Q10; `kind: fetch` is
+/// `AutoKind::Other`), WorkspaceEdit `!delete_or_move` (Q12); every class needs
+/// `!diff_not_allowed` (review of #254).
+pub fn exclude_from_auto(
+    decision: PolicyDecision,
+    class: PolicyClass,
+    ex: &AutoExclusions,
+) -> PolicyDecision {
+    match decision {
+        PolicyDecision::Approve { .. } if !auto_stands(class, ex) => PolicyDecision::AskUser,
+        other => other,
+    }
+}
+
+/// Both `match`es have no wildcard arm: a new class or kind fails to compile until placed.
+fn auto_stands(class: PolicyClass, ex: &AutoExclusions) -> bool {
+    use AutoKind as K;
+    let listed = |read: bool, edit: bool, execute: bool| match ex.kind {
+        K::Read | K::Search | K::Think => read,
+        K::Edit => edit,
+        K::Execute => execute,
+        K::Other => false,
+    };
+    if ex.diff_not_allowed {
+        return false;
+    }
+    match class {
+        PolicyClass::ReadOnly => listed(true, false, true) && !ex.runs_git && !ex.secret_read,
+        PolicyClass::WorkspaceEdit => listed(false, true, false) && !ex.delete_or_move,
+        PolicyClass::Command => listed(false, false, true) && !ex.runs_git,
+        PolicyClass::ConfigWrite
+        | PolicyClass::ExternalWrite
+        | PolicyClass::PrWrite
+        | PolicyClass::GitPush
+        | PolicyClass::WorktreeRemove
+        | PolicyClass::BranchDelete
+        | PolicyClass::PrMerge
+        | PolicyClass::ForcePush
+        | PolicyClass::DestructiveCommand
+        | PolicyClass::Unclassified => false,
+    }
+}
+
 /// [`decide`] for a `review` session (P8-3b): a request whose class is not `read_only` is denied
 /// before any user rule or path check is consulted. An allow-list, not a list of denied classes:
 /// a class added later is denied for a reviewer until someone decides otherwise. A `read_only`
-/// request goes through [`decide`] unchanged.
+/// request goes through [`decide`] unchanged, unless `ex.diff_not_allowed`: then it is denied
+/// as well (review of #256). After #254 a diff path went through every location check, so any
+/// reason that makes a location unclassified (for example P4-1 not allowing it, protected
+/// configuration, a leading `~` or braces, a path too long or too deep, too many paths, or for
+/// read and search a path that cannot be inspected) made such a request `unclassified`, so
+/// denied; now any diff under a kind other than edit is denied, which is stricter.
 pub fn decide_reviewer(
     class: PolicyClass,
     paths: PathVerdict,
+    ex: &AutoExclusions,
     file: &PolicyFile,
 ) -> PolicyDecision {
-    if class != PolicyClass::ReadOnly {
+    if class != PolicyClass::ReadOnly || ex.diff_not_allowed {
         return PolicyDecision::Deny {
             rule_id: BUILTIN_REVIEWER_READ_ONLY.to_owned(),
         };
@@ -170,11 +247,12 @@ pub fn decide_for_role(
     role: Option<SessionRole>,
     class: PolicyClass,
     paths: PathVerdict,
+    ex: &AutoExclusions,
     file: &PolicyFile,
 ) -> Result<PolicyDecision, RoleUnknown> {
     match role {
         None => Err(RoleUnknown),
-        Some(SessionRole::Review) => Ok(decide_reviewer(class, paths, file)),
+        Some(SessionRole::Review) => Ok(decide_reviewer(class, paths, ex, file)),
         Some(
             SessionRole::Primary
             | SessionRole::Implementation
@@ -283,21 +361,22 @@ pub struct PolicyLoad {
 /// [`load_policy_file`] for the approval engine: an invalid file does not turn into "no rules"
 /// when its `Deny` rules can still be read (see [`PolicyStatus`]).
 pub fn load_policy(path: &Path) -> PolicyLoad {
-    let ignored = |error| PolicyLoad {
-        file: PolicyFile::default(),
-        status: PolicyStatus::Ignored { error },
+    match read_policy_bytes(path) {
+        Ok(bytes) => load_policy_bytes(bytes.as_deref()),
+        Err(error) => ignored_load(error),
+    }
+}
+
+/// [`load_policy`] minus the read, so one read can feed both a digest and the load (P4-7 PR 2a).
+/// `None` = no file.
+pub(crate) fn load_policy_bytes(bytes: Option<&[u8]>) -> PolicyLoad {
+    let Some(bytes) = bytes else {
+        return PolicyLoad {
+            file: PolicyFile::default(),
+            status: PolicyStatus::Loaded,
+        };
     };
-    let bytes = match read_policy_bytes(path) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => {
-            return PolicyLoad {
-                file: PolicyFile::default(),
-                status: PolicyStatus::Loaded,
-            }
-        }
-        Err(error) => return ignored(error),
-    };
-    let error = match serde_json::from_slice::<PolicyFile>(&bytes) {
+    let error = match serde_json::from_slice::<PolicyFile>(bytes) {
         Ok(file) => match validate(&file) {
             Ok(()) => {
                 return PolicyLoad {
@@ -309,8 +388,8 @@ pub fn load_policy(path: &Path) -> PolicyLoad {
         },
         Err(e) => parse_error(&e),
     };
-    let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return ignored(error);
+    let Ok(json) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return ignored_load(error);
     };
     let rules: Vec<PolicyRule> = json
         .get("rules")
@@ -333,8 +412,15 @@ pub fn load_policy(path: &Path) -> PolicyLoad {
     }
 }
 
+pub(crate) fn ignored_load(error: PolicyFileError) -> PolicyLoad {
+    PolicyLoad {
+        file: PolicyFile::default(),
+        status: PolicyStatus::Ignored { error },
+    }
+}
+
 /// `None` when the file does not exist.
-fn read_policy_bytes(path: &Path) -> Result<Option<Vec<u8>>, PolicyFileError> {
+pub(crate) fn read_policy_bytes(path: &Path) -> Result<Option<Vec<u8>>, PolicyFileError> {
     let io = |e: std::io::Error| PolicyFileError::Io(e.kind().to_string());
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
@@ -407,24 +493,21 @@ fn validate(file: &PolicyFile) -> Result<(), PolicyFileError> {
 mod tests {
     use super::*;
 
-    const ALL: [PolicyClass; 13] = [
-        PolicyClass::ReadOnly,
-        PolicyClass::WorkspaceEdit,
-        PolicyClass::Command,
-        PolicyClass::ConfigWrite,
-        PolicyClass::ExternalWrite,
-        PolicyClass::PrWrite,
-        PolicyClass::GitPush,
-        PolicyClass::WorktreeRemove,
-        PolicyClass::BranchDelete,
-        PolicyClass::PrMerge,
-        PolicyClass::ForcePush,
-        PolicyClass::DestructiveCommand,
-        PolicyClass::Unclassified,
-    ];
+    /// Every class, from the schema's `$defs.PolicyClass.enum` (the authority), in slot order.
+    fn all() -> Vec<PolicyClass> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/contracts/schema/agentdock.schema.json");
+        let schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut classes: Vec<PolicyClass> =
+            serde_json::from_value(schema["$defs"]["PolicyClass"]["enum"].clone()).unwrap();
+        classes.sort_by_key(|c| slot(*c));
+        classes
+    }
 
-    /// The position of `class` in [`ALL`]. The match has no wildcard arm: a new `PolicyClass`
-    /// fails to compile here, so `ALL` (which the reviewer test walks) cannot silently miss it.
+    /// The position of `class` in [`all`]. The match has no wildcard arm: a new `PolicyClass`
+    /// fails to compile here; `all_lists_every_class_once_in_order` then fails until the schema
+    /// enum and this match agree.
     fn slot(class: PolicyClass) -> usize {
         match class {
             PolicyClass::ReadOnly => 0,
@@ -444,11 +527,157 @@ mod tests {
     }
 
     #[test]
+    fn auto_approvable_is_exactly_three() {
+        let all = all();
+        let distinct: std::collections::BTreeSet<_> = all.iter().copied().collect();
+        assert_eq!(distinct.len(), all.len());
+        let allowed: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|c| auto_approvable(*c))
+            .collect();
+        assert_eq!(allowed, AUTO_APPROVABLE.to_vec());
+        assert_eq!(
+            AUTO_APPROVABLE,
+            [
+                PolicyClass::ReadOnly,
+                PolicyClass::WorkspaceEdit,
+                PolicyClass::Command
+            ]
+        );
+    }
+
+    /// Every `AutoKind`; the match has no wildcard arm, so a new kind fails to compile here.
+    fn all_kinds() -> Vec<AutoKind> {
+        let kinds = vec![
+            AutoKind::Read,
+            AutoKind::Search,
+            AutoKind::Think,
+            AutoKind::Edit,
+            AutoKind::Execute,
+            AutoKind::Other,
+        ];
+        for k in &kinds {
+            match k {
+                AutoKind::Read
+                | AutoKind::Search
+                | AutoKind::Think
+                | AutoKind::Edit
+                | AutoKind::Execute
+                | AutoKind::Other => {}
+            }
+        }
+        kinds
+    }
+
+    /// P4-7 §6 PR 3b. The oracle is written out as data, not as a copy of `auto_stands`.
+    #[test]
+    fn exclude_from_auto_table() {
+        use AutoKind as K;
+        use PolicyClass as C;
+        const PAIRS: &[(C, K)] = &[
+            (C::ReadOnly, K::Read),
+            (C::ReadOnly, K::Search),
+            (C::ReadOnly, K::Think),
+            (C::ReadOnly, K::Execute),
+            (C::WorkspaceEdit, K::Edit),
+            (C::Command, K::Execute),
+        ];
+        // (class, flag) pairs that turn an Approve into AskUser.
+        const BLOCKING: &[(C, &str)] = &[
+            (C::ReadOnly, "runs_git"),
+            (C::ReadOnly, "secret_read"),
+            (C::Command, "runs_git"),
+            (C::WorkspaceEdit, "delete_or_move"),
+            (C::ReadOnly, "diff_not_allowed"),
+            (C::Command, "diff_not_allowed"),
+            (C::WorkspaceEdit, "diff_not_allowed"),
+        ];
+        let (classes, kinds) = (all(), all_kinds());
+        assert_eq!(classes.len(), 13);
+        assert_eq!(kinds.len(), 6);
+        let approve = || PolicyDecision::Approve {
+            rule_id: "ui.auto.x".to_owned(),
+        };
+        let deny = PolicyDecision::Deny {
+            rule_id: "r".to_owned(),
+        };
+        let mut approved = std::collections::BTreeSet::new();
+        for &class in &classes {
+            for &kind in &kinds {
+                for flag in [
+                    "",
+                    "runs_git",
+                    "delete_or_move",
+                    "secret_read",
+                    "diff_not_allowed",
+                ] {
+                    let ex = AutoExclusions {
+                        kind,
+                        runs_git: flag == "runs_git",
+                        delete_or_move: flag == "delete_or_move",
+                        secret_read: flag == "secret_read",
+                        diff_not_allowed: flag == "diff_not_allowed",
+                    };
+                    let stands =
+                        PAIRS.contains(&(class, kind)) && !BLOCKING.contains(&(class, flag));
+                    let want = if stands {
+                        approve()
+                    } else {
+                        PolicyDecision::AskUser
+                    };
+                    let case = format!("{class:?} {kind:?} {flag:?}");
+                    assert_eq!(exclude_from_auto(approve(), class, &ex), want, "{case}");
+                    assert_eq!(exclude_from_auto(deny.clone(), class, &ex), deny, "{case}");
+                    assert_eq!(
+                        exclude_from_auto(PolicyDecision::AskUser, class, &ex),
+                        PolicyDecision::AskUser,
+                        "{case}"
+                    );
+                    if stands {
+                        approved.insert(slot(class));
+                    }
+                }
+            }
+        }
+        // Precondition: each auto-approvable class approves at least once (not vacuous).
+        let expected: std::collections::BTreeSet<_> =
+            AUTO_APPROVABLE.iter().map(|c| slot(*c)).collect();
+        assert_eq!(approved, expected);
+        let ex = |kind, runs_git, delete_or_move| AutoExclusions {
+            kind,
+            runs_git,
+            delete_or_move,
+            secret_read: false,
+            diff_not_allowed: false,
+        };
+        let ask = PolicyDecision::AskUser;
+        assert_eq!(
+            exclude_from_auto(approve(), C::Command, &ex(K::Execute, true, false)),
+            ask
+        );
+        assert_eq!(
+            exclude_from_auto(approve(), C::Command, &ex(K::Other, false, false)),
+            ask
+        );
+        assert_eq!(
+            exclude_from_auto(approve(), C::WorkspaceEdit, &ex(K::Edit, false, true)),
+            ask
+        );
+        assert_eq!(
+            exclude_from_auto(approve(), C::ReadOnly, &ex(K::Execute, false, false)),
+            approve()
+        );
+        assert_eq!(AutoExclusions::default().kind, K::Other);
+    }
+
+    #[test]
     fn all_lists_every_class_once_in_order() {
-        for (i, class) in ALL.iter().enumerate() {
+        let all = all();
+        assert!(!all.is_empty());
+        for (i, class) in all.iter().enumerate() {
             assert_eq!(slot(*class), i, "{class:?}");
         }
-        assert_eq!(ALL.len(), 13);
     }
 
     fn rule(id: &str, class: PolicyClass, decision: RuleDecision) -> PolicyRule {
@@ -467,6 +696,14 @@ mod tests {
     const NO_PATHS: PathVerdict = PathVerdict {
         any_deny: false,
         any_ask: false,
+    };
+
+    const NO_EX: AutoExclusions = AutoExclusions {
+        kind: AutoKind::Other,
+        runs_git: false,
+        delete_or_move: false,
+        secret_read: false,
+        diff_not_allowed: false,
     };
 
     /// A directory whose name has a space and CJK characters (CONVENTIONS §5).
@@ -506,7 +743,7 @@ mod tests {
                 "{class:?}"
             );
         }
-        let required: Vec<PolicyClass> = ALL.into_iter().filter(|c| requires_user(*c)).collect();
+        let required: Vec<PolicyClass> = all().into_iter().filter(|c| requires_user(*c)).collect();
         let mut want = user_only.to_vec();
         want.sort();
         assert_eq!(required, want);
@@ -572,21 +809,72 @@ mod tests {
         );
     }
 
+    /// Q1 (P4-7 PR 3a): an Allow rule outside [`AUTO_APPROVABLE`] approves nothing, whether or
+    /// not the user made it and at every tier (tier 2 is where `tighten` changes nothing); its
+    /// class's Deny rule still denies. Replaces `git_push_allow_requires_created_by_user`.
     #[test]
-    fn git_push_allow_requires_created_by_user() {
-        let mut push = rule("allow-push", PolicyClass::GitPush, RuleDecision::Allow);
-        push.created_by_user = false;
-        assert_eq!(
-            decide(PolicyClass::GitPush, NO_PATHS, &file(vec![push.clone()])),
-            PolicyDecision::AskUser
-        );
-        push.created_by_user = true;
-        assert_eq!(
-            decide(PolicyClass::GitPush, NO_PATHS, &file(vec![push])),
-            PolicyDecision::Approve {
-                rule_id: "allow-push".into()
+    fn allow_outside_allow_list_never_approves() {
+        use crate::tier::tighten;
+        use agentdock_core::payload::project::PolicyTier;
+        let tiers = [
+            PolicyTier::Tier0,
+            PolicyTier::Tier1,
+            PolicyTier::Tier2,
+            PolicyTier::Tier3,
+            PolicyTier::Tier4,
+        ];
+        let shape = |class, by_user| {
+            let mut r = rule("mine", class, RuleDecision::Allow);
+            r.created_by_user = by_user;
+            file(vec![r])
+        };
+        // Precondition: the same file shape approves an allow-list class, so the rule is read.
+        for by_user in [true, false] {
+            assert_eq!(
+                tighten(
+                    decide(
+                        PolicyClass::Command,
+                        NO_PATHS,
+                        &shape(PolicyClass::Command, by_user)
+                    ),
+                    PolicyClass::Command,
+                    PolicyTier::Tier2
+                ),
+                PolicyDecision::Approve {
+                    rule_id: "mine".into()
+                }
+            );
+        }
+        let mut seen = 0;
+        for class in [
+            PolicyClass::GitPush,
+            PolicyClass::PrWrite,
+            PolicyClass::ExternalWrite,
+        ] {
+            assert!(!requires_user(class), "{class:?} reaches the Allow lookup");
+            for by_user in [true, false] {
+                let f = shape(class, by_user);
+                assert_eq!(decide(class, NO_PATHS, &f), PolicyDecision::AskUser);
+                for tier in tiers {
+                    let got = tighten(decide(class, NO_PATHS, &f), class, tier);
+                    assert_eq!(got, PolicyDecision::AskUser, "{class:?} {by_user} {tier:?}");
+                    seen += 1;
+                }
             }
-        );
+            let deny = file(vec![rule("no", class, RuleDecision::Deny)]);
+            assert_eq!(
+                decide(class, NO_PATHS, &deny),
+                PolicyDecision::Deny {
+                    rule_id: "no".into()
+                }
+            );
+        }
+        assert_eq!(seen, 3 * 2 * tiers.len());
+        for class in all() {
+            let f = shape(class, true);
+            let approves = matches!(decide(class, NO_PATHS, &f), PolicyDecision::Approve { .. });
+            assert_eq!(approves, auto_approvable(class), "{class:?}");
+        }
     }
 
     #[test]
@@ -631,7 +919,7 @@ mod tests {
 
     #[test]
     fn default_is_ask() {
-        for class in ALL {
+        for class in all() {
             assert_eq!(
                 decide(class, NO_PATHS, &PolicyFile::default()),
                 PolicyDecision::AskUser,
@@ -788,14 +1076,15 @@ mod tests {
         };
         // A user rule that allows the class (built in the test: the loader refuses some), and
         // another that denies it, cannot change the reviewer's built-in deny.
+        let all = all();
         let allow_all = file(
-            ALL.iter()
+            all.iter()
                 .enumerate()
                 .map(|(i, c)| rule(&format!("allow-{i}"), *c, RuleDecision::Allow))
                 .collect(),
         );
         let mut seen = 0;
-        for class in ALL {
+        for class in all.iter().copied() {
             for paths in [
                 NO_PATHS,
                 PathVerdict {
@@ -808,7 +1097,7 @@ mod tests {
                 },
             ] {
                 for f in [&PolicyFile::default(), &allow_all] {
-                    let got = decide_reviewer(class, paths, f);
+                    let got = decide_reviewer(class, paths, &NO_EX, f);
                     if class == PolicyClass::ReadOnly {
                         assert_eq!(got, decide(class, paths, f), "{class:?} {paths:?}");
                     } else {
@@ -818,8 +1107,8 @@ mod tests {
                 }
             }
         }
-        // The loop reached the non-read_only classes (12 classes x 3 path verdicts x 2 files).
-        assert_eq!(seen, 12 * 3 * 2);
+        // The loop reached every non-read_only class (x 3 path verdicts x 2 files).
+        assert_eq!(seen, (all.len() - 1) * 3 * 2);
     }
 
     #[test]
@@ -830,13 +1119,18 @@ mod tests {
             RuleDecision::Allow,
         )]);
         assert_eq!(
-            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &allow),
+            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &NO_EX, &allow),
             PolicyDecision::Approve {
                 rule_id: "allow-read".into()
             }
         );
         assert_eq!(
-            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &PolicyFile::default()),
+            decide_reviewer(
+                PolicyClass::ReadOnly,
+                NO_PATHS,
+                &NO_EX,
+                &PolicyFile::default()
+            ),
             PolicyDecision::AskUser
         );
         assert_eq!(
@@ -846,6 +1140,7 @@ mod tests {
                     any_deny: true,
                     any_ask: false
                 },
+                &NO_EX,
                 &allow
             ),
             PolicyDecision::Deny {
@@ -862,11 +1157,17 @@ mod tests {
             RuleDecision::Allow,
         )]);
         assert_eq!(
-            decide_for_role(None, PolicyClass::ReadOnly, NO_PATHS, &allow_all),
+            decide_for_role(None, PolicyClass::ReadOnly, NO_PATHS, &NO_EX, &allow_all),
             Err(RoleUnknown)
         );
         assert_eq!(
-            decide_for_role(None, PolicyClass::WorkspaceEdit, NO_PATHS, &allow_all),
+            decide_for_role(
+                None,
+                PolicyClass::WorkspaceEdit,
+                NO_PATHS,
+                &NO_EX,
+                &allow_all
+            ),
             Err(RoleUnknown)
         );
     }
@@ -883,6 +1184,7 @@ mod tests {
                 Some(role),
                 PolicyClass::WorkspaceEdit,
                 NO_PATHS,
+                &NO_EX,
                 &edit_allowed,
             )
         };
@@ -907,5 +1209,35 @@ mod tests {
                 "{role:?}"
             );
         }
+    }
+
+    /// Review of #256: a reviewer's `read_only` request with `diff_not_allowed` is denied; other
+    /// roles decide as before (`exclude_from_auto` asks later).
+    #[test]
+    fn reviewer_denies_diff_not_allowed() {
+        let allow_read = file(vec![rule(
+            "allow-read",
+            PolicyClass::ReadOnly,
+            RuleDecision::Allow,
+        )]);
+        let flagged = AutoExclusions {
+            diff_not_allowed: true,
+            ..NO_EX
+        };
+        let by = |role, ex: &AutoExclusions| {
+            decide_for_role(Some(role), PolicyClass::ReadOnly, NO_PATHS, ex, &allow_read)
+        };
+        let approve = Ok(PolicyDecision::Approve {
+            rule_id: "allow-read".into(),
+        });
+        // Precondition: without the flag the reviewer's read is approved by the rule.
+        assert_eq!(by(SessionRole::Review, &NO_EX), approve);
+        assert_eq!(
+            by(SessionRole::Review, &flagged),
+            Ok(PolicyDecision::Deny {
+                rule_id: BUILTIN_REVIEWER_READ_ONLY.into()
+            })
+        );
+        assert_eq!(by(SessionRole::Primary, &flagged), approve);
     }
 }

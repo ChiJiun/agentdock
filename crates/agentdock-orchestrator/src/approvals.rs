@@ -53,10 +53,15 @@ use agentdock_core::{
     ProjectId, Redaction, ResumePhase, SessionId, SessionOutcome, SessionState, SessionTrigger,
     Sha256Hex, TaskId, TaskState, TaskTrigger, Timestamp, TurnId,
 };
+use agentdock_policy::classify::AutoExclusions;
+use agentdock_policy::rules::exclude_from_auto;
+use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
-    classify_permission, decide_for_role, load_policy, requires_user, PathIntent, PathVerdict,
-    PolicyClass, PolicyDecision, PolicyFile, PolicyLoad, PolicyStatus, RoleUnknown, ScopeDecision,
-    ScopedPath, WorkspaceScope, BUILTIN_NO_ALLOW_OPTION,
+    auto_approvable, classify_permission, decide_for_role, load_policy, load_with_digest,
+    policy_settings_view, requires_user, save_toggles, PathIntent, PathVerdict, PolicyClass,
+    PolicyDecision, PolicyDigest, PolicyEditError, PolicyFile, PolicyLoad, PolicySettingsView,
+    PolicyStatus, RoleUnknown, RuleDecision, ScopeDecision, ScopedPath, WorkspaceScope,
+    BUILTIN_NO_ALLOW_OPTION,
 };
 use agentdock_store::{NewEvent, Store, Tx};
 use serde::de::DeserializeOwned;
@@ -662,6 +667,66 @@ pub struct ApprovalService {
     cancelled_turns: Mutex<HashMap<SessionId, TurnId>>,
     /// Operations `execute_guarded` has started and not finished (P4-3b, [`crate::guarded`]).
     pub(crate) in_flight: crate::guarded::Registry,
+    /// Serializes [`ApprovalService::save_policy_settings`] (P4-7 PR 4): two saves never write
+    /// `policy.json` at the same time, so the second one sees the first one's digest.
+    policy_save: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(test)]
+    save_probe: Arc<SaveProbe>,
+}
+
+/// What `saves_are_serialized` observes of [`ApprovalService::save_policy_settings`], and the
+/// hold that keeps the first job before `save_toggles` until a second save has entered.
+#[cfg(test)]
+#[derive(Default)]
+struct SaveProbe {
+    entered: std::sync::atomic::AtomicUsize,
+    completed: std::sync::atomic::AtomicUsize,
+    active: std::sync::atomic::AtomicUsize,
+    max_active: std::sync::atomic::AtomicUsize,
+    /// Saves finished before each call began, in call order.
+    completed_at_entry: Mutex<Vec<usize>>,
+    /// Set by the tests that need the hold; other saves run straight through.
+    hold: std::sync::atomic::AtomicBool,
+    wake: std::sync::Mutex<()>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+impl SaveProbe {
+    fn notify(&self) {
+        drop(lock(&self.wake));
+        self.changed.notify_all();
+    }
+
+    /// Holds a job until a second save has entered, then gives a second job `grace` to become
+    /// active; with the service lock it never does, without it the wait ends at once.
+    fn hold_job(&self, grace: Duration) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !self.hold.load(SeqCst) {
+            return;
+        }
+        let guard = lock(&self.wake);
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(guard, Duration::from_secs(10), |_| {
+                self.entered.load(SeqCst) < 2
+            })
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(
+            self.changed
+                .wait_timeout_while(guard, grace, |_| self.active.load(SeqCst) < 2)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+}
+
+/// The wire names of `classes` (the `snake_case` serde form the policy file uses).
+fn class_names(classes: &[PolicyClass]) -> Vec<String> {
+    classes
+        .iter()
+        .filter_map(|class| serde_json::to_value(class).ok())
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// The ACP outcomes of the §5 step 4 table this service decides (cancel and close are §5A).
@@ -1362,17 +1427,17 @@ fn scope_of(worktree: Option<&str>) -> Option<(WorkspaceScope, ScopedPath)> {
     }
 }
 
-/// Class and path verdict of an ACP `toolCall`, only from the path-checked classifier
-/// (`classify_permission`; P4-2 review: the command-only classifier may say `read_only` without
-/// any path check and must never feed an auto-approval).
+/// Class, path verdict and auto-approval exclusions (P4-7) of an ACP `toolCall`, only from the
+/// path-checked classifier (`classify_permission`; P4-2 review: the command-only classifier may
+/// say `read_only` without any path check and must never feed an auto-approval).
 pub(crate) fn classify_checked(
     tool_call: &Value,
     scope: Option<&(WorkspaceScope, ScopedPath)>,
-) -> (PolicyClass, PathVerdict) {
+) -> (PolicyClass, PathVerdict, AutoExclusions) {
     match scope {
         Some((scope, base)) => {
             let c = classify_permission(tool_call, scope, base);
-            (c.class, PathVerdict::of(&c.paths))
+            (c.class, PathVerdict::of(&c.paths), c.exclusions)
         }
         None => (
             PolicyClass::Unclassified,
@@ -1380,6 +1445,7 @@ pub(crate) fn classify_checked(
                 any_deny: false,
                 any_ask: true,
             },
+            AutoExclusions::default(),
         ),
     }
 }
@@ -1395,8 +1461,28 @@ pub(crate) enum RuleSource {
 impl RuleSource {
     /// The rules of this request ([`load_policy`]): a file that fails validation keeps only its
     /// usable `Deny` rules, a file that is not JSON applies none (every request goes to the
-    /// user). The error is logged without the file's contents.
+    /// user). The error is logged without the file's contents, and so are the ids (only) of the
+    /// `Allow` rules [`decide`](agentdock_policy::decide) ignores (P4-7 Q1). Not deduplicated:
+    /// the file is read per request.
     pub(crate) fn load(&self) -> PolicyLoad {
+        let load = self.load_unlogged();
+        let ignored: Vec<&str> = load
+            .file
+            .rules
+            .iter()
+            .filter(|r| r.decision == RuleDecision::Allow && !auto_approvable(r.class))
+            .map(|r| r.id.as_str())
+            .collect();
+        if !ignored.is_empty() {
+            tracing::warn!(
+                rule_ids = ?ignored,
+                "allow rules outside the auto-approvable classes are ignored"
+            );
+        }
+        load
+    }
+
+    fn load_unlogged(&self) -> PolicyLoad {
         match self {
             Self::Fixed(file) => PolicyLoad {
                 file: file.clone(),
@@ -1429,6 +1515,32 @@ fn option_kind(kind: PermissionKind) -> Option<AcpPermissionOptionKind> {
         PermissionKind::RejectOnce => Some(AcpPermissionOptionKind::RejectOnce),
         PermissionKind::RejectAlways => Some(AcpPermissionOptionKind::RejectAlways),
         PermissionKind::Unknown => None,
+    }
+}
+
+/// The tier [`tighten`] applies to the task's requests (P2-10 §5 P2-10b step 5). A read error
+/// counts as `Tier4`: the stricter tier can only send a request to the user.
+///
+/// Read outside the transaction that records the request: a tier changed in between is not seen
+/// by this request. Only the user changes a tier, and no command does yet; P2-10b, which adds
+/// one, re-reads the tier when it records the request and tightens again (stricter only).
+pub(crate) fn tier_for_task(store: &Store, task: &TaskId) -> PolicyTier {
+    store.policy_tier_for_task(task).unwrap_or_else(|e| {
+        let error = store_error_kind(&e);
+        tracing::warn!(task_id = %task.as_str(), error, "policy tier unreadable; tier 4 applies");
+        PolicyTier::Tier4
+    })
+}
+
+/// The kind of a store error, for logs (store messages can quote refused payload details).
+fn store_error_kind(e: &agentdock_store::Error) -> &'static str {
+    use agentdock_store::Error as E;
+    match e {
+        E::Rejected(_) => "rejected",
+        E::Busy => "busy",
+        E::Sqlite(_) => "sqlite",
+        E::Io(_) => "io",
+        _ => "other",
     }
 }
 
@@ -1474,16 +1586,26 @@ fn prepare(
     let adapter = own.as_ref().map(|s| s.adapter_id.as_str().to_owned());
 
     let scope = scope_of(row.worktree_path.as_deref());
-    let (class, verdict) = classify_checked(tool_call, scope.as_ref());
+    let (class, verdict, exclusions) = classify_checked(tool_call, scope.as_ref());
     // P8-3b: a `review` session is read-only (`builtin.reviewer_read_only`); a session whose
-    // role cannot be read is refused unrecorded, never decided by the ordinary rules.
-    let decision = decide_for_role(
-        own.as_ref().map(|s| s.role),
+    // role cannot be read is refused unrecorded, never decided by the ordinary rules. P4-7: the
+    // exclusions only turn an `Approve` into `AskUser`, so a Deny still wins.
+    let decision = exclude_from_auto(
+        tighten(
+            decide_for_role(
+                own.as_ref().map(|s| s.role),
+                class,
+                verdict,
+                &exclusions,
+                &policy.load().file,
+            )
+            .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?,
+            class,
+            tier_for_task(store, task),
+        ),
         class,
-        verdict,
-        &policy.load().file,
-    )
-    .map_err(|RoleUnknown| "the session's role is unknown".to_owned())?;
+        &exclusions,
+    );
 
     let mut rules = BTreeSet::new();
     let raw_id = tool_call
@@ -1522,6 +1644,18 @@ fn prepare(
     if recorded.is_empty() {
         return Err("the request offers no option AgentDock can record".into());
     }
+    // P4-7 Q5: policy answers `allow_once` only, judged on the recorded options (`first_option`
+    // answers from them), never on what the agent offered.
+    let has = |kind| recorded.iter().any(|o| o.kind == kind);
+    let decision = match decision {
+        PolicyDecision::Approve { .. }
+            if has(AcpPermissionOptionKind::AllowAlways)
+                && !has(AcpPermissionOptionKind::AllowOnce) =>
+        {
+            PolicyDecision::AskUser
+        }
+        other => other,
+    };
     let payload = ApprovalRequestedPayload {
         approval_id: ApprovalId::generate(),
         source: ApprovalSource::AcpPermission,
@@ -1573,6 +1707,9 @@ impl ApprovalService {
             task_gens: Mutex::new(HashMap::new()),
             cancelled_turns: Mutex::new(HashMap::new()),
             in_flight: crate::guarded::Registry::default(),
+            policy_save: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(test)]
+            save_probe: Arc::default(),
         }
     }
 
@@ -1597,7 +1734,108 @@ impl ApprovalService {
     /// What the policy file currently gives (read now, like every request reads it), for the
     /// UI to say why rules do not apply (P4-4 shows it).
     pub fn policy_status(&self) -> PolicyStatus {
-        self.rules.load().status
+        self.rules.load_unlogged().status
+    }
+
+    /// What Settings → Approvals shows: one read of `policy.json` feeds the digest and the rules
+    /// (P4-7 PR 4). Rules given directly (tests) have no file: `Loaded`, an empty path.
+    pub fn policy_settings(&self) -> PolicySettingsView {
+        match &*self.rules {
+            RuleSource::File(path) => {
+                let (load, digest) = load_with_digest(path);
+                policy_settings_view(path, &load, &digest)
+            }
+            RuleSource::Fixed(file) => {
+                let load = PolicyLoad {
+                    file: file.clone(),
+                    status: PolicyStatus::Loaded,
+                };
+                policy_settings_view(
+                    std::path::Path::new(""),
+                    &load,
+                    &PolicyDigest("fixed".to_owned()),
+                )
+            }
+        }
+    }
+
+    /// Applies `toggles` to `policy.json` ([`save_toggles`]: atomic, digest lock, loosening
+    /// confirmed). One save at a time; the log has the two digests and class names only, never a
+    /// rule id or file text (Q4: no event; no `tracing` subscriber is installed in alpha, so this
+    /// is not an audit trail). `Fixed` rules (tests) have no file: `Err(Write)`, nothing written.
+    /// If the returned future is dropped (cancelled) while the job runs, the job may still write
+    /// the file, but nothing is logged (the log is written after the job returns).
+    pub async fn save_policy_settings(
+        &self,
+        toggles: Vec<(PolicyClass, bool)>,
+        expected: PolicyDigest,
+        confirm_loosen: Vec<PolicyClass>,
+    ) -> Result<PolicySettingsView, PolicyEditError> {
+        let RuleSource::File(path) = &*self.rules else {
+            return Err(PolicyEditError::Write);
+        };
+        #[cfg(test)]
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let probe = &self.save_probe;
+            lock(&probe.completed_at_entry).push(probe.completed.load(SeqCst));
+            probe.entered.fetch_add(1, SeqCst);
+            probe.notify();
+        }
+        let one_at_a_time = Arc::clone(&self.policy_save).lock_owned().await;
+        let path = path.clone();
+        let expected_digest = expected.0.clone();
+        let mut loosened: Vec<String> = class_names(&confirm_loosen);
+        loosened.sort();
+        loosened.dedup();
+        let mut requested_off: Vec<String> = class_names(
+            &toggles
+                .iter()
+                .filter(|t| !t.1)
+                .map(|t| t.0)
+                .collect::<Vec<_>>(),
+        );
+        requested_off.sort();
+        requested_off.dedup();
+        #[cfg(test)]
+        let probe = Arc::clone(&self.save_probe);
+        let job = move || {
+            let _one_at_a_time = one_at_a_time;
+            #[cfg(test)]
+            let _active = {
+                use std::sync::atomic::Ordering::SeqCst;
+                let now = probe.active.fetch_add(1, SeqCst) + 1;
+                probe.max_active.fetch_max(now, SeqCst);
+                probe.notify();
+                probe.hold_job(Duration::from_millis(300));
+                struct Done(Arc<SaveProbe>);
+                impl Drop for Done {
+                    fn drop(&mut self) {
+                        self.0.active.fetch_sub(1, SeqCst);
+                    }
+                }
+                Done(Arc::clone(&probe))
+            };
+            save_toggles(&path, &toggles, &expected, &confirm_loosen)
+        };
+        let outcome = tokio::task::spawn_blocking(job).await;
+        #[cfg(test)]
+        self.save_probe
+            .completed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let result = outcome.map_err(|_| PolicyEditError::Write)?;
+        if let Ok(after) = &result {
+            if after.digest.0 != expected_digest {
+                tracing::info!(
+                    before = %expected_digest,
+                    after = %after.digest.0,
+                    loosened = ?loosened,
+                    requested_off = ?requested_off,
+                    "policy settings saved"
+                );
+            }
+        }
+        result
     }
 
     fn generation(&self, session: &SessionId, task: &TaskId) -> (u64, u64) {
@@ -2384,6 +2622,25 @@ mod tests {
     use agentdock_core::sha256_bytes;
     use agentdock_policy::decide;
 
+    /// P4-7 PR 3b (#243 review): no host-policy operation is auto-approvable, so a policy rule can
+    /// never approve `execute_guarded`. Every `OperationKind` comes from the schema enum (the
+    /// authority); `operation_class` has no wildcard arm.
+    #[test]
+    fn no_operation_kind_is_auto_approvable() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/contracts/schema/agentdock.schema.json"
+        );
+        let schema: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let kinds: Vec<OperationKind> =
+            serde_json::from_value(schema["$defs"]["OperationKind"]["enum"].clone()).unwrap();
+        assert_eq!(kinds.len(), 9);
+        for kind in kinds {
+            assert!(!auto_approvable(operation_class(kind)), "{kind:?}");
+        }
+    }
+
     #[test]
     fn timestamp_after_adds_across_dates() {
         let t = Timestamp::parse("2026-12-31T23:59:59.900Z").unwrap();
@@ -2404,6 +2661,321 @@ mod tests {
             timestamp_after(leap, DEFAULT_ACP_TTL).unwrap().to_string(),
             "2028-02-28T12:10:00.000Z"
         );
+    }
+
+    /// P2-10b step 5: an unreadable tier is tier 4 (fail closed), a readable one is used as is.
+    #[test]
+    fn tier_for_task_maps_read_error_to_tier4() {
+        let dir = scratch("tier-read-error");
+        let store = Store::open(agentdock_store::OpenOptions {
+            path: dir.join("事件 store.db"),
+            authority: agentdock_core::AuthorityId::local(),
+        })
+        .unwrap();
+        let unknown = TaskId::generate();
+        let message = store
+            .policy_tier_for_task(&unknown)
+            .unwrap_err()
+            .to_string();
+        let (tier, logged) = logged(|| tier_for_task(&store, &unknown));
+        assert_eq!(tier, PolicyTier::Tier4);
+        // The log names the kind of the error only, never the store's message.
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains(r#"error="sqlite""#), "{logged:?}");
+        assert!(
+            !message.is_empty() && !logged[0].contains(&message),
+            "{logged:?}"
+        );
+
+        let line = include_str!("../../../docs/contracts/fixtures/01-happy-path-pr.jsonl")
+            .lines()
+            .next()
+            .unwrap();
+        let created: EventEnvelope = serde_json::from_str(line).unwrap();
+        let task = created.task_id.clone().unwrap();
+        store.replay_fixture_event(created).unwrap();
+        // A task without a registered project reads as tier 2 (P2-9a), not as an error.
+        assert_eq!(
+            store.policy_tier_for_task(&task).unwrap(),
+            PolicyTier::Tier2
+        );
+        assert_eq!(tier_for_task(&store, &task), PolicyTier::Tier2);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fields of every `tracing` event `f` emits on this thread (no `tracing-subscriber` in
+    /// `Cargo.lock`: a minimal subscriber written here, P4-7 §6 PR 4 `save_log_has_no_content`).
+    fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+        use tracing::span::{Attributes, Id, Record};
+
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<String>>>);
+        struct Fields(String);
+        impl tracing::field::Visit for Fields {
+            fn record_debug(&mut self, field: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0.push_str(&format!("{}={v:?};", field.name()));
+            }
+        }
+        impl tracing::Subscriber for Capture {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &Attributes<'_>) -> Id {
+                Id::from_u64(1)
+            }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                let mut fields = Fields(String::new());
+                event.record(&mut fields);
+                self.0.lock().unwrap().push(fields.0);
+            }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        let capture = Capture::default();
+        let out = tracing::subscriber::with_default(capture.clone(), f);
+        let events = capture.0.lock().unwrap().clone();
+        (out, events)
+    }
+
+    /// P4-7 Q1: each load logs the ids of the Allow rules `decide` ignores, and nothing else of
+    /// the file; a file without such a rule logs nothing.
+    #[test]
+    fn ignored_allow_rule_ids_logged_without_content() {
+        let dir = scratch("ignored-rules");
+        let path = dir.join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "rules": [
+                {"id": "commands", "class": "command", "decision": "allow"},
+                {"id": "push-mine", "class": "git_push", "decision": "allow", "created_by_user": true},
+                {"id": "pr-x", "class": "pr_write", "decision": "allow"},
+                {"id": "ext-x", "class": "external_write", "decision": "allow", "created_by_user": true},
+                {"id": "deny-push", "class": "git_push", "decision": "deny"}]}"#,
+        )
+        .unwrap();
+        let (load, events) = logged(|| RuleSource::File(path.clone()).load());
+        // Precondition: the file loaded with all five rules.
+        assert_eq!(load.status, PolicyStatus::Loaded);
+        assert_eq!(load.file.rules.len(), 5);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let e = &events[0];
+        assert!(
+            e.contains(r#"rule_ids=["push-mine", "pr-x", "ext-x"];"#),
+            "{e}"
+        );
+        for content in [
+            "commands",
+            "deny-push",
+            "git_push",
+            "pr_write",
+            "external_write",
+        ] {
+            assert!(!e.contains(content), "{content} in {e}");
+        }
+
+        std::fs::write(
+            &path,
+            r#"{"version": 1, "rules": [{"id": "commands", "class": "command", "decision": "allow"},
+                {"id": "deny-push", "class": "git_push", "decision": "deny"}]}"#,
+        )
+        .unwrap();
+        let (load, events) = logged(|| RuleSource::File(path.clone()).load());
+        assert_eq!(load.file.rules.len(), 2);
+        assert_eq!(events, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn settings_service(dir: &std::path::Path, policy: Option<&str>) -> (ApprovalService, PathBuf) {
+        let store = Store::open(agentdock_store::OpenOptions {
+            path: dir.join("事件 store.db"),
+            authority: agentdock_core::AuthorityId::local(),
+        })
+        .unwrap();
+        let path = dir.join("policy.json");
+        if let Some(text) = policy {
+            std::fs::write(&path, text).unwrap();
+        }
+        let svc = ApprovalService::new(
+            Arc::new(store),
+            path.clone(),
+            Arc::new(SystemClock),
+            DEFAULT_ACP_TTL,
+        );
+        (svc, path)
+    }
+
+    /// P4-7 PR 4 (Q4): a save logs the two digests and the class names; no rule id and no text of
+    /// the file. `loosened` is the confirmed set and `requested_off` the classes asked off (a class
+    /// that was not auto is listed too), both from the request: the save reads the file once.
+    /// Precondition: the file holds hand-written rules whose ids and text would show, and the
+    /// file changes.
+    #[test]
+    fn save_log_has_no_content() {
+        let dir = scratch("save-log");
+        let text = r#"{"version": 1, "rules": [
+            {"id": "my-secret-deny-id", "class": "git_push", "decision": "deny"},
+            {"id": "ui.auto.workspace_edit", "class": "workspace_edit", "decision": "allow", "created_by_user": true}]}"#;
+        let (svc, path) = settings_service(&dir, Some(text));
+        let before = svc.policy_settings();
+        // Precondition: the view shows the hand-written rule, so a log that copied it would be seen.
+        assert!(before
+            .classes
+            .iter()
+            .any(|c| c.rule_ids == ["my-secret-deny-id"]));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (result, events) = logged(|| {
+            rt.block_on(svc.save_policy_settings(
+                vec![
+                    (PolicyClass::ReadOnly, true),
+                    (PolicyClass::WorkspaceEdit, false),
+                    (PolicyClass::Command, false),
+                ],
+                before.digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            ))
+        });
+        let after = result.unwrap();
+        assert_ne!(after.digest, before.digest);
+        assert_ne!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "the file was rewritten"
+        );
+        assert_eq!(events.len(), 1, "{events:?}");
+        let e = &events[0];
+        assert!(e.contains(&format!("before={};", before.digest.0)), "{e}");
+        assert!(e.contains(&format!("after={};", after.digest.0)), "{e}");
+        assert!(e.contains(r#"loosened=["read_only"];"#), "{e}");
+        assert!(
+            e.contains(r#"requested_off=["command", "workspace_edit"];"#),
+            "{e}"
+        );
+        for content in [
+            "my-secret-deny-id",
+            "ui.auto",
+            "git_push",
+            "decision",
+            "version",
+        ] {
+            assert!(!e.contains(content), "{content} in {e}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that leaves the file as it was is not logged (nothing was saved). Precondition: the
+    /// call succeeds, the digest and the bytes are the same, and a changing save does log.
+    #[test]
+    fn unchanged_save_is_not_logged() {
+        let dir = scratch("save-unchanged");
+        let (svc, path) = settings_service(&dir, Some(r#"{"version": 1, "rules": []}"#));
+        let before = svc.policy_settings();
+        let bytes = std::fs::read(&path).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (result, events) = logged(|| {
+            rt.block_on(svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, false)],
+                before.digest.clone(),
+                vec![],
+            ))
+        });
+        assert_eq!(result.unwrap().digest, before.digest);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(events, Vec::<String>::new());
+        let (changed, events) = logged(|| {
+            rt.block_on(svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, true)],
+                before.digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            ))
+        });
+        assert_ne!(changed.unwrap().digest, before.digest);
+        assert_eq!(events.len(), 1, "{events:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The service lock lives as long as the blocking job: a save whose future is dropped while
+    /// its job runs still keeps the next save out. Precondition: the first job really started
+    /// (it wrote the file the second save then saw changed).
+    #[test]
+    fn cancelled_save_keeps_the_lock_until_its_job_ends() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = scratch("save-cancel");
+        let (svc, path) = settings_service(&dir, None);
+        let digest = svc.policy_settings().digest;
+        svc.save_probe.hold.store(true, SeqCst);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let save = || {
+            svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, true)],
+                digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            )
+        };
+        let (second, _) = logged(|| {
+            rt.block_on(async {
+                let mut first = Box::pin(save());
+                tokio::select! {
+                    biased;
+                    _ = &mut first => panic!("the first save finished at once"),
+                    () = tokio::task::yield_now() => {}
+                }
+                drop(first);
+                save().await
+            })
+        });
+        let probe = &svc.save_probe;
+        assert_eq!(probe.entered.load(SeqCst), 2);
+        assert!(
+            path.exists(),
+            "the cancelled save's job still wrote the file"
+        );
+        assert_eq!(second, Err(PolicyEditError::ChangedOnDisk));
+        assert_eq!(probe.max_active.load(SeqCst), 1, "two jobs overlapped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// P4-7 PR 4: two saves with the same digest never write at the same time; the second sees
+    /// the first one's file and gets `ChangedOnDisk`. Precondition: the first job is held before
+    /// `save_toggles` until the second save has entered, and the file really changed.
+    #[test]
+    fn saves_are_serialized() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let dir = scratch("save-serial");
+        let (svc, path) = settings_service(&dir, None);
+        let digest = svc.policy_settings().digest;
+        svc.save_probe.hold.store(true, SeqCst);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let save = || {
+            svc.save_policy_settings(
+                vec![(PolicyClass::ReadOnly, true)],
+                digest.clone(),
+                vec![PolicyClass::ReadOnly],
+            )
+        };
+        // Under `logged`, like `save_log_has_no_content`: a subscriber-less run of the `info!`
+        // callsite on another test thread would cache "never" for the other test.
+        let ((a, b), _) = logged(|| rt.block_on(async { tokio::join!(save(), save()) }));
+        let probe = &svc.save_probe;
+        assert_eq!(probe.entered.load(SeqCst), 2);
+        assert_eq!(*lock(&probe.completed_at_entry), vec![0, 0]);
+        assert!(path.exists(), "the winning save wrote the file");
+        let mut results = [a, b];
+        results.sort_by_key(Result::is_err);
+        assert!(results[0].is_ok(), "{results:?}");
+        assert_eq!(results[1], Err(PolicyEditError::ChangedOnDisk));
+        assert_eq!(probe.max_active.load(SeqCst), 1, "two saves overlapped");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn scratch(tag: &str) -> PathBuf {
@@ -2458,7 +3030,7 @@ mod tests {
             "toolCallId": "call_1", "title": "Read", "kind": "execute",
             "rawInput": {"command": "cat ../secret.txt"}
         });
-        let (class, verdict) = classify_checked(&outside, scope.as_ref());
+        let (class, verdict, _) = classify_checked(&outside, scope.as_ref());
         let decision = decide(class, verdict, &file);
         assert!(
             !matches!(decision, PolicyDecision::Approve { .. }),
@@ -2469,7 +3041,7 @@ mod tests {
             "toolCallId": "call_2", "title": "Read", "kind": "execute",
             "rawInput": {"command": "cat inside.txt"}
         });
-        let (class, verdict) = classify_checked(&inside, scope.as_ref());
+        let (class, verdict, _) = classify_checked(&inside, scope.as_ref());
         assert_eq!(
             decide(class, verdict, &file),
             PolicyDecision::Approve {
@@ -2478,8 +3050,9 @@ mod tests {
             "{class:?} {verdict:?}"
         );
         // No usable scope (no worktree): unclassified + Ask, never an approval.
-        let (class, verdict) = classify_checked(&inside, None);
+        let (class, verdict, exclusions) = classify_checked(&inside, None);
         assert_eq!(class, PolicyClass::Unclassified);
+        assert_eq!(exclusions, AutoExclusions::default());
         assert!(verdict.any_ask);
         assert_eq!(decide(class, verdict, &file), PolicyDecision::AskUser);
         let _ = std::fs::remove_dir_all(&dir);
