@@ -1738,6 +1738,12 @@ mod classify_cases {
                 json!({"cmd": "git status", "commandLine": "gh pr merge 1"}),
                 PrMerge,
             ),
+            // Antigravity CLI 1.5.30.
+            (json!({"CommandLine": "gh pr merge 1"}), PrMerge),
+            (
+                json!({"command": "git status", "CommandLine": "git push -f"}),
+                ForcePush,
+            ),
         ];
         for (raw, want) in cases {
             let c = classify(
@@ -4117,6 +4123,169 @@ mod classify_cases {
                     c.paths
                 );
             }
+        }
+    }
+
+    /// Antigravity CLI 1.5.30's edit request (alpha.1 walkthrough issue 10): `kind: edit`, the
+    /// file in `locations`, and a PascalCase `rawInput` `{Path, Target, Replacement}`.
+    #[test]
+    fn antigravity_1_5_30_edit_shape() {
+        use agentdock_policy::classify::AutoKind;
+        let f = fixture();
+        let s = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let a = s(f.repo.join("src").join("a.rs"));
+        let b = s(f.repo.join("src").join("b.rs"));
+        let outside = s(f.outside.join("secret.txt"));
+        let dot_dot = s(f
+            .repo
+            .join("src")
+            .join("..")
+            .join("..")
+            .join("outside")
+            .join("x.txt"));
+        let git_config = s(f.repo.join(".git").join("config"));
+        let call = |kind: Option<&str>, loc: &str, raw: serde_json::Value, platform| {
+            let mut v = json!({"toolCallId": "c", "title": "File README.md", "status": "pending",
+                               "locations": [{"path": loc}], "rawInput": raw});
+            if let Some(kind) = kind {
+                v["kind"] = json!(kind);
+            }
+            classify_with(&f, &v, platform)
+        };
+        let agy = |path: &str| json!({"Path": path, "Target": "x", "Replacement": "y"});
+        let allowed = |c: &agentdock_policy::Classification, raw: &str| {
+            c.paths
+                .iter()
+                .any(|(p, d)| p == raw && matches!(d, ScopeDecision::Allow(_)))
+        };
+        let unknown = "edit rawInput field not in the known list";
+        for platform in [Platform::Unix, Platform::Windows] {
+            // `Path` differs from the location, so its Allow comes from its own P4-1 check.
+            let c = call(Some("edit"), &a, agy(&b), platform);
+            assert_eq!(c.class, WorkspaceEdit, "{platform:?}: {:?}", c.reasons);
+            assert!(allowed(&c, &b), "{platform:?}: {:?}", c.paths);
+            assert_eq!(c.exclusions.kind, AutoKind::Edit);
+            assert!(!c.exclusions.delete_or_move);
+            for escape in [dot_dot.as_str(), "../outside/secret.txt", outside.as_str()] {
+                let c = call(Some("edit"), &a, agy(escape), platform);
+                assert_eq!(
+                    c.class, Unclassified,
+                    "{platform:?} {escape}: {:?}",
+                    c.reasons
+                );
+                assert!(
+                    c.paths.iter().any(|(p, _)| p == escape) && !allowed(&c, escape),
+                    "{platform:?} {escape}: {:?}",
+                    c.paths
+                );
+            }
+            let c = call(Some("edit"), &a, agy(&outside), platform);
+            assert!(
+                c.paths.iter().any(|(p, d)| p == &outside && denied(d)),
+                "{:?}",
+                c.paths
+            );
+            let c = call(Some("edit"), &outside, agy(&a), platform);
+            assert_eq!(c.class, Unclassified, "{platform:?}: {:?}", c.reasons);
+            let c = call(Some("edit"), &a, agy(&git_config), platform);
+            assert_eq!(c.class, Unclassified, "{platform:?}: {:?}", c.reasons);
+            assert!(
+                c.reasons
+                    .iter()
+                    .any(|r| r.contains("writes protected configuration")),
+                "{platform:?}: {:?}",
+                c.reasons
+            );
+            let mut extra = agy(&b);
+            extra["AllowMultiple"] = json!(true);
+            for raw in [
+                extra,
+                json!({"PATH": b, "Target": "x", "Replacement": "y"}),
+                json!({"Path": b, "Target": "x", "replacement": "y"}),
+                json!({"file_path": b, "target": a}),
+            ] {
+                let c = call(Some("edit"), &a, raw.clone(), platform);
+                assert_eq!(c.class, Unclassified, "{platform:?} {raw}: {:?}", c.reasons);
+                assert!(
+                    c.reasons.iter().any(|r| r.contains(unknown)),
+                    "{platform:?} {raw}: {:?}",
+                    c.reasons
+                );
+            }
+            for kind in [Some("think"), None, Some("future_kind"), Some("execute")] {
+                let c = call(kind, &a, agy(&b), platform);
+                assert_eq!(
+                    c.class, Unclassified,
+                    "{platform:?} {kind:?}: {:?}",
+                    c.reasons
+                );
+            }
+        }
+    }
+
+    /// Antigravity CLI 1.5.30's command request: `kind: execute`, no `locations`, and `rawInput`
+    /// `{CommandLine, WaitMsBeforeAsync, toolSummary}` (no working directory field).
+    #[test]
+    fn antigravity_1_5_30_command_shape() {
+        let f = fixture();
+        let agy = |cmd: serde_json::Value| json!({"CommandLine": cmd, "WaitMsBeforeAsync": 5000, "toolSummary": "s"});
+        let no_command = "execute or unknown kind without a command";
+        for platform in [Platform::Unix, Platform::Windows] {
+            for (cmd, want) in [
+                ("ls", ReadOnly),
+                ("cargo test", Command),
+                ("git diff", ReadOnly),
+            ] {
+                let c = run_on(&f, platform, agy(json!(cmd)));
+                assert_eq!(c.class, want, "{platform:?} {cmd}: {:?}", c.reasons);
+                assert!(!c.reasons.iter().any(|r| r.contains(no_command)));
+            }
+            // Read-only git still runs git, which P4-7 never approves by itself.
+            assert!(
+                run_on(&f, platform, agy(json!("git diff")))
+                    .exclusions
+                    .runs_git
+            );
+            for (cmd, want) in [
+                ("git status; git diff", Unclassified),
+                ("git status --short; git log -n 3 --oneline", Unclassified),
+                ("git push --force", ForcePush),
+            ] {
+                let c = run_on(&f, platform, agy(json!(cmd)));
+                assert_eq!(c.class, want, "{platform:?} {cmd}: {:?}", c.reasons);
+            }
+            let c = run_on(&f, platform, agy(json!("cat ../outside/secret.txt")));
+            assert_eq!(c.class, Unclassified, "{platform:?}: {:?}", c.reasons);
+            assert!(c.paths.iter().any(|(_, d)| denied(d)), "{:?}", c.paths);
+            let repo = f.repo.to_str().unwrap();
+            for (key, value) in [("SafeToAutoRun", json!(true)), ("Cwd", json!(repo))] {
+                let mut raw = agy(json!("ls"));
+                raw[key] = value;
+                let c = run_on(&f, platform, raw);
+                assert_eq!(c.class, Unclassified, "{platform:?} {key}: {:?}", c.reasons);
+                assert!(
+                    c.reasons
+                        .iter()
+                        .any(|r| r.contains("rawInput field not in the known list")),
+                    "{platform:?} {key}: {:?}",
+                    c.reasons
+                );
+            }
+            let c = run_on(&f, platform, agy(json!(42)));
+            assert_eq!(c.class, Unclassified);
+            assert!(
+                c.reasons
+                    .iter()
+                    .any(|r| r.contains("rawInput command malformed")),
+                "{:?}",
+                c.reasons
+            );
+            let c = run_on(
+                &f,
+                platform,
+                json!({"commandline": "ls", "WaitMsBeforeAsync": 5000, "toolSummary": "s"}),
+            );
+            assert_eq!(c.class, Unclassified, "{platform:?}: {:?}", c.reasons);
         }
     }
 
