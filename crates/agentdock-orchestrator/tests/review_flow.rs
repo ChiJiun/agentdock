@@ -1535,6 +1535,7 @@ async fn a_known_secret_in_a_check_name_is_not_in_the_brief() {
     let brief = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
     assert!(!brief.contains(secret), "{brief}");
     assert!(brief.contains("unit [REDACTED"), "{brief}");
+    fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
