@@ -146,6 +146,35 @@ describe('AcceptanceChecklist', () => {
     expect(row(page, 'ac_tests').textContent).not.toContain('check not configured');
   });
 
+  it('explains_why_the_editor_is_gone_when_the_task_is_interrupted', async () => {
+    const { page, props } = await render({ canDefine: true, taskState: 'running' });
+    expect(buttons(page, 'Define checklist')).toHaveLength(1);
+    await act(async () => {
+      root?.render(<LanguageProvider locale="en-US"><AcceptanceChecklist {...props} canDefine={false} taskState="interrupted"/></LanguageProvider>);
+    });
+    expect(buttons(page, 'Define checklist')).toHaveLength(0);
+    expect(page.textContent).toContain(catalogs['en-US']['acceptance.notDefinable.interrupted']);
+    expect(page.textContent).not.toContain(catalogs['en-US']['acceptance.notDefinable.other']);
+  });
+
+  it('explains_why_the_editor_is_gone_in_other_states', async () => {
+    const { page } = await render({ canDefine: false, taskState: 'review' });
+    expect(buttons(page, 'Define checklist')).toHaveLength(0);
+    expect(page.textContent).toContain(catalogs['en-US']['acceptance.notDefinable.other']);
+  });
+
+  it('wrong_state_answer_is_localized', async () => {
+    const code = ACCEPTANCE_ERROR_CODES.find(c => c === 'acceptance_wrong_state')!;
+    const backend = 'the checklist can only be defined while the task is queued, preparing or running';
+    tauri.invoke.mockRejectedValue({ code, message: backend });
+    const { page } = await render({ checklist: undefined, canDefine: true, taskState: 'running' });
+    await click(buttons(page, 'Define checklist')[0]);
+    expect(tauri.invoke).toHaveBeenCalledWith('acceptance_define', { taskId: 'tsk_1', input: { lines: '' } });
+    const alert = page.querySelector('[role="alert"]')!.textContent;
+    expect(alert).toBe(catalogs['en-US']['acceptance.wrongState']);
+    expect(alert).not.toContain(backend);
+  });
+
   it('defines_from_lines', async () => {
     const defined: Checklist = { version: 1, items: [{ item_id: 'ac_1', description: 'New', verification: { kind: 'manual' }, status: 'failing' }] };
     tauri.invoke.mockResolvedValue(defined);

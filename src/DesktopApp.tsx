@@ -89,6 +89,7 @@ function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { 
         taskId={task.task_id}
         checklist={task.acceptance ?? undefined}
         canDefine={DEFINABLE.includes(task.state)}
+        taskState={task.state}
         onChanged={onChanged}
       />}
     </div>

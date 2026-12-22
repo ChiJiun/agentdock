@@ -28,8 +28,8 @@ vi.mock('./components/ChecksPanel', () => ({
   useChecksPolling: () => ({ checks: [], loaded: true }),
 }));
 vi.mock('./components/AcceptanceChecklist', () => ({
-  AcceptanceChecklist: ({ taskId, canDefine, checklist, configuredChecks }: { taskId: string; canDefine: boolean; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
-    <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
+  AcceptanceChecklist: ({ taskId, canDefine, taskState, checklist, configuredChecks }: { taskId: string; canDefine: boolean; taskState?: string; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
+    <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-task-state={String(taskState)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
 }));
 const stub = vi.hoisted(() => ({ on: false, props: [] as { onCreated: (id: string, projectId: string, adapterId: string) => void; onCancel?: () => void; onBusyChange?: (busy: boolean) => void }[] }));
 vi.mock('./components/CreateTaskForm', async importOriginal => {
@@ -995,6 +995,7 @@ describe('desktop shell (Tauri mode)', () => {
     for (const state of TASK_STATES) {
       await click(sidebarTask(page, `[${state}]`));
       expect(q(page, '[data-testid="acceptance"]')!.dataset.canDefine, state).toBe(['queued', 'preparing', 'running'].includes(state) ? 'true' : 'false');
+      expect(q(page, '[data-testid="acceptance"]')!.dataset.taskState).toBe(state);
     }
   });
 
