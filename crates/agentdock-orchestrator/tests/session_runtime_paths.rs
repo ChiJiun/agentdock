@@ -474,7 +474,10 @@ async fn launch_events_store_their_redaction_rules() {
         let json = serde_json::to_string(&e.payload).unwrap();
         assert!(!json.contains("mock-login"), "seq {} leaks", e.seq);
         assert!(!json.contains("Authentication"), "seq {} leaks", e.seq);
+        assert!(!json.contains("ghp_0"), "seq {} leaks", e.seq);
     }
+    let message = s03.payload["error"]["message"].as_str().unwrap();
+    assert!(message.contains("connect ECONNREFUSED"), "{message}");
     assert_replays(&env.store);
 }
 
