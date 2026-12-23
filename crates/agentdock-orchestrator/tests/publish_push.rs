@@ -86,6 +86,18 @@ fn remove_dir_retrying(dir: &Path) {
     }
 }
 
+/// Replaces a config file that git processes of parallel tests may be reading: they see the old
+/// text or the new one, never a truncated file. Windows refuses while a reader holds it.
+fn replace_shared(file: &Path, text: &str) {
+    let new = file.with_extension("new");
+    std::fs::write(&new, text).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Err(e) = std::fs::rename(&new, file) {
+        assert!(Instant::now() < deadline, "{e}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 static HOME: Mutex<Weak<Home>> = Mutex::new(Weak::new());
 static ORIGINAL_PATH: OnceLock<OsString> = OnceLock::new();
 
@@ -1223,9 +1235,7 @@ async fn origin_repointed_after_approval_pushes_nothing() {
                 let file = fx.home.dir.join(REWRITES);
                 let hook: EffectHook = Arc::new(move |at| {
                     if at == EffectPoint::BeforePush {
-                        let new = file.with_extension("new");
-                        std::fs::write(&new, &rewrite).unwrap();
-                        std::fs::rename(&new, &file).unwrap();
+                        replace_shared(&file, &rewrite);
                     }
                     Box::pin(async {})
                 });

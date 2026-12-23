@@ -51,6 +51,18 @@ fn remove_dir_retrying(dir: &Path) {
     }
 }
 
+/// Replaces a config file that git processes of parallel tests may be reading: they see the old
+/// text or the new one, never a truncated file. Windows refuses while a reader holds it.
+fn replace_shared(file: &Path, text: &str) {
+    let new = file.with_extension("new");
+    std::fs::write(&new, text).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Err(e) = std::fs::rename(&new, file) {
+        assert!(Instant::now() < deadline, "{e}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 static HOME: Mutex<Weak<Home>> = Mutex::new(Weak::new());
 static ORIGINAL_PATH: OnceLock<OsString> = OnceLock::new();
 
@@ -632,7 +644,7 @@ async fn range_sensitive_files_sees_root_commits_despite_show_root_false() {
     struct Restore(PathBuf, String);
     impl Drop for Restore {
         fn drop(&mut self) {
-            std::fs::write(&self.0, &self.1).unwrap();
+            replace_shared(&self.0, &self.1);
         }
     }
     let f = fx().await;
@@ -668,7 +680,7 @@ async fn range_sensitive_files_sees_root_commits_despite_show_root_false() {
     let global = PathBuf::from(std::env::var_os("GIT_CONFIG_GLOBAL").unwrap());
     let original = std::fs::read_to_string(&global).unwrap();
     let _restore = Restore(global.clone(), original.clone());
-    std::fs::write(&global, format!("{original}[log]\n\tshowRoot = false\n")).unwrap();
+    replace_shared(&global, &format!("{original}[log]\n\tshowRoot = false\n"));
     assert_eq!(
         added_env(),
         0,
