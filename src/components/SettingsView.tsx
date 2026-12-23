@@ -41,17 +41,25 @@ export function SettingsView({ initialSection, initialProjectId, onClose, onProj
     window.addEventListener('keydown', escape);
     return () => window.removeEventListener('keydown', escape);
   }, [leave, onClose]);
-  /** Same Tab cycling as SessionSwitcher's trapFocus: the page behind the overlay is not reachable. */
+  /**
+   * Tab cycling, so the page behind the overlay is not reachable. Focus can sit on a `tabIndex={-1}` element in
+   * front of the first or behind the last control (a heading, a status note); the browser would leave from there.
+   */
   function trapFocus(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.key !== 'Tab') return;
     const dialog = event.currentTarget;
-    const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+    const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+      // A disabled fieldset disables its fields without giving them the attribute.
+      .filter(el => !el.matches(':disabled'));
     if (!focusable.length) { event.preventDefault(); return; }
     const first = focusable[0]!;
     const last = focusable[focusable.length - 1]!;
-    if (event.shiftKey && (document.activeElement === first || !dialog.contains(document.activeElement))) {
+    const active = document.activeElement;
+    const outside = !active || !dialog.contains(active);
+    const beyond = (edge: HTMLElement, side: number) => active !== null && (edge.compareDocumentPosition(active) & side) !== 0;
+    if (event.shiftKey && (outside || active === first || beyond(first, Node.DOCUMENT_POSITION_PRECEDING))) {
       event.preventDefault(); last.focus();
-    } else if (!event.shiftKey && (document.activeElement === last || !dialog.contains(document.activeElement))) {
+    } else if (!event.shiftKey && (outside || active === last || beyond(last, Node.DOCUMENT_POSITION_FOLLOWING))) {
       event.preventDefault(); first.focus();
     }
   }

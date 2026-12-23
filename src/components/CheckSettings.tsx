@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactElement } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type ReactElement } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { isTauri } from '../ipc/commands';
@@ -19,8 +19,11 @@ const ERROR_CODES: readonly string[] = [
   ...CHECK_EDIT_ERROR_CODES, 'unknown_project', 'store_failed', 'starting', 'startup_failed', 'internal',
 ];
 
-/** A save that failed with one of these cannot succeed until the file is read again. */
-const BLOCKING: readonly (string | undefined)[] = ['checks_changed_on_disk', 'checks_unknown_fields', 'checks_unreadable'];
+/**
+ * A save that failed with one of these cannot succeed until the file is read again.
+ * `checks_unreadable` is not listed: it can be a passing lock, and the digest still guards the retry.
+ */
+const BLOCKING: readonly (string | undefined)[] = ['checks_changed_on_disk', 'checks_unknown_fields'];
 
 /**
  * The `reason` strings of `checks/config.rs` and `edit.rs` that the fields on this screen can cause.
@@ -54,14 +57,21 @@ const NOT_FOUND: Partial<Record<TemplateId, MessageKey>> = {
 };
 
 /** One argument is one field: nothing is split or joined. `multiline` keeps a line break an input would drop. */
-type Arg = { key: number; value: string; multiline: boolean };
+type Arg = { key: number; value: string; multiline: boolean; crlf: boolean };
 type Row = {
   key: number; base: CheckDef; name: string; program: string; args: Arg[];
   timeout: string; platforms: CheckPlatform[]; notFound?: TemplateId; added?: boolean;
 };
 
 let lastKey = 0;
-const toArg = (value: string): Arg => ({ key: ++lastKey, value, multiline: /[\r\n]/u.test(value) });
+/**
+ * A textarea reports every line break as LF, so an argument whose breaks are all CRLF gets them back on edit.
+ * Limit: with mixed breaks (or a lone CR) there is no way to tell which was which; editing that text makes them LF.
+ */
+const toArg = (value: string): Arg => ({
+  key: ++lastKey, value, multiline: /[\r\n]/u.test(value),
+  crlf: value.includes('\r\n') && !/\r(?!\n)|(?<!\r)\n/u.test(value),
+});
 const toRow = (def: CheckDef): Row => ({
   key: ++lastKey, base: def, name: def.name, program: def.program, args: def.args.map(toArg),
   timeout: def.timeout_secs === undefined ? '' : String(def.timeout_secs), platforms: def.platforms ?? [],
@@ -157,10 +167,14 @@ export function CheckSettings({ initialProjectId, onStateChange }: { initialProj
   useEffect(() => { onStateChange?.(state); }, [state, onStateChange]);
   useEffect(() => () => onStateChange?.('clean'), [onStateChange]);
 
+  const screen = useRef<HTMLElement>(null);
+  // A new project list can replace the whole editor, so focus moves to the section, which stays.
+  const reloadProjects = () => { screen.current?.focus(); loadProjects(); };
+
   if (!desktop) return <section data-check-settings><p>{tr('checkSettings.desktopOnly')}</p></section>;
 
   const selected = projects?.find(p => p.project_id === chosen) ?? projects?.[0];
-  return <section className="check-settings" data-check-settings>
+  return <section ref={screen} tabIndex={-1} className="check-settings" data-check-settings>
     <p className="adapter-help">{tr('checkSettings.runsDirectly')}</p>
     <p className="adapter-help">{tr('checkSettings.noShims')}</p>
     {projectsFailure && <Retry text={failureText(projectsFailure)} onRetry={loadProjects}/>}
@@ -176,7 +190,7 @@ export function CheckSettings({ initialProjectId, onStateChange }: { initialProj
       </label>
       {/* Keyed: a reply for the project shown before lands in an unmounted editor. */}
       <ProjectChecks key={selected.project_id} projectId={selected.project_id} templates={templates ?? []}
-        onStateChange={setState} onReloadProjects={loadProjects}/>
+        onStateChange={setState} onReloadProjects={reloadProjects}/>
     </>}
     {switchTo !== undefined && <DiscardChecksDialog onStay={() => setSwitchTo(undefined)}
       onDiscard={() => { setChosen(switchTo); setSwitchTo(undefined); }}/>}
@@ -223,6 +237,8 @@ function ProjectChecks({ projectId, templates, onStateChange, onReloadProjects }
     }, (err: unknown) => { if (id === latest.current) setLoadFailure(toFailure(err)); });
   }, [projectId]);
   useEffect(load, [load]);
+  // The button that asked for the reload goes away with the old content; the container stays.
+  const reload = () => { list.current?.focus(); load(); };
 
   const dirty = doc !== undefined && signature(rows) !== doc.baseline;
   const state: CheckSettingsState = saving ? 'saving' : dirty ? 'dirty' : 'clean';
@@ -238,6 +254,8 @@ function ProjectChecks({ projectId, templates, onStateChange, onReloadProjects }
   async function save() {
     if (!doc || !canSave) return;
     const sent = rows;
+    // Saving disables the focused button, and focus on <body> would be outside the overlay's Tab handling.
+    list.current?.focus();
     setSaving(true);
     setSaved(false);
     setSaveFailure(undefined);
@@ -261,15 +279,15 @@ function ProjectChecks({ projectId, templates, onStateChange, onReloadProjects }
     {failure && <p className="adapter-error" role="alert" tabIndex={-1} ref={alert}>{failureText(failure)}</p>}
     {failure && <div className="adapter-actions">
       {failure.code === 'unknown_project'
-        ? <button type="button" onClick={() => unlessDirty(() => { onReloadProjects(); load(); })}>{tr('checkSettings.reloadProjects')}</button>
-        : <button type="button" onClick={() => unlessDirty(load)}>{tr('checkSettings.reload')}</button>}
+        ? <button type="button" onClick={() => unlessDirty(() => { load(); onReloadProjects(); })}>{tr('checkSettings.reloadProjects')}</button>
+        : <button type="button" onClick={() => unlessDirty(reload)}>{tr('checkSettings.reload')}</button>}
     </div>}
     {!doc && !loadFailure && <p>{tr('checkSettings.loading')}</p>}
     {doc && <>
       <fieldset className="check-rows" disabled={saving}>
         {rows.length === 0 && <p>{tr('checkSettings.none')}</p>}
         {rows.length > 0 && <ul className="adapter-list">
-          {rows.map(row => <CheckRow key={row.key} row={row} onChange={change => edit(row.key, change)}
+          {rows.map((row, i) => <CheckRow key={row.key} number={i + 1} row={row} onChange={change => edit(row.key, change)}
             onRemove={() => { setRows(old => old.filter(r => r.key !== row.key)); list.current?.focus(); }}/>)}
         </ul>}
         {templates.length > 0 && <div className="adapter-actions" role="group" aria-label={tr('checkSettings.addFromTemplate')}>
@@ -292,26 +310,30 @@ function ProjectChecks({ projectId, templates, onStateChange, onReloadProjects }
   </div>;
 }
 
-function CheckRow({ row, onChange, onRemove }: { row: Row; onChange: (change: Partial<Row>) => void; onRemove: () => void }) {
+function CheckRow({ number, row, onChange, onRemove }: { number: number; row: Row; onChange: (change: Partial<Row>) => void; onRemove: () => void }) {
   const tr = useT();
   const addArg = useRef<HTMLButtonElement>(null);
+  const id = useId();
   const notFound = row.notFound !== undefined && row.program === '' ? NOT_FOUND[row.notFound] : undefined;
   const setArg = (key: number, value: string) => onChange({ args: row.args.map(a => (a.key === key ? { ...a, value } : a)) });
-  return <li className="adapter-row" data-check-row>
+  const group = tr('checkSettings.row', { n: number });
+  return <li data-check-row><div className="adapter-row" role="group"
+    aria-label={row.name === '' ? group : tr('checkSettings.rowNamed', { n: number, name: row.name })}>
     <label className="adapter-field">{tr('checkSettings.name')}
       <input data-field="name" value={row.name} autoFocus={row.added} spellCheck={false} onChange={e => onChange({ name: e.target.value })}/>
     </label>
     <label className="adapter-field">{tr('checkSettings.program')}
-      <input data-field="program" value={row.program} spellCheck={false} onChange={e => onChange({ program: e.target.value })}/>
+      <input data-field="program" value={row.program} spellCheck={false} aria-describedby={notFound ? `${id}-not-found` : undefined} onChange={e => onChange({ program: e.target.value })}/>
     </label>
-    {notFound && <p className="adapter-error" data-not-found>{tr(notFound)}</p>}
+    {notFound && <p className="adapter-error" id={`${id}-not-found`} data-not-found>{tr(notFound)}</p>}
     <fieldset className="check-args">
       <legend>{tr('checkSettings.args')}</legend>
       {row.args.map((arg, i) => <div key={arg.key} className="adapter-field check-arg">
         {arg.multiline
-          ? <textarea data-field="arg" aria-label={tr('checkSettings.arg', { n: i + 1 })} value={arg.value} spellCheck={false} onChange={e => setArg(arg.key, e.target.value)}/>
+          ? <textarea data-field="arg" aria-label={tr('checkSettings.arg', { n: i + 1 })} value={arg.value.replace(/\r\n/gu, '\n')} spellCheck={false}
+              onChange={e => setArg(arg.key, arg.crlf ? e.target.value.replace(/\n/gu, '\r\n') : e.target.value)}/>
           : <input data-field="arg" aria-label={tr('checkSettings.arg', { n: i + 1 })} value={arg.value} spellCheck={false} onChange={e => setArg(arg.key, e.target.value)}/>}
-        <button type="button" aria-label={tr('checkSettings.removeArg', { n: i + 1 })}
+        <button type="button" className="icon-button" aria-label={tr('checkSettings.removeArg', { n: i + 1 })}
           onClick={() => { onChange({ args: row.args.filter(a => a.key !== arg.key) }); addArg.current?.focus(); }}>×</button>
       </div>)}
       <div className="adapter-actions">
@@ -319,9 +341,9 @@ function CheckRow({ row, onChange, onRemove }: { row: Row; onChange: (change: Pa
       </div>
     </fieldset>
     <label className="adapter-field">{tr('checkSettings.timeout')}
-      <input data-field="timeout" inputMode="numeric" value={row.timeout} placeholder="900" aria-invalid={badTimeout(row.timeout)} onChange={e => onChange({ timeout: e.target.value })}/>
+      <input data-field="timeout" inputMode="numeric" value={row.timeout} placeholder="900" aria-invalid={badTimeout(row.timeout)} aria-describedby={badTimeout(row.timeout) ? `${id}-timeout` : undefined} onChange={e => onChange({ timeout: e.target.value })}/>
     </label>
-    {badTimeout(row.timeout) && <p className="adapter-error">{tr('checkSettings.badTimeout')}</p>}
+    {badTimeout(row.timeout) && <p className="adapter-error" id={`${id}-timeout`}>{tr('checkSettings.badTimeout')}</p>}
     <fieldset className="adapter-modes">
       <legend>{tr('checkSettings.platforms')}</legend>
       {CHECK_PLATFORMS.map(p => <label key={p}>
@@ -334,5 +356,5 @@ function CheckRow({ row, onChange, onRemove }: { row: Row; onChange: (change: Pa
     {row.base.extra_env !== undefined && row.base.extra_env.length > 0
       && <p className="adapter-help">{tr('checkSettings.env', { list: row.base.extra_env.map(([name]) => name).join(', ') })}</p>}
     <div className="adapter-actions"><button type="button" data-remove onClick={onRemove}>{tr('checkSettings.remove')}</button></div>
-  </li>;
+  </div></li>;
 }

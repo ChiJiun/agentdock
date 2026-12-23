@@ -254,7 +254,8 @@ describe('CheckSettings', () => {
     expect(container!.textContent).not.toContain(en['checkSettings.error.checks_changed_on_disk']);
   });
 
-  it.each(['checks_unknown_fields', 'checks_unreadable'])('%s from a save blocks saving and says what to do', async code => {
+  it('checks_unknown_fields from a save blocks saving and says what to do', async () => {
+    const code = 'checks_unknown_fields';
     handlers.checks_save = () => { throw { code, message: 'projects.prj_A[0].retries' }; };
     await mount(<CheckSettings/>);
     await type(field(0, 'name'), 'mine');
@@ -266,6 +267,114 @@ describe('CheckSettings', () => {
     await type(field(0, 'name'), 'mine again');
     expect(saveButton().disabled).toBe(true);
     expect(button(en['checkSettings.reload'])).toBeTruthy();
+  });
+
+  it('checks_unreadable from a save may be a passing lock: saving again stays possible with the same digest', async () => {
+    let locked = true;
+    handlers.checks_save = () => { if (locked) throw { code: 'checks_unreadable', message: 'permission denied' }; return { digest: 'b'.repeat(64) }; };
+    await mount(<CheckSettings/>);
+    await type(field(0, 'name'), 'mine');
+    await click(saveButton());
+    expect(q('[role="alert"]')!.textContent).toContain('permission denied');
+    expect(saveButton().disabled).toBe(false);
+    locked = false;
+    await click(saveButton());
+    expect(calls('checks_save').map(c => (c[1] as { digest: string }).digest)).toEqual([DIGEST, DIGEST]);
+    expect(field(0, 'name').value).toBe('mine');
+    expect(container!.textContent).toContain(en['checkSettings.saved']);
+  });
+
+  it('a change of platforms alone is an unsaved change', async () => {
+    await mount(<CheckSettings/>);
+    await click(rows()[0]!.querySelector<HTMLInputElement>('input[type="checkbox"]')!);
+    expect(saveButton().disabled).toBe(false);
+    expect(container!.textContent).toContain(en['checkSettings.unsaved']);
+  });
+
+  it('checks_invalid counts the entries from 1 and names the one that was sent', async () => {
+    handlers.checks_load = () => ({ checks: [emptyDef('a', 'C:\\a.exe', []), emptyDef('b', 'b.exe', [])], digest: DIGEST });
+    handlers.checks_save = () => { throw { code: 'checks_invalid', message: 'invalid check 1: program must be an absolute path' }; };
+    await mount(<CheckSettings/>);
+    await type(field(0, 'name'), 'a2');
+    await click(saveButton());
+    expect(q('[role="alert"]')!.textContent).toContain('#2 b: ');
+  });
+
+  it('a failed save moves focus to the error', async () => {
+    handlers.checks_save = () => { throw { code: 'checks_write_failed', message: 'x' }; };
+    await mount(<CheckSettings/>);
+    await type(field(0, 'name'), 'mine');
+    saveButton().focus();
+    await click(saveButton());
+    expect(document.activeElement).toBe(q('[role="alert"]'));
+  });
+
+  it('after a reload that discards edits, focus is in the editor', async () => {
+    await mount(<CheckSettings/>);
+    handlers.checks_save = () => { throw { code: 'checks_changed_on_disk', message: 'x' }; };
+    await type(field(0, 'name'), 'mine');
+    await click(saveButton());
+    const reply = deferred<unknown>();
+    handlers.checks_load = () => reply.promise;
+    button(en['checkSettings.reload']).focus();
+    await click(button(en['checkSettings.reload']));
+    await click(button(en['checkSettings.confirm.discard']));
+    await act(async () => reply.resolve(view()));
+    await act(() => new Promise(done => setTimeout(done, 0)));
+    expect(document.activeElement).toBe(q('.check-editor'));
+  });
+
+  it('after the project list is read again, focus stays on the screen', async () => {
+    handlers.checks_save = () => { throw { code: 'unknown_project', message: 'x' }; };
+    await mount(<CheckSettings/>);
+    await type(field(0, 'name'), 'mine');
+    await click(saveButton());
+    handlers.projects_list = () => [PROJECTS[1]];
+    await click(button(en['checkSettings.reloadProjects']));
+    await click(button(en['checkSettings.confirm.discard']));
+    await act(() => new Promise(done => setTimeout(done, 0)));
+    expect(projectSelect().value).toBe('prj_B');
+    expect(document.activeElement).toBe(q('[data-check-settings]'));
+  });
+
+  it('an argument with CRLF line breaks keeps them when its text is edited', async () => {
+    handlers.checks_load = () => ({ checks: [emptyDef('a', 'C:\\a.exe', ['x\r\ny'])], digest: DIGEST });
+    await mount(<CheckSettings/>);
+    const arg = () => rows()[0]!.querySelector<HTMLTextAreaElement>('textarea[data-field="arg"]')!;
+    await type(arg(), 'x\nyz');
+    await type(arg(), 'x\ny');
+    // Back to what was loaded.
+    expect(saveButton().disabled).toBe(true);
+    await type(arg(), 'x\nyz\nw');
+    await click(saveButton());
+    expect(sent().checks[0]!.args).toEqual(['x\r\nyz\r\nw']);
+  });
+
+  it('each check is a named group, told apart by number and name', async () => {
+    handlers.checks_load = () => ({ checks: [emptyDef('lint', 'C:\\a.exe', []), emptyDef('', 'C:\\b.exe', [])], digest: DIGEST });
+    await mount(<CheckSettings/>, 'zh-TW');
+    const names = rows().map(r => r.querySelector('[role="group"]')!.getAttribute('aria-label'));
+    expect(names).toEqual(['檢查 1：lint', '檢查 2']);
+  });
+
+  it('the not-found and timeout messages describe their fields', async () => {
+    handlers.checks_load = () => ({ checks: [], digest: 'absent' });
+    await mount(<CheckSettings/>);
+    await add('python_pytest');
+    await add('node_npm_test');
+    const described = (e: Element) => document.getElementById(e.getAttribute('aria-describedby') ?? '')?.textContent;
+    expect(described(field(0, 'program'))).toBe(en['checkSettings.notFound.python_pytest']);
+    expect(described(field(1, 'program'))).toBe(en['checkSettings.notFound.node_npm_test']);
+    expect(field(0, 'timeout').hasAttribute('aria-describedby')).toBe(false);
+    await type(field(1, 'timeout'), 'x');
+    expect(described(field(1, 'timeout'))).toBe(en['checkSettings.badTimeout']);
+    await type(field(0, 'program'), 'C:\\py.exe');
+    expect(field(0, 'program').hasAttribute('aria-describedby')).toBe(false);
+  });
+
+  it('the button that removes an argument is styled like the other icon buttons', async () => {
+    await mount(<CheckSettings/>);
+    expect(button(en['checkSettings.removeArg'].replace('{n}', '1')).classList.contains('icon-button')).toBe(true);
   });
 
   it('an unreadable file on load shows why, offers a reload and no save', async () => {
@@ -453,6 +562,47 @@ describe('SettingsView Checks section', () => {
     expect(field(0, 'name').value).toBe('cargo test');
     await click(tab(en['settings.section.agents']));
     expect(confirmDialog()).toBeNull();
+  });
+
+  const tabKey = async (shiftKey = false) => {
+    const event = new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true });
+    await act(async () => { document.activeElement!.dispatchEvent(event); });
+    return event;
+  };
+
+  it('Tab from the saved note, behind the last control, stays in the dialog', async () => {
+    await dirty();
+    await click(saveButton());
+    const note = q('.adapter-saved')!;
+    expect(document.activeElement).toBe(note);
+    expect((await tabKey()).defaultPrevented).toBe(true);
+    expect(document.activeElement).toBe(button(en['settings.close']));
+    // Shift+Tab from there is the browser's own: the note has controls before it.
+    note.focus();
+    expect((await tabKey(true)).defaultPrevented).toBe(false);
+  });
+
+  it.each(SETTINGS_SECTIONS)('Shift+Tab from the heading, in front of the first control, stays in the dialog (%s)', async section => {
+    await mount(<SettingsView initialSection={section} onClose={() => undefined}/>);
+    const heading = q('#settings-title')!;
+    expect(document.activeElement).toBe(heading);
+    expect((await tabKey()).defaultPrevented).toBe(false);
+    expect((await tabKey(true)).defaultPrevented).toBe(true);
+    const inside = q('[data-settings-view]')!;
+    expect(inside.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(heading);
+  });
+
+  it('Tab while a save is running, with every control disabled, stays in the dialog', async () => {
+    const saving = deferred<unknown>();
+    handlers.checks_save = () => saving.promise;
+    await dirty();
+    saveButton().focus();
+    await click(saveButton());
+    // Not on the button that is now disabled: a browser would move that to <body>, outside the key handler.
+    expect(document.activeElement).toBe(q('.check-editor'));
+    for (const shift of [false, true]) expect((await tabKey(shift)).defaultPrevented).toBe(true);
+    await act(async () => saving.resolve({ digest: 'b'.repeat(64) }));
   });
 
   it('cannot be left while a save is running', async () => {
