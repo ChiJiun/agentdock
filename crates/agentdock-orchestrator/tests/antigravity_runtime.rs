@@ -1121,13 +1121,25 @@ fn not_idle(result: Result<(), TaskError>) -> bool {
 }
 
 /// A prompt that waits for the reset is a turn to come: the task does not enter `verifying`
-/// under it and takes no second prompt.
+/// under it and takes no second prompt. Refused before the user's changes are committed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_prompt_blocks_implementation_done() {
-    let fx = Fx::new("agy-done", TaskTestHooks::default()).await;
+    let past_commit = Arc::new(AtomicBool::new(false));
+    let hooks = TaskTestHooks {
+        done_before_t13: Some({
+            let past_commit = past_commit.clone();
+            Arc::new(move || {
+                past_commit.store(true, Ordering::SeqCst);
+                Box::pin(async {})
+            })
+        }),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::new("agy-done", hooks).await;
     let (task, hold) = fx.away_between_turns().await;
     fx.svc.prompt(&task, "SAY: three").await.unwrap();
     assert!(not_idle(fx.svc.implementation_done(&task, None).await));
+    assert!(!past_commit.load(Ordering::SeqCst));
     assert!(not_idle(fx.svc.prompt(&task, "SAY: four").await));
     assert_eq!(fx.state(&task), TaskState::Running);
 
