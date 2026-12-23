@@ -979,13 +979,16 @@ async fn recorded_closed_pr_does_not_block_a_new_one() {
 
     // The list shows #12 only after a creation that `gh` refused: it is not the new one.
     let old = row(&b, 12, "closed");
-    fx.script(vec![
+    // The fake counts `max_uses` by a rule's position over the whole log: start at a new one.
+    let mut rules = vec![json!({ "argv_prefix": ["never"] }); 8];
+    rules.extend([
         once(lookup(json!([]))),
         lookup(json!([old])),
         pull("o/r", row(&b, 12, "closed")),
         pull("o/r", row(&b, 13, "closed")),
         create(1, ""),
     ]);
+    fx.script(rules);
     let mut third = req();
     third.base = Some("trunk".into());
     let r = fx.approved(fx.service(), third).await;
