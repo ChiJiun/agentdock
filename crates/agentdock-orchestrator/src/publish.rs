@@ -22,7 +22,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use agentdock_core::payload::operation::{FailureEffect, OperationTarget, ReconcileFinding};
@@ -99,11 +99,23 @@ pub enum PublishError {
     /// ([`PublishService::preview_pr`]).
     #[error("the pull request text or target is not the one that was shown; review it again")]
     PreviewChanged,
+    /// After the approval: `origin` names another repository or pushes elsewhere, is a mirror, or
+    /// could not be read. Nothing was sent.
+    #[error("origin changed after approval; nothing was sent")]
+    OriginChanged,
+    /// Whether a pull request this task recorded is still open cannot be read: a new one could be
+    /// a second one.
+    #[error("a pull request recorded for this task cannot be read")]
+    EarlierPrUnreadable,
+    #[error("an earlier pull request of this task is still open in another repository")]
+    EarlierPrElsewhere,
+    #[error("the pull request body could not be written to a temporary file")]
+    BodyFile,
     #[error("a previous attempt has an unknown outcome; reconcile it first")]
     NeedsReconcile,
-    /// A push (for `create_pr`: a PR creation) of this task is recorded or started (its approval
-    /// may still be open): finish or decide that one; there is nothing to reconcile yet.
-    #[error("the same operation of this task is already waiting for approval or running")]
+    /// A push (for `create_pr`: a PR creation) of this task is recorded or started, or either of
+    /// the two waits for its approval: finish or decide that one; there is nothing to reconcile yet.
+    #[error("a push or pull request of this task is already waiting for approval or running")]
     InProgress,
     /// The commit exists in the worktree, but its checkpoint was not written (the task moved on,
     /// or the store refused): the caller must not treat this as "nothing was committed".
@@ -132,6 +144,39 @@ pub enum PublishError {
 async fn push_target_unchanged(git: &Git, wt: &ScopedPath) -> bool {
     matches!(git.remote_is_mirror(wt, REMOTE).await, Ok(false))
         && matches!(push_url_is_fetch_url(git, wt, REMOTE).await, Ok(true))
+}
+
+/// Why an effect ended `failed{none}`. The event and [`GuardError::Failed`] carry only a text; the
+/// caller gets this instead, so that a refused push is not reported like a renamed repository.
+#[derive(Clone, Default)]
+pub(crate) struct NotApplied(Arc<Mutex<Option<PublishError>>>);
+
+impl NotApplied {
+    /// Rule 5: only when nothing can have reached the remote.
+    pub(crate) fn because(&self, why: PublishError, error: impl ToString) -> EffectOutcome {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+        EffectOutcome::Failed {
+            effect: FailureEffect::None,
+            error: error.to_string(),
+        }
+    }
+
+    /// What `execute_guarded` returned, with the reason of its effect.
+    pub(crate) fn explain(&self, e: GuardError) -> PublishError {
+        let why = self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+        match (e, why) {
+            (GuardError::Failed(_), Some(why)) => why,
+            (e, _) => e.into(),
+        }
+    }
+}
+
+/// The result of [`PublishService::reconcile`]: Rule 7 shows the evidence to the user, who decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reconciliation {
+    pub finding: ReconcileFinding,
+    /// As recorded in `operation.reconciled`: a sha, a PR URL, a repository name or a fixed text.
+    pub evidence: String,
 }
 
 fn rejected(e: ApprovalError) -> PublishError {
@@ -342,10 +387,7 @@ impl PublishService {
     /// Task in `pr`. Pushes the tested HEAD of the task branch to `origin` through
     /// `execute_guarded` (fixture 01 events 38–44). Returns the remote sha.
     pub async fn push(&self, task: &TaskId) -> Result<String, PublishError> {
-        let row = self.row(task).await?;
-        if row.state != TaskState::Pr {
-            return Err(PublishError::WrongState(row.state.as_str().into(), "pr"));
-        }
+        let row = self.row_in_pr(task).await?;
         let (branch, wt) = self.worktree(&row).await?;
         let counts = status_counts(&self.git, &wt)
             .await
@@ -419,6 +461,8 @@ impl PublishService {
             self.hook.clone(),
         );
         let expected = head.clone();
+        let not_applied = NotApplied::default();
+        let failed = not_applied.clone();
         let effect = move || async move {
             if let Some(h) = &hook {
                 h(EffectPoint::BeforePush).await;
@@ -426,11 +470,10 @@ impl PublishService {
             // The approval may have waited long: the repo config is read again right before git
             // runs. No push process has started yet, so a refusal here is `failed{none}`.
             if !push_target_unchanged(&git, &wt).await {
-                return EffectOutcome::Failed {
-                    effect: FailureEffect::None,
-                    error: "origin changed after approval (mirror or push URL); nothing was pushed"
-                        .to_owned(),
-                };
+                return failed.because(
+                    PublishError::OriginChanged,
+                    "origin changed after approval (mirror or push URL); nothing was pushed",
+                );
             }
             let pushed =
                 push_ref_with_timeout(&git, &wt, REMOTE, &branch, &expected, timeout).await;
@@ -447,10 +490,10 @@ impl PublishService {
                 },
                 // Rule 5: only a refusal before the push process ran, or by the remote, is
                 // "nothing happened".
-                Err(e) if e.push_not_applied() => EffectOutcome::Failed {
-                    effect: FailureEffect::None,
-                    error: clean(&e),
-                },
+                Err(e) if e.push_not_applied() => {
+                    let text = clean(&e);
+                    failed.because(e.into(), text)
+                }
                 // Killed, timed out, network: it may have landed (or land later).
                 Err(e) => match remote_ref_sha(&git, &wt, REMOTE, &branch).await {
                     Ok(Some(found)) if found == expected => EffectOutcome::Succeeded {
@@ -460,7 +503,8 @@ impl PublishService {
                 },
             }
         };
-        self.approvals.execute_guarded(req, effect).await?;
+        let pushed = self.approvals.execute_guarded(req, effect).await;
+        pushed.map_err(|e| not_applied.explain(e))?;
         Ok(head)
     }
 
@@ -469,10 +513,7 @@ impl PublishService {
     /// ls-remote` against `expected_sha`, a `pr_create` with the P7-3 lookup by head branch.
     /// Never pushes and never creates a PR. A `failed{effect: unknown}` cannot be reconciled in
     /// the contract: `NeedsReconcile`.
-    pub async fn reconcile(
-        &self,
-        operation: &OperationId,
-    ) -> Result<ReconcileFinding, PublishError> {
+    pub async fn reconcile(&self, operation: &OperationId) -> Result<Reconciliation, PublishError> {
         let (store, id) = (Arc::clone(&self.store), operation.clone());
         let (task, effect): (TaskId, Option<String>) = blocking(move || {
             let (task, effect) = store.transact(|tx| {
@@ -513,7 +554,8 @@ impl PublishService {
             _ => return Err(PublishError::NotReconcilable),
         };
         let store = Arc::clone(&self.store);
-        let (project, op_id, f) = (row.project_id.clone(), op.id.clone(), finding);
+        let (project, op_id) = (row.project_id.clone(), op.id.clone());
+        let recorded = evidence.clone();
         blocking(move || {
             run_tx(&store, |tx| {
                 let w = Writer {
@@ -524,15 +566,15 @@ impl PublishService {
                 };
                 let body = EventBody::OperationReconciled(OperationReconciledPayload {
                     operation_id: op_id.clone(),
-                    finding: f,
-                    evidence: Some(evidence.clone()),
+                    finding,
+                    evidence: Some(recorded.clone()),
                 });
                 w.append(tx, None, ActorKind::Integration, body, &Default::default())
             })
             .map_err(rejected)
         })
         .await?;
-        Ok(finding)
+        Ok(Reconciliation { finding, evidence })
     }
 
     /// `git ls-remote` of the pushed ref against `expected_sha`.
@@ -566,6 +608,30 @@ impl PublishService {
     pub(crate) async fn row(&self, task: &TaskId) -> Result<TaskRow, PublishError> {
         let (store, id) = (Arc::clone(&self.store), task.clone());
         blocking(move || store.task(&id)?.ok_or(PublishError::NotFound)).await
+    }
+
+    /// The task, which must be in `pr`. While the card of its own push or PR creation is open it is
+    /// `awaiting_approval`: that is `InProgress`, not a task whose checks or review are missing.
+    pub(crate) async fn row_in_pr(&self, task: &TaskId) -> Result<TaskRow, PublishError> {
+        let row = self.row(task).await?;
+        if row.state == TaskState::Pr {
+            return Ok(row);
+        }
+        if row.state == TaskState::AwaitingApproval {
+            let (store, id) = (Arc::clone(&self.store), task.clone());
+            let open = move |tx: &mut Tx<'_>| -> agentdock_store::Result<i64> {
+                Ok(tx.sql().query_row(
+                    "SELECT COUNT(*) FROM operations WHERE task_id = ?1 \
+                     AND kind IN ('git_push', 'pr_create') AND state = 'recorded'",
+                    [id.as_str()],
+                    |r| r.get(0),
+                )?)
+            };
+            if blocking(move || Ok(store.transact(open)?)).await? > 0 {
+                return Err(PublishError::InProgress);
+            }
+        }
+        Err(PublishError::WrongState(row.state.as_str().into(), "pr"))
     }
 
     /// `head_sha` of the task's **first** `task.checkpoint_recorded` with a `worktree` (P8-3

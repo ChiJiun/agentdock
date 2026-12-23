@@ -81,7 +81,7 @@ pub use projection::{
     CiCheckView, PhaseActions, PhaseInputs, PhaseView, PrCiPhaseView,
 };
 pub use stop::{stop_reason, RepairStopReason, Round};
-pub use verify::{VerifyHold, HOLD_FILES_MAX, WORKTREE_CHANGED_AFTER_CHECKS};
+pub use verify::{hidden_in_path, VerifyHold, HOLD_FILES_MAX, WORKTREE_CHANGED_AFTER_CHECKS};
 
 /// Longest objective and user prompt, in characters (§1 "Create").
 pub const MAX_OBJECTIVE_CHARS: usize = 20_000;

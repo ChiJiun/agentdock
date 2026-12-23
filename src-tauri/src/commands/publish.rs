@@ -18,6 +18,7 @@ use agentdock_core::{OperationId, Sha256Hex};
 use agentdock_integrations::git::write::WriteError;
 use agentdock_integrations::git::GitError;
 use agentdock_integrations::github::GhError;
+use agentdock_orchestrator::tasks::hidden_in_path;
 use agentdock_orchestrator::{GuardError, PrPreview, PrRequest, PublishError, PublishedPr};
 use serde::Serialize;
 
@@ -69,6 +70,11 @@ error_codes!(publish_error_code, publish_error_samples, PublishError, {
     PublishError::SecretInText => "secret_in_text", PublishError::SecretInText;
     PublishError::NotPushed => "not_pushed", PublishError::NotPushed;
     PublishError::PreviewChanged => "pr_preview_changed", PublishError::PreviewChanged;
+    PublishError::OriginChanged => "origin_changed", PublishError::OriginChanged;
+    PublishError::EarlierPrUnreadable => "earlier_pr_unreadable",
+        PublishError::EarlierPrUnreadable;
+    PublishError::EarlierPrElsewhere => "earlier_pr_elsewhere", PublishError::EarlierPrElsewhere;
+    PublishError::BodyFile => "body_file_failed", PublishError::BodyFile;
     PublishError::NeedsReconcile => "needs_reconcile", PublishError::NeedsReconcile;
     PublishError::InProgress => "operation_in_progress", PublishError::InProgress;
     PublishError::CommittedWithoutCheckpoint { .. } => "committed_without_checkpoint",
@@ -138,7 +144,9 @@ error_codes!(guard_error_code, guard_error_samples, GuardError, {
     GuardError::Cancelled => "approval_cancelled", GuardError::Cancelled;
     GuardError::Rejected(_) => "guard_rejected", GuardError::Rejected(SECRET.into());
     GuardError::OutcomeUnknown => "outcome_unknown", GuardError::OutcomeUnknown;
+    // Only when an effect gave no reason of its own (`NotApplied`); none does today.
     GuardError::Failed(_) => "operation_failed", GuardError::Failed(SECRET.into());
+    GuardError::NotRecorded(_) => "result_not_recorded", GuardError::NotRecorded(SECRET.into());
     GuardError::Uninterruptible => "uninterruptible", GuardError::Uninterruptible;
 });
 
@@ -160,15 +168,17 @@ pub struct PublishFile {
     pub commit: Option<String>,
 }
 
+/// A file or branch name is an agent's text: a control character could forge a line of a list, a
+/// bidirectional one could make `.env` read as another name.
+fn readable(name: &str) -> String {
+    let shown = |c| if hidden_in_path(c) { '\u{FFFD}' } else { c };
+    name.chars().take(PATH_CHARS).map(shown).collect()
+}
+
 impl PublishFile {
     fn new(path: &str, commit: Option<&str>) -> Self {
         Self {
-            // A file name is an agent's text: a control character could forge a line of a list.
-            path: path
-                .chars()
-                .take(PATH_CHARS)
-                .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-                .collect(),
+            path: readable(path),
             commit: commit.map(str::to_owned),
         }
     }
@@ -237,11 +247,11 @@ fn error_data(e: &PublishError) -> Option<PublishErrorData> {
             files(found.iter().map(|path| PublishFile::new(path, None)))
         }
         PublishError::Write(WriteError::NotTaskBranch(branch)) => PublishErrorData {
-            branch: Some(branch.clone()),
+            branch: Some(readable(branch)),
             ..PublishErrorData::default()
         },
         PublishError::CommittedWithoutCheckpoint { committed, .. } => PublishErrorData {
-            branch: Some(committed.branch.clone()),
+            branch: Some(readable(&committed.branch)),
             sha: Some(committed.head_sha.clone()),
             ..PublishErrorData::default()
         },
@@ -273,6 +283,9 @@ pub struct PushView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReconcileView {
     pub finding: ReconcileFinding,
+    /// What was found, in English, as the event log has it: a sha, a PR URL, a repository name or
+    /// a fixed text. For `undeterminable` the user decides by it (Rule 7).
+    pub evidence: String,
 }
 
 /// What the user wrote; `base: None` is the repository's default branch.
@@ -431,10 +444,13 @@ pub(crate) async fn operation_reconcile_in(
     if !operations.iter().any(|o| o.id == operation) {
         return Err(unknown());
     }
-    let finding = services.publish.reconcile(&operation).await;
-    finding
-        .map(|finding| ReconcileView { finding })
-        .map_err(|e| publish_error(&e))
+    match services.publish.reconcile(&operation).await {
+        Ok(r) => Ok(ReconcileView {
+            finding: r.finding,
+            evidence: r.evidence,
+        }),
+        Err(e) => Err(publish_error(&e)),
+    }
 }
 
 #[cfg(test)]
@@ -541,7 +557,12 @@ mod tests {
             "pull_request": pr(Some(PrState::Draft), false),
             "pull_request_unread": pr(None, true),
             "push": PushView { remote_sha: "a".repeat(40), already_pushed: false },
-            "reconcile": ReconcileView { finding: ReconcileFinding::Undeterminable },
+            "reconcile": ReconcileView {
+                finding: ReconcileFinding::Undeterminable,
+                evidence: "only a closed or merged pull request was found: \
+                           https://github.com/o/r/pull/7"
+                    .into(),
+            },
         });
         assert_eq!(views, fixture()["views"]);
 
@@ -588,13 +609,16 @@ mod tests {
         let data = e.data.unwrap();
         assert_eq!(data.files.as_ref().unwrap().len(), FILES_SHOWN);
         assert_eq!(data.files_omitted, Some(3));
-        let odd = vec![format!("a\nb{}", "x".repeat(PATH_CHARS))];
+        let odd = vec![format!("a\nb\u{202E}{}", "x".repeat(PATH_CHARS))];
         let e = publish_error(&PublishError::Write(WriteError::SensitiveFiles(odd)));
         let data = e.data.unwrap();
         let path = &data.files.as_ref().unwrap()[0].path;
-        assert!(path.starts_with("a\u{FFFD}b"), "{path}");
+        assert!(path.starts_with("a\u{FFFD}b\u{FFFD}x"), "{path}");
         assert_eq!(path.chars().count(), PATH_CHARS);
         assert_eq!(data.files_omitted, None);
+        let odd = WriteError::NotTaskBranch("m\u{2066}ain".into());
+        let data = publish_error(&PublishError::Write(odd)).data.unwrap();
+        assert_eq!(data.branch.as_deref(), Some("m\u{FFFD}ain"));
     }
 
     // ---- commands -------------------------------------------------------------------------------
@@ -794,11 +818,12 @@ mod tests {
             // Text only: no test here runs a git network command.
             let url = "https://github.com/o/r.git";
             git_ok(&repo, &["remote", "add", "origin", url]);
-            let gh = fake_gh_dir(tag);
             let gh_name = format!("gh{}", std::env::consts::EXE_SUFFIX);
-            assert!(gh.join(&gh_name).is_file());
             let mut path_dirs = host_path_dirs();
+            let mut gh = dir.join("no gh");
             if with_gh {
+                gh = fake_gh_dir(tag);
+                assert!(gh.join(&gh_name).is_file());
                 path_dirs.insert(0, gh.clone());
             } else {
                 // Linux runners have both in /usr/bin: keep git, through a link of its own.
@@ -852,7 +877,11 @@ mod tests {
             use TaskState::*;
             self.move_to(Queued, Preparing, TaskTrigger::Scheduled);
             self.move_to(Preparing, Running, TaskTrigger::SessionReady);
+            // The base of the push range, then the commit the checks test.
+            let head = git_ok(&plan.path, &["rev-parse", "HEAD"]);
+            self.checkpoint(Running, &head);
             self.move_to(Running, Verifying, TaskTrigger::ImplementationDone);
+            self.checkpoint(Verifying, &head);
             let check_id = CheckId::generate();
             self.append(
                 Some(&self.task),
@@ -922,15 +951,13 @@ mod tests {
             row.branch.unwrap()
         }
 
-        /// The events of an approved, successful `git_push` of this round; nothing is pushed.
-        fn pushed(&self) {
-            let sha = "0".repeat(39) + "1";
+        fn checkpoint(&self, phase: TaskState, sha: &str) {
             let checkpoint = TaskCheckpointRecordedPayload {
                 checkpoint_id: CheckpointId::generate(),
-                phase: TaskState::Pr,
+                phase,
                 through_seq: self.head(),
                 worktree: Some(CheckpointWorktree {
-                    head_sha: GitSha::parse(&sha).unwrap(),
+                    head_sha: GitSha::parse(sha).unwrap(),
                     branch: self.branch(),
                     dirty: false,
                     diff_sha256: None,
@@ -943,6 +970,12 @@ mod tests {
                 ActorKind::Orchestrator,
                 EventBody::TaskCheckpointRecorded(checkpoint),
             );
+        }
+
+        /// The events of an approved, successful `git_push` of this round; nothing is pushed.
+        fn pushed(&self) {
+            let sha = "0".repeat(39) + "1";
+            self.checkpoint(TaskState::Pr, &sha);
             let req = OperationRequest {
                 task_id: self.task.clone(),
                 kind: OperationKind::GitPush,
@@ -963,6 +996,11 @@ mod tests {
         }
 
         fn approve(&self) {
+            self.approve_after(|| {});
+        }
+
+        /// Runs `first` while the card is open.
+        fn approve_after(&self, first: impl FnOnce()) {
             let deadline = Instant::now() + Duration::from_secs(300);
             let approvals = &self.ready.approvals;
             let p = loop {
@@ -972,6 +1010,7 @@ mod tests {
                 assert!(Instant::now() < deadline, "no approval was requested");
                 std::thread::sleep(Duration::from_millis(20));
             };
+            first();
             block_on(approvals.resolve_by_user(
                 &self.task,
                 &p.approval_id,
@@ -1171,6 +1210,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(r.finding, ReconcileFinding::Applied);
+        assert_eq!(r.evidence, "https://github.com/o/r/pull/12");
         let r = block_on(operation_reconcile_in(
             state,
             task,
@@ -1178,6 +1218,142 @@ mod tests {
             dirs,
         ));
         assert_eq!(r.unwrap_err().code, "not_reconcilable");
+    }
+
+    /// Review #283: what goes wrong after the approval keeps its own code, so the hint fits the
+    /// cause. Each case ends `failed{none}`: the next one is a new attempt with a new approval.
+    #[test]
+    fn failures_after_the_approval_keep_their_code() {
+        let fx = Fx::new("late");
+        fx.pushed();
+        let (state, dirs) = (&fx.state, &fx.path_dirs);
+        let task = fx.task.as_str();
+        let create = |while_open: &dyn Fn()| {
+            let preview = block_on(task_pr_preview_in(state, task, text(), dirs)).unwrap();
+            let digest = preview.digest.as_str();
+            std::thread::scope(|s| {
+                let created =
+                    s.spawn(|| block_on(task_create_pr_in(state, task, text(), digest, dirs)));
+                fx.approve_after(while_open);
+                created.join().unwrap().unwrap_err().code
+            })
+        };
+        let mut refused = create_rule();
+        refused["exit"] = json!(1);
+        refused["stdout"] = json!("");
+        let mut named_once = repo_rule();
+        named_once["max_uses"] = json!(1);
+        let mut moved = repo_rule();
+        moved["stdout"] = json!(json!({ "full_name": "o/new" }).to_string());
+
+        fx.script(json!([no_pr_rule(), refused, named_once, moved]));
+        assert_eq!(create(&|| {}), "repo_moved");
+        fx.script(json!([no_pr_rule(), refused, repo_rule()]));
+        assert_eq!(create(&|| {}), "gh_failed");
+        let origin = |url: &str| git_ok(&fx.repo, &["remote", "set-url", "origin", url]);
+        let changed = create(&|| {
+            origin("https://github.com/evil/r.git");
+        });
+        assert_eq!(changed, "origin_changed");
+        origin("https://github.com/o/r.git");
+        let bodies = fx.ready.data_dir.join(PR_BODY_DIR);
+        let blocked = create(&|| {
+            // Another request while the card is open.
+            let digest = "a".repeat(64);
+            let again = [
+                block_on(task_push_in(state, task, dirs)).unwrap_err(),
+                block_on(task_create_pr_in(state, task, text(), &digest, dirs)).unwrap_err(),
+            ];
+            assert_eq!(again.map(|e| e.code), ["operation_in_progress"; 2]);
+            let _ = std::fs::remove_dir_all(&bodies);
+            std::fs::write(&bodies, "in the way").unwrap();
+        });
+        assert_eq!(blocked, "body_file_failed");
+        let calls = fx.gh_calls();
+        assert_eq!(calls.iter().filter(|a| a[0] == "pr").count(), 1);
+    }
+
+    const PUSH_CHILD: &str = "AGENTDOCK_P72B3_PUSH_CHILD";
+
+    /// Review #283: from `task_push` to the code, a push the remote refuses is `push_rejected`.
+    /// git reads its global config from HOME of the whole process, so this runs in a process of its
+    /// own, whose config sends `https://github.com/` to a local bare repository (the remote helper
+    /// of `publish_push.rs` in agentdock-orchestrator). Nothing leaves the machine.
+    #[test]
+    fn push_the_remote_refuses_is_push_rejected() {
+        if let Some(bare) = std::env::var_os(PUSH_CHILD) {
+            return refused_push(Path::new(&bare));
+        }
+        let home = full_path(&temp_dir("push-home"));
+        let bare = home.join("origin.git");
+        let fwd = |p: &Path| p.to_string_lossy().replace('\\', "/");
+        git_ok(&home, &["init", "-q", "--bare", &fwd(&bare)]);
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[url \"agentdocktest::\"]\n\tinsteadOf = https://github.com/\n",
+        )
+        .unwrap();
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let helper = bin.join("git-remote-agentdocktest");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ndir=\"{}\"\n\
+                 unset GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
+                 export GIT_DIR=\"$dir\"\n\
+                 while read -r line; do\n  case \"$line\" in\n\
+                 \x20   capabilities) printf 'connect\\n\\n' ;;\n\
+                 \x20   'connect git-upload-pack') printf '\\n'; exec git upload-pack \"$dir\" ;;\n\
+                 \x20   'connect git-receive-pack') printf '\\n'; exec git receive-pack \"$dir\" ;;\n\
+                 \x20   *) exit 1 ;;\n  esac\ndone\n",
+                fwd(&bare)
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs = std::iter::once(bin).chain(std::env::split_paths(&path));
+        let name = "commands::publish::tests::push_the_remote_refuses_is_push_rejected";
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME"] {
+            child.env(key, &home);
+        }
+        let out = child
+            .args(["--exact", name, "--nocapture"])
+            .env("PATH", std::env::join_paths(dirs).unwrap())
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env(PUSH_CHILD, &bare)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ran = out.status.success() && text.contains("1 passed");
+        assert!(ran, "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    /// The child: another commit is on the remote branch when the approved push runs.
+    fn refused_push(bare: &Path) {
+        let fx = Fx::without_gh("push-rejected");
+        let other = git_ok(&fx.repo, &["commit-tree", "HEAD^{tree}", "-m", "other"]);
+        let there = format!("refs/heads/{}", fx.branch());
+        let refspec = format!("{other}:{there}");
+        git_ok(&fx.repo, &["push", "-q", bare.to_str().unwrap(), &refspec]);
+        let refused = std::thread::scope(|s| {
+            let push = task_push_in(&fx.state, fx.task.as_str(), &fx.path_dirs);
+            let pushed = s.spawn(|| block_on(push));
+            fx.approve();
+            pushed.join().unwrap().unwrap_err()
+        });
+        assert_eq!(
+            (refused.code.as_str(), refused.data),
+            ("push_rejected", None)
+        );
+        assert_eq!(git_ok(bare, &["rev-parse", &there]), other, "never forced");
     }
 
     /// Without `gh` on PATH the other commands work and the pull request ones say why.

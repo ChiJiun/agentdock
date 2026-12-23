@@ -575,8 +575,15 @@ fn is_unknown(r: &Result<PublishedPr, PublishError>) -> bool {
     matches!(r, Err(PublishError::Guard(GuardError::OutcomeUnknown)))
 }
 
-fn is_failed(r: &Result<PublishedPr, PublishError>) -> bool {
-    matches!(r, Err(PublishError::Guard(GuardError::Failed(_))))
+/// The text of the latest `operation.failed`, which must say that nothing happened.
+fn failed_none(fx: &Fx) -> String {
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed").pop().unwrap();
+    assert_eq!(failed.payload["effect"], "none");
+    failed.payload["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 // ---- refused before anything is recorded --------------------------------------------------------
@@ -862,6 +869,29 @@ fn pull(slug: &str, answer: Value) -> Value {
             "contains": format!("repos/{slug}/pulls/{number}"), "stdout": answer.to_string() })
 }
 
+/// The card of the creation is still open: the task is `awaiting_approval`, and that is not "finish
+/// the checks first".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_request_while_the_card_is_open_is_in_progress() {
+    let fx = Fx::new("card-open", |_| vec![]).await;
+    let h = fx.spawn(fx.service(), req());
+    let deadline = Instant::now() + LONG;
+    while fx.approvals.pending(&fx.task).await.unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no approval was requested");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::InProgress), "{e:?}");
+    let e = fx.service().push(&fx.task).await.unwrap_err();
+    assert!(matches!(e, PublishError::InProgress), "{e:?}");
+    fx.decide(UserDecision::Deny).await;
+    let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    assert!(
+        matches!(r, Err(PublishError::Guard(GuardError::Denied))),
+        "{r:?}"
+    );
+}
+
 /// The user reads the exact text and target first; nothing is recorded or created by that. Any
 /// other text or target than the one shown is refused before the card.
 #[tokio::test(flavor = "multi_thread")]
@@ -992,7 +1022,7 @@ async fn recorded_closed_pr_does_not_block_a_new_one() {
     let mut third = req();
     third.base = Some("trunk".into());
     let r = fx.approved(fx.service(), third).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
 }
 
 /// Renamed on GitHub after the PR was created, `origin` updated: the recorded URL has the old name,
@@ -1036,11 +1066,13 @@ async fn undecidable_recorded_pr_creates_nothing() {
     for (i, answer) in [down, other_number].into_iter().enumerate() {
         fx.script(vec![lookup(json!([])), answer, create(0, "?")]);
         let r = fx.approved(fx.service(), into_develop()).await;
-        assert!(is_failed(&r), "case {i}: {r:?}");
+        assert!(
+            matches!(r, Err(PublishError::EarlierPrUnreadable)),
+            "case {i}: {r:?}"
+        );
         assert_eq!(fx.creates().len(), 1, "case {i}");
-        let evs = fx.new_events();
-        let failed = of_type(&evs, "operation.failed");
-        assert_eq!(failed.last().unwrap().payload["effect"], "none");
+        let text = failed_none(&fx);
+        assert!(text.starts_with("reading the pull request"), "{text}");
     }
     fx.set_origin("x/y");
     let mut none = lookup(json!([]));
@@ -1052,7 +1084,7 @@ async fn undecidable_recorded_pr_creates_nothing() {
         repo_is("x/y", "x/y", "main"),
     ]);
     let r = fx.approved(fx.service(), into_develop()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::EarlierPrElsewhere)), "{r:?}");
     assert_eq!(fx.creates().len(), 1);
     no_token(&fx);
 }
@@ -1062,12 +1094,44 @@ async fn undecidable_recorded_pr_creates_nothing() {
 async fn failed_lookup_creates_nothing() {
     let fx = Fx::new("lookup-fails", |_| vec![lookup_fails(), create(0, PR_URL)]).await;
     let r = fx.approved(fx.service(), req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
     assert!(fx.creates().is_empty());
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
+    let text = failed_none(&fx);
+    assert!(text.starts_with("looking for an existing"), "{text}");
     no_token(&fx);
+}
+
+/// The lookup after the approval does not answer in time: `gh pr create` never ran, so this is a
+/// timeout the user can retry and not an unknown outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_timeout_after_approval_is_not_unknown() {
+    let fx = Fx::new("lookup-slow", |_| {
+        let mut slow = lookup(json!([]));
+        slow["sleep_ms"] = json!(120_000);
+        vec![slow, create(0, PR_URL)]
+    })
+    .await;
+    let limits = (Duration::from_secs(10), MAX_STDOUT);
+    let gh = fx.gh.clone().with_limits(limits.0, limits.1);
+    let r = fx.approved(fx.service_with(gh), req()).await;
+    assert!(
+        matches!(r, Err(PublishError::Gh(GhError::Timeout))),
+        "{r:?}"
+    );
+    assert!(fx.creates().is_empty());
+    failed_none(&fx);
+}
+
+/// The body file cannot be written (here: its directory is a file): `gh pr create` never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn unwritable_body_file_has_its_own_reason() {
+    let fx = Fx::new("body-file", |_| vec![lookup(json!([])), create(0, PR_URL)]).await;
+    let _ = std::fs::remove_dir_all(fx.body_dir());
+    std::fs::write(fx.body_dir(), "in the way").unwrap();
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(matches!(r, Err(PublishError::BodyFile)), "{r:?}");
+    assert!(fx.creates().is_empty());
+    failed_none(&fx);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1088,7 +1152,8 @@ async fn origin_changed_after_approval_creates_nothing() {
     });
     let svc = fx.service().with_effect_hook_for_tests(hook);
     let r = fx.approved(svc, req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::OriginChanged)), "{r:?}");
+    failed_none(&fx);
     assert_eq!(fx.gh_calls().len(), 1);
     assert_eq!(fx.paths(), ["repos/o/r"], "nothing after the approval");
 }
@@ -1137,14 +1202,13 @@ async fn repo_transferred_while_waiting_creates_nothing() {
     })
     .await;
     let r = fx.approved(fx.service(), req()).await;
-    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
-        panic!("{r:?}")
-    };
-    assert!(text.contains(&GhError::RepoMoved.to_string()), "{text}");
+    assert!(
+        matches!(r, Err(PublishError::Gh(GhError::RepoMoved))),
+        "{r:?}"
+    );
     assert!(fx.creates().is_empty());
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
+    let text = failed_none(&fx);
+    assert!(text.contains(&GhError::RepoMoved.to_string()), "{text}");
 }
 
 /// Renamed right before `gh pr create`, which follows the redirect: the PR exists, but its URL
@@ -1170,7 +1234,12 @@ async fn rename_during_create_never_opens_a_second_pr() {
         .await;
         let r = fx.approved(fx.service(), req()).await;
         assert!(is_unknown(&r), "case {i}: {r:?}");
-        let finding = fx.service().reconcile(&fx.pr_op().id).await.unwrap();
+        let finding = fx
+            .service()
+            .reconcile(&fx.pr_op().id)
+            .await
+            .unwrap()
+            .finding;
         assert_eq!(finding, ReconcileFinding::Undeterminable, "case {i}");
         let evidence = fx.new_events().last().unwrap().payload["evidence"].clone();
         assert_eq!(evidence, GhError::RepoMoved.to_string());
@@ -1344,7 +1413,7 @@ async fn a_request_that_waited_follows_the_latest_attempt() {
     .await;
     let late = failed.stuck_at_name_check(req()).await;
     let r = failed.approved(failed.service(), req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
     let first = failed.pr_op().id;
     failed.let_through();
     let approve = failed.decide(UserDecision::Approve);
@@ -1419,15 +1488,11 @@ async fn gh_failure_then_lookup_empty_is_failed_none() {
     })
     .await;
     let r = fx.approved(fx.service(), req()).await;
-    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
-        panic!("{r:?}")
-    };
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
+    let text = failed_none(&fx);
     assert!(!text.contains("502") && !text.contains("ghp_"), "{text}");
     let first = fx.pr_op();
     assert_eq!(first.state, OperationState::Failed);
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
     // A retry names the failed attempt and needs its own approval.
     fx.approved(fx.service(), req()).await.unwrap();
     let evs = fx.new_events();
@@ -1470,7 +1535,7 @@ async fn printed_url_counts_whatever_the_exit_status() {
     let elsewhere = create(1, "https://github.com/x/y/pull/12");
     let fx = Fx::new("other-url", |_| vec![lookup(json!([])), elsewhere]).await;
     let r = fx.approved(fx.service(), req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
 }
 
 /// Exit 0 without a URL of this repository and nothing found, or a failure whose lookup fails:
@@ -1520,15 +1585,14 @@ async fn gh_that_cannot_start_is_failed_none() {
     })
     .await;
     let r = fx.approved(fx.service(), req()).await;
-    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
-        panic!("{r:?}")
-    };
-    assert!(text.contains(&GhError::NotFound.to_string()), "{text}");
+    assert!(
+        matches!(r, Err(PublishError::Gh(GhError::NotFound))),
+        "{r:?}"
+    );
+    let text = failed_none(&fx);
+    assert_eq!(text, GhError::NotFound.to_string());
     assert!(!fx.gh_exe.exists() && fx.creates().is_empty());
     assert_eq!(fx.paths().len(), 3, "name, lookup, name");
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
     assert!(fx.no_body_file_left());
 }
 
@@ -1590,7 +1654,8 @@ async fn reconcile_findings() {
         }
         let op = fx.ops(OperationKind::PrCreate).pop().unwrap().id;
         fx.script(rules);
-        assert_eq!(fx.service().reconcile(&op).await.unwrap(), want, "{case}");
+        let result = fx.service().reconcile(&op).await.unwrap();
+        assert_eq!(result.finding, want, "{case}");
         let evs = fx.new_events();
         let last = evs.last().unwrap();
         assert_eq!(
@@ -1598,7 +1663,8 @@ async fn reconcile_findings() {
             ("operation.reconciled", ActorKind::Integration)
         );
         assert_eq!(last.payload["operation_id"], op.as_str());
-        let evidence = last.payload["evidence"].as_str().unwrap();
+        let evidence = result.evidence.as_str();
+        assert_eq!(last.payload["evidence"], evidence, "{case}");
         match want {
             Applied => assert_eq!(evidence, PR_URL),
             NotApplied => assert_eq!(evidence, format!("no pull request of {b} in o/r")),
@@ -1633,14 +1699,14 @@ async fn reconcile_after_origin_changed_is_undeterminable() {
     let calls = fx.gh_calls().len();
     fx.set_origin("x/y");
     fx.script(vec![none_of("x", "y"), repo_is("x/y", "x/y", "main")]);
-    let finding = fx.service().reconcile(&op).await.unwrap();
+    let finding = fx.service().reconcile(&op).await.unwrap().finding;
     assert_eq!(finding, ReconcileFinding::Undeterminable);
     assert_eq!(fx.gh_calls().len(), calls, "not looked up elsewhere");
 
     let (fx, op) = undecided("same-origin").await;
     fx.set_origin("O/R");
     fx.script(vec![none_of("O", "R"), repo_is("O/R", "o/r", "main")]);
-    let finding = fx.service().reconcile(&op).await.unwrap();
+    let finding = fx.service().reconcile(&op).await.unwrap().finding;
     assert_eq!(finding, ReconcileFinding::NotApplied, "only the spelling");
 }
 
@@ -1790,7 +1856,12 @@ async fn retry_after_crash_finds_pr() {
     fx.store.recover(Timestamp::now()).unwrap();
     assert_eq!(fx.creates().len(), 1);
     assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
-    let finding = fx.service().reconcile(&fx.pr_op().id).await.unwrap();
+    let finding = fx
+        .service()
+        .reconcile(&fx.pr_op().id)
+        .await
+        .unwrap()
+        .finding;
     assert_eq!(finding, ReconcileFinding::Applied);
     assert_eq!(fx.pr_op().state, OperationState::ReconciledApplied);
 

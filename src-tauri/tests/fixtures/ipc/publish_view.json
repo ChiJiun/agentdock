@@ -24,7 +24,10 @@
       "remote_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "already_pushed": false
     },
-    "reconcile": { "finding": "undeterminable" }
+    "reconcile": {
+      "finding": "undeterminable",
+      "evidence": "only a closed or merged pull request was found: https://github.com/o/r/pull/7"
+    }
   },
   "errors": {
     "plain": {
@@ -76,6 +79,10 @@
     "secret_in_text",
     "not_pushed",
     "pr_preview_changed",
+    "origin_changed",
+    "earlier_pr_unreadable",
+    "earlier_pr_elsewhere",
+    "body_file_failed",
     "needs_reconcile",
     "operation_in_progress",
     "committed_without_checkpoint",
@@ -106,6 +113,7 @@
     "guard_rejected",
     "outcome_unknown",
     "operation_failed",
+    "result_not_recorded",
     "uninterruptible"
   ]
 }

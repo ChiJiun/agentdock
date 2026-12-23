@@ -107,6 +107,10 @@ pub enum GuardError {
     OutcomeUnknown,
     #[error("operation failed: {0}")]
     Failed(String),
+    /// The effect succeeded, but the store refused its result: the operation stays `started`
+    /// until recovery makes it `outcome_unknown`.
+    #[error("the operation was done, but its result was not recorded: {0}")]
+    NotRecorded(String),
     #[error("a started pr_merge cannot be aborted")]
     Uninterruptible,
 }
@@ -724,14 +728,13 @@ impl ApprovalService {
         running.handle = None;
         let (terminal, result) = settle(outcome);
         let written = tokio::task::spawn_blocking(move || fin.finish(terminal)).await;
-        match written {
-            Ok(Ok(())) => result,
-            Ok(Err(e)) => {
-                tracing::warn!(operation_id = %op.as_str(), error = %e, "operation result not recorded");
-                result.and(Err(rejected(e)))
-            }
-            Err(e) => result.and(Err(GuardError::Rejected(format!("internal: {e}")))),
-        }
+        let lost = match written {
+            Ok(Ok(())) => return result,
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => format!("internal: {e}"),
+        };
+        tracing::warn!(operation_id = %op.as_str(), error = %lost, "operation result not recorded");
+        result.and(Err(GuardError::NotRecorded(lost)))
     }
 
     /// Phase-exit step 1 (§5A rows H0, O1). For every operation of the task that

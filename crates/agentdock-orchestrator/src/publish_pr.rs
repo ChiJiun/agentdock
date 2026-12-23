@@ -25,10 +25,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use agentdock_core::payload::operation::{FailureEffect, OperationTarget, ReconcileFinding};
+use agentdock_core::payload::operation::{OperationTarget, ReconcileFinding};
 use agentdock_core::{
     canonical_sha256, ApprovalReturnState, OperationId, OperationKind, ReconcileStrategy,
-    Sha256Hex, TaskId, TaskState,
+    Sha256Hex, TaskId,
 };
 use agentdock_integrations::git::write::{remote_exists, remote_url, WriteError};
 use agentdock_integrations::git::Git;
@@ -45,7 +45,8 @@ use serde_json::{json, Value};
 use crate::approvals::{store_error, ApprovalError};
 use crate::guarded::{EffectOutcome, GuardError, OperationRequest, RecordGate};
 use crate::publish::{
-    blocking, previous_attempt, EffectPoint, Previous, PublishError, PublishService, REMOTE,
+    blocking, previous_attempt, EffectPoint, NotApplied, Previous, PublishError, PublishService,
+    REMOTE,
 };
 
 /// GitHub's own limit of a pull request body, in characters; not above
@@ -289,14 +290,6 @@ fn created(number: u64, url: String, state: PrState, reused_existing: bool) -> E
     }
 }
 
-/// Rule 5: only while no `gh pr create` can have reached GitHub.
-fn not_created(error: impl ToString) -> EffectOutcome {
-    EffectOutcome::Failed {
-        effect: FailureEffect::None,
-        error: error.to_string(),
-    }
-}
-
 /// Everything the approved effect needs; owned, because it outlives the caller.
 struct Creation {
     store: Arc<Store>,
@@ -310,9 +303,17 @@ struct Creation {
     title: String,
     body: String,
     draft: bool,
+    not_applied: NotApplied,
 }
 
 impl Creation {
+    /// [`NotApplied::because`] with the text of the reason itself.
+    fn not_created(&self, why: impl Into<PublishError>) -> EffectOutcome {
+        let why = why.into();
+        let text = why.to_string();
+        self.not_applied.because(why, text)
+    }
+
     fn request(&self, body_file: PathBuf) -> GhRequest {
         GhRequest::PrCreate {
             repo: self.repo.clone(),
@@ -371,30 +372,35 @@ impl Creation {
     }
 
     /// A PR this task recorded earlier that is still open in this repository, each read by its
-    /// own number; the closed ones are added to `known`. An error when one cannot be read or is
-    /// open in another repository: a new PR could then be a second one.
-    async fn recorded_open(&self, known: &mut Vec<u64>) -> Result<Option<PrRef>, String> {
+    /// own number; the closed ones are added to `known`. An error (and the text of the event) when
+    /// one cannot be read or is open in another repository: a new PR could then be a second one.
+    async fn recorded_open(
+        &self,
+        known: &mut Vec<u64>,
+    ) -> Result<Option<PrRef>, (PublishError, String)> {
+        let unreadable = |text: String| (PublishError::EarlierPrUnreadable, text);
         let (store, task) = (Arc::clone(&self.store), self.task.clone());
         let read = blocking(move || Ok(store.transact(|tx| recorded_urls(tx, &task))?)).await;
-        let urls = read.map_err(|_| "the recorded pull requests could not be read")?;
+        let urls = read.map_err(|e| (e, "the recorded pull requests could not be read".into()))?;
         let a = &self.access;
         for url in urls {
             let (repo, number) = url
                 .as_deref()
                 .and_then(parse_recorded)
-                .ok_or("a recorded pull request is unreadable")?;
+                .ok_or_else(|| unreadable("a recorded pull request is unreadable".into()))?;
             let pr = pr_head(&a.gh, &self.wt, &repo, number, &a.host_env)
                 .await
-                .map_err(|e| format!("reading the pull request created earlier: {e}"))?;
+                .map_err(|e| {
+                    unreadable(format!("reading the pull request created earlier: {e}"))
+                })?;
             // GitHub redirects a renamed repository, so its current name counts.
             let here = parse_created_pr_url(&pr.url, &self.repo).is_some();
             match (is_open(pr.state), here) {
                 (true, true) => return Ok(Some(pr)),
                 (true, false) => {
-                    return Err(
-                        "an earlier pull request of this task is still open in another repository"
-                            .into(),
-                    )
+                    let e = PublishError::EarlierPrElsewhere;
+                    let text = e.to_string();
+                    return Err((e, text));
                 }
                 (false, true) => known.push(pr.number),
                 (false, false) => {}
@@ -408,24 +414,30 @@ impl Creation {
         // The approval may have waited long: the repository is read again. Nothing ran yet.
         if !matches!(origin_repo(&self.git, &self.wt).await, Ok(r) if r.eq_ignore_case(&self.repo))
         {
-            return not_created("origin changed after approval; no pull request was created");
+            return self.not_applied.because(
+                PublishError::OriginChanged,
+                "origin changed after approval; no pull request was created",
+            );
         }
         // PRs that were there before `gh pr create`: finding one later proves nothing.
         let mut known = Vec::new();
         match self.lookup().await {
             Ok(Some(pr)) if is_open(pr.state) => return created(pr.number, pr.url, pr.state, true),
             Ok(found) => known.extend(found.map(|pr| pr.number)),
-            Err(e) => return not_created(format!("looking for an existing pull request: {e}")),
+            Err(e) => {
+                let text = format!("looking for an existing pull request: {e}");
+                return self.not_applied.because(e.into(), text);
+            }
         }
         match self.recorded_open(&mut known).await {
             Ok(Some(pr)) => return created(pr.number, pr.url, pr.state, true),
             Ok(None) => {}
-            Err(e) => return not_created(e),
+            Err((e, text)) => return self.not_applied.because(e, text),
         }
         let (dir, body) = (self.access.body_dir.clone(), self.body.clone());
         let file = tokio::task::spawn_blocking(move || write_body(&dir, &body)).await;
         let Ok(Ok(file)) = file else {
-            return not_created("the pull request body could not be written to a temporary file");
+            return self.not_created(PublishError::BodyFile);
         };
         let a = &self.access;
         let request = self.request(file.to_path_buf());
@@ -453,7 +465,7 @@ impl Creation {
                 status > 0
             }
             // No process was started.
-            Err(e @ (GhError::NotFound | GhError::BadArgument)) => return not_created(e),
+            Err(e @ (GhError::NotFound | GhError::BadArgument)) => return self.not_created(e),
             // Killed: it may still land, so a lookup now proves nothing.
             Err(e @ GhError::Timeout) => {
                 return EffectOutcome::Unknown {
@@ -467,7 +479,7 @@ impl Creation {
             Ok(Some(pr)) if !known.contains(&pr.number) => {
                 created(pr.number, pr.url, pr.state, false)
             }
-            Ok(_) if refused => not_created(GhError::Failed),
+            Ok(_) if refused => self.not_created(GhError::Failed),
             _ => EffectOutcome::Unknown {
                 error: "gh pr create gave no usable answer".into(),
             },
@@ -489,9 +501,8 @@ impl PublishService {
         wt: &ScopedPath,
         url: Option<String>,
     ) -> Result<PublishedPr, PublishError> {
-        let unreadable = || GuardError::Rejected("the recorded pull request is unreadable".into());
-        let url = url.ok_or_else(unreadable)?;
-        let (repo, number) = parse_recorded(&url).ok_or_else(unreadable)?;
+        let url = url.ok_or(PublishError::EarlierPrUnreadable)?;
+        let (repo, number) = parse_recorded(&url).ok_or(PublishError::EarlierPrUnreadable)?;
         let now = pr_head(&access.gh, wt, &repo, number, &access.host_env).await;
         Ok(PublishedPr {
             number,
@@ -503,10 +514,7 @@ impl PublishService {
 
     /// Everything `create_pr` checks before the Rule 5 gate; writes nothing.
     async fn creation(&self, task: &TaskId, req: PrRequest) -> Result<Creation, PublishError> {
-        let row = self.row(task).await?;
-        if row.state != TaskState::Pr {
-            return Err(PublishError::WrongState(row.state.as_str().into(), "pr"));
-        }
+        let row = self.row_in_pr(task).await?;
         let access = self.github()?;
         let (branch, wt) = self.worktree(&row).await?;
         let (store, id) = (Arc::clone(&self.store), task.clone());
@@ -541,6 +549,7 @@ impl PublishService {
             title: req.title,
             body: req.body,
             draft: req.draft,
+            not_applied: NotApplied::default(),
         };
         // The closed shape validates the title, the branches and that `body_dir` is absolute.
         creation
@@ -600,6 +609,7 @@ impl PublishService {
             // `record_gate` fills it in.
             supersedes_operation_id: None,
         };
+        let not_applied = creation.not_applied.clone();
         let hook = self.hook.clone();
         let effect = move || async move {
             let at = |point| {
@@ -623,7 +633,7 @@ impl PublishService {
         let result = match late {
             Some(Late::Done(url)) => return self.recorded_pr(&access, &wt, url).await,
             Some(Late::Refused(e)) => return Err(e),
-            None => result?,
+            None => result.map_err(|e| not_applied.explain(e))?,
         };
         match (result["pr_number"].as_u64(), result["url"].as_str()) {
             (Some(number), Some(url)) => Ok(PublishedPr {

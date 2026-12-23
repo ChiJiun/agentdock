@@ -20,10 +20,11 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use agentdock_core::payload::check::CheckFinishState;
-use agentdock_core::payload::operation::ReconcileFinding;
+use agentdock_core::payload::operation::{OutcomeUnknownCause, ReconcileFinding};
 use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
 use agentdock_core::payload::{
-    CheckFinishedPayload, CheckStartedPayload, TaskCheckpointRecordedPayload, TaskCreatedPayload,
+    CheckFinishedPayload, CheckStartedPayload, OperationOutcomeUnknownPayload,
+    TaskCheckpointRecordedPayload, TaskCreatedPayload,
 };
 use agentdock_core::redact::Redactor;
 use agentdock_core::{
@@ -820,7 +821,7 @@ async fn push_timeout_is_outcome_unknown() {
     let op = fx.ops().pop().unwrap();
     assert_eq!(op.state, OperationState::OutcomeUnknown);
     // A later reconcile decides (read-only).
-    let finding = fx.service().reconcile(&op.id).await.unwrap();
+    let finding = fx.service().reconcile(&op.id).await.unwrap().finding;
     assert_eq!(finding, ReconcileFinding::NotApplied);
     assert_eq!(
         fx.ops().pop().unwrap().state,
@@ -855,7 +856,7 @@ async fn superseding_push_after_not_applied() {
     assert!(fx.approved_push(svc).await.is_err());
     let first = fx.ops().pop().unwrap().id;
     assert_eq!(
-        fx.service().reconcile(&first).await.unwrap(),
+        fx.service().reconcile(&first).await.unwrap().finding,
         ReconcileFinding::NotApplied
     );
     let r = fx.approved_push(fx.service()).await;
@@ -1108,15 +1109,15 @@ async fn config_changed_after_approval_is_failed_none() {
         let r = fx
             .approved_push(fx.service().with_effect_hook_for_tests(hook))
             .await;
-        match r {
-            Err(PublishError::Guard(GuardError::Failed(m))) => {
-                assert!(m.contains("changed after approval"), "{name}: {m}")
-            }
-            other => panic!("{name}: expected Failed, got {other:?}"),
-        }
+        assert!(
+            matches!(r, Err(PublishError::OriginChanged)),
+            "{name}: {r:?}"
+        );
         let evs = fx.new_events();
         let failed = of_type(&evs, "operation.failed");
         assert_eq!(failed.len(), 1, "{name}");
+        let text = failed[0].payload["error"]["message"].as_str().unwrap();
+        assert!(text.contains("changed after approval"), "{name}: {text}");
         assert_eq!(failed[0].payload["effect"], "none", "{name}");
         assert!(
             of_type(&evs, "operation.outcome_unknown").is_empty(),
@@ -1125,6 +1126,65 @@ async fn config_changed_after_approval_is_failed_none() {
         assert_eq!(fx.bare_ref(), None, "{name}");
         assert_eq!(fx.bare_reflog_entries(), 0, "{name}");
     }
+}
+
+/// Review #283: the refusal of the remote reaches the caller as what it is, not as a text.
+#[tokio::test(flavor = "multi_thread")]
+async fn push_the_remote_refuses_says_so() {
+    let mut fx = Fx::new("diverged").await;
+    fx.advance_to_pr().await;
+    let other = plain(&fx.src, &["commit-tree", "HEAD^{tree}", "-m", "other"]);
+    let refspec = format!("{other}:refs/heads/{}", fx.plan.branch);
+    plain(&fx.src, &["push", "-q", &fwd(&fx.bare), &refspec]);
+    let r = fx.approved_push(fx.service()).await;
+    assert!(
+        matches!(r, Err(PublishError::Write(WriteError::Rejected))),
+        "{r:?}"
+    );
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0].payload["effect"], "none");
+    assert_eq!(
+        failed[0].payload["error"]["message"],
+        WriteError::Rejected.to_string()
+    );
+    assert_eq!(fx.bare_ref(), Some(other), "never forced");
+    assert_replays(&fx.store);
+}
+
+/// The commit reached the remote but the store refuses the result (here: the operation already
+/// ended): never "not started", and nothing is pushed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn done_but_not_recorded_push_says_so() {
+    let mut fx = Fx::new("not recorded").await;
+    let head = fx.advance_to_pr().await;
+    let (store, project, task) = (fx.store.clone(), fx.project.clone(), fx.task.clone());
+    let hook: EffectHook = Arc::new(move |at| {
+        if at == EffectPoint::AfterPush {
+            let op = store.operations_of(&task).unwrap().pop().unwrap().id;
+            let ended = EventBody::OperationOutcomeUnknown(OperationOutcomeUnknownPayload {
+                operation_id: op,
+                cause: OutcomeUnknownCause::Killed,
+            });
+            let actor = ActorKind::Orchestrator;
+            append_to(&store, &project, &task, None, actor, vec![ended]).unwrap();
+        }
+        Box::pin(async {})
+    });
+    let r = fx
+        .approved_push(fx.service().with_effect_hook_for_tests(hook))
+        .await;
+    assert!(
+        matches!(r, Err(PublishError::Guard(GuardError::NotRecorded(_)))),
+        "{r:?}"
+    );
+    assert_eq!(fx.bare_ref(), Some(head), "the push landed");
+    let again = fx.refused_push().await;
+    assert!(
+        matches!(again, Err(PublishError::NeedsReconcile)),
+        "{again:?}"
+    );
 }
 
 /// No checkpoint with a worktree at all (so no range base): refused before any event. Any later
@@ -1355,7 +1415,7 @@ async fn crash_and_reconcile(name: &str) -> (Fx, ReconcileFinding) {
     assert_eq!(unknown[0].payload["cause"], "host_crash");
     assert_eq!(of_type(&evs, "operation.started").len(), 1);
     let op: OperationId = fx.ops().pop().unwrap().id;
-    let finding = fx.service().reconcile(&op).await.unwrap();
+    let finding = fx.service().reconcile(&op).await.unwrap().finding;
     let evs = all_events(&fx.store);
     let reconciled = of_type(&evs, "operation.reconciled");
     assert_eq!(reconciled.len(), 1);

@@ -46,11 +46,24 @@ describe('publish IPC (P7-2b-3)', () => {
       ['push_url_differs', 'remote.origin.pushurl'], ['push_url_differs', 'url.*.pushInsteadOf'],
       ['mirror_remote', 'remote.origin.mirror'], ['repo_moved', 'git remote set-url origin'],
       ['gh_not_found', 'https://cli.github.com'], ['gh_failed', 'gh auth status'],
-      ['sensitive_files_in_range', 'git rebase -i'],
+      ['sensitive_files_in_range', 'git rebase -i'], ['origin_changed', 'git remote -v'],
+      ['earlier_pr_unreadable', 'gh auth status'],
     ];
     for (const locale of ['en-US', 'zh-TW'] as const) {
       const table = catalogs[locale] as Readonly<Record<string, string>>;
       for (const [code, hint] of hints) expect(table[`publish.fix.${code}`], `${locale} ${code}`).toContain(hint);
+    }
+  });
+
+  it('the_fix_of_a_refused_push_or_creation_names_its_cause', () => {
+    const causes: [string, RegExp, RegExp][] = [
+      ['push_rejected', /branch.*protection/i, /分支.*保護/], ['gh_failed', /base branch/i, /目標分支/],
+      ['unsupported_remote', /user name or password/i, /帳號或密碼/],
+      ['result_not_recorded', /restart AgentDock/i, /重新啟動 AgentDock/],
+    ];
+    for (const [code, en, zh] of causes) {
+      expect((catalogs['en-US'] as Readonly<Record<string, string>>)[`publish.fix.${code}`]).toMatch(en);
+      expect((catalogs['zh-TW'] as Readonly<Record<string, string>>)[`publish.fix.${code}`]).toMatch(zh);
     }
   });
 
@@ -106,13 +119,15 @@ describe('publish IPC (P7-2b-3)', () => {
       taskId: 'task_1', ...text, shownDigest: views.preview.digest,
     });
     tauri.invoke.mockResolvedValueOnce(views.reconcile);
-    expect(await operationReconcile('task_1', 'op_1')).toBe('undeterminable');
+    expect(await operationReconcile('task_1', 'op_1')).toEqual(views.reconcile);
     expect(tauri.invoke).toHaveBeenLastCalledWith('operation_reconcile', { taskId: 'task_1', operationId: 'op_1' });
   });
 
   it('bad_shapes_and_a_missing_backend_throw', async () => {
-    tauri.invoke.mockResolvedValueOnce({ finding: 'maybe' });
-    await expect(operationReconcile('t', 'o')).rejects.toThrow('unexpected shape');
+    for (const bad of [{ ...views.reconcile, finding: 'maybe' }, { finding: 'undeterminable' }]) {
+      tauri.invoke.mockResolvedValueOnce(bad);
+      await expect(operationReconcile('t', 'o')).rejects.toThrow('unexpected shape');
+    }
     tauri.invoke.mockRejectedValueOnce(errors.plain);
     await expect(taskPush('t')).rejects.toEqual(errors.plain);
     delete internals.__TAURI_INTERNALS__;

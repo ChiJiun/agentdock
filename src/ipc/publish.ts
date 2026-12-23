@@ -11,13 +11,14 @@ export const PUBLISH_ERROR_CODES = [
   'starting', 'startup_failed', 'task_not_found', 'project_unavailable', 'git_unavailable', 'wrong_task_state',
   'operation_not_found', 'worktree_not_ready', 'worktree_dirty', 'untested_commit', 'no_remote',
   'mirror_remote', 'push_url_differs', 'no_base', 'sensitive_files_in_range', 'unsupported_remote',
-  'secret_in_text', 'not_pushed', 'pr_preview_changed', 'needs_reconcile', 'operation_in_progress',
+  'secret_in_text', 'not_pushed', 'pr_preview_changed', 'origin_changed', 'earlier_pr_unreadable',
+  'earlier_pr_elsewhere', 'body_file_failed', 'needs_reconcile', 'operation_in_progress',
   'committed_without_checkpoint', 'already_pushed', 'not_reconcilable', 'push_rejected', 'gh_failed',
   'approval_denied', 'internal', 'nothing_to_commit', 'sensitive_files', 'bad_message', 'not_task_branch',
   'bad_git_argument', 'push_unconfirmed', 'git_timeout', 'git_failed', 'untrusted_repo_config', 'gh_not_found',
   'gh_timeout', 'gh_bad_response', 'gh_incomplete', 'gh_head_changed', 'repo_moved', 'bad_pr_text',
   'approval_expired', 'approval_cancelled', 'guard_rejected', 'outcome_unknown', 'operation_failed',
-  'uninterruptible',
+  'result_not_recorded', 'uninterruptible',
 ] as const;
 export type PublishErrorCode = typeof PUBLISH_ERROR_CODES[number];
 
@@ -43,6 +44,12 @@ export interface PrPreview {
  * returned; absent means it could not be read (do not show it as open).
  */
 export interface PublishedPr { number: number; url: string; state?: PrState; reused_existing: boolean; }
+
+/**
+ * For `undeterminable` show `evidence` and let the user decide (contract Rule 7). It is the English text of the event
+ * log (a sha, a PR URL, a repository name or a fixed sentence): plain text, not a link.
+ */
+export interface Reconciliation { finding: ReconcileFinding; evidence: string; }
 
 /** `commit` (only for `sensitive_files_in_range`): the commit that brings the file into the push. */
 export interface PublishFile { path: string; commit?: string; }
@@ -86,6 +93,10 @@ export function isPublishedPr(v: unknown): v is PublishedPr {
   const url = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/([1-9][0-9]*)$/.exec(v.url);
   return url !== null && Number(url[1]) === v.number && typeof v.reused_existing === 'boolean' &&
     (v.state === undefined || oneOf(PR_STATES, v.state));
+}
+
+export function isReconciliation(v: unknown): v is Reconciliation {
+  return isObject(v) && oneOf(RECONCILE_FINDINGS, v.finding) && typeof v.evidence === 'string';
 }
 
 function isPublishFile(v: unknown): v is PublishFile {
@@ -134,7 +145,6 @@ export function taskCreatePr(taskId: string, text: PrText, shown: PrPreview): Pr
 }
 
 /** Read-only lookup on GitHub of an operation of the task in `outcome_unknown`. */
-export async function operationReconcile(taskId: string, operationId: string): Promise<ReconcileFinding> {
-  const isView = (v: unknown): v is { finding: ReconcileFinding } => isObject(v) && oneOf(RECONCILE_FINDINGS, v.finding);
-  return (await call('operation_reconcile', { taskId, operationId }, isView)).finding;
+export function operationReconcile(taskId: string, operationId: string): Promise<Reconciliation> {
+  return call('operation_reconcile', { taskId, operationId }, isReconciliation);
 }
