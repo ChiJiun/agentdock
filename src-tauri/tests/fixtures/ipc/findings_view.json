@@ -1,3 +1,39 @@
 {
-  "error_codes": ["reviewer_running", "unverified_items"]
+  "view": {
+    "verdict": {
+      "verdict": "blocking",
+      "error": null,
+      "head_sha": "0123456789abcdef0123456789abcdef01234567",
+      "current": true,
+      "blocking": [
+        {
+          "title": "Panic on empty input",
+          "category": "bug",
+          "file": "src/parser.rs",
+          "line": 42,
+          "detail": "parse(\"\") unwraps None."
+        }
+      ],
+      "suggestions": [
+        {
+          "title": "Name the constant",
+          "category": "style",
+          "file": null,
+          "line": null,
+          "detail": ""
+        }
+      ]
+    },
+    "reviewer": null,
+    "failure": { "code": "not_sent_back", "detail": "the task was not sent back" }
+  },
+  "failure_codes": [
+    "no_tested_commit",
+    "prepare_failed",
+    "launch_failed",
+    "turn_timeout",
+    "not_recorded",
+    "not_sent_back"
+  ],
+  "error_codes": ["no_mergeable_verdict", "reviewer_running", "unverified_items"]
 }

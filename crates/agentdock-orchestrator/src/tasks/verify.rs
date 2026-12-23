@@ -568,7 +568,7 @@ impl TaskService {
 /// Characters that could reorder, hide or split what the user reads in a path: Cc, and the Cf,
 /// bidi and default-ignorable ones (soft hyphen, ALM, zero-width, bidi marks and isolates,
 /// U+2028/2029, word joiner and invisible operators, BOM, variation selectors, tags).
-fn hidden_in_path(c: char) -> bool {
+pub(super) fn hidden_in_path(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}'

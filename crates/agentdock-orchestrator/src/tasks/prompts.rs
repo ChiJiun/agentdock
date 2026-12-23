@@ -6,6 +6,9 @@
 
 use agentdock_core::redact::Redactor;
 
+use super::review_view::clean_text;
+use super::verdict::Finding;
+
 /// The fixed instruction block of every orchestrator prompt to a coding session.
 pub const BOUNDARIES: &str = "Rules for this task:\n\
 - Work only inside the current directory (this task's own worktree).\n\
@@ -204,6 +207,54 @@ pub fn repair_section(redactor: &Redactor, failed: &[FailedCheck]) -> String {
     out
 }
 
+/// The part of a repair prompt that hands a review round back (T27): the user's note when the
+/// user sent it, the blocking findings and, only when the user sent it, the suggestions. The
+/// findings are a reviewer agent's text, already redacted when the verdict was stored; they are
+/// quoted as claims to check, not as instructions of the user.
+pub fn review_section(note: Option<&str>, blocking: &[Finding], suggestions: &[Finding]) -> String {
+    let mut out = String::from(match note {
+        Some(_) => "The user sent this task back from review.",
+        None => "An independent reviewer found blocking problems in your last change.",
+    });
+    if let Some(note) = note {
+        out.push_str("\n\nThe user's note:\n");
+        out.push_str(note);
+    }
+    let mut list = |title: &str, findings: &[Finding]| {
+        if findings.is_empty() {
+            return;
+        }
+        out.push_str("\n\n");
+        out.push_str(title);
+        for (i, f) in findings.iter().enumerate() {
+            out.push_str(&format!(
+                "\n{}. [{}] {}",
+                i + 1,
+                f.category,
+                clean_text(&f.title)
+            ));
+            if let Some(file) = &f.file {
+                out.push_str("\n   at ");
+                out.push_str(&super::verify::shown_path(file));
+                if let Some(line) = f.line {
+                    out.push_str(&format!(":{line}"));
+                }
+            }
+            if !f.detail.is_empty() {
+                out.push_str("\n   ");
+                out.push_str(&clean_text(&f.detail).replace('\n', "\n   "));
+            }
+        }
+    };
+    list("Blocking findings of the reviewer:", blocking);
+    list("Suggestions of the reviewer (optional):", suggestions);
+    out.push_str(
+        "\n\nCheck each finding against the code, fix what is right in the current directory and \
+         say when you are done again. If a finding is wrong, say why instead of changing the code.",
+    );
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -270,6 +321,30 @@ mod tests {
         assert!(p.ends_with("Verdict nonce: 0123456789abcdef"));
         // The format example is no block of any nonce.
         assert!(!p.contains("<<<AGENTDOCK-VERDICT 0123456789abcdef>>>"));
+    }
+
+    #[test]
+    fn review_section_lists_the_findings_without_hidden_characters() {
+        let finding = |title: &str, file: Option<&str>| Finding {
+            title: title.into(),
+            category: "bug".into(),
+            file: file.map(str::to_owned),
+            line: Some(3),
+            detail: "one\ntwo".into(),
+        };
+        let auto = review_section(None, &[finding("Pa\u{202E}nic", Some("a\nb.rs"))], &[]);
+        assert!(
+            auto.contains("1. [bug] Panic\n   at a?b.rs:3\n   one\n   two\n"),
+            "{auto}"
+        );
+        assert!(!auto.contains("The user") && !auto.contains("Suggestions"));
+        let sent = review_section(Some("not this way"), &[], &[finding("Rename", None)]);
+        assert!(sent.contains("The user's note:\nnot this way\n"), "{sent}");
+        assert!(
+            sent.contains("(optional):\n1. [bug] Rename\n   one"),
+            "{sent}"
+        );
+        assert!(!sent.contains("Blocking findings"));
     }
 
     fn check(name: &str, log: Option<Vec<u8>>) -> FailedCheck {

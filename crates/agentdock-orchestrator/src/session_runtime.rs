@@ -2452,6 +2452,11 @@ impl SessionRuntime {
         self.shared.unexpected.subscribe()
     }
 
+    /// How long `shutdown` waits for a cancelled turn to end.
+    pub(crate) fn cancel_ack(&self) -> Duration {
+        self.shared.cancel_ack
+    }
+
     pub fn session_id(&self) -> &SessionId {
         &self.shared.ctx.session
     }

@@ -206,7 +206,7 @@ pub(crate) fn failed_check_names(
 }
 
 /// The `seq` of the task's latest `task.state_changed` (0: none).
-fn last_change_seq(tx: &Tx<'_>, task: &TaskId) -> Result<i64, TaskError> {
+pub(super) fn last_change_seq(tx: &Tx<'_>, task: &TaskId) -> Result<i64, TaskError> {
     tx.sql()
         .query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events \
@@ -362,11 +362,17 @@ pub(crate) fn round_history(tx: &Tx<'_>, task: &TaskId) -> Result<Vec<Round>, Ta
     Ok(rounds)
 }
 
-fn stop_message(reason: RepairStopReason, max: u8, failing: &BTreeSet<String>) -> String {
+/// `what`: the failure that repeated, as the start of a sentence.
+pub(super) fn stop_message(
+    reason: RepairStopReason,
+    max: u8,
+    what: &str,
+    failing: &BTreeSet<String>,
+) -> String {
     match reason {
         RepairStopReason::MaxRounds => format!("more than {max} repair rounds"),
         RepairStopReason::SameFailureTwice => format!(
-            "the same checks failed twice in a row: {}",
+            "{what} twice in a row: {}",
             failing.iter().cloned().collect::<Vec<_>>().join(", ")
         ),
     }
@@ -451,7 +457,12 @@ impl TaskService {
                     failing: failing.clone(),
                 });
                 if let Some(reason) = stop_reason(&history, max) {
-                    return Ok(Some(Err(stop_message(reason, max, &failing))));
+                    return Ok(Some(Err(stop_message(
+                        reason,
+                        max,
+                        "the same checks failed",
+                        &failing,
+                    ))));
                 }
                 let p = change(
                     TaskState::Verifying,

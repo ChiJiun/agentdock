@@ -29,6 +29,7 @@
     "worktree_changed_after_checks",
     "unverified_items",
     "reviewer_running",
+    "no_mergeable_verdict",
     "checks_config_invalid",
     "sensitive_files",
     "bad_message",
