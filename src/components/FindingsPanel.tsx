@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type R
 import { useStoreChanges } from '../hooks/useStoreChanges';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
-import { reviewFindings, reviewRerun, reviewSendBack, type Finding, type FindingsView, type VerdictView } from '../ipc/review';
+import { reviewFindings, reviewRerun, reviewSendBack, type Finding, type FindingsView, type ReviewerStatus, type VerdictView } from '../ipc/review';
 import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
 import { ipcErrorCode } from '../ipc/trust';
 import { useTaskActionRunner } from './TaskActions';
@@ -27,6 +27,17 @@ const VERDICT_HEADINGS: Readonly<Record<VerdictView['verdict'], MessageKey>> = {
   blocking: 'review.blocking',
   unparseable: 'review.unparseable',
 };
+const REVIEWER_TEXT = {
+  stuck: 'review.reviewerStuck',
+  closing: 'review.closing',
+  denied: 'review.denialLimit',
+  running: 'review.running',
+} as const satisfies Record<string, MessageKey>;
+
+/** One phase at a time: a round that is over (`closing`) is not running, and what the view shows is its own result. */
+function phaseOf(r: ReviewerStatus): keyof typeof REVIEWER_TEXT {
+  return r.close_failed ? 'stuck' : r.closing ? 'closing' : r.denial_limit ? 'denied' : 'running';
+}
 
 function messageOf(err: unknown): string {
   return typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
@@ -206,6 +217,7 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
     void run(() => reviewRerun(task.task_id), button, describe).then(ok => { if (ok) invalidate(); });
   };
 
+  const phase = reviewer && phaseOf(reviewer);
   const verdict = view?.verdict ?? null;
   const failure = view?.failure ?? null;
   // Only then can the user follow a "run the review again" or "send it back".
@@ -222,19 +234,14 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
     {view === null && loadError === null && <p>{tr('review.loading')}</p>}
     <div role="status">
       {done !== null && <p>{tr(DONE[done].text)}</p>}
-      {reviewer !== null && (reviewer.close_failed
-        ? <p>{tr('review.reviewerStuck')}</p>
-        : <>
-          <p>{tr('review.running')}</p>
-          {reviewer.denial_limit && <p>{tr('review.denialLimit')}</p>}
-          <p><small>{tr('review.runningLimit')}</small></p>
-        </>)}
+      {phase !== null && <p>{tr(REVIEWER_TEXT[phase])}</p>}
+      {phase === 'running' && <p><small>{tr('review.runningLimit')}</small></p>}
       {failure !== null && <div className="review-failure">
         <p>{tr(`review.failure.${failure.code}`)}</p>
         {failure.detail !== null && <p className="finding-detail">{failure.detail}</p>}
         {canAct && <p>{tr(`review.failure.${failure.code}.nextStep`)}</p>}
       </div>}
-      {verdict !== null && inReview && !left && reviewer?.close_failed === false && <p>{tr('review.lastWhileRunning')}</p>}
+      {verdict !== null && inReview && !left && phase === 'running' && <p>{tr('review.lastWhileRunning')}</p>}
       {verdict !== null && <p><strong>{tr(VERDICT_HEADINGS[verdict.verdict])}</strong></p>}
     </div>
     {view !== null && verdict === null && reviewer === null && failure === null && <p>{tr('review.empty')}</p>}
@@ -245,7 +252,7 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
       <p><small>{tr('review.commit', { sha: verdict.head_sha.slice(0, 12) })}</small></p>
       {verdict.error !== null && <p>{tr(`review.verdictError.${verdict.error}`)}</p>}
       {verdict.error !== null && canAct && <p>{tr('review.verdictError.nextStep')}</p>}
-      {inReview && verdict.current && verdict.verdict === 'mergeable' && <p>{tr('review.noPrStep')}</p>}
+      {canAct && verdict.current && verdict.verdict === 'mergeable' && <p>{tr('review.noPrStep')}</p>}
       <FindingList kind="blocking" heading={tr('review.blockingList', { count: verdict.blocking.length })} tag={tr('review.tag.blocking')} findings={verdict.blocking}/>
       <FindingList kind="suggestion" heading={tr('review.suggestionList', { count: verdict.suggestions.length })} tag={tr('review.tag.suggestion')} findings={verdict.suggestions}/>
     </section>}

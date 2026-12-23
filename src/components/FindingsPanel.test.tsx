@@ -29,7 +29,7 @@ let container: HTMLDivElement | undefined;
 const EMPTY: FindingsView = { verdict: null, reviewer: null, failure: null };
 const BLOCKING = fixture.view.verdict as unknown as VerdictView;
 const MERGEABLE: VerdictView = { ...BLOCKING, verdict: 'mergeable', blocking: [] };
-const RUNNING = { close_failed: false, denial_limit: false };
+const RUNNING = { close_failed: false, denial_limit: false, closing: false };
 
 function task(state: TaskState = 'review', extra: Partial<TaskView> = {}): TaskView {
   return { ...(taskFixture.view as TaskView), state, interruption: null, acceptance: null, ...extra };
@@ -170,18 +170,20 @@ describe('FindingsPanel content', () => {
 
 describe('FindingsPanel reviewer state', () => {
   it('reviewer_close_failed_says_pause_or_cancel', async () => {
-    only({ ...EMPTY, reviewer: { close_failed: true, denial_limit: false } });
+    only({ ...EMPTY, reviewer: { close_failed: true, denial_limit: false, closing: false } });
     const { page } = await render();
     expect(page.textContent).toContain('Pause or cancel the task to close it');
     expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
-    expect(page.textContent).not.toContain('stopped after repeated denials');
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.denialLimit']);
   });
 
   it('reviewer_denial_limit_shows_auto_close_note', async () => {
-    only({ ...EMPTY, reviewer: { close_failed: false, denial_limit: true } });
+    only({ ...EMPTY, reviewer: { close_failed: false, denial_limit: true, closing: false } });
     const { page } = await render();
-    expect(page.textContent).toContain('stopped after repeated denials');
+    expect(page.textContent).toContain(catalogs['en-US']['review.denialLimit']);
     expect(page.textContent).toContain('closes it shortly');
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.running']);
+    expect(page.textContent).not.toContain('30 minutes');
     expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
     expect(page.textContent).not.toContain('Pause or cancel the task to close it');
   });
@@ -190,7 +192,7 @@ describe('FindingsPanel reviewer state', () => {
     only(EMPTY);
     const { page } = await render();
     expect(page.textContent).not.toContain('Pause or cancel the task to close it');
-    expect(page.textContent).not.toContain('stopped after repeated denials');
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.denialLimit']);
     await type(page, 'fix it');
     expect(reviewButtons(page).map(b => b.disabled)).toEqual([false, false, false]);
   });
@@ -401,8 +403,8 @@ describe('FindingsPanel wording by task state', () => {
     ['running', null],
     ['failed', null],
     ['completed', null],
-    ['review', { close_failed: true, denial_limit: false }],
-    ['review', { close_failed: false, denial_limit: false }],
+    ['review', { close_failed: true, denial_limit: false, closing: false }],
+    ['review', { close_failed: false, denial_limit: false, closing: false }],
   ] as const)('does not call the latest verdict an earlier round: %s %o', async (state, reviewer) => {
     for (const locale of ['en-US', 'zh-TW'] as const) {
       only({ ...EMPTY, verdict: OLD, reviewer });
@@ -590,7 +592,7 @@ describe('FindingsPanel state across changes', () => {
 describe('FindingsPanel P8-3b follow-up', () => {
   const T = task().task_id;
   const LOCALES = ['en-US', 'zh-TW'] as const;
-  const STUCK = { close_failed: true, denial_limit: false };
+  const STUCK = { close_failed: true, denial_limit: false, closing: false };
 
   it.each(LOCALES)('a failure with a reviewer that did not close gives the reason but no next step (%s)', async locale => {
     const text = catalogs[locale];
@@ -644,6 +646,56 @@ describe('FindingsPanel P8-3b follow-up', () => {
     views[T] = { ...EMPTY, verdict: old, reviewer: RUNNING };
     await rerender(task('running'));
     expect(page.textContent).not.toContain(text);
+  });
+
+  it.each(LOCALES)('a round that is over is never called running, nor its result an earlier one (%s)', async locale => {
+    const text = catalogs[locale];
+    const own: VerdictView = { ...MERGEABLE, verdict: 'unparseable', error: 'turn_not_ended', suggestions: [], current: false };
+    const closing = (denial_limit: boolean) => ({ close_failed: false, denial_limit, closing: true });
+    const cases: FindingsView[] = [
+      { verdict: { ...MERGEABLE, current: false }, reviewer: closing(false), failure: null },
+      { verdict: { ...own, error: 'denial_limit' }, reviewer: closing(true), failure: null },
+      ...REVIEW_FAILURE_CODES.flatMap(code => [false, true].flatMap(denial => [own, null].map(verdict => (
+        { verdict, reviewer: closing(denial), failure: { code, detail: null } })))),
+    ];
+    const views: Record<string, FindingsView> = {};
+    backend(views);
+    const { page } = await render(task(), locale);
+    await type(page, 'please fix');
+    for (const [n, view] of cases.entries()) {
+      views[T] = view;
+      await storeChanged(n + 2);
+      const status = page.querySelector('[role="status"]')!.textContent!;
+      expect(status).toContain(text['review.closing']);
+      for (const wrong of ['review.running', 'review.runningLimit', 'review.denialLimit', 'review.lastWhileRunning', 'review.reviewerStuck'] as const) {
+        expect(status, `${wrong} in ${JSON.stringify(view)}`).not.toContain(text[wrong]);
+      }
+      if (view.failure !== null) {
+        expect(status).toContain(text[`review.failure.${view.failure.code}`]);
+        expect(status).not.toContain(text[`review.failure.${view.failure.code}.nextStep`]);
+      }
+      expect(page.textContent).not.toContain(text['review.verdictError.nextStep']);
+      expect([...page.querySelectorAll<HTMLButtonElement>('.composer-buttons button')].map(b => b.disabled)).toEqual([true, true, true]);
+    }
+    views[T] = { ...cases[0]!, reviewer: null };
+    await storeChanged(99);
+    expect(page.textContent).not.toContain(text['review.closing']);
+  });
+
+  it('does not offer the send back again right after it succeeded, while the task still shows as in review', async () => {
+    let reads = 0;
+    // The view is not read back yet: the panel still holds the current verdict.
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command !== 'review_findings') return Promise.resolve();
+      reads += 1;
+      return reads === 1 ? Promise.resolve({ ...EMPTY, verdict: MERGEABLE }) : new Promise(() => undefined);
+    });
+    const { page } = await render();
+    expect(page.textContent).toContain(catalogs['en-US']['review.noPrStep']);
+    await type(page, 'please fix');
+    await click(button(page, 'Send back'));
+    expect(page.textContent).toContain(catalogs['en-US']['review.sendBack.done']);
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.noPrStep']);
   });
 
   it.each(LOCALES)('the hint says the note is required and names findings only when they are sent (%s)', async locale => {

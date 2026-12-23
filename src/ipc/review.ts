@@ -37,10 +37,14 @@ export interface VerdictView {
   suggestions: Finding[];
 }
 
-/** A reviewer is open: every review command is refused. `close_failed`: only pause or cancel closes it. */
+/**
+ * A reviewer is open: every review command is refused. `close_failed`: only pause or cancel closes it. `closing`: its
+ * round is over and it is being closed, so `verdict` and `failure` are that round's own.
+ */
 export interface ReviewerStatus {
   close_failed: boolean;
   denial_limit: boolean;
+  closing: boolean;
 }
 
 export interface FindingsView {
@@ -79,7 +83,8 @@ export function isFindingsView(v: unknown): v is FindingsView {
   if (!isObj(v)) return false;
   const { reviewer: r, failure: f } = v;
   return (v.verdict === null || isVerdictView(v.verdict)) &&
-    (r === null || (isObj(r) && typeof r.close_failed === 'boolean' && typeof r.denial_limit === 'boolean')) &&
+    (r === null || (isObj(r) && typeof r.close_failed === 'boolean' && typeof r.denial_limit === 'boolean' &&
+      typeof r.closing === 'boolean')) &&
     (f === null || (isObj(f) && oneOf(REVIEW_FAILURE_CODES, f.code) && (f.detail === null || typeof f.detail === 'string')));
 }
 

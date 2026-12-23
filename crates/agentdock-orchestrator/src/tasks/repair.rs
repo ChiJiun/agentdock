@@ -82,18 +82,43 @@ fn phase_of(trigger: &str) -> Option<TaskState> {
     }
 }
 
-/// T22, T27 and T38 in `seq` order (the input order does not matter), each with the `seq` at
-/// which the task last entered the phase it left. A "Retry" (T47, `retry_requested`) starts the
-/// count again: the rounds before the last one never count (owner decision, #227).
+/// The `seq` of the latest `trigger` (0: none).
+fn last_seq_of(changes: &[StateChange], trigger: TaskTrigger) -> i64 {
+    changes
+        .iter()
+        .filter(|c| c.trigger == trigger.as_str())
+        .map(|c| c.seq)
+        .max()
+        .unwrap_or(0)
+}
+
+/// The rounds that count: those after the last "Retry" (T47, `retry_requested`), which starts the
+/// count again (owner decision, #227).
 pub(crate) fn round_events(changes: &[StateChange]) -> Vec<RoundEvent> {
+    let retried = last_seq_of(changes, TaskTrigger::RetryRequested);
+    let mut rounds = all_rounds(changes);
+    rounds.retain(|r| r.seq > retried);
+    rounds
+}
+
+/// The latest T27 whose text the agent still needs when it never got it: unlike the count, it
+/// outlives a "Retry" (the relaunch that was to carry the user's note may be what failed), but not
+/// a later T28, with which the user accepted the work.
+fn last_send_back(changes: &[StateChange]) -> Option<RoundEvent> {
+    let accepted = last_seq_of(changes, TaskTrigger::ReviewPassed);
+    all_rounds(changes)
+        .into_iter()
+        .rfind(|r| r.phase == TaskState::Review && r.seq > accepted)
+}
+
+/// Every T22, T27 and T38 in `seq` order (the input order does not matter), each with the `seq` at
+/// which the task last entered the phase it left.
+fn all_rounds(changes: &[StateChange]) -> Vec<RoundEvent> {
     let mut sorted: Vec<&StateChange> = changes.iter().collect();
     sorted.sort_by_key(|c| c.seq);
     let mut entered: BTreeMap<&str, i64> = BTreeMap::new();
     let mut out = Vec::new();
     for c in sorted {
-        if c.trigger == TaskTrigger::RetryRequested.as_str() {
-            out.clear();
-        }
         if let Some(phase) = phase_of(&c.trigger) {
             let window_start = entered.get(c.from.as_str()).copied().unwrap_or(0);
             out.push(RoundEvent {
@@ -218,11 +243,25 @@ pub(super) fn last_change_seq(tx: &Tx<'_>, task: &TaskId) -> Result<i64, TaskErr
         .map_err(sqlite!())
 }
 
-/// The task's latest round when no prompt of the orchestrator (`origin` `orchestrator` or
-/// `handoff`) was submitted to a coding session after it, i.e. the round's prompt never reached
-/// the agent (the session was busy or closed, the task was paused, the app stopped). A reviewer's
-/// brief is no delivery. Read from the events alone: an unsent prompt writes nothing, a sent one
-/// is `session.prompt_submitted` (persist_then_act). A Retry (T47) leaves no round.
+/// Whether a prompt of the orchestrator (`origin` `orchestrator` or `handoff`) was submitted to a
+/// coding session after `seq`; without one, the prompt of a round written there never reached the
+/// agent (the session was busy or closed, the task was paused, a launch failed, the app stopped).
+/// A reviewer's brief is no delivery. Read from the events alone: an unsent prompt writes nothing,
+/// a sent one is `session.prompt_submitted` (persist_then_act).
+fn prompted_after(tx: &Tx<'_>, task: &TaskId, seq: i64) -> Result<bool, TaskError> {
+    tx.sql()
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 \
+             AND type = 'session.prompt_submitted' AND seq > CAST(?2 AS INTEGER) \
+             AND json_extract(envelope_json, '$.payload.origin') IN ('orchestrator', 'handoff') \
+             AND session_id NOT IN (SELECT session_id FROM sessions WHERE role = 'review'))",
+            [task.as_str(), &seq.to_string()],
+            |r| r.get(0),
+        )
+        .map_err(sqlite!())
+}
+
+/// The latest round that counts ([`round_events`]) when its prompt never reached the agent.
 pub(super) fn undelivered_round(
     tx: &Tx<'_>,
     task: &TaskId,
@@ -230,45 +269,35 @@ pub(super) fn undelivered_round(
     let Some(round) = round_events(&state_changes(tx, task)?).pop() else {
         return Ok(None);
     };
-    let delivered: bool = tx
-        .sql()
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 \
-             AND type = 'session.prompt_submitted' AND seq > CAST(?2 AS INTEGER) \
-             AND json_extract(envelope_json, '$.payload.origin') IN ('orchestrator', 'handoff') \
-             AND session_id NOT IN (SELECT session_id FROM sessions WHERE role = 'review'))",
-            [task.as_str(), &round.seq.to_string()],
-            |r| r.get(0),
-        )
-        .map_err(sqlite!())?;
-    Ok((!delivered).then_some(round))
+    Ok((!prompted_after(tx, task, round.seq)?).then_some(round))
 }
 
-/// What an [`undelivered_round`] would have told the implementation agent.
-enum Undelivered {
-    /// T22: its failed local checks.
-    Checks(Vec<(String, LatestRun)>),
-    /// T27: the whole section, built from the stored note and verdict.
-    Review(String),
+/// What never reached the implementation agent. Nothing for a T38 (its text belongs to P8-4).
+struct Undelivered {
+    /// The latest T27 ([`last_send_back`]): the whole section, from the stored note and verdict.
+    review: Option<String>,
+    /// The failed local checks of the latest round, a T22 after the last Retry (after a Retry the
+    /// checks run again anyway).
+    checks: Option<Vec<(String, LatestRun)>>,
 }
 
-/// `None`: nothing to resend, also for a T38 round (its text belongs to P8-4).
-fn undelivered(tx: &Tx<'_>, task: &TaskId) -> Result<Option<Undelivered>, TaskError> {
-    let Some(round) = undelivered_round(tx, task)? else {
-        return Ok(None);
+fn undelivered(tx: &Tx<'_>, task: &TaskId) -> Result<Undelivered, TaskError> {
+    let review = match last_send_back(&state_changes(tx, task)?) {
+        Some(round) if !prompted_after(tx, task, round.seq)? => stored_send_back(tx, task, &round)?,
+        _ => None,
     };
-    Ok(match round.phase {
-        TaskState::Verifying => {
+    let checks = match undelivered_round(tx, task)? {
+        Some(round) if round.phase == TaskState::Verifying => {
             let runs = latest_runs(tx, task, CheckOrigin::Local, round.window_start, round.seq)?;
-            Some(Undelivered::Checks(
+            Some(
                 runs.into_iter()
                     .filter(|(_, run)| run.state == "failed")
                     .collect(),
-            ))
+            )
         }
-        TaskState::Review => stored_send_back(tx, task, &round)?.map(Undelivered::Review),
         _ => None,
-    })
+    };
+    Ok(Undelivered { review, checks })
 }
 
 /// One failed check as the repair prompt names it, its log read from the stored artifact.
@@ -517,30 +546,30 @@ impl TaskService {
         Ok(())
     }
 
-    /// Owner decision (#227, "resend the failures"): the section that the first prompt of a
-    /// resumed or relaunched session carries when the latest round's prompt never reached an
-    /// agent ([`undelivered_round`]). For T22 built as [`TaskService::repair`] builds it: each log
-    /// read again from its artifact, cut to its last 8 KiB and redacted with the app's redactor;
-    /// for T27 from the stored note and verdict ([`stored_send_back`]). It writes nothing, so the
-    /// round count is unchanged. A store error is logged and the handoff goes alone, as before.
+    /// Owner decision (#227, "resend the failures"): what the first prompt of a session launched
+    /// by a resume or a Retry adds when a round's prompt never reached an agent ([`undelivered`]).
+    /// The T27 comes from the stored note and verdict ([`stored_send_back`]); the T22 is built as
+    /// [`TaskService::repair`] builds it: each log read again from its artifact, cut to its last
+    /// 8 KiB and redacted with the app's redactor. It writes nothing, so the round count is
+    /// unchanged. A store error is logged and the handoff goes alone; that handoff then counts as
+    /// the delivery (a known limit, P8-3 "PR 3c").
     pub(crate) async fn undelivered_repair(&self, task: &TaskId) -> Option<String> {
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         let root = self.inner.deps.artifacts.root().to_path_buf();
         let redactor = Arc::clone(&self.inner.deps.redactor);
         let read = blocking(move || {
-            Ok(match run_tx(&store, |tx| undelivered(tx, &id))? {
-                None => None,
-                Some(Undelivered::Review(body)) => Some(body),
-                Some(Undelivered::Checks(runs)) => {
-                    let failed: Vec<_> = runs
-                        .into_iter()
-                        .map(|(name, run)| {
-                            failed_check(&root, name, run.exit_code, run.artifact.as_ref())
-                        })
-                        .collect();
-                    Some(prompts::repair_section(&redactor, &failed))
-                }
-            })
+            let Undelivered { review, checks } = run_tx(&store, |tx| undelivered(tx, &id))?;
+            let checks = checks.map(|runs| {
+                let failed: Vec<_> = runs
+                    .into_iter()
+                    .map(|(name, run)| {
+                        failed_check(&root, name, run.exit_code, run.artifact.as_ref())
+                    })
+                    .collect();
+                prompts::repair_section(&redactor, &failed)
+            });
+            let sections: Vec<String> = review.into_iter().chain(checks).collect();
+            Ok((!sections.is_empty()).then(|| sections.join("\n\n")))
         })
         .await;
         match read {
@@ -931,6 +960,34 @@ mod tests {
         assert_eq!(rounds.len(), 1, "{rounds:?}");
         assert_eq!((rounds[0].seq, rounds[0].window_start), (13, 12));
         assert_eq!(round_events(&changes[..5]).len(), 1, "before the retry");
+    }
+
+    #[test]
+    fn the_last_send_back_outlives_a_retry_but_not_a_passed_review() {
+        let seq =
+            |changes: &[StateChange]| last_send_back(changes).map(|r| (r.seq, r.window_start));
+        let mut changes = vec![
+            change(5, "checks_passed", "verifying", "review"),
+            change(6, "review_blocking_findings", "review", "running"),
+            change(7, "unrecoverable_error", "running", "failed"),
+            change(8, "retry_requested", "failed", "queued"),
+        ];
+        assert_eq!(seq(&changes), Some((6, 5)));
+        assert!(round_events(&changes).is_empty(), "it no longer counts");
+        changes.push(change(12, "checks_failed", "verifying", "running"));
+        assert_eq!(
+            seq(&changes),
+            Some((6, 5)),
+            "a later T22 does not replace it"
+        );
+        changes.push(change(14, "checks_passed", "verifying", "review"));
+        changes.push(change(15, "review_blocking_findings", "review", "running"));
+        assert_eq!(seq(&changes), Some((15, 14)), "a later T27 does");
+        changes.push(change(18, "review_passed", "review", "pr"));
+        assert_eq!(seq(&changes), None);
+        assert_eq!(seq(&history()), None);
+        assert_eq!(seq(&history()[..8]), Some((6, 5)));
+        assert_eq!(seq(&[]), None);
     }
 
     #[test]

@@ -27,7 +27,7 @@ describe('review IPC (P8-3b)', () => {
   it('fixture_view_matches_type_guard', () => {
     expect(isFindingsView(fixture.view)).toBe(true);
     expect(isFindingsView({ verdict: null, reviewer: null, failure: null })).toBe(true);
-    expect(isFindingsView({ verdict: null, reviewer: { close_failed: true, denial_limit: false }, failure: null })).toBe(true);
+    expect(isFindingsView({ verdict: null, reviewer: fixture.reviewer, failure: null })).toBe(true);
     const unparseable = { ...fixture.view.verdict, verdict: 'unparseable', error: 'no_block', blocking: [], suggestions: [] };
     expect(isFindingsView({ ...fixture.view, verdict: unparseable })).toBe(true);
   });
@@ -45,7 +45,9 @@ describe('review IPC (P8-3b)', () => {
       'a finding without a title': verdict({ blocking: [{ ...v.verdict.blocking[0], title: null }] }),
       'a line that is no number': verdict({ blocking: [{ ...v.verdict.blocking[0], line: '3' }] }),
       'an unknown failure code': { ...v, failure: { code: 'other', detail: null } },
-      'a reviewer without close_failed': { ...v, reviewer: { denial_limit: true } },
+      'a reviewer without close_failed': { ...v, reviewer: { ...fixture.reviewer, close_failed: undefined } },
+      'a reviewer without denial_limit': { ...v, reviewer: { ...fixture.reviewer, denial_limit: undefined } },
+      'a reviewer without closing': { ...v, reviewer: { ...fixture.reviewer, closing: undefined } },
       'a missing reviewer': { verdict: null, failure: null },
     })) {
       expect(isFindingsView(bad), name).toBe(false);

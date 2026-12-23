@@ -17,7 +17,7 @@ use super::phase_exit::acknowledgement;
 use super::prompts::review_section;
 use super::repair::{last_change_seq, round_history, stop_message, undelivered_round, RoundEvent};
 use super::review_events::write_note;
-use super::review_view::{in_current_review, latest_verdict, RecordedVerdict};
+use super::review_view::{in_current_review, latest_verdict, verdict_before, RecordedVerdict};
 use super::scheduler::{failure, known_secrets};
 use super::stop::{stop_reason, Round};
 use super::{
@@ -88,8 +88,8 @@ pub(super) fn stored_send_back(
             |r| r.get(0),
         )
         .map_err(|e| TaskError::Store(agentdock_store::Error::Sqlite(e)))?;
-    let (blocking, mut suggestions) = latest_verdict(tx, task)?
-        .filter(|v| v.seq > round.window_start && v.seq < round.seq)
+    let (blocking, mut suggestions) = verdict_before(tx, task, round.seq)?
+        .filter(|v| v.seq > round.window_start)
         .and_then(|v| v.findings)
         .map_or_else(Default::default, |f| (f.blocking, f.suggestions));
     if note.is_none() {
@@ -192,7 +192,7 @@ impl TaskService {
     /// Never refused by the repair limit, which only stops rounds nobody asked for; the round
     /// counts for later ones. The prompt (and a relaunch, when the session is gone) runs in the
     /// background after the lock is released. The note is stored with the T27, so that the next
-    /// resume hands it over when that prompt was never sent ([`stored_send_back`]).
+    /// resume or Retry hands it over when that prompt was never sent ([`stored_send_back`]).
     pub async fn review_send_back(&self, task: &TaskId, note: &str) -> Result<(), TaskError> {
         if !valid_text(note) {
             return Err(TaskError::BadObjective);
