@@ -2188,7 +2188,7 @@ async fn send_back_hands_over_the_note_and_the_findings() {
         review_fault: Some(Arc::new(move |f| {
             f == ReviewFault::Prepare && b.load(Ordering::SeqCst)
         })),
-        ..TaskTestHooks::default()
+        ..exit_unnoticed()
     };
     let fx = Fx::with("rv-send-back", opts(verdict_edit(suggestion), hooks)).await;
     let task = to_review(&fx).await;
@@ -2245,6 +2245,16 @@ const ADAPTER_VAR: &str = "AGENTDOCK_P83B3C_TEST_AUTH";
 const APP_SECRET: &str = "known-app-secret-0123456789";
 const ADAPTER_SECRET: &str = "known-adapter-secret-9876543210";
 
+/// Holds the unexpected-close watcher for good. It writes nothing while the task is in `review`, but
+/// one that is late on a loaded host would find the task `running` after the T27 and pause it (T14)
+/// before the relaunch these tests are about.
+fn exit_unnoticed() -> TaskTestHooks {
+    TaskTestHooks {
+        watcher_before_lock: Some(Arc::new(Notify::new())),
+        ..TaskTestHooks::default()
+    }
+}
+
 /// Resumes the paused task and returns the first prompt of the session the resume launches.
 async fn resume_handoff(fx: &Fx, task: &TaskId) -> EventEnvelope {
     let n = prompts(&fx.task_events(task)).len();
@@ -2277,7 +2287,7 @@ async fn undelivered_send_back_is_resent_once_on_resume() {
     let (held, release, gate) = gate_nth(3);
     let hooks = TaskTestHooks {
         before_trust_check: Some(gate),
-        ..TaskTestHooks::default()
+        ..exit_unnoticed()
     };
     let mut o = opts(verdict_edit(suggestion), hooks);
     o.secrets = vec![APP_SECRET.to_owned()];
@@ -2366,7 +2376,7 @@ async fn undelivered_send_back_survives_a_failed_relaunch_and_retry() {
             cfg.command.args = vec!["--scenario".into(), "exit-early".into()];
         }
     });
-    let fx = Fx::with("rv-resend-retry", opts(edit, TaskTestHooks::default())).await;
+    let fx = Fx::with("rv-resend-retry", opts(edit, exit_unnoticed())).await;
     let task = to_review(&fx).await;
     fx.wait_review_settled(&task).await;
     let coding = fx.sessions(&task)[0].id.clone();
