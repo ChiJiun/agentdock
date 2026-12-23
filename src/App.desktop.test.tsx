@@ -1025,6 +1025,37 @@ describe('desktop shell (Tauri mode)', () => {
     expect(note().value).toBe('half written');
   });
 
+  it('a sent note is not offered again after a tab switch, and the next stay in review can send one', async () => {
+    data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
+    const page = await render();
+    await click(sidebarTask(page, 'Reviewing'));
+    const note = () => q(page, '.findings-panel textarea') as HTMLTextAreaElement;
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    const type = (text: string) => act(async () => { set.call(note(), text); note().dispatchEvent(new Event('input', { bubbles: true })); });
+    const moveTo = async (state: 'running' | 'review') => {
+      data.tasks = data.tasks.map(t => t.task_id === 't6' ? { ...t, state } : t);
+      await click(button(page, 'Pause')); // reads the list again
+      await flush();
+    };
+    await type('please fix');
+    await click(button(page, 'Send back'));
+    await click(button(page, 'Changes'));
+    await click(button(page, 'Findings'));
+    await flush();
+    expect(note().value).toBe('');
+    await type('again');
+    expect((button(page, 'Send back') as HTMLButtonElement).disabled).toBe(true);
+    await type('');
+    expect(calls('review_send_back')).toEqual([['review_send_back', { taskId: 't6', note: 'please fix' }]]);
+    // The panel is not mounted while the task runs and comes back.
+    await click(button(page, 'Changes'));
+    await moveTo('running');
+    expect(q(page, '.findings-panel')).toBeNull();
+    await moveTo('review');
+    await type('second round');
+    expect((button(page, 'Send back') as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it('canDefine is true only in queued, preparing and running', async () => {
     data.tasks = TASK_STATES.map(state => ({
       ...task(`s-${state}`, 'p1', state, `[${state}]`),

@@ -10,14 +10,15 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentdock_core::payload::session::ReviewVerdict;
-use agentdock_core::{ActorKind, TaskId, TaskState, TaskTrigger};
+use agentdock_core::{ActorKind, SessionId, TaskId, TaskState, TaskTrigger};
 use agentdock_store::{TaskRow, Tx};
 
 use super::phase_exit::acknowledgement;
 use super::prompts::review_section;
-use super::repair::{last_change_seq, round_history, stop_message};
+use super::repair::{last_change_seq, round_history, stop_message, undelivered_round, RoundEvent};
+use super::review_events::write_note;
 use super::review_view::{in_current_review, latest_verdict, RecordedVerdict};
-use super::scheduler::failure;
+use super::scheduler::{failure, known_secrets};
 use super::stop::{stop_reason, Round};
 use super::{
     blocking, change, run_tx, transition, valid_text, PhaseExit, TaskError, TaskGuard, TaskService,
@@ -45,6 +46,63 @@ fn write_send_back(
     );
     transition(tx, store, task, p, ActorKind::Orchestrator, None)?;
     last_change_seq(tx, task)
+}
+
+/// The task's latest coding session, read in the caller's transaction.
+fn coding_session(tx: &Tx<'_>, task: &TaskId) -> Result<Option<SessionId>, TaskError> {
+    let id: Option<String> = tx
+        .sql()
+        .query_row(
+            "SELECT (SELECT session_id FROM sessions WHERE task_id = ?1 \
+             AND role IN ('primary', 'repair') ORDER BY rowid DESC LIMIT 1)",
+            [task.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(|e| TaskError::Store(agentdock_store::Error::Sqlite(e)))?;
+    Ok(id.and_then(|id| SessionId::parse(&id).ok()))
+}
+
+/// What the T27 `round` hands over, read back from the store: the user's note as it was stored
+/// ([`write_note`], redacted) and the findings of the verdict of that stay in `review`; the
+/// suggestions only with a note, as the two writers of T27 below send them. `None`: neither is
+/// stored.
+pub(super) fn stored_send_back(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    round: &RoundEvent,
+) -> Result<Option<String>, TaskError> {
+    let note: Option<String> = tx
+        .sql()
+        .query_row(
+            "SELECT (SELECT json_extract(envelope_json, '$.payload.content.text') FROM events \
+             WHERE task_id = ?1 AND type = 'session.summary_recorded' \
+             AND json_extract(envelope_json, '$.payload.source') = 'user_written' \
+             AND json_extract(envelope_json, '$.payload.purpose') = 'handoff' \
+             AND seq > CAST(?2 AS INTEGER) AND seq < CAST(?3 AS INTEGER) \
+             ORDER BY seq DESC LIMIT 1)",
+            [
+                task.as_str(),
+                &round.window_start.to_string(),
+                &round.seq.to_string(),
+            ],
+            |r| r.get(0),
+        )
+        .map_err(|e| TaskError::Store(agentdock_store::Error::Sqlite(e)))?;
+    let (blocking, mut suggestions) = latest_verdict(tx, task)?
+        .filter(|v| v.seq > round.window_start && v.seq < round.seq)
+        .and_then(|v| v.findings)
+        .map_or_else(Default::default, |f| (f.blocking, f.suggestions));
+    if note.is_none() {
+        suggestions.clear();
+        if blocking.is_empty() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(review_section(
+        note.as_deref(),
+        &blocking,
+        &suggestions,
+    )))
 }
 
 impl TaskService {
@@ -133,7 +191,8 @@ impl TaskService {
     /// of this stay in `review`, its findings (suggestions too: the user decided to send them).
     /// Never refused by the repair limit, which only stops rounds nobody asked for; the round
     /// counts for later ones. The prompt (and a relaunch, when the session is gone) runs in the
-    /// background after the lock is released.
+    /// background after the lock is released. The note is stored with the T27, so that the next
+    /// resume hands it over when that prompt was never sent ([`stored_send_back`]).
     pub async fn review_send_back(&self, task: &TaskId, note: &str) -> Result<(), TaskError> {
         if !valid_text(note) {
             return Err(TaskError::BadObjective);
@@ -145,6 +204,13 @@ impl TaskService {
             self.clone(),
         );
         let note = note.to_owned();
+        let secrets = self
+            .adapter_of(task)
+            .await?
+            .and_then(|id| (self.inner.deps.adapters)(&id))
+            .map(|adapter| known_secrets(&adapter))
+            .unwrap_or_default();
+        let redactor = self.inner.deps.redactor.with_extra_known_secrets(&secrets);
         let back = blocking(move || {
             run_tx(&store, |tx| {
                 let row = this.review_gate(tx, &id, "sending the task back")?;
@@ -157,6 +223,15 @@ impl TaskService {
                     findings.as_ref().map_or(&[][..], |f| &f.blocking),
                     findings.as_ref().map_or(&[][..], |f| &f.suggestions),
                 );
+                match coding_session(tx, &id)? {
+                    Some(session) => {
+                        let ids = (&row.project_id, &id, &session);
+                        write_note(tx, &store, ids, &redactor, &note)?;
+                    }
+                    // Without a coding session there was nothing to review: not reachable, and
+                    // no reason to keep the user in `review`.
+                    None => tracing::error!(task_id = %id.as_str(), "send-back note not stored: no coding session"),
+                }
                 let round = write_send_back(tx, &store, &id)?;
                 Ok(SendBack { round, body })
             })
@@ -225,6 +300,13 @@ impl TaskService {
                     .map(|f| f.category.clone())
                     .collect();
                 let mut history = round_history(tx, &id)?;
+                // Findings that never reached the agent cannot have been ignored by it: such a
+                // round is no "same categories twice", but it still counts towards `max`.
+                if undelivered_round(tx, &id)?.is_some() {
+                    if let Some(last) = history.last_mut() {
+                        last.failing.clear();
+                    }
+                }
                 history.push(Round {
                     phase: TaskState::Review,
                     failing: failing.clone(),

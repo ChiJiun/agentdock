@@ -12,7 +12,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import taskFixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import fixture from '../../src-tauri/tests/fixtures/ipc/findings_view.json';
-import { FindingsPanel, REVIEW_POLL_MS } from './FindingsPanel';
+import { FindingsPanel, REVIEW_POLL_MS, type ReviewDrafts } from './FindingsPanel';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
@@ -161,6 +161,7 @@ describe('FindingsPanel content', () => {
     only({ ...EMPTY, failure: { code, detail: 'the host said why' } });
     const { page } = await render();
     expect(page.textContent).toContain(catalogs['en-US'][`review.failure.${code}`]);
+    expect(page.textContent).toContain(catalogs['en-US'][`review.failure.${code}.nextStep`]);
     expect(page.textContent).toContain('the host said why');
     expect(page.textContent).not.toContain('No review yet');
     expect(button(page, 'Rerun review')!.disabled).toBe(code === 'no_tested_commit');
@@ -571,7 +572,7 @@ describe('FindingsPanel state across changes', () => {
 
   it('keeps the note per task in `drafts` across a remount, and drops it once sent', async () => {
     only(EMPTY);
-    const drafts = new Map<string, string>();
+    const drafts: ReviewDrafts = new Map();
     const panel = (key: number) => act(async () => {
       root!.render(<LanguageProvider locale="en-US"><FindingsPanel key={key} task={task()} drafts={drafts} onChanged={() => undefined}/></LanguageProvider>);
     });
@@ -583,5 +584,196 @@ describe('FindingsPanel state across changes', () => {
     await click(button(page, 'Send back'));
     await panel(3);
     expect(note(page).value).toBe('');
+  });
+});
+
+describe('FindingsPanel P8-3b follow-up', () => {
+  const T = task().task_id;
+  const LOCALES = ['en-US', 'zh-TW'] as const;
+  const STUCK = { close_failed: true, denial_limit: false };
+
+  it.each(LOCALES)('a failure with a reviewer that did not close gives the reason but no next step (%s)', async locale => {
+    const text = catalogs[locale];
+    for (const code of REVIEW_FAILURE_CODES) {
+      const views = { [T]: { ...EMPTY, failure: { code, detail: null }, reviewer: STUCK } as FindingsView };
+      backend(views);
+      const { page } = await render(task(), locale);
+      expect(page.textContent).toContain(text['review.reviewerStuck']);
+      expect(page.textContent).toContain(text[`review.failure.${code}`]);
+      expect(page.textContent).not.toContain(text[`review.failure.${code}.nextStep`]);
+      expect(page.textContent).not.toMatch(/was stopped|已被停止|而被停止/);
+      views[T] = { ...views[T]!, reviewer: null };
+      await storeChanged(2);
+      expect(page.textContent).toContain(text[`review.failure.${code}.nextStep`]);
+      act(() => root?.unmount());
+      container!.remove();
+    }
+  });
+
+  it.each(REVIEW_VERDICT_ERRORS)('an unreadable result with a reviewer that did not close asks for nothing: %s', async error => {
+    only({ ...EMPTY, verdict: { ...MERGEABLE, verdict: 'unparseable', error, suggestions: [], current: false }, reviewer: STUCK });
+    const { page } = await render();
+    expect(page.textContent).toContain(catalogs['en-US'][`review.verdictError.${error}`]);
+    expect(page.textContent).not.toContain('was stopped');
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.verdictError.nextStep']);
+  });
+
+  it('says nothing about the PR step for a mergeable verdict that is not current', async () => {
+    only({ ...EMPTY, verdict: { ...MERGEABLE, current: false } });
+    const { page } = await render();
+    expect(page.textContent).toContain(catalogs['en-US']['review.mergeable']);
+    expect(page.textContent).not.toContain(catalogs['en-US']['review.noPrStep']);
+  });
+
+  it.each(LOCALES)('says the shown result is the last recorded one while a new review runs (%s)', async locale => {
+    const text = catalogs[locale]['review.lastWhileRunning'];
+    const old = { ...MERGEABLE, current: false };
+    const views: Record<string, FindingsView> = { [T]: { ...EMPTY, verdict: old, reviewer: RUNNING } };
+    backend(views);
+    const { page, rerender } = await render(task(), locale);
+    expect(page.textContent).toContain(text);
+    for (const other of [
+      { ...EMPTY, verdict: old, reviewer: STUCK },
+      { ...EMPTY, verdict: old },
+      { ...EMPTY, reviewer: RUNNING },
+    ]) {
+      views[T] = other;
+      await storeChanged(2);
+      expect(page.textContent).not.toContain(text);
+    }
+    views[T] = { ...EMPTY, verdict: old, reviewer: RUNNING };
+    await rerender(task('running'));
+    expect(page.textContent).not.toContain(text);
+  });
+
+  it.each(LOCALES)('the hint says the note is required and names findings only when they are sent (%s)', async locale => {
+    const text = catalogs[locale];
+    const hints = ['review.sendBack.hint', 'review.sendBack.hintFindings', 'review.sendBack.hintOld'] as const;
+    const views: Record<string, FindingsView> = {};
+    backend(views);
+    const cases: Array<[FindingsView, (typeof hints)[number]]> = [
+      [EMPTY, 'review.sendBack.hint'],
+      [{ ...EMPTY, verdict: { ...MERGEABLE, suggestions: [] } }, 'review.sendBack.hint'],
+      [{ ...EMPTY, verdict: { ...MERGEABLE, verdict: 'unparseable', error: 'no_block', suggestions: [] } }, 'review.sendBack.hint'],
+      [{ ...EMPTY, verdict: BLOCKING }, 'review.sendBack.hintFindings'],
+      [{ ...EMPTY, verdict: MERGEABLE }, 'review.sendBack.hintFindings'],
+      [{ ...EMPTY, verdict: { ...BLOCKING, current: false } }, 'review.sendBack.hintOld'],
+    ];
+    const { page } = await render(task(), locale);
+    for (const [view, key] of cases) {
+      views[T] = view;
+      await storeChanged(2);
+      const hint = page.querySelector(`[id="${note(page).getAttribute('aria-describedby')}"]`)!;
+      expect(hint.textContent).toBe(text[key]);
+    }
+    for (const key of hints) expect(text[key]).toMatch(/A note is required|說明為必填/);
+    expect(note(page).getAttribute('aria-required')).toBe('true');
+  });
+
+  /** `FindingsPanel` as `DesktopInspector` mounts it: gone while another tab is shown. */
+  async function tabs(drafts: ReviewDrafts) {
+    const { page } = await render(task('running'));
+    let state: TaskState = 'review';
+    const draw = (shown: boolean) => act(async () => {
+      root!.render(<LanguageProvider locale="en-US">{shown && <FindingsPanel task={task(state)} drafts={drafts} onChanged={() => undefined}/>}</LanguageProvider>);
+    });
+    await draw(true);
+    return { page, draw, setState: (next: TaskState) => { state = next; } };
+  }
+
+  it('a tab switch during and after the send neither offers the sent note again nor sends it twice', async () => {
+    let done: (() => void) | undefined;
+    only(EMPTY, { review_send_back: () => new Promise<void>(resolve => { done = resolve; }) });
+    const { page, draw, setState } = await tabs(new Map());
+    await type(page, 'please fix');
+    await click(button(page, 'Send back'));
+    await draw(false);
+    await draw(true);
+    expect(note(page).readOnly).toBe(true);
+    expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
+    await act(async () => { note(page).form!.requestSubmit(); });
+    await act(async () => { done!(); });
+    for (let n = 0; n < 2; n += 1) {
+      expect(note(page).value).toBe('');
+      expect(page.querySelector('[role="status"]')!.textContent).toContain(catalogs['en-US']['review.sendBack.done']);
+      await type(page, 'again');
+      expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
+      await type(page, '');
+      await draw(false);
+      await draw(true);
+    }
+    expect(calls('review_send_back')).toHaveLength(1);
+    // The next stay in review starts clean.
+    setState('running');
+    await draw(true);
+    setState('review');
+    await draw(false);
+    await draw(true);
+    await type(page, 'second round');
+    expect(button(page, 'Send back')!.disabled).toBe(false);
+  });
+
+  it('a note sent while the panel was closed is not back in the next stay in review', async () => {
+    let done: (() => void) | undefined;
+    only(EMPTY, { review_send_back: () => new Promise<void>(resolve => { done = resolve; }) });
+    const { page, draw, setState } = await tabs(new Map());
+    await type(page, 'please fix');
+    await click(button(page, 'Send back'));
+    await draw(false);
+    await act(async () => { done!(); });
+    setState('running');
+    await draw(true);
+    setState('review');
+    await draw(true);
+    expect(note(page).value).toBe('');
+    await draw(false);
+    await draw(true);
+    expect(note(page).value).toBe('');
+  });
+
+  it('a send that fails after a tab switch gives the note back with the reason', async () => {
+    let fail: ((e: unknown) => void) | undefined;
+    only(EMPTY, { review_send_back: () => new Promise<void>((_, reject) => { fail = reject; }) });
+    const { page, draw } = await tabs(new Map());
+    await type(page, 'please fix');
+    await click(button(page, 'Send back'));
+    await draw(false);
+    await draw(true);
+    await act(async () => { fail!({ code: 'session_failed', message: 'x' }); });
+    expect(note(page).value).toBe('please fix');
+    expect(alertText(page)).toContain(catalogs['en-US']['tasks.error.session_failed']);
+    expect(button(page, 'Send back')!.disabled).toBe(false);
+    await draw(false);
+    await draw(true);
+    expect(note(page).value).toBe('please fix');
+    expect(button(page, 'Send back')!.disabled).toBe(false);
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it.each([
+    ['Send back', 'review.sendBack.done', 'running', 'verifying'],
+    ['Complete task', 'review.accepted', 'completed', 'review'],
+  ] as const)('announces "%s" in the status region until the task moves on', async (label, key, next, later) => {
+    only(EMPTY);
+    const { page, rerender } = await render();
+    const status = page.querySelector('[role="status"]')!;
+    if (label === 'Send back') await type(page, 'please fix');
+    else await click(button(page, 'Complete without PR'));
+    expect(status.textContent).not.toContain(catalogs['en-US'][key]);
+    await click(button(page, label));
+    expect(status.textContent).toContain(catalogs['en-US'][key]);
+    await rerender(task(next));
+    expect(page.querySelector('[role="status"]')).toBe(status);
+    expect(status.textContent).toContain(catalogs['en-US'][key]);
+    await rerender(task(later));
+    expect(status.textContent).not.toContain(catalogs['en-US'][key]);
+  });
+
+  it('announces nothing when the command is refused', async () => {
+    only(EMPTY, { review_send_back: () => Promise.reject({ code: 'session_failed', message: 'x' }) });
+    const { page } = await render();
+    await type(page, 'please fix');
+    await click(button(page, 'Send back'));
+    expect(page.querySelector('[role="status"]')!.textContent).toBe('');
   });
 });

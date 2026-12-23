@@ -101,20 +101,45 @@ function FindingList({ heading, tag, findings, kind }: { heading: string; tag: s
   </>;
 }
 
+/** One task's send-back note. */
+export interface ReviewDraft {
+  note: string;
+  /**
+   * The send in progress, or the one that succeeded, until the task is seen outside `review`: a panel mounted
+   * meanwhile follows it instead of offering the note a second time. A failed send removes it.
+   */
+  sending?: Promise<void>;
+}
+/** By task id, owned by the mounting component so that closing the panel keeps the notes. */
+export type ReviewDrafts = Map<string, ReviewDraft>;
+
+/** Ends the memory of a send for every task that is not in `review`: its next stay starts with a new note. */
+export function forgetSends(drafts: ReviewDrafts, inReview: (taskId: string) => boolean) {
+  for (const [id, draft] of drafts) if (draft.sending !== undefined && !inReview(id)) drafts.set(id, { note: draft.note });
+}
+
+/** What the user's command did, and the task state it leads to. */
+const DONE = {
+  sent: { text: 'review.sendBack.done', state: 'running' },
+  accepted: { text: 'review.accepted', state: 'completed' },
+} as const satisfies Record<string, { text: MessageKey; state: TaskView['state'] }>;
+
 type PanelProps = {
   task: TaskView;
   onChanged: () => void;
-  /** Unsent send-back notes by task id, owned by the mounting component so that closing the panel keeps them. */
-  drafts?: Map<string, string>;
+  drafts?: ReviewDrafts;
 };
 
 function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
   const tr = useT();
   const { view, error: loadError, stale, reload, invalidate } = useFindings(task.task_id, task.state);
   const { busy, error, run, alertEl, clearError } = useTaskActionRunner(task.task_id, onChanged);
-  const [note, setNote] = useState(() => drafts?.get(task.task_id) ?? '');
+  const ownDrafts = useRef<ReviewDrafts>(new Map());
+  const store = drafts ?? ownDrafts.current;
+  const [note, setNote] = useState(() => store.get(task.task_id)?.note ?? '');
   // The task left `review` by the user's own command, but `tasks_list` has not answered yet.
   const [left, setLeft] = useState(false);
+  const [done, setDone] = useState<keyof typeof DONE | null>(null);
   const noteId = useId();
   const hintId = useId();
   const inReview = task.state === 'review';
@@ -123,7 +148,12 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
   const blocked = view === null || reviewer !== null || stale || left;
 
   // A rejection is about the state it was refused in: drop it once that state, or the reviewer it named, is gone.
-  useEffect(() => { clearError(); setLeft(false); }, [task.state, clearError]);
+  useEffect(() => {
+    clearError();
+    setLeft(false);
+    setDone(old => old !== null && DONE[old].state === task.state ? old : null);
+    forgetSends(store, id => id !== task.task_id || task.state === 'review');
+  }, [task.task_id, task.state, store, clearError]);
   const reviewerOpen = reviewer !== null;
   useEffect(() => { if (!reviewerOpen) clearError(); }, [reviewerOpen, clearError]);
 
@@ -137,7 +167,7 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
       : tr('tasks.error.unknown', { message: messageOf(err) });
     return `${text} ${tr('review.error.nextStep')}`;
   };
-  const accepted = () => { setLeft(true); invalidate(); };
+  const accepted = () => { setLeft(true); setDone('accepted'); invalidate(); };
   const accept = useAcceptWithoutPr({ task, busy, disabled: blocked, run, onChanged, describeOther: describe, onAccepted: accepted });
 
   const tooLong = [...note].length > NOTE_MAX_CHARS;
@@ -146,21 +176,43 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
     e.preventDefault();
     if (!canSend) return;
     const button = e.currentTarget.querySelector<HTMLButtonElement>('button[type="submit"]');
-    void run(() => reviewSendBack(task.task_id, note), button, describe).then(ok => {
+    const sending = reviewSendBack(task.task_id, note);
+    store.set(task.task_id, { note, sending });
+    // Also after this panel is gone.
+    sending.then(() => {
+      const draft = store.get(task.task_id);
+      if (draft !== undefined) store.set(task.task_id, { ...draft, note: '' });
+    }, () => store.set(task.task_id, { note }));
+    follow(sending, button);
+  };
+  const follow = (sending: Promise<void>, button?: HTMLElement | null) => {
+    setDone(null);
+    void run(() => sending, button, describe).then(ok => {
       if (!ok) return;
-      // Also after this panel is gone; a note typed since the send stays.
-      if (drafts?.get(task.task_id) === note) drafts.delete(task.task_id);
       setNote('');
       setLeft(true);
+      setDone('sent');
       invalidate();
     });
   };
+  // A send that an earlier mount of this panel started.
+  useEffect(() => {
+    const sending = store.get(task.task_id)?.sending;
+    if (sending !== undefined) follow(sending);
+    // Once per mount: `Panel` is keyed by task.
+  }, []);
   const rerun = (button: HTMLElement) => {
+    setDone(null);
     void run(() => reviewRerun(task.task_id), button, describe).then(ok => { if (ok) invalidate(); });
   };
 
   const verdict = view?.verdict ?? null;
   const failure = view?.failure ?? null;
+  // Only then can the user follow a "run the review again" or "send it back".
+  const canAct = inReview && !left && reviewer === null;
+  const listed = verdict !== null && verdict.blocking.length + verdict.suggestions.length > 0;
+  // `current: false`: the backend sends only the findings of this stay in `review`, which the view does not tell.
+  const hint = !listed ? 'review.sendBack.hint' : verdict.current ? 'review.sendBack.hintFindings' : 'review.sendBack.hintOld';
   return <div className="findings-panel">
     <h2>{tr('review.title')}</h2>
     {loadError !== null && <div role="alert">
@@ -169,6 +221,7 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
     </div>}
     {view === null && loadError === null && <p>{tr('review.loading')}</p>}
     <div role="status">
+      {done !== null && <p>{tr(DONE[done].text)}</p>}
       {reviewer !== null && (reviewer.close_failed
         ? <p>{tr('review.reviewerStuck')}</p>
         : <>
@@ -179,17 +232,19 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
       {failure !== null && <div className="review-failure">
         <p>{tr(`review.failure.${failure.code}`)}</p>
         {failure.detail !== null && <p className="finding-detail">{failure.detail}</p>}
+        {canAct && <p>{tr(`review.failure.${failure.code}.nextStep`)}</p>}
       </div>}
+      {verdict !== null && inReview && !left && reviewer?.close_failed === false && <p>{tr('review.lastWhileRunning')}</p>}
       {verdict !== null && <p><strong>{tr(VERDICT_HEADINGS[verdict.verdict])}</strong></p>}
     </div>
     {view !== null && verdict === null && reviewer === null && failure === null && <p>{tr('review.empty')}</p>}
     {verdict !== null && <section>
       {!inReview && <p>{tr('review.leftReview')}</p>}
       {/* `current` is also false outside `review` and while a reviewer is open: neither makes this an earlier round. */}
-      {inReview && !left && reviewer === null && !verdict.current && <p>{tr('review.stale')}</p>}
+      {canAct && !verdict.current && <p>{tr('review.stale')}</p>}
       <p><small>{tr('review.commit', { sha: verdict.head_sha.slice(0, 12) })}</small></p>
       {verdict.error !== null && <p>{tr(`review.verdictError.${verdict.error}`)}</p>}
-      {verdict.error !== null && inReview && !left && reviewer === null && <p>{tr('review.verdictError.nextStep')}</p>}
+      {verdict.error !== null && canAct && <p>{tr('review.verdictError.nextStep')}</p>}
       {inReview && verdict.current && verdict.verdict === 'mergeable' && <p>{tr('review.noPrStep')}</p>}
       <FindingList kind="blocking" heading={tr('review.blockingList', { count: verdict.blocking.length })} tag={tr('review.tag.blocking')} findings={verdict.blocking}/>
       <FindingList kind="suggestion" heading={tr('review.suggestionList', { count: verdict.suggestions.length })} tag={tr('review.tag.suggestion')} findings={verdict.suggestions}/>
@@ -197,8 +252,8 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
     {inReview && <>
       <form className="review-send-back" onSubmit={sendBack}>
         <label htmlFor={noteId}>{tr('review.sendBack.label')}</label>
-        <textarea id={noteId} aria-describedby={hintId} rows={4} value={note} readOnly={busy} onChange={e => { drafts?.set(task.task_id, e.target.value); setNote(e.target.value); }}/>
-        <small id={hintId}>{tr('review.sendBack.hint')}</small>
+        <textarea id={noteId} aria-describedby={hintId} aria-required="true" rows={4} value={note} readOnly={busy} onChange={e => { store.set(task.task_id, { ...store.get(task.task_id), note: e.target.value }); setNote(e.target.value); }}/>
+        <small id={hintId}>{tr(hint)}</small>
         {tooLong && <small>{tr('tasks.error.bad_objective')}</small>}
         <div className="composer-buttons">
           <button type="submit" className="primary-button" disabled={!canSend}>{tr('review.sendBack.submit')}</button>

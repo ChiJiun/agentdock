@@ -32,6 +32,7 @@ use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Tx;
 
 use super::prompts::{self, FailedCheck, REPAIR_LOG_TAIL_BYTES};
+use super::review_exits::stored_send_back;
 use super::scheduler::failure;
 use super::stop::{stop_reason, RepairStopReason, Round};
 use super::verify::verifying_round;
@@ -217,41 +218,57 @@ pub(super) fn last_change_seq(tx: &Tx<'_>, task: &TaskId) -> Result<i64, TaskErr
         .map_err(sqlite!())
 }
 
-/// The failed local checks of the task's latest round when no prompt of the orchestrator
-/// (`origin` `orchestrator` or `handoff`) was submitted after it, i.e. the repair prompt never
-/// reached an agent (the session was busy or closed, the task was paused, the app stopped).
-/// Read from the events alone: an unsent prompt writes nothing, a sent one is
-/// `session.prompt_submitted` (persist_then_act). `None` for a delivered round and for a T27 /
-/// T38 round (their text belongs to P8-3b / P8-4); a Retry (T47) leaves no round to resend.
-fn undelivered_checks(
+/// The task's latest round when no prompt of the orchestrator (`origin` `orchestrator` or
+/// `handoff`) was submitted to a coding session after it, i.e. the round's prompt never reached
+/// the agent (the session was busy or closed, the task was paused, the app stopped). A reviewer's
+/// brief is no delivery. Read from the events alone: an unsent prompt writes nothing, a sent one
+/// is `session.prompt_submitted` (persist_then_act). A Retry (T47) leaves no round.
+pub(super) fn undelivered_round(
     tx: &Tx<'_>,
     task: &TaskId,
-) -> Result<Option<Vec<(String, LatestRun)>>, TaskError> {
+) -> Result<Option<RoundEvent>, TaskError> {
     let Some(round) = round_events(&state_changes(tx, task)?).pop() else {
         return Ok(None);
     };
-    if round.phase != TaskState::Verifying {
-        return Ok(None);
-    }
     let delivered: bool = tx
         .sql()
         .query_row(
             "SELECT EXISTS (SELECT 1 FROM events WHERE task_id = ?1 \
              AND type = 'session.prompt_submitted' AND seq > CAST(?2 AS INTEGER) \
-             AND json_extract(envelope_json, '$.payload.origin') IN ('orchestrator', 'handoff'))",
+             AND json_extract(envelope_json, '$.payload.origin') IN ('orchestrator', 'handoff') \
+             AND session_id NOT IN (SELECT session_id FROM sessions WHERE role = 'review'))",
             [task.as_str(), &round.seq.to_string()],
             |r| r.get(0),
         )
         .map_err(sqlite!())?;
-    if delivered {
+    Ok((!delivered).then_some(round))
+}
+
+/// What an [`undelivered_round`] would have told the implementation agent.
+enum Undelivered {
+    /// T22: its failed local checks.
+    Checks(Vec<(String, LatestRun)>),
+    /// T27: the whole section, built from the stored note and verdict.
+    Review(String),
+}
+
+/// `None`: nothing to resend, also for a T38 round (its text belongs to P8-4).
+fn undelivered(tx: &Tx<'_>, task: &TaskId) -> Result<Option<Undelivered>, TaskError> {
+    let Some(round) = undelivered_round(tx, task)? else {
         return Ok(None);
-    }
-    let runs = latest_runs(tx, task, CheckOrigin::Local, round.window_start, round.seq)?;
-    Ok(Some(
-        runs.into_iter()
-            .filter(|(_, run)| run.state == "failed")
-            .collect(),
-    ))
+    };
+    Ok(match round.phase {
+        TaskState::Verifying => {
+            let runs = latest_runs(tx, task, CheckOrigin::Local, round.window_start, round.seq)?;
+            Some(Undelivered::Checks(
+                runs.into_iter()
+                    .filter(|(_, run)| run.state == "failed")
+                    .collect(),
+            ))
+        }
+        TaskState::Review => stored_send_back(tx, task, &round)?.map(Undelivered::Review),
+        _ => None,
+    })
 }
 
 /// One failed check as the repair prompt names it, its log read from the stored artifact.
@@ -500,30 +517,34 @@ impl TaskService {
         Ok(())
     }
 
-    /// Owner decision (#227, "resend the failures"): the repair section that the first prompt of
-    /// a resumed or relaunched session carries when the latest round's repair prompt never
-    /// reached an agent ([`undelivered_checks`]). Built as [`TaskService::repair`] builds it:
-    /// each log read again from its artifact, cut to its last 8 KiB and redacted with the app's
-    /// redactor. It writes nothing, so the round count is unchanged. A store error is logged and
-    /// the handoff goes alone, as before.
+    /// Owner decision (#227, "resend the failures"): the section that the first prompt of a
+    /// resumed or relaunched session carries when the latest round's prompt never reached an
+    /// agent ([`undelivered_round`]). For T22 built as [`TaskService::repair`] builds it: each log
+    /// read again from its artifact, cut to its last 8 KiB and redacted with the app's redactor;
+    /// for T27 from the stored note and verdict ([`stored_send_back`]). It writes nothing, so the
+    /// round count is unchanged. A store error is logged and the handoff goes alone, as before.
     pub(crate) async fn undelivered_repair(&self, task: &TaskId) -> Option<String> {
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         let root = self.inner.deps.artifacts.root().to_path_buf();
+        let redactor = Arc::clone(&self.inner.deps.redactor);
         let read = blocking(move || {
-            let Some(runs) = run_tx(&store, |tx| undelivered_checks(tx, &id))? else {
-                return Ok(None);
-            };
-            Ok(Some(
-                runs.into_iter()
-                    .map(|(name, run)| {
-                        failed_check(&root, name, run.exit_code, run.artifact.as_ref())
-                    })
-                    .collect::<Vec<_>>(),
-            ))
+            Ok(match run_tx(&store, |tx| undelivered(tx, &id))? {
+                None => None,
+                Some(Undelivered::Review(body)) => Some(body),
+                Some(Undelivered::Checks(runs)) => {
+                    let failed: Vec<_> = runs
+                        .into_iter()
+                        .map(|(name, run)| {
+                            failed_check(&root, name, run.exit_code, run.artifact.as_ref())
+                        })
+                        .collect();
+                    Some(prompts::repair_section(&redactor, &failed))
+                }
+            })
         })
         .await;
         match read {
-            Ok(failed) => failed.map(|f| prompts::repair_section(&self.inner.deps.redactor, &f)),
+            Ok(body) => body,
             Err(e) => {
                 tracing::warn!(task_id = %task.as_str(), error = %e, "undelivered repair prompt not read");
                 None

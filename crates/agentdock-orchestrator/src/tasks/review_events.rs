@@ -146,6 +146,7 @@ pub fn write_verdict(
         }
         err => (err, String::new(), BTreeSet::new()),
     };
+    let ids = (&ctx.project_id, &ctx.task_id, &ctx.session_id);
     let through_seq = last_session_seq(tx, store, &ctx.session_id)?;
     let summary_id = SummaryId::generate();
     let (summary_actor, source, content, recorded) = match &parsed {
@@ -180,7 +181,7 @@ pub fn write_verdict(
     append(
         tx,
         store,
-        ctx,
+        ids,
         summary_actor,
         &rules,
         EventBody::SessionSummaryRecorded(SessionSummaryRecordedPayload {
@@ -197,7 +198,7 @@ pub fn write_verdict(
     append(
         tx,
         store,
-        ctx,
+        ids,
         orchestrator(),
         &BTreeSet::new(),
         EventBody::SessionReviewVerdictRecorded(SessionReviewVerdictRecordedPayload {
@@ -223,6 +224,44 @@ fn categories_masked(before: &Verdict, after: &Verdict) -> bool {
     };
     cats(before) != cats(after)
 }
+
+/// The user's send-back note, in the caller's transaction and before its T27, so that a T27
+/// whose prompt was never sent can be handed over later: `session.summary_recorded{user_written,
+/// handoff}` (actor user) on the implementation session, redacted with `redactor`.
+pub(super) fn write_note(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    ids: Ids<'_>,
+    redactor: &Redactor,
+    note: &str,
+) -> Result<(), TaskError> {
+    let clean = redactor.redact_text(note);
+    let through_seq = last_session_seq(tx, store, ids.2)?;
+    let actor = Actor {
+        kind: ActorKind::User,
+        id: None,
+    };
+    append(
+        tx,
+        store,
+        ids,
+        actor,
+        &clean.applied,
+        EventBody::SessionSummaryRecorded(SessionSummaryRecordedPayload {
+            summary_id: SummaryId::generate(),
+            source: SummarySource::UserWritten,
+            purpose: SummaryPurpose::Handoff,
+            through_seq,
+            content: TextOrRef {
+                text: Some(clean.value),
+                text_ref: None,
+            },
+        }),
+    )
+}
+
+/// The routing ids of the events written here.
+type Ids<'a> = (&'a ProjectId, &'a TaskId, &'a SessionId);
 
 fn orchestrator() -> Actor {
     Actor {
@@ -252,7 +291,7 @@ fn last_session_seq(tx: &Tx<'_>, store: &Store, session: &SessionId) -> Result<u
 fn append(
     tx: &mut Tx<'_>,
     store: &Store,
-    ctx: &VerdictContext,
+    (project, task, session): Ids<'_>,
     actor: Actor,
     rules: &BTreeSet<RedactionRule>,
     body: EventBody,
@@ -260,9 +299,9 @@ fn append(
     let now = Timestamp::now();
     let envelope = EventEnvelope::new_live(
         store.authority().clone(),
-        Some(ctx.project_id.clone()),
-        Some(ctx.task_id.clone()),
-        Some(ctx.session_id.clone()),
+        Some(project.clone()),
+        Some(task.clone()),
+        Some(session.clone()),
         actor,
         &body,
         Redaction {

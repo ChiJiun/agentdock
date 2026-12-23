@@ -879,6 +879,8 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
     let mark = directive(text, "ANSWER-MARK");
     if let (Some(path), Some(_)) = (directive(text, "REVIEWER-EDIT-PATH"), prompt_nonce) {
         scripted_edit(ctx, id, path, on_cancel, mark);
+    } else if let (Some(path), Some(_)) = (directive(text, "REVIEWER-READ-PATH"), prompt_nonce) {
+        scripted_read(ctx, id, path, on_cancel);
     } else if let (Some(nonce), Some(verdict)) = (prompt_nonce, ctx.arg.as_deref()) {
         // `--nonce` overrides the nonce found in the prompt.
         let n = ctx.nonce.as_deref().unwrap_or(nonce);
@@ -946,7 +948,25 @@ fn scripted_edit(
     });
 }
 
-/// `ON-CANCEL` of an edit or question flow: the permission answer is ignored; only
+/// `REVIEWER-READ-PATH: <path>`: a permission request of kind `read` (class `read_only`, which a
+/// reviewer's policy leaves to the user), then as `EDIT-PATH`, without reading anything.
+fn scripted_read(ctx: &Ctx, id: &Value, path: &str, on_cancel: Option<OnCancel>) {
+    send(&wire::tool_call_read("call_1", "Read file", path));
+    send(&wire::request_permission_read(
+        PERM_1,
+        "call_1",
+        "Read file",
+        path,
+    ));
+    if let Some(mode) = on_cancel {
+        wait_then_on_cancel(ctx, id, mode);
+        return;
+    }
+    let answer = wait_answers(ctx, &[PERM_1]).and_then(|a| a.into_iter().next());
+    finish_single_permission(id, answer, || Ok(()));
+}
+
+/// `ON-CANCEL` of an edit, read or question flow: the permission answer is ignored; only
 /// `session/cancel` moves the mock on.
 fn wait_then_on_cancel(ctx: &Ctx, id: &Value, mode: OnCancel) {
     wait_for_cancel(ctx);
