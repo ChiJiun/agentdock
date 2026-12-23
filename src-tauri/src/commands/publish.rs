@@ -738,7 +738,7 @@ mod tests {
         std::fs::hard_link(&built, &exe).unwrap();
         #[cfg(not(unix))]
         std::fs::copy(&built, &exe).unwrap();
-        dunce_free(&dir)
+        full_path(&dir)
     }
 
     async fn task_worktrees(ready: &Ready, project: &ProjectId) -> Arc<WorktreeManager> {
@@ -746,8 +746,9 @@ mod tests {
         Arc::clone(&lookup(project).unwrap().worktrees)
     }
 
-    /// `join("..")` leaves a path with `..`, which is not what PATH entries look like.
-    fn dunce_free(dir: &Path) -> PathBuf {
+    /// As a registered project's path is: no `..`, and not the short name (`RUNNER~1`) that
+    /// `temp_dir` has on Windows runners.
+    fn full_path(dir: &Path) -> PathBuf {
         let full = dir.canonicalize().unwrap();
         let text = full.to_str().unwrap();
         PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
@@ -783,7 +784,7 @@ mod tests {
         }
 
         fn build(tag: &str, with_gh: bool) -> Fx {
-            let dir = temp_dir(tag);
+            let dir = full_path(&temp_dir(tag));
             let repo = dir.join("repo");
             std::fs::create_dir_all(&repo).unwrap();
             git_ok(&repo, &["init", "-q", "-b", "main"]);
