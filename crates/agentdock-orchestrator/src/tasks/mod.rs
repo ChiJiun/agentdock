@@ -754,8 +754,8 @@ impl TaskService {
     }
 
     /// [`TaskService::dispatch_allowed`] for a task the user resumes or retries. In any other
-    /// state than `from` the transition refuses by itself; without a recorded adapter the
-    /// preparation fails.
+    /// state than `from` the transition refuses by itself. An adapter that is not recorded, or
+    /// that cannot be read, is left to the preparation: it launches nothing and fails the task.
     async fn recorded_adapter_allowed(
         &self,
         task: &TaskId,
@@ -764,9 +764,9 @@ impl TaskService {
         if self.row(task).await?.state != from {
             return Ok(());
         }
-        match self.adapter_of(task).await? {
-            Some(adapter) => self.dispatch_allowed(&adapter).map(drop),
-            None => Ok(()),
+        match self.adapter_of(task).await {
+            Ok(Some(adapter)) => self.dispatch_allowed(&adapter).map(drop),
+            Ok(None) | Err(_) => Ok(()),
         }
     }
 
