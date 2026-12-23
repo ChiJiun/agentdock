@@ -141,7 +141,9 @@ const KNOWN: &[Known] = &[
         auth_env_names: &["GEMINI_API_KEY"],
         // agy >= 1.5.7 can default to Auto (docs/compatibility/acp-agents.md).
         permission_mode: Some("default"),
-        note: "experimental; needs agy >= 1.5.24 (not checked)",
+        // Discovery runs nothing; a test keeps the number equal to `ANTIGRAVITY_MIN_VERSION`.
+        note: "experimental; needs agy >= 1.5.30; detection runs nothing, so the version \
+               is unknown until it is checked by the connection test and at every task launch, which refuse an older one",
     },
 ];
 
@@ -639,6 +641,9 @@ fn sanitize_version(raw: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::adapters::{
+        is_antigravity_id, AdapterFile, ADAPTER_FILE_VERSION, ANTIGRAVITY_MIN_VERSION,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const SCOPE: &str = "@agentclientprotocol";
@@ -1046,6 +1051,60 @@ mod tests {
         assert_eq!(ids(&env), ["antigravity"]);
         env.agent_bin_dirs = vec![tmp.0.join("a"), tmp.0.join("b")];
         assert_eq!(ids(&env), ["antigravity", "antigravity-2"]);
+    }
+
+    /// P3-12: a suggestion must be an entry the launch rules accept, under a built-in id, and
+    /// must not count as the user's confirmation of the terms.
+    #[test]
+    fn every_agy_suggestion_keeps_the_launch_rules_and_is_unconfirmed() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("a/{}", agy_name()), "");
+        tmp.write(&format!("b/{}", agy_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("a")],
+            agent_bin_dirs: vec![tmp.0.join("b")],
+        };
+        let configs: Vec<_> = discover(&env).into_iter().map(|c| c.suggested).collect();
+        assert_eq!(configs.len(), 2, "{configs:?}");
+        for (config, id) in configs.iter().zip(["antigravity", "antigravity-2"]) {
+            assert_eq!(config.id, id);
+            assert!(is_antigravity_id(&config.id));
+            assert_eq!(config.args.first().map(String::as_str), Some("acp"));
+            assert_eq!(config.permission_mode.as_deref(), Some("default"));
+            assert_eq!(config.validate(), Ok(()));
+            assert_eq!(config.check_launch_rules(), Ok(()));
+            assert_eq!(config.terms_ack_version, None);
+            assert!(!config.terms_acknowledged());
+            let json = serde_json::to_value(config).unwrap();
+            assert!(json.get("terms_ack_version").is_none(), "{json}");
+        }
+        let file = AdapterFile {
+            version: ADAPTER_FILE_VERSION,
+            adapters: configs,
+        };
+        assert_eq!(file.validate(), Ok(()));
+    }
+
+    /// The note is the only version text of discovery; it follows the enforced minimum.
+    #[test]
+    fn the_agy_note_names_the_enforced_minimum_version() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("a/{}", agy_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("a")],
+            agent_bin_dirs: vec![],
+        };
+        let source = discover(&env).remove(0).source;
+        let v = ANTIGRAVITY_MIN_VERSION;
+        let needs = format!("needs agy >= {}.{}.{};", v.major, v.minor, v.patch);
+        assert!(source.contains(&needs), "{source}");
+        assert!(
+            source.contains("checked by the connection test and at every task launch"),
+            "{source}"
+        );
+        assert!(!source.contains("not checked"), "{source}");
     }
 
     #[test]

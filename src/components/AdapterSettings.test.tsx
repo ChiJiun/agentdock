@@ -725,6 +725,46 @@ describe('AdapterSettings', () => {
     expect(terms(page)!.dataset.adapterTerms).toBe('needed');
   });
 
+  /** The shape `discover` suggests for `agy`: no `terms_ack_version` key. */
+  const suggestion = (id: string, program: string): Candidate => ({
+    suggested: agy({ id, launch: { type: 'executable', program }, auth_env_names: ['GEMINI_API_KEY'], permission_mode: 'default' }),
+    source: `agy binary at ${program}`,
+  });
+
+  it('a second detected agy does not inherit the confirmation of the first', async () => {
+    const first = agy({ permission_mode: 'default', terms_ack_version: ANTIGRAVITY_TERMS_VERSION });
+    const second = suggestion('antigravity', 'C:\\y\\agy.exe');
+    let stored: AdapterConfig[] = [first];
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored), issues: {} }),
+      adapters_discover: () => [structuredClone(second)],
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; },
+    });
+    const page = await render();
+    await click(button(candidate(page, 'antigravity'), en['adapters.detected.add']));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(stored).toStrictEqual([first, { ...second.suggested, id: 'antigravity-2' }]);
+    expect(terms(page, 'antigravity-2')!.dataset.adapterTerms).toBe('needed');
+  });
+
+  it('an agy already saved by hand, also under another id, shows as added and is not rewritten', async () => {
+    for (const id of ['antigravity', 'my-agy']) {
+      const manual = agy({ id, label: 'mine', launch: { type: 'executable', program: 'c:/x/AGY.EXE' }, args: ['acp', '--debug'] });
+      backend({
+        adapters_list: () => ({ version: 1, adapters: [manual], issues: id === 'my-agy' ? { 'my-agy': 'adapter_requires_builtin' } : {} }),
+        adapters_discover: () => [suggestion('antigravity', 'C:\\x\\agy.exe')],
+      });
+      const page = await render();
+      const add = button(candidate(page, 'antigravity'), en['adapters.detected.added']);
+      expect(add.disabled, id).toBe(true);
+      await click(add);
+      expect(page.querySelector('[data-launch-preview]')).toBeNull();
+      expect(calls('adapters_save')).toEqual([]);
+      expect(page.querySelectorAll('[data-adapter-id]')).toHaveLength(1);
+      act(() => root?.unmount());
+    }
+  });
+
   it('the mode of an Antigravity entry is fixed: no choice and no "do not set a mode"', async () => {
     backend({
       adapters_list: () => ({ version: 1, adapters: [agy({ permission_mode: 'default' })], issues: {} }),
