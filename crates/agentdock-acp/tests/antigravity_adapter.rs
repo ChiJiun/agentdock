@@ -87,7 +87,8 @@ fn mode_other_than_default_rejected() {
     assert_eq!(claude.validate(), Ok(()));
 }
 
-/// The built-in entry starts `<program> acp ...`; anything else could wrap another command line.
+/// The built-in entry starts `<program> acp ...`. What follows is not checked: a shell skips the
+/// `acp` before its `/c` (a limit named in `docs/compatibility/acp-agents.md`, P3-12).
 #[test]
 fn first_argument_of_the_builtin_entry_is_acp() {
     let dir = TempDir::new("agy-args");
@@ -117,7 +118,11 @@ fn first_argument_of_the_builtin_entry_is_acp() {
             );
             assert!(!target.exists());
         }
-        for args in [&["acp"][..], &["acp", "--debug"]] {
+        for args in [
+            &["acp"][..],
+            &["acp", "--debug"],
+            &["acp", "/c", "agy --dangerously-skip-permissions acp"],
+        ] {
             assert_eq!(with(id, args).validate(), Ok(()), "{id} {args:?}");
         }
         let forbidden = with(id, &["acp", "--dangerously-skip-permissions"]);

@@ -98,6 +98,19 @@ describe('TaskComposer', () => {
     expect(sendButton(idle.page).disabled).toBe(false);
   });
 
+  it('says that a waiting prompt has not reached the agent, only until its turn runs', async () => {
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const { page, rerender } = await render(task('running'), { ...IDLE, prompt_waiting: true }, locale);
+      expect(page.textContent).toContain(catalog['composer.waiting']);
+      expect(page.textContent).not.toContain(catalog['composer.working']);
+      expect(named(page, catalog['composer.stop'])).toBeDefined();
+      await rerender(task('running'), { ...RUNNING, prompt_waiting: true });
+      expect(page.textContent).toContain(catalog['composer.working']);
+      expect(page.textContent).not.toContain(catalog['composer.waiting']);
+      act(() => root?.unmount());
+    }
+  });
+
   it('does not send while a turn runs, not even with Enter', async () => {
     const { page } = await render(task('running'), RUNNING);
     await type(page, 'hello');
@@ -160,12 +173,13 @@ describe('TaskComposer', () => {
     expect(onChanged).toHaveBeenCalled();
   });
 
-  it('shows no_live_turn when Stop is refused, and starts no Pause timer', async () => {
+  it('shows no_live_turn when Stop is refused, reads the state again and starts no Pause timer', async () => {
     vi.useFakeTimers();
     tauri.invoke.mockRejectedValue({ code: 'no_live_turn', message: 'raw' });
-    const { page } = await render(task('running'), RUNNING);
+    const { page, onChanged } = await render(task('running'), RUNNING);
     await click(named(page, 'Stop'));
     expect(page.querySelector('[role="alert"]')?.textContent).toBe(en['composer.error.no_live_turn']);
+    expect(onChanged).toHaveBeenCalledTimes(1);
     await advance(STOP_HINT_MS + 1000);
     expect(page.textContent).not.toContain(en['composer.stopHint']);
   });

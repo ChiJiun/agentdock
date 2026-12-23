@@ -121,6 +121,8 @@ async fn launch_as(
     }
     let mut cfg = env.config(mock_agent(), "agy-like", &extra);
     cfg.adapter_id = AdapterId::parse(id).unwrap();
+    // `hold` leaves `session/set_mode` unanswered for as long as the test takes.
+    cfg.timeouts.new_session = LONG;
     edit(&mut cfg);
     let sid = cfg.session_id.clone();
     let (_abort_tx, abort) = watch::channel(false);
@@ -566,6 +568,35 @@ async fn dispatch_gate_spares_user_prompts() {
     s.close().await;
 }
 
+/// The promise `implementation_done` relies on: a prompt waits until its S05 is committed, so
+/// whoever sees none waiting and *then* an idle session knows that no turn can still start. The
+/// dispatch gate holds the event loop right before that write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_waits_until_its_turn_is_written() {
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (open, opened) = std::sync::mpsc::channel::<()>();
+    let opened = Mutex::new(opened);
+    let s = launch_as("agy-s05", AGY, Some("1.5.30"), passive, |cfg| {
+        cfg.dispatch_gate = Some(Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            opened.lock().unwrap().recv_timeout(LONG).unwrap();
+            Ok(())
+        }));
+    })
+    .await;
+    let look = async {
+        tokio::task::block_in_place(|| entered.recv_timeout(LONG)).unwrap();
+        let seen = (s.rt().prompt_waiting(), s.env.session_state(&s.sid));
+        open.send(()).unwrap();
+        seen
+    };
+    let (turn, seen) = tokio::join!(s.rt().prompt("SAY: x", PromptOrigin::Orchestrator), look);
+    turn.unwrap();
+    assert_eq!(seen, (true, SessionState::Idle));
+    assert!(!s.rt().prompt_waiting());
+    s.close().await;
+}
+
 // ---- tasks ------------------------------------------------------------------------------------
 
 /// A `TaskService` over a source repository, its worktrees and one `antigravity` adapter whose
@@ -628,7 +659,9 @@ fn isolate_git_env() {
 }
 
 impl Fx {
-    async fn new(tag: &str, hooks: TaskTestHooks) -> Fx {
+    async fn new(tag: &str, mut hooks: TaskTestHooks) -> Fx {
+        // As in `launch_as`: git may be slow while `hold` leaves the reset unanswered.
+        hooks.edit_launch = Some(Arc::new(|cfg| cfg.timeouts.new_session = LONG));
         warnings();
         isolate_git_env();
         let dir = TempDir::new(tag);
