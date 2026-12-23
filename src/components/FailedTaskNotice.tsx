@@ -1,0 +1,34 @@
+import { useT } from '../i18n/context';
+import type { MessageKey } from '../i18n/messages';
+import { TASK_FAILURE_CODES, type TaskFailureCode, type TaskView } from '../ipc/tasks';
+
+/** A new `TaskFailureCode` without texts fails `npm run typecheck` here. */
+const FAILURE_KEYS: Record<TaskFailureCode, { reason: MessageKey; next: MessageKey }> = {
+  project_unavailable: { reason: 'tasks.failed.project_unavailable', next: 'tasks.failed.next.project' },
+  worktree: { reason: 'tasks.failed.worktree', next: 'tasks.failed.next.general' },
+  adapter_unavailable: { reason: 'tasks.failed.adapter_unavailable', next: 'tasks.failed.next.adapter' },
+  launch_failed: { reason: 'tasks.failed.launch_failed', next: 'tasks.failed.next.launch' },
+  auth_required: { reason: 'tasks.failed.auth_required', next: 'tasks.failed.next.signIn' },
+  preparation_failed: { reason: 'tasks.failed.preparation_failed', next: 'tasks.failed.next.general' },
+  resume_refused: { reason: 'tasks.failed.resume_refused', next: 'tasks.failed.next.general' },
+  repair_limit: { reason: 'tasks.failed.repair_limit', next: 'tasks.failed.next.repairLimit' },
+  abandoned_by_user: { reason: 'tasks.failed.abandoned_by_user', next: 'tasks.failed.next.abandoned' },
+};
+const UNKNOWN_KEYS = { reason: 'tasks.failed.unknown', next: 'tasks.failed.next.general' } as const;
+
+/**
+ * Why a `failed` task stopped, the redacted detail (plain text, it may quote the agent) and what to
+ * do next. "Retry task" itself is in `TaskActions`.
+ */
+export function FailedTaskNotice({ task }: { task: TaskView }) {
+  const tr = useT();
+  const failure = task.failure;
+  if (task.state !== 'failed' || failure === undefined) return null;
+  const code = TASK_FAILURE_CODES.find(c => c === failure.code);
+  const keys = code === undefined ? UNKNOWN_KEYS : FAILURE_KEYS[code];
+  return <section className="failed-notice" role="region" aria-label={tr('tasks.failed.title')}>
+    <p>{tr(keys.reason)}</p>
+    {failure.detail && <p className="task-failure-detail">{tr('tasks.failed.detail', { detail: failure.detail })}</p>}
+    <p>{tr(keys.next)}</p>
+  </section>;
+}

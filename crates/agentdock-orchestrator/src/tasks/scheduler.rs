@@ -18,7 +18,7 @@ use agentdock_core::output::{LimitAction, OutputLimits};
 use agentdock_core::payload::common::{Failure, Interruption};
 use agentdock_core::payload::task::CheckpointWorktree;
 use agentdock_core::payload::TaskCheckpointRecordedPayload;
-use agentdock_core::redact::RedactionRule;
+use agentdock_core::redact::{RedactionRule, Redactor};
 use agentdock_core::{
     ActorKind, AdapterId, ApprovalId, CheckpointId, EventBody, GitSha, InterruptionReason,
     OperationId, ResumePhase, SessionId, SessionOutcome, SessionRole, SessionState, TaskId,
@@ -31,7 +31,8 @@ use tokio::sync::watch;
 
 use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
-    transition_with_rules, PhaseExit, ProjectServices, TaskError, TaskGuard, TaskService,
+    transition_with_rules, PhaseExit, ProjectServices, TaskError, TaskFailure, TaskFailureCode,
+    TaskGuard, TaskService,
 };
 use crate::bound::bound_within;
 use crate::session_runtime::{PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime};
@@ -44,11 +45,16 @@ pub(crate) fn is_coding_role(role: SessionRole) -> bool {
     matches!(role, SessionRole::Primary | SessionRole::Repair)
 }
 
-pub(crate) fn failure(code: &str, message: impl Into<String>) -> Failure {
-    let message: String = message.into().chars().take(FAILURE_MESSAGE_CHARS).collect();
-    Failure {
-        code: code.to_owned(),
-        message: (!message.is_empty()).then_some(message),
+/// `message` (AgentDock's own text, which may quote Git or a path) redacted, then bounded.
+fn task_failure(redactor: &Redactor, code: TaskFailureCode, message: &str) -> TaskFailure {
+    let red = redactor.redact_text(message);
+    let mut rules: BTreeSet<String> = red.applied.iter().map(|r| r.as_str().to_owned()).collect();
+    TaskFailure {
+        failure: Failure {
+            code: code.as_str().to_owned(),
+            message: failure_detail(&red.value, &mut rules),
+        },
+        rules: rules.into_iter().collect(),
     }
 }
 
@@ -207,7 +213,7 @@ impl TaskService {
             if let Err(e) = result {
                 // No task may stay in `preparing` without a preparation running for it.
                 tracing::warn!(task_id = %task.as_str(), error = %e, "preparation stopped");
-                let failed = failure("preparation_failed", e.to_string());
+                let failed = this.failure(TaskFailureCode::PreparationFailed, &e.to_string());
                 if let Err(e) = this.fail_preparing(&task, generation, failed).await {
                     tracing::error!(task_id = %task.as_str(), error = %e, "T10 not written");
                 }
@@ -323,14 +329,18 @@ impl TaskService {
             return Ok(());
         }
         let Some(project) = (self.inner.deps.projects)(&row.project_id) else {
-            let failed = failure("project_unavailable", "unknown project");
+            let failed = self.failure(TaskFailureCode::ProjectUnavailable, "unknown project");
             return self.fail_preparing(task, generation, failed).await;
         };
         let created = match self.create_worktree(&project, task).await {
             Ok(created) => created,
             Err(e) => {
                 return self
-                    .fail_preparing(task, generation, failure("worktree", e.to_string()))
+                    .fail_preparing(
+                        task,
+                        generation,
+                        self.failure(TaskFailureCode::Worktree, &e.to_string()),
+                    )
                     .await
             }
         };
@@ -357,7 +367,11 @@ impl TaskService {
             Ok(cwd) => cwd,
             Err(e) => {
                 return self
-                    .fail_preparing(task, generation, failure("worktree", e))
+                    .fail_preparing(
+                        task,
+                        generation,
+                        self.failure(TaskFailureCode::Worktree, &e),
+                    )
                     .await
             }
         };
@@ -379,7 +393,10 @@ impl TaskService {
                 .fail_preparing(
                     task,
                     generation,
-                    failure("adapter_unavailable", "no adapter recorded for the task"),
+                    self.failure(
+                        TaskFailureCode::AdapterUnavailable,
+                        "no adapter recorded for the task",
+                    ),
                 )
                 .await;
         };
@@ -388,7 +405,10 @@ impl TaskService {
                 .fail_preparing(
                     task,
                     generation,
-                    failure("adapter_unavailable", "the adapter is not configured"),
+                    self.failure(
+                        TaskFailureCode::AdapterUnavailable,
+                        "the adapter is not configured",
+                    ),
                 )
                 .await;
         };
@@ -410,11 +430,12 @@ impl TaskService {
             cwd,
             agent_config_paths,
         );
+        let session = cfg.session_id.clone();
         match self.launch(cfg, prep.abort).await {
             Err(OrchestratorError::Aborted) => Ok(()),
             Err(e) => {
-                self.fail_preparing(task, generation, failure("launch_failed", e.to_string()))
-                    .await
+                let failed = self.launch_failure(session, &e).await;
+                self.fail_preparing(task, generation, failed).await
             }
             Ok(rt) => {
                 self.hand_over(task, generation, rt, previous.is_some())
@@ -586,7 +607,7 @@ impl TaskService {
                 self.register_session(task, &rt);
                 let message = e.to_string();
                 let exit = PhaseExit::Fail {
-                    failure: failure("resume_refused", message),
+                    failure: self.failure(TaskFailureCode::ResumeRefused, &message),
                     launch: Some(generation),
                 };
                 self.phase_exit_locked(&guard, task, exit).await?;
@@ -667,13 +688,48 @@ impl TaskService {
         self.spawn_watcher(task.clone(), rt);
     }
 
+    pub(super) fn failure(&self, code: TaskFailureCode, message: &str) -> TaskFailure {
+        task_failure(&self.inner.deps.redactor, code, message)
+    }
+
+    /// The task failure of a launch that ended with `e`: the code and message of the session's
+    /// S03, which the runtime commits before it returns. A launch refused before S01 has none, so
+    /// `e` itself is used; `e` never holds unredacted agent text (`OrchestratorError`).
+    pub(super) async fn launch_failure(
+        &self,
+        session: SessionId,
+        e: &OrchestratorError,
+    ) -> TaskFailure {
+        let store = Arc::clone(&self.inner.deps.store);
+        let stored = blocking(move || run_tx(&store, |tx| session_failure(tx, &session))).await;
+        match stored {
+            Ok(Some(s)) => TaskFailure {
+                failure: Failure {
+                    code: match s.code.as_str() {
+                        "auth_required" => TaskFailureCode::AuthRequired,
+                        _ => TaskFailureCode::LaunchFailed,
+                    }
+                    .as_str()
+                    .to_owned(),
+                    message: s.detail,
+                },
+                rules: s.rules,
+            },
+            Ok(None) => self.failure(TaskFailureCode::LaunchFailed, &e.to_string()),
+            Err(read) => {
+                tracing::warn!(error = %read, "the failed launch's session events were not read");
+                self.failure(TaskFailureCode::LaunchFailed, &e.to_string())
+            }
+        }
+    }
+
     /// T10 through the phase exit, only while the task is still `preparing` (a cancel or pause
     /// meanwhile already moved it) and preparation `generation` is still its current one.
     async fn fail_preparing(
         &self,
         task: &TaskId,
         generation: u64,
-        f: Failure,
+        f: TaskFailure,
     ) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
         let row = self.row(task).await?;
@@ -887,8 +943,8 @@ impl TaskService {
     }
 }
 
-/// A failed session's `Failure.code`, and its message as an `interruption.detail` with the
-/// redaction rules of that detail.
+/// A failed session's `Failure.code`, and its message as the task's `interruption.detail` or
+/// `failure.message` with the redaction rules of that text.
 #[derive(Default)]
 struct SessionFailure {
     code: String,
@@ -897,7 +953,8 @@ struct SessionFailure {
 }
 
 /// The failure of `session`'s latest `session.state_changed` if that entered `failed`. The
-/// session runtime commits the failure before it reports the close to the watcher.
+/// session runtime commits the failure before it reports the close to the watcher or returns the
+/// launch error.
 fn session_failure(tx: &Tx<'_>, session: &SessionId) -> Result<Option<SessionFailure>, TaskError> {
     let sqlite = |e| TaskError::Store(agentdock_store::Error::Sqlite(e));
     let mut stmt = tx
@@ -936,9 +993,9 @@ fn session_failure(tx: &Tx<'_>, session: &SessionId) -> Result<Option<SessionFai
     }))
 }
 
-/// `message` bounded to [`FAILURE_MESSAGE_CHARS`]; `None` when empty. The session runtime stored
-/// it redacted with the app's and the adapter's secrets in one redactor, so it is only cut here
-/// (`Redactor`: never apply two redactors in sequence).
+/// `message` bounded to [`FAILURE_MESSAGE_CHARS`]; `None` when empty. It is already redacted (a
+/// session's: by the session runtime, with the app's and the adapter's secrets in one redactor),
+/// so it is only cut here (`Redactor`: never apply two redactors in sequence).
 fn failure_detail(message: &str, rules: &mut BTreeSet<String>) -> Option<String> {
     let (detail, cut) = bound_within(message, FAILURE_MESSAGE_CHARS);
     if cut {
@@ -996,6 +1053,30 @@ mod tests {
     use crate::tasks::{TaskDeps, TaskSettings};
     use crate::{ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL};
     use agentdock_store::{ArtifactStore, OpenOptions, Store};
+
+    #[test]
+    fn task_failure_is_redacted_before_it_is_cut() {
+        let secret = "s3cr3t-value-of-the-app";
+        let redactor = Redactor::new(&[secret.to_owned()], &["/home/alice".into()]);
+        // The secret crosses the cut point: cut first, its head would stay.
+        let message = format!(
+            "git failed: /home/alice/repo {} {secret} and more text after it",
+            "x".repeat(FAILURE_MESSAGE_CHARS - 45)
+        );
+        assert!(message.find(secret).unwrap() < FAILURE_MESSAGE_CHARS);
+        assert!(message.len() > FAILURE_MESSAGE_CHARS);
+        let f = task_failure(&redactor, TaskFailureCode::Worktree, &message);
+        let text = f.failure.message.unwrap();
+        assert_eq!(f.failure.code, "worktree");
+        assert!(text.chars().count() <= FAILURE_MESSAGE_CHARS);
+        assert!(text.starts_with("git failed: ~/repo "), "{text}");
+        assert!(!text.contains("s3cr3t"), "{text}");
+        for rule in ["home_path", "known_secret", "truncated"] {
+            assert!(f.rules.iter().any(|r| r == rule), "{rule}: {:?}", f.rules);
+        }
+        let empty = task_failure(&redactor, TaskFailureCode::Worktree, "");
+        assert_eq!(empty.failure.message, None);
+    }
 
     #[test]
     fn failure_detail_cuts_and_keeps_the_rules_of_the_session_event() {

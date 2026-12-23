@@ -7,6 +7,7 @@ import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPan
 import { CommitDialog } from './components/CommitDialog';
 import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
+import { FailedTaskNotice } from './components/FailedTaskNotice';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
@@ -322,6 +323,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </div></div>
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>
+          <FailedTaskNotice task={task}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>

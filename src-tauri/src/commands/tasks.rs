@@ -2,9 +2,9 @@
 //! and `tasks_list` for the sidebar and the task view. Every command maps 1:1 to a
 //! `TaskService` method (P8-3a §5 step 10); `tasks_list` reads projections only.
 //!
-//! IPC-only values (CONVENTIONS §0 rule 10 (a)): the `TaskView` shape and the error codes of
-//! [`task_error_code`] plus [`PROJECT_SETUP_CODES`]; both are mirrored to TS by
-//! `tests/fixtures/ipc/task_view.json` (`src/ipc/tasks.ts`).
+//! IPC-only values (CONVENTIONS §0 rule 10 (a)): the `TaskView` shape, the error codes of
+//! [`task_error_code`] plus [`PROJECT_SETUP_CODES`], and the failure codes (`TaskFailureCode`);
+//! all are mirrored to TS by `tests/fixtures/ipc/task_view.json` (`src/ipc/tasks.ts`).
 //!
 //! The task service looks projects up synchronously, but a project's services need Git, which
 //! is found asynchronously. [`ensure_project`] builds them (sharing the Checks tab's per-repository
@@ -55,6 +55,19 @@ pub struct TaskView {
     pub acceptance: Option<AcceptanceChecklist>,
     /// The task's first attention item in inbox order (`attention_list`'s rules); `None`: none.
     pub attention_reason: Option<AttentionReason>,
+    /// `Some` only when `state` is `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<FailureView>,
+}
+
+/// Why a task failed (`task.state_changed.failure`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailureView {
+    /// A `TaskFailureCode`; an event of another writer or version may hold another code.
+    pub code: String,
+    /// `Failure.message`: redacted and bounded when it was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -323,6 +336,13 @@ pub fn task_view(row: TaskRow, attention: &[AttentionItem]) -> TaskView {
             reason: i.reason,
             phase: i.phase,
         });
+    let failure = row
+        .failure
+        .filter(|_| row.state == TaskState::Failed)
+        .map(|f| FailureView {
+            code: f.code,
+            detail: f.message,
+        });
     TaskView {
         title: title_of(&row.objective),
         task_id: row.id,
@@ -331,6 +351,7 @@ pub fn task_view(row: TaskRow, attention: &[AttentionItem]) -> TaskView {
         interruption,
         acceptance: row.acceptance,
         attention_reason,
+        failure,
     }
 }
 
@@ -600,7 +621,9 @@ task_error_table! {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use agentdock_core::payload::common::Failure;
     use agentdock_core::EventEnvelope;
+    use agentdock_orchestrator::TaskFailureCode;
     use agentdock_store::NewEvent;
     use tauri::async_runtime::block_on;
 
@@ -631,10 +654,11 @@ mod tests {
         state
     }
 
-    /// Contract fixture 14 appended through the store (it assigns `seq`).
-    fn append_fixture_14(store: &Store) {
+    /// A contract fixture appended through the store (it assigns `seq`).
+    fn append_contract_fixture(store: &Store, name: &str) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../docs/contracts/fixtures/14-harness-additions.jsonl");
+            .join("../docs/contracts/fixtures")
+            .join(name);
         let text = std::fs::read_to_string(path).unwrap();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -652,7 +676,7 @@ mod tests {
     fn task_view_matches_fixture() {
         let dir = temp_dir("view");
         let state = ready_state(&dir);
-        append_fixture_14(&state.ready().unwrap().store);
+        append_contract_fixture(&state.ready().unwrap().store, "14-harness-additions.jsonl");
         let views = block_on(tasks_list_in(&state)).unwrap();
         let want = &fixture()["view"];
         let got = views
@@ -669,6 +693,57 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fixture 04's task ends `failed` with a code and a message: `tasks_list` lists both from the
+    /// projection exactly as the fixture's `failed_view`.
+    #[test]
+    fn failed_task_view_matches_fixture() {
+        let dir = temp_dir("failed-view");
+        let state = ready_state(&dir);
+        append_contract_fixture(
+            &state.ready().unwrap().store,
+            "04-disconnect-resume-reattach.jsonl",
+        );
+        let views = block_on(tasks_list_in(&state)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&views).unwrap(),
+            serde_json::json!([fixture()["failed_view"]])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_is_listed_only_while_the_task_is_failed() {
+        let row = |state, message: Option<&str>| TaskRow {
+            id: TaskId::generate(),
+            project_id: ProjectId::generate(),
+            state,
+            objective: "t".into(),
+            branch: None,
+            worktree_path: None,
+            interruption: None,
+            awaiting: None,
+            last_seq: 1,
+            acceptance: None,
+            failure: Some(Failure {
+                code: "launch_failed".into(),
+                message: message.map(str::to_owned),
+            }),
+        };
+        let json = |row| serde_json::to_value(task_view(row, &[])).unwrap();
+        assert_eq!(
+            json(row(TaskState::Failed, None))["failure"],
+            serde_json::json!({"code": "launch_failed"})
+        );
+        let queued = json(row(TaskState::Queued, Some("m")));
+        assert!(queued.get("failure").is_none(), "{queued}");
+    }
+
+    #[test]
+    fn task_failure_codes_match_fixture() {
+        let codes: Vec<&str> = TaskFailureCode::ALL.iter().map(|c| c.as_str()).collect();
+        assert_eq!(fixture()["failure_codes"], serde_json::json!(codes));
     }
 
     /// `acceptance` is `tasks.acceptance_json` as is: the same JSON as acceptance_view.json's
@@ -689,6 +764,7 @@ mod tests {
             interruption: None,
             acceptance: Some(checklist),
             attention_reason: None,
+            failure: None,
         };
         assert_eq!(
             serde_json::to_value(&view).unwrap()["acceptance"],

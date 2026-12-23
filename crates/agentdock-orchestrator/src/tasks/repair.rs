@@ -32,10 +32,12 @@ use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Tx;
 
 use super::prompts::{self, FailedCheck, REPAIR_LOG_TAIL_BYTES};
-use super::scheduler::failure;
 use super::stop::{stop_reason, RepairStopReason, Round};
 use super::verify::verifying_round;
-use super::{blocking, change, lock, run_tx, transition, PhaseExit, TaskError, TaskService};
+use super::{
+    blocking, change, lock, run_tx, transition, PhaseExit, TaskError, TaskFailure, TaskFailureCode,
+    TaskService,
+};
 use crate::session_runtime::{PromptOrigin, SessionRuntime};
 
 /// What [`TaskService::ensure_implementation_session`] found or did.
@@ -469,7 +471,7 @@ impl TaskService {
             None => None,
             Some(Err(message)) => {
                 let exit = PhaseExit::Fail {
-                    failure: failure("repair_limit", message),
+                    failure: self.failure(TaskFailureCode::RepairLimit, &message),
                     launch: None,
                 };
                 self.phase_exit_locked(&guard, &task, exit).await?;
@@ -611,7 +613,7 @@ impl TaskService {
     /// of a `repair` session that supersedes the previous coding session. After it returned,
     /// the lock is taken again and the task re-read: a task that left `expected` meanwhile gets
     /// the new session shut down with the outcome of the event that moved it. A launch error
-    /// other than an abort fails the task (T15, code `launch_failed`).
+    /// other than an abort fails the task (T15, code `launch_failed` or `auth_required`).
     pub(crate) async fn ensure_implementation_session(
         &self,
         task: &TaskId,
@@ -681,11 +683,11 @@ impl TaskService {
         prep: super::scheduler::Prep,
     ) -> Result<Ensured, TaskError> {
         let generation = prep.generation;
-        let fail = |code: &'static str, message: String| {
+        let fail = |failure: TaskFailure| {
             self.phase_exit(
                 task,
                 PhaseExit::Fail {
-                    failure: failure(code, message),
+                    failure,
                     launch: Some(generation),
                 },
             )
@@ -704,20 +706,20 @@ impl TaskService {
         let previous = self.current_coding_session(task).await?.map(|(id, _)| id);
         let row = self.row(task).await?;
         let Some(project) = (self.inner.deps.projects)(&row.project_id) else {
-            fail("project_unavailable", "unknown project".to_owned()).await?;
+            fail(self.failure(TaskFailureCode::ProjectUnavailable, "unknown project")).await?;
             return Ok(Ensured::Stopped);
         };
         let plan = match project.worktrees.plan(&project.repo, task).await {
             Ok(plan) => plan,
             Err(e) => {
-                fail("worktree", e.to_string()).await?;
+                fail(self.failure(TaskFailureCode::Worktree, &e.to_string())).await?;
                 return Ok(Ensured::Stopped);
             }
         };
         let cwd = match self.task_cwd(&project, &plan).await {
             Ok(cwd) => cwd,
             Err(e) => {
-                fail("worktree", e).await?;
+                fail(self.failure(TaskFailureCode::Worktree, &e)).await?;
                 return Ok(Ensured::Stopped);
             }
         };
@@ -734,18 +736,18 @@ impl TaskService {
             return Ok(Ensured::Stopped);
         };
         let Some(adapter_id) = self.adapter_of(task).await? else {
-            fail(
-                "adapter_unavailable",
-                "no adapter recorded for the task".to_owned(),
-            )
+            fail(self.failure(
+                TaskFailureCode::AdapterUnavailable,
+                "no adapter recorded for the task",
+            ))
             .await?;
             return Ok(Ensured::Stopped);
         };
         let Some(adapter) = (self.inner.deps.adapters)(&adapter_id) else {
-            fail(
-                "adapter_unavailable",
-                "the adapter is not configured".to_owned(),
-            )
+            fail(self.failure(
+                TaskFailureCode::AdapterUnavailable,
+                "the adapter is not configured",
+            ))
             .await?;
             return Ok(Ensured::Stopped);
         };
@@ -767,11 +769,12 @@ impl TaskService {
             cwd,
             agent_config_paths,
         );
+        let session = cfg.session_id.clone();
         let rt = match self.launch(cfg, prep.abort).await {
             Ok(rt) => rt,
             Err(crate::OrchestratorError::Aborted) => return Ok(Ensured::Stopped),
             Err(e) => {
-                fail("launch_failed", e.to_string()).await?;
+                fail(self.launch_failure(session, &e).await).await?;
                 return Ok(Ensured::Stopped);
             }
         };

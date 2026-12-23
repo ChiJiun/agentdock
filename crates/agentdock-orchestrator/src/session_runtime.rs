@@ -1694,6 +1694,10 @@ fn launch_code(e: &AcpError) -> &'static str {
     match e {
         AcpError::UnsupportedProtocolVersion(_) => "unsupported_protocol_version",
         AcpError::Timeout(_) => "timeout",
+        AcpError::Agent {
+            code: ACP_AUTH_REQUIRED,
+            ..
+        } => "auth_required",
         AcpError::Agent { .. } => "agent_error",
         AcpError::Closed => "connection_closed",
         AcpError::Process(_) => "spawn_failed",

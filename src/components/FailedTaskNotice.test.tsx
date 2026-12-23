@@ -1,0 +1,107 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
+import { FailedTaskNotice } from './FailedTaskNotice';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { TASK_STATES } from '../ipc/contract';
+import { TASK_FAILURE_CODES, type TaskFailureCode, type TaskView } from '../ipc/tasks';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+const failedView = fixture.failed_view as TaskView;
+
+function failed(code: string, detail?: string): TaskView {
+  return { ...failedView, failure: detail === undefined ? { code } : { code, detail } };
+}
+
+function code(value: TaskFailureCode): TaskFailureCode {
+  expect(fixture.failure_codes).toContain(value);
+  return value;
+}
+
+function render(task: TaskView, locale: Locale = 'en-US') {
+  act(() => root?.unmount());
+  container?.remove();
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  act(() => {
+    root?.render(<LanguageProvider locale={locale}><FailedTaskNotice task={task}/></LanguageProvider>);
+  });
+  return container;
+}
+
+const lines = (page: HTMLElement) => [...page.querySelectorAll('p')].map(p => p.textContent);
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+});
+
+describe('FailedTaskNotice', () => {
+  it('auth_required_shows_reason_detail_and_how_to_sign_in', () => {
+    const detail = 'agent returned error -32000: Authentication required: token [REDACTED:github_token]';
+    const task = failed(code('auth_required'), detail);
+    const zh = render(task, 'zh-TW');
+    expect(zh.querySelector('[role="region"]')?.getAttribute('aria-label')).toBe('這個任務失敗了');
+    expect(lines(zh)).toEqual([
+      '無法啟動 agent：agent 需要你先登入。',
+      `詳細資訊：${detail}`,
+      '下一步：在終端機用這個 agent 自己的 CLI 登入，再按「重試任務」或重新建立任務。',
+    ]);
+    expect(lines(render(task))).toEqual([
+      'The agent could not start: it needs you to sign in first.',
+      `Details: ${detail}`,
+      'Next step: sign in with this agent\'s own CLI in a terminal, then press "Retry task" or create the task again.',
+    ]);
+  });
+
+  it('every_failure_code_has_its_own_reason_and_a_next_step', () => {
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const unknown = lines(render(failed('another_code'), locale));
+      const reasons = TASK_FAILURE_CODES.map(c => {
+        const shown = lines(render(failed(c), locale));
+        expect(shown, `${locale} ${c}`).toHaveLength(2);
+        expect(shown[1], `${locale} ${c}`).toMatch(locale === 'zh-TW' ? /^下一步：.*「重試任務」/ : /^Next step: .*"Retry task"/);
+        return shown[0];
+      });
+      expect(new Set([...reasons, unknown[0]]).size, locale).toBe(TASK_FAILURE_CODES.length + 1);
+    }
+  });
+
+  it('a_code_this_version_does_not_know_gets_the_general_text_and_the_detail', () => {
+    expect(fixture.failure_codes).not.toContain(failedView.failure?.code);
+    expect(lines(render(failedView))).toEqual([
+      'The task failed.',
+      'Details: 2 repair rounds',
+      'Next step: fix the cause, then press "Retry task" or create the task again.',
+    ]);
+    expect(lines(render(failed('constructor')))[0]).toBe('The task failed.');
+  });
+
+  it('detail_is_plain_text_and_shown_verbatim', () => {
+    const detail = '<img src=x onerror=alert(1)> {detail} $& $1\nsecond line';
+    const page = render(failed(code('launch_failed'), detail));
+    expect(page.querySelector('img')).toBeNull();
+    expect(page.querySelector('.task-failure-detail')?.textContent).toBe(`Details: ${detail}`);
+  });
+
+  it('no_detail_line_without_detail', () => {
+    for (const task of [failed(code('launch_failed')), failed(code('launch_failed'), '')]) {
+      expect(render(task).querySelector('.task-failure-detail')).toBeNull();
+    }
+  });
+
+  it('renders_nothing_unless_failed_with_a_failure', () => {
+    for (const state of TASK_STATES.filter(s => s !== 'failed')) {
+      expect(render({ ...failedView, state }).textContent, state).toBe('');
+    }
+    expect(render({ ...failedView, failure: undefined }).textContent).toBe('');
+  });
+});

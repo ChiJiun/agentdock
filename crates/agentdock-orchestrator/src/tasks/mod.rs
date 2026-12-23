@@ -196,6 +196,50 @@ impl From<crate::guarded::GuardError> for TaskError {
     }
 }
 
+/// One list generates the enum, `ALL` and `as_str`, so no code can be missing from `ALL`.
+macro_rules! task_failure_codes {
+    ($($variant:ident => $code:literal),+ $(,)?) => {
+        /// Every `Failure.code` this service writes with `→ failed`. The contract fixes only the
+        /// shape of a code, so this enum is the authority: the UI mirrors `ALL` through the IPC
+        /// fixture `task_view.json` (`failure_codes`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum TaskFailureCode {
+            $($variant),+
+        }
+
+        impl TaskFailureCode {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code),+
+                }
+            }
+        }
+    };
+}
+
+task_failure_codes! {
+    ProjectUnavailable => "project_unavailable",
+    Worktree => "worktree",
+    AdapterUnavailable => "adapter_unavailable",
+    LaunchFailed => "launch_failed",
+    // The agent refused the launch with ACP `auth_required`: the user has to sign in first.
+    AuthRequired => "auth_required",
+    PreparationFailed => "preparation_failed",
+    ResumeRefused => "resume_refused",
+    RepairLimit => "repair_limit",
+    AbandonedByUser => "abandoned_by_user",
+}
+
+/// A `Failure` whose message is redacted and bounded, with the redaction rules that fired on it
+/// (stored with the event).
+#[derive(Debug, Clone)]
+pub(crate) struct TaskFailure {
+    pub(crate) failure: Failure,
+    pub(crate) rules: Vec<String>,
+}
+
 /// What `phase_exit` writes as the task transition and which session outcome it passes
 /// (P4-3 §5A row H8).
 #[derive(Debug, Clone)]
@@ -206,7 +250,7 @@ pub(crate) enum PhaseExit {
     /// `launch`: the preparation that failed; `Some` → nothing happens unless that preparation
     /// is still the task's current one (an older preparation never ends a newer run).
     Fail {
-        failure: Failure,
+        failure: TaskFailure,
         launch: Option<u64>,
     },
     /// T39 (P8-4) only; never T29, never carries an acknowledgement.

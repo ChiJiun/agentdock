@@ -344,6 +344,19 @@ describe('desktop shell (Tauri mode)', () => {
     expect(button(page, 'Resume task')).toBeDefined();
   });
 
+  it('shows why a failed task stopped, next to Retry task', async () => {
+    data.tasks = [...data.tasks, { ...task('t5', 'p1', 'failed', 'Not signed in'), failure: { code: 'auth_required', detail: 'agent returned error -32000' } }];
+    const page = await render();
+    await click(sidebarTask(page, 'Not signed in'));
+    const notice = q(page, '.failed-notice')!;
+    expect(notice.textContent).toContain(t('en-US', 'tasks.failed.auth_required'));
+    expect(notice.textContent).toContain('Details: agent returned error -32000');
+    expect(notice.textContent).toContain(t('en-US', 'tasks.failed.next.signIn'));
+    expect(button(page, 'Retry task')).toBeDefined();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(q(page, '.failed-notice')).toBeNull();
+  });
+
   it('shows the state as text in the task header', async () => {
     const page = await render();
     await click(sidebarTask(page, 'Add tests'));

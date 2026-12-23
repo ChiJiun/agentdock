@@ -1588,6 +1588,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .approval-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; font-size: 11px; color: #a5b6aa; }
 .approval-user-only { margin: 0; font-size: 12px; color: #f0dcae; }
 .approval-actions { display: flex; gap: 8px; }
+.task-failure-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-actions button { border: 1px solid #5f6d63; border-radius: 6px; background: transparent; color: inherit; padding: 6px 14px; }
 .approval-approve { border-color: #b4d6a5 !important; }
 .approval-card-resolved { border-color: #3a4440; padding: 8px 14px; }
