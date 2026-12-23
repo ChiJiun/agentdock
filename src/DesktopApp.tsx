@@ -7,6 +7,7 @@ import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPan
 import { CommitDialog } from './components/CommitDialog';
 import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
+import { FindingsPanel } from './components/FindingsPanel';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
@@ -50,18 +51,22 @@ function storeAdapter(id: string): void {
   try { window.localStorage.setItem(LAST_ADAPTER_KEY, id); } catch { /* a preference only */ }
 }
 
-type InspectorTab = 'changes' | 'checks' | 'acceptance';
-const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance'];
+type InspectorTab = 'changes' | 'checks' | 'acceptance' | 'findings';
+const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance', 'findings'];
 
 function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
-  const [tab, setTab] = useState<InspectorTab>('changes');
+  const inReview = task.state === 'review';
+  const [tab, setTab] = useState<InspectorTab>(inReview ? 'findings' : 'changes');
+  // The review verdict is what the user acts on: show it when a task in review is selected or enters review.
+  useEffect(() => { if (inReview) setTab('findings'); }, [task.task_id, inReview]);
   const polled = useChecksPolling(task.task_id, tab === 'checks', task.state);
   const failed = failedCount(polled.checks);
   const labels: Record<InspectorTab, string> = {
     changes: tr('inspector.changes'),
     checks: failed > 0 ? tr('inspector.checksFailed', { count: failed }) : tr('inspector.checks'),
     acceptance: tr('inspector.acceptance'),
+    findings: tr('inspector.findings'),
   };
   function handleTabKeys(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -91,6 +96,7 @@ function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { 
         canDefine={DEFINABLE.includes(task.state)}
         onChanged={onChanged}
       />}
+      {tab === 'findings' && <FindingsPanel task={task} onChanged={onChanged}/>}
     </div>
   </aside>;
 }
@@ -190,6 +196,10 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   useEffect(() => {
     if (failedTaskId !== null) setOpenedFailed(old => old.has(failedTaskId) ? old : new Set(old).add(failedTaskId));
   }, [failedTaskId]);
+  const reviewTaskId = task?.state === 'review' ? task.task_id : null;
+  useEffect(() => {
+    if (reviewTaskId !== null) setShowInspector(true);
+  }, [reviewTaskId]);
 
   /** Same rule as New task and the commit dialog: no second modal over the update confirm dialog. */
   const openAddProject = () => { if (!isUpdateDialogOpen()) setAddingProject(true); };

@@ -1,10 +1,10 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
-import { reviewAcceptWithoutPr, unverifiedIdsOf } from '../ipc/review';
 import { ipcErrorCode } from '../ipc/trust';
 import { TASK_ERROR_CODES, taskCancel, taskPause, taskRetry, type TaskView } from '../ipc/tasks';
 import type { TaskState } from '../ipc/contract';
+import { useAcceptWithoutPr } from './useAcceptWithoutPr';
 
 const PAUSABLE: readonly TaskState[] = ['preparing', 'running', 'awaiting_approval', 'verifying', 'review', 'pr', 'ci'];
 const NOT_CANCELLABLE: readonly TaskState[] = ['completed', 'failed', 'cancelled', 'interrupted'];
@@ -80,7 +80,7 @@ export function useTaskActionRunner(taskId: string, onChanged: () => void) {
 }
 
 /** Moves focus once the button is enabled again, unless the user already moved it elsewhere. */
-function refocus(trigger: HTMLElement | null | undefined, target: () => HTMLElement | null) {
+export function refocus(trigger: HTMLElement | null | undefined, target: () => HTMLElement | null) {
   if (!trigger) return;
   setTimeout(() => {
     const active = document.activeElement;
@@ -88,13 +88,6 @@ function refocus(trigger: HTMLElement | null | undefined, target: () => HTMLElem
     const el = target();
     if (el?.isConnected) el.focus();
   }, 0);
-}
-
-interface ShownItem { id: string; description: string }
-
-/** The unverified items of the task's checklist (not `passed`), in checklist order. */
-function unverifiedOf(task: TaskView): ShownItem[] {
-  return (task.acceptance?.items ?? []).filter(i => i.status !== 'passed').map(i => ({ id: i.item_id, description: i.description }));
 }
 
 /**
@@ -105,81 +98,19 @@ function unverifiedOf(task: TaskView): ShownItem[] {
 export function TaskActions({ task, onChanged }: { task: TaskView; onChanged: () => void }) {
   const tr = useT();
   const { busy, error, run, alertEl } = useTaskActionRunner(task.task_id, onChanged);
-  const [confirm, setConfirm] = useState<{ items: ShownItem[]; ticked: ShownItem[] } | null>(null);
-  const completeBtn = useRef<HTMLButtonElement>(null);
-  const confirmBtn = useRef<HTMLButtonElement>(null);
-  const firstBox = useRef<HTMLInputElement>(null);
-  const groupEl = useRef<HTMLDivElement>(null);
-  const acceptance = useRef(task.acceptance);
-  acceptance.current = task.acceptance;
-  const titleId = useId();
-  const bodyId = useId();
-  const [focusTick, setFocusTick] = useState(0);
-  const currentTask = useRef(task.task_id);
-  currentTask.current = task.task_id;
-  const inReview = task.state === 'review';
-  useEffect(() => { setConfirm(null); }, [task.task_id, inReview]);
-  // Focus never lands on the button that ends the task: the first checkbox, or the group itself when there is nothing to tick.
-  useEffect(() => {
-    if (focusTick === 0) return;
-    // Like `refocus`: leave the focus alone when the user has already moved it somewhere else that still exists.
-    const active = document.activeElement;
-    if (active === null || active === document.body || active === completeBtn.current || active === confirmBtn.current || !document.contains(active)) (firstBox.current ?? groupEl.current)?.focus();
-  }, [focusTick]);
+  const accept = useAcceptWithoutPr({ task, busy, run, onChanged });
   const pause = PAUSABLE.includes(task.state);
   const cancel = !NOT_CANCELLABLE.includes(task.state);
   const retry = task.state === 'failed';
-  const accept = inReview;
   if (!pause && !cancel && !retry) return null;
-  // A ticked item counts only while its description is still the one the user ticked: a rewritten description needs a new tick.
-  const descriptionOf = (item: ShownItem) => task.acceptance?.items.find(i => i.item_id === item.id)?.description ?? item.description;
-  const isTicked = (item: ShownItem) => confirm?.ticked.some(t => t.id === item.id && t.description === descriptionOf(item)) ?? false;
-  const send = (e: { currentTarget: HTMLElement }) => {
-    if (confirm === null) return;
-    const started = task.task_id;
-    const shown = confirm.items;
-    const describe = (err: unknown) => {
-      const ids = unverifiedIdsOf(err);
-      if (ids === undefined) return undefined;
-      // Called by the runner only while this task is still the current one.
-      setConfirm({ items: ids.map(id => shown.find(i => i.id === id) ?? { id, description: acceptance.current?.items.find(i => i.item_id === id)?.description ?? id }), ticked: [] });
-      setFocusTick(n => n + 1);
-      try {
-        onChanged();
-      } catch (e) {
-        console.error('onChanged failed after unverified_items', e);
-      }
-      return tr('tasks.error.unverified_items');
-    };
-    void run(() => reviewAcceptWithoutPr(started, shown.map(i => i.id)), e.currentTarget, describe).then(ok => {
-      if (ok && currentTask.current === started) setConfirm(null);
-    });
-  };
   return <div className="task-actions">
     <div className="composer-buttons">
       {pause && <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => taskPause(task.task_id), e.currentTarget)}>{tr('tasks.action.pause')}</button>}
-      {accept && <button type="button" className="secondary-button" ref={completeBtn} disabled={busy || confirm !== null} onClick={() => { setConfirm({ items: unverifiedOf(task), ticked: [] }); setFocusTick(n => n + 1); }}>{tr('tasks.action.acceptWithoutPr')}</button>}
+      {accept.trigger}
       {retry && <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => taskRetry(task.task_id), e.currentTarget)}>{tr('tasks.action.retry')}</button>}
       {cancel && <button type="button" className="secondary-button" disabled={busy} onClick={e => void run(() => taskCancel(task.task_id), e.currentTarget)}>{tr('tasks.action.cancel')}</button>}
     </div>
     {error !== null && <p role="alert" tabIndex={-1} ref={alertEl}>{error}</p>}
-    {accept && confirm !== null && <div role="group" ref={groupEl} tabIndex={-1} aria-labelledby={titleId} aria-describedby={bodyId} className="accept-confirm">
-      <p id={titleId}><strong>{tr('tasks.action.acceptWithoutPr')}</strong></p>
-      <p id={bodyId}>{tr('tasks.acceptWithoutPr.body')}</p>
-      {confirm.items.length > 0 && <>
-        <p>{tr('tasks.acceptWithoutPr.unverified')}</p>
-        <ul>
-          {confirm.items.map((item, n) => <li key={item.id}><label>
-            <input type="checkbox" ref={n === 0 ? firstBox : undefined} disabled={busy} checked={isTicked(item)}
-              onChange={ev => setConfirm({ ...confirm, ticked: ev.target.checked ? [...confirm.ticked.filter(t => t.id !== item.id), { id: item.id, description: descriptionOf(item) }] : confirm.ticked.filter(t => t.id !== item.id) })}/>
-            {' '}{descriptionOf(item)}
-          </label></li>)}
-        </ul>
-      </>}
-      <div className="composer-buttons">
-        <button type="button" className="primary-button" ref={confirmBtn} onKeyDown={e => { if (e.repeat) e.preventDefault(); }} disabled={busy || confirm.items.some(i => !isTicked(i))} onClick={send}>{tr('tasks.acceptWithoutPr.confirm')}</button>
-        <button type="button" className="secondary-button" disabled={busy} onClick={e => { setConfirm(null); refocus(e.currentTarget, () => completeBtn.current); }}>{tr('tasks.acceptWithoutPr.back')}</button>
-      </div>
-    </div>}
+    {accept.panel}
   </div>;
 }

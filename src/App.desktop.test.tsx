@@ -139,6 +139,7 @@ beforeEach(() => {
       }
       case 'adapters_list': return { version: 1, adapters: [{ id: 'claude', label: 'Claude', launch: { type: 'executable', program: 'C:\\bin\\claude.exe' }, args: [], auth_env_names: [], extra_env: [], client_fs: false }] };
       case 'task_create': return createTask(args ?? {});
+      case 'review_findings': return { verdict: null, reviewer: null, failure: null };
       case 'environment_report': throw { code: 'internal', message: 'not under test' };
       case 'task_sessions': return sessionsOf[String(args?.taskId)] ?? [];
       case 'transcript_page': return {
@@ -976,12 +977,35 @@ describe('desktop shell (Tauri mode)', () => {
     expect(sidebarTask(page, 'Late task')).toBeDefined();
   });
 
-  it('review_task_core_preview: a task in review has TaskActions and exactly the Changes, Checks and Acceptance tabs', async () => {
+  it('a task in review opens Findings by itself, also with the Inspector closed, and reads that task\'s review', async () => {
     data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
     const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(q(page, '.findings-panel')).toBeNull();
+    expect(calls('review_findings')).toHaveLength(0);
+    await click(button(page, 'Toggle details'));
+    expect(q(page, '.inspector')).toBeNull();
     await click(sidebarTask(page, 'Reviewing'));
     expect(q(page, '.task-actions')).not.toBeNull();
-    expect([...page.querySelectorAll('[role="tab"]')].map(t => t.textContent)).toEqual(['Changes', 'Checks', 'Acceptance']);
+    expect([...page.querySelectorAll('[role="tab"]')].map(t => t.textContent)).toEqual(['Changes', 'Checks', 'Acceptance', 'Findings']);
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Findings');
+    expect(q(page, '.inspector .findings-panel')?.textContent).toContain('No review yet');
+    expect(calls('review_findings')[0]).toEqual(['review_findings', { taskId: 't6' }]);
+  });
+
+  it('a task entering review switches the open Inspector to Findings; other states keep the chosen tab', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Checks'));
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Checks');
+    data.tasks = data.tasks.map(t => t.task_id === 't1' ? { ...t, state: 'review' as const } : t);
+    await click(button(page, 'Pause'));
+    await flush();
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Findings');
+    await click(button(page, 'Changes'));
+    await click(button(page, 'Pause'));
+    await flush();
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Changes');
   });
 
   it('canDefine is true only in queued, preparing and running', async () => {
@@ -994,6 +1018,7 @@ describe('desktop shell (Tauri mode)', () => {
     await click(button(page, 'Acceptance'));
     for (const state of TASK_STATES) {
       await click(sidebarTask(page, `[${state}]`));
+      await click(button(page, 'Acceptance')); // `review` switches to Findings by itself
       expect(q(page, '[data-testid="acceptance"]')!.dataset.canDefine, state).toBe(['queued', 'preparing', 'running'].includes(state) ? 'true' : 'false');
     }
   });

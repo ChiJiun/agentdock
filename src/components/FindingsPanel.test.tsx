@@ -1,0 +1,393 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listeners: [] as Array<(e: { payload: unknown }) => void> }));
+vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: (_name: string, handler: (e: { payload: unknown }) => void) => {
+    tauri.listeners.push(handler);
+    return Promise.resolve(() => { tauri.listeners.splice(tauri.listeners.indexOf(handler), 1); });
+  },
+}));
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import taskFixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
+import fixture from '../../src-tauri/tests/fixtures/ipc/findings_view.json';
+import { FindingsPanel, REVIEW_POLL_MS } from './FindingsPanel';
+import { LanguageProvider } from '../i18n/context';
+import type { Locale } from '../i18n/language';
+import { catalogs } from '../i18n/messages';
+import { REVIEW_VERDICT_ERRORS, type TaskState } from '../ipc/contract';
+import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
+import { REVIEW_ERROR_CODES, REVIEW_FAILURE_CODES, type FindingsView, type VerdictView } from '../ipc/review';
+
+(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const internals = window as unknown as Record<string, unknown>;
+let root: Root | undefined;
+let container: HTMLDivElement | undefined;
+
+const EMPTY: FindingsView = { verdict: null, reviewer: null, failure: null };
+const BLOCKING = fixture.view.verdict as unknown as VerdictView;
+const MERGEABLE: VerdictView = { ...BLOCKING, verdict: 'mergeable', blocking: [] };
+const RUNNING = { close_failed: false, denial_limit: false };
+
+function task(state: TaskState = 'review', extra: Partial<TaskView> = {}): TaskView {
+  return { ...(taskFixture.view as TaskView), state, interruption: null, acceptance: null, ...extra };
+}
+
+type Handler = (args: Record<string, unknown>) => unknown;
+/** `review_findings` answers `views[task id]`; other commands answer through `handlers`. */
+function backend(views: Record<string, FindingsView>, handlers: Record<string, Handler> = {}) {
+  tauri.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
+    if (command === 'review_findings') return views[String(args.taskId)] ?? EMPTY;
+    return handlers[command]?.(args);
+  });
+}
+const calls = (command: string) => tauri.invoke.mock.calls.filter(c => c[0] === command);
+const only = (view: FindingsView, handlers: Record<string, Handler> = {}) => backend({ [task().task_id]: view }, handlers);
+
+async function draw(t: TaskView, onChanged: () => void, locale: Locale) {
+  await act(async () => {
+    root?.render(<LanguageProvider locale={locale}><FindingsPanel task={t} onChanged={onChanged}/></LanguageProvider>);
+  });
+}
+
+async function render(t: TaskView = task(), locale: Locale = 'en-US') {
+  const onChanged = vi.fn();
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  await draw(t, onChanged, locale);
+  return { page: container, onChanged, rerender: (next: TaskView) => draw(next, onChanged, locale) };
+}
+
+const button = (page: HTMLElement, text: string) => [...page.querySelectorAll('button')].find(b => b.textContent === text);
+const note = (page: HTMLElement) => page.querySelector('textarea')!;
+const alertText = (page: HTMLElement) => page.querySelector('[role="alert"]')?.textContent ?? '';
+
+async function click(el: HTMLElement | undefined | null) {
+  expect(el).toBeTruthy();
+  await act(async () => { el!.click(); });
+}
+async function type(page: HTMLElement, text: string) {
+  const el = note(page);
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  await act(async () => { set.call(el, text); el.dispatchEvent(new Event('input', { bubbles: true })); });
+}
+const storeChanged = (head: number) => act(async () => { tauri.listeners.forEach(h => h({ payload: { head_seq: head } })); });
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+const reviewButtons = (page: HTMLElement) => ['Send back', 'Rerun review', 'Complete without PR'].map(t => button(page, t)!);
+
+beforeEach(() => {
+  internals.__TAURI_INTERNALS__ = {};
+  tauri.invoke.mockReset();
+  tauri.listeners.length = 0;
+});
+
+afterEach(() => {
+  act(() => root?.unmount());
+  root = undefined;
+  container?.remove();
+  container = undefined;
+  vi.useRealTimers();
+  delete internals.__TAURI_INTERNALS__;
+});
+
+describe('FindingsPanel content', () => {
+  it('shows Blocking and Suggestion tags as text with title, category, location and detail', async () => {
+    only({ ...EMPTY, verdict: BLOCKING });
+    const { page } = await render();
+    const items = [...page.querySelectorAll('li.finding')];
+    expect(items.map(li => li.querySelector('.finding-tag')?.textContent)).toEqual(['Blocking', 'Suggestion']);
+    expect(items[0]!.textContent).toContain('Panic on empty input');
+    expect(items[0]!.textContent).toContain('bug');
+    expect(items[0]!.textContent).toContain('src/parser.rs:42');
+    expect(items[0]!.textContent).toContain('parse("") unwraps None.');
+    expect(page.textContent).toContain('AI reviewer: blocking findings');
+    expect(page.textContent).toContain('0123456789ab');
+    expect(page.textContent).not.toContain('earlier round');
+  });
+
+  it('renders markup and links in a finding as plain text', async () => {
+    const evil = '<img src=x onerror="alert(1)"> [x](javascript:alert(1)) https://example.invalid';
+    const finding = { title: evil, category: 'bug', file: evil, line: null, detail: evil };
+    only({ ...EMPTY, verdict: { ...BLOCKING, blocking: [finding], suggestions: [] }, failure: { code: 'not_sent_back', detail: evil } });
+    const { page } = await render();
+    expect(page.querySelector('img, a')).toBeNull();
+    expect(page.querySelector('li.finding')!.textContent!.split(evil)).toHaveLength(4);
+    expect(page.textContent).toContain(evil);
+  });
+
+  it('says "No review yet" without a verdict, reviewer or failure', async () => {
+    only(EMPTY);
+    const { page } = await render();
+    expect(page.textContent).toContain('No review yet');
+  });
+
+  it.each([
+    ['en-US', 'AI reviewer: no blocking findings — not an approval'],
+    ['zh-TW', 'AI reviewer：沒有必修問題 — 這不是人的核准'],
+  ] as const)('mergeable_is_labelled_not_an_approval (%s)', async (locale, label) => {
+    only({ ...EMPTY, verdict: MERGEABLE });
+    const { page } = await render(task(), locale);
+    expect(page.textContent).toContain(label);
+    expect(page.textContent).not.toMatch(/approved|已核准|✓|✔|✅/i);
+    expect(page.querySelector('svg, img')).toBeNull();
+    expect([...page.querySelectorAll('button')].some(b => /proceed|前進|建立 PR/i.test(b.textContent ?? ''))).toBe(false);
+  });
+
+  it('keeps "approved" and check marks out of every review message', () => {
+    for (const catalog of Object.values(catalogs)) {
+      for (const [key, text] of Object.entries(catalog)) {
+        if (key.startsWith('review.')) expect(text, key).not.toMatch(/approved|已核准|✓|✔|✅/i);
+      }
+    }
+  });
+
+  it('marks a verdict that is not current as an earlier round', async () => {
+    only({ ...EMPTY, verdict: { ...MERGEABLE, current: false } });
+    const { page } = await render();
+    expect(page.textContent).toContain('earlier round');
+  });
+
+  it.each(REVIEW_VERDICT_ERRORS)('explains an unparseable verdict: %s', async error => {
+    only({ ...EMPTY, verdict: { ...MERGEABLE, verdict: 'unparseable', error, suggestions: [] } });
+    const { page } = await render();
+    expect(page.textContent).toContain('AI reviewer: the result could not be read');
+    expect(page.textContent).toContain(catalogs['en-US'][`review.verdictError.${error}`]);
+  });
+
+  it.each(REVIEW_FAILURE_CODES)('explains the failure %s and shows its detail', async code => {
+    only({ ...EMPTY, failure: { code, detail: 'the host said why' } });
+    const { page } = await render();
+    expect(page.textContent).toContain(catalogs['en-US'][`review.failure.${code}`]);
+    expect(page.textContent).toContain('the host said why');
+    expect(page.textContent).not.toContain('No review yet');
+    expect(button(page, 'Rerun review')!.disabled).toBe(code === 'no_tested_commit');
+  });
+});
+
+describe('FindingsPanel reviewer state', () => {
+  it('reviewer_close_failed_says_pause_or_cancel', async () => {
+    only({ ...EMPTY, reviewer: { close_failed: true, denial_limit: false } });
+    const { page } = await render();
+    expect(page.textContent).toContain('Pause or cancel the task to close it');
+    expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
+    expect(page.textContent).not.toContain('stopped after repeated denials');
+  });
+
+  it('reviewer_denial_limit_shows_auto_close_note', async () => {
+    only({ ...EMPTY, reviewer: { close_failed: false, denial_limit: true } });
+    const { page } = await render();
+    expect(page.textContent).toContain('stopped after repeated denials');
+    expect(page.textContent).toContain('closes it shortly');
+    expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
+    expect(page.textContent).not.toContain('Pause or cancel the task to close it');
+  });
+
+  it('with no reviewer shows neither text and enables the buttons once a note is typed', async () => {
+    only(EMPTY);
+    const { page } = await render();
+    expect(page.textContent).not.toContain('Pause or cancel the task to close it');
+    expect(page.textContent).not.toContain('stopped after repeated denials');
+    await type(page, 'fix it');
+    expect(reviewButtons(page).map(b => b.disabled)).toEqual([false, false, false]);
+  });
+
+  it('says a round lasts at most 30 minutes including permission waits, and polls until the reviewer ends', async () => {
+    vi.useFakeTimers();
+    const views = { [task().task_id]: { ...EMPTY, reviewer: RUNNING } as FindingsView };
+    backend(views);
+    const { page } = await render();
+    expect(page.textContent).toContain('The reviewer is running');
+    expect(page.textContent).toContain('30 minutes');
+    expect(page.textContent).toContain('permission');
+    views[task().task_id] = { ...EMPTY, verdict: MERGEABLE };
+    await advance(REVIEW_POLL_MS);
+    expect(page.textContent).not.toContain('The reviewer is running');
+    expect(page.textContent).toContain('no blocking findings');
+    const after = calls('review_findings').length;
+    await advance(REVIEW_POLL_MS * 3);
+    expect(calls('review_findings')).toHaveLength(after);
+  });
+
+  it('reads again on a store change and on a task state change although reviewer and failure were null', async () => {
+    const views: Record<string, FindingsView> = { [task().task_id]: EMPTY };
+    backend(views);
+    const { page, rerender } = await render();
+    views[task().task_id] = { ...EMPTY, failure: { code: 'launch_failed', detail: null } };
+    await storeChanged(7);
+    expect(page.textContent).toContain(catalogs['en-US']['review.failure.launch_failed']);
+    views[task().task_id] = { ...EMPTY, verdict: { ...BLOCKING, current: false } };
+    await rerender(task('running'));
+    expect(page.textContent).toContain('Panic on empty input');
+  });
+
+  it('reads again after the fallback time without any event', async () => {
+    vi.useFakeTimers();
+    const views: Record<string, FindingsView> = { [task().task_id]: EMPTY };
+    backend(views);
+    const { page } = await render();
+    views[task().task_id] = { ...EMPTY, failure: { code: 'prepare_failed', detail: null } };
+    await advance(10_000);
+    expect(page.textContent).toContain(catalogs['en-US']['review.failure.prepare_failed']);
+  });
+
+  it('stops polling on unmount', async () => {
+    vi.useFakeTimers();
+    only({ ...EMPTY, reviewer: RUNNING });
+    await render();
+    await advance(REVIEW_POLL_MS);
+    act(() => root?.unmount());
+    root = undefined;
+    const after = calls('review_findings').length;
+    await advance(30_000);
+    expect(calls('review_findings')).toHaveLength(after);
+  });
+
+  it('drops a late answer of the previous task and stops polling it', async () => {
+    vi.useFakeTimers();
+    let late: ((v: FindingsView) => void) | undefined;
+    tauri.invoke.mockImplementation((_c: string, args: { taskId: string }) => args.taskId === 'task_old'
+      ? new Promise<FindingsView>(resolve => { late = resolve; })
+      : Promise.resolve(EMPTY));
+    const { page, rerender } = await render(task('review', { task_id: 'task_old' }));
+    await rerender(task('review', { task_id: 'task_new' }));
+    await act(async () => { late!({ ...EMPTY, reviewer: RUNNING, verdict: BLOCKING }); });
+    expect(page.textContent).not.toContain('Panic on empty input');
+    expect(page.textContent).toContain('No review yet');
+    await advance(REVIEW_POLL_MS * 3);
+    expect(calls('review_findings').filter(c => (c[1] as { taskId: string }).taskId === 'task_old')).toHaveLength(1);
+  });
+
+  it('shows a failed read with a retry, with the buttons disabled until it works', async () => {
+    let fail = true;
+    tauri.invoke.mockImplementation(async () => { if (fail) throw { code: 'internal', message: 'boom' }; return EMPTY; });
+    const { page } = await render();
+    expect(alertText(page)).toContain('boom');
+    expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
+    fail = false;
+    await click(button(page, 'Read again'));
+    expect(page.textContent).toContain('No review yet');
+    expect(page.querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('outside review shows the findings without any command', async () => {
+    only({ ...EMPTY, verdict: { ...BLOCKING, current: false } });
+    const { page } = await render(task('running'));
+    expect(page.textContent).toContain('Panic on empty input');
+    expect(page.querySelector('button, textarea')).toBeNull();
+  });
+});
+
+describe('FindingsPanel commands', () => {
+  it('sends the note from a labelled textarea once, with the buttons disabled meanwhile, then clears it', async () => {
+    let done: (() => void) | undefined;
+    only(EMPTY, { review_send_back: () => new Promise<void>(resolve => { done = resolve; }) });
+    const { page, onChanged } = await render();
+    expect(note(page).labels?.[0]?.textContent).toBe('Note to the implementation agent');
+    expect(button(page, 'Send back')!.disabled).toBe(true);
+    await type(page, '   ');
+    expect(button(page, 'Send back')!.disabled).toBe(true);
+    await type(page, 'please fix');
+    expect(button(page, 'Send back')!.type).toBe('submit');
+    await click(button(page, 'Send back'));
+    await act(async () => { note(page).form!.requestSubmit(); });
+    expect(calls('review_send_back')).toEqual([['review_send_back', { taskId: task().task_id, note: 'please fix' }]]);
+    expect(reviewButtons(page).map(b => b.disabled)).toEqual([true, true, true]);
+    await act(async () => { done!(); });
+    expect(note(page).value).toBe('');
+    expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the note when sending fails', async () => {
+    only(EMPTY, { review_send_back: () => Promise.reject({ code: 'session_failed', message: 'x' }) });
+    const { page } = await render();
+    await type(page, 'please fix');
+    await click(button(page, 'Send back'));
+    expect(note(page).value).toBe('please fix');
+    expect(alertText(page)).toContain(catalogs['en-US']['tasks.error.session_failed']);
+    expect(alertText(page)).toContain(catalogs['en-US']['review.error.nextStep']);
+    expect(button(page, 'Send back')!.disabled).toBe(false);
+  });
+
+  it('refuses a note over 20,000 characters and says why', async () => {
+    only(EMPTY);
+    const { page } = await render();
+    await type(page, 'x'.repeat(20_001));
+    expect(button(page, 'Send back')!.disabled).toBe(true);
+    expect(page.textContent).toContain(catalogs['en-US']['tasks.error.bad_objective']);
+  });
+
+  it('reruns once and keeps the buttons disabled until the panel is read again', async () => {
+    let answer: ((v: FindingsView) => void) | undefined;
+    let held = false;
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command !== 'review_findings') { held = true; return Promise.resolve(); }
+      return held ? new Promise<FindingsView>(resolve => { answer = resolve; }) : Promise.resolve(EMPTY);
+    });
+    const { page } = await render();
+    await click(button(page, 'Rerun review'));
+    expect(calls('review_rerun')).toEqual([['review_rerun', { taskId: task().task_id }]]);
+    expect(button(page, 'Rerun review')!.disabled).toBe(true);
+    await act(async () => { answer!(EMPTY); });
+    expect(button(page, 'Rerun review')!.disabled).toBe(false);
+  });
+
+  it.each([...new Set([...REVIEW_ERROR_CODES, ...TASK_ERROR_CODES, 'starting', 'startup_failed'])])('has readable text and a next step for %s', async code => {
+    only(EMPTY, { review_rerun: () => Promise.reject({ code, message: 'raw-backend-text' }) });
+    const { page } = await render();
+    await click(button(page, 'Rerun review'));
+    const en = catalogs['en-US'];
+    const own: Record<string, string> = {
+      worktree_changed_after_checks: en['review.error.worktreeChanged'],
+      worktree_not_ready: en['review.error.worktreeNotReady'],
+    };
+    const text = own[code] ?? en[`tasks.error.${code}` as keyof typeof en];
+    expect(alertText(page)).toContain(text);
+    expect(alertText(page)).not.toContain('raw-backend-text');
+    if (!own[code] && !['reviewer_running', 'no_mergeable_verdict', 'bad_objective'].includes(code)) expect(alertText(page)).toContain(en['review.error.nextStep']);
+  });
+
+  it('says pause or cancel when reviewer_running carries close_failed, and reads the panel again', async () => {
+    only(EMPTY, { review_rerun: () => Promise.reject({ code: 'reviewer_running', message: 'x', close_failed: true }) });
+    const { page } = await render();
+    const before = calls('review_findings').length;
+    await click(button(page, 'Rerun review'));
+    expect(alertText(page)).toBe(catalogs['en-US']['review.reviewerStuck']);
+    expect(calls('review_findings').length).toBeGreaterThan(before);
+  });
+
+  it('lists the unverified items again with the current ids after unverified_items', async () => {
+    const items = [
+      { item_id: 'a', description: 'first', status: 'pending' },
+      { item_id: 'b', description: 'second', status: 'passed' },
+    ];
+    const withList = task('review', { acceptance: { items } as unknown as TaskView['acceptance'] });
+    let refuse = true;
+    only(EMPTY, {
+      review_accept_without_pr: () => {
+        if (!refuse) return undefined;
+        refuse = false;
+        return Promise.reject({ code: 'unverified_items', message: 'x', ids: ['a', 'b'] });
+      },
+    });
+    const { page, onChanged } = await render(withList);
+    await click(button(page, 'Complete without PR'));
+    expect(page.querySelectorAll('input[type="checkbox"]')).toHaveLength(1);
+    await click(page.querySelector('input'));
+    await click(button(page, 'Complete task'));
+    expect(alertText(page)).toBe(catalogs['en-US']['tasks.error.unverified_items']);
+    const boxes = [...page.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')];
+    expect(boxes.map(b => b.checked)).toEqual([false, false]);
+    expect(button(page, 'Complete task')!.disabled).toBe(true);
+    for (const box of boxes) await click(box);
+    await click(button(page, 'Complete task'));
+    expect(calls('review_accept_without_pr').map(c => c[1])).toEqual([
+      { taskId: task().task_id, acknowledgedIds: ['a'] },
+      { taskId: task().task_id, acknowledgedIds: ['a', 'b'] },
+    ]);
+    expect(onChanged).toHaveBeenCalled();
+    expect(page.querySelector('input[type="checkbox"]')).toBeNull();
+  });
+});
