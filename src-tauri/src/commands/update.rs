@@ -83,7 +83,7 @@ fn update_error(err: UpdateError) -> IpcError {
 }
 
 /// Process environment as the `gh` wrapper wants it (it filters to its own allowlist).
-fn host_env() -> Vec<(String, String)> {
+pub(crate) fn host_env() -> Vec<(String, String)> {
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect()

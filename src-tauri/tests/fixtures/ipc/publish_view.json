@@ -1,0 +1,111 @@
+{
+  "views": {
+    "preview": {
+      "repository": "o/r",
+      "head": "agentdock/task-1",
+      "base": "main",
+      "title": "修正：fix the parser",
+      "body": "Line one\n\n- 第二行\n",
+      "draft": true,
+      "digest": "88c70bb0d187ec0b0a7ccc25b1b16dba0ce8fdf4aeb67e12a0bd7f7fb8d0a81f"
+    },
+    "pull_request": {
+      "number": 12,
+      "url": "https://github.com/o/r/pull/12",
+      "state": "draft",
+      "reused_existing": false
+    },
+    "pull_request_unread": {
+      "number": 12,
+      "url": "https://github.com/o/r/pull/12",
+      "reused_existing": true
+    },
+    "push": {
+      "remote_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "already_pushed": false
+    },
+    "reconcile": { "finding": "undeterminable" }
+  },
+  "errors": {
+    "plain": {
+      "code": "untested_commit",
+      "message": "the publish operation did not complete"
+    },
+    "wrong_state": {
+      "code": "wrong_task_state",
+      "message": "the publish operation did not complete",
+      "data": { "task_state": "running" }
+    },
+    "sensitive_range": {
+      "code": "sensitive_files_in_range",
+      "message": "the publish operation did not complete",
+      "data": {
+        "files": [
+          { "path": ".env", "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" },
+          { "path": "設定/key.pem", "commit": "cccccccccccccccccccccccccccccccccccccccc" }
+        ]
+      }
+    },
+    "committed": {
+      "code": "committed_without_checkpoint",
+      "message": "the publish operation did not complete",
+      "data": {
+        "branch": "agentdock/task-1",
+        "sha": "dddddddddddddddddddddddddddddddddddddddd"
+      }
+    }
+  },
+  "pr_states": ["open", "draft", "closed", "merged"],
+  "error_codes": [
+    "starting",
+    "startup_failed",
+    "task_not_found",
+    "project_unavailable",
+    "git_unavailable",
+    "wrong_task_state",
+    "operation_not_found",
+    "worktree_not_ready",
+    "worktree_dirty",
+    "untested_commit",
+    "no_remote",
+    "mirror_remote",
+    "push_url_differs",
+    "no_base",
+    "sensitive_files_in_range",
+    "unsupported_remote",
+    "secret_in_text",
+    "not_pushed",
+    "pr_preview_changed",
+    "needs_reconcile",
+    "operation_in_progress",
+    "committed_without_checkpoint",
+    "already_pushed",
+    "not_reconcilable",
+    "push_rejected",
+    "gh_failed",
+    "approval_denied",
+    "internal",
+    "nothing_to_commit",
+    "sensitive_files",
+    "bad_message",
+    "not_task_branch",
+    "bad_git_argument",
+    "push_unconfirmed",
+    "git_timeout",
+    "git_failed",
+    "untrusted_repo_config",
+    "gh_not_found",
+    "gh_timeout",
+    "gh_bad_response",
+    "gh_incomplete",
+    "gh_head_changed",
+    "repo_moved",
+    "bad_pr_text",
+    "approval_expired",
+    "approval_cancelled",
+    "guard_rejected",
+    "outcome_unknown",
+    "operation_failed",
+    "uninterruptible"
+  ]
+}

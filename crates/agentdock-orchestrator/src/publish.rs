@@ -36,7 +36,7 @@ use agentdock_core::{
 use agentdock_integrations::git::status::{status_counts, UpstreamState};
 use agentdock_integrations::git::write::{
     commit_all, first_parent, push_ref_with_timeout, push_url_is_fetch_url, range_sensitive_files,
-    remote_exists, remote_ref_sha, Committed, WriteError, PUSH_TIMEOUT,
+    remote_exists, remote_ref_sha, Committed, RangeFile, WriteError, PUSH_TIMEOUT,
 };
 use agentdock_integrations::git::Git;
 use agentdock_integrations::github::GhError;
@@ -85,7 +85,7 @@ pub enum PublishError {
     /// Commits of the push range add or modify these sensitive files (also when a later commit
     /// deleted them again).
     #[error("commits to be pushed contain sensitive files: {0:?}")]
-    SensitiveFilesInRange(Vec<String>),
+    SensitiveFilesInRange(Vec<RangeFile>),
     /// `origin` is not a repository on github.com (P7-3 `GitHubRepo::from_remote_url`).
     #[error("remote is not a supported GitHub repository")]
     UnsupportedRemote,
@@ -95,6 +95,10 @@ pub enum PublishError {
     SecretInText,
     #[error("no successful push in this PR round")]
     NotPushed,
+    /// `create_pr` was not given the digest of what it would send now
+    /// ([`PublishService::preview_pr`]).
+    #[error("the pull request text or target is not the one that was shown; review it again")]
+    PreviewChanged,
     #[error("a previous attempt has an unknown outcome; reconcile it first")]
     NeedsReconcile,
     /// A push (for `create_pr`: a PR creation) of this task is recorded or started (its approval

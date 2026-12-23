@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use agentdock_core::redact::Redactor;
 use agentdock_integrations::git::write::{
     commit_all, first_parent, push_ref, push_url_is_fetch_url, range_sensitive_files,
-    remote_ref_sha, WriteError, MAX_COMMIT_MESSAGE_CHARS,
+    remote_ref_sha, RangeFile, WriteError, MAX_COMMIT_MESSAGE_CHARS,
 };
 use agentdock_integrations::git::Git;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
@@ -512,6 +512,39 @@ async fn first_parent_of_child_and_root() {
     ));
 }
 
+async fn range_paths(
+    git: &Git,
+    wt: &ScopedPath,
+    base: &str,
+    sha: &str,
+) -> Result<Vec<String>, WriteError> {
+    let files = range_sensitive_files(git, wt, base, sha).await?;
+    Ok(files.into_iter().map(|f| f.path).collect())
+}
+
+/// The refusal names every commit the user has to rewrite, newest first.
+#[tokio::test]
+async fn range_sensitive_files_names_each_commit() {
+    let f = fx().await;
+    let base = plain(&f.repo, &["rev-parse", "HEAD"]);
+    let mut commits = Vec::new();
+    for text in ["one", "two"] {
+        std::fs::write(f.repo.join(".env"), text).unwrap();
+        plain(&f.repo, &["add", "-A"]);
+        plain(&f.repo, &["commit", "-q", "-m", text]);
+        commits.insert(0, plain(&f.repo, &["rev-parse", "HEAD"]));
+    }
+    let found = range_sensitive_files(&f.git, &f.wt, &base, &commits[0]).await;
+    let want: Vec<RangeFile> = commits
+        .into_iter()
+        .map(|commit| RangeFile {
+            commit,
+            path: ".env".into(),
+        })
+        .collect();
+    assert_eq!(found.unwrap(), want);
+}
+
 /// Every commit of `base..sha` counts, not only the final tree: a sensitive file added and then
 /// deleted again is still in the history a push publishes. Deletions alone are not blocked; a
 /// rename is checked by its new path.
@@ -530,7 +563,7 @@ async fn range_sensitive_files_reads_every_commit() {
     let removed = at("HEAD");
     let range = |a: &str, b: &str| {
         let (git, wt, a, b) = (f.git.clone(), f.wt.clone(), a.to_owned(), b.to_owned());
-        async move { range_sensitive_files(&git, &wt, &a, &b).await }
+        async move { range_paths(&git, &wt, &a, &b).await }
     };
     assert_eq!(
         range(&base, &removed).await.unwrap(),
@@ -580,7 +613,7 @@ async fn range_sensitive_files_ignores_replace_refs_and_grafts() {
     let fake = plain(&f.repo, &["commit-tree", &tree, "-p", &base, "-m", "leak"]);
     let range = || {
         let (git, wt, a, b) = (f.git.clone(), f.wt.clone(), base.clone(), tip.clone());
-        async move { range_sensitive_files(&git, &wt, &a, &b).await }
+        async move { range_paths(&git, &wt, &a, &b).await }
     };
     plain(&f.repo, &["replace", &leak, &fake]);
     assert_eq!(range().await.unwrap(), vec![".env".to_owned()], "replace");
@@ -642,9 +675,7 @@ async fn range_sensitive_files_sees_root_commits_despite_show_root_false() {
         "precondition: showRoot=false hides the root commit's files from a plain log"
     );
     assert_eq!(
-        range_sensitive_files(&f.git, &f.wt, &base, &tip)
-            .await
-            .unwrap(),
+        range_paths(&f.git, &f.wt, &base, &tip).await.unwrap(),
         vec![".env".to_owned()]
     );
 }
@@ -735,9 +766,7 @@ async fn forged_graph_is_seen_through(bitmap: bool) {
         "precondition: the forged graph hides the leak from a plain log:\n{plain_log}"
     );
     assert_eq!(
-        range_sensitive_files(&f.git, &f.wt, &base, &tip)
-            .await
-            .unwrap(),
+        range_paths(&f.git, &f.wt, &base, &tip).await.unwrap(),
         vec![".env".to_owned()]
     );
     // What `log` checks is what `push` sends: the leaking commit does reach the remote.

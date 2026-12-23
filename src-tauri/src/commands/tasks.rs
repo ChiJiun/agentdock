@@ -22,16 +22,20 @@ use agentdock_core::attention::{derive_attention, AttentionItem, AttentionReason
 use agentdock_core::payload::task::AcceptanceChecklist;
 use agentdock_core::{AdapterId, InterruptionReason, ProjectId, ResumePhase, TaskId, TaskState};
 use agentdock_integrations::git::write::WriteError;
+use agentdock_integrations::github::Gh;
 use agentdock_orchestrator::checks::CheckServiceError;
 use agentdock_orchestrator::tasks::WORKTREE_CHANGED_AFTER_CHECKS;
 use agentdock_orchestrator::{
-    AdapterLookup, NewTask, ProjectLookup, ProjectServices, PublishError, PublishService, TaskError,
+    AdapterLookup, GitHubAccess, NewTask, ProjectLookup, ProjectServices, PublishError,
+    PublishService, TaskError,
 };
 use agentdock_store::{Store, TaskRow};
 use serde::Serialize;
 
 use super::checks::{host_path_dirs, repo_services};
+use super::update::host_env;
 use super::{when_ready, IpcError};
+use crate::bootstrap::PR_BODY_DIR;
 use crate::state::{AppState, Ready};
 
 /// `TaskView::title` is the objective's first non-empty line, cut to this many characters.
@@ -125,7 +129,7 @@ pub(crate) async fn ensure_project(
     };
     let repo = repo_services(ready, &row.local_path, path_dirs).await?;
     let known = row.local_path.clone();
-    let publish = PublishService::new(
+    let mut publish = PublishService::new(
         Arc::clone(&ready.store),
         Arc::clone(&ready.approvals),
         Arc::clone(&repo.worktrees),
@@ -133,6 +137,15 @@ pub(crate) async fn ensure_project(
         Arc::clone(&ready.redactor),
         Arc::new(move |_: &ProjectId| Some(known.clone())),
     );
+    // Without `gh`, everything but the pull request commands works (`gh_not_found`). It is looked
+    // for once per project and start.
+    if let Ok(gh) = Gh::discover(None, path_dirs).await {
+        publish = publish.with_github(GitHubAccess {
+            gh,
+            host_env: host_env(),
+            body_dir: ready.data_dir.join(PR_BODY_DIR),
+        });
+    }
     let services = Arc::new(ProjectServices {
         repo: row.local_path,
         worktrees: repo.worktrees,
@@ -454,6 +467,29 @@ pub(crate) async fn ensure_task_project(
         .map_err(|_| internal())?
         .ok_or_else(|| task_error(&TaskError::NotFound))?;
     ensure_project(ready, &row.project_id, path_dirs).await
+}
+
+/// The services of `task`'s project, built when needed. Goes through [`project_lookup`], so a
+/// removed project is `project_unavailable` although its services stay cached.
+pub(crate) async fn task_services(
+    ready: &Arc<Ready>,
+    task: &TaskId,
+    path_dirs: &[PathBuf],
+) -> Result<Arc<ProjectServices>, IpcError> {
+    ensure_task_project(ready, task, path_dirs).await?;
+    let (store, cache, id) = (
+        Arc::clone(&ready.store),
+        Arc::clone(&ready.projects),
+        task.clone(),
+    );
+    let services = tauri::async_runtime::spawn_blocking(move || {
+        let row = store.task(&id).ok().flatten()?;
+        project_lookup(store, cache)(&row.project_id)
+    });
+    services
+        .await
+        .map_err(|_| internal())?
+        .ok_or_else(|| task_error(&TaskError::ProjectUnavailable))
 }
 
 /// T13 (user): "Done — run checks". `commit_message` is the user's, used only when the worktree

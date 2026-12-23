@@ -7,7 +7,7 @@ Issues: #10, #9, #8 | Gate (#51): G5 (can create commits; human confirmation bef
 Two PRs:
 
 - **P7-2a**: commit (with sensitive-file blocking), checkpoint, `git_push` (through P4-3b `execute_guarded`) and push reconciliation.
-- **P7-2b**: `pr_create` (through `execute_guarded`, using P7-3's `Gh`) and PR reconciliation. Delivered in three parts: **P7-2b-1** (push range and push URL checks, PR #172), **P7-2b-2** (`create_pr` and `reconcile` for `pr_create`, backend only), **P7-2b-3** (Tauri commands, IPC error codes, wiring of `with_github`; after P8-3a's per-project services).
+- **P7-2b**: `pr_create` (through `execute_guarded`, using P7-3's `Gh`) and PR reconciliation. Delivered in three parts: **P7-2b-1** (push range and push URL checks, PR #172), **P7-2b-2** (`create_pr` and `reconcile` for `pr_create`, backend only), **P7-2b-3** (Tauri commands and TS types without screens, IPC error codes, wiring of `with_github`, the PR text preview, recorded PRs checked by number).
 
 ## 1. Goal and non-goals
 
@@ -50,7 +50,11 @@ P7-2b new:
 
 P7-2b-2 modified: `crates/agentdock-integrations/src/git/write.rs` (`remote_url`), `crates/agentdock-integrations/src/bin/agentdock-test-fake-gh.rs` (rule keys `copy_body_file`: the tests compare the body `gh` really read; `crash`; `remove_self`: the next `gh` cannot start; `wait_for_file`: an answer the test holds back), `crates/agentdock-integrations/src/github/mod.rs` (`GhError::RepoMoved`), `crates/agentdock-integrations/src/github/read.rs` (`check_repo_name`; `pr_lookup_by_head` calls it before it reports that there is no open PR) and `crates/agentdock-integrations/tests/github_read.rs`, `crates/agentdock-orchestrator/tests/common/mod.rs` (`fake_gh_bin`), `crates/agentdock-orchestrator/src/publish.rs` (Rule 5 gate and `reconcile` shared by both kinds), `crates/agentdock-orchestrator/src/guarded.rs` (`execute_guarded_if`: a gate read in the recording transaction).
 
-Modified: `crates/agentdock-integrations/src/git.rs` (or `git/mod.rs`), `crates/agentdock-integrations/src/git/diff.rs` and `crates/agentdock-integrations/tests/git_status_diff.rs` (P7-1 files, changed together: `is_sensitive_path` also matches Windows aliases of a name), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/` (P7-2b, after P8-3a's per-project services: new `publish.rs`: `task_commit`, `task_push`, `task_create_pr`, `operation_reconcile`; update `build.rs` and `capabilities/default.json`).
+P7-2b-3 new: `src-tauri/src/commands/publish.rs`, `src-tauri/tests/fixtures/ipc/publish_view.json`, `src/ipc/publish.ts`, `src/ipc/publish.test.ts`.
+
+P7-2b-3 modified: `src-tauri/src/commands/tasks.rs` (`ensure_project` wires `with_github`; `task_services`), `src-tauri/src/commands/update.rs` (`host_env` shared), `src-tauri/src/bootstrap.rs` (`PR_BODY_DIR`, `sweep_body_files` at startup), the four command lists (CONVENTIONS §0 rule 8), `src/ipc/contract.ts` and its test (`RECONCILE_FINDINGS`), `src/i18n/messages.ts` (`publish.error.*`, `publish.fix.*`), `publish_pr.rs` (`preview_pr`, `sweep_body_files`, recorded PRs read by number), `publish.rs` (`PreviewChanged`, `RangeFile`), `git/write.rs` (`range_sensitive_files` names the commits), `github/shapes.rs` (`Bidi_Control` characters refused in a title).
+
+Modified: `crates/agentdock-integrations/src/git.rs` (or `git/mod.rs`), `crates/agentdock-integrations/src/git/diff.rs` and `crates/agentdock-integrations/tests/git_status_diff.rs` (P7-1 files, changed together: `is_sensitive_path` also matches Windows aliases of a name), `crates/agentdock-orchestrator/src/lib.rs`, `src-tauri/src/commands/` (P7-2b-3: new `publish.rs`: `task_push`, `task_pr_preview`, `task_create_pr`, `operation_reconcile`; no `task_commit`: `task_done` (P8-3a) commits and records the checkpoint before the checks, and a commit made in `pr` would only turn the next push into `UntestedCommit`).
 
 Open items found in the P7-2a reviews (pushed-this-round contract gap, what is left for P7-2b): README "Existing document issues".
 
@@ -132,10 +136,11 @@ pub enum PublishError {
     #[error("`origin` is a mirror remote (remote.origin.mirror); AgentDock pushes only the task branch")] MirrorRemote,
     #[error("`origin` pushes to a different URL than it fetches from; AgentDock pushes only where it can check the result")] PushUrlDiffers,
     #[error("the task has no recorded starting commit; the push range cannot be checked")] NoBase,
-    #[error("commits to be pushed contain sensitive files: {0:?}")] SensitiveFilesInRange(Vec<String>),
+    #[error("commits to be pushed contain sensitive files: {0:?}")] SensitiveFilesInRange(Vec<RangeFile>),   // RangeFile { commit, path }
     #[error("remote is not a supported GitHub repository")] UnsupportedRemote,   // P7-2b
     #[error("text contains what looks like a secret; edit it before sending")] SecretInText,   // P7-2b
     #[error("no successful push in this PR round")] NotPushed,      // P7-2b
+    #[error("the pull request text or target is not the one that was shown; review it again")] PreviewChanged,   // P7-2b-3
     #[error("a previous attempt has an unknown outcome; reconcile it first")] NeedsReconcile,
     #[error("the same operation of this task is already waiting for approval or running")] InProgress,
     #[error("committed {} but no checkpoint was recorded: {reason}", committed.head_sha)]
@@ -151,7 +156,12 @@ pub enum PublishError {
 // crates/agentdock-orchestrator/src/publish_pr.rs (P7-2b-2). No Debug: host_env can hold GH_TOKEN.
 pub struct GitHubAccess { pub gh: Gh, pub host_env: Vec<(String, String)>, pub body_dir: PathBuf /* absolute, under app data */ }
 pub struct PrRequest { pub title: String /* 1..=256, single line, not blank */, pub body: String /* <= 65_536 */, pub base: Option<String>, pub draft: bool }
-pub struct PublishedPr { pub number: u64, pub url: String, pub reused_existing: bool }
+/// `state`: read from GitHub during the call; None: it could not be read.
+pub struct PublishedPr { pub number: u64, pub url: String, pub state: Option<PrState>, pub reused_existing: bool }
+/// Exactly what create_pr would send (P7-2b-3). `digest`: canonical_sha256 of the other fields.
+pub struct PrPreview { pub repository: String, pub head: String, pub base: String, pub title: String, pub body: String, pub draft: bool, pub digest: Sha256Hex }
+/// P7-2b-3, at startup while the store lock is held: removes left-behind `pr-body-<6 alphanumerics>.md` regular files.
+pub fn sweep_body_files(dir: &Path);
 
 impl PublishService {
     /// P7-2b-2: enables create_pr and the pr_create probe; without it both are Gh(NotFound).
@@ -160,11 +170,23 @@ impl PublishService {
     pub async fn commit(&self, task: &TaskId, message: &str) -> Result<agentdock_integrations::git::Committed, PublishError>;
     /// Task state must be pr. Returns remote_sha.
     pub async fn push(&self, task: &TaskId) -> Result<String, PublishError>;
-    pub async fn create_pr(&self, task: &TaskId, req: PrRequest) -> Result<PublishedPr, PublishError>;   // P7-2b
+    /// Read-only, same refusals as create_pr's steps 1-4 (P7-2b-3); nothing is recorded.
+    pub async fn preview_pr(&self, task: &TaskId, req: PrRequest) -> Result<PrPreview, PublishError>;
+    /// `shown`: the digest of the preview the user read; another text or target is PreviewChanged.
+    pub async fn create_pr(&self, task: &TaskId, req: PrRequest, shown: &Sha256Hex) -> Result<PublishedPr, PublishError>;   // P7-2b
     /// Read-only probe for an operation in outcome_unknown; writes operation.reconciled. (failed{effect: unknown} cannot
     /// be reconciled in the contract; see §5 — it returns NeedsReconcile and is shown to the user.)
     pub async fn reconcile(&self, operation: &OperationId) -> Result<ReconcileFinding, PublishError>;
 }
+
+// src-tauri/src/commands/publish.rs (P7-2b-3). task_push and task_create_pr settle after the user decided the
+// approval card and the effect ended. Codes, data fields and views: tests/fixtures/ipc/publish_view.json.
+pub async fn task_push(task_id: String) -> Result<PushView /* remote_sha, already_pushed */, PublishIpcError>;
+pub async fn task_pr_preview(task_id: String, title: String, body: String, base: Option<String>, draft: bool) -> Result<PrPreview, PublishIpcError>;
+pub async fn task_create_pr(task_id: String, title: String, body: String, base: Option<String>, draft: bool, shown_digest: String) -> Result<PublishedPr, PublishIpcError>;
+pub async fn operation_reconcile(task_id: String, operation_id: String) -> Result<ReconcileView /* finding */, PublishIpcError>;
+/// `message` is one fixed text; what the user needs is in `data` (task_state, files with commits, files_omitted, branch, sha).
+pub struct PublishIpcError { pub code: String, pub message: String, pub data: Option<Box<PublishErrorData>> }
 ```
 
 ## 5. Implementation steps
@@ -207,14 +229,16 @@ impl PublishService {
 2. `create_pr`:
    1. State `pr`; this round (after the latest T28) has a `git_push` that is `succeeded` or `reconciled_applied` → else `NotPushed`.
    2. No `origin` → `NoRemote`; `GitHubRepo::from_remote_url(<origin URL from git remote get-url origin>)` (P7-3) → `None` → `UnsupportedRemote`.
-   3. Title, body and a given base: if `Redactor::redact_text` changes one of them (a secret, but also a path of the home directory) → `SecretInText`; length limits per `PrRequest`. A title with a newline or NUL is rejected by `GhRequest::argv` validation and surfaces as `Gh(BadArgument)`; check it before `execute_guarded` so no operation is recorded.
+   3. Title, body and a given base: if `Redactor::redact_text` changes one of them (a secret, but also a path of the home directory) → `SecretInText`; length limits per `PrRequest`. A title with a newline, NUL or a `Bidi_Control` character (U+061C, U+200E, U+200F, U+202A–U+202E, U+2066–U+2069: it could read differently on the approval card than on GitHub) is rejected by `GhRequest::argv` validation and surfaces as `Gh(BadArgument)`; check it before `execute_guarded` so no operation is recorded.
    4. `base`: if not given, P7-3 `default_branch(gh, cwd, repo, env)`.
-   5. Previous operation with the same key: same rules as push step 4 (`succeeded`/`reconciled_applied` → return the recorded PR; unknown → `NeedsReconcile`). This only refuses early: step 7 decides.
+      Then the digest of repository, branch, base, title, body and draft must be the `shown` one → else `PreviewChanged`, nothing recorded (P7-2b-3): the approval card cannot show the body, so **the UI must show the complete title and body of `preview_pr` as plain text before it calls `create_pr`** (`ui-mount-map.md`). The digest proves that the text was fetched for display and has not changed, not that anybody read it.
+   5. Previous operation with the same key: same rules as push step 4 (`succeeded`/`reconciled_applied` → return the recorded PR, with its state read now by number so the UI can tell a closed one, `None` when unreadable; unknown → `NeedsReconcile`). This only refuses early: step 7 decides.
    6. P7-3 `check_repo_name`: `GET repos/{o}/{r}` must name the same repository (case-insensitively); renamed or transferred → `Gh(RepoMoved)`, unreadable → `Gh(..)`; no operation is recorded. git and gh both follow GitHub's redirect of the old name, but PR URLs and `head.repo.full_name` carry the new one and `head=<old owner>:<branch>` finds nothing after a transfer: the PR would be created and then read as "none".
    7. `execute_guarded(kind: pr_create, target: {description: "create PR \"<first 80 chars of title>\" <branch> → <base> in <owner/repo>", ref: <branch>, base}, reconcile_strategy: pr_lookup_by_head, return_state: Some(pr))`, with step 1's push fact and step 5 read again **in the transaction that writes `operation.recorded`** (`execute_guarded_if`). Steps 4 and 6 wait for GitHub (up to 60 s each); meanwhile another request of the task, into another base for example, can be recorded, approved and run. From the recording on, this operation itself blocks every other `pr_create` of the task.
    8. effect:
       0. The approval may have waited long: read `origin` again; another repository → `Failed { effect: None }`, `gh` not run.
       1. `pr_lookup_by_head(gh, cwd, repo, branch, env)`; an `Open`/`Draft` PR → `Succeeded { result: {pr_number, url, reused_existing: true} }`. The lookup fails → `Failed { effect: None }`: without a trustworthy "no open PR" nothing is created. The lookup checks the repository name again before it says "none" (`RepoMoved` is a failed lookup).
+         No open PR in that list (P7-2b-3): every PR this task recorded (`pr_create` in `succeeded` / `reconciled_applied`, any base) is read by its number (`GET pulls/{n}`), because the list can lag or miss it. Still open in this repository → `Succeeded { reused_existing: true }`; unreadable, or open in another repository → `Failed { effect: None }`; all closed or merged → go on, and none of them counts as the new PR in 4.
       2. Otherwise write the body to a temp file under app data (`tempfile::NamedTempFile`, deleted after the call; **never on the command line**) and call `gh.request(cwd, &GhRequest::PrCreate { repo, head: branch, base, title, body_file, draft }, env)`.
       3. `gh` ended, whatever its status: `parse_created_pr_url(stdout, repo)` → `Some((number, url))` → `Succeeded` (`gh` prints the URL once the PR exists and can still fail in a later step); `None` → go to 4.
       4. `Err(GhError::Timeout)` → `Unknown` (never `Failed`; a timed-out create may still land). `gh` never started (`NotFound`, `BadArgument`) → `Failed { effect: None }`. Any other `Err` or unparseable output → lookup again: a PR that step 1 had not seen → `Succeeded`; none (`gh` exited with a positive status and the lookup succeeded) → `Failed { effect: None }`; the lookup fails, or `gh` exited 0 without a readable URL and none is found → `Unknown`.
@@ -314,14 +338,22 @@ impl PublishService {
 | `a_request_that_waited_follows_the_latest_attempt` | same base: the other request succeeded → its PR is returned; it ended `failed{none}` → the waiting one supersedes it |
 | `a_new_round_while_waiting_needs_its_own_push` | the task went through another round meanwhile → `NotPushed`, no card |
 | `printed_url_counts_whatever_the_exit_status` | the PR URL on stdout, then exit 1 or a crash, lookup empty → `operation.succeeded`; a URL of another repository does not count |
+| `only_what_was_previewed_is_created` | the preview holds the exact text and target and records nothing; another title, body, base, draft flag, repository or default branch → `PreviewChanged` without a card; the shown one is created as shown |
+| `recorded_open_pr_missing_from_the_lookup_is_reused` | the lookup shows none, or only an older closed one, and the recorded PR is open or draft → reused, no `pr create` |
+| `recorded_pr_of_a_renamed_repository_is_reused` | `origin` updated after a rename; the recorded number answers under the new name → reused |
+| `undecidable_recorded_pr_creates_nothing` | the recorded PR cannot be read, answers with another number, or is open in the repository `origin` named before → `operation.failed{effect: none}`, no `pr create` |
+| `recorded_closed_pr_does_not_block_a_new_one` | closed → a new PR into another base; a closed PR that the list shows only after a refused `pr create` is not taken for the new one |
+| `sweep_removes_only_left_behind_body_files`, `sweep_leaves_file_links` | only regular files with the exact name go; other names, folders, links and a linked directory stay |
 | `second_round_needs_a_push_and_keeps_the_pr` | second PR round: `NotPushed` until a push of that round; then the recorded PR, no new operation |
 
 ## 7. Acceptance commands and expected results
 
 ```bash
-cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 17 pass
+cargo test -p agentdock-integrations --test git_write -- --test-threads=1        # 22 pass
 cargo test -p agentdock-orchestrator --test publish_push -- --test-threads=1     # 24 pass
-cargo test -p agentdock-orchestrator --test publish_pr -- --test-threads=1       # 34 pass (P7-2b-2)
+cargo test -p agentdock-orchestrator --test publish_pr -- --test-threads=1       # 41 pass (P7-2b-3)
+cargo test -p agentdock-desktop --lib commands::publish                           # 10 pass (P7-2b-3)
+npx vitest run src/ipc/publish.test.ts                                           # 7 pass (P7-2b-3)
 ```
 
 Windows-only (CI `rust-windows`): the same three suites pass on `windows-latest` (fake gh copied with `.exe`).

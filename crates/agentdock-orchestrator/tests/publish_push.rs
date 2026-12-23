@@ -31,7 +31,7 @@ use agentdock_core::{
     EventEnvelope, GitSha, OperationId, OperationKind, OperationState, ProjectId,
     ReconcileStrategy, TaskId, TaskState, TaskTrigger, Timestamp,
 };
-use agentdock_integrations::git::write::WriteError;
+use agentdock_integrations::git::write::{RangeFile, WriteError};
 use agentdock_integrations::git::Git;
 use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
 use agentdock_orchestrator::publish::{CommitPoint, EffectHook, EffectPoint};
@@ -1021,7 +1021,13 @@ async fn push_with_sensitive_file_in_history_refused() {
     fx.advance_to_pr().await;
     let r = fx.refused_push().await;
     match r {
-        Err(PublishError::SensitiveFilesInRange(files)) => assert_eq!(files, vec![".env"]),
+        Err(PublishError::SensitiveFilesInRange(files)) => {
+            let want = RangeFile {
+                commit: plain(&wt, &["rev-parse", "HEAD~1"]),
+                path: ".env".into(),
+            };
+            assert_eq!(files, vec![want], "the commit that brought it");
+        }
         other => panic!("expected SensitiveFilesInRange, got {other:?}"),
     }
     assert!(fx.new_events().is_empty());
@@ -1040,7 +1046,10 @@ async fn push_with_npmrc_in_range_refused() {
     fx.advance_to_pr().await;
     let r = fx.refused_push().await;
     match r {
-        Err(PublishError::SensitiveFilesInRange(files)) => assert_eq!(files, vec![".npmrc"]),
+        Err(PublishError::SensitiveFilesInRange(files)) => {
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].path, ".npmrc");
+        }
         other => panic!("expected SensitiveFilesInRange, got {other:?}"),
     }
     assert!(fx.new_events().is_empty());

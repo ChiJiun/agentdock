@@ -106,24 +106,30 @@ fn first_line(out: &GitOutput) -> String {
 /// `diff --name-status -z`: `<status>\0<path>\0`, or `<R|C><score>\0<old>\0<new>\0` (the new
 /// path is the one in the commit). Returns `(status letter, path in the commit)`.
 fn staged_entries(out: &[u8]) -> Vec<(char, String)> {
-    name_status_entries(out, false)
+    let entries = name_status_entries(out, false).into_iter();
+    entries.map(|(_, letter, path)| (letter, path)).collect()
 }
 
 /// `log --name-status -z --format=%H`: `<id>\0` per commit, then its entries as in
 /// [`staged_entries`] (the first status of a commit comes after a newline). Returns every
-/// `(status letter, path in that commit)` of every commit.
-fn log_entries(out: &[u8]) -> Vec<(char, String)> {
+/// `(commit id, status letter, path in that commit)` of every commit.
+fn log_entries(out: &[u8]) -> Vec<(String, char, String)> {
     name_status_entries(out, true)
 }
 
-fn name_status_entries(out: &[u8], commit_ids: bool) -> Vec<(char, String)> {
+fn name_status_entries(out: &[u8], commit_ids: bool) -> Vec<(String, char, String)> {
     let mut fields = out
         .split(|b| *b == 0)
         .map(|f| String::from_utf8_lossy(f).into_owned());
     let mut entries = Vec::new();
+    let mut commit = String::new();
     while let Some(field) = fields.next() {
         let status = field.trim_start_matches('\n');
-        if status.is_empty() || (commit_ids && is_full_sha(status)) {
+        if status.is_empty() {
+            continue;
+        }
+        if commit_ids && is_full_sha(status) {
+            commit = status.to_owned();
             continue;
         }
         let letter = status.chars().next().unwrap_or('?');
@@ -134,7 +140,7 @@ fn name_status_entries(out: &[u8], commit_ids: bool) -> Vec<(char, String)> {
             fields.next()
         };
         match path {
-            Some(path) => entries.push((letter, path)),
+            Some(path) => entries.push((commit.clone(), letter, path)),
             None => break,
         }
     }
@@ -204,15 +210,25 @@ pub async fn commit_all(
     })
 }
 
+/// A file name in the history of a push, with the commit that brought it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct RangeFile {
+    /// Full commit id.
+    pub commit: String,
+    /// Path in that commit, relative to the repository.
+    pub path: String,
+}
+
 /// Sensitive names ([`is_sensitive_path`]) added or modified by **any** commit of `base..sha`,
 /// also when a later commit removed them again: a push publishes the history, not only the last
-/// tree. Rename / copy: the new path; a deletion alone is not blocked (as in [`commit_all`]).
+/// tree. One entry for each commit that did (the user has to rewrite all of them), newest first.
+/// Rename / copy: the new path; a deletion alone is not blocked (as in [`commit_all`]).
 pub async fn range_sensitive_files(
     git: &Git,
     worktree: &ScopedPath,
     base: &str,
     sha: &str,
-) -> Result<Vec<String>, WriteError> {
+) -> Result<Vec<RangeFile>, WriteError> {
     if !is_full_sha(base) || !is_full_sha(sha) {
         return Err(WriteError::BadArgument);
     }
@@ -238,13 +254,11 @@ pub async fn range_sensitive_files(
             TIMEOUT_DEFAULT,
         )
         .await?;
-    let mut names: Vec<String> = Vec::new();
-    for (status, name) in log_entries(&out.stdout) {
-        if status != 'D' && is_sensitive_path(&name) && !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    Ok(names)
+    let entries = log_entries(&out.stdout).into_iter();
+    Ok(entries
+        .filter(|(_, status, path)| *status != 'D' && is_sensitive_path(path))
+        .map(|(commit, _, path)| RangeFile { commit, path })
+        .collect())
 }
 
 /// `true` when git pushes to exactly one URL and it is the fetch URL `ls-remote` reads (the
@@ -628,13 +642,13 @@ mod tests {
         assert_eq!(
             log_entries(out.as_bytes()),
             [
-                ('A', "side.txt"),
-                ('D', ".env"),
-                ('R', "b.txt"),
-                ('A', ".env"),
-                ('A', "a b/數.txt")
+                (&h2, 'A', "side.txt"),
+                (&h3, 'D', ".env"),
+                (&h3, 'R', "b.txt"),
+                (&h1, 'A', ".env"),
+                (&h1, 'A', "a b/數.txt")
             ]
-            .map(|(s, p)| (s, p.to_owned()))
+            .map(|(c, s, p)| (c.clone(), s, p.to_owned()))
         );
         assert!(log_entries(b"").is_empty());
     }
