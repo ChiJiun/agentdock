@@ -101,17 +101,31 @@ function FindingList({ heading, tag, findings, kind }: { heading: string; tag: s
   </>;
 }
 
-function Panel({ task, onChanged }: { task: TaskView; onChanged: () => void }): ReactElement {
+type PanelProps = {
+  task: TaskView;
+  onChanged: () => void;
+  /** Unsent send-back notes by task id, owned by the mounting component so that closing the panel keeps them. */
+  drafts?: Map<string, string>;
+};
+
+function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
   const tr = useT();
   const { view, error: loadError, stale, reload, invalidate } = useFindings(task.task_id, task.state);
-  const { busy, error, run, alertEl } = useTaskActionRunner(task.task_id, onChanged);
-  const [note, setNote] = useState('');
+  const { busy, error, run, alertEl, clearError } = useTaskActionRunner(task.task_id, onChanged);
+  const [note, setNote] = useState(() => drafts?.get(task.task_id) ?? '');
+  // The task left `review` by the user's own command, but `tasks_list` has not answered yet.
+  const [left, setLeft] = useState(false);
   const noteId = useId();
   const hintId = useId();
   const inReview = task.state === 'review';
   const reviewer = view?.reviewer ?? null;
   // Unknown reviewer state (nothing read yet, or an action not yet read back) keeps every command off.
-  const blocked = view === null || reviewer !== null || stale;
+  const blocked = view === null || reviewer !== null || stale || left;
+
+  // A rejection is about the state it was refused in: drop it once that state, or the reviewer it named, is gone.
+  useEffect(() => { clearError(); setLeft(false); }, [task.state, clearError]);
+  const reviewerOpen = reviewer !== null;
+  useEffect(() => { if (!reviewerOpen) clearError(); }, [reviewerOpen, clearError]);
 
   const describe = (err: unknown) => {
     invalidate();
@@ -123,7 +137,8 @@ function Panel({ task, onChanged }: { task: TaskView; onChanged: () => void }): 
       : tr('tasks.error.unknown', { message: messageOf(err) });
     return `${text} ${tr('review.error.nextStep')}`;
   };
-  const accept = useAcceptWithoutPr({ task, busy, disabled: blocked, run, onChanged, describeOther: describe });
+  const accepted = () => { setLeft(true); invalidate(); };
+  const accept = useAcceptWithoutPr({ task, busy, disabled: blocked, run, onChanged, describeOther: describe, onAccepted: accepted });
 
   const tooLong = [...note].length > NOTE_MAX_CHARS;
   const canSend = !busy && !blocked && !tooLong && note.trim() !== '';
@@ -133,7 +148,10 @@ function Panel({ task, onChanged }: { task: TaskView; onChanged: () => void }): 
     const button = e.currentTarget.querySelector<HTMLButtonElement>('button[type="submit"]');
     void run(() => reviewSendBack(task.task_id, note), button, describe).then(ok => {
       if (!ok) return;
+      // Also after this panel is gone; a note typed since the send stays.
+      if (drafts?.get(task.task_id) === note) drafts.delete(task.task_id);
       setNote('');
+      setLeft(true);
       invalidate();
     });
   };
@@ -158,17 +176,20 @@ function Panel({ task, onChanged }: { task: TaskView; onChanged: () => void }): 
           {reviewer.denial_limit && <p>{tr('review.denialLimit')}</p>}
           <p><small>{tr('review.runningLimit')}</small></p>
         </>)}
+      {failure !== null && <div className="review-failure">
+        <p>{tr(`review.failure.${failure.code}`)}</p>
+        {failure.detail !== null && <p className="finding-detail">{failure.detail}</p>}
+      </div>}
+      {verdict !== null && <p><strong>{tr(VERDICT_HEADINGS[verdict.verdict])}</strong></p>}
     </div>
     {view !== null && verdict === null && reviewer === null && failure === null && <p>{tr('review.empty')}</p>}
-    {failure !== null && <div className="review-failure">
-      <p>{tr(`review.failure.${failure.code}`)}</p>
-      {failure.detail !== null && <p className="finding-detail">{failure.detail}</p>}
-    </div>}
     {verdict !== null && <section>
-      <p><strong>{tr(VERDICT_HEADINGS[verdict.verdict])}</strong></p>
-      {!verdict.current && <p>{tr('review.stale')}</p>}
+      {!inReview && <p>{tr('review.leftReview')}</p>}
+      {/* `current` is also false outside `review` and while a reviewer is open: neither makes this an earlier round. */}
+      {inReview && !left && reviewer === null && !verdict.current && <p>{tr('review.stale')}</p>}
       <p><small>{tr('review.commit', { sha: verdict.head_sha.slice(0, 12) })}</small></p>
       {verdict.error !== null && <p>{tr(`review.verdictError.${verdict.error}`)}</p>}
+      {verdict.error !== null && inReview && !left && reviewer === null && <p>{tr('review.verdictError.nextStep')}</p>}
       {inReview && verdict.current && verdict.verdict === 'mergeable' && <p>{tr('review.noPrStep')}</p>}
       <FindingList kind="blocking" heading={tr('review.blockingList', { count: verdict.blocking.length })} tag={tr('review.tag.blocking')} findings={verdict.blocking}/>
       <FindingList kind="suggestion" heading={tr('review.suggestionList', { count: verdict.suggestions.length })} tag={tr('review.tag.suggestion')} findings={verdict.suggestions}/>
@@ -176,7 +197,7 @@ function Panel({ task, onChanged }: { task: TaskView; onChanged: () => void }): 
     {inReview && <>
       <form className="review-send-back" onSubmit={sendBack}>
         <label htmlFor={noteId}>{tr('review.sendBack.label')}</label>
-        <textarea id={noteId} aria-describedby={hintId} rows={4} value={note} readOnly={busy} onChange={e => setNote(e.target.value)}/>
+        <textarea id={noteId} aria-describedby={hintId} rows={4} value={note} readOnly={busy} onChange={e => { drafts?.set(task.task_id, e.target.value); setNote(e.target.value); }}/>
         <small id={hintId}>{tr('review.sendBack.hint')}</small>
         {tooLong && <small>{tr('tasks.error.bad_objective')}</small>}
         <div className="composer-buttons">
@@ -198,6 +219,6 @@ function Panel({ task, onChanged }: { task: TaskView; onChanged: () => void }): 
  * no "Proceed to PR" until `PrPhasePanel` is mounted (docs/tasks/ui-mount-map.md). Keyed by task, so no answer, note
  * or confirm carries over to another task.
  */
-export function FindingsPanel({ task, onChanged }: { task: TaskView; onChanged: () => void }) {
-  return <Panel key={task.task_id} task={task} onChanged={onChanged}/>;
+export function FindingsPanel(props: PanelProps) {
+  return <Panel key={props.task.task_id} {...props}/>;
 }

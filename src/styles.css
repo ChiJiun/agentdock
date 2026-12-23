@@ -750,6 +750,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 }
 .inspector-tabs {
   display:flex;
+  flex-wrap:wrap;
   gap:3px;
   padding:12px 12px 0;
   border-bottom:1px solid #34403a

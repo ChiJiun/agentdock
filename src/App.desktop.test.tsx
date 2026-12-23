@@ -1008,6 +1008,23 @@ describe('desktop shell (Tauri mode)', () => {
     expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Changes');
   });
 
+  it('a half-written send-back note survives switching tabs and closing the Inspector', async () => {
+    data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
+    const page = await render();
+    await click(sidebarTask(page, 'Reviewing'));
+    const note = () => q(page, '.findings-panel textarea') as HTMLTextAreaElement;
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    await act(async () => { set.call(note(), 'half written'); note().dispatchEvent(new Event('input', { bubbles: true })); });
+    await click(button(page, 'Changes'));
+    await click(button(page, 'Findings'));
+    expect(note().value).toBe('half written');
+    await click(button(page, 'Toggle details'));
+    expect(q(page, '.inspector')).toBeNull();
+    await click(button(page, 'Toggle details'));
+    await click(button(page, 'Findings'));
+    expect(note().value).toBe('half written');
+  });
+
   it('canDefine is true only in queued, preparing and running', async () => {
     data.tasks = TASK_STATES.map(state => ({
       ...task(`s-${state}`, 'p1', state, `[${state}]`),

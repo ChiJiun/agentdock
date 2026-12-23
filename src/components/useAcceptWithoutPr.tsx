@@ -16,13 +16,14 @@ function unverifiedOf(task: TaskView): ShownItem[] {
  * per unverified acceptance item (the button stays disabled until all are ticked), and sends exactly the ids shown.
  * `unverified_items` shows the confirm again with the current ids. `describeOther` words every other rejection.
  */
-export function useAcceptWithoutPr({ task, busy, disabled = false, run, onChanged, describeOther }: {
+export function useAcceptWithoutPr({ task, busy, disabled = false, run, onChanged, describeOther, onAccepted }: {
   task: TaskView;
   busy: boolean;
   disabled?: boolean;
   run: ReturnType<typeof useTaskActionRunner>['run'];
   onChanged: () => void;
   describeOther?: (err: unknown) => string | undefined;
+  onAccepted?: () => void;
 }): { trigger: ReactElement | false; panel: ReactElement | false } {
   const tr = useT();
   const [confirm, setConfirm] = useState<{ items: ShownItem[]; ticked: ShownItem[] } | null>(null);
@@ -67,7 +68,9 @@ export function useAcceptWithoutPr({ task, busy, disabled = false, run, onChange
       return tr('tasks.error.unverified_items');
     };
     void run(() => reviewAcceptWithoutPr(started, shown.map(i => i.id)), e.currentTarget, describe).then(ok => {
-      if (ok && currentTask.current === started) setConfirm(null);
+      if (!ok || currentTask.current !== started) return;
+      setConfirm(null);
+      onAccepted?.();
     });
   };
   const trigger = inReview && <button type="button" className="secondary-button" ref={completeBtn} disabled={busy || disabled || confirm !== null} onClick={() => { setConfirm({ items: unverifiedOf(task), ticked: [] }); setFocusTick(n => n + 1); }}>{tr('tasks.action.acceptWithoutPr')}</button>;

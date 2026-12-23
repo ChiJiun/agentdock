@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { ipcErrorCode } from '../ipc/trust';
@@ -76,7 +76,8 @@ export function useTaskActionRunner(taskId: string, onChanged: () => void) {
     if (current) refocus(returnFocus, () => returnFocus ?? null);
     return true;
   };
-  return { busy, error, run, alertEl };
+  const clearError = useCallback(() => setError(null), []);
+  return { busy, error, run, alertEl, clearError };
 }
 
 /** Moves focus once the button is enabled again, unless the user already moved it elsewhere. */

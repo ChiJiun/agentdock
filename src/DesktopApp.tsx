@@ -54,7 +54,7 @@ function storeAdapter(id: string): void {
 type InspectorTab = 'changes' | 'checks' | 'acceptance' | 'findings';
 const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance', 'findings'];
 
-function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
+function DesktopInspector({ task, reviewDrafts, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; reviewDrafts: Map<string, string>; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
   const inReview = task.state === 'review';
   const [tab, setTab] = useState<InspectorTab>(inReview ? 'findings' : 'changes');
@@ -96,7 +96,7 @@ function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { 
         canDefine={DEFINABLE.includes(task.state)}
         onChanged={onChanged}
       />}
-      {tab === 'findings' && <FindingsPanel task={task} onChanged={onChanged}/>}
+      {tab === 'findings' && <FindingsPanel task={task} drafts={reviewDrafts} onChanged={onChanged}/>}
     </div>
   </aside>;
 }
@@ -142,6 +142,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [languageOpen, setLanguageOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [showInspector, setShowInspector] = useState(true);
+  const reviewDrafts = useRef(new Map<string, string>());
   const env = useEnvironmentReport(true);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const langButton = useRef<HTMLButtonElement>(null);
@@ -350,7 +351,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
-    {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings()}/>}
+    {showInspector && task !== null && <DesktopInspector task={task} reviewDrafts={reviewDrafts.current} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings()}/>}
     {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
     {creatingTask !== null && <CreateTaskForm
       projects={projects}
