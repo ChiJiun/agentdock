@@ -25,7 +25,8 @@ use agentdock_integrations::git::write::WriteError;
 use agentdock_orchestrator::checks::CheckServiceError;
 use agentdock_orchestrator::tasks::WORKTREE_CHANGED_AFTER_CHECKS;
 use agentdock_orchestrator::{
-    AdapterLookup, NewTask, ProjectLookup, ProjectServices, PublishError, PublishService, TaskError,
+    AdapterLookup, NewTask, ProjectLookup, ProjectServices, ProjectUnavailable, PublishError,
+    PublishService, TaskError,
 };
 use agentdock_store::{Store, TaskRow};
 use serde::Serialize;
@@ -81,6 +82,8 @@ pub struct InterruptionView {
 #[derive(Default)]
 pub struct ProjectServicesCache {
     map: Mutex<HashMap<ProjectId, Arc<ProjectServices>>>,
+    /// Why the latest try to build a project's services failed; read only while `map` has none.
+    failed: Mutex<HashMap<ProjectId, ProjectUnavailable>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -91,18 +94,23 @@ impl ProjectServicesCache {
     fn get(&self, project: &ProjectId) -> Option<Arc<ProjectServices>> {
         lock(&self.map).get(project).cloned()
     }
+
+    fn problem(&self, project: &ProjectId) -> ProjectUnavailable {
+        let known = lock(&self.failed).get(project).cloned();
+        known.unwrap_or(ProjectUnavailable::NotReady)
+    }
 }
 
 /// The task service's project lookup. Fails closed: an unknown or removed project (or a store
-/// read error) has no services, even when they are cached.
+/// read error) has no services, even when they are cached. A registered project without services
+/// answers why, so that its task does not claim the project is missing (review #275).
 pub(crate) fn project_lookup(store: Arc<Store>, cache: Arc<ProjectServicesCache>) -> ProjectLookup {
-    Arc::new(move |project| {
-        let live = store
-            .project(project)
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.removed_at.is_none());
-        live.then(|| cache.get(project)).flatten()
+    Arc::new(move |project| match store.project(project) {
+        Ok(Some(row)) if row.removed_at.is_none() => {
+            cache.get(project).ok_or_else(|| cache.problem(project))
+        }
+        Ok(_) => Err(ProjectUnavailable::NotRegistered),
+        Err(_) => Err(ProjectUnavailable::NotReady),
     })
 }
 
@@ -136,7 +144,12 @@ pub(crate) async fn ensure_project(
     let Some(row) = row.filter(|r| r.removed_at.is_none()) else {
         return Ok(());
     };
-    let repo = repo_services(ready, &row.local_path, path_dirs).await?;
+    let repo = repo_services(ready, &row.local_path, path_dirs)
+        .await
+        .map_err(|e| {
+            lock(&ready.projects.failed).insert(project.clone(), e.project_unavailable());
+            IpcError::from(e)
+        })?;
     let known = row.local_path.clone();
     let publish = PublishService::new(
         Arc::clone(&ready.store),
@@ -168,7 +181,7 @@ pub(crate) async fn warm_projects_then_tick(ready: Arc<Ready>) {
 
 /// Builds the services of every registered project, then releases the scheduling that
 /// `bootstrap` holds: until then no `tick` (a command's kick included) schedules a queued task,
-/// so none fails with `project_unavailable` only because its project is not built yet.
+/// so none fails only because its project is not built yet.
 pub(crate) async fn warm_projects(ready: &Arc<Ready>) {
     let store = Arc::clone(&ready.store);
     let projects = tauri::async_runtime::spawn_blocking(move || store.projects())
@@ -178,8 +191,9 @@ pub(crate) async fn warm_projects(ready: &Arc<Ready>) {
         .unwrap_or_default();
     let dirs = host_path_dirs();
     for row in projects.iter().filter(|r| r.removed_at.is_none()) {
-        // A project whose services cannot be built (no Git) is built again by `task_resume`
-        // / `task_retry`; a queued task of it fails preparation with `project_unavailable`.
+        // A project whose services cannot be built (no Git, folder gone) is built again by
+        // `task_resume` / `task_retry`; a queued task of it fails preparation with the reason
+        // `ensure_project` kept.
         let _ = ensure_project(ready, &row.project_id, &dirs).await;
     }
     ready.tasks.release_scheduling();
@@ -1015,13 +1029,22 @@ mod tests {
             repo.to_str().unwrap(),
         );
         let lookup = project_lookup(Arc::clone(&ready.store), Arc::clone(&ready.projects));
-        assert!(lookup(&project).is_none(), "nothing cached yet");
+        let refused = |project: &ProjectId| lookup(project).err();
+        assert_eq!(
+            refused(&project),
+            Some(ProjectUnavailable::NotReady),
+            "nothing cached yet"
+        );
         block_on(ensure_project(&ready, &project, &host_path_dirs())).unwrap();
         let services = lookup(&project).expect("registered and built");
         assert_eq!(services.repo, repo.to_str().unwrap());
         project_event(&ready.store, "project.removed", &project, "");
         assert!(ready.projects.get(&project).is_some(), "still cached");
-        assert!(lookup(&project).is_none(), "a removed project is refused");
+        assert_eq!(
+            refused(&project),
+            Some(ProjectUnavailable::NotRegistered),
+            "a removed project is refused"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1033,7 +1056,10 @@ mod tests {
         let state = ready_state(&dir);
         let ready = state.ready().unwrap();
         let lookup = project_lookup(Arc::clone(&ready.store), Arc::clone(&ready.projects));
-        assert!(lookup(&ProjectId::generate()).is_none());
+        assert_eq!(
+            lookup(&ProjectId::generate()).err(),
+            Some(ProjectUnavailable::NotRegistered)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1112,14 +1138,7 @@ mod tests {
             "a removed project is not built"
         );
         block_on(ready.tasks.tick()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while matches!(state_of(&task), TaskState::Queued | TaskState::Preparing) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "preparation never ended"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_prepared(&ready, &task);
         // The preparation found the project (it then stops on the missing adapter or trust).
         let events: Vec<serde_json::Value> = ready
             .store
@@ -1134,7 +1153,126 @@ mod tests {
             text.contains("preparation_failed") || text.contains("workspace_trust"),
             "{text}"
         );
-        assert!(!text.contains("project_unavailable"), "{text}");
+        for code in ["project_unavailable", "not ready", "repository_unavailable"] {
+            assert!(!text.contains(code), "{text}");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The task once its preparation ended.
+    fn wait_prepared(ready: &Ready, task: &TaskId) -> TaskRow {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let row = ready.store.task(task).unwrap().unwrap();
+            if !matches!(row.state, TaskState::Queued | TaskState::Preparing) {
+                return row;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preparation never ended"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Review #275: a queued task left from before a restart whose project is still registered but
+    /// has no services (its folder is gone, or no Git) fails with the actual cause, never with
+    /// `project_unavailable` ("not registered, or removed"). A project that was removed keeps that
+    /// code. `Retry` works once the folder is back.
+    #[test]
+    fn queued_task_of_a_project_without_services_fails_with_the_cause() {
+        let dir = temp_dir("no-services");
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let register = |path: &std::path::Path| {
+            let id = ProjectId::generate();
+            let path = path.to_str().unwrap();
+            project_event(&ready.store, "project.registered", &id, path);
+            id
+        };
+        let (moved, old) = (dir.join("moved"), dir.join("old"));
+        let (gone, no_git, removed) = (register(&moved), register(&dir), register(&old));
+        let tasks = [&gone, &no_git, &removed].map(|p| append_queued_task(&ready.store, p));
+        project_event(&ready.store, "project.removed", &removed, "");
+
+        // No Git: the services of `no_git` are built with an empty PATH; the warm-up's own try
+        // would find this machine's Git, so scheduling is released without it.
+        block_on(ensure_project(&ready, &gone, &host_path_dirs())).unwrap_err();
+        block_on(ensure_project(&ready, &no_git, &[])).unwrap_err();
+        ready.tasks.release_scheduling();
+        for task in &tasks {
+            block_on(ready.tasks.tick()).unwrap();
+            assert_eq!(wait_prepared(&ready, task).state, TaskState::Failed);
+        }
+        let views = block_on(tasks_list_in(&state)).unwrap();
+        let failure = |t: &TaskId| {
+            let view = views.iter().find(|v| v.task_id == *t).unwrap();
+            view.failure.clone().unwrap()
+        };
+        let live = |p: &ProjectId| {
+            ready
+                .store
+                .project(p)
+                .unwrap()
+                .unwrap()
+                .removed_at
+                .is_none()
+        };
+        assert!(live(&gone) && live(&no_git) && !live(&removed));
+        let view = |code: &str, detail: Option<&str>| FailureView {
+            code: code.into(),
+            detail: detail.map(str::to_owned),
+        };
+        assert_eq!(
+            failure(&tasks[0]),
+            view(
+                "repository_unavailable",
+                Some("the project folder is missing or is not a folder")
+            )
+        );
+        assert_eq!(
+            failure(&tasks[1]),
+            view("git_unavailable", Some("git executable not found"))
+        );
+        assert_eq!(failure(&tasks[2]), view("project_unavailable", None));
+
+        assert_eq!(git_repo(&dir), dir.join("repo"));
+        std::fs::rename(dir.join("repo"), &moved).unwrap();
+        block_on(task_action_in(
+            &state,
+            tasks[0].as_str(),
+            TaskAction::Retry,
+            &host_path_dirs(),
+        ))
+        .unwrap();
+        // The project is found now: the preparation gets as far as the workspace trust gate (T09).
+        let row = wait_prepared(&ready, &tasks[0]);
+        assert_eq!((row.state, row.failure), (TaskState::Interrupted, None));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The startup path itself: the warm-up cannot build the project, and the queued task it then
+    /// releases does not claim that the registered project is missing.
+    #[test]
+    fn warm_up_that_cannot_build_a_project_keeps_the_reason() {
+        let dir = temp_dir("warm-fails");
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let project = ProjectId::generate();
+        let gone = dir.join("gone");
+        project_event(
+            &ready.store,
+            "project.registered",
+            &project,
+            gone.to_str().unwrap(),
+        );
+        let task = append_queued_task(&ready.store, &project);
+        block_on(warm_projects(&ready));
+        block_on(ready.tasks.tick()).unwrap();
+        let row = wait_prepared(&ready, &task);
+        assert_eq!(row.failure.unwrap().code, "repository_unavailable");
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

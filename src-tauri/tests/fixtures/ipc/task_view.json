@@ -47,6 +47,8 @@
   },
   "failure_codes": [
     "project_unavailable",
+    "git_unavailable",
+    "repository_unavailable",
     "worktree",
     "adapter_unavailable",
     "launch_failed",

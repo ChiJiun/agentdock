@@ -21,8 +21,8 @@ export type TaskErrorCode = typeof TASK_ERROR_CODES[number];
 
 /** IPC-only: task_view.json `failure_codes` (Rust `TaskFailureCode`). */
 export const TASK_FAILURE_CODES = [
-  'project_unavailable', 'worktree', 'adapter_unavailable', 'launch_failed', 'auth_required', 'preparation_failed',
-  'resume_refused', 'repair_limit', 'abandoned_by_user',
+  'project_unavailable', 'git_unavailable', 'repository_unavailable', 'worktree', 'adapter_unavailable', 'launch_failed',
+  'auth_required', 'preparation_failed', 'resume_refused', 'repair_limit', 'abandoned_by_user',
 ] as const;
 export type TaskFailureCode = typeof TASK_FAILURE_CODES[number];
 

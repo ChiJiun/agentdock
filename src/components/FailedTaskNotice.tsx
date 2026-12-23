@@ -5,6 +5,8 @@ import { TASK_FAILURE_CODES, type TaskFailureCode, type TaskView } from '../ipc/
 /** A new `TaskFailureCode` without texts fails `npm run typecheck` here. */
 const FAILURE_KEYS: Record<TaskFailureCode, { reason: MessageKey; next: MessageKey }> = {
   project_unavailable: { reason: 'tasks.failed.project_unavailable', next: 'tasks.failed.next.project' },
+  git_unavailable: { reason: 'tasks.failed.git_unavailable', next: 'tasks.failed.next.git' },
+  repository_unavailable: { reason: 'tasks.failed.repository_unavailable', next: 'tasks.failed.next.repository' },
   worktree: { reason: 'tasks.failed.worktree', next: 'tasks.failed.next.general' },
   adapter_unavailable: { reason: 'tasks.failed.adapter_unavailable', next: 'tasks.failed.next.adapter' },
   launch_failed: { reason: 'tasks.failed.launch_failed', next: 'tasks.failed.next.launch' },

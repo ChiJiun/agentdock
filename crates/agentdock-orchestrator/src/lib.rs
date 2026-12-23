@@ -57,7 +57,7 @@ pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
 pub use tasks::{
-    AdapterLookup, NewTask, ProjectLookup, ProjectServices, TaskDeps, TaskError, TaskFailureCode,
-    TaskService, TaskSettings, TaskTestHooks,
+    AdapterLookup, NewTask, ProjectLookup, ProjectServices, ProjectUnavailable, TaskDeps,
+    TaskError, TaskFailureCode, TaskService, TaskSettings, TaskTestHooks,
 };
 pub use trust_gate::{TrustError, TrustGate, TrustReport};

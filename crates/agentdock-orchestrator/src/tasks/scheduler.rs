@@ -31,8 +31,8 @@ use tokio::sync::watch;
 
 use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
-    transition_with_rules, PhaseExit, ProjectServices, TaskError, TaskFailure, TaskFailureCode,
-    TaskGuard, TaskService,
+    transition_with_rules, PhaseExit, ProjectServices, ProjectUnavailable, TaskError, TaskFailure,
+    TaskFailureCode, TaskGuard, TaskService,
 };
 use crate::bound::bound_within;
 use crate::session_runtime::{PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime};
@@ -45,7 +45,11 @@ pub(crate) fn is_coding_role(role: SessionRole) -> bool {
     matches!(role, SessionRole::Primary | SessionRole::Repair)
 }
 
-/// `message` (AgentDock's own text, which may quote Git or a path) redacted, then bounded.
+/// `message` (AgentDock's own text, which may quote Git or a path) redacted, then bounded; empty:
+/// the code says it all. Git's stderr inside it was already redacted by [`Git`] with the same app
+/// redactor, so its known secrets are gone before a pattern could split one.
+///
+/// [`Git`]: agentdock_integrations::git::Git
 fn task_failure(redactor: &Redactor, code: TaskFailureCode, message: &str) -> TaskFailure {
     let red = redactor.redact_text(message);
     let mut rules: BTreeSet<String> = red.applied.iter().map(|r| r.as_str().to_owned()).collect();
@@ -138,8 +142,8 @@ enum Prompt {
 impl TaskService {
     /// Until [`TaskService::release_scheduling`], [`TaskService::tick`] schedules nothing. The
     /// app holds scheduling while it builds the services of its projects at startup: a queued
-    /// task of a project that is registered but not built yet would otherwise fail preparation
-    /// with `project_unavailable`, for good (review #189).
+    /// task of a project that is registered but not built yet would otherwise fail preparation,
+    /// for good (review #189).
     pub fn hold_scheduling(&self) {
         self.inner.scheduling_held.store(true, Ordering::SeqCst);
     }
@@ -328,9 +332,12 @@ impl TaskService {
         if row.state != TaskState::Preparing {
             return Ok(());
         }
-        let Some(project) = (self.inner.deps.projects)(&row.project_id) else {
-            let failed = self.failure(TaskFailureCode::ProjectUnavailable, "unknown project");
-            return self.fail_preparing(task, generation, failed).await;
+        let project = match (self.inner.deps.projects)(&row.project_id) {
+            Ok(project) => project,
+            Err(e) => {
+                let failed = self.project_failure(&e);
+                return self.fail_preparing(task, generation, failed).await;
+            }
         };
         let created = match self.create_worktree(&project, task).await {
             Ok(created) => created,
@@ -405,10 +412,7 @@ impl TaskService {
                 .fail_preparing(
                     task,
                     generation,
-                    self.failure(
-                        TaskFailureCode::AdapterUnavailable,
-                        "the adapter is not configured",
-                    ),
+                    self.failure(TaskFailureCode::AdapterUnavailable, ""),
                 )
                 .await;
         };
@@ -690,6 +694,25 @@ impl TaskService {
 
     pub(super) fn failure(&self, code: TaskFailureCode, message: &str) -> TaskFailure {
         task_failure(&self.inner.deps.redactor, code, message)
+    }
+
+    /// The task failure of a project without services: only one that is not registered (or was
+    /// removed) gets `project_unavailable`, any other keeps the reason (review #275).
+    pub(super) fn project_failure(&self, e: &ProjectUnavailable) -> TaskFailure {
+        let (code, detail) = match e {
+            ProjectUnavailable::NotRegistered => (TaskFailureCode::ProjectUnavailable, ""),
+            ProjectUnavailable::Git { detail } => {
+                (TaskFailureCode::GitUnavailable, detail.as_str())
+            }
+            ProjectUnavailable::Repository { detail } => {
+                (TaskFailureCode::RepositoryUnavailable, detail.as_str())
+            }
+            ProjectUnavailable::NotReady => (
+                TaskFailureCode::PreparationFailed,
+                "the project's services are not ready",
+            ),
+        };
+        self.failure(code, detail)
     }
 
     /// The task failure of a launch that ended with `e`: the code and message of the session's
@@ -1093,14 +1116,14 @@ mod tests {
         assert!(rules.is_empty());
     }
 
-    #[test]
-    fn register_launch_aborts_the_replaced_preparation() {
+    /// A service over an empty store in a temporary folder, with the app redactor `redactor`.
+    fn service(name: &str, redactor: Redactor) -> (TaskService, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "agentdock-orch-unit-register 測試-{}-{nanos}",
+            "agentdock-orch-unit-{name} 測試-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1115,7 +1138,7 @@ mod tests {
             TaskDeps {
                 store: Arc::clone(&store),
                 artifacts: Arc::new(ArtifactStore::open(&dir.join("artifacts")).unwrap()),
-                redactor: Arc::new(agentdock_core::redact::Redactor::new(&[], &[])),
+                redactor: Arc::new(redactor),
                 approvals: Arc::new(ApprovalService::new(
                     Arc::clone(&store),
                     dir.join("policy.json"),
@@ -1126,11 +1149,65 @@ mod tests {
                     dir.join("trust.json"),
                     dir.join("rules.json"),
                 )),
-                projects: Arc::new(|_: &agentdock_core::ProjectId| None),
+                projects: Arc::new(|_: &agentdock_core::ProjectId| {
+                    Err(ProjectUnavailable::NotRegistered)
+                }),
                 adapters: Arc::new(|_: &AdapterId| None),
             },
             TaskSettings::default(),
         );
+        (svc, dir)
+    }
+
+    /// Every task failure goes through the app's redactor: its known secrets and home folders.
+    #[test]
+    fn service_failures_use_the_app_redactor() {
+        let secret = "s3cr3t-value-of-the-app";
+        let redactor = Redactor::new(&[secret.to_owned()], &["/home/alice".into()]);
+        let (svc, dir) = service("failure", redactor);
+        let message = format!("inspect /home/alice/repo manually: {secret}");
+        let want = "inspect ~/repo manually: [REDACTED:known_secret]";
+        let f = svc.failure(TaskFailureCode::Worktree, &message);
+        assert_eq!(f.failure.message.as_deref(), Some(want));
+        assert_eq!(f.rules, ["home_path", "known_secret"]);
+
+        let f = svc.project_failure(&ProjectUnavailable::Repository { detail: message });
+        assert_eq!(f.failure.code, "repository_unavailable");
+        assert_eq!(f.failure.message.as_deref(), Some(want));
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a project that is not registered is reported as such.
+    #[test]
+    fn project_failure_names_the_cause() {
+        let (svc, dir) = service("project", Redactor::new(&[], &[]));
+        let shown = |e: ProjectUnavailable| {
+            let f = svc.project_failure(&e).failure;
+            (f.code, f.message)
+        };
+        assert_eq!(
+            shown(ProjectUnavailable::NotRegistered),
+            ("project_unavailable".into(), None)
+        );
+        assert_eq!(
+            shown(ProjectUnavailable::Git { detail: "g".into() }),
+            ("git_unavailable".into(), Some("g".into()))
+        );
+        assert_eq!(
+            shown(ProjectUnavailable::Repository { detail: "r".into() }),
+            ("repository_unavailable".into(), Some("r".into()))
+        );
+        let (code, detail) = shown(ProjectUnavailable::NotReady);
+        assert_eq!(code, "preparation_failed");
+        assert!(detail.is_some());
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_launch_aborts_the_replaced_preparation() {
+        let (svc, dir) = service("register", Redactor::new(&[], &[]));
         let (task, other) = (TaskId::generate(), TaskId::generate());
 
         let old = svc.register_launch(&task);
@@ -1146,7 +1223,7 @@ mod tests {
         let current = lock(&svc.inner.launch_aborts).get(&task).map(|(g, _)| *g);
         assert_eq!(current, Some(new.generation));
 
-        drop((svc, store));
+        drop(svc);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

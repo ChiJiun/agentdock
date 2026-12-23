@@ -32,8 +32,9 @@ use agentdock_integrations::github::read::IssueRow;
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
-    ApprovalService, NewTask, ProjectServices, PublishService, SessionConfig, SystemClock,
-    TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
+    ApprovalService, NewTask, ProjectServices, ProjectUnavailable, PublishService, SessionConfig,
+    SystemClock, TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks, TrustGate,
+    DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::trust::TrustStatus;
@@ -339,7 +340,11 @@ impl Fx {
                 approvals,
                 trust: self.trust.clone(),
                 redactor: self.redactor.clone(),
-                projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
+                projects: Arc::new(move |p: &ProjectId| {
+                    (*p == owner)
+                        .then(|| services.clone())
+                        .ok_or(ProjectUnavailable::NotRegistered)
+                }),
                 adapters: Arc::new(move |id: &AdapterId| {
                     (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
                         .then(|| adapter.lock().unwrap().clone())
@@ -1930,7 +1935,10 @@ fn abandon_interrupted_task_closes_sessions() {
         let t45 = task_change_to(&evs, "failed").unwrap();
         assert_eq!(t45.payload["from"], "interrupted");
         assert_eq!(t45.payload["trigger"], "abandoned");
-        assert_eq!(t45.payload["failure"]["code"], "abandoned_by_user");
+        assert_eq!(
+            t45.payload["failure"],
+            serde_json::json!({"code": "abandoned_by_user"})
+        );
         assert_eq!(t45.actor.kind.as_str(), "user");
         let s21 = session_change(&evs, &old, "disconnected", "closed").expect("S21");
         assert_eq!(s21.payload["trigger"], "abandoned");

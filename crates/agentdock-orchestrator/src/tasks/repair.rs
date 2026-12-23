@@ -705,9 +705,12 @@ impl TaskService {
         }
         let previous = self.current_coding_session(task).await?.map(|(id, _)| id);
         let row = self.row(task).await?;
-        let Some(project) = (self.inner.deps.projects)(&row.project_id) else {
-            fail(self.failure(TaskFailureCode::ProjectUnavailable, "unknown project")).await?;
-            return Ok(Ensured::Stopped);
+        let project = match (self.inner.deps.projects)(&row.project_id) {
+            Ok(project) => project,
+            Err(e) => {
+                fail(self.project_failure(&e)).await?;
+                return Ok(Ensured::Stopped);
+            }
         };
         let plan = match project.worktrees.plan(&project.repo, task).await {
             Ok(plan) => plan,
@@ -744,11 +747,7 @@ impl TaskService {
             return Ok(Ensured::Stopped);
         };
         let Some(adapter) = (self.inner.deps.adapters)(&adapter_id) else {
-            fail(self.failure(
-                TaskFailureCode::AdapterUnavailable,
-                "the adapter is not configured",
-            ))
-            .await?;
+            fail(self.failure(TaskFailureCode::AdapterUnavailable, "")).await?;
             return Ok(Ensured::Stopped);
         };
         if *prep.abort.borrow() {

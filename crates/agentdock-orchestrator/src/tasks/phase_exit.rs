@@ -155,7 +155,7 @@ fn acknowledgement(
 fn abandoned() -> Failure {
     Failure {
         code: TaskFailureCode::AbandonedByUser.as_str().to_owned(),
-        message: Some("The user abandoned the interrupted task.".to_owned()),
+        message: None,
     }
 }
 

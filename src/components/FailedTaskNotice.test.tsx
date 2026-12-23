@@ -5,6 +5,7 @@ import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import { FailedTaskNotice } from './FailedTaskNotice';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
+import { catalogs, type MessageKey } from '../i18n/messages';
 import { TASK_STATES } from '../ipc/contract';
 import { TASK_FAILURE_CODES, type TaskFailureCode, type TaskView } from '../ipc/tasks';
 
@@ -72,6 +73,38 @@ describe('FailedTaskNotice', () => {
         return shown[0];
       });
       expect(new Set([...reasons, unknown[0]]).size, locale).toBe(TASK_FAILURE_CODES.length + 1);
+    }
+  });
+
+  it('each_failure_code_shows_its_own_reason_and_next_step', () => {
+    const expected: Record<TaskFailureCode, [reason: MessageKey, next: MessageKey]> = {
+      project_unavailable: ['tasks.failed.project_unavailable', 'tasks.failed.next.project'],
+      git_unavailable: ['tasks.failed.git_unavailable', 'tasks.failed.next.git'],
+      repository_unavailable: ['tasks.failed.repository_unavailable', 'tasks.failed.next.repository'],
+      worktree: ['tasks.failed.worktree', 'tasks.failed.next.general'],
+      adapter_unavailable: ['tasks.failed.adapter_unavailable', 'tasks.failed.next.adapter'],
+      launch_failed: ['tasks.failed.launch_failed', 'tasks.failed.next.launch'],
+      auth_required: ['tasks.failed.auth_required', 'tasks.failed.next.signIn'],
+      preparation_failed: ['tasks.failed.preparation_failed', 'tasks.failed.next.general'],
+      resume_refused: ['tasks.failed.resume_refused', 'tasks.failed.next.general'],
+      repair_limit: ['tasks.failed.repair_limit', 'tasks.failed.next.repairLimit'],
+      abandoned_by_user: ['tasks.failed.abandoned_by_user', 'tasks.failed.next.abandoned'],
+    };
+    expect(Object.keys(expected)).toEqual(fixture.failure_codes);
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      for (const [c, keys] of Object.entries(expected)) {
+        expect(lines(render(failed(c), locale)), `${locale} ${c}`).toEqual(keys.map(k => catalogs[locale][k]));
+      }
+    }
+  });
+
+  it('a_registered_project_without_git_or_repository_is_not_called_unregistered', () => {
+    const wrong = { 'en-US': /not registered|was removed/, 'zh-TW': /尚未登記|已被移除/ };
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      expect(lines(render(failed(code('project_unavailable')), locale))[0]).toMatch(wrong[locale]);
+      for (const c of [code('git_unavailable'), code('repository_unavailable'), code('preparation_failed')]) {
+        expect(render(failed(c), locale).textContent, `${locale} ${c}`).not.toMatch(wrong[locale]);
+      }
     }
   });
 
