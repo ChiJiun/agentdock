@@ -9,7 +9,8 @@
   "error_codes": [
     "adapter_bad_id", "adapter_duplicate_id", "adapter_too_many", "adapter_bad_version", "adapter_bad_path",
     "adapter_shim", "adapter_bad_script", "adapter_bad_arg", "adapter_forbidden_env", "adapter_forbidden_mode",
-    "adapter_io", "starting", "startup_failed", "internal", "app_data_unavailable", "adapter_not_found",
+    "adapter_requires_builtin", "adapter_forbidden_arg", "adapter_mode_fixed", "adapter_io",
+    "starting", "startup_failed", "internal", "app_data_unavailable", "adapter_not_found",
     "test_running", "scratch_unavailable", "launch_preview_changed"
   ]
 }

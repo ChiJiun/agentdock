@@ -741,13 +741,12 @@ impl TaskService {
             .await?;
             return Ok(Ensured::Stopped);
         };
-        let Some(adapter) = (self.inner.deps.adapters)(&adapter_id) else {
-            fail(
-                "adapter_unavailable",
-                "the adapter is not configured".to_owned(),
-            )
-            .await?;
-            return Ok(Ensured::Stopped);
+        let adapter = match self.launchable_adapter(&adapter_id) {
+            Ok(adapter) => adapter,
+            Err(why) => {
+                fail("adapter_unavailable", why).await?;
+                return Ok(Ensured::Stopped);
+            }
         };
         if *prep.abort.borrow() {
             // Cancelled or paused meanwhile: that phase exit owns the task now.

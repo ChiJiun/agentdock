@@ -29,6 +29,7 @@ fn cfg(program: PathBuf, args: &[&str], mode: Option<&str>) -> AdapterConfig {
         extra_env: vec![],
         permission_mode: mode.map(str::to_owned),
         client_fs: false,
+        terms_ack_version: None,
     }
 }
 

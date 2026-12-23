@@ -6,7 +6,7 @@ import { isTauri } from '../ipc/commands';
 import { ipcErrorCode } from '../ipc/trust';
 import {
   adapterLaunchPreview, adaptersDiscover, adaptersList, adaptersSave, adapterTest, forgetAdapterReports, lastAdapterReports,
-  type AdapterConfig, type AdapterFile, type AdapterReportView, type Candidate, type Launch, type LaunchPreview,
+  type AdapterConfig, type AdapterFile, type AdapterList, type AdapterReportView, type Candidate, type Launch, type LaunchPreview,
   type ReportErrorCode,
 } from '../ipc/adapters';
 
@@ -25,6 +25,9 @@ export const ADAPTER_ERRORS: Record<string, MessageKey> = {
   adapter_bad_arg: 'adapters.error.adapter_bad_arg',
   adapter_forbidden_env: 'adapters.error.adapter_forbidden_env',
   adapter_forbidden_mode: 'adapters.error.adapter_forbidden_mode',
+  adapter_requires_builtin: 'adapters.error.adapter_requires_builtin',
+  adapter_forbidden_arg: 'adapters.error.adapter_forbidden_arg',
+  adapter_mode_fixed: 'adapters.error.adapter_mode_fixed',
   adapter_io: 'adapters.error.adapter_io',
   starting: 'adapters.error.starting',
   startup_failed: 'adapters.error.startup_failed',
@@ -43,6 +46,8 @@ export const REPORT_ERRORS: Record<ReportErrorCode, MessageKey> = {
   auth_required: 'adapters.failure.auth_required',
   exited: 'adapters.failure.exited',
   session_failed: 'adapters.failure.session_failed',
+  agent_version_unsupported: 'adapters.failure.agent_version_unsupported',
+  agent_requires_builtin_entry: 'adapters.failure.agent_requires_builtin_entry',
 };
 
 /** The failures whose report would carry stderr (`ProbeFailure::shows_stderr`): only picks the "printed nothing" text. */
@@ -115,6 +120,18 @@ export function freeId(saved: AdapterConfig[], id: string): string {
   }
 }
 
+const isAntigravityId = (id: string) => /^antigravity(-\d+)?$/u.test(id);
+
+/**
+ * The entry changed so that `AdapterConfig::check_launch_rules` accepts it (P3-12; Rust checks it again).
+ * It never sets `terms_ack_version`: only the user's own confirmation does.
+ */
+export function fixEntry(config: AdapterConfig, saved: AdapterConfig[], needsBuiltin: boolean): AdapterConfig {
+  const id = needsBuiltin && !isAntigravityId(config.id) ? freeId(saved, 'antigravity') : config.id;
+  const args = config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg));
+  return { ...config, id, args, ...(isAntigravityId(id) ? { permission_mode: 'default' } : {}) };
+}
+
 /**
  * The detected Node script that replaces a saved `.cmd` shim: same package (same id base) installed
  * under the node_modules next to the shim, so a saved adapter never moves to another version.
@@ -139,7 +156,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
   const tr = useT();
   const failureText = useFailureText();
   const desktop = isTauri();
-  const [file, setFile] = useState<AdapterFile>();
+  const [file, setFile] = useState<AdapterList>();
   const [loadFailure, setLoadFailure] = useState<Failure>();
   const [candidates, setCandidates] = useState<Candidate[]>();
   const [discoverFailure, setDiscoverFailure] = useState<Failure>();
@@ -217,7 +234,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
       const current = await adaptersList();
       setFile(current);
       setLoadFailure(undefined);
-      const next = build(current);
+      const next = build({ version: current.version, adapters: current.adapters });
       const { changed, removed } = planSave(current, next);
       if (changed.length === 0 && removed.length === 0) {
         setNoChanges(true);
@@ -255,6 +272,8 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
     try {
       await adaptersSave(pending.file, Object.fromEntries(pending.previews.map(p => [p.config.id, p.preview.digest])));
       forget(pending.stale);
+      const written = pending.previews.map(p => p.config.id);
+      setRowFailures(old => Object.fromEntries(Object.entries(old).filter(([id]) => !written.includes(id))));
       setSaved(true);
       setManualOpen(false);
     } catch (err) {
@@ -302,12 +321,18 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
         const failure = rowFailures[cfg.id];
         const nodeScript = failure?.code === 'adapter_shim' && candidates ? replacementFor(cfg, candidates) : undefined;
         const busy = testing[cfg.id] === true;
+        const issue = Object.hasOwn(file.issues, cfg.id) ? file.issues[cfg.id] : undefined;
+        const needsBuiltin = issue === 'adapter_requires_builtin' || report?.error_code === 'agent_requires_builtin_entry';
+        const fixable = needsBuiltin || issue === 'adapter_forbidden_arg' || issue === 'adapter_mode_fixed';
         return <li key={cfg.id} className="adapter-row" data-adapter-id={cfg.id}>
           <div className="adapter-row-head">
             <strong>{cfg.label}</strong> <small>{cfg.id}</small>
             <small className="adapter-saved-mode">{cfg.permission_mode ? tr('adapters.mode.saved', { mode: cfg.permission_mode }) : tr('adapters.mode.savedNone')}</small>
           </div>
           <code className="adapter-launch">{launchText(cfg.launch)}</code>
+          {issue !== undefined && <p className="adapter-error" data-adapter-issue={issue}>
+            {tr('adapters.issue.blocked')} {failureText({ code: issue, message: issue })}
+          </p>}
           <p className="adapter-status" role="status">
             {busy ? <><LoaderCircle size={14} className="spin" aria-hidden="true"/> {tr('adapters.testing')}</>
               : !report ? tr('adapters.status.untested')
@@ -316,6 +341,9 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
           </p>
           <div className="adapter-actions">
             <button type="button" aria-busy={busy} disabled={busy} onClick={() => void test(cfg.id)}>{tr('adapters.test')}</button>
+            {fixable && <button type="button" disabled={locked} onClick={() => void propose(current => ({
+              ...current, adapters: current.adapters.map(a => (a.id === cfg.id ? fixEntry(a, current.adapters, needsBuiltin) : a)),
+            }))}>{tr('adapters.issue.fix')}</button>}
             {nodeScript && <button type="button" disabled={locked} onClick={() => void propose(update(cfg.id, a => ({ ...a, launch: nodeScript.suggested.launch })))}>{tr('adapters.useNodeScript')}</button>}
           </div>
           {failure && <p className="adapter-error" role="alert">{failureText(failure, cfg.id)}</p>}
@@ -418,6 +446,7 @@ function ManualForm({ locked, onReview, onCancel }: { locked: boolean; onReview:
       launch: kind === 'executable' ? { type: 'executable', program: program.trim() } : { type: 'node_script', node: node.trim(), script: script.trim() },
       args: args.split(/\r?\n/u).map(a => a.trim()).filter(a => a !== ''),
       auth_env_names: [], extra_env: [], client_fs: false,
+      ...(isAntigravityId(id.trim()) ? { permission_mode: 'default' } : {}),
     });
   }
   const text = (name: string, key: MessageKey, value: string, set: (v: string) => void) =>

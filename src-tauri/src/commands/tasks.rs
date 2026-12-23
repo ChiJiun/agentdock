@@ -870,6 +870,7 @@ mod tests {
                 extra_env: vec![],
                 permission_mode: None,
                 client_fs: false,
+                terms_ack_version: None,
             }],
         };
         std::fs::remove_file(&file).unwrap();

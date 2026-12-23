@@ -138,8 +138,8 @@ pub enum TaskError {
     /// `create`: the project is not registered, or was removed.
     #[error("the project is not available")]
     ProjectUnavailable,
-    /// `create`: the adapter is not configured.
-    #[error("the adapter is not configured")]
+    /// `create`: the adapter is not configured, or its entry breaks the launch rules (P3-12).
+    #[error("the adapter is not configured, or its settings are not allowed")]
     AdapterUnavailable,
     /// `implementation_done`: the worktree has changes and no (or a blank) commit message.
     #[error("the worktree has changes; a commit message is required")]
@@ -534,7 +534,7 @@ impl TaskService {
         if !valid_text(&t.objective) {
             return Err(TaskError::BadObjective);
         }
-        if (self.inner.deps.adapters)(&t.adapter_id).is_none() {
+        if self.launchable_adapter(&t.adapter_id).is_err() {
             return Err(TaskError::AdapterUnavailable);
         }
         Ok(())
