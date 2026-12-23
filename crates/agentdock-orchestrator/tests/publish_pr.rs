@@ -520,12 +520,9 @@ impl Fx {
     /// wrongly lets it through fails the test, and it records nothing and creates nothing.
     async fn without_approval(&self, req: PrRequest) -> Result<PublishedPr, PublishError> {
         let (events, creates) = (self.head(), self.creates().len());
-        let r = tokio::time::timeout(
-            Duration::from_secs(60),
-            self.service().create_pr(&self.task, req),
-        )
-        .await
-        .expect("ends without asking for approval");
+        let r = tokio::time::timeout(LONG, self.service().create_pr(&self.task, req))
+            .await
+            .expect("ends without asking for approval");
         assert_eq!(self.head(), events, "no events");
         assert_eq!(self.creates().len(), creates, "no pr create");
         r
@@ -962,6 +959,184 @@ async fn rename_during_create_never_opens_a_second_pr() {
     }
 }
 
+// ---- two requests at the same time --------------------------------------------------------------
+
+const ANSWER: &str = "answer-name-check";
+
+/// `rules`, with the first name check answered only after [`let_through`].
+fn slow_name_check(mut rules: Vec<Value>) -> Vec<Value> {
+    let mut slow = once(repo_is("o/r", "o/r", "main"));
+    slow["wait_for_file"] = json!(ANSWER);
+    // After the lookup rule: that path contains `repos/o/r` too.
+    rules.push(slow);
+    rules
+}
+
+impl Fx {
+    /// A `create_pr` that passed every check so far and now waits for the name check.
+    async fn stuck_at_name_check(
+        &self,
+        r: PrRequest,
+    ) -> tokio::task::JoinHandle<Result<PublishedPr, PublishError>> {
+        let gh = self.gh.clone().with_limits(LONG, MAX_STDOUT);
+        let h = self.spawn(self.service_with(gh), r);
+        let deadline = Instant::now() + LONG;
+        while self.paths().is_empty() {
+            assert!(
+                !h.is_finished() && Instant::now() < deadline,
+                "no name check"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.paths(), ["repos/o/r"]);
+        h
+    }
+
+    fn let_through(&self) {
+        std::fs::write(self.gh_dir().join(ANSWER), "").unwrap();
+    }
+
+    /// How the stuck call ends; it must not show a card and must record nothing.
+    async fn ends_without_card(
+        &self,
+        h: tokio::task::JoinHandle<Result<PublishedPr, PublishError>>,
+    ) -> Result<PublishedPr, PublishError> {
+        let events = self.head();
+        self.let_through();
+        let deadline = Instant::now() + LONG;
+        while !h.is_finished() {
+            let cards = self.approvals.pending(&self.task).await.unwrap().len();
+            assert_eq!(cards, 0, "the stale request asked for approval");
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.head(), events, "no events");
+        h.await.unwrap()
+    }
+}
+
+fn into_develop() -> PrRequest {
+    PrRequest {
+        base: Some("develop".into()),
+        ..req()
+    }
+}
+
+/// The other request ended unclear while this one waited for GitHub: its PR may exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_attempt_blocks_a_request_that_passed_the_gate_before() {
+    let fx = Fx::new("race-unknown", |_| {
+        slow_name_check(vec![
+            lookup(json!([])),
+            once(create(0, "?")),
+            create(0, PR_URL),
+        ])
+    })
+    .await;
+    let late = fx.stuck_at_name_check(into_develop()).await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_unknown(&r), "{r:?}");
+    let r = fx.ends_without_card(late).await;
+    assert!(matches!(r, Err(PublishError::NeedsReconcile)), "{r:?}");
+    assert_eq!(fx.creates().len(), 1);
+    assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_attempt_blocks_a_request_that_passed_the_gate_before() {
+    let fx = Fx::new("race-started", |_| {
+        slow_name_check(vec![
+            lookup(json!([])),
+            once(create(0, PR_URL)),
+            create(0, "https://github.com/o/r/pull/13"),
+        ])
+    })
+    .await;
+    let late = fx.stuck_at_name_check(into_develop()).await;
+    let (created, end) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (c, e) = (created.clone(), end.clone());
+    let hook: EffectHook = Arc::new(move |at| {
+        let (c, e) = (c.clone(), e.clone());
+        Box::pin(async move {
+            if at == EffectPoint::AfterPrCreate {
+                c.notify_one();
+                e.notified().await;
+            }
+        })
+    });
+    let running = fx.spawn(fx.service().with_effect_hook_for_tests(hook), req());
+    fx.decide(UserDecision::Approve).await;
+    tokio::time::timeout(LONG, created.notified())
+        .await
+        .unwrap();
+    assert_eq!(fx.pr_op().state, OperationState::Started);
+    let r = fx.ends_without_card(late).await;
+    assert!(matches!(r, Err(PublishError::InProgress)), "{r:?}");
+    end.notify_one();
+    let pr = tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+    assert_eq!(pr.unwrap().number, 12);
+    assert_eq!(fx.creates().len(), 1);
+    assert_replays(&fx.store);
+}
+
+/// Same base: what the other request left decides, as if this one had started after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_waited_follows_the_latest_attempt() {
+    let done = Fx::new("race-done", |_| {
+        slow_name_check(vec![lookup(json!([])), create(0, PR_URL)])
+    })
+    .await;
+    let late = done.stuck_at_name_check(req()).await;
+    let pr = done.approved(done.service(), req()).await.unwrap();
+    let again = done.ends_without_card(late).await.unwrap();
+    assert_eq!((again.number, again.reused_existing), (pr.number, true));
+    assert_eq!(done.creates().len(), 1);
+
+    let failed = Fx::new("race-failed", |_| {
+        slow_name_check(vec![
+            lookup(json!([])),
+            once(create(1, "")),
+            create(0, PR_URL),
+        ])
+    })
+    .await;
+    let late = failed.stuck_at_name_check(req()).await;
+    let r = failed.approved(failed.service(), req()).await;
+    assert!(is_failed(&r), "{r:?}");
+    let first = failed.pr_op().id;
+    failed.let_through();
+    let approve = failed.decide(UserDecision::Approve);
+    tokio::time::timeout(LONG, approve).await.unwrap();
+    let pr = tokio::time::timeout(LONG, late).await.unwrap().unwrap();
+    assert_eq!(pr.unwrap().number, 12);
+    let evs = failed.new_events();
+    let recorded = of_type(&evs, "operation.recorded");
+    let supersedes = &recorded[1].payload["supersedes_operation_id"];
+    assert_eq!(supersedes, first.as_str());
+    assert_replays(&failed.store);
+}
+
+/// The push of the round is read again too: the task went through another round meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_round_while_waiting_needs_its_own_push() {
+    let mut fx = Fx::new("race-round", |_| {
+        slow_name_check(vec![lookup(json!([])), create(0, PR_URL)])
+    })
+    .await;
+    let late = fx.stuck_at_name_check(into_develop()).await;
+    fx.approved(fx.service(), req()).await.unwrap();
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    fx.move_to(TaskState::Ci, TaskState::Running, TaskTrigger::CiFailed);
+    fx.running_to_pr();
+    let r = fx.ends_without_card(late).await;
+    assert!(matches!(r, Err(PublishError::NotPushed)), "{r:?}");
+    assert_eq!(fx.creates().len(), 1);
+}
+
 // ---- unclear results ----------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1041,6 +1216,23 @@ async fn failed_create_that_landed_is_succeeded() {
     let pr = fx.approved(fx.service(), req()).await.unwrap();
     assert_eq!((pr.number, pr.url.as_str()), (12, PR_URL));
     assert_eq!(fx.creates().len(), 1);
+}
+
+/// `gh` prints the URL of the PR it created and can still fail afterwards: the URL counts, also
+/// when the lookup does not show the PR yet. A URL of another repository never does.
+#[tokio::test(flavor = "multi_thread")]
+async fn printed_url_counts_whatever_the_exit_status() {
+    let mut crash = create(0, PR_URL);
+    crash["crash"] = json!(true);
+    for (i, answer) in [create(1, PR_URL), crash].into_iter().enumerate() {
+        let fx = Fx::new("url-and-error", |_| vec![lookup(json!([])), answer]).await;
+        let pr = fx.approved(fx.service(), req()).await.unwrap();
+        assert_eq!((pr.number, pr.reused_existing), (12, false), "case {i}");
+    }
+    let elsewhere = create(1, "https://github.com/x/y/pull/12");
+    let fx = Fx::new("other-url", |_| vec![lookup(json!([])), elsewhere]).await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_failed(&r), "{r:?}");
 }
 
 /// Exit 0 without a URL of this repository and nothing found, or a failure whose lookup fails:

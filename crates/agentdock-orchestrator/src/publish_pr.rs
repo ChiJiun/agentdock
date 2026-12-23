@@ -7,7 +7,8 @@
 //! * Never a second PR: after the approval the effect first looks for an open PR of the head
 //!   branch and returns it; when that lookup fails, nothing is created. A creation whose result
 //!   is not known is `outcome_unknown` and blocks a new attempt until
-//!   [`PublishService::reconcile`] decided it.
+//!   [`PublishService::reconcile`] decided it. That gate is read in the transaction that records
+//!   the operation: before it, `create_pr` waits for GitHub, and another request can get ahead.
 //! * Only the github.com repository `origin` names; it is read again after the approval.
 //! * "No pull request" counts only when it was looked for in the right place. A repository that
 //!   was renamed or transferred while `origin` keeps the old name is refused before the approval;
@@ -18,7 +19,7 @@
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use agentdock_core::payload::operation::{FailureEffect, OperationTarget, ReconcileFinding};
 use agentdock_core::{
@@ -35,7 +36,8 @@ use agentdock_policy::path_scope::ScopedPath;
 use agentdock_store::Tx;
 use serde_json::{json, Value};
 
-use crate::guarded::{EffectOutcome, GuardError, OperationRequest};
+use crate::approvals::{store_error, ApprovalError};
+use crate::guarded::{EffectOutcome, GuardError, OperationRequest, RecordGate};
 use crate::publish::{
     blocking, previous_attempt, EffectPoint, Previous, PublishError, PublishService, REMOTE,
 };
@@ -73,11 +75,14 @@ pub struct PublishedPr {
     pub number: u64,
     pub url: String,
     /// The PR was there before this call: found by head branch, or recorded by an earlier
-    /// operation. Its title, body and base are then not the ones of this request.
+    /// operation. Its title, body and base are then not the ones of this request. `false` also
+    /// when `gh pr create` gave no URL and the PR appeared between the lookups around it: almost
+    /// always the one just created, but it cannot be told from one somebody else opened then.
     pub reused_existing: bool,
 }
 
-/// The gate of one `create_pr`, read in one transaction.
+/// The gate of one `create_pr`, read in one transaction; see [`record_gate`] for the one that
+/// counts.
 enum Gate {
     /// The PR URL an earlier operation with this key recorded (Rule 5: never redone).
     Done(Option<String>),
@@ -115,6 +120,28 @@ fn gate(
     Ok(Ok(Gate::Done(url)))
 }
 
+/// Why [`record_gate`] refused.
+enum Late {
+    Refused(PublishError),
+    /// Another request created the PR meanwhile.
+    Done(Option<String>),
+}
+
+/// [`gate`] again, inside the transaction that records the operation. From then on this operation
+/// is itself the open one, so no other `pr_create` of the task can be recorded before it ends.
+/// The reason of a refusal goes to `late`.
+fn record_gate(task: TaskId, key: String, late: Arc<Mutex<Option<Late>>>) -> RecordGate {
+    Box::new(move |tx| {
+        let why = match gate(tx, &task, &key).map_err(store_error)? {
+            Ok(Gate::Go(supersedes)) => return Ok(supersedes),
+            Ok(Gate::Done(url)) => Late::Done(url),
+            Err(e) => Late::Refused(e),
+        };
+        *late.lock().unwrap_or_else(PoisonError::into_inner) = Some(why);
+        Err(ApprovalError::Rejected("another attempt came first".into()))
+    })
+}
+
 /// A `git_push` recorded since the task last went `review → pr` succeeded or was reconciled
 /// applied: the push half of `pr_published_this_round` (`agentdock-store` `projector/facts.rs`,
 /// not exposed to this crate).
@@ -129,11 +156,16 @@ fn pushed_this_round(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<bool
     Ok(pushes > 0)
 }
 
-/// `https://github.com/<o>/<r>/pull/<n>` as this module recorded it.
-fn recorded_pr(url: &str) -> Option<PublishedPr> {
-    let repo = GitHubRepo::from_remote_url(url.rsplit_once("/pull/")?.0)?;
-    let (number, url) = parse_created_pr_url(url, &repo)?;
-    Some(PublishedPr {
+/// The PR of [`Gate::Done`]: `https://github.com/<o>/<r>/pull/<n>` as this module recorded it.
+fn recorded_pr(url: Option<&str>) -> Result<PublishedPr, PublishError> {
+    let parse = |url: &str| {
+        let repo = GitHubRepo::from_remote_url(url.rsplit_once("/pull/")?.0)?;
+        parse_created_pr_url(url, &repo)
+    };
+    let (number, url) = url
+        .and_then(parse)
+        .ok_or_else(|| GuardError::Rejected("the recorded pull request is unreadable".into()))?;
+    Ok(PublishedPr {
         number,
         url,
         reused_existing: true,
@@ -274,14 +306,15 @@ impl Creation {
         // (Windows). A process killed on Windows (`TerminateProcess`) has whatever status the
         // killer chose, usually 1, and cannot be told from one that failed: hence the lookup.
         let refused = match ran {
-            Ok((0, stdout)) => {
+            // The URL counts whatever the status: `gh` prints it once the PR exists, and can
+            // still fail in a later step.
+            Ok((status, stdout)) => {
                 let stdout = String::from_utf8_lossy(&stdout);
                 if let Some((number, url)) = parse_created_pr_url(&stdout, &self.repo) {
                     return created(number, url, false);
                 }
-                false
+                status > 0
             }
-            Ok((status, _)) => status > 0,
             // No process was started.
             Err(e @ (GhError::NotFound | GhError::BadArgument)) => return not_created(e),
             // Killed: it may still land, so a lookup now proves nothing.
@@ -364,16 +397,12 @@ impl PublishService {
         let key = serde_json::from_value::<OperationTarget>(target.clone())
             .map_err(|e| GuardError::Rejected(e.to_string()))?
             .idempotency_key(OperationKind::PrCreate);
-        let (store, id) = (Arc::clone(&self.store), task.clone());
-        let gate = blocking(move || store.transact(|tx| gate(tx, &id, key.as_str()))?).await?;
-        let supersedes_operation_id = match gate {
-            Gate::Go(supersedes) => supersedes,
-            Gate::Done(url) => {
-                return url.as_deref().and_then(recorded_pr).ok_or_else(|| {
-                    GuardError::Rejected("the recorded pull request is unreadable".into()).into()
-                })
-            }
-        };
+        // Refuses early, without asking GitHub; `record_gate` below is the one that counts.
+        let (store, id, k) = (Arc::clone(&self.store), task.clone(), key.clone());
+        let early = blocking(move || store.transact(|tx| gate(tx, &id, k.as_str()))?).await?;
+        if let Gate::Done(url) = early {
+            return recorded_pr(url.as_deref());
+        }
         check_repo_name(
             &creation.access.gh,
             &creation.wt,
@@ -387,7 +416,8 @@ impl PublishService {
             target,
             reconcile_strategy: ReconcileStrategy::PrLookupByHead,
             return_state: Some(ApprovalReturnState::Pr),
-            supersedes_operation_id,
+            // `record_gate` fills it in.
+            supersedes_operation_id: None,
         };
         let hook = self.hook.clone();
         let effect = move || async move {
@@ -402,7 +432,18 @@ impl PublishService {
             at(EffectPoint::BeforePrCreate).await;
             creation.run(at(EffectPoint::AfterPrCreate)).await
         };
-        let result = self.approvals.execute_guarded(request, effect).await?;
+        let late = Arc::new(Mutex::new(None));
+        let gate = record_gate(task.clone(), key.as_str().to_owned(), Arc::clone(&late));
+        let result = self
+            .approvals
+            .execute_guarded_if(request, Some(gate), effect)
+            .await;
+        let late = late.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let result = match late {
+            Some(Late::Done(url)) => return recorded_pr(url.as_deref()),
+            Some(Late::Refused(e)) => return Err(e),
+            None => result?,
+        };
         match (result["pr_number"].as_u64(), result["url"].as_str()) {
             (Some(number), Some(url)) => Ok(PublishedPr {
                 number,

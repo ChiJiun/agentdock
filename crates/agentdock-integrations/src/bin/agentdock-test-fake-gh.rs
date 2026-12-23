@@ -27,6 +27,9 @@
 //! `remove_self: true` (P7-2b): the executable is renamed away, so the next `gh` cannot start.
 //! (Renamed, not deleted: Windows refuses to delete a running executable.)
 //!
+//! `wait_for_file` (P7-2b): a file name; after logging the call, the process answers only once
+//! that file exists next to its executable (a slow answer the test ends itself).
+//!
 //! `pid_tree: true` (P7-3 review round 3: the kill is proved by observable state, not by a
 //! time window): as soon as the rule is chosen, before logging or anything else, the process
 //! writes `started.pid`, then starts a grandchild (itself with [`GRANDCHILD_ARG`]) that writes
@@ -42,6 +45,8 @@ use std::time::Duration;
 /// First argument that makes this binary act as the grandchild of a `pid_tree` rule.
 const GRANDCHILD_ARG: &str = "__agentdock_fake_gh_grandchild";
 const GRANDCHILD_SLEEP: Duration = Duration::from_secs(120);
+/// Bound of `wait_for_file`: a failed test leaves no process behind for good.
+const WAIT_FOR_FILE: Duration = Duration::from_secs(300);
 
 use serde_json::{json, Map, Value};
 
@@ -124,6 +129,15 @@ fn run() -> i32 {
     };
     if let Some(ms) = rule.get("sleep_ms").and_then(Value::as_u64) {
         std::thread::sleep(Duration::from_millis(ms));
+    }
+    if let Some(name) = rule.get("wait_for_file").and_then(Value::as_str) {
+        let deadline = std::time::Instant::now() + WAIT_FOR_FILE;
+        while !dir.join(name).exists() {
+            if std::time::Instant::now() >= deadline {
+                return 95;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     // Proves the process was (not) killed during the sleep: only a survivor creates the file.
     if let Some(name) = rule.get("touch_after_sleep").and_then(Value::as_str) {
@@ -278,6 +292,7 @@ fn write_log(path: &Path, argv: &[String], rule: Option<usize>) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(f, "{line}");
+        // One write: a test that polls the log never reads half a line.
+        let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 }
