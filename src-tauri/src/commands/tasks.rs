@@ -1183,6 +1183,10 @@ mod tests {
     #[test]
     fn queued_task_of_a_project_without_services_fails_with_the_cause() {
         let dir = temp_dir("no-services");
+        // Canonical: the Windows runner's TEMP is an 8.3 short name, which the repository checks
+        // after the project lookup refuse.
+        let scope = agentdock_policy::path_scope::WorkspaceScope::new(&[dir]).unwrap();
+        let dir = scope.roots()[0].clone();
         let state = ready_state(&dir);
         let ready = state.ready().unwrap();
         let register = |path: &std::path::Path| {
