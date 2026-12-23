@@ -214,7 +214,7 @@ fn recorded_urls(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<Vec<Opti
 }
 
 /// The github.com repository `origin` fetches from. The URL itself is never shown.
-async fn origin_repo(git: &Git, wt: &ScopedPath) -> Result<GitHubRepo, PublishError> {
+pub(crate) async fn origin_repo(git: &Git, wt: &ScopedPath) -> Result<GitHubRepo, PublishError> {
     if !remote_exists(git, wt, REMOTE)
         .await
         .map_err(WriteError::from)?
@@ -226,13 +226,13 @@ async fn origin_repo(git: &Git, wt: &ScopedPath) -> Result<GitHubRepo, PublishEr
 }
 
 /// How the card, and with it `target.description`, names the repository: last, and nothing the
-/// user wrote can follow it. The contract gives `pr_create` no identity field for it.
-fn in_repo(repo: &GitHubRepo) -> String {
+/// user wrote can follow it. The contract gives `git_push` and `pr_create` no identity field for it.
+pub(crate) fn in_repo(repo: &GitHubRepo) -> String {
     format!(" in {}", repo.slug())
 }
 
 /// The attempt with this target went to `repo`. False also when the text was cut or redacted.
-fn recorded_in(target: &OperationTarget, repo: &GitHubRepo) -> bool {
+pub(crate) fn recorded_in(target: &OperationTarget, repo: &GitHubRepo) -> bool {
     target
         .description
         .to_ascii_lowercase()

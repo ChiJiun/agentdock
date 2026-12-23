@@ -122,8 +122,8 @@ error_codes!(git_error_code, git_error_samples, GitError, {
         GitError::UntrustedRepoConfig(vec![]);
     GitError::ConfigChangedDuringRun(_) => "untrusted_repo_config",
         GitError::ConfigChangedDuringRun(vec![]);
-    GitError::UnsafeRepoLayout(_) => "untrusted_repo_config", GitError::UnsafeRepoLayout("x");
-    GitError::SubmoduleLimit => "untrusted_repo_config", GitError::SubmoduleLimit;
+    GitError::UnsafeRepoLayout(_) => "unsafe_repo_layout", GitError::UnsafeRepoLayout("x");
+    GitError::SubmoduleLimit => "submodule_limit", GitError::SubmoduleLimit;
     GitError::Io(_) => "git_failed", GitError::Io(std::io::ErrorKind::Other);
 });
 
@@ -140,6 +140,7 @@ error_codes!(gh_error_code, gh_error_samples, GhError, {
 
 error_codes!(guard_error_code, guard_error_samples, GuardError, {
     GuardError::Denied => "approval_denied", GuardError::Denied;
+    GuardError::DeniedByPolicy => "denied_by_policy", GuardError::DeniedByPolicy;
     GuardError::Expired => "approval_expired", GuardError::Expired;
     GuardError::Cancelled => "approval_cancelled", GuardError::Cancelled;
     GuardError::Rejected(_) => "guard_rejected", GuardError::Rejected(SECRET.into());
@@ -1271,6 +1272,28 @@ mod tests {
         assert_eq!(blocked, "body_file_failed");
         let calls = fx.gh_calls();
         assert_eq!(calls.iter().filter(|a| a[0] == "pr").count(), 1);
+    }
+
+    /// Review #283 round 2: a `deny` rule of `policy.json` answers without asking the user, and
+    /// trying again cannot help: not the code of the user's own refusal.
+    #[test]
+    fn a_policy_denial_is_not_the_users() {
+        let fx = Fx::new("policy");
+        fx.pushed();
+        fx.script(json!([no_pr_rule(), repo_rule()]));
+        let deny = |class: &str| json!({ "id": format!("no-{class}"), "class": class, "decision": "deny" });
+        let policy = json!({ "version": 1, "rules": [deny("git_push"), deny("pr_write")] });
+        let file = fx.ready.data_dir.join(crate::bootstrap::POLICY_FILE_NAME);
+        std::fs::write(file, policy.to_string()).unwrap();
+        let (state, dirs) = (&fx.state, &fx.path_dirs);
+        let task = fx.task.as_str();
+        let pushed = block_on(task_push_in(state, task, dirs));
+        assert_eq!(pushed.unwrap_err().code, "denied_by_policy");
+        let preview = block_on(task_pr_preview_in(state, task, text(), dirs)).unwrap();
+        let digest = preview.digest.as_str();
+        let created = block_on(task_create_pr_in(state, task, text(), digest, dirs));
+        assert_eq!(created.unwrap_err().code, "denied_by_policy");
+        assert!(fx.gh_calls().iter().all(|a| a[0] != "pr"));
     }
 
     const PUSH_CHILD: &str = "AGENTDOCK_P72B3_PUSH_CHILD";

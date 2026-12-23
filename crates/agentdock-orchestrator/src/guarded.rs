@@ -95,8 +95,12 @@ pub enum EffectOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum GuardError {
+    /// By the user.
     #[error("approval denied")]
     Denied,
+    /// By a `deny` rule of `policy.json`; the user was not asked.
+    #[error("denied by a policy rule")]
+    DeniedByPolicy,
     #[error("approval expired")]
     Expired,
     #[error("approval cancelled")]
@@ -600,7 +604,7 @@ impl ApprovalService {
         let approval = p.requested.approval_id.clone();
 
         // 1. Intent + approval request (+ T12/T33/T40), then the policy's decision.
-        let project = {
+        let (project, policy_denied) = {
             let _serial = self.lock.lock().await;
             let (store, rules) = (Arc::clone(&self.store), Arc::clone(&self.rules));
             let task = task.clone();
@@ -627,20 +631,26 @@ impl ApprovalService {
                 PolicyDecision::Deny { rule_id } => Some((Outcome::Denied, rule_id)),
                 PolicyDecision::AskUser => None,
             };
+            let mut policy_denied = false;
             if let Some((outcome, rule)) = decided {
-                if let Err(e) = self
+                match self
                     .resolve_locked(&approval, outcome, ActorKind::Policy, Some(rule))
                     .await
                 {
-                    tracing::warn!(approval_id = %approval.as_str(), error = %e, "policy decision not recorded");
+                    Ok(()) => policy_denied = outcome == Outcome::Denied,
+                    // Still pending: whoever resolves it now is not the policy.
+                    Err(e) => {
+                        tracing::warn!(approval_id = %approval.as_str(), error = %e, "policy decision not recorded");
+                    }
                 }
             }
-            project
+            (project, policy_denied)
         };
 
         // 2. Only an approved grant goes on.
         match self.wait_resolution(&approval).await? {
             ApprovalState::Approved => {}
+            ApprovalState::Denied if policy_denied => return Err(GuardError::DeniedByPolicy),
             ApprovalState::Denied => return Err(GuardError::Denied),
             ApprovalState::Expired => return Err(GuardError::Expired),
             ApprovalState::Cancelled | ApprovalState::Invalidated => {

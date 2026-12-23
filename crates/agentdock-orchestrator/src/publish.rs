@@ -11,6 +11,12 @@
 //! * Before any event, a push also needs: `origin` pushing to the one URL `ls-remote` reads,
 //!   and no sensitive file added or modified by any commit since the task's first worktree
 //!   checkpoint (P7-2b-1).
+//! * That URL, read before the card, is what the user approves ([`Destination`]). The effect reads
+//!   it again and pushes nothing when it is another one. Not closed: git resolves `origin` itself,
+//!   a few git processes after that comparison, and a change in between sends the branch to the
+//!   new URL. git has no option that pins the URL without putting it on the command line. It is
+//!   read once more afterwards, so such a push is not reported as done (unless `origin` was also
+//!   changed back by then).
 //! * A push that failed in an unknown way is never retried: `outcome_unknown` (or a `failed` with
 //!   unknown effect) blocks a new push until [`PublishService::reconcile`] decided it; the probe
 //!   (`git ls-remote`) never pushes. A new attempt names the one it supersedes and needs a new
@@ -35,11 +41,11 @@ use agentdock_core::{
 };
 use agentdock_integrations::git::status::{status_counts, UpstreamState};
 use agentdock_integrations::git::write::{
-    commit_all, first_parent, push_ref_with_timeout, push_url_is_fetch_url, range_sensitive_files,
-    remote_exists, remote_ref_sha, Committed, RangeFile, WriteError, PUSH_TIMEOUT,
+    commit_all, first_parent, push_ref_with_timeout, range_sensitive_files, remote_exists,
+    remote_ref_sha, sole_url, Committed, RangeFile, WriteError, PUSH_TIMEOUT,
 };
 use agentdock_integrations::git::Git;
-use agentdock_integrations::github::GhError;
+use agentdock_integrations::github::{GhError, GitHubRepo};
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath};
 use agentdock_store::{Store, TaskRow, Tx};
@@ -48,7 +54,7 @@ use serde_json::{json, Value};
 use crate::approvals::{run_tx, ApprovalError, ApprovalService, Writer};
 use crate::checks::RepoLookup;
 use crate::guarded::{EffectOutcome, GuardError, OperationRequest};
-use crate::publish_pr::GitHubAccess;
+use crate::publish_pr::{in_repo, origin_repo, recorded_in, GitHubAccess};
 
 /// Alpha pushes to `origin` of the task's repository only (§1 non-goals: no forks).
 pub(crate) const REMOTE: &str = "origin";
@@ -99,8 +105,8 @@ pub enum PublishError {
     /// ([`PublishService::preview_pr`]).
     #[error("the pull request text or target is not the one that was shown; review it again")]
     PreviewChanged,
-    /// After the approval: `origin` names another repository or pushes elsewhere, is a mirror, or
-    /// could not be read. Nothing was sent.
+    /// After the approval: `origin` has another URL than when the approval was asked for, pushes
+    /// elsewhere, is a mirror, or could not be read. Nothing was sent.
     #[error("origin changed after approval; nothing was sent")]
     OriginChanged,
     /// Whether a pull request this task recorded is still open cannot be read: a new one could be
@@ -139,11 +145,41 @@ pub enum PublishError {
     Store(#[from] agentdock_store::Error),
 }
 
-/// `origin` is not a mirror and pushes to the one URL `ls-remote` reads; any error reading the
-/// config counts as "changed" (fail closed).
-async fn push_target_unchanged(git: &Git, wt: &ScopedPath) -> bool {
-    matches!(git.remote_is_mirror(wt, REMOTE).await, Ok(false))
-        && matches!(push_url_is_fetch_url(git, wt, REMOTE).await, Ok(true))
+/// Where a push to `origin` goes: its one URL as git resolves it (`insteadOf`, `pushInsteadOf`).
+/// It can carry credentials: only in memory, and without `Debug` so that nothing can print it.
+#[derive(PartialEq, Eq)]
+struct Destination(String);
+
+impl Destination {
+    /// Refuses a mirror, and an `origin` that pushes elsewhere than `ls-remote` reads.
+    async fn read(git: &Git, wt: &ScopedPath) -> Result<Self, PublishError> {
+        // A mirror remote refuses every refspec push (`fatal`, no ref line): without this check
+        // each attempt would end `outcome_unknown` after an approval, and again after the next.
+        let mirror = git.remote_is_mirror(wt, REMOTE).await;
+        if mirror.map_err(WriteError::from)? {
+            return Err(PublishError::MirrorRemote);
+        }
+        // `ls-remote` (the effect fallback, `reconcile`) reads the fetch URL: a push elsewhere,
+        // or to several URLs, could never be confirmed.
+        let url = sole_url(git, wt, REMOTE).await?;
+        url.map(Self).ok_or(PublishError::PushUrlDiffers)
+    }
+
+    /// `origin` is still this one; an error reading it counts as changed (fail closed).
+    async fn unchanged(&self, git: &Git, wt: &ScopedPath) -> bool {
+        matches!(Self::read(git, wt).await, Ok(now) if now == *self)
+    }
+
+    fn repo(&self) -> Option<GitHubRepo> {
+        GitHubRepo::from_remote_url(&self.0)
+    }
+}
+
+/// What the approval card shows (`target.description`, no identity field: the idempotency key does
+/// not cover it). An `origin` that is not on github.com is not named: its address may hold secrets.
+fn push_description(branch: &str, repo: Option<&GitHubRepo>) -> String {
+    let place = repo.map(in_repo).unwrap_or_default();
+    format!("push {branch} to {REMOTE}{place}")
 }
 
 /// Why an effect ended `failed{none}`. The event and [`GuardError::Failed`] carry only a text; the
@@ -403,21 +439,8 @@ impl PublishService {
         {
             return Err(PublishError::NoRemote);
         }
-        // A mirror remote refuses every refspec push (`fatal`, no ref line): without this check
-        // each attempt would end `outcome_unknown` after an approval, and again after the next.
-        if self
-            .git
-            .remote_is_mirror(&wt, REMOTE)
-            .await
-            .map_err(WriteError::from)?
-        {
-            return Err(PublishError::MirrorRemote);
-        }
-        // `ls-remote` (the effect fallback, `reconcile`) reads the fetch URL: a push elsewhere,
-        // or to several URLs, could never be confirmed.
-        if !push_url_is_fetch_url(&self.git, &wt, REMOTE).await? {
-            return Err(PublishError::PushUrlDiffers);
-        }
+        // Read before the card, which names it; the effect compares with this very value.
+        let approved = Destination::read(&self.git, &wt).await?;
         if counts.branch.as_deref() != Some(branch.as_str()) {
             return Err(PublishError::WorktreeNotReady);
         }
@@ -431,7 +454,7 @@ impl PublishService {
             return Err(PublishError::SensitiveFilesInRange(sensitive));
         }
         let target = json!({
-            "description": format!("push {branch} to {REMOTE}"),
+            "description": push_description(&branch, approved.repo().as_ref()),
             "remote": REMOTE,
             "ref": format!("refs/heads/{branch}"),
             "expected_sha": sha.as_str(),
@@ -467,12 +490,13 @@ impl PublishService {
             if let Some(h) = &hook {
                 h(EffectPoint::BeforePush).await;
             }
-            // The approval may have waited long: the repo config is read again right before git
-            // runs. No push process has started yet, so a refusal here is `failed{none}`.
-            if !push_target_unchanged(&git, &wt).await {
+            // The approval may have waited long: `origin` is read again before git runs. No push
+            // process has started yet, so a refusal here is `failed{none}`. What a change between
+            // this and git's own reading does: module docs.
+            if !approved.unchanged(&git, &wt).await {
                 return failed.because(
                     PublishError::OriginChanged,
-                    "origin changed after approval (mirror or push URL); nothing was pushed",
+                    "origin changed after approval (URL or mirror); nothing was pushed",
                 );
             }
             let pushed =
@@ -484,17 +508,26 @@ impl PublishService {
                 let red = redactor.redact_text(&e.to_string()).value;
                 red.chars().take(ERROR_CHARS).collect()
             };
+            let same_origin = approved.unchanged(&git, &wt).await;
             match pushed {
-                Ok(()) => EffectOutcome::Succeeded {
+                Ok(()) if same_origin => EffectOutcome::Succeeded {
                     result: json!({ "remote_sha": expected }),
                 },
+                Ok(()) => {
+                    tracing::warn!("origin changed while a push ran; its result is not trusted");
+                    EffectOutcome::Unknown {
+                        error: "origin changed while the push ran".into(),
+                    }
+                }
                 // Rule 5: only a refusal before the push process ran, or by the remote, is
                 // "nothing happened".
                 Err(e) if e.push_not_applied() => {
                     let text = clean(&e);
                     failed.because(e.into(), text)
                 }
-                // Killed, timed out, network: it may have landed (or land later).
+                // Killed, timed out, network: it may have landed (or land later). Another
+                // `origin` cannot tell.
+                Err(e) if !same_origin => EffectOutcome::Unknown { error: clean(&e) },
                 Err(e) => match remote_ref_sha(&git, &wt, REMOTE, &branch).await {
                     Ok(Some(found)) if found == expected => EffectOutcome::Succeeded {
                         result: json!({ "remote_sha": expected }),
@@ -577,7 +610,10 @@ impl PublishService {
         Ok(Reconciliation { finding, evidence })
     }
 
-    /// `git ls-remote` of the pushed ref against `expected_sha`.
+    /// `git ls-remote` of the pushed ref against `expected_sha`. `undeterminable` when the attempt
+    /// names the repository it went to and `origin` is not that one (as in `reconcile_pr_create`).
+    /// An attempt recorded without one (before P7-2b-3, or `origin` not on github.com) cannot be
+    /// compared: whatever `origin` is now decides.
     async fn reconcile_push(
         &self,
         target: &OperationTarget,
@@ -591,6 +627,15 @@ impl PublishService {
         };
         if target.r#ref.as_deref() != Some(&pushed_ref) {
             return Err(PublishError::NotReconcilable);
+        }
+        if target.description != push_description(branch, None) {
+            let now = origin_repo(&self.git, wt).await;
+            if !matches!(&now, Ok(repo) if recorded_in(target, repo)) {
+                return Ok((
+                    ReconcileFinding::Undeterminable,
+                    "origin is not the repository of this attempt now".into(),
+                ));
+            }
         }
         Ok(match remote_ref_sha(&self.git, wt, remote, branch).await {
             Ok(Some(sha)) if sha == expected.as_str() => {

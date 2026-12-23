@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use agentdock_core::redact::Redactor;
 use agentdock_integrations::git::write::{
-    commit_all, first_parent, push_ref, push_url_is_fetch_url, range_sensitive_files,
-    remote_ref_sha, RangeFile, WriteError, MAX_COMMIT_MESSAGE_CHARS,
+    commit_all, first_parent, push_ref, range_sensitive_files, remote_ref_sha, sole_url, RangeFile,
+    WriteError, MAX_COMMIT_MESSAGE_CHARS,
 };
 use agentdock_integrations::git::Git;
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
@@ -798,20 +798,24 @@ async fn range_sensitive_files_sees_through_a_forged_commit_graph_and_bitmap() {
 #[tokio::test]
 async fn push_url_must_be_the_fetch_url() {
     let f = fx().await;
-    let same = || {
+    let sole = || {
         let (git, wt) = (f.git.clone(), f.wt.clone());
-        async move { push_url_is_fetch_url(&git, &wt, "origin").await.unwrap() }
+        async move { sole_url(&git, &wt, "origin").await.unwrap() }
     };
-    assert!(same().await);
+    // As git resolves it, not as `remote.origin.url` has it.
+    let configured = plain(&f.repo, &["config", "remote.origin.url"]);
+    let resolved = configured.replace(HELPER_URL, "agentdocktest::");
+    assert_ne!(configured, resolved);
+    assert_eq!(sole().await.as_ref(), Some(&resolved));
     let other = format!("{HELPER_URL}elsewhere");
     plain(&f.repo, &["remote", "set-url", "--push", "origin", &other]);
-    assert!(!same().await, "pushurl differs");
+    assert_eq!(sole().await, None, "pushurl differs");
     plain(&f.repo, &["config", "--unset", "remote.origin.pushurl"]);
-    assert!(same().await);
+    assert_eq!(sole().await, Some(resolved));
     plain(&f.repo, &["remote", "set-url", "--add", "origin", &other]);
-    assert!(!same().await, "two URLs: git pushes to both");
+    assert_eq!(sole().await, None, "two URLs: git pushes to both");
     assert!(matches!(
-        push_url_is_fetch_url(&f.git, &f.wt, "https://example.invalid/x.git").await,
+        sole_url(&f.git, &f.wt, "https://example.invalid/x.git").await,
         Err(WriteError::BadArgument)
     ));
 }

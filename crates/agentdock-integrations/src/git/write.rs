@@ -7,9 +7,9 @@
 //!   never `+`, never `--force`, never another ref (`--no-follow-tags --recurse-submodules=no`
 //!   override `push.followTags` / `push.recurseSubmodules`), never a URL or path as the remote.
 //! * [`remote_ref_sha`] is the read-only probe reconciliation uses (`git ls-remote`).
-//! * [`range_sensitive_files`] and [`push_url_is_fetch_url`] are the read-only checks before a
-//!   push (P7-2b): no sensitive file anywhere in the pushed history, and git pushes to the one
-//!   URL `ls-remote` reads.
+//! * [`range_sensitive_files`] and [`sole_url`] are the read-only checks before a push (P7-2b): no
+//!   sensitive file anywhere in the pushed history, and git pushes to the one URL `ls-remote`
+//!   reads.
 
 use std::time::Duration;
 
@@ -261,15 +261,16 @@ pub async fn range_sensitive_files(
         .collect())
 }
 
-/// `true` when git pushes to exactly one URL and it is the fetch URL `ls-remote` reads (the
-/// effect fallback and `reconcile`): `remote get-url --push --all` (after `pushInsteadOf` /
-/// `insteadOf`) is one line equal to `remote get-url`. A `pushurl`, a `pushInsteadOf` rewrite or
-/// a second `url` makes them differ.
-pub async fn push_url_is_fetch_url(
+/// The URL git pushes `remote` to, when there is exactly one and it is the fetch URL `ls-remote`
+/// reads (the effect fallback and `reconcile`): `remote get-url --push --all` (after
+/// `pushInsteadOf` / `insteadOf`) is one line equal to `remote get-url`. `None`: a `pushurl`, a
+/// `pushInsteadOf` rewrite or a second `url` makes them differ. It may carry credentials: compare
+/// or parse it, never log, show or store it.
+pub async fn sole_url(
     git: &Git,
     worktree: &ScopedPath,
     remote: &str,
-) -> Result<bool, WriteError> {
+) -> Result<Option<String>, WriteError> {
     check_remote(git, worktree, remote).await?;
     let fetch = git
         .run_ok(worktree, &["remote", "get-url", remote], TIMEOUT_DEFAULT)
@@ -287,7 +288,8 @@ pub async fn push_url_is_fetch_url(
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    Ok(push == [first_line(&fetch).as_str()])
+    let fetch = first_line(&fetch);
+    Ok((push == [fetch.as_str()]).then_some(fetch))
 }
 
 /// The fetch URL of `remote` after `insteadOf` (P7-2b-2: which GitHub repository `origin` is);

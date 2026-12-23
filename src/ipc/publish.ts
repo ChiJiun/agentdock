@@ -15,10 +15,10 @@ export const PUBLISH_ERROR_CODES = [
   'earlier_pr_elsewhere', 'body_file_failed', 'needs_reconcile', 'operation_in_progress',
   'committed_without_checkpoint', 'already_pushed', 'not_reconcilable', 'push_rejected', 'gh_failed',
   'approval_denied', 'internal', 'nothing_to_commit', 'sensitive_files', 'bad_message', 'not_task_branch',
-  'bad_git_argument', 'push_unconfirmed', 'git_timeout', 'git_failed', 'untrusted_repo_config', 'gh_not_found',
-  'gh_timeout', 'gh_bad_response', 'gh_incomplete', 'gh_head_changed', 'repo_moved', 'bad_pr_text',
-  'approval_expired', 'approval_cancelled', 'guard_rejected', 'outcome_unknown', 'operation_failed',
-  'result_not_recorded', 'uninterruptible',
+  'bad_git_argument', 'push_unconfirmed', 'git_timeout', 'git_failed', 'untrusted_repo_config',
+  'unsafe_repo_layout', 'submodule_limit', 'gh_not_found', 'gh_timeout', 'gh_bad_response', 'gh_incomplete',
+  'gh_head_changed', 'repo_moved', 'bad_pr_text', 'denied_by_policy', 'approval_expired', 'approval_cancelled',
+  'guard_rejected', 'outcome_unknown', 'operation_failed', 'result_not_recorded', 'uninterruptible',
 ] as const;
 export type PublishErrorCode = typeof PUBLISH_ERROR_CODES[number];
 

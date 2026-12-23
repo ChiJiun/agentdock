@@ -60,6 +60,12 @@ describe('publish IPC (P7-2b-3)', () => {
       ['push_rejected', /branch.*protection/i, /分支.*保護/], ['gh_failed', /base branch/i, /目標分支/],
       ['unsupported_remote', /user name or password/i, /帳號或密碼/],
       ['result_not_recorded', /restart AgentDock/i, /重新啟動 AgentDock/],
+      ['outcome_unknown', /network.*sign-in.*git ls-remote origin/i, /網路.*登入.*git ls-remote origin/],
+      ['bad_pr_text', /65,536 characters/, /內文.*65,536 個字元/],
+      ['denied_by_policy', /policy\.json.*deny.*git_push.*pr_write/, /policy\.json.*git_push.*pr_write.*deny/],
+      ['untrusted_repo_config', /\.git\/config/, /\.git\/config/],
+      ['unsafe_repo_layout', /rebase.*network path.*--reference/, /rebase.*網路路徑.*--reference/],
+      ['submodule_limit', /32 submodules.*git worktree prune/, /32 個 submodule.*git worktree prune/],
     ];
     for (const [code, en, zh] of causes) {
       expect((catalogs['en-US'] as Readonly<Record<string, string>>)[`publish.fix.${code}`]).toMatch(en);

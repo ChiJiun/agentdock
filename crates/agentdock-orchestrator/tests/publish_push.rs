@@ -7,7 +7,9 @@
 //! The wrapper refuses local remotes, so `origin` is `https://agentdock.invalid/<key>`, which the
 //! isolated **global** git config (trusted by the wrapper) rewrites to a test-only remote helper
 //! connecting to the bare repository's `receive-pack` / `upload-pack` (see `git_write.rs` in
-//! agentdock-integrations). No push ever leaves the machine.
+//! agentdock-integrations). Where `origin` has to be a github.com repository it is
+//! `git@github.com:o/<key>.git`, and the global `core.sshCommand` is a script that connects to the
+//! same local bare repository. No push ever leaves the machine.
 
 mod common;
 
@@ -20,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use agentdock_core::payload::check::CheckFinishState;
-use agentdock_core::payload::operation::{OutcomeUnknownCause, ReconcileFinding};
+use agentdock_core::payload::operation::{OperationTarget, OutcomeUnknownCause, ReconcileFinding};
 use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
 use agentdock_core::payload::{
     CheckFinishedPayload, CheckStartedPayload, OperationOutcomeUnknownPayload,
@@ -48,6 +50,8 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 const HELPER_URL: &str = "https://agentdock.invalid/";
+/// In the test HOME, included by its global config; written by one test, so it starts missing.
+const REWRITES: &str = "rewrites.gitconfig";
 const TOKEN: &str = "ghp_000000000000000000000000000000000000";
 /// Bound on waits; generous because a loaded Windows host can take seconds per git call.
 const LONG: Duration = Duration::from_secs(300);
@@ -117,14 +121,29 @@ fn home() -> Arc<Home> {
     let bin = dir.join("bin");
     std::fs::create_dir_all(bin.join("remotes")).unwrap();
     let global = dir.join(".gitconfig");
+    let ssh = bin.join("local-ssh");
     std::fs::write(
         &global,
         format!(
             "[user]\n\tname = t\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n\
-             [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n"
+             [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n\
+             [core]\n\tsshCommand = \"sh '{}'\"\n[ssh]\n\tvariant = simple\n\
+             [include]\n\tpath = {REWRITES}\n",
+            fwd(&ssh)
         ),
     )
     .unwrap();
+    // `<user@host> "git-receive-pack '<owner>/<key>.git'"`.
+    write_exec_script(
+        &ssh,
+        &format!(
+            "#!/bin/sh\neval \"set -- $2\"\nkey=${{2##*/}}\n\
+             dir=$(cat \"{}/${{key%.git}}\") || exit 1\n\
+             unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_CEILING_DIRECTORIES\n\
+             exec git \"${{1#git-}}\" \"$dir\"\n",
+            fwd(&bin.join("remotes"))
+        ),
+    );
     let helper = bin.join("git-remote-agentdocktest");
     write_exec_script(
         &helper,
@@ -192,6 +211,21 @@ fn plain(dir: &Path, args: &[&str]) -> String {
 
 // ---- fixture ----------------------------------------------------------------------------------
 
+/// A new bare repository and the key that names it in both kinds of URL.
+fn register_bare(home: &Home, bare: &Path) -> String {
+    static N: AtomicU32 = AtomicU32::new(0);
+    plain(
+        bare.parent().unwrap(),
+        &["init", "-q", "--bare", &fwd(bare)],
+    );
+    plain(bare, &["config", "core.logAllRefUpdates", "true"]);
+    // No key is a prefix of another one: `insteadOf` matches prefixes.
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let key = format!("p{}-{n}x", std::process::id());
+    std::fs::write(home.bin.join("remotes").join(&key), fwd(bare)).unwrap();
+    key
+}
+
 struct Fx {
     svc: PublishService,
     approvals: Arc<ApprovalService>,
@@ -237,21 +271,13 @@ impl Fx {
     }
 
     async fn create(tag: &str, with_base: bool) -> Fx {
-        static N: AtomicU32 = AtomicU32::new(0);
         let home = home();
         let dir = TempDir::new(tag);
         let base = dunce::canonicalize(dir.path()).unwrap();
         let src = base.join("src repo");
         let bare = base.join("origin 遠端.git");
         std::fs::create_dir_all(&src).unwrap();
-        plain(&base, &["init", "-q", "--bare", &fwd(&bare)]);
-        plain(&bare, &["config", "core.logAllRefUpdates", "true"]);
-        let key = format!(
-            "p{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        );
-        std::fs::write(home.bin.join("remotes").join(&key), fwd(&bare)).unwrap();
+        let key = register_bare(&home, &bare);
         plain(&src, &["init", "-q", "-b", "main"]);
         std::fs::write(src.join("readme.txt"), "source\n").unwrap();
         plain(&src, &["add", "readme.txt"]);
@@ -542,10 +568,37 @@ impl Fx {
             .collect()
     }
 
+    /// Another remote repository, which nobody approved, and its key.
+    fn other_remote(&self) -> (PathBuf, String) {
+        let bare = self.base.join("other 遠端.git");
+        let key = register_bare(&self.home, &bare);
+        (bare, key)
+    }
+
+    fn origin_url(&self) -> String {
+        plain(&self.src, &["config", "remote.origin.url"])
+    }
+
+    fn set_origin(&self, url: &str) {
+        plain(&self.src, &["remote", "set-url", "origin", url]);
+    }
+
+    /// The same repository under a github.com address. Returns `owner/name`.
+    fn github_origin(&self) -> String {
+        let url = self.origin_url();
+        let slug = format!("o/{}", url.strip_prefix(HELPER_URL).unwrap());
+        self.set_origin(&format!("git@github.com:{slug}.git"));
+        slug
+    }
+
     fn bare_ref(&self) -> Option<String> {
+        self.ref_in(&self.bare)
+    }
+
+    fn ref_in(&self, bare: &Path) -> Option<String> {
         let out = Command::new(git_exe())
             .arg("-C")
-            .arg(&self.bare)
+            .arg(bare)
             .args(["rev-parse", "--verify", "-q"])
             .arg(format!("refs/heads/{}", self.plan.branch))
             .output()
@@ -1125,6 +1178,199 @@ async fn config_changed_after_approval_is_failed_none() {
         );
         assert_eq!(fx.bare_ref(), None, "{name}");
         assert_eq!(fx.bare_reflog_entries(), 0, "{name}");
+    }
+}
+
+/// Runs plain git in `dir` when the effect reaches `point`.
+fn effect_hook_running(point: EffectPoint, dir: &Path, args: &[&str]) -> EffectHook {
+    let dir = dir.to_path_buf();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    Arc::new(move |at| {
+        if at == point {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            plain(&dir, &args);
+        }
+        Box::pin(async {})
+    })
+}
+
+/// Review #283 round 2: fetch and push URL of `origin` change **together** while the card is open,
+/// so `origin` still looks normal, but it is not the repository the user approved.
+#[tokio::test(flavor = "multi_thread")]
+async fn origin_repointed_after_approval_pushes_nothing() {
+    for case in ["set-url", "github set-url", "insteadOf", "removed"] {
+        let mut fx = Fx::new(&format!("repointed {case}")).await;
+        fx.advance_to_pr().await;
+        let (other, key) = fx.other_remote();
+        let hook = match case {
+            "set-url" => {
+                let url = format!("{HELPER_URL}{key}");
+                let args = ["remote", "set-url", "origin", &url];
+                effect_hook_running(EffectPoint::BeforePush, &fx.src, &args)
+            }
+            "github set-url" => {
+                fx.github_origin();
+                let url = format!("git@github.com:o/{key}.git");
+                let args = ["remote", "set-url", "origin", &url];
+                effect_hook_running(EffectPoint::BeforePush, &fx.src, &args)
+            }
+            "insteadOf" => {
+                // Only the global config changes: `remote.origin.url` stays as it was.
+                let rewrite = format!(
+                    "[url \"agentdocktest::{key}\"]\n\tinsteadOf = {}\n",
+                    fx.origin_url()
+                );
+                let file = fx.home.dir.join(REWRITES);
+                let hook: EffectHook = Arc::new(move |at| {
+                    if at == EffectPoint::BeforePush {
+                        let new = file.with_extension("new");
+                        std::fs::write(&new, &rewrite).unwrap();
+                        std::fs::rename(&new, &file).unwrap();
+                    }
+                    Box::pin(async {})
+                });
+                hook
+            }
+            _ => {
+                let args = ["remote", "remove", "origin"];
+                effect_hook_running(EffectPoint::BeforePush, &fx.src, &args)
+            }
+        };
+        let r = fx
+            .approved_push(fx.service().with_effect_hook_for_tests(hook))
+            .await;
+        assert_eq!(fx.ref_in(&other), None, "{case}: never approved");
+        assert_eq!(fx.bare_ref(), None, "{case}");
+        assert!(
+            matches!(r, Err(PublishError::OriginChanged)),
+            "{case}: {r:?}"
+        );
+        let evs = fx.new_events();
+        let failed = of_type(&evs, "operation.failed");
+        assert_eq!(failed.len(), 1, "{case}");
+        assert_eq!(failed[0].payload["effect"], "none", "{case}");
+        for e in &evs {
+            let text = serde_json::to_string(e).unwrap();
+            assert!(!text.contains("agentdock.invalid"), "{case}: {text}");
+            assert!(!text.contains("agentdocktest"), "{case}: {text}");
+        }
+        assert_replays(&fx.store);
+    }
+}
+
+/// `origin` changes while git runs. The compare before the push cannot see that, so what is
+/// reported afterwards must not be a success: the push may have gone to either repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn origin_changed_while_the_push_ran_is_unknown() {
+    for (case, timeout) in [("pushed", LONG), ("killed", Duration::from_millis(1))] {
+        let mut fx = Fx::new(&format!("changed meanwhile {case}")).await;
+        let head = fx.advance_to_pr().await;
+        let (other, key) = fx.other_remote();
+        // The other repository has the very commit `ls-remote` would look for.
+        let refspec = format!("{head}:refs/heads/{}", fx.plan.branch);
+        plain(&fx.src, &["push", "-q", &fwd(&other), &refspec]);
+        let url = format!("{HELPER_URL}{key}");
+        let hook = effect_hook_running(
+            EffectPoint::AfterPush,
+            &fx.src,
+            &["remote", "set-url", "origin", &url],
+        );
+        let svc = fx.service().with_push_timeout_for_tests(timeout);
+        let r = fx.approved_push(svc.with_effect_hook_for_tests(hook)).await;
+        assert!(
+            matches!(r, Err(PublishError::Guard(GuardError::OutcomeUnknown))),
+            "{case}: {r:?}"
+        );
+        assert_eq!(fx.bare_ref().is_some(), case == "pushed", "{case}");
+        assert_replays(&fx.store);
+    }
+}
+
+/// The card names the repository on github.com, from the same reading as the check in the effect.
+/// It is no identity field: the fingerprint is the one of a target without it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_card_names_the_github_repository() {
+    let mut fx = Fx::new("card").await;
+    let head = fx.advance_to_pr().await;
+    let without = format!("push {} to origin", fx.plan.branch);
+    let slug = fx.github_origin();
+    fx.approved_push(fx.service()).await.unwrap();
+    assert_eq!(fx.bare_ref(), Some(head), "an ordinary push still works");
+    let evs = fx.new_events();
+    let recorded = &of_type(&evs, "operation.recorded")[0].payload;
+    let card = format!("{without} in {slug}");
+    assert_eq!(recorded["target"]["description"], card);
+    assert_eq!(
+        of_type(&evs, "approval.requested")[0].payload["title"],
+        card
+    );
+    let mut target: OperationTarget = serde_json::from_value(recorded["target"].clone()).unwrap();
+    target.description = without;
+    let key = target.idempotency_key(OperationKind::GitPush);
+    assert_eq!(recorded["idempotency_key"], key.as_str());
+    assert_replays(&fx.store);
+
+    // Not a supported github.com address: nothing of it is shown.
+    for url in [
+        format!("https://user:{TOKEN}@github.com/o/r.git"),
+        "https://gitlab.example.invalid/o/r.git".to_owned(),
+    ] {
+        let mut fx = Fx::new("card without").await;
+        fx.advance_to_pr().await;
+        fx.set_origin(&url);
+        let h = fx.spawn_push(fx.service());
+        fx.decide(UserDecision::Deny).await;
+        let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+        assert!(r.is_err());
+        let evs = fx.new_events();
+        let recorded = &of_type(&evs, "operation.recorded")[0].payload;
+        let want = format!("push {} to origin", fx.plan.branch);
+        assert_eq!(recorded["target"]["description"], want);
+        for e in &evs {
+            let text = serde_json::to_string(e).unwrap();
+            assert!(!text.contains(TOKEN) && !text.contains("gitlab"), "{text}");
+        }
+    }
+}
+
+/// The outcome of a push is unknown and `origin` names another repository by now: finding nothing
+/// there says nothing about the attempt, and `not_applied` would claim it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_push_after_origin_changed_is_undeterminable() {
+    use ReconcileFinding::{NotApplied, Undeterminable};
+    for (case, want) in [
+        ("another repository", Undeterminable),
+        ("not on github.com", Undeterminable),
+        ("same repository, other spelling", NotApplied),
+        // Recorded before the card named the repository, or `origin` was not on github.com.
+        ("no repository recorded", NotApplied),
+    ] {
+        let mut fx = Fx::new("reconcile origin").await;
+        fx.advance_to_pr().await;
+        let slug = match case {
+            "no repository recorded" => String::new(),
+            _ => fx.github_origin(),
+        };
+        let svc = fx
+            .service()
+            .with_push_timeout_for_tests(Duration::from_millis(1));
+        let r = fx.approved_push(svc).await;
+        assert!(
+            matches!(r, Err(PublishError::Guard(GuardError::OutcomeUnknown))),
+            "{case}: {r:?}"
+        );
+        let (_, key) = fx.other_remote();
+        fx.set_origin(&match case {
+            "another repository" => format!("git@github.com:o/{key}.git"),
+            "not on github.com" | "no repository recorded" => format!("{HELPER_URL}{key}"),
+            _ => format!("ssh://git@github.com/{}", slug.replacen('o', "O", 1)),
+        });
+        let op = fx.ops().pop().unwrap().id;
+        let got = fx.service().reconcile(&op).await.unwrap();
+        assert_eq!(got.finding, want, "{case}: {}", got.evidence);
+        assert!(!got.evidence.contains("agentdock.invalid"), "{case}");
+        assert_eq!(fx.bare_ref(), None, "{case}: never pushed again");
+        assert_replays(&fx.store);
     }
 }
 
