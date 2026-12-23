@@ -14,7 +14,10 @@ use agentdock_core::redact::{Redactor, MIN_KNOWN_SECRET_LEN};
 use serde::Serialize;
 use serde_json::Value;
 
-use super::{is_forbidden_permission_mode, AdapterConfig, MAX_PERMISSION_MODE_CHARS};
+use super::{
+    check_agent_info, is_forbidden_permission_mode, AdapterConfig, AgentRefusal,
+    MAX_PERMISSION_MODE_CHARS,
+};
 use crate::client::{
     AcpConnection, AcpError, AcpTimeouts, ClientOptions, InitializeInfo, NewSessionInfo,
 };
@@ -67,6 +70,18 @@ pub enum ProbeFailure {
     AuthRequired,
     Exited,
     SessionFailed,
+    /// Same codes as [`AgentRefusal::code`]: refused after `initialize`, before `session/new`.
+    AgentVersionUnsupported,
+    AgentRequiresBuiltinEntry,
+}
+
+impl From<AgentRefusal> for ProbeFailure {
+    fn from(refusal: AgentRefusal) -> Self {
+        match refusal {
+            AgentRefusal::VersionUnsupported => Self::AgentVersionUnsupported,
+            AgentRefusal::RequiresBuiltinEntry => Self::AgentRequiresBuiltinEntry,
+        }
+    }
 }
 
 impl ProbeFailure {
@@ -118,7 +133,8 @@ pub struct AdapterReport {
 
 /// Starts `cfg` with `scratch_cwd` as its working directory (the caller creates it empty and
 /// scope-checks it), runs `initialize` + `session/new`, never prompts, and always shuts the
-/// process tree down before returning. `timeout` bounds the whole test.
+/// process tree down before returning. An agent [`check_agent_info`] refuses gets no
+/// `session/new`. `timeout` bounds the whole test.
 pub async fn connection_test(
     cfg: &AdapterConfig,
     scratch_cwd: &Path,
@@ -155,15 +171,19 @@ pub async fn connection_test(
         Ok((conn, info, events)) => {
             report.stage = ProbeStage::Initialize;
             read_initialize(&mut report, &info);
-            let left = deadline.saturating_duration_since(Instant::now());
-            let failure = match tokio::time::timeout(left, conn.new_session_info(scratch_cwd)).await
-            {
-                Err(_) => Some(ProbeFailure::InitTimeout),
-                Ok(Err(e)) => Some(session_failure(&e)),
-                Ok(Ok(session)) => {
-                    report.stage = ProbeStage::NewSession;
-                    read_session(&mut report, &session);
-                    None
+            let failure = match check_agent_info(&cfg.id, info.agent_info.as_ref()) {
+                Err(refusal) => Some(refusal.into()),
+                Ok(()) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(left, conn.new_session_info(scratch_cwd)).await {
+                        Err(_) => Some(ProbeFailure::InitTimeout),
+                        Ok(Err(e)) => Some(session_failure(&e)),
+                        Ok(Ok(session)) => {
+                            report.stage = ProbeStage::NewSession;
+                            read_session(&mut report, &session);
+                            None
+                        }
+                    }
                 }
             };
             conn.shutdown().await;
@@ -457,6 +477,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn refusals_keep_their_codes_in_the_report() {
+        for refusal in [
+            AgentRefusal::VersionUnsupported,
+            AgentRefusal::RequiresBuiltinEntry,
+        ] {
+            assert_eq!(
+                serde_json::to_value(ProbeFailure::from(refusal)).unwrap(),
+                refusal.code()
+            );
+        }
     }
 
     #[test]

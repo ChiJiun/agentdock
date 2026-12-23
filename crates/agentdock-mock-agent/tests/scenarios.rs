@@ -860,3 +860,87 @@ fn early_update_prompts_follow_the_scripted_directives() {
     let msgs = c.read_until(|v| is_response_to(v, 3));
     assert_eq!(chunk_texts(&msgs), ["hi"]);
 }
+
+/// `agy-like`: the start mode, one report of `auto` per `DRIFT` that waits for the client's
+/// `session/set_mode`, and `reset=refuse` refusing every set request but the first.
+#[test]
+fn agy_like_drifts_and_refuses_the_reset() {
+    let arg = "1.5.30;start=plan;reset=refuse";
+    let mut c = start_with(&["--scenario", "agy-like", "--arg", arg]);
+    let (init, new) = c.handshake();
+    assert_eq!(
+        init["result"]["agentInfo"]["name"],
+        "Antigravity ACP Server"
+    );
+    assert_eq!(init["result"]["agentInfo"]["version"], "1.5.30");
+    assert_eq!(new["result"]["modes"]["currentModeId"], "plan");
+    let set = |id: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode",
+               "params":{"sessionId":"mock-session-1","modeId":"default"}})
+    };
+    send(&mut c, set(3));
+    assert!(c.read_json()["result"].is_object());
+    send(&mut c, prompt(4, "DRIFT: 1\nSAY: done"));
+    let drift = c.read_json();
+    let update = update_kind(&drift, "current_mode_update").expect("a mode report");
+    assert_eq!(update["currentModeId"], "auto");
+    send(&mut c, set(5));
+    let refused = c.read_json();
+    assert!(is_response_to(&refused, 5) && refused["error"].is_object());
+    let rest = c.read_until(|v| is_response_to(v, 4));
+    assert_eq!(stop_reason(rest.last().unwrap()), "end_turn");
+}
+
+/// `agy-like`: `hold` keeps a reset unanswered until the file exists, `mirror=option` reports
+/// the drift a second time before that answer, `DRIFT-WHEN` drifts with the request unanswered.
+#[test]
+fn agy_like_holds_the_reset_and_drifts_during_a_request() {
+    let dir = test_dir("agy-hold");
+    let (hold, when) = (dir.join("hold"), dir.join("when"));
+    let arg = format!("1.5.30;hold={};mirror=option", hold.display());
+    let mut c = start_with(&["--scenario", "agy-like", "--arg", &arg]);
+    c.handshake();
+    let set = |id: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode",
+               "params":{"sessionId":"mock-session-1","modeId":"default"}})
+    };
+    send(&mut c, set(3));
+    assert!(
+        c.read_json()["result"].is_object(),
+        "the first one is not held"
+    );
+    let text = format!("REVIEW: call x\nDRIFT-WHEN: {}", when.display());
+    send(&mut c, prompt(4, &text));
+    c.read_until(is_permission_request);
+    std::fs::write(&when, "").unwrap();
+    let drift = c.read_json();
+    assert!(update_kind(&drift, "current_mode_update").is_some());
+    send(&mut c, set(5));
+    let mirror = c.read_json();
+    let update = update_kind(&mirror, "config_option_update").expect("the mirror");
+    assert_eq!(update["configOptions"][0]["currentValue"], "auto");
+    std::fs::write(&hold, "").unwrap();
+    assert!(is_response_to(&c.read_json(), 5));
+    send(&mut c, permission_reply("mock-perm-1", REJECT));
+    let rest = c.read_until(|v| is_response_to(v, 4));
+    assert_eq!(stop_reason(rest.last().unwrap()), "end_turn");
+}
+
+/// `agy-like`: `REVIEW` puts `_meta.antigravity.autoReview` on the tool call or the request.
+#[test]
+fn agy_like_review_sits_in_either_meta() {
+    for (place, pointer) in [
+        ("call", "/params/toolCall/_meta/antigravity/autoReview"),
+        ("request", "/params/_meta/antigravity/autoReview"),
+    ] {
+        let mut c = start_with(&["--scenario", "agy-like", "--arg", "1.5.30"]);
+        open_turn(&mut c, &format!("REVIEW: {place} approved"));
+        let msgs = c.read_until(is_permission_request);
+        assert_eq!(
+            msgs.last().unwrap().pointer(pointer),
+            Some(&json!("approved"))
+        );
+        send(&mut c, permission_reply("mock-perm-1", REJECT));
+        c.read_until(|v| is_response_to(v, 3));
+    }
+}

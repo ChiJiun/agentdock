@@ -309,7 +309,7 @@ fn root_for_prefix(windows: bool, prefix: &Path) -> PathBuf {
 /// `//server/share`, `\\?\UNC\...`, `\\.\...`, `\\?\GLOBALROOT\...`), except `\\?\X:` (a local
 /// drive in verbatim form). Win32 and Rust treat the mixed forms as UNC. Purely textual (plus the
 /// prefix kind on Windows), so a link to a share is not recognized.
-fn is_remote_path(path: &Path) -> bool {
+pub(super) fn is_remote_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let mut chars = text.chars();
     let sep = |c: Option<char>| matches!(c, Some('\\' | '/'));
@@ -493,6 +493,7 @@ fn discover_for(env: &DiscoverEnv, windows: bool) -> Vec<Candidate> {
                 extra_env: Vec::new(),
                 permission_mode: known.permission_mode.map(str::to_string),
                 client_fs: false,
+                terms_ack_version: None,
             };
             if suggested.validate().is_ok() {
                 found += 1;

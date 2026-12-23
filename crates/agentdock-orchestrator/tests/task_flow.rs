@@ -248,6 +248,7 @@ impl Fx {
             extra_env: vec![],
             permission_mode: opts.permission_mode.clone(),
             client_fs: opts.client_fs,
+            terms_ack_version: None,
         }));
         let mut fx = Fx {
             svc: None,
@@ -699,6 +700,64 @@ async fn create_refuses_unknown_project_and_adapter() {
         "unknown adapter: {err:?}"
     );
     assert!(fx.store.tasks().unwrap().is_empty());
+}
+
+/// P3-12: `adapters.json` may hold an entry that breaks the launch rules. `create` refuses it
+/// with nothing written; an entry edited after `create` stops the task before any agent starts,
+/// and a resume works once it is fixed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn create_and_launch_refuse_an_adapter_that_breaks_the_rules() {
+    let (reached, release, hold) = gate_first();
+    let fx = Fx::with(
+        "launch-rules",
+        Opts {
+            hooks: TaskTestHooks {
+                before_trust_check: Some(hold),
+                ..TaskTestHooks::default()
+            },
+            ..Opts::default()
+        },
+    )
+    .await;
+    let good = fx.adapter.lock().unwrap().clone();
+    let break_rules = || {
+        let mut adapter = fx.adapter.lock().unwrap();
+        adapter.args.push("--dangerously-skip-permissions".into());
+    };
+    break_rules();
+    let refused = NewTask {
+        project_id: fx.project.clone(),
+        objective: "SAY: hi".into(),
+        adapter_id: AdapterId::parse(ADAPTER).unwrap(),
+        issue: None,
+    };
+    let err = fx.svc().create(refused).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    assert!(fx.store.tasks().unwrap().is_empty());
+
+    *fx.adapter.lock().unwrap() = good.clone();
+    let task = fx.create("SAY: hi").await;
+    tokio::time::timeout(LONG, reached.notified())
+        .await
+        .unwrap();
+    break_rules();
+    release.notify_one();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let stop = &task_change_to(&evs, "interrupted").unwrap().payload["interruption"];
+    assert_eq!(stop["reason"], "auth_required");
+    assert_eq!(stop["detail"], "adapter_not_allowed");
+    assert!(fx.sessions(&task).is_empty());
+    assert!(fx.launched.lock().unwrap().is_empty());
+
+    let err = fx.svc().resume(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    *fx.adapter.lock().unwrap() = good;
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Running).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4457,6 +4516,30 @@ async fn repair_relaunch_launch_failure_fails_task() {
     assert_eq!(t15.payload["failure"]["code"], "launch_failed");
     assert_eq!(t15.actor.kind.as_str(), "orchestrator");
     assert!(t22.seq < t15.seq);
+    assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// P3-12: the repair relaunch reads the adapter again, so an entry that broke the launch rules
+/// while the task ran starts no second session and gets no repair prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repair_relaunch_refuses_an_adapter_that_breaks_the_rules() {
+    let (reached, release, hook) = gate_first();
+    let fx = Fx::with("repair-launch-rules", verify_hook(hook)).await;
+    fx.write_checks(&[failing_check("unit", &[say("broke")], 1)]);
+    let (task, old) = fx.running_idle("SAY: ok").await;
+    fx.failed_run_with_dead_agent(&reached, &task, &old).await;
+    let mut adapter = fx.adapter.lock().unwrap().clone();
+    adapter.args.push("--dangerously-skip-permissions".into());
+    *fx.adapter.lock().unwrap() = adapter;
+    release.notify_one();
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let stop = &task_change_to(&evs, "interrupted").unwrap().payload["interruption"];
+    assert_eq!(stop["reason"], "auth_required");
+    assert_eq!(stop["detail"], "adapter_not_allowed");
+    assert_eq!(fx.launched.lock().unwrap().len(), 1, "no new launch");
     assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
     fx.no_process_left().await;
     assert_replays(&fx.store);

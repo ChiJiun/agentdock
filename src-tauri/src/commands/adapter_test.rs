@@ -230,7 +230,10 @@ pub(crate) async fn adapter_launch_preview_in(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use agentdock_acp::adapters::{AuthMethodView, ModeStatus, ProbeFailure, ProbeStage};
+    use agentdock_acp::adapters::{
+        AuthMethodView, ModeStatus, ProbeFailure, ProbeStage, ANTIGRAVITY_MIN_VERSION,
+        ANTIGRAVITY_TERMS_VERSION,
+    };
     use agentdock_acp::{AdapterError, Launch};
     use serde_json::Value;
 
@@ -275,6 +278,10 @@ mod tests {
             AdapterError::BadArg,
             AdapterError::ForbiddenEnv(String::new()),
             AdapterError::ForbiddenMode,
+            AdapterError::RequiresBuiltin,
+            AdapterError::ForbiddenArg(String::new()),
+            AdapterError::FirstArgFixed { required: "" },
+            AdapterError::ModeFixed { required: "" },
             AdapterError::Io(String::new()),
         ];
         // Exhaustive: a new variant does not compile until it is listed above.
@@ -290,6 +297,10 @@ mod tests {
                 | AdapterError::BadArg
                 | AdapterError::ForbiddenEnv(_)
                 | AdapterError::ForbiddenMode
+                | AdapterError::RequiresBuiltin
+                | AdapterError::ForbiddenArg(_)
+                | AdapterError::FirstArgFixed { .. }
+                | AdapterError::ModeFixed { .. }
                 | AdapterError::Io(_) => {}
             }
         }
@@ -353,6 +364,14 @@ mod tests {
             "Rust AdapterReport drifted from the TS contract fixture"
         );
         assert_eq!(strings(&f["error_codes"]), error_codes());
+        let min = ANTIGRAVITY_MIN_VERSION;
+        assert_eq!(
+            f["antigravity"],
+            serde_json::json!({
+                "min_version": format!("{}.{}.{}", min.major, min.minor, min.patch),
+                "terms_version": ANTIGRAVITY_TERMS_VERSION,
+            })
+        );
     }
 
     #[test]
@@ -375,7 +394,9 @@ mod tests {
             | ProbeFailure::ProtocolError
             | ProbeFailure::AuthRequired
             | ProbeFailure::Exited
-            | ProbeFailure::SessionFailed => s,
+            | ProbeFailure::SessionFailed
+            | ProbeFailure::AgentVersionUnsupported
+            | ProbeFailure::AgentRequiresBuiltinEntry => s,
         };
         let f = fixture("report");
         use ProbeStage as S;
@@ -392,6 +413,8 @@ mod tests {
             P::AuthRequired,
             P::Exited,
             P::SessionFailed,
+            P::AgentVersionUnsupported,
+            P::AgentRequiresBuiltinEntry,
         ]
         .map(failure);
         assert_eq!(strings(&f["report_error_codes"]), codes(&failures));
@@ -410,6 +433,7 @@ mod tests {
             extra_env: vec![("NO_COLOR".into(), "1".into())],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let f = fixture("preview");
         assert_eq!(
@@ -435,6 +459,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let err = block_on(adapter_launch_preview_in(&state, config)).unwrap_err();
         assert_eq!(err.code, "starting");
@@ -470,6 +495,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let dir = fresh_scratch_dir(&data, &cfg).unwrap();
         std::fs::write(dir.join("CLAUDE.md"), "left over").unwrap();
@@ -489,6 +515,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         }
     }
 
@@ -632,6 +659,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let result = fresh_scratch_dir(Path::new(&short), &cfg);
         let _ = std::fs::remove_dir_all(&long);

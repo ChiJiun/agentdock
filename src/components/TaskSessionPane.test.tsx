@@ -53,6 +53,7 @@ beforeEach(() => {
       case 'task_sessions': return sessions;
       case 'session_config': return configFixture.view;
       case 'approvals_pending': return [];
+      case 'task_prompt': return undefined;
       case 'task_stop_turn': return undefined;
       default: throw { code: 'internal', message: `unexpected ${command}` };
     }
@@ -87,6 +88,27 @@ describe('TaskSessionPane', () => {
     sessions = [{ ...SINGLE[0]!, state: 'active' }];
     const page = await render();
     expect(stopButton(page)).toBeDefined();
+  });
+
+  it('offers Stop for a sent prompt that waits for its turn, although no store event announces it', async () => {
+    const page = await render();
+    expect(stopButton(page)).toBeUndefined();
+    const input = page.querySelector<HTMLTextAreaElement>('form.composer textarea')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'hello');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    sessions = [{ ...SINGLE[0]!, state: 'idle', prompt_waiting: true }];
+    await act(async () => { page.querySelector<HTMLButtonElement>('form.composer button[type="submit"]')!.click(); });
+    await flush();
+    expect(tauri.invoke.mock.calls.filter(c => c[0] === 'task_prompt')).toHaveLength(1);
+    expect(stopButton(page)).toBeDefined();
+
+    sessions = [{ ...SINGLE[0]!, state: 'idle' }];
+    await act(async () => { stopButton(page)!.click(); });
+    await flush();
+    expect(tauri.invoke.mock.calls.filter(c => c[0] === 'task_stop_turn')).toHaveLength(1);
+    expect(stopButton(page)).toBeUndefined();
   });
 
   it('hides the composer and Stop for a session that is not live, but keeps the approval dock', async () => {

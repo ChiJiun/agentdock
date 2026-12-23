@@ -21,11 +21,13 @@ export function TaskSessionPane({ task, report, onChanged, transcript }: {
 }) {
   const [session, setSession] = useState<TaskSessionView | null>(null);
   const [live, setLive] = useState<TaskSessionView | null>(null);
+  const [refresh, setRefresh] = useState(0);
+  const changed = () => { setRefresh(n => n + 1); onChanged(); };
   return <>
-    <TaskSessionTabs taskId={task.task_id} onSelect={setSession} onLive={setLive}/>
+    <TaskSessionTabs taskId={task.task_id} refresh={refresh} onSelect={setSession} onLive={setLive}/>
     {transcript?.(session)}
     <ApprovalDock taskId={task.task_id} taskName={task.title}/>
-    {live !== null && <TaskComposer key={live.session_id} task={task} session={live} onChanged={onChanged} hidden={session?.live !== true}/>}
+    {live !== null && <TaskComposer key={live.session_id} task={task} session={live} onChanged={changed} hidden={session?.live !== true}/>}
     <EnvironmentWarning report={report} adapterId={session?.adapter_id}/>
   </>;
 }

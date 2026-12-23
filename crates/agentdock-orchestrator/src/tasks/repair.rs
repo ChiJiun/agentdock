@@ -46,8 +46,8 @@ pub(crate) enum Ensured {
     /// the trust gate passed, and a new `repair` session was launched and registered.
     Relaunched(Arc<SessionRuntime>),
     /// Nothing to use and nothing left to do: the task is no longer in the expected state, a
-    /// phase exit aborted the launch, the trust gate refused (the `workspace_trust_required`
-    /// safety pause is written), or the launch failed (the task is failed).
+    /// phase exit aborted the launch, the trust gate or `dispatch_allowed` refused (the
+    /// `workspace_trust_required` / `auth_required` safety pause is written), or the launch failed (the task is failed).
     Stopped,
 }
 
@@ -587,11 +587,7 @@ impl TaskService {
                 PromptOrigin::Orchestrator,
             )
         };
-        tokio::spawn(async move {
-            if let Err(e) = rt.prompt(&text, origin).await {
-                tracing::warn!(session_id = %rt.session_id().as_str(), error = %e, "repair prompt ended with an error");
-            }
-        });
+        self.send_orchestrator_prompt(task, rt, text, origin);
         Ok(())
     }
 
@@ -741,12 +737,10 @@ impl TaskService {
             .await?;
             return Ok(Ensured::Stopped);
         };
-        let Some(adapter) = (self.inner.deps.adapters)(&adapter_id) else {
-            fail(
-                "adapter_unavailable",
-                "the adapter is not configured".to_owned(),
-            )
-            .await?;
+        let Some(adapter) = self
+            .adapter_to_launch(task, &adapter_id, generation, expected)
+            .await?
+        else {
             return Ok(Ensured::Stopped);
         };
         if *prep.abort.borrow() {
@@ -770,6 +764,11 @@ impl TaskService {
         let rt = match self.launch(cfg, prep.abort).await {
             Ok(rt) => rt,
             Err(crate::OrchestratorError::Aborted) => return Ok(Ensured::Stopped),
+            Err(crate::OrchestratorError::DispatchRefused(refusal)) => {
+                self.pause_refused(task, generation, expected, refusal)
+                    .await?;
+                return Ok(Ensured::Stopped);
+            }
             Err(e) => {
                 fail("launch_failed", e.to_string()).await?;
                 return Ok(Ensured::Stopped);

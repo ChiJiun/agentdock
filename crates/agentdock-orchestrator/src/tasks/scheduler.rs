@@ -12,7 +12,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use agentdock_acp::{AcpTimeouts, AdapterConfig, CloseReason};
+use agentdock_acp::{adapters::is_antigravity_id, AcpTimeouts, AdapterConfig, CloseReason};
 use agentdock_core::output::{LimitAction, OutputLimits};
 use agentdock_core::payload::common::{Failure, Interruption};
 use agentdock_core::payload::task::CheckpointWorktree;
@@ -31,8 +31,10 @@ use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
     PhaseExit, ProjectServices, TaskError, TaskGuard, TaskService,
 };
-use crate::session_runtime::{PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime};
-use crate::OrchestratorError;
+use crate::session_runtime::{
+    DispatchGate, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
+};
+use crate::{DispatchRefusal, OrchestratorError};
 
 /// Longest `Failure.message` this module writes (characters).
 const FAILURE_MESSAGE_CHARS: usize = 500;
@@ -111,6 +113,17 @@ fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
         .filter_map(|name| std::env::var(name).ok())
         .filter(|v| v.chars().count() >= 8)
         .collect()
+}
+
+fn dispatch_refusal(id: &AdapterId, adapter: &AdapterConfig) -> Result<(), DispatchRefusal> {
+    if let Err(e) = adapter.check_launch_rules() {
+        tracing::warn!(adapter_id = %id.as_str(), error = %e, "adapter entry not allowed");
+        return Err(DispatchRefusal::AdapterNotAllowed);
+    }
+    if !adapter.terms_acknowledged() {
+        return Err(DispatchRefusal::TermsUnconfirmed);
+    }
+    Ok(())
 }
 
 /// One preparation of a task: its `launch_aborts` generation and the receiver of its abort flag.
@@ -272,6 +285,7 @@ impl TaskService {
                         reason: InterruptionReason::WorkspaceTrustRequired,
                         expected,
                         launch: Some(generation),
+                        refusal: None,
                     },
                 )
                 .await?;
@@ -380,14 +394,11 @@ impl TaskService {
                 )
                 .await;
         };
-        let Some(adapter) = (self.inner.deps.adapters)(&adapter_id) else {
-            return self
-                .fail_preparing(
-                    task,
-                    generation,
-                    failure("adapter_unavailable", "the adapter is not configured"),
-                )
-                .await;
+        let Some(adapter) = self
+            .adapter_to_launch(task, &adapter_id, generation, TaskState::Preparing)
+            .await?
+        else {
+            return Ok(());
         };
         let role = if previous.is_some() {
             SessionRole::Repair
@@ -409,6 +420,10 @@ impl TaskService {
         );
         match self.launch(cfg, prep.abort).await {
             Err(OrchestratorError::Aborted) => Ok(()),
+            Err(OrchestratorError::DispatchRefused(refusal)) => {
+                self.pause_refused(task, generation, TaskState::Preparing, refusal)
+                    .await
+            }
             Err(e) => {
                 self.fail_preparing(task, generation, failure("launch_failed", e.to_string()))
                     .await
@@ -465,6 +480,125 @@ impl TaskService {
         .await
     }
 
+    /// The adapter's configuration as saved now, if AgentDock may start it and send it prompts
+    /// (P3-12). `adapters.json` may hold an entry that breaks the launch rules (loading keeps
+    /// it) and changes while tasks run, so this is asked before every `create`, `resume`, `retry`,
+    /// launch ([`TaskService::launch`]) and orchestrator prompt ([`TaskService::dispatch_gate`]).
+    pub(crate) fn dispatch_allowed(&self, id: &AdapterId) -> Result<AdapterConfig, TaskError> {
+        let adapter = (self.inner.deps.adapters)(id).ok_or(TaskError::AdapterUnavailable)?;
+        dispatch_refusal(id, &adapter)?;
+        Ok(adapter)
+    }
+
+    /// The gate every session carries for its prompts. An adapter removed while its session runs
+    /// stops nothing, as before P3-12, except Antigravity's: its confirmation is gone with it.
+    fn dispatch_gate(&self, id: &AdapterId) -> DispatchGate {
+        let (adapters, id) = (Arc::clone(&self.inner.deps.adapters), id.clone());
+        Arc::new(move || match adapters(&id) {
+            Some(adapter) => dispatch_refusal(&id, &adapter),
+            None if is_antigravity_id(id.as_str()) => Err(DispatchRefusal::TermsUnconfirmed),
+            None => Ok(()),
+        })
+    }
+
+    /// [`TaskService::dispatch_allowed`] for launch path `generation`; `None` when it was refused
+    /// and the task is paused (`auth_required`) or, without a configured adapter, failed.
+    pub(super) async fn adapter_to_launch(
+        &self,
+        task: &TaskId,
+        id: &AdapterId,
+        generation: u64,
+        expected: TaskState,
+    ) -> Result<Option<AdapterConfig>, TaskError> {
+        let refusal = match self.dispatch_allowed(id) {
+            Ok(adapter) => return Ok(Some(adapter)),
+            Err(TaskError::AdapterNotAllowed) => DispatchRefusal::AdapterNotAllowed,
+            Err(TaskError::AdapterTermsUnconfirmed) => DispatchRefusal::TermsUnconfirmed,
+            Err(e) => {
+                let failure = failure("adapter_unavailable", e.to_string());
+                let launch = Some(generation);
+                self.phase_exit(task, PhaseExit::Fail { failure, launch })
+                    .await?;
+                return Ok(None);
+            }
+        };
+        self.pause_refused(task, generation, expected, refusal)
+            .await?;
+        Ok(None)
+    }
+
+    /// Pauses the task because launch path `generation` was refused; the user confirms or fixes
+    /// the adapter and resumes, or cancels.
+    pub(super) async fn pause_refused(
+        &self,
+        task: &TaskId,
+        generation: u64,
+        expected: TaskState,
+        refusal: DispatchRefusal,
+    ) -> Result<(), TaskError> {
+        tracing::warn!(task_id = %task.as_str(), code = refusal.code(), "launch refused");
+        self.phase_exit(
+            task,
+            PhaseExit::SafetyPause {
+                reason: InterruptionReason::AuthRequired,
+                expected,
+                launch: Some(generation),
+                refusal: Some(refusal),
+            },
+        )
+        .await
+    }
+
+    /// Sends a prompt of the orchestrator to the `running` task's session in the background. A
+    /// refused dispatch pauses the task (`auth_required`): the resumed session's handoff brings
+    /// the text again.
+    pub(super) fn send_orchestrator_prompt(
+        &self,
+        task: &TaskId,
+        rt: Arc<SessionRuntime>,
+        text: String,
+        origin: PromptOrigin,
+    ) {
+        let (this, task) = (self.clone(), task.clone());
+        let waiting = rt.announce_prompt();
+        tokio::spawn(async move {
+            let session = rt.session_id().clone();
+            match rt.prompt_announced(&text, origin, waiting).await {
+                Ok(_) => {}
+                Err(OrchestratorError::DispatchRefused(refusal)) => {
+                    tracing::warn!(session_id = %session.as_str(), code = refusal.code(), "prompt refused");
+                    if let Err(e) = this.pause_refused_prompt(&task, &session, refusal).await {
+                        tracing::error!(task_id = %task.as_str(), error = %e, "refused prompt: the task was not paused");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(session_id = %session.as_str(), error = %e, "orchestrator prompt ended with an error");
+                }
+            }
+        });
+    }
+
+    /// Only while `session` is still the task's coding session: a later run asks the gate itself.
+    async fn pause_refused_prompt(
+        &self,
+        task: &TaskId,
+        session: &SessionId,
+        refusal: DispatchRefusal,
+    ) -> Result<(), TaskError> {
+        let guard = self.lock_task(task).await;
+        let current = self.current_coding_session(task).await?;
+        if current.is_none_or(|(id, _)| id != *session) {
+            return Ok(());
+        }
+        let exit = PhaseExit::SafetyPause {
+            reason: InterruptionReason::AuthRequired,
+            expected: TaskState::Running,
+            launch: None,
+            refusal: Some(refusal),
+        };
+        self.phase_exit_locked(&guard, task, exit).await
+    }
+
     /// One helper builds every launch's `SessionConfig` (primary, repair; P8-3b's reviewer):
     /// the per-adapter values are copied from the adapter's configuration.
     #[allow(clippy::too_many_arguments)]
@@ -494,10 +628,13 @@ impl TaskService {
             permission_mode: adapter.permission_mode.clone(),
             client_fs: adapter.client_fs,
             agent_config_paths,
+            dispatch_gate: Some(self.dispatch_gate(adapter_id)),
         }
     }
 
-    /// `SessionRuntime::launch` with the test hooks; never called under the task lock.
+    /// `SessionRuntime::launch` with the test hooks; never called under the task lock. Asks
+    /// [`TaskService::dispatch_allowed`] last, so no launch path can leave it out:
+    /// `DispatchRefused`, nothing written or started.
     pub(crate) async fn launch(
         &self,
         mut cfg: SessionConfig,
@@ -508,6 +645,9 @@ impl TaskService {
         }
         if let Some(edit) = &self.inner.hooks.edit_launch {
             edit(&mut cfg);
+        }
+        if let Some(gate) = &cfg.dispatch_gate {
+            gate().map_err(OrchestratorError::DispatchRefused)?;
         }
         let deps = &self.inner.deps;
         let handler: Arc<dyn PermissionHandler> = Arc::clone(&deps.approvals) as _;
@@ -633,11 +773,7 @@ impl TaskService {
                 (text, PromptOrigin::Handoff)
             }
         };
-        tokio::spawn(async move {
-            if let Err(e) = rt.prompt(&text, origin).await {
-                tracing::warn!(session_id = %rt.session_id().as_str(), error = %e, "opening prompt ended with an error");
-            }
-        });
+        self.send_orchestrator_prompt(task, rt, text, origin);
         Ok(())
     }
 
@@ -924,14 +1060,13 @@ mod tests {
     use crate::{ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL};
     use agentdock_store::{ArtifactStore, OpenOptions, Store};
 
-    #[test]
-    fn register_launch_aborts_the_replaced_preparation() {
+    fn service(tag: &str) -> (TaskService, Arc<Store>, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "agentdock-orch-unit-register 測試-{}-{nanos}",
+            "agentdock-orch-unit-{tag} 測試-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -962,6 +1097,48 @@ mod tests {
             },
             TaskSettings::default(),
         );
+        (svc, store, dir)
+    }
+
+    /// A refusal that arrives after another session took over must not pause the later run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_prompt_pauses_only_the_run_of_its_session() {
+        const FIXTURE_01: &str =
+            include_str!("../../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
+        let (svc, store, dir) = service("refused");
+        let (mut task, mut session) = (None, None);
+        // Events 1-6: the task is `running`, its session idle.
+        for line in FIXTURE_01.lines().take(6) {
+            let env: agentdock_core::EventEnvelope = serde_json::from_str(line).unwrap();
+            task = env.task_id.clone();
+            session = session.or(env.session_id.clone());
+            store.replay_fixture_event(env).unwrap();
+        }
+        let (task, session) = (task.unwrap(), session.unwrap());
+        let refusal = DispatchRefusal::TermsUnconfirmed;
+        let row = || store.task(&task).unwrap().unwrap();
+
+        let replaced = SessionId::generate();
+        svc.pause_refused_prompt(&task, &replaced, refusal)
+            .await
+            .unwrap();
+        assert_eq!(row().state, TaskState::Running);
+
+        svc.pause_refused_prompt(&task, &session, refusal)
+            .await
+            .unwrap();
+        assert_eq!(row().state, TaskState::Interrupted);
+        assert_eq!(
+            row().interruption.unwrap().reason,
+            InterruptionReason::AuthRequired
+        );
+        drop((svc, store));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_launch_aborts_the_replaced_preparation() {
+        let (svc, store, dir) = service("register");
         let (task, other) = (TaskId::generate(), TaskId::generate());
 
         let old = svc.register_launch(&task);

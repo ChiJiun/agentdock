@@ -144,7 +144,7 @@ export function CreateTaskForm(props: CreateTaskFormProps) {
         const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
           ? (err as { message: string }).message
           : String(err);
-        setStaleAdapter(code === 'adapter_unavailable');
+        setStaleAdapter(code === 'adapter_unavailable' || code === 'adapter_not_allowed' || code === 'adapter_terms_unconfirmed');
         setError(code !== undefined && ERROR_TEXT_CODES.includes(code)
           ? tr(`tasks.error.${code}` as MessageKey)
           : tr('tasks.error.unknown', { message }));

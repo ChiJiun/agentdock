@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactElement } from 'react';
 import { CircleAlert, CircleCheck, LoaderCircle, ShieldOff } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { isTauri } from '../ipc/commands';
 import { ipcErrorCode } from '../ipc/trust';
 import {
-  adapterLaunchPreview, adaptersDiscover, adaptersList, adaptersSave, adapterTest, forgetAdapterReports, lastAdapterReports,
-  type AdapterConfig, type AdapterFile, type AdapterReportView, type Candidate, type Launch, type LaunchPreview,
+  ANTIGRAVITY_TERMS_VERSION, adapterLaunchPreview, adaptersDiscover, adaptersList, adaptersSave, adapterTest, forgetAdapterReports, lastAdapterReports,
+  type AdapterConfig, type AdapterFile, type AdapterList, type AdapterReportView, type Candidate, type Launch, type LaunchPreview,
   type ReportErrorCode,
 } from '../ipc/adapters';
 
@@ -25,6 +25,10 @@ export const ADAPTER_ERRORS: Record<string, MessageKey> = {
   adapter_bad_arg: 'adapters.error.adapter_bad_arg',
   adapter_forbidden_env: 'adapters.error.adapter_forbidden_env',
   adapter_forbidden_mode: 'adapters.error.adapter_forbidden_mode',
+  adapter_requires_builtin: 'adapters.error.adapter_requires_builtin',
+  adapter_forbidden_arg: 'adapters.error.adapter_forbidden_arg',
+  adapter_first_arg_fixed: 'adapters.error.adapter_first_arg_fixed',
+  adapter_mode_fixed: 'adapters.error.adapter_mode_fixed',
   adapter_io: 'adapters.error.adapter_io',
   starting: 'adapters.error.starting',
   startup_failed: 'adapters.error.startup_failed',
@@ -43,6 +47,8 @@ export const REPORT_ERRORS: Record<ReportErrorCode, MessageKey> = {
   auth_required: 'adapters.failure.auth_required',
   exited: 'adapters.failure.exited',
   session_failed: 'adapters.failure.session_failed',
+  agent_version_unsupported: 'adapters.failure.agent_version_unsupported',
+  agent_requires_builtin_entry: 'adapters.failure.agent_requires_builtin_entry',
 };
 
 /** The failures whose report would carry stderr (`ProbeFailure::shows_stderr`): only picks the "printed nothing" text. */
@@ -115,6 +121,21 @@ export function freeId(saved: AdapterConfig[], id: string): string {
   }
 }
 
+const isAntigravityId = (id: string) => /^antigravity(-\d+)?$/u.test(id);
+
+/**
+ * The entry changed so that `AdapterConfig::check_launch_rules` accepts it (P3-12; Rust checks it again).
+ * It never sets `terms_ack_version`: only the user's own confirmation does.
+ */
+export function fixEntry(config: AdapterConfig, saved: AdapterConfig[], needsBuiltin: boolean): AdapterConfig {
+  const id = needsBuiltin && !isAntigravityId(config.id) ? freeId(saved, 'antigravity') : config.id;
+  const args = config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg));
+  if (!isAntigravityId(id)) return { ...config, id, args };
+  // What stands before `acp` was meant for another command line, for example a shell's.
+  const acp = args.indexOf('acp');
+  return { ...config, id, args: ['acp', ...(acp < 0 ? [] : args.slice(acp + 1))], permission_mode: 'default' };
+}
+
 /**
  * The detected Node script that replaces a saved `.cmd` shim: same package (same id base) installed
  * under the node_modules next to the shim, so a saved adapter never moves to another version.
@@ -139,7 +160,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
   const tr = useT();
   const failureText = useFailureText();
   const desktop = isTauri();
-  const [file, setFile] = useState<AdapterFile>();
+  const [file, setFile] = useState<AdapterList>();
   const [loadFailure, setLoadFailure] = useState<Failure>();
   const [candidates, setCandidates] = useState<Candidate[]>();
   const [discoverFailure, setDiscoverFailure] = useState<Failure>();
@@ -217,7 +238,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
       const current = await adaptersList();
       setFile(current);
       setLoadFailure(undefined);
-      const next = build(current);
+      const next = build({ version: current.version, adapters: current.adapters });
       const { changed, removed } = planSave(current, next);
       if (changed.length === 0 && removed.length === 0) {
         setNoChanges(true);
@@ -255,6 +276,8 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
     try {
       await adaptersSave(pending.file, Object.fromEntries(pending.previews.map(p => [p.config.id, p.preview.digest])));
       forget(pending.stale);
+      const written = pending.previews.map(p => p.config.id);
+      setRowFailures(old => Object.fromEntries(Object.entries(old).filter(([id]) => !written.includes(id))));
       setSaved(true);
       setManualOpen(false);
     } catch (err) {
@@ -302,12 +325,18 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
         const failure = rowFailures[cfg.id];
         const nodeScript = failure?.code === 'adapter_shim' && candidates ? replacementFor(cfg, candidates) : undefined;
         const busy = testing[cfg.id] === true;
+        const issue = Object.hasOwn(file.issues, cfg.id) ? file.issues[cfg.id] : undefined;
+        const needsBuiltin = issue === 'adapter_requires_builtin' || report?.error_code === 'agent_requires_builtin_entry';
+        const fixable = needsBuiltin || issue === 'adapter_forbidden_arg' || issue === 'adapter_first_arg_fixed' || issue === 'adapter_mode_fixed';
         return <li key={cfg.id} className="adapter-row" data-adapter-id={cfg.id}>
           <div className="adapter-row-head">
             <strong>{cfg.label}</strong> <small>{cfg.id}</small>
             <small className="adapter-saved-mode">{cfg.permission_mode ? tr('adapters.mode.saved', { mode: cfg.permission_mode }) : tr('adapters.mode.savedNone')}</small>
           </div>
           <code className="adapter-launch">{launchText(cfg.launch)}</code>
+          {issue !== undefined && <p className="adapter-error" data-adapter-issue={issue}>
+            {tr('adapters.issue.blocked')} {failureText({ code: issue, message: issue })}
+          </p>}
           <p className="adapter-status" role="status">
             {busy ? <><LoaderCircle size={14} className="spin" aria-hidden="true"/> {tr('adapters.testing')}</>
               : !report ? tr('adapters.status.untested')
@@ -316,11 +345,17 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
           </p>
           <div className="adapter-actions">
             <button type="button" aria-busy={busy} disabled={busy} onClick={() => void test(cfg.id)}>{tr('adapters.test')}</button>
+            {fixable && <button type="button" disabled={locked} onClick={() => void propose(current => ({
+              ...current, adapters: current.adapters.map(a => (a.id === cfg.id ? fixEntry(a, current.adapters, needsBuiltin) : a)),
+            }))}>{tr('adapters.issue.fix')}</button>}
             {nodeScript && <button type="button" disabled={locked} onClick={() => void propose(update(cfg.id, a => ({ ...a, launch: nodeScript.suggested.launch })))}>{tr('adapters.useNodeScript')}</button>}
           </div>
           {failure && <p className="adapter-error" role="alert">{failureText(failure, cfg.id)}</p>}
           {report && <ReportDetails report={report} config={cfg} locked={locked} onPropose={() => void propose(update(cfg.id, a => ({ ...a, permission_mode: null })))}/>}
-          {report?.stage === 'done'
+          {isAntigravityId(cfg.id) && issue === undefined && <AntigravityTerms acknowledged={cfg.terms_ack_version ?? null} locked={locked}
+            onSet={version => void propose(update(cfg.id, a => ({ ...a, terms_ack_version: version })))}/>}
+          {isAntigravityId(cfg.id) ? <p><small>{tr('adapters.mode.fixed')}</small></p>
+            : report?.stage === 'done'
             ? <fieldset className="adapter-modes">
               <legend>{tr('adapters.mode.legend')}</legend>
               {[...report.modes, NO_MODE].map(mode => <label key={mode}>
@@ -362,6 +397,56 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
   </section>;
 }
 
+/** UI-only: official pages shown as text; AgentDock opens no link by itself. */
+export const ANTIGRAVITY_LINKS = {
+  faq: 'https://antigravity.google/docs/faq',
+  terms: 'https://antigravity.google/terms',
+} as const;
+
+const TERMS_POINTS = [
+  'adapters.terms.official', 'adapters.terms.sharing', 'adapters.terms.automation', 'adapters.terms.experimental', 'adapters.terms.tempFolder', 'adapters.terms.settings',
+] as const satisfies readonly MessageKey[];
+
+/**
+ * The one-time confirmation of an Antigravity entry (P3-12). The backend refuses to send it work until
+ * `terms_ack_version` is {@link ANTIGRAVITY_TERMS_VERSION}; only the button here sets it, through the launch preview.
+ */
+function AntigravityTerms({ acknowledged, locked, onSet }: {
+  acknowledged: number | null;
+  locked: boolean;
+  onSet: (version: number | null) => void;
+}) {
+  const tr = useT();
+  const titleId = useId();
+  const points = <>
+    <ul>{TERMS_POINTS.map(key => <li key={key}>{tr(key)}</li>)}</ul>
+    <p>{tr('adapters.terms.links')}</p>
+    <ul>
+      <li>{tr('adapters.terms.faq')} <code>{ANTIGRAVITY_LINKS.faq}</code></li>
+      <li>{tr('adapters.terms.terms')} <code>{ANTIGRAVITY_LINKS.terms}</code></li>
+    </ul>
+  </>;
+  if (acknowledged === ANTIGRAVITY_TERMS_VERSION) {
+    return <div className="adapter-terms" data-adapter-terms="confirmed">
+      <p>{tr('adapters.terms.confirmed')}</p>
+      <details><summary>{tr('adapters.terms.readAgain')}</summary>{points}</details>
+      <div className="adapter-actions">
+        <button type="button" disabled={locked} onClick={() => onSet(null)}>{tr('adapters.terms.withdraw')}</button>
+      </div>
+    </div>;
+  }
+  return <section className="adapter-terms adapter-warning" data-adapter-terms="needed" aria-labelledby={titleId}>
+    <h5 id={titleId}>{tr('adapters.terms.title')}</h5>
+    {acknowledged !== null && <p>{tr('adapters.terms.outdated')}</p>}
+    <p>{tr('adapters.terms.intro')}</p>
+    {points}
+    <div className="adapter-actions">
+      <button type="button" className="primary-button" disabled={locked} onClick={() => onSet(ANTIGRAVITY_TERMS_VERSION)}>{tr('adapters.terms.confirm')}</button>
+    </div>
+    <p><small>{tr('adapters.terms.confirmHint')}</small></p>
+  </section>;
+}
+
 function ReportDetails({ report, config, locked, onPropose }: { report: AdapterReportView; config: AdapterConfig; locked: boolean; onPropose: () => void }) {
   const tr = useT();
   const code = report.error_code;
@@ -397,7 +482,7 @@ function ReportDetails({ report, config, locked, onPropose }: { report: AdapterR
     </p>}
     {modeWarning && <div className="adapter-warning">
       <p><CircleAlert size={14} aria-hidden="true"/> {modeWarning}</p>
-      <button type="button" disabled={locked} onClick={onPropose}>{tr('adapters.mode.propose')}</button>
+      {!isAntigravityId(config.id) && <button type="button" disabled={locked} onClick={onPropose}>{tr('adapters.mode.propose')}</button>}
     </div>}
   </div>;
 }
@@ -418,6 +503,7 @@ function ManualForm({ locked, onReview, onCancel }: { locked: boolean; onReview:
       launch: kind === 'executable' ? { type: 'executable', program: program.trim() } : { type: 'node_script', node: node.trim(), script: script.trim() },
       args: args.split(/\r?\n/u).map(a => a.trim()).filter(a => a !== ''),
       auth_env_names: [], extra_env: [], client_fs: false,
+      ...(isAntigravityId(id.trim()) ? { permission_mode: 'default' } : {}),
     });
   }
   const text = (name: string, key: MessageKey, value: string, set: (v: string) => void) =>

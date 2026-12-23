@@ -60,7 +60,7 @@ use crate::checks::CheckService;
 use crate::publish::PublishService;
 use crate::session_runtime::{PromptOrigin, SessionConfig, SessionRuntime};
 use crate::trust_gate::TrustGate;
-use crate::OrchestratorError;
+use crate::{DispatchRefusal, OrchestratorError};
 
 pub use ci_phase::{
     diff_ci_checks, next_poll_delay, read_ci_snapshot, CiDecision, CiEventPlan, CiFlowState,
@@ -138,9 +138,15 @@ pub enum TaskError {
     /// `create`: the project is not registered, or was removed.
     #[error("the project is not available")]
     ProjectUnavailable,
-    /// `create`: the adapter is not configured.
+    /// `create`, `resume`, `retry`: the adapter is not configured.
     #[error("the adapter is not configured")]
     AdapterUnavailable,
+    /// `create`, `resume`, `retry`: the adapter's entry breaks a launch rule (P3-12).
+    #[error("this agent's settings are not allowed")]
+    AdapterNotAllowed,
+    /// `create`, `resume`, `retry`: the user has not confirmed the adapter's current terms (P3-12).
+    #[error("the terms and risks of this agent are not confirmed")]
+    AdapterTermsUnconfirmed,
     /// `implementation_done`: the worktree has changes and no (or a blank) commit message.
     #[error("the worktree has changes; a commit message is required")]
     CommitMessageRequired,
@@ -187,6 +193,15 @@ pub enum TaskError {
     Guard(crate::guarded::GuardError),
 }
 
+impl From<DispatchRefusal> for TaskError {
+    fn from(refusal: DispatchRefusal) -> Self {
+        match refusal {
+            DispatchRefusal::AdapterNotAllowed => TaskError::AdapterNotAllowed,
+            DispatchRefusal::TermsUnconfirmed => TaskError::AdapterTermsUnconfirmed,
+        }
+    }
+}
+
 impl From<crate::guarded::GuardError> for TaskError {
     fn from(e: crate::guarded::GuardError) -> Self {
         match e {
@@ -216,7 +231,8 @@ pub(crate) enum PhaseExit {
     /// T45 with `Failure{code: "abandoned_by_user"}`.
     Abandon,
     /// A pause AgentDock imposes for safety (P2-8b reasons `workspace_trust_required`,
-    /// `denial_limit_reached`): the steps and session outcome (`abandoned`) of `Pause`, but actor
+    /// `denial_limit_reached`; `auth_required` with a [`DispatchRefusal`], whose code becomes
+    /// `Interruption.detail`): the steps and session outcome (`abandoned`) of `Pause`, but actor
     /// `orchestrator` and no auto-resume. `expected` = the task state the caller saw when it
     /// decided (possibly outside the lock): a task no longer in `expected` is left alone. `launch`
     /// as for `Fail`.
@@ -224,6 +240,7 @@ pub(crate) enum PhaseExit {
         reason: InterruptionReason,
         expected: TaskState,
         launch: Option<u64>,
+        refusal: Option<DispatchRefusal>,
     },
 }
 
@@ -534,10 +551,7 @@ impl TaskService {
         if !valid_text(&t.objective) {
             return Err(TaskError::BadObjective);
         }
-        if (self.inner.deps.adapters)(&t.adapter_id).is_none() {
-            return Err(TaskError::AdapterUnavailable);
-        }
-        Ok(())
+        self.dispatch_allowed(&t.adapter_id).map(drop)
     }
 
     /// T01 (user): validates, plans the worktree (no Git write) and appends
@@ -594,7 +608,8 @@ impl TaskService {
             return Err(TaskError::BadObjective);
         }
         // Under the task lock, so a prompt never lands between `implementation_done`'s read of
-        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`).
+        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`). The turn
+        // may start after the lock is released; `implementation_done` refuses while it waits.
         let _guard = self.lock_task(task).await;
         self.prompt_locked(task, text).await
     }
@@ -625,11 +640,16 @@ impl TaskService {
                 session.map_or(SessionState::Closed, |(_, s)| s),
             )));
         };
-        let rt = lock(&self.inner.sessions).get(&id).cloned();
+        let rt = self.session_runtime(&id);
         let rt = rt.ok_or(TaskError::Session(OrchestratorError::Closed))?;
+        if rt.prompt_waiting() {
+            return Err(prompt_is_waiting());
+        }
         let text = text.to_owned();
+        let waiting = rt.announce_prompt();
         tokio::spawn(async move {
-            if let Err(e) = rt.prompt(&text, PromptOrigin::User).await {
+            let turn = rt.prompt_announced(&text, PromptOrigin::User, waiting);
+            if let Err(e) = turn.await {
                 tracing::warn!(session_id = %rt.session_id().as_str(), error = %e, "user prompt ended with an error");
             }
         });
@@ -640,12 +660,14 @@ impl TaskService {
     /// `repair`, session `active` or `awaiting_permission`; ACP `session/cancel`, a pending
     /// approval is cancelled by P4-3 §5A row C2). The task keeps its state (`awaiting_approval`
     /// returns to `running` through that row's T17), no session is closed and no process ends.
+    /// A prompt whose turn has not started (the session waits for the agent's `default` mode)
+    /// is withdrawn instead: it is never sent.
     ///
     /// The task lock covers only the lookup: `cancel` runs after it is released, so a
     /// concurrent pause or cancel (which holds the lock while it closes the session) cannot wait
     /// on this call. A turn that ended between the lookup and `cancel` makes `cancel` a no-op
     /// (it sends nothing unless the session is still `active` / `awaiting_permission`).
-    /// `NoLiveTurn` when no turn is running at the lookup.
+    /// `NoLiveTurn` when no turn is running and no prompt waits at the lookup.
     pub async fn stop_turn(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
         let row = self.row(task).await?;
@@ -653,16 +675,35 @@ impl TaskService {
             return Err(TaskError::NoLiveTurn);
         }
         let live = self.current_coding_session(task).await?;
-        let rt = match live {
-            Some((id, SessionState::Active | SessionState::AwaitingPermission)) => {
-                lock(&self.inner.sessions).get(&id).cloned()
-            }
-            _ => None,
+        let (rt, state) = match live {
+            Some((id, state)) => (self.session_runtime(&id), state),
+            None => (None, SessionState::Closed),
         };
         drop(guard);
         let rt = rt.ok_or(TaskError::NoLiveTurn)?;
-        rt.cancel().await?;
+        if rt.prompt_waiting() {
+            rt.withdraw_waiting().await?;
+        } else if matches!(
+            state,
+            SessionState::Active | SessionState::AwaitingPermission
+        ) {
+            rt.cancel().await?;
+        } else {
+            return Err(TaskError::NoLiveTurn);
+        }
         Ok(())
+    }
+
+    fn session_runtime(&self, session: &SessionId) -> Option<Arc<SessionRuntime>> {
+        lock(&self.inner.sessions).get(session).cloned()
+    }
+
+    /// Whether a prompt was handed to `session` whose turn has not started; `stop_turn`
+    /// withdraws it.
+    #[must_use]
+    pub fn prompt_waiting(&self, session: &SessionId) -> bool {
+        self.session_runtime(session)
+            .is_some_and(|rt| rt.prompt_waiting())
     }
 
     /// `interrupted{user_paused}` (T09 by orchestrator from `preparing`, else by user).
@@ -680,9 +721,12 @@ impl TaskService {
         self.phase_exit(task, PhaseExit::Abandon).await
     }
 
-    /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling.
+    /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling. Refused with
+    /// nothing written when the task's adapter may not be dispatched to.
     pub async fn resume(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
+        self.recorded_adapter_allowed(task, TaskState::Interrupted)
+            .await?;
         let store = Arc::clone(&self.inner.deps.store);
         let id = guard.task.clone();
         blocking(move || {
@@ -713,8 +757,11 @@ impl TaskService {
     }
 
     /// T47 (user): `failed → queued`; the task restarts from `running` in the same worktree.
+    /// Refused like [`TaskService::resume`].
     pub async fn retry(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
+        self.recorded_adapter_allowed(task, TaskState::Failed)
+            .await?;
         let store = Arc::clone(&self.inner.deps.store);
         let id = guard.task.clone();
         blocking(move || {
@@ -731,6 +778,23 @@ impl TaskService {
         drop(guard);
         self.kick();
         Ok(())
+    }
+
+    /// [`TaskService::dispatch_allowed`] for a task the user resumes or retries. In any other
+    /// state than `from` the transition refuses by itself. An adapter that is not recorded, or
+    /// that cannot be read, is left to the preparation: it launches nothing and fails the task.
+    async fn recorded_adapter_allowed(
+        &self,
+        task: &TaskId,
+        from: TaskState,
+    ) -> Result<(), TaskError> {
+        if self.row(task).await?.state != from {
+            return Ok(());
+        }
+        match self.adapter_of(task).await {
+            Ok(Some(adapter)) => self.dispatch_allowed(&adapter).map(drop),
+            Ok(None) | Err(_) => Ok(()),
+        }
     }
 
     /// Takes the task's lock (§5A rule 6). Not reentrant.
@@ -780,6 +844,11 @@ impl TaskService {
             });
         }
     }
+}
+
+/// A prompt that waits is a turn to come: the session counts as active.
+pub(crate) fn prompt_is_waiting() -> TaskError {
+    TaskError::Session(OrchestratorError::NotIdle(SessionState::Active))
 }
 
 /// The phase a task leaves when it is interrupted now (`Interruption.phase`).
