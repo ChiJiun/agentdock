@@ -1016,6 +1016,7 @@ async fn push_with_sensitive_file_in_history_refused() {
     fx.worktree_file(".env", "SECRET=1\n");
     plain(&wt, &["add", "-A"]);
     plain(&wt, &["commit", "-q", "-m", "oops"]);
+    let oops = plain(&wt, &["rev-parse", "HEAD"]);
     plain(&wt, &["rm", "-q", ".env"]);
     plain(&wt, &["commit", "-q", "-m", "remove again"]);
     fx.advance_to_pr().await;
@@ -1023,7 +1024,7 @@ async fn push_with_sensitive_file_in_history_refused() {
     match r {
         Err(PublishError::SensitiveFilesInRange(files)) => {
             let want = RangeFile {
-                commit: plain(&wt, &["rev-parse", "HEAD~1"]),
+                commit: oops,
                 path: ".env".into(),
             };
             assert_eq!(files, vec![want], "the commit that brought it");
