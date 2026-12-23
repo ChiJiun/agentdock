@@ -5,8 +5,9 @@
 //! Everything read from GitHub is untrusted text (PRL-8): titles and check names are made one
 //! line and bounded, URLs are kept only when they point where they should. Evidence is never
 //! reported as complete when it is not: an unexpected shape is [`GhError::BadResponse`], a head
-//! that moved during the read is [`GhError::HeadChanged`], and a lookup that may have missed rows
-//! is [`GhError::Incomplete`].
+//! that moved during the read is [`GhError::HeadChanged`], a lookup that may have missed rows
+//! is [`GhError::Incomplete`], and one that asked under a name the repository no longer has is
+//! [`GhError::RepoMoved`].
 
 use agentdock_policy::path_scope::ScopedPath;
 use serde_json::{Map, Value};
@@ -150,7 +151,8 @@ pub async fn open_issues(
 /// The pull request whose head is `branch` of `repo` itself (fork PRs with the same branch name
 /// do not count): the newest open one, else the newest closed or merged one, else `None`.
 /// [`GhError::Incomplete`] when the page was full and held no open match (an older open PR could
-/// be on the next page).
+/// be on the next page). "No open one" is reported only after [`check_repo_name`]: under an old
+/// name GitHub still answers, but no row matches.
 pub async fn pr_lookup_by_head(
     gh: &Gh,
     cwd: &ScopedPath,
@@ -192,6 +194,7 @@ pub async fn pr_lookup_by_head(
     if rows.len() >= LOOKUP_PER_PAGE {
         return Err(GhError::Incomplete);
     }
+    check_repo_name(gh, cwd, repo, env).await?;
     Ok(newest(false))
 }
 
@@ -252,6 +255,48 @@ pub async fn ci_for_pr(
     })
 }
 
+async fn get_repo(
+    gh: &Gh,
+    cwd: &ScopedPath,
+    repo: &GitHubRepo,
+    env: &[(String, String)],
+) -> Result<Value, GhError> {
+    let req = GhRequest::ApiGet {
+        repo: repo.clone(),
+        tail: ApiPath::Repo,
+    };
+    parse_json(&gh.request(cwd, &req, env).await?)
+}
+
+/// `repo` is the repository's name today, not one GitHub only redirects from (compared
+/// case-insensitively): otherwise [`GhError::RepoMoved`]. git and gh follow that redirect, so
+/// nothing else tells; and a lookup by `<old owner>:<branch>` finds nothing after a transfer.
+pub async fn check_repo_name(
+    gh: &Gh,
+    cwd: &ScopedPath,
+    repo: &GitHubRepo,
+    env: &[(String, String)],
+) -> Result<(), GhError> {
+    let body = get_repo(gh, cwd, repo, env).await?;
+    let (owner, name) = body
+        .get("full_name")
+        .and_then(Value::as_str)
+        .and_then(|n| n.split_once('/'))
+        .ok_or(GhError::BadResponse)?;
+    let current = GitHubRepo {
+        owner: owner.to_string(),
+        name: name.to_string(),
+    };
+    if !current.is_valid() {
+        return Err(GhError::BadResponse);
+    }
+    if current.eq_ignore_case(repo) {
+        Ok(())
+    } else {
+        Err(GhError::RepoMoved)
+    }
+}
+
 /// The repository's default branch.
 pub async fn default_branch(
     gh: &Gh,
@@ -259,12 +304,9 @@ pub async fn default_branch(
     repo: &GitHubRepo,
     env: &[(String, String)],
 ) -> Result<String, GhError> {
-    let req = GhRequest::ApiGet {
-        repo: repo.clone(),
-        tail: ApiPath::Repo,
-    };
-    let body = parse_json(&gh.request(cwd, &req, env).await?)?;
-    body.get("default_branch")
+    get_repo(gh, cwd, repo, env)
+        .await?
+        .get("default_branch")
         .and_then(Value::as_str)
         .filter(|b| valid_branch(b))
         .map(str::to_string)

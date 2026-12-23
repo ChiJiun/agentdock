@@ -21,6 +21,12 @@
 //! `copy_body_file` (P7-2b): a file name; the file named by `--body-file` is copied under that
 //! name next to the fake's executable (what `gh pr create` would have sent).
 //!
+//! `crash: true` (P7-2b): the process ends like a crashed one (Unix: `SIGABRT`; Windows: the
+//! status of an access violation) instead of with `exit`.
+//!
+//! `remove_self: true` (P7-2b): the executable is renamed away, so the next `gh` cannot start.
+//! (Renamed, not deleted: Windows refuses to delete a running executable.)
+//!
 //! `pid_tree: true` (P7-3 review round 3: the kill is proved by observable state, not by a
 //! time window): as soon as the rule is chosen, before logging or anything else, the process
 //! writes `started.pid`, then starts a grandchild (itself with [`GRANDCHILD_ARG`]) that writes
@@ -153,6 +159,11 @@ fn run() -> i32 {
     ) {
         let _ = std::fs::copy(body, dir.join(name));
     }
+    if rule.get("remove_self").and_then(Value::as_bool) == Some(true)
+        && std::fs::rename(&exe, dir.join("removed-gh")).is_err()
+    {
+        return 96;
+    }
     let stdout = rule.get("stdout").and_then(Value::as_str).unwrap_or("");
     {
         let mut out = std::io::stdout().lock();
@@ -163,10 +174,24 @@ fn run() -> i32 {
     if let Some(err) = rule.get("stderr").and_then(Value::as_str) {
         let _ = std::io::stderr().write_all(err.as_bytes());
     }
+    if rule.get("crash").and_then(Value::as_bool) == Some(true) {
+        crash();
+    }
     rule.get("exit")
         .and_then(Value::as_i64)
         .and_then(|c| i32::try_from(c).ok())
         .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn crash() -> ! {
+    const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    std::process::exit(STATUS_ACCESS_VIOLATION as i32)
+}
+
+#[cfg(not(windows))]
+fn crash() -> ! {
+    std::process::abort()
 }
 
 fn matches(rule: &Value, index: usize, argv: &[String], joined: &str, previous: &str) -> bool {

@@ -76,16 +76,27 @@ fn create(exit: i32, stdout: &str) -> Value {
             "stderr": format!("HTTP 502 {TOKEN}"), "copy_body_file": "sent-body.md" })
 }
 
-fn default_branch(name: &str) -> Value {
-    json!({ "argv_prefix": ["api", "--method", "GET"], "contains": "repos/o/r",
-            "stdout": json!({ "default_branch": name }).to_string() })
+/// `gh api repos/<asked>`: that repository is called `full_name` now (GitHub redirects old names).
+fn repo_is(asked: &str, full_name: &str, default_branch: &str) -> Value {
+    json!({ "argv_prefix": ["api", "--method", "GET"], "contains": format!("repos/{asked}"),
+            "stdout": json!({ "full_name": full_name, "default_branch": default_branch })
+                .to_string() })
+}
+
+/// `o/r` was renamed or transferred to `full_name`.
+fn moved_to(full_name: &str) -> Value {
+    repo_is("o/r", full_name, "main")
 }
 
 /// A REST row of a PR whose head is `branch` of `o/r` itself.
 fn row(branch: &str, number: u64, state: &str) -> Value {
-    json!({ "number": number, "html_url": format!("https://github.com/o/r/pull/{number}"),
+    row_in("o/r", branch, number, state)
+}
+
+fn row_in(slug: &str, branch: &str, number: u64, state: &str) -> Value {
+    json!({ "number": number, "html_url": format!("https://github.com/{slug}/pull/{number}"),
             "state": state, "draft": false, "merged_at": null,
-            "head": { "ref": branch, "sha": "a".repeat(40), "repo": { "full_name": "o/r" } },
+            "head": { "ref": branch, "sha": "a".repeat(40), "repo": { "full_name": slug } },
             "base": { "ref": "main" }, "user": { "login": "someone" } })
 }
 
@@ -96,6 +107,10 @@ fn row(branch: &str, number: u64, state: &str) -> Value {
 fn isolate_git() {
     static ONCE: OnceLock<()> = OnceLock::new();
     ONCE.get_or_init(|| {
+        // `cargo build` needs the real home. (The crash child is given the installed copy.)
+        if std::env::var_os(CHILD_DIR).is_none() {
+            fake_gh_bin();
+        }
         let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("publish-pr home");
         std::fs::create_dir_all(&home).unwrap();
         let global = home.join(".gitconfig");
@@ -296,7 +311,9 @@ impl Fx {
         self.gh_exe.parent().unwrap()
     }
 
-    fn script(&self, rules: Vec<Value>) {
+    /// `o/r` keeps its name unless an earlier rule says otherwise.
+    fn script(&self, mut rules: Vec<Value>) {
+        rules.push(repo_is("o/r", "o/r", "main"));
         let text = json!({ "rules": rules }).to_string();
         std::fs::write(self.gh_dir().join("fake-gh.json"), text).unwrap();
     }
@@ -310,6 +327,20 @@ impl Fx {
                 serde_json::from_value(v["argv"].clone()).unwrap()
             })
             .collect()
+    }
+
+    /// The API paths asked for, in order (`pr create` calls left out).
+    fn paths(&self) -> Vec<String> {
+        let calls = self.gh_calls().into_iter();
+        calls
+            .filter(|a| a.first().is_some_and(|c| c == "api"))
+            .filter_map(|mut a| a.pop())
+            .collect()
+    }
+
+    fn set_origin(&self, slug: &str) {
+        let url = format!("https://github.com/{slug}.git");
+        plain(&self.src, &["remote", "set-url", "origin", &url]);
     }
 
     fn creates(&self) -> Vec<Vec<String>> {
@@ -566,7 +597,7 @@ async fn wrong_state_refused() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn secret_in_body_refused() {
-    let fx = Fx::new("secret", |_| vec![default_branch("main")]).await;
+    let fx = Fx::new("secret", |_| vec![]).await;
     let (mut title, mut body, mut base) = (req(), req(), req());
     title.title = format!("use {TOKEN}");
     body.body = format!("curl with {TOKEN}\n");
@@ -630,7 +661,7 @@ async fn pr_create_event_order() {
         vec![
             lookup(json!([])),
             create(0, &format!("{PR_URL}\n")),
-            default_branch("trunk"),
+            repo_is("o/r", "o/r", "trunk"),
         ]
     })
     .await;
@@ -709,7 +740,8 @@ async fn denied_pr_never_created() {
         "{r:?}"
     );
     assert_eq!(fx.pr_op().state, OperationState::Abandoned);
-    assert!(fx.gh_calls().is_empty(), "no gh call at all");
+    assert_eq!(fx.gh_calls().len(), 1);
+    assert_eq!(fx.paths(), ["repos/o/r"], "only the name, before the card");
     assert_replays(&fx.store);
 }
 
@@ -765,6 +797,20 @@ async fn existing_pr_reused_not_duplicated() {
     assert_replays(&fx.store);
 }
 
+/// A draft is an open PR: `gh pr create` for the same branches would fail or open a second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_pr_is_reused() {
+    let fx = Fx::new("draft", |b| {
+        let mut draft = row(b, 7, "open");
+        draft["draft"] = json!(true);
+        vec![lookup(json!([draft])), create(0, PR_URL)]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (7, true));
+    assert!(fx.creates().is_empty());
+}
+
 /// A closed PR of the branch is not "an open PR": a new one is created.
 #[tokio::test(flavor = "multi_thread")]
 async fn closed_pr_is_not_reused() {
@@ -808,7 +854,112 @@ async fn origin_changed_after_approval_creates_nothing() {
     let svc = fx.service().with_effect_hook_for_tests(hook);
     let r = fx.approved(svc, req()).await;
     assert!(is_failed(&r), "{r:?}");
-    assert!(fx.gh_calls().is_empty());
+    assert_eq!(fx.gh_calls().len(), 1);
+    assert_eq!(fx.paths(), ["repos/o/r"], "nothing after the approval");
+}
+
+// ---- a repository renamed or transferred on GitHub while `origin` keeps the old name -------------
+
+/// git and gh both follow GitHub's redirect, so everything would seem to work: it is refused
+/// before the card. The same for a name that cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_repo_refused_before_approval() {
+    let fx = Fx::new("renamed", |_| vec![]).await;
+    let mut unnamed = moved_to("");
+    unnamed["stdout"] = json!(json!({ "default_branch": "main" }).to_string());
+    for (name, want) in [
+        (moved_to("o/renamed"), GhError::RepoMoved),
+        (moved_to("n/r"), GhError::RepoMoved),
+        (unnamed, GhError::BadResponse),
+    ] {
+        fx.script(vec![lookup(json!([])), create(0, PR_URL), name]);
+        let e = fx.refused(req()).await;
+        assert!(matches!(&e, PublishError::Gh(g) if *g == want), "{e:?}");
+    }
+    assert_eq!(fx.paths(), ["repos/o/r"; 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_spelling_is_not_a_rename() {
+    let fx = Fx::new("case", |_| {
+        vec![lookup(json!([])), create(0, PR_URL), moved_to("O/R")]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+}
+
+/// Transferred while the card was open: `head=<old owner>:` finds nothing in the new repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_transferred_while_waiting_creates_nothing() {
+    let fx = Fx::new("moved-waiting", |_| {
+        vec![
+            lookup(json!([])),
+            create(0, "https://github.com/n/r/pull/13"),
+            once(repo_is("o/r", "o/r", "main")),
+            moved_to("n/r"),
+        ]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
+        panic!("{r:?}")
+    };
+    assert!(text.contains(&GhError::RepoMoved.to_string()), "{text}");
+    assert!(fx.creates().is_empty());
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed");
+    assert_eq!(failed[0].payload["effect"], "none");
+}
+
+/// Renamed right before `gh pr create`, which follows the redirect: the PR exists, but its URL
+/// and its row carry the new name. Never "not applied", never a second `pr create`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_during_create_never_opens_a_second_pr() {
+    let created_as = "https://github.com/o/renamed/pull/12";
+    for (i, answer) in [create(0, created_as), create(1, "")]
+        .into_iter()
+        .enumerate()
+    {
+        let fx = Fx::new("moved-creating", |b| {
+            let mut still = repo_is("o/r", "o/r", "main");
+            still["max_uses"] = json!(2);
+            vec![
+                once(lookup(json!([]))),
+                lookup(json!([row_in("o/renamed", b, 12, "open")])),
+                answer,
+                still,
+                moved_to("o/renamed"),
+            ]
+        })
+        .await;
+        let r = fx.approved(fx.service(), req()).await;
+        assert!(is_unknown(&r), "case {i}: {r:?}");
+        let finding = fx.service().reconcile(&fx.pr_op().id).await.unwrap();
+        assert_eq!(finding, ReconcileFinding::Undeterminable, "case {i}");
+        let evidence = fx.new_events().last().unwrap().payload["evidence"].clone();
+        assert_eq!(evidence, GhError::RepoMoved.to_string());
+
+        let mut other = req();
+        other.base = Some("develop".into());
+        let e = fx.refused(other.clone()).await;
+        assert!(
+            matches!(e, PublishError::Gh(GhError::RepoMoved)),
+            "case {i}: {e:?}"
+        );
+        // The user points `origin` at the new name: the PR is found.
+        fx.set_origin("o/renamed");
+        let rows = json!([row_in("o/renamed", &fx.plan.branch, 12, "open")]);
+        let named = repo_is("o/renamed", "o/renamed", "main");
+        fx.script(vec![lookup(rows), create(0, created_as), named]);
+        let pr = fx.approved(fx.service(), other).await.unwrap();
+        assert_eq!(
+            (pr.number, pr.url.as_str(), pr.reused_existing),
+            (12, created_as, true)
+        );
+        assert_eq!(fx.creates().len(), 1, "case {i}");
+        assert_replays(&fx.store);
+    }
 }
 
 // ---- unclear results ----------------------------------------------------------------------------
@@ -909,6 +1060,48 @@ async fn unreadable_answers_are_outcome_unknown() {
     }
 }
 
+/// A `gh` that crashed says nothing about the PR: an empty lookup does not make it `failed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn crashed_gh_is_outcome_unknown() {
+    let fx = Fx::new("gh-crash", |_| {
+        let mut crash = create(0, "");
+        crash["crash"] = json!(true);
+        vec![lookup(json!([])), crash]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_unknown(&r), "{r:?}");
+    assert_eq!(fx.creates().len(), 1);
+    assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
+}
+
+/// No process ran, so nothing can have been created: `failed{none}` without another lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn gh_that_cannot_start_is_failed_none() {
+    let fx = Fx::new("gh-gone", |_| {
+        let mut last = repo_is("o/r", "o/r", "main");
+        last["remove_self"] = json!(true);
+        vec![
+            lookup(json!([])),
+            create(0, PR_URL),
+            once(repo_is("o/r", "o/r", "main")),
+            last,
+        ]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
+        panic!("{r:?}")
+    };
+    assert!(text.contains(&GhError::NotFound.to_string()), "{text}");
+    assert!(!fx.gh_exe.exists() && fx.creates().is_empty());
+    assert_eq!(fx.paths().len(), 3, "name, lookup, name");
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed");
+    assert_eq!(failed[0].payload["effect"], "none");
+    assert!(fx.no_body_file_left());
+}
+
 // ---- reconciliation -----------------------------------------------------------------------------
 
 /// A task whose `pr_create` is `outcome_unknown`.
@@ -932,25 +1125,41 @@ async fn reconcile_findings() {
     draft["draft"] = json!(true);
     let mut merged = row(&b, 7, "closed");
     merged["merged_at"] = json!("2026-12-01T00:00:00Z");
+    let mut no_name = moved_to("");
+    no_name["exit"] = json!(1);
     let cases = [
-        ("none", lookup(json!([])), NotApplied),
+        ("none", vec![lookup(json!([]))], NotApplied),
         (
             "closed",
-            lookup(json!([row(&b, 7, "closed")])),
+            vec![lookup(json!([row(&b, 7, "closed")]))],
             Undeterminable,
         ),
-        ("merged", lookup(json!([merged])), Undeterminable),
-        ("down", lookup_fails(), Undeterminable),
-        ("draft", lookup(json!([draft])), Applied),
+        ("merged", vec![lookup(json!([merged]))], Undeterminable),
+        ("down", vec![lookup_fails()], Undeterminable),
+        (
+            "renamed",
+            vec![
+                lookup(json!([row_in("o/renamed", &b, 12, "open")])),
+                moved_to("o/renamed"),
+            ],
+            Undeterminable,
+        ),
+        (
+            "transferred",
+            vec![lookup(json!([])), moved_to("n/r")],
+            Undeterminable,
+        ),
+        ("unnamed", vec![lookup(json!([])), no_name], Undeterminable),
+        ("draft", vec![lookup(json!([draft]))], Applied),
     ];
-    for (i, (case, rule, want)) in cases.into_iter().enumerate() {
+    for (i, (case, rules, want)) in cases.into_iter().enumerate() {
         if i > 0 {
             fx.script(vec![lookup(json!([])), create(0, "?")]);
             let r = fx.approved(fx.service(), req()).await;
             assert!(is_unknown(&r), "{case}: {r:?}");
         }
         let op = fx.ops(OperationKind::PrCreate).pop().unwrap().id;
-        fx.script(vec![rule]);
+        fx.script(rules);
         assert_eq!(fx.service().reconcile(&op).await.unwrap(), want, "{case}");
         let evs = fx.new_events();
         let last = evs.last().unwrap();
@@ -978,6 +1187,61 @@ async fn reconcile_findings() {
     }
     no_token(&fx);
     assert_replays(&fx.store);
+}
+
+/// "None in the repository `origin` names now" says nothing about the one the attempt went to.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_after_origin_changed_is_undeterminable() {
+    let none_of = |owner: &str, name: &str| {
+        let mut rule = lookup(json!([]));
+        rule["contains"] = json!(format!(
+            "repos/{owner}/{name}/pulls?state=all&head={owner}:"
+        ));
+        rule
+    };
+    let (fx, op) = undecided("other-origin").await;
+    let calls = fx.gh_calls().len();
+    fx.set_origin("x/y");
+    fx.script(vec![none_of("x", "y"), repo_is("x/y", "x/y", "main")]);
+    let finding = fx.service().reconcile(&op).await.unwrap();
+    assert_eq!(finding, ReconcileFinding::Undeterminable);
+    assert_eq!(fx.gh_calls().len(), calls, "not looked up elsewhere");
+
+    let (fx, op) = undecided("same-origin").await;
+    fx.set_origin("O/R");
+    fx.script(vec![none_of("O", "R"), repo_is("O/R", "o/r", "main")]);
+    let finding = fx.service().reconcile(&op).await.unwrap();
+    assert_eq!(finding, ReconcileFinding::NotApplied, "only the spelling");
+}
+
+/// An operation recorded for another head branch is not decided by looking up this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_of_another_head_branch_refused() {
+    let fx = Fx::new("other-ref", |_| vec![lookup(json!([]))]).await;
+    let request = OperationRequest {
+        task_id: fx.task.clone(),
+        kind: OperationKind::PrCreate,
+        target: json!({ "description": "create PR in o/r", "ref": "agentdock/other",
+                        "base": "main" }),
+        reconcile_strategy: ReconcileStrategy::PrLookupByHead,
+        return_state: Some(ApprovalReturnState::Pr),
+        supersedes_operation_id: None,
+    };
+    let approvals = fx.approvals.clone();
+    let h = tokio::spawn(async move {
+        approvals
+            .execute_guarded(request, || async {
+                EffectOutcome::Unknown { error: "?".into() }
+            })
+            .await
+    });
+    fx.decide(UserDecision::Approve).await;
+    assert!(matches!(h.await.unwrap(), Err(GuardError::OutcomeUnknown)));
+    let events = fx.head();
+    let r = fx.service().reconcile(&fx.pr_op().id).await;
+    assert!(matches!(r, Err(PublishError::NotReconcilable)), "{r:?}");
+    assert_eq!(fx.head(), events, "nothing recorded");
+    assert!(fx.gh_calls().is_empty());
 }
 
 /// `not_applied` allows a new attempt, but only as a superseding operation with a new approval.

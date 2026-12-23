@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use agentdock_integrations::github::shapes::GhRequest;
 
 use agentdock_integrations::github::read::{
-    ci_for_pr, default_branch, open_issues, parse_created_pr_url, pr_head, pr_lookup_by_head,
-    CiBucket, CiVerdict, PrState,
+    check_repo_name, ci_for_pr, default_branch, open_issues, parse_created_pr_url, pr_head,
+    pr_lookup_by_head, CiBucket, CiVerdict, PrState,
 };
 use agentdock_integrations::github::{Gh, GhError, GitHubRepo, GH_TIMEOUT, MAX_STDOUT};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, ScopedPath, WorkspaceScope};
@@ -97,6 +97,15 @@ fn rule(prefix: &[&str], contains: Option<&str>, exit: i64, stdout: &str, stderr
 
 fn api(contains: &str, body: &Value) -> Value {
     rule(API_PREFIX, Some(contains), 0, &body.to_string(), "")
+}
+
+/// `GET repos/acme/widget` answered by a repository that is called `full_name` now. Matches every
+/// path below it too: list it last.
+fn repo_named(full_name: &str) -> Value {
+    api(
+        "repos/acme/widget",
+        &json!({ "full_name": full_name, "default_branch": "main" }),
+    )
 }
 
 fn issues_path(page: u32) -> String {
@@ -240,11 +249,64 @@ async fn lookup_by_head_ignores_fork_with_same_branch() {
 
 #[tokio::test]
 async fn lookup_by_head_none() {
-    let f = fx(json!({ "rules": [api("pulls?state=all", &json!([]))] })).await;
-    let pr = pr_lookup_by_head(&f.gh, &f.cwd, &repo(), "agentdock/task-1", &f.env)
-        .await
-        .unwrap();
-    assert_eq!(pr, None);
+    // Owner and name are case-insensitive: another spelling is not another name.
+    for name in ["acme/widget", "ACME/Widget"] {
+        let f = fx(json!({ "rules": [
+            api("pulls?state=all", &json!([])),
+            repo_named(name),
+        ]}))
+        .await;
+        let pr = pr_lookup_by_head(&f.gh, &f.cwd, &repo(), "agentdock/task-1", &f.env)
+            .await
+            .unwrap();
+        assert_eq!(pr, None, "{name}");
+    }
+}
+
+/// GitHub answers the old name of a renamed or transferred repository, but its rows carry the new
+/// one, and after a transfer `head=<old owner>:` matches nothing: neither is "no pull request".
+#[tokio::test]
+async fn lookup_by_head_under_an_old_name_is_not_none() {
+    for (name, rows) in [
+        (
+            "acme/gadget",
+            json!([pull(7, SHA_A, "open", false, false, "acme/gadget")]),
+        ),
+        ("umbrella/widget", json!([])),
+        (
+            "acme/gadget",
+            json!([pull(7, SHA_A, "closed", false, false, "acme/widget")]),
+        ),
+    ] {
+        let f = fx(json!({ "rules": [api("pulls?state=all", &rows), repo_named(name)] })).await;
+        let err = pr_lookup_by_head(&f.gh, &f.cwd, &repo(), "agentdock/task-1", &f.env)
+            .await
+            .unwrap_err();
+        assert_eq!(err, GhError::RepoMoved, "{name}");
+    }
+}
+
+/// Without a readable name nothing is confirmed.
+#[tokio::test]
+async fn lookup_by_head_needs_a_readable_repo_name() {
+    let unnamed = |full_name: Value| {
+        api(
+            "repos/acme/widget",
+            &json!({ "full_name": full_name, "default_branch": "main" }),
+        )
+    };
+    for (answer, want) in [
+        (unnamed(Value::Null), GhError::BadResponse),
+        (unnamed(json!("widget")), GhError::BadResponse),
+        (unnamed(json!("acme/widget/x")), GhError::BadResponse),
+        (rule(API_PREFIX, None, 1, "", ""), GhError::Failed),
+    ] {
+        let f = fx(json!({ "rules": [api("pulls?state=all", &json!([])), answer] })).await;
+        let lookup = pr_lookup_by_head(&f.gh, &f.cwd, &repo(), "agentdock/task-1", &f.env).await;
+        assert_eq!(lookup.unwrap_err(), want);
+        let name = check_repo_name(&f.gh, &f.cwd, &repo(), &f.env).await;
+        assert_eq!(name.unwrap_err(), want);
+    }
 }
 
 #[tokio::test]
@@ -712,7 +774,7 @@ async fn read_queries_never_write() {
         api(&issues_path(1), &json!([issue(1)])),
         api("pulls?state=all", &json!([pull(7, SHA_A, "closed", false, true, "acme/widget")])),
         head_rule(SHA_A),
-        api("repos/acme/widget", &json!({ "default_branch": "main" })),
+        repo_named("acme/widget"),
         checks_rule(0, &checks, ""),
     ]}))
     .await;
@@ -730,7 +792,7 @@ async fn read_queries_never_write() {
     default_branch(&f.gh, &f.cwd, &r, &f.env).await.unwrap();
 
     let argvs = fake_gh::argvs(&f.bin);
-    assert_eq!(argvs.len(), 7);
+    assert_eq!(argvs.len(), 8);
     let forbidden = [
         "create",
         "merge",

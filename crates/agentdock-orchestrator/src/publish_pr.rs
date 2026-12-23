@@ -9,6 +9,9 @@
 //!   is not known is `outcome_unknown` and blocks a new attempt until
 //!   [`PublishService::reconcile`] decided it.
 //! * Only the github.com repository `origin` names; it is read again after the approval.
+//! * "No pull request" counts only when it was looked for in the right place. A repository that
+//!   was renamed or transferred while `origin` keeps the old name is refused before the approval;
+//!   later, and in a reconciliation, it is never read as "none" (P7-3 `pr_lookup_by_head`).
 //! * The title and body are sent as the user wrote them or not at all: text that `Redactor` would
 //!   change is refused before anything is recorded. The body goes through a temporary file, never
 //!   the command line.
@@ -24,7 +27,7 @@ use agentdock_core::{
 use agentdock_integrations::git::write::{remote_exists, remote_url, WriteError};
 use agentdock_integrations::git::Git;
 use agentdock_integrations::github::read::{
-    default_branch, parse_created_pr_url, pr_lookup_by_head, PrState,
+    check_repo_name, default_branch, parse_created_pr_url, pr_lookup_by_head, PrState,
 };
 use agentdock_integrations::github::shapes::GhRequest;
 use agentdock_integrations::github::{Gh, GhError, GitHubRepo};
@@ -149,6 +152,20 @@ async fn origin_repo(git: &Git, wt: &ScopedPath) -> Result<GitHubRepo, PublishEr
         .ok_or(PublishError::UnsupportedRemote)
 }
 
+/// How the card, and with it `target.description`, names the repository: last, and nothing the
+/// user wrote can follow it. The contract gives `pr_create` no identity field for it.
+fn in_repo(repo: &GitHubRepo) -> String {
+    format!(" in {}", repo.slug())
+}
+
+/// The attempt with this target went to `repo`. False also when the text was cut or redacted.
+fn recorded_in(target: &OperationTarget, repo: &GitHubRepo) -> bool {
+    target
+        .description
+        .to_ascii_lowercase()
+        .ends_with(&in_repo(repo).to_ascii_lowercase())
+}
+
 /// The body in a new file only this user can read (Unix: mode 600), closed so that `gh` can open
 /// it on Windows; deleted when the returned path is dropped, also when the effect is aborted.
 fn write_body(dir: &Path, body: &str) -> std::io::Result<tempfile::TempPath> {
@@ -210,8 +227,8 @@ impl Creation {
         let kind = if self.draft { "draft PR" } else { "PR" };
         json!({
             "description": format!(
-                "create {kind} \"{title}\" {} → {} in {}",
-                self.branch, self.base, self.repo.slug()
+                "create {kind} \"{title}\" {} → {}{}",
+                self.branch, self.base, in_repo(&self.repo)
             ),
             "ref": self.branch,
             "base": self.base,
@@ -253,7 +270,9 @@ impl Creation {
                 .await;
         drop(file);
         after_create.await;
-        // `gh` ended by itself with an error. A negative status is a crash or a signal.
+        // `gh` reported an error itself. Not so with a negative status: a signal (Unix) or a crash
+        // (Windows). A process killed on Windows (`TerminateProcess`) has whatever status the
+        // killer chose, usually 1, and cannot be told from one that failed: hence the lookup.
         let refused = match ran {
             Ok((0, stdout)) => {
                 let stdout = String::from_utf8_lossy(&stdout);
@@ -355,6 +374,13 @@ impl PublishService {
                 })
             }
         };
+        check_repo_name(
+            &creation.access.gh,
+            &creation.wt,
+            &creation.repo,
+            &creation.access.host_env,
+        )
+        .await?;
         let request = OperationRequest {
             task_id: task.clone(),
             kind: OperationKind::PrCreate,
@@ -391,7 +417,9 @@ impl PublishService {
     /// An open PR of the head branch → `applied` (evidence = its URL); none in any state →
     /// `not_applied`. Only a closed or merged one → `undeterminable`: it can be an earlier PR of
     /// the same branch, and `applied` would forbid a new one for good (Rule 5), while the
-    /// contract's strategy is "find an **open** PR whose head is the branch".
+    /// contract's strategy is "find an **open** PR whose head is the branch". Also
+    /// `undeterminable`: `origin` is not the repository the attempt went to, or has another name
+    /// on GitHub by now. Finding none there says nothing about the attempt.
     pub(crate) async fn reconcile_pr_create(
         &self,
         target: &OperationTarget,
@@ -403,6 +431,15 @@ impl PublishService {
         }
         let a = self.github()?;
         let repo = origin_repo(&self.git, wt).await?;
+        if !recorded_in(target, &repo) {
+            return Ok((
+                ReconcileFinding::Undeterminable,
+                format!(
+                    "origin is {} now, not the repository of this attempt",
+                    repo.slug()
+                ),
+            ));
+        }
         Ok(
             match pr_lookup_by_head(&a.gh, wt, &repo, branch, &a.host_env).await {
                 Ok(Some(pr)) if matches!(pr.state, PrState::Open | PrState::Draft) => {

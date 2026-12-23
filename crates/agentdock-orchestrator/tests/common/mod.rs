@@ -56,7 +56,14 @@ pub fn fake_gh_bin() -> PathBuf {
         .clone()
 }
 
+/// Cargo finds its registry and toolchain through the home directory: under a test's isolated one
+/// it downloads both again (only `cargo test` hides that, by passing `CARGO_HOME`).
 fn build_bin(package: &str, bin: &str) -> PathBuf {
+    for key in ["HOME", "USERPROFILE"] {
+        let moved = std::env::var_os(key)
+            .is_some_and(|h| Path::new(&h).starts_with(env!("CARGO_TARGET_TMPDIR")));
+        assert!(!moved, "build {bin} before the test moves {key}");
+    }
     let root = workspace_root();
     let status = std::process::Command::new(env!("CARGO"))
         .args(["build", "-q", "-p", package, "--bin", bin])
