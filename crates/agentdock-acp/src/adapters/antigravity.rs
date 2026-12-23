@@ -77,6 +77,27 @@ impl AgentRefusal {
             Self::RequiresBuiltinEntry => "agent_requires_builtin_entry",
         }
     }
+
+    /// For the failed session; holds agent text (the reported version), so redact it first.
+    pub fn message(self, agent_info: Option<&Value>) -> String {
+        match self {
+            Self::VersionUnsupported => {
+                let v = ANTIGRAVITY_MIN_VERSION;
+                let reported = agent_info
+                    .and_then(|i| i.get("version"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("no version");
+                format!(
+                    "Antigravity CLI {}.{}.{} or later is needed; the agent reported {reported}",
+                    v.major, v.minor, v.patch
+                )
+            }
+            Self::RequiresBuiltinEntry => {
+                "this program is the Antigravity CLI; it only runs as the adapter `antigravity`"
+                    .to_owned()
+            }
+        }
+    }
 }
 
 /// Call after `initialize` and before `session/new` with `InitializeInfo::agent_info`.

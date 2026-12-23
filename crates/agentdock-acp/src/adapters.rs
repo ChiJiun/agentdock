@@ -131,7 +131,7 @@ pub(crate) fn is_forbidden_permission_mode(mode: &str) -> bool {
 }
 
 /// The only session mode of the built-in Antigravity entry (owner decision 2026-12-08, P3-12).
-const ANTIGRAVITY_PERMISSION_MODE: &str = "default";
+pub const ANTIGRAVITY_PERMISSION_MODE: &str = "default";
 
 /// The name of an option that skips permission requests: `--dangerously-skip-permissions`,
 /// `--dangerously-bypass-approvals-and-sandbox`, `--allow-dangerously-...`. One leading dash

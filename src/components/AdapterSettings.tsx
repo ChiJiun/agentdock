@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactElement } from 'react';
 import { CircleAlert, CircleCheck, LoaderCircle, ShieldOff } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { isTauri } from '../ipc/commands';
 import { ipcErrorCode } from '../ipc/trust';
 import {
-  adapterLaunchPreview, adaptersDiscover, adaptersList, adaptersSave, adapterTest, forgetAdapterReports, lastAdapterReports,
+  ANTIGRAVITY_TERMS_VERSION, adapterLaunchPreview, adaptersDiscover, adaptersList, adaptersSave, adapterTest, forgetAdapterReports, lastAdapterReports,
   type AdapterConfig, type AdapterFile, type AdapterList, type AdapterReportView, type Candidate, type Launch, type LaunchPreview,
   type ReportErrorCode,
 } from '../ipc/adapters';
@@ -348,7 +348,10 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
           </div>
           {failure && <p className="adapter-error" role="alert">{failureText(failure, cfg.id)}</p>}
           {report && <ReportDetails report={report} config={cfg} locked={locked} onPropose={() => void propose(update(cfg.id, a => ({ ...a, permission_mode: null })))}/>}
-          {report?.stage === 'done'
+          {isAntigravityId(cfg.id) && issue === undefined && <AntigravityTerms acknowledged={cfg.terms_ack_version ?? null} locked={locked}
+            onSet={version => void propose(update(cfg.id, a => ({ ...a, terms_ack_version: version })))}/>}
+          {isAntigravityId(cfg.id) ? <p><small>{tr('adapters.mode.fixed')}</small></p>
+            : report?.stage === 'done'
             ? <fieldset className="adapter-modes">
               <legend>{tr('adapters.mode.legend')}</legend>
               {[...report.modes, NO_MODE].map(mode => <label key={mode}>
@@ -390,6 +393,56 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
   </section>;
 }
 
+/** UI-only: official pages shown as text; AgentDock opens no link by itself. */
+export const ANTIGRAVITY_LINKS = {
+  faq: 'https://antigravity.google/docs/faq',
+  terms: 'https://antigravity.google/terms',
+} as const;
+
+const TERMS_POINTS = [
+  'adapters.terms.official', 'adapters.terms.sharing', 'adapters.terms.automation', 'adapters.terms.experimental', 'adapters.terms.settings',
+] as const satisfies readonly MessageKey[];
+
+/**
+ * The one-time confirmation of an Antigravity entry (P3-12). The backend refuses to send it work until
+ * `terms_ack_version` is {@link ANTIGRAVITY_TERMS_VERSION}; only the button here sets it, through the launch preview.
+ */
+function AntigravityTerms({ acknowledged, locked, onSet }: {
+  acknowledged: number | null;
+  locked: boolean;
+  onSet: (version: number | null) => void;
+}) {
+  const tr = useT();
+  const titleId = useId();
+  const points = <>
+    <ul>{TERMS_POINTS.map(key => <li key={key}>{tr(key)}</li>)}</ul>
+    <p>{tr('adapters.terms.links')}</p>
+    <ul>
+      <li>{tr('adapters.terms.faq')} <code>{ANTIGRAVITY_LINKS.faq}</code></li>
+      <li>{tr('adapters.terms.terms')} <code>{ANTIGRAVITY_LINKS.terms}</code></li>
+    </ul>
+  </>;
+  if (acknowledged === ANTIGRAVITY_TERMS_VERSION) {
+    return <div className="adapter-terms" data-adapter-terms="confirmed">
+      <p>{tr('adapters.terms.confirmed')}</p>
+      <details><summary>{tr('adapters.terms.readAgain')}</summary>{points}</details>
+      <div className="adapter-actions">
+        <button type="button" disabled={locked} onClick={() => onSet(null)}>{tr('adapters.terms.withdraw')}</button>
+      </div>
+    </div>;
+  }
+  return <section className="adapter-terms adapter-warning" data-adapter-terms="needed" aria-labelledby={titleId}>
+    <h5 id={titleId}>{tr('adapters.terms.title')}</h5>
+    {acknowledged !== null && <p>{tr('adapters.terms.outdated')}</p>}
+    <p>{tr('adapters.terms.intro')}</p>
+    {points}
+    <div className="adapter-actions">
+      <button type="button" className="primary-button" disabled={locked} onClick={() => onSet(ANTIGRAVITY_TERMS_VERSION)}>{tr('adapters.terms.confirm')}</button>
+    </div>
+    <p><small>{tr('adapters.terms.confirmHint')}</small></p>
+  </section>;
+}
+
 function ReportDetails({ report, config, locked, onPropose }: { report: AdapterReportView; config: AdapterConfig; locked: boolean; onPropose: () => void }) {
   const tr = useT();
   const code = report.error_code;
@@ -425,7 +478,7 @@ function ReportDetails({ report, config, locked, onPropose }: { report: AdapterR
     </p>}
     {modeWarning && <div className="adapter-warning">
       <p><CircleAlert size={14} aria-hidden="true"/> {modeWarning}</p>
-      <button type="button" disabled={locked} onClick={onPropose}>{tr('adapters.mode.propose')}</button>
+      {!isAntigravityId(config.id) && <button type="button" disabled={locked} onClick={onPropose}>{tr('adapters.mode.propose')}</button>}
     </div>}
   </div>;
 }

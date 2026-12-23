@@ -45,6 +45,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use agentdock_acp::{
+    adapters::{check_agent_info, is_antigravity_id, ANTIGRAVITY_PERMISSION_MODE},
     AcpConnection, AcpError, AcpEvent, AcpSessionId, AcpTimeouts, ClientOptions, CloseReason,
     PermissionDecision, PermissionOptionView, PermissionTicket, StopReason,
 };
@@ -79,7 +80,8 @@ use crate::acp_map::{self, Mapped};
 use crate::bound::{self, bound_within};
 use crate::client_fs::{ClientFsService, FsHook};
 use crate::config_snapshot;
-use crate::error::OrchestratorError;
+use crate::error::{DispatchRefusal, OrchestratorError};
+use crate::mode_guard::ModeGuard;
 
 /// Flush timer of the event loop (`governor.tick`).
 const TICK: Duration = Duration::from_millis(50);
@@ -116,8 +118,18 @@ pub struct PermissionContext {
     /// Raw `toolCall`, untrusted.
     pub tool_call: Value,
     pub options: Vec<PermissionOptionView>,
+    /// `_meta` of the request, untrusted.
+    pub meta: Option<Value>,
     pub connection: Arc<AcpConnection>,
 }
+
+/// Asked right before every prompt that is not the user's (P3-12 `dispatch_allowed`); runs on a
+/// blocking thread.
+pub type DispatchGate = Arc<dyn Fn() -> Result<(), DispatchRefusal> + Send + Sync>;
+
+/// Failure code of a session that could not be kept in `default` mode, and the text of its
+/// `CloseReason::ProtocolError`.
+pub(crate) const MODE_RESET_FAILED: &str = "agent_mode_reset_failed";
 
 /// Everything one session launch needs.
 pub struct SessionConfig {
@@ -143,7 +155,8 @@ pub struct SessionConfig {
     pub supersedes_session_id: Option<SessionId>,
     /// `AdapterConfig::permission_mode` (P3-10): set with `session/set_mode` (or the agent's
     /// `mode` config option) before the session is ready; a mode the agent does not offer fails
-    /// the launch. `None`: AgentDock sets no mode (the agent's own default applies).
+    /// the launch. `None`: AgentDock sets no mode (the agent's own default applies). A built-in
+    /// Antigravity id ignores it: its sessions always run in `default` mode (P3-12).
     pub permission_mode: Option<String>,
     /// `AdapterConfig::client_fs` (P4-6a): passed to `AcpConnection::start`; the requests are
     /// handled by [`ClientFsService`] (P4-6b).
@@ -154,6 +167,8 @@ pub struct SessionConfig {
     /// runtime would read later. Empty: only the fixed list (agent config directories,
     /// `is_policy_file`, `.gitmodules`) is protected.
     pub agent_config_paths: Vec<String>,
+    /// `None` only where nothing but the user sends prompts (tests).
+    pub dispatch_gate: Option<DispatchGate>,
 }
 
 /// Who submitted a prompt; the actor of `session.prompt_submitted` and S05.
@@ -707,10 +722,51 @@ enum LoopCmd {
 }
 
 type PromptFut = Pin<Box<dyn Future<Output = Result<StopReason, AcpError>> + Send>>;
+type ModeFut = Pin<Box<dyn Future<Output = Result<(), AcpError>> + Send>>;
+
+/// Polls `fut` once, which queues its request on the connection's outgoing channel (FIFO) before
+/// the caller does anything else.
+async fn queued<T: Send + 'static>(
+    mut fut: Pin<Box<dyn Future<Output = T> + Send>>,
+) -> Pin<Box<dyn Future<Output = T> + Send>> {
+    match std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
+        Poll::Ready(res) => Box::pin(std::future::ready(res)),
+        Poll::Pending => fut,
+    }
+}
+
+/// Sets the session mode `mode`: `session/set_mode`, or the agent's `mode` config option `option`.
+async fn set_session_mode(
+    conn: &AcpConnection,
+    session: &AcpSessionId,
+    option: Option<&str>,
+    mode: &str,
+) -> Result<(), AcpError> {
+    match option {
+        None => conn.set_mode(session, mode).await,
+        Some(id) => conn.set_mode_config_option(session, id, mode).await,
+    }
+}
 
 struct InFlight {
     reply: oneshot::Sender<Result<StopReason, OrchestratorError>>,
     fut: PromptFut,
+}
+
+/// A prompt that waits until the session is back in `default` mode.
+struct Deferred {
+    turn: TurnId,
+    text: String,
+    origin: PromptOrigin,
+    reply: oneshot::Sender<Result<StopReason, OrchestratorError>>,
+}
+
+/// P3-12: keeps an Antigravity session in `default` mode.
+struct KeepMode {
+    guard: ModeGuard,
+    /// The `mode` config option that sets it; `None`: `session/set_mode`.
+    option: Option<String>,
+    reset: Option<ModeFut>,
 }
 
 /// The session's event loop (see the module docs).
@@ -734,10 +790,15 @@ struct EventLoop {
     governor_cancel_tx: mpsc::UnboundedSender<TurnId>,
     /// The latest config snapshot as the agent reported it (raw, before redaction; P3-10b).
     config: Option<SessionConfigReportedPayload>,
+    dispatch_gate: Option<DispatchGate>,
+    keep_mode: Option<KeepMode>,
+    deferred: Option<Deferred>,
 }
 
 enum Next {
     Turn(Result<StopReason, AcpError>),
+    ModeReset(Result<(), AcpError>),
+    Deferred,
     Event(Option<AcpEvent>),
     Cmd(Option<LoopCmd>),
     GovernorCancel(TurnId),
@@ -800,8 +861,11 @@ impl EventLoop {
                 continue;
             }
             let has_prompt = self.prompt.is_some();
+            let start_deferred = self.deferred.is_some() && !self.away_from_default();
             let next = {
                 let prompt = &mut self.prompt;
+                let reset = self.keep_mode.as_mut().and_then(|k| k.reset.as_mut());
+                let has_reset = reset.is_some();
                 tokio::select! {
                     biased;
                     res = async {
@@ -810,7 +874,15 @@ impl EventLoop {
                             None => std::future::pending().await,
                         }
                     }, if has_prompt => Next::Turn(res),
+                    res = async {
+                        match reset {
+                            Some(fut) => fut.as_mut().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if has_reset => Next::ModeReset(res),
                     ev = rx.recv() => Next::Event(ev),
+                    // After the events: a mode report that is already queued comes first.
+                    () = std::future::ready(()), if start_deferred => Next::Deferred,
                     cmd = cmds.recv() => Next::Cmd(cmd),
                     Some(turn) = governor_cancels.recv() => Next::GovernorCancel(turn),
                     _ = tick.tick() => Next::Tick,
@@ -820,6 +892,12 @@ impl EventLoop {
                 Next::Turn(res) => {
                     if self.on_turn_result(res, &mut rx, &mut stashed).await {
                         break;
+                    }
+                }
+                Next::ModeReset(res) => self.on_mode_reset(res).await,
+                Next::Deferred => {
+                    if let Some(d) = self.deferred.take() {
+                        self.start_prompt(d.turn, d.text, d.origin, d.reply).await;
                     }
                 }
                 Next::Event(Some(ev)) => {
@@ -835,7 +913,25 @@ impl EventLoop {
                     text,
                     origin,
                     reply,
-                })) => self.start_prompt(turn, text, origin, reply).await,
+                })) => {
+                    // Refusals need no mode: `start_prompt` answers them at once.
+                    let refused = self.close_handled
+                        || self.prompt.is_some()
+                        || self.shared.stopping.load(Ordering::SeqCst);
+                    if refused || !self.away_from_default() {
+                        self.start_prompt(turn, text, origin, reply).await;
+                    } else if self.deferred.is_some() {
+                        // Only after a dropped `prompt`: its turn is still to run.
+                        let _ = reply.send(Err(OrchestratorError::NotIdle(SessionState::Active)));
+                    } else {
+                        self.deferred = Some(Deferred {
+                            turn,
+                            text,
+                            origin,
+                            reply,
+                        });
+                    }
+                }
                 Next::Cmd(Some(LoopCmd::Cancel { target, reply })) => {
                     let _ = reply.send(self.send_cancel(target.as_ref()).await);
                 }
@@ -852,9 +948,7 @@ impl EventLoop {
                 Next::Tick => self.on_tick().await,
             }
         }
-        if let Some(p) = self.prompt.take() {
-            let _ = p.reply.send(Err(OrchestratorError::Closed));
-        }
+        self.answer_prompt_closed();
         self.shared.loop_done.send_replace(true);
     }
 
@@ -885,9 +979,10 @@ impl EventLoop {
                 ticket,
                 tool_call,
                 options,
+                meta,
                 ..
             } => {
-                self.on_permission(ticket, tool_call, options).await;
+                self.on_permission(ticket, tool_call, options, meta).await;
                 false
             }
             // Spawned, never awaited here: file I/O and the store write must not hold up the
@@ -922,6 +1017,10 @@ impl EventLoop {
     }
 
     async fn on_updates(&mut self, batch: Vec<Value>) {
+        let other_modes: Vec<String> = match &mut self.keep_mode {
+            Some(k) => batch.iter().filter_map(|u| k.guard.observe(u)).collect(),
+            None => Vec::new(),
+        };
         let turn = self.turn.clone();
         let now = self.now_ms();
         // `config` is the last snapshot written to the store: a snapshot that was not written
@@ -1002,6 +1101,122 @@ impl EventLoop {
 
             self.after_governor(cancel);
         }
+        if !other_modes.is_empty() && !self.close_handled {
+            self.back_to_default(&other_modes).await;
+        }
+    }
+
+    fn away_from_default(&self) -> bool {
+        self.keep_mode.as_ref().is_some_and(|k| k.guard.away())
+    }
+
+    /// P3-12: the agent reported `modes` other than `default`. Sends the reset, or ends the
+    /// session once the resets are used up.
+    async fn back_to_default(&mut self, modes: &[String]) {
+        for mode in modes {
+            tracing::warn!(
+                adapter_id = %self.shared.ctx.adapter.as_str(),
+                session_id = %self.shared.ctx.session.as_str(),
+                mode = ?self.shared.ctx.clean(mode, bound::CONFIG_VALUE, &mut Rules::new()),
+                "the agent left the required default mode"
+            );
+        }
+        let exhausted = self.keep_mode.as_ref().is_some_and(|k| k.guard.exhausted());
+        if exhausted {
+            self.fail_mode("the agent keeps switching to a mode other than default")
+                .await;
+        } else {
+            self.send_mode_reset().await;
+        }
+    }
+
+    async fn send_mode_reset(&mut self) {
+        let Some(keep) = self.keep_mode.as_mut() else {
+            return;
+        };
+        if !keep.guard.start() {
+            return;
+        }
+        let conn = Arc::clone(&self.shared.conn);
+        let session = self.shared.acp_session.clone();
+        let option = keep.option.clone();
+        // Never awaited here: while this loop waits, the agent's updates and the answer itself
+        // would back up.
+        let reset: ModeFut = Box::pin(async move {
+            set_session_mode(
+                &conn,
+                &session,
+                option.as_deref(),
+                ANTIGRAVITY_PERMISSION_MODE,
+            )
+            .await
+        });
+        keep.reset = Some(queued(reset).await);
+    }
+
+    async fn on_mode_reset(&mut self, res: Result<(), AcpError>) {
+        let Some(keep) = self.keep_mode.as_mut() else {
+            return;
+        };
+        keep.reset = None;
+        if self.close_handled {
+            return;
+        }
+        match res {
+            Ok(()) if keep.guard.accepted() => {
+                let by_option = keep.option.is_some();
+                self.record_default_mode(by_option).await;
+            }
+            Ok(()) => self.send_mode_reset().await,
+            // The `Closed` event follows.
+            Err(AcpError::Closed) => {}
+            Err(e) => self.fail_mode(&e.to_string()).await,
+        }
+    }
+
+    /// The agent accepted the reset: the stored snapshot says `default` again.
+    async fn record_default_mode(&mut self, by_option: bool) {
+        let Some(prev) = &self.config else {
+            return;
+        };
+        let Some(next) =
+            config_snapshot::mode_was_set(prev, ANTIGRAVITY_PERMISSION_MODE, by_option)
+        else {
+            return;
+        };
+        let turn = self.turn.clone();
+        let now = self.now_ms();
+        let raw = next.clone();
+        let result = self
+            .with_governor(move |g, ctx| {
+                let outs = g.before_other_event(now, &ctx.redactor);
+                let mut items = output_items(turn.as_ref(), outs, g.dropped_bytes());
+                let (clean, rules) = clean_config(&ctx.redactor, &raw);
+                let body = EventBody::SessionConfigReported(clean);
+                items.push((ActorKind::Adapter, body, rules));
+                (ctx.write_all_counted(items), g.cancel_requested())
+            })
+            .await;
+        if let Some((written, cancel)) = result {
+            match written {
+                Ok(true) => self.config = Some(next),
+                Ok(false) => {}
+                Err(e) => self.note_error(e.to_string()),
+            }
+            self.after_governor(cancel);
+        }
+    }
+
+    /// The session cannot be kept in `default` mode: it ends like any protocol error (S13 / S22 /
+    /// S23, then the process is stopped), so nothing runs in a mode the user did not choose.
+    async fn fail_mode(&mut self, why: &str) {
+        let mut rules = Rules::new();
+        let failure = Failure {
+            code: MODE_RESET_FAILED.to_owned(),
+            message: Some(self.shared.redacted(why, &mut rules)),
+        };
+        let reason = CloseReason::ProtocolError(MODE_RESET_FAILED.to_owned());
+        self.on_closed(reason, Some((failure, rules))).await;
     }
 
     async fn on_permission(
@@ -1009,6 +1224,7 @@ impl EventLoop {
         ticket: PermissionTicket,
         tool_call: Value,
         options: Vec<PermissionOptionView>,
+        meta: Option<Value>,
     ) {
         let turn = self.turn.clone();
         let now = self.now_ms();
@@ -1051,6 +1267,7 @@ impl EventLoop {
                     ticket,
                     tool_call,
                     options,
+                    meta,
                     connection: Arc::clone(&shared.conn),
                 };
                 let handler = Arc::clone(&shared.handler);
@@ -1178,7 +1395,8 @@ impl EventLoop {
     /// Refused with `Closed`, nothing written, once `stopping` / `closing` is set or a close was
     /// handled; `NotIdle` while a turn runs (for example the turn of a dropped `prompt`).
     /// Otherwise, in order: the text received between turns is flushed (no `turn_id`) and the
-    /// governor's per-turn state is reset; S05 + `prompt_submitted` in one transaction (state and
+    /// governor's per-turn state is reset; a prompt that is not the user's asks the dispatch
+    /// gate (`DispatchRefused`: nothing written or sent); S05 + `prompt_submitted` in one transaction (state and
     /// `stopping` read inside: persist_then_act); then the prompt future is polled once, which
     /// queues `session/prompt` on the connection before this loop looks at its next command.
     async fn start_prompt(
@@ -1206,6 +1424,10 @@ impl EventLoop {
         }
         let stopping = Arc::clone(&self.shared.stopping);
         let (t, raw) = (turn.clone(), text.clone());
+        let gate = self
+            .dispatch_gate
+            .clone()
+            .filter(|_| origin != PromptOrigin::User);
         let result = self
             .with_governor(move |g, ctx| {
                 let outs = reset_for_turn(g, &ctx.redactor);
@@ -1213,10 +1435,11 @@ impl EventLoop {
                     .write_all(output_items(None, outs, g.dropped_bytes()))
                     .err()
                     .map(|e| store_error_kind(&e));
-                (
-                    flushed,
-                    write_prompt_submitted(ctx, &stopping, &t, &raw, origin),
-                )
+                let submitted = match gate.map_or(Ok(()), |gate| gate()) {
+                    Ok(()) => write_prompt_submitted(ctx, &stopping, &t, &raw, origin),
+                    Err(refusal) => Ok(Some(OrchestratorError::DispatchRefused(refusal))),
+                };
+                (flushed, submitted)
             })
             .await;
         self.dirty = false;
@@ -1249,14 +1472,9 @@ impl EventLoop {
         self.write_error = None;
         let conn = Arc::clone(&self.shared.conn);
         let session = self.shared.acp_session.clone();
-        let mut fut: PromptFut = Box::pin(async move { conn.prompt(&session, &text).await });
-        // The first poll runs `AcpConnection::prompt` up to its first await: the request is
-        // queued on the connection's outgoing channel (FIFO, shared with `session/cancel`).
-        let first = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
-        let fut = match first {
-            Poll::Ready(res) => Box::pin(std::future::ready(res)),
-            Poll::Pending => fut,
-        };
+        let fut: PromptFut = Box::pin(async move { conn.prompt(&session, &text).await });
+        // The outgoing channel is shared with `session/cancel`: a later cancel follows it.
+        let fut = queued(fut).await;
         self.prompt = Some(InFlight { reply, fut });
     }
 
@@ -1287,6 +1505,11 @@ impl EventLoop {
                         break;
                     }
                     self.on_event(ev, rx, stashed).await;
+                }
+                // One of those updates ended the session (`fail_mode`).
+                if self.close_handled {
+                    let _ = reply.send(Err(OrchestratorError::Closed));
+                    return false;
                 }
                 let result = self.end_turn(stop).await;
                 let _ = reply.send(result);
@@ -1469,6 +1692,9 @@ impl EventLoop {
     fn answer_prompt_closed(&mut self) {
         if let Some(p) = self.prompt.take() {
             let _ = p.reply.send(Err(OrchestratorError::Closed));
+        }
+        if let Some(d) = self.deferred.take() {
+            let _ = d.reply.send(Err(OrchestratorError::Closed));
         }
         self.set_turn(None);
     }
@@ -1809,7 +2035,8 @@ fn check_artifact_root(root: &std::path::Path, cwd: &std::path::Path) -> Result<
 impl SessionRuntime {
     /// S01 `session.created` (committed before the spawn) → spawn + `initialize` →
     /// `session.capabilities_detected` → `session/new` → the requested permission mode, if any
-    /// (P3-10b: `session/set_mode`, or the agent's `mode` config option) →
+    /// (P3-10b: `session/set_mode`, or the agent's `mode` config option; always `default` for a
+    /// built-in Antigravity id, P3-12) →
     /// `session.config_reported{session_ready}` + S02 `starting → idle` in one transaction. Any
     /// failure after S01 writes S03 `starting → failed (launch_failed)` with outcome `failed`
     /// (row A5; a requested mode the agent does not offer: `permission_mode_unavailable`, refused
@@ -1987,6 +2214,14 @@ impl SessionRuntime {
             return Err(OrchestratorError::LaunchFailed(e.to_string()));
         }
 
+        // P3-12: before the agent gets a session or anything of the task.
+        if let Err(refusal) = check_agent_info(cfg.adapter_id.as_str(), info.agent_info.as_ref()) {
+            let f = failure(refusal.code(), &refusal.message(info.agent_info.as_ref()));
+            let message = f.0.message.clone().unwrap_or_default();
+            give_up(SessionOutcome::Failed, Some(f)).await?;
+            return Err(OrchestratorError::LaunchFailed(message));
+        }
+
         // session/new.
         let new_session = tokio::select! {
             biased;
@@ -2014,7 +2249,24 @@ impl SessionRuntime {
 
         // P3-10b: the requested permission mode, before the session is ready (never after S02:
         // the first prompt would run in the agent's default mode). Only `mode` is ever set.
-        if let Some(mode) = cfg.permission_mode.as_deref() {
+        let antigravity = is_antigravity_id(cfg.adapter_id.as_str());
+        let requested_mode = if antigravity {
+            Some(ANTIGRAVITY_PERMISSION_MODE)
+        } else {
+            cfg.permission_mode.as_deref()
+        };
+        let original =
+            config_snapshot::current_mode(&session_info).filter(|m| Some(*m) != requested_mode);
+        if let Some(original) = original.filter(|_| antigravity) {
+            tracing::warn!(
+                adapter_id = %cfg.adapter_id.as_str(),
+                session_id = %cfg.session_id.as_str(),
+                mode = ?ctx.clean(original, bound::CONFIG_VALUE, &mut Rules::new()),
+                "the agent started in another mode; switching to default"
+            );
+        }
+        let mut mode_target = None;
+        if let Some(mode) = requested_mode {
             // `Some(None)`: `session/set_mode`; `Some(Some(id))`: the `mode` config option `id`.
             let target = if session_info.available_modes.iter().any(|m| m.id == mode) {
                 Some(None)
@@ -2028,12 +2280,7 @@ impl SessionRuntime {
                 give_up(SessionOutcome::Failed, Some(f)).await?;
                 return Err(OrchestratorError::LaunchFailed(message));
             };
-            let set = async {
-                match &target {
-                    None => conn.set_mode(&acp_session, mode).await,
-                    Some(id) => conn.set_mode_config_option(&acp_session, id, mode).await,
-                }
-            };
+            let set = set_session_mode(&conn, &acp_session, target.as_deref(), mode);
             let answered = tokio::select! {
                 biased;
                 () = aborted(&mut abort) => None,
@@ -2052,16 +2299,13 @@ impl SessionRuntime {
                 }
                 Some(Ok(())) => {}
             }
+            mode_target = target;
             if *abort.borrow() {
                 give_up(SessionOutcome::Cancelled, None).await?;
                 return Err(OrchestratorError::Aborted);
             }
         }
-        let config = config_snapshot::snapshot_at_ready(
-            &info,
-            &session_info,
-            cfg.permission_mode.as_deref(),
-        );
+        let config = config_snapshot::snapshot_at_ready(&info, &session_info, requested_mode);
         let (config_clean, config_rules) = clean_config(&ctx.redactor, &config);
 
         // `session.config_reported{session_ready}` then S02 starting → idle (both adapter), one
@@ -2165,6 +2409,13 @@ impl SessionRuntime {
             close_handled: false,
             governor_cancel_tx,
             config: Some(config),
+            dispatch_gate: cfg.dispatch_gate,
+            keep_mode: antigravity.then(|| KeepMode {
+                guard: ModeGuard::new(ANTIGRAVITY_PERMISSION_MODE),
+                option: mode_target,
+                reset: None,
+            }),
+            deferred: None,
         };
         tokio::spawn(event_loop.run(rx, cmd_rx, governor_cancels));
         Ok(SessionRuntime {

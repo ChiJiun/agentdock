@@ -769,6 +769,7 @@ async fn run_connection<T>(
                 let session = AcpSessionId(request.session_id.0.to_string());
                 let tool_call = serde_json::to_value(&request.tool_call).unwrap_or(Value::Null);
                 let options = request.options.iter().map(events::option_view).collect();
+                let meta = request.meta.clone().map(Value::Object);
                 // Never waits for the user: the responder is stored and answered later by
                 // `respond_permission`. Only free channel space is awaited, as for updates,
                 // which keeps this event behind the updates the agent sent before it.
@@ -776,6 +777,7 @@ async fn run_connection<T>(
                     session,
                     tool_call,
                     options,
+                    meta,
                     Box::new(SdkResponder(responder)),
                 );
                 if let Some(event) = event {

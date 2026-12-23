@@ -51,6 +51,8 @@ pub(crate) fn review_only_code(e: &TaskError) -> Option<&'static str> {
         | TaskError::BadObjective
         | TaskError::ProjectUnavailable
         | TaskError::AdapterUnavailable
+        | TaskError::AdapterNotAllowed
+        | TaskError::AdapterTermsUnconfirmed
         | TaskError::CommitMessageRequired
         | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning

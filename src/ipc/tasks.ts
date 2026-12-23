@@ -14,10 +14,13 @@ import {
 export const TASK_ERROR_CODES = [
   'transition_refused', 'task_not_found', 'bad_objective', 'project_unavailable', 'adapter_unavailable',
   'commit_message_required', 'checks_running', 'uninterruptible', 'no_live_turn', 'worktree_failed', 'session_failed', 'checks_failed', 'publish_failed', 'internal',
-  'approval_failed', 'guard_failed', 'commit_still_dirty', 'worktree_changed_after_checks', 'unverified_items', 'reviewer_running', 'checks_config_invalid', 'sensitive_files', 'bad_message',
+  'approval_failed', 'guard_failed', 'commit_still_dirty', 'worktree_changed_after_checks', 'unverified_items', 'reviewer_running', 'adapter_not_allowed', 'adapter_terms_unconfirmed', 'checks_config_invalid', 'sensitive_files', 'bad_message',
   'git_unavailable', 'worktree_not_ready',
 ] as const;
 export type TaskErrorCode = typeof TASK_ERROR_CODES[number];
+/** IPC-only: task_view.json `dispatch_refusals`: as `interruption.detail` of `auth_required`, the adapter was refused (P3-12). */
+export const DISPATCH_REFUSALS = ['adapter_not_allowed', 'adapter_terms_unconfirmed'] as const;
+export type DispatchRefusal = typeof DISPATCH_REFUSALS[number];
 
 export interface TaskView {
   task_id: string;
@@ -25,7 +28,7 @@ export interface TaskView {
   title: string;
   state: TaskState;
   /** Non-null exactly when `state` is `interrupted`. */
-  interruption: { reason: InterruptionReason; phase: ResumePhase } | null;
+  interruption: { reason: InterruptionReason; phase: ResumePhase; detail?: string } | null;
   acceptance: Checklist | null;
   attention_reason: AttentionReason | null;
 }
@@ -43,7 +46,8 @@ export function isTaskView(v: unknown): v is TaskView {
   const i = v.interruption;
   const interruptionOk = i === null
     ? v.state !== 'interrupted'
-    : isObj(i) && v.state === 'interrupted' && oneOf(INTERRUPTION_REASONS, i.reason) && oneOf(RESUME_PHASES, i.phase);
+    : isObj(i) && v.state === 'interrupted' && oneOf(INTERRUPTION_REASONS, i.reason) && oneOf(RESUME_PHASES, i.phase) &&
+      (i.detail === undefined || typeof i.detail === 'string');
   return typeof v.task_id === 'string' && typeof v.project_id === 'string' && typeof v.title === 'string' &&
     oneOf(TASK_STATES, v.state) && interruptionOk &&
     (v.acceptance === null || isChecklist(v.acceptance)) &&

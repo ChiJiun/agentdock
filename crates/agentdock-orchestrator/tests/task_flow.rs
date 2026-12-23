@@ -703,8 +703,8 @@ async fn create_refuses_unknown_project_and_adapter() {
 }
 
 /// P3-12: `adapters.json` may hold an entry that breaks the launch rules. `create` refuses it
-/// with nothing written; an entry edited after `create` fails the preparation before any agent
-/// starts, and a retry works once it is fixed.
+/// with nothing written; an entry edited after `create` stops the task before any agent starts,
+/// and a resume works once it is fixed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn create_and_launch_refuse_an_adapter_that_breaks_the_rules() {
     let (reached, release, hold) = gate_first();
@@ -732,7 +732,7 @@ async fn create_and_launch_refuse_an_adapter_that_breaks_the_rules() {
         issue: None,
     };
     let err = fx.svc().create(refused).await.unwrap_err();
-    assert!(matches!(err, TaskError::AdapterUnavailable), "{err:?}");
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
     assert!(fx.store.tasks().unwrap().is_empty());
 
     *fx.adapter.lock().unwrap() = good.clone();
@@ -742,20 +742,18 @@ async fn create_and_launch_refuse_an_adapter_that_breaks_the_rules() {
         .unwrap();
     break_rules();
     release.notify_one();
-    fx.wait_task(&task, TaskState::Failed).await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
     let evs = fx.task_events(&task);
-    let failure = &task_change_to(&evs, "failed").unwrap().payload["failure"];
-    assert_eq!(failure["code"], "adapter_unavailable");
-    let message = failure["message"].as_str().unwrap();
-    assert!(
-        message.contains("--dangerously-skip-permissions"),
-        "{message}"
-    );
+    let stop = &task_change_to(&evs, "interrupted").unwrap().payload["interruption"];
+    assert_eq!(stop["reason"], "auth_required");
+    assert_eq!(stop["detail"], "adapter_not_allowed");
     assert!(fx.sessions(&task).is_empty());
     assert!(fx.launched.lock().unwrap().is_empty());
 
+    let err = fx.svc().resume(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
     *fx.adapter.lock().unwrap() = good;
-    fx.svc().retry(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
     fx.wait_task(&task, TaskState::Running).await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
@@ -4536,10 +4534,11 @@ async fn repair_relaunch_refuses_an_adapter_that_breaks_the_rules() {
     adapter.args.push("--dangerously-skip-permissions".into());
     *fx.adapter.lock().unwrap() = adapter;
     release.notify_one();
-    fx.wait_task(&task, TaskState::Failed).await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
     let evs = fx.task_events(&task);
-    let failed = task_change_to(&evs, "failed").unwrap();
-    assert_eq!(failed.payload["failure"]["code"], "adapter_unavailable");
+    let stop = &task_change_to(&evs, "interrupted").unwrap().payload["interruption"];
+    assert_eq!(stop["reason"], "auth_required");
+    assert_eq!(stop["detail"], "adapter_not_allowed");
     assert_eq!(fx.launched.lock().unwrap().len(), 1, "no new launch");
     assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
     fx.no_process_left().await;

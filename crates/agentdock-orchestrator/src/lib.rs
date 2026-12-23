@@ -37,6 +37,7 @@ pub mod config_snapshot;
 mod error;
 pub mod guarded;
 mod lookalike;
+mod mode_guard;
 pub mod projects;
 pub mod publish;
 pub mod session_runtime;
@@ -50,11 +51,12 @@ pub use approvals::{
 };
 pub use card_text::Segment;
 pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
-pub use error::OrchestratorError;
+pub use error::{DispatchRefusal, OrchestratorError};
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use publish::{PublishError, PublishService};
 pub use session_runtime::{
-    BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
+    BoxFut, DispatchGate, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig,
+    SessionRuntime,
 };
 pub use tasks::{
     AdapterLookup, NewTask, ProjectLookup, ProjectServices, TaskDeps, TaskError, TaskService,

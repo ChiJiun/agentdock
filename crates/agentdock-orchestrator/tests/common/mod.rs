@@ -391,6 +391,7 @@ impl Env {
             permission_mode: None,
             client_fs: false,
             agent_config_paths: vec![],
+            dispatch_gate: None,
         }
     }
 

@@ -12,6 +12,7 @@
   "locations_redacted": false,
   "marker_lookalike": false,
   "incomplete": false,
+  "agent_review": "approved",
   "operation_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "expires_at": "2026-12-04T02:10:00.000Z",
   "user_only": false,

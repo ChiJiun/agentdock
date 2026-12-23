@@ -25,7 +25,8 @@ use agentdock_integrations::git::write::WriteError;
 use agentdock_orchestrator::checks::CheckServiceError;
 use agentdock_orchestrator::tasks::WORKTREE_CHANGED_AFTER_CHECKS;
 use agentdock_orchestrator::{
-    AdapterLookup, NewTask, ProjectLookup, ProjectServices, PublishError, PublishService, TaskError,
+    AdapterLookup, DispatchRefusal, NewTask, ProjectLookup, ProjectServices, PublishError,
+    PublishService, TaskError,
 };
 use agentdock_store::{Store, TaskRow};
 use serde::Serialize;
@@ -61,6 +62,10 @@ pub struct TaskView {
 pub struct InterruptionView {
     pub reason: InterruptionReason,
     pub phase: ResumePhase,
+    /// `Interruption.detail`: already redacted when it was written. `auth_required` with a
+    /// `DispatchRefusal::code` here is an adapter the user must fix or confirm, not a sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Project → services, filled by [`ensure_project`]; never evicted (a removed project is refused
@@ -180,6 +185,8 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::BadObjective => "bad_objective",
         TaskError::ProjectUnavailable => "project_unavailable",
         TaskError::AdapterUnavailable => "adapter_unavailable",
+        TaskError::AdapterNotAllowed => DispatchRefusal::AdapterNotAllowed.code(),
+        TaskError::AdapterTermsUnconfirmed => DispatchRefusal::TermsUnconfirmed.code(),
         TaskError::CommitMessageRequired => "commit_message_required",
         TaskError::CommittedStillDirty => "commit_still_dirty",
         TaskError::ChecksRunning => "checks_running",
@@ -211,6 +218,8 @@ pub(crate) fn task_error(e: &TaskError) -> IpcError {
         | TaskError::BadObjective
         | TaskError::ProjectUnavailable
         | TaskError::AdapterUnavailable
+        | TaskError::AdapterNotAllowed
+        | TaskError::AdapterTermsUnconfirmed
         | TaskError::CommitMessageRequired
         | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning
@@ -322,6 +331,7 @@ pub fn task_view(row: TaskRow, attention: &[AttentionItem]) -> TaskView {
         .map(|i| InterruptionView {
             reason: i.reason,
             phase: i.phase,
+            detail: i.detail,
         });
     TaskView {
         title: title_of(&row.objective),
@@ -594,12 +604,15 @@ task_error_table! {
     17, TaskError::WorktreeChangedAfterChecks => TaskError::WorktreeChangedAfterChecks;
     18, TaskError::UnverifiedItems { .. } => TaskError::UnverifiedItems { ids: vec![] };
     19, TaskError::ReviewerRunning { .. } => TaskError::ReviewerRunning { close_failed: false };
+    20, TaskError::AdapterNotAllowed => TaskError::AdapterNotAllowed;
+    21, TaskError::AdapterTermsUnconfirmed => TaskError::AdapterTermsUnconfirmed;
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use agentdock_core::payload::common::Interruption;
     use agentdock_core::EventEnvelope;
     use agentdock_store::NewEvent;
     use tauri::async_runtime::block_on;
@@ -669,6 +682,47 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The refused adapter of an `auth_required` stop reaches the UI: fixture `view_refused`, and
+    /// `dispatch_refusals` lists every code `detail` may hold for it.
+    #[test]
+    fn task_view_names_the_refused_adapter() {
+        let refusals = [
+            DispatchRefusal::AdapterNotAllowed,
+            DispatchRefusal::TermsUnconfirmed,
+        ];
+        for r in refusals {
+            match r {
+                DispatchRefusal::AdapterNotAllowed | DispatchRefusal::TermsUnconfirmed => {}
+            }
+        }
+        let codes = refusals.map(DispatchRefusal::code);
+        assert_eq!(fixture()["dispatch_refusals"], serde_json::json!(codes));
+
+        let want = &fixture()["view_refused"];
+        let text = |key: &str| want[key].as_str().unwrap().to_owned();
+        let row = TaskRow {
+            id: TaskId::parse(&text("task_id")).unwrap(),
+            project_id: ProjectId::parse(&text("project_id")).unwrap(),
+            state: TaskState::Interrupted,
+            objective: text("title"),
+            branch: None,
+            worktree_path: None,
+            interruption: Some(Interruption {
+                reason: InterruptionReason::AuthRequired,
+                phase: ResumePhase::Running,
+                detail: Some(DispatchRefusal::TermsUnconfirmed.code().into()),
+                retry_hint: None,
+                auto_resume_armed: false,
+                summary_id: None,
+                open_operation_ids: None,
+            }),
+            awaiting: None,
+            last_seq: 1,
+            acceptance: None,
+        };
+        assert_eq!(&serde_json::to_value(task_view(row, &[])).unwrap(), want);
     }
 
     /// `acceptance` is `tasks.acceptance_json` as is: the same JSON as acceptance_view.json's

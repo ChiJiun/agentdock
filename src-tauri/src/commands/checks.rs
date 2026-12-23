@@ -282,6 +282,8 @@ fn rerun_error(e: &TaskError) -> IpcError {
         TaskError::Checks(e) => service_error(e),
         TaskError::BadObjective
         | TaskError::AdapterUnavailable
+        | TaskError::AdapterNotAllowed
+        | TaskError::AdapterTermsUnconfirmed
         | TaskError::CommitMessageRequired
         | TaskError::CommittedStillDirty
         | TaskError::Uninterruptible
