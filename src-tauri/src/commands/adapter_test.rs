@@ -280,6 +280,7 @@ mod tests {
             AdapterError::ForbiddenMode,
             AdapterError::RequiresBuiltin,
             AdapterError::ForbiddenArg(String::new()),
+            AdapterError::FirstArgFixed { required: "" },
             AdapterError::ModeFixed { required: "" },
             AdapterError::Io(String::new()),
         ];
@@ -298,6 +299,7 @@ mod tests {
                 | AdapterError::ForbiddenMode
                 | AdapterError::RequiresBuiltin
                 | AdapterError::ForbiddenArg(_)
+                | AdapterError::FirstArgFixed { .. }
                 | AdapterError::ModeFixed { .. }
                 | AdapterError::Io(_) => {}
             }

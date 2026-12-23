@@ -285,13 +285,17 @@ fn agy_session_result(start: &str) -> Value {
            "modes": {"currentModeId": start, "availableModes": modes}})
 }
 
-/// `--arg <version>[;start=<mode>][;reset=refuse|slow]`.
+/// `--arg <version>[;start=<mode>][;reset=refuse|slow][;hold=<file>][;mirror=option]`.
 struct AgyOptions<'a> {
     version: Option<&'a str>,
     /// `currentModeId` of the `session/new` answer (default `auto`, as the real CLI).
     start: &'a str,
     /// How every `session/set_mode` after the first one is answered.
     reset: Option<&'a str>,
+    /// They are answered only once this file exists.
+    hold: Option<&'a str>,
+    /// A drift is reported by the `mode` config option too, right before its reset is answered.
+    mirror: bool,
 }
 
 impl<'a> AgyOptions<'a> {
@@ -301,11 +305,15 @@ impl<'a> AgyOptions<'a> {
             version: parts.next().filter(|v| !v.is_empty()),
             start: "auto",
             reset: None,
+            hold: None,
+            mirror: false,
         };
         for part in parts {
             match part.split_once('=') {
                 Some(("start", mode)) => options.start = mode,
                 Some(("reset", how)) => options.reset = Some(how),
+                Some(("hold", file)) => options.hold = Some(file),
+                Some(("mirror", "option")) => options.mirror = true,
                 _ => {
                     eprintln!("mock-agent: unknown agy-like option {part}");
                     exit(2);
@@ -320,7 +328,11 @@ impl<'a> AgyOptions<'a> {
 /// `reset=slow` answers them after [`AGY_SLOW_RESET`]. Recorded by `dispatch` / `agy_drift`.
 fn agy_set_mode(ctx: &Ctx, id: &Value) {
     let first = SET_CALLS.with(|calls| calls.borrow().len() <= 1);
-    match AgyOptions::parse(ctx.arg.as_deref()).reset {
+    let options = AgyOptions::parse(ctx.arg.as_deref());
+    if let Some(file) = options.hold.filter(|_| !first) {
+        wait_for_file(file);
+    }
+    match options.reset {
         Some("refuse") if !first => {
             send(&wire::error(id, -32603, "Mode change refused"));
             return;
@@ -331,6 +343,15 @@ fn agy_set_mode(ctx: &Ctx, id: &Value) {
     send(&wire::result(id, json!({})));
 }
 
+/// Until `file` exists, at most [`AGY_FILE_WAIT`].
+fn wait_for_file(file: &str) {
+    let deadline = Instant::now() + AGY_FILE_WAIT;
+    while !std::path::Path::new(file).exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+const AGY_FILE_WAIT: Duration = Duration::from_secs(120);
 const AGY_SLOW_RESET: Duration = Duration::from_millis(1500);
 /// How long a drift waits for the client's `session/set_mode` before it goes on without one.
 const AGY_DRIFT_WAIT: Duration = Duration::from_secs(3);
@@ -349,6 +370,12 @@ fn agy_drift(ctx: &Ctx, n: usize) {
                     if let Some(call) = describe_set_call("session/set_mode", m.get("params")) {
                         record_set_call(call);
                     }
+                    if AgyOptions::parse(ctx.arg.as_deref()).mirror {
+                        let auto = config_options(Some(("mode", "auto")));
+                        send(&json!({"jsonrpc":"2.0","method":"session/update",
+                            "params":{"sessionId":wire::SESSION_ID,"update":{
+                                "sessionUpdate":"config_option_update","configOptions":auto}}}));
+                    }
                     agy_set_mode(ctx, &m["id"]);
                     break;
                 }
@@ -360,8 +387,9 @@ fn agy_drift(ctx: &Ctx, n: usize) {
 
 /// `DRIFT: <n>` before the turn's end and `DRIFT-AFTER: <n>` after it ([`agy_drift`]);
 /// `REVIEW: call|request <value>`: a permission request that carries
-/// `_meta.antigravity.autoReview` on its tool call or on the request itself. Without `REVIEW`
-/// the turn follows the `scripted` directives.
+/// `_meta.antigravity.autoReview` on its tool call or on the request itself; with
+/// `DRIFT-WHEN: <file>` the mode drifts once while that request is unanswered, when the file
+/// exists. Without `REVIEW` the turn follows the `scripted` directives.
 fn agy_prompt(ctx: &Ctx, id: &Value, text: &str) {
     let count = |name| {
         directive(text, name)
@@ -379,6 +407,10 @@ fn agy_prompt(ctx: &Ctx, id: &Value, text: &str) {
             }
             send(&wire::tool_call("call_1", "Run tests", "cargo test"));
             send(&request);
+            if let Some(file) = directive(text, "DRIFT-WHEN") {
+                wait_for_file(file);
+                agy_drift(ctx, 1);
+            }
             match wait_answers(ctx, &[PERM_1]).as_deref() {
                 Some([answer]) if *answer != Answer::Cancelled => {
                     send(&wire::text_chunk(&format!("permission={}", answer.label())));

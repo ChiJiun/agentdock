@@ -48,6 +48,8 @@ fn file(adapters: Vec<AdapterConfig>) -> AdapterFile {
     }
 }
 
+const FIRST_ARG_FIXED: AdapterError = AdapterError::FirstArgFixed { required: "acp" };
+
 const MODE_FIXED: AdapterError = AdapterError::ModeFixed {
     required: "default",
 };
@@ -83,6 +85,50 @@ fn mode_other_than_default_rejected() {
     // Other adapters keep a free choice of mode.
     let claude = config("claude", program(dir.path(), "agent"), Some("plan"));
     assert_eq!(claude.validate(), Ok(()));
+}
+
+/// The built-in entry starts `<program> acp ...`; anything else could wrap another command line.
+#[test]
+fn first_argument_of_the_builtin_entry_is_acp() {
+    let dir = TempDir::new("agy-args");
+    let shell = program(dir.path(), "cmd");
+    let target = dir.path().join("adapters.json");
+    let with = |id: &str, args: &[&str]| {
+        let mut c = config(id, &shell, Some("default"));
+        c.args = args.iter().map(|&a| a.to_owned()).collect();
+        c
+    };
+    for id in ["antigravity", "antigravity-2"] {
+        for args in [
+            &["/c", "agy --dangerously-skip-permissions acp"][..],
+            &["--debug", "acp"],
+            &["ACP"],
+            &["acp "],
+            &["acp --debug"],
+            &[""],
+            &[],
+        ] {
+            let bad = with(id, args);
+            assert_eq!(bad.validate(), Err(FIRST_ARG_FIXED), "{id} {args:?}");
+            assert_eq!(launch_preview(&bad), Err(FIRST_ARG_FIXED), "{id} {args:?}");
+            assert_eq!(
+                save_adapter_file(&target, &file(vec![bad])),
+                Err(FIRST_ARG_FIXED)
+            );
+            assert!(!target.exists());
+        }
+        for args in [&["acp"][..], &["acp", "--debug"]] {
+            assert_eq!(with(id, args).validate(), Ok(()), "{id} {args:?}");
+        }
+        let forbidden = with(id, &["acp", "--dangerously-skip-permissions"]);
+        let refused = forbidden.check_launch_rules();
+        assert!(
+            matches!(refused, Err(AdapterError::ForbiddenArg(_))),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(with("claude", &[]).validate(), Ok(()));
+    assert_eq!(with("codex", &["--acp"]).validate(), Ok(()));
 }
 
 #[test]
@@ -140,6 +186,7 @@ fn custom_adapter_running_agy_refused_at_save() {
         "C:\\x\\Antigravity.exe",
         "C:\\x\\agy.exe.",
         "C:\\x\\agy.exe:s",
+        "C:\\x\\agy:s",
         "C:\\x\\agy ",
         "/opt/agy.1.5.30.exe",
     ] {
@@ -180,17 +227,35 @@ fn custom_adapter_running_agy_refused_at_save() {
     assert!(!target.exists());
 }
 
-/// A link with another name does not hide the program it leads to.
+/// A link with another name does not hide the program it leads to, also not at launch.
 #[cfg(unix)]
 #[test]
-fn custom_adapter_linking_to_agy_refused_at_save() {
+fn custom_adapter_linking_to_agy_refused() {
     let dir = TempDir::new("agy-link");
     let agy = program(dir.path(), "agy");
     let link = dir.path().join("helper");
     std::os::unix::fs::symlink(&agy, &link).unwrap();
     let c = config("helper", &link, None);
     assert_eq!(c.validate(), Err(AdapterError::RequiresBuiltin));
+    assert_eq!(c.check_launch_rules(), Err(AdapterError::RequiresBuiltin));
     let builtin = config("antigravity", &link, Some("default"));
+    assert_eq!(builtin.validate(), Ok(()));
+}
+
+/// `ANTIGR~1.EXE` starts `antigravity.exe`: refused when it is saved, and when an entry written
+/// by hand is launched.
+#[cfg(windows)]
+#[test]
+fn custom_adapter_with_the_short_name_of_antigravity_refused() {
+    let dir = TempDir::new("agy-short");
+    program(dir.path(), "antigravity");
+    let short = dir.path().join("ANTIGR~1.EXE");
+    assert!(short.is_file(), "the temp volume makes no 8.3 names");
+    let c = config("helper", &short, None);
+    assert_eq!(c.validate(), Err(AdapterError::RequiresBuiltin));
+    assert_eq!(launch_preview(&c), Err(AdapterError::RequiresBuiltin));
+    assert_eq!(c.check_launch_rules(), Err(AdapterError::RequiresBuiltin));
+    let builtin = config("antigravity", &short, Some("default"));
     assert_eq!(builtin.validate(), Ok(()));
 }
 
@@ -263,6 +328,7 @@ fn broken_entry_does_not_block_the_others() {
 fn terms_ack_version_rules() {
     let read = |ack: Option<serde_json::Value>, id: &str| {
         let mut entry = json!({"id": id, "label": "x", "permission_mode": "default",
+            "args": ["acp"],
             "launch": {"type": "executable", "program": "/opt/agent"}});
         if let Some(ack) = ack {
             entry["terms_ack_version"] = ack;
@@ -307,7 +373,9 @@ async fn probe(id: &str, version: Option<&str>) -> (AdapterReport, Vec<String>) 
     let dir = TempDir::new("agy-probe");
     let record = dir.path().join("received.jsonl");
     let mut c = config(id, mock_agent(), Some("default"));
-    c.args = vec!["--scenario".into(), "agy-like".into(), "--record".into()];
+    c.args = ["acp", "--scenario", "agy-like", "--record"]
+        .map(str::to_owned)
+        .into();
     c.args.push(record.to_string_lossy().into_owned());
     if let Some(version) = version {
         c.args.extend(["--arg".into(), version.into()]);

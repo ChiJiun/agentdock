@@ -172,10 +172,11 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
 /**
  * The composer of a task's live session. A turn is running when the session is `active` or
  * `awaiting_permission` (the same rule as `TranscriptPage.turn_running`), which needs no transcript
- * read: the session list already carries the state.
+ * read: the session list already carries the state. A sent prompt that waits for its turn counts too:
+ * Stop withdraws it.
  */
 export function TaskComposer({ task, session, onChanged, hidden = false }: { task: TaskView; session: TaskSessionView; onChanged: () => void; hidden?: boolean }) {
-  const busy = session.state === 'active' || session.state === 'awaiting_permission';
+  const busy = session.state === 'active' || session.state === 'awaiting_permission' || session.prompt_waiting === true;
   const awaitingApproval = task.state === 'awaiting_approval';
   return <Composer
     busy={busy}

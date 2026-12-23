@@ -608,7 +608,8 @@ impl TaskService {
             return Err(TaskError::BadObjective);
         }
         // Under the task lock, so a prompt never lands between `implementation_done`'s read of
-        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`).
+        // the worktree and its T13 (the `verifying` checkpoint records `dirty: false`). The turn
+        // may start after the lock is released; `implementation_done` refuses while it waits.
         let _guard = self.lock_task(task).await;
         self.prompt_locked(task, text).await
     }
@@ -639,11 +640,16 @@ impl TaskService {
                 session.map_or(SessionState::Closed, |(_, s)| s),
             )));
         };
-        let rt = lock(&self.inner.sessions).get(&id).cloned();
+        let rt = self.session_runtime(&id);
         let rt = rt.ok_or(TaskError::Session(OrchestratorError::Closed))?;
+        if rt.prompt_waiting() {
+            return Err(prompt_is_waiting());
+        }
         let text = text.to_owned();
+        let waiting = rt.announce_prompt();
         tokio::spawn(async move {
-            if let Err(e) = rt.prompt(&text, PromptOrigin::User).await {
+            let turn = rt.prompt_announced(&text, PromptOrigin::User, waiting);
+            if let Err(e) = turn.await {
                 tracing::warn!(session_id = %rt.session_id().as_str(), error = %e, "user prompt ended with an error");
             }
         });
@@ -654,12 +660,14 @@ impl TaskService {
     /// `repair`, session `active` or `awaiting_permission`; ACP `session/cancel`, a pending
     /// approval is cancelled by P4-3 §5A row C2). The task keeps its state (`awaiting_approval`
     /// returns to `running` through that row's T17), no session is closed and no process ends.
+    /// A prompt whose turn has not started (the session waits for the agent's `default` mode)
+    /// is withdrawn instead: it is never sent.
     ///
     /// The task lock covers only the lookup: `cancel` runs after it is released, so a
     /// concurrent pause or cancel (which holds the lock while it closes the session) cannot wait
     /// on this call. A turn that ended between the lookup and `cancel` makes `cancel` a no-op
     /// (it sends nothing unless the session is still `active` / `awaiting_permission`).
-    /// `NoLiveTurn` when no turn is running at the lookup.
+    /// `NoLiveTurn` when no turn is running and no prompt waits at the lookup.
     pub async fn stop_turn(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
         let row = self.row(task).await?;
@@ -667,16 +675,35 @@ impl TaskService {
             return Err(TaskError::NoLiveTurn);
         }
         let live = self.current_coding_session(task).await?;
-        let rt = match live {
-            Some((id, SessionState::Active | SessionState::AwaitingPermission)) => {
-                lock(&self.inner.sessions).get(&id).cloned()
-            }
-            _ => None,
+        let (rt, state) = match live {
+            Some((id, state)) => (self.session_runtime(&id), state),
+            None => (None, SessionState::Closed),
         };
         drop(guard);
         let rt = rt.ok_or(TaskError::NoLiveTurn)?;
-        rt.cancel().await?;
+        if rt.prompt_waiting() {
+            rt.withdraw_waiting().await?;
+        } else if matches!(
+            state,
+            SessionState::Active | SessionState::AwaitingPermission
+        ) {
+            rt.cancel().await?;
+        } else {
+            return Err(TaskError::NoLiveTurn);
+        }
         Ok(())
+    }
+
+    fn session_runtime(&self, session: &SessionId) -> Option<Arc<SessionRuntime>> {
+        lock(&self.inner.sessions).get(session).cloned()
+    }
+
+    /// Whether a prompt was handed to `session` whose turn has not started; `stop_turn`
+    /// withdraws it.
+    #[must_use]
+    pub fn prompt_waiting(&self, session: &SessionId) -> bool {
+        self.session_runtime(session)
+            .is_some_and(|rt| rt.prompt_waiting())
     }
 
     /// `interrupted{user_paused}` (T09 by orchestrator from `preparing`, else by user).
@@ -817,6 +844,11 @@ impl TaskService {
             });
         }
     }
+}
+
+/// A prompt that waits is a turn to come: the session counts as active.
+pub(crate) fn prompt_is_waiting() -> TaskError {
+    TaskError::Session(OrchestratorError::NotIdle(SessionState::Active))
 }
 
 /// The phase a task leaves when it is interrupted now (`Interruption.phase`).

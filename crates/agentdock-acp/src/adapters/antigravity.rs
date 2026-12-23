@@ -2,7 +2,7 @@
 //! the built-in entry, how a program that is Antigravity is recognized, and the version limit.
 //!
 //! The rules cannot be avoided by another adapter id: a custom adapter that runs the program is
-//! refused by file name when it is saved and by `agentInfo` after `initialize`.
+//! refused by file name when it is saved or started and by `agentInfo` after `initialize`.
 
 use std::path::Path;
 

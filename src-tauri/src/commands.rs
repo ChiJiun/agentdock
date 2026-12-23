@@ -103,6 +103,7 @@ fn adapter_error(err: AdapterError) -> IpcError {
         AdapterError::ForbiddenMode => "adapter_forbidden_mode",
         AdapterError::RequiresBuiltin => "adapter_requires_builtin",
         AdapterError::ForbiddenArg(_) => "adapter_forbidden_arg",
+        AdapterError::FirstArgFixed { .. } => "adapter_first_arg_fixed",
         AdapterError::ModeFixed { .. } => "adapter_mode_fixed",
         AdapterError::Io(_) => "adapter_io",
     };
@@ -396,6 +397,7 @@ mod tests {
             entry("antigravity", &agy, &["acp"]),
             entry("codex", &program, &["--dangerously-x"]),
             entry("claude", &program, &[]),
+            entry("antigravity-2", &program, &["/c", "agy --dangerously-skip-permissions acp"]),
         ]});
         std::fs::write(&target, text.to_string()).unwrap();
         let state = ready_state(&dir);
@@ -409,13 +411,14 @@ mod tests {
         };
         let view = serde_json::to_value(list()).unwrap();
         assert_eq!(view["version"], 1);
-        assert_eq!(view["adapters"].as_array().unwrap().len(), 4);
+        assert_eq!(view["adapters"].as_array().unwrap().len(), 5);
         assert_eq!(
             view["issues"],
             serde_json::json!({
                 "my-agy": "adapter_requires_builtin",
                 "antigravity": "adapter_mode_fixed",
                 "codex": "adapter_forbidden_arg",
+                "antigravity-2": "adapter_first_arg_fixed",
             })
         );
 

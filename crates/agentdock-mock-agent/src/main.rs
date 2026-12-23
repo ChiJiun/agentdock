@@ -90,7 +90,7 @@ struct Config {
 
 fn usage_exit(message: &str) -> ! {
     eprintln!("{message}");
-    eprintln!("usage: agentdock-mock-agent [--scenario <name>] [--arg <text>] [--nonce <hex>] [--record <file>]");
+    eprintln!("usage: agentdock-mock-agent [acp] [--scenario <name>] [--arg <text>] [--nonce <hex>] [--record <file>]");
     exit(2);
 }
 
@@ -99,7 +99,9 @@ fn parse_args() -> Config {
     let mut arg = None;
     let mut nonce = None;
     let mut record = None;
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
+    // The subcommand the built-in Antigravity entry must start with (P3-12).
+    args.next_if(|first| first == "acp");
     while let Some(flag) = args.next() {
         let flag = flag.to_string_lossy().into_owned();
         let mut value = |name: &str| match args.next() {

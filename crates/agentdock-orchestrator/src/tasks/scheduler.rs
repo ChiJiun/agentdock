@@ -560,9 +560,10 @@ impl TaskService {
         origin: PromptOrigin,
     ) {
         let (this, task) = (self.clone(), task.clone());
+        let waiting = rt.announce_prompt();
         tokio::spawn(async move {
             let session = rt.session_id().clone();
-            match rt.prompt(&text, origin).await {
+            match rt.prompt_announced(&text, origin, waiting).await {
                 Ok(_) => {}
                 Err(OrchestratorError::DispatchRefused(refusal)) => {
                     tracing::warn!(session_id = %session.as_str(), code = refusal.code(), "prompt refused");
@@ -1059,14 +1060,13 @@ mod tests {
     use crate::{ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL};
     use agentdock_store::{ArtifactStore, OpenOptions, Store};
 
-    #[test]
-    fn register_launch_aborts_the_replaced_preparation() {
+    fn service(tag: &str) -> (TaskService, Arc<Store>, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "agentdock-orch-unit-register 測試-{}-{nanos}",
+            "agentdock-orch-unit-{tag} 測試-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1097,6 +1097,48 @@ mod tests {
             },
             TaskSettings::default(),
         );
+        (svc, store, dir)
+    }
+
+    /// A refusal that arrives after another session took over must not pause the later run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_prompt_pauses_only_the_run_of_its_session() {
+        const FIXTURE_01: &str =
+            include_str!("../../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
+        let (svc, store, dir) = service("refused");
+        let (mut task, mut session) = (None, None);
+        // Events 1-6: the task is `running`, its session idle.
+        for line in FIXTURE_01.lines().take(6) {
+            let env: agentdock_core::EventEnvelope = serde_json::from_str(line).unwrap();
+            task = env.task_id.clone();
+            session = session.or(env.session_id.clone());
+            store.replay_fixture_event(env).unwrap();
+        }
+        let (task, session) = (task.unwrap(), session.unwrap());
+        let refusal = DispatchRefusal::TermsUnconfirmed;
+        let row = || store.task(&task).unwrap().unwrap();
+
+        let replaced = SessionId::generate();
+        svc.pause_refused_prompt(&task, &replaced, refusal)
+            .await
+            .unwrap();
+        assert_eq!(row().state, TaskState::Running);
+
+        svc.pause_refused_prompt(&task, &session, refusal)
+            .await
+            .unwrap();
+        assert_eq!(row().state, TaskState::Interrupted);
+        assert_eq!(
+            row().interruption.unwrap().reason,
+            InterruptionReason::AuthRequired
+        );
+        drop((svc, store));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn register_launch_aborts_the_replaced_preparation() {
+        let (svc, store, dir) = service("register");
         let (task, other) = (TaskId::generate(), TaskId::generate());
 
         let old = svc.register_launch(&task);

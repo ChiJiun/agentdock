@@ -637,6 +637,7 @@ struct Shared {
     /// the connection closes). Read before the handler is called for a cancel; the event loop
     /// checks its own turn again before it sends `session/cancel`.
     current_turn: std::sync::Mutex<Option<TurnId>>,
+    waiting: Arc<WaitingPrompts>,
     cancel_ack: Duration,
     unexpected: watch::Sender<Option<CloseReason>>,
     /// True once the event loop ended.
@@ -701,14 +702,61 @@ impl Shared {
     }
 }
 
+/// The prompts whose turn has not started; the flag withdraws one.
+#[derive(Default)]
+struct WaitingPrompts(std::sync::Mutex<Vec<Arc<AtomicBool>>>);
+
+impl WaitingPrompts {
+    fn list(&self) -> std::sync::MutexGuard<'_, Vec<Arc<AtomicBool>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// A prompt on its way ([`SessionRuntime::announce_prompt`]). Dropped only after its S05 is
+/// committed or it is refused: whoever sees no waiting prompt and *then* reads an idle session
+/// knows that no earlier prompt can still start a turn.
+pub(crate) struct WaitingPrompt {
+    all: Arc<WaitingPrompts>,
+    withdrawn: Arc<AtomicBool>,
+}
+
+impl WaitingPrompt {
+    fn withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for WaitingPrompt {
+    fn drop(&mut self) {
+        self.all
+            .list()
+            .retain(|flag| !Arc::ptr_eq(flag, &self.withdrawn));
+    }
+}
+
+/// A prompt as the event loop gets it.
+struct PromptJob {
+    turn: TurnId,
+    text: String,
+    origin: PromptOrigin,
+    waiting: WaitingPrompt,
+    reply: oneshot::Sender<Result<StopReason, OrchestratorError>>,
+}
+
+impl PromptJob {
+    fn refuse(self, why: OrchestratorError) {
+        drop(self.waiting);
+        let _ = self.reply.send(Err(why));
+    }
+}
+
 enum LoopCmd {
     /// S05 + `session/prompt`, or `Closed` once `stopping` is set.
-    Prompt {
-        turn: TurnId,
-        text: String,
-        origin: PromptOrigin,
-        reply: oneshot::Sender<Result<StopReason, OrchestratorError>>,
-    },
+    Prompt(PromptJob),
+    /// Refuses the deferred prompt if it is withdrawn.
+    Withdraw { reply: oneshot::Sender<()> },
     /// `session/cancel` for the running turn (`target`: only if it is that turn), after
     /// [`Shared::before_cancel`].
     Cancel {
@@ -753,14 +801,6 @@ struct InFlight {
     fut: PromptFut,
 }
 
-/// A prompt that waits until the session is back in `default` mode.
-struct Deferred {
-    turn: TurnId,
-    text: String,
-    origin: PromptOrigin,
-    reply: oneshot::Sender<Result<StopReason, OrchestratorError>>,
-}
-
 /// P3-12: keeps an Antigravity session in `default` mode.
 struct KeepMode {
     guard: ModeGuard,
@@ -792,7 +832,8 @@ struct EventLoop {
     config: Option<SessionConfigReportedPayload>,
     dispatch_gate: Option<DispatchGate>,
     keep_mode: Option<KeepMode>,
-    deferred: Option<Deferred>,
+    /// Waits until the session is back in `default` mode.
+    deferred: Option<PromptJob>,
 }
 
 enum Next {
@@ -894,10 +935,14 @@ impl EventLoop {
                         break;
                     }
                 }
-                Next::ModeReset(res) => self.on_mode_reset(res).await,
+                Next::ModeReset(res) => {
+                    // The reports sent before the answer belong to the reset it answers.
+                    self.drain_events(&mut rx, &mut stashed).await;
+                    self.on_mode_reset(res).await;
+                }
                 Next::Deferred => {
-                    if let Some(d) = self.deferred.take() {
-                        self.start_prompt(d.turn, d.text, d.origin, d.reply).await;
+                    if let Some(job) = self.deferred.take() {
+                        self.start_prompt(job).await;
                     }
                 }
                 Next::Event(Some(ev)) => {
@@ -908,29 +953,26 @@ impl EventLoop {
                 // The facade always sends `Closed` last; a channel that ends without it means
                 // the connection is gone.
                 Next::Event(None) => break,
-                Next::Cmd(Some(LoopCmd::Prompt {
-                    turn,
-                    text,
-                    origin,
-                    reply,
-                })) => {
+                Next::Cmd(Some(LoopCmd::Prompt(job))) => {
                     // Refusals need no mode: `start_prompt` answers them at once.
                     let refused = self.close_handled
                         || self.prompt.is_some()
+                        || job.waiting.withdrawn()
                         || self.shared.stopping.load(Ordering::SeqCst);
                     if refused || !self.away_from_default() {
-                        self.start_prompt(turn, text, origin, reply).await;
+                        self.start_prompt(job).await;
                     } else if self.deferred.is_some() {
                         // Only after a dropped `prompt`: its turn is still to run.
-                        let _ = reply.send(Err(OrchestratorError::NotIdle(SessionState::Active)));
+                        job.refuse(OrchestratorError::NotIdle(SessionState::Active));
                     } else {
-                        self.deferred = Some(Deferred {
-                            turn,
-                            text,
-                            origin,
-                            reply,
-                        });
+                        self.deferred = Some(job);
                     }
+                }
+                Next::Cmd(Some(LoopCmd::Withdraw { reply })) => {
+                    if let Some(job) = self.deferred.take_if(|job| job.waiting.withdrawn()) {
+                        job.refuse(OrchestratorError::Withdrawn);
+                    }
+                    let _ = reply.send(());
                 }
                 Next::Cmd(Some(LoopCmd::Cancel { target, reply })) => {
                     let _ = reply.send(self.send_cancel(target.as_ref()).await);
@@ -950,6 +992,29 @@ impl EventLoop {
         }
         self.answer_prompt_closed();
         self.shared.loop_done.send_replace(true);
+    }
+
+    /// Handles every event that is already queued. A queued `Closed` is left in `stashed`: it
+    /// happened after the answer the caller is about to handle.
+    async fn drain_events(
+        &mut self,
+        rx: &mut mpsc::Receiver<AcpEvent>,
+        stashed: &mut Option<AcpEvent>,
+    ) {
+        loop {
+            let ev = match stashed.take() {
+                Some(ev) => ev,
+                None => match rx.try_recv() {
+                    Ok(ev) => ev,
+                    Err(_) => break,
+                },
+            };
+            if matches!(ev, AcpEvent::Closed { .. }) {
+                *stashed = Some(ev);
+                break;
+            }
+            self.on_event(ev, rx, stashed).await;
+        }
     }
 
     /// Returns true when the loop must stop (after a `Closed`).
@@ -1393,24 +1458,23 @@ impl EventLoop {
     /// `LoopCmd::Prompt`: the only place a turn starts and `session/prompt` is sent.
     ///
     /// Refused with `Closed`, nothing written, once `stopping` / `closing` is set or a close was
-    /// handled; `NotIdle` while a turn runs (for example the turn of a dropped `prompt`).
+    /// handled; `Withdrawn` once it is withdrawn; `NotIdle` while a turn runs (for example the
+    /// turn of a dropped `prompt`).
     /// Otherwise, in order: the text received between turns is flushed (no `turn_id`) and the
     /// governor's per-turn state is reset; a prompt that is not the user's asks the dispatch
     /// gate (`DispatchRefused`: nothing written or sent); S05 + `prompt_submitted` in one transaction (state and
     /// `stopping` read inside: persist_then_act); then the prompt future is polled once, which
     /// queues `session/prompt` on the connection before this loop looks at its next command.
-    async fn start_prompt(
-        &mut self,
-        turn: TurnId,
-        text: String,
-        origin: PromptOrigin,
-        reply: oneshot::Sender<Result<StopReason, OrchestratorError>>,
-    ) {
+    async fn start_prompt(&mut self, job: PromptJob) {
         if self.close_handled
             || self.shared.stopping.load(Ordering::SeqCst)
             || self.shared.closing.load(Ordering::SeqCst)
         {
-            let _ = reply.send(Err(OrchestratorError::Closed));
+            job.refuse(OrchestratorError::Closed);
+            return;
+        }
+        if job.waiting.withdrawn() {
+            job.refuse(OrchestratorError::Withdrawn);
             return;
         }
         if self.prompt.is_some() {
@@ -1419,11 +1483,11 @@ impl EventLoop {
                 .info()
                 .await
                 .map_or(SessionState::Active, |i| i.state);
-            let _ = reply.send(Err(OrchestratorError::NotIdle(state)));
+            job.refuse(OrchestratorError::NotIdle(state));
             return;
         }
         let stopping = Arc::clone(&self.shared.stopping);
-        let (t, raw) = (turn.clone(), text.clone());
+        let (t, raw, origin) = (job.turn.clone(), job.text.clone(), job.origin);
         let gate = self
             .dispatch_gate
             .clone()
@@ -1458,16 +1522,20 @@ impl EventLoop {
         };
         match submitted {
             Ok(None) => {}
-            Ok(Some(refused)) => {
-                let _ = reply.send(Err(refused));
-                return;
-            }
-            Err(e) => {
-                let _ = reply.send(Err(e));
+            Ok(Some(refused)) | Err(refused) => {
+                job.refuse(refused);
                 return;
             }
         }
+        let PromptJob {
+            turn,
+            text,
+            waiting,
+            reply,
+            ..
+        } = job;
         self.set_turn(Some(turn));
+        drop(waiting);
         self.cancel_sent = false;
         self.write_error = None;
         let conn = Arc::clone(&self.shared.conn);
@@ -1490,22 +1558,8 @@ impl EventLoop {
         };
         match res {
             Ok(stop) => {
-                // Every update sent before the response is queued: handle it first. A `Closed`
-                // that is already queued happened after the response; it waits for the turn end.
-                loop {
-                    let ev = match stashed.take() {
-                        Some(ev) => ev,
-                        None => match rx.try_recv() {
-                            Ok(ev) => ev,
-                            Err(_) => break,
-                        },
-                    };
-                    if matches!(ev, AcpEvent::Closed { .. }) {
-                        *stashed = Some(ev);
-                        break;
-                    }
-                    self.on_event(ev, rx, stashed).await;
-                }
+                // Every update sent before the response is queued: handle it first.
+                self.drain_events(rx, stashed).await;
                 // One of those updates ended the session (`fail_mode`).
                 if self.close_handled {
                     let _ = reply.send(Err(OrchestratorError::Closed));
@@ -1693,8 +1747,8 @@ impl EventLoop {
         if let Some(p) = self.prompt.take() {
             let _ = p.reply.send(Err(OrchestratorError::Closed));
         }
-        if let Some(d) = self.deferred.take() {
-            let _ = d.reply.send(Err(OrchestratorError::Closed));
+        if let Some(job) = self.deferred.take() {
+            job.refuse(OrchestratorError::Closed);
         }
         self.set_turn(None);
     }
@@ -2388,6 +2442,7 @@ impl SessionRuntime {
             closing,
             stopping: Arc::new(AtomicBool::new(false)),
             current_turn: std::sync::Mutex::new(None),
+            waiting: Arc::default(),
             cancel_ack: cfg.timeouts.cancel_ack,
             unexpected,
             loop_done,
@@ -2434,6 +2489,7 @@ impl SessionRuntime {
     ///   prompt in one step, so a prompt that it sent is always ahead of `shutdown`'s
     ///   `session/cancel`; that turn then ends `cancelled` (or through H2's timeout).
     /// - `Err(NotIdle)` while another turn runs.
+    /// - `Err(Withdrawn)` after [`withdraw_waiting`](Self::withdraw_waiting).
     /// - Cancel-safe: the prompt is handed to the event loop without an await, so dropping this
     ///   future never leaves the session `active` without a running turn. A dropped call's turn
     ///   still runs to its end (S09 / S15); only its answer is lost, and a `prompt` issued before
@@ -2442,6 +2498,47 @@ impl SessionRuntime {
         &self,
         text: &str,
         origin: PromptOrigin,
+    ) -> Result<(TurnId, StopReason), OrchestratorError> {
+        self.prompt_announced(text, origin, self.announce_prompt())
+            .await
+    }
+
+    /// Counts a prompt as waiting before the task that sends it runs
+    /// ([`prompt_announced`](Self::prompt_announced)).
+    pub(crate) fn announce_prompt(&self) -> WaitingPrompt {
+        let all = Arc::clone(&self.shared.waiting);
+        let withdrawn = Arc::new(AtomicBool::new(false));
+        all.list().push(Arc::clone(&withdrawn));
+        WaitingPrompt { all, withdrawn }
+    }
+
+    /// Whether a prompt was handed over whose turn has not started, for example because the
+    /// agent is not back in `default` mode. Read it **before** the session state: S05 is
+    /// committed before the prompt stops waiting.
+    #[must_use]
+    pub fn prompt_waiting(&self) -> bool {
+        !self.shared.waiting.list().is_empty()
+    }
+
+    /// Withdraws the prompts that wait now (`Err(Withdrawn)`, never written or sent). A turn that
+    /// one of them started meanwhile is cancelled.
+    pub async fn withdraw_waiting(&self) -> Result<(), OrchestratorError> {
+        for flag in self.shared.waiting.list().iter() {
+            flag.store(true, Ordering::SeqCst);
+        }
+        let (reply, answer) = oneshot::channel();
+        if self.cmds.send(LoopCmd::Withdraw { reply }).is_ok() {
+            let _ = answer.await;
+        }
+        self.cancel().await
+    }
+
+    /// [`prompt`](Self::prompt) for a prompt that is already announced.
+    pub(crate) async fn prompt_announced(
+        &self,
+        text: &str,
+        origin: PromptOrigin,
+        waiting: WaitingPrompt,
     ) -> Result<(TurnId, StopReason), OrchestratorError> {
         let _turn = self.turn_lock.lock().await;
         if self.shared.stopping.load(Ordering::SeqCst)
@@ -2452,12 +2549,13 @@ impl SessionRuntime {
         }
         let turn = TurnId::generate();
         let (reply, answer) = oneshot::channel();
-        let cmd = LoopCmd::Prompt {
+        let cmd = LoopCmd::Prompt(PromptJob {
             turn: turn.clone(),
             text: text.to_owned(),
             origin,
+            waiting,
             reply,
-        };
+        });
         if self.cmds.send(cmd).is_err() {
             return Err(OrchestratorError::Closed);
         }

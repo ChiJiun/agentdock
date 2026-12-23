@@ -357,6 +357,99 @@ async fn repeated_mode_switch_fails_session() {
     }
 }
 
+/// The same switch reported a second time by the `mode` option, right before the reset is
+/// answered, is not another switch: three of them fit in the cap of three.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn switch_reported_twice_counts_once() {
+    let s = launch_agy("agy-mirror", "1.5.30;start=default;mirror=option").await;
+    s.prompt("DRIFT: 3\nSAY: done").await.unwrap();
+    assert_eq!(s.prompt("SAY: more").await.unwrap(), StopReason::EndTurn);
+    assert_eq!(mode_warnings(&s.sid).len(), 3);
+    s.close().await;
+}
+
+/// Also a prompt that has not reached the event loop yet (here: queued behind the first one).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn withdrawn_prompts_never_reach_the_agent() {
+    let dir = TempDir::new("agy-withdraw");
+    let hold = dir.path().join("hold");
+    let arg = format!("1.5.30;start=default;hold={}", hold.display());
+    let s = launch_agy("agy-withdraw", &arg).await;
+    s.prompt("SAY: one\nDRIFT-AFTER: 1").await.unwrap();
+    s.wait("the reset request", |s| {
+        count(&s.received(), SET_DEFAULT) == 2
+    })
+    .await;
+    let withdraw = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(s.rt().prompt_waiting());
+        s.rt().withdraw_waiting().await.unwrap();
+    };
+    let (a, b, ()) = tokio::join!(s.prompt("SAY: a"), s.prompt("SAY: b"), withdraw);
+    for refused in [a, b] {
+        assert!(
+            matches!(refused, Err(OrchestratorError::Withdrawn)),
+            "{refused:?}"
+        );
+    }
+    assert!(!s.rt().prompt_waiting());
+    std::fs::write(&hold, "").unwrap();
+    assert_eq!(s.prompt("SAY: c").await.unwrap(), StopReason::EndTurn);
+    assert_eq!(count(&s.received(), "session/prompt"), 2);
+    s.close().await;
+}
+
+/// The reset is refused while an approval waits: it is cancelled before the session fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_reset_closes_the_pending_approval() {
+    let service = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&service);
+    let s = launch_as(
+        "agy-pending",
+        AGY,
+        Some("1.5.30;start=default;reset=refuse"),
+        |env| {
+            let svc = Arc::new(ApprovalService::new(
+                Arc::clone(&env.store),
+                env.dir.path().join("policy.json"),
+                Arc::new(SystemClock),
+                DEFAULT_ACP_TTL,
+            ));
+            *slot.lock().unwrap() = Some(Arc::clone(&svc));
+            svc
+        },
+        |_| {},
+    )
+    .await;
+    let svc = service.lock().unwrap().take().unwrap();
+    s.env.set_running();
+    let when = s.env.dir.path().join("drift now");
+    let text = format!("REVIEW: call approved\nDRIFT-WHEN: {}", when.display());
+    let drift = async {
+        let deadline = Instant::now() + LONG;
+        while svc.pending(&s.env.task).await.unwrap().is_empty() {
+            assert!(Instant::now() < deadline, "no pending approval");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::write(&when, "").unwrap();
+    };
+    let (turn, ()) = tokio::join!(s.prompt(&text), drift);
+    assert!(matches!(turn, Err(OrchestratorError::Closed)), "{turn:?}");
+    assert_eq!(s.failure()["code"], "agent_mode_reset_failed");
+    assert!(svc.pending(&s.env.task).await.unwrap().is_empty());
+    let evs = s.env.events();
+    let resolved: Vec<_> = evs
+        .iter()
+        .filter(|e| e.event_type.as_str() == "approval.resolved")
+        .map(|e| (e.actor.kind.as_str(), e.payload["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(resolved, [("orchestrator", "cancelled")]);
+    let task = s.env.store.task(&s.env.task).unwrap().unwrap();
+    assert_eq!(task.state, TaskState::Interrupted);
+    let _ = s.rt().shutdown(SessionOutcome::Failed).await;
+    assert_replays(&s.env.store);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn other_adapters_keep_their_mode() {
     let env = Env::new("agy-others");
@@ -616,7 +709,7 @@ impl Fx {
 
         let exe = unique_mock_copy(&dir, tag);
         let record = app_data.join("received.ndjson");
-        let args = ["--scenario", "agy-like", "--arg", "1.5.30", "--record"];
+        let args = ["acp", "--scenario", "agy-like", "--arg", "1.5.30"];
         let adapter = Arc::new(Mutex::new(AdapterConfig {
             id: AGY.into(),
             label: "Antigravity".into(),
@@ -626,7 +719,7 @@ impl Fx {
             args: args
                 .into_iter()
                 .map(str::to_owned)
-                .chain([record.to_string_lossy().into_owned()])
+                .chain(["--record".into(), record.to_string_lossy().into_owned()])
                 .collect(),
             auth_env_names: vec![],
             extra_env: vec![],
@@ -667,6 +760,26 @@ impl Fx {
 
     fn confirm(&self, version: Option<u32>) {
         self.adapter.lock().unwrap().terms_ack_version = version;
+    }
+
+    /// `--arg` of the agents started from now on.
+    fn mock_arg(&self, arg: &str) {
+        self.adapter.lock().unwrap().args[4] = arg.into();
+    }
+
+    /// A `running` task whose session is idle in another mode; the reset is not answered until
+    /// the returned file exists.
+    async fn away_between_turns(&self) -> (TaskId, PathBuf) {
+        let hold = self.app_data.join("answer-the-reset");
+        self.mock_arg(&format!("1.5.30;start=default;hold={}", hold.display()));
+        let (task, _) = self.running_idle().await;
+        let drift = "SAY: two\nDRIFT-AFTER: 1";
+        self.svc.prompt(&task, drift).await.unwrap();
+        self.wait("the reset request", |fx| {
+            count(&received(&fx.record), SET_DEFAULT) == 2 && fx.sessions_idle(&task)
+        })
+        .await;
+        (task, hold)
     }
 
     async fn try_create(&self) -> Result<TaskId, TaskError> {
@@ -797,9 +910,14 @@ async fn unconfirmed_terms_cannot_create_task() {
     fx.adapter.lock().unwrap().permission_mode = Some("auto".into());
     let err = fx.try_create().await.unwrap_err();
     assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    fx.adapter.lock().unwrap().permission_mode = Some("default".into());
+    let good = fx.adapter.lock().unwrap().args.clone();
+    fx.adapter.lock().unwrap().args = vec!["/c".into(), "agy acp".into()];
+    let err = fx.try_create().await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
     assert!(all_events(&fx.store).is_empty(), "nothing was written");
 
-    fx.adapter.lock().unwrap().permission_mode = Some("default".into());
+    fx.adapter.lock().unwrap().args = good;
     let (task, _) = fx.running_idle().await;
     fx.finish(&task).await;
 }
@@ -838,7 +956,7 @@ async fn unconfirmed_terms_block_retry() {
     let fx = Fx::new("agy-retry", TaskTestHooks::default()).await;
     let good = fx.adapter.lock().unwrap().args.clone();
     // A version that is refused after `initialize` fails the task.
-    fx.adapter.lock().unwrap().args[3] = "1.5.29".into();
+    fx.mock_arg("1.5.29");
     let task = fx.try_create().await.unwrap();
     fx.wait_state(&task, TaskState::Failed).await;
     assert_eq!(received(&fx.record), ["initialize"]);
@@ -993,4 +1111,113 @@ async fn confirmation_removed_blocks_orchestrator_prompt() {
         .await;
         fx.finish(&task).await;
     }
+}
+
+fn not_idle(result: Result<(), TaskError>) -> bool {
+    matches!(
+        result,
+        Err(TaskError::Session(OrchestratorError::NotIdle(_)))
+    )
+}
+
+/// A prompt that waits for the reset is a turn to come: the task does not enter `verifying`
+/// under it and takes no second prompt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_prompt_blocks_implementation_done() {
+    let fx = Fx::new("agy-done", TaskTestHooks::default()).await;
+    let (task, hold) = fx.away_between_turns().await;
+    fx.svc.prompt(&task, "SAY: three").await.unwrap();
+    assert!(not_idle(fx.svc.implementation_done(&task, None).await));
+    assert!(not_idle(fx.svc.prompt(&task, "SAY: four").await));
+    assert_eq!(fx.state(&task), TaskState::Running);
+
+    std::fs::write(&hold, "").unwrap();
+    fx.wait("the waiting turn", |fx| {
+        fx.prompts(&task).len() == 3 && fx.sessions_idle(&task)
+    })
+    .await;
+    fx.svc.implementation_done(&task, None).await.unwrap();
+    assert_eq!(count(&received(&fx.record), "session/prompt"), 3);
+    fx.finish(&task).await;
+}
+
+/// The last look, inside T13: a prompt handed over after the first check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_handed_over_before_t13_blocks_it() {
+    let late: Arc<OnceLock<(TaskService, TaskId)>> = Arc::default();
+    let hooks = TaskTestHooks {
+        done_before_t13: Some({
+            let late = late.clone();
+            Arc::new(move || {
+                let late = late.clone();
+                Box::pin(async move {
+                    let (svc, task) = late.get().unwrap();
+                    svc.prompt_without_task_lock(task, "SAY: late")
+                        .await
+                        .unwrap();
+                })
+            })
+        }),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::new("agy-t13", hooks).await;
+    let (task, hold) = fx.away_between_turns().await;
+    let _ = late.set((fx.svc.clone(), task.clone()));
+    assert!(not_idle(fx.svc.implementation_done(&task, None).await));
+    assert_eq!(fx.state(&task), TaskState::Running);
+    std::fs::write(&hold, "").unwrap();
+    fx.wait("the late turn", |fx| {
+        fx.prompts(&task).len() == 3 && fx.sessions_idle(&task)
+    })
+    .await;
+    fx.finish(&task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_withdraws_the_waiting_prompt() {
+    let fx = Fx::new("agy-stop", TaskTestHooks::default()).await;
+    let (task, hold) = fx.away_between_turns().await;
+    fx.svc.prompt(&task, "SAY: withdrawn").await.unwrap();
+    fx.svc.stop_turn(&task).await.unwrap();
+    let again = fx.svc.stop_turn(&task).await;
+    assert!(matches!(again, Err(TaskError::NoLiveTurn)), "{again:?}");
+    assert_eq!(fx.state(&task), TaskState::Running);
+
+    std::fs::write(&hold, "").unwrap();
+    fx.svc.prompt(&task, "SAY: later").await.unwrap();
+    fx.wait("the later turn", |fx| {
+        fx.prompts(&task).len() == 3 && fx.sessions_idle(&task)
+    })
+    .await;
+    let sent = std::fs::read_to_string(&fx.record).unwrap();
+    assert!(sent.contains("SAY: later") && !sent.contains("SAY: withdrawn"));
+    assert_eq!(count(&received(&fx.record), "session/cancel"), 0);
+    fx.finish(&task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_can_be_resumed_after_a_failed_reset() {
+    let fx = Fx::new("agy-failed", TaskTestHooks::default()).await;
+    fx.mock_arg("1.5.30;start=default;reset=refuse");
+    let (task, session) = fx.running_idle().await;
+    fx.svc
+        .prompt(&task, "SAY: x\nDRIFT-AFTER: 1")
+        .await
+        .unwrap();
+    fx.wait_state(&task, TaskState::Interrupted).await;
+    assert_eq!(fx.interruption(&task).0, "session_unavailable");
+    let failed = all_events(&fx.store)
+        .into_iter()
+        .find(|e| e.session_id.as_ref() == Some(&session) && e.payload["to"] == "failed")
+        .expect("the session failed");
+    assert_eq!(failed.payload["error"]["code"], "agent_mode_reset_failed");
+
+    fx.svc.resume(&task).await.unwrap();
+    fx.wait("the handoff's turn", |fx| {
+        fx.prompts(&task) == ["orchestrator", "user", "handoff"] && fx.sessions_idle(&task)
+    })
+    .await;
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert_eq!(fx.store.sessions_of(&task).unwrap().len(), 2);
+    fx.finish(&task).await;
 }

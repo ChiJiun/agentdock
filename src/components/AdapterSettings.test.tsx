@@ -613,6 +613,18 @@ describe('AdapterSettings', () => {
     expect(page.querySelector('[data-adapter-issue]')).toBeNull();
   });
 
+  it('an entry that does not start with "acp" shows why, in both languages, and its fix starts with "acp"', async () => {
+    const wrapped = agy({ permission_mode: 'default', launch: { type: 'executable', program: 'C:\\Windows\\System32\\cmd.exe' }, args: ['/c', 'agy --dangerously-skip-permissions acp'] });
+    backend({ adapters_list: () => ({ version: 1, adapters: [wrapped], issues: { antigravity: 'adapter_first_arg_fixed' } }) });
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = await render(locale);
+      expect(row(page, 'antigravity').querySelector('[data-adapter-issue]')?.textContent).toContain(catalog['adapters.error.adapter_first_arg_fixed']);
+      await click(button(row(page, 'antigravity'), catalog['adapters.issue.fix']));
+      expect(calls('adapter_launch_preview').at(-1)).toEqual({ config: { ...wrapped, args: ['acp'] } });
+      act(() => root?.unmount());
+    }
+  });
+
   it('fixing the mode of a tested entry clears the old refusal of that row', async () => {
     let stored: AdapterConfig[] = [agy({})];
     let issues: Record<string, string> = { antigravity: 'adapter_mode_fixed' };
@@ -646,7 +658,7 @@ describe('AdapterSettings', () => {
 
   const terms = (page: HTMLElement, id = 'antigravity') => row(page, id).querySelector<HTMLElement>('[data-adapter-terms]');
   const POINTS = [
-    'adapters.terms.official', 'adapters.terms.sharing', 'adapters.terms.automation', 'adapters.terms.experimental', 'adapters.terms.settings',
+    'adapters.terms.official', 'adapters.terms.sharing', 'adapters.terms.automation', 'adapters.terms.experimental', 'adapters.terms.tempFolder', 'adapters.terms.settings',
   ] as const;
 
   it('an unconfirmed Antigravity entry shows the terms, the risk and both links, and only that row', async () => {
@@ -730,6 +742,15 @@ describe('AdapterSettings', () => {
   it('fixEntry leaves other agents their id and mode', () => {
     const codex = { ...detected.suggested, args: ['--dangerously-bypass-approvals-and-sandbox', '--label=dangerously'], permission_mode: 'plan' };
     expect(fixEntry(codex, [codex], false)).toEqual({ ...codex, args: ['--label=dangerously'] });
+  });
+
+  it('fixEntry starts an Antigravity entry with "acp", drops what came before it and keeps what follows', () => {
+    const fixed = (args: string[]) => fixEntry(agy({ args }), [], false).args;
+    expect(fixed([])).toEqual(['acp']);
+    expect(fixed(['ACP'])).toEqual(['acp']);
+    expect(fixed(['--debug', 'acp', '--label', 'x'])).toEqual(['acp', '--label', 'x']);
+    expect(fixed(['acp', '--label', 'acp'])).toEqual(['acp', '--label', 'acp']);
+    expect(fixEntry(agy({ id: 'my-agy', args: ['--dangerously-x', 'acp'] }), [], true).args).toEqual(['acp']);
   });
 
   it('the manual form sets the fixed mode for an Antigravity id', async () => {
