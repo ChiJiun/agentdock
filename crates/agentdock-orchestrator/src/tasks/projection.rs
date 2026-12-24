@@ -14,7 +14,8 @@
 //! `Pending`, any non-passed finished check is `Failure`, and `Success`
 //! needs at least one CI check with every CI check passed. `HeadChanged`
 //! and `Unavailable` are live-only observations; they arrive through
-//! `live_status` and override the durable derivation.
+//! `live_status` and override the durable derivation. `accept` needs both to
+//! be `Success`: a live success never hides a run that failed in this round.
 
 use agentdock_core::payload::TaskStateChangedPayload;
 use agentdock_core::{
@@ -72,6 +73,9 @@ pub struct CiCheckView {
     pub name: String,
     pub state: CheckState,
     pub exit_code: Option<i64>,
+    /// GitHub's page of the run. [`CheckRow`] does not carry it: the command that returns the
+    /// view fills it in.
+    pub url: Option<String>,
 }
 
 /// Rust-computed action availability. Only `accept` is a user action;
@@ -111,6 +115,8 @@ pub enum ActionReason {
     NoChecks,
     HeadChanged,
     CiUnavailable,
+    /// CI is green now, but a check run of this stay in `ci` did not pass.
+    EarlierFailure,
 }
 
 /// Derives the phase view. Pure: same inputs, same view.
@@ -121,10 +127,8 @@ pub fn project_phase(inputs: &PhaseInputs<'_>) -> PrCiPhaseView {
         .iter()
         .filter(|c| c.origin == CheckOrigin::Ci && c.started_seq > since)
         .collect();
-    let status = inputs
-        .live_status
-        .cloned()
-        .unwrap_or_else(|| durable_status(&ci_checks));
+    let durable = durable_status(&ci_checks);
+    let status = inputs.live_status.unwrap_or(&durable).clone();
 
     let phase = match inputs.task_state {
         TaskState::Pr => PhaseView::Pr {
@@ -138,6 +142,7 @@ pub fn project_phase(inputs: &PhaseInputs<'_>) -> PrCiPhaseView {
                     name: c.name.clone(),
                     state: c.state,
                     exit_code: c.exit_code,
+                    url: None,
                 })
                 .collect(),
         },
@@ -148,7 +153,7 @@ pub fn project_phase(inputs: &PhaseInputs<'_>) -> PrCiPhaseView {
     let actions = PhaseActions {
         publish: publish_action(inputs),
         repair: repair_action(inputs.task_state, &status),
-        accept: accept_action(inputs.task_state, &status),
+        accept: accept_action(inputs.task_state, &durable, inputs.live_status),
     };
     PrCiPhaseView {
         task_state: inputs.task_state,
@@ -255,17 +260,25 @@ fn repair_action(state: TaskState, status: &CiStatus) -> ActionView {
     }
 }
 
-fn accept_action(state: TaskState, status: &CiStatus) -> ActionView {
-    let (available, reason) = if state != TaskState::Ci {
-        (false, Some(ActionReason::WrongState))
-    } else if matches!(status, CiStatus::Success) {
-        (true, None)
+/// Both must be green: `ci_checks_passed` counts every recorded run of this stay in `ci`, so the
+/// store refuses T39 after a failed run even when GitHub's rerun passed.
+fn accept_action(state: TaskState, durable: &CiStatus, live: Option<&CiStatus>) -> ActionView {
+    let reason = if state != TaskState::Ci {
+        Some(ActionReason::WrongState)
     } else {
-        (false, Some(status_reason(status)))
+        match (durable, live) {
+            (CiStatus::Success, None | Some(CiStatus::Success)) => None,
+            (CiStatus::Failure { .. }, Some(CiStatus::Success)) => {
+                Some(ActionReason::EarlierFailure)
+            }
+            (status, None | Some(CiStatus::Success)) | (_, Some(status)) => {
+                Some(status_reason(status))
+            }
+        }
     };
     ActionView {
         actor: ActionActor::User,
-        available,
+        available: reason.is_none(),
         reason,
     }
 }
@@ -388,12 +401,14 @@ mod tests {
                     CiCheckView {
                         name: "build".to_owned(),
                         state: CheckState::Passed,
-                        exit_code: None
+                        exit_code: None,
+                        url: None,
                     },
                     CiCheckView {
                         name: "test".to_owned(),
                         state: CheckState::Failed,
-                        exit_code: None
+                        exit_code: None,
+                        url: None,
                     },
                 ]
             }
@@ -437,7 +452,8 @@ mod tests {
                 checks: vec![CiCheckView {
                     name: "test".to_owned(),
                     state: CheckState::Passed,
-                    exit_code: None
+                    exit_code: None,
+                    url: None,
                 }]
             }
         );
@@ -461,6 +477,55 @@ mod tests {
         });
         assert_eq!(accept_refusal(&v), Some(ActionReason::HeadChanged));
         assert!(!v.actions.repair.available);
+    }
+
+    /// `ci_checks_passed` counts every run of this stay in `ci`: after a rerun on GitHub the live
+    /// status is green, and the store still refuses T39.
+    #[test]
+    fn accept_needs_every_recorded_run() {
+        let live_view = |checks: &[CheckRow], live: &CiStatus| {
+            project_phase(&PhaseInputs {
+                task_state: TaskState::Ci,
+                checks,
+                live_status: Some(live),
+                publish_blockers: None,
+                entered_ci_seq: None,
+            })
+        };
+        let rerun = [
+            check_at("ci / test", CheckOrigin::Ci, CheckState::Failed, 3),
+            check_at("ci / test", CheckOrigin::Ci, CheckState::Passed, 9),
+        ];
+        let v = live_view(&rerun, &CiStatus::Success);
+        assert!(!v.actions.accept.available);
+        assert_eq!(accept_refusal(&v), Some(ActionReason::EarlierFailure));
+        assert_eq!(
+            serde_json::to_value(v.actions.accept.reason).unwrap(),
+            "earlier_failure"
+        );
+
+        // GitHub is green, the store does not have it (all) yet.
+        let running = [check("ci / test", CheckOrigin::Ci, CheckState::Running)];
+        let v = live_view(&running, &CiStatus::Success);
+        assert_eq!(accept_refusal(&v), Some(ActionReason::CiPending));
+        let v = live_view(&[], &CiStatus::Success);
+        assert_eq!(accept_refusal(&v), Some(ActionReason::NoChecks));
+
+        // Both green, and a live status that is not green wins over a green store.
+        let passed = [check("ci / test", CheckOrigin::Ci, CheckState::Passed)];
+        assert_eq!(
+            accept_refusal(&live_view(&passed, &CiStatus::Success)),
+            None
+        );
+        let v = live_view(&passed, &CiStatus::Pending);
+        assert_eq!(accept_refusal(&v), Some(ActionReason::CiPending));
+        let v = live_view(
+            &rerun,
+            &CiStatus::Unavailable {
+                consecutive_failures: 1,
+            },
+        );
+        assert_eq!(accept_refusal(&v), Some(ActionReason::CiUnavailable));
     }
 
     #[test]

@@ -86,6 +86,17 @@ impl CiFlowState {
         }
     }
 
+    /// [`Self::new`] with the checks this stay in `ci` already recorded (after a restart).
+    pub fn with_known(
+        expected_head: impl Into<String>,
+        known: BTreeMap<String, KnownCheck>,
+    ) -> Self {
+        Self {
+            known,
+            ..Self::new(expected_head)
+        }
+    }
+
     pub fn expected_head(&self) -> &str {
         &self.expected_head
     }
@@ -226,15 +237,19 @@ pub fn diff_ci_checks(
     snapshot: &CiSnapshot,
 ) -> Vec<CiEventPlan> {
     let mut plans = Vec::new();
-    for check in &snapshot.checks {
+    for (key, check) in merged(&snapshot.checks) {
         if check.bucket == CiBucket::Skipping {
             continue;
         }
-        let key = check_key(check);
         let finish = terminal_state(check.bucket);
+        let start = |key: &str| CiEventPlan::Start {
+            key: key.to_owned(),
+            name: key.to_owned(),
+            url: check.link.clone(),
+        };
         match known.get(&key) {
             None => {
-                plans.push(start_plan(&key, check));
+                plans.push(start(&key));
                 if let Some(state) = finish {
                     plans.push(CiEventPlan::Finish { key, state });
                 }
@@ -248,7 +263,7 @@ pub fn diff_ci_checks(
                 // P8-4: a re-run starts a new id only when the bucket returns
                 // to pending; a repeated terminal snapshot is idempotent.
                 if finish.is_none() {
-                    plans.push(start_plan(&key, check));
+                    plans.push(start(&key));
                 }
             }
         }
@@ -269,14 +284,6 @@ pub async fn read_ci_snapshot(
     ci_for_pr(gh, cwd, repo, number, expected_head, env).await
 }
 
-fn start_plan(key: &str, check: &CiCheck) -> CiEventPlan {
-    CiEventPlan::Start {
-        key: key.to_string(),
-        name: check.name.clone(),
-        url: check.link.clone(),
-    }
-}
-
 fn terminal_state(bucket: CiBucket) -> Option<CheckFinishState> {
     match bucket {
         CiBucket::Pass => Some(CheckFinishState::Passed),
@@ -286,23 +293,50 @@ fn terminal_state(bucket: CiBucket) -> Option<CheckFinishState> {
     }
 }
 
-fn check_key(check: &CiCheck) -> String {
-    format!(
-        "{}\u{1f}{}",
-        check.workflow.as_deref().unwrap_or_default(),
-        check.name
-    )
+/// Longest `CheckStartedPayload.name` in `agentdock.schema.json`.
+const MAX_LABEL_CHARS: usize = 256;
+
+/// `workflow / name`, or the name alone: both the key of a check and its recorded name, so the
+/// known checks can be rebuilt from the store. Labels that become equal (cut, or a `/` in a name)
+/// are one check, whose worst row counts.
+pub(crate) fn check_label(check: &CiCheck) -> String {
+    let label = match &check.workflow {
+        Some(workflow) if !workflow.is_empty() => format!("{workflow} / {}", check.name),
+        _ => check.name.clone(),
+    };
+    label.chars().take(MAX_LABEL_CHARS).collect()
+}
+
+/// One row per label, the worst bucket wins. `gh` lists a workflow triggered by both `push` and
+/// `pull_request` twice.
+fn merged(checks: &[CiCheck]) -> BTreeMap<String, CiCheck> {
+    let mut rows: BTreeMap<String, CiCheck> = BTreeMap::new();
+    for check in checks {
+        let worst = rows
+            .entry(check_label(check))
+            .or_insert_with(|| check.clone());
+        if severity(check.bucket) > severity(worst.bucket) {
+            *worst = check.clone();
+        }
+    }
+    rows
+}
+
+fn severity(bucket: CiBucket) -> u8 {
+    match bucket {
+        CiBucket::Skipping => 0,
+        CiBucket::Pass => 1,
+        CiBucket::Pending => 2,
+        CiBucket::Cancel => 3,
+        CiBucket::Fail => 4,
+    }
 }
 
 fn failed_names(snapshot: &CiSnapshot) -> Vec<String> {
-    snapshot
-        .checks
-        .iter()
-        .filter(|c| matches!(c.bucket, CiBucket::Fail | CiBucket::Cancel))
-        .map(|c| match &c.workflow {
-            Some(workflow) if !workflow.is_empty() => format!("{workflow} / {}", c.name),
-            _ => c.name.clone(),
-        })
+    merged(&snapshot.checks)
+        .into_iter()
+        .filter(|(_, c)| matches!(c.bucket, CiBucket::Fail | CiBucket::Cancel))
+        .map(|(label, _)| label)
         .collect()
 }
 
@@ -336,7 +370,7 @@ mod tests {
 
     fn known(finished: bool) -> BTreeMap<String, KnownCheck> {
         BTreeMap::from([(
-            check_key(&check("build", Some("ci"), CiBucket::Pending)),
+            "ci / build".to_owned(),
             KnownCheck {
                 check_id: CheckId::generate(),
                 finished,
@@ -493,6 +527,108 @@ mod tests {
             })
             .collect();
         assert_ne!(keys[0], keys[1]);
+    }
+
+    fn started_names(plans: &[CiEventPlan]) -> Vec<&str> {
+        plans
+            .iter()
+            .filter_map(|p| match p {
+                CiEventPlan::Start { name, .. } => Some(name.as_str()),
+                CiEventPlan::Finish { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn same_name_in_two_workflows_keeps_both_names() {
+        let plans = diff_ci_checks(
+            &BTreeMap::new(),
+            &snapshot(
+                vec![
+                    check("build", Some("A"), CiBucket::Pending),
+                    check("build", Some("B"), CiBucket::Pending),
+                    check("build", None, CiBucket::Pending),
+                ],
+                CiVerdict::Pending,
+            ),
+        );
+        assert_eq!(started_names(&plans), ["A / build", "B / build", "build"]);
+    }
+
+    /// A workflow triggered by both `push` and `pull_request` gives two rows with one label.
+    #[test]
+    fn two_rows_of_one_label_make_one_check() {
+        let mut flow = CiFlowState::new(SHA_A);
+        let rows = |a, b, verdict| {
+            snapshot(
+                vec![check("build", Some("ci"), a), check("build", Some("ci"), b)],
+                verdict,
+            )
+        };
+        let first = flow.observe_snapshot(&rows(
+            CiBucket::Pending,
+            CiBucket::Pending,
+            CiVerdict::Pending,
+        ));
+        assert_eq!(started_names(&first.plans), ["ci / build"]);
+        assert_eq!(first.plans.len(), 1);
+        flow.record_started("ci / build", CheckId::generate());
+
+        let half =
+            flow.observe_snapshot(&rows(CiBucket::Pass, CiBucket::Pending, CiVerdict::Pending));
+        assert!(half.plans.is_empty(), "{:?}", half.plans);
+
+        for (a, b) in [
+            (CiBucket::Pass, CiBucket::Fail),
+            (CiBucket::Fail, CiBucket::Pass),
+            (CiBucket::Fail, CiBucket::Fail),
+        ] {
+            let done = flow
+                .clone()
+                .observe_snapshot(&rows(a, b, CiVerdict::Failure));
+            assert_eq!(
+                done.plans,
+                [CiEventPlan::Finish {
+                    key: "ci / build".to_owned(),
+                    state: CheckFinishState::Failed,
+                }]
+            );
+            assert_eq!(
+                done.status,
+                CiStatus::Failure {
+                    failed: vec!["ci / build".to_owned()]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_worst_bucket_of_a_label_wins() {
+        use CiBucket::*;
+        let worst_first = [Fail, Cancel, Pending, Pass, Skipping];
+        for (i, worse) in worst_first.into_iter().enumerate() {
+            for better in worst_first.into_iter().skip(i) {
+                for pair in [[worse, better], [better, worse]] {
+                    let rows = pair.map(|b| check("build", Some("ci"), b));
+                    assert_eq!(merged(&rows)["ci / build"].bucket, worse, "{pair:?}");
+                }
+            }
+        }
+    }
+
+    /// `CheckStartedPayload.name` is at most 256 characters in the event schema; `gh` rows are
+    /// cut to 200 for the workflow and 200 for the name.
+    #[test]
+    fn a_long_label_fits_the_event_schema() {
+        let long = check(&"檢".repeat(200), Some(&"w".repeat(200)), CiBucket::Fail);
+        let plans = diff_ci_checks(&BTreeMap::new(), &snapshot(vec![long], CiVerdict::Failure));
+        assert_eq!(started_names(&plans)[0].chars().count(), 256);
+        let [CiEventPlan::Start { key: started, .. }, CiEventPlan::Finish { key: finished, .. }] =
+            plans.as_slice()
+        else {
+            panic!("{plans:?}");
+        };
+        assert_eq!(started, finished);
     }
 
     #[test]
