@@ -22,6 +22,7 @@ const MIRRORS: Record<string, string> = {
   ATTENTION_REASONS: '/$defs/AttentionReason',
   SESSION_ROLES: '/$defs/SessionRole',
   SESSION_STATES: '/$defs/SessionState',
+  RECONCILE_FINDINGS: '/$defs/OperationReconciledPayload/properties/finding',
 };
 
 function at(pointer: string): unknown {

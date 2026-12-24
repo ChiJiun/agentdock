@@ -57,29 +57,58 @@ function useFailureText() {
  * a slow backend never gets overlapping calls; answers after unmount or a task switch are dropped.
  * A failure remembers whether the task was still being prepared when its request started, so a
  * "worktree not ready" answer from before the task started running is never shown as an error.
+ * A changed `refreshKey` reads at once; an answer requested before the change is dropped and read
+ * again, still one request at a time, so the key must change only on rare events (never per store change).
  */
-function useChangesSummary(taskId: string | undefined, taskState: TaskState | undefined) {
+function useChangesSummary(taskId: string | undefined, taskState: TaskState | undefined, refreshKey: string | undefined) {
   const [state, setState] = useState<{ summary?: ChangesSummary; failure?: Failure & { preparing: boolean } }>({});
   const current = useRef(taskState);
   current.current = taskState;
+  const seenKey = useRef(refreshKey);
+  const refresh = useRef<() => void>(() => undefined);
+  // Must stay above the `refreshKey` effect: when both change, the new task's read already covers the new key.
   useEffect(() => {
+    seenKey.current = refreshKey;
     setState({});
     if (taskId === undefined) return;
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let reading = false;
+    let outdated = false;
     const poll = () => {
       const preparing = isPreparing(current.current);
+      reading = true;
+      outdated = false;
       changesSummary(taskId)
-        .then(summary => { if (active) setState({ summary }); },
-          (err: unknown) => { if (active) setState(old => ({ summary: old.summary, failure: { ...toFailure(err), preparing } })); })
-        .finally(() => { if (active) timer = setTimeout(poll, CHANGES_POLL_MS); });
+        .then(summary => { if (active && !outdated) setState({ summary }); },
+          (err: unknown) => { if (active && !outdated) setState(old => ({ summary: old.summary, failure: { ...toFailure(err), preparing } })); })
+        .finally(() => {
+          reading = false;
+          if (!active) return;
+          if (outdated) poll();
+          else timer = setTimeout(poll, CHANGES_POLL_MS);
+        });
+    };
+    refresh.current = () => {
+      if (reading) {
+        outdated = true;
+        return;
+      }
+      clearTimeout(timer);
+      poll();
     };
     poll();
     return () => {
       active = false;
+      refresh.current = () => undefined;
       if (timer !== undefined) clearTimeout(timer);
     };
   }, [taskId]);
+  useEffect(() => {
+    if (seenKey.current === refreshKey) return;
+    seenKey.current = refreshKey;
+    refresh.current();
+  }, [refreshKey]);
   return state;
 }
 
@@ -108,10 +137,10 @@ function diffLines(text: string): DiffLine[] {
  * through `changes_summary` / `changes_file_diff`. Without a task it says so and calls nothing.
  * Sensitive and binary files are never requested. All content is rendered as text nodes.
  */
-export function ChangesView({ taskId, taskState }: { taskId: string | undefined; taskState?: TaskState }) {
+export function ChangesView({ taskId, taskState, refreshKey }: { taskId: string | undefined; taskState?: TaskState; refreshKey?: string }) {
   const tr = useT();
   const failureText = useFailureText();
-  const { summary, failure: polled } = useChangesSummary(taskId, taskState);
+  const { summary, failure: polled } = useChangesSummary(taskId, taskState, refreshKey);
   // A not-ready answer given while the task was preparing is stale once it is not: wait for the next poll instead of flashing an error.
   const outdated = polled?.preparing === true && polled.code === 'worktree_not_ready' && !isPreparing(taskState);
   const failure = outdated ? undefined : polled;
@@ -153,7 +182,9 @@ export function ChangesView({ taskId, taskState }: { taskId: string | undefined;
     {failure && (failure.code === 'worktree_not_ready' && isPreparing(taskState)
       ? <div className="changes-note" role="status" data-preparing>{tr('workspace.preparing')}</div>
       : <div className="changes-error" role="status">{failureText(failure)}{summary && ` ${tr('changes.stale')}`}</div>)}
-    {!summary && !failure && <div className="changes-note">{tr('changes.loading')}</div>}
+    {!summary && !failure && (isPreparing(taskState)
+      ? <div className="changes-note" role="status" data-preparing>{tr('workspace.preparing')}</div>
+      : <div className="changes-note">{tr('changes.loading')}</div>)}
     {summary && <Summary summary={summary} diff={diff} onSelect={select}/>}
   </div>;
 }
