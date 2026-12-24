@@ -182,7 +182,9 @@ export function ChangesView({ taskId, taskState, refreshKey }: { taskId: string 
     {failure && (failure.code === 'worktree_not_ready' && isPreparing(taskState)
       ? <div className="changes-note" role="status" data-preparing>{tr('workspace.preparing')}</div>
       : <div className="changes-error" role="status">{failureText(failure)}{summary && ` ${tr('changes.stale')}`}</div>)}
-    {!summary && !failure && <div className="changes-note">{tr('changes.loading')}</div>}
+    {!summary && !failure && (isPreparing(taskState)
+      ? <div className="changes-note" role="status" data-preparing>{tr('workspace.preparing')}</div>
+      : <div className="changes-note">{tr('changes.loading')}</div>)}
     {summary && <Summary summary={summary} diff={diff} onSelect={select}/>}
   </div>;
 }

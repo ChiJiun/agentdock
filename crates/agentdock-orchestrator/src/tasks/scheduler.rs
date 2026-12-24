@@ -9,6 +9,7 @@
 //! `launch` returns, the path re-takes the lock and re-reads the task before it uses the new
 //! session.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -17,6 +18,7 @@ use agentdock_core::output::{LimitAction, OutputLimits};
 use agentdock_core::payload::common::{Failure, Interruption};
 use agentdock_core::payload::task::CheckpointWorktree;
 use agentdock_core::payload::TaskCheckpointRecordedPayload;
+use agentdock_core::redact::RedactionRule;
 use agentdock_core::{
     ActorKind, AdapterId, ApprovalId, CheckpointId, EventBody, GitSha, InterruptionReason,
     OperationId, ResumePhase, SessionId, SessionOutcome, SessionRole, SessionState, TaskId,
@@ -29,8 +31,9 @@ use tokio::sync::watch;
 
 use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
-    PhaseExit, ProjectServices, TaskError, TaskGuard, TaskService,
+    transition_with_rules, PhaseExit, ProjectServices, TaskError, TaskGuard, TaskService,
 };
+use crate::bound::bound_within;
 use crate::session_runtime::{PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime};
 use crate::OrchestratorError;
 
@@ -488,6 +491,7 @@ impl TaskService {
             cwd,
             limits: OutputLimits::default(),
             on_limit: LimitAction::Truncated,
+            redactor: Arc::clone(&self.inner.deps.redactor),
             known_secrets: known_secrets(adapter),
             timeouts: AcpTimeouts::default(),
             supersedes_session_id: supersedes,
@@ -792,7 +796,9 @@ impl TaskService {
     /// §5 step 8 "A session that closes by itself": one watcher per launched session. It takes
     /// the task lock, re-reads, and writes only §5A group A's task effect for the task's
     /// current coding session: `running` → T14, `preparing` → T09 (`adapter_disconnected` by the
-    /// adapter for an exit, `session_unavailable` by the orchestrator for a protocol error).
+    /// adapter for an exit, `auth_required` by the adapter when the session failed with that
+    /// code, `session_unavailable` by the orchestrator for any other protocol error). A failed
+    /// session's message is the interruption's `detail`.
     fn spawn_watcher(&self, task: TaskId, rt: &SessionRuntime) {
         let mut closed = rt.unexpected_close();
         let session = rt.session_id().clone();
@@ -848,6 +854,7 @@ impl TaskService {
             })
             .await?
         };
+        let session = session.clone();
         blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
@@ -857,21 +864,87 @@ impl TaskService {
                 let Some(phase) = phase_left(tx, &row)? else {
                     return Ok(());
                 };
+                let failure = session_failure(tx, &session)?.unwrap_or_default();
+                let (reason, actor) = match failure.code.as_str() {
+                    "auth_required" => (InterruptionReason::AuthRequired, ActorKind::Adapter),
+                    _ => (interruption, actor),
+                };
                 let mut p = change(row.state, TaskState::Interrupted, TaskTrigger::Interruption);
                 p.interruption = Some(Interruption {
-                    reason: interruption,
+                    reason,
                     phase,
-                    detail: None,
+                    detail: failure.detail,
                     retry_hint: None,
                     auto_resume_armed: false,
                     summary_id: None,
                     open_operation_ids: None,
                 });
-                transition(tx, &store, &id, p, actor, adapter.as_ref())
+                let by = (actor, adapter.as_ref());
+                transition_with_rules(tx, &store, &id, p, by, failure.rules)
             })
         })
         .await
     }
+}
+
+/// A failed session's `Failure.code`, and its message as an `interruption.detail` with the
+/// redaction rules of that detail.
+#[derive(Default)]
+struct SessionFailure {
+    code: String,
+    detail: Option<String>,
+    rules: Vec<String>,
+}
+
+/// The failure of `session`'s latest `session.state_changed` if that entered `failed`. The
+/// session runtime commits the failure before it reports the close to the watcher.
+fn session_failure(tx: &Tx<'_>, session: &SessionId) -> Result<Option<SessionFailure>, TaskError> {
+    let sqlite = |e| TaskError::Store(agentdock_store::Error::Sqlite(e));
+    let mut stmt = tx
+        .sql()
+        .prepare(
+            "SELECT envelope_json FROM events WHERE session_id = ?1 \
+             AND type = 'session.state_changed' ORDER BY seq DESC LIMIT 1",
+        )
+        .map_err(sqlite)?;
+    let json: Option<String> = stmt
+        .query_map([session.as_str()], |r| r.get(0))
+        .map_err(sqlite)?
+        .next()
+        .transpose()
+        .map_err(sqlite)?;
+    let Some(Ok(ev)) = json.map(|j| serde_json::from_str::<serde_json::Value>(&j)) else {
+        return Ok(None);
+    };
+    let (payload, error) = (&ev["payload"], &ev["payload"]["error"]);
+    let Some(code) = error["code"].as_str().filter(|_| payload["to"] == "failed") else {
+        return Ok(None);
+    };
+    let mut rules: BTreeSet<String> = ev["redaction"]["applied_rules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r.as_str().map(str::to_owned))
+        .collect();
+    let detail = error["message"]
+        .as_str()
+        .and_then(|m| failure_detail(m, &mut rules));
+    Ok(Some(SessionFailure {
+        code: code.to_owned(),
+        detail,
+        rules: rules.into_iter().collect(),
+    }))
+}
+
+/// `message` bounded to [`FAILURE_MESSAGE_CHARS`]; `None` when empty. The session runtime stored
+/// it redacted with the app's and the adapter's secrets in one redactor, so it is only cut here
+/// (`Redactor`: never apply two redactors in sequence).
+fn failure_detail(message: &str, rules: &mut BTreeSet<String>) -> Option<String> {
+    let (detail, cut) = bound_within(message, FAILURE_MESSAGE_CHARS);
+    if cut {
+        rules.insert(RedactionRule::Truncated.as_str().to_owned());
+    }
+    (!detail.is_empty()).then_some(detail)
 }
 
 /// Operations of the task in `recorded` / `started`, in recording order.
@@ -923,6 +996,21 @@ mod tests {
     use crate::tasks::{TaskDeps, TaskSettings};
     use crate::{ApprovalService, SystemClock, TrustGate, DEFAULT_ACP_TTL};
     use agentdock_store::{ArtifactStore, OpenOptions, Store};
+
+    #[test]
+    fn failure_detail_cuts_and_keeps_the_rules_of_the_session_event() {
+        let message = format!("{}[REDACTED:github_token]", "a".repeat(490));
+        let mut rules = BTreeSet::from(["github_token".to_owned()]);
+        let detail = failure_detail(&message, &mut rules).unwrap();
+        assert!(detail.chars().count() <= FAILURE_MESSAGE_CHARS);
+        assert!(detail.contains("[truncated"), "{detail}");
+        assert!(rules.contains("github_token") && rules.contains("truncated"));
+
+        let mut rules = BTreeSet::new();
+        assert_eq!(failure_detail("boom", &mut rules).as_deref(), Some("boom"));
+        assert_eq!(failure_detail("", &mut rules), None);
+        assert!(rules.is_empty());
+    }
 
     #[test]
     fn register_launch_aborts_the_replaced_preparation() {

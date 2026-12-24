@@ -253,7 +253,7 @@ fn start_failure(e: &AcpError) -> ProbeFailure {
 
 fn session_failure(e: &AcpError) -> ProbeFailure {
     match e {
-        AcpError::Agent { code, message }
+        AcpError::Agent { code, message, .. }
             if *code == AUTH_REQUIRED_CODE || message.contains("auth_required") =>
         {
             ProbeFailure::AuthRequired
@@ -477,6 +477,7 @@ mod tests {
         let agent = |code, message: &str| AcpError::Agent {
             code,
             message: message.into(),
+            data: None,
         };
         assert_eq!(
             session_failure(&agent(-32000, "x")),

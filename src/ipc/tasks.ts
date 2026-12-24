@@ -25,7 +25,7 @@ export interface TaskView {
   title: string;
   state: TaskState;
   /** Non-null exactly when `state` is `interrupted`. */
-  interruption: { reason: InterruptionReason; phase: ResumePhase } | null;
+  interruption: { reason: InterruptionReason; phase: ResumePhase; detail?: string } | null;
   acceptance: Checklist | null;
   attention_reason: AttentionReason | null;
 }
@@ -43,7 +43,8 @@ export function isTaskView(v: unknown): v is TaskView {
   const i = v.interruption;
   const interruptionOk = i === null
     ? v.state !== 'interrupted'
-    : isObj(i) && v.state === 'interrupted' && oneOf(INTERRUPTION_REASONS, i.reason) && oneOf(RESUME_PHASES, i.phase);
+    : isObj(i) && v.state === 'interrupted' && oneOf(INTERRUPTION_REASONS, i.reason) && oneOf(RESUME_PHASES, i.phase) &&
+      (i.detail === undefined || typeof i.detail === 'string');
   return typeof v.task_id === 'string' && typeof v.project_id === 'string' && typeof v.title === 'string' &&
     oneOf(TASK_STATES, v.state) && interruptionOk &&
     (v.acceptance === null || isChecklist(v.acceptance)) &&

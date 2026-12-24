@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it as baseIt, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -79,6 +79,9 @@ import { LAST_ADAPTER_KEY, RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
 import { TASK_STATES } from './ipc/contract';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
+import { trackTest, trackedTestSettled } from './testing/trackedTest';
+
+const it = (name: string, fn: () => unknown, timeout?: number) => baseIt(name, trackTest(fn), timeout);
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const internals = window as unknown as Record<string, unknown>;
@@ -158,12 +161,16 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  act(() => root?.unmount());
-  root = undefined;
-  container?.remove();
-  container = undefined;
-  delete internals.__TAURI_INTERNALS__;
+afterEach(async () => {
+  try {
+    await trackedTestSettled();
+  } finally {
+    act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    delete internals.__TAURI_INTERNALS__;
+  }
 });
 
 describe('desktop shell (Tauri mode)', () => {
