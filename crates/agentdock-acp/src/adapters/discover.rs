@@ -467,6 +467,7 @@ fn discover_for(env: &DiscoverEnv, windows: bool) -> Vec<Candidate> {
                 extra_env: Vec::new(),
                 permission_mode: None,
                 client_fs: false,
+                terms_ack_version: None,
             };
             if suggested.validate().is_ok() {
                 found += 1;

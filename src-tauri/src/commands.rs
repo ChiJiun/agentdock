@@ -103,6 +103,9 @@ fn adapter_error(err: AdapterError) -> IpcError {
         AdapterError::BadArg => "adapter_bad_arg",
         AdapterError::ForbiddenEnv(_) => "adapter_forbidden_env",
         AdapterError::ForbiddenMode => "adapter_forbidden_mode",
+        AdapterError::RequiresBuiltin => "adapter_requires_builtin",
+        AdapterError::ForbiddenArg(_) => "adapter_forbidden_arg",
+        AdapterError::ModeFixed { .. } => "adapter_mode_fixed",
         AdapterError::Io(_) => "adapter_io",
     };
     IpcError {
@@ -152,12 +155,21 @@ fn adapter_file_source(app: tauri::AppHandle) -> PathSource {
     Box::new(move || adapter_file_path(&app))
 }
 
+/// `adapters_list`: the file plus the entries AgentDock refuses to start (P3-12).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AdapterListView {
+    #[serde(flatten)]
+    pub file: AdapterFile,
+    /// Adapter id → the `adapter_*` code of `AdapterConfig::check_launch_rules`.
+    pub issues: BTreeMap<String, String>,
+}
+
 /// Adapters from `<app data>/adapters.json` (empty when the file does not exist).
 #[tauri::command]
 pub async fn adapters_list(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
-) -> Result<AdapterFile, IpcError> {
+) -> Result<AdapterListView, IpcError> {
     adapters_list_in(&state, adapter_file_source(app)).await
 }
 
@@ -165,8 +177,22 @@ pub async fn adapters_list(
 pub(crate) async fn adapters_list_in(
     state: &AppState,
     path: impl FnOnce() -> Result<PathBuf, IpcError> + Send + 'static,
-) -> Result<AdapterFile, IpcError> {
-    when_ready(state, move || list_adapters_at(&path()?)).await
+) -> Result<AdapterListView, IpcError> {
+    when_ready(state, move || {
+        let file = list_adapters_at(&path()?)?;
+        let issues = file
+            .adapters
+            .iter()
+            .filter_map(|a| {
+                Some((
+                    a.id.clone(),
+                    adapter_error(a.check_launch_rules().err()?).code,
+                ))
+            })
+            .collect();
+        Ok(AdapterListView { file, issues })
+    })
+    .await
 }
 
 /// npm-installed agents found on this machine. Suggestions only: nothing is written until the
@@ -285,6 +311,7 @@ mod tests {
                 extra_env: vec![("XDG_CONFIG_HOME".into(), "/elsewhere".into())],
                 permission_mode: None,
                 client_fs: false,
+                terms_ack_version: None,
             }],
         };
         let target = dir.join(ADAPTER_FILE_NAME);
@@ -309,6 +336,7 @@ mod tests {
                 extra_env: vec![],
                 permission_mode: None,
                 client_fs: false,
+                terms_ack_version: None,
             }],
         }
     }
@@ -345,6 +373,67 @@ mod tests {
             tauri::async_runtime::block_on(adapters_save_in(&state, path, other, shown(&file)))
                 .unwrap_err();
         assert_eq!(err.code, LAUNCH_PREVIEW_CHANGED);
+        assert_eq!(std::fs::read(&target).unwrap(), written, "file unchanged");
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Entries that break the launch rules are listed with their code and stop neither the list
+    /// nor a save of another adapter; a changed one is refused, and nothing is written.
+    #[test]
+    fn adapters_list_reports_issues() {
+        let dir = temp_dir("issues");
+        let target = dir.join(ADAPTER_FILE_NAME);
+        let program = dir.join(if cfg!(windows) { "agent.exe" } else { "agent" });
+        let agy = dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        for path in [&program, &agy] {
+            std::fs::write(path, "").unwrap();
+        }
+        let entry = |id: &str, program: &Path, args: &[&str]| {
+            serde_json::json!({"id": id, "label": id, "args": args,
+                "launch": {"type": "executable", "program": program}})
+        };
+        let text = serde_json::json!({"version": 1, "adapters": [
+            entry("my-agy", &agy, &["acp"]),
+            entry("antigravity", &agy, &["acp"]),
+            entry("codex", &program, &["--dangerously-x"]),
+            entry("claude", &program, &[]),
+        ]});
+        std::fs::write(&target, text.to_string()).unwrap();
+        let state = ready_state(&dir);
+        let list = || {
+            let (_, path) = tracked(&target);
+            tauri::async_runtime::block_on(adapters_list_in(&state, path)).unwrap()
+        };
+        let save = |file: AdapterFile, digests| {
+            let (_, path) = tracked(&target);
+            tauri::async_runtime::block_on(adapters_save_in(&state, path, file, digests))
+        };
+        let view = serde_json::to_value(list()).unwrap();
+        assert_eq!(view["version"], 1);
+        assert_eq!(view["adapters"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            view["issues"],
+            serde_json::json!({
+                "my-agy": "adapter_requires_builtin",
+                "antigravity": "adapter_mode_fixed",
+                "codex": "adapter_forbidden_arg",
+            })
+        );
+
+        let mut file = list().file;
+        file.adapters[3].label = "Claude Code".into();
+        let digest = launch_preview(&file.adapters[3]).unwrap().digest;
+        save(
+            file.clone(),
+            BTreeMap::from([("claude".to_string(), digest)]),
+        )
+        .unwrap();
+        assert_eq!(list().file, file);
+        let written = std::fs::read(&target).unwrap();
+        file.adapters[0].label = "changed".into();
+        let err = save(file, BTreeMap::new()).unwrap_err();
+        assert_eq!(err.code, "adapter_requires_builtin");
         assert_eq!(std::fs::read(&target).unwrap(), written, "file unchanged");
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
@@ -444,6 +533,7 @@ mod tests {
         assert_eq!(
             block_on(adapters_list_in(&ready, path))
                 .unwrap()
+                .file
                 .adapters
                 .len(),
             1

@@ -11,7 +11,9 @@ export const PROBE_STAGES = ['spawn', 'initialize', 'new_session', 'done'] as co
 /** IPC-only: adapter_report.json `mode_statuses`. */
 export const MODE_STATUSES = ['not_set', 'available', 'unavailable', 'forbidden'] as const;
 /** IPC-only: adapter_report.json `report_error_codes`. */
-export const REPORT_ERROR_CODES = ['spawn_failed', 'init_timeout', 'protocol_error', 'auth_required', 'exited', 'session_failed'] as const;
+export const REPORT_ERROR_CODES = ['spawn_failed', 'init_timeout', 'protocol_error', 'auth_required', 'exited', 'session_failed', 'agent_version_unsupported', 'agent_requires_builtin_entry'] as const;
+/** IPC-only: adapter_report.json `antigravity.terms_version`. The confirmation screen writes it as `terms_ack_version` (P3-12 PR 2). */
+export const ANTIGRAVITY_TERMS_VERSION = 1;
 
 export type ProbeStage = typeof PROBE_STAGES[number];
 export type ModeStatus = typeof MODE_STATUSES[number];
@@ -31,11 +33,18 @@ export interface AdapterConfig {
   /** Omitted by Rust when unset; `null` is sent to clear it. */
   permission_mode?: string | null;
   client_fs: boolean;
+  /** Version of the Antigravity terms the user confirmed; omitted by Rust when unset (P3-12). */
+  terms_ack_version?: number | null;
 }
 
 export interface AdapterFile {
   version: number;
   adapters: AdapterConfig[];
+}
+
+export interface AdapterList extends AdapterFile {
+  /** Adapter id → the `adapter_*` code of why AgentDock refuses to start it (P3-12). */
+  issues: Record<string, string>;
 }
 
 export interface Candidate {
@@ -103,20 +112,22 @@ function isAdapterConfig(v: unknown): v is AdapterConfig {
   return isObj(v) && isString(v.id) && isString(v.label) && isLaunch(v.launch) && isStrings(v.args) &&
     isStrings(v.auth_env_names) &&
     Array.isArray(v.extra_env) && v.extra_env.every(p => Array.isArray(p) && p.length === 2 && p.every(isString)) &&
-    (v.permission_mode === undefined || nullable(v.permission_mode, isString)) && typeof v.client_fs === 'boolean';
+    (v.permission_mode === undefined || nullable(v.permission_mode, isString)) && typeof v.client_fs === 'boolean' &&
+    (v.terms_ack_version === undefined || nullable(v.terms_ack_version, x => typeof x === 'number'));
 }
 
 function requireTauri(command: string) {
   if (!isTauri()) throw new Error(`${command} unavailable: not running inside Tauri`);
 }
 
-export async function adaptersList(): Promise<AdapterFile> {
+export async function adaptersList(): Promise<AdapterList> {
   requireTauri('adapters_list');
   const result: unknown = await invoke('adapters_list');
   if (!isObj(result) || typeof result.version !== 'number' || !Array.isArray(result.adapters) || !result.adapters.every(isAdapterConfig)) {
     throw new Error('adapters_list returned an unexpected shape');
   }
-  return result as unknown as AdapterFile;
+  const issues = isObj(result.issues) ? Object.entries(result.issues).filter((e): e is [string, string] => isString(e[1])) : [];
+  return { version: result.version, adapters: result.adapters as AdapterConfig[], issues: Object.fromEntries(issues) };
 }
 
 /** Suggestions only; nothing is written until the user confirms a save. Invalid items are dropped. */

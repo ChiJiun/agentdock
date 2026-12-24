@@ -9,9 +9,15 @@
 //! (an absolute `node` plus a `.js` file inside a `node_modules` package). The second replaces
 //! npm's `.cmd` shim, which AgentDock never starts (P3-2 rejects it, CONVENTIONS §7).
 
+pub mod antigravity;
 pub mod discover;
 pub mod probe;
+pub mod version;
 
+pub use antigravity::{
+    check_agent_info, is_antigravity_agent_name, is_antigravity_id, AgentRefusal,
+    ANTIGRAVITY_MIN_VERSION, ANTIGRAVITY_TERMS_VERSION,
+};
 pub use probe::{
     connection_test, AdapterReport, AuthMethodView, ModeStatus, ProbeFailure, ProbeStage,
     PROBE_TIMEOUT, STDERR_TAIL_MAX_BYTES,
@@ -20,7 +26,8 @@ pub use probe::{
 use std::path::{Component, Path, PathBuf};
 
 use agentdock_process::AgentCommand;
-use serde::{Deserialize, Serialize};
+use antigravity::is_antigravity_program;
+use serde::{Deserialize, Deserializer, Serialize};
 
 /// Highest adapter file `version` this build understands.
 pub const ADAPTER_FILE_VERSION: u32 = 1;
@@ -123,6 +130,17 @@ pub(crate) fn is_forbidden_permission_mode(mode: &str) -> bool {
         .any(|forbidden| forbidden.eq_ignore_ascii_case(mode))
 }
 
+/// The only session mode of the built-in Antigravity entry (owner decision 2026-12-08, P3-12).
+const ANTIGRAVITY_PERMISSION_MODE: &str = "default";
+
+/// The name of an option that skips permission requests: `--dangerously-skip-permissions`,
+/// `--dangerously-bypass-approvals-and-sandbox`, `--allow-dangerously-...`. One leading dash
+/// counts too, because Go programs accept it.
+fn forbidden_option(arg: &str) -> Option<&str> {
+    let name = arg.split('=').next().unwrap_or(arg);
+    (name.starts_with('-') && name.to_ascii_lowercase().contains("dangerously")).then_some(name)
+}
+
 /// `NODE_OPTIONS`, `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, ... ; loader variables; every `GIT_*`;
 /// every `XDG_*` (`XDG_CONFIG_HOME` lets git, gh and other tools read different settings);
 /// exported shell functions.
@@ -188,6 +206,20 @@ pub struct AdapterConfig {
     /// showed to use ACP fs for its file tools (P4-6 §11).
     #[serde(default)]
     pub client_fs: bool,
+    /// P3-12: the [`ANTIGRAVITY_TERMS_VERSION`] the user confirmed; only
+    /// [`terms_acknowledged`](Self::terms_acknowledged) decides whether it counts. A value that
+    /// is not a `u32` reads as unset, so one entry never makes the whole file unreadable.
+    #[serde(
+        default,
+        deserialize_with = "u32_or_none",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub terms_ack_version: Option<u32>,
+}
+
+fn u32_or_none<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(value.as_u64().and_then(|v| u32::try_from(v).ok()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,7 +240,8 @@ impl AdapterFile {
 
     /// Checks everything that does not touch the file system: version, count, ids,
     /// duplicates, arguments and environment. Used when loading, so an agent that was
-    /// uninstalled does not make the whole file unreadable.
+    /// uninstalled does not make the whole file unreadable. The rules of
+    /// [`AdapterConfig::check_launch_rules`] are left out for the same reason.
     pub fn validate_static(&self) -> Result<(), AdapterError> {
         if self.version != ADAPTER_FILE_VERSION {
             return Err(AdapterError::BadVersion);
@@ -226,10 +259,23 @@ impl AdapterFile {
     }
 
     /// [`validate_static`](Self::validate_static) plus [`AdapterConfig::validate`] for every
-    /// adapter (paths must exist). Used before writing and before launching.
+    /// adapter (paths must exist).
     pub fn validate(&self) -> Result<(), AdapterError> {
+        self.validate_over(&Self::empty())
+    }
+
+    /// The check before writing over `on_disk`: like [`validate`](Self::validate), but an entry
+    /// that is on disk unchanged may break the launch rules. It is refused when it would run;
+    /// refusing it here would stop the user from saving anything else, even one fix at a time.
+    fn validate_over(&self, on_disk: &Self) -> Result<(), AdapterError> {
         self.validate_static()?;
-        self.adapters.iter().try_for_each(AdapterConfig::validate)
+        self.adapters.iter().try_for_each(|adapter| {
+            if on_disk.adapters.contains(adapter) {
+                adapter.check_paths().map(|_| ())
+            } else {
+                adapter.validate()
+            }
+        })
     }
 }
 
@@ -256,6 +302,15 @@ pub enum AdapterError {
     /// `permission_mode` names a mode in which the agent stops asking for permission.
     #[error("this permission mode is not allowed: AgentDock never starts an agent in a mode that skips permission requests")]
     ForbiddenMode,
+    /// A custom adapter runs the Antigravity CLI (P3-12).
+    #[error("the Antigravity CLI (agy) can only be used with the adapter id antigravity or antigravity-<number>")]
+    RequiresBuiltin,
+    /// Carries the option name, never its value.
+    #[error("argument {0} is not allowed: AgentDock never starts an agent that skips permission requests")]
+    ForbiddenArg(String),
+    /// The built-in entry of an agent whose session mode AgentDock fixes.
+    #[error("permission_mode of this agent must be {required}")]
+    ModeFixed { required: &'static str },
     /// Carries a short reason (an error kind or "invalid JSON"); never a path or file content.
     #[error("could not read adapter file: {0}")]
     Io(String),
@@ -324,22 +379,63 @@ impl AdapterConfig {
         Ok(())
     }
 
-    /// Full check: [`validate_static`](Self::validate_static) plus the launch paths, which must
-    /// be absolute, existing files (compared after `dunce::canonicalize`), not Windows shims
-    /// and not UNC paths.
-    pub fn validate(&self) -> Result<(), AdapterError> {
-        self.validate_static()?;
-        match &self.launch {
-            Launch::Executable { program } => {
-                check_file(program, "program")?;
-            }
-            Launch::NodeScript { node, script } => {
-                check_file(node, "node")?;
-                let script = check_file(script, "script")?;
-                check_script(&script)?;
-            }
+    /// The P3-12 rules an adapter must keep to be started, without touching the file system. Not
+    /// part of [`validate_static`](Self::validate_static): an entry written before the rules
+    /// existed must not make the other adapters unreadable, so every launch path checks them.
+    pub fn check_launch_rules(&self) -> Result<(), AdapterError> {
+        let paths: &[&PathBuf] = match &self.launch {
+            Launch::Executable { program } => &[program],
+            Launch::NodeScript { node, script } => &[node, script],
+        };
+        self.check_builtin(paths)?;
+        if let Some(name) = self.args.iter().find_map(|arg| forbidden_option(arg)) {
+            return Err(AdapterError::ForbiddenArg(name.to_owned()));
+        }
+        if is_antigravity_id(&self.id)
+            && self.permission_mode.as_deref() != Some(ANTIGRAVITY_PERMISSION_MODE)
+        {
+            return Err(AdapterError::ModeFixed {
+                required: ANTIGRAVITY_PERMISSION_MODE,
+            });
         }
         Ok(())
+    }
+
+    fn check_builtin(&self, paths: &[&PathBuf]) -> Result<(), AdapterError> {
+        if !is_antigravity_id(&self.id) && paths.iter().any(|p| is_antigravity_program(p)) {
+            return Err(AdapterError::RequiresBuiltin);
+        }
+        Ok(())
+    }
+
+    /// Whether the user confirmed the current terms and risks of this agent (P3-12). Fails
+    /// closed: unset or any other version is not a confirmation. Agents without terms: `true`.
+    pub fn terms_acknowledged(&self) -> bool {
+        !is_antigravity_id(&self.id) || self.terms_ack_version == Some(ANTIGRAVITY_TERMS_VERSION)
+    }
+
+    /// Full check: [`validate_static`](Self::validate_static),
+    /// [`check_launch_rules`](Self::check_launch_rules) and the launch paths, which must
+    /// be absolute, existing files (compared after `dunce::canonicalize`), not Windows shims
+    /// and not UNC paths. A link to the Antigravity CLI counts as that program.
+    pub fn validate(&self) -> Result<(), AdapterError> {
+        self.validate_static()?;
+        self.check_launch_rules()?;
+        let canonical = self.check_paths()?;
+        self.check_builtin(&canonical.iter().collect::<Vec<_>>())
+    }
+
+    /// Returns the canonical launch paths.
+    fn check_paths(&self) -> Result<Vec<PathBuf>, AdapterError> {
+        match &self.launch {
+            Launch::Executable { program } => Ok(vec![check_file(program, "program")?]),
+            Launch::NodeScript { node, script } => {
+                let node = check_file(node, "node")?;
+                let script = check_file(script, "script")?;
+                check_script(&script)?;
+                Ok(vec![node, script])
+            }
+        }
     }
 
     /// Builds the P3-2 command. `cwd` must already be checked by `agentdock-policy` (P4-1).
@@ -385,9 +481,11 @@ pub struct LaunchPreview {
 pub const LAUNCH_CWD_RULE: &str = "task worktree";
 
 /// Pure: the program and arguments [`AdapterConfig::to_command`] builds for `cfg` (after
-/// [`AdapterConfig::validate_static`]) and the digest `adapters_save` compares.
+/// [`AdapterConfig::validate_static`] and [`AdapterConfig::check_launch_rules`]) and the digest
+/// `adapters_save` compares.
 pub fn launch_preview(cfg: &AdapterConfig) -> Result<LaunchPreview, AdapterError> {
     cfg.validate_static()?;
+    cfg.check_launch_rules()?;
     // By name only (no file system): a shim `validate` refuses at save is never shown to confirm.
     if cfg!(windows) {
         let paths: Vec<(&Path, &'static str)> = match &cfg.launch {
@@ -436,12 +534,13 @@ pub fn builtin_mock(program: PathBuf) -> AdapterConfig {
         extra_env: Vec::new(),
         permission_mode: None,
         client_fs: false,
+        terms_ack_version: None,
     }
 }
 
 /// Reads `<app data>/adapters.json`. A missing file is an empty adapter list. Only
 /// file-system-free checks run (see [`AdapterFile::validate_static`]); call
-/// [`AdapterFile::validate`] before launching. Never call this with a path inside a repository.
+/// [`AdapterConfig::check_launch_rules`] before launching. Never call this with a path inside a repository.
 pub fn load_adapter_file(path: &Path) -> Result<AdapterFile, AdapterError> {
     // A link could point at a file elsewhere (or be swapped later): refuse it, do not follow it.
     let meta = match std::fs::symlink_metadata(path) {
@@ -474,9 +573,10 @@ pub fn load_adapter_file(path: &Path) -> Result<AdapterFile, AdapterError> {
 }
 
 /// Validates `file` completely, then writes it atomically (temp file in the same directory,
-/// then rename). The parent directory is created when missing.
+/// then rename). The parent directory is created when missing. An entry that is in the file at
+/// `path` unchanged may break the launch rules (see [`AdapterConfig::check_launch_rules`]).
 pub fn save_adapter_file(path: &Path, file: &AdapterFile) -> Result<(), AdapterError> {
-    file.validate()?;
+    file.validate_over(&load_adapter_file(path).unwrap_or_else(|_| AdapterFile::empty()))?;
     let io = |e: std::io::Error| AdapterError::Io(format!("{:?}", e.kind()));
     let mut json = serde_json::to_vec_pretty(file)
         .map_err(|e| AdapterError::Io(format!("serialize ({:?})", e.classify())))?;
@@ -642,6 +742,7 @@ mod tests {
                 .collect(),
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         }
     }
 

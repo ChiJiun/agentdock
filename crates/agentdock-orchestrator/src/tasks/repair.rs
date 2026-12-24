@@ -807,9 +807,12 @@ impl TaskService {
             .await?;
             return Ok(Ensured::Stopped);
         };
-        let Some(adapter) = (self.inner.deps.adapters)(&adapter_id) else {
-            fail(self.failure(TaskFailureCode::AdapterUnavailable, "")).await?;
-            return Ok(Ensured::Stopped);
+        let adapter = match self.launchable_adapter(&adapter_id) {
+            Ok(adapter) => adapter,
+            Err(why) => {
+                fail(self.failure(TaskFailureCode::AdapterUnavailable, &why)).await?;
+                return Ok(Ensured::Stopped);
+            }
         };
         if *prep.abort.borrow() {
             // Cancelled or paused meanwhile: that phase exit owns the task now.

@@ -600,8 +600,9 @@ impl TaskService {
             .adapter_of(task)
             .await?
             .ok_or(TaskError::AdapterUnavailable)?;
-        let adapter =
-            (self.inner.deps.adapters)(&adapter_id).ok_or(TaskError::AdapterUnavailable)?;
+        let adapter = self
+            .launchable_adapter(&adapter_id)
+            .map_err(|_| TaskError::AdapterUnavailable)?;
         let parent = self
             .current_coding_session(task)
             .await?

@@ -1360,6 +1360,32 @@ async fn untrusted_reviewer_launch_pauses_with_t30() {
     assert_replays(&fx.store);
 }
 
+/// P3-12: the reviewer's launch reads the adapter again, so an entry that broke the launch rules
+/// after the implementation started launches no reviewer; the task stays in `review`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reviewer_is_not_started_with_an_adapter_that_breaks_the_rules() {
+    let (reached, release, hook) = gate_nth(2);
+    let hooks = TaskTestHooks {
+        before_trust_check: Some(hook),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-rules", opts(verdict_edit(MERGEABLE), hooks)).await;
+    let task = to_review(&fx).await;
+    seen(&reached).await;
+    let forbidden = "--dangerously-skip-permissions".to_owned();
+    fx.adapter.lock().unwrap().args.push(forbidden);
+    release.notify_one();
+    verdicts(&fx, &task, 0).await;
+    let view = findings(&fx, &task).await;
+    assert_eq!(view.failure.unwrap().code, ReviewFailureCode::PrepareFailed);
+    assert!(reviewers(&fx, &task).is_empty(), "no reviewer was created");
+    assert_eq!(fx.launched.lock().unwrap().len(), 1, "no reviewer launch");
+    assert_eq!(fx.state(&task), TaskState::Review);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
 /// L16 / L6: a trust refusal of a reviewer round that a pause and resume replaced writes
 /// nothing: no T30, no second reviewer, and the newer round's registration is not touched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -407,14 +407,12 @@ impl TaskService {
                 )
                 .await;
         };
-        let Some(adapter) = (self.inner.deps.adapters)(&adapter_id) else {
-            return self
-                .fail_preparing(
-                    task,
-                    generation,
-                    self.failure(TaskFailureCode::AdapterUnavailable, ""),
-                )
-                .await;
+        let adapter = match self.launchable_adapter(&adapter_id) {
+            Ok(adapter) => adapter,
+            Err(why) => {
+                let failed = self.failure(TaskFailureCode::AdapterUnavailable, &why);
+                return self.fail_preparing(task, generation, failed).await;
+            }
         };
         let role = if previous.is_some() {
             SessionRole::Repair
@@ -491,6 +489,16 @@ impl TaskService {
             Ok(store.sessions_of(&id)?.last().map(|s| s.adapter_id.clone()))
         })
         .await
+    }
+
+    /// The adapter's configuration as saved now, or why it cannot be launched. `adapters.json`
+    /// may hold an entry that breaks the launch rules (loading keeps it, P3-12), so every
+    /// caller that starts an agent gets its configuration here. An empty reason: it is not
+    /// configured, which `adapter_unavailable` says by itself.
+    pub(super) fn launchable_adapter(&self, id: &AdapterId) -> Result<AdapterConfig, String> {
+        let adapter = (self.inner.deps.adapters)(id).ok_or_else(String::new)?;
+        adapter.check_launch_rules().map_err(|e| e.to_string())?;
+        Ok(adapter)
     }
 
     /// One helper builds every launch's `SessionConfig` (primary, repair; P8-3b's reviewer):

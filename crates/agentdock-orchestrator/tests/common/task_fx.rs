@@ -238,6 +238,7 @@ impl Fx {
             extra_env: vec![],
             permission_mode: opts.permission_mode.clone(),
             client_fs: opts.client_fs,
+            terms_ack_version: None,
         }));
         let mut fx = Fx {
             svc: None,

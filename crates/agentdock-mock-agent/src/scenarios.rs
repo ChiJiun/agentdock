@@ -48,6 +48,7 @@ pub enum Scenario {
     FsClient,
     HangSession,
     StderrEnv,
+    AgyLike,
 }
 
 impl Scenario {
@@ -84,6 +85,7 @@ impl Scenario {
             "fs-client" => Self::FsClient,
             "hang-session" => Self::HangSession,
             "stderr-env" => Self::StderrEnv,
+            "agy-like" => Self::AgyLike,
             _ => return None,
         })
     }
@@ -113,6 +115,7 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             Scenario::HangInit => {}
             Scenario::WrongVersion => send(&wire::result(id, wire::initialize_result(2))),
             Scenario::AuthRequired => send(&wire::result(id, wire::initialize_result_with_auth())),
+            Scenario::AgyLike => send(&wire::result(id, agy_initialize_result(ctx.arg.as_deref()))),
             _ => send(&wire::result(id, wire::initialize_result(1))),
         },
         "session/new" => match ctx.scenario {
@@ -132,6 +135,7 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             Scenario::Modes | Scenario::ModesLocked => {
                 send(&wire::result(id, modes_session_result()));
             }
+            Scenario::AgyLike => send(&wire::result(id, agy_session_result())),
             Scenario::ConfigOptions | Scenario::ConfigOptionsLocked => {
                 send(&wire::result(id, config_session_result(None)));
             }
@@ -266,7 +270,8 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         | Scenario::AuthRequired
         | Scenario::NoModes
         | Scenario::HangSession
-        | Scenario::StderrEnv => echo(id, text),
+        | Scenario::StderrEnv
+        | Scenario::AgyLike => echo(id, text),
     }
 }
 
@@ -289,6 +294,23 @@ fn modes_session_result() -> Value {
         .collect();
     json!({"sessionId": wire::SESSION_ID,
            "modes": {"currentModeId": "ask", "availableModes": modes}})
+}
+
+// ---- agy-like (P3-12) --------------------------------------------------------------------
+
+/// `--arg <version>` is reported verbatim; without it there is no `agentInfo` at all.
+fn agy_initialize_result(version: Option<&str>) -> Value {
+    let mut result = wire::initialize_result(1);
+    if let Some(version) = version {
+        result["agentInfo"] = json!({"name": "Antigravity ACP Server", "version": version});
+    }
+    result
+}
+
+fn agy_session_result() -> Value {
+    let modes = ["default", "accept-edits", "auto", "plan"].map(|id| json!({"id": id, "name": id}));
+    json!({"sessionId": wire::SESSION_ID,
+           "modes": {"currentModeId": "auto", "availableModes": modes}})
 }
 
 /// `configOptions` with categories `mode`, `model` (grouped values) and `thought_level`, plus
@@ -1231,6 +1253,7 @@ mod tests {
             "fs-client",
             "hang-session",
             "stderr-env",
+            "agy-like",
         ] {
             assert!(Scenario::parse(name).is_some(), "{name}");
         }
