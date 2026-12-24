@@ -27,7 +27,8 @@ vi.mock('./components/ChangesPanel', () => ({
 }));
 const checksStub = vi.hoisted(() => ({ checks: [] as { check_id: string; state: string }[], enabled: {} as Record<string, boolean>, loaded: true }));
 vi.mock('./components/ChecksPanel', () => ({
-  ChecksTab: ({ taskId, taskState }: { taskId?: string; taskState: string }) => <div data-testid="checks" data-task={taskId} data-state={taskState}/>,
+  ChecksTab: ({ taskId, taskState, onOpenSettings }: { taskId?: string; taskState: string; onOpenSettings?: () => void }) =>
+    <div data-testid="checks" data-task={taskId} data-state={taskState}><button type="button" onClick={onOpenSettings}>stub check settings</button></div>,
   failedCount: () => 0,
   useChecksPolling: (taskId: string, enabled: boolean) => {
     checksStub.enabled[taskId] = enabled;
@@ -321,6 +322,18 @@ describe('desktop shell (Tauri mode)', () => {
     expect(settings.querySelector('[data-testid="adapters"]')).toBeNull();
     expect(settings.textContent).toContain('Alpha repo');
     expect(settings.textContent).toContain('Beta repo');
+  });
+
+  it('the Checks panel link opens Settings → Checks on the project of the task', async () => {
+    const page = await render();
+    await click(button(page, 'Beta repo'));
+    await click(sidebarTask(page, 'Beta task'));
+    await click(button(page, 'Checks'));
+    await click(button(page, 'stub check settings'));
+    const settings = q(page, '[data-settings-view]')!;
+    expect(settings.querySelector('#settings-section-title')!.textContent).toBe('Checks');
+    expect(settings.querySelector<HTMLSelectElement>('[data-checks-project]')!.value).toBe('p2');
+    expect(calls('checks_load')[0]![1]).toEqual({ projectId: 'p2' });
   });
 
   it('the Settings button is enabled and opens Settings on its first section', async () => {

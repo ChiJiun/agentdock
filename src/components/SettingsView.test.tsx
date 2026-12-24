@@ -61,7 +61,7 @@ afterEach(() => {
 
 describe('SettingsView', () => {
   it('has the Agents section, which renders AdapterSettings, and closes on Escape', async () => {
-    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'projects', 'approvals', 'updates']);
+    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'checks', 'projects', 'approvals', 'updates']);
     desktop();
     const onClose = vi.fn();
     await mount(<LanguageProvider locale="en-US"><SettingsView onClose={onClose}/></LanguageProvider>);

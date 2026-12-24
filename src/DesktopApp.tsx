@@ -140,7 +140,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const taskOpener = useRef<HTMLElement | null>(null);
   const newTaskButton = useRef<HTMLButtonElement>(null);
   const addProjectButton = useRef<HTMLButtonElement>(null);
-  const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState<{ section?: string; projectId?: string } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
@@ -203,9 +203,9 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   /** Same rule as New task and the commit dialog: no second modal over the update confirm dialog. */
   const openAddProject = () => { if (!isUpdateDialogOpen()) setAddingProject(true); };
   const selectProject = (id: string) => { storeProject(id); setStoredId(id); setTaskId(null); };
-  const openSettings = (section?: string) => {
+  const openSettings = (section?: string, projectId?: string) => {
     setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(false);
-    setSettingsOpen({ section });
+    setSettingsOpen({ section, projectId });
   };
   const closeSettings = useCallback(() => { setSettingsOpen(null); settingsButton.current?.focus(); }, []);
   const closeLanguage = useCallback(() => { setLanguageOpen(false); langButton.current?.focus(); }, []);
@@ -350,8 +350,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
-    {showInspector && task !== null && <DesktopInspector task={task} commitEpoch={commitEpoch} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings()}/>}
-    {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
+    {showInspector && task !== null && <DesktopInspector task={task} commitEpoch={commitEpoch} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings('checks', task.project_id)}/>}
+    {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} initialProjectId={settingsOpen.projectId} onClose={closeSettings} onProjectsChanged={refetch}/>}
     {creatingTask !== null && <CreateTaskForm
       projects={projects}
       initialProjectId={project?.project_id}
