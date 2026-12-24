@@ -5,6 +5,7 @@ pub mod adapter_test;
 pub mod approvals;
 pub mod attention;
 pub mod changes;
+pub mod check_settings;
 pub mod checks;
 pub mod environment;
 pub mod legacy_data;
