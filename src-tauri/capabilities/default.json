@@ -48,6 +48,10 @@
     "allow-review-proceed-to-pr",
     "allow-review-send-back",
     "allow-review-rerun",
+    "allow-task-push",
+    "allow-task-pr-preview",
+    "allow-task-create-pr",
+    "allow-operation-reconcile",
     "allow-task-sessions",
     "allow-transcript-page",
     "allow-update-check",
@@ -55,6 +59,9 @@
     "allow-update-settings-get",
     "allow-update-settings-set",
     "allow-policy-settings-load",
-    "allow-policy-settings-save"
+    "allow-policy-settings-save",
+    "allow-checks-load",
+    "allow-checks-save",
+    "allow-check-templates"
   ]
 }

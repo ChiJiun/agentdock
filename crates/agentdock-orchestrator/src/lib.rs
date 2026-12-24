@@ -22,6 +22,8 @@
 //!   the effect runs only after `operation.started` committed.
 //! - [`publish`] (P7-2a): [`PublishService`], commit with a checkpoint, `git_push` of the tested
 //!   commit through `execute_guarded`, and read-only push reconciliation.
+//! - [`publish_pr`] (P7-2b): [`PublishService::create_pr`] through `execute_guarded` and the user's
+//!   `gh`, which looks for an open PR of the branch first, and its read-only reconciliation.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -39,6 +41,7 @@ pub mod guarded;
 mod lookalike;
 pub mod projects;
 pub mod publish;
+pub mod publish_pr;
 pub mod session_runtime;
 pub mod tasks;
 pub mod trust_gate;
@@ -52,13 +55,14 @@ pub use card_text::Segment;
 pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
 pub use error::OrchestratorError;
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
-pub use publish::{PublishError, PublishService};
+pub use publish::{PublishError, PublishService, Reconciliation};
+pub use publish_pr::{GitHubAccess, PrPreview, PrRequest, PublishedPr};
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
 pub use tasks::{
-    AdapterLookup, NewTask, ProjectLookup, ProjectServices, TaskDeps, TaskError, TaskService,
-    TaskSettings, TaskTestHooks,
+    AdapterLookup, NewTask, ProjectLookup, ProjectServices, ProjectUnavailable, TaskDeps,
+    TaskError, TaskFailureCode, TaskService, TaskSettings, TaskTestHooks,
 };
 #[doc(hidden)]
 pub use tasks::{ReviewFault, ShutdownSite};

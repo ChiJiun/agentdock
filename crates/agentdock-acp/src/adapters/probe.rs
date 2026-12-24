@@ -31,8 +31,6 @@ const MAX_LISTED: usize = 32;
 /// The test sends no prompt, so it never advertises `fs` (whatever `client_fs` says): fs
 /// requests have no refusal path before P4-6b, and advertising widens what the agent may ask.
 const PROBE_CLIENT_OPTIONS: ClientOptions = ClientOptions { client_fs: false };
-/// ACP `auth_required` (JSON-RPC error code of `session/new`).
-const AUTH_REQUIRED_CODE: i64 = -32000;
 
 /// The last stage that completed; `spawn` also when spawning itself failed (`spawn_failed`).
 // IPC-only: tests/fixtures/ipc/adapter_report.json `stages`.
@@ -253,11 +251,7 @@ fn start_failure(e: &AcpError) -> ProbeFailure {
 
 fn session_failure(e: &AcpError) -> ProbeFailure {
     match e {
-        AcpError::Agent { code, message }
-            if *code == AUTH_REQUIRED_CODE || message.contains("auth_required") =>
-        {
-            ProbeFailure::AuthRequired
-        }
+        e if e.is_auth_required() => ProbeFailure::AuthRequired,
         AcpError::Closed => ProbeFailure::Exited,
         AcpError::Timeout(_) => ProbeFailure::InitTimeout,
         AcpError::Agent { .. } => ProbeFailure::SessionFailed,
@@ -477,6 +471,7 @@ mod tests {
         let agent = |code, message: &str| AcpError::Agent {
             code,
             message: message.into(),
+            data: None,
         };
         assert_eq!(
             session_failure(&agent(-32000, "x")),

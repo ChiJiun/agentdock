@@ -18,6 +18,18 @@
 //! `copy_self` (P9-4): a file name; the fake copies its own executable under that name into the
 //! `--dir` directory (a stand-in installer that logs how it was started, see `write_files`).
 //!
+//! `copy_body_file` (P7-2b): a file name; the file named by `--body-file` is copied under that
+//! name next to the fake's executable (what `gh pr create` would have sent).
+//!
+//! `crash: true` (P7-2b): the process ends like a crashed one (Unix: `SIGABRT`; Windows: the
+//! status of an access violation) instead of with `exit`.
+//!
+//! `remove_self: true` (P7-2b): the executable is renamed away, so the next `gh` cannot start.
+//! (Renamed, not deleted: Windows refuses to delete a running executable.)
+//!
+//! `wait_for_file` (P7-2b): a file name; after logging the call, the process answers only once
+//! that file exists next to its executable (a slow answer the test ends itself).
+//!
 //! `pid_tree: true` (P7-3 review round 3: the kill is proved by observable state, not by a
 //! time window): as soon as the rule is chosen, before logging or anything else, the process
 //! writes `started.pid`, then starts a grandchild (itself with [`GRANDCHILD_ARG`]) that writes
@@ -33,6 +45,8 @@ use std::time::Duration;
 /// First argument that makes this binary act as the grandchild of a `pid_tree` rule.
 const GRANDCHILD_ARG: &str = "__agentdock_fake_gh_grandchild";
 const GRANDCHILD_SLEEP: Duration = Duration::from_secs(120);
+/// Bound of `wait_for_file`: a failed test leaves no process behind for good.
+const WAIT_FOR_FILE: Duration = Duration::from_secs(300);
 
 use serde_json::{json, Map, Value};
 
@@ -116,6 +130,15 @@ fn run() -> i32 {
     if let Some(ms) = rule.get("sleep_ms").and_then(Value::as_u64) {
         std::thread::sleep(Duration::from_millis(ms));
     }
+    if let Some(name) = rule.get("wait_for_file").and_then(Value::as_str) {
+        let deadline = std::time::Instant::now() + WAIT_FOR_FILE;
+        while !dir.join(name).exists() {
+            if std::time::Instant::now() >= deadline {
+                return 95;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
     // Proves the process was (not) killed during the sleep: only a survivor creates the file.
     if let Some(name) = rule.get("touch_after_sleep").and_then(Value::as_str) {
         let _ = std::fs::File::create(dir.join(name));
@@ -142,6 +165,19 @@ fn run() -> i32 {
     ) {
         let _ = std::fs::copy(&exe, Path::new(target).join(name));
     }
+    if let (Some(name), Some(body)) = (
+        rule.get("copy_body_file").and_then(Value::as_str),
+        argv.iter()
+            .position(|a| a == "--body-file")
+            .and_then(|i| argv.get(i + 1)),
+    ) {
+        let _ = std::fs::copy(body, dir.join(name));
+    }
+    if rule.get("remove_self").and_then(Value::as_bool) == Some(true)
+        && std::fs::rename(&exe, dir.join("removed-gh")).is_err()
+    {
+        return 96;
+    }
     let stdout = rule.get("stdout").and_then(Value::as_str).unwrap_or("");
     {
         let mut out = std::io::stdout().lock();
@@ -152,10 +188,24 @@ fn run() -> i32 {
     if let Some(err) = rule.get("stderr").and_then(Value::as_str) {
         let _ = std::io::stderr().write_all(err.as_bytes());
     }
+    if rule.get("crash").and_then(Value::as_bool) == Some(true) {
+        crash();
+    }
     rule.get("exit")
         .and_then(Value::as_i64)
         .and_then(|c| i32::try_from(c).ok())
         .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn crash() -> ! {
+    const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    std::process::exit(STATUS_ACCESS_VIOLATION as i32)
+}
+
+#[cfg(not(windows))]
+fn crash() -> ! {
+    std::process::abort()
 }
 
 fn matches(rule: &Value, index: usize, argv: &[String], joined: &str, previous: &str) -> bool {
@@ -242,6 +292,7 @@ fn write_log(path: &Path, argv: &[String], rule: Option<usize>) {
         .append(true)
         .open(path)
     {
-        let _ = writeln!(f, "{line}");
+        // One write: a test that polls the log never reads half a line.
+        let _ = f.write_all(format!("{line}\n").as_bytes());
     }
 }

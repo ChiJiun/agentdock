@@ -27,13 +27,13 @@ use super::prompts::{review_brief, ReviewBrief};
 use super::review_events::{write_verdict, VerdictContext, VerdictRecorded};
 use super::review_exits::SendBack;
 use super::review_view::ReviewFailureCode;
-use super::scheduler::{outcome_after, Prep};
+use super::scheduler::{outcome_after, session_failure, Prep};
 use super::turn_text::turn_agent_text;
 use super::verdict::new_nonce;
 use super::verify::shown_path;
 use super::{
-    blocking, change, lock, phase_left, run_tx, transition, ProjectServices, ReviewFault,
-    ShutdownSite, TaskError, TaskGuard, TaskService,
+    blocking, change, lock, phase_left, run_tx, transition_with_rules, ProjectServices,
+    ReviewFault, ShutdownSite, TaskError, TaskGuard, TaskService,
 };
 use crate::approvals::CancelActor;
 use crate::publish::tested_checkpoint;
@@ -214,6 +214,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         cwd,
         limits,
         on_limit,
+        redactor,
         known_secrets,
         timeouts,
         supersedes_session_id: _,
@@ -231,6 +232,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         cwd,
         limits,
         on_limit,
+        redactor,
         known_secrets,
         timeouts,
         supersedes_session_id: None,
@@ -568,8 +570,7 @@ impl TaskService {
                 "injected preparation failure".into(),
             )));
         }
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         let plan = project.worktrees.plan(&project.repo, task).await?;
         let cwd = self
             .task_cwd(&project, &plan)
@@ -1091,7 +1092,8 @@ impl TaskService {
 
     /// The unexpected-close watcher for a reviewer session (P8-3a step 8): T30 only when the task
     /// is in `review`, this is its latest review session and it has no verdict yet (after one,
-    /// step 2 owns the reviewer and an exit is no interruption). Under the task lock.
+    /// step 2 owns the reviewer and an exit is no interruption). A failed reviewer's code and
+    /// message reach the interruption as a coding session's do. Under the task lock.
     pub(crate) async fn reviewer_closed(
         &self,
         guard: &TaskGuard,
@@ -1138,17 +1140,20 @@ impl TaskService {
                 let Some(phase) = phase_left(tx, &row)? else {
                     return Ok(());
                 };
+                let failure = session_failure(tx, &session)?.unwrap_or_default();
+                let (reason, actor) = failure.cause((reason, actor));
                 let mut p = change(TaskState::Review, TaskState::Interrupted, TaskTrigger::Interruption);
                 p.interruption = Some(Interruption {
                     reason,
                     phase,
-                    detail: None,
+                    detail: failure.detail,
                     retry_hint: None,
                     auto_resume_armed: false,
                     summary_id: None,
                     open_operation_ids: None,
                 });
-                transition(tx, &store, &id, p, actor, Some(&adapter))
+                let by = (actor, Some(&adapter));
+                transition_with_rules(tx, &store, &id, p, by, failure.rules)
             })
         })
         .await

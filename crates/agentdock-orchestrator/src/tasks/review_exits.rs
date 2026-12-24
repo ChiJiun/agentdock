@@ -18,10 +18,11 @@ use super::prompts::review_section;
 use super::repair::{last_change_seq, round_history, stop_message, undelivered_round, RoundEvent};
 use super::review_events::write_note;
 use super::review_view::{in_current_review, latest_verdict, verdict_before, RecordedVerdict};
-use super::scheduler::{failure, known_secrets};
+use super::scheduler::known_secrets;
 use super::stop::{stop_reason, Round};
 use super::{
-    blocking, change, run_tx, transition, valid_text, PhaseExit, TaskError, TaskGuard, TaskService,
+    blocking, change, run_tx, transition, valid_text, PhaseExit, TaskError, TaskFailureCode,
+    TaskGuard, TaskService,
 };
 use crate::publish::tested_checkpoint;
 
@@ -134,8 +135,7 @@ impl TaskService {
         row: &TaskRow,
         tested: Option<String>,
     ) -> Result<(), TaskError> {
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         let head = self.head(&project, row).await?;
         let same = tested.is_some_and(|t| t.eq_ignore_ascii_case(&head.sha));
         if head.dirty || !same {
@@ -325,7 +325,7 @@ impl TaskService {
             Ok(back) => Ok(Some(back)),
             Err(message) => {
                 let exit = PhaseExit::Fail {
-                    failure: failure("repair_limit", message),
+                    failure: self.failure(TaskFailureCode::RepairLimit, &message),
                     launch: None,
                 };
                 self.phase_exit_locked(guard, task, exit).await?;

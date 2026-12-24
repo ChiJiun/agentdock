@@ -39,6 +39,8 @@ New:
 
 Modified: `crates/agentdock-integrations/src/checks/config.rs` (BOM strip in `load`; `CheckFile::validate` becomes `pub(crate)`), `crates/agentdock-integrations/src/checks/mod.rs` (module root: `pub mod templates; pub mod edit;`), the registration of the three commands (CONVENTIONS §0 rule 8): `src-tauri/src/commands.rs` (module root, `pub mod check_settings;`), `src-tauri/src/lib.rs`, `src-tauri/build.rs`, `src-tauri/capabilities/default.json` (`allow-checks-load`, `allow-checks-save`, `allow-check-templates`), `src-tauri/tests/command_registration.rs`; `src/components/SettingsView.tsx` (created by P3-11; the Checks section), `src/i18n/messages.ts`.
 
+Note (PR 2): also modified: `src/DesktopApp.tsx` and `src/App.desktop.test.tsx` (the Checks panel's "Open Settings" link opens Settings → Checks on the task's project, the known gap in [ui-mount-map.md](ui-mount-map.md)), `src/components/SettingsView.test.tsx` (section list), `src/styles.css`. `CheckSettings` also takes `onStateChange?` so `SettingsView` can ask before unsaved edits are dropped; `SettingsView` takes `initialProjectId?` and passes it on.
+
 Crate deps used: agentdock-integrations: serde, serde_json, sha2, thiserror; src-tauri: agentdock-integrations, serde, tauri
 
 ## 4. Public types and signatures

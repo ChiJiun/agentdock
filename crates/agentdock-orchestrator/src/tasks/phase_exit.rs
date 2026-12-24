@@ -11,10 +11,9 @@ use agentdock_core::{
 };
 use agentdock_store::{TaskRow, Tx};
 
-use super::scheduler::failure;
 use super::{
-    blocking, change, lock, phase_left, run_tx, transition, PhaseExit, TaskError, TaskGuard,
-    TaskService,
+    blocking, change, lock, phase_left, run_tx, transition_with_rules, PhaseExit, TaskError,
+    TaskFailureCode, TaskGuard, TaskService,
 };
 use crate::acceptance::{AcceptanceError, AcceptanceService};
 use crate::approvals::CancelActor;
@@ -96,7 +95,7 @@ fn plan(
                 _ => return Err(refuse()),
             };
             let mut p = change(row.state, S::Failed, trigger);
-            p.failure = Some(f.clone());
+            p.failure = Some(f.failure.clone());
             (p, ActorKind::Orchestrator, SessionOutcome::Failed)
         }
         PhaseExit::Complete => {
@@ -154,10 +153,10 @@ pub(super) fn acknowledgement(
 }
 
 fn abandoned() -> Failure {
-    failure(
-        "abandoned_by_user",
-        "The user abandoned the interrupted task.",
-    )
+    Failure {
+        code: TaskFailureCode::AbandonedByUser.as_str().to_owned(),
+        message: None,
+    }
 }
 
 impl TaskService {
@@ -272,13 +271,17 @@ impl TaskService {
             ),
             _ => None,
         };
+        let rules = match exit {
+            PhaseExit::Fail { failure, .. } => failure.rules,
+            _ => vec![],
+        };
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         blocking(move || {
             run_tx(&store, |tx| {
                 if let Some(wanted) = &acknowledged {
                     acknowledgement(tx, &id, wanted)?;
                 }
-                transition(tx, &store, &id, payload, actor, None)
+                transition_with_rules(tx, &store, &id, payload, (actor, None), rules)
             })
         })
         .await?;

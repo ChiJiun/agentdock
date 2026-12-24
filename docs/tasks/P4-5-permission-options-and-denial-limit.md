@@ -69,7 +69,7 @@ pub enum OptionKind { AllowOnce, AllowAlways, RejectOnce, RejectAlways, Unknown 
 /// Pure and deterministic. `questions_enabled` = the adapter's `question_requests`.
 /// Disabled → always Permission. Enabled → Question iff ALL hold:
 ///  1. toolCall.kind is absent, "other" or "think";
-///  2. no command source (P4-2 §4 table: rawInput.command / cmd / commandLine) and no `locations`;
+///  2. no command source (P4-2 §4 table: rawInput.command / cmd / commandLine / CommandLine) and no `locations`;
 ///  3. class is ReadOnly or Unclassified;
 ///  4. every option is AllowOnce and there are at least 2 (any AllowAlways, RejectOnce, RejectAlways or Unknown → Permission).
 /// Agent text (title, option names) is never read.

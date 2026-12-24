@@ -16,6 +16,11 @@ pub fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
 }
 
+/// [`error`] with an `error.data`.
+pub fn error_data(id: &Value, code: i64, message: &str, data: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message,"data":data}})
+}
+
 pub fn initialize_result(protocol_version: u64) -> Value {
     json!({"protocolVersion": protocol_version, "agentCapabilities": {"loadSession": false}, "authMethods": []})
 }

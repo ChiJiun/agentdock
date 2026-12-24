@@ -12,6 +12,7 @@ use agentdock_core::redact::Redactor;
 use agentdock_core::time::Timestamp;
 use agentdock_core::AuthorityId;
 use agentdock_orchestrator::projects::ProjectService;
+use agentdock_orchestrator::publish_pr::sweep_body_files;
 use agentdock_orchestrator::{
     AcceptanceService, ApprovalService, SystemClock, TaskDeps, TaskService, TaskSettings,
     TrustGate, DEFAULT_ACP_TTL,
@@ -25,6 +26,8 @@ use crate::state::{Ready, StartupStatus};
 pub const DB_FILE_NAME: &str = "agentdock.sqlite3";
 /// Artifact root inside the app data directory (never inside a user repository).
 pub const ARTIFACTS_DIR: &str = "artifacts";
+/// Temporary pull request texts (P7-2b); swept at every start.
+pub const PR_BODY_DIR: &str = "pr-bodies";
 /// Default worktree root (P5-2).
 pub const WORKTREES_DIR: &str = "worktrees";
 /// Workspace trust records inside the app data directory (P3-9; never inside a repository).
@@ -84,6 +87,8 @@ fn start(input: BootstrapInput<'_>) -> Result<Ready, StartupStatus> {
         authority: AuthorityId::local(),
     })
     .map_err(open_failure)?;
+    // Only now: the store lock proves that no other AgentDock is sending one of these files.
+    sweep_body_files(&data_dir.join(PR_BODY_DIR));
 
     // Recovery must finish before anything reads projections; a failure stops startup because
     // the projections may describe processes and approvals that no longer exist.
