@@ -151,6 +151,8 @@ Modified (PR 4): `crates/agentdock-orchestrator/src/approvals.rs` (`ApprovalServ
 
 Modified (PR 5a): `src/components/SettingsView.tsx` (`SETTINGS_SECTIONS` gains `'approvals'`, label, section body), `src/components/SettingsView.test.tsx` (line 63 lists the sections), `src/i18n/messages.ts` (zh-TW and en-US: states, banners, section wording).
 
+Note (PR 5a, 2026-12-18): `src/ipc/policySettings.ts` and `src/ipc/policySettings.test.ts` were already created by PR 4 (#255, `f536ada`: types, value sets and the fixture test), so PR 5a modifies them instead of creating them: it adds `isPolicySettingsView`, `policySettingsLoad` and `policySettingsSave` (argument keys `toggles`, `digest`, `confirmLoosen`) and their tests. PR 5a creates only the component and its test listed under "New (PR 5a)"; the fixture-array test stays in the PR 4 test file.
+
 Modified (PR 5b): `src/i18n/messages.ts` (dialog and error-code texts); PR 5b also extends the two files PR 5a creates (above).
 
 Ripple (CONVENTIONS §0 rule 6; re-run on the current main before each PR and before opening it):

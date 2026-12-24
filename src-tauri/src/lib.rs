@@ -70,6 +70,10 @@ pub fn run() {
             commands::review::review_proceed_to_pr,
             commands::review::review_send_back,
             commands::review::review_rerun,
+            commands::publish::task_push,
+            commands::publish::task_pr_preview,
+            commands::publish::task_create_pr,
+            commands::publish::operation_reconcile,
             commands::transcript::task_sessions,
             commands::transcript::transcript_page,
             commands::update::update_check,
@@ -77,7 +81,10 @@ pub fn run() {
             commands::update::update_settings_get,
             commands::update::update_settings_set,
             commands::policy_settings::policy_settings_load,
-            commands::policy_settings::policy_settings_save
+            commands::policy_settings::policy_settings_save,
+            commands::check_settings::checks_load,
+            commands::check_settings::checks_save,
+            commands::check_settings::check_templates
         ])
         .setup(|app| {
             smoke::install(app);

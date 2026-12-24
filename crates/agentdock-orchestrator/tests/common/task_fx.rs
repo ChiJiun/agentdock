@@ -20,8 +20,8 @@ use agentdock_integrations::github::read::IssueRow;
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
-    ApprovalService, NewTask, ProjectServices, PublishService, SessionConfig, SystemClock,
-    TaskDeps, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
+    ApprovalService, NewTask, ProjectServices, ProjectUnavailable, PublishService, SessionConfig,
+    SystemClock, TaskDeps, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::trust::TrustStatus;
@@ -129,7 +129,7 @@ pub struct Opts {
     pub hooks: TaskTestHooks,
     pub permission_mode: Option<String>,
     pub client_fs: bool,
-    /// Known secrets of the app's redactor (the session runtime's own redaction does not know them).
+    /// Known secrets of the app's redactor, which the session runtime also redacts with.
     pub secrets: Vec<String>,
     /// Names of the environment variables the adapter's `auth_env_names` lists.
     pub auth_env_names: Vec<String>,
@@ -329,7 +329,11 @@ impl Fx {
                 approvals,
                 trust: self.trust.clone(),
                 redactor: self.redactor.clone(),
-                projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
+                projects: Arc::new(move |p: &ProjectId| {
+                    (*p == owner)
+                        .then(|| services.clone())
+                        .ok_or(ProjectUnavailable::NotRegistered)
+                }),
                 adapters: Arc::new(move |id: &AdapterId| {
                     (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
                         .then(|| adapter.lock().unwrap().clone())

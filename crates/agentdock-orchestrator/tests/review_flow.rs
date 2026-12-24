@@ -32,7 +32,7 @@ use agentdock_orchestrator::tasks::{
 use agentdock_orchestrator::{AcceptanceService, ChecklistInput};
 use agentdock_orchestrator::{ReviewFault, SessionConfig, ShutdownSite, TaskError, TaskTestHooks};
 use common::task_fx::*;
-use common::{all_events, assert_replays, force_kill_image};
+use common::{all_events, assert_replays, force_kill_image, TempDir};
 use tokio::sync::Notify;
 
 const MERGEABLE: &str = r#"{"verdict":"mergeable","blocking":[],"suggestions":[]}"#;
@@ -645,6 +645,9 @@ async fn reviewer_breaks(scenario: &str, reason: &str, actor: &str, from: &str, 
     assert_eq!(t30[0].payload["interruption"]["reason"], reason);
     assert_eq!(t30[0].payload["interruption"]["phase"], "review");
     assert_eq!(t30[0].actor.kind.as_str(), actor);
+    let detail = t30[0].payload["interruption"]["detail"].as_str();
+    let boom = detail.is_some_and(|d| d.contains("-32603: boom"));
+    assert_eq!(boom, scenario == "prompt-error", "{detail:?}");
     assert!(of_session(&evs, &reviewer, "session.review_verdict_recorded").is_empty());
     assert!(of_session(&evs, &reviewer, "session.summary_recorded").is_empty());
     assert_ne!(
@@ -727,6 +730,34 @@ async fn reviewer_protocol_error_interrupts_review_turn_first() {
         Order::TurnFirst,
     )
     .await;
+}
+
+/// The agent's reason reaches the T30 of a broken reviewer as it reaches a coding session's T14:
+/// ACP `auth_required` is the `auth_required` stop, with the redacted text and its rules.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_auth_error_interrupts_review_with_the_agents_reason() {
+    let edit = reviewer_edit(&["--scenario", "prompt-auth-required"]);
+    let fx = Fx::with("rv-auth", opts(edit, TaskTestHooks::default())).await;
+    let task = to_review(&fx).await;
+    fx.wait_events(&task, "T30", |evs| !interruptions(evs).is_empty())
+        .await;
+    let evs = fx.task_events(&task);
+    let t30 = interruptions(&evs)[0];
+    let interruption = &t30.payload["interruption"];
+    assert_eq!(t30.payload["from"], "review");
+    assert_eq!(interruption["reason"], "auth_required");
+    assert_eq!(t30.actor.kind.as_str(), "adapter");
+    let detail = interruption["detail"].as_str().unwrap();
+    assert!(detail.contains("Authentication required"), "{detail}");
+    assert!(detail.contains("[REDACTED:"), "{detail}");
+    assert!(!t30.redaction.applied_rules.is_empty());
+    let token = format!("ghp_{}", "0".repeat(36));
+    assert!(evs
+        .iter()
+        .all(|e| !serde_json::to_string(e).unwrap().contains(&token)));
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
 }
 
 /// L7: the reviewer's turn ended normally and a valid `mergeable` block is stored, then its
@@ -1615,15 +1646,26 @@ async fn unreadable_change_list_is_not_reported_as_empty() {
 }
 
 /// What reaches the reviewer as its brief is redacted with the app's redactor, as a repair prompt
-/// is: the runtime redacts only what it stores, and it does not know the app's known secrets.
+/// is. Read from what the agent received: the runtime redacts what it stores, not what it sends,
+/// so the stored prompt alone would hide a brief sent with the value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_known_secret_in_a_check_name_is_not_in_the_brief() {
     let secret = "known-app-secret-0123456789";
+    let dir = TempDir::new("rv-brief-record");
+    let record = dir.path().join("received.jsonl");
+    let edit = reviewer_edit(&[
+        "--scenario",
+        "scripted",
+        "--arg",
+        MERGEABLE,
+        "--record",
+        record.to_str().unwrap(),
+    ]);
     let fx = Fx::with(
         "rv-brief-secret",
         Opts {
             secrets: vec![secret.to_owned()],
-            ..opts(verdict_edit(MERGEABLE), TaskTestHooks::default())
+            ..opts(edit, TaskTestHooks::default())
         },
     )
     .await;
@@ -1637,9 +1679,25 @@ async fn a_known_secret_in_a_check_name_is_not_in_the_brief() {
     );
     let evs = fx.task_events(&task);
     let reviewer = reviewers(&fx, &task)[0].id.clone();
-    let brief = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
-    assert!(!brief.contains(secret), "{brief}");
-    assert!(brief.contains("unit [REDACTED"), "{brief}");
+    let stored = prompt_text(of_session(&evs, &reviewer, "session.prompt_submitted")[0]);
+    let received = std::fs::read_to_string(&record).unwrap();
+    let sent: Vec<String> = received
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|m| m["method"] == "session/prompt")
+        .map(|m| {
+            m["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(sent.len(), 1, "{received}");
+    assert!(!received.contains(secret), "{received}");
+    for brief in [&sent[0], &stored] {
+        assert!(!brief.contains(secret), "{brief}");
+        assert!(brief.contains("unit [REDACTED"), "{brief}");
+    }
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);

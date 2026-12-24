@@ -89,3 +89,7 @@ export const ATTENTION_REASONS = [
   'task_outcome_unviewed', 'agent_working', 'workflow_step', 'queued', 'paused', 'waiting_for_reset', 'safety_stop',
 ] as const;
 export type AttentionReason = typeof ATTENTION_REASONS[number];
+
+/** `/$defs/OperationReconciledPayload/properties/finding` (P7-2b). */
+export const RECONCILE_FINDINGS = ['applied', 'not_applied', 'undeterminable'] as const;
+export type ReconcileFinding = typeof RECONCILE_FINDINGS[number];

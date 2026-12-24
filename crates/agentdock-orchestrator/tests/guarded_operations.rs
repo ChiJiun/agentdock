@@ -690,7 +690,10 @@ async fn policy_rule_id_recorded_when_policy_denies() {
         .svc
         .execute_guarded(g.pr_create("open PR"), write_marker(g.marker.clone()))
         .await;
-    assert!(matches!(result, Err(GuardError::Denied)), "{result:?}");
+    assert!(
+        matches!(result, Err(GuardError::DeniedByPolicy)),
+        "{result:?}"
+    );
     let evs = g.new_events();
     let resolved = of_type(&evs, "approval.resolved");
     assert_eq!(resolved.len(), 1);

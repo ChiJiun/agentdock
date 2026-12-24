@@ -85,7 +85,7 @@ Reading `toolCall` (ACP v1 `ToolCallUpdate`: `kind`, `rawInput`, `locations[].pa
 | --- | --- |
 | `rawInput.command` is a string | that string |
 | `rawInput.command` is an array of strings | that array as argv (no re-tokenizing; but if argv[0] is `bash` / `sh` / `cmd` / `powershell` / `pwsh`, still unwrap) |
-| `rawInput.cmd` or `rawInput.commandLine` (string) | that string |
+| `rawInput.cmd`, `rawInput.commandLine` or `rawInput.CommandLine` (Antigravity CLI; exact case) (string) | that string |
 | `kind == "execute"` and none of the above | `Unclassified` (APR-7) |
 
 ## 5. Implementation steps
