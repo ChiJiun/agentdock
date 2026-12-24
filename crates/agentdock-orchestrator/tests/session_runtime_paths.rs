@@ -168,6 +168,39 @@ async fn prompt_error_is_a_protocol_error() {
     assert_replays(&env.store);
 }
 
+/// A prompt error with ACP `auth_required` (-32000) is the same protocol error, but its S13
+/// failure code is `auth_required`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_auth_error_fails_with_auth_required_code() {
+    let env = Env::new("prompt auth");
+    let handler = FakeHandler::new(Mode::Recording, &env.store);
+    let exe = unique_mock_copy(&env.dir, "promptauth");
+    let cfg = env.config(exe.clone(), "prompt-auth-required", &[]);
+    let sid = cfg.session_id.clone();
+    let rt = launch(&env, cfg, &handler).await;
+
+    let err = rt.prompt("hi", PromptOrigin::User).await.unwrap_err();
+    assert!(matches!(err, OrchestratorError::Agent(_)), "{err:?}");
+    let reason = wait_unexpected(&rt).await;
+    assert!(
+        matches!(reason, CloseReason::ProtocolError(_)),
+        "{reason:?}"
+    );
+    let evs = env.events();
+    let last = last_transition(&of_session(&evs, &sid));
+    assert_eq!(
+        transitions(&[last]),
+        [t("active", "failed", "protocol_error")]
+    );
+    assert_eq!(last.payload["error"]["code"], "auth_required");
+    let message = last.payload["error"]["message"].as_str().unwrap();
+    assert!(message.contains("-32000"), "{message}");
+    assert!(!message.contains("ghp_0"), "{message}");
+    assert_gone(&exe).await;
+    rt.shutdown(SessionOutcome::Failed).await.unwrap();
+    assert_replays(&env.store);
+}
+
 /// §5A row A1 for `idle`: the agent dies between turns → S08 `idle → disconnected`, adapter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn idle_process_exit_writes_s08() {
@@ -441,7 +474,10 @@ async fn launch_events_store_their_redaction_rules() {
         let json = serde_json::to_string(&e.payload).unwrap();
         assert!(!json.contains("mock-login"), "seq {} leaks", e.seq);
         assert!(!json.contains("Authentication"), "seq {} leaks", e.seq);
+        assert!(!json.contains("ghp_0"), "seq {} leaks", e.seq);
     }
+    let message = s03.payload["error"]["message"].as_str().unwrap();
+    assert!(message.contains("connect ECONNREFUSED"), "{message}");
     assert_replays(&env.store);
 }
 
