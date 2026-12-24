@@ -4271,6 +4271,176 @@ mod classify_cases {
         }
     }
 
+    /// Antigravity CLI 1.5.30's request for a new file, as `session/request_permission` carried it
+    /// on 2026-12-23: `kind: edit` and `rawInput` `{Path, Content}`. Whether it has `locations` was
+    /// not recorded, so the accepted shape is tested with and without them.
+    #[test]
+    fn antigravity_1_5_30_create_shape() {
+        use agentdock_policy::classify::AutoKind;
+        use serde_json::Value;
+        let f = fixture();
+        let s = |p: PathBuf| p.to_str().unwrap().to_owned();
+        let a = s(f.repo.join("src").join("a.rs"));
+        let new = s(f.repo.join("src").join("out.txt"));
+        assert!(!Path::new(&new).exists());
+        let deep = s(f.repo.join("new_dir").join("out.txt"));
+        let outside = s(f.outside.join("out.txt"));
+        let dot_dot = s(f.repo.join("..").join("outside").join("out.txt"));
+        let git_config = s(f.repo.join(".git").join("config"));
+        let workflow = s(f.repo.join(".github").join("workflows").join("x.yml"));
+        let call = |kind: Option<&str>, locations: Option<Value>, raw: &Value, platform| {
+            let mut v = json!({"toolCallId": "c", "title": "File out.txt", "rawInput": raw});
+            if let Some(kind) = kind {
+                v["kind"] = json!(kind);
+            }
+            if let Some(locations) = locations {
+                v["locations"] = locations;
+            }
+            classify_with(&f, &v, platform)
+        };
+        let at = |path: &str| Some(json!([{"path": path}]));
+        let agy = |path: &str| json!({"Path": path, "Content": "hello"});
+        let allowed = |c: &agentdock_policy::Classification, raw: &str| {
+            c.paths
+                .iter()
+                .any(|(p, d)| p == raw && matches!(d, ScopeDecision::Allow(_)))
+        };
+        let has = |c: &agentdock_policy::Classification, reason: &str| {
+            c.reasons.iter().any(|r| r.contains(reason))
+        };
+        let unknown = "edit rawInput field not in the known list";
+        let no_locations = "edit, delete or move without locations";
+        for platform in [Platform::Unix, Platform::Windows] {
+            for locations in [None, Some(Value::Null), Some(json!([])), at(&new), at(&a)] {
+                // `Path` is not the location in the last row, so its Allow is its own check.
+                let c = call(Some("edit"), locations.clone(), &agy(&new), platform);
+                let row = format!("{platform:?} {locations:?}: {:?}", c.reasons);
+                assert_eq!(c.class, WorkspaceEdit, "{row}");
+                assert!(allowed(&c, &new), "{row} {:?}", c.paths);
+                assert_eq!(c.exclusions.kind, AutoKind::Edit, "{row}");
+                assert!(!c.exclusions.delete_or_move, "{row}");
+                // The same call with another `Path`: P4-1 and the protected-path check decide.
+                for escape in [
+                    outside.as_str(),
+                    dot_dot.as_str(),
+                    "../outside/out.txt",
+                    deep.as_str(),
+                    "",
+                ] {
+                    let c = call(Some("edit"), locations.clone(), &agy(escape), platform);
+                    let row = format!("{platform:?} {locations:?} {escape}: {:?}", c.reasons);
+                    assert_eq!(c.class, Unclassified, "{row}");
+                    assert!(!allowed(&c, escape), "{row} {:?}", c.paths);
+                    assert!(has(&c, "path not allowed by the workspace scope"), "{row}");
+                }
+                let c = call(Some("edit"), locations.clone(), &agy(&outside), platform);
+                assert!(c.paths.iter().any(|(p, d)| p == &outside && denied(d)));
+                for (path, reason) in [
+                    (git_config.as_str(), "writes protected configuration"),
+                    (workflow.as_str(), "writes protected configuration"),
+                    ("~/out.txt", "path with a leading ~ or braces"),
+                    ("{a,b}", "path with a leading ~ or braces"),
+                ] {
+                    let c = call(Some("edit"), locations.clone(), &agy(path), platform);
+                    let row = format!("{platform:?} {locations:?} {path}: {:?}", c.reasons);
+                    assert_eq!(c.class, Unclassified, "{row}");
+                    assert!(has(&c, reason), "{row}");
+                }
+            }
+            for (locations, reason) in [
+                (at(&outside), "path not allowed by the workspace scope"),
+                (Some(json!({"path": new})), "locations malformed"),
+                (Some(json!([{"line": 1}])), "location without a path"),
+            ] {
+                let c = call(Some("edit"), locations.clone(), &agy(&new), platform);
+                let row = format!("{platform:?} {locations:?}: {:?}", c.reasons);
+                assert_eq!(c.class, Unclassified, "{row}");
+                assert!(has(&c, reason), "{row}");
+            }
+            let with = |key: &str, value: Value| {
+                let mut raw = agy(&new);
+                raw[key] = value;
+                raw
+            };
+            // Anything but exactly the two strings, with a location inside the worktree.
+            for raw in [
+                json!({"Content": "hello"}),
+                json!({"content": "hello", "Content": "hello"}),
+                json!({"file_path": new, "Content": "hello"}),
+                json!({"path": new, "Content": "hello"}),
+                json!({"PATH": new, "Content": "hello"}),
+                json!({"Path": new, "CONTENT": "hello"}),
+                with("Content", json!(null)),
+                with("Content", json!(42)),
+                with("Content", json!({"x": outside})),
+                with("Content", json!(["hello"])),
+                with("Path", json!(null)),
+                with("Path", json!(42)),
+                with("Path", json!([new])),
+                with("Target", json!("x")),
+                with("Replacement", json!("y")),
+                with("Target", json!(outside)),
+                with("content", json!("hello")),
+                with("file_path", json!(new)),
+                with("new_path", json!(new)),
+                with("Overwrite", json!(true)),
+                with("Overwrite", json!(null)),
+                json!({"Path": new, "Target": "x", "Replacement": "y", "Content": "hello"}),
+            ] {
+                let c = call(Some("edit"), at(&new), &raw, platform);
+                let row = format!("{platform:?} {raw}: {:?}", c.reasons);
+                assert_eq!(c.class, Unclassified, "{row}");
+                assert!(has(&c, unknown), "{row}");
+            }
+            let c = call(
+                Some("edit"),
+                at(&new),
+                &json!({"Path": new, "content": "hello"}),
+                platform,
+            );
+            assert_eq!(c.class, Unclassified, "{platform:?}: {:?}", c.reasons);
+            // Only the create shape needs no `locations`.
+            for raw in [
+                json!({"Path": new, "Target": "x", "Replacement": "y"}),
+                json!({"file_path": new, "content": "hello"}),
+                json!({"path": new, "content": "hello"}),
+            ] {
+                let c = call(Some("edit"), at(&new), &raw, platform);
+                assert_eq!(
+                    c.class, WorkspaceEdit,
+                    "{platform:?} {raw}: {:?}",
+                    c.reasons
+                );
+                let c = call(Some("edit"), None, &raw, platform);
+                let row = format!("{platform:?} {raw}: {:?}", c.reasons);
+                assert_eq!(c.class, Unclassified, "{row}");
+                assert!(has(&c, no_locations), "{row}");
+            }
+            for kind in [
+                None,
+                Some("delete"),
+                Some("move"),
+                Some("read"),
+                Some("search"),
+                Some("think"),
+                Some("fetch"),
+                Some("execute"),
+                Some("switch_mode"),
+                Some("other"),
+                Some("Edit"),
+            ] {
+                for locations in [None, at(&new)] {
+                    let c = call(kind, locations.clone(), &agy(&new), platform);
+                    assert_eq!(
+                        c.class, Unclassified,
+                        "{platform:?} {kind:?} {locations:?}: {:?}",
+                        c.reasons
+                    );
+                }
+            }
+        }
+    }
+
     /// Antigravity CLI 1.5.30's command request: `kind: execute`, no `locations`, and `rawInput`
     /// `{CommandLine, WaitMsBeforeAsync, toolSummary}` (no working directory field).
     #[test]

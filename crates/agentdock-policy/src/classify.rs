@@ -69,7 +69,8 @@
 //! * A shell command (`kind: execute`, `rawInput.command`) is **never** `workspace_edit`. One that
 //!   writes, moves, copies, links, creates or deletes a path (or redirects into a file) is
 //!   `unclassified`, unless its class is already `destructive_command`. `workspace_edit` comes
-//!   only from ACP edit / delete / move tools with `locations` (and no command): every location
+//!   only from ACP edit / delete / move tools with `locations` (and no command; only
+//!   Antigravity's new file, `is_antigravity_create`, needs no `locations`): every location
 //!   and every move destination (`destination`, `newPath`, `new_path`, `target`; sources are
 //!   deletes; any other move field is `unclassified`) must be allowed by P4-1 and pass the
 //!   protected-path check, which covers `.git` and `.github` themselves.
@@ -112,7 +113,8 @@
 //! * Every path that P4-1 does not `Allow` (an `Ask` as well as a `Deny`), from a command, a
 //!   location or a `rawInput` field, makes the call `unclassified`, for every kind. P4-3 (#113)
 //!   also treats `Ask` as needing approval.
-//! * `workspace_edit` comes only from `kind` edit, delete or move with `locations`. `changes`
+//! * `workspace_edit` comes only from `kind` edit, delete or move with `locations` (or from
+//!   `is_antigravity_create`, whose `Path` is checked in their place). `changes`
 //!   or another write field (`content`, `new_string`, `edits`, `new_source`, `new_path`, a move
 //!   destination or source) under any other kind is `unclassified`. Edit and delete `rawInput`
 //!   fields are a list (`EDIT_FIELDS`); `new_path` is checked by P4-1 as a write.
@@ -289,7 +291,8 @@
 //! Path arguments of file commands (round 8: including the positionals of
 //! `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
 //! `git -C`, `rawInput.cwd`
-//! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
+//! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `Path` (exact case) /
+//! `paths[]`, the keys (and
 //! every move destination, nested ones included) of `rawInput.changes`, every
 //! `locations[].path` and the `path` of every `content` diff are checked
 //! with [`WorkspaceScope::check`]. A malformed field is `unclassified`, except a diff: a diff
@@ -1341,10 +1344,26 @@ const EDIT_FIELDS: &[&str] = &[
 ];
 
 /// Antigravity CLI 1.5.30's edit: `Path`, `Target` (the old text) and `Replacement`. Known only as
-/// a whole: when one is present, all three are strings and there is no other field. `Target` is
+/// a whole: when one is present, all three are strings and there is no other field (or the call is
+/// the new file of [`is_antigravity_create`]). `Target` is
 /// not checked as a path, so in any other shape, where it might be one, the call is
 /// `unclassified`. `Path` goes to P4-1 in every shape.
 const ANTIGRAVITY_EDIT_FIELDS: [&str; 3] = ["Path", "Target", "Replacement"];
+
+/// Antigravity CLI 1.5.30's request for a new file: `kind: edit` and exactly the strings `Path`
+/// and `Content`, as `session/request_permission` carried it on 2026-12-23. `Content` is known
+/// nowhere else, so it is not in [`EDIT_FIELDS`]. Whether the request has `locations` was not
+/// recorded, so none are needed: `Path` goes to P4-1 as a write like a location, and any
+/// `locations` are checked too.
+fn is_antigravity_create(kind: Option<&str>, raw_input: Option<&Value>) -> bool {
+    kind == Some("edit")
+        && raw_input.and_then(Value::as_object).is_some_and(|raw| {
+            raw.len() == 2
+                && ["Path", "Content"]
+                    .iter()
+                    .all(|k| raw.get(*k).is_some_and(Value::is_string))
+        })
+}
 
 /// Round 8 (B3): `rawInput` fields that write. Under a kind other than edit, delete or move
 /// they are `unclassified`.
@@ -1981,6 +2000,7 @@ fn classify_permission_scanned(
         kind: AutoKind::of(kind),
         ..AutoExclusions::default()
     };
+    let agy_create = is_antigravity_create(kind, raw_input);
     // Round 7: `workspace_edit` comes only from edit / delete / move tools that name their
     // paths in `locations`; a command under such a kind is not one.
     if matches!(kind, Some("edit" | "delete" | "move")) {
@@ -1995,7 +2015,7 @@ fn classify_permission_scanned(
             .get("locations")
             .and_then(Value::as_array)
             .is_some_and(|l| !l.is_empty());
-        if !has_locations {
+        if !has_locations && !agy_create {
             out.raise(
                 &top,
                 PolicyClass::Unclassified,
@@ -2106,7 +2126,7 @@ fn classify_permission_scanned(
             );
         }
         // Round 8 (N6): edit and delete fields are a list; `new_path` is written.
-        if matches!(kind, Some("edit" | "delete")) {
+        if matches!(kind, Some("edit" | "delete")) && !agy_create {
             if raw.keys().any(|k| !EDIT_FIELDS.contains(&k.as_str())) {
                 out.raise(
                     &top,

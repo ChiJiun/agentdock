@@ -3367,6 +3367,63 @@ async fn antigravity_partial_edit_asks_with_ui_edit() {
     finish_command_session(h, rt).await;
 }
 
+/// Antigravity CLI 1.5.30's request for a new file, as recorded on 2026-12-23. Whether it has
+/// `locations` was not recorded.
+fn agy_create(path: &str, locations: Option<&str>) -> Value {
+    let mut v = json!({"toolCallId": "call_1", "title": "File out.txt", "kind": "edit",
+                       "status": "pending", "rawInput": {"Content": "hello", "Path": path}});
+    if let Some(location) = locations {
+        v["locations"] = json!([{"path": location}]);
+    }
+    v
+}
+
+/// Antigravity's new file is approved under the screen's `workspace_edit` rule, with or without
+/// `locations`; outside the worktree it is denied by the scope, and any other shape asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_create_approved_with_ui_edit() {
+    let h = harness("agy create", Rules::File(UI_EDIT));
+    let (rt, sw) = switched(&h).await;
+    let new = abs(&h, "out.txt");
+    assert!(!Path::new(&new).exists());
+    let outside = h.env.dir.path().join("outside.txt");
+    let outside = outside.to_string_lossy();
+    for locations in [None, Some(new.as_str())] {
+        let ok = agy_create(&new, locations);
+        let c = facts(&h, &ok);
+        assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{:?}", c.reasons);
+        auto(&h, &rt, &sw, ok, "ui.auto.workspace_edit").await;
+        *sw.tool_call.lock().unwrap() = agy_create(&outside, locations);
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1);
+        assert_eq!(r[before].payload["state"], "denied");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy);
+        assert_eq!(r[before].payload["policy_rule_id"], "builtin.path_scope");
+    }
+    for raw in [
+        json!({"Content": "hello"}),
+        json!({"Path": new, "Content": null}),
+        json!({"Path": new, "Content": "hello", "Target": "a"}),
+        json!({"Path": new, "Content": "hello", "Overwrite": true}),
+        json!({"file_path": new, "Content": "hello"}),
+    ] {
+        let mut other = agy_create(&new, Some(&new));
+        other["rawInput"] = raw;
+        asks(&h, &rt, &sw, other, WireClass::Unclassified).await;
+    }
+    let mut delete = agy_create(&new, Some(&new));
+    delete["kind"] = json!("delete");
+    asks(&h, &rt, &sw, delete, WireClass::Unclassified).await;
+    // Protected configuration and a directory that does not exist yet.
+    for path in [abs(&h, ".mcp.json"), abs(&h, "new_dir/out.txt")] {
+        let guarded = agy_create(&path, None);
+        asks(&h, &rt, &sw, guarded, WireClass::Unclassified).await;
+    }
+    finish_command_session(h, rt).await;
+}
+
 /// Review of #254: a diff path the scope answers `Ask` (a missing parent chain) does not change
 /// the class, so the user's `workspace_edit` Deny rule still denies Gemini's edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
