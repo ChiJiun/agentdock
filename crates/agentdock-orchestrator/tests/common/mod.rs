@@ -25,6 +25,7 @@ use agentdock_core::payload::{
     ApprovalRequestedPayload, ApprovalResolvedPayload, SessionStateChangedPayload,
     TaskCreatedPayload, TaskStateChangedPayload,
 };
+use agentdock_core::redact::Redactor;
 use agentdock_core::{
     acp_permission_fingerprint, Actor, ActorKind, AdapterId, ApprovalId, ApprovalReturnState,
     ApprovalScope, ApprovalSource, AuthorityId, EventBody, EventEnvelope, InterruptionReason,
@@ -45,27 +46,43 @@ fn workspace_root() -> PathBuf {
 /// Path of the `agentdock-mock-agent` debug binary, built once per test process.
 pub fn mock_agent() -> PathBuf {
     static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let root = workspace_root();
-        let status = std::process::Command::new(env!("CARGO"))
-            .args(["build", "-q", "-p", "agentdock-mock-agent"])
-            .current_dir(&root)
-            .status()
-            .expect("run cargo build -p agentdock-mock-agent");
-        assert!(status.success(), "building the mock agent failed");
-        let target = match std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
-            Some(dir) if dir.is_absolute() => dir,
-            Some(dir) => root.join(dir),
-            None => root.join("target"),
-        };
-        let mut path = target.join("debug").join("agentdock-mock-agent");
-        if cfg!(windows) {
-            path.set_extension("exe");
-        }
-        assert!(path.is_file(), "mock agent not found at {}", path.display());
-        path
-    })
-    .clone()
+    PATH.get_or_init(|| build_bin("agentdock-mock-agent", "agentdock-mock-agent"))
+        .clone()
+}
+
+/// Path of P7-3's fake `gh` (`agentdock-test-fake-gh`), built once per test process.
+pub fn fake_gh_bin() -> PathBuf {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| build_bin("agentdock-integrations", "agentdock-test-fake-gh"))
+        .clone()
+}
+
+/// Cargo finds its registry and toolchain through the home directory: under a test's isolated one
+/// it downloads both again (only `cargo test` hides that, by passing `CARGO_HOME`).
+fn build_bin(package: &str, bin: &str) -> PathBuf {
+    for key in ["HOME", "USERPROFILE"] {
+        let moved = std::env::var_os(key)
+            .is_some_and(|h| Path::new(&h).starts_with(env!("CARGO_TARGET_TMPDIR")));
+        assert!(!moved, "build {bin} before the test moves {key}");
+    }
+    let root = workspace_root();
+    let status = std::process::Command::new(env!("CARGO"))
+        .args(["build", "-q", "-p", package, "--bin", bin])
+        .current_dir(&root)
+        .status()
+        .expect("run cargo build");
+    assert!(status.success(), "building {bin} failed");
+    let target = match std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() => dir,
+        Some(dir) => root.join(dir),
+        None => root.join("target"),
+    };
+    let mut path = target.join("debug").join(bin);
+    if cfg!(windows) {
+        path.set_extension("exe");
+    }
+    assert!(path.is_file(), "{bin} not found at {}", path.display());
+    path
 }
 
 /// A directory whose name contains a space and CJK characters (CONVENTIONS §5).
@@ -381,6 +398,7 @@ impl Env {
             cwd: self.workdir.clone(),
             limits: OutputLimits::default(),
             on_limit: LimitAction::Truncated,
+            redactor: Arc::new(Redactor::new(&[], &[])),
             known_secrets: vec![],
             timeouts: AcpTimeouts {
                 initialize: Duration::from_secs(20),
@@ -1066,3 +1084,4 @@ pub fn applied_rules(evs: &[&EventEnvelope]) -> BTreeSet<String> {
         .flat_map(|e| e.redaction.applied_rules.iter().cloned())
         .collect()
 }
+pub mod task_fx;

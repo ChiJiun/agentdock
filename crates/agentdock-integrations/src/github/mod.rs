@@ -161,6 +161,11 @@ pub enum GhError {
     Incomplete,
     #[error("pull request head changed during the read")]
     HeadChanged,
+    /// GitHub redirects the old name, so requests still work but answers name another repository.
+    #[error(
+        "the repository has another name on GitHub (renamed or transferred); update the remote URL"
+    )]
+    RepoMoved,
     #[error("invalid argument")]
     BadArgument,
 }
