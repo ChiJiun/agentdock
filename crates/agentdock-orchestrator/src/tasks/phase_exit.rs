@@ -11,10 +11,9 @@ use agentdock_core::{
 };
 use agentdock_store::{TaskRow, Tx};
 
-use super::scheduler::failure;
 use super::{
-    blocking, change, lock, phase_left, run_tx, transition, PhaseExit, TaskError, TaskGuard,
-    TaskService,
+    blocking, change, lock, phase_left, run_tx, transition_with_rules, PhaseExit, TaskError,
+    TaskFailureCode, TaskGuard, TaskService,
 };
 use crate::acceptance::{AcceptanceError, AcceptanceService};
 use crate::approvals::CancelActor;
@@ -101,7 +100,7 @@ fn plan(
                 _ => return Err(refuse()),
             };
             let mut p = change(row.state, S::Failed, trigger);
-            p.failure = Some(f.clone());
+            p.failure = Some(f.failure.clone());
             (p, ActorKind::Orchestrator, SessionOutcome::Failed)
         }
         PhaseExit::Complete => {
@@ -138,10 +137,10 @@ fn plan(
     Ok((payload, actor, outcome))
 }
 
-/// The acknowledgement T29 carries when the user acknowledged `wanted`: `Err(UnverifiedItems)`
+/// The acknowledgement T28 / T29 carries when the user acknowledged `wanted`: `Err(UnverifiedItems)`
 /// unless `wanted` equals, as a set, the unverified items of the checklist as `tx` sees it;
 /// `Some` exactly when that set is not empty (P2-8c).
-fn acknowledgement(
+pub(super) fn acknowledgement(
     tx: &Tx<'_>,
     task: &TaskId,
     wanted: &BTreeSet<String>,
@@ -159,10 +158,10 @@ fn acknowledgement(
 }
 
 fn abandoned() -> Failure {
-    failure(
-        "abandoned_by_user",
-        "The user abandoned the interrupted task.",
-    )
+    Failure {
+        code: TaskFailureCode::AbandonedByUser.as_str().to_owned(),
+        message: None,
+    }
 }
 
 impl TaskService {
@@ -185,6 +184,7 @@ impl TaskService {
         let guard = self.lock_task(task).await;
         let wanted: BTreeSet<String> = acknowledged_ids.iter().cloned().collect();
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let this = self.clone();
         let ack = blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
@@ -193,6 +193,10 @@ impl TaskService {
                         "task is {}, accepting without a PR needs review",
                         row.state.as_str()
                     )));
+                }
+                // State, then reviewer, then acknowledgement (P8-3b step 5).
+                if let Some(close_failed) = this.reviewer_status_in(tx, &id)? {
+                    return Err(TaskError::ReviewerRunning { close_failed });
                 }
                 acknowledgement(tx, &id, &wanted)
             })
@@ -272,18 +276,25 @@ impl TaskService {
             ),
             _ => None,
         };
+        let rules = match exit {
+            PhaseExit::Fail { failure, .. } => failure.rules,
+            _ => vec![],
+        };
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         blocking(move || {
             run_tx(&store, |tx| {
                 if let Some(wanted) = &acknowledged {
                     acknowledgement(tx, &id, wanted)?;
                 }
-                transition(tx, &store, &id, payload, actor, None)
+                transition_with_rules(tx, &store, &id, payload, (actor, None), rules)
             })
         })
         .await?;
 
         self.close_open_sessions(task, outcome).await;
+        // After the sessions (a reviewer included) were closed: the round ends with the task's
+        // exit, whichever generation it belongs to (P8-3b L10).
+        self.end_review_round(guard);
         self.kick();
         Ok(())
     }

@@ -49,6 +49,16 @@ export const SESSION_STATES = [
 ] as const;
 export type SessionState = typeof SESSION_STATES[number];
 
+/** `/$defs/SessionReviewVerdictRecordedPayload/properties/verdict` (P8-3b). */
+export const REVIEW_VERDICTS = ['mergeable', 'blocking', 'unparseable'] as const;
+export type ReviewVerdict = typeof REVIEW_VERDICTS[number];
+
+/** `/$defs/SessionReviewVerdictRecordedPayload/properties/error` (P8-3b). */
+export const REVIEW_VERDICT_ERRORS = [
+  'no_block', 'multiple_blocks', 'wrong_nonce', 'bad_json', 'inconsistent', 'too_large', 'turn_not_ended', 'denial_limit',
+] as const;
+export type ReviewVerdictError = typeof REVIEW_VERDICT_ERRORS[number];
+
 /** `/$defs/CheckOrigin` (P6-2). */
 export const CHECK_ORIGINS = ['local', 'ci'] as const;
 export type CheckOrigin = typeof CHECK_ORIGINS[number];
@@ -79,3 +89,7 @@ export const ATTENTION_REASONS = [
   'task_outcome_unviewed', 'agent_working', 'workflow_step', 'queued', 'paused', 'waiting_for_reset', 'safety_stop',
 ] as const;
 export type AttentionReason = typeof ATTENTION_REASONS[number];
+
+/** `/$defs/OperationReconciledPayload/properties/finding` (P7-2b). */
+export const RECONCILE_FINDINGS = ['applied', 'not_applied', 'undeterminable'] as const;
+export type ReconcileFinding = typeof RECONCILE_FINDINGS[number];

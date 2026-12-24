@@ -748,6 +748,22 @@ fn scripted_reviewer_edit_path_edits_and_prints_no_verdict() {
 }
 
 #[test]
+fn scripted_reviewer_read_path_asks_to_read_and_prints_no_verdict() {
+    let mut c = start_with(&["--scenario", "scripted", "--arg", VERDICT]);
+    open_turn(
+        &mut c,
+        "REVIEWER-READ-PATH: readme.txt\nVerdict nonce: 0123456789abcdef\n",
+    );
+    let asked = c.read_until(is_permission_request);
+    let call = &asked.last().unwrap()["params"]["toolCall"];
+    assert_eq!(call["kind"], "read");
+    assert_eq!(call["locations"][0]["path"], "readme.txt");
+    send(&mut c, permission_reply("mock-perm-1", ALLOW));
+    let rest = c.read_until(|v| is_response_to(v, 3));
+    assert!(!chunk_texts(&rest).concat().contains("AGENTDOCK-VERDICT"));
+}
+
+#[test]
 fn unanswered_requests_get_method_not_found() {
     let mut c = start("echo");
     c.handshake();
@@ -776,6 +792,31 @@ fn prompt_error_answers_internal_error() {
     let v = c.read_until(|v| is_response_to(v, 3)).pop().unwrap();
     assert_eq!(v["error"]["code"], -32603);
     assert_eq!(v["error"]["message"], "boom");
+}
+
+#[test]
+fn prompt_error_data_puts_the_reason_in_data() {
+    let mut c = start("prompt-error-data");
+    open_turn(&mut c, "go");
+    let v = c.read_until(|v| is_response_to(v, 3)).pop().unwrap();
+    assert_eq!(v["error"]["code"], -32603);
+    assert_eq!(v["error"]["message"], "Internal error");
+    let details = v["error"]["data"]["details"].as_str().unwrap();
+    assert!(details.starts_with("connect ECONNREFUSED"), "{details}");
+}
+
+#[test]
+fn prompt_auth_required_sends_text_then_auth_error() {
+    let mut c = start("prompt-auth-required");
+    open_turn(&mut c, "go");
+    let got = c.read_until(|v| is_response_to(v, 3));
+    assert_eq!(chunk_texts(&got), ["Failed to authenticate"]);
+    let v = got.last().unwrap();
+    assert_eq!(v["error"]["code"], -32000);
+    assert_eq!(
+        v["error"]["message"],
+        format!("Authentication required: token ghp_{}", "0".repeat(36))
+    );
 }
 
 #[test]

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { acceptanceConfirm, acceptanceDefine, acceptanceReset, type Checklist, type ChecklistItem } from '../ipc/acceptance';
-import type { AcceptanceStatus } from '../ipc/contract';
+import type { AcceptanceStatus, TaskState } from '../ipc/contract';
 import { ipcErrorCode } from '../ipc/trust';
 
 export interface AcceptanceChecklistProps {
@@ -11,6 +11,8 @@ export interface AcceptanceChecklistProps {
   checklist?: Checklist;
   /** True while the task is `queued`, `preparing` or `running` (the backend checks it again). */
   canDefine: boolean;
+  /** The task's state, for the reason shown while `canDefine` is false. */
+  taskState?: TaskState;
   /** Names of the project's configured checks, when known; a missing name is shown as such. */
   configuredChecks?: readonly string[];
   /** Called after a change was recorded, so the parent re-reads the task. */
@@ -35,7 +37,7 @@ function errorMessage(err: unknown): string {
  * `claimed` reads "not verified". Items are marked verified one at a time through a dialog that
  * shows the item; there is no "verify all" and no keyboard shortcut.
  */
-export function AcceptanceChecklist({ taskId, checklist, canDefine, configuredChecks, onChanged }: AcceptanceChecklistProps) {
+export function AcceptanceChecklist({ taskId, checklist, canDefine, taskState, configuredChecks, onChanged }: AcceptanceChecklistProps) {
   const tr = useT();
   const [shown, setShown] = useState<Checklist | undefined>(checklist);
   const [confirming, setConfirming] = useState<ChecklistItem | undefined>();
@@ -58,9 +60,12 @@ export function AcceptanceChecklist({ taskId, checklist, canDefine, configuredCh
       if (active.current) onChanged?.();
     } catch (err) {
       if (!active.current) return;
-      setNotice(ipcErrorCode(err) === 'acceptance_stale'
+      const code = ipcErrorCode(err);
+      setNotice(code === 'acceptance_stale'
         ? tr('acceptance.stale')
-        : tr('acceptance.error', { message: errorMessage(err) }));
+        : code === 'acceptance_wrong_state'
+          ? tr('acceptance.wrongState')
+          : tr('acceptance.error', { message: errorMessage(err) }));
     }
   };
 
@@ -71,7 +76,9 @@ export function AcceptanceChecklist({ taskId, checklist, canDefine, configuredCh
   const reset = (item: ChecklistItem) => void run(() => acceptanceReset(taskId, item.item_id));
   const define = () => void run(async () => {
     const next = await acceptanceDefine(taskId, mode === 'lines' ? { lines: text } : { json: text });
-    if (active.current) setShown(next);
+    if (!active.current) return;
+    setShown(next);
+    setText('');
   });
 
   return <section aria-labelledby="acceptance-title">
@@ -82,13 +89,19 @@ export function AcceptanceChecklist({ taskId, checklist, canDefine, configuredCh
       : <ul>{shown.items.map(item =>
         <ItemRow key={item.item_id} item={item} configuredChecks={configuredChecks}
           onVerify={() => setConfirming(item)} onReset={() => reset(item)}/>)}</ul>}
-    {canDefine && <div>
+    {canDefine && <div className="adapter-manual">
       <p><small>{tr('acceptance.defineHint')}</small></p>
-      <label><input type="radio" name="acceptance-mode" checked={mode === 'lines'} onChange={() => setMode('lines')}/>{tr('acceptance.input.lines')}</label>
-      <label><input type="radio" name="acceptance-mode" checked={mode === 'json'} onChange={() => setMode('json')}/>{tr('acceptance.input.json')}</label>
-      <textarea aria-label={tr(mode === 'lines' ? 'acceptance.input.lines' : 'acceptance.input.json')} value={text} onChange={e => setText(e.target.value)}/>
-      <button type="button" onClick={define}>{tr('acceptance.define')}</button>
+      <fieldset>
+        <legend>{tr('acceptance.input.format')}</legend>
+        <label><input type="radio" name="acceptance-mode" checked={mode === 'lines'} onChange={() => setMode('lines')}/>{tr('acceptance.input.lines')}</label>
+        <label><input type="radio" name="acceptance-mode" checked={mode === 'json'} onChange={() => setMode('json')}/>{tr('acceptance.input.json')}</label>
+      </fieldset>
+      <label className="adapter-field">{tr(mode === 'lines' ? 'acceptance.input.lines' : 'acceptance.input.json')}
+        <textarea rows={4} spellCheck={false} value={text} onChange={e => setText(e.target.value)}/>
+      </label>
+      <div className="adapter-actions"><button type="button" className="secondary-button small" onClick={define}>{tr('acceptance.define')}</button></div>
     </div>}
+    {!canDefine && <p><small>{tr(taskState === 'interrupted' ? 'acceptance.notDefinable.interrupted' : 'acceptance.notDefinable.other')}</small></p>}
     {confirming !== undefined && <div className="switcher-backdrop">
       <section className="switcher" role="dialog" aria-modal="true" aria-labelledby="acceptance-confirm-title">
         <h2 id="acceptance-confirm-title">{tr('acceptance.confirmTitle')}</h2>

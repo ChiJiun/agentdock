@@ -21,9 +21,9 @@ use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
     ApprovalService, DispatchRefusal, NewTask, OrchestratorError, PermissionHandler,
-    ProjectServices, PromptOrigin, PublishService, SessionConfig, SessionRuntime, SystemClock,
-    TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks, TrustGate, UserDecision,
-    DEFAULT_ACP_TTL,
+    ProjectServices, ProjectUnavailable, PromptOrigin, PublishService, SessionConfig,
+    SessionRuntime, SystemClock, TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks,
+    TrustGate, UserDecision, DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::trust::TrustStatus;
@@ -643,7 +643,11 @@ impl Fx {
                 approvals,
                 trust,
                 redactor,
-                projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
+                projects: Arc::new(move |p: &ProjectId| {
+                    (*p == owner)
+                        .then(|| services.clone())
+                        .ok_or(ProjectUnavailable::NotRegistered)
+                }),
                 adapters: Arc::new(move |id: &AdapterId| {
                     (id.as_str() == AGY && !missing.load(Ordering::SeqCst))
                         .then(|| entry.lock().unwrap().clone())

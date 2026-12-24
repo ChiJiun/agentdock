@@ -113,9 +113,9 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     }
   };
 
-  const checkAgain = <button type="button" className="secondary-button" disabled={trusting} onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
-  const notNow = <button type="button" className="secondary-button" disabled={trusting} onClick={onClose}>{tr('trust.notNow')}</button>;
-  const resume = onResume ? <button type="button" className="secondary-button" onClick={onResume}>{tr('trust.resume')}</button> : null;
+  const checkAgain = <button key="check-again" type="button" className="secondary-button" disabled={trusting} onClick={() => void load()}>{tr('trust.checkAgain')}</button>;
+  const notNow = <button key="not-now" type="button" className="secondary-button" disabled={trusting} onClick={onClose}>{tr('trust.notNow')}</button>;
+  const resume = onResume ? <button key="resume" type="button" className="secondary-button" onClick={onResume}>{tr('trust.resume')}</button> : null;
 
   let body;
   let actions;
@@ -141,7 +141,7 @@ export function WorkspaceTrustDialog({ projectId, taskId, onConfirmed, onResume,
     actions = trusted
       ? <>{resume}{notNow}</>
       : <>
-        <button type="button" className="primary-button" disabled={trusting} onClick={() => void confirm(view)}>{tr(trusting ? 'trust.trusting' : 'trust.trust')}</button>
+        <button key="trust" type="button" className="primary-button" disabled={trusting} onClick={() => void confirm(view)}>{tr(trusting ? 'trust.trusting' : 'trust.trust')}</button>
         {checkAgain}{notNow}
       </>;
   }

@@ -1,12 +1,13 @@
-//! Review-phase commands (P8-3c; P8-3b adds its commands here). `review_accept_without_pr`
-//! is T29: the user ends a `review` task without a PR. It maps 1:1 to
-//! `TaskService::accept_without_pr`.
+//! Review-phase commands (P8-3c, P8-3b). Each maps 1:1 to one method of `TaskService`, which
+//! takes the task lock and decides; nothing here checks a state of its own.
 //!
-//! IPC-only values (CONVENTIONS §0 rule 10 (a)): the error shape [`ReviewIpcError`] and its
-//! codes, mirrored to TS by `tests/fixtures/ipc/findings_view.json` (`error_codes`,
-//! `src/ipc/review.ts`).
+//! IPC-only values (CONVENTIONS §0 rule 10 (a)): [`FindingsView`] with its failure codes, and the
+//! error shape [`ReviewIpcError`] with its codes, mirrored to TS by
+//! `tests/fixtures/ipc/findings_view.json` (`view`, `reviewer`, `failure_codes`,
+//! `error_codes`, `src/ipc/review.ts`).
 
 use agentdock_core::TaskId;
+use agentdock_orchestrator::tasks::FindingsView;
 use agentdock_orchestrator::TaskError;
 use serde::Serialize;
 
@@ -46,6 +47,7 @@ pub(crate) fn review_only_code(e: &TaskError) -> Option<&'static str> {
     match e {
         TaskError::UnverifiedItems { .. } => Some("unverified_items"),
         TaskError::ReviewerRunning { .. } => Some("reviewer_running"),
+        TaskError::NoMergeableVerdict => Some("no_mergeable_verdict"),
         TaskError::Transition(_)
         | TaskError::NotFound
         | TaskError::BadObjective
@@ -108,10 +110,114 @@ pub(crate) async fn review_accept_without_pr_in(
         .map_err(|e| review_error(&e))
 }
 
+/// The Findings panel's data. Read again while `reviewer` is not `null`: a round that failed
+/// writes no event of its own.
+#[tauri::command]
+pub async fn review_findings(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+) -> Result<FindingsView, ReviewIpcError> {
+    let ready = state.ready()?;
+    let task: TaskId = self::task_id(&task_id)?;
+    let view = ready.tasks.review_findings(&task).await;
+    view.map_err(|e| review_error(&e))
+}
+
+/// T28 (user): the task moves on to `pr`. Needs a current `mergeable` verdict about the commit
+/// the worktree still holds; `acknowledged_ids` as for [`review_accept_without_pr`].
+#[tauri::command]
+pub async fn review_proceed_to_pr(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+    acknowledged_ids: Vec<String>,
+) -> Result<(), ReviewIpcError> {
+    let ready = state.ready()?;
+    let task: TaskId = self::task_id(&task_id)?;
+    let done = ready
+        .tasks
+        .review_proceed_to_pr(&task, &acknowledged_ids)
+        .await;
+    done.map_err(|e| review_error(&e))
+}
+
+/// T27 on the user's command: back to the implementation agent with `note` and the findings.
+#[tauri::command]
+pub async fn review_send_back(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+    note: String,
+) -> Result<(), ReviewIpcError> {
+    let ready = state.ready()?;
+    let task: TaskId = self::task_id(&task_id)?;
+    let done = ready.tasks.review_send_back(&task, &note).await;
+    done.map_err(|e| review_error(&e))
+}
+
+/// A new round with a fresh reviewer; returns when the round is registered.
+#[tauri::command]
+pub async fn review_rerun(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+) -> Result<(), ReviewIpcError> {
+    let ready = state.ready()?;
+    let task: TaskId = self::task_id(&task_id)?;
+    let done = ready.tasks.review_rerun(&task).await;
+    done.map_err(|e| review_error(&e))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::tasks::{task_error_code, task_error_samples};
+    use agentdock_core::payload::session::ReviewVerdict;
+    use agentdock_orchestrator::tasks::{
+        FindingView, ReviewFailure, ReviewFailureCode, ReviewerStatus, VerdictView,
+    };
+
+    #[test]
+    fn findings_view_matches_fixture() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/ipc/findings_view.json"))
+                .unwrap();
+        let view = FindingsView {
+            verdict: Some(VerdictView {
+                verdict: ReviewVerdict::Blocking,
+                error: None,
+                head_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+                current: true,
+                blocking: vec![FindingView {
+                    title: "Panic on empty input".into(),
+                    category: "bug".into(),
+                    file: Some("src/parser.rs".into()),
+                    line: Some(42),
+                    detail: "parse(\"\") unwraps None.".into(),
+                }],
+                suggestions: vec![FindingView {
+                    title: "Name the constant".into(),
+                    category: "style".into(),
+                    file: None,
+                    line: None,
+                    detail: String::new(),
+                }],
+            }),
+            reviewer: None,
+            failure: Some(ReviewFailure {
+                code: ReviewFailureCode::NotSentBack,
+                detail: Some("the task was not sent back".into()),
+            }),
+        };
+        assert_eq!(serde_json::to_value(&view).unwrap(), fixture["view"]);
+        let reviewer = ReviewerStatus {
+            close_failed: false,
+            denial_limit: true,
+            closing: true,
+        };
+        assert_eq!(serde_json::to_value(reviewer).unwrap(), fixture["reviewer"]);
+        assert_eq!(
+            serde_json::to_value(ReviewFailureCode::ALL).unwrap(),
+            fixture["failure_codes"]
+        );
+    }
 
     /// CONVENTIONS §0 rule 10 (a): the `Some` codes of [`review_only_code`] over a sample of every
     /// `TaskError` variant equal the fixture's `error_codes`; `review_error` uses the same code.
