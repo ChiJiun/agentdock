@@ -114,13 +114,18 @@ describe('FailedTaskNotice', () => {
     expect(lines(render(task, 'zh-TW'))).toEqual([
       '自動修復沒有解決問題，AgentDock 已停止。',
       `詳細資訊：${task.failure?.detail}`,
-      '下一步：處理檢查或審查仍回報的問題。「重試任務」會在同一個 worktree 重新開始。',
+      '下一步：到「檢查」或「審查結果」分頁查看仍未解決的問題。「重試任務」會在同一個 worktree 重新開始。',
     ]);
     expect(lines(render(task))).toEqual([
       'The automatic repairs did not solve the problem, so AgentDock stopped.',
       `Details: ${task.failure?.detail}`,
-      'Next step: fix what the checks or the review still report. "Retry task" starts again in the same worktree.',
+      'Next step: see what is still open on the Checks or Findings tab. "Retry task" starts again in the same worktree.',
     ]);
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      for (const tab of ['inspector.checks', 'inspector.findings'] as const) {
+        expect(catalogs[locale]['tasks.failed.next.repairLimit']).toContain(catalogs[locale][tab]);
+      }
+    }
   });
 
   it('a_code_this_version_does_not_know_gets_the_general_text_and_the_detail', () => {

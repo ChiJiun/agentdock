@@ -750,6 +750,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 }
 .inspector-tabs {
   display:flex;
+  flex-wrap:wrap;
   gap:3px;
   padding:12px 12px 0;
   border-bottom:1px solid #34403a
@@ -1690,3 +1691,17 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .check-arg { flex-direction: row; gap: 6px; }
 .check-arg input, .check-arg textarea { flex: 1; min-width: 0; }
 .check-confirm { padding: 18px; }
+
+.findings-panel { display:flex; flex-direction:column; gap:10px; font-size:12px }
+.findings-panel h2, .findings-panel h3 { margin:0; font-size:12px }
+.findings-panel p { margin:0 0 4px }
+.findings-panel section { display:flex; flex-direction:column; gap:8px }
+.findings-panel code, .findings-panel strong, .finding-detail { overflow-wrap:anywhere }
+.finding-detail { white-space:pre-wrap }
+.finding-list { display:flex; flex-direction:column; gap:8px; margin:0; padding:0; list-style:none }
+.finding { padding:8px 10px; border:1px solid #34403a; border-radius:8px }
+.finding-tag { padding:1px 6px; border:1px solid currentColor; border-radius:4px; font-size:10px }
+.finding-blocking .finding-tag { color:#e0a58f }
+.finding-suggestion .finding-tag { color:#9fb8c9 }
+.review-send-back { display:flex; flex-direction:column; gap:6px }
+.review-send-back textarea { resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #455b48; border-radius:8px; padding:8px }
