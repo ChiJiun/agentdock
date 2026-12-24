@@ -47,5 +47,28 @@
     "bad_message",
     "git_unavailable",
     "worktree_not_ready"
+  ],
+  "failed_view": {
+    "task_id": "tsk_01JDQ004000000000000000001",
+    "project_id": "prj_01JDQ004000000000000000001",
+    "title": "Fix flaky parser test",
+    "state": "failed",
+    "interruption": null,
+    "acceptance": null,
+    "attention_reason": "failure_needs_decision",
+    "failure": { "code": "repair_limit_reached", "detail": "2 repair rounds" }
+  },
+  "failure_codes": [
+    "project_unavailable",
+    "git_unavailable",
+    "repository_unavailable",
+    "worktree",
+    "adapter_unavailable",
+    "launch_failed",
+    "auth_required",
+    "preparation_failed",
+    "resume_refused",
+    "repair_limit",
+    "abandoned_by_user"
   ]
 }

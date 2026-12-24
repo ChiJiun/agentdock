@@ -178,8 +178,7 @@ impl TaskService {
                 return Err(TaskError::Session(OrchestratorError::NotIdle(state)));
             }
         };
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         // Before the commit and T13: an invalid `checks.json` would otherwise only show up in the
         // background run, indistinguishable from "no runnable check" (review #191 R1).
         project.checks.validate_config().await?;
@@ -260,8 +259,7 @@ impl TaskService {
                     row.state.as_str()
                 ))
             })?;
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         project.checks.validate_config().await?;
         let slot = self.claim_check_run(task)?;
         let head = match self.head(&project, &row).await {

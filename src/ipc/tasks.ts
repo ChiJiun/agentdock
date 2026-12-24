@@ -19,6 +19,13 @@ export const TASK_ERROR_CODES = [
 ] as const;
 export type TaskErrorCode = typeof TASK_ERROR_CODES[number];
 
+/** IPC-only: task_view.json `failure_codes` (Rust `TaskFailureCode`). */
+export const TASK_FAILURE_CODES = [
+  'project_unavailable', 'git_unavailable', 'repository_unavailable', 'worktree', 'adapter_unavailable', 'launch_failed',
+  'auth_required', 'preparation_failed', 'resume_refused', 'repair_limit', 'abandoned_by_user',
+] as const;
+export type TaskFailureCode = typeof TASK_FAILURE_CODES[number];
+
 export interface TaskView {
   task_id: string;
   project_id: string;
@@ -28,6 +35,8 @@ export interface TaskView {
   interruption: { reason: InterruptionReason; phase: ResumePhase; detail?: string } | null;
   acceptance: Checklist | null;
   attention_reason: AttentionReason | null;
+  /** Only when `state` is `failed`. `code` is normally a `TaskFailureCode`; an event of another writer may hold another. */
+  failure?: { code: string; detail?: string };
 }
 
 function oneOf<T extends string>(list: readonly T[], v: unknown): v is T {
@@ -45,8 +54,11 @@ export function isTaskView(v: unknown): v is TaskView {
     ? v.state !== 'interrupted'
     : isObj(i) && v.state === 'interrupted' && oneOf(INTERRUPTION_REASONS, i.reason) && oneOf(RESUME_PHASES, i.phase) &&
       (i.detail === undefined || typeof i.detail === 'string');
+  const f = v.failure;
+  const failureOk = f === undefined ||
+    (isObj(f) && v.state === 'failed' && typeof f.code === 'string' && (f.detail === undefined || typeof f.detail === 'string'));
   return typeof v.task_id === 'string' && typeof v.project_id === 'string' && typeof v.title === 'string' &&
-    oneOf(TASK_STATES, v.state) && interruptionOk &&
+    oneOf(TASK_STATES, v.state) && interruptionOk && failureOk &&
     (v.acceptance === null || isChecklist(v.acceptance)) &&
     (v.attention_reason === null || oneOf(ATTENTION_REASONS, v.attention_reason));
 }

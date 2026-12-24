@@ -196,6 +196,53 @@ impl From<crate::guarded::GuardError> for TaskError {
     }
 }
 
+/// One list generates the enum, `ALL` and `as_str`, so no code can be missing from `ALL`.
+macro_rules! task_failure_codes {
+    ($($variant:ident => $code:literal),+ $(,)?) => {
+        /// Every `Failure.code` this service writes with `→ failed`. The contract fixes only the
+        /// shape of a code, so this enum is the authority: the UI mirrors `ALL` through the IPC
+        /// fixture `task_view.json` (`failure_codes`).
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub enum TaskFailureCode {
+            $($variant),+
+        }
+
+        impl TaskFailureCode {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
+
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code),+
+                }
+            }
+        }
+    };
+}
+
+task_failure_codes! {
+    // Not registered, or removed. A registered project without services has its own codes.
+    ProjectUnavailable => "project_unavailable",
+    GitUnavailable => "git_unavailable",
+    RepositoryUnavailable => "repository_unavailable",
+    Worktree => "worktree",
+    AdapterUnavailable => "adapter_unavailable",
+    LaunchFailed => "launch_failed",
+    // The agent refused the launch with ACP `auth_required`: the user has to sign in first.
+    AuthRequired => "auth_required",
+    PreparationFailed => "preparation_failed",
+    ResumeRefused => "resume_refused",
+    RepairLimit => "repair_limit",
+    AbandonedByUser => "abandoned_by_user",
+}
+
+/// A `Failure` whose message is redacted and bounded, with the redaction rules that fired on it
+/// (stored with the event).
+#[derive(Debug, Clone)]
+pub(crate) struct TaskFailure {
+    pub(crate) failure: Failure,
+    pub(crate) rules: Vec<String>,
+}
+
 /// What `phase_exit` writes as the task transition and which session outcome it passes
 /// (P4-3 §5A row H8).
 #[derive(Debug, Clone)]
@@ -206,7 +253,7 @@ pub(crate) enum PhaseExit {
     /// `launch`: the preparation that failed; `Some` → nothing happens unless that preparation
     /// is still the task's current one (an older preparation never ends a newer run).
     Fail {
-        failure: Failure,
+        failure: TaskFailure,
         launch: Option<u64>,
     },
     /// T39 (P8-4) only; never T29, never carries an acknowledgement.
@@ -295,9 +342,31 @@ pub struct ProjectServices {
     pub publish: Arc<PublishService>,
 }
 
-/// The project → services mapping is owned by the app (`None`: unknown project).
-pub type ProjectLookup = Arc<dyn Fn(&ProjectId) -> Option<Arc<ProjectServices>> + Send + Sync>;
-/// Adapter id → its configuration (`None`: not configured). Already validated by the caller.
+/// Why a project has no services. `detail` is AgentDock's own text (it may quote a path); a task
+/// failure redacts it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectUnavailable {
+    /// Unknown, or removed from the registry.
+    NotRegistered,
+    /// Registered, but no usable Git was found.
+    Git { detail: String },
+    /// Registered, but its repository cannot be used (moved, on a missing drive, ...).
+    Repository { detail: String },
+    /// Registered (or the registry could not be read) and the reason is not known.
+    NotReady,
+}
+
+impl From<ProjectUnavailable> for TaskError {
+    fn from(_: ProjectUnavailable) -> Self {
+        Self::ProjectUnavailable
+    }
+}
+
+/// The project → services mapping is owned by the app.
+pub type ProjectLookup =
+    Arc<dyn Fn(&ProjectId) -> Result<Arc<ProjectServices>, ProjectUnavailable> + Send + Sync>;
+/// Adapter id → its configuration (`None`: not configured, or the configuration cannot be read).
+/// Already validated by the caller.
 pub type AdapterLookup = Arc<dyn Fn(&AdapterId) -> Option<AdapterConfig> + Send + Sync>;
 
 /// Everything a [`TaskService`] uses.
@@ -568,8 +637,7 @@ impl TaskService {
     /// `task.created{state: queued, branch, worktree_path, issue_url}`. Then asks the scheduler.
     pub async fn create(&self, t: NewTask) -> Result<TaskId, TaskError> {
         self.validate(&t)?;
-        let project =
-            (self.inner.deps.projects)(&t.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&t.project_id)?;
         let task = TaskId::generate();
         let plan = project.worktrees.plan(&project.repo, &task).await?;
         let issue_url = t

@@ -85,7 +85,7 @@ use crate::error::OrchestratorError;
 const TICK: Duration = Duration::from_millis(50);
 /// Consecutive `session/update`s handled in one blocking call.
 const UPDATE_BATCH: usize = 256;
-/// ACP `auth_required` (JSON-RPC error code), as in `agentdock_acp`'s adapter probe.
+/// ACP `auth_required` (JSON-RPC error code) as the answer to a prompt.
 const ACP_AUTH_REQUIRED: i64 = -32000;
 
 pub type BoxFut<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
@@ -1694,6 +1694,7 @@ fn launch_code(e: &AcpError) -> &'static str {
     match e {
         AcpError::UnsupportedProtocolVersion(_) => "unsupported_protocol_version",
         AcpError::Timeout(_) => "timeout",
+        e if e.is_auth_required() => "auth_required",
         AcpError::Agent { .. } => "agent_error",
         AcpError::Closed => "connection_closed",
         AcpError::Process(_) => "spawn_failed",
@@ -2492,6 +2493,22 @@ mod tests {
     use agentdock_core::payload::session::{ConfigTrigger, ConfigValueSource};
     use SessionState as S;
     use SessionTransitionId as Id;
+
+    /// The launch and `Test connection` (`adapters/probe.rs`) agree on what needs a sign-in.
+    #[test]
+    fn launch_auth_error_is_recognized_by_code_or_text() {
+        let code = |code, message: &str| {
+            launch_code(&AcpError::Agent {
+                code,
+                message: message.into(),
+                data: None,
+            })
+        };
+        assert_eq!(code(-32000, "x"), "auth_required");
+        assert_eq!(code(-32603, "auth_required: run login"), "auth_required");
+        assert_eq!(code(-32603, "boom"), "agent_error");
+        assert_eq!(launch_code(&AcpError::Closed), "connection_closed");
+    }
 
     /// Every state × reason of §5A rows A1, A3 (written here) and A2, A4, C3, C4 (handler).
     #[test]
