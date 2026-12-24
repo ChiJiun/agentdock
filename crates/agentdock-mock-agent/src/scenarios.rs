@@ -29,6 +29,8 @@ pub enum Scenario {
     Oversize,
     UnknownNotification,
     PromptError,
+    PromptErrorData,
+    PromptAuthRequired,
     Stubborn,
     OrphanStdio,
     SleepForever,
@@ -63,6 +65,8 @@ impl Scenario {
             "oversize" => Self::Oversize,
             "unknown-notification" => Self::UnknownNotification,
             "prompt-error" => Self::PromptError,
+            "prompt-error-data" => Self::PromptErrorData,
+            "prompt-auth-required" => Self::PromptAuthRequired,
             "stubborn" => Self::Stubborn,
             "orphan-stdio" => Self::OrphanStdio,
             "sleep-forever" => Self::SleepForever,
@@ -113,7 +117,12 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
         },
         "session/new" => match ctx.scenario {
             Scenario::AuthRequired => {
-                send(&wire::error(id, -32000, "Authentication required"));
+                send(&wire::error_data(
+                    id,
+                    -32000,
+                    "Authentication required",
+                    failure_data(),
+                ));
             }
             Scenario::EarlyUpdate => {
                 send(&wire::result(id, wire::new_session_result()));
@@ -160,6 +169,15 @@ pub fn after_eof(ctx: &Ctx) {
     }
 }
 
+/// `error.data` as the ACP TypeScript SDK sends it for an unexpected exception: the reason is only
+/// in `details`. The token and the `Bearer` value are fakes.
+fn failure_data() -> Value {
+    let token = format!("ghp_{}", "0".repeat(FAKE_TOKEN_ZEROS));
+    json!({"details": format!(
+        "connect ECONNREFUSED api.example.test:443; token {token}; Bearer abcdefgh!tail-of-the-secret"
+    )})
+}
+
 fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
     match ctx.scenario {
         Scenario::Permission => permission(ctx, id),
@@ -183,6 +201,23 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
             echo(id, text);
         }
         Scenario::PromptError => send(&wire::error(id, -32603, "boom")),
+        Scenario::PromptErrorData => {
+            send(&wire::error_data(
+                id,
+                -32603,
+                "Internal error",
+                failure_data(),
+            ));
+        }
+        Scenario::PromptAuthRequired => {
+            send(&wire::text_chunk("Failed to authenticate"));
+            let token = format!("ghp_{}", "0".repeat(FAKE_TOKEN_ZEROS));
+            send(&wire::error(
+                id,
+                -32000,
+                &format!("Authentication required: token {token}"),
+            ));
+        }
         Scenario::Stubborn => {
             let pid = spawn_grandchild(false);
             send(&wire::text_chunk(&format!("grandchild pid {pid}")));
@@ -1157,6 +1192,8 @@ mod tests {
             "oversize",
             "unknown-notification",
             "prompt-error",
+            "prompt-error-data",
+            "prompt-auth-required",
             "stubborn",
             "orphan-stdio",
             "sleep-forever",
