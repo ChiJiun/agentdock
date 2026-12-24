@@ -53,6 +53,8 @@ fn main() {
             "update_settings_set",
             "policy_settings_load",
             "policy_settings_save",
+            "dogfood_summary",
+            "dogfood_export",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }

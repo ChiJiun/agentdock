@@ -1671,6 +1671,10 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .update-settings-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .update-settings-switch { display: inline-flex; align-items: center; gap: 8px; }
 .update-error { color: #f0b0a0; }
+.dogfood-summary { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 8px 16px; width: 100%; margin: 0; }
+.dogfood-summary dd { margin: 0; font-weight: 600; }
+.dogfood-path { display: flex; flex-direction: column; gap: 4px; width: 100%; }
+.dogfood-saved { overflow-wrap: anywhere; }
 .update-dialog-overlay { z-index: 80; align-items: center; }
 .update-dialog { max-width: 460px; padding: 18px; background: #1b2221; border: 1px solid #526257; border-radius: 12px; box-shadow: 0 25px 80px #000b; }
 .update-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }

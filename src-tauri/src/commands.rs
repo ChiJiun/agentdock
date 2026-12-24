@@ -6,6 +6,7 @@ pub mod approvals;
 pub mod attention;
 pub mod changes;
 pub mod checks;
+pub mod dogfood;
 pub mod environment;
 pub mod legacy_data;
 pub mod policy_settings;

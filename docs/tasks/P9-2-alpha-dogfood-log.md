@@ -64,12 +64,13 @@ New:
 - `crates/agentdock-core/tests/metrics_fixtures.rs`
 - `crates/agentdock-store/src/events_of_task.rs` (`Store::events_of_task`)
 - `src-tauri/src/commands/dogfood.rs`
-- `src/ipc/dogfood.ts`, `src/components/DogfoodPanel.tsx`, `src/components/DogfoodPanel.test.tsx`
+- `src/ipc/dogfood.ts`, `src/ipc/dogfood.test.ts`, `src/components/DogfoodPanel.tsx`, `src/components/DogfoodPanel.test.tsx`
+- `src-tauri/tests/fixtures/ipc/dogfood.json` (shared by the Rust and TS tests: the summary view, the format names and the error codes; CONVENTIONS, IPC-only values)
 - `docs/dogfood/README.md`
 - `docs/dogfood/log-template.md`
 - P9-2b: `docs/dogfood/real-agent-walkthrough.md` (§1 P9-2b steps, en with a zh-TW summary, each step's marker, packet and what to record)
 
-Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`; no dialog permission, the path is typed), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/components/SettingsView.tsx` (created by P3-11; the Dogfood section), `src/i18n/messages.ts`.
+Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`; no dialog permission, the path is typed), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/components/SettingsView.tsx` and its test (created by P3-11; the Dogfood section), `src/i18n/messages.ts`, `src/styles.css`.
 
 Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, agentdock-store, serde, tauri
 
@@ -124,6 +125,13 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 #[tauri::command] pub async fn dogfood_summary(state: tauri::State<'_, AppState>) -> Result<RunSummary, IpcError>;
 #[tauri::command] pub async fn dogfood_export(state: tauri::State<'_, AppState>, format: String, path: String, confirm_inside_repo: bool) -> Result<(), IpcError>;
 ```
+
+Implementation notes (P9-2a, where the code differs from the text above; the code is the authority):
+
+- `Gate8` also has `no_integrity_errors` (§1 asks for it) and `TaskMetrics` also has `integrity_errors`: known event types that do not decode, plus state changes that do not start from the current state. `decode_events` turns an undecodable payload into `EventBody::Opaque` so that it is counted.
+- T17–T19 with actor `user` are not a second intervention: the backend writes them for the same click as the `approval.resolved` before them (§6 `interventions_counted_by_definition` expects 1 for one approval).
+- `reported_cost` adds `increment` amounts and takes the last amount per session and unit of `cumulative` / `snapshot` ones: every adapter reports running totals today, and adding them would count the same money many times.
+- `dogfood_export` also asks when the target is below any folder that has a `.git` (task worktrees, repositories AgentDock does not know), requires the extension of the format, and never overwrites a file.
 
 ## 5. Implementation steps
 

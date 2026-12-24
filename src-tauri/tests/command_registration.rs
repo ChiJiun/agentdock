@@ -59,6 +59,8 @@ const COMMANDS: &[&str] = &[
     "update_settings_set",
     "policy_settings_load",
     "policy_settings_save",
+    "dogfood_summary",
+    "dogfood_export",
 ];
 
 const BUILD_RS: &str = include_str!("../build.rs");
