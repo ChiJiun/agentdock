@@ -127,14 +127,20 @@ impl CheckFile {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(CheckFile::empty()),
             Err(e) => return Err(CheckConfigError::Io(e.kind())),
         };
+        CheckFile::from_bytes(&bytes)
+    }
+
+    /// [`CheckFile::load`] on bytes already read. One leading UTF-8 BOM (Notepad) is skipped.
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Result<CheckFile, CheckConfigError> {
+        let bytes = strip_bom(bytes);
         // serde's message can quote file content (a pasted token), so it is dropped.
-        let file: CheckFile = serde_json::from_slice(&bytes).map_err(|_| CheckConfigError::Json)?;
+        let file: CheckFile = serde_json::from_slice(bytes).map_err(|_| CheckConfigError::Json)?;
         file.validate()?;
         Ok(file)
     }
 
     /// Every rule of every entry; the first violation rejects the whole file.
-    fn validate(&self) -> Result<(), CheckConfigError> {
+    pub(crate) fn validate(&self) -> Result<(), CheckConfigError> {
         if self.version != 1 {
             return Err(CheckConfigError::Version(self.version));
         }
@@ -156,7 +162,7 @@ impl CheckFile {
         Ok(())
     }
 
-    fn empty() -> CheckFile {
+    pub(crate) fn empty() -> CheckFile {
         CheckFile {
             version: 1,
             projects: BTreeMap::new(),
@@ -179,6 +185,10 @@ impl CheckFile {
             .filter(|d| d.platforms.as_ref().is_none_or(|p| p.contains(&here)))
             .collect()
     }
+}
+
+pub(crate) fn strip_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)
 }
 
 impl CheckDef {
@@ -374,6 +384,21 @@ mod tests {
         assert!(loaded.projects.is_empty());
         assert!(loaded.for_project(PRJ_A).is_empty());
         assert!(loaded.runnable_for_project(PRJ_A).is_empty());
+    }
+
+    #[test]
+    fn bom_is_skipped_once() {
+        let dir = temp_dir();
+        let path = dir.path().join("checks.json");
+        let json = br#"{"version":1,"projects":{}}"#;
+        std::fs::write(&path, [b"\xef\xbb\xbf".as_slice(), json].concat()).unwrap();
+        assert!(CheckFile::load(&path).unwrap().projects.is_empty());
+        std::fs::write(
+            &path,
+            [b"\xef\xbb\xbf\xef\xbb\xbf".as_slice(), json].concat(),
+        )
+        .unwrap();
+        assert_eq!(CheckFile::load(&path).unwrap_err(), CheckConfigError::Json);
     }
 
     #[test]

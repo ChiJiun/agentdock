@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
-import { act } from 'react';
+import { StrictMode, act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/changes_summary.json';
 import { ChangesView } from './ChangesPanel';
@@ -383,6 +383,107 @@ describe('ChangesPanel', () => {
     };
     await act(async () => { await vi.advanceTimersByTimeAsync(CHANGES_POLL_MS); });
     expect(page.querySelector('.diff-line')).toBeNull();
+  });
+});
+
+describe('ChangesPanel refreshKey', () => {
+  const view = (key: string, taskId = 'tsk_1', locale: Locale = 'en-US') =>
+    <LanguageProvider locale={locale}><ChangesView taskId={taskId} refreshKey={key}/></LanguageProvider>;
+  async function show(element: ReactElement) {
+    if (!root) {
+      container = document.createElement('div');
+      document.body.appendChild(container);
+      root = createRoot(container);
+    }
+    await act(async () => { root?.render(element); });
+    await flush();
+    return container!;
+  }
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  const count = () => calls('changes_summary').length;
+  const withReadme = () => {
+    const s = summary();
+    s.changes.files = [...s.changes.files, { path: 'README.md', kind: 'modified', added: 1, removed: 0, binary: false, sensitive: false }];
+    return s;
+  };
+  const cleanSummary = () => {
+    const s = summary();
+    s.changes.files = [];
+    return s;
+  };
+  function pending() {
+    let settle: { resolve: (v: unknown) => void; reject: (e: unknown) => void } | undefined;
+    summaryReply = () => new Promise((resolve, reject) => { settle = { resolve, reject }; });
+    return {
+      resolve: (v: unknown) => act(async () => { settle!.resolve(v); }),
+      reject: (e: unknown) => act(async () => { settle!.reject(e); }),
+    };
+  }
+
+  it('reads at once when the key changes and restarts the timer', async () => {
+    vi.useFakeTimers();
+    await show(view('a'));
+    await advance(CHANGES_POLL_MS - 1);
+    expect(count()).toBe(1);
+    await show(view('b'));
+    expect(count()).toBe(2);
+    await advance(CHANGES_POLL_MS - 1);
+    expect(count()).toBe(2);
+    await advance(1);
+    expect(count()).toBe(3);
+  });
+
+  it('drops an answer requested before the key changed and reads again, one at a time', async () => {
+    vi.useFakeTimers();
+    const page = await show(view('a'));
+    // Control: with an unchanged key the same answer is shown.
+    summaryReply = async () => withReadme();
+    await advance(CHANGES_POLL_MS);
+    expect(page.textContent).toContain('README.md');
+    summaryReply = async () => summary();
+    await advance(CHANGES_POLL_MS);
+    expect(page.textContent).not.toContain('README.md');
+    const old = pending();
+    await advance(CHANGES_POLL_MS);
+    expect(count()).toBe(4);
+    await show(view('b'));
+    expect(count()).toBe(4);
+    const next = pending();
+    await old.resolve(withReadme());
+    expect(page.textContent).not.toContain('README.md');
+    expect(count()).toBe(5);
+    await next.resolve(cleanSummary());
+    expect(page.textContent).toContain(en['changes.empty.base']);
+  });
+
+  it('drops an error requested before the key changed', async () => {
+    vi.useFakeTimers();
+    const old = pending();
+    const page = await show(view('a'));
+    await show(view('b'));
+    const next = pending();
+    await old.reject({ code: code('git_failed'), message: '' });
+    expect(page.querySelector('.changes-error')).toBeNull();
+    expect(count()).toBe(2);
+    await next.resolve(summary());
+  });
+
+  it('reads once when the task and the key change together, and not for an unchanged key', async () => {
+    vi.useFakeTimers();
+    await show(view('a'));
+    await show(view('a', 'tsk_1', 'zh-TW'));
+    expect(count()).toBe(1);
+    await show(view('b', 'tsk_2'));
+    expect(calls('changes_summary').map(([, args]) => args)).toEqual([{ taskId: 'tsk_1' }, { taskId: 'tsk_2' }]);
+  });
+
+  it('adds one read per key change under StrictMode', async () => {
+    vi.useFakeTimers();
+    await show(<StrictMode>{view('a')}</StrictMode>);
+    await flush();
+    const before = count();
+    await show(<StrictMode>{view('b')}</StrictMode>);
+    expect(count()).toBe(before + 1);
   });
 });
 

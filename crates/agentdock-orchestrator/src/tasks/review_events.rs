@@ -107,6 +107,9 @@ pub fn redact_verdict(
 /// - `Err(kind)`: a host summary "verdict unparseable: <kind>" (actor orchestrator) and
 ///   `session.review_verdict_recorded{unparseable, error: kind}`.
 ///
+/// A verdict whose category was changed by redaction (it held a secret) is recorded as
+/// `Err(BadJson)`: the categories of a recorded verdict are the ones the parser accepted.
+///
 /// The store refuses a second verdict of the same reviewer, a verdict for a session that is
 /// not a review session or is already closed, and an `agent_generated` summary of another
 /// actor (`TaskError::Store(Rejected)`); the caller rolls the transaction back.
@@ -119,9 +122,19 @@ pub fn write_verdict(
 ) -> Result<VerdictRecorded, TaskError> {
     let (parsed, canonical, rules) = match parsed {
         Ok(verdict) => {
-            let (verdict, rules) = redact_verdict(&verdict, redactor);
+            let original = verdict.clone();
+            let (clean, rules) = redact_verdict(&verdict, redactor);
+            let verdict = clean;
             let canonical = canonical_json(&verdict);
-            if canonical.chars().count() > MAX_TEXT_CHARS {
+            if categories_masked(&original, &verdict) {
+                // A category the redactor changed no longer matches `^[a-z_]{1,40}$`, and a
+                // later round comparison on it would compare masked text: not a verdict.
+                (
+                    Err(ReviewVerdictError::BadJson),
+                    String::new(),
+                    BTreeSet::new(),
+                )
+            } else if canonical.chars().count() > MAX_TEXT_CHARS {
                 (
                     Err(ReviewVerdictError::TooLarge),
                     String::new(),
@@ -133,6 +146,7 @@ pub fn write_verdict(
         }
         err => (err, String::new(), BTreeSet::new()),
     };
+    let ids = (&ctx.project_id, &ctx.task_id, &ctx.session_id);
     let through_seq = last_session_seq(tx, store, &ctx.session_id)?;
     let summary_id = SummaryId::generate();
     let (summary_actor, source, content, recorded) = match &parsed {
@@ -167,7 +181,7 @@ pub fn write_verdict(
     append(
         tx,
         store,
-        ctx,
+        ids,
         summary_actor,
         &rules,
         EventBody::SessionSummaryRecorded(SessionSummaryRecordedPayload {
@@ -184,7 +198,7 @@ pub fn write_verdict(
     append(
         tx,
         store,
-        ctx,
+        ids,
         orchestrator(),
         &BTreeSet::new(),
         EventBody::SessionReviewVerdictRecorded(SessionReviewVerdictRecordedPayload {
@@ -198,6 +212,56 @@ pub fn write_verdict(
     )?;
     Ok(recorded)
 }
+
+/// Some finding's category differs after redaction (a secret in it was masked).
+fn categories_masked(before: &Verdict, after: &Verdict) -> bool {
+    let cats = |v: &Verdict| -> Vec<String> {
+        v.blocking
+            .iter()
+            .chain(&v.suggestions)
+            .map(|f| f.category.clone())
+            .collect()
+    };
+    cats(before) != cats(after)
+}
+
+/// The user's send-back note, in the caller's transaction and before its T27, so that a T27
+/// whose prompt was never sent can be handed over later: `session.summary_recorded{user_written,
+/// handoff}` (actor user) on the implementation session, redacted with `redactor`.
+pub(super) fn write_note(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    ids: Ids<'_>,
+    redactor: &Redactor,
+    note: &str,
+) -> Result<(), TaskError> {
+    let clean = redactor.redact_text(note);
+    let through_seq = last_session_seq(tx, store, ids.2)?;
+    let actor = Actor {
+        kind: ActorKind::User,
+        id: None,
+    };
+    append(
+        tx,
+        store,
+        ids,
+        actor,
+        &clean.applied,
+        EventBody::SessionSummaryRecorded(SessionSummaryRecordedPayload {
+            summary_id: SummaryId::generate(),
+            source: SummarySource::UserWritten,
+            purpose: SummaryPurpose::Handoff,
+            through_seq,
+            content: TextOrRef {
+                text: Some(clean.value),
+                text_ref: None,
+            },
+        }),
+    )
+}
+
+/// The routing ids of the events written here.
+type Ids<'a> = (&'a ProjectId, &'a TaskId, &'a SessionId);
 
 fn orchestrator() -> Actor {
     Actor {
@@ -227,7 +291,7 @@ fn last_session_seq(tx: &Tx<'_>, store: &Store, session: &SessionId) -> Result<u
 fn append(
     tx: &mut Tx<'_>,
     store: &Store,
-    ctx: &VerdictContext,
+    (project, task, session): Ids<'_>,
     actor: Actor,
     rules: &BTreeSet<RedactionRule>,
     body: EventBody,
@@ -235,9 +299,9 @@ fn append(
     let now = Timestamp::now();
     let envelope = EventEnvelope::new_live(
         store.authority().clone(),
-        Some(ctx.project_id.clone()),
-        Some(ctx.task_id.clone()),
-        Some(ctx.session_id.clone()),
+        Some(project.clone()),
+        Some(task.clone()),
+        Some(session.clone()),
         actor,
         &body,
         Redaction {
@@ -265,5 +329,25 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    /// The repair history (`repair::round_history`) reads the blocking categories of a T27 round
+    /// from the summary text written here: both sides of that format in one test.
+    #[test]
+    fn the_repair_history_reads_the_categories_of_the_canonical_json() {
+        let finding = |category: &str| Finding {
+            title: "t".into(),
+            category: category.into(),
+            file: None,
+            line: None,
+            detail: String::new(),
+        };
+        let verdict = Verdict {
+            verdict: ReviewVerdict::Blocking,
+            blocking: vec![finding("security"), finding("tests"), finding("tests")],
+            suggestions: vec![finding("style")],
+        };
+        let got = super::super::repair::categories_of(&canonical_json(&verdict));
+        assert_eq!(got.into_iter().collect::<Vec<_>>(), ["security", "tests"]);
     }
 }
