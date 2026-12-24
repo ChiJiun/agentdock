@@ -11,6 +11,7 @@ pub mod environment;
 pub mod legacy_data;
 pub mod policy_settings;
 pub mod projects;
+pub mod publish;
 pub mod review;
 pub mod session_config;
 pub mod startup;

@@ -26,12 +26,15 @@ use agentdock_core::{
     ReconcileStrategy, ResumePhase, TaskId, TaskState, TaskTrigger, Timestamp,
 };
 use agentdock_integrations::git::Git;
+use agentdock_integrations::github::read::PrState;
 use agentdock_integrations::github::{Gh, GhError, MAX_STDOUT};
 use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
 use agentdock_orchestrator::publish::{EffectHook, EffectPoint};
+use agentdock_orchestrator::publish_pr::sweep_body_files;
 use agentdock_orchestrator::{
-    ApprovalService, EffectOutcome, GitHubAccess, GuardError, OperationRequest, PrRequest,
-    PublishError, PublishService, PublishedPr, SystemClock, UserDecision, DEFAULT_ACP_TTL,
+    ApprovalService, EffectOutcome, GitHubAccess, GuardError, OperationRequest, PrPreview,
+    PrRequest, PublishError, PublishService, PublishedPr, SystemClock, UserDecision,
+    DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
@@ -482,7 +485,7 @@ impl Fx {
         req: PrRequest,
     ) -> tokio::task::JoinHandle<Result<PublishedPr, PublishError>> {
         let task = self.task.clone();
-        tokio::spawn(async move { svc.create_pr(&task, req).await })
+        tokio::spawn(async move { shown_then_created(&svc, &task, req).await })
     }
 
     async fn decide(&self, decision: UserDecision) {
@@ -520,7 +523,8 @@ impl Fx {
     /// wrongly lets it through fails the test, and it records nothing and creates nothing.
     async fn without_approval(&self, req: PrRequest) -> Result<PublishedPr, PublishError> {
         let (events, creates) = (self.head(), self.creates().len());
-        let r = tokio::time::timeout(LONG, self.service().create_pr(&self.task, req))
+        let svc = self.service();
+        let r = tokio::time::timeout(LONG, shown_then_created(&svc, &self.task, req))
             .await
             .expect("ends without asking for approval");
         assert_eq!(self.head(), events, "no events");
@@ -542,6 +546,16 @@ fn req() -> PrRequest {
     }
 }
 
+/// What the UI does: shows the preview, then sends its digest back.
+async fn shown_then_created(
+    svc: &PublishService,
+    task: &TaskId,
+    req: PrRequest,
+) -> Result<PublishedPr, PublishError> {
+    let shown = svc.preview_pr(task, req.clone()).await?.digest;
+    svc.create_pr(task, req, &shown).await
+}
+
 fn ty(e: &EventEnvelope) -> &str {
     e.event_type.as_str()
 }
@@ -561,8 +575,15 @@ fn is_unknown(r: &Result<PublishedPr, PublishError>) -> bool {
     matches!(r, Err(PublishError::Guard(GuardError::OutcomeUnknown)))
 }
 
-fn is_failed(r: &Result<PublishedPr, PublishError>) -> bool {
-    matches!(r, Err(PublishError::Guard(GuardError::Failed(_))))
+/// The text of the latest `operation.failed`, which must say that nothing happened.
+fn failed_none(fx: &Fx) -> String {
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed").pop().unwrap();
+    assert_eq!(failed.payload["effect"], "none");
+    failed.payload["error"]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned()
 }
 
 // ---- refused before anything is recorded --------------------------------------------------------
@@ -621,6 +642,7 @@ async fn bad_text_refused() {
         with(&|r| r.title = "字".repeat(257)),
         with(&|r| r.title = "  ".into()),
         with(&|r| r.title = String::new()),
+        with(&|r| r.title = "fix \u{202E}gnp.exe".into()),
         with(&|r| r.body = "x".repeat(65_537)),
         with(&|r| r.body = "nul\0".into()),
         with(&|r| r.base = Some("--repo=evil/x".into())),
@@ -687,6 +709,7 @@ async fn pr_create_event_order() {
     let want = PublishedPr {
         number: 12,
         url: PR_URL.into(),
+        state: Some(PrState::Open),
         reused_existing: false,
     };
     assert_eq!(pr, want);
@@ -787,10 +810,29 @@ async fn existing_pr_reused_not_duplicated() {
     let evs = fx.new_events();
     let done = of_type(&evs, "operation.succeeded");
     assert_eq!(done[0].payload["result"]["pr_number"], 7);
-    // The work is done (Rule 5): the recorded PR is returned, with no operation and no gh.
-    let calls = fx.gh_calls().len();
-    assert_eq!(fx.without_approval(req()).await.unwrap(), pr);
-    assert_eq!(fx.gh_calls().len(), calls);
+    // The work is done (Rule 5): the recorded PR is returned without an operation, also when it
+    // was closed or merged meanwhile or cannot be read. The answer says which.
+    let mut merged = row(&fx.plan.branch, 7, "closed");
+    merged["merged_at"] = json!("2026-12-01T00:00:00Z");
+    for (answer, state) in [
+        (Some(row(&fx.plan.branch, 7, "open")), Some(PrState::Open)),
+        (
+            Some(row(&fx.plan.branch, 7, "closed")),
+            Some(PrState::Closed),
+        ),
+        (Some(merged), Some(PrState::Merged)),
+        (None, None),
+    ] {
+        fx.script(answer.into_iter().map(|a| pull("o/r", a)).collect());
+        let calls = fx.gh_calls().len();
+        let again = fx.without_approval(req()).await.unwrap();
+        let want = PublishedPr {
+            state,
+            ..pr.clone()
+        };
+        assert_eq!(again, want);
+        assert_eq!(fx.paths()[calls..], ["repos/o/r/pulls/7"], "one read");
+    }
     assert_replays(&fx.store);
 }
 
@@ -805,6 +847,7 @@ async fn draft_pr_is_reused() {
     .await;
     let pr = fx.approved(fx.service(), req()).await.unwrap();
     assert_eq!((pr.number, pr.reused_existing), (7, true));
+    assert_eq!(pr.state, Some(PrState::Draft));
     assert!(fx.creates().is_empty());
 }
 
@@ -819,17 +862,276 @@ async fn closed_pr_is_not_reused() {
     assert_eq!((pr.number, pr.reused_existing), (12, false));
 }
 
+/// `gh api repos/<slug>/pulls/<number>`: before the rules that match the repository only.
+fn pull(slug: &str, answer: Value) -> Value {
+    let number = answer["number"].as_u64().unwrap();
+    json!({ "argv_prefix": ["api", "--method", "GET"],
+            "contains": format!("repos/{slug}/pulls/{number}"), "stdout": answer.to_string() })
+}
+
+/// The card of the creation is still open: the task is `awaiting_approval`, and that is not "finish
+/// the checks first".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_request_while_the_card_is_open_is_in_progress() {
+    let fx = Fx::new("card-open", |_| vec![]).await;
+    let h = fx.spawn(fx.service(), req());
+    let deadline = Instant::now() + LONG;
+    while fx.approvals.pending(&fx.task).await.unwrap().is_empty() {
+        assert!(Instant::now() < deadline, "no approval was requested");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::InProgress), "{e:?}");
+    let e = fx.service().push(&fx.task).await.unwrap_err();
+    assert!(matches!(e, PublishError::InProgress), "{e:?}");
+    fx.decide(UserDecision::Deny).await;
+    let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    assert!(
+        matches!(r, Err(PublishError::Guard(GuardError::Denied))),
+        "{r:?}"
+    );
+}
+
+/// The user reads the exact text and target first; nothing is recorded or created by that. Any
+/// other text or target than the one shown is refused before the card.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_what_was_previewed_is_created() {
+    let fx = Fx::new("preview", |_| {
+        vec![
+            lookup(json!([])),
+            create(0, PR_URL),
+            repo_is("o/r", "o/r", "trunk"),
+        ]
+    })
+    .await;
+    let svc = fx.service();
+    let events = fx.head();
+    let mut asked = req();
+    asked.base = None;
+    asked.draft = true;
+    let shown = svc.preview_pr(&fx.task, asked.clone()).await.unwrap();
+    let want = PrPreview {
+        repository: "o/r".into(),
+        head: fx.plan.branch.clone(),
+        base: "trunk".into(),
+        title: asked.title.clone(),
+        body: asked.body.clone(),
+        draft: true,
+        digest: shown.digest.clone(),
+    };
+    assert_eq!(shown, want);
+    let with = |f: &dyn Fn(&mut PrRequest)| {
+        let mut r = asked.clone();
+        f(&mut r);
+        r
+    };
+    let others = [
+        with(&|r| r.title.push('!')),
+        with(&|r| r.body.push('\n')),
+        with(&|r| r.base = Some("main".into())),
+        with(&|r| r.draft = false),
+    ];
+    for (i, other) in others.into_iter().enumerate() {
+        let e = tokio::time::timeout(LONG, svc.create_pr(&fx.task, other, &shown.digest))
+            .await
+            .expect("no card")
+            .unwrap_err();
+        assert!(matches!(e, PublishError::PreviewChanged), "case {i}: {e:?}");
+    }
+    // The same request, but its target moved: the repository, then the default branch.
+    fx.set_origin("x/y");
+    fx.script(vec![repo_is("x/y", "x/y", "trunk")]);
+    let moved = svc.create_pr(&fx.task, asked.clone(), &shown.digest);
+    let e = tokio::time::timeout(LONG, moved).await.unwrap();
+    assert!(matches!(e, Err(PublishError::PreviewChanged)), "{e:?}");
+    fx.set_origin("o/r");
+    fx.script(vec![lookup(json!([])), create(0, PR_URL)]);
+    let moved = svc.create_pr(&fx.task, asked.clone(), &shown.digest);
+    let e = tokio::time::timeout(LONG, moved).await.unwrap();
+    assert!(matches!(e, Err(PublishError::PreviewChanged)), "{e:?}");
+    assert_eq!(fx.head(), events, "nothing recorded");
+    assert!(fx.creates().is_empty());
+
+    let named = repo_is("o/r", "o/r", "trunk");
+    fx.script(vec![lookup(json!([])), create(0, PR_URL), named]);
+    let task = fx.task.clone();
+    let h = tokio::spawn(async move { svc.create_pr(&task, asked, &shown.digest).await });
+    fx.decide(UserDecision::Approve).await;
+    let pr = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    assert_eq!(pr.unwrap().state, Some(PrState::Draft));
+    let sent = std::fs::read_to_string(fx.gh_dir().join("sent-body.md")).unwrap();
+    assert_eq!((&sent, &fx.creates()[0][9]), (&want.body, &want.title));
+}
+
+/// GitHub's list by head branch can miss a PR. The one this task created earlier (here into
+/// another base) is asked for by number, and while it is open no second one is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_open_pr_missing_from_the_lookup_is_reused() {
+    let fx = Fx::new("recorded-open", |_| {
+        vec![lookup(json!([])), create(0, PR_URL)]
+    })
+    .await;
+    fx.approved(fx.service(), req()).await.unwrap();
+    let b = fx.plan.branch.clone();
+    let closed = lookup(json!([row(&b, 7, "closed")]));
+    for (i, found) in [lookup(json!([])), closed].into_iter().enumerate() {
+        for draft in [false, true] {
+            let mut open = row(&b, 12, "open");
+            open["draft"] = json!(draft);
+            fx.script(vec![found.clone(), pull("o/r", open), create(0, "?")]);
+            let mut other = req();
+            other.base = Some(format!("base-{i}-{draft}"));
+            let pr = fx.approved(fx.service(), other).await.unwrap();
+            assert_eq!((pr.number, pr.reused_existing), (12, true), "case {i}");
+            assert_eq!(fx.creates().len(), 1, "case {i}: no second pr create");
+        }
+    }
+    assert_replays(&fx.store);
+}
+
+/// The recorded PR is closed or merged: a new one is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_closed_pr_does_not_block_a_new_one() {
+    let fx = Fx::new("recorded-closed", |_| {
+        vec![lookup(json!([])), create(0, PR_URL)]
+    })
+    .await;
+    fx.approved(fx.service(), req()).await.unwrap();
+    let b = fx.plan.branch.clone();
+    fx.script(vec![
+        lookup(json!([])),
+        pull("o/r", row(&b, 12, "closed")),
+        create(0, "https://github.com/o/r/pull/13"),
+    ]);
+    let pr = fx.approved(fx.service(), into_develop()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (13, false));
+    assert_eq!(fx.creates().len(), 2);
+
+    // The list shows #12 only after a creation that `gh` refused: it is not the new one.
+    let old = row(&b, 12, "closed");
+    // The fake counts `max_uses` by a rule's position over the whole log: start at a new one.
+    let mut rules = vec![json!({ "argv_prefix": ["never"] }); 8];
+    rules.extend([
+        once(lookup(json!([]))),
+        lookup(json!([old])),
+        pull("o/r", row(&b, 12, "closed")),
+        pull("o/r", row(&b, 13, "closed")),
+        create(1, ""),
+    ]);
+    fx.script(rules);
+    let mut third = req();
+    third.base = Some("trunk".into());
+    let r = fx.approved(fx.service(), third).await;
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
+}
+
+/// Renamed on GitHub after the PR was created, `origin` updated: the recorded URL has the old name,
+/// GitHub answers with the new one, and it is the same PR.
+#[tokio::test(flavor = "multi_thread")]
+async fn recorded_pr_of_a_renamed_repository_is_reused() {
+    let fx = Fx::new("recorded-renamed", |_| {
+        vec![lookup(json!([])), create(0, PR_URL)]
+    })
+    .await;
+    fx.approved(fx.service(), req()).await.unwrap();
+    fx.set_origin("o/new");
+    let open = row_in("o/new", &fx.plan.branch, 12, "open");
+    fx.script(vec![
+        lookup(json!([])),
+        pull("o/r", open),
+        create(0, "https://github.com/o/new/pull/13"),
+        repo_is("o/new", "o/new", "main"),
+    ]);
+    let pr = fx.approved(fx.service(), into_develop()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, true));
+    assert_eq!(pr.url, "https://github.com/o/new/pull/12");
+    assert_eq!(fx.creates().len(), 1);
+}
+
+/// Whether the recorded PR is open cannot be read, or it is open in the repository `origin` named
+/// before: nothing is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn undecidable_recorded_pr_creates_nothing() {
+    let fx = Fx::new("recorded-unread", |_| {
+        vec![lookup(json!([])), create(0, PR_URL)]
+    })
+    .await;
+    fx.approved(fx.service(), req()).await.unwrap();
+    let b = fx.plan.branch.clone();
+    let mut down = pull("o/r", row(&b, 12, "open"));
+    down["exit"] = json!(1);
+    down["stderr"] = json!(format!("HTTP 401 {TOKEN}"));
+    let other_number = json!({ "argv_prefix": ["api"], "contains": "repos/o/r/pulls/12",
+        "stdout": row(&b, 13, "closed").to_string() });
+    for (i, answer) in [down, other_number].into_iter().enumerate() {
+        fx.script(vec![lookup(json!([])), answer, create(0, "?")]);
+        let r = fx.approved(fx.service(), into_develop()).await;
+        assert!(
+            matches!(r, Err(PublishError::EarlierPrUnreadable)),
+            "case {i}: {r:?}"
+        );
+        assert_eq!(fx.creates().len(), 1, "case {i}");
+        let text = failed_none(&fx);
+        assert!(text.starts_with("reading the pull request"), "{text}");
+    }
+    fx.set_origin("x/y");
+    let mut none = lookup(json!([]));
+    none["contains"] = json!("repos/x/y/pulls?state=all&head=x:");
+    fx.script(vec![
+        none,
+        pull("o/r", row(&b, 12, "open")),
+        create(0, "https://github.com/x/y/pull/1"),
+        repo_is("x/y", "x/y", "main"),
+    ]);
+    let r = fx.approved(fx.service(), into_develop()).await;
+    assert!(matches!(r, Err(PublishError::EarlierPrElsewhere)), "{r:?}");
+    assert_eq!(fx.creates().len(), 1);
+    no_token(&fx);
+}
+
 /// Without a trustworthy "no open PR", nothing is created.
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_lookup_creates_nothing() {
     let fx = Fx::new("lookup-fails", |_| vec![lookup_fails(), create(0, PR_URL)]).await;
     let r = fx.approved(fx.service(), req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
     assert!(fx.creates().is_empty());
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
+    let text = failed_none(&fx);
+    assert!(text.starts_with("looking for an existing"), "{text}");
     no_token(&fx);
+}
+
+/// The lookup after the approval does not answer in time: `gh pr create` never ran, so this is a
+/// timeout the user can retry and not an unknown outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn lookup_timeout_after_approval_is_not_unknown() {
+    let fx = Fx::new("lookup-slow", |_| {
+        let mut slow = lookup(json!([]));
+        slow["sleep_ms"] = json!(120_000);
+        vec![slow, create(0, PR_URL)]
+    })
+    .await;
+    let limits = (Duration::from_secs(10), MAX_STDOUT);
+    let gh = fx.gh.clone().with_limits(limits.0, limits.1);
+    let r = fx.approved(fx.service_with(gh), req()).await;
+    assert!(
+        matches!(r, Err(PublishError::Gh(GhError::Timeout))),
+        "{r:?}"
+    );
+    assert!(fx.creates().is_empty());
+    failed_none(&fx);
+}
+
+/// The body file cannot be written (here: its directory is a file): `gh pr create` never runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn unwritable_body_file_has_its_own_reason() {
+    let fx = Fx::new("body-file", |_| vec![lookup(json!([])), create(0, PR_URL)]).await;
+    let _ = std::fs::remove_dir_all(fx.body_dir());
+    std::fs::write(fx.body_dir(), "in the way").unwrap();
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(matches!(r, Err(PublishError::BodyFile)), "{r:?}");
+    assert!(fx.creates().is_empty());
+    failed_none(&fx);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -850,7 +1152,8 @@ async fn origin_changed_after_approval_creates_nothing() {
     });
     let svc = fx.service().with_effect_hook_for_tests(hook);
     let r = fx.approved(svc, req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::OriginChanged)), "{r:?}");
+    failed_none(&fx);
     assert_eq!(fx.gh_calls().len(), 1);
     assert_eq!(fx.paths(), ["repos/o/r"], "nothing after the approval");
 }
@@ -899,14 +1202,13 @@ async fn repo_transferred_while_waiting_creates_nothing() {
     })
     .await;
     let r = fx.approved(fx.service(), req()).await;
-    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
-        panic!("{r:?}")
-    };
-    assert!(text.contains(&GhError::RepoMoved.to_string()), "{text}");
+    assert!(
+        matches!(r, Err(PublishError::Gh(GhError::RepoMoved))),
+        "{r:?}"
+    );
     assert!(fx.creates().is_empty());
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
+    let text = failed_none(&fx);
+    assert!(text.contains(&GhError::RepoMoved.to_string()), "{text}");
 }
 
 /// Renamed right before `gh pr create`, which follows the redirect: the PR exists, but its URL
@@ -932,7 +1234,12 @@ async fn rename_during_create_never_opens_a_second_pr() {
         .await;
         let r = fx.approved(fx.service(), req()).await;
         assert!(is_unknown(&r), "case {i}: {r:?}");
-        let finding = fx.service().reconcile(&fx.pr_op().id).await.unwrap();
+        let finding = fx
+            .service()
+            .reconcile(&fx.pr_op().id)
+            .await
+            .unwrap()
+            .finding;
         assert_eq!(finding, ReconcileFinding::Undeterminable, "case {i}");
         let evidence = fx.new_events().last().unwrap().payload["evidence"].clone();
         assert_eq!(evidence, GhError::RepoMoved.to_string());
@@ -1106,7 +1413,7 @@ async fn a_request_that_waited_follows_the_latest_attempt() {
     .await;
     let late = failed.stuck_at_name_check(req()).await;
     let r = failed.approved(failed.service(), req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
     let first = failed.pr_op().id;
     failed.let_through();
     let approve = failed.decide(UserDecision::Approve);
@@ -1181,15 +1488,11 @@ async fn gh_failure_then_lookup_empty_is_failed_none() {
     })
     .await;
     let r = fx.approved(fx.service(), req()).await;
-    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
-        panic!("{r:?}")
-    };
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
+    let text = failed_none(&fx);
     assert!(!text.contains("502") && !text.contains("ghp_"), "{text}");
     let first = fx.pr_op();
     assert_eq!(first.state, OperationState::Failed);
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
     // A retry names the failed attempt and needs its own approval.
     fx.approved(fx.service(), req()).await.unwrap();
     let evs = fx.new_events();
@@ -1232,7 +1535,7 @@ async fn printed_url_counts_whatever_the_exit_status() {
     let elsewhere = create(1, "https://github.com/x/y/pull/12");
     let fx = Fx::new("other-url", |_| vec![lookup(json!([])), elsewhere]).await;
     let r = fx.approved(fx.service(), req()).await;
-    assert!(is_failed(&r), "{r:?}");
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
 }
 
 /// Exit 0 without a URL of this repository and nothing found, or a failure whose lookup fails:
@@ -1282,15 +1585,14 @@ async fn gh_that_cannot_start_is_failed_none() {
     })
     .await;
     let r = fx.approved(fx.service(), req()).await;
-    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
-        panic!("{r:?}")
-    };
-    assert!(text.contains(&GhError::NotFound.to_string()), "{text}");
+    assert!(
+        matches!(r, Err(PublishError::Gh(GhError::NotFound))),
+        "{r:?}"
+    );
+    let text = failed_none(&fx);
+    assert_eq!(text, GhError::NotFound.to_string());
     assert!(!fx.gh_exe.exists() && fx.creates().is_empty());
     assert_eq!(fx.paths().len(), 3, "name, lookup, name");
-    let evs = fx.new_events();
-    let failed = of_type(&evs, "operation.failed");
-    assert_eq!(failed[0].payload["effect"], "none");
     assert!(fx.no_body_file_left());
 }
 
@@ -1352,7 +1654,8 @@ async fn reconcile_findings() {
         }
         let op = fx.ops(OperationKind::PrCreate).pop().unwrap().id;
         fx.script(rules);
-        assert_eq!(fx.service().reconcile(&op).await.unwrap(), want, "{case}");
+        let result = fx.service().reconcile(&op).await.unwrap();
+        assert_eq!(result.finding, want, "{case}");
         let evs = fx.new_events();
         let last = evs.last().unwrap();
         assert_eq!(
@@ -1360,7 +1663,8 @@ async fn reconcile_findings() {
             ("operation.reconciled", ActorKind::Integration)
         );
         assert_eq!(last.payload["operation_id"], op.as_str());
-        let evidence = last.payload["evidence"].as_str().unwrap();
+        let evidence = result.evidence.as_str();
+        assert_eq!(last.payload["evidence"], evidence, "{case}");
         match want {
             Applied => assert_eq!(evidence, PR_URL),
             NotApplied => assert_eq!(evidence, format!("no pull request of {b} in o/r")),
@@ -1395,14 +1699,14 @@ async fn reconcile_after_origin_changed_is_undeterminable() {
     let calls = fx.gh_calls().len();
     fx.set_origin("x/y");
     fx.script(vec![none_of("x", "y"), repo_is("x/y", "x/y", "main")]);
-    let finding = fx.service().reconcile(&op).await.unwrap();
+    let finding = fx.service().reconcile(&op).await.unwrap().finding;
     assert_eq!(finding, ReconcileFinding::Undeterminable);
     assert_eq!(fx.gh_calls().len(), calls, "not looked up elsewhere");
 
     let (fx, op) = undecided("same-origin").await;
     fx.set_origin("O/R");
     fx.script(vec![none_of("O", "R"), repo_is("O/R", "o/r", "main")]);
-    let finding = fx.service().reconcile(&op).await.unwrap();
+    let finding = fx.service().reconcile(&op).await.unwrap().finding;
     assert_eq!(finding, ReconcileFinding::NotApplied, "only the spelling");
 }
 
@@ -1552,7 +1856,12 @@ async fn retry_after_crash_finds_pr() {
     fx.store.recover(Timestamp::now()).unwrap();
     assert_eq!(fx.creates().len(), 1);
     assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
-    let finding = fx.service().reconcile(&fx.pr_op().id).await.unwrap();
+    let finding = fx
+        .service()
+        .reconcile(&fx.pr_op().id)
+        .await
+        .unwrap()
+        .finding;
     assert_eq!(finding, ReconcileFinding::Applied);
     assert_eq!(fx.pr_op().state, OperationState::ReconciledApplied);
 
@@ -1584,4 +1893,91 @@ async fn retry_after_crash_finds_pr() {
     assert!(again.reused_existing);
     assert_eq!(fx.creates().len(), 1, "pr create ran once");
     assert_replays(&fx.store);
+}
+
+// ---- body files a killed host left --------------------------------------------------------------
+
+#[cfg(unix)]
+fn link_dir(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[cfg(windows)]
+fn link_dir(target: &Path, link: &Path) {
+    junction::create(target, link).unwrap();
+}
+
+/// Only regular files with exactly the name `create_pr` gives go; links are neither followed nor
+/// removed.
+#[test]
+fn sweep_removes_only_left_behind_body_files() {
+    let dir = TempDir::new("sweep");
+    let bodies = dir.path().join("pr 內文");
+    sweep_body_files(&bodies);
+    assert!(!bodies.exists(), "a missing directory stays missing");
+    std::fs::create_dir_all(&bodies).unwrap();
+    let write = |name: &str| std::fs::write(bodies.join(name), "x").unwrap();
+    for name in ["pr-body-aB3xYz.md", "pr-body-000000.md"] {
+        write(name);
+    }
+    let kept = [
+        "pr-body-.md",
+        "pr-body-aB3xY.md",
+        "pr-body-aB3xYzz.md",
+        "pr-body-aB3 Yz.md",
+        "pr-body-aB3xYz.txt",
+        "my-pr-body-aB3xYz.md",
+        "notes.md",
+    ];
+    for name in kept {
+        write(name);
+    }
+    std::fs::create_dir(bodies.join("pr-body-folder.md")).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::write(elsewhere.join("pr-body-aB3xYz.md"), "mine").unwrap();
+    let link = bodies.join("pr-body-linked.md");
+    link_dir(&elsewhere, &link);
+
+    sweep_body_files(&bodies);
+    let mut left: Vec<String> = std::fs::read_dir(&bodies)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    let mut want: Vec<String> = kept.map(str::to_owned).to_vec();
+    want.extend(["pr-body-folder.md".into(), "pr-body-linked.md".into()]);
+    want.sort();
+    assert_eq!(left, want);
+    assert!(elsewhere.join("pr-body-aB3xYz.md").exists());
+
+    // The directory itself is a link: nothing behind it is touched.
+    sweep_body_files(&link);
+    assert!(elsewhere.join("pr-body-aB3xYz.md").exists());
+}
+
+/// A symbolic link to a file, where the system lets this user create one.
+#[test]
+fn sweep_leaves_file_links() {
+    let dir = TempDir::new("sweep-link");
+    let target = dir.path().join("target.md");
+    std::fs::write(&target, "mine").unwrap();
+    let bodies = dir.path().join("bodies");
+    std::fs::create_dir(&bodies).unwrap();
+    let link = bodies.join("pr-body-aB3xYz.md");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+        assert!(
+            e.raw_os_error() == Some(1314)
+                && std::env::var_os("AGENTDOCK_ALLOW_SYMLINK_SKIP").is_some(),
+            "{e}"
+        );
+        eprintln!("skipped: no right to create symbolic links");
+        return;
+    }
+    sweep_body_files(&bodies);
+    assert!(std::fs::symlink_metadata(&link).is_ok(), "the link stays");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "mine");
 }

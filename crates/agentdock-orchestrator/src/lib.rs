@@ -55,8 +55,8 @@ pub use card_text::Segment;
 pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
 pub use error::OrchestratorError;
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
-pub use publish::{PublishError, PublishService};
-pub use publish_pr::{GitHubAccess, PrRequest, PublishedPr};
+pub use publish::{PublishError, PublishService, Reconciliation};
+pub use publish_pr::{GitHubAccess, PrPreview, PrRequest, PublishedPr};
 pub use session_runtime::{
     BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
 };
