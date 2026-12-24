@@ -8,7 +8,7 @@ import {
 } from '../ipc/checks';
 import { ipcErrorCode } from '../ipc/trust';
 
-/** P6-2 §5: poll while the Checks tab is shown (P8-2 replaces this with the event subscription). */
+/** P6-2 §5: the poll interval (P8-2 replaces polling with the event subscription). */
 export const CHECKS_POLL_MS = 1000;
 
 /**
@@ -211,9 +211,9 @@ function HoldNotice({ hold }: { hold: ChecksHold }): ReactElement {
 }
 
 /**
- * Polls `checks_list` every {@link CHECKS_POLL_MS} while `enabled` (the Checks tab is shown) and
- * the task is known. The next poll is scheduled only after the previous answer; answers after
- * the tab was left or the task changed are dropped. A failed poll keeps the last list and remembers
+ * Polls `checks_list` every {@link CHECKS_POLL_MS} while `enabled` and the task is known. The
+ * next poll is scheduled only after the previous answer; answers after polling was disabled or
+ * the task changed are dropped. A failed poll keeps the last list and remembers
  * whether the task was still being prepared when its request started (`failure.preparing`), so a
  * "worktree not ready" answer from before the task started running is never shown as an error.
  */
