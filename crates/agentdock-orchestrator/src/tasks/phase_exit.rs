@@ -17,6 +17,7 @@ use super::{
 };
 use crate::acceptance::{AcceptanceError, AcceptanceService};
 use crate::approvals::CancelActor;
+use crate::DispatchRefusal;
 
 /// The task transition H0 step 3 writes for `exit` in the task's current state, its actor and
 /// the session outcome of row H8. `Err` before anything was done when the state has no such
@@ -33,13 +34,15 @@ fn plan(
             row.state.as_str()
         ))
     };
-    let interrupted = |reason: InterruptionReason| -> Result<TaskStateChangedPayload, TaskError> {
+    let interrupted = |reason: InterruptionReason,
+                       refusal: Option<DispatchRefusal>|
+     -> Result<TaskStateChangedPayload, TaskError> {
         let phase = phase_left(tx, row)?.ok_or_else(refuse)?;
         let mut p = change(row.state, S::Interrupted, TaskTrigger::Interruption);
         p.interruption = Some(Interruption {
             reason,
             phase,
-            detail: None,
+            detail: refusal.map(|r| r.code().to_owned()),
             retry_hint: None,
             auto_resume_armed: false,
             summary_id: None,
@@ -76,13 +79,15 @@ fn plan(
                 ActorKind::User
             };
             (
-                interrupted(InterruptionReason::UserPaused)?,
+                interrupted(InterruptionReason::UserPaused, None)?,
                 actor,
                 SessionOutcome::Abandoned,
             )
         }
-        PhaseExit::SafetyPause { reason, .. } => (
-            interrupted(*reason)?,
+        PhaseExit::SafetyPause {
+            reason, refusal, ..
+        } => (
+            interrupted(*reason, *refusal)?,
             ActorKind::Orchestrator,
             SessionOutcome::Abandoned,
         ),

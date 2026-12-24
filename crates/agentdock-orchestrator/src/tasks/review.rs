@@ -32,13 +32,13 @@ use super::turn_text::turn_agent_text;
 use super::verdict::new_nonce;
 use super::verify::shown_path;
 use super::{
-    blocking, change, lock, phase_left, run_tx, transition_with_rules, ProjectServices,
+    blocking, change, lock, phase_left, run_tx, transition_with_rules, PhaseExit, ProjectServices,
     ReviewFault, ShutdownSite, TaskError, TaskGuard, TaskService,
 };
 use crate::approvals::CancelActor;
 use crate::publish::tested_checkpoint;
 use crate::session_runtime::{PromptOrigin, SessionConfig, SessionRuntime};
-use crate::OrchestratorError;
+use crate::{DispatchRefusal, OrchestratorError};
 
 /// Changed files the brief lists at most.
 const DIFF_LINES_MAX: usize = 200;
@@ -70,6 +70,8 @@ enum Prompted {
     NotIdle,
     /// `WriteFailed`, `Internal` or `Store`: the turn's output or its end could not be stored.
     NotStored,
+    /// `DispatchRefused` (P3-12): nothing was written or sent, the session is still idle.
+    Refused,
     Other,
     /// It has not returned: the turn was cancelled and `cancel_ack` elapsed (step 2 (d)).
     Silent,
@@ -103,6 +105,8 @@ enum Plan {
     Wait,
     /// Row (b): close the reviewer, write no verdict.
     Stale { cancel_first: bool },
+    /// Row (r): the brief may not be sent; T30 (`auth_required`), whose exit closes the reviewer.
+    Refused,
     /// Rows (c1), (c2), (a2), (n): steps 3 / 4. `fixed`: the error kind recorded without
     /// parsing; `None`: parse the turn's text.
     Verdict {
@@ -191,6 +195,11 @@ fn plan_turn(prompted: Prompted, f: &Facts) -> Plan {
                 Plan::Stale { cancel_first: true }
             }
         }
+        // (r)
+        Prompted::Refused if in_review => Plan::Refused,
+        Prompted::Refused => Plan::Stale {
+            cancel_first: false,
+        },
         // (x)
         Prompted::NotStored | Prompted::Other | Prompted::Silent => Plan::Skip,
     }
@@ -221,6 +230,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         permission_mode: _,
         client_fs,
         agent_config_paths,
+        dispatch_gate,
     } = base;
     SessionConfig {
         task_id,
@@ -239,6 +249,7 @@ fn reviewer_config(base: SessionConfig, parent: SessionId) -> SessionConfig {
         permission_mode: None,
         client_fs,
         agent_config_paths,
+        dispatch_gate,
     }
 }
 
@@ -374,7 +385,21 @@ impl TaskService {
                     self.drop_round(task, generation).await;
                     return Ok(());
                 }
-                let e = TaskError::Session(e);
+                let e = match e {
+                    OrchestratorError::DispatchRefused(refusal) => {
+                        let paused = self
+                            .pause_refused(task, generation, TaskState::Review, refusal)
+                            .await;
+                        match paused {
+                            Ok(()) => {
+                                self.drop_round(task, generation).await;
+                                return Ok(());
+                            }
+                            Err(e) => e,
+                        }
+                    }
+                    e => TaskError::Session(e),
+                };
                 self.fail_round(task, generation, ReviewFailureCode::LaunchFailed, &e)
                     .await;
                 return Err(e);
@@ -600,9 +625,20 @@ impl TaskService {
             .adapter_of(task)
             .await?
             .ok_or(TaskError::AdapterUnavailable)?;
-        let adapter = self
-            .launchable_adapter(&adapter_id)
-            .map_err(|_| TaskError::AdapterUnavailable)?;
+        let adapter = match self.dispatch_allowed(&adapter_id) {
+            Ok(adapter) => adapter,
+            Err(e) => {
+                let refusal = match e {
+                    TaskError::AdapterNotAllowed => DispatchRefusal::AdapterNotAllowed,
+                    TaskError::AdapterTermsUnconfirmed => DispatchRefusal::TermsUnconfirmed,
+                    e => return Err(e),
+                };
+                self.pause_refused(task, generation, TaskState::Review, refusal)
+                    .await?;
+                self.drop_round(task, generation).await;
+                return Ok(None);
+            }
+        };
         let parent = self
             .current_coding_session(task)
             .await?
@@ -786,6 +822,7 @@ impl TaskService {
                 | OrchestratorError::Internal(_)
                 | OrchestratorError::Store(_),
             )) => Prompted::NotStored,
+            Some(Err(OrchestratorError::DispatchRefused(_))) => Prompted::Refused,
             Some(Err(_)) => Prompted::Other,
         };
         let facts = self.review_facts(r).await?;
@@ -805,6 +842,19 @@ impl TaskService {
                 };
                 self.close_reviewer(ShutdownSite::Stale, r, outcome, cancel_first)
                     .await;
+                Ok(Handled::Done(None))
+            }
+            Plan::Refused => {
+                if let Some(Err(OrchestratorError::DispatchRefused(refusal))) = end.result {
+                    tracing::warn!(session_id = %r.session.as_str(), code = refusal.code(), "review brief refused");
+                    let exit = PhaseExit::SafetyPause {
+                        reason: InterruptionReason::AuthRequired,
+                        expected: TaskState::Review,
+                        launch: None,
+                        refusal: Some(refusal),
+                    };
+                    self.phase_exit_locked(guard, r.task, exit).await?;
+                }
                 Ok(Handled::Done(None))
             }
             Plan::Verdict {
@@ -1199,6 +1249,7 @@ mod tests {
                 Prompted::Closed,
                 Prompted::NotIdle,
                 Prompted::NotStored,
+                Prompted::Refused,
                 Prompted::Other,
             ] {
                 let f = facts(TaskState::Review, live);
@@ -1317,6 +1368,22 @@ mod tests {
             plan_turn(Prompted::NotIdle, &f),
             Plan::Stale { cancel_first: true }
         );
+    }
+
+    /// Row (r): only the current round's refusal pauses the task.
+    #[test]
+    fn a_refused_brief_pauses_only_the_current_round() {
+        let f = facts(TaskState::Review, S::Idle);
+        assert_eq!(plan_turn(Prompted::Refused, &f), Plan::Refused);
+        let left = facts(TaskState::Interrupted, S::Idle);
+        let mut replaced = facts(TaskState::Review, S::Idle);
+        replaced.newer = true;
+        for f in [left, replaced] {
+            let stale = Plan::Stale {
+                cancel_first: false,
+            };
+            assert_eq!(plan_turn(Prompted::Refused, &f), stale, "{f:?}");
+        }
     }
 
     /// Row (d): only a reviewer that still has its turn, of the task's current round, is closed

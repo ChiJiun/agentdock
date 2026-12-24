@@ -1626,6 +1626,10 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .adapter-stderr { max-height: 200px; overflow: auto; margin: 4px 0; padding: 8px; background: #111615; border-radius: 6px; white-space: pre-wrap; }
 .policy-not-enforced { display: flex; align-items: flex-start; gap: 6px; padding: 6px 10px; border: 1px dashed #d07a6a; border-radius: 6px; color: #f0c9b8; }
 .adapter-warning { padding: 6px 10px; border: 1px solid #c9a35a; border-radius: 6px; color: #f0dcae; }
+.adapter-terms { margin: 6px 0; font-size: 12px; }
+.adapter-terms h5, .adapter-terms p { margin: 4px 0; }
+.adapter-terms ul { margin: 4px 0; padding-left: 18px; }
+.adapter-terms code { font-family: "Cascadia Mono", Consolas, monospace; overflow-wrap: anywhere; user-select: all; }
 .adapter-modes { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 4px 0 0; padding: 8px 10px; border: 1px solid #3a463e; border-radius: 6px; font-size: 12px; }
 .adapter-modes legend { padding: 0 4px; }
 .adapter-modes label { display: inline-flex; align-items: center; gap: 4px; }

@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import acceptance from '../../src-tauri/tests/fixtures/ipc/acceptance_view.json';
 import {
-  TASK_ERROR_CODES, TASK_FAILURE_CODES, isTaskView, taskCancel, taskCreate, taskDone, taskPause, taskPrompt, taskResume, taskRetry, taskStopTurn, tasksList,
+  DISPATCH_REFUSALS, TASK_ERROR_CODES, TASK_FAILURE_CODES, isTaskView, taskCancel, taskCreate, taskDone, taskPause, taskPrompt, taskResume, taskRetry, taskStopTurn, tasksList,
 } from './tasks';
 import { catalogs } from '../i18n/messages';
 
@@ -59,6 +59,15 @@ describe('tasks IPC (P8-3a a3-1)', () => {
     expect(isTaskView(v)).toBe(true);
     expect(isTaskView({ ...v, interruption: { ...v.interruption, detail: 42 } })).toBe(false);
     expect(isTaskView({ ...v, interruption: { ...v.interruption, detail: null } })).toBe(false);
+  });
+
+  it('a refused adapter reaches the UI as the detail of auth_required', () => {
+    const v = fixture.view_refused;
+    expect([...DISPATCH_REFUSALS]).toEqual(fixture.dispatch_refusals);
+    expect(isTaskView(v)).toBe(true);
+    for (const detail of [42, null]) {
+      expect(isTaskView({ ...v, interruption: { ...v.interruption, detail } })).toBe(false);
+    }
   });
 
   it('type_guard_refuses_bad_rows', () => {

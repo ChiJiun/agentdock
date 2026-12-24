@@ -1360,10 +1360,38 @@ async fn untrusted_reviewer_launch_pauses_with_t30() {
     assert_replays(&fx.store);
 }
 
-/// P3-12: the reviewer's launch reads the adapter again, so an entry that broke the launch rules
-/// after the implementation started launches no reviewer; the task stays in `review`.
+/// An argument no adapter entry may have (P3-12), so `dispatch_allowed` refuses the adapter.
+const FORBIDDEN_ARG: &str = "--dangerously-skip-permissions";
+
+fn break_rules(adapter: &std::sync::Mutex<agentdock_acp::AdapterConfig>) {
+    adapter.lock().unwrap().args.push(FORBIDDEN_ARG.into());
+}
+
+/// A refused dispatch of the reviewer: T30 (`auth_required`, the refusal as `detail`), no brief
+/// sent, no verdict, and nothing of the round left.
+async fn paused_by_refusal(fx: &Fx, task: &TaskId) {
+    fx.wait_task(task, TaskState::Interrupted).await;
+    verdicts(fx, task, 0).await;
+    let evs = fx.task_events(task);
+    let t30 = interruptions(&evs);
+    assert_eq!(t30.len(), 1);
+    assert_eq!(t30[0].payload["from"], "review");
+    assert_eq!(t30[0].actor.kind, ActorKind::Orchestrator);
+    let interruption = &t30[0].payload["interruption"];
+    assert_eq!(interruption["reason"], "auth_required");
+    assert_eq!(interruption["phase"], "review");
+    assert_eq!(interruption["detail"], "adapter_not_allowed");
+    for r in reviewers(fx, task) {
+        assert_eq!(r.state, SessionState::Closed);
+        assert!(of_session(&evs, &r.id, "session.prompt_submitted").is_empty());
+    }
+    assert_eq!(findings(fx, task).await.failure, None);
+}
+
+/// P3-12 `dispatch_allowed` before the reviewer is prepared: no reviewer is launched, and once
+/// the entry is fixed the resumed task gets its review.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_reviewer_is_not_started_with_an_adapter_that_breaks_the_rules() {
+async fn a_refused_adapter_pauses_the_review_before_the_reviewer_starts() {
     let (reached, release, hook) = gate_nth(2);
     let hooks = TaskTestHooks {
         before_trust_check: Some(hook),
@@ -1372,15 +1400,67 @@ async fn a_reviewer_is_not_started_with_an_adapter_that_breaks_the_rules() {
     let fx = Fx::with("rv-rules", opts(verdict_edit(MERGEABLE), hooks)).await;
     let task = to_review(&fx).await;
     seen(&reached).await;
-    let forbidden = "--dangerously-skip-permissions".to_owned();
-    fx.adapter.lock().unwrap().args.push(forbidden);
+    let good = fx.adapter.lock().unwrap().clone();
+    break_rules(&fx.adapter);
     release.notify_one();
-    verdicts(&fx, &task, 0).await;
-    let view = findings(&fx, &task).await;
-    assert_eq!(view.failure.unwrap().code, ReviewFailureCode::PrepareFailed);
+    paused_by_refusal(&fx, &task).await;
     assert!(reviewers(&fx, &task).is_empty(), "no reviewer was created");
     assert_eq!(fx.launched.lock().unwrap().len(), 1, "no reviewer launch");
-    assert_eq!(fx.state(&task), TaskState::Review);
+    let refused = fx.svc().resume(&task).await;
+    assert!(
+        matches!(refused, Err(TaskError::AdapterNotAllowed)),
+        "{refused:?}"
+    );
+
+    *fx.adapter.lock().unwrap() = good;
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_review_settled(&task).await;
+    verdicts(&fx, &task, 1).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The entry changes after the preparation asked: the launch's own check refuses, nothing starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_reviewer_launch_pauses_the_review() {
+    type Entry = Arc<std::sync::Mutex<agentdock_acp::AdapterConfig>>;
+    let slot: Arc<std::sync::OnceLock<Entry>> = Arc::default();
+    let adapter = slot.clone();
+    let edit: EditLaunchFn = Arc::new(move |cfg: &mut SessionConfig| {
+        if cfg.role == SessionRole::Review {
+            break_rules(adapter.get().unwrap());
+        }
+    });
+    let fx = Fx::with("rv-rules-launch", opts(edit, TaskTestHooks::default())).await;
+    assert!(slot.set(fx.adapter.clone()).is_ok());
+    let task = to_review(&fx).await;
+    paused_by_refusal(&fx, &task).await;
+    assert!(reviewers(&fx, &task).is_empty(), "no reviewer was created");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The entry changes once the reviewer runs: its brief is refused and the reviewer is closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_review_brief_pauses_the_review_and_closes_the_reviewer() {
+    let (reached, release, hook) = gate_nth(2);
+    let hooks = TaskTestHooks {
+        after_launch_ok: Some(hook),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-rules-brief", opts(verdict_edit(MERGEABLE), hooks)).await;
+    let task = to_review(&fx).await;
+    seen(&reached).await;
+    break_rules(&fx.adapter);
+    release.notify_one();
+    paused_by_refusal(&fx, &task).await;
+    let reviewer = reviewers(&fx, &task).pop().expect("the reviewer started");
+    assert_eq!(
+        closed_outcome(&fx.task_events(&task), &reviewer.id).as_deref(),
+        Some("abandoned")
+    );
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);

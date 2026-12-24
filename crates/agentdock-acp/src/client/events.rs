@@ -82,6 +82,8 @@ pub enum AcpEvent {
         /// Raw `toolCall`, re-serialized from the SDK type; untrusted agent data.
         tool_call: serde_json::Value,
         options: Vec<PermissionOptionView>,
+        /// `_meta` of the request itself (the tool call keeps its own); untrusted agent data.
+        meta: Option<serde_json::Value>,
     },
     /// An `fs/read_text_file` or `fs/write_text_file` request (only when
     /// `ClientOptions::client_fs` advertised them). Answer it with `AcpConnection::respond_fs`.

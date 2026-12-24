@@ -1,5 +1,25 @@
 use agentdock_core::SessionState;
 
+/// Why the orchestrator may not start an agent or send it a prompt (P3-12 `dispatch_allowed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchRefusal {
+    /// The adapter's entry breaks a launch rule (`AdapterConfig::check_launch_rules`).
+    AdapterNotAllowed,
+    /// The user has not confirmed the adapter's current terms and risks.
+    TermsUnconfirmed,
+}
+
+impl DispatchRefusal {
+    /// `Interruption.detail` of the task it pauses.
+    // IPC: task_view.json `dispatch_refusals`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::AdapterNotAllowed => "adapter_not_allowed",
+            Self::TermsUnconfirmed => "adapter_terms_unconfirmed",
+        }
+    }
+}
+
 /// Errors of the orchestrator. Messages never contain event payloads, environment values or
 /// unredacted agent text (agent messages pass the session's `Redactor` first).
 #[derive(Debug, thiserror::Error)]
@@ -34,6 +54,9 @@ pub enum OrchestratorError {
     /// The agent connection is closed (the session state says why).
     #[error("agent connection closed")]
     Closed,
+    /// The launch, or a prompt of the orchestrator, was refused before anything was written.
+    #[error("dispatch refused: {}", .0.code())]
+    DispatchRefused(DispatchRefusal),
     /// The agent answered with an error (redacted).
     #[error("agent error: {0}")]
     Agent(String),

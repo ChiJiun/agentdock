@@ -113,6 +113,7 @@ fn approval_view_serializes_exactly_like_shared_fixture() {
         locations_redacted: false,
         marker_lookalike: false,
         incomplete: false,
+        agent_review: Some("approved".into()),
         operation_fingerprint: Sha256Hex::parse(&"a".repeat(64)).unwrap(),
         expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
         user_only: false,

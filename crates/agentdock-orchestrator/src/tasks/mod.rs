@@ -63,7 +63,7 @@ use crate::checks::CheckService;
 use crate::publish::PublishService;
 use crate::session_runtime::{PromptOrigin, SessionConfig, SessionRuntime};
 use crate::trust_gate::TrustGate;
-use crate::OrchestratorError;
+use crate::{DispatchRefusal, OrchestratorError};
 
 pub use ci_phase::{
     diff_ci_checks, next_poll_delay, read_ci_snapshot, CiDecision, CiEventPlan, CiFlowState,
@@ -144,9 +144,15 @@ pub enum TaskError {
     /// `create`: the project is not registered, or was removed.
     #[error("the project is not available")]
     ProjectUnavailable,
-    /// `create`: the adapter is not configured, or its entry breaks the launch rules (P3-12).
-    #[error("the adapter is not configured, or its settings are not allowed")]
+    /// `create`, `resume`, `retry`: the adapter is not configured.
+    #[error("the adapter is not configured")]
     AdapterUnavailable,
+    /// `create`, `resume`, `retry`: the adapter's entry breaks a launch rule (P3-12).
+    #[error("this agent's settings are not allowed")]
+    AdapterNotAllowed,
+    /// `create`, `resume`, `retry`: the user has not confirmed the adapter's current terms (P3-12).
+    #[error("the terms and risks of this agent are not confirmed")]
+    AdapterTermsUnconfirmed,
     /// `implementation_done`: the worktree has changes and no (or a blank) commit message.
     #[error("the worktree has changes; a commit message is required")]
     CommitMessageRequired,
@@ -195,6 +201,15 @@ pub enum TaskError {
     /// Never `GuardError::Uninterruptible`: that one is [`TaskError::Uninterruptible`].
     #[error(transparent)]
     Guard(crate::guarded::GuardError),
+}
+
+impl From<DispatchRefusal> for TaskError {
+    fn from(refusal: DispatchRefusal) -> Self {
+        match refusal {
+            DispatchRefusal::AdapterNotAllowed => TaskError::AdapterNotAllowed,
+            DispatchRefusal::TermsUnconfirmed => TaskError::AdapterTermsUnconfirmed,
+        }
+    }
 }
 
 impl From<crate::guarded::GuardError> for TaskError {
@@ -273,7 +288,8 @@ pub(crate) enum PhaseExit {
     /// T45 with `Failure{code: "abandoned_by_user"}`.
     Abandon,
     /// A pause AgentDock imposes for safety (P2-8b reasons `workspace_trust_required`,
-    /// `denial_limit_reached`): the steps and session outcome (`abandoned`) of `Pause`, but actor
+    /// `denial_limit_reached`; `auth_required` with a [`DispatchRefusal`], whose code becomes
+    /// `Interruption.detail`): the steps and session outcome (`abandoned`) of `Pause`, but actor
     /// `orchestrator` and no auto-resume. `expected` = the task state the caller saw when it
     /// decided (possibly outside the lock): a task no longer in `expected` is left alone. `launch`
     /// as for `Fail`.
@@ -281,6 +297,7 @@ pub(crate) enum PhaseExit {
         reason: InterruptionReason,
         expected: TaskState,
         launch: Option<u64>,
+        refusal: Option<DispatchRefusal>,
     },
 }
 
@@ -693,10 +710,7 @@ impl TaskService {
         if !valid_text(&t.objective) {
             return Err(TaskError::BadObjective);
         }
-        if self.launchable_adapter(&t.adapter_id).is_err() {
-            return Err(TaskError::AdapterUnavailable);
-        }
-        Ok(())
+        self.dispatch_allowed(&t.adapter_id).map(drop)
     }
 
     /// T01 (user): validates, plans the worktree (no Git write) and appends
@@ -838,9 +852,12 @@ impl TaskService {
         self.phase_exit(task, PhaseExit::Abandon).await
     }
 
-    /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling.
+    /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling. Refused with
+    /// nothing written when the task's adapter may not be dispatched to.
     pub async fn resume(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
+        self.recorded_adapter_allowed(task, TaskState::Interrupted)
+            .await?;
         let store = Arc::clone(&self.inner.deps.store);
         let id = guard.task.clone();
         blocking(move || {
@@ -871,8 +888,11 @@ impl TaskService {
     }
 
     /// T47 (user): `failed → queued`; the task restarts from `running` in the same worktree.
+    /// Refused like [`TaskService::resume`].
     pub async fn retry(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
+        self.recorded_adapter_allowed(task, TaskState::Failed)
+            .await?;
         let store = Arc::clone(&self.inner.deps.store);
         let id = guard.task.clone();
         blocking(move || {
@@ -889,6 +909,23 @@ impl TaskService {
         drop(guard);
         self.kick();
         Ok(())
+    }
+
+    /// [`TaskService::dispatch_allowed`] for a task the user resumes or retries. In any other
+    /// state than `from` the transition refuses by itself. An adapter that is not recorded, or
+    /// that cannot be read, is left to the preparation: it launches nothing and fails the task.
+    async fn recorded_adapter_allowed(
+        &self,
+        task: &TaskId,
+        from: TaskState,
+    ) -> Result<(), TaskError> {
+        if self.row(task).await?.state != from {
+            return Ok(());
+        }
+        match self.adapter_of(task).await {
+            Ok(Some(adapter)) => self.dispatch_allowed(&adapter).map(drop),
+            Ok(None) | Err(_) => Ok(()),
+        }
     }
 
     /// Takes the task's lock (§5A rule 6). Not reentrant.

@@ -901,3 +901,52 @@ fn early_update_prompts_follow_the_scripted_directives() {
     let msgs = c.read_until(|v| is_response_to(v, 3));
     assert_eq!(chunk_texts(&msgs), ["hi"]);
 }
+
+/// `agy-like`: the start mode, one report of `auto` per `DRIFT` that waits for the client's
+/// `session/set_mode`, and `reset=refuse` refusing every set request but the first.
+#[test]
+fn agy_like_drifts_and_refuses_the_reset() {
+    let arg = "1.5.30;start=plan;reset=refuse";
+    let mut c = start_with(&["--scenario", "agy-like", "--arg", arg]);
+    let (init, new) = c.handshake();
+    assert_eq!(
+        init["result"]["agentInfo"]["name"],
+        "Antigravity ACP Server"
+    );
+    assert_eq!(init["result"]["agentInfo"]["version"], "1.5.30");
+    assert_eq!(new["result"]["modes"]["currentModeId"], "plan");
+    let set = |id: u64| {
+        json!({"jsonrpc":"2.0","id":id,"method":"session/set_mode",
+               "params":{"sessionId":"mock-session-1","modeId":"default"}})
+    };
+    send(&mut c, set(3));
+    assert!(c.read_json()["result"].is_object());
+    send(&mut c, prompt(4, "DRIFT: 1\nSAY: done"));
+    let drift = c.read_json();
+    let update = update_kind(&drift, "current_mode_update").expect("a mode report");
+    assert_eq!(update["currentModeId"], "auto");
+    send(&mut c, set(5));
+    let refused = c.read_json();
+    assert!(is_response_to(&refused, 5) && refused["error"].is_object());
+    let rest = c.read_until(|v| is_response_to(v, 4));
+    assert_eq!(stop_reason(rest.last().unwrap()), "end_turn");
+}
+
+/// `agy-like`: `REVIEW` puts `_meta.antigravity.autoReview` on the tool call or the request.
+#[test]
+fn agy_like_review_sits_in_either_meta() {
+    for (place, pointer) in [
+        ("call", "/params/toolCall/_meta/antigravity/autoReview"),
+        ("request", "/params/_meta/antigravity/autoReview"),
+    ] {
+        let mut c = start_with(&["--scenario", "agy-like", "--arg", "1.5.30"]);
+        open_turn(&mut c, &format!("REVIEW: {place} approved"));
+        let msgs = c.read_until(is_permission_request);
+        assert_eq!(
+            msgs.last().unwrap().pointer(pointer),
+            Some(&json!("approved"))
+        );
+        send(&mut c, permission_reply("mock-perm-1", REJECT));
+        c.read_until(|v| is_response_to(v, 3));
+    }
+}

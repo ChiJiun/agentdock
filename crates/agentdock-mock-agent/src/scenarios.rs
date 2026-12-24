@@ -115,7 +115,10 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             Scenario::HangInit => {}
             Scenario::WrongVersion => send(&wire::result(id, wire::initialize_result(2))),
             Scenario::AuthRequired => send(&wire::result(id, wire::initialize_result_with_auth())),
-            Scenario::AgyLike => send(&wire::result(id, agy_initialize_result(ctx.arg.as_deref()))),
+            Scenario::AgyLike => {
+                let options = AgyOptions::parse(ctx.arg.as_deref());
+                send(&wire::result(id, agy_initialize_result(options.version)));
+            }
             _ => send(&wire::result(id, wire::initialize_result(1))),
         },
         "session/new" => match ctx.scenario {
@@ -135,7 +138,10 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             Scenario::Modes | Scenario::ModesLocked => {
                 send(&wire::result(id, modes_session_result()));
             }
-            Scenario::AgyLike => send(&wire::result(id, agy_session_result())),
+            Scenario::AgyLike => {
+                let options = AgyOptions::parse(ctx.arg.as_deref());
+                send(&wire::result(id, agy_session_result(options.start)));
+            }
             Scenario::ConfigOptions | Scenario::ConfigOptionsLocked => {
                 send(&wire::result(id, config_session_result(None)));
             }
@@ -150,6 +156,7 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
         },
         "session/prompt" => run_prompt(ctx, id, &prompt_text(params)),
         "session/set_mode" if ctx.scenario == Scenario::Modes => set_mode(id, params),
+        "session/set_mode" if ctx.scenario == Scenario::AgyLike => agy_set_mode(ctx, id),
         // `modes-locked`: the modes are offered, but no switch is allowed.
         "session/set_mode" if ctx.scenario == Scenario::ModesLocked => {
             send(&wire::error(id, -32603, "Mode change refused"));
@@ -261,6 +268,7 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
             report_set_calls(id);
         }
         Scenario::FsClient => fs_client(ctx, id, text),
+        Scenario::AgyLike => agy_prompt(ctx, id, text),
         // The remaining scenarios fail earlier (initialize/session/new) or never read stdin.
         Scenario::Echo
         | Scenario::HangInit
@@ -270,8 +278,7 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         | Scenario::AuthRequired
         | Scenario::NoModes
         | Scenario::HangSession
-        | Scenario::StderrEnv
-        | Scenario::AgyLike => echo(id, text),
+        | Scenario::StderrEnv => echo(id, text),
     }
 }
 
@@ -307,10 +314,117 @@ fn agy_initialize_result(version: Option<&str>) -> Value {
     result
 }
 
-fn agy_session_result() -> Value {
+fn agy_session_result(start: &str) -> Value {
     let modes = ["default", "accept-edits", "auto", "plan"].map(|id| json!({"id": id, "name": id}));
     json!({"sessionId": wire::SESSION_ID,
-           "modes": {"currentModeId": "auto", "availableModes": modes}})
+           "modes": {"currentModeId": start, "availableModes": modes}})
+}
+
+/// `--arg <version>[;start=<mode>][;reset=refuse|slow]`.
+struct AgyOptions<'a> {
+    version: Option<&'a str>,
+    /// `currentModeId` of the `session/new` answer (default `auto`, as the real CLI).
+    start: &'a str,
+    /// How every `session/set_mode` after the first one is answered.
+    reset: Option<&'a str>,
+}
+
+impl<'a> AgyOptions<'a> {
+    fn parse(arg: Option<&'a str>) -> Self {
+        let mut parts = arg.unwrap_or_default().split(';');
+        let mut options = Self {
+            version: parts.next().filter(|v| !v.is_empty()),
+            start: "auto",
+            reset: None,
+        };
+        for part in parts {
+            match part.split_once('=') {
+                Some(("start", mode)) => options.start = mode,
+                Some(("reset", how)) => options.reset = Some(how),
+                _ => {
+                    eprintln!("mock-agent: unknown agy-like option {part}");
+                    exit(2);
+                }
+            }
+        }
+        options
+    }
+}
+
+/// Accepts every mode; `reset=refuse` answers all but the first request with an error,
+/// `reset=slow` answers them after [`AGY_SLOW_RESET`]. Recorded by `dispatch` / `agy_drift`.
+fn agy_set_mode(ctx: &Ctx, id: &Value) {
+    let first = SET_CALLS.with(|calls| calls.borrow().len() <= 1);
+    match AgyOptions::parse(ctx.arg.as_deref()).reset {
+        Some("refuse") if !first => {
+            send(&wire::error(id, -32603, "Mode change refused"));
+            return;
+        }
+        Some("slow") if !first => std::thread::sleep(AGY_SLOW_RESET),
+        _ => {}
+    }
+    send(&wire::result(id, json!({})));
+}
+
+const AGY_SLOW_RESET: Duration = Duration::from_millis(1500);
+/// How long a drift waits for the client's `session/set_mode` before it goes on without one.
+const AGY_DRIFT_WAIT: Duration = Duration::from_secs(3);
+
+/// `n` times: reports mode `auto`, then answers the client's `session/set_mode`.
+fn agy_drift(ctx: &Ctx, n: usize) {
+    for _ in 0..n {
+        send(&mode_update("auto"));
+        let deadline = std::time::Instant::now() + AGY_DRIFT_WAIT;
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            match ctx.recv_timeout(left) {
+                None => break,
+                Some(Msg::Eof) => exit(0),
+                Some(Msg::Json(m)) if m["method"] == "session/set_mode" => {
+                    if let Some(call) = describe_set_call("session/set_mode", m.get("params")) {
+                        record_set_call(call);
+                    }
+                    agy_set_mode(ctx, &m["id"]);
+                    break;
+                }
+                Some(Msg::Json(m)) => answer_stray(&m),
+            }
+        }
+    }
+}
+
+/// `DRIFT: <n>` before the turn's end and `DRIFT-AFTER: <n>` after it ([`agy_drift`]);
+/// `REVIEW: call|request <value>`: a permission request that carries
+/// `_meta.antigravity.autoReview` on its tool call or on the request itself. Without `REVIEW`
+/// the turn follows the `scripted` directives.
+fn agy_prompt(ctx: &Ctx, id: &Value, text: &str) {
+    let count = |name| {
+        directive(text, name)
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or(0)
+    };
+    agy_drift(ctx, count("DRIFT"));
+    match directive(text, "REVIEW").and_then(|r| r.split_once(' ')) {
+        Some((place, value)) => {
+            let mut request = wire::request_permission(PERM_1, "call_1", "Run tests");
+            let meta = json!({"antigravity": {"autoReview": value}});
+            match place {
+                "call" => request["params"]["toolCall"]["_meta"] = meta,
+                _ => request["params"]["_meta"] = meta,
+            }
+            send(&wire::tool_call("call_1", "Run tests", "cargo test"));
+            send(&request);
+            match wait_answers(ctx, &[PERM_1]).as_deref() {
+                Some([answer]) if *answer != Answer::Cancelled => {
+                    send(&wire::text_chunk(&format!("permission={}", answer.label())));
+                    end_turn(id);
+                }
+                _ => cancelled(id),
+            }
+        }
+        None => scripted(ctx, id, text),
+    }
+    agy_drift(ctx, count("DRIFT-AFTER"));
 }
 
 /// `configOptions` with categories `mode`, `model` (grouped values) and `thought_level`, plus

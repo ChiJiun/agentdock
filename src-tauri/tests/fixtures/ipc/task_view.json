@@ -21,6 +21,16 @@
     "acceptance": null,
     "attention_reason": null
   },
+  "view_refused": {
+    "task_id": "tsk_01JDQ014000000000000000010",
+    "project_id": "prj_01JDQ014000000000000000001",
+    "title": "Antigravity without the confirmation",
+    "state": "interrupted",
+    "interruption": { "reason": "auth_required", "phase": "running", "detail": "adapter_terms_unconfirmed" },
+    "acceptance": null,
+    "attention_reason": null
+  },
+  "dispatch_refusals": ["adapter_not_allowed", "adapter_terms_unconfirmed"],
   "error_codes": [
     "transition_refused",
     "task_not_found",
@@ -43,6 +53,8 @@
     "unverified_items",
     "reviewer_running",
     "no_mergeable_verdict",
+    "adapter_not_allowed",
+    "adapter_terms_unconfirmed",
     "checks_config_invalid",
     "sensitive_files",
     "bad_message",
