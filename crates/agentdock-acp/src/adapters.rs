@@ -313,8 +313,9 @@ pub enum AdapterError {
     #[error("argument {0} is not allowed: AgentDock never starts an agent that skips permission requests")]
     ForbiddenArg(String),
     /// The built-in entry of an agent whose arguments AgentDock fixes: anything but exactly
-    /// `[required]`. Named after the older rule, like its IPC code `adapter_first_arg_fixed`.
-    #[error("the only argument of this agent must be {required}")]
+    /// `[required]`, so also every [`Launch::NodeScript`], whose script is an argument too. Named
+    /// after the older rule, like its IPC code `adapter_first_arg_fixed`.
+    #[error("this agent must be an executable whose only argument is {required}")]
     FirstArgFixed { required: &'static str },
     /// The built-in entry of an agent whose session mode AgentDock fixes.
     #[error("permission_mode of this agent must be {required}")]
@@ -410,11 +411,21 @@ impl AdapterConfig {
                 return Err(AdapterError::RequiresBuiltin);
             }
         }
-        if let Some(name) = self.args.iter().find_map(|arg| forbidden_option(arg)) {
+        // `to_command` puts the script in front of `args`, and only `check_paths` (not run before a
+        // launch) makes sure that it is a path: here it is one more argument.
+        let script = match &self.launch {
+            Launch::Executable { .. } => None,
+            Launch::NodeScript { script, .. } => Some(script.to_string_lossy()),
+        };
+        let mut arguments = script
+            .as_deref()
+            .into_iter()
+            .chain(self.args.iter().map(String::as_str));
+        if let Some(name) = arguments.find_map(forbidden_option) {
             return Err(AdapterError::ForbiddenArg(name.to_owned()));
         }
         if builtin {
-            if self.args != [ANTIGRAVITY_ONLY_ARG] {
+            if script.is_some() || self.args != [ANTIGRAVITY_ONLY_ARG] {
                 return Err(AdapterError::FirstArgFixed {
                     required: ANTIGRAVITY_ONLY_ARG,
                 });

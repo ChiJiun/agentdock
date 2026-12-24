@@ -442,6 +442,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// The script of a hand-edited Antigravity entry is an argument in front of `acp`.
+    #[test]
+    fn adapters_list_reports_antigravity_node_scripts() {
+        let dir = temp_dir("script-issues");
+        let target = dir.join(ADAPTER_FILE_NAME);
+        let agy = dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::write(&agy, "").unwrap();
+        let entry = |id: &str, script: &str| {
+            serde_json::json!({"id": id, "label": id, "args": ["acp"], "permission_mode": "default",
+                "launch": {"type": "node_script", "node": agy, "script": script}})
+        };
+        let text = serde_json::json!({"version": 1, "adapters": [
+            entry("antigravity", "--dangerously-skip-permissions"),
+            entry("antigravity-2", "--gemini-dir=x"),
+            entry("antigravity-3", "/c agy --dangerously-skip-permissions"),
+        ]});
+        std::fs::write(&target, text.to_string()).unwrap();
+        let state = ready_state(&dir);
+        let (_, path) = tracked(&target);
+        let list = tauri::async_runtime::block_on(adapters_list_in(&state, path)).unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(
+            serde_json::to_value(list).unwrap()["issues"],
+            serde_json::json!({
+                "antigravity": "adapter_forbidden_arg",
+                "antigravity-2": "adapter_first_arg_fixed",
+                "antigravity-3": "adapter_first_arg_fixed",
+            })
+        );
+    }
+
     fn failed_state() -> AppState {
         let state = AppState::default();
         state.set(Err(crate::state::StartupStatus::Failed {

@@ -813,6 +813,18 @@ impl Fx {
         self.adapter.lock().unwrap().args = args.iter().map(|&a| a.to_owned()).collect();
     }
 
+    /// The entry edited to run the program as a "Node" with `script` before `acp`, or as it was.
+    fn entry_script(&self, script: Option<&str>) {
+        let exe = self.exe.clone();
+        self.adapter.lock().unwrap().launch = match script {
+            Some(script) => Launch::NodeScript {
+                node: exe,
+                script: script.into(),
+            },
+            None => Launch::Executable { program: exe },
+        };
+    }
+
     /// A `running` task whose session is idle in another mode; the reset is not answered until
     /// the returned file exists.
     async fn away_between_turns(&self) -> (TaskId, PathBuf) {
@@ -962,9 +974,19 @@ async fn unconfirmed_terms_cannot_create_task() {
         let err = fx.try_create().await.unwrap_err();
         assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
     }
+    fx.entry_args(&["acp"]);
+    for script in [
+        "--dangerously-skip-permissions",
+        "--gemini-dir=x",
+        "/c agy --dangerously-skip-permissions",
+    ] {
+        fx.entry_script(Some(script));
+        let err = fx.try_create().await.unwrap_err();
+        assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    }
     assert!(all_events(&fx.store).is_empty(), "nothing was written");
 
-    fx.entry_args(&["acp"]);
+    fx.entry_script(None);
     let (task, _) = fx.running_idle().await;
     fx.finish(&task).await;
 }
@@ -989,8 +1011,12 @@ async fn unconfirmed_terms_block_resume() {
     fx.entry_args(&["acp", "--debug"]);
     let err = fx.svc.resume(&task).await.unwrap_err();
     assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
-    assert_eq!(all_events(&fx.store).len(), before, "nothing was written");
     fx.entry_args(&["acp"]);
+    fx.entry_script(Some("--gemini-dir=x"));
+    let err = fx.svc.resume(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    assert_eq!(all_events(&fx.store).len(), before, "nothing was written");
+    fx.entry_script(None);
     fx.svc.resume(&task).await.unwrap();
     fx.wait("the handoff", |fx| {
         fx.prompts(&task) == ["orchestrator", "handoff"]
@@ -1021,9 +1047,13 @@ async fn unconfirmed_terms_block_retry() {
     fx.entry_args(&["acp", "--debug"]);
     let err = fx.svc.retry(&task).await.unwrap_err();
     assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
+    fx.entry_args(&["acp"]);
+    fx.entry_script(Some("--gemini-dir=x"));
+    let err = fx.svc.retry(&task).await.unwrap_err();
+    assert!(matches!(err, TaskError::AdapterNotAllowed), "{err:?}");
     assert_eq!(all_events(&fx.store).len(), before, "nothing was written");
 
-    fx.entry_args(&["acp"]);
+    fx.entry_script(None);
     fx.svc.retry(&task).await.unwrap();
     fx.wait_state(&task, TaskState::Running).await;
     fx.finish(&task).await;
@@ -1078,7 +1108,7 @@ async fn confirmation_removed_right_before_the_launch() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn confirmation_removed_blocks_repair_relaunch() {
-    for breaks_rule in [false, true] {
+    for broken in [None, Some("args"), Some("script")] {
         let (checked, release, hold) = hold_first();
         let hooks = TaskTestHooks {
             verify_before_lock: Some(hold),
@@ -1095,14 +1125,14 @@ async fn confirmation_removed_blocks_repair_relaunch() {
         })
         .await;
         let calls = received(&fx.record);
-        if breaks_rule {
-            fx.entry_args(&["acp", "--debug"]);
-        } else {
-            fx.confirm(None);
+        match broken {
+            Some("args") => fx.entry_args(&["acp", "--debug"]),
+            Some(_) => fx.entry_script(Some("--gemini-dir=x")),
+            None => fx.confirm(None),
         }
         release.notify_one();
         fx.wait_state(&task, TaskState::Interrupted).await;
-        let code = if breaks_rule {
+        let code = if broken.is_some() {
             "adapter_not_allowed"
         } else {
             "adapter_terms_unconfirmed"
@@ -1113,6 +1143,7 @@ async fn confirmation_removed_blocks_repair_relaunch() {
         assert_eq!(fx.prompts(&task), ["orchestrator"]);
 
         fx.entry_args(&["acp"]);
+        fx.entry_script(None);
         fx.confirm(Some(1));
         fx.svc.resume(&task).await.unwrap();
         fx.wait("the handoff", |fx| {

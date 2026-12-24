@@ -145,16 +145,75 @@ fn builtin_entry_takes_only_the_argument_acp() {
             matches!(refused, Err(AdapterError::ForbiddenArg(_))),
             "{refused:?}"
         );
-        // The arguments of a Node script are the same field.
-        let mut node = with(id, &["acp", "--debug"]);
-        node.launch = Launch::NodeScript {
-            node: "/bin/node".into(),
-            script: "/x/index.js".into(),
-        };
-        assert_eq!(node.check_launch_rules(), Err(FIRST_ARG_FIXED), "{id}");
-        node.args.truncate(1);
-        assert_eq!(node.check_launch_rules(), Ok(()), "{id}");
     }
+}
+
+/// The path of a Node script is an argument in front of `args`, so a built-in entry has none, not
+/// even a real one (the last row passes every other check). A script written by hand need not be
+/// a path at all.
+#[test]
+fn builtin_entry_is_never_a_node_script() {
+    let dir = TempDir::new("agy-script");
+    let package = dir.path().join("node_modules").join("agy");
+    std::fs::create_dir_all(&package).unwrap();
+    let real = package.join("index.js");
+    std::fs::write(&real, "").unwrap();
+    let real = real.to_string_lossy().into_owned();
+    let target = dir.path().join("adapters.json");
+    let dangerous: fn() -> AdapterError =
+        || AdapterError::ForbiddenArg("--dangerously-skip-permissions".into());
+    let fixed: fn() -> AdapterError = || FIRST_ARG_FIXED;
+    let entry = |id: &str, node: &Path, script: &str, args: &[&str]| {
+        let mut c = config(id, "", Some("default"));
+        c.terms_ack_version = Some(ANTIGRAVITY_TERMS_VERSION);
+        c.args = args.iter().map(|&a| a.to_owned()).collect();
+        c.launch = Launch::NodeScript {
+            node: node.into(),
+            script: script.into(),
+        };
+        c
+    };
+    let agy = program(dir.path(), "agy");
+    let shell = program(dir.path(), "cmd");
+    for id in ["antigravity", "antigravity-2"] {
+        for (node, script, args, want) in [
+            (
+                &agy,
+                "--dangerously-skip-permissions",
+                &["acp"][..],
+                dangerous,
+            ),
+            (&agy, "--gemini-dir=x", &["acp"], fixed),
+            (&agy, "acp", &[], fixed),
+            (&agy, "acp", &["acp"], fixed),
+            (&agy, "", &["acp"], fixed),
+            (
+                &shell,
+                "/c agy --dangerously-skip-permissions",
+                &["acp"],
+                fixed,
+            ),
+            (&agy, &real, &["acp"], fixed),
+        ] {
+            let c = entry(id, node, script, args);
+            let text = serde_json::to_string(&file(vec![c.clone()])).unwrap();
+            std::fs::write(&target, &text).unwrap();
+            let loaded = load_adapter_file(&target).unwrap().adapters.remove(0);
+            assert_eq!(loaded, c, "the file stays readable");
+            for got in [loaded.check_launch_rules(), loaded.validate()] {
+                assert_eq!(got, Err(want()), "{id} {script:?} {args:?}");
+            }
+            assert_eq!(launch_preview(&loaded), Err(want()), "{id} {script}");
+            std::fs::remove_file(&target).unwrap();
+            assert_eq!(save_adapter_file(&target, &file(vec![c])), Err(want()));
+            assert!(!target.exists());
+        }
+    }
+    // Every other adapter keeps its Node script, but not an option in its place.
+    let node = program(dir.path(), "node");
+    assert_eq!(entry("claude", &node, &real, &[]).validate(), Ok(()));
+    let option = entry("claude", &node, "--dangerously-skip-permissions", &[]);
+    assert_eq!(option.check_launch_rules(), Err(dangerous()));
 }
 
 /// Other adapters keep their arguments. Named in `docs/compatibility/acp-agents.md` as a limit:
