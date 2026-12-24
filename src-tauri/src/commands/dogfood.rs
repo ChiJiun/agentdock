@@ -463,12 +463,12 @@ mod tests {
         let dir = temp_dir("repo");
         let state = ready_state(&dir);
         let (repo, sibling) = (dir.join("我的 repo"), dir.join("我的 repo 2"));
-        std::fs::create_dir_all(repo.join("docs")).unwrap();
+        std::fs::create_dir_all(repo.join("notes")).unwrap();
         std::fs::create_dir_all(&sibling).unwrap();
         let project = register(&state, &repo);
         let refused = Err("dogfood_inside_repo".to_owned());
 
-        let mut inside = vec![repo.join("docs").join("log.md"), repo.join("log.md")];
+        let mut inside = vec![repo.join("notes").join("log.md"), repo.join("log.md")];
         inside.push(sibling.join("..").join("我的 repo").join("dots.md"));
         #[cfg(windows)]
         {
@@ -506,9 +506,9 @@ mod tests {
         let dir = temp_dir("git");
         let state = ready_state(&dir);
         let tree = dir.join("worktree");
-        std::fs::create_dir_all(tree.join("docs")).unwrap();
+        std::fs::create_dir_all(tree.join("notes")).unwrap();
         std::fs::write(tree.join(".git"), "gitdir: elsewhere").unwrap();
-        let file = tree.join("docs").join("log.md");
+        let file = tree.join("notes").join("log.md");
         let refused = Err("dogfood_inside_repo".to_owned());
         assert_eq!(export(&state, "markdown", &file, false), refused);
         assert!(!file.exists());
