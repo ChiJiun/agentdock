@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use agentdock_process::{
-    AgentCommand, AgentProcess, ExitKind, ProcessError, ShutdownTimeouts, STDERR_TAIL_CAP,
+    AgentCommand, AgentProcess, ExitKind, ProcessError, ShutdownTimeouts, STDERR_DRAIN,
+    STDERR_TAIL_CAP,
 };
 use tokio::io::{AsyncBufReadExt, BufReader, Lines};
 use tokio::process::ChildStdout;
@@ -341,6 +342,97 @@ async fn stderr_flood_does_not_stall() {
     assert!(tail.len() <= STDERR_TAIL_CAP);
     assert!(tail.len() > STDERR_TAIL_CAP / 2, "tail len {}", tail.len());
     assert!(tail.trim_end().ends_with('x'));
+}
+
+/// The agent has already exited when `shutdown` starts, and the stderr reader has not run once:
+/// the test thread is the whole runtime and never yields before `shutdown`.
+#[tokio::test]
+async fn stderr_of_an_exited_agent_is_complete_after_shutdown() {
+    let mut agent = AgentProcess::spawn(&tree_cmd(&["--stderr-exit"])).unwrap();
+    let me = agent.pid().unwrap();
+    let exited = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(exited_unreaped_within_5s(me))
+    })
+    .join()
+    .unwrap();
+    assert!(exited, "--stderr-exit did not exit");
+    assert_eq!(agent.stderr_tail(), "", "the stderr reader already ran");
+
+    assert_eq!(
+        agent.shutdown(FAST).await,
+        ExitKind::Exited { code: Some(1) }
+    );
+    let tail = agent.stderr_tail();
+    assert_eq!(tail.len(), 32 * 1024 + "LAST-LINE\n".len());
+    assert!(tail.ends_with("LAST-LINE\n"));
+}
+
+/// Starts `mode`, lets the direct child exit and proves that the grandchild holds the stderr
+/// pipe: its output still arrives.
+async fn exited_agent_with_stderr_holder(mode: &str) -> (AgentProcess, u32) {
+    let mut agent = AgentProcess::spawn(&tree_cmd(&[mode])).unwrap();
+    let (stdin, stdout) = agent.take_stdio().unwrap();
+    let (child, me) = read_pids(&mut BufReader::new(stdout).lines()).await;
+    drop(stdin);
+    assert!(
+        gone_within_5s(me).await,
+        "direct child did not exit on stdin EOF"
+    );
+    assert!(
+        stderr_grows_within_5s(&agent).await,
+        "grandchild does not hold the stderr pipe"
+    );
+    (agent, child)
+}
+
+async fn stderr_grows_within_5s(agent: &AgentProcess) -> bool {
+    let before = agent.stderr_tail().len();
+    within_5s(|| agent.stderr_tail().len() > before).await
+}
+
+/// A grandchild inside the Job / process group dies with the tree, so its copy of the pipe
+/// closes and `shutdown` does not use up `STDERR_DRAIN`.
+#[tokio::test]
+async fn stderr_held_by_grandchild_in_the_tree_does_not_delay_shutdown() {
+    let (mut agent, child) = exited_agent_with_stderr_holder("--stderr-holder").await;
+    let started = Instant::now();
+    assert_eq!(agent.shutdown(PATIENT).await, ExitKind::ClosedGracefully);
+    let took = started.elapsed();
+    assert_gone(&[child]).await;
+    assert!(took < STDERR_DRAIN, "shutdown took {took:?}");
+}
+
+/// A grandchild that left the process group survives `shutdown` and keeps the pipe open.
+#[cfg(unix)]
+#[tokio::test]
+async fn stderr_held_by_escaped_grandchild_is_waited_for_only_briefly() {
+    struct KillGuard(u32);
+    impl Drop for KillGuard {
+        fn drop(&mut self) {
+            force_kill(self.0);
+        }
+    }
+
+    let (mut agent, child) = exited_agent_with_stderr_holder("--stderr-holder-escaped").await;
+    let _guard = KillGuard(child);
+    let started = Instant::now();
+    let kind = tokio::time::timeout(Duration::from_secs(10), agent.shutdown(PATIENT))
+        .await
+        .expect("shutdown waits for a pipe that stays open");
+    let took = started.elapsed();
+    assert_eq!(kind, ExitKind::ClosedGracefully);
+    assert!(
+        stderr_grows_within_5s(&agent).await,
+        "the pipe did not stay open past shutdown"
+    );
+    assert!(
+        (STDERR_DRAIN..STDERR_DRAIN + Duration::from_secs(3)).contains(&took),
+        "shutdown took {took:?}"
+    );
 }
 
 #[tokio::test]

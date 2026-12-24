@@ -24,11 +24,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use agentdock_core::{CheckId, EventBody, EventEnvelope, TaskId, TaskState};
 use agentdock_integrations::git::{Git, GitError};
-use agentdock_integrations::worktree::WorktreeManager;
+use agentdock_integrations::worktree::{WorktreeError, WorktreeManager};
 use agentdock_orchestrator::checks::{CheckService, CheckServiceError};
 use agentdock_orchestrator::tasks::{VerifyHold, WORKTREE_CHANGED_AFTER_CHECKS};
-use agentdock_orchestrator::{PublishError, TaskError};
-use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
+use agentdock_orchestrator::{ProjectUnavailable, PublishError, TaskError};
+use agentdock_policy::path_scope::{DenyReason, PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Store;
 use serde::Serialize;
 
@@ -328,16 +328,58 @@ pub(crate) struct RepoServices {
     pub(crate) checks: CheckService,
 }
 
+/// Why the services of a repository cannot be built.
+#[derive(Debug)]
+pub(crate) enum RepoSetupError {
+    /// No Git that AgentDock can use.
+    Git(GitError),
+    Folder(DenyReason),
+    Worktrees(WorktreeError),
+}
+
+impl RepoSetupError {
+    /// The reason a task of this repository's project fails with. The detail is redacted when the
+    /// task failure is written.
+    pub(crate) fn project_unavailable(&self) -> ProjectUnavailable {
+        match self {
+            Self::Git(e) => ProjectUnavailable::Git {
+                detail: e.to_string(),
+            },
+            Self::Folder(DenyReason::RootMissing) => ProjectUnavailable::Repository {
+                detail: "the project folder is missing or is not a folder".to_owned(),
+            },
+            Self::Folder(reason) => ProjectUnavailable::Repository {
+                detail: format!("the project folder is not allowed: {reason:?}"),
+            },
+            Self::Worktrees(e) => ProjectUnavailable::Repository {
+                detail: e.to_string(),
+            },
+        }
+    }
+}
+
+impl From<RepoSetupError> for IpcError {
+    fn from(e: RepoSetupError) -> Self {
+        match e {
+            RepoSetupError::Git(GitError::NotFound | GitError::TooOld { .. }) => {
+                error("git_unavailable", "Git is not available")
+            }
+            RepoSetupError::Git(_) | RepoSetupError::Folder(_) | RepoSetupError::Worktrees(_) => {
+                error("worktree_not_ready", "the task's worktree is not ready")
+            }
+        }
+    }
+}
+
 /// The services of `repo`, built on first use.
 pub(crate) async fn repo_services(
     ready: &Arc<Ready>,
     repo: &str,
     path_dirs: &[PathBuf],
-) -> Result<RepoServices, IpcError> {
+) -> Result<RepoServices, RepoSetupError> {
     if let Some(services) = lock(&ready.checks.services).get(repo) {
         return Ok(services.clone());
     }
-    let not_ready = || error("worktree_not_ready", "the task's worktree is not ready");
     let git = Git::discover(
         None,
         path_dirs,
@@ -345,16 +387,15 @@ pub(crate) async fn repo_services(
         Arc::clone(&ready.redactor),
     )
     .await
-    .map_err(|e| match e {
-        GitError::NotFound | GitError::TooOld { .. } => {
-            error("git_unavailable", "Git is not available")
-        }
-        _ => not_ready(),
-    })?;
-    let sources = WorkspaceScope::new(&[PathBuf::from(repo)]).map_err(|_| not_ready())?;
-    let top = sources.roots().first().cloned().ok_or_else(not_ready)?;
+    .map_err(RepoSetupError::Git)?;
+    let sources = WorkspaceScope::new(&[PathBuf::from(repo)]).map_err(RepoSetupError::Folder)?;
+    let top = sources
+        .roots()
+        .first()
+        .cloned()
+        .ok_or(RepoSetupError::Folder(DenyReason::RootMissing))?;
     let manager = WorktreeManager::new(git.clone(), sources, WorktreeManager::default_root(&top))
-        .map_err(|_| not_ready())?;
+        .map_err(RepoSetupError::Worktrees)?;
     let known = repo.to_owned();
     let worktrees = Arc::new(manager);
     let checks = CheckService::new(
@@ -523,6 +564,54 @@ mod tests {
         Actor, ActorKind, CheckState, EventEnvelope, ProjectId, Redaction, Timestamp,
     };
     use agentdock_store::NewEvent;
+
+    /// The IPC code and the reason a task keeps for every way a repository's services can fail.
+    #[test]
+    fn repo_setup_errors_keep_their_reason() {
+        let git = |detail: &str| ProjectUnavailable::Git {
+            detail: detail.into(),
+        };
+        let repository = |detail: &str| ProjectUnavailable::Repository {
+            detail: detail.into(),
+        };
+        for (e, code, reason) in [
+            (
+                RepoSetupError::Git(GitError::NotFound),
+                "git_unavailable",
+                git("git executable not found"),
+            ),
+            (
+                RepoSetupError::Git(GitError::TooOld {
+                    found: "2.20.1".into(),
+                }),
+                "git_unavailable",
+                git("git 2.20.1 is older than the required 2.36"),
+            ),
+            (
+                RepoSetupError::Git(GitError::Timeout(std::time::Duration::from_secs(1))),
+                "worktree_not_ready",
+                git("git timed out after 1s"),
+            ),
+            (
+                RepoSetupError::Folder(DenyReason::RootMissing),
+                "worktree_not_ready",
+                repository("the project folder is missing or is not a folder"),
+            ),
+            (
+                RepoSetupError::Folder(DenyReason::NotAbsolute),
+                "worktree_not_ready",
+                repository("the project folder is not allowed: NotAbsolute"),
+            ),
+            (
+                RepoSetupError::Worktrees(WorktreeError::RootIsLink),
+                "worktree_not_ready",
+                repository("worktree root is a symlink or junction"),
+            ),
+        ] {
+            assert_eq!(e.project_unavailable(), reason);
+            assert_eq!(IpcError::from(e).code, code, "{reason:?}");
+        }
+    }
     use tauri::async_runtime::block_on;
 
     fn ready_state(dir: &std::path::Path) -> AppState {

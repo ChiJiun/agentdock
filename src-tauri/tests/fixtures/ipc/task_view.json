@@ -8,6 +8,19 @@
     "acceptance": null,
     "attention_reason": "safety_stop"
   },
+  "view_with_detail": {
+    "task_id": "tsk_01JDQ014000000000000000009",
+    "project_id": "prj_01JDQ014000000000000000001",
+    "title": "Sign-in stop with the agent's error",
+    "state": "interrupted",
+    "interruption": {
+      "reason": "auth_required",
+      "phase": "running",
+      "detail": "agent returned error -32000: Authentication required: token [REDACTED:github_token]"
+    },
+    "acceptance": null,
+    "attention_reason": null
+  },
   "error_codes": [
     "transition_refused",
     "task_not_found",
@@ -35,5 +48,28 @@
     "bad_message",
     "git_unavailable",
     "worktree_not_ready"
+  ],
+  "failed_view": {
+    "task_id": "tsk_01JDQ004000000000000000001",
+    "project_id": "prj_01JDQ004000000000000000001",
+    "title": "Fix flaky parser test",
+    "state": "failed",
+    "interruption": null,
+    "acceptance": null,
+    "attention_reason": "failure_needs_decision",
+    "failure": { "code": "repair_limit_reached", "detail": "2 repair rounds" }
+  },
+  "failure_codes": [
+    "project_unavailable",
+    "git_unavailable",
+    "repository_unavailable",
+    "worktree",
+    "adapter_unavailable",
+    "launch_failed",
+    "auth_required",
+    "preparation_failed",
+    "resume_refused",
+    "repair_limit",
+    "abandoned_by_user"
   ]
 }

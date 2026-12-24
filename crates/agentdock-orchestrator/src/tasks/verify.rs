@@ -178,8 +178,7 @@ impl TaskService {
                 return Err(TaskError::Session(OrchestratorError::NotIdle(state)));
             }
         };
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         // Before the commit and T13: an invalid `checks.json` would otherwise only show up in the
         // background run, indistinguishable from "no runnable check" (review #191 R1).
         project.checks.validate_config().await?;
@@ -260,8 +259,7 @@ impl TaskService {
                     row.state.as_str()
                 ))
             })?;
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         project.checks.validate_config().await?;
         let slot = self.claim_check_run(task)?;
         let head = match self.head(&project, &row).await {
@@ -568,7 +566,7 @@ impl TaskService {
 /// Characters that could reorder, hide or split what the user reads in a path: Cc, and the Cf,
 /// bidi and default-ignorable ones (soft hyphen, ALM, zero-width, bidi marks and isolates,
 /// U+2028/2029, word joiner and invisible operators, BOM, variation selectors, tags).
-pub(super) fn hidden_in_path(c: char) -> bool {
+pub fn hidden_in_path(c: char) -> bool {
     c.is_control()
         || matches!(c,
             '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}'
