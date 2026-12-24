@@ -391,6 +391,12 @@ fn settle(outcome: EffectOutcome) -> (Terminal, Result<Value, GuardError>) {
     }
 }
 
+/// Read by the caller inside the transaction of step 1, before anything is written: what the new
+/// operation supersedes, or a refusal. Unlike a check before `execute_guarded`, it cannot be out
+/// of date when the operation is recorded.
+pub(crate) type RecordGate =
+    Box<dyn FnOnce(&Tx<'_>) -> Result<Option<OperationId>, ApprovalError> + Send>;
+
 /// The events of step 1, built before the transaction.
 struct Planned {
     task: TaskId,
@@ -569,7 +575,22 @@ impl ApprovalService {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = EffectOutcome> + Send + 'static,
     {
-        let p = self.plan(req)?;
+        self.execute_guarded_if(req, None, effect).await
+    }
+
+    /// [`Self::execute_guarded`] with a [`RecordGate`], whose answer replaces
+    /// `req.supersedes_operation_id`.
+    pub(crate) async fn execute_guarded_if<F, Fut>(
+        &self,
+        req: OperationRequest,
+        gate: Option<RecordGate>,
+        effect: F,
+    ) -> Result<Value, GuardError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = EffectOutcome> + Send + 'static,
+    {
+        let mut p = self.plan(req)?;
         let (task, kind) = (p.task.clone(), p.recorded.kind);
         let op = p.recorded.operation_id.clone();
         let approval = p.requested.approval_id.clone();
@@ -586,7 +607,13 @@ impl ApprovalService {
                     class,
                     tier_for_task(&store, &task),
                 );
-                run_tx(&store, |tx| record_in_tx(tx, &store, &p)).map(|project| (project, decision))
+                run_tx(&store, |tx| {
+                    if let Some(gate) = gate {
+                        p.recorded.supersedes_operation_id = gate(tx)?;
+                    }
+                    record_in_tx(tx, &store, &p)
+                })
+                .map(|project| (project, decision))
             })
             .await
             .and_then(|r| r)

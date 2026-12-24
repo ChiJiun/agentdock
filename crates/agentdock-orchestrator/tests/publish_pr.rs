@@ -1,0 +1,1587 @@
+//! P7-2b-2 §6 `publish_pr.rs`: `PublishService::create_pr` and the `pr_create` reconciliation
+//! with a temp store, a source repository, its P5-2 task worktree and P7-3's **fake** `gh`.
+//! `origin` is `https://github.com/o/r.git` as text only: no git network command runs, no real
+//! `gh` is started and no token is passed. The push of the round is recorded through
+//! `execute_guarded` with an effect that does nothing. Every store is replayed again.
+
+mod common;
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use agentdock_core::payload::check::CheckFinishState;
+use agentdock_core::payload::common::Failure;
+use agentdock_core::payload::operation::ReconcileFinding;
+use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
+use agentdock_core::payload::{
+    CheckFinishedPayload, CheckStartedPayload, TaskCheckpointRecordedPayload, TaskCreatedPayload,
+};
+use agentdock_core::redact::Redactor;
+use agentdock_core::{
+    ActorKind, ApprovalReturnState, AuthorityId, CheckId, CheckOrigin, CheckpointId, EventBody,
+    EventEnvelope, GitSha, OperationId, OperationKind, OperationState, ProjectId,
+    ReconcileStrategy, ResumePhase, TaskId, TaskState, TaskTrigger, Timestamp,
+};
+use agentdock_integrations::git::Git;
+use agentdock_integrations::github::{Gh, GhError, MAX_STDOUT};
+use agentdock_integrations::worktree::{WorktreeManager, WorktreePlan};
+use agentdock_orchestrator::publish::{EffectHook, EffectPoint};
+use agentdock_orchestrator::{
+    ApprovalService, EffectOutcome, GitHubAccess, GuardError, OperationRequest, PrRequest,
+    PublishError, PublishService, PublishedPr, SystemClock, UserDecision, DEFAULT_ACP_TTL,
+};
+use agentdock_policy::path_scope::WorkspaceScope;
+use agentdock_policy::{PolicyClass, PolicyFile, PolicyRule, RuleDecision};
+use agentdock_store::{Error as StoreError, OpenOptions, OperationRow, Store};
+use common::{
+    all_events, append_to, assert_replays, fake_gh_bin, install_exe, task_change, TempDir,
+};
+use serde_json::{json, Value};
+
+const TOKEN: &str = "ghp_000000000000000000000000000000000000";
+const PR_URL: &str = "https://github.com/o/r/pull/12";
+/// Bound on waits; generous because a loaded Windows host can take seconds per process.
+const LONG: Duration = Duration::from_secs(300);
+const CHILD_DIR: &str = "AGENTDOCK_P72B_CRASH_DIR";
+const CHILD_GH: &str = "AGENTDOCK_P72B_CRASH_GH";
+const CHILD_TASK: &str = "AGENTDOCK_P72B_CRASH_TASK";
+const CHILD_PROJECT: &str = "AGENTDOCK_P72B_CRASH_PROJECT";
+
+// ---- fake gh rules ------------------------------------------------------------------------------
+
+/// `gh api .../pulls?state=all&head=...` answering `rows`.
+fn lookup(rows: Value) -> Value {
+    json!({ "argv_prefix": ["api", "--method", "GET"], "contains": "/pulls?state=all&head=o:",
+            "stdout": rows.to_string() })
+}
+
+/// The lookup fails; its stderr must never surface.
+fn lookup_fails() -> Value {
+    let mut rule = lookup(json!([]));
+    rule["exit"] = json!(1);
+    rule["stderr"] = json!(format!("HTTP 401 {TOKEN}"));
+    rule
+}
+
+fn once(mut rule: Value) -> Value {
+    rule["max_uses"] = json!(1);
+    rule
+}
+
+fn create(exit: i32, stdout: &str) -> Value {
+    json!({ "argv_prefix": ["pr", "create"], "exit": exit, "stdout": stdout,
+            "stderr": format!("HTTP 502 {TOKEN}"), "copy_body_file": "sent-body.md" })
+}
+
+/// `gh api repos/<asked>`: that repository is called `full_name` now (GitHub redirects old names).
+fn repo_is(asked: &str, full_name: &str, default_branch: &str) -> Value {
+    json!({ "argv_prefix": ["api", "--method", "GET"], "contains": format!("repos/{asked}"),
+            "stdout": json!({ "full_name": full_name, "default_branch": default_branch })
+                .to_string() })
+}
+
+/// `o/r` was renamed or transferred to `full_name`.
+fn moved_to(full_name: &str) -> Value {
+    repo_is("o/r", full_name, "main")
+}
+
+/// A REST row of a PR whose head is `branch` of `o/r` itself.
+fn row(branch: &str, number: u64, state: &str) -> Value {
+    row_in("o/r", branch, number, state)
+}
+
+fn row_in(slug: &str, branch: &str, number: u64, state: &str) -> Value {
+    json!({ "number": number, "html_url": format!("https://github.com/{slug}/pull/{number}"),
+            "state": state, "draft": false, "merged_at": null,
+            "head": { "ref": branch, "sha": "a".repeat(40), "repo": { "full_name": slug } },
+            "base": { "ref": "main" }, "user": { "login": "someone" } })
+}
+
+// ---- fixture ------------------------------------------------------------------------------------
+
+/// Isolated git configuration for this test process (and its crash child): nothing of the
+/// developer's global config (identity, `insteadOf`, credential helpers) is read.
+fn isolate_git() {
+    static ONCE: OnceLock<()> = OnceLock::new();
+    ONCE.get_or_init(|| {
+        // `cargo build` needs the real home. (The crash child is given the installed copy.)
+        if std::env::var_os(CHILD_DIR).is_none() {
+            fake_gh_bin();
+        }
+        let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("publish-pr home");
+        std::fs::create_dir_all(&home).unwrap();
+        let global = home.join(".gitconfig");
+        if !global.exists() {
+            std::fs::write(&global, "[user]\n\tname = t\n\temail = t@example.invalid\n").unwrap();
+        }
+        for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
+            std::env::set_var(key, &home);
+        }
+        std::env::set_var("GIT_CONFIG_GLOBAL", &global);
+    });
+}
+
+fn path_dirs() -> Vec<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).collect()
+}
+
+/// Plain git (not the wrapper under test).
+fn plain(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+struct Fx {
+    approvals: Arc<ApprovalService>,
+    store: Arc<Store>,
+    git: Git,
+    mgr: Arc<WorktreeManager>,
+    gh: Gh,
+    gh_exe: PathBuf,
+    src: PathBuf,
+    base: PathBuf,
+    project: ProjectId,
+    task: TaskId,
+    plan: WorktreePlan,
+    /// Head `seq` when the test's own steps start.
+    mark: u64,
+    /// Last: the store is closed before the directory is removed.
+    dir: Option<TempDir>,
+}
+
+fn open_store(app_data: &Path) -> Store {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match Store::open(OpenOptions {
+            path: app_data.join("事件 store.db"),
+            authority: AuthorityId::local(),
+        }) {
+            Ok(store) => return store,
+            Err(StoreError::AlreadyOpen) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("open store: {e:?}"),
+        }
+    }
+}
+
+impl Fx {
+    /// A task in `pr` whose push of this round succeeded; `rules` get the task branch.
+    async fn new(tag: &str, rules: impl FnOnce(&str) -> Vec<Value>) -> Fx {
+        let mut fx = Fx::unpushed(tag, rules).await;
+        fx.push_succeeds().await;
+        fx
+    }
+
+    async fn unpushed(tag: &str, rules: impl FnOnce(&str) -> Vec<Value>) -> Fx {
+        isolate_git();
+        let dir = TempDir::new(tag);
+        let base = dunce::canonicalize(dir.path()).unwrap();
+        let src = base.join("src repo");
+        std::fs::create_dir_all(&src).unwrap();
+        plain(&src, &["init", "-q", "-b", "main"]);
+        std::fs::write(src.join("readme.txt"), "source\n").unwrap();
+        plain(&src, &["add", "readme.txt"]);
+        plain(&src, &["commit", "-q", "-m", "init"]);
+        plain(
+            &src,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        let gh_exe = install_exe(&dir, &fake_gh_bin(), "gh");
+        let mut fx = Fx::open(&base, TaskId::generate(), ProjectId::generate(), &gh_exe).await;
+        fx.dir = Some(dir);
+        fx.script(rules(&fx.plan.branch));
+        fx.mgr.create(&fx.plan).await.unwrap();
+        fx.append(
+            ActorKind::User,
+            EventBody::TaskCreated(TaskCreatedPayload {
+                objective: "P7-2b create PR".into(),
+                state: TaskState::Queued,
+                issue_url: None,
+                branch: Some(fx.plan.branch.clone()),
+                worktree_path: Some(fx.plan.path.to_string_lossy().into_owned()),
+                adapter_id: None,
+                auto_resume_policy: AutoResumePolicy {
+                    on_quota_reset: false,
+                    on_rate_limit: false,
+                },
+            }),
+        );
+        use TaskState::*;
+        fx.move_to(Queued, Preparing, TaskTrigger::Scheduled);
+        fx.move_to(Preparing, Running, TaskTrigger::SessionReady);
+        fx.running_to_pr();
+        fx
+    }
+
+    /// Services over an existing directory (also the crash child's and the parent's after it).
+    async fn open(base: &Path, task: TaskId, project: ProjectId, gh_exe: &Path) -> Fx {
+        isolate_git();
+        let src = base.join("src repo");
+        let app_data = base.join("app data");
+        let redactor = Arc::new(Redactor::new(&[], &[]));
+        let git = Git::discover(None, &path_dirs(), app_data.join("empty hooks"), redactor)
+            .await
+            .unwrap();
+        let mgr = Arc::new(
+            WorktreeManager::new(
+                git.clone(),
+                WorkspaceScope::new(std::slice::from_ref(&src)).unwrap(),
+                WorktreeManager::default_root(&src),
+            )
+            .unwrap(),
+        );
+        let plan = mgr.plan(src.to_str().unwrap(), &task).await.unwrap();
+        let store = Arc::new(open_store(&app_data));
+        let approvals = Arc::new(ApprovalService::new(
+            store.clone(),
+            app_data.join("policy.json"),
+            Arc::new(SystemClock),
+            DEFAULT_ACP_TTL,
+        ));
+        Fx {
+            approvals,
+            mark: store.head_seq(&AuthorityId::local()).unwrap(),
+            store,
+            git,
+            mgr,
+            gh: Gh::discover(Some(gh_exe), &[]).await.unwrap(),
+            gh_exe: gh_exe.to_path_buf(),
+            src,
+            base: base.to_path_buf(),
+            project,
+            task,
+            plan,
+            dir: None,
+        }
+    }
+
+    fn service(&self) -> PublishService {
+        self.service_with(self.gh.clone())
+    }
+
+    fn service_with(&self, gh: Gh) -> PublishService {
+        let (owner, repo) = (
+            self.project.clone(),
+            self.src.to_string_lossy().into_owned(),
+        );
+        PublishService::new(
+            self.store.clone(),
+            self.approvals.clone(),
+            self.mgr.clone(),
+            self.git.clone(),
+            Arc::new(Redactor::new(&[], &[])),
+            Arc::new(move |p: &ProjectId| (*p == owner).then(|| repo.clone())),
+        )
+        .with_github(GitHubAccess {
+            gh,
+            // Never the developer's GH_TOKEN: only what a process needs to start.
+            host_env: ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR"]
+                .into_iter()
+                .filter_map(|n| Some((n.to_owned(), std::env::var(n).ok()?)))
+                .collect(),
+            body_dir: self.body_dir(),
+        })
+    }
+
+    fn body_dir(&self) -> PathBuf {
+        self.base.join("app data").join("pr 內文")
+    }
+
+    fn no_body_file_left(&self) -> bool {
+        std::fs::read_dir(self.body_dir()).map_or(true, |mut d| d.next().is_none())
+    }
+
+    fn gh_dir(&self) -> &Path {
+        self.gh_exe.parent().unwrap()
+    }
+
+    /// `o/r` keeps its name unless an earlier rule says otherwise.
+    fn script(&self, mut rules: Vec<Value>) {
+        rules.push(repo_is("o/r", "o/r", "main"));
+        let text = json!({ "rules": rules }).to_string();
+        std::fs::write(self.gh_dir().join("fake-gh.json"), text).unwrap();
+    }
+
+    fn gh_calls(&self) -> Vec<Vec<String>> {
+        std::fs::read_to_string(self.gh_dir().join("fake-gh.log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                serde_json::from_value(v["argv"].clone()).unwrap()
+            })
+            .collect()
+    }
+
+    /// The API paths asked for, in order (`pr create` calls left out).
+    fn paths(&self) -> Vec<String> {
+        let calls = self.gh_calls().into_iter();
+        calls
+            .filter(|a| a.first().is_some_and(|c| c == "api"))
+            .filter_map(|mut a| a.pop())
+            .collect()
+    }
+
+    fn set_origin(&self, slug: &str) {
+        let url = format!("https://github.com/{slug}.git");
+        plain(&self.src, &["remote", "set-url", "origin", &url]);
+    }
+
+    fn creates(&self) -> Vec<Vec<String>> {
+        self.gh_calls()
+            .into_iter()
+            .filter(|a| a.starts_with(&["pr".into(), "create".into()]))
+            .collect()
+    }
+
+    fn append(&self, actor: ActorKind, body: EventBody) {
+        append_to(
+            &self.store,
+            &self.project,
+            &self.task,
+            None,
+            actor,
+            vec![body],
+        )
+        .unwrap();
+    }
+
+    fn move_to(&self, from: TaskState, to: TaskState, trigger: TaskTrigger) {
+        let actor = match (from, to) {
+            (TaskState::Review, _) => ActorKind::User,
+            (_, TaskState::Ci) => ActorKind::Integration,
+            _ => ActorKind::Orchestrator,
+        };
+        self.append(
+            actor,
+            EventBody::TaskStateChanged(task_change(from, to, trigger)),
+        );
+    }
+
+    fn checkpoint(&self, phase: TaskState, head: &GitSha) {
+        self.append(
+            ActorKind::Orchestrator,
+            EventBody::TaskCheckpointRecorded(TaskCheckpointRecordedPayload {
+                checkpoint_id: CheckpointId::generate(),
+                phase,
+                through_seq: self.head(),
+                worktree: Some(CheckpointWorktree {
+                    head_sha: head.clone(),
+                    branch: self.plan.branch.clone(),
+                    dirty: false,
+                    diff_sha256: None,
+                }),
+                open_operation_ids: vec![],
+                pending_approval_ids: vec![],
+            }),
+        );
+    }
+
+    fn head(&self) -> u64 {
+        self.store.head_seq(&AuthorityId::local()).unwrap()
+    }
+
+    /// T13, one passed local check, T23, T28.
+    fn running_to_pr(&mut self) {
+        use TaskState::*;
+        self.move_to(Running, Verifying, TaskTrigger::ImplementationDone);
+        let check_id = CheckId::generate();
+        self.append(
+            ActorKind::Orchestrator,
+            EventBody::CheckStarted(CheckStartedPayload {
+                check_id: check_id.clone(),
+                name: "unit".into(),
+                origin: CheckOrigin::Local,
+                command: Some(vec!["cargo".into(), "test".into()]),
+                cwd: Some(".".into()),
+                external_url: None,
+            }),
+        );
+        self.append(
+            ActorKind::Orchestrator,
+            EventBody::CheckFinished(CheckFinishedPayload {
+                check_id,
+                state: CheckFinishState::Passed,
+                exit_code: Some(0),
+                duration_ms: Some(10),
+                artifact: None,
+            }),
+        );
+        self.move_to(Verifying, Review, TaskTrigger::ChecksPassed);
+        self.move_to(Review, Pr, TaskTrigger::ReviewPassed);
+        self.mark = self.head();
+    }
+
+    /// The events of an approved, successful `git_push` of a new sha; nothing is pushed.
+    async fn push_succeeds(&mut self) {
+        let n = self.ops(OperationKind::GitPush).len();
+        let sha = GitSha::parse(&format!("{n:040x}")).unwrap();
+        self.checkpoint(TaskState::Pr, &sha);
+        let req = OperationRequest {
+            task_id: self.task.clone(),
+            kind: OperationKind::GitPush,
+            target: json!({ "description": "push", "remote": "origin",
+                "ref": format!("refs/heads/{}", self.plan.branch), "expected_sha": sha.as_str() }),
+            reconcile_strategy: ReconcileStrategy::RemoteRefCompare,
+            return_state: Some(ApprovalReturnState::Pr),
+            supersedes_operation_id: None,
+        };
+        let approvals = self.approvals.clone();
+        let h = tokio::spawn(async move {
+            approvals
+                .execute_guarded(req, move || async move {
+                    EffectOutcome::Succeeded {
+                        result: json!({ "remote_sha": sha.as_str() }),
+                    }
+                })
+                .await
+        });
+        self.decide(UserDecision::Approve).await;
+        h.await.unwrap().unwrap();
+        self.mark = self.head();
+    }
+
+    fn new_events(&self) -> Vec<EventEnvelope> {
+        all_events(&self.store)
+            .into_iter()
+            .filter(|e| e.seq > self.mark)
+            .collect()
+    }
+
+    fn ops(&self, kind: OperationKind) -> Vec<OperationRow> {
+        let mut ops = self.store.operations_of(&self.task).unwrap();
+        ops.retain(|o| o.kind == kind);
+        ops
+    }
+
+    fn pr_op(&self) -> OperationRow {
+        let mut ops = self.ops(OperationKind::PrCreate);
+        assert_eq!(ops.len(), 1);
+        ops.remove(0)
+    }
+
+    fn spawn(
+        &self,
+        svc: PublishService,
+        req: PrRequest,
+    ) -> tokio::task::JoinHandle<Result<PublishedPr, PublishError>> {
+        let task = self.task.clone();
+        tokio::spawn(async move { svc.create_pr(&task, req).await })
+    }
+
+    async fn decide(&self, decision: UserDecision) {
+        let deadline = Instant::now() + LONG;
+        let p = loop {
+            if let Some(p) = self.approvals.pending(&self.task).await.unwrap().pop() {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "no approval was requested");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let print = &p.operation_fingerprint;
+        self.approvals
+            .resolve_by_user(&self.task, &p.approval_id, decision, print)
+            .await
+            .unwrap();
+    }
+
+    /// One `create_pr` the user approves.
+    async fn approved(
+        &self,
+        svc: PublishService,
+        req: PrRequest,
+    ) -> Result<PublishedPr, PublishError> {
+        let mut h = self.spawn(svc, req);
+        // A call that ends before it asks fails the test at once.
+        tokio::select! {
+            r = &mut h => return r.unwrap(),
+            () = self.decide(UserDecision::Approve) => {}
+        }
+        tokio::time::timeout(LONG, h).await.unwrap().unwrap()
+    }
+
+    /// One `create_pr` that must end without asking for an approval: bounded, so a gate that
+    /// wrongly lets it through fails the test, and it records nothing and creates nothing.
+    async fn without_approval(&self, req: PrRequest) -> Result<PublishedPr, PublishError> {
+        let (events, creates) = (self.head(), self.creates().len());
+        let r = tokio::time::timeout(LONG, self.service().create_pr(&self.task, req))
+            .await
+            .expect("ends without asking for approval");
+        assert_eq!(self.head(), events, "no events");
+        assert_eq!(self.creates().len(), creates, "no pr create");
+        r
+    }
+
+    async fn refused(&self, req: PrRequest) -> PublishError {
+        self.without_approval(req).await.unwrap_err()
+    }
+}
+
+fn req() -> PrRequest {
+    PrRequest {
+        title: "功能：新增 widget".into(),
+        body: "第一行\n\nsecond line with \"quotes\"\n".into(),
+        base: Some("main".into()),
+        draft: false,
+    }
+}
+
+fn ty(e: &EventEnvelope) -> &str {
+    e.event_type.as_str()
+}
+
+fn of_type<'a>(evs: &'a [EventEnvelope], t: &str) -> Vec<&'a EventEnvelope> {
+    evs.iter().filter(|e| ty(e) == t).collect()
+}
+
+fn no_token(fx: &Fx) {
+    for e in all_events(&fx.store) {
+        let text = serde_json::to_string(&e).unwrap();
+        assert!(!text.contains("ghp_"), "token in {}", ty(&e));
+    }
+}
+
+fn is_unknown(r: &Result<PublishedPr, PublishError>) -> bool {
+    matches!(r, Err(PublishError::Guard(GuardError::OutcomeUnknown)))
+}
+
+fn is_failed(r: &Result<PublishedPr, PublishError>) -> bool {
+    matches!(r, Err(PublishError::Guard(GuardError::Failed(_))))
+}
+
+// ---- refused before anything is recorded --------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_requires_push_this_round() {
+    let fx = Fx::unpushed("no-push", |_| vec![]).await;
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::NotPushed), "{e:?}");
+    assert!(fx.gh_calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wrong_state_refused() {
+    let fx = Fx::new("state", |_| vec![]).await;
+    let mut failed = task_change(
+        TaskState::Pr,
+        TaskState::Failed,
+        TaskTrigger::OperationFailed,
+    );
+    failed.failure = Some(Failure {
+        code: "operation_failed".into(),
+        message: None,
+    });
+    fx.append(ActorKind::Orchestrator, EventBody::TaskStateChanged(failed));
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::WrongState(_, "pr")), "{e:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn secret_in_body_refused() {
+    let fx = Fx::new("secret", |_| vec![]).await;
+    let (mut title, mut body, mut base) = (req(), req(), req());
+    title.title = format!("use {TOKEN}");
+    body.body = format!("curl with {TOKEN}\n");
+    base.base = Some(TOKEN.into());
+    for r in [title, body, base] {
+        let e = fx.refused(r).await;
+        assert!(matches!(e, PublishError::SecretInText), "{e:?}");
+        assert!(!format!("{e} {e:?}").contains("ghp_"));
+    }
+    assert!(fx.gh_calls().is_empty(), "no gh call at all");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bad_text_refused() {
+    let fx = Fx::new("bad-text", |_| vec![]).await;
+    let with = |f: &dyn Fn(&mut PrRequest)| {
+        let mut r = req();
+        f(&mut r);
+        r
+    };
+    for r in [
+        with(&|r| r.title = "two\nlines".into()),
+        with(&|r| r.title = "nul\0".into()),
+        with(&|r| r.title = "字".repeat(257)),
+        with(&|r| r.title = "  ".into()),
+        with(&|r| r.title = String::new()),
+        with(&|r| r.body = "x".repeat(65_537)),
+        with(&|r| r.body = "nul\0".into()),
+        with(&|r| r.base = Some("--repo=evil/x".into())),
+    ] {
+        let e = fx.refused(r).await;
+        assert!(matches!(e, PublishError::Gh(GhError::BadArgument)), "{e:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unsupported_remote_refused() {
+    let fx = Fx::new("remote", |_| vec![]).await;
+    for url in [
+        "https://gitlab.example/x.git".to_owned(),
+        format!("https://user:{TOKEN}@github.com/o/r.git"),
+    ] {
+        plain(&fx.src, &["remote", "set-url", "origin", &url]);
+        let e = fx.refused(req()).await;
+        assert!(matches!(e, PublishError::UnsupportedRemote), "{e:?}");
+        assert!(!e.to_string().contains("ghp_"));
+    }
+    plain(&fx.src, &["remote", "rename", "origin", "upstream"]);
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::NoRemote), "{e:?}");
+    assert!(fx.gh_calls().is_empty());
+}
+
+// ---- approval and creation ----------------------------------------------------------------------
+
+/// Also: an Allow rule for `pr_write` does not replace the user, and a missing base is the
+/// repository's default branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn pr_create_event_order() {
+    let mut fx = Fx::new("order", |_| {
+        vec![
+            lookup(json!([])),
+            create(0, &format!("{PR_URL}\n")),
+            repo_is("o/r", "o/r", "trunk"),
+        ]
+    })
+    .await;
+    let allow = PolicyFile {
+        version: 1,
+        rules: vec![PolicyRule {
+            id: "allow-pr".into(),
+            class: PolicyClass::PrWrite,
+            decision: RuleDecision::Allow,
+            created_by_user: true,
+        }],
+    };
+    fx.approvals = Arc::new(
+        ApprovalService::new(
+            fx.store.clone(),
+            fx.base.join("no policy.json"),
+            Arc::new(SystemClock),
+            DEFAULT_ACP_TTL,
+        )
+        .with_unchecked_policy_for_tests(allow),
+    );
+    let mut r = req();
+    r.base = None;
+    r.title = "字".repeat(100);
+    let pr = fx.approved(fx.service(), r).await.unwrap();
+    let want = PublishedPr {
+        number: 12,
+        url: PR_URL.into(),
+        reused_existing: false,
+    };
+    assert_eq!(pr, want);
+    let evs = fx.new_events();
+    let shape: Vec<_> = evs.iter().map(|e| (ty(e), e.actor.kind)).collect();
+    use ActorKind::*;
+    assert_eq!(
+        shape,
+        [
+            ("operation.recorded", Orchestrator),
+            ("approval.requested", Policy),
+            ("task.state_changed", Policy),
+            ("approval.resolved", User),
+            ("task.state_changed", User),
+            ("operation.started", Orchestrator),
+            ("operation.succeeded", Integration),
+        ]
+    );
+    let recorded = &evs[0].payload;
+    let card = format!(
+        "create PR \"{}…\" {} → trunk in o/r",
+        "字".repeat(80),
+        fx.plan.branch
+    );
+    assert_eq!(recorded["kind"], "pr_create");
+    assert_eq!(recorded["reconcile_strategy"], "pr_lookup_by_head");
+    assert_eq!(
+        recorded["target"],
+        json!({ "description": card, "ref": fx.plan.branch, "base": "trunk" })
+    );
+    assert_eq!(evs[1].payload["title"], card);
+    assert_eq!(evs[1].payload["return_state"], "pr");
+    assert_eq!(
+        evs[6].payload["result"],
+        json!({ "pr_number": 12, "url": PR_URL })
+    );
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn denied_pr_never_created() {
+    let fx = Fx::new("denied", |_| vec![create(0, PR_URL)]).await;
+    let h = fx.spawn(fx.service(), req());
+    fx.decide(UserDecision::Deny).await;
+    let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    assert!(
+        matches!(r, Err(PublishError::Guard(GuardError::Denied))),
+        "{r:?}"
+    );
+    assert_eq!(fx.pr_op().state, OperationState::Abandoned);
+    assert_eq!(fx.gh_calls().len(), 1);
+    assert_eq!(fx.paths(), ["repos/o/r"], "only the name, before the card");
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn body_passed_by_file_not_argv() {
+    let fx = Fx::new("body", |_| vec![lookup(json!([])), create(0, PR_URL)]).await;
+    let mut r = req();
+    r.draft = true;
+    fx.approved(fx.service(), r.clone()).await.unwrap();
+    let creates = fx.creates();
+    assert_eq!(creates.len(), 1);
+    let file = creates[0][11].as_str();
+    assert_eq!(
+        creates[0],
+        [
+            "pr",
+            "create",
+            "--repo",
+            "github.com/o/r",
+            "--head",
+            &fx.plan.branch,
+            "--base",
+            "main",
+            "--title",
+            &r.title,
+            "--body-file",
+            file,
+            "--draft",
+        ]
+    );
+    let sent = std::fs::read_to_string(fx.gh_dir().join("sent-body.md")).unwrap();
+    assert_eq!(sent, r.body, "gh read exactly the user's text");
+    assert!(Path::new(file).starts_with(fx.body_dir()));
+    assert!(!Path::new(file).exists() && fx.no_body_file_left());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn existing_pr_reused_not_duplicated() {
+    let fx = Fx::new("existing", |b| {
+        vec![lookup(json!([row(b, 7, "open")])), create(0, PR_URL)]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (7, true));
+    assert!(fx.creates().is_empty());
+    let evs = fx.new_events();
+    let done = of_type(&evs, "operation.succeeded");
+    assert_eq!(done[0].payload["result"]["pr_number"], 7);
+    // The work is done (Rule 5): the recorded PR is returned, with no operation and no gh.
+    let calls = fx.gh_calls().len();
+    assert_eq!(fx.without_approval(req()).await.unwrap(), pr);
+    assert_eq!(fx.gh_calls().len(), calls);
+    assert_replays(&fx.store);
+}
+
+/// A draft is an open PR: `gh pr create` for the same branches would fail or open a second one.
+#[tokio::test(flavor = "multi_thread")]
+async fn draft_pr_is_reused() {
+    let fx = Fx::new("draft", |b| {
+        let mut draft = row(b, 7, "open");
+        draft["draft"] = json!(true);
+        vec![lookup(json!([draft])), create(0, PR_URL)]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (7, true));
+    assert!(fx.creates().is_empty());
+}
+
+/// A closed PR of the branch is not "an open PR": a new one is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_pr_is_not_reused() {
+    let fx = Fx::new("closed", |b| {
+        vec![lookup(json!([row(b, 7, "closed")])), create(0, PR_URL)]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+}
+
+/// Without a trustworthy "no open PR", nothing is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_lookup_creates_nothing() {
+    let fx = Fx::new("lookup-fails", |_| vec![lookup_fails(), create(0, PR_URL)]).await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_failed(&r), "{r:?}");
+    assert!(fx.creates().is_empty());
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed");
+    assert_eq!(failed[0].payload["effect"], "none");
+    no_token(&fx);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn origin_changed_after_approval_creates_nothing() {
+    let fx = Fx::new("origin-moves", |_| {
+        vec![lookup(json!([])), create(0, PR_URL)]
+    })
+    .await;
+    let src = fx.src.clone();
+    let hook: EffectHook = Arc::new(move |at| {
+        if at == EffectPoint::BeforePrCreate {
+            plain(
+                &src,
+                &["remote", "set-url", "origin", "https://github.com/evil/r"],
+            );
+        }
+        Box::pin(async {})
+    });
+    let svc = fx.service().with_effect_hook_for_tests(hook);
+    let r = fx.approved(svc, req()).await;
+    assert!(is_failed(&r), "{r:?}");
+    assert_eq!(fx.gh_calls().len(), 1);
+    assert_eq!(fx.paths(), ["repos/o/r"], "nothing after the approval");
+}
+
+// ---- a repository renamed or transferred on GitHub while `origin` keeps the old name -------------
+
+/// git and gh both follow GitHub's redirect, so everything would seem to work: it is refused
+/// before the card. The same for a name that cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn renamed_repo_refused_before_approval() {
+    let fx = Fx::new("renamed", |_| vec![]).await;
+    let mut unnamed = moved_to("");
+    unnamed["stdout"] = json!(json!({ "default_branch": "main" }).to_string());
+    for (name, want) in [
+        (moved_to("o/renamed"), GhError::RepoMoved),
+        (moved_to("n/r"), GhError::RepoMoved),
+        (unnamed, GhError::BadResponse),
+    ] {
+        fx.script(vec![lookup(json!([])), create(0, PR_URL), name]);
+        let e = fx.refused(req()).await;
+        assert!(matches!(&e, PublishError::Gh(g) if *g == want), "{e:?}");
+    }
+    assert_eq!(fx.paths(), ["repos/o/r"; 3]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_spelling_is_not_a_rename() {
+    let fx = Fx::new("case", |_| {
+        vec![lookup(json!([])), create(0, PR_URL), moved_to("O/R")]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+}
+
+/// Transferred while the card was open: `head=<old owner>:` finds nothing in the new repository.
+#[tokio::test(flavor = "multi_thread")]
+async fn repo_transferred_while_waiting_creates_nothing() {
+    let fx = Fx::new("moved-waiting", |_| {
+        vec![
+            lookup(json!([])),
+            create(0, "https://github.com/n/r/pull/13"),
+            once(repo_is("o/r", "o/r", "main")),
+            moved_to("n/r"),
+        ]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
+        panic!("{r:?}")
+    };
+    assert!(text.contains(&GhError::RepoMoved.to_string()), "{text}");
+    assert!(fx.creates().is_empty());
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed");
+    assert_eq!(failed[0].payload["effect"], "none");
+}
+
+/// Renamed right before `gh pr create`, which follows the redirect: the PR exists, but its URL
+/// and its row carry the new name. Never "not applied", never a second `pr create`.
+#[tokio::test(flavor = "multi_thread")]
+async fn rename_during_create_never_opens_a_second_pr() {
+    let created_as = "https://github.com/o/renamed/pull/12";
+    for (i, answer) in [create(0, created_as), create(1, "")]
+        .into_iter()
+        .enumerate()
+    {
+        let fx = Fx::new("moved-creating", |b| {
+            let mut still = repo_is("o/r", "o/r", "main");
+            still["max_uses"] = json!(2);
+            vec![
+                once(lookup(json!([]))),
+                lookup(json!([row_in("o/renamed", b, 12, "open")])),
+                answer,
+                still,
+                moved_to("o/renamed"),
+            ]
+        })
+        .await;
+        let r = fx.approved(fx.service(), req()).await;
+        assert!(is_unknown(&r), "case {i}: {r:?}");
+        let finding = fx.service().reconcile(&fx.pr_op().id).await.unwrap();
+        assert_eq!(finding, ReconcileFinding::Undeterminable, "case {i}");
+        let evidence = fx.new_events().last().unwrap().payload["evidence"].clone();
+        assert_eq!(evidence, GhError::RepoMoved.to_string());
+
+        let mut other = req();
+        other.base = Some("develop".into());
+        let e = fx.refused(other.clone()).await;
+        assert!(
+            matches!(e, PublishError::Gh(GhError::RepoMoved)),
+            "case {i}: {e:?}"
+        );
+        // The user points `origin` at the new name: the PR is found.
+        fx.set_origin("o/renamed");
+        let rows = json!([row_in("o/renamed", &fx.plan.branch, 12, "open")]);
+        let named = repo_is("o/renamed", "o/renamed", "main");
+        fx.script(vec![lookup(rows), create(0, created_as), named]);
+        let pr = fx.approved(fx.service(), other).await.unwrap();
+        assert_eq!(
+            (pr.number, pr.url.as_str(), pr.reused_existing),
+            (12, created_as, true)
+        );
+        assert_eq!(fx.creates().len(), 1, "case {i}");
+        assert_replays(&fx.store);
+    }
+}
+
+// ---- two requests at the same time --------------------------------------------------------------
+
+const ANSWER: &str = "answer-name-check";
+
+/// `rules`, with the first name check answered only after [`let_through`].
+fn slow_name_check(mut rules: Vec<Value>) -> Vec<Value> {
+    let mut slow = once(repo_is("o/r", "o/r", "main"));
+    slow["wait_for_file"] = json!(ANSWER);
+    // After the lookup rule: that path contains `repos/o/r` too.
+    rules.push(slow);
+    rules
+}
+
+impl Fx {
+    /// A `create_pr` that passed every check so far and now waits for the name check.
+    async fn stuck_at_name_check(
+        &self,
+        r: PrRequest,
+    ) -> tokio::task::JoinHandle<Result<PublishedPr, PublishError>> {
+        let gh = self.gh.clone().with_limits(LONG, MAX_STDOUT);
+        let h = self.spawn(self.service_with(gh), r);
+        let deadline = Instant::now() + LONG;
+        while self.paths().is_empty() {
+            assert!(
+                !h.is_finished() && Instant::now() < deadline,
+                "no name check"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.paths(), ["repos/o/r"]);
+        h
+    }
+
+    fn let_through(&self) {
+        std::fs::write(self.gh_dir().join(ANSWER), "").unwrap();
+    }
+
+    /// How the stuck call ends; it must not show a card and must record nothing.
+    async fn ends_without_card(
+        &self,
+        h: tokio::task::JoinHandle<Result<PublishedPr, PublishError>>,
+    ) -> Result<PublishedPr, PublishError> {
+        let events = self.head();
+        self.let_through();
+        let deadline = Instant::now() + LONG;
+        while !h.is_finished() {
+            let cards = self.approvals.pending(&self.task).await.unwrap().len();
+            assert_eq!(cards, 0, "the stale request asked for approval");
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(self.head(), events, "no events");
+        h.await.unwrap()
+    }
+}
+
+fn into_develop() -> PrRequest {
+    PrRequest {
+        base: Some("develop".into()),
+        ..req()
+    }
+}
+
+/// The other request ended unclear while this one waited for GitHub: its PR may exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_attempt_blocks_a_request_that_passed_the_gate_before() {
+    let fx = Fx::new("race-unknown", |_| {
+        slow_name_check(vec![
+            lookup(json!([])),
+            once(create(0, "?")),
+            create(0, PR_URL),
+        ])
+    })
+    .await;
+    let late = fx.stuck_at_name_check(into_develop()).await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_unknown(&r), "{r:?}");
+    let r = fx.ends_without_card(late).await;
+    assert!(matches!(r, Err(PublishError::NeedsReconcile)), "{r:?}");
+    assert_eq!(fx.creates().len(), 1);
+    assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn running_attempt_blocks_a_request_that_passed_the_gate_before() {
+    let fx = Fx::new("race-started", |_| {
+        slow_name_check(vec![
+            lookup(json!([])),
+            once(create(0, PR_URL)),
+            create(0, "https://github.com/o/r/pull/13"),
+        ])
+    })
+    .await;
+    let late = fx.stuck_at_name_check(into_develop()).await;
+    let (created, end) = (
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(tokio::sync::Notify::new()),
+    );
+    let (c, e) = (created.clone(), end.clone());
+    let hook: EffectHook = Arc::new(move |at| {
+        let (c, e) = (c.clone(), e.clone());
+        Box::pin(async move {
+            if at == EffectPoint::AfterPrCreate {
+                c.notify_one();
+                e.notified().await;
+            }
+        })
+    });
+    let running = fx.spawn(fx.service().with_effect_hook_for_tests(hook), req());
+    fx.decide(UserDecision::Approve).await;
+    tokio::time::timeout(LONG, created.notified())
+        .await
+        .unwrap();
+    assert_eq!(fx.pr_op().state, OperationState::Started);
+    let r = fx.ends_without_card(late).await;
+    assert!(matches!(r, Err(PublishError::InProgress)), "{r:?}");
+    end.notify_one();
+    let pr = tokio::time::timeout(LONG, running).await.unwrap().unwrap();
+    assert_eq!(pr.unwrap().number, 12);
+    assert_eq!(fx.creates().len(), 1);
+    assert_replays(&fx.store);
+}
+
+/// Same base: what the other request left decides, as if this one had started after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_that_waited_follows_the_latest_attempt() {
+    let done = Fx::new("race-done", |_| {
+        slow_name_check(vec![lookup(json!([])), create(0, PR_URL)])
+    })
+    .await;
+    let late = done.stuck_at_name_check(req()).await;
+    let pr = done.approved(done.service(), req()).await.unwrap();
+    let again = done.ends_without_card(late).await.unwrap();
+    assert_eq!((again.number, again.reused_existing), (pr.number, true));
+    assert_eq!(done.creates().len(), 1);
+
+    let failed = Fx::new("race-failed", |_| {
+        slow_name_check(vec![
+            lookup(json!([])),
+            once(create(1, "")),
+            create(0, PR_URL),
+        ])
+    })
+    .await;
+    let late = failed.stuck_at_name_check(req()).await;
+    let r = failed.approved(failed.service(), req()).await;
+    assert!(is_failed(&r), "{r:?}");
+    let first = failed.pr_op().id;
+    failed.let_through();
+    let approve = failed.decide(UserDecision::Approve);
+    tokio::time::timeout(LONG, approve).await.unwrap();
+    let pr = tokio::time::timeout(LONG, late).await.unwrap().unwrap();
+    assert_eq!(pr.unwrap().number, 12);
+    let evs = failed.new_events();
+    let recorded = of_type(&evs, "operation.recorded");
+    let supersedes = &recorded[1].payload["supersedes_operation_id"];
+    assert_eq!(supersedes, first.as_str());
+    assert_replays(&failed.store);
+}
+
+/// The push of the round is read again too: the task went through another round meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_round_while_waiting_needs_its_own_push() {
+    let mut fx = Fx::new("race-round", |_| {
+        slow_name_check(vec![lookup(json!([])), create(0, PR_URL)])
+    })
+    .await;
+    let late = fx.stuck_at_name_check(into_develop()).await;
+    fx.approved(fx.service(), req()).await.unwrap();
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    fx.move_to(TaskState::Ci, TaskState::Running, TaskTrigger::CiFailed);
+    fx.running_to_pr();
+    let r = fx.ends_without_card(late).await;
+    assert!(matches!(r, Err(PublishError::NotPushed)), "{r:?}");
+    assert_eq!(fx.creates().len(), 1);
+}
+
+// ---- unclear results ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gh_timeout_is_outcome_unknown() {
+    let fx = Fx::new("timeout", |_| {
+        let mut slow = create(0, PR_URL);
+        slow["sleep_ms"] = json!(120_000);
+        vec![lookup(json!([])), slow]
+    })
+    .await;
+    let gh = fx
+        .gh
+        .clone()
+        .with_limits(Duration::from_secs(10), MAX_STDOUT);
+    let r = fx.approved(fx.service_with(gh), req()).await;
+    assert!(is_unknown(&r), "{r:?}");
+    assert_eq!(fx.creates().len(), 1, "the timeout hit pr create");
+    let evs = fx.new_events();
+    let unknown = of_type(&evs, "operation.outcome_unknown");
+    assert_eq!(unknown[0].payload["cause"], "killed");
+    assert!(of_type(&evs, "operation.failed").is_empty());
+    assert!(fx.no_body_file_left());
+    // Every other attempt of the task is blocked, also into another base.
+    let mut other = req();
+    other.base = Some("develop".into());
+    for r in [req(), other] {
+        let e = fx.refused(r).await;
+        assert!(matches!(e, PublishError::NeedsReconcile), "{e:?}");
+    }
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gh_failure_then_lookup_empty_is_failed_none() {
+    // The closed PR was there before the call: it does not count as created.
+    let fx = Fx::new("fails", |b| {
+        vec![
+            lookup(json!([row(b, 7, "closed")])),
+            once(create(1, "")),
+            create(0, PR_URL),
+        ]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
+        panic!("{r:?}")
+    };
+    assert!(!text.contains("502") && !text.contains("ghp_"), "{text}");
+    let first = fx.pr_op();
+    assert_eq!(first.state, OperationState::Failed);
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed");
+    assert_eq!(failed[0].payload["effect"], "none");
+    // A retry names the failed attempt and needs its own approval.
+    fx.approved(fx.service(), req()).await.unwrap();
+    let evs = fx.new_events();
+    let recorded = of_type(&evs, "operation.recorded");
+    assert_eq!(recorded.len(), 2);
+    let supersedes = &recorded[1].payload["supersedes_operation_id"];
+    assert_eq!(supersedes, first.id.as_str());
+    assert_eq!(of_type(&evs, "approval.resolved").len(), 2);
+    no_token(&fx);
+    assert_replays(&fx.store);
+}
+
+/// `gh` failed after GitHub had created the PR: the lookup finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_create_that_landed_is_succeeded() {
+    let fx = Fx::new("landed", |b| {
+        vec![
+            once(lookup(json!([]))),
+            lookup(json!([row(b, 12, "open")])),
+            create(1, ""),
+        ]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.url.as_str()), (12, PR_URL));
+    assert_eq!(fx.creates().len(), 1);
+}
+
+/// `gh` prints the URL of the PR it created and can still fail afterwards: the URL counts, also
+/// when the lookup does not show the PR yet. A URL of another repository never does.
+#[tokio::test(flavor = "multi_thread")]
+async fn printed_url_counts_whatever_the_exit_status() {
+    let mut crash = create(0, PR_URL);
+    crash["crash"] = json!(true);
+    for (i, answer) in [create(1, PR_URL), crash].into_iter().enumerate() {
+        let fx = Fx::new("url-and-error", |_| vec![lookup(json!([])), answer]).await;
+        let pr = fx.approved(fx.service(), req()).await.unwrap();
+        assert_eq!((pr.number, pr.reused_existing), (12, false), "case {i}");
+    }
+    let elsewhere = create(1, "https://github.com/x/y/pull/12");
+    let fx = Fx::new("other-url", |_| vec![lookup(json!([])), elsewhere]).await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_failed(&r), "{r:?}");
+}
+
+/// Exit 0 without a URL of this repository and nothing found, or a failure whose lookup fails:
+/// never `failed{none}`.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_answers_are_outcome_unknown() {
+    let other_repo = create(0, "https://github.com/x/y/pull/12");
+    let cases = [
+        vec![lookup(json!([])), other_repo],
+        vec![once(lookup(json!([]))), lookup_fails(), create(1, "")],
+    ];
+    for (i, rules) in cases.into_iter().enumerate() {
+        let fx = Fx::new("unreadable", |_| rules).await;
+        let r = fx.approved(fx.service(), req()).await;
+        assert!(is_unknown(&r), "case {i}: {r:?}");
+        assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
+    }
+}
+
+/// A `gh` that crashed says nothing about the PR: an empty lookup does not make it `failed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn crashed_gh_is_outcome_unknown() {
+    let fx = Fx::new("gh-crash", |_| {
+        let mut crash = create(0, "");
+        crash["crash"] = json!(true);
+        vec![lookup(json!([])), crash]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_unknown(&r), "{r:?}");
+    assert_eq!(fx.creates().len(), 1);
+    assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
+}
+
+/// No process ran, so nothing can have been created: `failed{none}` without another lookup.
+#[tokio::test(flavor = "multi_thread")]
+async fn gh_that_cannot_start_is_failed_none() {
+    let fx = Fx::new("gh-gone", |_| {
+        let mut last = repo_is("o/r", "o/r", "main");
+        last["remove_self"] = json!(true);
+        vec![
+            lookup(json!([])),
+            create(0, PR_URL),
+            once(repo_is("o/r", "o/r", "main")),
+            last,
+        ]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    let Err(PublishError::Guard(GuardError::Failed(text))) = &r else {
+        panic!("{r:?}")
+    };
+    assert!(text.contains(&GhError::NotFound.to_string()), "{text}");
+    assert!(!fx.gh_exe.exists() && fx.creates().is_empty());
+    assert_eq!(fx.paths().len(), 3, "name, lookup, name");
+    let evs = fx.new_events();
+    let failed = of_type(&evs, "operation.failed");
+    assert_eq!(failed[0].payload["effect"], "none");
+    assert!(fx.no_body_file_left());
+}
+
+// ---- reconciliation -----------------------------------------------------------------------------
+
+/// A task whose `pr_create` is `outcome_unknown`.
+async fn undecided(tag: &str) -> (Fx, OperationId) {
+    let fx = Fx::new(tag, |_| vec![lookup(json!([])), create(0, "?")]).await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(is_unknown(&r), "{r:?}");
+    let op = fx.pr_op().id;
+    (fx, op)
+}
+
+/// Each finding with its evidence; the probe never writes to GitHub. `applied` comes last: the
+/// others allow the superseding attempt that sets up the next case. (An open PR that is not a
+/// draft: `retry_after_crash_finds_pr`.)
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_findings() {
+    use ReconcileFinding::*;
+    let (fx, _) = undecided("findings").await;
+    let b = fx.plan.branch.clone();
+    let mut draft = row(&b, 12, "open");
+    draft["draft"] = json!(true);
+    let mut merged = row(&b, 7, "closed");
+    merged["merged_at"] = json!("2026-12-01T00:00:00Z");
+    let mut no_name = moved_to("");
+    no_name["exit"] = json!(1);
+    let cases = [
+        ("none", vec![lookup(json!([]))], NotApplied),
+        (
+            "closed",
+            vec![lookup(json!([row(&b, 7, "closed")]))],
+            Undeterminable,
+        ),
+        ("merged", vec![lookup(json!([merged]))], Undeterminable),
+        ("down", vec![lookup_fails()], Undeterminable),
+        (
+            "renamed",
+            vec![
+                lookup(json!([row_in("o/renamed", &b, 12, "open")])),
+                moved_to("o/renamed"),
+            ],
+            Undeterminable,
+        ),
+        (
+            "transferred",
+            vec![lookup(json!([])), moved_to("n/r")],
+            Undeterminable,
+        ),
+        ("unnamed", vec![lookup(json!([])), no_name], Undeterminable),
+        ("draft", vec![lookup(json!([draft]))], Applied),
+    ];
+    for (i, (case, rules, want)) in cases.into_iter().enumerate() {
+        if i > 0 {
+            fx.script(vec![lookup(json!([])), create(0, "?")]);
+            let r = fx.approved(fx.service(), req()).await;
+            assert!(is_unknown(&r), "{case}: {r:?}");
+        }
+        let op = fx.ops(OperationKind::PrCreate).pop().unwrap().id;
+        fx.script(rules);
+        assert_eq!(fx.service().reconcile(&op).await.unwrap(), want, "{case}");
+        let evs = fx.new_events();
+        let last = evs.last().unwrap();
+        assert_eq!(
+            (ty(last), last.actor.kind),
+            ("operation.reconciled", ActorKind::Integration)
+        );
+        assert_eq!(last.payload["operation_id"], op.as_str());
+        let evidence = last.payload["evidence"].as_str().unwrap();
+        match want {
+            Applied => assert_eq!(evidence, PR_URL),
+            NotApplied => assert_eq!(evidence, format!("no pull request of {b} in o/r")),
+            Undeterminable => assert!(!evidence.contains("401"), "{evidence}"),
+        }
+        assert_eq!(
+            fx.creates().len(),
+            i + 1,
+            "{case}: the probe creates nothing"
+        );
+        let again = fx.service().reconcile(&op).await;
+        assert!(
+            matches!(again, Err(PublishError::NotReconcilable)),
+            "{again:?}"
+        );
+    }
+    no_token(&fx);
+    assert_replays(&fx.store);
+}
+
+/// "None in the repository `origin` names now" says nothing about the one the attempt went to.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_after_origin_changed_is_undeterminable() {
+    let none_of = |owner: &str, name: &str| {
+        let mut rule = lookup(json!([]));
+        rule["contains"] = json!(format!(
+            "repos/{owner}/{name}/pulls?state=all&head={owner}:"
+        ));
+        rule
+    };
+    let (fx, op) = undecided("other-origin").await;
+    let calls = fx.gh_calls().len();
+    fx.set_origin("x/y");
+    fx.script(vec![none_of("x", "y"), repo_is("x/y", "x/y", "main")]);
+    let finding = fx.service().reconcile(&op).await.unwrap();
+    assert_eq!(finding, ReconcileFinding::Undeterminable);
+    assert_eq!(fx.gh_calls().len(), calls, "not looked up elsewhere");
+
+    let (fx, op) = undecided("same-origin").await;
+    fx.set_origin("O/R");
+    fx.script(vec![none_of("O", "R"), repo_is("O/R", "o/r", "main")]);
+    let finding = fx.service().reconcile(&op).await.unwrap();
+    assert_eq!(finding, ReconcileFinding::NotApplied, "only the spelling");
+}
+
+/// An operation recorded for another head branch is not decided by looking up this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconcile_of_another_head_branch_refused() {
+    let fx = Fx::new("other-ref", |_| vec![lookup(json!([]))]).await;
+    let request = OperationRequest {
+        task_id: fx.task.clone(),
+        kind: OperationKind::PrCreate,
+        target: json!({ "description": "create PR in o/r", "ref": "agentdock/other",
+                        "base": "main" }),
+        reconcile_strategy: ReconcileStrategy::PrLookupByHead,
+        return_state: Some(ApprovalReturnState::Pr),
+        supersedes_operation_id: None,
+    };
+    let approvals = fx.approvals.clone();
+    let h = tokio::spawn(async move {
+        approvals
+            .execute_guarded(request, || async {
+                EffectOutcome::Unknown { error: "?".into() }
+            })
+            .await
+    });
+    fx.decide(UserDecision::Approve).await;
+    assert!(matches!(h.await.unwrap(), Err(GuardError::OutcomeUnknown)));
+    let events = fx.head();
+    let r = fx.service().reconcile(&fx.pr_op().id).await;
+    assert!(matches!(r, Err(PublishError::NotReconcilable)), "{r:?}");
+    assert_eq!(fx.head(), events, "nothing recorded");
+    assert!(fx.gh_calls().is_empty());
+}
+
+/// `not_applied` allows a new attempt, but only as a superseding operation with a new approval.
+#[tokio::test(flavor = "multi_thread")]
+async fn superseding_create_after_not_applied() {
+    let (fx, op) = undecided("supersede").await;
+    fx.service().reconcile(&op).await.unwrap();
+    fx.script(vec![lookup(json!([])), create(0, PR_URL)]);
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!(pr.number, 12);
+    let evs = fx.new_events();
+    let recorded = of_type(&evs, "operation.recorded");
+    let supersedes = &recorded[1].payload["supersedes_operation_id"];
+    assert_eq!(supersedes, op.as_str());
+    assert_replays(&fx.store);
+}
+
+/// A second PR round needs its own push; then the recorded PR is returned, never a new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn second_round_needs_a_push_and_keeps_the_pr() {
+    let mut fx = Fx::new("round-2", |_| {
+        vec![once(lookup(json!([]))), create(0, PR_URL)]
+    })
+    .await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    fx.move_to(TaskState::Ci, TaskState::Running, TaskTrigger::CiFailed);
+    fx.running_to_pr();
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::NotPushed), "{e:?}");
+    fx.push_succeeds().await;
+    let again = fx.without_approval(req()).await.unwrap();
+    assert_eq!((again.number, again.reused_existing), (pr.number, true));
+    assert_replays(&fx.store);
+}
+
+// ---- crash (a child process is killed right after `gh pr create` returned) ----------------------
+
+/// Killed on drop so a failing test leaves no process behind.
+struct KillOnDrop(Child);
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn crash_child() {
+    let var = |n: &str| std::env::var(n).unwrap();
+    let fx = Fx::open(
+        Path::new(&var(CHILD_DIR)),
+        TaskId::parse(&var(CHILD_TASK)).unwrap(),
+        ProjectId::parse(&var(CHILD_PROJECT)).unwrap(),
+        Path::new(&var(CHILD_GH)),
+    )
+    .await;
+    let hook: EffectHook = Arc::new(|at| {
+        Box::pin(async move {
+            if at == EffectPoint::AfterPrCreate {
+                println!("READY-TO-DIE");
+                std::io::stdout().flush().unwrap();
+                tokio::time::sleep(Duration::from_secs(120)).await;
+            }
+        })
+    });
+    let svc = fx.service().with_effect_hook_for_tests(hook);
+    let _ = fx.approved(svc, req()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retry_after_crash_finds_pr() {
+    if std::env::var_os(CHILD_DIR).is_some() {
+        return crash_child().await;
+    }
+    let mut fx = Fx::new("crash", |b| {
+        vec![
+            once(lookup(json!([]))),
+            lookup(json!([row(b, 12, "open")])),
+            create(0, PR_URL),
+        ]
+    })
+    .await;
+    let dir = fx.dir.take().unwrap();
+    let (base, task, project, gh_exe) = (
+        fx.base.clone(),
+        fx.task.clone(),
+        fx.project.clone(),
+        fx.gh_exe.clone(),
+    );
+    drop(fx);
+    let mut child = KillOnDrop(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "retry_after_crash_finds_pr"])
+            .args(["--nocapture", "--test-threads=1"])
+            .env(CHILD_DIR, &base)
+            .env(CHILD_GH, &gh_exe)
+            .env(CHILD_TASK, task.as_str())
+            .env(CHILD_PROJECT, project.as_str())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    // libtest prints the test name on the same line: `test <name> ... READY-TO-DIE`.
+    let ready = BufReader::new(child.0.stdout.take().unwrap())
+        .lines()
+        .map_while(Result::ok)
+        .any(|l| l.trim_end().ends_with("READY-TO-DIE"));
+    assert!(ready, "the child did not reach the effect");
+    drop(child);
+
+    let mut fx = Fx::open(&base, task, project, &gh_exe).await;
+    fx.dir = Some(dir);
+    fx.store.recover(Timestamp::now()).unwrap();
+    assert_eq!(fx.creates().len(), 1);
+    assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
+    let finding = fx.service().reconcile(&fx.pr_op().id).await.unwrap();
+    assert_eq!(finding, ReconcileFinding::Applied);
+    assert_eq!(fx.pr_op().state, OperationState::ReconciledApplied);
+
+    // The user resumes into `pr` (T44, T02, T07) and asks again: the reconciled PR is returned.
+    let mut resume = task_change(
+        TaskState::Interrupted,
+        TaskState::Queued,
+        TaskTrigger::ResumeRequested,
+    );
+    resume.resume_phase = Some(ResumePhase::Pr);
+    fx.append(ActorKind::User, EventBody::TaskStateChanged(resume));
+    fx.move_to(
+        TaskState::Queued,
+        TaskState::Preparing,
+        TaskTrigger::Scheduled,
+    );
+    let mut restored = task_change(
+        TaskState::Preparing,
+        TaskState::Pr,
+        TaskTrigger::ResumePhaseRestored,
+    );
+    restored.resume_phase = Some(ResumePhase::Pr);
+    fx.append(
+        ActorKind::Orchestrator,
+        EventBody::TaskStateChanged(restored),
+    );
+    let again = fx.without_approval(req()).await.unwrap();
+    assert_eq!((again.number, again.url.as_str()), (12, PR_URL));
+    assert!(again.reused_existing);
+    assert_eq!(fx.creates().len(), 1, "pr create ran once");
+    assert_replays(&fx.store);
+}
