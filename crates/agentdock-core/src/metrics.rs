@@ -13,6 +13,8 @@ use crate::payload::check::CheckFinishState;
 use crate::payload::common::{UsageScope, UsageSource};
 use crate::payload::session::PromptOrigin;
 use crate::payload::{ApprovalResolvedPayload, EventBody};
+use crate::redact::Redactor;
+use crate::text::is_hidden;
 use crate::{
     ActorKind, CheckOrigin, EventType, InterruptionReason, TaskId, TaskState, TaskTrigger,
     Timestamp,
@@ -106,27 +108,56 @@ pub fn decode_events(events: Vec<EventEnvelope>) -> Vec<(EventEnvelope, EventBod
         .collect()
 }
 
-/// `text` as one line: whitespace and control characters become single spaces; bidirectional
-/// controls, zero-width characters and tag characters, which could hide or reorder what the owner
-/// reads, are removed.
+/// `text` on one line: every run of whitespace and control characters becomes a space, or
+/// `break_as` when it holds anything but plain spaces. The other [`is_hidden`] characters go.
+fn flat(text: &str, break_as: char) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut gap = None;
+    for c in text.chars() {
+        if c == ' ' {
+            gap = gap.or(Some(' '));
+        } else if c.is_whitespace() || c.is_control() {
+            gap = Some(break_as);
+        } else if !is_hidden(c) {
+            if let (Some(space), false) = (gap.take(), out.is_empty()) {
+                out.push(space);
+            }
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// `text` as one line: whitespace and control characters become single spaces; the other
+/// characters that could hide or reorder what the owner reads ([`is_hidden`]) are removed.
 pub fn one_line(text: &str) -> String {
-    let kept: String = text
-        .chars()
-        .filter(|c| {
-            !matches!(
-                c,
-                '\u{00AD}'
-                    | '\u{061C}'
-                    | '\u{200B}'..='\u{200F}'
-                    | '\u{202A}'..='\u{202E}'
-                    | '\u{2060}'..='\u{206F}'
-                    | '\u{FEFF}'
-                    | '\u{E0000}'..='\u{E007F}'
-            )
-        })
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    kept.split_whitespace().collect::<Vec<_>>().join(" ")
+    flat(text, ' ')
+}
+
+/// [`one_line`] of the redacted `text`. A secret can be split by a line break or a control
+/// character, so the text is also redacted with those breaks left out. Where the two results
+/// differ, a secret may touch a break: the line ends there with a marker. Best effort, like
+/// [`Redactor`]: a secret in a format no rule knows, or split by plain spaces, stays.
+pub fn one_line_redacted(text: &str, redactor: &Redactor) -> String {
+    // The rules read a tab like a space, so it can stand for a break.
+    let line = flat(text, '\t');
+    let shown = redactor.redact_text(&line).value;
+    if !line.contains('\t') {
+        return shown;
+    }
+    let joined = redactor.redact_text(&line.replace('\t', "")).value;
+    let mut rest = joined.chars();
+    let mut out = String::with_capacity(shown.len());
+    for c in shown.chars() {
+        if c == '\t' {
+            out.push(' ');
+        } else if rest.next() == Some(c) {
+            out.push(c);
+        } else {
+            return out + "[REDACTED]";
+        }
+    }
+    out
 }
 
 const PREVIEW_CHARS: usize = 80;
@@ -159,7 +190,8 @@ fn reason_name(reason: InterruptionReason) -> String {
 ///
 /// Human interventions, each counted once:
 ///
-/// * `session.prompt_submitted` with `origin: user` after the first `origin: orchestrator` prompt.
+/// * `session.prompt_submitted` with `origin: user` after the first prompt AgentDock sent
+///   (`origin: orchestrator`, or `handoff` for a session that starts from a summary).
 ///   A send-back the user ordered (T27 / T38) is recognized by its user prompt and is that one
 ///   intervention;
 /// * `approval.resolved` with actor `user`;
@@ -167,7 +199,9 @@ fn reason_name(reason: InterruptionReason) -> String {
 ///   `acceptances`) and T17–T19, which the backend writes for the same click as the
 ///   `approval.resolved` before them.
 ///
-/// `active_ms` and `active_intervals` of a task that is still active end at its last event.
+/// `active_ms` and `active_intervals` of a task that is still active end at its last event. An
+/// `interrupted{host_crashed}` is written by recovery at the next start, so there they end at the
+/// last event that recovery did not write: the time AgentDock was closed is not active time.
 pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics> {
     let (first, created) = events.iter().find_map(|(env, body)| match body {
         EventBody::TaskCreated(p) => Some((env, p)),
@@ -200,7 +234,8 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
     };
     let mut entered = first.occurred_at;
     let mut active_since: Option<Timestamp> = None;
-    let mut orchestrator_prompted = false;
+    let mut before_recovery = first.occurred_at;
+    let mut agentdock_prompted = false;
     let mut host_crashed = false;
     let mut local_checks: BTreeSet<&str> = BTreeSet::new();
     let mut local_check_failed = false;
@@ -215,13 +250,22 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
                 if p.from != m.outcome {
                     m.integrity_errors += 1;
                 }
+                let crashed = p
+                    .interruption
+                    .as_ref()
+                    .is_some_and(|i| i.reason == InterruptionReason::HostCrashed);
+                let left = if crashed {
+                    before_recovery
+                } else {
+                    env.occurred_at
+                };
                 if is_active(m.outcome) {
-                    m.active_ms += millis(entered, env.occurred_at);
+                    m.active_ms += millis(entered, left);
                 }
                 match (is_active(p.to), active_since) {
                     (true, None) => active_since = Some(env.occurred_at),
                     (false, Some(start)) => {
-                        push_interval(&mut m, start, env.occurred_at);
+                        push_interval(&mut m, start, left);
                         active_since = None;
                     }
                     _ => {}
@@ -248,8 +292,8 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
                 if p.to == S::Completed && host_crashed {
                     m.recovered_after_host_crash = true;
                 }
+                host_crashed |= crashed;
                 if let Some(i) = &p.interruption {
-                    host_crashed |= i.reason == InterruptionReason::HostCrashed;
                     *m.interruptions.entry(reason_name(i.reason)).or_default() += 1;
                 }
                 if by_user {
@@ -263,9 +307,9 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
                 }
             }
             EventBody::SessionPromptSubmitted(p) => match p.origin {
-                PromptOrigin::Orchestrator => orchestrator_prompted = true,
-                PromptOrigin::User if orchestrator_prompted => m.human_interventions += 1,
-                PromptOrigin::User | PromptOrigin::Handoff => {}
+                PromptOrigin::Orchestrator | PromptOrigin::Handoff => agentdock_prompted = true,
+                PromptOrigin::User if agentdock_prompted => m.human_interventions += 1,
+                PromptOrigin::User => {}
             },
             EventBody::ApprovalRequested(_) => m.approvals.requested += 1,
             EventBody::ApprovalResolved(p) => {
@@ -302,6 +346,9 @@ pub fn task_metrics(events: &[(EventEnvelope, EventBody)]) -> Option<TaskMetrics
                 m.integrity_errors += u32::from(known && env.tombstone.is_none());
             }
             _ => {}
+        }
+        if env.actor.kind != ActorKind::Recovery {
+            before_recovery = env.occurred_at;
         }
     }
     if let (Some(start), Some((last, _))) = (active_since, events.last()) {
@@ -529,7 +576,7 @@ pub fn to_markdown(tasks: &[TaskMetrics], summary: &RunSummary) -> String {
             or_dash(summary.recovery_success_rate.map(percent)),
         ),
         (
-            "Most tasks active at once",
+            "Peak number of tasks active at the same time",
             summary.concurrent_peak.to_string(),
         ),
     ] {
@@ -557,14 +604,24 @@ pub fn to_markdown(tasks: &[TaskMetrics], summary: &RunSummary) -> String {
 }
 
 /// A quoted RFC 4180 field. Text that a spreadsheet would run as a formula gets a leading `'`;
-/// the full-width forms count because East Asian Excel accepts them.
+/// the full-width forms count because East Asian Excel accepts them. The same goes for text after
+/// a `;`, comma or tab: Excel splits a CSV at the list separator of the region (often `;`), and
+/// then the quotes of this field do not hold it together.
 fn csv_text(text: &str) -> String {
-    let formula = text.starts_with(['\t', '\r', '\n'])
-        || text
-            .trim_start()
+    let mut out = String::from("\"");
+    for (i, part) in text
+        .split_inclusive([';', ',', '\t', '\r', '\n'])
+        .enumerate()
+    {
+        let formula = part
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '"')
             .starts_with(['=', '+', '-', '@', '＝', '＋', '－', '＠']);
-    let guard = if formula { "'" } else { "" };
-    format!("\"{guard}{}\"", text.replace('"', "\"\""))
+        if formula || (i == 0 && part.starts_with(['\t', '\r', '\n'])) {
+            out.push('\'');
+        }
+        out += &part.replace('"', "\"\"");
+    }
+    out + "\""
 }
 
 /// The per-task columns with a header, CRLF line ends. The caller redacts the texts of `tasks`
@@ -814,6 +871,31 @@ mod tests {
         assert_eq!(m.outcome, TaskState::Running);
         assert_eq!(m.wall_clock_ms, None);
         assert_eq!(m.active_ms, 6 * MIN);
+        assert_eq!(m.active_intervals, [(at(1), at(7))]);
+    }
+
+    #[test]
+    fn a_crash_ends_the_active_time_at_the_last_event_before_it() {
+        let mut ev = started();
+        ev.push(prompt(5, "orchestrator"));
+        // The app starts again hours later, and recovery disconnects the session first.
+        ev.push(raw(
+            500,
+            "recovery",
+            S1,
+            "session.state_changed",
+            json!({"from": "active", "to": "disconnected", "trigger": "host_recovery"}),
+        ));
+        ev.push(interrupted(500, "recovery", "running", "host_crashed"));
+        let m = metrics(ev);
+        assert_eq!(m.active_ms, 4 * MIN);
+        assert_eq!(m.active_intervals, [(at(1), at(5))]);
+
+        let mut ev = started();
+        ev.push(interrupted(10, "adapter", "running", "process_crashed"));
+        let agent_only = metrics(ev);
+        assert_eq!(agent_only.active_ms, 9 * MIN, "the app was still open");
+        assert_eq!(agent_only.active_intervals, [(at(1), at(10))]);
     }
 
     #[test]
@@ -905,6 +987,58 @@ mod tests {
     }
 
     #[test]
+    fn a_handoff_is_a_first_prompt_too() {
+        let run = |prompts: &[&str]| {
+            let mut ev = started();
+            ev.extend(
+                (3..)
+                    .zip(prompts)
+                    .map(|(minute, origin)| prompt(minute, origin)),
+            );
+            metrics(ev).human_interventions
+        };
+        assert_eq!(run(&["handoff", "user"]), 1);
+        assert_eq!(run(&["user", "handoff"]), 0);
+        assert_eq!(run(&["user", "handoff", "user"]), 1);
+    }
+
+    #[test]
+    fn the_acceptance_clicks_are_not_interventions() {
+        let to_review = || {
+            let mut ev = started();
+            ev.extend([verify(3), checks_passed(4)]);
+            ev
+        };
+        let mut without_pr = to_review();
+        without_pr.push(accept(5));
+        let m = metrics(without_pr);
+        assert_eq!((m.acceptances, m.human_interventions), (1, 0), "T29");
+        let mut with_pr = to_review();
+        with_pr.extend([
+            mv(5, "user", "review", "pr", "review_passed"),
+            mv(6, "integration", "pr", "ci", "pr_published"),
+            mv(7, "user", "ci", "completed", "ci_passed_accepted"),
+        ]);
+        let m = metrics(with_pr);
+        assert_eq!((m.acceptances, m.human_interventions), (2, 0), "T28, T39");
+    }
+
+    #[test]
+    fn the_pr_phase_is_active() {
+        let mut ev = started();
+        ev.extend([
+            verify(3),
+            checks_passed(4),
+            mv(5, "user", "review", "pr", "review_passed"),
+            mv(15, "integration", "pr", "ci", "pr_published"),
+            mv(16, "user", "ci", "completed", "ci_passed_accepted"),
+        ]);
+        let m = metrics(ev);
+        assert_eq!(m.active_ms, 15 * MIN);
+        assert_eq!(m.active_intervals, [(at(1), at(16))]);
+    }
+
+    #[test]
     fn repair_rounds_by_phase() {
         let mut ev = started();
         ev.extend([
@@ -962,7 +1096,8 @@ mod tests {
             m.interruptions,
             BTreeMap::from([("host_crashed".into(), 1)])
         );
-        assert_eq!(m.active_ms, 6 * MIN, "interrupted and queued time excluded");
+        // Nothing happened between `running` at 2 and the crash, so that span is empty.
+        assert_eq!(m.active_ms, 5 * MIN, "interrupted and queued time excluded");
         let not_done = metrics(ev[..8].to_vec());
         assert!(!not_done.recovered_after_host_crash);
         let other = metrics(crashed_and_completed("process_crashed"));
@@ -988,6 +1123,15 @@ mod tests {
         assert!(
             !run("local", "failed", false),
             "a rerun inside the same round is not a repair"
+        );
+        let mut mixed = started();
+        mixed.push(verify(3));
+        mixed.extend(check(3, 1, "local", "failed"));
+        mixed.extend(check(3, 2, "local", "passed"));
+        mixed.extend([checks_failed(4), verify(5), checks_passed(7)]);
+        assert!(
+            metrics(mixed).checks_failed_then_passed,
+            "a later pass in the same round does not hide the failure"
         );
         let mut never = started();
         never.push(verify(3));
@@ -1197,6 +1341,13 @@ mod tests {
             1,
             "one task never overlaps itself"
         );
+        let mut nested = done(0);
+        nested.active_intervals = vec![(at(0), at(20)), (at(5), at(10))];
+        assert_eq!(
+            run_metrics(&[nested, span(12, 18)]).concurrent_peak,
+            2,
+            "a span inside another does not shorten it"
+        );
         assert_eq!(run_metrics(&[]).concurrent_peak, 0);
     }
 
@@ -1292,6 +1443,87 @@ mod tests {
         assert_eq!(one_line(&m.objective_preview), m.objective_preview);
     }
 
+    const BREAKS: [char; 12] = [
+        '\n', '\r', '\t', '\u{0}', '\u{B}', '\u{C}', '\u{1B}', '\u{85}', '\u{200A}', '\u{2028}',
+        '\u{2029}', '\u{3000}',
+    ];
+
+    #[test]
+    fn hidden_characters_are_removed_and_breaks_become_one_space() {
+        for c in [
+            '\u{AD}',
+            '\u{34F}',
+            '\u{61C}',
+            '\u{115F}',
+            '\u{180E}',
+            '\u{200B}',
+            '\u{202E}',
+            '\u{2060}',
+            '\u{3164}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{FFA0}',
+            '\u{E0041}',
+            '\u{E0100}',
+        ] {
+            assert_eq!(one_line(&format!("a{c}b")), "ab", "{c:?}");
+        }
+        for c in BREAKS {
+            assert_eq!(one_line(&format!(" a {c}{c} b{c}")), "a b", "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_split_secret_is_redacted() {
+        let token = format!("ghp_{}", "0".repeat(36));
+        let key = format!("sk-ant-{}", "a1".repeat(40));
+        let env_key = "tenant-0123456789".to_owned();
+        let r = Redactor::new(&[env_key.clone(), key.clone()], &[]);
+        let hidden = ['\u{200B}', '\u{34F}', '\u{180E}', '\u{FE0F}', '\u{E0100}'];
+        for c in hidden.into_iter().chain(BREAKS) {
+            for (secret, cut) in [(&token, 8), (&key, 5), (&key, 50), (&env_key, 6)] {
+                let (a, b) = secret.split_at(cut);
+                // Spaces next to a break wrap a line; a visible space alone splits nothing.
+                let gap = if BREAKS.contains(&c) { " " } else { "" };
+                for text in [
+                    format!("fix {a}{c}{b} now"),
+                    format!("{token} fix {a}{gap}{c}{gap}{b}{c}now"),
+                ] {
+                    let line = one_line_redacted(&text, &r);
+                    assert!(line.contains("[REDACTED"), "{c:?} {line}");
+                    for piece in [a, &b[b.len() - 6..], &token] {
+                        assert!(!line.contains(piece), "{c:?} {piece}: {line}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn text_without_a_split_secret_keeps_its_words() {
+        let token = format!("ghp_{}", "0".repeat(36));
+        let r = Redactor::new(&[], &[]);
+        for (text, want) in [
+            (
+                "Fix the login\n\n- keep the tests",
+                "Fix the login - keep the tests".to_owned(),
+            ),
+            ("one\u{2028}two", "one two".to_owned()),
+            (
+                &format!("Rotate {token}, then\nrun the checks"),
+                "Rotate [REDACTED:github_token], then run the checks".to_owned(),
+            ),
+            (
+                "Call it\nBearer abcdefgh12345678 again",
+                "Call it Bearer [REDACTED".to_owned(),
+            ),
+        ] {
+            let line = one_line_redacted(text, &r);
+            assert!(line.starts_with(&want), "{line}");
+            assert!(!line.contains("abcdefgh"), "{line}");
+        }
+    }
+
     #[test]
     fn csv_quotes_and_neutralizes_formulas() {
         let mut t = done(0);
@@ -1318,9 +1550,39 @@ mod tests {
             let csv = to_csv(&[t]);
             assert!(csv.contains(&format!("\"'{lead}1\"")), "{lead:?}: {csv}");
         }
-        let mut plain = done(0);
-        plain.objective_preview = "a=b".into();
-        assert!(to_csv(&[plain]).contains(",\"a=b\","));
+    }
+
+    #[test]
+    fn csv_guards_a_formula_after_a_list_separator() {
+        let cell = |text: &str| csv_text(text);
+        // Excel splits at `;` where that is the list separator, and the quotes no longer hold.
+        assert_eq!(cell("a;=1+1"), "\"a;'=1+1\"");
+        assert_eq!(cell("a; @SUM(A1)"), "\"a;' @SUM(A1)\"");
+        assert_eq!(cell("a,-1"), "\"a,'-1\"");
+        assert_eq!(cell("a\t+1"), "\"a\t'+1\"");
+        assert_eq!(cell("a;＝1"), "\"a;'＝1\"");
+        assert_eq!(cell("a;;=1;=2"), "\"a;;'=1;'=2\"");
+        assert_eq!(cell("a; \"=1\""), "\"a;' \"\"=1\"\"\"");
+        for plain in [
+            "a=b",
+            "a - b",
+            "a; b, c",
+            "x;y=1",
+            "a; \"b\" - c",
+            "https://h/?a=1&b=-2",
+            "測試；=1",
+        ] {
+            assert_eq!(
+                cell(plain),
+                format!("\"{}\"", plain.replace('"', "\"\"")),
+                "{plain}"
+            );
+        }
+        let mut t = done(0);
+        t.reported_cost = BTreeMap::from([("=1+1".into(), 2.0), ("USD".into(), 1.0)]);
+        t.adapters = vec!["codex".into(), "-x".into()];
+        let csv = to_csv(&[t]);
+        assert!(csv.contains("\"codex;' -x\",\"'=1+1 2; USD 1\""), "{csv}");
     }
 
     #[test]
@@ -1357,6 +1619,16 @@ mod tests {
             2,
             "only the code element: {cell}"
         );
+    }
+
+    #[test]
+    fn markdown_escapes_every_markup_character() {
+        let special = r"&<>|\`*_[]~$";
+        let want: String = special
+            .chars()
+            .map(|c| format!("&#{};", u32::from(c)))
+            .collect();
+        assert_eq!(md_cell(special), format!("<code>{want}</code>"));
     }
 
     #[test]

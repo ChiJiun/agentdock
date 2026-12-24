@@ -11,11 +11,11 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use agentdock_core::metrics::{
-    decode_events, one_line, run_metrics, task_metrics, to_csv, to_markdown, RunSummary,
+    decode_events, one_line_redacted, run_metrics, task_metrics, to_csv, to_markdown, RunSummary,
     TaskMetrics,
 };
 use agentdock_core::redact::Redactor;
-use agentdock_core::EventBody;
+use agentdock_core::{EventBody, EventEnvelope};
 use agentdock_policy::path_scope::lexical::{lexical_check, LexicalResult};
 use agentdock_policy::path_scope::{DenyReason, PathIntent, ScopeDecision, WorkspaceScope};
 use agentdock_store::Store;
@@ -35,7 +35,7 @@ pub enum DogfoodError {
     FolderMissing,
     #[error("the export file would be inside a repository")]
     InsideRepo,
-    #[error("a file with this name already exists")]
+    #[error("a file or folder with this name already exists")]
     FileExists,
     #[error("the export file could not be written")]
     WriteFailed,
@@ -151,11 +151,22 @@ pub(crate) async fn dogfood_export_in(
 
 /// The metrics of every task, and how many tasks have a log they cannot be derived from.
 fn collect(store: &Store, redactor: &Redactor) -> Result<(Vec<TaskMetrics>, usize), DogfoodError> {
-    let read = |_: agentdock_store::Error| DogfoodError::ReadFailed;
+    let tasks = store.tasks().map_err(|_| DogfoodError::ReadFailed)?;
+    measure(
+        tasks.iter().map(|task| store.events_of_task(&task.id)),
+        redactor,
+    )
+}
+
+/// [`collect`] over the event log of each task.
+fn measure(
+    logs: impl IntoIterator<Item = agentdock_store::Result<Vec<EventEnvelope>>>,
+    redactor: &Redactor,
+) -> Result<(Vec<TaskMetrics>, usize), DogfoodError> {
     let mut metrics = Vec::new();
     let mut unmeasured = 0;
-    for task in store.tasks().map_err(read)? {
-        let mut events = decode_events(store.events_of_task(&task.id).map_err(read)?);
+    for log in logs {
+        let mut events = decode_events(log.map_err(|_| DogfoodError::ReadFailed)?);
         // Before `task_metrics` shortens the objective: half a token no longer matches a rule.
         for (_, body) in &mut events {
             redact_texts(body, redactor);
@@ -169,9 +180,8 @@ fn collect(store: &Store, redactor: &Redactor) -> Result<(Vec<TaskMetrics>, usiz
 }
 
 /// Redacts again (older rules may have missed something) every free text the metrics copy.
-/// Invisible characters go first, so none can split a secret.
 fn redact_texts(body: &mut EventBody, redactor: &Redactor) {
-    let clean = |text: &mut String| *text = redactor.redact_text(&one_line(text)).value;
+    let clean = |text: &mut String| *text = one_line_redacted(text, redactor);
     match body {
         EventBody::TaskCreated(p) => {
             clean(&mut p.objective);
@@ -258,6 +268,8 @@ fn write_new(target: &Path, text: &str) -> Result<(), DogfoodError> {
         .open(target)
         .map_err(|e| match e.kind() {
             std::io::ErrorKind::AlreadyExists => DogfoodError::FileExists,
+            // Windows reports an existing folder as "access denied".
+            _ if target.symlink_metadata().is_ok() => DogfoodError::FileExists,
             _ => DogfoodError::WriteFailed,
         })?;
     let written = file
@@ -277,9 +289,7 @@ mod tests {
     use super::*;
     use agentdock_core::payload::task::AutoResumePolicy;
     use agentdock_core::payload::{EmptyPayload, ProjectRegisteredPayload, TaskCreatedPayload};
-    use agentdock_core::{
-        Actor, ActorKind, EventEnvelope, ProjectId, Redaction, TaskId, TaskState, Timestamp,
-    };
+    use agentdock_core::{Actor, ActorKind, ProjectId, Redaction, TaskId, TaskState, Timestamp};
     use agentdock_store::NewEvent;
     use std::collections::BTreeSet;
     use std::sync::Arc;
@@ -308,14 +318,42 @@ mod tests {
             .collect()
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// Removed on drop. Declare it before the state: the state then drops first and closes the
+    /// database, which Windows would not delete while it is open.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // A virus scanner can hold a new file open for a moment.
+            let removed = (0..50).any(|_| {
+                std::fs::remove_dir_all(&self.0).is_ok() || {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    false
+                }
+            });
+            assert!(
+                removed || std::thread::panicking(),
+                "left behind: {:?}",
+                self.0
+            );
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "agent dock 測試-dogfood-{tag}-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
     fn ready_state(dir: &Path) -> AppState {
@@ -455,7 +493,6 @@ mod tests {
             Err("starting".into())
         );
         assert!(!file.exists());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -494,11 +531,20 @@ mod tests {
         std::fs::remove_dir(dir.join("gone")).unwrap();
         let second = sibling.join("second.md");
         assert_eq!(export(&state, "markdown", &second, false), Ok(()));
+        // A root that exists but cannot be used as a folder might still be a repository.
+        let odd = dir.join("not a folder");
+        std::fs::write(&odd, "").unwrap();
+        let unreadable = register(&state, &odd);
+        let third = sibling.join("third.md");
+        assert_eq!(export(&state, "markdown", &third, false), refused);
+        assert!(!third.exists());
+        assert_eq!(export(&state, "markdown", &third, true), Ok(()));
+        let removed = EventBody::ProjectRemoved(EmptyPayload {});
+        append(&state, &unreadable, None, &removed);
         let removed = EventBody::ProjectRemoved(EmptyPayload {});
         append(&state, &project, None, &removed);
         let freed = repo.join("freed.md");
         assert_eq!(export(&state, "markdown", &freed, false), Ok(()));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -513,7 +559,6 @@ mod tests {
         assert_eq!(export(&state, "markdown", &file, false), refused);
         assert!(!file.exists());
         assert_eq!(export(&state, "markdown", &file, true), Ok(()));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -528,6 +573,7 @@ mod tests {
             &state,
             &format!("=1+1 {}\u{200B}{}", &token[..8], &token[8..]),
         );
+        create_task(&state, &format!("{}\n{}", &token[..8], &token[8..]));
         for (format, name) in [("markdown", "log.md"), ("csv", "log.csv")] {
             let file = dir.join(name);
             assert_eq!(export(&state, format, &file, false), Ok(()));
@@ -542,9 +588,8 @@ mod tests {
         );
         assert!(csv.contains("\"'=1+1 "), "{csv}");
         let summary = block_on(dogfood_summary_in(&state)).unwrap();
-        assert_eq!(summary.tasks, 2);
+        assert_eq!(summary.tasks, 3);
         assert!(summary.gate8.no_integrity_errors);
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -558,6 +603,15 @@ mod tests {
             assert_eq!(got, Err("dogfood_file_exists".into()));
         }
         assert_eq!(std::fs::read_to_string(&taken).unwrap(), "mine");
+
+        let folder = dir.join("folder.md");
+        std::fs::create_dir(&folder).unwrap();
+        let got = export(&state, "markdown", &folder, true);
+        assert_eq!(
+            got,
+            Err("dogfood_file_exists".into()),
+            "nothing to do with permissions"
+        );
 
         let code = |format: &str, path: &str| {
             export(&state, format, Path::new(path), true)
@@ -603,7 +657,54 @@ mod tests {
         assert!(!Path::new(plain).exists());
         assert_eq!(code("markdown", &format!("  {plain} ")), "");
         assert!(Path::new(plain).exists());
-        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_copied_text_is_redacted() {
+        let redactor = Redactor::new(&[], &[]);
+        let token = format!("ghp_{}", "0".repeat(36));
+        let mut created = EventBody::TaskCreated(TaskCreatedPayload {
+            objective: token.clone(),
+            state: TaskState::Queued,
+            issue_url: Some(format!("https://example.test/{token}")),
+            branch: None,
+            worktree_path: None,
+            adapter_id: None,
+            auto_resume_policy: AutoResumePolicy {
+                on_quota_reset: false,
+                on_rate_limit: false,
+            },
+        });
+        redact_texts(&mut created, &redactor);
+        let EventBody::TaskCreated(created) = created else {
+            panic!("the same event type")
+        };
+        assert_eq!(created.objective, "[REDACTED:github_token]");
+        assert_eq!(
+            created.issue_url.as_deref(),
+            Some("https://example.test/[REDACTED:github_token]")
+        );
+
+        let usage = serde_json::json!({"usage": {
+            "usage_id": "use_01JDQ001000000000000000001",
+            "task_id": "tsk_01JDQ001000000000000000001",
+            "session_id": "ses_01JDQ001000000000000000001",
+            "source": "provider_reported", "measured_at": "2026-11-17T02:00:00.000Z",
+            "reporter": "acp_usage_update", "scope": "cumulative",
+            "cost": {"amount": 1, "unit": token, "basis": "reported"}}});
+        let mut usage = EventBody::UsageReported(serde_json::from_value(usage).unwrap());
+        redact_texts(&mut usage, &redactor);
+        let EventBody::UsageReported(usage) = usage else {
+            panic!("the same event type")
+        };
+        assert_eq!(usage.usage.cost.unwrap().unit, "[REDACTED:github_token]");
+    }
+
+    #[test]
+    fn a_task_without_a_readable_creation_is_counted_as_unmeasured() {
+        let redactor = Redactor::new(&[], &[]);
+        let (tasks, unmeasured) = measure([Ok(vec![]), Ok(vec![])], &redactor).unwrap();
+        assert_eq!((tasks.len(), unmeasured), (0, 2));
     }
 
     #[test]

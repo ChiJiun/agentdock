@@ -9,7 +9,7 @@ Issue: [#51](https://github.com/ChiJiun/agentdock/issues/51) (release gate 8 and
 1. Use AgentDock for real work, one task per objective. Keep your previous tools installed as a fallback.
 2. Copy [log-template.md](log-template.md) to a folder outside every repository and add one line per task while you still remember it.
 3. Settings → Dogfood shows the current numbers. **Export** writes one row per task as Markdown or CSV. The proposed file is in your Documents folder; a path inside a Git repository or a project folder asks once more, because the file holds task objectives. An existing file is never overwritten.
-4. Read the exported file before you share it. Known secret formats are masked, but an objective can hold private text that no rule knows.
+4. Read the exported file before you share it. Known secret formats are masked, but an objective can hold private text that no rule knows. Where a line break may split a secret, the objective ends with `[REDACTED]`. In a CSV, a `'` in front of a formula character (also after `;` or a comma) keeps a spreadsheet from running it.
 5. Gate 8 needs 10 tasks with the mix below. The self-hosting gate needs 20 to 30 tasks with completion time, human intervention, failure rate and recovery success rate.
 
 ## What counts as a real development task
@@ -20,7 +20,7 @@ A change you wanted anyway, in a repository you use, with a result you accepted 
 
 Each of these counts as 1:
 
-- a prompt you sent after the first prompt AgentDock sent for the task;
+- a prompt you sent after the first prompt AgentDock sent for the task (a hand-over summary for a new session is such a prompt too);
 - an approval or question of the agent you answered (approved, denied, answered or withdrawn);
 - a state change you caused: pause, resume, retry, cancel, "Done — run checks".
 
@@ -38,7 +38,7 @@ Special cases:
 | Number | Meaning |
 |---|---|
 | Wall clock | From creation to the final state. Median and 90th percentile (nearest rank) are over completed tasks. |
-| Active | Time in preparing, running, verifying, review, PR and CI. Waiting for an approval, queued and interrupted time is left out. |
+| Active | Time in preparing, running, verifying, review, PR and CI. Waiting for an approval, queued and interrupted time is left out. After an app crash or exit, the active time ends at the last event before it, not at the next start of the app, so the time AgentDock was closed does not count. Work after that last event is missing. |
 | Failure rate | Failed ÷ (completed + failed + cancelled). |
 | Recovery success rate | Tasks that completed after AgentDock itself was interrupted ÷ tasks that had such an interruption. |
 | Checks failed, then passed | A local check failed, and a later round of checks passed. Running the same check again inside one round is not a repair. |

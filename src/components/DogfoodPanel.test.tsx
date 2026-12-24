@@ -70,7 +70,7 @@ describe('DogfoodPanel', () => {
     expect(pairs).toEqual({
       'Tasks': '12', 'Completed': '10', 'Failed': '1', 'Cancelled': '1', 'Failure rate': '25%',
       'Median time to complete': '0:30:00', '90th percentile time to complete': '1:30:00',
-      'Mean human interventions': '2.5', 'Recovered after an app interruption': '50%', 'Most tasks active at once': '2',
+      'Mean human interventions': '2.5', 'Recovered after an app interruption': '50%', 'Peak number of tasks active at the same time': '2',
     });
     const gate = [...container.querySelectorAll('[data-gate8] li')].map(li => li.textContent);
     expect(gate).toHaveLength(5);
@@ -155,12 +155,46 @@ describe('DogfoodPanel', () => {
     expect(container.querySelector('[role="status"]')!.textContent).toContain('Saved to');
   });
 
+  it('sends the path without the spaces around it', async () => {
+    await mount();
+    await typePath('  D:\\my log.md \t');
+    await click(button('Export'));
+    expect(exportCalls()).toEqual([{ format: 'markdown', path: 'D:\\my log.md', confirmInsideRepo: false }]);
+  });
+
+  it('confirms the path and format it asked about, not later edits', async () => {
+    exporting = async args => {
+      if (!(args as { confirmInsideRepo: boolean }).confirmInsideRepo) throw { code: 'dogfood_inside_repo', message: 'x' };
+      return null;
+    };
+    await mount();
+    await typePath('C:\\src\\repo\\asked.md');
+    await click(button('Export'));
+    await typePath('C:\\src\\repo\\edited.csv');
+    await chooseFormat('csv');
+    expect(dialog()!.textContent).toContain('asked.md');
+    await click(button('Save there anyway'));
+    expect(exportCalls()[1]).toEqual({ format: 'markdown', path: 'C:\\src\\repo\\asked.md', confirmInsideRepo: true });
+  });
+
+  it('moves focus to the path when the backend refuses it', async () => {
+    exporting = async () => { throw { code: 'dogfood_bad_path', message: 'x' }; };
+    await mount();
+    await typePath('log.md');
+    button('Export').focus();
+    await click(button('Export'));
+    expect(exportCalls()).toHaveLength(1);
+    expect(document.activeElement).toBe(pathInput());
+    expect(pathInput().getAttribute('aria-invalid')).toBe('true');
+    expect(document.getElementById(pathInput().getAttribute('aria-describedby')!)!.textContent).toContain('full path');
+  });
+
   it('shows a known failure in its own words and an unknown one as a general failure', async () => {
     exporting = async () => { throw { code: 'dogfood_file_exists', message: 'raw backend text' }; };
     await mount();
     await click(button('Export'));
     const alert = () => container.querySelector('[role="alert"]')!.textContent;
-    expect(alert()).toContain('already exists');
+    expect(alert()).toContain('file or folder with this name already exists');
     expect(alert()).not.toContain('raw backend text');
     exporting = async () => { throw new Error('boom'); };
     await click(button('Export'));

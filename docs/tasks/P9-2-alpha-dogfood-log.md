@@ -62,6 +62,7 @@ New:
 
 - `crates/agentdock-core/src/metrics.rs`
 - `crates/agentdock-core/tests/metrics_fixtures.rs`
+- `crates/agentdock-core/src/text.rs` (`is_hidden`, moved from `verify.rs` so that the metrics and the worktree hold share one list)
 - `crates/agentdock-store/src/events_of_task.rs` (`Store::events_of_task`)
 - `src-tauri/src/commands/dogfood.rs`
 - `src/ipc/dogfood.ts`, `src/ipc/dogfood.test.ts`, `src/components/DogfoodPanel.tsx`, `src/components/DogfoodPanel.test.tsx`
@@ -70,9 +71,9 @@ New:
 - `docs/dogfood/log-template.md`
 - P9-2b: `docs/dogfood/real-agent-walkthrough.md` (§1 P9-2b steps, en with a zh-TW summary, each step's marker, packet and what to record)
 
-Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`; no dialog permission, the path is typed), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/components/SettingsView.tsx` and its test (created by P3-11; the Dogfood section), `src/i18n/messages.ts`, `src/styles.css`.
+Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-orchestrator/src/tasks/verify.rs` (`hidden_in_path` re-exports `is_hidden`), `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`; no dialog permission, the path is typed), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/components/SettingsView.tsx` and its test (created by P3-11; the Dogfood section), `src/i18n/messages.ts`, `src/styles.css`.
 
-Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, agentdock-store, serde, tauri
+Crate deps used: agentdock-core: serde, serde_json; agentdock-orchestrator: agentdock-core; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, agentdock-store, serde, tauri
 
 ## 4. Public types and signatures
 
@@ -132,6 +133,10 @@ Implementation notes (P9-2a, where the code differs from the text above; the cod
 - T17–T19 with actor `user` are not a second intervention: the backend writes them for the same click as the `approval.resolved` before them (§6 `interventions_counted_by_definition` expects 1 for one approval).
 - `reported_cost` adds `increment` amounts and takes the last amount per session and unit of `cumulative` / `snapshot` ones: every adapter reports running totals today, and adding them would count the same money many times.
 - `dogfood_export` also asks when the target is below any folder that has a `.git` (task worktrees, repositories AgentDock does not know), requires the extension of the format, and never overwrites a file.
+- `interrupted{host_crashed}` is written by recovery at the next start of the app, so `active_ms` and `active_intervals` end at the task's last event that recovery did not write (recovery also writes the session, approval and check events before it, with the same late time). Work between that event and the crash is not counted.
+- A `handoff` prompt also starts the intervention count: it is the first prompt AgentDock sends in a session that starts from a summary.
+- The formula guard of the CSV also applies after a `;`, comma or tab inside a cell, because Excel splits at the list separator of the region.
+- Redaction also looks for a secret that a line break or control character splits; the text then ends at that break with `[REDACTED]`.
 
 ## 5. Implementation steps
 
