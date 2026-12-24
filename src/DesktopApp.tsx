@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Bell, Bot, ChevronRight, FileDiff, FolderGit2, Globe2, MonitorCog, PanelRightClose, Plus } from 'lucide-react';
 import { AcceptanceChecklist } from './components/AcceptanceChecklist';
 import { AddProjectDialog } from './components/AddProjectDialog';
@@ -7,6 +7,7 @@ import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPan
 import { CommitDialog } from './components/CommitDialog';
 import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
+import { FailedTaskNotice } from './components/FailedTaskNotice';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
@@ -53,11 +54,17 @@ function storeAdapter(id: string): void {
 type InspectorTab = 'changes' | 'checks' | 'acceptance';
 const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance'];
 
-function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
+function DesktopInspector({ task, commitEpoch, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; commitEpoch: number; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
   const [tab, setTab] = useState<InspectorTab>('changes');
-  const polled = useChecksPolling(task.task_id, tab === 'checks', task.state);
+  const verifying = task.state === 'verifying';
+  const polled = useChecksPolling(task.task_id, tab === 'checks' || verifying, task.state);
   const failed = failedCount(polled.checks);
+  // A check that ends without a state change (failed, held) is seen only here. Not the store version: other tasks bump it constantly.
+  const finished = verifying && polled.loaded ? polled.checks.filter(c => c.state !== 'running').map(c => c.check_id).join() : undefined;
+  // The first list is a baseline: counting it would drop the changes read already in flight.
+  const [ends, setEnds] = useState({ finished, count: 0 });
+  if (ends.finished !== finished) setEnds({ finished, count: ends.count + (ends.finished !== undefined && finished !== undefined ? 1 : 0) });
   const labels: Record<InspectorTab, string> = {
     changes: tr('inspector.changes'),
     checks: failed > 0 ? tr('inspector.checksFailed', { count: failed }) : tr('inspector.checks'),
@@ -82,13 +89,14 @@ function DesktopInspector({ task, onClose, onChanged, onOpenChecksSettings }: { 
       {TAB_ORDER.map(id => <button key={id} id={`inspector-tab-${id}`} role="tab" tabIndex={tab === id ? 0 : -1} aria-selected={tab === id} aria-controls="inspector-pane" onClick={() => setTab(id)}>{labels[id]}</button>)}
     </div>
     <div className="inspector-body" id="inspector-pane" role="tabpanel" aria-labelledby={`inspector-tab-${tab}`}>
-      {tab === 'changes' && <ChangesView taskId={task.task_id} taskState={task.state}/>}
+      {tab === 'changes' && <ChangesView taskId={task.task_id} taskState={task.state} refreshKey={`${task.state}|${commitEpoch}|${ends.count}`}/>}
       {tab === 'checks' && <ChecksTab taskId={task.task_id} taskState={task.state} poll={polled} onOpenSettings={onOpenChecksSettings}/>}
       {tab === 'acceptance' && <AcceptanceChecklist
         key={task.task_id}
         taskId={task.task_id}
         checklist={task.acceptance ?? undefined}
         canDefine={DEFINABLE.includes(task.state)}
+        taskState={task.state}
         onChanged={onChanged}
       />}
     </div>
@@ -116,6 +124,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [addingProject, setAddingProject] = useState(false);
   const [creatingTask, setCreatingTask] = useState<number | null>(null);
   const [commit, setCommit] = useState<{ gen: number; taskId: string } | null>(null);
+  const [commitEpoch, endCommit] = useReducer((n: number) => n + 1, 0);
   const dialogGen = useRef(0);
   /** True from the moment a New task request is sent until its result is handled; no dialog can open or close meanwhile. */
   const createInFlight = useRef(false);
@@ -322,6 +331,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </div></div>
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>
+          <FailedTaskNotice task={task}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>
@@ -340,7 +350,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
-    {showInspector && task !== null && <DesktopInspector task={task} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings('checks', task.project_id)}/>}
+    {showInspector && task !== null && <DesktopInspector task={task} commitEpoch={commitEpoch} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings('checks', task.project_id)}/>}
     {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} initialProjectId={settingsOpen.projectId} onClose={closeSettings} onProjectsChanged={refetch}/>}
     {creatingTask !== null && <CreateTaskForm
       projects={projects}
@@ -358,7 +368,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
       taskTitle={tasks.find(t => t.task_id === commit.taskId)?.title}
       onClose={() => closeCommit()}
       onCommitted={() => onCommitted(commit.gen)}
-      onBusyChange={busy => { commitInFlight.current = busy; }}
+      onBusyChange={busy => { commitInFlight.current = busy; if (!busy) endCommit(); }}
     />}
     {addingProject && <AddProjectDialog outsideInert={false} onAdded={onAdded} onClose={() => setAddingProject(false)}/>}
   </div>;

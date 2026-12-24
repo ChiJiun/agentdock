@@ -32,8 +32,9 @@ use agentdock_integrations::github::read::IssueRow;
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
-    ApprovalService, NewTask, ProjectServices, PublishService, SessionConfig, SystemClock,
-    TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
+    ApprovalService, NewTask, ProjectServices, ProjectUnavailable, PublishService, SessionConfig,
+    SystemClock, TaskDeps, TaskError, TaskService, TaskSettings, TaskTestHooks, TrustGate,
+    DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::trust::TrustStatus;
@@ -142,7 +143,7 @@ struct Opts {
     hooks: TaskTestHooks,
     permission_mode: Option<String>,
     client_fs: bool,
-    /// Known secrets of the app's redactor (the session runtime's own redaction does not know them).
+    /// Known secrets of the app's redactor, which the session runtime also redacts with.
     secrets: Vec<String>,
 }
 
@@ -339,7 +340,11 @@ impl Fx {
                 approvals,
                 trust: self.trust.clone(),
                 redactor: self.redactor.clone(),
-                projects: Arc::new(move |p: &ProjectId| (*p == owner).then(|| services.clone())),
+                projects: Arc::new(move |p: &ProjectId| {
+                    (*p == owner)
+                        .then(|| services.clone())
+                        .ok_or(ProjectUnavailable::NotRegistered)
+                }),
                 adapters: Arc::new(move |id: &AdapterId| {
                     (id.as_str() == ADAPTER && !gone.load(Ordering::SeqCst))
                         .then(|| adapter.lock().unwrap().clone())
@@ -802,6 +807,100 @@ async fn protocol_error_interrupts_with_session_unavailable() {
     assert!(!evs
         .iter()
         .any(|e| e.payload["interruption"]["reason"] == "adapter_disconnected"));
+    assert_eq!(s13.payload["error"]["code"], "line_too_long");
+    assert!(s13.payload["error"].get("message").is_none());
+    assert!(t14.payload["interruption"].get("detail").is_none());
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Alpha.1 acceptance item 6: an agent that answers `session/prompt` with ACP `auth_required`
+/// (-32000) interrupts the task with `auth_required`, and the agent's redacted error text
+/// reaches `interruption.detail` with the rules that fired on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_auth_error_interrupts_with_auth_required_and_detail() {
+    let fx = Fx::new("prompt-auth").await;
+    fx.set_scenario("prompt-auth-required");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s13 = session_change(&evs, &session, "active", "failed").expect("S13");
+    assert_eq!(s13.payload["error"]["code"], "auth_required");
+    let s13_message = s13.payload["error"]["message"].as_str().unwrap();
+    assert!(
+        s13_message.contains("Authentication required"),
+        "{s13_message}"
+    );
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert!(s13.seq < t14.seq);
+    let interruption = &t14.payload["interruption"];
+    assert_eq!(interruption["reason"], "auth_required");
+    assert_eq!(t14.actor.kind.as_str(), "adapter");
+    let detail = interruption["detail"].as_str().unwrap();
+    assert!(detail.contains("Authentication required"), "{detail}");
+    assert!(detail.contains("[REDACTED:"), "{detail}");
+    let token = format!("ghp_{}", "0".repeat(36));
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains(&token), "{json}");
+    }
+    let rules = &t14.redaction.applied_rules;
+    assert!(!s13.redaction.applied_rules.is_empty());
+    for rule in &s13.redaction.applied_rules {
+        assert!(rules.contains(rule), "{rules:?}");
+    }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A prompt error that is not `auth_required` keeps `session_unavailable` and still carries the
+/// agent's error text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_error_interrupt_carries_detail() {
+    let fx = Fx::new("prompt-error").await;
+    fx.set_scenario("prompt-error");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s13 = session_change(&evs, &session, "active", "failed").expect("S13");
+    assert_eq!(s13.payload["error"]["code"], "prompt_failed");
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert_eq!(t14.payload["interruption"]["reason"], "session_unavailable");
+    let detail = t14.payload["interruption"]["detail"].as_str().unwrap();
+    assert!(detail.contains("-32603: boom"), "{detail}");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The agent's reason is only in the JSON-RPC `error.data`. It reaches `interruption.detail`, and
+/// one redactor holds the app's known secrets: a pattern rule that runs before them would keep
+/// the tail of a secret (`Bearer abcdefgh!tail-of-the-secret`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_error_data_reaches_the_interrupt_detail_redacted() {
+    let opts = Opts {
+        secrets: vec!["abcdefgh!tail-of-the-secret".into()],
+        ..Opts::default()
+    };
+    let fx = Fx::with("prompt-error-data", opts).await;
+    fx.set_scenario("prompt-error-data");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert_eq!(t14.payload["interruption"]["reason"], "session_unavailable");
+    let detail = t14.payload["interruption"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("Internal error: connect ECONNREFUSED api.example.test:443"),
+        "{detail}"
+    );
+    assert!(detail.contains("token [REDACTED:github_token]"), "{detail}");
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains("ghp_0"), "{json}");
+        assert!(!json.contains("tail-of-the-secret"), "{json}");
+    }
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
@@ -983,6 +1082,58 @@ async fn cancel_then_agent_exits_before_turn_end() {
     assert!(!evs
         .iter()
         .any(|e| is_task_change(e) && e.payload["to"] == "interrupted"));
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// An agent that needs a sign-in answers `session/new` with ACP `auth_required` (-32000): the task
+/// fails (T10) with that code and the agent's redacted error, both listed on the task row until a
+/// retry leaves `failed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn launch_auth_error_fails_with_auth_required_and_the_agents_error() {
+    let opts = Opts {
+        secrets: vec!["abcdefgh!tail-of-the-secret".into()],
+        ..Opts::default()
+    };
+    let fx = Fx::with("launch-auth", opts).await;
+    fx.set_scenario("auth-required");
+    let task = fx.create("SAY: ok").await;
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s03 = session_change(&evs, &session, "starting", "failed").expect("S03");
+    assert_eq!(s03.payload["error"]["code"], "auth_required");
+    let t10 = task_change_to(&evs, "failed").unwrap();
+    assert!(s03.seq < t10.seq);
+    assert_eq!(t10.payload["trigger"], "preparation_failed");
+    let failure = &t10.payload["failure"];
+    assert_eq!(failure["code"], "auth_required");
+    let message = failure["message"].as_str().unwrap();
+    assert!(
+        message.contains("-32000: Authentication required: connect ECONNREFUSED"),
+        "{message}"
+    );
+    assert!(
+        message.contains("token [REDACTED:github_token]"),
+        "{message}"
+    );
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains("ghp_0"), "{json}");
+        assert!(!json.contains("tail-of-the-secret"), "{json}");
+    }
+    assert!(!s03.redaction.applied_rules.is_empty());
+    for rule in &s03.redaction.applied_rules {
+        assert!(t10.redaction.applied_rules.contains(rule), "{rule}");
+    }
+    let listed = |task| fx.store.task(task).unwrap().unwrap().failure;
+    assert_eq!(serde_json::to_value(listed(&task)).unwrap(), *failure);
+
+    fx.set_scenario("scripted");
+    fx.svc().retry(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Running).await;
+    assert_eq!(listed(&task), None);
+    fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
@@ -1784,7 +1935,10 @@ fn abandon_interrupted_task_closes_sessions() {
         let t45 = task_change_to(&evs, "failed").unwrap();
         assert_eq!(t45.payload["from"], "interrupted");
         assert_eq!(t45.payload["trigger"], "abandoned");
-        assert_eq!(t45.payload["failure"]["code"], "abandoned_by_user");
+        assert_eq!(
+            t45.payload["failure"],
+            serde_json::json!({"code": "abandoned_by_user"})
+        );
         assert_eq!(t45.actor.kind.as_str(), "user");
         let s21 = session_change(&evs, &old, "disconnected", "closed").expect("S21");
         assert_eq!(s21.payload["trigger"], "abandoned");
@@ -4455,6 +4609,15 @@ async fn repair_relaunch_launch_failure_fails_task() {
     let t15 = task_change_to(&evs, "failed").unwrap();
     assert_eq!(t15.payload["from"], "running");
     assert_eq!(t15.payload["failure"]["code"], "launch_failed");
+    // The session's own failure message, as in T10, not the wrapping launch error.
+    let s03 = find(&evs, |e| {
+        e.event_type.as_str() == "session.state_changed" && e.payload["trigger"] == "launch_failed"
+    })
+    .unwrap();
+    assert_eq!(
+        t15.payload["failure"]["message"],
+        s03.payload["error"]["message"]
+    );
     assert_eq!(t15.actor.kind.as_str(), "orchestrator");
     assert!(t22.seq < t15.seq);
     assert_eq!(prompts(&evs).len(), 1, "no repair prompt was sent");
@@ -4526,6 +4689,10 @@ async fn undelivered_repair_prompt_is_resent_once_on_resume() {
                 secrets: vec![secret.to_owned()],
                 ..hooks(TaskTestHooks {
                     ensure_ended: Some(hold),
+                    // Only the prompt's own redaction may remove the secret from its text.
+                    edit_launch: Some(Arc::new(|cfg: &mut SessionConfig| {
+                        cfg.redactor = Arc::new(Redactor::new(&[], &[]));
+                    })),
                     ..TaskTestHooks::default()
                 })
             },

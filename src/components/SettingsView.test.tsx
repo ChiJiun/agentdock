@@ -9,6 +9,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import App from '../App';
 import { SettingsView, SETTINGS_SECTIONS } from './SettingsView';
 import { LanguageProvider } from '../i18n/context';
+import policyFixture from '../../src-tauri/tests/fixtures/ipc/policy_settings_view.json';
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -60,7 +61,7 @@ afterEach(() => {
 
 describe('SettingsView', () => {
   it('has the Agents section, which renders AdapterSettings, and closes on Escape', async () => {
-    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'checks', 'projects', 'updates']);
+    expect([...SETTINGS_SECTIONS]).toEqual(['agents', 'checks', 'projects', 'approvals', 'updates']);
     desktop();
     const onClose = vi.fn();
     await mount(<LanguageProvider locale="en-US"><SettingsView onClose={onClose}/></LanguageProvider>);
@@ -73,6 +74,21 @@ describe('SettingsView', () => {
     expect(dialog.querySelector('[data-adapter-settings]')).not.toBeNull();
     await act(async () => dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('the Approvals section renders PolicySettings and has its own nav entry', async () => {
+    desktop();
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: unknown) => {
+      if (command === 'policy_settings_load') return policyFixture.view;
+      return base(command, args);
+    });
+    await mount(<LanguageProvider locale="en-US"><SettingsView initialSection="approvals" onClose={() => undefined}/></LanguageProvider>);
+    const dialog = container!.querySelector<HTMLElement>('[role="dialog"]')!;
+    const tab = [...dialog.querySelectorAll('nav button')].find(b => b.textContent === 'Approvals');
+    expect(tab?.getAttribute('aria-current')).toBe('page');
+    expect(dialog.querySelector('[data-policy-settings]')).not.toBeNull();
+    expect(dialog.querySelectorAll('input[role="switch"]')).toHaveLength(3);
   });
 
   it('the Updates section shows the current version and the auto-check switch', async () => {

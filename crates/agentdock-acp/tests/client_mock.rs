@@ -450,7 +450,7 @@ async fn prompt_error_is_agent_error() {
     let h = start("prompt-error").await;
     let err = h.conn.prompt(&h.session, "x").await.unwrap_err();
     assert!(
-        matches!(&err, AcpError::Agent { code: -32603, message } if message == "boom"),
+        matches!(&err, AcpError::Agent { code: -32603, message, data: None } if message == "boom"),
         "{err:?}"
     );
     h.finish().await;

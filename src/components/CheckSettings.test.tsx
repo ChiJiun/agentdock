@@ -7,6 +7,7 @@ vi.mock('@tauri-apps/api/event', () => ({ listen: tauri.listen }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/check_settings_view.json';
+import policyFixture from '../../src-tauri/tests/fixtures/ipc/policy_settings_view.json';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
@@ -562,6 +563,16 @@ describe('SettingsView Checks section', () => {
     expect(field(0, 'name').value).toBe('cargo test');
     await click(tab(en['settings.section.agents']));
     expect(confirmDialog()).toBeNull();
+  });
+
+  it('leaving for Approvals with unsaved edits asks first too', async () => {
+    handlers.policy_settings_load = () => policyFixture.view;
+    await dirty();
+    await click(tab(en['settings.section.approvals']));
+    expect(q('[data-policy-settings]')).toBeNull();
+    await click(button(en['checkSettings.confirm.discard']));
+    expect(q('[data-check-settings]')).toBeNull();
+    expect(q('[data-policy-settings]')).not.toBeNull();
   });
 
   const tabKey = async (shiftKey = false) => {
