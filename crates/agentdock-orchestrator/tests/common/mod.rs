@@ -25,6 +25,7 @@ use agentdock_core::payload::{
     ApprovalRequestedPayload, ApprovalResolvedPayload, SessionStateChangedPayload,
     TaskCreatedPayload, TaskStateChangedPayload,
 };
+use agentdock_core::redact::Redactor;
 use agentdock_core::{
     acp_permission_fingerprint, Actor, ActorKind, AdapterId, ApprovalId, ApprovalReturnState,
     ApprovalScope, ApprovalSource, AuthorityId, EventBody, EventEnvelope, InterruptionReason,
@@ -397,6 +398,7 @@ impl Env {
             cwd: self.workdir.clone(),
             limits: OutputLimits::default(),
             on_limit: LimitAction::Truncated,
+            redactor: Arc::new(Redactor::new(&[], &[])),
             known_secrets: vec![],
             timeouts: AcpTimeouts {
                 initialize: Duration::from_secs(20),
@@ -407,6 +409,7 @@ impl Env {
             permission_mode: None,
             client_fs: false,
             agent_config_paths: vec![],
+            dispatch_gate: None,
         }
     }
 
@@ -1081,3 +1084,4 @@ pub fn applied_rules(evs: &[&EventEnvelope]) -> BTreeSet<String> {
         .flat_map(|e| e.redaction.applied_rules.iter().cloned())
         .collect()
 }
+pub mod task_fx;

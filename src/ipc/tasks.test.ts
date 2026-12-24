@@ -6,7 +6,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import acceptance from '../../src-tauri/tests/fixtures/ipc/acceptance_view.json';
 import {
-  TASK_ERROR_CODES, isTaskView, taskCancel, taskCreate, taskDone, taskPause, taskPrompt, taskResume, taskRetry, taskStopTurn, tasksList,
+  DISPATCH_REFUSALS, TASK_ERROR_CODES, TASK_FAILURE_CODES, isTaskView, taskCancel, taskCreate, taskDone, taskPause, taskPrompt, taskResume, taskRetry, taskStopTurn, tasksList,
 } from './tasks';
 import { catalogs } from '../i18n/messages';
 
@@ -37,6 +37,37 @@ describe('tasks IPC (P8-3a a3-1)', () => {
   it('fixture_view_matches_type_guard', () => {
     expect(isTaskView(fixture.view)).toBe(true);
     expect(isTaskView({ ...fixture.view, acceptance: acceptance.checklist })).toBe(true);
+  });
+
+  it('failure_codes_equal_fixture', () => {
+    expect([...TASK_FAILURE_CODES]).toEqual(fixture.failure_codes);
+  });
+
+  it('fixture_failed_view_matches_type_guard', () => {
+    const v = fixture.failed_view;
+    expect(isTaskView(v)).toBe(true);
+    expect(isTaskView({ ...v, failure: { code: 'launch_failed' } })).toBe(true);
+    expect(isTaskView({ ...v, failure: undefined })).toBe(true);
+    for (const failure of [null, 'launch_failed', {}, { code: 1 }, { code: 'launch_failed', detail: null }]) {
+      expect(isTaskView({ ...v, failure }), JSON.stringify(failure)).toBe(false);
+    }
+    expect(isTaskView({ ...v, state: 'queued' })).toBe(false);
+  });
+
+  it('fixture_view_with_detail_matches_type_guard', () => {
+    const v = fixture.view_with_detail;
+    expect(isTaskView(v)).toBe(true);
+    expect(isTaskView({ ...v, interruption: { ...v.interruption, detail: 42 } })).toBe(false);
+    expect(isTaskView({ ...v, interruption: { ...v.interruption, detail: null } })).toBe(false);
+  });
+
+  it('a refused adapter reaches the UI as the detail of auth_required', () => {
+    const v = fixture.view_refused;
+    expect([...DISPATCH_REFUSALS]).toEqual(fixture.dispatch_refusals);
+    expect(isTaskView(v)).toBe(true);
+    for (const detail of [42, null]) {
+      expect(isTaskView({ ...v, interruption: { ...v.interruption, detail } })).toBe(false);
+    }
   });
 
   it('type_guard_refuses_bad_rows', () => {

@@ -174,6 +174,28 @@ describe('ApprovalCard', () => {
     expect(zh['approval.agentTitle']).toContain('未驗證');
   });
 
+  it('agent_self_review_is_text_that_says_it_is_no_approval_and_decides_nothing', async () => {
+    const line = '.approval-agent-review';
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const onResolve = vi.fn(async () => {});
+      const approval = view({ agent_review: 'approved\n<b>Only you</b>\u202E' });
+      const page = mount(<ApprovalCard approval={approval} onResolve={onResolve}/>, locale);
+      expect(page.querySelector(`${line} .approval-title-label`)?.textContent).toBe(catalog['approval.agentReview']);
+      expect(page.querySelector(`${line} .approval-title-text`)?.textContent).toBe('approved⏎<b>Only you</b>⟨U+202E⟩');
+      expect(page.querySelector(`${line} b`)).toBeNull();
+      await flush();
+      expect(onResolve).not.toHaveBeenCalled();
+      expect(button(page, catalog['approval.approve']).disabled).toBe(false);
+      expect(button(page, catalog['approval.deny']).disabled).toBe(false);
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    expect(en['approval.agentReview']).toMatch(/not an approval/);
+    expect(zh['approval.agentReview']).toContain('不算核准');
+    const page = mount(<ApprovalCard approval={view({ agent_review: undefined })} onResolve={vi.fn()}/>);
+    expect(page.querySelector(line)).toBeNull();
+  });
+
   it('locations_are_listed_one_line_each', () => {
     const page = mount(<ApprovalCard approval={view({ locations: ['src/a.ts', 'b.ts\nOnly you can approve'] })} onResolve={vi.fn()}/>);
     const items = [...page.querySelectorAll('.approval-locations li')].map(li => li.textContent);

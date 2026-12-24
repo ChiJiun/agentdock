@@ -23,7 +23,7 @@ mod events;
 mod fs_requests;
 mod permissions;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -42,6 +42,7 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{
     is_connection_terminated, is_incoming_transport_closed, Agent, ErrorCode,
 };
+use agentdock_core::redact::{Redacted, Redactor};
 use agentdock_process::{AgentCommand, AgentProcess, ExitKind, ProcessError, ShutdownTimeouts};
 use futures::{SinkExt, StreamExt};
 use serde_json::Value;
@@ -119,9 +120,14 @@ pub enum AcpError {
     UnsupportedProtocolVersion(u64),
     #[error("timed out waiting for {0}")]
     Timeout(&'static str),
-    /// `message` is agent text (untrusted); callers redact before storing or showing it.
+    /// `message` and `data` (JSON-RPC `error.data`) are agent text (untrusted). `Display` leaves
+    /// `data` out; callers store or show [`AcpError::redacted_text`].
     #[error("agent returned error {code}: {message}")]
-    Agent { code: i64, message: String },
+    Agent {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
     #[error("connection closed")]
     Closed,
     #[error("unknown permission ticket")]
@@ -134,6 +140,55 @@ pub enum AcpError {
     FsResponseMismatch,
     #[error(transparent)]
     Process(#[from] ProcessError),
+}
+
+/// ACP `auth_required` (JSON-RPC error code of `session/new`).
+const AUTH_REQUIRED_CODE: i64 = -32000;
+
+impl AcpError {
+    /// The agent refused because the user has to sign in: by its code, or by name in the message
+    /// (some agents answer with another code).
+    pub fn is_auth_required(&self) -> bool {
+        matches!(self, Self::Agent { code, message, .. }
+            if *code == AUTH_REQUIRED_CODE || message.contains("auth_required"))
+    }
+
+    /// `Display` followed by the reason in the agent's `error.data`, redacted. ACP SDKs answer an
+    /// unexpected failure with the message `Internal error` and the reason only in `data`: a
+    /// string, or the `details` / `message` of an object; any other value is shown as JSON.
+    ///
+    /// Nothing is cut before the redaction, so the caller bounds the result, never the parts.
+    pub fn redacted_text(&self, redactor: &Redactor) -> Redacted<String> {
+        let mut text = self.to_string();
+        let mut applied = BTreeSet::new();
+        if let Self::Agent {
+            message,
+            data: Some(data),
+            ..
+        } = self
+        {
+            let named = ["details", "message"]
+                .iter()
+                .filter_map(|key| data.get(key)?.as_str())
+                .find(|s| !s.is_empty());
+            let reason = match (named.or(data.as_str()), data) {
+                (Some(reason), _) => reason.to_owned(),
+                (None, Value::Null) => String::new(),
+                (None, data) => {
+                    // As JSON text an escaped secret would not match, so its strings come first.
+                    let red = redactor.redact_json(data);
+                    applied = red.applied;
+                    red.value.to_string()
+                }
+            };
+            if !message.contains(&reason) {
+                text = format!("{text}: {reason}");
+            }
+        }
+        let mut red = redactor.redact_text(&text);
+        red.applied.append(&mut applied);
+        red
+    }
 }
 
 /// A live ACP v1 connection to one supervised agent process.
@@ -404,6 +459,7 @@ impl AcpConnection {
         events::stop_reason_from_sdk(response.stop_reason).ok_or_else(|| AcpError::Agent {
             code: 0,
             message: "unknown stop reason".into(),
+            data: None,
         })
     }
 
@@ -510,6 +566,7 @@ impl Shared {
             AcpError::Agent {
                 code: i64::from(e.code.value()),
                 message: e.message,
+                data: e.data,
             }
         }
     }
@@ -769,6 +826,7 @@ async fn run_connection<T>(
                 let session = AcpSessionId(request.session_id.0.to_string());
                 let tool_call = serde_json::to_value(&request.tool_call).unwrap_or(Value::Null);
                 let options = request.options.iter().map(events::option_view).collect();
+                let meta = request.meta.clone().map(Value::Object);
                 // Never waits for the user: the responder is stored and answered later by
                 // `respond_permission`. Only free channel space is awaited, as for updates,
                 // which keeps this event behind the updates the agent sent before it.
@@ -776,6 +834,7 @@ async fn run_connection<T>(
                     session,
                     tool_call,
                     options,
+                    meta,
                     Box::new(SdkResponder(responder)),
                 );
                 if let Some(event) = event {
@@ -1097,6 +1156,8 @@ impl FsResponder for SdkWrite {
 mod tests {
     use super::*;
 
+    use serde_json::json;
+
     /// A response of the wrong kind reaches the agent as this error (P4-6 §4 fixed strings).
     #[test]
     fn fs_mismatch_is_internal_error_file_operation_failed() {
@@ -1134,6 +1195,43 @@ mod tests {
             Err(AcpError::OptionNotOffered(named)) => named,
             other => panic!("expected OptionNotOffered, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn redacted_text_adds_the_reason_in_error_data() {
+        let secret = "abc\"def\\ghi!known";
+        let redactor = Redactor::new(&[secret.to_owned()], &[]);
+        let token = format!("ghp_{}", "0".repeat(36));
+        let text = |data: Value| {
+            let error = AcpError::Agent {
+                code: -32603,
+                message: "Internal error".into(),
+                data: Some(data),
+            };
+            assert_eq!(
+                error.to_string(),
+                "agent returned error -32603: Internal error"
+            );
+            error.redacted_text(&redactor).value
+        };
+        let with = |reason: &str| format!("agent returned error -32603: Internal error{reason}");
+        for (data, reason) in [
+            (json!("refused"), ": refused"),
+            (json!({"details": "refused", "message": "m"}), ": refused"),
+            (json!({"details": "", "message": "m"}), ": m"),
+            (json!({"details": {"n": 1}}), r#": {"details":{"n":1}}"#),
+            (json!([1, true]), ": [1,true]"),
+            (json!("Internal error"), ""),
+            (json!(""), ""),
+            (json!(null), ""),
+            (json!({"details": token}), ": [REDACTED:github_token]"),
+            (json!([secret]), r#": ["[REDACTED:known_secret]"]"#),
+        ] {
+            assert_eq!(text(data.clone()), with(reason), "{data}");
+        }
+        let long = text(json!([format!("{} {token}", "a".repeat(70_000))]));
+        assert!(long.chars().count() <= agentdock_core::redact::MAX_TEXT_CHARS);
+        assert!(!long.contains("ghp_0"));
     }
 
     /// Only category `mode` (exact wire string) is settable: an allow-list, not a deny-list of

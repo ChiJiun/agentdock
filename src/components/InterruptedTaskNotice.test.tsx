@@ -6,11 +6,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import trust from '../../src-tauri/tests/fixtures/ipc/trust_view.json';
-import { InterruptedTaskNotice, REASON_KEYS } from './InterruptedTaskNotice';
+import { InterruptedTaskNotice, REASON_KEYS, REFUSAL_KEYS } from './InterruptedTaskNotice';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { INTERRUPTION_REASONS, RESUME_PHASES, TASK_STATES, type InterruptionReason } from '../ipc/contract';
-import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
+import { DISPATCH_REFUSALS, TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
 import { TRUST_ERROR_CODES } from '../ipc/trust';
 import { catalogs } from '../i18n/messages';
 
@@ -119,6 +119,68 @@ describe('InterruptedTaskNotice', () => {
     }
   });
 
+  it('agent_detail_is_shown_as_plain_text_below_the_reason', async () => {
+    const withDetail = fixture.view_with_detail as TaskView;
+    const detail = withDetail.interruption!.detail!;
+    const { page } = await render(withDetail, vi.fn(), 'zh-TW');
+    const lines = [...page.querySelectorAll('p')].map(p => p.textContent);
+    expect(lines.slice(0, 2)).toEqual(['已中斷：agent 需要你重新登入。', `詳細資訊：${detail}`]);
+    expect(button(page, '繼續任務')).toBeDefined();
+    expect(button(page, '取消任務')).toBeDefined();
+    await rerender({ ...withDetail, interruption: { ...withDetail.interruption!, detail: '<img src=x onerror=alert(1)>' } });
+    expect(page.querySelector('img')).toBeNull();
+    expect(page.textContent).toContain('Details: <img src=x onerror=alert(1)>');
+  });
+
+  it('no_detail_line_without_detail', async () => {
+    const { page } = await render(interrupted('auth_required'));
+    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual(['Interrupted: the agent needs you to sign in.']);
+    expect(page.textContent).not.toContain('Details:');
+    expect(button(page, 'Resume task')).toBeDefined();
+    expect(button(page, 'Cancel task')).toBeDefined();
+  });
+
+  it('empty_detail_shows_no_detail_line', async () => {
+    const task = interrupted('auth_required');
+    const { page } = await render({ ...task, interruption: { ...task.interruption!, detail: '' } });
+    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual(['Interrupted: the agent needs you to sign in.']);
+  });
+
+  it('detail_with_placeholder_and_replacement_patterns_is_shown_verbatim', async () => {
+    const task = interrupted('auth_required');
+    const detail = 'bad template {detail} $& $1 $$';
+    const { page } = await render({ ...task, interruption: { ...task.interruption!, detail } });
+    expect(page.querySelector('.interrupted-detail')?.textContent).toBe(`Details: ${detail}`);
+  });
+
+  it('a refused adapter points to the settings, never to a sign-in', async () => {
+    const auth = (detail: string | undefined, reason: InterruptionReason = 'auth_required'): TaskView =>
+      ({ ...base, state: 'interrupted', interruption: { reason, phase: RESUME_PHASES[0], detail } });
+    const text = async (task: TaskView, locale: Locale) => {
+      const { page } = await render(task, vi.fn(), locale);
+      expect(page.querySelectorAll('button')).toHaveLength(2);
+      const shown = page.querySelector('p')?.textContent;
+      const code = DISPATCH_REFUSALS.some(refusal => refusal === task.interruption?.detail) && task.interruption?.reason === 'auth_required';
+      expect(page.querySelector('.interrupted-detail') === null).toBe(code || task.interruption?.detail === undefined);
+      act(() => root?.unmount());
+      container?.remove();
+      return shown;
+    };
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const catalog = catalogs[locale];
+      for (const refusal of DISPATCH_REFUSALS) {
+        const shown = await text(auth(refusal), locale);
+        expect(shown).toBe(catalog[REFUSAL_KEYS[refusal]]);
+        expect(shown).toMatch(locale === 'en-US' ? /Settings → Agents/ : /設定 → Agent/);
+        expect(shown).not.toBe(catalog['tasks.interrupted.auth_required']);
+        expect(await text(auth(refusal, 'user_paused'), locale)).toBe(catalog['tasks.interrupted.user_paused']);
+      }
+      for (const other of [undefined, 'token expired', 'constructor']) {
+        expect(await text(auth(other), locale)).toBe(catalog['tasks.interrupted.auth_required']);
+      }
+    }
+  });
+
   it('renders_nothing_unless_interrupted', async () => {
     for (const state of TASK_STATES.filter(s => s !== 'interrupted')) {
       for (const interruption of [null, { reason: 'user_paused' as const, phase: RESUME_PHASES[0] }]) {
@@ -183,6 +245,26 @@ describe('InterruptedTaskNotice', () => {
     await click([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Resume task'));
     expect(calls('task_resume')).toEqual([['task_resume', { taskId: base.task_id }]]);
     expect(onChanged).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(['en-US', 'zh-TW'] as const)('after the write the focus is on the "trusted" text, not on "Resume task" (%s)', async locale => {
+    let finish: () => void = () => {};
+    answer(async () => trust.needs_confirmation, () => new Promise<void>(r => { finish = r; }));
+    const t = catalogs[locale];
+    const { page } = await render(interrupted(TRUST), vi.fn(), locale);
+    await click(button(page, t['tasks.action.reviewTrust']));
+    const dialog = page.querySelector('[role="dialog"]') as HTMLElement;
+    const trustNode = button(dialog, t['trust.trust'])!;
+    await click(trustNode);
+    expect(trustNode.disabled).toBe(true);
+    expect(trustNode.textContent).toBe(t['trust.trusting']);
+    await act(async () => { finish(); });
+    expect(trustNode.isConnected).toBe(false);
+    const resume = button(dialog, t['trust.resume']);
+    expect(resume).toBeDefined();
+    expect(resume).not.toBe(trustNode);
+    expect(document.activeElement?.textContent).toBe(t['trust.trusted']);
+    expect(document.activeElement?.tagName).not.toBe('BUTTON');
   });
 
   it('reopen_after_close_rescans', async () => {

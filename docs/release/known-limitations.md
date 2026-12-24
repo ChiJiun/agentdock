@@ -27,6 +27,7 @@ AgentDock `v0.1.0-alpha` is an early alpha. This list is meant to be honest, not
 
 - No remote execution, no CI cache, and AgentDock is not a fully autonomous agent: a human approves risky operations and the pull request.
 - An agent's own bypass / full-access modes are **not** policy-enforced by AgentDock. The "Policy not enforced" indicator is not implemented yet ([#26](https://github.com/ChiJiun/agentdock/issues/26)); do not rely on AgentDock to block an agent that you run in such a mode.
+- **Antigravity CLI (experimental, not in `v0.1.0-alpha.1`; planned for the next alpha): files in the system temp folder.** agy can read and write there without a permission request. Measured with agy 1.5.30 on Windows 11 in `default` mode; other versions were not tested, and other places may not ask either. AgentDock cannot see or stop it, so do not keep secrets in the temp folder. Details: [Antigravity CLI](../compatibility/acp-agents.md#antigravity-cli-agy-acp-experimental-p3-12).
 - External sessions cannot be reattached. After a restart AgentDock shows the real recorded state and does not claim that a session which cannot be resumed was resumed.
 - No subscription quota or usage display. This is by design: the external agent owns its runtime, and AgentDock does not invent quota numbers.
 - Agents running inside WSL are not supported (ADR-0002 WT-11).

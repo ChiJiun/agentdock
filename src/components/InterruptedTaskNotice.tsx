@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import type { InterruptionReason } from '../ipc/contract';
-import { taskCancel, taskResume, type TaskView } from '../ipc/tasks';
+import { taskCancel, taskResume, type DispatchRefusal, type TaskView } from '../ipc/tasks';
 import { WorkspaceTrustDialog } from './WorkspaceTrustDialog';
 import { useTaskActionRunner } from './TaskActions';
 
@@ -22,6 +22,18 @@ export const REASON_KEYS: Record<InterruptionReason, MessageKey> = {
   workspace_trust_required: 'attention.safetyStop.workspaceTrustRequired',
 };
 
+/** `auth_required` because of the adapter's entry (P3-12): the way out is in the settings, not a sign-in. */
+export const REFUSAL_KEYS: Record<DispatchRefusal, MessageKey> = {
+  adapter_not_allowed: 'tasks.interrupted.adapterNotAllowed',
+  adapter_terms_unconfirmed: 'tasks.interrupted.adapterTermsUnconfirmed',
+};
+
+function refusalKey({ reason, detail }: NonNullable<TaskView['interruption']>): MessageKey | undefined {
+  return reason === 'auth_required' && detail !== undefined && Object.hasOwn(REFUSAL_KEYS, detail)
+    ? REFUSAL_KEYS[detail as DispatchRefusal]
+    : undefined;
+}
+
 /**
  * The way out of every `interrupted` task (P8-3 step 11): "Resume task" and "Cancel task" at all
  * times, plus "Review workspace trust" for `workspace_trust_required`. Nothing resumes on its own.
@@ -32,8 +44,9 @@ export function InterruptedTaskNotice({ task, onChanged }: { task: TaskView; onC
   const [dialogFor, setDialogFor] = useState<string | null>(null);
   const reviewButton = useRef<HTMLButtonElement>(null);
   const openedFor = useRef<string | null>(null);
-  const interrupted = task.state === 'interrupted' && task.interruption !== null;
-  const reason = task.interruption?.reason;
+  const interruption = task.state === 'interrupted' ? task.interruption : null;
+  const interrupted = interruption !== null;
+  const reason = interruption?.reason;
   const dialogOpen = interrupted && reason === 'workspace_trust_required' && dialogFor === task.task_id;
   useEffect(() => {
     setDialogFor(null);
@@ -46,13 +59,15 @@ export function InterruptedTaskNotice({ task, onChanged }: { task: TaskView; onC
       openedFor.current = null;
     }
   }, [dialogOpen, task.task_id]);
-  if (!interrupted || reason === undefined) return null;
+  if (interruption === null) return null;
+  const refused = refusalKey(interruption);
   const resume = async (returnFocus?: HTMLElement) => {
     setDialogFor(null);
     await run(() => taskResume(task.task_id), returnFocus ?? reviewButton.current);
   };
   return <section className="interrupted-notice" role="region" aria-label={tr('tasks.interrupted.title')}>
-    <p>{tr(REASON_KEYS[reason])}</p>
+    <p>{tr(refused ?? REASON_KEYS[interruption.reason])}</p>
+    {refused === undefined && interruption.detail && <p className="interrupted-detail">{tr('tasks.interrupted.detail', { detail: interruption.detail })}</p>}
     <div className="composer-buttons">
       {reason === 'workspace_trust_required' &&
         <button type="button" className="secondary-button" ref={reviewButton} disabled={busy} onClick={() => setDialogFor(task.task_id)}>{tr('tasks.action.reviewTrust')}</button>}

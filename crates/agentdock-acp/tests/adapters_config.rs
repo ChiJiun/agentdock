@@ -50,6 +50,7 @@ fn adapter(id: &str, launch: Launch) -> AdapterConfig {
         extra_env: vec![],
         permission_mode: None,
         client_fs: false,
+        terms_ack_version: None,
     }
 }
 

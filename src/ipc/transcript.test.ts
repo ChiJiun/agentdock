@@ -67,7 +67,7 @@ describe('transcript IPC (P8-6a)', () => {
     expect(fixture.single.filter(v => v.live)).toHaveLength(1);
     expect(fixture.sessions.filter(v => v.live).map(v => v.role)).toEqual(['repair']);
     for (const bad of [
-      { role: 'boss' }, { state: 'zombie' }, { supersedes_session_id: null }, { outcome: null }, { outcome: 3 },
+      { role: 'boss' }, { state: 'zombie' }, { supersedes_session_id: null }, { outcome: null }, { outcome: 3 }, { prompt_waiting: 1 },
     ]) {
       expect(isTaskSessionView({ ...fixture.single[0], ...bad })).toBe(false);
     }

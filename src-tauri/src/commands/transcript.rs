@@ -26,6 +26,9 @@ pub struct TaskSessionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<SessionOutcome>,
     pub live: bool,
+    /// A prompt was handed over whose turn has not started; `task_stop_turn` withdraws it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_waiting: bool,
 }
 
 /// Every error code of this module's commands. IPC-only: the authority is this
@@ -84,7 +87,22 @@ pub async fn task_sessions(
     task_id: String,
 ) -> Result<Vec<TaskSessionView>, IpcError> {
     let ready = state.ready()?;
-    when_ready(&state, move || task_sessions_of(&ready.store, &task_id)).await
+    when_ready(&state, move || {
+        let views = task_sessions_of(&ready.store, &task_id)?;
+        Ok(mark_waiting(views, |id| ready.tasks.prompt_waiting(id)))
+    })
+    .await
+}
+
+/// Sets `prompt_waiting` of the live session; it is not in the store.
+pub fn mark_waiting(
+    mut views: Vec<TaskSessionView>,
+    waiting: impl Fn(&SessionId) -> bool,
+) -> Vec<TaskSessionView> {
+    for view in views.iter_mut().filter(|view| view.live) {
+        view.prompt_waiting = waiting(&view.session_id);
+    }
+    views
 }
 
 pub fn task_sessions_of(store: &Store, task_id: &str) -> Result<Vec<TaskSessionView>, IpcError> {
@@ -117,6 +135,7 @@ pub fn session_views(rows: Vec<TaskSessionRow>) -> Vec<TaskSessionView> {
     rows.into_iter()
         .map(|r| TaskSessionView {
             live: live.as_ref() == Some(&r.session_id),
+            prompt_waiting: false,
             session_id: r.session_id,
             role: r.role,
             state: r.state,

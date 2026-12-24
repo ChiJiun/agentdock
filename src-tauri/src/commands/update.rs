@@ -591,6 +591,7 @@ mod tests {
             awaiting: None,
             last_seq: 0,
             acceptance: None,
+            failure: None,
         };
         let no_sessions = |_: &TaskId| Vec::new();
         for (state, want) in [

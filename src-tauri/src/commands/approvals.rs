@@ -79,6 +79,10 @@ pub struct ApprovalView {
     /// The card cannot show all of what runs (a length bound cut the command, its original or a
     /// location): approving is `incomplete`, only denying is possible (#149 round 3 review).
     pub incomplete: bool,
+    /// The agent's own review of this request (`_meta.antigravity.autoReview`), redacted and cut:
+    /// a remark of the agent, never a decision, and not part of the fingerprint (P3-12).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_review: Option<String>,
     /// What the user approves; sent back unchanged with the decision. For ACP permissions this is
     /// **not** the `operation_fingerprint` of the stored event: a per-process keyed hash that also
     /// binds the raw input, `command`, its flags and `locations`.
@@ -106,6 +110,7 @@ impl ApprovalView {
             locations_redacted: p.locations_redacted,
             marker_lookalike: p.marker_lookalike,
             incomplete: p.incomplete,
+            agent_review: p.agent_review,
             operation_fingerprint: p.operation_fingerprint,
             expires_at: p.expires_at,
             user_only: p.user_only,
@@ -130,6 +135,7 @@ impl std::fmt::Debug for ApprovalView {
             .field("locations_redacted", &self.locations_redacted)
             .field("marker_lookalike", &self.marker_lookalike)
             .field("incomplete", &self.incomplete)
+            .field("has_agent_review", &self.agent_review.is_some())
             .field("operation_fingerprint", &self.operation_fingerprint)
             .field("expires_at", &self.expires_at)
             .field("user_only", &self.user_only)
@@ -390,6 +396,7 @@ mod tests {
             locations_redacted: false,
             marker_lookalike: false,
             incomplete: false,
+            agent_review: None,
             operation_fingerprint: Sha256Hex::parse(&fingerprint()).unwrap(),
             expires_at: Some(Timestamp::parse("2026-12-04T02:10:00.000Z").unwrap()),
             user_only: false,
@@ -425,6 +432,7 @@ mod tests {
             locations: vec![vec![Segment::Text {
                 text: "src/s3cr3t".into(),
             }]],
+            agent_review: Some("s3cr3t".into()),
             ..view
         };
         assert!(!format!("{shown:?}").contains("s3cr3t"), "{shown:?}");

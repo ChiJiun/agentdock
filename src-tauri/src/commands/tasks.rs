@@ -2,9 +2,9 @@
 //! and `tasks_list` for the sidebar and the task view. Every command maps 1:1 to a
 //! `TaskService` method (P8-3a §5 step 10); `tasks_list` reads projections only.
 //!
-//! IPC-only values (CONVENTIONS §0 rule 10 (a)): the `TaskView` shape and the error codes of
-//! [`task_error_code`] plus [`PROJECT_SETUP_CODES`]; both are mirrored to TS by
-//! `tests/fixtures/ipc/task_view.json` (`src/ipc/tasks.ts`).
+//! IPC-only values (CONVENTIONS §0 rule 10 (a)): the `TaskView` shape, the error codes of
+//! [`task_error_code`] plus [`PROJECT_SETUP_CODES`], and the failure codes (`TaskFailureCode`);
+//! all are mirrored to TS by `tests/fixtures/ipc/task_view.json` (`src/ipc/tasks.ts`).
 //!
 //! The task service looks projects up synchronously, but a project's services need Git, which
 //! is found asynchronously. [`ensure_project`] builds them (sharing the Checks tab's per-repository
@@ -26,8 +26,8 @@ use agentdock_integrations::github::Gh;
 use agentdock_orchestrator::checks::CheckServiceError;
 use agentdock_orchestrator::tasks::WORKTREE_CHANGED_AFTER_CHECKS;
 use agentdock_orchestrator::{
-    AdapterLookup, GitHubAccess, NewTask, ProjectLookup, ProjectServices, PublishError,
-    PublishService, TaskError,
+    AdapterLookup, DispatchRefusal, GitHubAccess, NewTask, ProjectLookup, ProjectServices,
+    ProjectUnavailable, PublishError, PublishService, TaskError,
 };
 use agentdock_store::{Store, TaskRow};
 use serde::Serialize;
@@ -59,12 +59,29 @@ pub struct TaskView {
     pub acceptance: Option<AcceptanceChecklist>,
     /// The task's first attention item in inbox order (`attention_list`'s rules); `None`: none.
     pub attention_reason: Option<AttentionReason>,
+    /// `Some` only when `state` is `failed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure: Option<FailureView>,
+}
+
+/// Why a task failed (`task.state_changed.failure`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FailureView {
+    /// A `TaskFailureCode`; an event of another writer or version may hold another code.
+    pub code: String,
+    /// `Failure.message`: redacted and bounded when it was written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InterruptionView {
     pub reason: InterruptionReason,
     pub phase: ResumePhase,
+    /// `Interruption.detail`: already redacted when it was written. `auth_required` with a
+    /// `DispatchRefusal::code` here is an adapter the user must fix or confirm, not a sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Project → services, filled by [`ensure_project`]; never evicted (a removed project is refused
@@ -72,6 +89,8 @@ pub struct InterruptionView {
 #[derive(Default)]
 pub struct ProjectServicesCache {
     map: Mutex<HashMap<ProjectId, Arc<ProjectServices>>>,
+    /// Why the latest try to build a project's services failed; read only while `map` has none.
+    failed: Mutex<HashMap<ProjectId, ProjectUnavailable>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -82,18 +101,23 @@ impl ProjectServicesCache {
     fn get(&self, project: &ProjectId) -> Option<Arc<ProjectServices>> {
         lock(&self.map).get(project).cloned()
     }
+
+    fn problem(&self, project: &ProjectId) -> ProjectUnavailable {
+        let known = lock(&self.failed).get(project).cloned();
+        known.unwrap_or(ProjectUnavailable::NotReady)
+    }
 }
 
 /// The task service's project lookup. Fails closed: an unknown or removed project (or a store
-/// read error) has no services, even when they are cached.
+/// read error) has no services, even when they are cached. A registered project without services
+/// answers why, so that its task does not claim the project is missing (review #275).
 pub(crate) fn project_lookup(store: Arc<Store>, cache: Arc<ProjectServicesCache>) -> ProjectLookup {
-    Arc::new(move |project| {
-        let live = store
-            .project(project)
-            .ok()
-            .flatten()
-            .is_some_and(|row| row.removed_at.is_none());
-        live.then(|| cache.get(project)).flatten()
+    Arc::new(move |project| match store.project(project) {
+        Ok(Some(row)) if row.removed_at.is_none() => {
+            cache.get(project).ok_or_else(|| cache.problem(project))
+        }
+        Ok(_) => Err(ProjectUnavailable::NotRegistered),
+        Err(_) => Err(ProjectUnavailable::NotReady),
     })
 }
 
@@ -127,7 +151,12 @@ pub(crate) async fn ensure_project(
     let Some(row) = row.filter(|r| r.removed_at.is_none()) else {
         return Ok(());
     };
-    let repo = repo_services(ready, &row.local_path, path_dirs).await?;
+    let repo = repo_services(ready, &row.local_path, path_dirs)
+        .await
+        .map_err(|e| {
+            lock(&ready.projects.failed).insert(project.clone(), e.project_unavailable());
+            IpcError::from(e)
+        })?;
     let known = row.local_path.clone();
     let mut publish = PublishService::new(
         Arc::clone(&ready.store),
@@ -168,7 +197,7 @@ pub(crate) async fn warm_projects_then_tick(ready: Arc<Ready>) {
 
 /// Builds the services of every registered project, then releases the scheduling that
 /// `bootstrap` holds: until then no `tick` (a command's kick included) schedules a queued task,
-/// so none fails with `project_unavailable` only because its project is not built yet.
+/// so none fails only because its project is not built yet.
 pub(crate) async fn warm_projects(ready: &Arc<Ready>) {
     let store = Arc::clone(&ready.store);
     let projects = tauri::async_runtime::spawn_blocking(move || store.projects())
@@ -178,8 +207,9 @@ pub(crate) async fn warm_projects(ready: &Arc<Ready>) {
         .unwrap_or_default();
     let dirs = host_path_dirs();
     for row in projects.iter().filter(|r| r.removed_at.is_none()) {
-        // A project whose services cannot be built (no Git) is built again by `task_resume`
-        // / `task_retry`; a queued task of it fails preparation with `project_unavailable`.
+        // A project whose services cannot be built (no Git, folder gone) is built again by
+        // `task_resume` / `task_retry`; a queued task of it fails preparation with the reason
+        // `ensure_project` kept.
         let _ = ensure_project(ready, &row.project_id, &dirs).await;
     }
     ready.tasks.release_scheduling();
@@ -193,12 +223,15 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::BadObjective => "bad_objective",
         TaskError::ProjectUnavailable => "project_unavailable",
         TaskError::AdapterUnavailable => "adapter_unavailable",
+        TaskError::AdapterNotAllowed => DispatchRefusal::AdapterNotAllowed.code(),
+        TaskError::AdapterTermsUnconfirmed => DispatchRefusal::TermsUnconfirmed.code(),
         TaskError::CommitMessageRequired => "commit_message_required",
         TaskError::CommittedStillDirty => "commit_still_dirty",
         TaskError::ChecksRunning => "checks_running",
         TaskError::WorktreeChangedAfterChecks => WORKTREE_CHANGED_AFTER_CHECKS,
         TaskError::UnverifiedItems { .. } => "unverified_items",
         TaskError::ReviewerRunning { .. } => "reviewer_running",
+        TaskError::NoMergeableVerdict => "no_mergeable_verdict",
         TaskError::Uninterruptible => "uninterruptible",
         TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
@@ -224,12 +257,15 @@ pub(crate) fn task_error(e: &TaskError) -> IpcError {
         | TaskError::BadObjective
         | TaskError::ProjectUnavailable
         | TaskError::AdapterUnavailable
+        | TaskError::AdapterNotAllowed
+        | TaskError::AdapterTermsUnconfirmed
         | TaskError::CommitMessageRequired
         | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning
         | TaskError::WorktreeChangedAfterChecks
         | TaskError::UnverifiedItems { .. }
         | TaskError::ReviewerRunning { .. }
+        | TaskError::NoMergeableVerdict
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn => e.to_string(),
         // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
@@ -335,6 +371,14 @@ pub fn task_view(row: TaskRow, attention: &[AttentionItem]) -> TaskView {
         .map(|i| InterruptionView {
             reason: i.reason,
             phase: i.phase,
+            detail: i.detail,
+        });
+    let failure = row
+        .failure
+        .filter(|_| row.state == TaskState::Failed)
+        .map(|f| FailureView {
+            code: f.code,
+            detail: f.message,
         });
     TaskView {
         title: title_of(&row.objective),
@@ -344,6 +388,7 @@ pub fn task_view(row: TaskRow, attention: &[AttentionItem]) -> TaskView {
         interruption,
         acceptance: row.acceptance,
         attention_reason,
+        failure,
     }
 }
 
@@ -484,7 +529,7 @@ pub(crate) async fn task_services(
     );
     let services = tauri::async_runtime::spawn_blocking(move || {
         let row = store.task(&id).ok().flatten()?;
-        project_lookup(store, cache)(&row.project_id)
+        project_lookup(store, cache)(&row.project_id).ok()
     });
     services
         .await
@@ -630,13 +675,18 @@ task_error_table! {
     17, TaskError::WorktreeChangedAfterChecks => TaskError::WorktreeChangedAfterChecks;
     18, TaskError::UnverifiedItems { .. } => TaskError::UnverifiedItems { ids: vec![] };
     19, TaskError::ReviewerRunning { .. } => TaskError::ReviewerRunning { close_failed: false };
+    20, TaskError::NoMergeableVerdict => TaskError::NoMergeableVerdict;
+    21, TaskError::AdapterNotAllowed => TaskError::AdapterNotAllowed;
+    22, TaskError::AdapterTermsUnconfirmed => TaskError::AdapterTermsUnconfirmed;
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use agentdock_core::payload::common::{Failure, Interruption};
     use agentdock_core::EventEnvelope;
+    use agentdock_orchestrator::TaskFailureCode;
     use agentdock_store::NewEvent;
     use tauri::async_runtime::block_on;
 
@@ -667,10 +717,11 @@ mod tests {
         state
     }
 
-    /// Contract fixture 14 appended through the store (it assigns `seq`).
-    fn append_fixture_14(store: &Store) {
+    /// A contract fixture appended through the store (it assigns `seq`).
+    fn append_contract_fixture(store: &Store, name: &str) {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../docs/contracts/fixtures/14-harness-additions.jsonl");
+            .join("../docs/contracts/fixtures")
+            .join(name);
         let text = std::fs::read_to_string(path).unwrap();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
             let mut v: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -688,7 +739,7 @@ mod tests {
     fn task_view_matches_fixture() {
         let dir = temp_dir("view");
         let state = ready_state(&dir);
-        append_fixture_14(&state.ready().unwrap().store);
+        append_contract_fixture(&state.ready().unwrap().store, "14-harness-additions.jsonl");
         let views = block_on(tasks_list_in(&state)).unwrap();
         let want = &fixture()["view"];
         let got = views
@@ -705,6 +756,129 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fixture 04's task ends `failed` with a code and a message: `tasks_list` lists both from the
+    /// projection exactly as the fixture's `failed_view`.
+    #[test]
+    fn failed_task_view_matches_fixture() {
+        let dir = temp_dir("failed-view");
+        let state = ready_state(&dir);
+        append_contract_fixture(
+            &state.ready().unwrap().store,
+            "04-disconnect-resume-reattach.jsonl",
+        );
+        let views = block_on(tasks_list_in(&state)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&views).unwrap(),
+            serde_json::json!([fixture()["failed_view"]])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failure_is_listed_only_while_the_task_is_failed() {
+        let row = |state, message: Option<&str>| TaskRow {
+            id: TaskId::generate(),
+            project_id: ProjectId::generate(),
+            state,
+            objective: "t".into(),
+            branch: None,
+            worktree_path: None,
+            interruption: None,
+            awaiting: None,
+            last_seq: 1,
+            acceptance: None,
+            failure: Some(Failure {
+                code: "launch_failed".into(),
+                message: message.map(str::to_owned),
+            }),
+        };
+        let json = |row| serde_json::to_value(task_view(row, &[])).unwrap();
+        assert_eq!(
+            json(row(TaskState::Failed, None))["failure"],
+            serde_json::json!({"code": "launch_failed"})
+        );
+        let queued = json(row(TaskState::Queued, Some("m")));
+        assert!(queued.get("failure").is_none(), "{queued}");
+    }
+
+    #[test]
+    fn task_failure_codes_match_fixture() {
+        let codes: Vec<&str> = TaskFailureCode::ALL.iter().map(|c| c.as_str()).collect();
+        assert_eq!(fixture()["failure_codes"], serde_json::json!(codes));
+    }
+
+    /// `interruption.detail` (the agent's redacted error) is listed when the row has one:
+    /// fixture `view_with_detail`; `task_view_matches_fixture` covers the row without one.
+    #[test]
+    fn task_view_detail_matches_fixture() {
+        let want = &fixture()["view_with_detail"];
+        let text = |key: &str| want[key].as_str().unwrap().to_owned();
+        let row = TaskRow {
+            id: TaskId::parse(&text("task_id")).unwrap(),
+            project_id: ProjectId::parse(&text("project_id")).unwrap(),
+            state: TaskState::Interrupted,
+            objective: text("title"),
+            branch: None,
+            worktree_path: None,
+            interruption: Some(Interruption {
+                reason: InterruptionReason::AuthRequired,
+                phase: ResumePhase::Running,
+                detail: want["interruption"]["detail"].as_str().map(str::to_owned),
+                retry_hint: None,
+                auto_resume_armed: false,
+                summary_id: None,
+                open_operation_ids: None,
+            }),
+            awaiting: None,
+            last_seq: 1,
+            acceptance: None,
+            failure: None,
+        };
+        assert_eq!(&serde_json::to_value(task_view(row, &[])).unwrap(), want);
+    }
+
+    /// The refused adapter of an `auth_required` stop reaches the UI: fixture `view_refused`, and
+    /// `dispatch_refusals` lists every code `detail` may hold for it.
+    #[test]
+    fn task_view_names_the_refused_adapter() {
+        let refusals = [
+            DispatchRefusal::AdapterNotAllowed,
+            DispatchRefusal::TermsUnconfirmed,
+        ];
+        for r in refusals {
+            match r {
+                DispatchRefusal::AdapterNotAllowed | DispatchRefusal::TermsUnconfirmed => {}
+            }
+        }
+        let codes = refusals.map(DispatchRefusal::code);
+        assert_eq!(fixture()["dispatch_refusals"], serde_json::json!(codes));
+
+        let want = &fixture()["view_refused"];
+        let text = |key: &str| want[key].as_str().unwrap().to_owned();
+        let row = TaskRow {
+            id: TaskId::parse(&text("task_id")).unwrap(),
+            project_id: ProjectId::parse(&text("project_id")).unwrap(),
+            state: TaskState::Interrupted,
+            objective: text("title"),
+            branch: None,
+            worktree_path: None,
+            interruption: Some(Interruption {
+                reason: InterruptionReason::AuthRequired,
+                phase: ResumePhase::Running,
+                detail: Some(DispatchRefusal::TermsUnconfirmed.code().into()),
+                retry_hint: None,
+                auto_resume_armed: false,
+                summary_id: None,
+                open_operation_ids: None,
+            }),
+            awaiting: None,
+            last_seq: 1,
+            acceptance: None,
+            failure: None,
+        };
+        assert_eq!(&serde_json::to_value(task_view(row, &[])).unwrap(), want);
     }
 
     /// `acceptance` is `tasks.acceptance_json` as is: the same JSON as acceptance_view.json's
@@ -725,6 +899,7 @@ mod tests {
             interruption: None,
             acceptance: Some(checklist),
             attention_reason: None,
+            failure: None,
         };
         assert_eq!(
             serde_json::to_value(&view).unwrap()["acceptance"],
@@ -906,6 +1081,7 @@ mod tests {
                 extra_env: vec![],
                 permission_mode: None,
                 client_fs: false,
+                terms_ack_version: None,
             }],
         };
         std::fs::remove_file(&file).unwrap();
@@ -975,13 +1151,22 @@ mod tests {
             repo.to_str().unwrap(),
         );
         let lookup = project_lookup(Arc::clone(&ready.store), Arc::clone(&ready.projects));
-        assert!(lookup(&project).is_none(), "nothing cached yet");
+        let refused = |project: &ProjectId| lookup(project).err();
+        assert_eq!(
+            refused(&project),
+            Some(ProjectUnavailable::NotReady),
+            "nothing cached yet"
+        );
         block_on(ensure_project(&ready, &project, &host_path_dirs())).unwrap();
         let services = lookup(&project).expect("registered and built");
         assert_eq!(services.repo, repo.to_str().unwrap());
         project_event(&ready.store, "project.removed", &project, "");
         assert!(ready.projects.get(&project).is_some(), "still cached");
-        assert!(lookup(&project).is_none(), "a removed project is refused");
+        assert_eq!(
+            refused(&project),
+            Some(ProjectUnavailable::NotRegistered),
+            "a removed project is refused"
+        );
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -993,7 +1178,10 @@ mod tests {
         let state = ready_state(&dir);
         let ready = state.ready().unwrap();
         let lookup = project_lookup(Arc::clone(&ready.store), Arc::clone(&ready.projects));
-        assert!(lookup(&ProjectId::generate()).is_none());
+        assert_eq!(
+            lookup(&ProjectId::generate()).err(),
+            Some(ProjectUnavailable::NotRegistered)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1072,14 +1260,7 @@ mod tests {
             "a removed project is not built"
         );
         block_on(ready.tasks.tick()).unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_secs(60);
-        while matches!(state_of(&task), TaskState::Queued | TaskState::Preparing) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "preparation never ended"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_prepared(&ready, &task);
         // The preparation found the project (it then stops on the missing adapter or trust).
         let events: Vec<serde_json::Value> = ready
             .store
@@ -1094,7 +1275,130 @@ mod tests {
             text.contains("preparation_failed") || text.contains("workspace_trust"),
             "{text}"
         );
-        assert!(!text.contains("project_unavailable"), "{text}");
+        for code in ["project_unavailable", "not ready", "repository_unavailable"] {
+            assert!(!text.contains(code), "{text}");
+        }
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The task once its preparation ended.
+    fn wait_prepared(ready: &Ready, task: &TaskId) -> TaskRow {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let row = ready.store.task(task).unwrap().unwrap();
+            if !matches!(row.state, TaskState::Queued | TaskState::Preparing) {
+                return row;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "preparation never ended"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Review #275: a queued task left from before a restart whose project is still registered but
+    /// has no services (its folder is gone, or no Git) fails with the actual cause, never with
+    /// `project_unavailable` ("not registered, or removed"). A project that was removed keeps that
+    /// code. `Retry` works once the folder is back.
+    #[test]
+    fn queued_task_of_a_project_without_services_fails_with_the_cause() {
+        let dir = temp_dir("no-services");
+        // Canonical: the Windows runner's TEMP is an 8.3 short name, which the repository checks
+        // after the project lookup refuse.
+        let scope = agentdock_policy::path_scope::WorkspaceScope::new(&[dir]).unwrap();
+        let dir = scope.roots()[0].clone();
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let register = |path: &std::path::Path| {
+            let id = ProjectId::generate();
+            let path = path.to_str().unwrap();
+            project_event(&ready.store, "project.registered", &id, path);
+            id
+        };
+        let (moved, old) = (dir.join("moved"), dir.join("old"));
+        let (gone, no_git, removed) = (register(&moved), register(&dir), register(&old));
+        let tasks = [&gone, &no_git, &removed].map(|p| append_queued_task(&ready.store, p));
+        project_event(&ready.store, "project.removed", &removed, "");
+
+        // No Git: the services of `no_git` are built with an empty PATH; the warm-up's own try
+        // would find this machine's Git, so scheduling is released without it.
+        block_on(ensure_project(&ready, &gone, &host_path_dirs())).unwrap_err();
+        block_on(ensure_project(&ready, &no_git, &[])).unwrap_err();
+        ready.tasks.release_scheduling();
+        for task in &tasks {
+            block_on(ready.tasks.tick()).unwrap();
+            assert_eq!(wait_prepared(&ready, task).state, TaskState::Failed);
+        }
+        let views = block_on(tasks_list_in(&state)).unwrap();
+        let failure = |t: &TaskId| {
+            let view = views.iter().find(|v| v.task_id == *t).unwrap();
+            view.failure.clone().unwrap()
+        };
+        let live = |p: &ProjectId| {
+            ready
+                .store
+                .project(p)
+                .unwrap()
+                .unwrap()
+                .removed_at
+                .is_none()
+        };
+        assert!(live(&gone) && live(&no_git) && !live(&removed));
+        let view = |code: &str, detail: Option<&str>| FailureView {
+            code: code.into(),
+            detail: detail.map(str::to_owned),
+        };
+        assert_eq!(
+            failure(&tasks[0]),
+            view(
+                "repository_unavailable",
+                Some("the project folder is missing or is not a folder")
+            )
+        );
+        assert_eq!(
+            failure(&tasks[1]),
+            view("git_unavailable", Some("git executable not found"))
+        );
+        assert_eq!(failure(&tasks[2]), view("project_unavailable", None));
+
+        assert_eq!(git_repo(&dir), dir.join("repo"));
+        std::fs::rename(dir.join("repo"), &moved).unwrap();
+        block_on(task_action_in(
+            &state,
+            tasks[0].as_str(),
+            TaskAction::Retry,
+            &host_path_dirs(),
+        ))
+        .unwrap();
+        // The project is found now: the preparation gets as far as the workspace trust gate (T09).
+        let row = wait_prepared(&ready, &tasks[0]);
+        assert_eq!((row.state, row.failure), (TaskState::Interrupted, None));
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The startup path itself: the warm-up cannot build the project, and the queued task it then
+    /// releases does not claim that the registered project is missing.
+    #[test]
+    fn warm_up_that_cannot_build_a_project_keeps_the_reason() {
+        let dir = temp_dir("warm-fails");
+        let state = ready_state(&dir);
+        let ready = state.ready().unwrap();
+        let project = ProjectId::generate();
+        let gone = dir.join("gone");
+        project_event(
+            &ready.store,
+            "project.registered",
+            &project,
+            gone.to_str().unwrap(),
+        );
+        let task = append_queued_task(&ready.store, &project);
+        block_on(warm_projects(&ready));
+        block_on(ready.tasks.tick()).unwrap();
+        let row = wait_prepared(&ready, &task);
+        assert_eq!(row.failure.unwrap().code, "repository_unavailable");
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }
