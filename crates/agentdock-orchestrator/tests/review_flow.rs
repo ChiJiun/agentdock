@@ -1,5 +1,6 @@
-//! P8-3 §6 `review_flow.rs`, P8-3b PR 2: one review round of `TaskService` — the reviewer child
-//! session that starts with T23 (or T06), its single turn, and the verdict events it becomes.
+//! P8-3 §6 `review_flow.rs`, P8-3b PR 2 and PR 3a: one review round of `TaskService` — the reviewer
+//! child session that starts with T23 (or T06), its single turn, the verdict events it becomes,
+//! and the ways out of `review` (T27, T28, T31, a new round).
 //! Same fixture as `task_flow.rs` (`tests/common/task_fx.rs`): the P3-3 mock agent with
 //! `--scenario scripted`; a test edits the launch of the reviewer only (`reviewer_edit`) to give
 //! it a verdict, or a failure scenario.
@@ -8,9 +9,8 @@
 //! `TaskTestHooks` point and releases it. A "nothing happens" claim is checked by `never`, a
 //! bounded wait for an event that must not come.
 //!
-//! Not in this PR (PR 3): the user's review commands (`review_proceed_to_pr`, `review_send_back`,
-//! `review_rerun`), T27 / T31, and step 2 (d). A blocking verdict is recorded and the task stays
-//! in `review`; `accept_without_pr` is the one user exit that exists.
+//! Not here: `reviewer_never_gets_questions` (needs P4-5a) and
+//! `reviewer_denial_limit_through_hook` (needs P4-5b).
 
 mod common;
 
@@ -21,10 +21,15 @@ use std::time::Duration;
 use agentdock_core::payload::session::{
     DenialLimits, DenialTrip, SessionDenialLimitReachedPayload,
 };
+use agentdock_core::payload::session::{ReviewVerdict, ReviewVerdictError};
 use agentdock_core::{
     ActorKind, EventBody, EventEnvelope, SessionId, SessionRole, SessionState, TaskId, TaskState,
 };
-use agentdock_orchestrator::tasks::{EditLaunchFn, TestHookFn};
+use agentdock_orchestrator::acceptance::AcceptanceStatus;
+use agentdock_orchestrator::tasks::{
+    EditLaunchFn, FindingsView, ReviewFailureCode, ReviewerStatus, TestHookFn,
+};
+use agentdock_orchestrator::{AcceptanceService, ChecklistInput};
 use agentdock_orchestrator::{ReviewFault, SessionConfig, ShutdownSite, TaskError, TaskTestHooks};
 use common::task_fx::*;
 use common::{all_events, assert_replays, force_kill_image, TempDir};
@@ -46,6 +51,23 @@ fn reviewer_edit(args: &[&str]) -> EditLaunchFn {
 /// The reviewer prints `json` as its verdict block (nonce taken from the brief).
 fn verdict_edit(json: &str) -> EditLaunchFn {
     reviewer_edit(&["--scenario", "scripted", "--arg", json])
+}
+
+/// The `n`-th reviewer launch runs the `n`-th argument list; the last list serves every later one.
+fn reviewer_edits(rounds: &[&[&str]]) -> EditLaunchFn {
+    let edits: Vec<EditLaunchFn> = rounds.iter().map(|args| reviewer_edit(args)).collect();
+    let launches = AtomicUsize::new(0);
+    Arc::new(move |cfg: &mut SessionConfig| {
+        if cfg.role == SessionRole::Review {
+            let n = launches.fetch_add(1, Ordering::SeqCst);
+            edits[n.min(edits.len() - 1)](cfg);
+        }
+    })
+}
+
+/// A blocking verdict with one finding of `category`.
+fn blocking_with(category: &str) -> String {
+    BLOCKING.replace("\"bug\"", &format!("\"{category}\""))
 }
 
 fn opts(edit: EditLaunchFn, mut hooks: TaskTestHooks) -> Opts {
@@ -312,12 +334,27 @@ async fn mergeable_waits_for_user() {
         closed_outcome(&evs, &reviewer).as_deref(),
         Some("succeeded")
     );
-    // Only the user's own exit moves it (T28 itself is PR 3; T29 exists).
-    fx.svc().accept_without_pr(&task, &[]).await.unwrap();
+    let view = findings(&fx, &task).await;
+    let shown = view.verdict.expect("a verdict");
+    assert_eq!(shown.verdict, ReviewVerdict::Mergeable);
+    assert!(shown.current && shown.blocking.is_empty());
+    assert_eq!((view.reviewer, view.failure), (None, None));
+    // Only the user moves it. Without a checklist nothing needs an acknowledgement.
+    fx.svc().review_proceed_to_pr(&task, &[]).await.unwrap();
     let evs = fx.task_events(&task);
-    let done = task_change_to(&evs, "completed").unwrap();
-    assert_eq!(done.actor.kind, ActorKind::User);
-    assert_eq!(done.payload["trigger"], "accepted_without_pr");
+    let t28 = task_change_to(&evs, "pr").unwrap();
+    assert_eq!(t28.actor.kind, ActorKind::User);
+    assert_eq!(t28.payload["from"], "review");
+    assert_eq!(t28.payload["trigger"], "review_passed");
+    assert!(t28
+        .payload
+        .get("acceptance_ack")
+        .is_none_or(|v| v.is_null()));
+    // The command is no second T28.
+    let again = fx.svc().review_proceed_to_pr(&task, &[]).await;
+    assert!(matches!(again, Err(TaskError::Transition(_))), "{again:?}");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
     assert_replays(&fx.store);
 }
 
@@ -387,28 +424,61 @@ async fn agent_mergeable_never_moves_to_pr_alone() {
     assert_replays(&fx.store);
 }
 
+/// A blocking verdict sends the task back by itself: summary, verdict, T27, then the findings go
+/// to the live implementation session as its next prompt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn blocking_verdict_recorded_stays_review() {
+async fn blocking_verdict_sends_back() {
     let fx = Fx::with(
         "rv-blocking",
         opts(verdict_edit(BLOCKING), TaskTestHooks::default()),
     )
     .await;
     let task = to_review(&fx).await;
-    fx.wait_review_settled(&task).await;
+    let coding = fx.sessions(&task)[0].id.clone();
+    fx.wait_events(&task, "the repair prompt", |evs| {
+        of_session(evs, &coding, "session.prompt_submitted").len() == 2
+    })
+    .await;
     let evs = fx.task_events(&task);
     let reviewer = reviewers(&fx, &task)[0].id.clone();
     let v = verdict_of(&fx, &task, &reviewer);
+    assert_eq!(v.len(), 1);
     assert_eq!(v[0].payload["verdict"], "blocking");
     assert_eq!(v[0].payload["blocking_count"], 1);
     assert_eq!(
         closed_outcome(&evs, &reviewer).as_deref(),
         Some("succeeded")
     );
-    let t23 = task_change_to(&evs, "review").unwrap();
-    assert!(!evs.iter().any(|e| is_task_change(e) && e.seq > t23.seq));
-    assert_eq!(fx.state(&task), TaskState::Review);
+    let t27 = t27s(&evs);
+    assert_eq!(t27.len(), 1, "{:#?}", summary(&evs));
+    assert_eq!(t27[0].payload["from"], "review");
+    assert_eq!(t27[0].payload["to"], "running");
+    assert_eq!(t27[0].actor.kind, ActorKind::Orchestrator);
+    assert!(v[0].seq < t27[0].seq, "the verdict is stored first");
+    let prompt = of_session(&evs, &coding, "session.prompt_submitted")[1];
+    assert!(t27[0].seq < prompt.seq, "persist, then prompt");
+    assert_eq!(prompt.payload["origin"], "orchestrator");
+    let text = prompt_text(prompt);
+    for want in [
+        "Panic",
+        "bug",
+        "a.rs:3",
+        agentdock_orchestrator::tasks::prompts::BOUNDARIES,
+    ] {
+        assert!(text.contains(want), "{want:?} missing from:\n{text}");
+    }
+    assert_eq!(fx.state(&task), TaskState::Running);
+    assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), None);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+/// Every T27 of the task.
+fn t27s(evs: &[EventEnvelope]) -> Vec<&EventEnvelope> {
+    evs.iter()
+        .filter(|e| is_task_change(e) && e.payload["trigger"] == "review_blocking_findings")
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -967,16 +1037,16 @@ async fn reviewer_close_failure_allows_only_pause_or_cancel() {
     .await;
     // The round ended (registration removed under the lock): only the open session remains.
     assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), Some(true));
-    let before = all_events(&fx.store).len();
-    let refused = fx.svc().accept_without_pr(&task, &[]).await;
-    assert!(
-        matches!(
-            refused,
-            Err(TaskError::ReviewerRunning { close_failed: true })
-        ),
-        "{refused:?}"
+    let view = findings(&fx, &task).await;
+    assert_eq!(
+        view.reviewer,
+        Some(ReviewerStatus {
+            close_failed: true,
+            denial_limit: false
+        })
     );
-    assert_eq!(all_events(&fx.store).len(), before, "nothing written");
+    assert!(!view.verdict.expect("the verdict is shown").current);
+    all_review_commands_refused(&fx, &task, true).await;
     skip.store(false, Ordering::SeqCst);
     fx.svc().pause(&task).await.unwrap();
     let reviewer = reviewers(&fx, &task)[0].id.clone();
@@ -991,6 +1061,37 @@ async fn reviewer_close_failure_allows_only_pause_or_cancel() {
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+/// Every review command answers `ReviewerRunning { close_failed }` and writes nothing, whatever
+/// else is wrong with its arguments.
+async fn all_review_commands_refused(fx: &Fx, task: &TaskId, close_failed: bool) {
+    // The reviewer itself may still write (its turn runs): count what no command may write.
+    let written = || {
+        let evs = fx.task_events(task);
+        evs.iter()
+            .filter(|e| is_task_change(e) || e.event_type.as_str() == "session.created")
+            .count()
+    };
+    let before = written();
+    let svc = fx.svc();
+    let unknown = ["ac_1".to_owned()];
+    for (name, refused) in [
+        ("rerun", svc.review_rerun(task).await),
+        ("proceed", svc.review_proceed_to_pr(task, &unknown).await),
+        ("accept", svc.accept_without_pr(task, &unknown).await),
+        ("send back", svc.review_send_back(task, "x").await),
+    ] {
+        assert!(
+            matches!(refused, Err(TaskError::ReviewerRunning { close_failed: c }) if c == close_failed),
+            "{name}: {refused:?}"
+        );
+    }
+    assert_eq!(written(), before, "nothing written, nothing aborted");
+}
+
+async fn findings(fx: &Fx, task: &TaskId) -> FindingsView {
+    fx.svc().review_findings(task).await.unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1010,25 +1111,16 @@ async fn review_commands_refused_while_reviewer_runs() {
             .is_some_and(|r| session_change(evs, &r.id, "idle", "active").is_some())
     })
     .await;
-    let before = all_events(&fx.store).len();
-    let refused = fx
-        .svc()
-        .accept_without_pr(&task, &["ac_1".to_owned()])
-        .await;
-    assert!(
-        matches!(
-            refused,
-            Err(TaskError::ReviewerRunning {
-                close_failed: false
-            })
-        ),
-        "{refused:?}"
-    );
+    all_review_commands_refused(&fx, &task, false).await;
+    let view = findings(&fx, &task).await;
     assert_eq!(
-        all_events(&fx.store).len(),
-        before,
-        "nothing written, nothing aborted"
+        view.reviewer,
+        Some(ReviewerStatus {
+            close_failed: false,
+            denial_limit: false
+        })
     );
+    assert_eq!(view.verdict, None);
     assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), Some(false));
     // Pause stays available and closes the reviewer.
     fx.svc().pause(&task).await.unwrap();
@@ -1365,9 +1457,20 @@ async fn reviewer_launch_failure_leaves_review_with_exit() {
     assert!(interruptions(&evs).is_empty(), "no T30");
     assert_eq!(fx.state(&task), TaskState::Review);
     assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), None);
-    // The task is not stuck: the user's exit works.
+    let view = findings(&fx, &task).await;
+    let failure = view.failure.expect("the user sees why");
+    assert_eq!(failure.code, ReviewFailureCode::LaunchFailed);
+    assert!(failure.detail.is_some_and(|d| !d.trim().is_empty()));
+    assert_eq!((view.verdict, view.reviewer), (None, None));
+    // No verdict: only the user's other exits work.
+    let refused = fx.svc().review_proceed_to_pr(&task, &[]).await;
+    assert!(
+        matches!(refused, Err(TaskError::NoMergeableVerdict)),
+        "{refused:?}"
+    );
     fx.svc().accept_without_pr(&task, &[]).await.unwrap();
     assert_eq!(fx.state(&task), TaskState::Completed);
+    assert_eq!(findings(&fx, &task).await.failure, None);
     assert_replays(&fx.store);
 }
 
@@ -1483,6 +1586,8 @@ async fn failed_turn_closes_reviewer(at: ReviewFault) {
     assert_eq!(closed_outcome(&evs, &reviewer).as_deref(), Some("failed"));
     assert!(of_session(&evs, &reviewer, "session.review_verdict_recorded").is_empty());
     assert_eq!(fx.state(&task), TaskState::Review);
+    let failure = findings(&fx, &task).await.failure.expect("a reason");
+    assert_eq!(failure.code, ReviewFailureCode::NotRecorded);
     assert_replays(&fx.store);
 }
 
@@ -1672,7 +1777,8 @@ async fn stale_repair_send_does_not_disturb_the_review_round() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adapter_secret_in_a_verdict_is_masked() {
     const VAR: &str = "AGENTDOCK_P83B2_TEST_AUTH";
-    const SECRET: &str = "zq83b2xkm-P7rt9w";
+    // No 4-character piece may look like part of an id or a SHA: lowercase letters after `g` only.
+    const SECRET: &str = "zqxkmw-vjqzyw-kxqjzt";
     std::env::set_var(VAR, SECRET);
     let escaped: String = SECRET
         .chars()
@@ -1685,7 +1791,8 @@ async fn adapter_secret_in_a_verdict_is_masked() {
     o.auth_env_names = vec![VAR.to_owned()];
     let fx = Fx::with("rv-secret", o).await;
     let task = to_review(&fx).await;
-    fx.wait_review_settled(&task).await;
+    fx.wait_events(&task, "T27", |evs| !t27s(evs).is_empty())
+        .await;
     let evs = fx.task_events(&task);
     let reviewer = reviewers(&fx, &task)[0].id.clone();
     let verdict = verdict_of(&fx, &task, &reviewer);
@@ -1712,6 +1819,86 @@ async fn adapter_secret_in_a_verdict_is_masked() {
         let piece: String = w.iter().collect();
         assert!(!all.contains(&piece), "{piece:?} leaked: {all}");
     }
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- `launch` returned `Ok`, but the round is over before the hand-over --------------------------
+
+/// Holds the reviewer's launch after it returned `Ok`: `after_launch_ok` runs for the primary
+/// session first, for the reviewer second.
+async fn held_after_reviewer_launch(tag: &str) -> (Fx, TaskId, SessionId, Arc<Notify>) {
+    let (reached, release, hook) = gate_nth(2);
+    let hooks = TaskTestHooks {
+        after_launch_ok: Some(hook),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with(tag, opts(verdict_edit(MERGEABLE), hooks)).await;
+    let task = to_review(&fx).await;
+    seen(&reached).await;
+    let held = reviewers(&fx, &task);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0].state, SessionState::Idle, "the launch is done");
+    let reviewer = held[0].id.clone();
+    (fx, task, reviewer, release)
+}
+
+/// The task left `review` in that window: the reviewer is closed with the outcome of the event
+/// that moved it, and it is never prompted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_leaving_review_before_the_hand_over_closes_the_reviewer() {
+    let (fx, task, reviewer, release) = held_after_reviewer_launch("rv-handover-left").await;
+    fx.svc().pause(&task).await.unwrap();
+    assert!(
+        closed_outcome(&fx.task_events(&task), &reviewer).is_none(),
+        "the pause leaves a session that is not handed over to its launch"
+    );
+    release.notify_one();
+    fx.wait_events(&task, "the reviewer closed", |evs| {
+        closed_outcome(evs, &reviewer).is_some()
+    })
+    .await;
+    let evs = fx.task_events(&task);
+    assert_eq!(
+        closed_outcome(&evs, &reviewer).as_deref(),
+        Some("abandoned")
+    );
+    assert!(of_session(&evs, &reviewer, "session.prompt_submitted").is_empty());
+    assert_eq!(fx.state(&task), TaskState::Interrupted);
+    assert_eq!(fx.svc().reviewer_status(&task).await.unwrap(), None);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A pause and a resume put the task back in `review` with a newer round in that window: the
+/// older reviewer is closed as `superseded` and the newer round is untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_replaced_before_the_hand_over_is_superseded() {
+    let (fx, task, old, release) = held_after_reviewer_launch("rv-handover-newer").await;
+    fx.svc().pause(&task).await.unwrap();
+    fx.svc().resume(&task).await.unwrap();
+    fx.wait_events(&task, "the newer reviewer's verdict", |evs| {
+        !of_type(evs, "session.review_verdict_recorded").is_empty()
+    })
+    .await;
+    assert_eq!(fx.state(&task), TaskState::Review);
+    release.notify_one();
+    fx.wait_events(&task, "the older reviewer closed", |evs| {
+        closed_outcome(evs, &old).is_some()
+    })
+    .await;
+    fx.wait_review_settled(&task).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(closed_outcome(&evs, &old).as_deref(), Some("superseded"));
+    assert!(of_session(&evs, &old, "session.prompt_submitted").is_empty());
+    assert!(verdict_of(&fx, &task, &old).is_empty());
+    let newer = reviewers(&fx, &task).last().unwrap().id.clone();
+    assert_ne!(newer, old);
+    assert_eq!(verdict_of(&fx, &task, &newer).len(), 1);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
     assert_replays(&fx.store);
 }
 
@@ -1742,4 +1929,539 @@ async fn leaving_review_clears_the_round_before_step_two() {
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+// ---- PR 3a: the ways out of `review` -----------------------------------------------------------
+
+/// Waits until the latest implementation session (not a reviewer) is idle.
+async fn coding_idle(fx: &Fx, task: &TaskId) {
+    fx.wait_events(task, "the implementation session idle", |_| {
+        fx.sessions(task)
+            .iter()
+            .rfind(|s| s.role != SessionRole::Review)
+            .is_some_and(|s| s.state == SessionState::Idle)
+    })
+    .await;
+}
+
+/// The implementation is done again after a T27 (its prompt was submitted already).
+async fn done_again(fx: &Fx, task: &TaskId) {
+    coding_idle(fx, task).await;
+    fx.svc().implementation_done(task, None).await.unwrap();
+}
+
+/// Waits until `n` verdicts are stored, then for the end of the round that wrote the last one.
+async fn verdicts(fx: &Fx, task: &TaskId, n: usize) {
+    fx.wait_events(task, "the verdicts", |evs| {
+        of_type(evs, "session.review_verdict_recorded").len() == n
+    })
+    .await;
+    let settled = async {
+        while fx.svc().reviewer_status(task).await.unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(LONG, settled)
+        .await
+        .expect("the review round did not end");
+}
+
+/// The repair prompts (T27's) of the implementation sessions.
+async fn wait_repair_prompts(fx: &Fx, task: &TaskId, n: usize) -> Vec<String> {
+    let find = |evs: &[EventEnvelope]| -> Vec<String> {
+        prompts(evs)
+            .into_iter()
+            .map(prompt_text)
+            .filter(|t| t.contains("Check each finding against the code"))
+            .collect()
+    };
+    fx.wait_events(task, "the repair prompts", |evs| find(evs).len() == n)
+        .await;
+    find(&fx.task_events(task))
+}
+
+/// `blocking_verdict_round_history` and `repeated_category_fails_task`: the history is read from
+/// the really written T27 events. A different category goes on; the same one twice in a row is
+/// T31, and nothing is sent to the implementation session for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_category_fails_task() {
+    let (bug, style) = (blocking_with("bug"), blocking_with("style"));
+    let fx = Fx::with(
+        "rv-repeated",
+        opts(
+            reviewer_edits(&[
+                &["--scenario", "scripted", "--arg", &bug],
+                &["--scenario", "scripted", "--arg", &style],
+            ]),
+            TaskTestHooks::default(),
+        ),
+    )
+    .await;
+    let task = to_review(&fx).await;
+    wait_repair_prompts(&fx, &task, 1).await;
+    done_again(&fx, &task).await;
+    // Precondition of the repeat: the second round (`style` after `bug`) did not stop the task.
+    wait_repair_prompts(&fx, &task, 2).await;
+    assert_eq!(t27s(&fx.task_events(&task)).len(), 2);
+    done_again(&fx, &task).await;
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let t31 = task_change_to(&evs, "failed").unwrap();
+    assert_eq!(t31.payload["from"], "review");
+    assert_eq!(t31.payload["trigger"], "repair_limit_reached");
+    assert_eq!(t31.actor.kind, ActorKind::Orchestrator);
+    assert_eq!(t31.payload["failure"]["code"], "repair_limit");
+    let message = t31.payload["failure"]["message"].as_str().unwrap();
+    assert!(message.contains("twice in a row: style"), "{message}");
+    assert_eq!(of_type(&evs, "session.review_verdict_recorded").len(), 3);
+    assert_eq!(t27s(&evs).len(), 2, "T31 instead of a third T27");
+    assert_eq!(wait_repair_prompts(&fx, &task, 2).await.len(), 2);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// `proceed_requires_ack_for_unverified_items` and `stale_acknowledgement_asks_again`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proceed_requires_ack_for_unverified_items() {
+    let fx = Fx::with(
+        "rv-ack",
+        opts(verdict_edit(MERGEABLE), TaskTestHooks::default()),
+    )
+    .await;
+    fx.write_checks(&[check_def("unit", &["exit", "0"])]);
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    let acceptance = AcceptanceService::new(
+        fx.store.clone(),
+        fx.redactor.clone(),
+        fx.app_data.join("checks.json"),
+    );
+    acceptance
+        .define(&task, ChecklistInput::Lines("First\nSecond".into()))
+        .unwrap();
+    fx.svc().implementation_done(&task, None).await.unwrap();
+    fx.wait_review_settled(&task).await;
+    let ids = |list: &[&str]| -> Vec<String> { list.iter().map(|s| (*s).to_owned()).collect() };
+    let refused = |r: Result<(), TaskError>| match r {
+        Err(TaskError::UnverifiedItems { ids }) => ids,
+        other => panic!("expected UnverifiedItems, got {other:?}"),
+    };
+    let before = all_events(&fx.store).len();
+    let svc = fx.svc();
+    let current = refused(svc.review_proceed_to_pr(&task, &[]).await);
+    assert_eq!(current, ids(&["ac_1", "ac_2"]));
+    assert_eq!(all_events(&fx.store).len(), before, "nothing written");
+    // The dialog showed both; the user verified one of them meanwhile.
+    acceptance
+        .confirm_item(&task, "ac_1", AcceptanceStatus::Failing)
+        .unwrap();
+    assert_eq!(
+        refused(svc.review_proceed_to_pr(&task, &current).await),
+        ids(&["ac_2"])
+    );
+    assert_eq!(fx.state(&task), TaskState::Review);
+    svc.review_proceed_to_pr(&task, &ids(&["ac_2"]))
+        .await
+        .unwrap();
+    let evs = fx.task_events(&task);
+    let t28 = task_change_to(&evs, "pr").unwrap();
+    assert_eq!(t28.actor.kind, ActorKind::User);
+    assert_eq!(
+        t28.payload["acceptance_ack"]["unverified_item_ids"],
+        serde_json::json!(["ac_2"])
+    );
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The verdict is about the tested commit: a worktree with a new file or a new commit is refused,
+/// and nothing is written. Without the change the same verdict is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proceed_and_rerun_need_the_tested_worktree() {
+    let fx = Fx::with(
+        "rv-worktree",
+        opts(verdict_edit(MERGEABLE), TaskTestHooks::default()),
+    )
+    .await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let wt = fx.worktree_of(&task);
+    let before = all_events(&fx.store).len();
+    let refused = |what: &'static str| {
+        let (svc, task) = (fx.svc().clone(), task.clone());
+        async move {
+            for r in [
+                svc.review_proceed_to_pr(&task, &[]).await,
+                svc.review_rerun(&task).await,
+            ] {
+                assert!(
+                    matches!(r, Err(TaskError::WorktreeChangedAfterChecks)),
+                    "{what}: {r:?}"
+                );
+            }
+        }
+    };
+    std::fs::write(wt.join("late.txt"), "late\n").unwrap();
+    refused("a new file").await;
+    git_ok(&wt, &["add", "late.txt"]);
+    git_ok(&wt, &["commit", "-q", "-m", "late"]);
+    refused("a new commit").await;
+    assert_eq!(all_events(&fx.store).len(), before, "nothing written");
+    assert_eq!(fx.state(&task), TaskState::Review);
+    git_ok(&wt, &["reset", "-q", "--hard", "HEAD~1"]);
+    fx.svc().review_proceed_to_pr(&task, &[]).await.unwrap();
+    assert_eq!(fx.state(&task), TaskState::Pr);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// `unparseable_verdict_offers_rerun`: no way to a PR, but a rerun starts a fresh reviewer with a
+/// new nonce, whose verdict then counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unparseable_verdict_offers_rerun() {
+    let fx = Fx::with(
+        "rv-rerun",
+        opts(
+            reviewer_edits(&[
+                &["--scenario", "scripted"],
+                &["--scenario", "scripted", "--arg", MERGEABLE],
+            ]),
+            TaskTestHooks::default(),
+        ),
+    )
+    .await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let shown = findings(&fx, &task).await.verdict.expect("a verdict");
+    assert_eq!(shown.verdict, ReviewVerdict::Unparseable);
+    assert_eq!(shown.error, Some(ReviewVerdictError::NoBlock));
+    let refused = fx.svc().review_proceed_to_pr(&task, &[]).await;
+    assert!(
+        matches!(refused, Err(TaskError::NoMergeableVerdict)),
+        "{refused:?}"
+    );
+    fx.svc().review_rerun(&task).await.unwrap();
+    // The round is registered before the command returns: a second rerun has to wait.
+    let second = fx.svc().review_rerun(&task).await;
+    assert!(
+        matches!(
+            second,
+            Err(TaskError::ReviewerRunning {
+                close_failed: false
+            })
+        ),
+        "{second:?}"
+    );
+    verdicts(&fx, &task, 2).await;
+    let rows = reviewers(&fx, &task);
+    assert_eq!(rows.len(), 2, "one reviewer per round");
+    let evs = fx.task_events(&task);
+    let nonce = |s: &SessionId| {
+        let brief = prompt_text(of_session(&evs, s, "session.prompt_submitted")[0]);
+        brief.rsplit("Verdict nonce: ").next().unwrap().to_owned()
+    };
+    assert_ne!(nonce(&rows[0].id), nonce(&rows[1].id));
+    assert!(findings(&fx, &task).await.verdict.unwrap().current);
+    fx.svc().review_proceed_to_pr(&task, &[]).await.unwrap();
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A `mergeable` verdict of an earlier round never moves the task once a later round failed
+/// before it had a verdict: neither when the later reviewer did not start (it is the latest
+/// review session) nor when no reviewer session exists for the later round at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verdict_of_an_earlier_round_does_not_proceed() {
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b = broken.clone();
+    let hooks = TaskTestHooks {
+        review_fault: Some(Arc::new(move |f| {
+            f == ReviewFault::Prepare && b.load(Ordering::SeqCst)
+        })),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with(
+        "rv-earlier",
+        opts(
+            reviewer_edits(&[
+                &["--scenario", "scripted", "--arg", MERGEABLE],
+                &["--scenario", "exit-early"],
+                &["--scenario", "scripted", "--arg", MERGEABLE],
+            ]),
+            hooks,
+        ),
+    )
+    .await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let refused = || async {
+        let r = fx.svc().review_proceed_to_pr(&task, &[]).await;
+        assert!(matches!(r, Err(TaskError::NoMergeableVerdict)), "{r:?}");
+        assert_eq!(fx.state(&task), TaskState::Review);
+    };
+
+    // Round 2: its reviewer does not start.
+    fx.svc().review_rerun(&task).await.unwrap();
+    verdicts(&fx, &task, 1).await;
+    let view = findings(&fx, &task).await;
+    assert_eq!(view.failure.unwrap().code, ReviewFailureCode::LaunchFailed);
+    assert_eq!(view.verdict, None, "the latest reviewer has none");
+    refused().await;
+
+    // Round 3 has a verdict; round 4 fails before it creates a session.
+    fx.svc().review_rerun(&task).await.unwrap();
+    verdicts(&fx, &task, 2).await;
+    let view = findings(&fx, &task).await;
+    assert_eq!(view.failure, None, "a new round clears the reason");
+    assert!(view.verdict.unwrap().current);
+    broken.store(true, Ordering::SeqCst);
+    fx.svc().review_rerun(&task).await.unwrap();
+    verdicts(&fx, &task, 2).await;
+    let view = findings(&fx, &task).await;
+    let failure = view.failure.unwrap();
+    assert_eq!(failure.code, ReviewFailureCode::PrepareFailed);
+    assert!(failure.detail.unwrap().contains("injected preparation"));
+    let old = view.verdict.unwrap();
+    assert_eq!(old.verdict, ReviewVerdict::Mergeable);
+    assert!(!old.current, "round 3's verdict is not round 4's");
+    refused().await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// `review_send_back`: T27 on the user's command, although the verdict is `mergeable`; the note
+/// and the round's findings reach the implementation agent, here a relaunched one. In the next
+/// stay in `review` the old findings are not sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn send_back_hands_over_the_note_and_the_findings() {
+    let suggestion = r#"{"verdict":"mergeable","blocking":[],"suggestions":[{"title":"Rename it","category":"style","detail":"clearer"}]}"#;
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b = broken.clone();
+    let hooks = TaskTestHooks {
+        review_fault: Some(Arc::new(move |f| {
+            f == ReviewFault::Prepare && b.load(Ordering::SeqCst)
+        })),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-send-back", opts(verdict_edit(suggestion), hooks)).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let coding = fx.sessions(&task)[0].id.clone();
+    force_kill_image(&fx.exe);
+    fx.wait_events(&task, "the implementation session's exit", |evs| {
+        session_change(evs, &coding, "idle", "disconnected").is_some()
+    })
+    .await;
+    for blank in ["", " \n"] {
+        let r = fx.svc().review_send_back(&task, blank).await;
+        assert!(matches!(r, Err(TaskError::BadObjective)), "{r:?}");
+    }
+    assert!(t27s(&fx.task_events(&task)).is_empty());
+    fx.svc()
+        .review_send_back(&task, "Use the shorter name")
+        .await
+        .unwrap();
+    let sent = wait_repair_prompts(&fx, &task, 1).await;
+    for want in ["Use the shorter name", "Rename it", "clearer", "SAY: ok"] {
+        assert!(sent[0].contains(want), "{want:?} missing:\n{}", sent[0]);
+    }
+    let evs = fx.task_events(&task);
+    let t27 = t27s(&evs);
+    assert_eq!(t27.len(), 1);
+    assert_eq!(t27[0].actor.kind, ActorKind::Orchestrator);
+    let last = fx.sessions(&task).last().unwrap().clone();
+    assert_eq!(last.role, SessionRole::Repair, "the session was relaunched");
+    let again = fx.svc().review_send_back(&task, "x").await;
+    assert!(matches!(again, Err(TaskError::Transition(_))), "{again:?}");
+
+    broken.store(true, Ordering::SeqCst);
+    done_again(&fx, &task).await;
+    fx.wait_task(&task, TaskState::Review).await;
+    verdicts(&fx, &task, 1).await;
+    let view = findings(&fx, &task).await;
+    assert_eq!(view.failure.unwrap().code, ReviewFailureCode::PrepareFailed);
+    fx.svc()
+        .review_send_back(&task, "Second note")
+        .await
+        .unwrap();
+    let sent = wait_repair_prompts(&fx, &task, 2).await;
+    assert!(sent[1].contains("Second note"), "{}", sent[1]);
+    assert!(!sent[1].contains("Rename it"), "{}", sent[1]);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// `old_reviewer_exit_while_running_writes_no_t14`: a reviewer that could not be closed after its
+/// blocking verdict dies while the task is `running` again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn old_reviewer_exit_while_running_writes_no_t14() {
+    let watcher = Arc::new(Notify::new());
+    let hooks = TaskTestHooks {
+        watcher_before_lock: Some(watcher.clone()),
+        skip_shutdown: Some(Arc::new(|site: ShutdownSite, _: &SessionId| {
+            site == ShutdownSite::AfterVerdict
+        })),
+        ..TaskTestHooks::default()
+    };
+    // The reviewer runs from its own copy of the mock, so that the test can kill it alone.
+    let copy: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> = Arc::default();
+    let (c, verdict) = (copy.clone(), verdict_edit(BLOCKING));
+    let edit: EditLaunchFn = Arc::new(move |cfg: &mut SessionConfig| {
+        verdict(cfg);
+        if cfg.role == SessionRole::Review {
+            let exe = cfg.command.program.clone();
+            let name = format!("rv-{}", exe.file_name().unwrap().to_string_lossy());
+            let own = exe.with_file_name(name);
+            std::fs::copy(&exe, &own).unwrap();
+            cfg.command.program = own.clone();
+            *c.lock().unwrap() = Some(own);
+        }
+    });
+    let fx = Fx::with("rv-old-exit", opts(edit, hooks)).await;
+    let task = to_review(&fx).await;
+    wait_repair_prompts(&fx, &task, 1).await;
+    coding_idle(&fx, &task).await;
+    let reviewer = reviewers(&fx, &task)[0].clone();
+    assert_eq!(reviewer.state, SessionState::Idle, "still open");
+    let coding = fx.sessions(&task)[0].id.clone();
+    let view = findings(&fx, &task).await;
+    assert!(view.reviewer.unwrap().close_failed);
+    assert_eq!(view.verdict.unwrap().blocking[0].title, "Panic");
+    let own = copy.lock().unwrap().clone().expect("the reviewer's image");
+    force_kill_image(&own);
+    fx.wait_events(&task, "the reviewer's exit", |evs| {
+        session_change(evs, &reviewer.id, "idle", "disconnected").is_some()
+    })
+    .await;
+    let after = fx.task_events(&task).last().unwrap().seq;
+    watcher.notify_one();
+    assert!(
+        never(&fx, &task, |evs| evs
+            .iter()
+            .any(|e| is_task_change(e) && e.seq > after))
+        .await,
+        "neither T14 nor T30"
+    );
+    assert_eq!(fx.state(&task), TaskState::Running);
+    let row = fx.sessions(&task).into_iter().find(|s| s.id == coding);
+    assert_eq!(row.unwrap().state, SessionState::Idle);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- PR 3a: a reviewer that does not end its turn (step 2 (d)) -----------------------------------
+
+/// The reviewer's launch gets a one-second `cancel_ack`.
+fn short_cancel_ack() -> EditLaunchFn {
+    Arc::new(|cfg: &mut SessionConfig| {
+        if cfg.role == SessionRole::Review {
+            cfg.timeouts.cancel_ack = Duration::from_secs(1);
+        }
+    })
+}
+
+/// One `unparseable` verdict of `kind`, the reviewer closed `failed`, its process gone, and the
+/// task still in `review` with a rerun accepted.
+async fn closed_as_unparseable(fx: &Fx, task: &TaskId, reviewer: &SessionId, kind: &str) {
+    fx.wait_review_settled(task).await;
+    let evs = fx.task_events(task);
+    let v = verdict_of(fx, task, reviewer);
+    assert_eq!(v.len(), 1, "exactly one verdict");
+    assert_eq!(v[0].payload["verdict"], "unparseable");
+    assert_eq!(v[0].payload["error"], kind);
+    assert_eq!(
+        of_session(&evs, reviewer, "session.summary_recorded").len(),
+        1
+    );
+    assert_eq!(closed_outcome(&evs, reviewer).as_deref(), Some("failed"));
+    assert_eq!(fx.state(task), TaskState::Review);
+    assert!(interruptions(&evs).is_empty());
+}
+
+const IGNORES_CANCEL: &str = "SAY: ok\nREVIEWER-EDIT-PATH: readme.txt\nON-CANCEL: ignore";
+
+/// `denial_limit_ignored_cancel_closes_reviewer`: the test does what P4-5b's hook does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn denial_limit_ignored_cancel_closes_reviewer() {
+    let fx = Fx::with(
+        "rv-denial-ignored",
+        opts(short_cancel_ack(), TaskTestHooks::default()),
+    )
+    .await;
+    let task = to_review_with(&fx, IGNORES_CANCEL).await;
+    fx.wait_events(&task, "the policy's denial", |evs| {
+        of_type(evs, "approval.resolved").len() == 1
+    })
+    .await;
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    let project = fx.project.clone();
+    common::append_to(
+        &fx.store,
+        &project,
+        &task,
+        Some(&reviewer),
+        ActorKind::Orchestrator,
+        vec![denial_event()],
+    )
+    .unwrap();
+    let view = findings(&fx, &task).await;
+    assert_eq!(
+        view.reviewer,
+        Some(ReviewerStatus {
+            close_failed: false,
+            denial_limit: true
+        })
+    );
+    fx.svc().cancel_session_turn_for_tests(&reviewer).await;
+    // Precondition: the cancel alone does not end the turn.
+    assert!(verdict_of(&fx, &task, &reviewer).is_empty());
+    fx.svc().note_reviewer_denial_trip(&task);
+    closed_as_unparseable(&fx, &task, &reviewer, "denial_limit").await;
+    assert_eq!(findings(&fx, &task).await.failure, None);
+    fx.svc().review_rerun(&task).await.unwrap();
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+async fn reviewer_over_its_time_limit(tag: &str, objective: &str, edit: EditLaunchFn) {
+    let hooks = TaskTestHooks {
+        review_turn_timeout: Some(Duration::from_secs(1)),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with(tag, opts(edit, hooks)).await;
+    let task = to_review_with(&fx, objective).await;
+    fx.wait_review_settled(&task).await;
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    closed_as_unparseable(&fx, &task, &reviewer, "turn_not_ended").await;
+    let view = findings(&fx, &task).await;
+    assert_eq!(view.failure.unwrap().code, ReviewFailureCode::TurnTimeout);
+    let refused = fx.svc().review_proceed_to_pr(&task, &[]).await;
+    assert!(
+        matches!(refused, Err(TaskError::NoMergeableVerdict)),
+        "{refused:?}"
+    );
+    fx.svc().review_rerun(&task).await.unwrap();
+    assert_eq!(findings(&fx, &task).await.failure, None);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The agent answers the cancel: the turn ends `cancelled`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_turn_timeout_cancels_the_turn() {
+    // `slow` alone runs for about 10 s and then ends normally.
+    let edit = reviewer_edit(&["--scenario", "slow"]);
+    reviewer_over_its_time_limit("rv-timeout", "SAY: ok", edit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_turn_timeout_closes_an_agent_that_ignores_the_cancel() {
+    reviewer_over_its_time_limit("rv-timeout-ignored", IGNORES_CANCEL, short_cancel_ack()).await;
 }

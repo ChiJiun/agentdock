@@ -132,10 +132,10 @@ fn plan(
     Ok((payload, actor, outcome))
 }
 
-/// The acknowledgement T29 carries when the user acknowledged `wanted`: `Err(UnverifiedItems)`
+/// The acknowledgement T28 / T29 carries when the user acknowledged `wanted`: `Err(UnverifiedItems)`
 /// unless `wanted` equals, as a set, the unverified items of the checklist as `tx` sees it;
 /// `Some` exactly when that set is not empty (P2-8c).
-fn acknowledgement(
+pub(super) fn acknowledgement(
     tx: &Tx<'_>,
     task: &TaskId,
     wanted: &BTreeSet<String>,

@@ -31,6 +31,8 @@ pub mod prompts;
 mod repair;
 mod review;
 pub mod review_events;
+mod review_exits;
+mod review_view;
 mod scheduler;
 pub mod stop;
 pub mod turn_text;
@@ -80,6 +82,9 @@ pub use pr_phase::{publish_gate, read_pr_for_publish, PublishBlocker, PublishEvi
 pub use projection::{
     accept_event, accept_refusal, project_phase, ActionActor, ActionReason, ActionView,
     CiCheckView, PhaseActions, PhaseInputs, PhaseView, PrCiPhaseView,
+};
+pub use review_view::{
+    FindingView, FindingsView, ReviewFailure, ReviewFailureCode, ReviewerStatus, VerdictView,
 };
 pub use stop::{stop_reason, RepairStopReason, Round};
 pub use verify::{hidden_in_path, VerifyHold, HOLD_FILES_MAX, WORKTREE_CHANGED_AFTER_CHECKS};
@@ -165,6 +170,10 @@ pub enum TaskError {
     /// failed; only pause or cancel close it.
     #[error("the reviewer is still running")]
     ReviewerRunning { close_failed: bool },
+    /// `review_proceed_to_pr` (P8-3b): the latest round has no `mergeable` verdict about the
+    /// tested commit in this stay in `review` (blocking, unparseable, older, or none).
+    #[error("no current review verdict allows a PR")]
+    NoMergeableVerdict,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     /// `stop_turn`: the task's coding session is not running a turn.
@@ -326,6 +335,8 @@ pub struct TaskTestHooks {
     pub skip_shutdown: Option<ShutdownHookFn>,
     /// Asked at each [`ReviewFault`] point of a review round; `true` makes that step fail.
     pub review_fault: Option<ReviewFaultFn>,
+    /// Replaces the time limit of a reviewer's turn (`review::REVIEWER_TURN_TIMEOUT`).
+    pub review_turn_timeout: Option<std::time::Duration>,
     /// Awaited when `ensure_implementation_session` returns, whatever it found or did.
     pub ensure_ended: Option<TestHookFn>,
     /// Awaited when `ensure_implementation_session` starts, before it takes any lock.
@@ -357,6 +368,8 @@ pub enum ReviewFault {
     RecordVerdict,
     /// The brief's changed-file list.
     ChangeSet,
+    /// The preparation before the launch.
+    Prepare,
 }
 
 /// A test hook that may make one step of a review round fail.
@@ -456,6 +469,9 @@ pub(crate) struct Inner {
     /// The task's review round from the reviewer launch until its turn is handled (P8-3b). Written
     /// and removed only under the task lock (`review.rs`).
     pub(crate) reviews_in_flight: Mutex<HashMap<TaskId, review::ReviewInFlight>>,
+    /// Why the task's last review round ended without a usable verdict. Written and removed only
+    /// under the task lock (`review_view.rs`).
+    pub(crate) review_failures: Mutex<HashMap<TaskId, review_view::ReviewFailure>>,
     /// What the user chose at creation, kept for this process. After a restart the adapter comes
     /// from `task.created`, else (an event written before it carried one) from the task's latest
     /// session (`scheduler::adapter_of`); the issue title is not known.
@@ -647,6 +663,7 @@ impl TaskService {
                 check_runs: Mutex::new(HashMap::new()),
                 verify_holds: Mutex::new(HashMap::new()),
                 reviews_in_flight: Mutex::new(HashMap::new()),
+                review_failures: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),

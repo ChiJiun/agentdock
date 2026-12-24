@@ -228,6 +228,7 @@ pub fn task_error_code(e: &TaskError) -> &'static str {
         TaskError::WorktreeChangedAfterChecks => WORKTREE_CHANGED_AFTER_CHECKS,
         TaskError::UnverifiedItems { .. } => "unverified_items",
         TaskError::ReviewerRunning { .. } => "reviewer_running",
+        TaskError::NoMergeableVerdict => "no_mergeable_verdict",
         TaskError::Uninterruptible => "uninterruptible",
         TaskError::NoLiveTurn => "no_live_turn",
         TaskError::Worktree(_) => "worktree_failed",
@@ -259,6 +260,7 @@ pub(crate) fn task_error(e: &TaskError) -> IpcError {
         | TaskError::WorktreeChangedAfterChecks
         | TaskError::UnverifiedItems { .. }
         | TaskError::ReviewerRunning { .. }
+        | TaskError::NoMergeableVerdict
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn => e.to_string(),
         // Relative paths from `git diff --cached`, never file contents (CONVENTIONS rule 6).
@@ -668,6 +670,7 @@ task_error_table! {
     17, TaskError::WorktreeChangedAfterChecks => TaskError::WorktreeChangedAfterChecks;
     18, TaskError::UnverifiedItems { .. } => TaskError::UnverifiedItems { ids: vec![] };
     19, TaskError::ReviewerRunning { .. } => TaskError::ReviewerRunning { close_failed: false };
+    20, TaskError::NoMergeableVerdict => TaskError::NoMergeableVerdict;
 }
 
 #[cfg(test)]

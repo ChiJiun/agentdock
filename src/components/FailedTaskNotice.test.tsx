@@ -108,6 +108,21 @@ describe('FailedTaskNotice', () => {
     }
   });
 
+  // T25 (checks) and T31 (review, #276) write the same code; `repeated_category_fails_task` has the detail.
+  it('a_repair_limit_reached_in_review_is_not_blamed_on_the_checks', () => {
+    const task = failed(code('repair_limit'), 'the reviewer reported the same finding categories twice in a row: style');
+    expect(lines(render(task, 'zh-TW'))).toEqual([
+      '自動修復沒有解決問題，AgentDock 已停止。',
+      `詳細資訊：${task.failure?.detail}`,
+      '下一步：處理檢查或審查仍回報的問題。「重試任務」會在同一個 worktree 重新開始。',
+    ]);
+    expect(lines(render(task))).toEqual([
+      'The automatic repairs did not solve the problem, so AgentDock stopped.',
+      `Details: ${task.failure?.detail}`,
+      'Next step: fix what the checks or the review still report. "Retry task" starts again in the same worktree.',
+    ]);
+  });
+
   it('a_code_this_version_does_not_know_gets_the_general_text_and_the_detail', () => {
     expect(fixture.failure_codes).not.toContain(failedView.failure?.code);
     expect(lines(render(failedView))).toEqual([
