@@ -27,6 +27,7 @@
     "reviewer": null,
     "failure": { "code": "not_sent_back", "detail": "the task was not sent back" }
   },
+  "reviewer": { "close_failed": false, "denial_limit": true, "closing": true },
   "failure_codes": [
     "no_tested_commit",
     "prepare_failed",

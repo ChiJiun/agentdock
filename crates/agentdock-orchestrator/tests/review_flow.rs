@@ -1042,7 +1042,8 @@ async fn reviewer_close_failure_allows_only_pause_or_cancel() {
         view.reviewer,
         Some(ReviewerStatus {
             close_failed: true,
-            denial_limit: false
+            denial_limit: false,
+            closing: false
         })
     );
     assert!(!view.verdict.expect("the verdict is shown").current);
@@ -1117,7 +1118,8 @@ async fn review_commands_refused_while_reviewer_runs() {
         view.reviewer,
         Some(ReviewerStatus {
             close_failed: false,
-            denial_limit: false
+            denial_limit: false,
+            closing: false
         })
     );
     assert_eq!(view.verdict, None);
@@ -2244,7 +2246,7 @@ async fn send_back_hands_over_the_note_and_the_findings() {
         review_fault: Some(Arc::new(move |f| {
             f == ReviewFault::Prepare && b.load(Ordering::SeqCst)
         })),
-        ..TaskTestHooks::default()
+        ..exit_unnoticed()
     };
     let fx = Fx::with("rv-send-back", opts(verdict_edit(suggestion), hooks)).await;
     let task = to_review(&fx).await;
@@ -2293,6 +2295,446 @@ async fn send_back_hands_over_the_note_and_the_findings() {
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
+}
+
+// ---- a T27 whose prompt never reached the implementation agent -----------------------------------
+
+const ADAPTER_VAR: &str = "AGENTDOCK_P83B3C_TEST_AUTH";
+const APP_SECRET: &str = "known-app-secret-0123456789";
+const ADAPTER_SECRET: &str = "known-adapter-secret-9876543210";
+
+/// Holds the unexpected-close watcher for good. It writes nothing while the task is in `review`, but
+/// one that is late on a loaded host would find the task `running` after the T27 and pause it (T14)
+/// before the relaunch these tests are about.
+fn exit_unnoticed() -> TaskTestHooks {
+    TaskTestHooks {
+        watcher_before_lock: Some(Arc::new(Notify::new())),
+        ..TaskTestHooks::default()
+    }
+}
+
+/// Resumes the paused task and returns the first prompt of the session the resume launches.
+async fn resume_handoff(fx: &Fx, task: &TaskId) -> EventEnvelope {
+    let n = prompts(&fx.task_events(task)).len();
+    fx.svc().resume(task).await.unwrap();
+    next_prompt(fx, task, n).await
+}
+
+/// As [`resume_handoff`], for "Retry" of the failed task.
+async fn retry_handoff(fx: &Fx, task: &TaskId) -> EventEnvelope {
+    let n = prompts(&fx.task_events(task)).len();
+    fx.svc().retry(task).await.unwrap();
+    next_prompt(fx, task, n).await
+}
+
+/// The task's prompt number `n` (from 0).
+async fn next_prompt(fx: &Fx, task: &TaskId, n: usize) -> EventEnvelope {
+    fx.wait_events(task, "the handoff", |evs| prompts(evs).len() == n + 1)
+        .await;
+    prompts(&fx.task_events(task))[n].clone()
+}
+
+/// The user sent the task back, the implementation session was gone, and the task was paused
+/// during the relaunch: the resumed session's handoff carries the note (stored redacted, with the
+/// app's and the adapter's secrets) and the findings, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_send_back_is_resent_once_on_resume() {
+    let suggestion = r#"{"verdict":"mergeable","blocking":[],"suggestions":[{"title":"Rename it","category":"style","detail":"clearer"}]}"#;
+    std::env::set_var(ADAPTER_VAR, ADAPTER_SECRET);
+    // The third trust check is the relaunch's (after the preparation and the reviewer).
+    let (held, release, gate) = gate_nth(3);
+    let hooks = TaskTestHooks {
+        before_trust_check: Some(gate),
+        ..exit_unnoticed()
+    };
+    let mut o = opts(verdict_edit(suggestion), hooks);
+    o.secrets = vec![APP_SECRET.to_owned()];
+    o.auth_env_names = vec![ADAPTER_VAR.to_owned()];
+    let fx = Fx::with("rv-resend-note", o).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let coding = fx.sessions(&task)[0].id.clone();
+    force_kill_image(&fx.exe);
+    fx.wait_events(&task, "the implementation session's exit", |evs| {
+        session_change(evs, &coding, "idle", "disconnected").is_some()
+    })
+    .await;
+    let note = format!("Use the shorter name a={APP_SECRET} b={ADAPTER_SECRET} END-NOTE");
+    fx.svc().review_send_back(&task, &note).await.unwrap();
+    seen(&held).await;
+    fx.svc().pause(&task).await.unwrap();
+    release.notify_one();
+    let sent = |evs: &[EventEnvelope]| {
+        prompts(evs)
+            .iter()
+            .filter(|p| prompt_text(p).contains("Use the shorter name"))
+            .count()
+    };
+    assert_eq!(
+        sent(&fx.task_events(&task)),
+        0,
+        "precondition: not delivered"
+    );
+
+    let handoff = resume_handoff(&fx, &task).await;
+    assert_eq!(handoff.payload["origin"], "handoff");
+    let text = prompt_text(&handoff);
+    for want in [
+        "SAY: ok",
+        "The user's note:\nUse the shorter name a=[REDACTED",
+        "END-NOTE",
+        "Rename it",
+        "clearer",
+    ] {
+        assert!(text.contains(want), "{want:?} missing:\n{text}");
+    }
+    let all = serde_json::to_string(&fx.task_events(&task)).unwrap();
+    assert!(!all.contains(APP_SECRET) && !all.contains(ADAPTER_SECRET));
+    let evs = fx.task_events(&task);
+    let notes: Vec<_> = of_session(&evs, &coding, "session.summary_recorded");
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].actor.kind, ActorKind::User);
+    assert_eq!(notes[0].payload["source"], "user_written");
+    assert_eq!(notes[0].payload["purpose"], "handoff");
+    assert!(!notes[0].redaction.applied_rules.is_empty(), "a rule fired");
+    assert!(notes[0].seq < t27s(&evs)[0].seq);
+    assert_eq!(t27s(&evs).len(), 1, "a resend is no new round");
+
+    coding_idle(&fx, &task).await;
+    fx.svc().pause(&task).await.unwrap();
+    let again = resume_handoff(&fx, &task).await;
+    assert!(!prompt_text(&again).contains("Rename it"), "sent once");
+    assert_eq!(sent(&fx.task_events(&task)), 1);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The user sent the task back and the relaunch of the gone implementation session failed (T15),
+/// and so did the first Retry (T10): the first session that starts gets the note and the findings,
+/// once, and the repair rounds count from zero after the Retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_send_back_survives_a_failed_relaunch_and_retry() {
+    let suggestion = r#"{"verdict":"mergeable","blocking":[],"suggestions":[{"title":"Rename it","category":"style","detail":"clearer"}]}"#;
+    let texts: Vec<String> = ["bug", "style", "tests", "security"]
+        .iter()
+        .map(|c| blocking_with(c))
+        .collect();
+    let mut args = vec![["--scenario", "scripted", "--arg", suggestion]];
+    args.extend(texts.iter().map(|t| ["--scenario", "scripted", "--arg", t]));
+    let rounds: Vec<&[&str]> = args.iter().map(|a| &a[..]).collect();
+    let review = reviewer_edits(&rounds);
+    let launches = AtomicUsize::new(0);
+    // Of the implementation launches, the relaunch (2nd) and the first Retry's (3rd) fail.
+    let edit: EditLaunchFn = Arc::new(move |cfg: &mut SessionConfig| {
+        review(cfg);
+        if cfg.role != SessionRole::Review
+            && [1, 2].contains(&launches.fetch_add(1, Ordering::SeqCst))
+        {
+            cfg.command.args = vec!["--scenario".into(), "exit-early".into()];
+        }
+    });
+    let fx = Fx::with("rv-resend-retry", opts(edit, exit_unnoticed())).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    let coding = fx.sessions(&task)[0].id.clone();
+    force_kill_image(&fx.exe);
+    fx.wait_events(&task, "the implementation session's exit", |evs| {
+        session_change(evs, &coding, "idle", "disconnected").is_some()
+    })
+    .await;
+    fx.svc()
+        .review_send_back(&task, "Use the shorter name")
+        .await
+        .unwrap();
+    let failures = |evs: &[EventEnvelope]| -> Vec<String> {
+        evs.iter()
+            .filter(|e| is_task_change(e) && e.payload["to"] == "failed")
+            .map(|e| format!("{} {}", e.payload["from"], e.payload["failure"]["code"]))
+            .collect()
+    };
+    fx.wait_events(&task, "T15", |evs| failures(evs).len() == 1)
+        .await;
+    fx.svc().retry(&task).await.unwrap();
+    fx.wait_events(&task, "T10", |evs| failures(evs).len() == 2)
+        .await;
+    assert_eq!(
+        failures(&fx.task_events(&task)),
+        [
+            r#""running" "launch_failed""#,
+            r#""preparing" "launch_failed""#
+        ],
+        "precondition: both launches failed"
+    );
+
+    let handoff = retry_handoff(&fx, &task).await;
+    assert_eq!(handoff.payload["origin"], "handoff");
+    let text = prompt_text(&handoff);
+    for want in [
+        "SAY: ok",
+        "The user's note:\nUse the shorter name",
+        "Rename it",
+    ] {
+        assert!(text.contains(want), "{want:?} missing:\n{text}");
+    }
+    assert_eq!(t27s(&fx.task_events(&task)).len(), 1, "no new round");
+    coding_idle(&fx, &task).await;
+    fx.svc().pause(&task).await.unwrap();
+    let again = prompt_text(&resume_handoff(&fx, &task).await);
+    assert!(
+        !again.contains("shorter name") && !again.contains("Rename it"),
+        "sent once:\n{again}"
+    );
+
+    for n in 1..=3 {
+        done_again(&fx, &task).await;
+        fx.wait_events(&task, "the next T27", |evs| t27s(evs).len() == 1 + n)
+            .await;
+        wait_repair_prompts(&fx, &task, 1 + n).await;
+    }
+    done_again(&fx, &task).await;
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    assert_eq!(t27s(&evs).len(), 4, "three rounds after the Retry");
+    let t31 = evs
+        .iter()
+        .rfind(|e| is_task_change(e) && e.payload["to"] == "failed")
+        .unwrap();
+    assert_eq!(
+        t31.payload["failure"]["message"],
+        "more than 3 repair rounds"
+    );
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Neither the T27 of the user nor the T22 that followed it reached the agent: the next handoff
+/// holds both, in the order they happened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_send_back_is_resent_next_to_a_later_failed_check() {
+    let hooks = TaskTestHooks {
+        before_ensure: Some(Arc::new(|| Box::pin(std::future::pending()))),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-resend-both", opts(verdict_edit(MERGEABLE), hooks)).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    fx.svc().review_send_back(&task, "My note").await.unwrap();
+    fx.write_checks(&[check_def("unit", &["exit", "3"])]);
+    done_again(&fx, &task).await;
+    fx.wait_events(&task, "T22", |evs| {
+        evs.iter()
+            .any(|e| is_task_change(e) && e.payload["trigger"] == "checks_failed")
+    })
+    .await;
+    fx.svc().pause(&task).await.unwrap();
+    let text = prompt_text(&resume_handoff(&fx, &task).await);
+    let note = text.find("The user's note:\nMy note");
+    let check = text.find("Check: unit\nExit code: 3");
+    assert!(note.is_some() && note < check, "{text}");
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A resend holds the note and the findings of the undelivered T27's own stay in `review`, never
+/// those of an earlier one: an automatic T27 after a stored note, and a user's T27 of a stay
+/// whose round had no verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resend_holds_only_its_own_rounds_note_and_findings() {
+    let suggestion = r#"{"verdict":"mergeable","blocking":[],"suggestions":[{"title":"Rename it","category":"style"}]}"#;
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b = broken.clone();
+    let hooks = TaskTestHooks {
+        before_ensure: Some(Arc::new(|| Box::pin(std::future::pending()))),
+        review_fault: Some(Arc::new(move |f| {
+            f == ReviewFault::Prepare && b.load(Ordering::SeqCst)
+        })),
+        ..TaskTestHooks::default()
+    };
+    let edit = reviewer_edits(&[
+        &["--scenario", "scripted", "--arg", suggestion],
+        &["--scenario", "scripted", "--arg", BLOCKING],
+    ]);
+    let fx = Fx::with("rv-resend-own", opts(edit, hooks)).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    fx.svc()
+        .review_send_back(&task, "First note")
+        .await
+        .unwrap();
+    done_again(&fx, &task).await;
+    fx.wait_events(&task, "the automatic T27", |evs| t27s(evs).len() == 2)
+        .await;
+    fx.svc().pause(&task).await.unwrap();
+    let text = prompt_text(&resume_handoff(&fx, &task).await);
+    assert!(text.contains("Panic"), "{text}");
+    assert!(
+        !text.contains("First note") && !text.contains("Rename it"),
+        "{text}"
+    );
+
+    broken.store(true, Ordering::SeqCst);
+    done_again(&fx, &task).await;
+    fx.wait_task(&task, TaskState::Review).await;
+    verdicts(&fx, &task, 2).await;
+    fx.svc()
+        .review_send_back(&task, "Third note")
+        .await
+        .unwrap();
+    fx.svc().pause(&task).await.unwrap();
+    let text = prompt_text(&resume_handoff(&fx, &task).await);
+    assert!(text.contains("The user's note:\nThird note"), "{text}");
+    assert!(
+        !text.contains("First note") && !text.contains("Panic"),
+        "{text}"
+    );
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The app stopped after an automatic T27 and before its prompt was sent: the session the resume
+/// launches gets the blocking findings (no note, no suggestions). They were delivered then, so
+/// the same category in the next round is a real repeat: T31.
+#[test]
+fn undelivered_blocking_findings_are_resent_after_restart() {
+    let blocking = BLOCKING.replace(
+        r#""suggestions":[]"#,
+        r#""suggestions":[{"title":"Rename it","category":"style","detail":"clearer"}]"#,
+    );
+    let rt = runtime();
+    let (held, _release, gate) = gate_nth(1);
+    let edit = verdict_edit(&blocking);
+    let hooks = TaskTestHooks {
+        before_ensure: Some(gate),
+        ..TaskTestHooks::default()
+    };
+    let (mut fx, task) = rt.block_on(async {
+        let fx = Fx::with("rv-resend-restart", opts(edit.clone(), hooks)).await;
+        let task = to_review(&fx).await;
+        seen(&held).await;
+        (fx, task)
+    });
+    assert_eq!(t27s(&fx.task_events(&task)).len(), 1);
+    fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        fx.no_process_left().await;
+        fx.restart(TaskTestHooks {
+            edit_launch: Some(edit),
+            ..TaskTestHooks::default()
+        });
+        assert_eq!(fx.state(&task), TaskState::Interrupted);
+        let handoff = resume_handoff(&fx, &task).await;
+        assert_eq!(handoff.payload["origin"], "handoff");
+        let text = prompt_text(&handoff);
+        for want in ["SAY: ok", "found blocking problems", "Panic", "a.rs:3"] {
+            assert!(text.contains(want), "{want:?} missing:\n{text}");
+        }
+        assert!(!text.contains("The user's note") && !text.contains("Rename it"));
+
+        done_again(&fx, &task).await;
+        fx.wait_task(&task, TaskState::Failed).await;
+        let evs = fx.task_events(&task);
+        assert_eq!(t27s(&evs).len(), 1);
+        let message = task_change_to(&evs, "failed").unwrap().payload["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(message.contains("twice in a row: bug"), "{message}");
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    });
+}
+
+/// Findings that never reached the agent are not "the same findings twice": the next round with
+/// the same category goes back again. Only once they were delivered is a repeat T31.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undelivered_findings_do_not_count_as_a_repeat() {
+    let (held, _release, gate) = gate_nth(1);
+    let hooks = TaskTestHooks {
+        before_ensure: Some(gate),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-undelivered-repeat", opts(verdict_edit(BLOCKING), hooks)).await;
+    let task = to_review(&fx).await;
+    seen(&held).await;
+    assert_eq!(fx.state(&task), TaskState::Running, "T27 is written");
+    done_again(&fx, &task).await;
+    wait_repair_prompts(&fx, &task, 1).await;
+    assert_eq!(t27s(&fx.task_events(&task)).len(), 2);
+    done_again(&fx, &task).await;
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let t31 = task_change_to(&evs, "failed").unwrap();
+    let message = t31.payload["failure"]["message"].as_str().unwrap();
+    assert!(message.contains("twice in a row: bug"), "{message}");
+    assert_eq!(t27s(&evs).len(), 2);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The round limit of the review path. Rounds whose findings never reached the agent count
+/// towards it like any other, so the same category cannot go round forever either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn review_rounds_stop_at_the_repair_limit() {
+    for delivered in [true, false] {
+        let texts: Vec<String> = ["bug", "style", "tests", "security"]
+            .iter()
+            .enumerate()
+            .map(|(n, c)| {
+                blocking_with(if delivered { c } else { "bug" })
+                    .replace("Panic", &format!("Panic {}", n + 1))
+            })
+            .collect();
+        let args: Vec<[&str; 4]> = texts
+            .iter()
+            .map(|t| ["--scenario", "scripted", "--arg", t.as_str()])
+            .collect();
+        let rounds: Vec<&[&str]> = args.iter().map(|a| &a[..]).collect();
+        let never_sent: TestHookFn = Arc::new(|| Box::pin(std::future::pending()));
+        let hooks = TaskTestHooks {
+            before_ensure: (!delivered).then_some(never_sent),
+            ..TaskTestHooks::default()
+        };
+        let fx = Fx::with(
+            &format!("rv-limit-{delivered}"),
+            opts(reviewer_edits(&rounds), hooks),
+        )
+        .await;
+        let task = to_review(&fx).await;
+        for n in 1..=3 {
+            fx.wait_events(&task, "the next T27", |evs| t27s(evs).len() == n)
+                .await;
+            if delivered {
+                wait_repair_prompts(&fx, &task, n).await;
+            }
+            done_again(&fx, &task).await;
+        }
+        fx.wait_task(&task, TaskState::Failed).await;
+        let evs = fx.task_events(&task);
+        let t31 = task_change_to(&evs, "failed").unwrap();
+        assert_eq!(t31.payload["from"], "review");
+        assert_eq!(t31.payload["trigger"], "repair_limit_reached");
+        assert_eq!(t31.payload["failure"]["code"], "repair_limit");
+        assert_eq!(
+            t31.payload["failure"]["message"], "more than 3 repair rounds",
+            "delivered: {delivered}"
+        );
+        assert_eq!(t27s(&evs).len(), 3);
+        assert_eq!(of_type(&evs, "session.review_verdict_recorded").len(), 4);
+        wait_repair_prompts(&fx, &task, if delivered { 3 } else { 0 }).await;
+        // "Retry" hands over the last T27 with its own findings, unless it was delivered.
+        let text = prompt_text(&retry_handoff(&fx, &task).await);
+        assert_eq!(text.contains("Panic 3"), !delivered, "{text}");
+        for other in ["Panic 1", "Panic 2", "Panic 4"] {
+            assert!(!text.contains(other), "{other}:\n{text}");
+        }
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
 }
 
 /// `old_reviewer_exit_while_running_writes_no_t14`: a reviewer that could not be closed after its
@@ -2414,16 +2856,31 @@ async fn denial_limit_ignored_cancel_closes_reviewer() {
         view.reviewer,
         Some(ReviewerStatus {
             close_failed: false,
-            denial_limit: true
+            denial_limit: true,
+            closing: false
         })
     );
     fx.svc().cancel_session_turn_for_tests(&reviewer).await;
     // Precondition: the cancel alone does not end the turn.
     assert!(verdict_of(&fx, &task, &reviewer).is_empty());
-    fx.svc().note_reviewer_denial_trip(&task);
+    fx.svc().note_reviewer_denial_trip(&task, &reviewer);
     closed_as_unparseable(&fx, &task, &reviewer, "denial_limit").await;
     assert_eq!(findings(&fx, &task).await.failure, None);
     fx.svc().review_rerun(&task).await.unwrap();
+    // A late notice about the first reviewer does not stop the second one; its own does.
+    fx.wait_events(&task, "the second reviewer's request", |evs| {
+        of_type(evs, "approval.resolved").len() == 2
+    })
+    .await;
+    let second = reviewers(&fx, &task)[1].id.clone();
+    fx.svc().note_reviewer_denial_trip(&task, &reviewer);
+    let ended = |evs: &[EventEnvelope]| {
+        !of_session(evs, &second, "session.review_verdict_recorded").is_empty()
+    };
+    assert!(never(&fx, &task, ended).await, "the second one was stopped");
+    fx.svc().note_reviewer_denial_trip(&task, &second);
+    fx.wait_events(&task, "the second reviewer's end", ended)
+        .await;
     fx.svc().cancel(&task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
@@ -2464,4 +2921,154 @@ async fn reviewer_turn_timeout_cancels_the_turn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reviewer_turn_timeout_closes_an_agent_that_ignores_the_cancel() {
     reviewer_over_its_time_limit("rv-timeout-ignored", IGNORES_CANCEL, short_cancel_ack()).await;
+}
+
+/// The reviewer waits for the user's answer to a read request (`awaiting_permission`) when the
+/// time limit is reached: the request is cancelled, never left pending or answered for the user.
+async fn waiting_reviewer_over_its_time_limit(tag: &str, on_cancel: &str, edit: EditLaunchFn) {
+    let hooks = TaskTestHooks {
+        // Long enough for the request to arrive on a loaded host (asserted below).
+        review_turn_timeout: Some(Duration::from_secs(10)),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with(tag, opts(edit, hooks)).await;
+    let objective = format!("SAY: ok\nREVIEWER-READ-PATH: readme.txt\nON-CANCEL: {on_cancel}");
+    let task = to_review_with(&fx, &objective).await;
+    fx.wait_review_settled(&task).await;
+    let reviewer = reviewers(&fx, &task)[0].id.clone();
+    let evs = fx.task_events(&task);
+    assert!(
+        session_change(&evs, &reviewer, "active", "awaiting_permission").is_some(),
+        "precondition: it waited for the user; events: {:#?}",
+        summary(&evs)
+    );
+    let resolved = of_type(&evs, "approval.resolved");
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].payload["state"], "cancelled");
+    assert_ne!(resolved[0].actor.kind, ActorKind::User);
+    closed_as_unparseable(&fx, &task, &reviewer, "turn_not_ended").await;
+    let view = findings(&fx, &task).await;
+    assert_eq!(view.failure.unwrap().code, ReviewFailureCode::TurnTimeout);
+    assert_eq!(view.reviewer, None);
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_reviewer_timeout_cancels_the_request_and_the_turn() {
+    waiting_reviewer_over_its_time_limit(
+        "rv-wait-timeout",
+        "end",
+        Arc::new(|_: &mut SessionConfig| {}),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waiting_reviewer_timeout_closes_an_agent_that_ignores_the_cancel() {
+    waiting_reviewer_over_its_time_limit("rv-wait-ignored", "ignore", short_cancel_ack()).await;
+}
+
+// ---- what the view says about a round that is over ------------------------------------------------
+
+/// The round is over but its reviewer is still being closed: `closing`, with the round's own
+/// verdict or failure, never as an earlier result under a review in progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_round_that_is_over_is_shown_as_closing() {
+    let slow = reviewer_edit(&["--scenario", "slow"]);
+    let cases: [(&str, EditLaunchFn, TaskTestHooks, _, _); 3] = [
+        (
+            "rv-closing-verdict",
+            verdict_edit(MERGEABLE),
+            TaskTestHooks::default(),
+            Some(ReviewVerdict::Mergeable),
+            None,
+        ),
+        (
+            "rv-closing-timeout",
+            slow,
+            TaskTestHooks {
+                review_turn_timeout: Some(Duration::from_secs(1)),
+                ..TaskTestHooks::default()
+            },
+            Some(ReviewVerdict::Unparseable),
+            Some(ReviewFailureCode::TurnTimeout),
+        ),
+        (
+            "rv-closing-not-recorded",
+            verdict_edit(MERGEABLE),
+            fault_at(ReviewFault::RecordVerdict),
+            None,
+            Some(ReviewFailureCode::NotRecorded),
+        ),
+    ];
+    for (tag, edit, mut hooks, verdict, failure) in cases {
+        let reached = Arc::new(Notify::new());
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (r, held) = (reached.clone(), std::sync::Mutex::new(held));
+        // Holds the shutdown of the reviewer: the only place where the round is over and the
+        // reviewer still open. After the release (or `LONG`) it runs as usual.
+        hooks.skip_shutdown = Some(Arc::new(move |site: ShutdownSite, _: &SessionId| {
+            if matches!(site, ShutdownSite::AfterVerdict | ShutdownSite::Stale) {
+                r.notify_one();
+                tokio::task::block_in_place(|| {
+                    let _ = held.lock().unwrap().recv_timeout(LONG);
+                });
+            }
+            false
+        }));
+        let fx = Fx::with(tag, opts(edit, hooks)).await;
+        let task = to_review(&fx).await;
+        seen(&reached).await;
+        let view = findings(&fx, &task).await;
+        assert_eq!(
+            view.reviewer,
+            Some(ReviewerStatus {
+                close_failed: false,
+                denial_limit: false,
+                closing: true
+            }),
+            "{tag}"
+        );
+        assert_eq!(view.verdict.map(|v| v.verdict), verdict, "{tag}");
+        assert_eq!(view.failure.map(|f| f.code), failure, "{tag}");
+        drop(release);
+        fx.wait_review_settled(&task).await;
+        assert_eq!(findings(&fx, &task).await.reviewer, None, "{tag}");
+        fx.svc().cancel(&task).await.unwrap();
+        fx.no_process_left().await;
+        assert_replays(&fx.store);
+    }
+}
+
+/// While the next reviewer is prepared the view still holds the previous round's verdict: that one
+/// is not of the round in flight, so nothing is closing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_round_is_not_shown_as_closing() {
+    let (held, release, gate) = gate_nth(3);
+    let hooks = TaskTestHooks {
+        before_trust_check: Some(gate),
+        ..TaskTestHooks::default()
+    };
+    let fx = Fx::with("rv-not-closing", opts(verdict_edit(MERGEABLE), hooks)).await;
+    let task = to_review(&fx).await;
+    fx.wait_review_settled(&task).await;
+    fx.svc().review_rerun(&task).await.unwrap();
+    seen(&held).await;
+    let view = findings(&fx, &task).await;
+    assert_eq!(
+        view.reviewer,
+        Some(ReviewerStatus {
+            close_failed: false,
+            denial_limit: false,
+            closing: false
+        })
+    );
+    assert_eq!(view.verdict.unwrap().verdict, ReviewVerdict::Mergeable);
+    release.notify_one();
+    verdicts(&fx, &task, 2).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
 }

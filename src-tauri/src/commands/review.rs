@@ -3,8 +3,8 @@
 //!
 //! IPC-only values (CONVENTIONS §0 rule 10 (a)): [`FindingsView`] with its failure codes, and the
 //! error shape [`ReviewIpcError`] with its codes, mirrored to TS by
-//! `tests/fixtures/ipc/findings_view.json` (`view`, `failure_codes`, `error_codes`,
-//! `src/ipc/review.ts`).
+//! `tests/fixtures/ipc/findings_view.json` (`view`, `reviewer`, `failure_codes`,
+//! `error_codes`, `src/ipc/review.ts`).
 
 use agentdock_core::TaskId;
 use agentdock_orchestrator::tasks::FindingsView;
@@ -169,7 +169,7 @@ mod tests {
     use crate::commands::tasks::{task_error_code, task_error_samples};
     use agentdock_core::payload::session::ReviewVerdict;
     use agentdock_orchestrator::tasks::{
-        FindingView, ReviewFailure, ReviewFailureCode, VerdictView,
+        FindingView, ReviewFailure, ReviewFailureCode, ReviewerStatus, VerdictView,
     };
 
     #[test]
@@ -205,6 +205,12 @@ mod tests {
             }),
         };
         assert_eq!(serde_json::to_value(&view).unwrap(), fixture["view"]);
+        let reviewer = ReviewerStatus {
+            close_failed: false,
+            denial_limit: true,
+            closing: true,
+        };
+        assert_eq!(serde_json::to_value(reviewer).unwrap(), fixture["reviewer"]);
         assert_eq!(
             serde_json::to_value(ReviewFailureCode::ALL).unwrap(),
             fixture["failure_codes"]

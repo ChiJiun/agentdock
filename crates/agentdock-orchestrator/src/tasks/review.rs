@@ -57,6 +57,8 @@ pub(crate) struct ReviewInFlight {
     /// Notified by [`TaskService::note_reviewer_denial_trip`]; the permit is kept while step 2 is
     /// not waiting yet.
     pub(crate) denial_trip: Arc<tokio::sync::Notify>,
+    /// The round's reviewer; `None` until its launch is prepared.
+    pub(crate) reviewer: Option<SessionId>,
 }
 
 /// What `prompt` returned, reduced to what the decision may look at besides the stored state:
@@ -321,6 +323,7 @@ impl TaskService {
                 nonce: new_nonce(),
                 head_sha,
                 denial_trip: Arc::new(tokio::sync::Notify::new()),
+                reviewer: None,
             },
         );
         Some(prep)
@@ -356,6 +359,12 @@ impl TaskService {
             secrets,
         } = prepared;
         let session = cfg.session_id.clone();
+        if let Some(entry) = lock(&self.inner.reviews_in_flight)
+            .get_mut(task)
+            .filter(|e| e.generation == generation)
+        {
+            entry.reviewer = Some(session.clone());
+        }
         let rt = match self.launch(cfg, prep.abort).await {
             Ok(rt) => rt,
             Err(e) => {
@@ -469,6 +478,17 @@ impl TaskService {
         let stopped = tokio::time::timeout(r.rt.cancel_ack(), async {
             if timed_out {
                 tracing::warn!(session_id = %r.session.as_str(), "the reviewer's turn reached its time limit");
+                // Nobody answered the request: its cancellation is the orchestrator's, while
+                // `cancel` alone would record it as the user's (P4-3 §5A row C2).
+                if let Err(e) = self
+                    .inner
+                    .deps
+                    .approvals
+                    .cancel_for_session(r.session, CancelActor::Orchestrator)
+                    .await
+                {
+                    tracing::warn!(session_id = %r.session.as_str(), error = %e, "the reviewer's pending approval was not cancelled");
+                }
                 if let Err(e) = r.rt.cancel().await {
                     tracing::warn!(session_id = %r.session.as_str(), error = %e, "the reviewer's turn was not cancelled");
                 }
@@ -504,11 +524,15 @@ impl TaskService {
         }
     }
 
-    /// P4-5b's hook calls this after it cancelled a reviewer's turn at the denial limit: step 2
-    /// then waits only `cancel_ack` more for that turn. Does nothing without a round in flight.
+    /// P4-5b's hook calls this after it cancelled the turn of `reviewer` at the denial limit:
+    /// step 2 then waits only `cancel_ack` more for that turn. Does nothing unless `reviewer` is
+    /// the reviewer of the task's round in flight, so a late call never stops a newer one.
     #[doc(hidden)]
-    pub fn note_reviewer_denial_trip(&self, task: &TaskId) {
-        if let Some(round) = lock(&self.inner.reviews_in_flight).get(task) {
+    pub fn note_reviewer_denial_trip(&self, task: &TaskId, reviewer: &SessionId) {
+        if let Some(round) = lock(&self.inner.reviews_in_flight)
+            .get(task)
+            .filter(|e| e.reviewer.as_ref() == Some(reviewer))
+        {
             round.denial_trip.notify_one();
         }
     }

@@ -67,6 +67,10 @@ pub struct ReviewerStatus {
     pub close_failed: bool,
     /// The open reviewer reached the denial limit and is being stopped.
     pub denial_limit: bool,
+    /// The round in flight is over (its verdict is stored, or it failed) and its reviewer is being
+    /// closed: the view's `verdict` and `failure` are that round's own. Always `false` with
+    /// `close_failed`.
+    pub closing: bool,
 }
 
 /// Kept in memory, like [`VerifyHold`](super::VerifyHold): a failed launch or preparation writes
@@ -125,6 +129,8 @@ impl ReviewFailureCode {
 /// `unparseable` verdict.
 pub(crate) struct RecordedVerdict {
     pub(crate) seq: i64,
+    /// The review session it is of.
+    pub(crate) session: String,
     pub(crate) payload: SessionReviewVerdictRecordedPayload,
     pub(crate) findings: Option<Verdict>,
 }
@@ -145,22 +151,36 @@ pub(crate) fn latest_verdict(
     tx: &Tx<'_>,
     task: &TaskId,
 ) -> Result<Option<RecordedVerdict>, TaskError> {
+    verdict_before(tx, task, i64::MAX)
+}
+
+/// What [`latest_verdict`] was just before the event `before`.
+pub(super) fn verdict_before(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    before: i64,
+) -> Result<Option<RecordedVerdict>, TaskError> {
     let mut stmt = tx
         .sql()
         .prepare(
-            "SELECT seq, json_extract(envelope_json, '$.payload') FROM events \
+            "SELECT seq, json_extract(envelope_json, '$.payload'), session_id FROM events \
              WHERE task_id = ?1 AND type = 'session.review_verdict_recorded' \
-             AND session_id = (SELECT session_id FROM sessions WHERE task_id = ?1 \
-             AND role = 'review' ORDER BY rowid DESC LIMIT 1) ORDER BY seq DESC LIMIT 1",
+             AND seq < CAST(?2 AS INTEGER) \
+             AND session_id = (SELECT e.session_id FROM events e JOIN sessions s \
+             ON s.session_id = e.session_id WHERE e.task_id = ?1 AND s.role = 'review' \
+             AND e.type = 'session.created' AND e.seq < CAST(?2 AS INTEGER) \
+             ORDER BY e.seq DESC LIMIT 1) ORDER BY seq DESC LIMIT 1",
         )
         .map_err(sqlite)?;
-    let row: Option<(i64, String)> = stmt
-        .query_map([task.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+    let row: Option<(i64, String, String)> = stmt
+        .query_map([task.as_str(), &before.to_string()], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
         .map_err(sqlite)?
         .next()
         .transpose()
         .map_err(sqlite)?;
-    let Some((seq, payload)) = row else {
+    let Some((seq, payload, session)) = row else {
         return Ok(None);
     };
     let payload: SessionReviewVerdictRecordedPayload =
@@ -185,6 +205,7 @@ pub(crate) fn latest_verdict(
     };
     Ok(Some(RecordedVerdict {
         seq,
+        session,
         payload,
         findings,
     }))
@@ -249,18 +270,32 @@ impl TaskService {
         blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
-                let reviewer = match this.reviewer_status_in(tx, &id)? {
-                    None => None,
-                    Some(close_failed) => Some(ReviewerStatus {
-                        close_failed,
-                        denial_limit: open_reviewer_tripped(tx, &id)?,
-                    }),
-                };
+                // Before the status: a round that ends in between is then `None` or
+                // `close_failed`, never one that still runs.
+                let in_flight = lock(&this.inner.reviews_in_flight)
+                    .get(&id)
+                    .and_then(|r| r.reviewer.clone());
+                let status = this.reviewer_status_in(tx, &id)?;
                 let failure = lock(&this.inner.review_failures)
                     .get(&id)
                     .filter(|_| row.state == TaskState::Review)
                     .cloned();
-                let verdict = match latest_verdict(tx, &id)? {
+                let recorded = latest_verdict(tx, &id)?;
+                let own_verdict = recorded.as_ref().is_some_and(|v| {
+                    in_flight
+                        .as_ref()
+                        .is_some_and(|s| s.as_str() == v.session.as_str())
+                });
+                let reviewer = match status {
+                    None => None,
+                    Some(close_failed) => Some(ReviewerStatus {
+                        close_failed,
+                        denial_limit: open_reviewer_tripped(tx, &id)?,
+                        // A new round clears the failure before it is registered.
+                        closing: !close_failed && (own_verdict || failure.is_some()),
+                    }),
+                };
+                let verdict = match recorded {
                     None => None,
                     Some(v) => {
                         let current =

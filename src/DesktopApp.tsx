@@ -8,7 +8,7 @@ import { CommitDialog } from './components/CommitDialog';
 import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
 import { FailedTaskNotice } from './components/FailedTaskNotice';
-import { FindingsPanel } from './components/FindingsPanel';
+import { FindingsPanel, forgetSends, type ReviewDrafts } from './components/FindingsPanel';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
@@ -55,7 +55,7 @@ function storeAdapter(id: string): void {
 type InspectorTab = 'changes' | 'checks' | 'acceptance' | 'findings';
 const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance', 'findings'];
 
-function DesktopInspector({ task, commitEpoch, reviewDrafts, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; commitEpoch: number; reviewDrafts: Map<string, string>; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
+function DesktopInspector({ task, commitEpoch, reviewDrafts, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; commitEpoch: number; reviewDrafts: ReviewDrafts; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
   const inReview = task.state === 'review';
   const [tab, setTab] = useState<InspectorTab>(inReview ? 'findings' : 'changes');
@@ -151,7 +151,9 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const [languageOpen, setLanguageOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [showInspector, setShowInspector] = useState(true);
-  const reviewDrafts = useRef(new Map<string, string>());
+  const reviewDrafts = useRef<ReviewDrafts>(new Map());
+  // Here and not only in `FindingsPanel`, which may be closed while the task leaves `review` and comes back.
+  useEffect(() => forgetSends(reviewDrafts.current, id => tasks.some(t => t.task_id === id && t.state === 'review')), [tasks]);
   const env = useEnvironmentReport(true);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const langButton = useRef<HTMLButtonElement>(null);
