@@ -8,6 +8,19 @@
     "acceptance": null,
     "attention_reason": "safety_stop"
   },
+  "view_with_detail": {
+    "task_id": "tsk_01JDQ014000000000000000009",
+    "project_id": "prj_01JDQ014000000000000000001",
+    "title": "Sign-in stop with the agent's error",
+    "state": "interrupted",
+    "interruption": {
+      "reason": "auth_required",
+      "phase": "running",
+      "detail": "agent returned error -32000: Authentication required: token [REDACTED:github_token]"
+    },
+    "acceptance": null,
+    "attention_reason": null
+  },
   "error_codes": [
     "transition_refused",
     "task_not_found",

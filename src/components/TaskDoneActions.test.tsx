@@ -231,6 +231,87 @@ describe('"Done — run checks"', () => {
   });
 });
 
+describe('"Done — run checks" progress', () => {
+  const status = (page: HTMLElement) => page.querySelector('[role="status"]')?.textContent ?? null;
+  const doneButton = (page: HTMLElement) => find(page, 'Done — run checks') as HTMLButtonElement;
+
+  it('says it is checking the agent while the sessions are being read', async () => {
+    const base = tauri.invoke.getMockImplementation()!;
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
+      command === 'task_sessions' ? new Promise(() => undefined) : base(command, args));
+    const { page } = await render(task('t1', 'running'));
+    expect(status(page)).toBeNull();
+    await click(doneButton(page));
+    expect(status(page)).toBe(t('en-US', 'tasks.done.progress.agent'));
+    expect(calls('changes_summary')).toEqual([]);
+  });
+
+  it('says it is reading changes, disables the button and sends nothing twice', async () => {
+    let release: (value: unknown) => void = () => undefined;
+    summaryHandler = () => new Promise(resolve => { release = resolve; });
+    const { page, onNeedCommit } = await render(task('t1', 'running'));
+    await click(doneButton(page));
+    expect(calls('task_sessions')).toHaveLength(1);
+    expect(calls('changes_summary')).toHaveLength(1);
+    expect(doneButton(page).disabled).toBe(true);
+    expect(doneButton(page).getAttribute('aria-busy')).toBe('true');
+    expect(status(page)).toBe(t('en-US', 'tasks.done.progress.changes'));
+    await click(doneButton(page));
+    expect(calls('task_sessions')).toHaveLength(1);
+    expect(calls('changes_summary')).toHaveLength(1);
+    await act(async () => { release(summary(true)); });
+    await flush();
+    expect(onNeedCommit.mock.calls).toEqual([['t1']]);
+    expect(status(page)).toBeNull();
+    expect(doneButton(page).getAttribute('aria-busy')).toBe('false');
+  });
+
+  it('says it is starting the checks while task_done is pending', async () => {
+    let release: () => void = () => undefined;
+    doneHandler = () => new Promise<void>(resolve => { release = resolve; });
+    const { page } = await render(task('t1', 'running'));
+    await click(doneButton(page));
+    expect(calls('task_done')).toHaveLength(1);
+    expect(status(page)).toBe(t('en-US', 'tasks.done.progress.starting'));
+    await act(async () => { release(); });
+    await flush();
+    expect(status(page)).toBeNull();
+  });
+
+  it('clears the progress text when a step fails', async () => {
+    sessions = [session('active')];
+    const { page } = await render(task('t1', 'running'));
+    await click(doneButton(page));
+    expect(page.querySelector('[role="alert"]')).not.toBeNull();
+    expect(status(page)).toBeNull();
+    sessions = [session('idle')];
+    summaryHandler = () => { throw { code: 'git_failed', message: 'raw' }; };
+    await click(doneButton(page));
+    expect(page.querySelector('[role="alert"]')).not.toBeNull();
+    expect(status(page)).toBeNull();
+    expect(doneButton(page).disabled).toBe(false);
+  });
+
+  it('shows no progress of the previous task after the task changed', async () => {
+    summaryHandler = () => new Promise(() => undefined);
+    const { page, rerender } = await render(task('t1', 'running'));
+    await click(doneButton(page));
+    expect(status(page)).not.toBeNull();
+    await rerender(task('t2', 'running'));
+    expect(status(page)).toBeNull();
+  });
+
+  it('has the progress text in zh-TW', async () => {
+    summaryHandler = () => new Promise(() => undefined);
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    await act(async () => { root?.render(<LanguageProvider locale="zh-TW"><TaskDoneActions task={task('t1', 'running')} onChanged={vi.fn()} onNeedCommit={vi.fn()} isSelected={() => true}/></LanguageProvider>); });
+    await click(find(container, t('zh-TW', 'tasks.action.done')));
+    expect(status(container)).toBe(t('zh-TW', 'tasks.done.progress.changes'));
+  });
+});
+
 describe('"Re-run checks"', () => {
   it('is shown in verifying for errored, cancelled, failed and for no check row; not for passed or running rows', async () => {
     const cases: [string, CheckView[], boolean][] = [

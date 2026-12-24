@@ -32,7 +32,7 @@ export interface TaskView {
   title: string;
   state: TaskState;
   /** Non-null exactly when `state` is `interrupted`. */
-  interruption: { reason: InterruptionReason; phase: ResumePhase } | null;
+  interruption: { reason: InterruptionReason; phase: ResumePhase; detail?: string } | null;
   acceptance: Checklist | null;
   attention_reason: AttentionReason | null;
   /** Only when `state` is `failed`. `code` is normally a `TaskFailureCode`; an event of another writer may hold another. */
@@ -52,7 +52,8 @@ export function isTaskView(v: unknown): v is TaskView {
   const i = v.interruption;
   const interruptionOk = i === null
     ? v.state !== 'interrupted'
-    : isObj(i) && v.state === 'interrupted' && oneOf(INTERRUPTION_REASONS, i.reason) && oneOf(RESUME_PHASES, i.phase);
+    : isObj(i) && v.state === 'interrupted' && oneOf(INTERRUPTION_REASONS, i.reason) && oneOf(RESUME_PHASES, i.phase) &&
+      (i.detail === undefined || typeof i.detail === 'string');
   const f = v.failure;
   const failureOk = f === undefined ||
     (isObj(f) && v.state === 'failed' && typeof f.code === 'string' && (f.detail === undefined || typeof f.detail === 'string'));

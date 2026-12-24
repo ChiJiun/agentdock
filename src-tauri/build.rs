@@ -45,6 +45,10 @@ fn main() {
             "task_resume",
             "task_retry",
             "review_accept_without_pr",
+            "task_push",
+            "task_pr_preview",
+            "task_create_pr",
+            "operation_reconcile",
             "task_sessions",
             "transcript_page",
             "update_check",
@@ -53,6 +57,9 @@ fn main() {
             "update_settings_set",
             "policy_settings_load",
             "policy_settings_save",
+            "checks_load",
+            "checks_save",
+            "check_templates",
         ]));
     tauri_build::try_build(attrs).expect("tauri build script failed");
 }
