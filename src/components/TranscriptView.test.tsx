@@ -1,10 +1,14 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it as baseIt, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
   storeChanged: undefined as undefined | ((event: { payload: unknown }) => void),
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
+vi.mock('../i18n/context', async importOriginal => {
+  const actual = await importOriginal<typeof import('../i18n/context')>();
+  return { ...actual, useT: vi.fn(actual.useT) };
+});
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, cb: (event: { payload: unknown }) => void) => {
     if (name === 'store-changed') tauri.storeChanged = cb;
@@ -15,13 +19,16 @@ vi.mock('@tauri-apps/api/event', () => ({
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/transcript_page.json';
-import { LanguageProvider } from '../i18n/context';
+import { LanguageProvider, useT } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { t } from '../i18n/messages';
 import { DELIVERIES, isTranscriptPage, NOTICE_CODES, TRANSCRIPT_ITEM_KINDS, type TranscriptPage } from '../ipc/transcript';
 import { SHORTENED } from '../lib/transcriptState';
 import { DELIVERY_REFRESH_MS, TranscriptView } from './TranscriptView';
 import { simPage, wholeItems, type SimEvent } from './transcriptSim';
+import { trackTest, trackedTestSettled } from '../testing/trackedTest';
+
+const it = (name: string, fn: () => unknown, timeout?: number) => baseIt(name, trackTest(fn), timeout);
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const internals = window as unknown as Record<string, unknown>;
@@ -83,12 +90,16 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  act(() => root?.unmount());
-  root = undefined;
-  container?.remove();
-  container = undefined;
-  delete internals.__TAURI_INTERNALS__;
+afterEach(async () => {
+  try {
+    await trackedTestSettled();
+  } finally {
+    act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    delete internals.__TAURI_INTERNALS__;
+  }
 });
 
 describe('TranscriptView items (fixture transcript_page.json)', () => {
@@ -414,6 +425,20 @@ describe('tool_call rows', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]!.textContent).toContain(t('en-US', 'transcript.tool.status.completed'));
     expect(rows[0]!.textContent).toContain('Run tests');
+  });
+});
+
+describe('rendering cost', () => {
+  it('a_store_change_renders_only_the_new_items', async () => {
+    world.s1 = Array.from({ length: 300 }, (_, i): SimEvent => ({ seq: i + 1, kind: 'tool', id: `c${i}`, status: 'completed' }));
+    const { page } = await render();
+    expect(page.querySelectorAll('.transcript-item')).toHaveLength(300);
+    const before = vi.mocked(useT).mock.calls.length;
+    await grow('s1', [{ seq: 301, kind: 'tool', id: 'c300', status: 'completed' }]);
+    expect(page.querySelectorAll('.transcript-item')).toHaveLength(301);
+    const renders = vi.mocked(useT).mock.calls.length - before;
+    expect(renders).toBeGreaterThan(0);
+    expect(renders).toBeLessThan(30);
   });
 });
 

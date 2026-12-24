@@ -1,10 +1,7 @@
 //! Single-host lock, versioned migrations with backups, too-new and corrupt files.
 
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::time::{Duration, Instant};
 
 use agentdock_core::payload::task::AutoResumePolicy;
 use agentdock_core::payload::TaskCreatedPayload;
@@ -127,53 +124,6 @@ fn with_next(sql: &'static str) -> &'static [Migration] {
     Box::leak(all.into_boxed_slice())
 }
 
-/// Retries while the OS has not yet released a dead process's lock (Windows may be late).
-fn open_retrying(path: &Path) -> Store {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        match Store::open(opts(path)) {
-            Ok(store) => return store,
-            Err(Error::AlreadyOpen) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => panic!("reopen failed: {e:?}"),
-        }
-    }
-}
-
-/// The append-loop child; killed on drop so a failing test leaves no process behind.
-struct AppendLoop {
-    child: Child,
-    out: BufReader<ChildStdout>,
-}
-
-impl AppendLoop {
-    fn spawn(db: &Path) -> AppendLoop {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agentdock-store-append-loop"))
-            .arg(db)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .unwrap();
-        let out = BufReader::new(child.stdout.take().unwrap());
-        AppendLoop { child, out }
-    }
-
-    fn next_seq(&mut self) -> u64 {
-        let mut line = String::new();
-        assert!(self.out.read_line(&mut line).unwrap() > 0, "child exited");
-        line.trim().parse().unwrap()
-    }
-}
-
-impl Drop for AppendLoop {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
 #[test]
 fn second_open_is_refused() {
     let dir = temp();
@@ -184,19 +134,6 @@ fn second_open_is_refused() {
     drop(first);
     let again = Store::open(opts(&path)).unwrap();
     assert_eq!(count_events(&again), 1);
-}
-
-#[test]
-fn lock_released_when_process_dies() {
-    let dir = temp();
-    let path = db_path(&dir);
-    let mut child = AppendLoop::spawn(&path);
-    let printed = child.next_seq();
-    assert!(matches!(Store::open(opts(&path)), Err(Error::AlreadyOpen)));
-    child.child.kill().unwrap();
-    child.child.wait().unwrap();
-    let store = open_retrying(&path);
-    assert!(store.head_seq(&AuthorityId::local()).unwrap() >= printed);
 }
 
 #[test]
@@ -323,10 +260,10 @@ fn corrupt_file_is_kept() {
     assert_eq!(fs::read(&path).unwrap(), bytes, "original untouched");
     assert!(fs::metadata(&backup).unwrap().len() > 0);
     // Never repaired: a second open refuses again.
-    assert!(matches!(
-        Store::open(opts(&path)),
-        Err(Error::Corrupt { .. })
-    ));
+    match Store::open(opts(&path)) {
+        Err(Error::Corrupt { .. }) => {}
+        other => panic!("{:?}", other.err()),
+    }
 }
 
 #[test]
@@ -347,4 +284,15 @@ fn corrupt_page_is_detected_and_kept() {
     };
     assert_eq!(fs::read(&path).unwrap(), bytes, "original untouched");
     assert!(backup.exists());
+}
+
+// A child spawned here inherits the `<db>.lock` descriptor until it execs; on Linux the flock then
+// outlives a drop in another test and a reopen gets `AlreadyOpen` (#225). Spawning tests live in
+// `lock_process_death.rs`.
+#[test]
+fn this_binary_spawns_no_child_process() {
+    let source = include_str!("lock_and_migrate.rs");
+    assert!(source.contains("fn corrupt_file_is_kept"));
+    assert!(!source.contains(concat!("Command", "::new")));
+    assert!(!source.contains(concat!("CARGO_BIN", "_EXE")));
 }
