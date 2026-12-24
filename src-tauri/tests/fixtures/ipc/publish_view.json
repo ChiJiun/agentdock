@@ -56,6 +56,11 @@
         "branch": "agentdock/task-1",
         "sha": "dddddddddddddddddddddddddddddddddddddddd"
       }
+    },
+    "base_locked": {
+      "code": "pr_base_locked",
+      "message": "the publish operation did not complete",
+      "data": { "base": "main" }
     }
   },
   "pr_states": ["open", "draft", "closed", "merged"],
@@ -84,6 +89,7 @@
     "earlier_pr_elsewhere",
     "body_file_failed",
     "needs_reconcile",
+    "pr_base_locked",
     "operation_in_progress",
     "committed_without_checkpoint",
     "already_pushed",

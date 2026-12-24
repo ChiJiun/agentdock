@@ -12,7 +12,7 @@ export const PUBLISH_ERROR_CODES = [
   'operation_not_found', 'worktree_not_ready', 'worktree_dirty', 'untested_commit', 'no_remote',
   'mirror_remote', 'push_url_differs', 'no_base', 'sensitive_files_in_range', 'unsupported_remote',
   'secret_in_text', 'not_pushed', 'pr_preview_changed', 'origin_changed', 'earlier_pr_unreadable',
-  'earlier_pr_elsewhere', 'body_file_failed', 'needs_reconcile', 'operation_in_progress',
+  'earlier_pr_elsewhere', 'body_file_failed', 'needs_reconcile', 'pr_base_locked', 'operation_in_progress',
   'committed_without_checkpoint', 'already_pushed', 'not_reconcilable', 'push_rejected', 'gh_failed',
   'approval_denied', 'internal', 'nothing_to_commit', 'sensitive_files', 'bad_message', 'not_task_branch',
   'bad_git_argument', 'push_unconfirmed', 'git_timeout', 'git_failed', 'untrusted_repo_config',
@@ -62,6 +62,8 @@ export interface PublishFailure {
   /** How many more files there are than `files` lists. */
   filesOmitted?: number;
   branch?: string;
+  /** `pr_base_locked`: the only base a new attempt can have. */
+  base?: string;
   sha?: string;
 }
 
@@ -115,6 +117,7 @@ export function publishFailureOf(err: unknown): PublishFailure | undefined {
   if (Array.isArray(data.files) && data.files.every(isPublishFile)) failure.files = data.files;
   if (Number.isSafeInteger(data.files_omitted)) failure.filesOmitted = data.files_omitted as number;
   if (typeof data.branch === 'string') failure.branch = data.branch;
+  if (typeof data.base === 'string') failure.base = data.base;
   if (isSha(data.sha)) failure.sha = data.sha;
   return failure;
 }
@@ -138,7 +141,8 @@ export function taskPrPreview(taskId: string, text: PrText): Promise<PrPreview> 
 
 /**
  * Creates the pull request the user was shown, after the approval card. `text` is the request `shown` was made from; Rust
- * rejects with `pr_preview_changed` when it (or the repository or default branch) is not what `shown` says.
+ * rejects with `pr_preview_changed` when it (or the repository or default branch) is not what `shown` says, and with
+ * `pr_base_locked` (as `taskPrPreview` does) when an earlier attempt into another base has no certain result.
  */
 export function taskCreatePr(taskId: string, text: PrText, shown: PrPreview): Promise<PublishedPr> {
   return call('task_create_pr', { taskId, ...text, shownDigest: shown.digest }, isPublishedPr);
