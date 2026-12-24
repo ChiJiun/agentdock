@@ -133,6 +133,9 @@ pub(crate) fn is_forbidden_permission_mode(mode: &str) -> bool {
 /// The only session mode of the built-in Antigravity entry (owner decision 2026-12-08, P3-12).
 pub const ANTIGRAVITY_PERMISSION_MODE: &str = "default";
 
+/// The first argument of the built-in Antigravity entry: `agy acp` is its ACP server.
+pub const ANTIGRAVITY_FIRST_ARG: &str = "acp";
+
 /// The name of an option that skips permission requests: `--dangerously-skip-permissions`,
 /// `--dangerously-bypass-approvals-and-sandbox`, `--allow-dangerously-...`. One leading dash
 /// counts too, because Go programs accept it.
@@ -271,7 +274,7 @@ impl AdapterFile {
         self.validate_static()?;
         self.adapters.iter().try_for_each(|adapter| {
             if on_disk.adapters.contains(adapter) {
-                adapter.check_paths().map(|_| ())
+                adapter.check_paths()
             } else {
                 adapter.validate()
             }
@@ -308,6 +311,9 @@ pub enum AdapterError {
     /// Carries the option name, never its value.
     #[error("argument {0} is not allowed: AgentDock never starts an agent that skips permission requests")]
     ForbiddenArg(String),
+    /// The built-in entry of an agent whose command line AgentDock fixes the start of.
+    #[error("the first argument of this agent must be {required}")]
+    FirstArgFixed { required: &'static str },
     /// The built-in entry of an agent whose session mode AgentDock fixes.
     #[error("permission_mode of this agent must be {required}")]
     ModeFixed { required: &'static str },
@@ -379,31 +385,43 @@ impl AdapterConfig {
         Ok(())
     }
 
-    /// The P3-12 rules an adapter must keep to be started, without touching the file system. Not
-    /// part of [`validate_static`](Self::validate_static): an entry written before the rules
-    /// existed must not make the other adapters unreadable, so every launch path checks them.
+    /// The P3-12 rules an adapter must keep to be started. Not part of
+    /// [`validate_static`](Self::validate_static): an entry written before the rules existed must
+    /// not make the other adapters unreadable, so every launch path checks them.
+    ///
+    /// Only the names of the launch paths touch the file system: a local path is also looked up,
+    /// so a link or an 8.3 short name does not hide the Antigravity CLI. A path that cannot be
+    /// resolved is judged by its text; [`check_agent_info`] is the check behind it.
     pub fn check_launch_rules(&self) -> Result<(), AdapterError> {
-        let paths: &[&PathBuf] = match &self.launch {
-            Launch::Executable { program } => &[program],
-            Launch::NodeScript { node, script } => &[node, script],
-        };
-        self.check_builtin(paths)?;
+        let builtin = is_antigravity_id(&self.id);
+        if !builtin {
+            let paths: &[&PathBuf] = match &self.launch {
+                Launch::Executable { program } => &[program],
+                Launch::NodeScript { node, script } => &[node, script],
+            };
+            let runs_antigravity = |path: &Path| {
+                is_antigravity_program(path)
+                    || (!discover::is_remote_path(path)
+                        && dunce::canonicalize(path).is_ok_and(|p| is_antigravity_program(&p)))
+            };
+            if paths.iter().any(|path| runs_antigravity(path)) {
+                return Err(AdapterError::RequiresBuiltin);
+            }
+        }
         if let Some(name) = self.args.iter().find_map(|arg| forbidden_option(arg)) {
             return Err(AdapterError::ForbiddenArg(name.to_owned()));
         }
-        if is_antigravity_id(&self.id)
-            && self.permission_mode.as_deref() != Some(ANTIGRAVITY_PERMISSION_MODE)
-        {
-            return Err(AdapterError::ModeFixed {
-                required: ANTIGRAVITY_PERMISSION_MODE,
-            });
-        }
-        Ok(())
-    }
-
-    fn check_builtin(&self, paths: &[&PathBuf]) -> Result<(), AdapterError> {
-        if !is_antigravity_id(&self.id) && paths.iter().any(|p| is_antigravity_program(p)) {
-            return Err(AdapterError::RequiresBuiltin);
+        if builtin {
+            if self.args.first().map(String::as_str) != Some(ANTIGRAVITY_FIRST_ARG) {
+                return Err(AdapterError::FirstArgFixed {
+                    required: ANTIGRAVITY_FIRST_ARG,
+                });
+            }
+            if self.permission_mode.as_deref() != Some(ANTIGRAVITY_PERMISSION_MODE) {
+                return Err(AdapterError::ModeFixed {
+                    required: ANTIGRAVITY_PERMISSION_MODE,
+                });
+            }
         }
         Ok(())
     }
@@ -417,23 +435,19 @@ impl AdapterConfig {
     /// Full check: [`validate_static`](Self::validate_static),
     /// [`check_launch_rules`](Self::check_launch_rules) and the launch paths, which must
     /// be absolute, existing files (compared after `dunce::canonicalize`), not Windows shims
-    /// and not UNC paths. A link to the Antigravity CLI counts as that program.
+    /// and not UNC paths.
     pub fn validate(&self) -> Result<(), AdapterError> {
         self.validate_static()?;
         self.check_launch_rules()?;
-        let canonical = self.check_paths()?;
-        self.check_builtin(&canonical.iter().collect::<Vec<_>>())
+        self.check_paths()
     }
 
-    /// Returns the canonical launch paths.
-    fn check_paths(&self) -> Result<Vec<PathBuf>, AdapterError> {
+    fn check_paths(&self) -> Result<(), AdapterError> {
         match &self.launch {
-            Launch::Executable { program } => Ok(vec![check_file(program, "program")?]),
+            Launch::Executable { program } => check_file(program, "program").map(drop),
             Launch::NodeScript { node, script } => {
-                let node = check_file(node, "node")?;
-                let script = check_file(script, "script")?;
-                check_script(&script)?;
-                Ok(vec![node, script])
+                check_file(node, "node")?;
+                check_script(&check_file(script, "script")?)
             }
         }
     }
@@ -480,13 +494,13 @@ pub struct LaunchPreview {
 /// The working directory rule shown in [`LaunchPreview::cwd_rule`].
 pub const LAUNCH_CWD_RULE: &str = "task worktree";
 
-/// Pure: the program and arguments [`AdapterConfig::to_command`] builds for `cfg` (after
-/// [`AdapterConfig::validate_static`] and [`AdapterConfig::check_launch_rules`]) and the digest
-/// `adapters_save` compares.
+/// Starts and writes nothing: the program and arguments [`AdapterConfig::to_command`] builds for
+/// `cfg` (after [`AdapterConfig::validate_static`] and [`AdapterConfig::check_launch_rules`]) and
+/// the digest `adapters_save` compares.
 pub fn launch_preview(cfg: &AdapterConfig) -> Result<LaunchPreview, AdapterError> {
     cfg.validate_static()?;
     cfg.check_launch_rules()?;
-    // By name only (no file system): a shim `validate` refuses at save is never shown to confirm.
+    // By name only: a shim `validate` refuses at save is never shown to confirm.
     if cfg!(windows) {
         let paths: Vec<(&Path, &'static str)> = match &cfg.launch {
             Launch::Executable { program } => vec![(program, "program")],

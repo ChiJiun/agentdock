@@ -12,11 +12,13 @@ export const STOP_HINT_MS = 10_000;
 const ERROR_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 'startup_failed'];
 const OWN_ERROR_CODES: readonly string[] = ['bad_objective', 'no_live_turn'];
 
-export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingApproval = false, unavailable = false, preview = false, hidden = false, inputRef }: {
+export function Composer({ onSubmit, busy = false, waiting = false, onStop, onPause, awaitingApproval = false, unavailable = false, preview = false, hidden = false, inputRef }: {
   /** A rejection keeps the draft and shows its code's text. */
   onSubmit: (message: string) => void | Promise<void>;
   /** A turn is running: Stop appears and send is disabled. */
   busy?: boolean;
+  /** `busy` only because a prompt has not reached the agent yet. */
+  waiting?: boolean;
   onStop?: () => Promise<void>;
   onPause?: () => Promise<void>;
   /** Only the input and send are disabled; Stop and the Pause hint stay usable. */
@@ -158,7 +160,7 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
       <div className="composer-actions">
         {preview
           ? <div className="composer-hint"><Zap size={13} /> {tr('composer.preview')} <span>·</span> {tr('composer.disconnected')}</div>
-          : <div className="composer-hint" role="status">{busy ? <><Loader2 size={13} /> {tr('composer.working')}</> : sending ? tr('composer.sending') : ''}</div>}
+          : <div className="composer-hint" role="status">{busy ? <><Loader2 size={13} /> {tr(waiting ? 'composer.waiting' : 'composer.working')}</> : sending ? tr('composer.sending') : ''}</div>}
         <div className="composer-buttons">
           {preview && <button type="button" className="icon-button muted" aria-label={tr('composer.attachments')} disabled title={tr('composer.attachmentsInfo')}><Paperclip size={16} /></button>}
           {busy && onStop && <button type="button" className="stop-button" title={tr('composer.stopTitle')} onClick={() => void stop()}><Square size={14} /> {tr('composer.stop')}</button>}
@@ -172,18 +174,20 @@ export function Composer({ onSubmit, busy = false, onStop, onPause, awaitingAppr
 /**
  * The composer of a task's live session. A turn is running when the session is `active` or
  * `awaiting_permission` (the same rule as `TranscriptPage.turn_running`), which needs no transcript
- * read: the session list already carries the state.
+ * read: the session list already carries the state. A sent prompt that waits for its turn counts too:
+ * Stop withdraws it. A refused Stop also reports a change: no store event says that a waiting prompt is gone.
  */
 export function TaskComposer({ task, session, onChanged, hidden = false }: { task: TaskView; session: TaskSessionView; onChanged: () => void; hidden?: boolean }) {
-  const busy = session.state === 'active' || session.state === 'awaiting_permission';
+  const busy = session.state === 'active' || session.state === 'awaiting_permission' || session.prompt_waiting === true;
   const awaitingApproval = task.state === 'awaiting_approval';
   return <Composer
     busy={busy}
+    waiting={session.prompt_waiting === true && session.state === 'idle'}
     hidden={hidden}
     awaitingApproval={awaitingApproval}
     unavailable={task.state !== 'running' && !awaitingApproval}
     onSubmit={async text => { await taskPrompt(task.task_id, text); onChanged(); }}
-    onStop={async () => { await taskStopTurn(task.task_id); onChanged(); }}
+    onStop={async () => { try { await taskStopTurn(task.task_id); } finally { onChanged(); } }}
     onPause={async () => { await taskPause(task.task_id); onChanged(); }}
   />;
 }

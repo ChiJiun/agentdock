@@ -4,32 +4,40 @@
 
 use serde_json::Value;
 
-/// Resets per session; the report after the last one ends the session.
+/// Switches per session that are undone; the one after the last ends the session.
 pub(crate) const MAX_MODE_RESETS: u32 = 3;
 
 #[derive(Debug)]
 pub(crate) struct ModeGuard {
     required: &'static str,
     reports: u32,
-    /// The other mode the agent is known to be in; cleared when it is back.
-    away: Option<String>,
+    /// The last switch to another mode; cleared when the agent is back.
+    away: Option<Away>,
     wanted: bool,
     in_flight: bool,
 }
 
-enum Report {
-    /// `current_mode_update`.
-    Mode(String),
-    /// The `mode` option of a `config_option_update`. ACP repeats every option on any change, so
-    /// it may only mirror a mode already reported.
-    Option(String),
+/// One switch may be reported in both ways, in either order; each way is one report of it.
+#[derive(Debug)]
+struct Away {
+    mode: String,
+    by_update: bool,
+    by_option: bool,
 }
 
-fn report_of(update: &Value) -> Option<Report> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Way {
+    /// `current_mode_update`.
+    Update,
+    /// The `mode` option of a `config_option_update`. ACP repeats every option on any change.
+    Option,
+}
+
+fn report_of(update: &Value) -> Option<(Way, &str)> {
     match update.get("sessionUpdate").and_then(Value::as_str)? {
         "current_mode_update" => {
             let id = update.get("currentModeId").and_then(Value::as_str)?;
-            Some(Report::Mode(id.to_owned()))
+            Some((Way::Update, id))
         }
         "config_option_update" => {
             let options = update.get("configOptions").and_then(Value::as_array)?;
@@ -37,7 +45,7 @@ fn report_of(update: &Value) -> Option<Report> {
                 .iter()
                 .find(|o| o.get("category").and_then(Value::as_str) == Some("mode"))?;
             let value = mode.get("currentValue").and_then(Value::as_str)?;
-            Some(Report::Option(value.to_owned()))
+            Some((Way::Option, value))
         }
         _ => None,
     }
@@ -54,26 +62,34 @@ impl ModeGuard {
         }
     }
 
-    /// The other mode `update` reports, if any; a reset is due then.
+    /// The other mode `update` reports, unless it only repeats the last switch; a reset is due
+    /// then. While a reset is unanswered a repeat may also be a new switch to the same mode, so
+    /// it asks for one more reset although it does not count.
     pub(crate) fn observe(&mut self, update: &Value) -> Option<String> {
-        let (mode, mirror) = match report_of(update)? {
-            Report::Mode(mode) => (mode, false),
-            Report::Option(mode) => {
-                let mirror = self.away.as_deref() == Some(mode.as_str());
-                (mode, mirror)
-            }
-        };
+        let (way, mode) = report_of(update)?;
         if mode == self.required {
             self.away = None;
             return None;
         }
-        if mirror {
-            return None;
+        if let Some(away) = self.away.as_mut().filter(|a| a.mode == mode) {
+            let seen = match way {
+                Way::Update => &mut away.by_update,
+                Way::Option => &mut away.by_option,
+            };
+            let first = !std::mem::replace(seen, true);
+            if first || (way == Way::Option && !self.in_flight) {
+                self.wanted = true;
+                return None;
+            }
         }
         self.reports += 1;
         self.wanted = true;
-        self.away = Some(mode.clone());
-        Some(mode)
+        self.away = Some(Away {
+            mode: mode.to_owned(),
+            by_update: way == Way::Update,
+            by_option: way == Way::Option,
+        });
+        Some(mode.to_owned())
     }
 
     pub(crate) fn exhausted(&self) -> bool {
@@ -168,15 +184,69 @@ mod tests {
     }
 
     #[test]
-    fn a_mirrored_option_counts_once_but_a_new_one_counts() {
+    fn a_switch_reported_in_both_ways_counts_once_in_either_order() {
+        for [first, second] in [
+            [mode("auto"), option("auto")],
+            [option("auto"), mode("auto")],
+        ] {
+            // Both before the reset is sent.
+            let mut g = guard();
+            assert_eq!(g.observe(&first).as_deref(), Some("auto"));
+            assert_eq!(g.observe(&second), None, "{second}");
+            assert_eq!(g.observe(&option("auto")), None, "the options are repeated");
+            assert_eq!(g.reports, 1);
+            assert!(g.start() && g.accepted(), "one reset is enough");
+
+            // The second one while the reset is unanswered: one report, but one more reset.
+            let mut g = guard();
+            g.observe(&first);
+            assert!(g.start());
+            assert_eq!(g.observe(&second), None, "{second}");
+            assert_eq!(g.reports, 1);
+            assert!(!g.accepted(), "the agent may have switched again: {second}");
+            assert!(g.away() && g.start());
+            assert!(g.accepted() && !g.away());
+        }
+    }
+
+    /// Only the first repeat may be the same switch: an agent that answers every reset with
+    /// another report must run out of resets.
+    #[test]
+    fn repeated_options_during_resets_exhaust_the_guard() {
         let mut g = guard();
         g.observe(&mode("auto"));
-        assert_eq!(g.observe(&option("auto")), None);
-        assert_eq!(g.reports, 1);
+        g.observe(&option("auto"));
+        for reports in 2..=MAX_MODE_RESETS + 1 {
+            assert!(g.start() && !g.exhausted());
+            assert_eq!(g.observe(&option("auto")).as_deref(), Some("auto"));
+            assert_eq!(g.reports, reports);
+            assert!(!g.accepted());
+        }
+        assert!(g.exhausted());
+    }
+
+    #[test]
+    fn another_switch_counts_however_it_is_reported() {
+        // To another mode, by the option only.
+        let mut g = guard();
+        g.observe(&mode("auto"));
         assert_eq!(g.observe(&option("plan")).as_deref(), Some("plan"));
-        assert!(g.start());
-        g.accepted();
+        // To the same mode after the reset was accepted.
+        assert!(g.start() && g.accepted());
         assert_eq!(g.observe(&option("plan")).as_deref(), Some("plan"));
         assert_eq!(g.reports, 3);
+        // To the same mode after the agent reported `default` while the reset is unanswered.
+        for (back, again) in [
+            (mode("default"), option("auto")),
+            (option("default"), mode("auto")),
+        ] {
+            let mut g = guard();
+            g.observe(&mode("auto"));
+            assert!(g.start());
+            assert_eq!(g.observe(&back), None);
+            assert_eq!(g.observe(&again).as_deref(), Some("auto"), "{again}");
+            assert_eq!(g.reports, 2);
+            assert!(!g.accepted());
+        }
     }
 }

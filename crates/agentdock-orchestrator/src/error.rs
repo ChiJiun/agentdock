@@ -51,6 +51,9 @@ pub enum OrchestratorError {
     NotDisconnected,
     #[error("session is {0:?}, not idle")]
     NotIdle(SessionState),
+    /// The user withdrew the prompt before its turn started; nothing was written or sent.
+    #[error("the waiting prompt was withdrawn")]
+    Withdrawn,
     /// The agent connection is closed (the session state says why).
     #[error("agent connection closed")]
     Closed,

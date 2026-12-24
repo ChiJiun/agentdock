@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::scheduler::{open_operations, pending_approvals};
 use super::{
-    append_task_event, blocking, change, lock, run_tx, transition, ProjectServices, TaskError,
-    TaskService,
+    append_task_event, blocking, change, lock, prompt_is_waiting, run_tx, transition,
+    ProjectServices, TaskError, TaskService,
 };
 use crate::publish::{tested_checkpoint, PublishError};
 use crate::OrchestratorError;
@@ -154,7 +154,8 @@ pub(super) fn verifying_round(tx: &Tx<'_>, task: &TaskId) -> Result<Option<i64>,
 }
 
 impl TaskService {
-    /// T13 (user), §5 step 6: the task is `running` and its implementation session idle. A
+    /// T13 (user), §5 step 6: the task is `running` and its implementation session idle, with no
+    /// prompt waiting for its turn. A
     /// worktree with changes is committed first with the user's `commit_message` (none or blank →
     /// `CommitMessageRequired`; never a default message). Then T13 and the `verifying` checkpoint
     /// at the clean HEAD in one transaction, and the checks run in the background.
@@ -178,6 +179,9 @@ impl TaskService {
                 return Err(TaskError::Session(OrchestratorError::NotIdle(state)));
             }
         };
+        if self.prompt_waiting(&session) {
+            return Err(prompt_is_waiting());
+        }
         let project = (self.inner.deps.projects)(&row.project_id)?;
         // Before the commit and T13: an invalid `checks.json` would otherwise only show up in the
         // background run, indistinguishable from "no runnable check" (review #191 R1).
@@ -199,10 +203,15 @@ impl TaskService {
             hook().await;
         }
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let this = self.clone();
         let round = blocking(move || {
             run_tx(&store, |tx| {
                 // `prompt` takes the task lock too; this re-read also covers a turn that was
-                // submitted by an earlier call whose session write is still in flight.
+                // submitted by an earlier call whose session write is still in flight. In this
+                // order: the turn's S05 is committed before its prompt stops waiting.
+                if this.prompt_waiting(&session) {
+                    return Err(prompt_is_waiting());
+                }
                 match tx.session_info(&session)? {
                     Some(info) if info.state == SessionState::Idle => {}
                     other => {

@@ -27,6 +27,7 @@ export const ADAPTER_ERRORS: Record<string, MessageKey> = {
   adapter_forbidden_mode: 'adapters.error.adapter_forbidden_mode',
   adapter_requires_builtin: 'adapters.error.adapter_requires_builtin',
   adapter_forbidden_arg: 'adapters.error.adapter_forbidden_arg',
+  adapter_first_arg_fixed: 'adapters.error.adapter_first_arg_fixed',
   adapter_mode_fixed: 'adapters.error.adapter_mode_fixed',
   adapter_io: 'adapters.error.adapter_io',
   starting: 'adapters.error.starting',
@@ -129,7 +130,10 @@ const isAntigravityId = (id: string) => /^antigravity(-\d+)?$/u.test(id);
 export function fixEntry(config: AdapterConfig, saved: AdapterConfig[], needsBuiltin: boolean): AdapterConfig {
   const id = needsBuiltin && !isAntigravityId(config.id) ? freeId(saved, 'antigravity') : config.id;
   const args = config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg));
-  return { ...config, id, args, ...(isAntigravityId(id) ? { permission_mode: 'default' } : {}) };
+  if (!isAntigravityId(id)) return { ...config, id, args };
+  // What stands before `acp` was meant for another command line, for example a shell's.
+  const acp = args.indexOf('acp');
+  return { ...config, id, args: ['acp', ...(acp < 0 ? [] : args.slice(acp + 1))], permission_mode: 'default' };
 }
 
 /**
@@ -332,7 +336,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
         const busy = testing[cfg.id] === true;
         const issue = Object.hasOwn(file.issues, cfg.id) ? file.issues[cfg.id] : undefined;
         const needsBuiltin = issue === 'adapter_requires_builtin' || report?.error_code === 'agent_requires_builtin_entry';
-        const fixable = needsBuiltin || issue === 'adapter_forbidden_arg' || issue === 'adapter_mode_fixed';
+        const fixable = needsBuiltin || issue === 'adapter_forbidden_arg' || issue === 'adapter_first_arg_fixed' || issue === 'adapter_mode_fixed';
         return <li key={cfg.id} className="adapter-row" data-adapter-id={cfg.id}>
           <div className="adapter-row-head">
             <strong>{cfg.label}</strong> <small>{cfg.id}</small>
@@ -410,7 +414,7 @@ export const ANTIGRAVITY_LINKS = {
 } as const;
 
 const TERMS_POINTS = [
-  'adapters.terms.official', 'adapters.terms.sharing', 'adapters.terms.automation', 'adapters.terms.experimental', 'adapters.terms.settings',
+  'adapters.terms.official', 'adapters.terms.sharing', 'adapters.terms.automation', 'adapters.terms.experimental', 'adapters.terms.tempFolder', 'adapters.terms.settings',
 ] as const satisfies readonly MessageKey[];
 
 /**

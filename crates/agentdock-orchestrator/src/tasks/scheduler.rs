@@ -589,9 +589,10 @@ impl TaskService {
         origin: PromptOrigin,
     ) {
         let (this, task) = (self.clone(), task.clone());
+        let waiting = rt.announce_prompt();
         tokio::spawn(async move {
             let session = rt.session_id().clone();
-            match rt.prompt(&text, origin).await {
+            match rt.prompt_announced(&text, origin, waiting).await {
                 Ok(_) => {}
                 Err(OrchestratorError::DispatchRefused(refusal)) => {
                     tracing::warn!(session_id = %session.as_str(), code = refusal.code(), "prompt refused");
@@ -1296,7 +1297,7 @@ mod tests {
     }
 
     /// A service over an empty store in a temporary folder, with the app redactor `redactor`.
-    fn service(name: &str, redactor: Redactor) -> (TaskService, std::path::PathBuf) {
+    fn service(name: &str, redactor: Redactor) -> (TaskService, Arc<Store>, std::path::PathBuf) {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -1335,7 +1336,43 @@ mod tests {
             },
             TaskSettings::default(),
         );
-        (svc, dir)
+        (svc, store, dir)
+    }
+
+    /// A refusal that arrives after another session took over must not pause the later run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_prompt_pauses_only_the_run_of_its_session() {
+        const FIXTURE_01: &str =
+            include_str!("../../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
+        let (svc, store, dir) = service("refused", Redactor::new(&[], &[]));
+        let (mut task, mut session) = (None, None);
+        // Events 1-6: the task is `running`, its session idle.
+        for line in FIXTURE_01.lines().take(6) {
+            let env: agentdock_core::EventEnvelope = serde_json::from_str(line).unwrap();
+            task = env.task_id.clone();
+            session = session.or(env.session_id.clone());
+            store.replay_fixture_event(env).unwrap();
+        }
+        let (task, session) = (task.unwrap(), session.unwrap());
+        let refusal = DispatchRefusal::TermsUnconfirmed;
+        let row = || store.task(&task).unwrap().unwrap();
+
+        let replaced = SessionId::generate();
+        svc.pause_refused_prompt(&task, &replaced, refusal)
+            .await
+            .unwrap();
+        assert_eq!(row().state, TaskState::Running);
+
+        svc.pause_refused_prompt(&task, &session, refusal)
+            .await
+            .unwrap();
+        assert_eq!(row().state, TaskState::Interrupted);
+        assert_eq!(
+            row().interruption.unwrap().reason,
+            InterruptionReason::AuthRequired
+        );
+        drop((svc, store));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Every task failure goes through the app's redactor: its known secrets and home folders.
@@ -1343,7 +1380,7 @@ mod tests {
     fn service_failures_use_the_app_redactor() {
         let secret = "s3cr3t-value-of-the-app";
         let redactor = Redactor::new(&[secret.to_owned()], &["/home/alice".into()]);
-        let (svc, dir) = service("failure", redactor);
+        let (svc, store, dir) = service("failure", redactor);
         let message = format!("inspect /home/alice/repo manually: {secret}");
         let want = "inspect ~/repo manually: [REDACTED:known_secret]";
         let f = svc.failure(TaskFailureCode::Worktree, &message);
@@ -1353,14 +1390,14 @@ mod tests {
         let f = svc.project_failure(&ProjectUnavailable::Repository { detail: message });
         assert_eq!(f.failure.code, "repository_unavailable");
         assert_eq!(f.failure.message.as_deref(), Some(want));
-        drop(svc);
+        drop((svc, store));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Only a project that is not registered is reported as such.
     #[test]
     fn project_failure_names_the_cause() {
-        let (svc, dir) = service("project", Redactor::new(&[], &[]));
+        let (svc, store, dir) = service("project", Redactor::new(&[], &[]));
         let shown = |e: ProjectUnavailable| {
             let f = svc.project_failure(&e).failure;
             (f.code, f.message)
@@ -1380,13 +1417,13 @@ mod tests {
         let (code, detail) = shown(ProjectUnavailable::NotReady);
         assert_eq!(code, "preparation_failed");
         assert!(detail.is_some());
-        drop(svc);
+        drop((svc, store));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn register_launch_aborts_the_replaced_preparation() {
-        let (svc, dir) = service("register", Redactor::new(&[], &[]));
+        let (svc, store, dir) = service("register", Redactor::new(&[], &[]));
         let (task, other) = (TaskId::generate(), TaskId::generate());
 
         let old = svc.register_launch(&task);
@@ -1402,7 +1439,7 @@ mod tests {
         let current = lock(&svc.inner.launch_aborts).get(&task).map(|(g, _)| *g);
         assert_eq!(current, Some(new.generation));
 
-        drop(svc);
+        drop((svc, store));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
