@@ -262,7 +262,9 @@ export function ChecksTab(
       ? preparing
         ? <p className="checks-empty" role="status" data-preparing>{tr('workspace.preparing')}</p>
         : <div className="checks-error" role="status">{failureText(failure)}</div>
-      : <p className="checks-empty">{tr('checks.loading')}</p>;
+      : isPreparing(taskState)
+        ? <p className="checks-empty" role="status" data-preparing>{tr('workspace.preparing')}</p>
+        : <p className="checks-empty">{tr('checks.loading')}</p>;
   }
   return <>
     {failure && !preparing && <div className="checks-error" role="status">{failureText(failure)} {tr('checks.stale')}</div>}
