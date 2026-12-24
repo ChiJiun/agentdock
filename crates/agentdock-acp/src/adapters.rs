@@ -133,8 +133,9 @@ pub(crate) fn is_forbidden_permission_mode(mode: &str) -> bool {
 /// The only session mode of the built-in Antigravity entry (owner decision 2026-12-08, P3-12).
 pub const ANTIGRAVITY_PERMISSION_MODE: &str = "default";
 
-/// The first argument of the built-in Antigravity entry: `agy acp` is its ACP server.
-pub const ANTIGRAVITY_FIRST_ARG: &str = "acp";
+/// The only argument of the built-in Antigravity entry (owner decision 2026-12-23, P3-12):
+/// `agy acp` is its ACP server, and its options can skip permissions or move its settings.
+pub const ANTIGRAVITY_ONLY_ARG: &str = "acp";
 
 /// The name of an option that skips permission requests: `--dangerously-skip-permissions`,
 /// `--dangerously-bypass-approvals-and-sandbox`, `--allow-dangerously-...`. One leading dash
@@ -311,8 +312,9 @@ pub enum AdapterError {
     /// Carries the option name, never its value.
     #[error("argument {0} is not allowed: AgentDock never starts an agent that skips permission requests")]
     ForbiddenArg(String),
-    /// The built-in entry of an agent whose command line AgentDock fixes the start of.
-    #[error("the first argument of this agent must be {required}")]
+    /// The built-in entry of an agent whose arguments AgentDock fixes: anything but exactly
+    /// `[required]`. Named after the older rule, like its IPC code `adapter_first_arg_fixed`.
+    #[error("the only argument of this agent must be {required}")]
     FirstArgFixed { required: &'static str },
     /// The built-in entry of an agent whose session mode AgentDock fixes.
     #[error("permission_mode of this agent must be {required}")]
@@ -412,9 +414,9 @@ impl AdapterConfig {
             return Err(AdapterError::ForbiddenArg(name.to_owned()));
         }
         if builtin {
-            if self.args.first().map(String::as_str) != Some(ANTIGRAVITY_FIRST_ARG) {
+            if self.args != [ANTIGRAVITY_ONLY_ARG] {
                 return Err(AdapterError::FirstArgFixed {
-                    required: ANTIGRAVITY_FIRST_ARG,
+                    required: ANTIGRAVITY_ONLY_ARG,
                 });
             }
             if self.permission_mode.as_deref() != Some(ANTIGRAVITY_PERMISSION_MODE) {

@@ -398,6 +398,7 @@ mod tests {
             entry("codex", &program, &["--dangerously-x"]),
             entry("claude", &program, &[]),
             entry("antigravity-2", &program, &["/c", "agy --dangerously-skip-permissions acp"]),
+            entry("antigravity-3", &agy, &["acp", "--gemini-dir", "x"]),
         ]});
         std::fs::write(&target, text.to_string()).unwrap();
         let state = ready_state(&dir);
@@ -411,7 +412,7 @@ mod tests {
         };
         let view = serde_json::to_value(list()).unwrap();
         assert_eq!(view["version"], 1);
-        assert_eq!(view["adapters"].as_array().unwrap().len(), 5);
+        assert_eq!(view["adapters"].as_array().unwrap().len(), 6);
         assert_eq!(
             view["issues"],
             serde_json::json!({
@@ -419,6 +420,7 @@ mod tests {
                 "antigravity": "adapter_mode_fixed",
                 "codex": "adapter_forbidden_arg",
                 "antigravity-2": "adapter_first_arg_fixed",
+                "antigravity-3": "adapter_first_arg_fixed",
             })
         );
 

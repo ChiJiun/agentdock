@@ -129,11 +129,8 @@ const isAntigravityId = (id: string) => /^antigravity(-\d+)?$/u.test(id);
  */
 export function fixEntry(config: AdapterConfig, saved: AdapterConfig[], needsBuiltin: boolean): AdapterConfig {
   const id = needsBuiltin && !isAntigravityId(config.id) ? freeId(saved, 'antigravity') : config.id;
-  const args = config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg));
-  if (!isAntigravityId(id)) return { ...config, id, args };
-  // What stands before `acp` was meant for another command line, for example a shell's.
-  const acp = args.indexOf('acp');
-  return { ...config, id, args: ['acp', ...(acp < 0 ? [] : args.slice(acp + 1))], permission_mode: 'default' };
+  if (!isAntigravityId(id)) return { ...config, id, args: config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg)) };
+  return { ...config, id, args: ['acp'], permission_mode: 'default' };
 }
 
 /**

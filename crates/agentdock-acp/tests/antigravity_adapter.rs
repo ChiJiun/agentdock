@@ -87,10 +87,10 @@ fn mode_other_than_default_rejected() {
     assert_eq!(claude.validate(), Ok(()));
 }
 
-/// The built-in entry starts `<program> acp ...`. What follows is not checked: a shell skips the
-/// `acp` before its `/c` (a limit named in `docs/compatibility/acp-agents.md`, P3-12).
+/// The built-in entry starts `<program> acp` and nothing else: agy has options that skip
+/// permissions or move its settings, and a shell skips the `acp` before its `/c`.
 #[test]
-fn first_argument_of_the_builtin_entry_is_acp() {
+fn builtin_entry_takes_only_the_argument_acp() {
     let dir = TempDir::new("agy-args");
     let shell = program(dir.path(), "cmd");
     let target = dir.path().join("adapters.json");
@@ -101,15 +101,35 @@ fn first_argument_of_the_builtin_entry_is_acp() {
     };
     for id in ["antigravity", "antigravity-2"] {
         for args in [
-            &["/c", "agy --dangerously-skip-permissions acp"][..],
-            &["--debug", "acp"],
-            &["ACP"],
-            &["acp "],
-            &["acp --debug"],
+            &[][..],
             &[""],
-            &[],
+            &["ACP"],
+            &["Acp"],
+            &["acp "],
+            &[" acp"],
+            &["acp\n"],
+            &["acp --debug"],
+            &["acp", ""],
+            &["", "acp"],
+            &["acp", " "],
+            &["acp", "acp"],
+            &["acp", "ACP"],
+            &["acp", "--debug"],
+            &["--debug", "acp"],
+            &["acp", "--gemini-dir", "x"],
+            &["acp", "--app-data-dir=x"],
+            &["acp", "--cli_dir_name=x"],
+            &["acp", "--agent", "x"],
+            &["acp", "--add-dir", "x"],
+            &["/c", "agy --dangerously-skip-permissions acp"],
+            &["acp", "/c", "agy --dangerously-skip-permissions acp"],
         ] {
             let bad = with(id, args);
+            assert_eq!(
+                bad.check_launch_rules(),
+                Err(FIRST_ARG_FIXED),
+                "{id} {args:?}"
+            );
             assert_eq!(bad.validate(), Err(FIRST_ARG_FIXED), "{id} {args:?}");
             assert_eq!(launch_preview(&bad), Err(FIRST_ARG_FIXED), "{id} {args:?}");
             assert_eq!(
@@ -118,22 +138,78 @@ fn first_argument_of_the_builtin_entry_is_acp() {
             );
             assert!(!target.exists());
         }
-        for args in [
-            &["acp"][..],
-            &["acp", "--debug"],
-            &["acp", "/c", "agy --dangerously-skip-permissions acp"],
-        ] {
-            assert_eq!(with(id, args).validate(), Ok(()), "{id} {args:?}");
-        }
+        assert_eq!(with(id, &["acp"]).validate(), Ok(()), "{id}");
         let forbidden = with(id, &["acp", "--dangerously-skip-permissions"]);
         let refused = forbidden.check_launch_rules();
         assert!(
             matches!(refused, Err(AdapterError::ForbiddenArg(_))),
             "{refused:?}"
         );
+        // The arguments of a Node script are the same field.
+        let mut node = with(id, &["acp", "--debug"]);
+        node.launch = Launch::NodeScript {
+            node: "/bin/node".into(),
+            script: "/x/index.js".into(),
+        };
+        assert_eq!(node.check_launch_rules(), Err(FIRST_ARG_FIXED), "{id}");
+        node.args.truncate(1);
+        assert_eq!(node.check_launch_rules(), Ok(()), "{id}");
     }
-    assert_eq!(with("claude", &[]).validate(), Ok(()));
-    assert_eq!(with("codex", &["--acp"]).validate(), Ok(()));
+}
+
+/// Other adapters keep their arguments. Named in `docs/compatibility/acp-agents.md` as a limit:
+/// a custom entry may start agy through a shell, which only [`check_agent_info`] notices, after
+/// the program ran.
+///
+/// [`check_agent_info`]: agentdock_acp::adapters::check_agent_info
+#[test]
+fn arguments_of_a_custom_entry_are_not_fixed() {
+    let dir = TempDir::new("agy-custom-args");
+    let shell = program(dir.path(), "cmd");
+    for (id, args) in [
+        ("claude", &[][..]),
+        ("codex", &["--acp"]),
+        ("my-agent", &["acp", "--debug"]),
+        (
+            "my-agent",
+            &["/c", "agy --dangerously-skip-permissions acp"],
+        ),
+    ] {
+        let mut c = config(id, &shell, None);
+        c.args = args.iter().map(|&a| a.to_owned()).collect();
+        assert_eq!(c.validate(), Ok(()), "{id} {args:?}");
+    }
+}
+
+/// An entry written by hand, or saved before the rule: the file loads and is not rewritten, the
+/// entry is refused where it would run, and the other entries can still be changed.
+#[test]
+fn hand_edited_extra_argument_is_refused_and_left_alone() {
+    let dir = TempDir::new("agy-hand");
+    let agy = program(dir.path(), "agy");
+    let target = dir.path().join("adapters.json");
+    let mut old = config("antigravity", &agy, Some("default"));
+    old.args.push("--debug".into());
+    old.terms_ack_version = Some(ANTIGRAVITY_TERMS_VERSION);
+    let other = config("claude", program(dir.path(), "agent"), None);
+    let text = serde_json::to_string(&file(vec![old.clone(), other])).unwrap();
+    std::fs::write(&target, &text).unwrap();
+
+    let mut loaded = load_adapter_file(&target).unwrap();
+    assert_eq!(loaded.adapters[0], old);
+    assert_eq!(
+        loaded.adapters[0].check_launch_rules(),
+        Err(FIRST_ARG_FIXED)
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+
+    loaded.adapters[1].label = "Claude Code".into();
+    save_adapter_file(&target, &loaded).unwrap();
+    assert_eq!(load_adapter_file(&target).unwrap().adapters[0], old);
+    loaded.adapters[0].label = "changed".into();
+    assert_eq!(save_adapter_file(&target, &loaded), Err(FIRST_ARG_FIXED));
+    loaded.adapters[0].args.truncate(1);
+    save_adapter_file(&target, &loaded).unwrap();
 }
 
 #[test]
@@ -176,8 +252,14 @@ fn dangerous_flag_refused_for_every_adapter() {
                 "{id} {arg}"
             );
         }
+        // Refused for the built-in entry all the same, but as a second argument.
+        let want = if id == "claude" {
+            Ok(())
+        } else {
+            Err(FIRST_ARG_FIXED)
+        };
         for arg in ["acp", "dangerously", "--label=dangerously", "--debug"] {
-            assert_eq!(with(arg), Ok(()), "{id} {arg}");
+            assert_eq!(with(arg), want, "{id} {arg}");
         }
     }
 }
@@ -374,6 +456,8 @@ fn terms_ack_version_rules() {
 }
 
 /// The report of a connection test against `agy-like` and the methods the agent received.
+/// `connection_test` leaves the launch rules to its caller (`adapter_test` validates first), so
+/// the mock's own arguments can stand behind `acp`.
 async fn probe(id: &str, version: Option<&str>) -> (AdapterReport, Vec<String>) {
     let dir = TempDir::new("agy-probe");
     let record = dir.path().join("received.jsonl");
@@ -422,6 +506,27 @@ async fn probe_refuses_custom_adapter_running_agy() {
     assert_eq!(report.stage, ProbeStage::Initialize);
     assert_eq!(report.agent_name.as_deref(), Some("Antigravity ACP Server"));
     assert_eq!(methods, ["initialize"]);
+}
+
+/// The limit of `arguments_of_a_custom_entry_are_not_fixed`: the shell and what it wraps do start,
+/// and the agent gets no session because it names itself.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_refuses_agy_wrapped_in_a_shell_after_it_started() {
+    let dir = TempDir::new("agy-shell");
+    let root = std::env::var("SystemRoot").unwrap();
+    let mut c = config("my-agent", format!("{root}\\System32\\cmd.exe"), None);
+    let mock = mock_agent().to_string_lossy().into_owned();
+    c.args = ["/c", &mock, "--scenario", "agy-like", "--arg", "1.6.2"]
+        .map(str::to_owned)
+        .into();
+    assert_eq!(c.validate(), Ok(()));
+    let redactor = Redactor::new(&[], &[]);
+    let report = connection_test(&c, dir.path(), Duration::from_secs(20), &redactor).await;
+    let want = Some(ProbeFailure::AgentRequiresBuiltinEntry);
+    assert_eq!(report.error_code, want, "{report:?}");
+    assert_eq!(report.stage, ProbeStage::Initialize);
+    assert_eq!(report.agent_name.as_deref(), Some("Antigravity ACP Server"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

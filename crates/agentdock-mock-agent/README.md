@@ -11,7 +11,7 @@ agentdock-mock-agent [acp] [--scenario <name>] [--arg <text>] [--nonce <hex>] [-
 - `--record <file>` (any scenario): every received message that has a `method` is appended to `<file>` as one JSON line the moment it is read, before the scenario handles it (a file that cannot be written ends the mock with exit code 3). Tests use it to prove what the client did or did not send (P3-11: no `session/prompt`, `authenticate`, `session/set_mode`).
 
 - Default scenario: `echo`. An unknown scenario prints `unknown scenario` to stderr and exits with code 2 (so do unknown arguments).
-- A first argument `acp` is ignored: the built-in Antigravity entry must start with it (P3-12).
+- A first argument `acp` is ignored: it is the only argument a built-in Antigravity entry may have (P3-12); tests add the mock's own arguments when they start it.
 - `--arg` is read only by `permission-fault`, `scripted`, `fs-client`, `stderr-env`, `agy-like` and the four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`, `config-options-locked`, see below); `--nonce` only by `scripted`. Every other scenario ignores them.
 - Wire format: field names are camelCase (`sessionId`, `stopReason`, `toolCallId`, `sessionUpdate`), enum values are snake_case (`agent_message_chunk`, `allow_once`, `end_turn`). Names were checked against `agent-client-protocol-schema` 1.21.2.
 - Every sleep is bounded (600 s). A write to a closed stdout pipe ends the process with exit code 0.
