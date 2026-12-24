@@ -34,6 +34,11 @@ pub use stderr_tail::STDERR_TAIL_CAP;
 /// Maximum characters per argument.
 pub const MAX_ARG_CHARS: usize = 4096;
 
+/// Longest time [`AgentProcess::shutdown`] waits, after killing the tree, for the stderr reader
+/// to reach EOF. Only a process that escaped the kill (Unix: it left the process group) and
+/// still holds the pipe uses it up.
+pub const STDERR_DRAIN: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct AgentCommand {
     /// Absolute; on Windows must not end in `.cmd` / `.bat` / `.ps1` (case-insensitive).
@@ -283,7 +288,9 @@ impl AgentProcess {
         Ok(status.code())
     }
 
-    /// Orderly: drop stdin, wait `stdin_grace`, kill the whole tree, wait `term_grace`.
+    /// Orderly: drop stdin, wait `stdin_grace`, kill the whole tree, wait `term_grace`, then
+    /// wait at most [`STDERR_DRAIN`] until everything the tree wrote to stderr is in
+    /// [`stderr_tail`](Self::stderr_tail).
     /// Idempotent: a second call returns the first result immediately.
     ///
     /// The whole Job / process group is killed even when the direct child exited on its own,
@@ -294,7 +301,16 @@ impl AgentProcess {
         }
         let kind = self.shutdown_inner(t).await;
         self.outcome = Some(kind.clone());
+        self.drain_stderr().await;
         kind
+    }
+
+    async fn drain_stderr(&mut self) {
+        if let Some(task) = &mut self.stderr_task {
+            if tokio::time::timeout(STDERR_DRAIN, task).await.is_ok() {
+                self.stderr_task = None;
+            }
+        }
     }
 
     async fn shutdown_inner(&mut self, t: ShutdownTimeouts) -> ExitKind {
@@ -460,6 +476,35 @@ mod tests {
         assert!(validate(&c).is_ok());
         c.args = vec!["a".repeat(MAX_ARG_CHARS + 1)];
         assert!(matches!(validate(&c), Err(ProcessError::BadArgument)));
+    }
+
+    /// Every platform: `shutdown` gives up on a stderr reader that never reaches EOF. The reader
+    /// is a stand-in, because on Windows no process of the tree can leave the Job and keep the
+    /// pipe; `tests/process_tree.rs` does it with a real process on Unix.
+    #[tokio::test]
+    async fn shutdown_gives_up_on_a_stderr_reader_without_eof() {
+        let mut agent = AgentProcess::spawn(&AgentCommand {
+            program: std::env::current_exe().unwrap(),
+            args: vec!["--list".into()],
+            ..cmd("/unused")
+        })
+        .unwrap();
+        drop(agent.take_stdio());
+        agent.wait().await.unwrap();
+        agent.stderr_task = Some(tokio::spawn(std::future::pending()));
+
+        let started = std::time::Instant::now();
+        let first = tokio::time::timeout(
+            Duration::from_secs(10),
+            agent.shutdown(ShutdownTimeouts::default()),
+        )
+        .await
+        .expect("shutdown waits without a limit");
+        assert!(started.elapsed() >= STDERR_DRAIN, "never waited");
+
+        let started = std::time::Instant::now();
+        assert_eq!(agent.shutdown(ShutdownTimeouts::default()).await, first);
+        assert!(started.elapsed() < STDERR_DRAIN, "waited again");
     }
 
     #[test]
