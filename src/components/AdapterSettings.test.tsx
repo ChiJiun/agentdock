@@ -258,6 +258,57 @@ describe('AdapterSettings', () => {
     expect(calls('adapters_save')).toEqual([]);
   });
 
+  describe('launch confirmation placement', () => {
+    const original = Element.prototype.scrollIntoView;
+    const scroll = vi.fn();
+    beforeEach(() => { scroll.mockReset(); Element.prototype.scrollIntoView = scroll; });
+    afterEach(() => { Element.prototype.scrollIntoView = original; });
+
+    async function pickPlan(page: HTMLElement, id = 'claude') {
+      await click(row(page, id).querySelector<HTMLInputElement>('input[type="radio"][value="plan"]')!);
+      expect(button(row(page, id), 'Save mode').disabled).toBe(false);
+      await click(button(row(page, id), 'Save mode'));
+    }
+
+    it('"Save mode" shows the confirmation inside that row, focused and scrolled into view', async () => {
+      const page = await render();
+      await testConnection(page);
+      expect(lastAdapterReports().get('claude')?.stage).toBe('done');
+      await pickPlan(page);
+      const shown = row(page).querySelector<HTMLElement>('[data-launch-preview]');
+      expect(shown).not.toBeNull();
+      expect(document.activeElement).toBe(shown!.querySelector('h5'));
+      expect(scroll.mock.contexts).toContain(shown);
+      expect(scroll).toHaveBeenCalledWith({ block: 'nearest' });
+      expect(calls('adapters_save')).toEqual([]);
+      await click(button(shown!, 'Save and allow this launch'));
+      expect(calls('adapters_save')).toHaveLength(1);
+      const saved = calls('adapters_save')[0]!;
+      expect((saved.file as { adapters: AdapterConfig[] }).adapters[0]!.permission_mode).toBe('plan');
+      expect(saved.shownDigests).toEqual({ claude: preview.digest });
+    });
+
+    it('moves the confirmation to the top when the row it belongs to is gone from the file', async () => {
+      const other: AdapterConfig = { ...structuredClone(claude), id: 'other', label: 'Other' };
+      let stored = [structuredClone(claude), structuredClone(other)];
+      backend({ adapters_list: () => ({ version: 1, adapters: structuredClone(stored) }) });
+      const page = await render();
+      await testConnection(page);
+      await testConnection(page, 'other');
+      await pickPlan(page);
+      expect(row(page).querySelector('[data-launch-preview]')).not.toBeNull();
+      // Another window removed `claude` and already saved the mode picked for `other`.
+      stored = [{ ...other, permission_mode: 'plan' }];
+      const reads = calls('adapters_list').length;
+      await pickPlan(page, 'other');
+      expect(calls('adapters_list')).toHaveLength(reads + 1);
+      expect(page.querySelector('[data-adapter-id="claude"]')).toBeNull();
+      const shown = page.querySelector<HTMLElement>('[data-launch-preview]');
+      expect(shown).not.toBeNull();
+      expect(shown!.closest('[data-adapter-id]')).toBeNull();
+    });
+  });
+
   it('auth_required lists each method as text with the terminal hint and no mode warning', async () => {
     backend({
       adapter_test: () => report({
@@ -330,6 +381,7 @@ describe('AdapterSettings', () => {
     expect(calls('adapter_launch_preview')).toEqual([{ config: detected.suggested }]);
     expect(calls('adapters_save')).toEqual([]);
     const shown = page.querySelector<HTMLElement>('[data-launch-preview]')!;
+    expect(shown.closest('[data-adapter-id]')).toBeNull();
     expect(shown.textContent).toContain(preview.program);
     for (const arg of preview.args) expect([...shown.querySelectorAll('li')].map(li => li.textContent)).toContain(arg);
     for (const name of preview.env_names) expect(shown.textContent).toContain(name);
@@ -603,7 +655,7 @@ describe('AdapterSettings', () => {
     await testConnection(page, 'my-agy');
     await click(button(row(page, 'my-agy'), en['adapters.issue.fix']));
     expect(calls('adapters_save')).toEqual([]);
-    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    await click(button(row(page, 'my-agy').querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
     const saved = calls('adapters_save')[0]!;
     expect(saved.file).toEqual({
       version: 1,

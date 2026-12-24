@@ -68,9 +68,19 @@ pub(crate) fn valid_branch(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
 }
 
-/// 1..=256 characters, no control characters (NUL, CR, LF, ...).
+/// The Unicode `Bidi_Control` characters: they reorder the text around them, so a title could read
+/// differently on the approval card than on GitHub.
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// 1..=256 characters, no control characters (NUL, CR, LF, ...) and no [`is_bidi_control`] ones.
 fn valid_title(s: &str) -> bool {
-    (1..=MAX_TITLE_CHARS).contains(&s.chars().count()) && !s.chars().any(char::is_control)
+    (1..=MAX_TITLE_CHARS).contains(&s.chars().count())
+        && !s.chars().any(|c| c.is_control() || is_bidi_control(c))
 }
 
 fn checked_repo(repo: &GitHubRepo) -> Result<&GitHubRepo, GhError> {
@@ -339,6 +349,22 @@ mod tests {
                 Err(GhError::BadArgument),
                 "{head:?} {base:?} {title:?}"
             );
+        }
+        // Every `Bidi_Control` character, and none of their neighbours.
+        for (range, ok) in [
+            ('\u{061C}'..='\u{061C}', false),
+            ('\u{200E}'..='\u{200F}', false),
+            ('\u{202A}'..='\u{202E}', false),
+            ('\u{2066}'..='\u{2069}', false),
+            ('\u{061B}'..='\u{061B}', true),
+            ('\u{200D}'..='\u{200D}', true),
+            ('\u{2010}'..='\u{2027}', true),
+            ('\u{2065}'..='\u{2065}', true),
+        ] {
+            for c in range {
+                let argv = create("ok", "main", &format!("a{c}b"), body.clone()).argv();
+                assert_eq!(argv.is_ok(), ok, "{c:?}");
+            }
         }
         assert_eq!(
             create(&"a".repeat(201), "main", "t", body.clone()).argv(),

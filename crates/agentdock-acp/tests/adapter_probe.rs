@@ -150,6 +150,8 @@ async fn auth_required_listed_verbatim() {
         }]
     );
     assert_eq!(report.stderr_tail, None);
+    // The report holds no agent error text, so the error's `data` is not shown either.
+    assert!(!format!("{report:?}").contains("ECONNREFUSED"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

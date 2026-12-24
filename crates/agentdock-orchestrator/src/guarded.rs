@@ -95,8 +95,12 @@ pub enum EffectOutcome {
 
 #[derive(Debug, thiserror::Error)]
 pub enum GuardError {
+    /// By the user.
     #[error("approval denied")]
     Denied,
+    /// By a `deny` rule of `policy.json`; the user was not asked.
+    #[error("denied by a policy rule")]
+    DeniedByPolicy,
     #[error("approval expired")]
     Expired,
     #[error("approval cancelled")]
@@ -107,6 +111,10 @@ pub enum GuardError {
     OutcomeUnknown,
     #[error("operation failed: {0}")]
     Failed(String),
+    /// The effect succeeded, but the store refused its result: the operation stays `started`
+    /// until recovery makes it `outcome_unknown`.
+    #[error("the operation was done, but its result was not recorded: {0}")]
+    NotRecorded(String),
     #[error("a started pr_merge cannot be aborted")]
     Uninterruptible,
 }
@@ -391,6 +399,12 @@ fn settle(outcome: EffectOutcome) -> (Terminal, Result<Value, GuardError>) {
     }
 }
 
+/// Read by the caller inside the transaction of step 1, before anything is written: what the new
+/// operation supersedes, or a refusal. Unlike a check before `execute_guarded`, it cannot be out
+/// of date when the operation is recorded.
+pub(crate) type RecordGate =
+    Box<dyn FnOnce(&Tx<'_>) -> Result<Option<OperationId>, ApprovalError> + Send>;
+
 /// The events of step 1, built before the transaction.
 struct Planned {
     task: TaskId,
@@ -569,13 +583,28 @@ impl ApprovalService {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = EffectOutcome> + Send + 'static,
     {
-        let p = self.plan(req)?;
+        self.execute_guarded_if(req, None, effect).await
+    }
+
+    /// [`Self::execute_guarded`] with a [`RecordGate`], whose answer replaces
+    /// `req.supersedes_operation_id`.
+    pub(crate) async fn execute_guarded_if<F, Fut>(
+        &self,
+        req: OperationRequest,
+        gate: Option<RecordGate>,
+        effect: F,
+    ) -> Result<Value, GuardError>
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = EffectOutcome> + Send + 'static,
+    {
+        let mut p = self.plan(req)?;
         let (task, kind) = (p.task.clone(), p.recorded.kind);
         let op = p.recorded.operation_id.clone();
         let approval = p.requested.approval_id.clone();
 
         // 1. Intent + approval request (+ T12/T33/T40), then the policy's decision.
-        let project = {
+        let (project, policy_denied) = {
             let _serial = self.lock.lock().await;
             let (store, rules) = (Arc::clone(&self.store), Arc::clone(&self.rules));
             let task = task.clone();
@@ -586,7 +615,13 @@ impl ApprovalService {
                     class,
                     tier_for_task(&store, &task),
                 );
-                run_tx(&store, |tx| record_in_tx(tx, &store, &p)).map(|project| (project, decision))
+                run_tx(&store, |tx| {
+                    if let Some(gate) = gate {
+                        p.recorded.supersedes_operation_id = gate(tx)?;
+                    }
+                    record_in_tx(tx, &store, &p)
+                })
+                .map(|project| (project, decision))
             })
             .await
             .and_then(|r| r)
@@ -596,20 +631,26 @@ impl ApprovalService {
                 PolicyDecision::Deny { rule_id } => Some((Outcome::Denied, rule_id)),
                 PolicyDecision::AskUser => None,
             };
+            let mut policy_denied = false;
             if let Some((outcome, rule)) = decided {
-                if let Err(e) = self
+                match self
                     .resolve_locked(&approval, outcome, ActorKind::Policy, Some(rule))
                     .await
                 {
-                    tracing::warn!(approval_id = %approval.as_str(), error = %e, "policy decision not recorded");
+                    Ok(()) => policy_denied = outcome == Outcome::Denied,
+                    // Still pending: whoever resolves it now is not the policy.
+                    Err(e) => {
+                        tracing::warn!(approval_id = %approval.as_str(), error = %e, "policy decision not recorded");
+                    }
                 }
             }
-            project
+            (project, policy_denied)
         };
 
         // 2. Only an approved grant goes on.
         match self.wait_resolution(&approval).await? {
             ApprovalState::Approved => {}
+            ApprovalState::Denied if policy_denied => return Err(GuardError::DeniedByPolicy),
             ApprovalState::Denied => return Err(GuardError::Denied),
             ApprovalState::Expired => return Err(GuardError::Expired),
             ApprovalState::Cancelled | ApprovalState::Invalidated => {
@@ -697,14 +738,13 @@ impl ApprovalService {
         running.handle = None;
         let (terminal, result) = settle(outcome);
         let written = tokio::task::spawn_blocking(move || fin.finish(terminal)).await;
-        match written {
-            Ok(Ok(())) => result,
-            Ok(Err(e)) => {
-                tracing::warn!(operation_id = %op.as_str(), error = %e, "operation result not recorded");
-                result.and(Err(rejected(e)))
-            }
-            Err(e) => result.and(Err(GuardError::Rejected(format!("internal: {e}")))),
-        }
+        let lost = match written {
+            Ok(Ok(())) => return result,
+            Ok(Err(e)) => e.to_string(),
+            Err(e) => format!("internal: {e}"),
+        };
+        tracing::warn!(operation_id = %op.as_str(), error = %lost, "operation result not recorded");
+        result.and(Err(GuardError::NotRecorded(lost)))
     }
 
     /// Phase-exit step 1 (§5A rows H0, O1). For every operation of the task that

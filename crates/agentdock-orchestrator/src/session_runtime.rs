@@ -63,7 +63,7 @@ use agentdock_core::payload::{
     SessionPromptSubmittedPayload, SessionStateChangedPayload, SessionToolCallPayload,
     UsageReportedPayload,
 };
-use agentdock_core::redact::{RedactionRule, Redactor, REDACTION_POLICY_VERSION};
+use agentdock_core::redact::{Redacted, RedactionRule, Redactor, REDACTION_POLICY_VERSION};
 use agentdock_core::{
     Actor, ActorKind, AdapterId, EventBody, EventEnvelope, LaunchMethod, ProjectId, Redaction,
     SessionId, SessionOutcome, SessionRole, SessionState, SessionTrigger, TaskId, Timestamp,
@@ -85,6 +85,8 @@ use crate::error::OrchestratorError;
 const TICK: Duration = Duration::from_millis(50);
 /// Consecutive `session/update`s handled in one blocking call.
 const UPDATE_BATCH: usize = 256;
+/// ACP `auth_required` (JSON-RPC error code) as the answer to a prompt.
+const ACP_AUTH_REQUIRED: i64 = -32000;
 
 pub type BoxFut<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
@@ -133,6 +135,8 @@ pub struct SessionConfig {
     pub cwd: PathBuf,
     pub limits: OutputLimits,
     pub on_limit: LimitAction,
+    /// The app's redactor. The session redacts with it plus `known_secrets`, as one redactor.
+    pub redactor: Arc<Redactor>,
     /// Auth environment values of this adapter (8 characters or more), never logged. Scrubbed
     /// from the stored text and from the string values of stored JSON (`Redactor::redact_json`,
     /// P2-7); JSON object keys are stored as they are (not redacted).
@@ -308,6 +312,12 @@ impl Ctx {
         clean_with(&self.redactor, text, max_chars, rules)
     }
 
+    /// [`Self::clean`] for an error of the connection, the reason in the agent's `error.data`
+    /// included.
+    fn clean_error(&self, e: &AcpError, rules: &mut Rules) -> String {
+        bounded(e.redacted_text(&self.redactor), bound::ERROR_MESSAGE, rules)
+    }
+
     /// One transaction with the event-loop output `items` in order; nothing for an empty list.
     /// Nothing is written (late agent output must not follow the end of its turn or the final
     /// state) when the session, read in the same transaction, is `closed` / `failed`, or when
@@ -362,7 +372,10 @@ impl Ctx {
 
 /// [`Ctx::clean`] without a `Ctx`.
 fn clean_with(redactor: &Redactor, text: &str, max_chars: usize, rules: &mut Rules) -> String {
-    let red = redactor.redact_text(text);
+    bounded(redactor.redact_text(text), max_chars, rules)
+}
+
+fn bounded(red: Redacted<String>, max_chars: usize, rules: &mut Rules) -> String {
     rules.extend(red.applied);
     let (bounded, cut) = bound_within(&red.value, max_chars);
     if cut {
@@ -1137,7 +1150,7 @@ impl EventLoop {
         match self.shared.conn.cancel(&self.shared.acp_session).await {
             Ok(()) | Err(AcpError::Closed) => Ok(()),
             Err(e) => Err(OrchestratorError::Agent(
-                self.shared.redacted(&e.to_string(), &mut Rules::new()),
+                self.shared.ctx.clean_error(&e, &mut Rules::new()),
             )),
         }
     }
@@ -1303,12 +1316,20 @@ impl EventLoop {
                 // `acp-capabilities.md` line 97), then the process is stopped.
                 // `on_closed` stops the process after writing.
                 let mut rules = Rules::new();
-                let message = self.shared.redacted(&e.to_string(), &mut rules);
+                let message = self.shared.ctx.clean_error(&e, &mut rules);
                 let reason = CloseReason::ProtocolError(
                     "agent answered session/prompt with an error".into(),
                 );
+                // ACP `auth_required`: the task is interrupted for a sign-in (attention.md rule 5).
+                let code = match &e {
+                    AcpError::Agent {
+                        code: ACP_AUTH_REQUIRED,
+                        ..
+                    } => "auth_required",
+                    _ => "prompt_failed",
+                };
                 let failure = Failure {
-                    code: "prompt_failed".into(),
+                    code: code.into(),
                     message: Some(message.clone()),
                 };
                 self.on_closed(reason, Some((failure, rules))).await;
@@ -1673,6 +1694,7 @@ fn launch_code(e: &AcpError) -> &'static str {
     match e {
         AcpError::UnsupportedProtocolVersion(_) => "unsupported_protocol_version",
         AcpError::Timeout(_) => "timeout",
+        e if e.is_auth_required() => "auth_required",
         AcpError::Agent { .. } => "agent_error",
         AcpError::Closed => "connection_closed",
         AcpError::Process(_) => "spawn_failed",
@@ -1885,7 +1907,7 @@ impl SessionRuntime {
         let ctx = Ctx {
             store,
             artifacts,
-            redactor: Arc::new(Redactor::new(&cfg.known_secrets, &[])),
+            redactor: Arc::new(cfg.redactor.with_extra_known_secrets(&cfg.known_secrets)),
             project,
             task: cfg.task_id.clone(),
             session: cfg.session_id.clone(),
@@ -1931,6 +1953,14 @@ impl SessionRuntime {
             };
             (f, rules)
         };
+        let agent_failure = |code: &str, e: &AcpError| {
+            let mut rules = Rules::new();
+            let f = Failure {
+                code: code.to_owned(),
+                message: Some(ctx.clean_error(e, &mut rules)),
+            };
+            (f, rules)
+        };
 
         // Spawn + initialize. Dropping the `start` future on abort ends the process tree
         // (its supervisor's control channel closes and the `AgentProcess` is dropped).
@@ -1949,7 +1979,7 @@ impl SessionRuntime {
                 return Err(OrchestratorError::Aborted);
             }
             Some(Err(e)) => {
-                let f = failure(launch_code(&e), &e.to_string());
+                let f = agent_failure(launch_code(&e), &e);
                 let message = f.0.message.clone().unwrap_or_default();
                 fail(SessionOutcome::Failed, Some(f)).await?;
                 return Err(OrchestratorError::LaunchFailed(message));
@@ -1999,7 +2029,7 @@ impl SessionRuntime {
                 return Err(OrchestratorError::Aborted);
             }
             Some(Err(e)) => {
-                let f = failure(launch_code(&e), &e.to_string());
+                let f = agent_failure(launch_code(&e), &e);
                 let message = f.0.message.clone().unwrap_or_default();
                 give_up(SessionOutcome::Failed, Some(f)).await?;
                 return Err(OrchestratorError::LaunchFailed(message));
@@ -2045,7 +2075,7 @@ impl SessionRuntime {
                     return Err(OrchestratorError::Aborted);
                 }
                 Some(Err(e)) => {
-                    let f = failure("permission_mode_rejected", &e.to_string());
+                    let f = agent_failure("permission_mode_rejected", &e);
                     let message = f.0.message.clone().unwrap_or_default();
                     give_up(SessionOutcome::Failed, Some(f)).await?;
                     return Err(OrchestratorError::LaunchFailed(message));
@@ -2452,6 +2482,11 @@ impl SessionRuntime {
         self.shared.unexpected.subscribe()
     }
 
+    /// How long `shutdown` waits for a cancelled turn to end.
+    pub(crate) fn cancel_ack(&self) -> Duration {
+        self.shared.cancel_ack
+    }
+
     pub fn session_id(&self) -> &SessionId {
         &self.shared.ctx.session
     }
@@ -2463,6 +2498,22 @@ mod tests {
     use agentdock_core::payload::session::{ConfigTrigger, ConfigValueSource};
     use SessionState as S;
     use SessionTransitionId as Id;
+
+    /// The launch and `Test connection` (`adapters/probe.rs`) agree on what needs a sign-in.
+    #[test]
+    fn launch_auth_error_is_recognized_by_code_or_text() {
+        let code = |code, message: &str| {
+            launch_code(&AcpError::Agent {
+                code,
+                message: message.into(),
+                data: None,
+            })
+        };
+        assert_eq!(code(-32000, "x"), "auth_required");
+        assert_eq!(code(-32603, "auth_required: run login"), "auth_required");
+        assert_eq!(code(-32603, "boom"), "agent_error");
+        assert_eq!(launch_code(&AcpError::Closed), "connection_closed");
+    }
 
     /// Every state × reason of §5A rows A1, A3 (written here) and A2, A4, C3, C4 (handler).
     #[test]

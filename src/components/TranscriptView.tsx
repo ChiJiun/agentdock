@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useStoreChanges } from '../hooks/useStoreChanges';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
@@ -63,7 +63,7 @@ const TOOL_STATUS_KEYS: Record<string, MessageKey> = {
 };
 
 /** Text only: nothing from the agent is ever parsed as markup. */
-function ItemView({ item, planSeq }: { item: TranscriptItem; planSeq: number | undefined }) {
+const ItemView = memo(function ItemView({ item, planSeq }: { item: TranscriptItem; planSeq: number | undefined }) {
   const tr = useT();
   const compacted = <span className="transcript-compacted">{tr('transcript.compacted')}</span>;
   switch (item.kind) {
@@ -109,7 +109,7 @@ function ItemView({ item, planSeq }: { item: TranscriptItem; planSeq: number | u
     default:
       return <div className="transcript-item transcript-approval" data-seq={item.seq} title={item.approval_id}>{tr('transcript.approval')}</div>;
   }
-}
+});
 
 /**
  * The conversation of one session, newest at the bottom. `sessionId` is the only input; a result
