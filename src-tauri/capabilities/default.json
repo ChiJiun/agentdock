@@ -52,6 +52,9 @@
     "allow-update-settings-set",
     "allow-policy-settings-load",
     "allow-policy-settings-save",
+    "allow-checks-load",
+    "allow-checks-save",
+    "allow-check-templates",
     "allow-dogfood-summary",
     "allow-dogfood-export"
   ]

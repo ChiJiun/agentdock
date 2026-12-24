@@ -59,6 +59,9 @@ const COMMANDS: &[&str] = &[
     "update_settings_set",
     "policy_settings_load",
     "policy_settings_save",
+    "checks_load",
+    "checks_save",
+    "check_templates",
     "dogfood_summary",
     "dogfood_export",
 ];
