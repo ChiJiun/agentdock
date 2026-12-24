@@ -138,6 +138,23 @@ describe('joining a text a page boundary split (structure and seq only)', () => 
   });
 });
 
+describe('a long conversation keeps every item', () => {
+  const tools = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => tool(from + i, 'completed', { tool_call_id: `c${from + i}` }));
+  const all = tools(1, 1500);
+
+  it('appended_pages_drop_nothing', () => {
+    let state = fromLatest(page(tools(1, 500), 1, 500));
+    for (const first of [501, 1001]) state = appendPage(state, page(tools(first, first + 499), first, first + 499));
+    expect(state.items).toEqual(all);
+  });
+
+  it('earlier_pages_drop_nothing', () => {
+    let state = fromLatest(page(tools(1001, 1500), 1001, 1500, { has_earlier: true }));
+    for (const first of [501, 1]) state = prependPage(state, page(tools(first, first + 499), first, first + 499, { has_earlier: first > 1 }));
+    expect(state.items).toEqual(all);
+  });
+});
+
 describe('tool_call rows', () => {
   it('one_row_per_id_and_status_never_goes_back', () => {
     let state = fromLatest(page([tool(2, 'completed', { title: 'Run' })], 1, 2));

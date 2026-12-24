@@ -70,8 +70,10 @@ const button = (page: HTMLElement, name: string) => [...page.querySelectorAll('b
 const delta = (seq: number, text: string, extra: Partial<Extract<SimEvent, { kind: 'delta' }>> = {}): SimEvent => ({ seq, kind: 'delta', turn: 't1', text, ...extra });
 const noise = (from: number, count: number): SimEvent[] => Array.from({ length: count }, (_, i) => ({ seq: from + i, kind: 'noise' as const }));
 /** Every seq from `from` to `to` is an event, but only those in `seqs` make an item: mounting hundreds of items is what made these tests slow (#259). */
-const sparse = (from: number, to: number, seqs: number[], make: (seq: number) => SimEvent): SimEvent[] =>
-  noise(from, to - from + 1).map(e => seqs.includes(e.seq) ? make(e.seq) : e);
+const sparse = (from: number, to: number, seqs: number[], make: (seq: number) => SimEvent, rest = (event: SimEvent) => event): SimEvent[] =>
+  noise(from, to - from + 1).map(e => seqs.includes(e.seq) ? make(e.seq) : rest(e));
+/** Only the newest plan is drawn, so `sparse(…, asPlan)` holds an item for every event and still mounts few. */
+const asPlan = ({ seq }: SimEvent): SimEvent => ({ seq, kind: 'plan', entries: ['step'] });
 const doneTool = (seq: number): SimEvent => ({ seq, kind: 'tool', id: `c${seq}`, status: 'completed' });
 const prompt = (seq: number, turn = 't1', text = 'Fix it.'): SimEvent => ({ seq, kind: 'prompt', turn, text });
 const agentTexts = (page: HTMLElement) => [...page.querySelectorAll('.transcript-agent .transcript-text, .transcript-thought .transcript-text')].map(e => e.textContent);
@@ -211,11 +213,12 @@ describe('TranscriptView items (fixture transcript_page.json)', () => {
 
 describe('TranscriptView paging and following', () => {
   it('the_latest_page_is_read_first_and_load_earlier_sends_before_seq_equal_to_first_seq', async () => {
-    world.s1 = sparse(1, 1200, [1, 200, 201, 700, 701, 1200], seq => delta(seq, 'x', { turn: `t${seq}` }));
+    const text = (seq: number) => delta(seq, 'x', { turn: `t${seq}` });
+    world.s1 = [...sparse(1, 700, [1, 200, 201, 700], text), ...sparse(701, 1200, [701, 1200], text, asPlan)];
     const { page } = await render();
     expect(cursors()[0]).toEqual({ after: null, before: null });
     expect(calls()[0]!.limit).toBe(500);
-    expect(seqsOnScreen(page)).toEqual(['701', '1200']);
+    expect(seqsOnScreen(page)).toEqual(['701', '1199', '1200']);
     await act(async () => { button(page, 'Load earlier')?.click(); });
     await flush();
     const before = calls().filter(a => a.beforeSeq !== null);
@@ -225,15 +228,15 @@ describe('TranscriptView paging and following', () => {
   });
 
   it('load_earlier_puts_items_in_front_and_replaces_nothing', async () => {
-    world.s1 = [prompt(1), ...sparse(2, 1200, [2, 100, 200, 201, 450, 700, 701, 950, 1200], doneTool)];
+    world.s1 = [prompt(1), ...sparse(2, 200, [2, 100, 200], doneTool), ...sparse(201, 700, [201, 450, 700], doneTool, asPlan), ...sparse(701, 1200, [701, 950, 1200], doneTool)];
     const { page } = await render();
     expect(seqsOnScreen(page)).toEqual(['701', '950', '1200']);
     await act(async () => { button(page, 'Load earlier')?.click(); });
     await flush();
-    expect(seqsOnScreen(page)).toEqual(['201', '450', '700', '701', '950', '1200']);
+    expect(seqsOnScreen(page)).toEqual(['201', '450', '699', '700', '701', '950', '1200']);
     await act(async () => { button(page, 'Load earlier')?.click(); });
     await flush();
-    expect(seqsOnScreen(page)).toEqual(['1', '2', '100', '200', '201', '450', '700', '701', '950', '1200']);
+    expect(seqsOnScreen(page)).toEqual(['1', '2', '100', '200', '201', '450', '699', '700', '701', '950', '1200']);
     expect(button(page, 'Load earlier')).toBeUndefined();
   });
 
@@ -252,8 +255,8 @@ describe('TranscriptView paging and following', () => {
   it('more_than_one_page_of_new_events_is_read_until_caught_up', async () => {
     world.s1 = [delta(1, 'a')];
     const { page } = await render();
-    await grow('s1', sparse(2, 1301, [2, 250, 501, 502, 750, 1001, 1002, 1150, 1301], doneTool));
-    expect(seqsOnScreen(page)).toEqual(['1', '2', '250', '501', '502', '750', '1001', '1002', '1150', '1301']);
+    await grow('s1', sparse(2, 1301, [2, 250, 501, 502, 750, 1001, 1002, 1150, 1301], doneTool, asPlan));
+    expect(seqsOnScreen(page)).toEqual(['1', '2', '250', '501', '502', '750', '1001', '1002', '1150', '1300', '1301']);
   });
 
   it('a_text_split_by_the_page_edge_is_joined_across_cjk_and_emoji_and_nothing_is_lost_or_doubled', async () => {
@@ -443,12 +446,12 @@ describe('tool_call rows', () => {
 
 describe('rendering cost', () => {
   it('a_store_change_renders_only_the_new_items', async () => {
-    world.s1 = Array.from({ length: 100 }, (_, i) => doneTool(i + 1));
+    world.s1 = Array.from({ length: 300 }, (_, i) => doneTool(i + 1));
     const { page } = await render();
-    expect(page.querySelectorAll('.transcript-item')).toHaveLength(100);
+    expect(page.querySelectorAll('.transcript-item')).toHaveLength(300);
     const before = vi.mocked(useT).mock.calls.length;
-    await grow('s1', [doneTool(101)]);
-    expect(page.querySelectorAll('.transcript-item')).toHaveLength(101);
+    await grow('s1', [doneTool(301)]);
+    expect(page.querySelectorAll('.transcript-item')).toHaveLength(301);
     const renders = vi.mocked(useT).mock.calls.length - before;
     expect(renders).toBeGreaterThan(0);
     expect(renders).toBeLessThan(30);
