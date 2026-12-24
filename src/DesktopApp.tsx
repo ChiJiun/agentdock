@@ -95,6 +95,7 @@ function DesktopInspector({ task, commitEpoch, onClose, onChanged, onOpenChecksS
         taskId={task.task_id}
         checklist={task.acceptance ?? undefined}
         canDefine={DEFINABLE.includes(task.state)}
+        taskState={task.state}
         onChanged={onChanged}
       />}
     </div>
