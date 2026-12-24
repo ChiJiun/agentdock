@@ -179,6 +179,7 @@ impl TaskService {
         let guard = self.lock_task(task).await;
         let wanted: BTreeSet<String> = acknowledged_ids.iter().cloned().collect();
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let this = self.clone();
         let ack = blocking(move || {
             run_tx(&store, |tx| {
                 let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
@@ -187,6 +188,10 @@ impl TaskService {
                         "task is {}, accepting without a PR needs review",
                         row.state.as_str()
                     )));
+                }
+                // State, then reviewer, then acknowledgement (P8-3b step 5).
+                if let Some(close_failed) = this.reviewer_status_in(tx, &id)? {
+                    return Err(TaskError::ReviewerRunning { close_failed });
                 }
                 acknowledgement(tx, &id, &wanted)
             })
@@ -282,6 +287,9 @@ impl TaskService {
         .await?;
 
         self.close_open_sessions(task, outcome).await;
+        // After the sessions (a reviewer included) were closed: the round ends with the task's
+        // exit, whichever generation it belongs to (P8-3b L10).
+        self.end_review_round(guard);
         self.kick();
         Ok(())
     }

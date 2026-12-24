@@ -451,6 +451,7 @@ Gate numbering used in every packet header. "Proven by" lists the packets whose 
 
 ## Not yet covered (alpha gaps, intentionally out of these packets)
 
+- P8-3b PR 2 without PR 3: the reviewer starts by itself and its verdict is recorded, but nothing shows it and a blocking verdict does not send the task back (ui-mount-map "Transitional state"); PR 2 and PR 3 ship in the same release. The reviewer's turn has no timeout until PR 3.
 - Nested Job Objects and CPU/priority caps for agent processes (ADR-0002 line 37).
 - Unix parent-death handling (`PR_SET_PDEATHSIG`): on Linux a SIGKILLed AgentDock does not take the agent's process group down (P3-2 known gap).
 - Agents running inside WSL; WSL path interop (ADR-0002 WT-11).

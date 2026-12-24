@@ -29,6 +29,7 @@ pub mod pr_phase;
 pub mod projection;
 pub mod prompts;
 mod repair;
+mod review;
 pub mod review_events;
 mod scheduler;
 pub mod stop;
@@ -317,11 +318,54 @@ pub struct TaskTestHooks {
     pub verify_before_lock: Option<TestHookFn>,
     /// Awaited in `implementation_done`, under the task lock, right before T13 is written.
     pub done_before_t13: Option<TestHookFn>,
+    /// Awaited under the task lock at the start of `start_review_locked`, before the round is
+    /// registered (the window L4 closes: a command that takes the lock meanwhile waits).
+    pub review_before_register: Option<TestHookFn>,
+    /// Asked before each `SessionRuntime::shutdown` of a task's session; `true` skips it and the
+    /// shutdown counts as failed (logged, the session stays open), as when a real one fails.
+    pub skip_shutdown: Option<ShutdownHookFn>,
+    /// Asked at each [`ReviewFault`] point of a review round; `true` makes that step fail.
+    pub review_fault: Option<ReviewFaultFn>,
     /// Awaited when `ensure_implementation_session` returns, whatever it found or did.
     pub ensure_ended: Option<TestHookFn>,
     /// Awaited when `ensure_implementation_session` starts, before it takes any lock.
     pub before_ensure: Option<TestHookFn>,
 }
+
+/// Where a shutdown is about to run (the argument of [`TaskTestHooks::skip_shutdown`]).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownSite {
+    /// H0 step 4 (`close_open_sessions`).
+    PhaseExit,
+    /// P8-3b step 3 / 4: after the reviewer's verdict was recorded.
+    AfterVerdict,
+    /// P8-3b step 2 (b): a reviewer that is no longer the task's current one.
+    Stale,
+}
+
+/// The steps of a review round that a test can make fail (the store errors they stand for cannot
+/// be provoked from outside).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewFault {
+    /// Re-reading the task after `launch` returned `Ok`.
+    RowAfterLaunch,
+    /// Step 2's reading of the stored facts.
+    Facts,
+    /// Step 3's verdict transaction.
+    RecordVerdict,
+    /// The brief's changed-file list.
+    ChangeSet,
+}
+
+/// A test hook that may make one step of a review round fail.
+#[doc(hidden)]
+pub type ReviewFaultFn = Arc<dyn Fn(ReviewFault) -> bool + Send + Sync>;
+
+/// A test hook that may veto one shutdown.
+#[doc(hidden)]
+pub type ShutdownHookFn = Arc<dyn Fn(ShutdownSite, &SessionId) -> bool + Send + Sync>;
 
 /// Proof that the caller holds the task lock (§5A rule 6). Not `Clone`; dropping it releases
 /// the lock.
@@ -378,7 +422,8 @@ pub struct TaskDeps {
     pub projects: ProjectLookup,
     pub adapters: AdapterLookup,
     /// The app's redactor (known secrets, home directories): what leaves for an agent as a
-    /// repair prompt is redacted with it, the same one the stored logs were redacted with.
+    /// repair prompt is redacted with it, the same one the stored logs were redacted with. P8-3b
+    /// writes a verdict through it plus the adapter's known secrets.
     pub redactor: Arc<Redactor>,
 }
 
@@ -408,6 +453,9 @@ pub(crate) struct Inner {
     /// Why a `verifying` task whose checks passed stays there, with the verifying round it
     /// belongs to (`verify_hold`).
     pub(crate) verify_holds: Mutex<HashMap<TaskId, (i64, verify::VerifyHold)>>,
+    /// The task's review round from the reviewer launch until its turn is handled (P8-3b). Written
+    /// and removed only under the task lock (`review.rs`).
+    pub(crate) reviews_in_flight: Mutex<HashMap<TaskId, review::ReviewInFlight>>,
     /// What the user chose at creation, kept for this process. After a restart the adapter comes
     /// from `task.created`, else (an event written before it carried one) from the task's latest
     /// session (`scheduler::adapter_of`); the issue title is not known.
@@ -598,6 +646,7 @@ impl TaskService {
                 launch_generation: AtomicU64::new(0),
                 check_runs: Mutex::new(HashMap::new()),
                 verify_holds: Mutex::new(HashMap::new()),
+                reviews_in_flight: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),

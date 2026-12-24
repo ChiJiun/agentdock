@@ -31,8 +31,8 @@ use tokio::sync::watch;
 
 use super::{
     append_task_event, blocking, change, is_active, lock, phase_left, prompts, run_tx, transition,
-    transition_with_rules, PhaseExit, ProjectServices, ProjectUnavailable, TaskError, TaskFailure,
-    TaskFailureCode, TaskGuard, TaskService,
+    transition_with_rules, PhaseExit, ProjectServices, ProjectUnavailable, ShutdownSite, TaskError,
+    TaskFailure, TaskFailureCode, TaskGuard, TaskService,
 };
 use crate::bound::bound_within;
 use crate::session_runtime::{PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime};
@@ -117,7 +117,7 @@ fn restored_state(phase: ResumePhase) -> Option<TaskState> {
 }
 
 /// Auth values of the adapter (at least 8 characters), scrubbed from what the session stores.
-fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
+pub(crate) fn known_secrets(adapter: &AdapterConfig) -> Vec<String> {
     adapter
         .auth_env_names
         .iter()
@@ -251,10 +251,10 @@ impl TaskService {
             .is_some_and(|(g, abort)| *g == generation && !*abort.borrow())
     }
 
-    /// The trust gate of every launch path (`prepare`, the repair relaunch): `before_trust_check`,
-    /// then `check_before_launch` and the agent-config paths (P4-6b) read in one step, so the
-    /// paths ACP fs writes may never change are the rules the user just trusted. Any `Err` (also
-    /// an unreadable trust store) fails closed: the task pauses (`SafetyPause`,
+    /// The trust gate of every launch path (`prepare`, the repair relaunch, the reviewer):
+    /// `before_trust_check`, then `check_before_launch` and the agent-config paths (P4-6b) read in
+    /// one step, so the paths ACP fs writes may never change are the rules the user just trusted.
+    /// Any `Err` (also an unreadable trust store) fails closed: the task pauses (`SafetyPause`,
     /// `workspace_trust_required`, `expected`) and `None` comes back, so the caller launches
     /// nothing.
     pub(super) async fn trusted_agent_config(
@@ -619,8 +619,18 @@ impl TaskService {
             }
         };
         self.register_session(task, &rt);
+        // The review round of a task that resumes into `review` (T06) starts under the lock that
+        // wrote T06, like the one after T23.
+        let review = if to == TaskState::Review {
+            self.start_review_locked(&guard, task).await
+        } else {
+            None
+        };
         drop(guard);
         self.kick();
+        if let Some(start) = review {
+            self.spawn_reviewer(task.clone(), start);
+        }
         let prompt = match (to, had_previous) {
             (TaskState::Running, false) => Prompt::First,
             (TaskState::Running, true) => Prompt::Handoff,
@@ -850,7 +860,10 @@ impl TaskService {
             }
             let rt = lock(&self.inner.sessions).get(&row.id).cloned();
             let closed = match rt {
-                Some(rt) => rt.shutdown(outcome).await,
+                Some(rt) => {
+                    self.shutdown_session(ShutdownSite::PhaseExit, &rt, outcome)
+                        .await
+                }
                 None if row.state == SessionState::Disconnected => {
                     SessionRuntime::close_disconnected(
                         Arc::clone(&self.inner.deps.store),
@@ -914,7 +927,24 @@ impl TaskService {
             ),
             CloseReason::ShutDown => return Ok(()),
         };
-        let _guard = self.lock_task(task).await;
+        let guard = self.lock_task(task).await;
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let rows = blocking(move || Ok(store.sessions_of(&id)?)).await?;
+        if let Some(reviewer) = rows
+            .iter()
+            .find(|s| s.id == *session && s.role == SessionRole::Review)
+        {
+            return self
+                .reviewer_closed(
+                    &guard,
+                    task,
+                    session,
+                    &reviewer.adapter_id,
+                    interruption,
+                    actor,
+                )
+                .await;
+        }
         let current = self.current_coding_session(task).await?;
         let Some((current, _)) = current.filter(|(id, _)| id == session) else {
             return Ok(());
@@ -944,10 +974,7 @@ impl TaskService {
                     return Ok(());
                 };
                 let failure = session_failure(tx, &session)?.unwrap_or_default();
-                let (reason, actor) = match failure.code.as_str() {
-                    "auth_required" => (InterruptionReason::AuthRequired, ActorKind::Adapter),
-                    _ => (interruption, actor),
-                };
+                let (reason, actor) = failure.cause((interruption, actor));
                 let mut p = change(row.state, TaskState::Interrupted, TaskTrigger::Interruption);
                 p.interruption = Some(Interruption {
                     reason,
@@ -969,16 +996,32 @@ impl TaskService {
 /// A failed session's `Failure.code`, and its message as the task's `interruption.detail` or
 /// `failure.message` with the redaction rules of that text.
 #[derive(Default)]
-struct SessionFailure {
+pub(super) struct SessionFailure {
     code: String,
-    detail: Option<String>,
-    rules: Vec<String>,
+    pub(super) detail: Option<String>,
+    pub(super) rules: Vec<String>,
+}
+
+impl SessionFailure {
+    /// The reason and actor of the interruption it causes; `other`: those of any other failure.
+    pub(super) fn cause(
+        &self,
+        other: (InterruptionReason, ActorKind),
+    ) -> (InterruptionReason, ActorKind) {
+        match self.code.as_str() {
+            "auth_required" => (InterruptionReason::AuthRequired, ActorKind::Adapter),
+            _ => other,
+        }
+    }
 }
 
 /// The failure of `session`'s latest `session.state_changed` if that entered `failed`. The
 /// session runtime commits the failure before it reports the close to the watcher or returns the
 /// launch error.
-fn session_failure(tx: &Tx<'_>, session: &SessionId) -> Result<Option<SessionFailure>, TaskError> {
+pub(super) fn session_failure(
+    tx: &Tx<'_>,
+    session: &SessionId,
+) -> Result<Option<SessionFailure>, TaskError> {
     let sqlite = |e| TaskError::Store(agentdock_store::Error::Sqlite(e));
     let mut stmt = tx
         .sql()
