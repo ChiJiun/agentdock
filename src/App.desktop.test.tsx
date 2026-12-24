@@ -1,16 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it as baseIt, vi } from 'vitest';
 
 const tauri = vi.hoisted(() => ({
   invoke: vi.fn(),
   storeChanged: undefined as undefined | ((event: { payload: unknown }) => void),
   /** `store-changed` registers but never resolves, so the hook's first bump cannot mask a missing retry. */
   hang: false,
+  /** Every `store-changed` listener (`storeChanged` keeps only the last one registered). */
+  storeListeners: [] as ((event: { payload: unknown }) => void)[],
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({
   listen: async (name: string, cb: (event: { payload: unknown }) => void) => {
     if (name === 'store-changed') {
       tauri.storeChanged = cb;
+      tauri.storeListeners.push(cb);
       if (tauri.hang) return new Promise<() => void>(() => undefined);
     }
     return () => undefined;
@@ -20,16 +23,20 @@ vi.mock('./components/ApprovalCard', () => ({
   ApprovalsView: ({ taskId }: { taskId?: string }) => <div data-testid="approvals" data-task={taskId}/>,
 }));
 vi.mock('./components/ChangesPanel', () => ({
-  ChangesView: ({ taskId }: { taskId?: string }) => <div data-testid="changes" data-task={taskId}/>,
+  ChangesView: ({ taskId, refreshKey }: { taskId?: string; refreshKey?: string }) => <div data-testid="changes" data-task={taskId} data-refresh={refreshKey}/>,
 }));
+const checksStub = vi.hoisted(() => ({ checks: [] as { check_id: string; state: string }[], enabled: {} as Record<string, boolean>, loaded: true }));
 vi.mock('./components/ChecksPanel', () => ({
   ChecksTab: ({ taskId, taskState }: { taskId?: string; taskState: string }) => <div data-testid="checks" data-task={taskId} data-state={taskState}/>,
   failedCount: () => 0,
-  useChecksPolling: () => ({ checks: [], loaded: true }),
+  useChecksPolling: (taskId: string, enabled: boolean) => {
+    checksStub.enabled[taskId] = enabled;
+    return { checks: checksStub.checks, loaded: checksStub.loaded };
+  },
 }));
 vi.mock('./components/AcceptanceChecklist', () => ({
-  AcceptanceChecklist: ({ taskId, canDefine, checklist, configuredChecks }: { taskId: string; canDefine: boolean; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
-    <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
+  AcceptanceChecklist: ({ taskId, canDefine, taskState, checklist, configuredChecks }: { taskId: string; canDefine: boolean; taskState?: string; checklist?: { items: unknown[] }; configuredChecks?: unknown }) =>
+    <div data-testid="acceptance" data-task={taskId} data-can-define={String(canDefine)} data-task-state={String(taskState)} data-items={checklist?.items.length ?? 'none'} data-configured={String(configuredChecks)}/>,
 }));
 const stub = vi.hoisted(() => ({ on: false, props: [] as { onCreated: (id: string, projectId: string, adapterId: string) => void; onCancel?: () => void; onBusyChange?: (busy: boolean) => void }[] }));
 vi.mock('./components/CreateTaskForm', async importOriginal => {
@@ -72,6 +79,9 @@ import { LAST_ADAPTER_KEY, RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
 import { TASK_STATES } from './ipc/contract';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
+import { trackTest, trackedTestSettled } from './testing/trackedTest';
+
+const it = (name: string, fn: () => unknown, timeout?: number) => baseIt(name, trackTest(fn), timeout);
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 const internals = window as unknown as Record<string, unknown>;
@@ -118,6 +128,7 @@ beforeEach(() => {
       { ...task('t4', 'p1', 'interrupted', 'Crashed one'), interruption: { reason: 'process_crashed', phase: 'running' } }],
   };
   tauri.storeChanged = undefined;
+  tauri.storeListeners = [];
   sessionsOf = {};
   stub.on = false;
   stub.props = [];
@@ -150,12 +161,16 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
-  act(() => root?.unmount());
-  root = undefined;
-  container?.remove();
-  container = undefined;
-  delete internals.__TAURI_INTERNALS__;
+afterEach(async () => {
+  try {
+    await trackedTestSettled();
+  } finally {
+    act(() => root?.unmount());
+    root = undefined;
+    container?.remove();
+    container = undefined;
+    delete internals.__TAURI_INTERNALS__;
+  }
 });
 
 describe('desktop shell (Tauri mode)', () => {
@@ -995,6 +1010,7 @@ describe('desktop shell (Tauri mode)', () => {
     for (const state of TASK_STATES) {
       await click(sidebarTask(page, `[${state}]`));
       expect(q(page, '[data-testid="acceptance"]')!.dataset.canDefine, state).toBe(['queued', 'preparing', 'running'].includes(state) ? 'true' : 'false');
+      expect(q(page, '[data-testid="acceptance"]')!.dataset.taskState).toBe(state);
     }
   });
 
@@ -1421,6 +1437,86 @@ describe('P8-5b PR 1: Done, commit dialog, Re-run checks (Tauri mode)', () => {
     await act(async () => { props.onBusyChange!(false); });
     await act(async () => { props.onClose(); });
     expect(q(page, '[data-testid="stub-commit"]')).toBeNull();
+  });
+
+  describe('when the Changes tab is told to read again', () => {
+    const refreshKey = (page: HTMLElement) => q(page, '[data-testid="changes"]')!.getAttribute('data-refresh');
+    const storeChanged = async (head: number) => { await act(async () => { tauri.storeListeners.forEach(cb => cb({ payload: { head_seq: head } })); }); await flush(); };
+    afterEach(() => { checksStub.checks = []; checksStub.loaded = true; });
+
+    it('after a state change, but not after another store change', async () => {
+      const page = await render();
+      await click(sidebarTask(page, 'Fix login'));
+      const before = refreshKey(page);
+      expect(before).not.toBeNull();
+      const lists = calls('tasks_list').length;
+      await storeChanged(5);
+      expect(calls('tasks_list').length).toBeGreaterThan(lists);
+      expect(refreshKey(page)).toBe(before);
+      data.tasks = data.tasks.map(x => x.task_id === 't1' ? { ...x, state: 'verifying' as const } : x);
+      await storeChanged(6);
+      expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('after the commit dialog finished sending, even with the same task state', async () => {
+      commitStub.on = true;
+      dirty = true;
+      const page = await render();
+      await click(sidebarTask(page, 'Fix login'));
+      await click(button(page, 'Done — run checks'));
+      const props = commitStub.props.at(-1)!;
+      const before = refreshKey(page);
+      await act(async () => { props.onBusyChange!(true); });
+      expect(refreshKey(page)).toBe(before);
+      await act(async () => { props.onBusyChange!(false); });
+      expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('when a check of a verifying task ends without a state change', async () => {
+      checksStub.checks = [{ check_id: 'c1', state: 'running' }];
+      const page = await render();
+      await click(sidebarTask(page, 'Fix login'));
+      expect(checksStub.enabled.t1).toBe(false);
+      await click(sidebarTask(page, 'Add tests'));
+      expect(checksStub.enabled.t2).toBe(true);
+      const before = refreshKey(page);
+      checksStub.checks = [{ check_id: 'c1', state: 'failed' }];
+      await storeChanged(7);
+      expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('not when a check starts, only when it ends', async () => {
+      const page = await render();
+      await click(sidebarTask(page, 'Add tests'));
+      const before = refreshKey(page);
+      checksStub.checks = [{ check_id: 'c1', state: 'running' }];
+      await storeChanged(7);
+      expect(refreshKey(page)).toBe(before);
+      checksStub.checks = [{ check_id: 'c1', state: 'passed' }];
+      await storeChanged(8);
+      expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('when a check started and ended between two polls', async () => {
+      checksStub.checks = [{ check_id: 'c1', state: 'failed' }];
+      const page = await render();
+      await click(sidebarTask(page, 'Add tests'));
+      const before = refreshKey(page);
+      checksStub.checks = [{ check_id: 'c1', state: 'failed' }, { check_id: 'c2', state: 'errored' }];
+      await storeChanged(7);
+      expect(refreshKey(page)).not.toBe(before);
+    });
+
+    it('not when the first list of checks arrives', async () => {
+      checksStub.loaded = false;
+      const page = await render();
+      await click(sidebarTask(page, 'Add tests'));
+      const before = refreshKey(page);
+      checksStub.loaded = true;
+      checksStub.checks = [{ check_id: 'c1', state: 'failed' }];
+      await storeChanged(7);
+      expect(refreshKey(page)).toBe(before);
+    });
   });
 
   it('the result of an older commit dialog does not close a newer one', async () => {

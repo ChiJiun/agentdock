@@ -1,0 +1,24 @@
+{
+  "view": {
+    "checks": [
+      {
+        "name": "cargo test",
+        "program": "C:\\tools\\cargo.exe",
+        "args": ["test", "--workspace"],
+        "cwd": "web",
+        "timeout_secs": 600,
+        "extra_env": [["CI", "1"]],
+        "platforms": ["linux", "windows"]
+      }
+    ],
+    "digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "templates": ["rust_cargo_test", "node_npm_test", "python_pytest", "custom"],
+  "error_codes": [
+    "checks_changed_on_disk",
+    "checks_invalid",
+    "checks_unreadable",
+    "checks_write_failed",
+    "checks_unknown_fields"
+  ]
+}

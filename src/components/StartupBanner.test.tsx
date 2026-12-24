@@ -8,6 +8,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { StartupBanner } from './StartupBanner';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
+import { catalogs } from '../i18n/messages';
 import {
   isStartupStatus, LEGACY_ERROR_CODES, mergeStartupStatus, STARTUP_STATES, watchStartupStatus, type LegacyErrorCode,
   type StartupStatus,
@@ -54,7 +55,12 @@ describe('StartupBanner', () => {
   it('recovered_items_text', () => {
     const page = render({ state: 'ready', recovered_items: 3 });
     expect(page.querySelector('[role="status"]')?.textContent).toContain('3');
-    expect(page.textContent).toContain('did not close normally');
+    expect(page.querySelector('[role="status"]')?.textContent).toBe(catalogs['en-US']['startup.recovered'].replace('{count}', '3'));
+    expect(page.textContent).not.toContain('did not close normally');
+    act(() => root?.unmount());
+    const zh = render({ state: 'ready', recovered_items: 2 }, 'zh-TW');
+    expect(zh.querySelector('[role="status"]')?.textContent).toBe(catalogs['zh-TW']['startup.recovered'].replace('{count}', '2'));
+    expect(zh.textContent).not.toContain('沒有正常關閉');
     act(() => root?.unmount());
     const one = render({ state: 'ready', recovered_items: 1 });
     expect(one.textContent).toContain('1 item was marked');

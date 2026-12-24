@@ -407,10 +407,22 @@ pub(crate) fn change(
 pub(crate) fn append_task_event(
     tx: &mut Tx<'_>,
     store: &Store,
-    (project, task): (&ProjectId, &TaskId),
+    ids: (&ProjectId, &TaskId),
     actor: ActorKind,
     adapter: Option<&AdapterId>,
     body: EventBody,
+) -> agentdock_store::Result<()> {
+    append_ruled(tx, store, ids, (actor, adapter), body, vec![])
+}
+
+/// [`append_task_event`] with the redaction rules that fired on the payload's text.
+fn append_ruled(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    (project, task): (&ProjectId, &TaskId),
+    (actor, adapter): (ActorKind, Option<&AdapterId>),
+    body: EventBody,
+    applied_rules: Vec<String>,
 ) -> agentdock_store::Result<()> {
     let id = match actor {
         ActorKind::Adapter => adapter.map(|a| a.as_str().to_owned()),
@@ -426,7 +438,7 @@ pub(crate) fn append_task_event(
         &body,
         Redaction {
             policy_version: REDACTION_POLICY_VERSION,
-            applied_rules: vec![],
+            applied_rules,
         },
         now,
         now,
@@ -447,6 +459,18 @@ pub(crate) fn transition(
     actor: ActorKind,
     adapter: Option<&AdapterId>,
 ) -> Result<(), TaskError> {
+    transition_with_rules(tx, store, task, p, (actor, adapter), vec![])
+}
+
+/// [`transition`] whose payload carries redacted text: `rules` are stored with the event.
+pub(crate) fn transition_with_rules(
+    tx: &mut Tx<'_>,
+    store: &Store,
+    task: &TaskId,
+    p: TaskStateChangedPayload,
+    (actor, adapter): (ActorKind, Option<&AdapterId>),
+    rules: Vec<String>,
+) -> Result<(), TaskError> {
     let row = tx.task(task)?.ok_or(TaskError::NotFound)?;
     if row.state != p.from {
         return Err(TaskError::Transition(format!(
@@ -456,13 +480,13 @@ pub(crate) fn transition(
         )));
     }
     let (from, to) = (p.from, p.to);
-    append_task_event(
+    append_ruled(
         tx,
         store,
         (&row.project_id, &row.id),
-        actor,
-        adapter,
+        (actor, adapter),
         EventBody::TaskStateChanged(p),
+        rules,
     )
     .map_err(|e| match e {
         agentdock_store::Error::Rejected(reason) => {

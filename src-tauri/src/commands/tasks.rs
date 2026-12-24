@@ -65,6 +65,9 @@ pub struct TaskView {
 pub struct InterruptionView {
     pub reason: InterruptionReason,
     pub phase: ResumePhase,
+    /// `Interruption.detail`: already redacted when it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Project → services, filled by [`ensure_project`]; never evicted (a removed project is refused
@@ -335,6 +338,7 @@ pub fn task_view(row: TaskRow, attention: &[AttentionItem]) -> TaskView {
         .map(|i| InterruptionView {
             reason: i.reason,
             phase: i.phase,
+            detail: i.detail,
         });
     TaskView {
         title: title_of(&row.objective),
@@ -636,6 +640,7 @@ task_error_table! {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use agentdock_core::payload::common::Interruption;
     use agentdock_core::EventEnvelope;
     use agentdock_store::NewEvent;
     use tauri::async_runtime::block_on;
@@ -705,6 +710,35 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `interruption.detail` (the agent's redacted error) is listed when the row has one:
+    /// fixture `view_with_detail`; `task_view_matches_fixture` covers the row without one.
+    #[test]
+    fn task_view_detail_matches_fixture() {
+        let want = &fixture()["view_with_detail"];
+        let text = |key: &str| want[key].as_str().unwrap().to_owned();
+        let row = TaskRow {
+            id: TaskId::parse(&text("task_id")).unwrap(),
+            project_id: ProjectId::parse(&text("project_id")).unwrap(),
+            state: TaskState::Interrupted,
+            objective: text("title"),
+            branch: None,
+            worktree_path: None,
+            interruption: Some(Interruption {
+                reason: InterruptionReason::AuthRequired,
+                phase: ResumePhase::Running,
+                detail: want["interruption"]["detail"].as_str().map(str::to_owned),
+                retry_hint: None,
+                auto_resume_armed: false,
+                summary_id: None,
+                open_operation_ids: None,
+            }),
+            awaiting: None,
+            last_seq: 1,
+            acceptance: None,
+        };
+        assert_eq!(&serde_json::to_value(task_view(row, &[])).unwrap(), want);
     }
 
     /// `acceptance` is `tasks.acceptance_json` as is: the same JSON as acceptance_view.json's
