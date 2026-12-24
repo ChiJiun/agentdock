@@ -76,7 +76,9 @@ export function AcceptanceChecklist({ taskId, checklist, canDefine, taskState, c
   const reset = (item: ChecklistItem) => void run(() => acceptanceReset(taskId, item.item_id));
   const define = () => void run(async () => {
     const next = await acceptanceDefine(taskId, mode === 'lines' ? { lines: text } : { json: text });
-    if (active.current) setShown(next);
+    if (!active.current) return;
+    setShown(next);
+    setText('');
   });
 
   return <section aria-labelledby="acceptance-title">
@@ -87,12 +89,17 @@ export function AcceptanceChecklist({ taskId, checklist, canDefine, taskState, c
       : <ul>{shown.items.map(item =>
         <ItemRow key={item.item_id} item={item} configuredChecks={configuredChecks}
           onVerify={() => setConfirming(item)} onReset={() => reset(item)}/>)}</ul>}
-    {canDefine && <div>
+    {canDefine && <div className="adapter-manual">
       <p><small>{tr('acceptance.defineHint')}</small></p>
-      <label><input type="radio" name="acceptance-mode" checked={mode === 'lines'} onChange={() => setMode('lines')}/>{tr('acceptance.input.lines')}</label>
-      <label><input type="radio" name="acceptance-mode" checked={mode === 'json'} onChange={() => setMode('json')}/>{tr('acceptance.input.json')}</label>
-      <textarea aria-label={tr(mode === 'lines' ? 'acceptance.input.lines' : 'acceptance.input.json')} value={text} onChange={e => setText(e.target.value)}/>
-      <button type="button" onClick={define}>{tr('acceptance.define')}</button>
+      <fieldset>
+        <legend>{tr('acceptance.input.format')}</legend>
+        <label><input type="radio" name="acceptance-mode" checked={mode === 'lines'} onChange={() => setMode('lines')}/>{tr('acceptance.input.lines')}</label>
+        <label><input type="radio" name="acceptance-mode" checked={mode === 'json'} onChange={() => setMode('json')}/>{tr('acceptance.input.json')}</label>
+      </fieldset>
+      <label className="adapter-field">{tr(mode === 'lines' ? 'acceptance.input.lines' : 'acceptance.input.json')}
+        <textarea rows={4} spellCheck={false} value={text} onChange={e => setText(e.target.value)}/>
+      </label>
+      <div className="adapter-actions"><button type="button" className="secondary-button small" onClick={define}>{tr('acceptance.define')}</button></div>
     </div>}
     {!canDefine && <p><small>{tr(taskState === 'interrupted' ? 'acceptance.notDefinable.interrupted' : 'acceptance.notDefinable.other')}</small></p>}
     {confirming !== undefined && <div className="switcher-backdrop">

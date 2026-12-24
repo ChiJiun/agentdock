@@ -39,6 +39,13 @@ describe('tasks IPC (P8-3a a3-1)', () => {
     expect(isTaskView({ ...fixture.view, acceptance: acceptance.checklist })).toBe(true);
   });
 
+  it('fixture_view_with_detail_matches_type_guard', () => {
+    const v = fixture.view_with_detail;
+    expect(isTaskView(v)).toBe(true);
+    expect(isTaskView({ ...v, interruption: { ...v.interruption, detail: 42 } })).toBe(false);
+    expect(isTaskView({ ...v, interruption: { ...v.interruption, detail: null } })).toBe(false);
+  });
+
   it('type_guard_refuses_bad_rows', () => {
     const v = fixture.view;
     expect(isTaskView({ ...v, state: 'paused' })).toBe(false);

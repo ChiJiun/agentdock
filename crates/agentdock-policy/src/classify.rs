@@ -69,7 +69,8 @@
 //! * A shell command (`kind: execute`, `rawInput.command`) is **never** `workspace_edit`. One that
 //!   writes, moves, copies, links, creates or deletes a path (or redirects into a file) is
 //!   `unclassified`, unless its class is already `destructive_command`. `workspace_edit` comes
-//!   only from ACP edit / delete / move tools with `locations` (and no command): every location
+//!   only from ACP edit / delete / move tools with `locations` (and no command; only
+//!   Antigravity's new file, `is_antigravity_create`, needs no `locations`): every location
 //!   and every move destination (`destination`, `newPath`, `new_path`, `target`; sources are
 //!   deletes; any other move field is `unclassified`) must be allowed by P4-1 and pass the
 //!   protected-path check, which covers `.git` and `.github` themselves.
@@ -112,7 +113,8 @@
 //! * Every path that P4-1 does not `Allow` (an `Ask` as well as a `Deny`), from a command, a
 //!   location or a `rawInput` field, makes the call `unclassified`, for every kind. P4-3 (#113)
 //!   also treats `Ask` as needing approval.
-//! * `workspace_edit` comes only from `kind` edit, delete or move with `locations`. `changes`
+//! * `workspace_edit` comes only from `kind` edit, delete or move with `locations` (or from
+//!   `is_antigravity_create`, whose `Path` is checked in their place). `changes`
 //!   or another write field (`content`, `new_string`, `edits`, `new_source`, `new_path`, a move
 //!   destination or source) under any other kind is `unclassified`. Edit and delete `rawInput`
 //!   fields are a list (`EDIT_FIELDS`); `new_path` is checked by P4-1 as a write.
@@ -289,7 +291,8 @@
 //! Path arguments of file commands (round 8: including the positionals of
 //! `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
 //! `git -C`, `rawInput.cwd`
-//! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
+//! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `Path` (exact case) /
+//! `paths[]`, the keys (and
 //! every move destination, nested ones included) of `rawInput.changes`, every
 //! `locations[].path` and the `path` of every `content` diff are checked
 //! with [`WorkspaceScope::check`]. A malformed field is `unclassified`, except a diff: a diff
@@ -1281,14 +1284,18 @@ fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPat
 }
 
 /// `rawInput` fields of a command tool call that are understood (round 6): the command
-/// (`command`, `cmd`, `commandLine`), its working directory (`cwd`, `workdir`, Gemini CLI's
-/// `dir_path`, resolved against its target directory) and fields that do not change what runs
-/// (Claude Code's `description`, `timeout`, `run_in_background`, `dangerouslyDisableSandbox`
-/// when `false`; Codex's `timeout_ms`; Gemini CLI's `is_background`, `delay_ms`).
+/// (`command`, `cmd`, `commandLine`, Antigravity CLI 1.5.30's `CommandLine`), its working
+/// directory (`cwd`, `workdir`, Gemini CLI's `dir_path`, resolved against its target directory)
+/// and fields that do not change what runs (Claude Code's `description`, `timeout`,
+/// `run_in_background`, `dangerouslyDisableSandbox` when `false`; Codex's `timeout_ms`; Gemini
+/// CLI's `is_background`, `delay_ms`; Antigravity's `WaitMsBeforeAsync` when a number and
+/// `toolSummary` when a string). Exact case: Antigravity's `SafeToAutoRun` is the agent's own
+/// judgement and stays unknown.
 const COMMAND_FIELDS: &[&str] = &[
     "command",
     "cmd",
     "commandLine",
+    "CommandLine",
     "cwd",
     "workdir",
     "dir_path",
@@ -1299,6 +1306,8 @@ const COMMAND_FIELDS: &[&str] = &[
     "dangerouslyDisableSandbox",
     "is_background",
     "delay_ms",
+    "WaitMsBeforeAsync",
+    "toolSummary",
 ];
 
 /// Round 7: `rawInput` fields of an ACP move tool. The destination fields are written paths,
@@ -1308,8 +1317,10 @@ const MOVE_SOURCES: &[&str] = &["source", "oldPath", "old_path"];
 const MOVE_OTHER: &[&str] = &["path", "file_path"];
 
 /// Round 8 (N6): `rawInput` fields of an ACP edit or delete tool (Claude Code `Edit`,
-/// `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI `replace`, `write_file`; Codex `changes`).
-/// Any other field is `unclassified`; `new_path` is a written path.
+/// `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI `replace`, `write_file`; Codex `changes`;
+/// Antigravity CLI 1.5.30 [`ANTIGRAVITY_EDIT_FIELDS`]). Compared in exact case: a lower-case
+/// `target` is a move destination. Any other field is `unclassified`; `new_path` is a written
+/// path.
 const EDIT_FIELDS: &[&str] = &[
     "file_path",
     "path",
@@ -1327,7 +1338,32 @@ const EDIT_FIELDS: &[&str] = &[
     "new_source",
     "cell_type",
     "edit_mode",
+    "Path",
+    "Target",
+    "Replacement",
 ];
+
+/// Antigravity CLI 1.5.30's edit: `Path`, `Target` (the old text) and `Replacement`. Known only as
+/// a whole: when one is present, all three are strings and there is no other field (or the call is
+/// the new file of [`is_antigravity_create`]). `Target` is
+/// not checked as a path, so in any other shape, where it might be one, the call is
+/// `unclassified`. `Path` goes to P4-1 in every shape.
+const ANTIGRAVITY_EDIT_FIELDS: [&str; 3] = ["Path", "Target", "Replacement"];
+
+/// Antigravity CLI 1.5.30's request for a new file: `kind: edit` and exactly the strings `Path`
+/// and `Content`, as `session/request_permission` carried it on 2026-12-23. `Content` is known
+/// nowhere else, so it is not in [`EDIT_FIELDS`]. Whether the request has `locations` was not
+/// recorded, so none are needed: `Path` goes to P4-1 as a write like a location, and any
+/// `locations` are checked too.
+fn is_antigravity_create(kind: Option<&str>, raw_input: Option<&Value>) -> bool {
+    kind == Some("edit")
+        && raw_input.and_then(Value::as_object).is_some_and(|raw| {
+            raw.len() == 2
+                && ["Path", "Content"]
+                    .iter()
+                    .all(|k| raw.get(*k).is_some_and(Value::is_string))
+        })
+}
 
 /// Round 8 (B3): `rawInput` fields that write. Under a kind other than edit, delete or move
 /// they are `unclassified`.
@@ -1751,8 +1787,9 @@ enum CommandSource<'a> {
     Invalid,
 }
 
-/// Every command field of `rawInput` (`command`, `cmd`, `commandLine`). An agent that sends
-/// more than one may run any of them, so each is classified and the strictest class wins.
+/// Every command field of `rawInput` (`command`, `cmd`, `commandLine`, `CommandLine`). An agent
+/// that sends more than one may run any of them, so each is classified and the strictest class
+/// wins.
 fn command_sources(raw: Option<&Value>) -> Vec<CommandSource<'_>> {
     let Some(raw) = raw.and_then(Value::as_object) else {
         return Vec::new();
@@ -1774,7 +1811,7 @@ fn command_sources(raw: Option<&Value>) -> Vec<CommandSource<'_>> {
             _ => CommandSource::Invalid,
         });
     }
-    for key in ["cmd", "commandLine"] {
+    for key in ["cmd", "commandLine", "CommandLine"] {
         if let Some(command) = raw.get(key) {
             sources.push(match command.as_str() {
                 Some(s) => CommandSource::Text(s),
@@ -1901,6 +1938,15 @@ fn classify_permission_scanned(
                     "rawInput field not in the known list",
                 );
             }
+            if raw.get("WaitMsBeforeAsync").is_some_and(|v| !v.is_number())
+                || raw.get("toolSummary").is_some_and(|v| !v.is_string())
+            {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "rawInput WaitMsBeforeAsync or toolSummary malformed",
+                );
+            }
         }
     }
     for source in sources {
@@ -1954,6 +2000,7 @@ fn classify_permission_scanned(
         kind: AutoKind::of(kind),
         ..AutoExclusions::default()
     };
+    let agy_create = is_antigravity_create(kind, raw_input);
     // Round 7: `workspace_edit` comes only from edit / delete / move tools that name their
     // paths in `locations`; a command under such a kind is not one.
     if matches!(kind, Some("edit" | "delete" | "move")) {
@@ -1968,7 +2015,7 @@ fn classify_permission_scanned(
             .get("locations")
             .and_then(Value::as_array)
             .is_some_and(|l| !l.is_empty());
-        if !has_locations {
+        if !has_locations && !agy_create {
             out.raise(
                 &top,
                 PolicyClass::Unclassified,
@@ -2063,7 +2110,7 @@ fn classify_permission_scanned(
         }
     }
     // File tools name their target in rawInput too (Claude Code: `file_path`, `notebook_path`,
-    // search `path`); check it like a location.
+    // search `path`; Antigravity: `Path`); check it like a location.
     if let Some(raw) = raw_input.and_then(Value::as_object) {
         // P4-7 Q12: a move field under any kind (`new_path` included).
         exclusions.delete_or_move |= raw
@@ -2079,13 +2126,32 @@ fn classify_permission_scanned(
             );
         }
         // Round 8 (N6): edit and delete fields are a list; `new_path` is written.
-        if matches!(kind, Some("edit" | "delete")) {
+        if matches!(kind, Some("edit" | "delete")) && !agy_create {
             if raw.keys().any(|k| !EDIT_FIELDS.contains(&k.as_str())) {
                 out.raise(
                     &top,
                     PolicyClass::Unclassified,
                     "edit rawInput field not in the known list",
                 );
+            }
+            let agy = ANTIGRAVITY_EDIT_FIELDS;
+            if agy.iter().any(|k| raw.contains_key(*k)) {
+                if !agy
+                    .iter()
+                    .all(|k| raw.get(*k).is_some_and(Value::is_string))
+                {
+                    out.raise(
+                        &top,
+                        PolicyClass::Unclassified,
+                        "rawInput Path, Target and Replacement not all strings",
+                    );
+                } else if raw.len() != agy.len() {
+                    out.raise(
+                        &top,
+                        PolicyClass::Unclassified,
+                        "rawInput Path, Target and Replacement beside another field",
+                    );
+                }
             }
             match raw.get("new_path") {
                 None | Some(Value::Null) => {}
@@ -2128,7 +2194,7 @@ fn classify_permission_scanned(
                 Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput edits malformed"),
             }
         }
-        for key in ["file_path", "path", "notebook_path"] {
+        for key in ["file_path", "path", "notebook_path", "Path"] {
             if read_like {
                 break;
             }

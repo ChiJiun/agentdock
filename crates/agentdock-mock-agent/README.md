@@ -37,12 +37,14 @@ Each row lists only what differs from `echo`.
 | `oversize` | on prompt: 64 MiB of `A` (1 MiB per write) without newline, then sleep | oversized line (ADR-0002 S3) |
 | `unknown-notification` | on prompt: `_vendor/ping` notification, a text update carrying `_meta`, then a normal `echo` reply | ADR-0002 S5 |
 | `prompt-error` | prompt answers JSON-RPC error `-32603 boom` | error handling |
+| `prompt-error-data` | prompt answers JSON-RPC error `-32603 Internal error` with `data: {"details": "connect ECONNREFUSED api.example.test:443; token ghp_` + 36 × `0` + `; Bearer abcdefgh!tail-of-the-secret"}` (fake secrets) | reason only in `error.data`, redaction |
+| `prompt-auth-required` | on prompt: text `Failed to authenticate`, then the prompt answers JSON-RPC error `-32000 Authentication required: token ghp_` + 36 × `0` (fake token) | sign-in stop during a turn (alpha.2 acceptance item 6) |
 | `stubborn` | ignores stdin EOF (sleeps 600 s after the main loop ends); on prompt starts itself with `--scenario sleep-forever` as a grandchild (stdio null) and sends text `grandchild pid <pid>`, then `end_turn` | P3-2 / P3-4 process tree |
 | `orphan-stdio` | on prompt: starts a grandchild that **inherits stdout**, sends text `grandchild pid <pid>`, answers `end_turn`, exits 0 after 100 ms | bounded shutdown |
 | `sleep-forever` | never reads stdin, sleeps 600 s | grandchild of `stubborn` / `orphan-stdio` |
 | `flood` | on prompt: 10,000 text chunks of 10 characters, then `end_turn` | P3-5 coalescing and backpressure |
 | `secret-echo` | on prompt: text `token ghp_` + 36 × `0` + ` end` (fake token) | P3-5 redaction |
-| `auth-required` | `initialize` answers `authMethods: [{"id":"mock-login","name":"Mock login"}]`; `session/new` answers error `-32000 Authentication required` | ADR-0002 S4, P3-6 |
+| `auth-required` | `initialize` answers `authMethods: [{"id":"mock-login","name":"Mock login"}]`; `session/new` answers error `-32000 Authentication required` with the `data` of `prompt-error-data` | ADR-0002 S4, P3-6 |
 | `permission-two` | on prompt: `tool_call` `call_1` and `call_2`, then **immediately** `request_permission` `mock-perm-1` and `mock-perm-2`, then waits for both answers (any order). Text `perm1=<optionId or cancelled> perm2=<optionId or cancelled>`; if either is `cancelled` the result is `cancelled`, else `end_turn`. `session/cancel` first → `cancelled` | P3-4 queue, P4-3 §5A C2, C5 |
 | `permission-fault` | `--arg exit` (default) or `--arg oversize`. On prompt: `tool_call`, `request_permission("mock-perm-1",…)`, then after 300 ms: `exit(5)` without answering, or the `oversize` behavior. `--arg exit@<file>` / `oversize@<file>` waits (up to 60 s) until `<file>` exists instead of the 300 ms | P4-3 §5A A2, A4 |
 | `scripted` | prompt-driven (optional `--arg <verdict JSON text>` and `--nonce <16 hex>`); applies the first matching directive below, none → `echo` | P4-3 §5A C3, C4, H3; P8-3 |
