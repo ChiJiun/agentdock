@@ -3,15 +3,16 @@ import { X } from 'lucide-react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
 import { AdapterSettings } from './AdapterSettings';
+import { PolicySettings } from './PolicySettings';
 import { ProjectsSettings } from './ProjectsSettings';
 import { UpdateSettings } from './UpdateSettings';
 import { useUpdateInstalling } from '../hooks/useUpdateInstalling';
 
 /** UI-only section ids; later packets append theirs (P6-4 'checks', P8-5a 'projects', P9-2a 'dogfood'). */
-export const SETTINGS_SECTIONS = ['agents', 'projects', 'updates'] as const;
+export const SETTINGS_SECTIONS = ['agents', 'projects', 'approvals', 'updates'] as const;
 export type SettingsSection = typeof SETTINGS_SECTIONS[number];
 
-const LABELS: Record<SettingsSection, MessageKey> = { agents: 'settings.section.agents', projects: 'settings.section.projects', updates: 'settings.section.updates' };
+const LABELS: Record<SettingsSection, MessageKey> = { agents: 'settings.section.agents', projects: 'settings.section.projects', approvals: 'settings.section.approvals', updates: 'settings.section.updates' };
 
 const isSection = (v: string | undefined): v is SettingsSection => (SETTINGS_SECTIONS as readonly (string | undefined)[]).includes(v);
 
@@ -60,6 +61,7 @@ export function SettingsView({ initialSection, onClose, onProjectsChanged }: { i
           <h3 id="settings-section-title">{tr(LABELS[section])}</h3>
           {section === 'agents' && <AdapterSettings/>}
           {section === 'projects' && <ProjectsSettings onChanged={onProjectsChanged}/>}
+          {section === 'approvals' && <PolicySettings/>}
           {section === 'updates' && <UpdateSettings/>}
         </div>
       </div>

@@ -73,7 +73,10 @@ pub fn run() {
             commands::update::update_settings_get,
             commands::update::update_settings_set,
             commands::policy_settings::policy_settings_load,
-            commands::policy_settings::policy_settings_save
+            commands::policy_settings::policy_settings_save,
+            commands::check_settings::checks_load,
+            commands::check_settings::checks_save,
+            commands::check_settings::check_templates
         ])
         .setup(|app| {
             smoke::install(app);

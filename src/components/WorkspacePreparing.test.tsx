@@ -86,6 +86,34 @@ describe('workspace panel while the worktree is being prepared (U1)', () => {
     expect(running.querySelector('.checks-error')?.textContent).toContain(catalogs['en-US']['checks.error.worktree_not_ready']);
   });
 
+  it('Changes says "preparing", not "reading Git status", before the first answer', async () => {
+    tauri.invoke.mockImplementation(() => new Promise(() => undefined));
+    for (const state of ['preparing', 'queued', 'running'] as TaskState[]) {
+      const page = await mount(<ChangesView taskId="t1" taskState={state}/>);
+      expect(tauri.invoke.mock.calls.some(c => c[0] === 'changes_summary')).toBe(true);
+      const en = catalogs['en-US'];
+      expect(page.querySelector('[data-preparing]')?.textContent).toBe(state === 'running' ? undefined : en['workspace.preparing']);
+      expect(page.textContent?.includes(en['changes.loading'])).toBe(state === 'running');
+      act(() => root?.unmount());
+      container?.remove();
+    }
+    const page = await mount(<ChangesView taskId="t1" taskState="preparing"/>, 'zh-TW');
+    expect(page.querySelector('[data-preparing]')?.textContent).toBe('正在準備工作區…');
+  });
+
+  it('Checks says "preparing", not "reading checks", before the first answer', async () => {
+    const poll = { checks: [], hold: null, loaded: false };
+    const en = catalogs['en-US'];
+    const preparing = await mount(<ChecksTab taskId="t1" taskState="preparing" poll={poll}/>);
+    expect(preparing.querySelector('[data-preparing]')?.textContent).toBe(en['workspace.preparing']);
+    expect(preparing.textContent).not.toContain(en['checks.loading']);
+    act(() => root?.unmount());
+    container?.remove();
+    const running = await mount(<ChecksTab taskId="t1" taskState="running" poll={poll}/>);
+    expect(running.querySelector('[data-preparing]')).toBeNull();
+    expect(running.textContent).toContain(en['checks.loading']);
+  });
+
   it('Changes does not flash the error when preparing turns into running, and shows it if the next poll still fails', async () => {
     vi.useFakeTimers();
     try {
