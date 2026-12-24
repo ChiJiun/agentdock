@@ -171,7 +171,8 @@ pub fn decide(class: PolicyClass, paths: PathVerdict, file: &PolicyFile) -> Poli
 /// `AskUser`. `Approve` stands only for the (class, kind) pairs (ReadOnly, Read | Search | Think |
 /// Execute), (WorkspaceEdit, Edit), (Command, Execute) when the class has no flag: ReadOnly needs
 /// `!runs_git && !secret_read` (Q6, Q11), Command `!runs_git` (Q10; `kind: fetch` is
-/// `AutoKind::Other`), WorkspaceEdit `!delete_or_move` (Q12).
+/// `AutoKind::Other`), WorkspaceEdit `!delete_or_move` (Q12); every class needs
+/// `!diff_not_allowed` (review of #254).
 pub fn exclude_from_auto(
     decision: PolicyDecision,
     class: PolicyClass,
@@ -192,6 +193,9 @@ fn auto_stands(class: PolicyClass, ex: &AutoExclusions) -> bool {
         K::Execute => execute,
         K::Other => false,
     };
+    if ex.diff_not_allowed {
+        return false;
+    }
     match class {
         PolicyClass::ReadOnly => listed(true, false, true) && !ex.runs_git && !ex.secret_read,
         PolicyClass::WorkspaceEdit => listed(false, true, false) && !ex.delete_or_move,
@@ -212,13 +216,19 @@ fn auto_stands(class: PolicyClass, ex: &AutoExclusions) -> bool {
 /// [`decide`] for a `review` session (P8-3b): a request whose class is not `read_only` is denied
 /// before any user rule or path check is consulted. An allow-list, not a list of denied classes:
 /// a class added later is denied for a reviewer until someone decides otherwise. A `read_only`
-/// request goes through [`decide`] unchanged.
+/// request goes through [`decide`] unchanged, unless `ex.diff_not_allowed`: then it is denied
+/// as well (review of #256). After #254 a diff path went through every location check, so any
+/// reason that makes a location unclassified (for example P4-1 not allowing it, protected
+/// configuration, a leading `~` or braces, a path too long or too deep, too many paths, or for
+/// read and search a path that cannot be inspected) made such a request `unclassified`, so
+/// denied; now any diff under a kind other than edit is denied, which is stricter.
 pub fn decide_reviewer(
     class: PolicyClass,
     paths: PathVerdict,
+    ex: &AutoExclusions,
     file: &PolicyFile,
 ) -> PolicyDecision {
-    if class != PolicyClass::ReadOnly {
+    if class != PolicyClass::ReadOnly || ex.diff_not_allowed {
         return PolicyDecision::Deny {
             rule_id: BUILTIN_REVIEWER_READ_ONLY.to_owned(),
         };
@@ -237,11 +247,12 @@ pub fn decide_for_role(
     role: Option<SessionRole>,
     class: PolicyClass,
     paths: PathVerdict,
+    ex: &AutoExclusions,
     file: &PolicyFile,
 ) -> Result<PolicyDecision, RoleUnknown> {
     match role {
         None => Err(RoleUnknown),
-        Some(SessionRole::Review) => Ok(decide_reviewer(class, paths, file)),
+        Some(SessionRole::Review) => Ok(decide_reviewer(class, paths, ex, file)),
         Some(
             SessionRole::Primary
             | SessionRole::Implementation
@@ -578,6 +589,9 @@ mod tests {
             (C::ReadOnly, "secret_read"),
             (C::Command, "runs_git"),
             (C::WorkspaceEdit, "delete_or_move"),
+            (C::ReadOnly, "diff_not_allowed"),
+            (C::Command, "diff_not_allowed"),
+            (C::WorkspaceEdit, "diff_not_allowed"),
         ];
         let (classes, kinds) = (all(), all_kinds());
         assert_eq!(classes.len(), 13);
@@ -591,12 +605,19 @@ mod tests {
         let mut approved = std::collections::BTreeSet::new();
         for &class in &classes {
             for &kind in &kinds {
-                for flag in ["", "runs_git", "delete_or_move", "secret_read"] {
+                for flag in [
+                    "",
+                    "runs_git",
+                    "delete_or_move",
+                    "secret_read",
+                    "diff_not_allowed",
+                ] {
                     let ex = AutoExclusions {
                         kind,
                         runs_git: flag == "runs_git",
                         delete_or_move: flag == "delete_or_move",
                         secret_read: flag == "secret_read",
+                        diff_not_allowed: flag == "diff_not_allowed",
                     };
                     let stands =
                         PAIRS.contains(&(class, kind)) && !BLOCKING.contains(&(class, flag));
@@ -628,6 +649,7 @@ mod tests {
             runs_git,
             delete_or_move,
             secret_read: false,
+            diff_not_allowed: false,
         };
         let ask = PolicyDecision::AskUser;
         assert_eq!(
@@ -674,6 +696,14 @@ mod tests {
     const NO_PATHS: PathVerdict = PathVerdict {
         any_deny: false,
         any_ask: false,
+    };
+
+    const NO_EX: AutoExclusions = AutoExclusions {
+        kind: AutoKind::Other,
+        runs_git: false,
+        delete_or_move: false,
+        secret_read: false,
+        diff_not_allowed: false,
     };
 
     /// A directory whose name has a space and CJK characters (CONVENTIONS §5).
@@ -1067,7 +1097,7 @@ mod tests {
                 },
             ] {
                 for f in [&PolicyFile::default(), &allow_all] {
-                    let got = decide_reviewer(class, paths, f);
+                    let got = decide_reviewer(class, paths, &NO_EX, f);
                     if class == PolicyClass::ReadOnly {
                         assert_eq!(got, decide(class, paths, f), "{class:?} {paths:?}");
                     } else {
@@ -1089,13 +1119,18 @@ mod tests {
             RuleDecision::Allow,
         )]);
         assert_eq!(
-            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &allow),
+            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &NO_EX, &allow),
             PolicyDecision::Approve {
                 rule_id: "allow-read".into()
             }
         );
         assert_eq!(
-            decide_reviewer(PolicyClass::ReadOnly, NO_PATHS, &PolicyFile::default()),
+            decide_reviewer(
+                PolicyClass::ReadOnly,
+                NO_PATHS,
+                &NO_EX,
+                &PolicyFile::default()
+            ),
             PolicyDecision::AskUser
         );
         assert_eq!(
@@ -1105,6 +1140,7 @@ mod tests {
                     any_deny: true,
                     any_ask: false
                 },
+                &NO_EX,
                 &allow
             ),
             PolicyDecision::Deny {
@@ -1121,11 +1157,17 @@ mod tests {
             RuleDecision::Allow,
         )]);
         assert_eq!(
-            decide_for_role(None, PolicyClass::ReadOnly, NO_PATHS, &allow_all),
+            decide_for_role(None, PolicyClass::ReadOnly, NO_PATHS, &NO_EX, &allow_all),
             Err(RoleUnknown)
         );
         assert_eq!(
-            decide_for_role(None, PolicyClass::WorkspaceEdit, NO_PATHS, &allow_all),
+            decide_for_role(
+                None,
+                PolicyClass::WorkspaceEdit,
+                NO_PATHS,
+                &NO_EX,
+                &allow_all
+            ),
             Err(RoleUnknown)
         );
     }
@@ -1142,6 +1184,7 @@ mod tests {
                 Some(role),
                 PolicyClass::WorkspaceEdit,
                 NO_PATHS,
+                &NO_EX,
                 &edit_allowed,
             )
         };
@@ -1166,5 +1209,35 @@ mod tests {
                 "{role:?}"
             );
         }
+    }
+
+    /// Review of #256: a reviewer's `read_only` request with `diff_not_allowed` is denied; other
+    /// roles decide as before (`exclude_from_auto` asks later).
+    #[test]
+    fn reviewer_denies_diff_not_allowed() {
+        let allow_read = file(vec![rule(
+            "allow-read",
+            PolicyClass::ReadOnly,
+            RuleDecision::Allow,
+        )]);
+        let flagged = AutoExclusions {
+            diff_not_allowed: true,
+            ..NO_EX
+        };
+        let by = |role, ex: &AutoExclusions| {
+            decide_for_role(Some(role), PolicyClass::ReadOnly, NO_PATHS, ex, &allow_read)
+        };
+        let approve = Ok(PolicyDecision::Approve {
+            rule_id: "allow-read".into(),
+        });
+        // Precondition: without the flag the reviewer's read is approved by the rule.
+        assert_eq!(by(SessionRole::Review, &NO_EX), approve);
+        assert_eq!(
+            by(SessionRole::Review, &flagged),
+            Ok(PolicyDecision::Deny {
+                rule_id: BUILTIN_REVIEWER_READ_ONLY.into()
+            })
+        );
+        assert_eq!(by(SessionRole::Primary, &flagged), approve);
     }
 }

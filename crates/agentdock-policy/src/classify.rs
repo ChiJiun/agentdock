@@ -4,8 +4,9 @@
 //! contract's [`PolicyClass`] and checks every path it names with the P4-1 workspace scope.
 //! It looks only at `kind`, `rawInput` (the command) and `locations`; the agent-written `title` is
 //! used for the approval fingerprint and never for the class. `content` is read only for its
-//! diffs: each diff's path is checked like a location, and a diff of a location is an
-//! auto-approval fact (never the class).
+//! diffs, and never for the class: each diff's string path is checked by P4-1 into
+//! [`Classification::paths`] and [`AutoExclusions::diff_not_allowed`], and a diff of a location
+//! is an auto-approval fact.
 //!
 //! # How a command is classified
 //!
@@ -68,7 +69,8 @@
 //! * A shell command (`kind: execute`, `rawInput.command`) is **never** `workspace_edit`. One that
 //!   writes, moves, copies, links, creates or deletes a path (or redirects into a file) is
 //!   `unclassified`, unless its class is already `destructive_command`. `workspace_edit` comes
-//!   only from ACP edit / delete / move tools with `locations` (and no command): every location
+//!   only from ACP edit / delete / move tools with `locations` (and no command; only
+//!   Antigravity's new file, `is_antigravity_create`, needs no `locations`): every location
 //!   and every move destination (`destination`, `newPath`, `new_path`, `target`; sources are
 //!   deletes; any other move field is `unclassified`) must be allowed by P4-1 and pass the
 //!   protected-path check, which covers `.git` and `.github` themselves.
@@ -111,7 +113,8 @@
 //! * Every path that P4-1 does not `Allow` (an `Ask` as well as a `Deny`), from a command, a
 //!   location or a `rawInput` field, makes the call `unclassified`, for every kind. P4-3 (#113)
 //!   also treats `Ask` as needing approval.
-//! * `workspace_edit` comes only from `kind` edit, delete or move with `locations`. `changes`
+//! * `workspace_edit` comes only from `kind` edit, delete or move with `locations` (or from
+//!   `is_antigravity_create`, whose `Path` is checked in their place). `changes`
 //!   or another write field (`content`, `new_string`, `edits`, `new_source`, `new_path`, a move
 //!   destination or source) under any other kind is `unclassified`. Edit and delete `rawInput`
 //!   fields are a list (`EDIT_FIELDS`); `new_path` is checked by P4-1 as a write.
@@ -288,16 +291,22 @@
 //! Path arguments of file commands (round 8: including the positionals of
 //! `git status|diff|log|show`, and `new_path` of an edit), `cd` targets,
 //! `git -C`, `rawInput.cwd`
-//! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `paths[]`, the keys (and
+//! / `workdir`, `rawInput.file_path` / `path` / `notebook_path` / `Path` (exact case) /
+//! `paths[]`, the keys (and
 //! every move destination, nested ones included) of `rawInput.changes`, every
 //! `locations[].path` and the `path` of every `content` diff are checked
-//! with [`WorkspaceScope::check`]. A malformed field is `unclassified`. On Windows the paths are
-//! the union of the POSIX and PowerShell readings. Relative paths
+//! with [`WorkspaceScope::check`]. A malformed field is `unclassified`, except a diff: a diff
+//! whose `path` is not a string does not count (it is no diff of a location) and is not
+//! checked, and a diff path never changes the class (review of #254: a user Deny rule of the
+//! class must still match); what P4-1 does not `Allow` is in `paths` and sets
+//! [`AutoExclusions::diff_not_allowed`]. Under a kind other than `edit`, any `content` diff
+//! sets `diff_not_allowed` (review of #256), a diff whose `path` is not a string included. On
+//! Windows the paths are the union of the POSIX and PowerShell readings. Relative paths
 //! follow `cd` / `pushd` / `Set-Location` within the same command line (APR-4); an unknown
 //! target (`cd`, `cd -`, `popd`, `~`) is `unclassified`. (Round 8: a command line is one
 //! command, and redirections and globs are outside the allowlist.) Every path P4-1 does not
-//! `Allow` makes the call `unclassified` (round 8). Writes to protected configuration
-//! (anything under or named
+//! `Allow`, a diff path excepted, makes the call `unclassified` (round 8). Writes to protected
+//! configuration (anything under or named
 //! `.git`, any file named `config`, `HEAD` or `commondir` (a directory with `objects` and `refs`
 //! is a repository git may be pointed at), `.github/workflows/`, any `policy.json`, and link
 //! targets among them) are at least [`PolicyClass::ConfigWrite`] (APR-9, APR-10); round 8:
@@ -482,11 +491,18 @@ pub struct AutoExclusions {
     /// A checked path with `PathIntent::Delete`, or a non-null move field (`move_path` or a
     /// `MOVE_DESTINATIONS` key of a `changes` entry or of its `add`, `update` or `delete`
     /// object, a `rawInput` key in `MOVE_DESTINATIONS`), or a `kind: edit` with neither a
-    /// non-null `rawInput` value nor a diff in `content`; never the kind alone.
+    /// non-null `rawInput` value nor a `content` diff of one of its locations (`has_diff`);
+    /// never the kind alone.
     pub delete_or_move: bool,
     /// `is_secret_read` on a root-relative form (canonical or lexical) of a checked path that is
     /// not `PathIntent::Cwd`; a path with no lexical form counts as secret.
     pub secret_read: bool,
+    /// A string `path` of a `content` diff that P4-1 does not `Allow`, that is protected
+    /// configuration, that starts with `~` or has braces, or that P4-1 is not asked about (too
+    /// long, too deep, over [`MAX_CHECKED_PATHS`]); or any `content` diff under a `kind` other
+    /// than `edit` (review of #256). Review of #254: these never change the class, so a user
+    /// Deny rule of the class still matches; a `review` session denies (`decide_reviewer`).
+    pub diff_not_allowed: bool,
 }
 
 /// Per-level state while classifying.
@@ -1268,14 +1284,18 @@ fn check_dirs(out: &mut Out, top: &Ctx, scope: &WorkspaceScope, base: &ScopedPat
 }
 
 /// `rawInput` fields of a command tool call that are understood (round 6): the command
-/// (`command`, `cmd`, `commandLine`), its working directory (`cwd`, `workdir`, Gemini CLI's
-/// `dir_path`, resolved against its target directory) and fields that do not change what runs
-/// (Claude Code's `description`, `timeout`, `run_in_background`, `dangerouslyDisableSandbox`
-/// when `false`; Codex's `timeout_ms`; Gemini CLI's `is_background`, `delay_ms`).
+/// (`command`, `cmd`, `commandLine`, Antigravity CLI 1.5.30's `CommandLine`), its working
+/// directory (`cwd`, `workdir`, Gemini CLI's `dir_path`, resolved against its target directory)
+/// and fields that do not change what runs (Claude Code's `description`, `timeout`,
+/// `run_in_background`, `dangerouslyDisableSandbox` when `false`; Codex's `timeout_ms`; Gemini
+/// CLI's `is_background`, `delay_ms`; Antigravity's `WaitMsBeforeAsync` when a number and
+/// `toolSummary` when a string). Exact case: Antigravity's `SafeToAutoRun` is the agent's own
+/// judgement and stays unknown.
 const COMMAND_FIELDS: &[&str] = &[
     "command",
     "cmd",
     "commandLine",
+    "CommandLine",
     "cwd",
     "workdir",
     "dir_path",
@@ -1286,6 +1306,8 @@ const COMMAND_FIELDS: &[&str] = &[
     "dangerouslyDisableSandbox",
     "is_background",
     "delay_ms",
+    "WaitMsBeforeAsync",
+    "toolSummary",
 ];
 
 /// Round 7: `rawInput` fields of an ACP move tool. The destination fields are written paths,
@@ -1295,8 +1317,10 @@ const MOVE_SOURCES: &[&str] = &["source", "oldPath", "old_path"];
 const MOVE_OTHER: &[&str] = &["path", "file_path"];
 
 /// Round 8 (N6): `rawInput` fields of an ACP edit or delete tool (Claude Code `Edit`,
-/// `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI `replace`, `write_file`; Codex `changes`).
-/// Any other field is `unclassified`; `new_path` is a written path.
+/// `MultiEdit`, `Write`, `NotebookEdit`; Gemini CLI `replace`, `write_file`; Codex `changes`;
+/// Antigravity CLI 1.5.30 [`ANTIGRAVITY_EDIT_FIELDS`]). Compared in exact case: a lower-case
+/// `target` is a move destination. Any other field is `unclassified`; `new_path` is a written
+/// path.
 const EDIT_FIELDS: &[&str] = &[
     "file_path",
     "path",
@@ -1314,7 +1338,32 @@ const EDIT_FIELDS: &[&str] = &[
     "new_source",
     "cell_type",
     "edit_mode",
+    "Path",
+    "Target",
+    "Replacement",
 ];
+
+/// Antigravity CLI 1.5.30's edit: `Path`, `Target` (the old text) and `Replacement`. Known only as
+/// a whole: when one is present, all three are strings and there is no other field (or the call is
+/// the new file of [`is_antigravity_create`]). `Target` is
+/// not checked as a path, so in any other shape, where it might be one, the call is
+/// `unclassified`. `Path` goes to P4-1 in every shape.
+const ANTIGRAVITY_EDIT_FIELDS: [&str; 3] = ["Path", "Target", "Replacement"];
+
+/// Antigravity CLI 1.5.30's request for a new file: `kind: edit` and exactly the strings `Path`
+/// and `Content`, as `session/request_permission` carried it on 2026-12-23. `Content` is known
+/// nowhere else, so it is not in [`EDIT_FIELDS`]. Whether the request has `locations` was not
+/// recorded, so none are needed: `Path` goes to P4-1 as a write like a location, and any
+/// `locations` are checked too.
+fn is_antigravity_create(kind: Option<&str>, raw_input: Option<&Value>) -> bool {
+    kind == Some("edit")
+        && raw_input.and_then(Value::as_object).is_some_and(|raw| {
+            raw.len() == 2
+                && ["Path", "Content"]
+                    .iter()
+                    .all(|k| raw.get(*k).is_some_and(Value::is_string))
+        })
+}
 
 /// Round 8 (B3): `rawInput` fields that write. Under a kind other than edit, delete or move
 /// they are `unclassified`.
@@ -1400,7 +1449,7 @@ fn has_diff(
     platform: Platform,
 ) -> bool {
     let form = |p: &str| lexical_form(p, scope, base, platform);
-    let located: Vec<String> = tool_call
+    let located: HashSet<String> = tool_call
         .get("locations")
         .and_then(Value::as_array)
         .into_iter()
@@ -1738,8 +1787,9 @@ enum CommandSource<'a> {
     Invalid,
 }
 
-/// Every command field of `rawInput` (`command`, `cmd`, `commandLine`). An agent that sends
-/// more than one may run any of them, so each is classified and the strictest class wins.
+/// Every command field of `rawInput` (`command`, `cmd`, `commandLine`, `CommandLine`). An agent
+/// that sends more than one may run any of them, so each is classified and the strictest class
+/// wins.
 fn command_sources(raw: Option<&Value>) -> Vec<CommandSource<'_>> {
     let Some(raw) = raw.and_then(Value::as_object) else {
         return Vec::new();
@@ -1761,7 +1811,7 @@ fn command_sources(raw: Option<&Value>) -> Vec<CommandSource<'_>> {
             _ => CommandSource::Invalid,
         });
     }
-    for key in ["cmd", "commandLine"] {
+    for key in ["cmd", "commandLine", "CommandLine"] {
         if let Some(command) = raw.get(key) {
             sources.push(match command.as_str() {
                 Some(s) => CommandSource::Text(s),
@@ -1888,6 +1938,15 @@ fn classify_permission_scanned(
                     "rawInput field not in the known list",
                 );
             }
+            if raw.get("WaitMsBeforeAsync").is_some_and(|v| !v.is_number())
+                || raw.get("toolSummary").is_some_and(|v| !v.is_string())
+            {
+                out.raise(
+                    &top,
+                    PolicyClass::Unclassified,
+                    "rawInput WaitMsBeforeAsync or toolSummary malformed",
+                );
+            }
         }
     }
     for source in sources {
@@ -1941,6 +2000,7 @@ fn classify_permission_scanned(
         kind: AutoKind::of(kind),
         ..AutoExclusions::default()
     };
+    let agy_create = is_antigravity_create(kind, raw_input);
     // Round 7: `workspace_edit` comes only from edit / delete / move tools that name their
     // paths in `locations`; a command under such a kind is not one.
     if matches!(kind, Some("edit" | "delete" | "move")) {
@@ -1955,7 +2015,7 @@ fn classify_permission_scanned(
             .get("locations")
             .and_then(Value::as_array)
             .is_some_and(|l| !l.is_empty());
-        if !has_locations {
+        if !has_locations && !agy_create {
             out.raise(
                 &top,
                 PolicyClass::Unclassified,
@@ -2050,7 +2110,7 @@ fn classify_permission_scanned(
         }
     }
     // File tools name their target in rawInput too (Claude Code: `file_path`, `notebook_path`,
-    // search `path`); check it like a location.
+    // search `path`; Antigravity: `Path`); check it like a location.
     if let Some(raw) = raw_input.and_then(Value::as_object) {
         // P4-7 Q12: a move field under any kind (`new_path` included).
         exclusions.delete_or_move |= raw
@@ -2066,13 +2126,32 @@ fn classify_permission_scanned(
             );
         }
         // Round 8 (N6): edit and delete fields are a list; `new_path` is written.
-        if matches!(kind, Some("edit" | "delete")) {
+        if matches!(kind, Some("edit" | "delete")) && !agy_create {
             if raw.keys().any(|k| !EDIT_FIELDS.contains(&k.as_str())) {
                 out.raise(
                     &top,
                     PolicyClass::Unclassified,
                     "edit rawInput field not in the known list",
                 );
+            }
+            let agy = ANTIGRAVITY_EDIT_FIELDS;
+            if agy.iter().any(|k| raw.contains_key(*k)) {
+                if !agy
+                    .iter()
+                    .all(|k| raw.get(*k).is_some_and(Value::is_string))
+                {
+                    out.raise(
+                        &top,
+                        PolicyClass::Unclassified,
+                        "rawInput Path, Target and Replacement not all strings",
+                    );
+                } else if raw.len() != agy.len() {
+                    out.raise(
+                        &top,
+                        PolicyClass::Unclassified,
+                        "rawInput Path, Target and Replacement beside another field",
+                    );
+                }
             }
             match raw.get("new_path") {
                 None | Some(Value::Null) => {}
@@ -2115,7 +2194,7 @@ fn classify_permission_scanned(
                 Some(_) => out.raise(&top, PolicyClass::Unclassified, "rawInput edits malformed"),
             }
         }
-        for key in ["file_path", "path", "notebook_path"] {
+        for key in ["file_path", "path", "notebook_path", "Path"] {
             if read_like {
                 break;
             }
@@ -2246,18 +2325,8 @@ fn classify_permission_scanned(
             ),
         }
     }
-    // #252 review: a diff's path is written; P4-1 checks it like a location.
-    checks.extend(diff_paths(tool_call).map(|p| (p.to_owned(), PathIntent::Write, true)));
-    // P4-7 (#250 review): what the classifier cannot see is never auto-approved. codex-acp
-    // 2.9.0's patch request has neither `rawInput` nor a diff, so an update, a delete and a
-    // move look alike; Gemini CLI 0.72 sends a diff of its location instead
-    // (`opaque_requests_never_auto`).
-    if kind == Some("edit")
-        && !shows_raw_input(raw_input)
-        && !has_diff(tool_call, scope, base, platform)
-    {
-        exclusions.delete_or_move = true;
-    }
+    // #252 review: a diff's path is written; P4-1 checks it below, apart from `checks`.
+    let diffs: Vec<&str> = diff_paths(tool_call).collect();
     // Gemini CLI 0.72 sends `Kind.Agent` (remote agent calls) as `think` without `rawInput`.
     if kind == Some("think") && !names_think_field(raw_input) {
         exclusions.kind = AutoKind::Other;
@@ -2271,10 +2340,10 @@ fn classify_permission_scanned(
         );
     }
     checks.extend(command_paths.into_iter().map(|(p, i)| (p, i, false)));
+    let checked =
+        checks.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len();
     // Round 6: over the cap, nothing is handed to P4-1 or the file system.
-    if checks.len() + out.dir_checks.len() + out.program_checks.len() + out.git_checks.len()
-        > MAX_CHECKED_PATHS
-    {
+    if checked > MAX_CHECKED_PATHS {
         out.raise(&top, PolicyClass::Unclassified, "too many paths");
         return Classification {
             class: out.class,
@@ -2298,6 +2367,16 @@ fn classify_permission_scanned(
             fingerprint,
             exclusions: AutoExclusions::default(),
         };
+    }
+    // P4-7 (#250 review): what the classifier cannot see is never auto-approved. codex-acp
+    // 2.9.0's patch request has neither `rawInput` nor a diff, so an update, a delete and a
+    // move look alike; Gemini CLI 0.72 sends a diff of its location instead
+    // (`opaque_requests_never_auto`). Below the cap (#254 review: locations × diffs).
+    if kind == Some("edit")
+        && !shows_raw_input(raw_input)
+        && !has_diff(tool_call, scope, base, platform)
+    {
+        exclusions.delete_or_move = true;
     }
     check_dirs(&mut out, &top, scope, base);
     check_programs(&mut out, &top, scope, base, path_var);
@@ -2376,6 +2455,46 @@ fn classify_permission_scanned(
             exclusions.secret_read |= names_secret(canonical, &raw, scope, base, platform);
         }
         paths.push((raw, decision));
+    }
+    // #256 review: no known adapter sends a diff under another kind than `edit`, and the loop
+    // below does not scan directories as the location loop does for reads and searches.
+    exclusions.diff_not_allowed |= kind != Some("edit")
+        && tool_call
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("diff"))
+            });
+    // #254 review: a diff path P4-1 does not allow is an exclusion and a `paths` entry (a `Deny`
+    // is `builtin.path_scope`, an `Ask` asks), never a class: the user's Deny rules still match.
+    if checked + diffs.len() > MAX_CHECKED_PATHS {
+        exclusions.diff_not_allowed = true;
+    } else {
+        for raw in diffs {
+            if path_too_large(raw) {
+                exclusions.diff_not_allowed = true;
+                continue;
+            }
+            let decision = scope.check(raw, Some(base), PathIntent::Write);
+            let allowed = match &decision {
+                ScopeDecision::Allow(p) => Some(p),
+                _ => None,
+            };
+            exclusions.diff_not_allowed |= allowed
+                .is_none_or(|p| is_policy_file(&p.as_path().to_string_lossy()))
+                || is_policy_file(raw)
+                || raw.starts_with('~')
+                || raw.contains(['{', '}']);
+            let canonical = allowed.map(|p| root_relative(scope, p));
+            // A record of the fact, no decision: `secret_read` only matters to `read_only`
+            // auto-approval (`auto_stands`), which `kind: edit` never gets, and any other kind
+            // with a diff has `diff_not_allowed` set above. A diff that writes a secret file
+            // is not held back: Q11 covers reads only, so `workspace_edit` approves `.env`.
+            exclusions.secret_read |= names_secret(canonical, raw, scope, base, platform);
+            paths.push((raw.to_owned(), decision));
+        }
     }
     exclusions.runs_git = out.runs_git;
     // Only a form that can be derived counts here: the glob's root is already a checked path.

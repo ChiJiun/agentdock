@@ -3271,7 +3271,8 @@ async fn fake_diff_asks_with_edit_allow() {
         let outside = h.env.dir.path().join("outside.txt");
         let mut out = codex_patch(&a);
         out["content"] = json!([diff(&a), diff(&outside.to_string_lossy())]);
-        assert_eq!(facts(&h, &out).class, PolicyClass::Unclassified);
+        // Review of #254: the class stays; the scope's Deny is the built-in rule.
+        assert_eq!(facts(&h, &out).class, PolicyClass::WorkspaceEdit);
         *sw.tool_call.lock().unwrap() = out;
         let before = resolutions(&h).len();
         finished(prompt(&rt, "go")).await.unwrap();
@@ -3283,6 +3284,233 @@ async fn fake_diff_asks_with_edit_allow() {
         assert!(!outside.exists());
         finish_command_session(h, rt).await;
     }
+}
+
+/// Antigravity CLI 1.5.30's edit request as the alpha.1 walkthrough recorded it.
+fn agy_edit(path: &str) -> Value {
+    json!({"toolCallId": "call_1", "title": "File README.md", "kind": "edit", "status": "pending",
+           "locations": [{"path": path}],
+           "rawInput": {"Path": path, "Target": "a", "Replacement": "b"}})
+}
+
+/// Antigravity CLI 1.5.30's command request (no `locations`, no working directory field).
+fn agy_command(cmd: &str) -> Value {
+    json!({"toolCallId": "call_1", "title": cmd, "kind": "execute", "status": "pending",
+           "rawInput": {"CommandLine": cmd, "WaitMsBeforeAsync": 5000, "toolSummary": "Run it"}})
+}
+
+/// Walkthrough issue 10: Antigravity's edit is approved under the screen's `workspace_edit`
+/// rule; its `Path` outside the worktree is denied by the scope, and a `;` chain still asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_edit_approved_with_ui_edit() {
+    let h = harness("agy edit", Rules::File(UI_EDIT));
+    let (rt, sw) = switched(&h).await;
+    let ok = agy_edit(&abs(&h, "a.txt"));
+    let c = facts(&h, &ok);
+    assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{:?}", c.reasons);
+    assert!(!c.exclusions.delete_or_move);
+    auto(&h, &rt, &sw, ok, "ui.auto.workspace_edit").await;
+    let outside = h.env.dir.path().join("outside.txt");
+    let mut escape = agy_edit(&abs(&h, "a.txt"));
+    escape["rawInput"]["Path"] = json!(outside.to_string_lossy());
+    assert_eq!(facts(&h, &escape).class, PolicyClass::Unclassified);
+    *sw.tool_call.lock().unwrap() = escape;
+    let before = resolutions(&h).len();
+    finished(prompt(&rt, "go")).await.unwrap();
+    let r = resolutions(&h);
+    assert_eq!(r.len(), before + 1);
+    assert_eq!(r[before].payload["state"], "denied");
+    assert_eq!(r[before].actor.kind, ActorKind::Policy);
+    assert_eq!(r[before].payload["policy_rule_id"], "builtin.path_scope");
+    let chain = agy_command("git status; git diff");
+    assert_eq!(facts(&h, &chain).class, PolicyClass::Unclassified);
+    asks(&h, &rt, &sw, chain, WireClass::Unclassified).await;
+    finish_command_session(h, rt).await;
+}
+
+/// Review of #267: an Antigravity edit or delete without all three fields, or beside another
+/// field, asks under the screen's `workspace_edit` rule. A `Path` outside the worktree is denied
+/// by the scope, complete or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_partial_edit_asks_with_ui_edit() {
+    let h = harness("agy partial edit", Rules::File(UI_EDIT));
+    let (rt, sw) = switched(&h).await;
+    let a = abs(&h, "a.txt");
+    let outside = h.env.dir.path().join("outside.txt");
+    let outside = outside.to_string_lossy();
+    // Precondition: the same rule approves the complete shape.
+    auto(&h, &rt, &sw, agy_edit(&a), "ui.auto.workspace_edit").await;
+    for raw in [
+        json!({"Path": a}),
+        json!({"Path": a, "Target": "a"}),
+        json!({"Path": a, "Target": outside}),
+        json!({"Path": a, "Replacement": "b"}),
+        json!({"Target": "a", "Replacement": "b"}),
+        json!({"Path": a, "Target": "a", "Replacement": "b", "file_path": a}),
+    ] {
+        for kind in ["edit", "delete"] {
+            let mut partial = agy_edit(&a);
+            partial["kind"] = json!(kind);
+            partial["rawInput"] = raw.clone();
+            asks(&h, &rt, &sw, partial, WireClass::Unclassified).await;
+        }
+    }
+    let mut escape = agy_edit(&a);
+    escape["rawInput"] = json!({"Path": outside});
+    *sw.tool_call.lock().unwrap() = escape;
+    let before = resolutions(&h).len();
+    finished(prompt(&rt, "go")).await.unwrap();
+    let r = resolutions(&h);
+    assert_eq!(r.len(), before + 1);
+    assert_eq!(r[before].payload["state"], "denied");
+    assert_eq!(r[before].payload["policy_rule_id"], "builtin.path_scope");
+    finish_command_session(h, rt).await;
+}
+
+/// Antigravity CLI 1.5.30's request for a new file, as recorded on 2026-12-23. Whether it has
+/// `locations` was not recorded.
+fn agy_create(path: &str, locations: Option<&str>) -> Value {
+    let mut v = json!({"toolCallId": "call_1", "title": "File out.txt", "kind": "edit",
+                       "status": "pending", "rawInput": {"Content": "hello", "Path": path}});
+    if let Some(location) = locations {
+        v["locations"] = json!([{"path": location}]);
+    }
+    v
+}
+
+/// Antigravity's new file is approved under the screen's `workspace_edit` rule, with or without
+/// `locations`; outside the worktree it is denied by the scope, and any other shape asks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn antigravity_create_approved_with_ui_edit() {
+    let h = harness("agy create", Rules::File(UI_EDIT));
+    let (rt, sw) = switched(&h).await;
+    let new = abs(&h, "out.txt");
+    assert!(!Path::new(&new).exists());
+    let outside = h.env.dir.path().join("outside.txt");
+    let outside = outside.to_string_lossy();
+    for locations in [None, Some(new.as_str())] {
+        let ok = agy_create(&new, locations);
+        let c = facts(&h, &ok);
+        assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{:?}", c.reasons);
+        auto(&h, &rt, &sw, ok, "ui.auto.workspace_edit").await;
+        *sw.tool_call.lock().unwrap() = agy_create(&outside, locations);
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1);
+        assert_eq!(r[before].payload["state"], "denied");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy);
+        assert_eq!(r[before].payload["policy_rule_id"], "builtin.path_scope");
+    }
+    for raw in [
+        json!({"Content": "hello"}),
+        json!({"Path": new, "Content": null}),
+        json!({"Path": new, "Content": "hello", "Target": "a"}),
+        json!({"Path": new, "Content": "hello", "Overwrite": true}),
+        json!({"file_path": new, "Content": "hello"}),
+    ] {
+        let mut other = agy_create(&new, Some(&new));
+        other["rawInput"] = raw;
+        asks(&h, &rt, &sw, other, WireClass::Unclassified).await;
+    }
+    let mut delete = agy_create(&new, Some(&new));
+    delete["kind"] = json!("delete");
+    asks(&h, &rt, &sw, delete, WireClass::Unclassified).await;
+    // Protected configuration and a directory that does not exist yet.
+    for path in [abs(&h, ".mcp.json"), abs(&h, "new_dir/out.txt")] {
+        let guarded = agy_create(&path, None);
+        asks(&h, &rt, &sw, guarded, WireClass::Unclassified).await;
+    }
+    finish_command_session(h, rt).await;
+}
+
+/// Review of #254: a diff path the scope answers `Ask` (a missing parent chain) does not change
+/// the class, so the user's `workspace_edit` Deny rule still denies Gemini's edit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_deny_wins_over_ask_diff_path() {
+    let h = harness(
+        "deny edit diff",
+        Rules::File(
+            r#"{"version": 1, "rules": [{"id": "no-edits", "class": "workspace_edit", "decision": "deny"}]}"#,
+        ),
+    );
+    let (rt, sw) = switched(&h).await;
+    let deep = h.env.workdir.join("new_a").join("new_b").join("x.txt");
+    let plain = gemini_edit(&h.env.workdir.join("a.txt"));
+    let mut odd = plain.clone();
+    odd["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "diff", "path": deep.to_string_lossy(), "newText": "b"}));
+    // Precondition: the extra diff path is an `Ask` of the scope.
+    let c = facts(&h, &odd);
+    assert!(
+        c.paths
+            .iter()
+            .any(|(_, d)| matches!(d, ScopeDecision::Ask(_))),
+        "{:?}",
+        c.paths
+    );
+    assert_eq!(c.class, PolicyClass::WorkspaceEdit, "{:?}", c.reasons);
+    for tool_call in [plain, odd] {
+        *sw.tool_call.lock().unwrap() = tool_call.clone();
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{tool_call}");
+        assert_eq!(r[before].payload["state"], "denied", "{tool_call}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{tool_call}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "no-edits",
+            "{tool_call}"
+        );
+    }
+    assert!(!deep.exists());
+    finish_command_session(h, rt).await;
+}
+
+/// Review of #256: a `review` session's read that carries a diff is denied by
+/// `builtin.reviewer_read_only` whenever the request has `diff_not_allowed`. After #254 a diff
+/// path went through every location check, so any reason that makes a location unclassified (for
+/// example P4-1 not allowing it, protected configuration, a leading `~` or braces, a path too
+/// long or too deep, too many paths, or for read and search a path that cannot be inspected)
+/// made such a request `unclassified`, so denied; now any diff under a kind other than edit is
+/// denied, which is stricter. Its plain read is approved by the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reviewer_read_with_diff_is_denied() {
+    let h = harness("reviewer diff", Rules::File(UI_READ));
+    std::fs::write(h.env.workdir.join("README.md"), "# readme").unwrap();
+    let read = call(Some("read"), &[abs(&h, "README.md")], json!({}));
+    let sw = Arc::new(Switch {
+        inner: Arc::clone(&h.svc),
+        tool_call: Mutex::new(read.clone()),
+        options: Mutex::new(None),
+    });
+    let mut cfg = h.env.config(mock_agent(), "permission", &[]);
+    cfg.role = SessionRole::Review;
+    let rt = launch(&h, cfg, Arc::clone(&sw) as Arc<dyn PermissionHandler>).await;
+    h.env.set_running();
+    auto(&h, &rt, &sw, read.clone(), "ui.auto.read_only").await;
+    let deep = h.env.workdir.join("new_a").join("new_b").join("x.txt");
+    for path in [abs(&h, "README.md"), deep.to_string_lossy().into_owned()] {
+        let mut with_diff = read.clone();
+        with_diff["content"] = json!([{"type": "diff", "path": path, "newText": "b"}]);
+        let c = facts(&h, &with_diff);
+        assert_eq!(c.class, PolicyClass::ReadOnly, "{:?}", c.reasons);
+        assert!(c.exclusions.diff_not_allowed);
+        *sw.tool_call.lock().unwrap() = with_diff.clone();
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{with_diff}");
+        assert_eq!(r[before].payload["state"], "denied", "{with_diff}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{with_diff}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "builtin.reviewer_read_only",
+            "{with_diff}"
+        );
+    }
+    finish_command_session(h, rt).await;
 }
 
 /// A think that names no `THINK_FIELDS` (Gemini's `Kind.Agent`, remote agent calls) asks under a

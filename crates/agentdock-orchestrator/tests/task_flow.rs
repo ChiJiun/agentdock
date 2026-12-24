@@ -142,7 +142,7 @@ struct Opts {
     hooks: TaskTestHooks,
     permission_mode: Option<String>,
     client_fs: bool,
-    /// Known secrets of the app's redactor (the session runtime's own redaction does not know them).
+    /// Known secrets of the app's redactor, which the session runtime also redacts with.
     secrets: Vec<String>,
 }
 
@@ -802,6 +802,100 @@ async fn protocol_error_interrupts_with_session_unavailable() {
     assert!(!evs
         .iter()
         .any(|e| e.payload["interruption"]["reason"] == "adapter_disconnected"));
+    assert_eq!(s13.payload["error"]["code"], "line_too_long");
+    assert!(s13.payload["error"].get("message").is_none());
+    assert!(t14.payload["interruption"].get("detail").is_none());
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// Alpha.1 acceptance item 6: an agent that answers `session/prompt` with ACP `auth_required`
+/// (-32000) interrupts the task with `auth_required`, and the agent's redacted error text
+/// reaches `interruption.detail` with the rules that fired on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_auth_error_interrupts_with_auth_required_and_detail() {
+    let fx = Fx::new("prompt-auth").await;
+    fx.set_scenario("prompt-auth-required");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s13 = session_change(&evs, &session, "active", "failed").expect("S13");
+    assert_eq!(s13.payload["error"]["code"], "auth_required");
+    let s13_message = s13.payload["error"]["message"].as_str().unwrap();
+    assert!(
+        s13_message.contains("Authentication required"),
+        "{s13_message}"
+    );
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert!(s13.seq < t14.seq);
+    let interruption = &t14.payload["interruption"];
+    assert_eq!(interruption["reason"], "auth_required");
+    assert_eq!(t14.actor.kind.as_str(), "adapter");
+    let detail = interruption["detail"].as_str().unwrap();
+    assert!(detail.contains("Authentication required"), "{detail}");
+    assert!(detail.contains("[REDACTED:"), "{detail}");
+    let token = format!("ghp_{}", "0".repeat(36));
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains(&token), "{json}");
+    }
+    let rules = &t14.redaction.applied_rules;
+    assert!(!s13.redaction.applied_rules.is_empty());
+    for rule in &s13.redaction.applied_rules {
+        assert!(rules.contains(rule), "{rules:?}");
+    }
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// A prompt error that is not `auth_required` keeps `session_unavailable` and still carries the
+/// agent's error text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_error_interrupt_carries_detail() {
+    let fx = Fx::new("prompt-error").await;
+    fx.set_scenario("prompt-error");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let session = fx.sessions(&task)[0].id.clone();
+    let s13 = session_change(&evs, &session, "active", "failed").expect("S13");
+    assert_eq!(s13.payload["error"]["code"], "prompt_failed");
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert_eq!(t14.payload["interruption"]["reason"], "session_unavailable");
+    let detail = t14.payload["interruption"]["detail"].as_str().unwrap();
+    assert!(detail.contains("-32603: boom"), "{detail}");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The agent's reason is only in the JSON-RPC `error.data`. It reaches `interruption.detail`, and
+/// one redactor holds the app's known secrets: a pattern rule that runs before them would keep
+/// the tail of a secret (`Bearer abcdefgh!tail-of-the-secret`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prompt_error_data_reaches_the_interrupt_detail_redacted() {
+    let opts = Opts {
+        secrets: vec!["abcdefgh!tail-of-the-secret".into()],
+        ..Opts::default()
+    };
+    let fx = Fx::with("prompt-error-data", opts).await;
+    fx.set_scenario("prompt-error-data");
+    let task = fx.create("anything").await;
+    fx.wait_task(&task, TaskState::Interrupted).await;
+    let evs = fx.task_events(&task);
+    let t14 = task_change_to(&evs, "interrupted").unwrap();
+    assert_eq!(t14.payload["interruption"]["reason"], "session_unavailable");
+    let detail = t14.payload["interruption"]["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("Internal error: connect ECONNREFUSED api.example.test:443"),
+        "{detail}"
+    );
+    assert!(detail.contains("token [REDACTED:github_token]"), "{detail}");
+    for e in &evs {
+        let json = serde_json::to_string(e).unwrap();
+        assert!(!json.contains("ghp_0"), "{json}");
+        assert!(!json.contains("tail-of-the-secret"), "{json}");
+    }
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }
@@ -4526,6 +4620,10 @@ async fn undelivered_repair_prompt_is_resent_once_on_resume() {
                 secrets: vec![secret.to_owned()],
                 ..hooks(TaskTestHooks {
                     ensure_ended: Some(hold),
+                    // Only the prompt's own redaction may remove the secret from its text.
+                    edit_launch: Some(Arc::new(|cfg: &mut SessionConfig| {
+                        cfg.redactor = Arc::new(Redactor::new(&[], &[]));
+                    })),
                     ..TaskTestHooks::default()
                 })
             },
