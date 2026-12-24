@@ -76,6 +76,8 @@ error_codes!(publish_error_code, publish_error_samples, PublishError, {
     PublishError::EarlierPrElsewhere => "earlier_pr_elsewhere", PublishError::EarlierPrElsewhere;
     PublishError::BodyFile => "body_file_failed", PublishError::BodyFile;
     PublishError::NeedsReconcile => "needs_reconcile", PublishError::NeedsReconcile;
+    PublishError::BaseLocked { .. } => "pr_base_locked",
+        PublishError::BaseLocked { base: "main".into() };
     PublishError::InProgress => "operation_in_progress", PublishError::InProgress;
     PublishError::CommittedWithoutCheckpoint { .. } => "committed_without_checkpoint",
         PublishError::CommittedWithoutCheckpoint {
@@ -200,6 +202,9 @@ pub struct PublishErrorData {
     /// `not_task_branch` and `committed_without_checkpoint`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// `pr_base_locked`: the target branch of the earlier attempt, the only one possible now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
     /// `committed_without_checkpoint` (the new commit) and `already_pushed`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
@@ -254,6 +259,10 @@ fn error_data(e: &PublishError) -> Option<PublishErrorData> {
         PublishError::CommittedWithoutCheckpoint { committed, .. } => PublishErrorData {
             branch: Some(readable(&committed.branch)),
             sha: Some(committed.head_sha.clone()),
+            ..PublishErrorData::default()
+        },
+        PublishError::BaseLocked { base } => PublishErrorData {
+            base: Some(readable(base)),
             ..PublishErrorData::default()
         },
         PublishError::AlreadyDone { remote_sha } => PublishErrorData {
@@ -585,6 +594,7 @@ mod tests {
                 },
                 reason: SECRET.into(),
             }),
+            "base_locked": publish_error(&PublishError::BaseLocked { base: "main".into() }),
         });
         assert_eq!(errors, fixture()["errors"]);
 
@@ -620,6 +630,11 @@ mod tests {
         let odd = WriteError::NotTaskBranch("m\u{2066}ain".into());
         let data = publish_error(&PublishError::Write(odd)).data.unwrap();
         assert_eq!(data.branch.as_deref(), Some("m\u{FFFD}ain"));
+        let odd = PublishError::BaseLocked {
+            base: "m\u{200B}a\u{2066}in".into(),
+        };
+        let data = publish_error(&odd).data.unwrap();
+        assert_eq!(data.base.as_deref(), Some("m\u{FFFD}a\u{FFFD}in"));
     }
 
     // ---- commands -------------------------------------------------------------------------------
@@ -1154,6 +1169,11 @@ mod tests {
         let task = fx.task.as_str();
         let preview = block_on(task_pr_preview_in(state, task, text(), dirs)).unwrap();
         let digest = preview.digest.as_str();
+        let into_develop = || PrText {
+            base: Some("develop".into()),
+            ..text()
+        };
+        let develop = block_on(task_pr_preview_in(state, task, into_develop(), dirs)).unwrap();
         let unknown = std::thread::scope(|s| {
             let created =
                 s.spawn(|| block_on(task_create_pr_in(state, task, text(), digest, dirs)));
@@ -1163,6 +1183,15 @@ mod tests {
         assert_eq!(unknown.code, "outcome_unknown");
         let again = task_create_pr_in(state, task, text(), digest, dirs);
         assert_eq!(block_on(again).unwrap_err().code, "needs_reconcile");
+        let shown = develop.digest.as_str();
+        let another_base = [
+            block_on(task_pr_preview_in(state, task, into_develop(), dirs)).unwrap_err(),
+            block_on(task_create_pr_in(state, task, into_develop(), shown, dirs)).unwrap_err(),
+        ];
+        for e in another_base {
+            assert_eq!(e.code, "pr_base_locked");
+            assert_eq!(e.data.unwrap().base.as_deref(), Some("main"));
+        }
 
         let mut operations = fx.ready.store.operations_of(&fx.task).unwrap();
         operations.retain(|o| o.kind == OperationKind::PrCreate);
