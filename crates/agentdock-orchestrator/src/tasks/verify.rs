@@ -25,8 +25,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::scheduler::{open_operations, pending_approvals};
 use super::{
-    append_task_event, blocking, change, lock, run_tx, transition, ProjectServices, TaskError,
-    TaskService,
+    append_task_event, blocking, change, lock, prompt_is_waiting, run_tx, transition,
+    ProjectServices, TaskError, TaskService,
 };
 use crate::publish::{tested_checkpoint, PublishError};
 use crate::OrchestratorError;
@@ -102,10 +102,10 @@ pub struct VerifyHold {
 }
 
 /// HEAD of the task worktree, its branch and whether it has changes.
-struct Head {
-    sha: String,
-    branch: String,
-    dirty: bool,
+pub(super) struct Head {
+    pub(super) sha: String,
+    pub(super) branch: String,
+    pub(super) dirty: bool,
 }
 
 fn not_ready() -> TaskError {
@@ -155,7 +155,8 @@ pub(super) fn verifying_round(tx: &Tx<'_>, task: &TaskId) -> Result<Option<i64>,
 }
 
 impl TaskService {
-    /// T13 (user), §5 step 6: the task is `running` and its implementation session idle. A
+    /// T13 (user), §5 step 6: the task is `running` and its implementation session idle, with no
+    /// prompt waiting for its turn. A
     /// worktree with changes is committed first with the user's `commit_message` (none or blank →
     /// `CommitMessageRequired`; never a default message). Then T13 and the `verifying` checkpoint
     /// at the clean HEAD in one transaction, and the checks run in the background.
@@ -179,8 +180,10 @@ impl TaskService {
                 return Err(TaskError::Session(OrchestratorError::NotIdle(state)));
             }
         };
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        if self.prompt_waiting(&session) {
+            return Err(prompt_is_waiting());
+        }
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         // Before the commit and T13: an invalid `checks.json` would otherwise only show up in the
         // background run, indistinguishable from "no runnable check" (review #191 R1).
         project.checks.validate_config().await?;
@@ -201,10 +204,15 @@ impl TaskService {
             hook().await;
         }
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        let this = self.clone();
         let round = blocking(move || {
             run_tx(&store, |tx| {
                 // `prompt` takes the task lock too; this re-read also covers a turn that was
-                // submitted by an earlier call whose session write is still in flight.
+                // submitted by an earlier call whose session write is still in flight. In this
+                // order: the turn's S05 is committed before its prompt stops waiting.
+                if this.prompt_waiting(&session) {
+                    return Err(prompt_is_waiting());
+                }
                 match tx.session_info(&session)? {
                     Some(info) if info.state == SessionState::Idle => {}
                     other => {
@@ -261,8 +269,7 @@ impl TaskService {
                     row.state.as_str()
                 ))
             })?;
-        let project =
-            (self.inner.deps.projects)(&row.project_id).ok_or(TaskError::ProjectUnavailable)?;
+        let project = (self.inner.deps.projects)(&row.project_id)?;
         project.checks.validate_config().await?;
         let slot = self.claim_check_run(task)?;
         let head = match self.head(&project, &row).await {
@@ -371,7 +378,7 @@ impl TaskService {
     }
 
     /// The task worktree as a scoped cwd, with its branch.
-    async fn cwd_of(
+    pub(super) async fn cwd_of(
         &self,
         project: &ProjectServices,
         row: &TaskRow,
@@ -392,7 +399,11 @@ impl TaskService {
         Ok((cwd, plan.branch))
     }
 
-    async fn head(&self, project: &ProjectServices, row: &TaskRow) -> Result<Head, TaskError> {
+    pub(super) async fn head(
+        &self,
+        project: &ProjectServices,
+        row: &TaskRow,
+    ) -> Result<Head, TaskError> {
         let (cwd, branch) = self.cwd_of(project, row).await?;
         let counts = status_counts(&project.git, &cwd)
             .await
@@ -548,16 +559,23 @@ impl TaskService {
         })
         .await?;
         lock(&self.inner.verify_holds).remove(&slot.task);
+        // The review round starts under the lock that wrote T23 (P8-3b step 1): a command that
+        // takes the lock afterwards sees the reviewer.
+        let review = self.start_review_locked(&guard, &slot.task).await;
+        let task = slot.task.clone();
         drop(guard);
         drop(slot);
         self.kick();
+        if let Some(start) = review {
+            self.spawn_reviewer(task, start);
+        }
         Ok(())
     }
 }
 
 /// A path as the hold lists it: hidden characters replaced by `?`, cut to [`HOLD_PATH_CHARS`]
 /// characters with a trailing `…` when cut.
-fn shown_path(path: &str) -> String {
+pub(super) fn shown_path(path: &str) -> String {
     let mut out: String = path
         .chars()
         .take(HOLD_PATH_CHARS)

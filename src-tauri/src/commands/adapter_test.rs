@@ -230,7 +230,10 @@ pub(crate) async fn adapter_launch_preview_in(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use agentdock_acp::adapters::{AuthMethodView, ModeStatus, ProbeFailure, ProbeStage};
+    use agentdock_acp::adapters::{
+        AuthMethodView, ModeStatus, ProbeFailure, ProbeStage, ANTIGRAVITY_MIN_VERSION,
+        ANTIGRAVITY_TERMS_VERSION,
+    };
     use agentdock_acp::{AdapterError, Launch};
     use serde_json::Value;
 
@@ -275,6 +278,10 @@ mod tests {
             AdapterError::BadArg,
             AdapterError::ForbiddenEnv(String::new()),
             AdapterError::ForbiddenMode,
+            AdapterError::RequiresBuiltin,
+            AdapterError::ForbiddenArg(String::new()),
+            AdapterError::FirstArgFixed { required: "" },
+            AdapterError::ModeFixed { required: "" },
             AdapterError::Io(String::new()),
         ];
         // Exhaustive: a new variant does not compile until it is listed above.
@@ -290,6 +297,10 @@ mod tests {
                 | AdapterError::BadArg
                 | AdapterError::ForbiddenEnv(_)
                 | AdapterError::ForbiddenMode
+                | AdapterError::RequiresBuiltin
+                | AdapterError::ForbiddenArg(_)
+                | AdapterError::FirstArgFixed { .. }
+                | AdapterError::ModeFixed { .. }
                 | AdapterError::Io(_) => {}
             }
         }
@@ -353,6 +364,14 @@ mod tests {
             "Rust AdapterReport drifted from the TS contract fixture"
         );
         assert_eq!(strings(&f["error_codes"]), error_codes());
+        let min = ANTIGRAVITY_MIN_VERSION;
+        assert_eq!(
+            f["antigravity"],
+            serde_json::json!({
+                "min_version": format!("{}.{}.{}", min.major, min.minor, min.patch),
+                "terms_version": ANTIGRAVITY_TERMS_VERSION,
+            })
+        );
     }
 
     #[test]
@@ -375,7 +394,9 @@ mod tests {
             | ProbeFailure::ProtocolError
             | ProbeFailure::AuthRequired
             | ProbeFailure::Exited
-            | ProbeFailure::SessionFailed => s,
+            | ProbeFailure::SessionFailed
+            | ProbeFailure::AgentVersionUnsupported
+            | ProbeFailure::AgentRequiresBuiltinEntry => s,
         };
         let f = fixture("report");
         use ProbeStage as S;
@@ -392,6 +413,8 @@ mod tests {
             P::AuthRequired,
             P::Exited,
             P::SessionFailed,
+            P::AgentVersionUnsupported,
+            P::AgentRequiresBuiltinEntry,
         ]
         .map(failure);
         assert_eq!(strings(&f["report_error_codes"]), codes(&failures));
@@ -410,6 +433,7 @@ mod tests {
             extra_env: vec![("NO_COLOR".into(), "1".into())],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let f = fixture("preview");
         assert_eq!(
@@ -435,6 +459,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let err = block_on(adapter_launch_preview_in(&state, config)).unwrap_err();
         assert_eq!(err.code, "starting");
@@ -470,6 +495,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let dir = fresh_scratch_dir(&data, &cfg).unwrap();
         std::fs::write(dir.join("CLAUDE.md"), "left over").unwrap();
@@ -489,6 +515,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         }
     }
 
@@ -599,6 +626,56 @@ mod tests {
         assert!(root_kept);
     }
 
+    /// An entry written by hand is refused before anything starts (the empty "executable" would
+    /// give a report with `SpawnFailed`), and neither the preview nor a save accepts it.
+    #[test]
+    fn extra_arguments_of_a_hand_edited_antigravity_entry_are_refused() {
+        use tauri::async_runtime::block_on;
+        let base =
+            std::env::temp_dir().join(format!("agentdock-agy-extra-args-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = ready_state(&base);
+        let program = base.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::write(&program, "").unwrap();
+        let path = base.join("adapters.json");
+        let test = |args: &[&str]| {
+            let mut cfg = plain_config("antigravity", program.clone());
+            cfg.permission_mode = Some("default".into());
+            cfg.args = args.iter().map(|&a| a.to_owned()).collect();
+            let file = agentdock_acp::AdapterFile {
+                version: 1,
+                adapters: vec![cfg.clone()],
+            };
+            std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+            let source = path.clone();
+            let tested = block_on(adapter_test_in(
+                &state,
+                move || Ok(source),
+                "antigravity".into(),
+            ));
+            let shown = block_on(adapter_launch_preview_in(&state, cfg));
+            (
+                tested.map(|r| r.error_code).map_err(|e| e.code),
+                shown.map(|p| p.args).map_err(|e| e.code),
+            )
+        };
+        let refused = || "adapter_first_arg_fixed".to_string();
+        let results = [
+            test(&["acp", "--debug"]),
+            test(&["acp", "/c", "agy --dangerously-skip-permissions acp"]),
+            test(&["acp"]),
+        ];
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
+        let [extra, shell, good] = results;
+        assert_eq!(extra, (Err(refused()), Err(refused())));
+        assert_eq!(shell, (Err(refused()), Err(refused())));
+        assert_eq!(
+            good,
+            (Ok(Some(ProbeFailure::SpawnFailed)), Ok(vec!["acp".into()]))
+        );
+    }
+
     /// CI runners' temp dir is an 8.3 spelling (`RUNNER~1`); the scope check asks for such a
     /// path, so the scratch dir must be built from the canonical root.
     #[cfg(windows)]
@@ -632,6 +709,7 @@ mod tests {
             extra_env: vec![],
             permission_mode: None,
             client_fs: false,
+            terms_ack_version: None,
         };
         let result = fresh_scratch_dir(Path::new(&short), &cfg);
         let _ = std::fs::remove_dir_all(&long);

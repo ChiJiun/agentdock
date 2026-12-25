@@ -409,6 +409,7 @@ impl Env {
             permission_mode: None,
             client_fs: false,
             agent_config_paths: vec![],
+            dispatch_gate: None,
         }
     }
 
@@ -1083,3 +1084,4 @@ pub fn applied_rules(evs: &[&EventEnvelope]) -> BTreeSet<String> {
         .flat_map(|e| e.redaction.applied_rules.iter().cloned())
         .collect()
 }
+pub mod task_fx;

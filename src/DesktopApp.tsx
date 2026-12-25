@@ -7,6 +7,8 @@ import { ChecksTab, failedCount, useChecksPolling } from './components/ChecksPan
 import { CommitDialog } from './components/CommitDialog';
 import { CreateTaskForm } from './components/CreateTaskForm';
 import { EnvironmentPanel, useEnvironmentReport } from './components/EnvironmentPanel';
+import { FailedTaskNotice } from './components/FailedTaskNotice';
+import { FindingsPanel, forgetSends, type ReviewDrafts } from './components/FindingsPanel';
 import { InterruptedTaskNotice } from './components/InterruptedTaskNotice';
 import { LanguageSettingsPanel } from './components/LanguageSettingsPanel';
 import { MonitorInbox } from './components/MonitorInbox';
@@ -50,12 +52,15 @@ function storeAdapter(id: string): void {
   try { window.localStorage.setItem(LAST_ADAPTER_KEY, id); } catch { /* a preference only */ }
 }
 
-type InspectorTab = 'changes' | 'checks' | 'acceptance';
-const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance'];
+type InspectorTab = 'changes' | 'checks' | 'acceptance' | 'findings';
+const TAB_ORDER: InspectorTab[] = ['changes', 'checks', 'acceptance', 'findings'];
 
-function DesktopInspector({ task, commitEpoch, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; commitEpoch: number; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
+function DesktopInspector({ task, commitEpoch, reviewDrafts, onClose, onChanged, onOpenChecksSettings }: { task: TaskView; commitEpoch: number; reviewDrafts: ReviewDrafts; onClose: () => void; onChanged: () => void; onOpenChecksSettings: () => void }) {
   const tr = useT();
-  const [tab, setTab] = useState<InspectorTab>('changes');
+  const inReview = task.state === 'review';
+  const [tab, setTab] = useState<InspectorTab>(inReview ? 'findings' : 'changes');
+  // The review verdict is what the user acts on: show it when a task in review is selected or enters review.
+  useEffect(() => { if (inReview) setTab('findings'); }, [task.task_id, inReview]);
   const verifying = task.state === 'verifying';
   const polled = useChecksPolling(task.task_id, tab === 'checks' || verifying, task.state);
   const failed = failedCount(polled.checks);
@@ -68,6 +73,7 @@ function DesktopInspector({ task, commitEpoch, onClose, onChanged, onOpenChecksS
     changes: tr('inspector.changes'),
     checks: failed > 0 ? tr('inspector.checksFailed', { count: failed }) : tr('inspector.checks'),
     acceptance: tr('inspector.acceptance'),
+    findings: tr('inspector.findings'),
   };
   function handleTabKeys(event: ReactKeyboardEvent<HTMLDivElement>) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.nativeEvent.isComposing) return;
@@ -98,6 +104,7 @@ function DesktopInspector({ task, commitEpoch, onClose, onChanged, onOpenChecksS
         taskState={task.state}
         onChanged={onChanged}
       />}
+      {tab === 'findings' && <FindingsPanel task={task} drafts={reviewDrafts} onChanged={onChanged}/>}
     </div>
   </aside>;
 }
@@ -139,11 +146,14 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   const taskOpener = useRef<HTMLElement | null>(null);
   const newTaskButton = useRef<HTMLButtonElement>(null);
   const addProjectButton = useRef<HTMLButtonElement>(null);
-  const [settingsOpen, setSettingsOpen] = useState<{ section?: string } | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState<{ section?: string; projectId?: string } | null>(null);
   const [envOpen, setEnvOpen] = useState(false);
   const [languageOpen, setLanguageOpen] = useState(false);
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [showInspector, setShowInspector] = useState(true);
+  const reviewDrafts = useRef<ReviewDrafts>(new Map());
+  // Here and not only in `FindingsPanel`, which may be closed while the task leaves `review` and comes back.
+  useEffect(() => forgetSends(reviewDrafts.current, id => tasks.some(t => t.task_id === id && t.state === 'review')), [tasks]);
   const env = useEnvironmentReport(true);
   const settingsButton = useRef<HTMLButtonElement>(null);
   const langButton = useRef<HTMLButtonElement>(null);
@@ -198,13 +208,17 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
   useEffect(() => {
     if (failedTaskId !== null) setOpenedFailed(old => old.has(failedTaskId) ? old : new Set(old).add(failedTaskId));
   }, [failedTaskId]);
+  const reviewTaskId = task?.state === 'review' ? task.task_id : null;
+  useEffect(() => {
+    if (reviewTaskId !== null) setShowInspector(true);
+  }, [reviewTaskId]);
 
   /** Same rule as New task and the commit dialog: no second modal over the update confirm dialog. */
   const openAddProject = () => { if (!isUpdateDialogOpen()) setAddingProject(true); };
   const selectProject = (id: string) => { storeProject(id); setStoredId(id); setTaskId(null); };
-  const openSettings = (section?: string) => {
+  const openSettings = (section?: string, projectId?: string) => {
     setMonitorOpen(false); setLanguageOpen(false); setEnvOpen(false);
-    setSettingsOpen({ section });
+    setSettingsOpen({ section, projectId });
   };
   const closeSettings = useCallback(() => { setSettingsOpen(null); settingsButton.current?.focus(); }, []);
   const closeLanguage = useCallback(() => { setLanguageOpen(false); langButton.current?.focus(); }, []);
@@ -330,6 +344,7 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </div></div>
         <Fragment key={task.task_id}>
           <TaskActions task={task} onChanged={refetch}/>
+          <FailedTaskNotice task={task}/>
           <InterruptedTaskNotice task={task} onChanged={refetch}/>
           <TaskDoneActions task={task} onChanged={refetch} onNeedCommit={openCommit} isSelected={id => id === selectedTaskId.current}/>
           <TaskSessionPane task={task} report={env.report} onChanged={refetch} transcript={s => s && <TranscriptView key={s.session_id} sessionId={s.session_id}/>}/>
@@ -348,8 +363,8 @@ function DesktopWorkspace({ settings, onSettings }: { settings: LanguageSettings
         </> : <p>{tr(loaded ? 'tasks.shell.noTask' : 'tasks.shell.loading')}</p>}
       </section>}
     </main>
-    {showInspector && task !== null && <DesktopInspector task={task} commitEpoch={commitEpoch} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings()}/>}
-    {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} onClose={closeSettings} onProjectsChanged={refetch}/>}
+    {showInspector && task !== null && <DesktopInspector task={task} commitEpoch={commitEpoch} reviewDrafts={reviewDrafts.current} onClose={() => setShowInspector(false)} onChanged={refetch} onOpenChecksSettings={() => openSettings('checks', task.project_id)}/>}
+    {settingsOpen !== null && <SettingsView initialSection={settingsOpen.section} initialProjectId={settingsOpen.projectId} onClose={closeSettings} onProjectsChanged={refetch}/>}
     {creatingTask !== null && <CreateTaskForm
       projects={projects}
       initialProjectId={project?.project_id}

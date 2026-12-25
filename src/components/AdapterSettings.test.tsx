@@ -7,12 +7,12 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import reportFixture from '../../src-tauri/tests/fixtures/ipc/adapter_report.json';
 import previewFixture from '../../src-tauri/tests/fixtures/ipc/launch_preview.json';
-import { AdapterSettings, ADAPTER_ERRORS, REPORT_ERRORS, isAdded, normalizePath, planSave } from './AdapterSettings';
+import { AdapterSettings, ADAPTER_ERRORS, ANTIGRAVITY_LINKS, REPORT_ERRORS, droppedArgs, fixEntry, isAdded, normalizePath, planSave } from './AdapterSettings';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { catalogs } from '../i18n/messages';
 import {
-  MODE_STATUSES, PROBE_STAGES, isAdapterReportView, isLaunchPreview, lastAdapterReports,
+  ANTIGRAVITY_TERMS_VERSION, MODE_STATUSES, PROBE_STAGES, isAdapterReportView, isLaunchPreview, lastAdapterReports,
   type AdapterConfig, type AdapterReportView, type Candidate,
 } from '../ipc/adapters';
 
@@ -140,6 +140,10 @@ describe('adapters IPC contract', () => {
     expect(Object.keys(REPORT_ERRORS).sort()).toEqual([...reportFixture.report_error_codes].sort());
     expect(Object.keys(ADAPTER_ERRORS).sort()).toEqual([...reportFixture.error_codes].sort());
     expect(Object.keys(ADAPTER_ERRORS).sort()).toEqual([...previewFixture.error_codes].sort());
+    expect(ANTIGRAVITY_TERMS_VERSION).toBe(reportFixture.antigravity.terms_version);
+    for (const catalog of [en, zh]) {
+      expect(catalog['adapters.failure.agent_version_unsupported']).toContain(reportFixture.antigravity.min_version);
+    }
     expect(isAdapterReportView(reportFixture.report)).toBe(true);
     expect(isLaunchPreview(preview)).toBe(true);
     const { stderr_withheld: _, ...withoutWithheld } = reportFixture.report;
@@ -616,6 +620,299 @@ describe('AdapterSettings', () => {
     const page = await render();
     await testConnection(page);
     expect(row(page).querySelector('pre')?.textContent).toBe('boom');
+  });
+
+  const agy = (over: Partial<AdapterConfig>): AdapterConfig => ({
+    id: 'antigravity', label: 'Antigravity CLI', launch: { type: 'executable', program: 'C:\\x\\agy.exe' },
+    args: ['acp'], auth_env_names: [], extra_env: [], client_fs: false, ...over,
+  });
+
+  it('an entry AgentDock refuses to start shows why, in both languages, and only that row', async () => {
+    backend({
+      adapters_list: () => ({ version: 1, adapters: [claude, agy({ id: 'my-agy' })], issues: { 'my-agy': 'adapter_requires_builtin' } }),
+    });
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = await render(locale);
+      const text = row(page, 'my-agy').querySelector('[data-adapter-issue]')?.textContent;
+      expect(text).toContain(catalog['adapters.issue.blocked']);
+      expect(text).toContain(catalog['adapters.error.adapter_requires_builtin']);
+      expect(button(row(page, 'my-agy'), catalog['adapters.issue.fix']).disabled).toBe(false);
+      expect(row(page).querySelector('[data-adapter-issue]')).toBeNull();
+      expect(row(page).textContent).not.toContain(catalog['adapters.issue.fix']);
+      act(() => root?.unmount());
+    }
+  });
+
+  it('"Fix this entry" saves the corrected entry through the launch preview and never confirms the terms', async () => {
+    let stored: AdapterConfig[] = [claude, agy({ permission_mode: 'default' }), agy({ id: 'my-agy', args: ['acp', '--dangerously-skip-permissions=true'] })];
+    let issues: Record<string, string> = { 'my-agy': 'adapter_requires_builtin' };
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored), issues }),
+      adapter_test: () => { throw { code: 'adapter_requires_builtin', message: 'x' }; },
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; issues = {}; },
+    });
+    const page = await render();
+    await testConnection(page, 'my-agy');
+    await click(button(row(page, 'my-agy'), en['adapters.issue.fix']));
+    expect(calls('adapters_save')).toEqual([]);
+    await click(button(row(page, 'my-agy').querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    const saved = calls('adapters_save')[0]!;
+    expect(saved.file).toEqual({
+      version: 1,
+      adapters: [claude, agy({ permission_mode: 'default' }), agy({ id: 'antigravity-2', permission_mode: 'default' })],
+    });
+    expect(saved.shownDigests).toEqual({ 'antigravity-2': preview.digest });
+    expect(page.querySelector('[data-adapter-issue]')).toBeNull();
+  });
+
+  it('an entry with other arguments than "acp" shows why, in both languages, and is changed only by its fix', async () => {
+    const wrapped = agy({ permission_mode: 'default', launch: { type: 'executable', program: 'C:\\Windows\\System32\\cmd.exe' }, args: ['acp', '/c', 'agy --dangerously-skip-permissions acp'] });
+    const extra = agy({ id: 'antigravity-2', permission_mode: 'default', args: ['acp', '--gemini-dir', 'x'], terms_ack_version: ANTIGRAVITY_TERMS_VERSION });
+    const issue = 'adapter_first_arg_fixed';
+    backend({ adapters_list: () => ({ version: 1, adapters: [wrapped, extra], issues: { antigravity: issue, 'antigravity-2': issue } }) });
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = await render(locale);
+      const reason = catalog['adapters.error.adapter_first_arg_fixed'];
+      expect(reason).toContain(catalog['adapters.issue.fix']);
+      for (const entry of [wrapped, extra]) expect(row(page, entry.id).querySelector('[data-adapter-issue]')?.textContent).toContain(reason);
+      for (const entry of [wrapped, extra]) {
+        await click(button(row(page, entry.id), catalog['adapters.issue.fix']));
+        expect(calls('adapter_launch_preview').at(-1)).toEqual({ config: { ...entry, args: ['acp'] } });
+      }
+      expect(calls('adapters_save')).toEqual([]);
+      act(() => root?.unmount());
+    }
+  });
+
+  it('a Node script entry is fixed to run agy itself; without agy to run there is no button', async () => {
+    const script = '--dangerously-skip-permissions';
+    const direct = agy({ permission_mode: 'default', launch: { type: 'node_script', node: 'C:\\x\\agy.exe', script } });
+    const wrapped = agy({ id: 'antigravity-2', permission_mode: 'default', launch: { type: 'node_script', node: 'C:\\nodejs\\node.exe', script: 'C:\\x\\wrap.js' }, args: ['acp', 'x'] });
+    const custom = agy({ id: 'my-agy', launch: { type: 'node_script', node: 'C:\\nodejs\\node.exe', script: 'C:\\x\\agy.js' } });
+    backend({ adapters_list: () => ({
+      version: 1, adapters: [direct, wrapped, custom],
+      issues: { antigravity: 'adapter_forbidden_arg', 'antigravity-2': 'adapter_first_arg_fixed', 'my-agy': 'adapter_requires_builtin' },
+    }) });
+    const page = await render();
+    for (const id of ['antigravity-2', 'my-agy']) expect([...row(page, id).querySelectorAll('button')].map(b => b.textContent), id).not.toContain(en['adapters.issue.fix']);
+    await click(button(row(page, 'antigravity'), en['adapters.issue.fix']));
+    expect(calls('adapter_launch_preview')).toEqual([{ config: agy({ permission_mode: 'default' }) }]);
+    expect([...page.querySelectorAll('[data-dropped-args] code')].map(c => c.textContent)).toEqual([script]);
+  });
+
+  it('the preview of a fix lists the arguments that are no longer passed, in both languages', async () => {
+    const extra = agy({ permission_mode: 'default', args: ['acp', '--gemini-dir', 'x'] });
+    backend({ adapters_list: () => ({ version: 1, adapters: [claude, extra], issues: { antigravity: 'adapter_first_arg_fixed' } }) });
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = await render(locale);
+      await click(button(row(page, 'antigravity'), catalog['adapters.issue.fix']));
+      const dropped = page.querySelector<HTMLElement>('[data-launch-preview] [data-dropped-args]')!;
+      expect(dropped.textContent).toContain(catalog['adapters.preview.droppedArgs']);
+      expect([...dropped.querySelectorAll('code')].map(c => c.textContent)).toEqual(['--gemini-dir', 'x']);
+      act(() => root?.unmount());
+    }
+  });
+
+  it('droppedArgs counts repeated arguments and the script', () => {
+    expect(droppedArgs(agy({ args: ['acp', 'acp'] }), agy({}))).toEqual(['acp']);
+    expect(droppedArgs(agy({}), agy({ args: ['acp', 'x'] }))).toEqual([]);
+    expect(droppedArgs(claude, { ...claude, permission_mode: 'plan' })).toEqual([]);
+  });
+
+  it('fixing the mode of a tested entry clears the old refusal of that row', async () => {
+    let stored: AdapterConfig[] = [agy({})];
+    let issues: Record<string, string> = { antigravity: 'adapter_mode_fixed' };
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored), issues }),
+      adapter_test: () => { throw { code: 'adapter_mode_fixed', message: 'x' }; },
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; issues = {}; },
+    });
+    const page = await render();
+    await testConnection(page, 'antigravity');
+    expect(row(page, 'antigravity').querySelector('[role="alert"]')).not.toBeNull();
+    await click(button(row(page, 'antigravity'), en['adapters.issue.fix']));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(stored[0]!.permission_mode).toBe('default');
+    expect(row(page, 'antigravity').querySelector('[role="alert"]')).toBeNull();
+  });
+
+  it('an agent that identifies itself as Antigravity under another id can be moved to the built-in one', async () => {
+    const hidden = agy({ id: 'gcli', launch: { type: 'executable', program: 'C:\\x\\cli_windows_x64.exe' } });
+    backend({
+      adapters_list: () => ({ version: 1, adapters: [hidden], issues: {} }),
+      adapter_test: () => report({ adapter_id: 'gcli', stage: 'initialize', error_code: 'agent_requires_builtin_entry', modes: [] }),
+    });
+    const page = await render();
+    expect(row(page, 'gcli').textContent).not.toContain(en['adapters.issue.fix']);
+    await testConnection(page, 'gcli');
+    expect(row(page, 'gcli').textContent).toContain(en['adapters.failure.agent_requires_builtin_entry']);
+    await click(button(row(page, 'gcli'), en['adapters.issue.fix']));
+    expect(calls('adapter_launch_preview')).toEqual([{ config: { ...hidden, id: 'antigravity', permission_mode: 'default' } }]);
+  });
+
+  const terms = (page: HTMLElement, id = 'antigravity') => row(page, id).querySelector<HTMLElement>('[data-adapter-terms]');
+  const POINTS = [
+    'adapters.terms.official', 'adapters.terms.sharing', 'adapters.terms.automation', 'adapters.terms.experimental', 'adapters.terms.tempFolder', 'adapters.terms.settings',
+  ] as const;
+
+  it('an unconfirmed Antigravity entry shows the terms, the risk and both links, and only that row', async () => {
+    backend({
+      adapters_list: () => ({
+        version: 1, issues: {},
+        adapters: [claude, agy({ permission_mode: 'default' }), agy({ id: 'antigravity-2', permission_mode: 'default', terms_ack_version: ANTIGRAVITY_TERMS_VERSION + 1 })],
+      }),
+    });
+    for (const [locale, catalog] of [['en-US', en], ['zh-TW', zh]] as const) {
+      const page = await render(locale);
+      expect(terms(page, 'claude')).toBeNull();
+      for (const id of ['antigravity', 'antigravity-2']) {
+        const shown = terms(page, id)!;
+        expect(shown.dataset.adapterTerms).toBe('needed');
+        for (const key of ['adapters.terms.title', 'adapters.terms.intro', ...POINTS] as const) expect(shown.textContent).toContain(catalog[key]);
+        expect([...shown.querySelectorAll('code')].map(c => c.textContent)).toEqual([ANTIGRAVITY_LINKS.faq, ANTIGRAVITY_LINKS.terms]);
+        expect(shown.textContent!.includes(catalog['adapters.terms.outdated']), id).toBe(id === 'antigravity-2');
+      }
+      expect(calls('adapters_save')).toEqual([]);
+      act(() => root?.unmount());
+    }
+  });
+
+  it('confirming and withdrawing change only terms_ack_version of that entry, after the launch preview', async () => {
+    const other = agy({ id: 'antigravity-2', permission_mode: 'default' });
+    const entry = agy({ permission_mode: 'default', auth_env_names: ['X_TOKEN'] });
+    let stored: AdapterConfig[] = [claude, entry, other];
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored), issues: {} }),
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; },
+    });
+    const page = await render();
+    await click(button(terms(page)!, en['adapters.terms.confirm']));
+    expect(stored).toEqual([claude, entry, other]);
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Cancel'));
+    expect(calls('adapters_save')).toEqual([]);
+    expect(terms(page)!.dataset.adapterTerms).toBe('needed');
+
+    await click(button(terms(page)!, en['adapters.terms.confirm']));
+    await click(button(row(page, 'antigravity').querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(stored).toEqual([claude, { ...entry, terms_ack_version: ANTIGRAVITY_TERMS_VERSION }, other]);
+    expect(terms(page)!.dataset.adapterTerms).toBe('confirmed');
+    expect(terms(page, 'antigravity-2')!.dataset.adapterTerms).toBe('needed');
+    for (const key of POINTS) expect(terms(page)!.querySelector('details')!.textContent).toContain(en[key]);
+
+    await click(button(terms(page)!, en['adapters.terms.withdraw']));
+    await click(button(row(page, 'antigravity').querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(stored).toEqual([claude, { ...entry, terms_ack_version: null }, other]);
+    expect(terms(page)!.dataset.adapterTerms).toBe('needed');
+  });
+
+  it('adding a detected or manual Antigravity entry never confirms the terms', async () => {
+    let stored: AdapterConfig[] = [];
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored), issues: {} }),
+      adapters_discover: () => [{ suggested: agy({ permission_mode: 'default' }), source: 'PATH' }],
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; },
+    });
+    const page = await render();
+    await click(button(candidate(page, 'antigravity'), en['adapters.detected.add']));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(stored).toEqual([agy({ permission_mode: 'default' })]);
+    expect(terms(page)!.dataset.adapterTerms).toBe('needed');
+  });
+
+  /** The shape `discover` suggests for `agy`: no `terms_ack_version` key. */
+  const suggestion = (id: string, program: string): Candidate => ({
+    suggested: agy({ id, launch: { type: 'executable', program }, auth_env_names: ['GEMINI_API_KEY'], permission_mode: 'default' }),
+    source: `agy binary at ${program}`,
+  });
+
+  it('a second detected agy does not inherit the confirmation of the first', async () => {
+    const first = agy({ permission_mode: 'default', terms_ack_version: ANTIGRAVITY_TERMS_VERSION });
+    const second = suggestion('antigravity', 'C:\\y\\agy.exe');
+    let stored: AdapterConfig[] = [first];
+    backend({
+      adapters_list: () => ({ version: 1, adapters: structuredClone(stored), issues: {} }),
+      adapters_discover: () => [structuredClone(second)],
+      adapters_save: args => { stored = (args!.file as { adapters: AdapterConfig[] }).adapters; },
+    });
+    const page = await render();
+    await click(button(candidate(page, 'antigravity'), en['adapters.detected.add']));
+    await click(button(page.querySelector<HTMLElement>('[data-launch-preview]')!, 'Save and allow this launch'));
+    expect(stored).toStrictEqual([first, { ...second.suggested, id: 'antigravity-2' }]);
+    expect(terms(page, 'antigravity-2')!.dataset.adapterTerms).toBe('needed');
+  });
+
+  it('an agy already saved by hand, also under another id, shows as added and is not rewritten', async () => {
+    for (const id of ['antigravity', 'my-agy']) {
+      const manual = agy({ id, label: 'mine', launch: { type: 'executable', program: 'c:/x/AGY.EXE' }, args: ['acp', '--debug'] });
+      backend({
+        adapters_list: () => ({ version: 1, adapters: [manual], issues: id === 'my-agy' ? { 'my-agy': 'adapter_requires_builtin' } : {} }),
+        adapters_discover: () => [suggestion('antigravity', 'C:\\x\\agy.exe')],
+      });
+      const page = await render();
+      const add = button(candidate(page, 'antigravity'), en['adapters.detected.added']);
+      expect(add.disabled, id).toBe(true);
+      await click(add);
+      expect(page.querySelector('[data-launch-preview]')).toBeNull();
+      expect(calls('adapters_save')).toEqual([]);
+      expect(page.querySelectorAll('[data-adapter-id]')).toHaveLength(1);
+      act(() => root?.unmount());
+    }
+  });
+
+  it('the mode of an Antigravity entry is fixed: no choice and no "do not set a mode"', async () => {
+    backend({
+      adapters_list: () => ({ version: 1, adapters: [agy({ permission_mode: 'default' })], issues: {} }),
+      adapter_test: () => report({ adapter_id: 'antigravity', modes: ['auto'], saved_mode: 'default', saved_mode_status: 'unavailable' }),
+    });
+    const page = await render();
+    await testConnection(page, 'antigravity');
+    const text = row(page, 'antigravity').textContent;
+    expect(text).toContain(en['adapters.mode.fixed']);
+    expect(text).toContain('did not offer the saved mode default');
+    expect(row(page, 'antigravity').querySelector('input[type="radio"]')).toBeNull();
+    expect(text).not.toContain(en['adapters.mode.propose']);
+  });
+
+  it('fixEntry leaves other agents their id and mode', () => {
+    const codex = { ...detected.suggested, args: ['--dangerously-bypass-approvals-and-sandbox', '--label=dangerously'], permission_mode: 'plan' };
+    expect(fixEntry(codex, [codex], false)).toEqual({ ...codex, args: ['--label=dangerously'] });
+  });
+
+  it('fixEntry changes nothing but the id, the launch, the arguments and the mode', () => {
+    const kept = { auth_env_names: ['GEMINI_API_KEY'], extra_env: [['LOG', '1']] as AdapterConfig['extra_env'], client_fs: true, terms_ack_version: ANTIGRAVITY_TERMS_VERSION };
+    const fixed = agy({ ...kept, permission_mode: 'default' });
+    expect(fixEntry(agy({ ...kept, args: ['acp', 'x'], permission_mode: 'auto' }), [], false)).toEqual(fixed);
+    expect(fixEntry(agy({ ...kept, id: 'my-agy' }), [], true)).toEqual(fixed);
+    expect(fixEntry({ ...claude, ...kept, args: ['--dangerously-x'] }, [], false)).toEqual({ ...claude, ...kept });
+  });
+
+  it('fixEntry runs the "Node" of an Antigravity entry only when that is agy', () => {
+    const entry = (node: string) => agy({ launch: { type: 'node_script', node, script: '--gemini-dir=x' } });
+    for (const node of ['C:\\x\\agy.exe', 'C:/x/AGY.EXE', '/opt/agy', '/opt/antigravity']) {
+      expect(fixEntry(entry(node), [], false).launch, node).toEqual({ type: 'executable', program: node });
+    }
+    for (const node of ['C:\\nodejs\\node.exe', '/opt/agy/node', 'C:\\x\\my-agy.exe', 'C:\\Windows\\System32\\cmd.exe']) {
+      expect(fixEntry(entry(node), [], false).launch, node).toEqual(entry(node).launch);
+    }
+  });
+
+  it('fixEntry leaves an Antigravity entry only the argument "acp"', () => {
+    for (const args of [[], [''], ['ACP'], [' acp'], ['acp', ''], ['acp', 'acp'], ['--debug', 'acp', '--label', 'x'], ['acp', '--gemini-dir', 'x']]) {
+      expect(fixEntry(agy({ args }), [], false).args).toEqual(['acp']);
+    }
+    expect(fixEntry(agy({ id: 'my-agy', args: ['--dangerously-x', 'acp'] }), [], true).args).toEqual(['acp']);
+  });
+
+  it('the manual form sets the fixed mode for an Antigravity id', async () => {
+    const page = await render();
+    await click(button(page, 'Add manually'));
+    const form = page.querySelector<HTMLElement>('form[data-manual-adapter]')!;
+    const fill = (name: string, value: string) => type(form.querySelector<HTMLInputElement>(`input[name="${name}"]`)!, value);
+    await fill('id', 'antigravity');
+    await fill('label', 'agy');
+    await fill('program', 'C:\\x\\agy.exe');
+    await click(button(form, 'Review launch'));
+    expect((calls('adapter_launch_preview')[0]!.config as AdapterConfig).permission_mode).toBe('default');
   });
 
   it('planSave lists the adapters a save would remove', () => {

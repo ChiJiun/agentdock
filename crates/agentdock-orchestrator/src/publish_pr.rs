@@ -9,6 +9,10 @@
 //!   is not known is `outcome_unknown` and blocks a new attempt until
 //!   [`PublishService::reconcile`] decided it. That gate is read in the transaction that records
 //!   the operation: before it, `create_pr` waits for GitHub, and another request can get ahead.
+//! * After such an unclear attempt only its own base is possible again (owner decision,
+//!   2026-12-23), also when the reconciliation found nothing or could not tell: the PR may be
+//!   there, and GitHub refuses a duplicate only for the same base. A PR that was created or found
+//!   later ends this; an attempt that failed for certain does not.
 //! * Only the github.com repository `origin` names; it is read again after the approval.
 //! * "No pull request" counts only when it was looked for in the right place. A repository that
 //!   was renamed or transferred while `origin` keeps the old name is refused before the approval;
@@ -126,11 +130,19 @@ fn gate(
     tx: &Tx<'_>,
     task: &TaskId,
     key: &str,
+    base: &str,
 ) -> agentdock_store::Result<Result<Gate, PublishError>> {
     if !pushed_this_round(tx, task)? {
         return Ok(Err(PublishError::NotPushed));
     }
-    let op = match previous_attempt(tx, task, "pr_create", key)? {
+    let previous = previous_attempt(tx, task, "pr_create", key)?;
+    // Not for `Done`: that returns the recorded PR and creates nothing.
+    if let Ok(Previous::Go(_)) | Err(PublishError::NeedsReconcile) = &previous {
+        if let Some(original) = unclear_base(tx, task)?.filter(|b| b != base) {
+            return Ok(Err(PublishError::BaseLocked { base: original }));
+        }
+    }
+    let op = match previous {
         Ok(Previous::Go(supersedes)) => return Ok(Ok(Gate::Go(supersedes))),
         Ok(Previous::Done(op)) => op,
         Err(e) => return Ok(Err(e)),
@@ -153,6 +165,23 @@ fn gate(
     Ok(Ok(Gate::Done(url)))
 }
 
+/// The base of the task's latest `pr_create` that may have opened a PR nobody recorded, unless a
+/// later one succeeded (or was reconciled applied). `failed{none}` and `abandoned` say nothing about
+/// an earlier attempt. Bases are compared as recorded: no spelling is normalized anywhere.
+fn unclear_base(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<Option<String>> {
+    let mut stmt = tx.sql().prepare(
+        "SELECT json_extract(target_json, '$.base') FROM operations \
+         WHERE task_id = ?1 AND kind = 'pr_create' AND (state IN ('outcome_unknown', \
+         'reconciled_not_applied', 'reconciled_undeterminable') \
+         OR (state = 'failed' AND failure_effect <> 'none')) \
+         AND recorded_seq > (SELECT COALESCE(MAX(recorded_seq), 0) FROM operations \
+         WHERE task_id = ?1 AND kind = 'pr_create' AND state IN ('succeeded', 'reconciled_applied')) \
+         ORDER BY recorded_seq DESC LIMIT 1",
+    )?;
+    let base = stmt.query_map([task.as_str()], |r| r.get(0))?.next();
+    Ok(base.transpose()?)
+}
+
 /// Why [`record_gate`] refused.
 enum Late {
     Refused(PublishError),
@@ -163,9 +192,14 @@ enum Late {
 /// [`gate`] again, inside the transaction that records the operation. From then on this operation
 /// is itself the open one, so no other `pr_create` of the task can be recorded before it ends.
 /// The reason of a refusal goes to `late`.
-fn record_gate(task: TaskId, key: String, late: Arc<Mutex<Option<Late>>>) -> RecordGate {
+fn record_gate(
+    task: TaskId,
+    key: String,
+    base: String,
+    late: Arc<Mutex<Option<Late>>>,
+) -> RecordGate {
     Box::new(move |tx| {
-        let why = match gate(tx, &task, &key).map_err(store_error)? {
+        let why = match gate(tx, &task, &key, &base).map_err(store_error)? {
             Ok(Gate::Go(supersedes)) => return Ok(supersedes),
             Ok(Gate::Done(url)) => Late::Done(url),
             Err(e) => Late::Refused(e),
@@ -365,6 +399,12 @@ impl Creation {
         })
     }
 
+    fn key(&self) -> Result<Sha256Hex, PublishError> {
+        let target = serde_json::from_value::<OperationTarget>(self.target())
+            .map_err(|e| GuardError::Rejected(e.to_string()))?;
+        Ok(target.idempotency_key(OperationKind::PrCreate))
+    }
+
     /// The newest PR of the head branch in this repository, open ones first.
     async fn lookup(&self) -> Result<Option<PrRef>, GhError> {
         let a = &self.access;
@@ -558,14 +598,28 @@ impl PublishService {
         Ok(creation)
     }
 
+    /// [`gate`], in a transaction of its own.
+    async fn gate_now(&self, creation: &Creation) -> Result<Gate, PublishError> {
+        let key = creation.key()?;
+        let (task, base) = (creation.task.clone(), creation.base.clone());
+        let store = Arc::clone(&self.store);
+        blocking(move || store.transact(|tx| gate(tx, &task, key.as_str(), &base))?).await
+    }
+
     /// Read-only: exactly what [`PublishService::create_pr`] would send for `req` now, refused for
-    /// the same reasons (state, push of this round, `origin`, text). Nothing is recorded.
+    /// the same reasons (state, push of this round, `origin`, text, another base after an unclear
+    /// attempt). Nothing is recorded.
     pub async fn preview_pr(
         &self,
         task: &TaskId,
         req: PrRequest,
     ) -> Result<PrPreview, PublishError> {
-        self.creation(task, req).await?.preview()
+        let creation = self.creation(task, req).await?;
+        // The other refusals of the gate are not about what is shown: `create_pr` has them.
+        if let Err(e @ PublishError::BaseLocked { .. }) = self.gate_now(&creation).await {
+            return Err(e);
+        }
+        creation.preview()
     }
 
     /// Task in `pr`, with a successful push in this PR round. Creates the pull request of the
@@ -584,13 +638,9 @@ impl PublishService {
         }
         let (access, wt) = (Arc::clone(&creation.access), creation.wt.clone());
         let target = creation.target();
-        let key = serde_json::from_value::<OperationTarget>(target.clone())
-            .map_err(|e| GuardError::Rejected(e.to_string()))?
-            .idempotency_key(OperationKind::PrCreate);
+        let (key, base) = (creation.key()?, creation.base.clone());
         // Refuses early, without asking GitHub; `record_gate` below is the one that counts.
-        let (store, id, k) = (Arc::clone(&self.store), task.clone(), key.clone());
-        let early = blocking(move || store.transact(|tx| gate(tx, &id, k.as_str()))?).await?;
-        if let Gate::Done(url) = early {
+        if let Gate::Done(url) = self.gate_now(&creation).await? {
             return self.recorded_pr(&access, &wt, url).await;
         }
         check_repo_name(
@@ -624,7 +674,8 @@ impl PublishService {
             creation.run(at(EffectPoint::AfterPrCreate)).await
         };
         let late = Arc::new(Mutex::new(None));
-        let gate = record_gate(task.clone(), key.as_str().to_owned(), Arc::clone(&late));
+        let key = key.as_str().to_owned();
+        let gate = record_gate(task.clone(), key, base, Arc::clone(&late));
         let result = self
             .approvals
             .execute_guarded_if(request, Some(gate), effect)

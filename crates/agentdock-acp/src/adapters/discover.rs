@@ -20,6 +20,9 @@
 //! model API itself): Gemini CLI (`@google/gemini-cli`, started as `gemini --acp`, an npm
 //! package so it uses `node_script`) and Grok Build (`grok agent stdio`, a standalone `grok`
 //! binary so it uses `executable`). Sources and check dates: `docs/compatibility/acp-agents.md`.
+//! Antigravity CLI (`agy acp`, experimental) is a standalone `agy` binary. Its vendor directory
+//! is below `~/.gemini`, but only the existence of `bin/agy` there is checked: no file under
+//! `~/.gemini` is opened or listed.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -59,6 +62,7 @@ struct Known {
     /// Arguments that switch the program into ACP mode.
     args: &'static [&'static str],
     auth_env_names: &'static [&'static str],
+    permission_mode: Option<&'static str>,
     note: &'static str,
 }
 
@@ -93,6 +97,7 @@ const KNOWN: &[Known] = &[
         },
         args: &[],
         auth_env_names: &["ANTHROPIC_API_KEY"],
+        permission_mode: None,
         note: "needs Node >= 22 (not checked)",
     },
     Known {
@@ -104,6 +109,7 @@ const KNOWN: &[Known] = &[
         },
         args: &[],
         auth_env_names: &["CODEX_API_KEY", "OPENAI_API_KEY"],
+        permission_mode: None,
         note: "Node version not checked",
     },
     Known {
@@ -115,6 +121,7 @@ const KNOWN: &[Known] = &[
         },
         args: &["--acp"],
         auth_env_names: &["GEMINI_API_KEY"],
+        permission_mode: None,
         note: "needs Node >= 20 (not checked)",
     },
     Known {
@@ -123,7 +130,20 @@ const KNOWN: &[Known] = &[
         source: Source::Binary { name: "grok" },
         args: &["agent", "stdio"],
         auth_env_names: &["XAI_API_KEY"],
+        permission_mode: None,
         note: "version not checked",
+    },
+    Known {
+        id: "antigravity",
+        label: "Antigravity CLI (experimental)",
+        source: Source::Binary { name: "agy" },
+        args: &["acp"],
+        auth_env_names: &["GEMINI_API_KEY"],
+        // agy >= 1.5.7 can default to Auto (docs/compatibility/acp-agents.md).
+        permission_mode: Some("default"),
+        // Discovery runs nothing; a test keeps the number equal to `ANTIGRAVITY_MIN_VERSION`.
+        note: "experimental; needs agy >= 1.5.30; detection runs nothing, so the version \
+               is unknown until it is checked by the connection test and at every task launch, which refuse an older one",
     },
 ];
 
@@ -155,9 +175,10 @@ pub struct DiscoverEnv {
     /// current directory, which an agent can influence).
     pub path_dirs: Vec<PathBuf>,
     /// Vendor install directories searched for standalone agent binaries in addition to
-    /// `path_dirs` (relative entries ignored). Production fills the per-user install directory
-    /// the Grok Build installer is reported to use: `%USERPROFILE%\.grok\bin` on Windows,
-    /// `$HOME/.grok/bin` on Unix. That location is the installer's convention, not a promise.
+    /// `path_dirs` (relative entries ignored). Production fills, in order, `.grok/bin` (Grok
+    /// Build) and `.gemini/bin` (Antigravity CLI) below `%USERPROFILE%` / `$HOME`, then on
+    /// Windows `%LOCALAPPDATA%\agy\bin` (the Antigravity `install.ps1` target). Those locations
+    /// are installer conventions, not a promise.
     pub agent_bin_dirs: Vec<PathBuf>,
 }
 
@@ -237,11 +258,18 @@ impl DiscoverEnv {
         }
         let mut seen = HashSet::new();
         roots.retain(|r| seen.insert(r.clone()));
-        let agent_bin_dirs = var(home)
-            .and_then(not_remote)
-            .map(|d| d.join(".grok").join("bin"))
-            .into_iter()
+        let home_dir = var(home).and_then(not_remote);
+        let mut agent_bin_dirs: Vec<PathBuf> = home_dir
+            .iter()
+            .flat_map(|h| [".grok", ".gemini"].map(|d| h.join(d).join("bin")))
             .collect();
+        if windows {
+            agent_bin_dirs.extend(
+                var("LOCALAPPDATA")
+                    .and_then(not_remote)
+                    .map(|d| d.join("agy").join("bin")),
+            );
+        }
         Self {
             npm_global_roots: roots,
             path_dirs,
@@ -283,7 +311,7 @@ fn root_for_prefix(windows: bool, prefix: &Path) -> PathBuf {
 /// `//server/share`, `\\?\UNC\...`, `\\.\...`, `\\?\GLOBALROOT\...`), except `\\?\X:` (a local
 /// drive in verbatim form). Win32 and Rust treat the mixed forms as UNC. Purely textual (plus the
 /// prefix kind on Windows), so a link to a share is not recognized.
-fn is_remote_path(path: &Path) -> bool {
+pub(super) fn is_remote_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
     let mut chars = text.chars();
     let sep = |c: Option<char>| matches!(c, Some('\\' | '/'));
@@ -465,8 +493,9 @@ fn discover_for(env: &DiscoverEnv, windows: bool) -> Vec<Candidate> {
                     .map(|s| (*s).to_string())
                     .collect(),
                 extra_env: Vec::new(),
-                permission_mode: None,
+                permission_mode: known.permission_mode.map(str::to_string),
                 client_fs: false,
+                terms_ack_version: None,
             };
             if suggested.validate().is_ok() {
                 found += 1;
@@ -612,6 +641,9 @@ fn sanitize_version(raw: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::adapters::{
+        is_antigravity_id, AdapterFile, ADAPTER_FILE_VERSION, ANTIGRAVITY_MIN_VERSION,
+    };
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const SCOPE: &str = "@agentclientprotocol";
@@ -786,6 +818,7 @@ mod tests {
         let env = DiscoverEnv::from_vars(false, |name| match name {
             "NPM_CONFIG_PREFIX" => Some("/opt/npm".into()),
             "HOME" => Some("/home/u v".into()),
+            "LOCALAPPDATA" => Some("/home/u v/local".into()),
             "PATH" => Some("/usr/bin:/bin".into()),
             _ => None,
         });
@@ -799,7 +832,13 @@ mod tests {
             ]
         );
         assert_eq!(env.path_dirs.len(), if cfg!(windows) { 1 } else { 2 });
-        assert_eq!(env.agent_bin_dirs, [PathBuf::from("/home/u v/.grok/bin")]);
+        assert_eq!(
+            env.agent_bin_dirs,
+            [
+                PathBuf::from("/home/u v/.grok/bin"),
+                PathBuf::from("/home/u v/.gemini/bin"),
+            ]
+        );
     }
 
     #[test]
@@ -823,15 +862,23 @@ mod tests {
             env.agent_bin_dirs.is_empty(),
             "no USERPROFILE, no vendor dir"
         );
+        let home = PathBuf::from("C:\\Users\\測試 user");
         let env = DiscoverEnv::from_vars(true, |name| {
-            (name == "USERPROFILE").then(|| "C:\\Users\\測試 user".into())
+            (name == "USERPROFILE").then(|| home.clone().into())
         });
-        assert_eq!(
-            env.agent_bin_dirs,
-            [PathBuf::from("C:\\Users\\測試 user")
-                .join(".grok")
-                .join("bin")]
-        );
+        let mut dirs = vec![
+            home.join(".grok").join("bin"),
+            home.join(".gemini").join("bin"),
+        ];
+        assert_eq!(env.agent_bin_dirs, dirs);
+        let local = home.join("AppData").join("Local");
+        let env = DiscoverEnv::from_vars(true, |name| match name {
+            "USERPROFILE" => Some(home.clone().into()),
+            "LOCALAPPDATA" => Some(local.clone().into()),
+            _ => None,
+        });
+        dirs.push(local.join("agy").join("bin"));
+        assert_eq!(env.agent_bin_dirs, dirs);
     }
 
     #[test]
@@ -950,6 +997,144 @@ mod tests {
         };
         let ids: Vec<_> = discover(&env).into_iter().map(|c| c.suggested.id).collect();
         assert_eq!(ids, ["grok", "grok-2"]);
+    }
+
+    fn agy_name() -> &'static str {
+        if cfg!(windows) {
+            "agy.exe"
+        } else {
+            "agy"
+        }
+    }
+
+    #[test]
+    fn antigravity_is_an_executable_in_default_mode_and_works_without_node() {
+        let tmp = Tmp::new();
+        let program = tmp.write(&format!("vendor/{}", agy_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("empty")],
+            agent_bin_dirs: vec![tmp.0.join("vendor")],
+        };
+        let found = discover(&env);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let c = &found[0].suggested;
+        assert_eq!(c.id, "antigravity");
+        assert!(c.label.contains("agy"), "{}", c.label);
+        assert_eq!(c.args, ["acp"]);
+        assert_eq!(c.auth_env_names, ["GEMINI_API_KEY"]);
+        assert_eq!(c.permission_mode.as_deref(), Some("default"));
+        assert!(!c.client_fs);
+        assert_eq!(c.validate(), Ok(()));
+        assert_eq!(
+            c.launch,
+            Launch::Executable {
+                program: dunce::canonicalize(program).unwrap()
+            }
+        );
+        assert_eq!(c.to_command(tmp.0.clone()).args, ["acp"]);
+    }
+
+    #[test]
+    fn agy_on_path_and_in_a_vendor_dir_is_listed_once_per_file() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("a/{}", agy_name()), "");
+        tmp.write(&format!("b/{}", agy_name()), "");
+        let mut env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("a")],
+            agent_bin_dirs: vec![],
+        };
+        let ids = |env: &DiscoverEnv| -> Vec<String> {
+            discover(env).into_iter().map(|c| c.suggested.id).collect()
+        };
+        assert_eq!(ids(&env), ["antigravity"]);
+        env.agent_bin_dirs = vec![tmp.0.join("a"), tmp.0.join("b")];
+        assert_eq!(ids(&env), ["antigravity", "antigravity-2"]);
+    }
+
+    /// P3-12: a suggestion must be an entry the launch rules accept, under a built-in id, and
+    /// must not count as the user's confirmation of the terms.
+    #[test]
+    fn every_agy_suggestion_keeps_the_launch_rules_and_is_unconfirmed() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("a/{}", agy_name()), "");
+        tmp.write(&format!("b/{}", agy_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("a")],
+            agent_bin_dirs: vec![tmp.0.join("b")],
+        };
+        let configs: Vec<_> = discover(&env).into_iter().map(|c| c.suggested).collect();
+        assert_eq!(configs.len(), 2, "{configs:?}");
+        for (config, id) in configs.iter().zip(["antigravity", "antigravity-2"]) {
+            assert_eq!(config.id, id);
+            assert!(is_antigravity_id(&config.id));
+            assert_eq!(config.args.first().map(String::as_str), Some("acp"));
+            assert_eq!(config.permission_mode.as_deref(), Some("default"));
+            assert_eq!(config.validate(), Ok(()));
+            assert_eq!(config.check_launch_rules(), Ok(()));
+            assert_eq!(config.terms_ack_version, None);
+            assert!(!config.terms_acknowledged());
+            let json = serde_json::to_value(config).unwrap();
+            assert!(json.get("terms_ack_version").is_none(), "{json}");
+        }
+        let file = AdapterFile {
+            version: ADAPTER_FILE_VERSION,
+            adapters: configs,
+        };
+        assert_eq!(file.validate(), Ok(()));
+    }
+
+    /// The note is the only version text of discovery; it follows the enforced minimum.
+    #[test]
+    fn the_agy_note_names_the_enforced_minimum_version() {
+        let tmp = Tmp::new();
+        tmp.write(&format!("a/{}", agy_name()), "");
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![tmp.0.join("a")],
+            agent_bin_dirs: vec![],
+        };
+        let source = discover(&env).remove(0).source;
+        let v = ANTIGRAVITY_MIN_VERSION;
+        let needs = format!("needs agy >= {}.{}.{};", v.major, v.minor, v.patch);
+        assert!(source.contains(&needs), "{source}");
+        assert!(
+            source.contains("checked by the connection test and at every task launch"),
+            "{source}"
+        );
+        assert!(!source.contains("not checked"), "{source}");
+    }
+
+    #[test]
+    fn agy_is_never_offered_as_gemini() {
+        let tmp = Tmp::new();
+        let gemini_exe = if cfg!(windows) {
+            "gemini.exe"
+        } else {
+            "gemini"
+        };
+        tmp.write(&format!(".gemini/bin/{}", agy_name()), "");
+        tmp.write(&format!(".gemini/bin/{gemini_exe}"), "");
+        tmp.write("g/node_modules/x", "");
+        let mut env = env_for(&tmp, &["g/node_modules"]);
+        env.agent_bin_dirs = vec![tmp.0.join(".gemini").join("bin")];
+        let ids: Vec<_> = discover(&env).into_iter().map(|c| c.suggested.id).collect();
+        assert_eq!(ids, ["antigravity"]);
+
+        install_gemini(&tmp, "g/node_modules", "bundle/gemini.js");
+        let found = discover(&env);
+        let ids: Vec<_> = found.iter().map(|c| c.suggested.id.as_str()).collect();
+        assert_eq!(ids, ["gemini", "antigravity"]);
+        assert!(matches!(
+            &found[0].suggested.launch,
+            Launch::NodeScript { script, .. } if script.ends_with("gemini.js")
+        ));
+        assert!(matches!(
+            &found[1].suggested.launch,
+            Launch::Executable { program } if program.ends_with(agy_name())
+        ));
     }
 
     #[test]
@@ -1523,7 +1708,7 @@ mod tests {
     fn from_vars_never_keeps_a_network_share_from_any_setting() {
         let env = DiscoverEnv::from_vars(true, |name| match name {
             "NPM_CONFIG_PREFIX" | "USERPROFILE" => Some("\\\\server\\share\\x".into()),
-            "APPDATA" => Some("\\/server\\share\\x".into()),
+            "APPDATA" | "LOCALAPPDATA" => Some("\\/server\\share\\x".into()),
             "PATH" => Some("/\\server\\share\\bin".into()),
             _ => None,
         });

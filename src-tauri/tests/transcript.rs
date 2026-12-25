@@ -7,8 +7,8 @@ use agentdock_core::{
     AdapterId, EventEnvelope, SessionId, SessionOutcome, SessionRole, SessionState, SCHEMA_VERSION,
 };
 use agentdock_desktop::commands::transcript::{
-    build_items, session_views, task_sessions_of, transcript_page_of, Delivery, NoticeCode,
-    TranscriptError, TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
+    build_items, mark_waiting, session_views, task_sessions_of, transcript_page_of, Delivery,
+    NoticeCode, TranscriptError, TranscriptItem, TranscriptPage, MAX_ITEM_TEXT, SHORTENED,
 };
 use agentdock_store::{NewEvent, OpenOptions, Store, TaskSessionRow};
 use serde_json::{json, Value};
@@ -854,6 +854,22 @@ fn task_sessions_after_repair_relaunch() {
             "unknown_task"
         );
     }
+}
+
+/// Only the live session can hold a waiting prompt, and the field is sent only when it is true.
+#[test]
+fn waiting_prompt_marks_the_live_session() {
+    let temp = Temp::new("waiting");
+    let store = replay(&temp, "06-crash-unknown-push");
+    let views = || task_sessions_of(&store, "tsk_01JDQ006000000000000000001").unwrap();
+    let live = views().iter().position(|v| v.live).unwrap();
+    let marked = mark_waiting(views(), |_| true);
+    for (i, view) in marked.iter().enumerate() {
+        let json = serde_json::to_value(view).unwrap();
+        let want = (i == live).then_some(&serde_json::Value::Bool(true));
+        assert_eq!(json.get("prompt_waiting"), want, "{json}");
+    }
+    assert_eq!(mark_waiting(views(), |_| false), views());
 }
 
 #[test]

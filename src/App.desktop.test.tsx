@@ -27,7 +27,8 @@ vi.mock('./components/ChangesPanel', () => ({
 }));
 const checksStub = vi.hoisted(() => ({ checks: [] as { check_id: string; state: string }[], enabled: {} as Record<string, boolean>, loaded: true }));
 vi.mock('./components/ChecksPanel', () => ({
-  ChecksTab: ({ taskId, taskState }: { taskId?: string; taskState: string }) => <div data-testid="checks" data-task={taskId} data-state={taskState}/>,
+  ChecksTab: ({ taskId, taskState, onOpenSettings }: { taskId?: string; taskState: string; onOpenSettings?: () => void }) =>
+    <div data-testid="checks" data-task={taskId} data-state={taskState}><button type="button" onClick={onOpenSettings}>stub check settings</button></div>,
   failedCount: () => 0,
   useChecksPolling: (taskId: string, enabled: boolean) => {
     checksStub.enabled[taskId] = enabled;
@@ -150,6 +151,7 @@ beforeEach(() => {
       }
       case 'adapters_list': return { version: 1, adapters: [{ id: 'claude', label: 'Claude', launch: { type: 'executable', program: 'C:\\bin\\claude.exe' }, args: [], auth_env_names: [], extra_env: [], client_fs: false }] };
       case 'task_create': return createTask(args ?? {});
+      case 'review_findings': return { verdict: null, reviewer: null, failure: null };
       case 'environment_report': throw { code: 'internal', message: 'not under test' };
       case 'task_sessions': return sessionsOf[String(args?.taskId)] ?? [];
       case 'transcript_page': return {
@@ -323,6 +325,18 @@ describe('desktop shell (Tauri mode)', () => {
     expect(settings.textContent).toContain('Beta repo');
   });
 
+  it('the Checks panel link opens Settings → Checks on the project of the task', async () => {
+    const page = await render();
+    await click(button(page, 'Beta repo'));
+    await click(sidebarTask(page, 'Beta task'));
+    await click(button(page, 'Checks'));
+    await click(button(page, 'stub check settings'));
+    const settings = q(page, '[data-settings-view]')!;
+    expect(settings.querySelector('#settings-section-title')!.textContent).toBe('Checks');
+    expect(settings.querySelector<HTMLSelectElement>('[data-checks-project]')!.value).toBe('p2');
+    expect(calls('checks_load')[0]![1]).toEqual({ projectId: 'p2' });
+  });
+
   it('the Settings button is enabled and opens Settings on its first section', async () => {
     const page = await render();
     const settingsButton = [...page.querySelectorAll<HTMLButtonElement>('.sidebar-bottom button')][0]!;
@@ -357,6 +371,19 @@ describe('desktop shell (Tauri mode)', () => {
     await click(sidebarTask(page, 'Crashed one'));
     expect(q(page, '.interrupted-notice')).not.toBeNull();
     expect(button(page, 'Resume task')).toBeDefined();
+  });
+
+  it('shows why a failed task stopped, next to Retry task', async () => {
+    data.tasks = [...data.tasks, { ...task('t5', 'p1', 'failed', 'Not signed in'), failure: { code: 'auth_required', detail: 'agent returned error -32000' } }];
+    const page = await render();
+    await click(sidebarTask(page, 'Not signed in'));
+    const notice = q(page, '.failed-notice')!;
+    expect(notice.textContent).toContain(t('en-US', 'tasks.failed.auth_required'));
+    expect(notice.textContent).toContain('Details: agent returned error -32000');
+    expect(notice.textContent).toContain(t('en-US', 'tasks.failed.next.signIn'));
+    expect(button(page, 'Retry task')).toBeDefined();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(q(page, '.failed-notice')).toBeNull();
   });
 
   it('shows the state as text in the task header', async () => {
@@ -991,12 +1018,83 @@ describe('desktop shell (Tauri mode)', () => {
     expect(sidebarTask(page, 'Late task')).toBeDefined();
   });
 
-  it('review_task_core_preview: a task in review has TaskActions and exactly the Changes, Checks and Acceptance tabs', async () => {
+  it('a task in review opens Findings by itself, also with the Inspector closed, and reads that task\'s review', async () => {
+    data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    expect(q(page, '.findings-panel')).toBeNull();
+    expect(calls('review_findings')).toHaveLength(0);
+    await click(button(page, 'Toggle details'));
+    expect(q(page, '.inspector')).toBeNull();
+    await click(sidebarTask(page, 'Reviewing'));
+    expect(q(page, '.task-actions')).not.toBeNull();
+    expect([...page.querySelectorAll('[role="tab"]')].map(t => t.textContent)).toEqual(['Changes', 'Checks', 'Acceptance', 'Findings']);
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Findings');
+    expect(q(page, '.inspector .findings-panel')?.textContent).toContain('No review yet');
+    expect(calls('review_findings')[0]).toEqual(['review_findings', { taskId: 't6' }]);
+  });
+
+  it('a task entering review switches the open Inspector to Findings; other states keep the chosen tab', async () => {
+    const page = await render();
+    await click(sidebarTask(page, 'Fix login'));
+    await click(button(page, 'Checks'));
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Checks');
+    data.tasks = data.tasks.map(t => t.task_id === 't1' ? { ...t, state: 'review' as const } : t);
+    await click(button(page, 'Pause'));
+    await flush();
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Findings');
+    await click(button(page, 'Changes'));
+    await click(button(page, 'Pause'));
+    await flush();
+    expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Changes');
+  });
+
+  it('a half-written send-back note survives switching tabs and closing the Inspector', async () => {
     data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
     const page = await render();
     await click(sidebarTask(page, 'Reviewing'));
-    expect(q(page, '.task-actions')).not.toBeNull();
-    expect([...page.querySelectorAll('[role="tab"]')].map(t => t.textContent)).toEqual(['Changes', 'Checks', 'Acceptance']);
+    const note = () => q(page, '.findings-panel textarea') as HTMLTextAreaElement;
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    await act(async () => { set.call(note(), 'half written'); note().dispatchEvent(new Event('input', { bubbles: true })); });
+    await click(button(page, 'Changes'));
+    await click(button(page, 'Findings'));
+    expect(note().value).toBe('half written');
+    await click(button(page, 'Toggle details'));
+    expect(q(page, '.inspector')).toBeNull();
+    await click(button(page, 'Toggle details'));
+    await click(button(page, 'Findings'));
+    expect(note().value).toBe('half written');
+  });
+
+  it('a sent note is not offered again after a tab switch, and the next stay in review can send one', async () => {
+    data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
+    const page = await render();
+    await click(sidebarTask(page, 'Reviewing'));
+    const note = () => q(page, '.findings-panel textarea') as HTMLTextAreaElement;
+    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    const type = (text: string) => act(async () => { set.call(note(), text); note().dispatchEvent(new Event('input', { bubbles: true })); });
+    const moveTo = async (state: 'running' | 'review') => {
+      data.tasks = data.tasks.map(t => t.task_id === 't6' ? { ...t, state } : t);
+      await click(button(page, 'Pause')); // reads the list again
+      await flush();
+    };
+    await type('please fix');
+    await click(button(page, 'Send back'));
+    await click(button(page, 'Changes'));
+    await click(button(page, 'Findings'));
+    await flush();
+    expect(note().value).toBe('');
+    await type('again');
+    expect((button(page, 'Send back') as HTMLButtonElement).disabled).toBe(true);
+    await type('');
+    expect(calls('review_send_back')).toEqual([['review_send_back', { taskId: 't6', note: 'please fix' }]]);
+    // The panel is not mounted while the task runs and comes back.
+    await click(button(page, 'Changes'));
+    await moveTo('running');
+    expect(q(page, '.findings-panel')).toBeNull();
+    await moveTo('review');
+    await type('second round');
+    expect((button(page, 'Send back') as HTMLButtonElement).disabled).toBe(false);
   });
 
   it('canDefine is true only in queued, preparing and running', async () => {
@@ -1009,6 +1107,7 @@ describe('desktop shell (Tauri mode)', () => {
     await click(button(page, 'Acceptance'));
     for (const state of TASK_STATES) {
       await click(sidebarTask(page, `[${state}]`));
+      await click(button(page, 'Acceptance')); // `review` switches to Findings by itself
       expect(q(page, '[data-testid="acceptance"]')!.dataset.canDefine, state).toBe(['queued', 'preparing', 'running'].includes(state) ? 'true' : 'false');
       expect(q(page, '[data-testid="acceptance"]')!.dataset.taskState).toBe(state);
     }

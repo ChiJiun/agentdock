@@ -362,7 +362,7 @@ describe('CreateTaskForm', () => {
     expect(page.querySelector('label[for="create-task-agent"]')).toBeNull();
   });
 
-  it('offers "Reload agents" when the list cannot be read, and again after adapter_unavailable', async () => {
+  it('offers "Reload agents" when the list cannot be read, and again after a refused adapter', async () => {
     let listFails = true;
     tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
       if (command === 'adapters_list') {
@@ -381,10 +381,13 @@ describe('CreateTaskForm', () => {
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
     expect(select(page, 'agent').value).toBe('claude');
     expect(reload(page)).toBeUndefined();
-    create = () => { throw { code: 'adapter_unavailable', message: 'x' }; };
     await typeObjective(page, 'Go');
-    await act(async () => { createButton(page).click(); });
-    expect(reload(page)).toBeDefined();
+    for (const code of ['adapter_not_allowed', 'adapter_terms_unconfirmed', 'adapter_unavailable'] as const) {
+      create = () => { throw { code, message: 'x' }; };
+      await act(async () => { createButton(page).click(); });
+      expect(page.querySelector('[role="alert"]')!.textContent).toBe(catalogs['en-US'][`tasks.error.${code}`]);
+      expect(reload(page), code).toBeDefined();
+    }
     await act(async () => { reload(page)!.click(); });
     await act(async () => { await new Promise(r => setTimeout(r, 0)); });
     expect(tauri.invoke.mock.calls.filter(c => c[0] === 'adapters_list')).toHaveLength(3);

@@ -70,6 +70,8 @@ export interface ApprovalView {
   marker_lookalike: boolean;
   /** The card cannot show all of what runs (the command, its original or a location was cut, or the request carries content, a location or a number the card cannot show): the backend refuses to approve (`incomplete`); only Deny. */
   incomplete: boolean;
+  /** The agent's own review (`_meta.antigravity.autoReview`), redacted: shown as text, never a decision (P3-12). */
+  agent_review?: string;
   /** Sent back with the decision. For ACP requests NOT the event's `operation_fingerprint`: a per-process keyed hash that also binds the raw input. */
   operation_fingerprint: string;     // 64 lowercase hex
   expires_at?: string;               // RFC 3339
@@ -114,6 +116,7 @@ export function isApprovalView(v: unknown): v is ApprovalView {
     typeof v.locations_redacted === 'boolean' &&
     typeof v.marker_lookalike === 'boolean' &&
     typeof v.incomplete === 'boolean' &&
+    optional(v.agent_review, isString) &&
     isString(v.operation_fingerprint) && FINGERPRINT.test(v.operation_fingerprint) &&
     optional(v.expires_at, isString) &&
     typeof v.user_only === 'boolean' &&

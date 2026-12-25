@@ -39,6 +39,7 @@ pub mod config_snapshot;
 mod error;
 pub mod guarded;
 mod lookalike;
+mod mode_guard;
 pub mod projects;
 pub mod publish;
 pub mod publish_pr;
@@ -53,15 +54,18 @@ pub use approvals::{
 };
 pub use card_text::Segment;
 pub use client_fs::{agent_config_paths, ClientFsService, FsDenyReason};
-pub use error::OrchestratorError;
+pub use error::{DispatchRefusal, OrchestratorError};
 pub use guarded::{EffectOutcome, GuardError, OperationRequest};
 pub use publish::{PublishError, PublishService, Reconciliation};
 pub use publish_pr::{GitHubAccess, PrPreview, PrRequest, PublishedPr};
 pub use session_runtime::{
-    BoxFut, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig, SessionRuntime,
+    BoxFut, DispatchGate, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig,
+    SessionRuntime,
 };
 pub use tasks::{
-    AdapterLookup, NewTask, ProjectLookup, ProjectServices, TaskDeps, TaskError, TaskService,
-    TaskSettings, TaskTestHooks,
+    AdapterLookup, NewTask, ProjectLookup, ProjectServices, ProjectUnavailable, TaskDeps,
+    TaskError, TaskFailureCode, TaskService, TaskSettings, TaskTestHooks,
 };
+#[doc(hidden)]
+pub use tasks::{ReviewFault, ShutdownSite};
 pub use trust_gate::{TrustError, TrustGate, TrustReport};

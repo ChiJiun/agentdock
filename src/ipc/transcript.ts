@@ -53,6 +53,8 @@ export interface TaskSessionView {
   supersedes_session_id?: string;
   outcome?: string;
   live: boolean;
+  /** A prompt was handed over whose turn has not started; `task_stop_turn` withdraws it. */
+  prompt_waiting?: boolean;
 }
 
 export function transcriptErrorKey(code: TranscriptErrorCode): MessageKey {
@@ -87,7 +89,8 @@ export function isTranscriptPage(v: unknown): v is TranscriptPage {
 export function isTaskSessionView(v: unknown): v is TaskSessionView {
   return isObject(v) && typeof v.session_id === 'string' && includes(SESSION_ROLES, v.role) &&
     includes(SESSION_STATES, v.state) && typeof v.adapter_id === 'string' && typeof v.live === 'boolean' &&
-    optionalString(v.supersedes_session_id) && optionalString(v.outcome);
+    optionalString(v.supersedes_session_id) && optionalString(v.outcome) &&
+    (v.prompt_waiting === undefined || typeof v.prompt_waiting === 'boolean');
 }
 
 function requireTauri(command: string) {
