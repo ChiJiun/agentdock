@@ -437,6 +437,13 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     expect(document.getElementById(group.getAttribute('aria-describedby')!)?.textContent).toBe(catalogs['en-US']['tasks.acceptWithoutPr.body']);
   });
 
+  it('the_confirm_is_true_for_a_task_that_was_pushed_before', () => {
+    expect(catalogs['en-US']['tasks.acceptWithoutPr.body']).not.toMatch(/commits stay local|no pull request is created/);
+    expect(catalogs['en-US']['tasks.acceptWithoutPr.body']).toContain('anything pushed earlier stays as it is');
+    expect(catalogs['zh-TW']['tasks.acceptWithoutPr.body']).not.toContain('分支與 commit 只留在本機');
+    expect(catalogs['zh-TW']['tasks.acceptWithoutPr.body']).toContain('先前已推送的內容維持原狀');
+  });
+
   it('a_held_enter_on_the_confirm_button_is_ignored', async () => {
     const { page } = await render(reviewView(false));
     await click(button(page, COMPLETE));

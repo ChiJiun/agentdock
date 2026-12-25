@@ -6,7 +6,7 @@ import { reviewFindings, reviewRerun, reviewSendBack, type Finding, type Finding
 import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
 import { ipcErrorCode } from '../ipc/trust';
 import { useTaskActionRunner } from './TaskActions';
-import { useAcceptWithoutPr } from './useAcceptWithoutPr';
+import { useAcceptWithoutPr, useProceedToPr } from './useAcceptWithoutPr';
 
 /** While a reviewer is open. Store changes and task state changes also read again (see `useFindings`). */
 export const REVIEW_POLL_MS = 2000;
@@ -134,6 +134,7 @@ export function forgetSends(drafts: ReviewDrafts, inReview: (taskId: string) => 
 const DONE = {
   sent: { text: 'review.sendBack.done', state: 'running' },
   accepted: { text: 'review.accepted', state: 'completed' },
+  proceeded: { text: 'review.proceeded', state: 'pr' },
 } as const satisfies Record<string, { text: MessageKey; state: TaskView['state'] }>;
 
 type PanelProps = {
@@ -179,8 +180,16 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
       : tr('tasks.error.unknown', { message: messageOf(err) });
     return `${text} ${tr('review.error.nextStep')}`;
   };
-  const accepted = () => { setLeft(true); setDone('accepted'); invalidate(); };
-  const accept = useAcceptWithoutPr({ task, busy, disabled: blocked, run, onChanged, describeOther: describe, onAccepted: accepted });
+  const describeProceed = (err: unknown) => {
+    const text = describe(err);
+    return ipcErrorCode(err) === 'worktree_changed_after_checks' ? tr('review.error.worktreeChangedPr') : text;
+  };
+  const decided = (how: 'accepted' | 'proceeded') => { setLeft(true); setDone(how); invalidate(); };
+  // Only then can the user follow a "run the review again" or "send it back".
+  const canAct = inReview && !left && reviewer === null;
+  const mergeable = canAct && view?.verdict?.verdict === 'mergeable' && view.verdict.current;
+  const accept = useAcceptWithoutPr({ task, busy, disabled: blocked, run, onChanged, describeOther: describe, onDone: () => decided('accepted'), onOpen: () => proceed.close() });
+  const proceed = useProceedToPr({ task, busy, disabled: blocked, available: mergeable, run, onChanged, describeOther: describeProceed, onDone: () => decided('proceeded'), onOpen: () => accept.close() });
 
   const tooLong = [...note].length > NOTE_MAX_CHARS;
   const canSend = !busy && !blocked && !tooLong && note.trim() !== '';
@@ -221,8 +230,6 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
   const phase = reviewer && phaseOf(reviewer);
   const verdict = view?.verdict ?? null;
   const failure = view?.failure ?? null;
-  // Only then can the user follow a "run the review again" or "send it back".
-  const canAct = inReview && !left && reviewer === null;
   const listed = verdict !== null && verdict.blocking.length + verdict.suggestions.length > 0;
   // `current: false`: the backend sends only the findings of this stay in `review`, which the view does not tell.
   const hint = !listed ? 'review.sendBack.hint' : verdict.current ? 'review.sendBack.hintFindings' : 'review.sendBack.hintOld';
@@ -255,18 +262,20 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
       {verdict.error !== null && <p>{tr(`review.verdictError.${verdict.error}`)}</p>}
       {/* A failure gives its own next step above. */}
       {verdict.error !== null && canAct && failure === null && <p>{tr('review.verdictError.nextStep')}</p>}
-      {canAct && verdict.current && verdict.verdict === 'mergeable' && <p>{tr('review.noPrStep')}</p>}
+      {mergeable && <p>{tr('review.mergeableNext')}</p>}
       <FindingList kind="blocking" heading={tr('review.blockingList', { count: verdict.blocking.length })} tag={tr('review.tag.blocking')} findings={verdict.blocking}/>
       <FindingList kind="suggestion" heading={tr('review.suggestionList', { count: verdict.suggestions.length })} tag={tr('review.tag.suggestion')} findings={verdict.suggestions}/>
     </section>}
     {inReview && <>
+      {mergeable && <div className="composer-buttons">{proceed.trigger}</div>}
+      {proceed.panel}
       <form className="review-send-back" onSubmit={sendBack}>
         <label htmlFor={noteId}>{tr('review.sendBack.label')}</label>
         <textarea id={noteId} aria-describedby={hintId} aria-required="true" rows={4} value={note} readOnly={busy} onChange={e => { store.set(task.task_id, { ...store.get(task.task_id), note: e.target.value }); setNote(e.target.value); }}/>
         <small id={hintId}>{tr(hint)}</small>
         {tooLong && <small>{tr('tasks.error.bad_objective')}</small>}
         <div className="composer-buttons">
-          <button type="submit" className="primary-button" disabled={!canSend}>{tr('review.sendBack.submit')}</button>
+          <button type="submit" className={mergeable ? 'secondary-button' : 'primary-button'} disabled={!canSend}>{tr('review.sendBack.submit')}</button>
         </div>
       </form>
       <div className="composer-buttons">
@@ -280,9 +289,9 @@ function Panel({ task, onChanged, drafts }: PanelProps): ReactElement {
 }
 
 /**
- * The AI review of the selected task (P8-3b step 6). A `mergeable` verdict is never shown as an approval, and there is
- * no "Proceed to PR" until `PrPhasePanel` is mounted (docs/tasks/ui-mount-map.md). Keyed by task, so no answer, note
- * or confirm carries over to another task.
+ * The AI review of the selected task (P8-3b step 6). A `mergeable` verdict is never shown as an approval: it only offers
+ * "Proceed to PR", which the user confirms (P8-5c). Keyed by task, so no answer, note or confirm carries over to another
+ * task.
  */
 export function FindingsPanel(props: PanelProps) {
   return <Panel key={props.task.task_id} {...props}/>;

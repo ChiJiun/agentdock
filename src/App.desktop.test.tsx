@@ -75,13 +75,15 @@ import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import App from './App';
 import { demoProjects, demoSessions } from './demo';
+import findingsFixture from '../src-tauri/tests/fixtures/ipc/findings_view.json';
 import { DEFAULT_SETTINGS, saveLanguageSettings } from './i18n/language';
 import { t } from './i18n/messages';
 import { LAST_ADAPTER_KEY, RETRY_MS, SELECTED_PROJECT_KEY } from './DesktopApp';
 import { TASK_STATES } from './ipc/contract';
+import type { PrCiStatusView } from './ipc/ci';
 import type { ProjectView } from './ipc/projects';
 import type { TaskView } from './ipc/tasks';
-import { PR_VIEW, ciView } from './testing/prStatus';
+import { BLOCKERS, CI_STATUSES, GREEN_NOT_ACCEPTABLE, PR_VIEW, PULL_REQUEST, PUSHED_SHA, ciView, operation } from './testing/prStatus';
 import { trackTest, trackedTestSettled } from './testing/trackedTest';
 
 const it = (name: string, fn: () => unknown, timeout?: number) => baseIt(name, trackTest(fn), timeout);
@@ -1071,6 +1073,82 @@ describe('desktop shell (Tauri mode)', () => {
     await click(button(page, 'Pause'));
     await flush();
     expect(q(page, '[role="tab"][aria-selected="true"]')?.textContent).toBe('Changes');
+  });
+
+  it('"Review results" brings the findings back from another tab and from a closed Inspector, only in review', async () => {
+    data.tasks = [...data.tasks, task('t6', 'p1', 'review', 'Reviewing')];
+    const page = await render();
+    const tab = () => q(page, '[role="tab"][aria-selected="true"]')?.textContent;
+    await click(sidebarTask(page, 'Fix login'));
+    expect(button(page, 'Review results')).toBeUndefined();
+    await click(sidebarTask(page, 'Reviewing'));
+    for (const other of ['Changes', 'Checks']) {
+      await click(button(page, other));
+      expect(tab()).toBe(other);
+      await click(button(page, 'Review results'));
+      expect(tab()).toBe('Findings');
+    }
+    await click(button(page, 'Changes'));
+    await click(button(page, 'Toggle details'));
+    expect(q(page, '.inspector')).toBeNull();
+    await click(button(page, 'Review results'));
+    expect(q(page, '.inspector .findings-panel')).not.toBeNull();
+  });
+
+  it('"Proceed to PR" takes a reviewed task to the pull request panel', async () => {
+    data.tasks = [task('t6', 'p1', 'review', 'Reviewing')];
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'review_findings') return { verdict: { ...findingsFixture.view.verdict, verdict: 'mergeable', blocking: [] }, reviewer: null, failure: null };
+      if (command === 'review_proceed_to_pr') { data.tasks = [task('t6', 'p1', 'pr', 'Reviewing')]; return undefined; }
+      return base?.(command, args);
+    });
+    const page = await render();
+    await click(sidebarTask(page, 'Reviewing'));
+    expect(q(page, '.pr-phase-panel')).toBeNull();
+    await click(button(page, 'Proceed to PR'));
+    await click(button(page, 'Go to the PR step'));
+    await flush();
+    expect(calls('review_proceed_to_pr').map(c => c[1])).toEqual([{ taskId: 't6', acknowledgedIds: [] }]);
+    expect(q(page, '.pr-phase-panel')?.textContent).toContain('1. Push the branch');
+    expect(button(page, 'Review results')).toBeUndefined();
+  });
+
+  it('every state of the PR part has a way out, also for a window that has just started', async () => {
+    const lost = { ...PR_VIEW, open_operations: [operation('git_push', 'outcome_unknown')] };
+    const outside = { ...PR_VIEW, phase: { kind: 'outside' as const } };
+    const inCi = [...CI_STATUSES.map(s => ciView(s)), ...GREEN_NOT_ACCEPTABLE, ciView({ kind: 'no_checks' }, { ci_watch: 'stopped' })];
+    const stopped = (phase: 'pr' | 'ci') => ({ interruption: { reason: 'host_crashed' as const, phase } });
+    const cases: Array<[TaskView['state'], PrCiStatusView, string[], Partial<TaskView>?]> = [
+      ['pr', PR_VIEW, ['Push branch', 'Pause', 'Cancel task']],
+      ['pr', { ...PR_VIEW, can_give_up: true }, ['Push branch', 'Give up', 'Cancel task']],
+      ['pr', { ...PR_VIEW, pushed_sha: PUSHED_SHA }, ['Preview', 'Cancel task']],
+      ['pr', { ...PR_VIEW, pushed_sha: PUSHED_SHA, pull_request: PULL_REQUEST, phase: { kind: 'pr', blockers: BLOCKERS } }, ['Check again', 'Cancel task']],
+      ['pr', lost, ['Check result', 'Cancel task']],
+      ['awaiting_approval', PR_VIEW, ['Pause', 'Cancel task']],
+      ...inCi.map((view): (typeof cases)[number] => ['ci', view, ['Check again', 'Pause', 'Cancel task']]),
+      ...(['pr', 'ci'] as const).flatMap((phase): typeof cases => [
+        ['interrupted', { ...outside, open_operations: lost.open_operations }, ['Check result', 'Resume task', 'Cancel task'], stopped(phase)],
+        ['interrupted', outside, ['Resume task', 'Cancel task'], stopped(phase)],
+      ]),
+      ['failed', outside, ['Retry task'], { failure: { code: 'operation_failed' } }],
+    ];
+    let shown: PrCiStatusView = PR_VIEW;
+    const base = tauri.invoke.getMockImplementation();
+    tauri.invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) =>
+      command === 'task_pr_status' ? shown : base?.(command, args));
+    for (const [n, [state, view, exits, extra]] of cases.entries()) {
+      shown = view;
+      data.tasks = [{ ...task(`x${n}`, 'p1', state, `Case ${n}`), ...extra }];
+      const page = await render();
+      const name = `${n} ${state} ${JSON.stringify(view.phase)}`;
+      await click(sidebarTask(page, `Case ${n}`));
+      for (const exit of exits) expect(button(page, exit)?.disabled, `${name}: ${exit}`).toBe(false);
+      if (state === 'ci') expect(page.querySelector<HTMLTextAreaElement>('.pr-phase-panel .review-send-back textarea')?.readOnly, name).toBe(false);
+      if (state === 'awaiting_approval') expect(q(page, '[data-testid="approvals"]')?.dataset.task).toBe(`x${n}`);
+      act(() => root?.unmount());
+      container!.remove();
+    }
   });
 
   it('a half-written send-back note survives switching tabs and closing the Inspector', async () => {

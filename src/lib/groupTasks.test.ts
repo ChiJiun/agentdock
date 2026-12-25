@@ -63,9 +63,10 @@ describe('groupTasks', () => {
     expect(groupNames(view('cancelled'))).toEqual(['done']);
   });
 
-  it('review_is_needs_you_before_p8_5c: review always needs the user', () => {
-    for (const reason of [null, ...ATTENTION_REASONS, 'running_in_background' as AttentionReason]) {
-      expect(groupNames(view('review', reason)), String(reason)).toEqual(['needs_you']);
+  it('review needs the user only when the backend says so, not while a reviewer works', () => {
+    expect(groupNames(view('review', 'phase_decision_pending'))).toEqual(['needs_you']);
+    for (const reason of ATTENTION_REASONS) {
+      expect(groupNames(view('review', reason)), reason).toEqual([BACKGROUND.includes(reason) ? 'running' : 'needs_you']);
     }
   });
 });

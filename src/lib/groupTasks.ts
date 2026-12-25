@@ -10,17 +10,14 @@ const BACKGROUND_REASONS: ReadonlySet<AttentionReason> = new Set<AttentionReason
   'queued', 'workflow_step', 'agent_working', 'paused', 'waiting_for_reset',
 ]);
 
-/**
- * `review` is always `needs_you` until P8-5c mounts the findings panel: nothing else moves it on
- * (P8-5 §1 "Core preview rule"). A new `TaskState` without an entry fails `npm run typecheck`.
- */
+/** A new `TaskState` without an entry fails `npm run typecheck`. */
 const BY_STATE: Record<TaskState, TaskGroup | 'attention'> = {
   queued: 'attention',
   preparing: 'attention',
   running: 'attention',
   awaiting_approval: 'needs_you',
   verifying: 'attention',
-  review: 'needs_you',
+  review: 'attention',
   pr: 'attention',
   ci: 'attention',
   completed: 'done',
