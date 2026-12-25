@@ -496,6 +496,9 @@ pub(crate) struct Inner {
     /// Why the task's last review round ended without a usable verdict. Written and removed only
     /// under the task lock (`review_view.rs`).
     pub(crate) review_failures: Mutex<HashMap<TaskId, review_view::ReviewFailure>>,
+    /// What the task's last `publish_gate` found, with the PR round (`pr_round_start_seq`) it
+    /// was found in; no entry after one that passed (`pr_phase.rs`).
+    pub(crate) publish_blockers: Mutex<HashMap<TaskId, (i64, Vec<PublishBlocker>)>>,
     /// What the user chose at creation, kept for this process. After a restart the adapter comes
     /// from `task.created`, else (an event written before it carried one) from the task's latest
     /// session (`scheduler::adapter_of`); the issue title is not known.
@@ -688,6 +691,7 @@ impl TaskService {
                 verify_holds: Mutex::new(HashMap::new()),
                 reviews_in_flight: Mutex::new(HashMap::new()),
                 review_failures: Mutex::new(HashMap::new()),
+                publish_blockers: Mutex::new(HashMap::new()),
                 meta: Mutex::new(HashMap::new()),
                 tick_lock: tokio::sync::Mutex::new(()),
                 scheduling_held: AtomicBool::new(false),

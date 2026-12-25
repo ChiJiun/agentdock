@@ -17,11 +17,13 @@ use agentdock_core::{
 };
 use agentdock_integrations::git::Git;
 use agentdock_integrations::github::read::IssueRow;
+use agentdock_integrations::github::Gh;
 use agentdock_integrations::worktree::WorktreeManager;
 use agentdock_orchestrator::checks::CheckService;
 use agentdock_orchestrator::{
-    ApprovalService, NewTask, ProjectServices, ProjectUnavailable, PublishService, SessionConfig,
-    SystemClock, TaskDeps, TaskService, TaskSettings, TaskTestHooks, TrustGate, DEFAULT_ACP_TTL,
+    ApprovalService, GitHubAccess, NewTask, ProjectServices, ProjectUnavailable, PublishService,
+    SessionConfig, SystemClock, TaskDeps, TaskService, TaskSettings, TaskTestHooks, TrustGate,
+    DEFAULT_ACP_TTL,
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::trust::TrustStatus;
@@ -168,6 +170,8 @@ pub struct Fx {
     pub adapter_gone: Arc<AtomicBool>,
     pub launched: Arc<Mutex<Vec<Launched>>>,
     pub settings: TaskSettings,
+    /// The `gh` of the services [`Fx::build`] makes next (`pr_fx.rs` sets a fake one).
+    pub gh: Option<Gh>,
     /// Declared last: the store is closed before the directory is removed.
     pub dir: TempDir,
 }
@@ -259,6 +263,7 @@ impl Fx {
                 max_parallel_tasks: opts.max_parallel,
                 max_repair_rounds: 3,
             },
+            gh: None,
             dir,
         };
         fx.svc = Some(fx.build(opts.hooks));
@@ -282,6 +287,25 @@ impl Fx {
             let (owner, repo) = (owner.clone(), repo.clone());
             Arc::new(move |p: &ProjectId| (*p == owner).then(|| repo.clone()))
         };
+        let mut publish = PublishService::new(
+            self.store.clone(),
+            approvals.clone(),
+            self.mgr.clone(),
+            self.git.clone(),
+            self.redactor.clone(),
+            repo_of.clone(),
+        );
+        if let Some(gh) = self.gh.clone() {
+            publish = publish.with_github(GitHubAccess {
+                gh,
+                // Never the developer's GH_TOKEN: only what a process needs to start.
+                host_env: ["PATH", "SystemRoot", "TEMP", "TMP", "TMPDIR"]
+                    .into_iter()
+                    .filter_map(|n| Some((n.to_owned(), std::env::var(n).ok()?)))
+                    .collect(),
+                body_dir: self.app_data.join("pr 內文"),
+            });
+        }
         let services = Arc::new(ProjectServices {
             repo,
             worktrees: self.mgr.clone(),
@@ -293,16 +317,9 @@ impl Fx {
                 self.mgr.clone(),
                 self.git.clone(),
                 self.app_data.join("checks.json"),
-                repo_of.clone(),
-            ),
-            publish: Arc::new(PublishService::new(
-                self.store.clone(),
-                approvals.clone(),
-                self.mgr.clone(),
-                self.git.clone(),
-                self.redactor.clone(),
                 repo_of,
-            )),
+            ),
+            publish: Arc::new(publish),
         });
         let (adapter, gone) = (self.adapter.clone(), self.adapter_gone.clone());
         let launched = self.launched.clone();

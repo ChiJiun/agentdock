@@ -1084,4 +1084,5 @@ pub fn applied_rules(evs: &[&EventEnvelope]) -> BTreeSet<String> {
         .flat_map(|e| e.redaction.applied_rules.iter().cloned())
         .collect()
 }
+pub mod pr_fx;
 pub mod task_fx;
