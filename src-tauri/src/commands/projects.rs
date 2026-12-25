@@ -2,18 +2,19 @@
 //! (`ProjectService`); the frontend only sends what the user typed.
 //!
 //! IPC error codes (stable snake_case, mirrored by `src-tauri/tests/fixtures/ipc/project_view.json`
-//! `error_codes`): one per [`ProjectError`] variant, see [`project_error_code`]; a malformed
-//! project id is `unknown_project`. Messages never contain a remote URL or file contents.
+//! `error_codes`): one per [`ProjectError`] variant, see [`project_error_code`], then the codes of a
+//! registration with a tier (`crate::commands::project_tier`); a malformed project id is
+//! `unknown_project`. Messages never contain a remote URL or file contents.
 
 use std::sync::Arc;
 
 use agentdock_core::ProjectId;
 use agentdock_integrations::git::GitError;
-use agentdock_orchestrator::project_tier::TierError;
 use agentdock_orchestrator::projects::{ProjectError, RegisterProject};
 use agentdock_store::ProjectRow;
 use serde::Serialize;
 
+use crate::commands::project_tier::{confirmed_tier, tier_error};
 use crate::commands::{when_ready, IpcError};
 use crate::state::AppState;
 
@@ -62,7 +63,7 @@ pub fn project_error_code(err: &ProjectError) -> &'static str {
     }
 }
 
-fn project_error(err: ProjectError) -> IpcError {
+pub(crate) fn project_error(err: ProjectError) -> IpcError {
     // Git and store errors may quote stderr or SQL text: a fixed message instead.
     let message = match &err {
         // Key names only (never values or the config file path), e.g. `remote.origin.url` of a
@@ -85,16 +86,6 @@ fn project_error(err: ProjectError) -> IpcError {
     }
 }
 
-/// The command sends no tier yet, so `register` gives a `ProjectError` or a store error; the other
-/// variants get their own codes when it does (P2-10b).
-fn register_error(err: TierError) -> IpcError {
-    project_error(match err {
-        TierError::Project(e) => e,
-        TierError::Store(e) => ProjectError::Store(e),
-        other => ProjectError::Store(agentdock_store::Error::Rejected(other.to_string())),
-    })
-}
-
 /// Live projects, ordered by name.
 #[tauri::command]
 pub async fn projects_list(
@@ -112,30 +103,38 @@ pub(crate) async fn projects_list_in(state: &AppState) -> Result<Vec<ProjectView
     .await
 }
 
+/// `policy_tier`, `shown_digest` and `confirm_lower` are the user's choice after
+/// `project_tier_preview`; without `policy_tier` the project gets the default tier or keeps the
+/// tier of the project removed from this folder.
 #[tauri::command]
 pub async fn project_register(
     state: tauri::State<'_, AppState>,
     path: String,
     name: Option<String>,
+    policy_tier: Option<u8>,
+    shown_digest: Option<String>,
+    confirm_lower: Option<bool>,
 ) -> Result<ProjectView, IpcError> {
-    project_register_in(&state, path, name).await
+    project_register_in(&state, path, name, policy_tier, shown_digest, confirm_lower).await
 }
 
 pub(crate) async fn project_register_in(
     state: &AppState,
     path: String,
     name: Option<String>,
+    policy_tier: Option<u8>,
+    shown_digest: Option<String>,
+    confirm_lower: Option<bool>,
 ) -> Result<ProjectView, IpcError> {
     let ready = state.ready()?;
+    let tier = policy_tier
+        .map(|tier| confirmed_tier(tier, shown_digest, confirm_lower))
+        .transpose()?;
     let id = ready
         .project_registry
-        .register(RegisterProject {
-            path,
-            name,
-            tier: None,
-        })
+        .register(RegisterProject { path, name, tier })
         .await
-        .map_err(register_error)?;
+        .map_err(tier_error)?;
     let store = Arc::clone(&ready.store);
     when_ready(state, move || match store.project(&id) {
         Ok(Some(row)) => Ok(ProjectView::from(&row)),
@@ -169,6 +168,9 @@ pub(crate) async fn project_remove_in(state: &AppState, project_id: &str) -> Res
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::commands::project_tier::tier_error_code;
+    use agentdock_orchestrator::project_tier::TierError;
+    use agentdock_orchestrator::TrustError;
 
     fn fixture() -> serde_json::Value {
         serde_json::from_str(include_str!("../../tests/fixtures/ipc/project_view.json")).unwrap()
@@ -225,7 +227,18 @@ mod tests {
         for (i, e) in all.iter().enumerate() {
             assert_eq!(position(e), i);
         }
-        let codes: Vec<&str> = all.iter().map(project_error_code).collect();
+        let mut codes: Vec<&str> = all.iter().map(project_error_code).collect();
+        // What a registration with a tier adds; `tier_unchanged` cannot happen there.
+        codes.extend(
+            [
+                TierError::AssessmentChanged,
+                TierError::LowerNotConfirmed,
+                TierError::Trust(TrustError::Store("x".into())),
+            ]
+            .iter()
+            .map(tier_error_code),
+        );
+        codes.push("bad_tier");
         assert_eq!(fixture()["error_codes"], serde_json::json!(codes));
 
         let secret = "https://user:ghp_secret@example.invalid/o/r.git";

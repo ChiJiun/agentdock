@@ -1,0 +1,44 @@
+{
+  "view": {
+    "current": 2,
+    "suggested": 3,
+    "detector": 3,
+    "conflict": true,
+    "upgrade_suggested": true,
+    "rules_version": "builtin-2",
+    "evidence": [
+      {
+        "rule_id": "builtin.payments_auth",
+        "signal": "dependency",
+        "tier": 3,
+        "path": "web/package.json",
+        "detail": "npm: stripe"
+      },
+      {
+        "rule_id": "declaration",
+        "signal": "declaration",
+        "tier": 0,
+        "path": ".agentdock/policy.json"
+      }
+    ],
+    "evidence_truncated": false,
+    "listing_truncated": true,
+    "declaration": {
+      "status": "valid",
+      "tier": 0,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    "declaration_reason": "只有文件 <b>docs</b>",
+    "digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  },
+  "error_codes": [
+    "unknown_project",
+    "assessment_changed",
+    "lower_not_confirmed",
+    "tier_unchanged",
+    "not_found",
+    "trust_failed",
+    "store_failed",
+    "bad_tier"
+  ]
+}

@@ -13,6 +13,7 @@ pub mod dogfood;
 pub mod environment;
 pub mod legacy_data;
 pub mod policy_settings;
+pub mod project_tier;
 pub mod projects;
 pub mod publish;
 pub mod review;
@@ -556,7 +557,10 @@ mod tests {
             let missing = dir.join("missing").display().to_string();
             for err in [
                 block_on(projects::projects_list_in(&state)).unwrap_err(),
-                block_on(projects::project_register_in(&state, missing, None)).unwrap_err(),
+                block_on(projects::project_register_in(
+                    &state, missing, None, None, None, None,
+                ))
+                .unwrap_err(),
                 block_on(projects::project_remove_in(&state, "prj_x")).unwrap_err(),
             ] {
                 assert_eq!(err.code, code);
@@ -585,7 +589,10 @@ mod tests {
             .unwrap()
             .is_empty());
         let missing = dir.join("missing").display().to_string();
-        let err = block_on(projects::project_register_in(&ready, missing, None)).unwrap_err();
+        let err = block_on(projects::project_register_in(
+            &ready, missing, None, None, None, None,
+        ))
+        .unwrap_err();
         assert_eq!(err.code, "not_found");
         let err = block_on(projects::project_remove_in(&ready, "prj_x")).unwrap_err();
         assert_eq!(err.code, "unknown_project");

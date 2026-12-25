@@ -18,6 +18,10 @@
     "bad_name",
     "untrusted_repo_config",
     "git_failed",
-    "store_failed"
+    "store_failed",
+    "assessment_changed",
+    "lower_not_confirmed",
+    "trust_failed",
+    "bad_tier"
   ]
 }
