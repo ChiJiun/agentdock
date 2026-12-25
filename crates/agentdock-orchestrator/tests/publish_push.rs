@@ -50,8 +50,10 @@ use serde_json::json;
 use tokio::sync::Notify;
 
 const HELPER_URL: &str = "https://agentdock.invalid/";
-/// In the test HOME, included by its global config; written by one test, so it starts missing.
-const REWRITES: &str = "rewrites.gitconfig";
+/// In the test HOME, included by its global config only for repositories below a directory whose
+/// name contains this: git of a parallel test never opens the file while its test writes it (git
+/// for Windows fails with "Permission denied" when it meets a file being replaced).
+const REPOINTED: &str = "repointed insteadOf";
 const TOKEN: &str = "ghp_000000000000000000000000000000000000";
 /// Bound on waits; generous because a loaded Windows host can take seconds per git call.
 const LONG: Duration = Duration::from_secs(300);
@@ -83,18 +85,6 @@ fn remove_dir_retrying(dir: &Path) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while dir.exists() && std::fs::remove_dir_all(dir).is_err() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Replaces a config file that git processes of parallel tests may be reading: they see the old
-/// text or the new one, never a truncated file. Windows refuses while a reader holds it.
-fn replace_shared(file: &Path, text: &str) {
-    let new = file.with_extension("new");
-    std::fs::write(&new, text).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while let Err(e) = std::fs::rename(&new, file) {
-        assert!(Instant::now() < deadline, "{e}");
-        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -140,7 +130,7 @@ fn home() -> Arc<Home> {
             "[user]\n\tname = t\n\temail = t@example.invalid\n[commit]\n\tgpgsign = false\n\
              [url \"agentdocktest::\"]\n\tinsteadOf = {HELPER_URL}\n\
              [core]\n\tsshCommand = \"sh '{}'\"\n[ssh]\n\tvariant = simple\n\
-             [include]\n\tpath = {REWRITES}\n",
+             [includeIf \"gitdir:*{REPOINTED}*/\"]\n\tpath = \"{REPOINTED}.gitconfig\"\n",
             fwd(&ssh)
         ),
     )
@@ -1232,10 +1222,10 @@ async fn origin_repointed_after_approval_pushes_nothing() {
                     "[url \"agentdocktest::{key}\"]\n\tinsteadOf = {}\n",
                     fx.origin_url()
                 );
-                let file = fx.home.dir.join(REWRITES);
+                let file = fx.home.dir.join(format!("{REPOINTED}.gitconfig"));
                 let hook: EffectHook = Arc::new(move |at| {
                     if at == EffectPoint::BeforePush {
-                        replace_shared(&file, &rewrite);
+                        std::fs::write(&file, &rewrite).unwrap();
                     }
                     Box::pin(async {})
                 });

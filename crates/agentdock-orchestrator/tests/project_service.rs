@@ -21,15 +21,25 @@ use agentdock_store::{OpenOptions, ProjectRow, Store};
 use common::{all_events, append_to, assert_replays, task_change, TempDir};
 
 static GIT_HOME: OnceLock<PathBuf> = OnceLock::new();
+/// The global config rewrites `agentdock-test-gh:` to a URL with this password.
+const INSTEAD_OF_SECRET: &str = "s3cr3tPassw0rdXYZ";
 
-/// Points git's user configuration at a private empty directory, once per test process.
+/// Points git's user configuration at a private directory, once per test process. Nothing writes
+/// it afterwards: git of parallel tests reads it.
 fn isolate_git_env() {
     GIT_HOME.get_or_init(|| {
         let home = TempDir::new("home");
         let path = home.path().to_path_buf();
         std::mem::forget(home);
         let global = path.join(".gitconfig");
-        std::fs::write(&global, "").unwrap();
+        std::fs::write(
+            &global,
+            format!(
+                "[url \"https:///someone:{INSTEAD_OF_SECRET}@h.example/\"]\n\
+                 \tinsteadOf = \"agentdock-test-gh:\"\n"
+            ),
+        )
+        .unwrap();
         for key in ["HOME", "USERPROFILE", "XDG_CONFIG_HOME", "GNUPGHOME"] {
             std::env::set_var(key, &path);
         }
@@ -425,17 +435,8 @@ async fn remote_userinfo_stripped() {
 async fn insteadof_rewrite_never_records_credentials() {
     let f = fx("insteadof");
     let repo = repo(&f.root.join("repo"));
-    let secret = "s3cr3tPassw0rdXYZ";
-    let base = format!("https:///someone:{secret}@h.example/");
-    git_ok(
-        &repo,
-        &[
-            "config",
-            "--global",
-            &format!("url.{base}.insteadOf"),
-            "agentdock-test-gh:",
-        ],
-    );
+    let key = format!("url.https:///someone:{INSTEAD_OF_SECRET}@h.example/.insteadOf");
+    git_ok(&repo, &["config", "--global", "--get", &key]);
     git_ok(
         &repo,
         &["remote", "add", "origin", "agentdock-test-gh:o/r.git"],
@@ -446,7 +447,7 @@ async fn insteadof_rewrite_never_records_credentials() {
     assert_eq!(evs.len(), 1);
     for ev in evs {
         let json = serde_json::to_string(&ev).unwrap();
-        assert!(!json.contains(secret), "{json}");
+        assert!(!json.contains(INSTEAD_OF_SECRET), "{json}");
         assert!(!json.contains("someone"), "{json}");
     }
 }
