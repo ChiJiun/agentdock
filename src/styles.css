@@ -1707,6 +1707,13 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .pr-phase-panel ul { display:flex; flex-direction:column; gap:8px; margin:0; padding-left:18px }
 .pr-phase-panel code, .pr-evidence { overflow-wrap:anywhere }
 .pr-evidence { white-space:pre-wrap }
+.pr-form, .pr-preview { display:flex; flex-direction:column; gap:8px }
+.pr-form textarea { resize:vertical; font:inherit }
+.pr-preview:focus-visible { outline:2px solid #b4d6a5; outline-offset:2px }
+.pr-preview dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 12px; margin:0 }
+.pr-preview dd { margin:0; min-width:0; overflow-wrap:anywhere }
+.pr-preview pre { max-height:320px; margin:0; padding:8px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; border:1px solid #34403a; border-radius:8px }
+.pr-preview-hidden { color:#e0a58f }
 .pr-steps { display:flex; flex-wrap:wrap; gap:6px 18px; margin:0; padding:0; list-style:none }
 .pr-steps [aria-current] { font-weight:600 }
 .pr-step-state { color:#9fb0a4; font-weight:400 }

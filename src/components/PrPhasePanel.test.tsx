@@ -13,7 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import publishFixture from '../../src-tauri/tests/fixtures/ipc/publish_view.json';
 import taskFixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import { PrPhasePanel } from './PrPhasePanel';
-import { notePrTasks, showsPrPanel, type PrWorks } from './prWorks';
+import { notePrTasks, showsPrPanel, startPrCommand, type PrWorks } from './prWorks';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { t } from '../i18n/messages';
@@ -126,6 +126,39 @@ describe('which tasks have a panel', () => {
       notePrTasks(works, [task(state)]);
       expect(showsPrPanel(works, task(state)), `${state} after running`).toBe(false);
     }
+  });
+
+  it('a_running_command_is_remembered_but_shows_no_panel_outside_the_pr_part', async () => {
+    const wait = deferred();
+    notePrTasks(works, [task('pr')]);
+    startPrCommand(works, ID, { kind: 'push', family: 'publish' }, async () => { await wait.promise; return undefined; }, onChanged);
+    const { sending } = works.get(ID)!;
+    expect(sending).toBeDefined();
+    for (const left of [task('running'), task('cancelled'), task('interrupted', { interruption: { reason: 'user_paused', phase: 'running' } })]) {
+      notePrTasks(works, [left]);
+      expect(showsPrPanel(works, left), left.state).toBe(false);
+      expect(works.get(ID)?.sending, left.state).toBe(sending);
+    }
+    notePrTasks(works, [task('pr')]);
+    expect(works.get(ID)?.sending).toBe(sending);
+    const second = vi.fn();
+    startPrCommand(works, ID, { kind: 'push', family: 'publish' }, second, onChanged);
+    expect(second).not.toHaveBeenCalled();
+    wait.resolve(undefined);
+    await sending!.done;
+    notePrTasks(works, [task('running')]);
+    expect(works.has(ID)).toBe(false);
+  });
+
+  it('a_status_outside_the_pr_part_shows_nothing', async () => {
+    await show(task());
+    expect(panel()).not.toBeNull();
+    status = outside(PR_VIEW, 'awaiting_approval');
+    await show(task('awaiting_approval'));
+    expect(panel()).toBeNull();
+    status = outside(PR_VIEW, 'running');
+    await show(task());
+    expect(panel()).toBeNull();
   });
 });
 
@@ -240,6 +273,21 @@ describe('push', () => {
     expect(button('Push branch')!.disabled).toBe(false);
   });
 
+  it('an_answer_asked_for_before_the_command_ended_does_not_turn_them_on', async () => {
+    handlers.task_push = () => { throw refusal('worktree_dirty'); };
+    await show(task());
+    const early = deferred();
+    status = () => early.promise;
+    await storeChanged();
+    await click(button('Push branch'));
+    const late = deferred();
+    status = () => late.promise;
+    await act(async () => early.resolve(PR_VIEW));
+    expect(button('Push branch')!.disabled).toBe(true);
+    await act(async () => late.resolve(PR_VIEW));
+    expect(button('Push branch')!.disabled).toBe(false);
+  });
+
   it('same_commit_push_is_not_shown_as_success', async () => {
     handlers.task_push = () => ({ ...publishFixture.views.push, already_pushed: true });
     await show(task());
@@ -255,6 +303,11 @@ describe('push', () => {
     await show(task());
     expect(text()).toContain('Pushing…');
     expect(steps()[0]).toBe('In progress');
+    expect(button('Push branch')).toBeUndefined();
+    status = { ...PR_VIEW, open_operations: [operation('git_push', 'recorded')] };
+    await storeChanged();
+    expect(text()).toContain('Waiting for your approval below.');
+    expect(button('Push branch')).toBeUndefined();
     status = { ...PUSHED, open_operations: [operation('pr_create', 'recorded')] };
     await storeChanged();
     expect(text()).toContain('Waiting for your approval below.');
@@ -370,6 +423,18 @@ describe('pull request and CI', () => {
     await storeChanged();
     expect(text()).not.toContain('is a draft');
     expect(text()).toContain('has not been checked yet');
+  });
+
+  it('a_running_command_turns_every_command_off', async () => {
+    const wait = deferred();
+    status = WITH_PR;
+    handlers.task_pr_check = () => wait.promise;
+    await show(task());
+    await click(button('Check again'));
+    expect(button('Check again')!.disabled).toBe(true);
+    expect(text()).toContain('Reading GitHub…');
+    await act(async () => wait.resolve(WITH_PR));
+    expect(button('Check again')!.disabled).toBe(false);
   });
 
   it('a_refused_check_uses_the_task_texts', async () => {
@@ -506,6 +571,9 @@ describe('focus', () => {
     await show(task());
     button('Push branch')!.focus();
     await click(button('Push branch'));
+    await settle();
+    expect(button('Push branch')).toBeUndefined();
+    expect(document.activeElement).toBe(panel());
     await act(async () => wait.reject(refusal('push_rejected')));
     await settle();
     expect(document.activeElement).toBe(panel()!.querySelector('[role="alert"]'));
@@ -527,5 +595,36 @@ describe('focus', () => {
     await act(async () => second.reject(refusal('push_rejected')));
     await settle();
     expect(document.activeElement).toBe(button('elsewhere'));
+  });
+
+  it('a_command_that_ends_at_once_still_gives_the_focus_to_the_error', async () => {
+    handlers.task_push = () => { throw refusal('push_rejected'); };
+    await show(task());
+    button('Push branch')!.focus();
+    vi.useFakeTimers({ toFake: ['setTimeout'] });
+    try {
+      await click(button('Push branch'));
+      expect(alertText()).not.toBe('');
+      act(() => { vi.runAllTimers(); });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(document.activeElement).toBe(panel()!.querySelector('[role="alert"]'));
+  });
+
+  it('stays_on_a_button_that_is_only_disabled_until_the_answer', async () => {
+    const wait = deferred();
+    status = WITH_PR;
+    handlers.task_pr_check = () => wait.promise;
+    await show(task());
+    const check = button('Check again')!;
+    check.focus();
+    await click(check);
+    await settle();
+    expect(check.disabled).toBe(true);
+    expect(document.activeElement).toBe(check);
+    await act(async () => wait.resolve(WITH_PR));
+    await settle();
+    expect(document.activeElement).toBe(panel());
   });
 });

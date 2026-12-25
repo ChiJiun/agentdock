@@ -1,10 +1,12 @@
 import { useEffect, useId, useReducer, useRef, useState, type ReactElement } from 'react';
 import { useT } from '../i18n/context';
+import type { MessageKey } from '../i18n/messages';
 import { singleLine } from '../ipc/approvals';
 import { taskPrCheck, type OpenOperation, type PrCiStatusView, type PublishBlocker } from '../ipc/ci';
 import type { OperationKind } from '../ipc/contract';
 import { operationReconcile, publishFailureOf, taskPush } from '../ipc/publish';
 import type { TaskView } from '../ipc/tasks';
+import { PrCreateForm, PrPreviewText } from './PrCreateForm';
 import { PublishDetails, problemText } from './publishProblem';
 import { startPrCommand, type PrOutcome, type PrWork, type PrWorks } from './prWorks';
 import { refocus } from './TaskActions';
@@ -15,6 +17,12 @@ type StepState = 'todo' | 'now' | 'busy' | 'done';
 type CiPhase = Extract<PrCiStatusView['phase'], { kind: 'ci' }>;
 
 const STEPS = ['push', 'create', 'ci'] as const;
+/** Unless an open operation tells more. */
+const SENDING_TEXT = {
+  push: 'pr.sending.push', create: 'pr.sending.create', preview: 'pr.sending.preview', check: 'pr.sending.check', reconcile: 'pr.sending.check',
+} as const satisfies Record<NonNullable<PrWork['sending']>['kind'], MessageKey>;
+/** Their operation may wait for an approval; the other commands only read. */
+const sends = (sending: PrWork['sending']) => sending?.kind === 'push' || sending?.kind === 'create';
 const short = (sha: string) => sha.slice(0, 12);
 const statusKey = (v: PrCiStatusView) => JSON.stringify([v.pushed_sha, v.pull_request?.number, v.open_operations]);
 
@@ -42,7 +50,7 @@ function stepStates(view: PrCiStatusView, sending: PrWork['sending']): StepState
   const running = (kind: OperationKind) => view.open_operations.some(o => o.kind === kind && o.state === 'started');
   const waits = view.open_operations.length > 0;
   const push = view.pushed_sha !== null ? 'done' : running('git_push') || (sending?.kind === 'push' && !waits) ? 'busy' : 'now';
-  const create = view.pull_request !== null ? 'done' : push !== 'done' ? 'todo' : running('pr_create') ? 'busy' : 'now';
+  const create = view.pull_request !== null ? 'done' : push !== 'done' ? 'todo' : running('pr_create') || (sending?.kind === 'create' && !waits) ? 'busy' : 'now';
   return [push, create, push === 'done' && create === 'done' ? 'now' : 'todo'];
 }
 
@@ -84,7 +92,8 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
   const uid = useId();
   const root = useRef<HTMLElement>(null);
   const alertEl = useRef<HTMLDivElement>(null);
-  /** The button of the last command, and "Read again": disabled or gone when the answer comes. */
+  const previewEl = useRef<HTMLDivElement>(null);
+  /** The button of the last command (the panel once that is gone), and "Read again": disabled or gone when the answer comes. */
   const pressed = useRef<HTMLElement | null>(null);
   const reloadPressed = useRef<HTMLElement | null>(null);
   const alive = useRef(true);
@@ -94,7 +103,8 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
   }, []);
 
   // `works` is not React state: also a command that an earlier mount of this panel started is followed here.
-  const { sending, outcome } = works.get(id) ?? {};
+  const work = works.get(id);
+  const { sending, outcome } = work ?? {};
   useEffect(() => {
     void sending?.done.then(() => {
       if (!alive.current) return;
@@ -102,9 +112,9 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
       commandEnded();
     });
   }, [sending, invalidate]);
-  // After the render that shows the outcome: only then is the alert there to take the focus.
+  // After the render that shows the outcome: only then is the alert or the preview there to take the focus.
   useEffect(() => {
-    refocus(pressed.current, () => alertEl.current ?? root.current);
+    refocus(pressed.current, () => alertEl.current ?? previewEl.current ?? root.current);
     pressed.current = null;
   }, [ended]);
   useEffect(() => {
@@ -117,6 +127,8 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
     pressed.current = button;
     startPrCommand(works, id, command, action, onChanged);
     redraw();
+    // An approval may take minutes: the focus must not wait on `body` when the button is gone meanwhile.
+    refocus(button, () => pressed.current === button && !button.isConnected ? (pressed.current = root.current) : null);
   };
   const push = (button: HTMLElement) => start(button, { kind: 'push', family: 'publish' },
     async () => (await taskPush(id)).already_pushed ? { kind: 'already_pushed' } : undefined);
@@ -162,7 +174,12 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
       </>;
     }
     const pushed = <p>{tr('pr.pushed', { sha: short(shown.pushed_sha) })}</p>;
-    if (shown.pull_request === null) return <>{pushed}<p>{tr('pr.needPr')}</p></>;
+    if (shown.pull_request === null) return <>
+      {pushed}
+      <p>{tr('pr.needPr')}</p>
+      {work !== undefined && <PrCreateForm taskId={id} defaultTitle={task.title} work={work} disabled={blocked} region={previewEl}
+        onEdit={redraw} onStart={(button, kind, action) => start(button, { kind, family: 'publish' }, action)}/>}
+    </>;
     const blockers = outcome?.kind === 'checked' && outcome.key === statusKey(shown) ? outcome.blockers : shown.phase.blockers;
     const reasons = (blockers ?? []).map(b => blockerText(tr, b)).filter(text => text !== null);
     return <>
@@ -176,10 +193,10 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
     </>;
   };
 
-  const progress = sending?.kind === 'check' || sending?.kind === 'reconcile' ? 'pr.sending.check'
+  const progress = sending !== undefined && !sends(sending) ? SENDING_TEXT[sending.kind]
     : open?.state === 'recorded' || (awaiting && open === undefined) ? 'pr.waitApproval'
       : open !== undefined ? `pr.sending.${operationText(open.kind)}` as const
-        : sending !== undefined ? 'pr.sending.push' : null;
+        : sending !== undefined ? SENDING_TEXT[sending.kind] : null;
   const failure = failed?.family === 'publish' ? publishFailureOf(failed.err) : undefined;
   return <section className="pr-phase-panel" aria-label={tr('pr.title')} tabIndex={-1} ref={root}>
     <h2>{tr('pr.title')}</h2>
@@ -196,6 +213,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
       {view === null && unread === null && sending === undefined && <p>{tr('pr.loading')}</p>}
       {progress !== null && <p>{tr(progress)}</p>}
       {finding !== undefined && <p>{tr(`pr.finding.${finding.finding}`)}</p>}
+      {outcome?.kind === 'created' && <p>{tr(outcome.reused ? 'pr.reused' : 'pr.created')} {tr('pr.createdState', { state: tr(`pr.state.${outcome.state ?? 'unread'}`) })}</p>}
       {finding?.finding === 'undeterminable' && <p className="pr-evidence">{finding.evidence}</p>}
     </div>
     {unknown.length > 0 ? <>
@@ -206,7 +224,8 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
         </li>)}
       </ul>
       {left && <p>{tr(task.state === 'failed' ? 'pr.unknown.beforeRetry' : 'pr.unknown.beforeResume')}</p>}
-    </> : view !== null && !left && !awaiting && open === undefined && sending?.kind !== 'push' && step(view)}
+    </> : view !== null && !left && !awaiting && open === undefined && !sends(sending) && step(view)}
+    {sending?.kind === 'create' && work?.preview !== undefined && <PrPreviewText shown={work.preview.shown} region={previewEl}/>}
     {failed !== undefined && <div role="alert" tabIndex={-1} ref={alertEl}>
       <p>{problemText(tr, failed.err, failed.family)}</p>
       {failure !== undefined && <PublishDetails failure={failure}/>}
