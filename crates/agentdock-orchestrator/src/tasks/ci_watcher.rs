@@ -71,7 +71,7 @@ fn not_in_ci() -> TaskError {
     TaskError::Transition("the task is not in ci".into())
 }
 
-fn left_ci() -> TaskError {
+pub(super) fn left_ci() -> TaskError {
     TaskError::Transition("the task left ci meanwhile".into())
 }
 
@@ -387,8 +387,26 @@ impl TaskService {
     /// The task's CI watch and what its last read found. Only `Polling` and `Stopped` come with a
     /// status; without one nothing is known about CI, which is not "no checks".
     pub fn ci_watch(&self, task: &TaskId) -> (CiWatchState, Option<CiStatus>) {
+        self.ci_watch_where(task, |_| true)
+    }
+
+    /// [`TaskService::ci_watch`] of the stay in `ci` that began at `round`: the watch of an earlier
+    /// stay, kept until the next `tick`, says nothing about it.
+    pub(super) fn ci_watch_in(
+        &self,
+        task: &TaskId,
+        round: i64,
+    ) -> (CiWatchState, Option<CiStatus>) {
+        self.ci_watch_where(task, |w| w.round == round)
+    }
+
+    fn ci_watch_where(
+        &self,
+        task: &TaskId,
+        wanted: impl Fn(&CiWatch) -> bool,
+    ) -> (CiWatchState, Option<CiStatus>) {
         let watch = lock(&self.inner.ci_watches).get(task).cloned();
-        let Some(watch) = watch else {
+        let Some(watch) = watch.filter(|w| wanted(w)) else {
             return (CiWatchState::None, None);
         };
         let live = lock(&watch.live).clone();

@@ -1,5 +1,6 @@
 //! The ways out of `ci` that go on with the task (P8-4): CI failed and the task goes back to the
-//! agent (T38), or the repair loop stops (T42); or the user sends it back (T38).
+//! agent (T38), or the repair loop stops (T42); or the user sends it back (T38). And the ways the
+//! user ends a task in `ci` or `pr`: accept a green CI (T39), give up a failed publish (T36).
 //!
 //! A poll only says when to look. Whether the task goes back is decided from the store, in the
 //! transaction that writes T38: the poll read GitHub without the task lock, and one that had
@@ -9,9 +10,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use agentdock_core::redact::Redactor;
-use agentdock_core::{ActorKind, TaskId, TaskState, TaskTrigger};
-use agentdock_store::{Store, Tx};
+use agentdock_core::{ActorKind, OperationKind, OperationState, TaskId, TaskState, TaskTrigger};
+use agentdock_store::{Store, TaskRow, Tx};
 
+use super::ci_phase::CiStatus;
+use super::ci_watcher::left_ci;
+use super::projection::{accept_refusal, project_phase, status_reason, PhaseInputs};
 use super::prompts::ci_section;
 use super::repair::{
     failed_ci_checks, last_change_seq, round_history, stop_message, undelivered_round, RoundEvent,
@@ -24,6 +28,7 @@ use super::{
     blocking, change, run_tx, transition, valid_text, PhaseExit, TaskError, TaskFailureCode,
     TaskService,
 };
+use crate::publish_pr::publish_basis;
 
 /// T38, always by the orchestrator (the transition table's only actor), also on the user's command.
 /// Returns its `seq`.
@@ -51,7 +56,94 @@ pub(super) fn stored_ci_send_back(
     Ok(Some(ci_section(redactor, note.as_deref(), &failed)))
 }
 
+/// Whether the user may give the task up now (T36): it is in `pr`, no operation has an unknown
+/// outcome, and the latest push or pull request creation failed. `failed` has no exit for a task
+/// whose operation still waits for "Check result", so that is refused before anything else.
+pub(super) fn may_give_up(tx: &Tx<'_>, row: &TaskRow) -> Result<(), TaskError> {
+    if row.state != TaskState::Pr {
+        return Err(TaskError::Transition(format!(
+            "task is {}, giving up a pull request needs pr",
+            row.state.as_str()
+        )));
+    }
+    if !publish_basis(tx, &row.id)?.open.is_empty() {
+        return Err(TaskError::OperationUnreconciled);
+    }
+    let latest = tx
+        .operations_of(&row.id)?
+        .into_iter()
+        .rfind(|o| matches!(o.kind, OperationKind::GitPush | OperationKind::PrCreate));
+    match latest {
+        Some(o) if o.state == OperationState::Failed => Ok(()),
+        _ => Err(TaskError::Transition(
+            "the latest push or pull request creation did not fail".into(),
+        )),
+    }
+}
+
 impl TaskService {
+    /// T39 (actor `user`): completes a task whose CI is green. Reads GitHub once more first: the
+    /// store does not have a check that went from passed to failed between two polls, because
+    /// nothing is recorded for a run that already ended. Refused with nothing written, cancelled
+    /// or closed when that read is not `Success` (`CiNotAccepted`; also when GitHub cannot be read)
+    /// or when a check run recorded in this stay did not pass. The read itself records checks and
+    /// can send the task back (T38), like any other poll. Nothing is merged.
+    pub async fn accept_ci(&self, task: &TaskId) -> Result<(), TaskError> {
+        let poll = self.poll_ci(task).await?;
+        if poll.status != CiStatus::Success {
+            return Err(TaskError::CiNotAccepted {
+                reason: status_reason(&poll.status),
+            });
+        }
+        let guard = self.lock_task(task).await;
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        // Before `phase_exit_locked`, which cancels approvals before the store can refuse T39.
+        blocking(move || {
+            run_tx(&store, |tx| {
+                if ci_round(tx, &id)? != Some(poll.round) {
+                    return Err(left_ci());
+                }
+                if !publish_basis(tx, &id)?.open.is_empty() {
+                    return Err(TaskError::OperationUnreconciled);
+                }
+                let view = project_phase(&PhaseInputs {
+                    task_state: TaskState::Ci,
+                    return_state: None,
+                    checks: &tx.checks_of(&id)?,
+                    entered_ci_seq: u64::try_from(poll.round).ok(),
+                    live_status: Some(&poll.status),
+                    publish_blockers: None,
+                });
+                match accept_refusal(&view) {
+                    Some(reason) => Err(TaskError::CiNotAccepted { reason }),
+                    None => Ok(()),
+                }
+            })
+        })
+        .await?;
+        self.phase_exit_locked(&guard, task, PhaseExit::Complete)
+            .await
+    }
+
+    /// T36: the user gives up after a push or a pull request creation failed ([`may_give_up`]).
+    /// Never automatic: a failed operation leaves the task in `pr`, where it can be tried again.
+    pub async fn fail_pr(&self, task: &TaskId) -> Result<(), TaskError> {
+        let guard = self.lock_task(task).await;
+        let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
+        blocking(move || {
+            run_tx(&store, |tx| {
+                may_give_up(tx, &tx.task(&id)?.ok_or(TaskError::NotFound)?)
+            })
+        })
+        .await?;
+        let message = "The user gave up after a push or pull request creation failed.";
+        let exit = PhaseExit::Fail {
+            failure: self.failure(TaskFailureCode::OperationFailed, message),
+            launch: None,
+        };
+        self.phase_exit_locked(&guard, task, exit).await
+    }
+
     /// After a poll that wants a repair, in the stay in `ci` that began at `round`: T38, or T42
     /// when the repair loop stops. Does nothing when that stay is over or no failed check of it is
     /// recorded; the prompt runs in the background. Never under the task lock.

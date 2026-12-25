@@ -17,6 +17,7 @@ const FAILURE_KEYS: Record<TaskFailureCode, FailureKeys> = {
   resume_refused: { reason: 'tasks.failed.resume_refused', next: 'tasks.failed.next.general' },
   repair_limit: { reason: 'tasks.failed.repair_limit', next: 'tasks.failed.next.repairLimit' },
   abandoned_by_user: { reason: 'tasks.failed.abandoned_by_user', next: 'tasks.failed.next.abandoned' },
+  operation_failed: { reason: 'tasks.failed.operation_failed', next: 'tasks.failed.next.abandoned' },
 };
 const UNKNOWN_KEYS: FailureKeys = { reason: 'tasks.failed.unknown', next: 'tasks.failed.next.general' };
 

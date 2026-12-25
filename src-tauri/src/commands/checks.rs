@@ -298,6 +298,7 @@ fn rerun_error(e: &TaskError) -> IpcError {
         | TaskError::NoMergeableVerdict
         | TaskError::CommitAlreadyPushed
         | TaskError::OperationUnreconciled
+        | TaskError::CiNotAccepted { .. }
         | TaskError::Guard(_) => error("internal", "the check run failed"),
     }
 }

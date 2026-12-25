@@ -275,6 +275,17 @@ impl PrFx {
         target: Value,
         outcome: EffectOutcome,
     ) -> tokio::task::JoinHandle<Result<Value, GuardError>> {
+        self.start_until(kind, target, outcome, std::future::ready(()))
+    }
+
+    /// [`PrFx::start`] with an effect that runs until `end`.
+    pub fn start_until(
+        &self,
+        kind: OperationKind,
+        target: Value,
+        outcome: EffectOutcome,
+        end: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> tokio::task::JoinHandle<Result<Value, GuardError>> {
         let reconcile_strategy = match kind {
             OperationKind::GitPush => ReconcileStrategy::RemoteRefCompare,
             OperationKind::PrCreate => ReconcileStrategy::PrLookupByHead,
@@ -296,7 +307,10 @@ impl PrFx {
         let approvals = self.approvals.clone();
         tokio::spawn(async move {
             approvals
-                .execute_guarded(req, move || async move { outcome })
+                .execute_guarded(req, move || async move {
+                    end.await;
+                    outcome
+                })
                 .await
         })
     }
@@ -410,12 +424,17 @@ impl PrFx {
 
     /// What `operation_reconcile` writes for `op` once the remote was looked at.
     pub fn reconciled(&self, op: &OperationId, finding: ReconcileFinding) {
+        self.reconciled_with(op, finding, "simulated");
+    }
+
+    /// [`PrFx::reconciled`]; for a `pr_create` that was applied, `evidence` is the URL.
+    pub fn reconciled_with(&self, op: &OperationId, finding: ReconcileFinding, evidence: &str) {
         self.append(
             ActorKind::Integration,
             EventBody::OperationReconciled(OperationReconciledPayload {
                 operation_id: op.clone(),
                 finding,
-                evidence: Some("simulated".into()),
+                evidence: Some(evidence.into()),
             }),
         );
     }

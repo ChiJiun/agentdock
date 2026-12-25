@@ -32,7 +32,7 @@ pub fn ci_round(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<Option<i6
     }
 }
 
-fn entered_ci_seq(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<Option<i64>> {
+pub(super) fn entered_ci_seq(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<Option<i64>> {
     Ok(tx.sql().query_row(
         "SELECT entered_ci_seq FROM tasks WHERE task_id = ?1",
         [task.as_str()],

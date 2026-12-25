@@ -225,7 +225,7 @@ fn pushed_this_round(tx: &Tx<'_>, task: &TaskId) -> agentdock_store::Result<bool
 }
 
 /// `https://github.com/<o>/<r>/pull/<n>` as this module recorded it.
-fn parse_recorded(url: &str) -> Option<(GitHubRepo, u64)> {
+pub(crate) fn parse_recorded(url: &str) -> Option<(GitHubRepo, u64)> {
     let repo = GitHubRepo::from_remote_url(url.rsplit_once("/pull/")?.0)?;
     let (number, _) = parse_created_pr_url(url, &repo)?;
     Some((repo, number))

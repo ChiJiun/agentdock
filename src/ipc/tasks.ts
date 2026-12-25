@@ -14,7 +14,7 @@ import {
 export const TASK_ERROR_CODES = [
   'transition_refused', 'task_not_found', 'bad_objective', 'project_unavailable', 'adapter_unavailable',
   'commit_message_required', 'checks_running', 'uninterruptible', 'no_live_turn', 'worktree_failed', 'session_failed', 'checks_failed', 'publish_failed', 'internal',
-  'approval_failed', 'guard_failed', 'commit_still_dirty', 'worktree_changed_after_checks', 'unverified_items', 'reviewer_running', 'no_mergeable_verdict', 'adapter_not_allowed', 'adapter_terms_unconfirmed', 'commit_already_pushed', 'operation_unreconciled', 'checks_config_invalid', 'sensitive_files', 'bad_message',
+  'approval_failed', 'guard_failed', 'commit_still_dirty', 'worktree_changed_after_checks', 'unverified_items', 'reviewer_running', 'no_mergeable_verdict', 'adapter_not_allowed', 'adapter_terms_unconfirmed', 'commit_already_pushed', 'operation_unreconciled', 'ci_not_accepted', 'checks_config_invalid', 'sensitive_files', 'bad_message',
   'commit_identity_missing', 'committed_without_checkpoint', 'git_timeout', 'git_failed', 'bad_git_argument', 'untrusted_repo_config', 'unsafe_repo_layout', 'submodule_limit',
   'git_unavailable', 'worktree_not_ready',
 ] as const;
@@ -26,7 +26,7 @@ export type DispatchRefusal = typeof DISPATCH_REFUSALS[number];
 /** IPC-only: task_view.json `failure_codes` (Rust `TaskFailureCode`). */
 export const TASK_FAILURE_CODES = [
   'project_unavailable', 'git_unavailable', 'repository_unavailable', 'worktree', 'adapter_unavailable', 'launch_failed',
-  'auth_required', 'preparation_failed', 'resume_refused', 'repair_limit', 'abandoned_by_user',
+  'auth_required', 'preparation_failed', 'resume_refused', 'repair_limit', 'abandoned_by_user', 'operation_failed',
 ] as const;
 export type TaskFailureCode = typeof TASK_FAILURE_CODES[number];
 

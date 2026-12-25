@@ -61,6 +61,7 @@ pub(crate) fn review_only_code(e: &TaskError) -> Option<&'static str> {
         | TaskError::ChecksRunning
         | TaskError::WorktreeChangedAfterChecks
         | TaskError::OperationUnreconciled
+        | TaskError::CiNotAccepted { .. }
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn
         | TaskError::Worktree(_)

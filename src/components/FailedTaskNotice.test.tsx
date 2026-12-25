@@ -89,6 +89,7 @@ describe('FailedTaskNotice', () => {
       resume_refused: ['tasks.failed.resume_refused', 'tasks.failed.next.general'],
       repair_limit: ['tasks.failed.repair_limit', 'tasks.failed.next.repairLimit'],
       abandoned_by_user: ['tasks.failed.abandoned_by_user', 'tasks.failed.next.abandoned'],
+      operation_failed: ['tasks.failed.operation_failed', 'tasks.failed.next.abandoned'],
     };
     expect(Object.keys(expected)).toEqual(fixture.failure_codes);
     for (const locale of ['en-US', 'zh-TW'] as const) {
@@ -102,7 +103,7 @@ describe('FailedTaskNotice', () => {
     const expected: Record<TaskFailureCode, 'agents' | 'projects' | null> = {
       project_unavailable: 'projects', git_unavailable: null, repository_unavailable: 'projects', worktree: null,
       adapter_unavailable: 'agents', launch_failed: 'agents', auth_required: 'agents', preparation_failed: null,
-      resume_refused: null, repair_limit: null, abandoned_by_user: null,
+      resume_refused: null, repair_limit: null, abandoned_by_user: null, operation_failed: null,
     };
     expect(Object.keys(expected)).toEqual(fixture.failure_codes);
     const labels = { agents: 'Open Settings → Agents', projects: 'Open Settings → Projects' };

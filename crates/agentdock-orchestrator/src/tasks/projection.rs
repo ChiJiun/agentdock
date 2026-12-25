@@ -19,7 +19,8 @@
 
 use agentdock_core::payload::TaskStateChangedPayload;
 use agentdock_core::{
-    Actor, ActorKind, CheckOrigin, CheckState, EventBody, EventEnvelope, TaskState, TaskTrigger,
+    Actor, ActorKind, ApprovalReturnState, CheckOrigin, CheckState, EventBody, EventEnvelope,
+    TaskState, TaskTrigger,
 };
 use agentdock_store::{CheckRow, NewEvent};
 
@@ -32,6 +33,9 @@ use super::pr_phase::PublishBlocker;
 /// mean "gate not evaluated", never "gate passed".
 pub struct PhaseInputs<'a> {
     pub task_state: TaskState,
+    /// Where an `awaiting_approval` task returns to: one that comes back to `pr` or `ci` is shown
+    /// there, with no action available.
+    pub return_state: Option<ApprovalReturnState>,
     /// Every check of the task; current-round CI-origin checks are
     /// selected inside.
     pub checks: &'a [CheckRow],
@@ -130,7 +134,7 @@ pub fn project_phase(inputs: &PhaseInputs<'_>) -> PrCiPhaseView {
     let durable = durable_status(&ci_checks);
     let status = inputs.live_status.unwrap_or(&durable).clone();
 
-    let phase = match inputs.task_state {
+    let phase = match shown_state(inputs.task_state, inputs.return_state) {
         TaskState::Pr => PhaseView::Pr {
             blockers: inputs.publish_blockers.map(<[PublishBlocker]>::to_vec),
         },
@@ -159,6 +163,18 @@ pub fn project_phase(inputs: &PhaseInputs<'_>) -> PrCiPhaseView {
         task_state: inputs.task_state,
         phase,
         actions,
+    }
+}
+
+/// The state whose phase is shown: an approval requested in `pr` or `ci` (T40) is a detour of it.
+pub(super) fn shown_state(
+    task_state: TaskState,
+    return_state: Option<ApprovalReturnState>,
+) -> TaskState {
+    match (task_state, return_state) {
+        (TaskState::AwaitingApproval, Some(ApprovalReturnState::Pr)) => TaskState::Pr,
+        (TaskState::AwaitingApproval, Some(ApprovalReturnState::Ci)) => TaskState::Ci,
+        (state, _) => state,
     }
 }
 
@@ -283,7 +299,7 @@ fn accept_action(state: TaskState, durable: &CiStatus, live: Option<&CiStatus>) 
     }
 }
 
-fn status_reason(status: &CiStatus) -> ActionReason {
+pub(super) fn status_reason(status: &CiStatus) -> ActionReason {
     match status {
         CiStatus::Pending => ActionReason::CiPending,
         CiStatus::Success => ActionReason::WrongState,
@@ -319,6 +335,7 @@ mod tests {
     fn view(state: TaskState, checks: &[CheckRow]) -> PrCiPhaseView {
         project_phase(&PhaseInputs {
             task_state: state,
+            return_state: None,
             checks,
             live_status: None,
             publish_blockers: None,
@@ -350,6 +367,7 @@ mod tests {
     fn pr_phase_publish_availability_follows_blockers() {
         let blocked = project_phase(&PhaseInputs {
             task_state: TaskState::Pr,
+            return_state: None,
             checks: &[],
             live_status: None,
             publish_blockers: Some(&[PublishBlocker::NoPr]),
@@ -361,6 +379,7 @@ mod tests {
         );
         let ready = project_phase(&PhaseInputs {
             task_state: TaskState::Pr,
+            return_state: None,
             checks: &[],
             live_status: None,
             publish_blockers: Some(&[]),
@@ -440,6 +459,7 @@ mod tests {
         ];
         let v = project_phase(&PhaseInputs {
             task_state: TaskState::Ci,
+            return_state: None,
             checks: &checks,
             live_status: None,
             publish_blockers: None,
@@ -470,6 +490,7 @@ mod tests {
         };
         let v = project_phase(&PhaseInputs {
             task_state: TaskState::Ci,
+            return_state: None,
             checks: &passed,
             live_status: Some(&live),
             publish_blockers: None,
@@ -486,6 +507,7 @@ mod tests {
         let live_view = |checks: &[CheckRow], live: &CiStatus| {
             project_phase(&PhaseInputs {
                 task_state: TaskState::Ci,
+                return_state: None,
                 checks,
                 live_status: Some(live),
                 publish_blockers: None,
@@ -526,6 +548,38 @@ mod tests {
             },
         );
         assert_eq!(accept_refusal(&v), Some(ActionReason::CiUnavailable));
+    }
+
+    /// An approval asked for in `pr` or `ci` keeps the phase, and nothing can be pressed.
+    #[test]
+    fn an_approval_detour_keeps_the_phase() {
+        let passed = [check("test", CheckOrigin::Ci, CheckState::Passed)];
+        let awaiting = |return_state| {
+            project_phase(&PhaseInputs {
+                task_state: TaskState::AwaitingApproval,
+                return_state,
+                checks: &passed,
+                live_status: Some(&CiStatus::Success),
+                publish_blockers: Some(&[]),
+                entered_ci_seq: None,
+            })
+        };
+        let pr = awaiting(Some(ApprovalReturnState::Pr));
+        let blockers = Some(vec![]);
+        assert_eq!(pr.phase, PhaseView::Pr { blockers });
+        let ci = awaiting(Some(ApprovalReturnState::Ci));
+        assert!(matches!(&ci.phase, PhaseView::Ci { checks, .. } if checks.len() == 1));
+        let running = awaiting(Some(ApprovalReturnState::Running));
+        for view in [&running, &awaiting(None)] {
+            assert_eq!(view.phase, PhaseView::Outside);
+        }
+        for view in [&pr, &ci, &running] {
+            assert_eq!(view.task_state, TaskState::AwaitingApproval);
+            for action in [&view.actions.publish, &view.actions.repair] {
+                assert_eq!(action.reason, Some(ActionReason::WrongState));
+            }
+            assert_eq!(accept_refusal(view), Some(ActionReason::WrongState));
+        }
     }
 
     #[test]
