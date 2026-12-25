@@ -11,7 +11,7 @@ import { useAcceptWithoutPr } from './useAcceptWithoutPr';
 /** While a reviewer is open. Store changes and task state changes also read again (see `useFindings`). */
 export const REVIEW_POLL_MS = 2000;
 /** `MAX_OBJECTIVE_CHARS` of the orchestrator, counted in characters as it does. */
-const NOTE_MAX_CHARS = 20_000;
+export const NOTE_MAX_CHARS = 20_000;
 
 const ERROR_TEXT_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 'startup_failed'];
 /** Codes whose own text already says what to do next. */

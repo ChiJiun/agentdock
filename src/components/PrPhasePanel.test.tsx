@@ -103,7 +103,7 @@ afterEach(() => {
 
 describe('which tasks have a panel', () => {
   it('only_a_task_seen_in_pr_or_ci_reads_the_status', async () => {
-    for (const state of TASK_STATES.filter(s => s !== 'pr' && s !== 'ci')) {
+    for (const state of TASK_STATES.filter(s => s !== 'pr' && s !== 'ci' && s !== 'completed')) {
       works = new Map();
       await show(task(state, state === 'interrupted' ? { interruption: { reason: 'user_paused', phase: 'review' } } : {}));
       expect(panel(), state).toBeNull();

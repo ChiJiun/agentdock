@@ -33,7 +33,7 @@ const STARTUP_ERRORS: Record<string, MessageKey> = {
 };
 
 /** Text per state. Everything that is not a result (`errored`, `cancelled`, `outcome_unknown`) is BLOCKED with its own reason, never FAIL. */
-const STATUS_TEXT: Record<CheckState, MessageKey> = {
+export const STATUS_TEXT: Record<CheckState, MessageKey> = {
   running: 'checks.status.running',
   passed: 'checks.status.pass',
   failed: 'checks.status.fail',

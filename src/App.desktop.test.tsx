@@ -26,7 +26,8 @@ vi.mock('./components/ChangesPanel', () => ({
   ChangesView: ({ taskId, refreshKey }: { taskId?: string; refreshKey?: string }) => <div data-testid="changes" data-task={taskId} data-refresh={refreshKey}/>,
 }));
 const checksStub = vi.hoisted(() => ({ checks: [] as { check_id: string; state: string }[], enabled: {} as Record<string, boolean>, loaded: true }));
-vi.mock('./components/ChecksPanel', () => ({
+vi.mock('./components/ChecksPanel', async importOriginal => ({
+  STATUS_TEXT: (await importOriginal<typeof import('./components/ChecksPanel')>()).STATUS_TEXT,
   ChecksTab: ({ taskId, taskState, onOpenSettings }: { taskId?: string; taskState: string; onOpenSettings?: () => void }) =>
     <div data-testid="checks" data-task={taskId} data-state={taskState}><button type="button" onClick={onOpenSettings}>stub check settings</button></div>,
   failedCount: () => 0,
@@ -1132,7 +1133,7 @@ describe('desktop shell (Tauri mode)', () => {
     expect(new Set(calls('task_pr_status').map(c => c[1].taskId))).toEqual(new Set(['t1', 't2']));
   });
 
-  it('a task outside pr and ci neither shows the pull request panel nor reads its status', async () => {
+  it('a task outside pr and ci shows no pull request panel, and only a completed one is asked for its pull request', async () => {
     const states = TASK_STATES.filter(state => state !== 'pr' && state !== 'ci');
     data.tasks = states.map(state => ({
       ...task(`s-${state}`, 'p1', state, `[${state}]`),
@@ -1144,7 +1145,7 @@ describe('desktop shell (Tauri mode)', () => {
       expect(q(page, 'h1')!.textContent).toBe(`[${state}]`);
       expect(q(page, '.pr-phase-panel'), state).toBeNull();
     }
-    expect(calls('task_pr_status')).toHaveLength(0);
+    expect(new Set(calls('task_pr_status').map(c => c[1].taskId))).toEqual(new Set(['s-completed']));
   });
 
   it('a failed action on one task does not leave its error on the next task', async () => {

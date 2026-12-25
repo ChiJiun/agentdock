@@ -1,11 +1,12 @@
 import { useEffect, useId, useReducer, useRef, useState, type ReactElement } from 'react';
 import { useT } from '../i18n/context';
 import type { MessageKey } from '../i18n/messages';
-import { singleLine } from '../ipc/approvals';
-import { taskPrCheck, type OpenOperation, type PrCiStatusView, type PublishBlocker } from '../ipc/ci';
+import { taskFailPr, taskPrCheck, type OpenOperation, type PrCiStatusView, type PublishBlocker } from '../ipc/ci';
 import type { OperationKind } from '../ipc/contract';
 import { operationReconcile, publishFailureOf, taskPush } from '../ipc/publish';
 import type { TaskView } from '../ipc/tasks';
+import { ConfirmedCommand } from './ConfirmedCommand';
+import { PrCiSection } from './PrCiSection';
 import { PrCreateForm, PrPreviewText } from './PrCreateForm';
 import { PublishDetails, problemText } from './publishProblem';
 import { startPrCommand, type PrOutcome, type PrWork, type PrWorks } from './prWorks';
@@ -14,32 +15,20 @@ import { usePrStatus } from './usePrStatus';
 
 type Translate = ReturnType<typeof useT>;
 type StepState = 'todo' | 'now' | 'busy' | 'done';
-type CiPhase = Extract<PrCiStatusView['phase'], { kind: 'ci' }>;
 
 const STEPS = ['push', 'create', 'ci'] as const;
 /** Unless an open operation tells more. */
 const SENDING_TEXT = {
   push: 'pr.sending.push', create: 'pr.sending.create', preview: 'pr.sending.preview', check: 'pr.sending.check', reconcile: 'pr.sending.check',
+  accept: 'pr.sending.accept', send_back: 'pr.sending.sendBack', give_up: 'pr.sending.giveUp',
 } as const satisfies Record<NonNullable<PrWork['sending']>['kind'], MessageKey>;
-/** Their operation may wait for an approval; the other commands only read. */
+/** Their operation may wait for an approval; no other command does. */
 const sends = (sending: PrWork['sending']) => sending?.kind === 'push' || sending?.kind === 'create';
 const short = (sha: string) => sha.slice(0, 12);
 const statusKey = (v: PrCiStatusView) => JSON.stringify([v.pushed_sha, v.pull_request?.number, v.open_operations]);
 
 function operationText(kind: OperationKind): 'push' | 'create' | 'other' {
   return kind === 'git_push' ? 'push' : kind === 'pr_create' ? 'create' : 'other';
-}
-
-/** `null` while the CI watcher has not read GitHub in this stay: whatever the status says then is not an answer. */
-function ciText(tr: Translate, { ci_watch, actions }: PrCiStatusView, { status }: CiPhase): string | null {
-  if (ci_watch === 'none' || ci_watch === 'starting') return null;
-  switch (status.kind) {
-    case 'success': return tr(actions.accept.reason === 'earlier_failure' ? 'ci.earlier_failure' : 'ci.success');
-    case 'failure': return tr('ci.failure', { names: status.failed.map(name => singleLine(name, false).text).join(', ') });
-    case 'head_changed': return tr('ci.head_changed', { expected: short(status.expected), found: short(status.found) || tr('pr.shaUnread') });
-    case 'unavailable': return tr('ci.unavailable', { count: status.consecutive_failures });
-    default: return tr(`ci.${status.kind}`);
-  }
 }
 
 function stepStates(view: PrCiStatusView, sending: PrWork['sending']): StepState[] {
@@ -142,6 +131,7 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
 
   const left = task.state === 'interrupted' || task.state === 'failed';
   const awaiting = task.state === 'awaiting_approval';
+  const completed = task.state === 'completed';
   const phase = view?.phase.kind;
   const ops = view?.open_operations ?? [];
   const unknown = ops.filter(o => o.state === 'outcome_unknown');
@@ -149,7 +139,10 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
   const failed = outcome?.kind === 'failed' ? outcome : undefined;
   const finding = outcome?.kind === 'reconciled' ? outcome : undefined;
   const quiet = unknown.length === 0 && failed === undefined && finding === undefined && sending === undefined && unread === null;
-  if (quiet && (left || (view !== null && phase !== 'pr' && phase !== 'ci'))) return null;
+  const done = phase === 'completed' ? view?.pull_request ?? null : null;
+  // Not known to have had a pull request: neither a wait nor a failed read is worth showing then.
+  if (completed && done === null && (work === undefined || phase === 'completed')) return null;
+  if (quiet && !completed && done === null && (left || (view !== null && phase !== 'pr' && phase !== 'ci'))) return null;
 
   // Unknown or outdated status keeps every command off.
   const blocked = view === null || unread !== null || stale || sending !== undefined;
@@ -159,8 +152,10 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
 
   const step = (shown: PrCiStatusView): ReactElement | null => {
     if (shown.phase.kind === 'ci') return <>
+      {shown.pushed_sha !== null && <p>{tr('pr.pushed', { sha: short(shown.pushed_sha) })}</p>}
       {shown.pull_request !== null && <PullRequestAddress key={shown.pull_request.url} url={shown.pull_request.url}/>}
-      <p role="status">{ciText(tr, shown, shown.phase) ?? tr('ci.starting')}</p>
+      {work !== undefined && <PrCiSection taskId={id} view={shown} phase={shown.phase} work={work} disabled={blocked}
+        onEdit={redraw} onStart={(button, kind, action) => start(button, { kind, family: 'task' }, action)}/>}
       {recheck(false)}
     </>;
     if (shown.phase.kind !== 'pr') return null;
@@ -204,13 +199,13 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
       <p>{tr('pr.loadFailed', { message: problemText(tr, unread.err, 'task') })}</p>
       <button type="button" className="secondary-button" onClick={e => { reloadPressed.current = e.currentTarget; reload(); }}>{tr('pr.reload')}</button>
     </div>}
-    {view !== null && !left && (phase === 'pr' || phase === 'ci') && <ol className="pr-steps">
+    {view !== null && !left && !completed && (phase === 'pr' || phase === 'ci') && <ol className="pr-steps">
       {stepStates(view, sending).map((state, n) => <li key={STEPS[n]} aria-current={state === 'now' || state === 'busy' ? 'step' : undefined}>
         <span>{tr(`pr.step.${STEPS[n]!}`)}</span> <span className="pr-step-state">{tr(`pr.stepState.${state}`)}</span>
       </li>)}
     </ol>}
     <div role="status">
-      {view === null && unread === null && sending === undefined && <p>{tr('pr.loading')}</p>}
+      {(view === null || (completed && done === null)) && unread === null && sending === undefined && <p>{tr('pr.loading')}</p>}
       {progress !== null && <p>{tr(progress)}</p>}
       {finding !== undefined && <p>{tr(`pr.finding.${finding.finding}`)}</p>}
       {outcome?.kind === 'created' && <p>{tr(outcome.reused ? 'pr.reused' : 'pr.created')} {tr('pr.createdState', { state: tr(`pr.state.${outcome.state ?? 'unread'}`) })}</p>}
@@ -224,7 +219,15 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
         </li>)}
       </ul>
       {left && <p>{tr(task.state === 'failed' ? 'pr.unknown.beforeRetry' : 'pr.unknown.beforeResume')}</p>}
-    </> : view !== null && !left && !awaiting && open === undefined && !sends(sending) && step(view)}
+    </> : view !== null && !left && !completed && !awaiting && open === undefined && !sends(sending) && <>
+      {step(view)}
+      {phase === 'pr' && view.can_give_up && <ConfirmedCommand label={tr('pr.giveUp')} body={tr('pr.giveUp.body')} confirm={tr('pr.giveUp.confirm')} disabled={blocked}
+        onConfirm={button => start(button, { kind: 'give_up', family: 'task' }, async () => { await taskFailPr(id); return undefined; })}/>}
+    </>}
+    {done !== null && <>
+      <p>{tr('pr.done')}</p>
+      <PullRequestAddress key={done.url} url={done.url}/>
+    </>}
     {sending?.kind === 'create' && work?.preview !== undefined && <PrPreviewText shown={work.preview.shown} region={previewEl}/>}
     {failed !== undefined && <div role="alert" tabIndex={-1} ref={alertEl}>
       <p>{problemText(tr, failed.err, failed.family)}</p>
@@ -234,8 +237,9 @@ function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
 }
 
 /**
- * Push, pull request and CI of the selected task (P8-4 step 5). Mounted only while `showsPrPanel`, between the task header
- * and the conversation; it stays mounted during `awaiting_approval`, where a push waits for the approval card below.
+ * Push, pull request and CI of the selected task (P8-4 step 5), and the pull request of a completed one. Mounted only
+ * while `showsPrPanel`, between the task header and the conversation; it stays mounted during `awaiting_approval`, where a
+ * push waits for the approval card below.
  */
 export function PrPhasePanel(props: PanelProps) {
   return <Panel key={props.task.task_id} {...props}/>;

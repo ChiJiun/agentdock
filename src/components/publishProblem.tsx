@@ -21,6 +21,7 @@ export function problemText(tr: Translate, err: unknown, family: PublishFamily):
   if (family === 'publish') return failure === undefined ? tr('publish.error.unknown') : publishText(tr, failure);
   const code = ipcErrorCode(err);
   if (code === 'transition_refused') return tr('pr.error.changed');
+  if (code === 'ci_not_accepted') return tr('ci.notAccepted');
   if (code !== undefined && TASK_TEXT_CODES.includes(code)) return tr(`tasks.error.${code}` as MessageKey);
   if (failure !== undefined) return publishText(tr, failure);
   const message = (err as { message?: unknown } | null | undefined)?.message;
