@@ -3463,6 +3463,52 @@ async fn antigravity_create_approved_with_ui_edit() {
     finish_command_session(h, rt).await;
 }
 
+#[cfg(windows)]
+fn dir_link(target: &Path, link: &Path) {
+    junction::create(target, link).unwrap();
+}
+#[cfg(unix)]
+fn dir_link(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+/// P5-5 D: an edit below a link inside the worktree that points outside it (Windows: a junction,
+/// which needs no privilege) is denied by the scope although the user's rule approves the same
+/// edit below an ordinary directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn link_escape_never_auto_approved() {
+    let h = harness("link escape", Rules::File(UI_EDIT));
+    let (rt, sw) = switched(&h).await;
+    let outside = h.env.dir.path().join("outside dir");
+    std::fs::create_dir(&outside).unwrap();
+    std::fs::create_dir(h.env.workdir.join("plain")).unwrap();
+    dir_link(&outside, &h.env.workdir.join("escape"));
+    let edit = |name: &str| gemini_edit(Path::new(&abs(&h, name)));
+
+    auto(
+        &h,
+        &rt,
+        &sw,
+        edit("plain/file.txt"),
+        "ui.auto.workspace_edit",
+    )
+    .await;
+    for name in ["escape/file.txt", "escape/new_a/new_b/file.txt"] {
+        *sw.tool_call.lock().unwrap() = edit(name);
+        let before = resolutions(&h).len();
+        finished(prompt(&rt, "go")).await.unwrap();
+        let r = resolutions(&h);
+        assert_eq!(r.len(), before + 1, "{name}");
+        assert_eq!(r[before].payload["state"], "denied", "{name}");
+        assert_eq!(r[before].actor.kind, ActorKind::Policy, "{name}");
+        assert_eq!(
+            r[before].payload["policy_rule_id"], "builtin.path_scope",
+            "{name}"
+        );
+    }
+    finish_command_session(h, rt).await;
+}
+
 /// Review of #254: a diff path the scope answers `Ask` (a missing parent chain) does not change
 /// the class, so the user's `workspace_edit` Deny rule still denies Gemini's edit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

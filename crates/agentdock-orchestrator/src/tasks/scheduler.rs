@@ -24,7 +24,7 @@ use agentdock_core::{
     OperationId, ResumePhase, SessionId, SessionOutcome, SessionRole, SessionState, TaskId,
     TaskState, TaskTrigger,
 };
-use agentdock_integrations::worktree::{CreatedWorktree, WorktreePlan};
+use agentdock_integrations::worktree::{CreatedWorktree, WorktreeError, WorktreePlan};
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision};
 use agentdock_store::{SessionRow, Tx};
 use tokio::sync::watch;
@@ -358,13 +358,15 @@ impl TaskService {
         let created = match self.create_worktree(&project, task).await {
             Ok(created) => created,
             Err(e) => {
+                let code = match e {
+                    WorktreeError::SymlinkNotPermitted { .. } => {
+                        TaskFailureCode::WorktreeSymlinkNotPermitted
+                    }
+                    _ => TaskFailureCode::Worktree,
+                };
                 return self
-                    .fail_preparing(
-                        task,
-                        generation,
-                        self.failure(TaskFailureCode::Worktree, &e.to_string()),
-                    )
-                    .await
+                    .fail_preparing(task, generation, self.failure(code, &e.to_string()))
+                    .await;
             }
         };
         self.base_checkpoint(task, generation, &created).await?;
@@ -469,7 +471,7 @@ impl TaskService {
         &self,
         project: &ProjectServices,
         task: &TaskId,
-    ) -> Result<CreatedWorktree, agentdock_integrations::worktree::WorktreeError> {
+    ) -> Result<CreatedWorktree, WorktreeError> {
         let plan = project.worktrees.plan(&project.repo, task).await?;
         project.worktrees.create(&plan).await
     }

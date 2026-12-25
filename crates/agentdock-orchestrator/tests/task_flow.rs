@@ -620,6 +620,64 @@ async fn launch_auth_error_fails_with_auth_required_and_the_agents_error() {
     assert_replays(&fx.store);
 }
 
+/// P5-5 B: Git's refused symbolic link reaches the task as its own failure code, and "Retry task"
+/// works once Git may create the link. `git` is a script that refuses `worktree add` with the
+/// recorded text (Windows, Developer Mode off) while `refuse` exists.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn symlink_failure_code_reaches_the_task() {
+    use agentdock_integrations::{git::Git, worktree::WorktreeManager};
+    use agentdock_policy::path_scope::WorkspaceScope;
+
+    let mut fx = Fx::new("symlink-refused").await;
+    let refuse = fx.app_data.join("refuse links");
+    std::fs::write(&refuse, "").unwrap();
+    let script = fx.app_data.join("fake git");
+    common::write_exec_script(
+        &script,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n*' worktree add '*)\n  if [ -f '{refuse}' ]; then\n    \
+             echo 'error: unable to create symlink link: Permission denied' >&2\n    \
+             echo \"fatal: Could not reset index file to revision 'HEAD'.\" >&2\n    \
+             exit 128\n  fi;;\nesac\nexec '{git}' \"$@\"\n",
+            refuse = refuse.display(),
+            git = git_exe().display(),
+        ),
+    );
+    fx.git = Git::discover(
+        Some(&script),
+        &path_dirs(),
+        fx.app_data.join("empty hooks"),
+        fx.redactor.clone(),
+    )
+    .await
+    .unwrap();
+    fx.mgr = Arc::new(
+        WorktreeManager::new(
+            fx.git.clone(),
+            WorkspaceScope::new(std::slice::from_ref(&fx.src)).unwrap(),
+            WorktreeManager::default_root(&fx.src),
+        )
+        .unwrap(),
+    );
+    fx.svc = Some(fx.build(TaskTestHooks::default()));
+
+    let task = fx.create("SAY: hi").await;
+    fx.wait_task(&task, TaskState::Failed).await;
+    let evs = fx.task_events(&task);
+    let failure = &task_change_to(&evs, "failed").unwrap().payload["failure"];
+    assert_eq!(failure["code"], "worktree_symlink_not_permitted");
+    let message = failure["message"].as_str().unwrap();
+    assert!(message.contains("deleted; no folder was left"), "{message}");
+
+    std::fs::remove_file(&refuse).unwrap();
+    fx.svc().retry(&task).await.unwrap();
+    fx.wait_task(&task, TaskState::Running).await;
+    fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retry_restarts_from_running() {
     let fx = Fx::new("retry").await;

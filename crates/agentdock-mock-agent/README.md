@@ -32,6 +32,7 @@ Each row lists only what differs from `echo`.
 | `exit-early` | `exit(3)` immediately | startup failure |
 | `stderr-env` | `--arg <NAME>`: prints `mock stderr-env: <value of env NAME>` to stderr, then `exit(3)` | P3-11 stderr redaction |
 | `hang-session` | on `session/new`: starts itself with `--scenario sleep-forever` as a grandchild (stdio null), prints `mock hang-session: grandchild <pid>` (`0` if it could not start) and `mock hang-session: not answering session/new` to stderr, never answers | P3-11 `session/new` timeout, process tree |
+| `child-in-cwd` | on `session/new`: starts itself with `--scenario sleep-forever` as a grandchild (stdio null) whose working directory is the `cwd` of the request, then answers as `echo` (error `-32603` if the grandchild did not start) | P5-5 worktree release |
 | `exit-mid-turn` | on prompt: one text chunk, then `exit(4)` without answering | X-5: pending requests get connection closed |
 | `early-update` | sends a text chunk right after answering `session/new`; prompts follow the `scripted` directives (none → `echo`) | P3-5 |
 | `bad-bytes` | on prompt: a line of invalid UTF-8 (`FF FE C3 28 0A`), a line `this is not json`, text `still connected after bad bytes`, `end_turn` | P3-1 / P3-4 |
@@ -42,7 +43,7 @@ Each row lists only what differs from `echo`.
 | `prompt-auth-required` | on prompt: text `Failed to authenticate`, then the prompt answers JSON-RPC error `-32000 Authentication required: token ghp_` + 36 × `0` (fake token) | sign-in stop during a turn (alpha.2 acceptance item 6) |
 | `stubborn` | ignores stdin EOF (sleeps 600 s after the main loop ends); on prompt starts itself with `--scenario sleep-forever` as a grandchild (stdio null) and sends text `grandchild pid <pid>`, then `end_turn` | P3-2 / P3-4 process tree |
 | `orphan-stdio` | on prompt: starts a grandchild that **inherits stdout**, sends text `grandchild pid <pid>`, answers `end_turn`, exits 0 after 100 ms | bounded shutdown |
-| `sleep-forever` | never reads stdin, sleeps 600 s | grandchild of `stubborn` / `orphan-stdio` |
+| `sleep-forever` | never reads stdin, sleeps 600 s | grandchild of `stubborn` / `orphan-stdio` / `child-in-cwd` |
 | `flood` | on prompt: 10,000 text chunks of 10 characters, then `end_turn` | P3-5 coalescing and backpressure |
 | `secret-echo` | on prompt: text `token ghp_` + 36 × `0` + ` end` (fake token) | P3-5 redaction |
 | `auth-required` | `initialize` answers `authMethods: [{"id":"mock-login","name":"Mock login"}]`; `session/new` answers error `-32000 Authentication required` with the `data` of `prompt-error-data` | ADR-0002 S4, P3-6 |

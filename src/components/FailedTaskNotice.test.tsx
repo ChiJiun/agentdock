@@ -82,6 +82,7 @@ describe('FailedTaskNotice', () => {
       git_unavailable: ['tasks.failed.git_unavailable', 'tasks.failed.next.git'],
       repository_unavailable: ['tasks.failed.repository_unavailable', 'tasks.failed.next.repository'],
       worktree: ['tasks.failed.worktree', 'tasks.failed.next.general'],
+      worktree_symlink_not_permitted: ['tasks.failed.worktree_symlink_not_permitted', 'tasks.failed.next.symlink'],
       adapter_unavailable: ['tasks.failed.adapter_unavailable', 'tasks.failed.next.adapter'],
       launch_failed: ['tasks.failed.launch_failed', 'tasks.failed.next.launch'],
       auth_required: ['tasks.failed.auth_required', 'tasks.failed.next.signIn'],
@@ -101,7 +102,7 @@ describe('FailedTaskNotice', () => {
 
   it('a_failure_fixed_in_the_settings_has_a_button_to_that_section', () => {
     const expected: Record<TaskFailureCode, 'agents' | 'projects' | null> = {
-      project_unavailable: 'projects', git_unavailable: null, repository_unavailable: 'projects', worktree: null,
+      project_unavailable: 'projects', git_unavailable: null, repository_unavailable: 'projects', worktree: null, worktree_symlink_not_permitted: null,
       adapter_unavailable: 'agents', launch_failed: 'agents', auth_required: 'agents', preparation_failed: null,
       resume_refused: null, repair_limit: null, abandoned_by_user: null, operation_failed: null,
     };
@@ -125,6 +126,18 @@ describe('FailedTaskNotice', () => {
         expect(render(failed(c), locale).textContent, `${locale} ${c}`).not.toMatch(wrong[locale]);
       }
     }
+  });
+
+  it('a_refused_symbolic_link_names_developer_mode_and_core_symlinks', () => {
+    const task = failed(code('worktree_symlink_not_permitted'));
+    expect(lines(render(task, 'zh-TW'))).toEqual([
+      'Git 無法在新的 worktree 建立符號連結。',
+      '下一步：Windows 請開啟開發人員模式，或把這個 repo 的 `core.symlinks` 設為 `false`；其他系統請檢查 worktree 資料夾的權限。再按「重試任務」。',
+    ]);
+    expect(lines(render(task))).toEqual([
+      'Git could not create a symbolic link in the new worktree.',
+      'Next step: on Windows, turn on Developer Mode or set `core.symlinks` to `false` for this repository; on other systems, check the permissions of the worktree folder. Then press "Retry task".',
+    ]);
   });
 
   // T25 (checks) and T31 (review, #276) write the same code; `repeated_category_fails_task` has the detail.

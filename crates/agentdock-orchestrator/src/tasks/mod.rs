@@ -273,6 +273,8 @@ task_failure_codes! {
     GitUnavailable => "git_unavailable",
     RepositoryUnavailable => "repository_unavailable",
     Worktree => "worktree",
+    // Windows refused a symbolic link while Git checked out the new worktree (P5-5).
+    WorktreeSymlinkNotPermitted => "worktree_symlink_not_permitted",
     AdapterUnavailable => "adapter_unavailable",
     LaunchFailed => "launch_failed",
     // The agent refused the launch with ACP `auth_required`: the user has to sign in first.

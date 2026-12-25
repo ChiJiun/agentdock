@@ -50,6 +50,7 @@ pub enum Scenario {
     HangSession,
     StderrEnv,
     AgyLike,
+    ChildInCwd,
 }
 
 impl Scenario {
@@ -87,6 +88,7 @@ impl Scenario {
             "hang-session" => Self::HangSession,
             "stderr-env" => Self::StderrEnv,
             "agy-like" => Self::AgyLike,
+            "child-in-cwd" => Self::ChildInCwd,
             _ => return None,
         })
     }
@@ -148,9 +150,17 @@ pub fn dispatch(ctx: &Ctx, msg: &Value) {
             }
             // Never answered; the grandchild lets a test prove the client ends the whole tree.
             Scenario::HangSession => {
-                let pid = spawn_grandchild(false);
+                let pid = spawn_grandchild(false, None);
                 eprintln!("mock hang-session: grandchild {pid}");
                 eprintln!("mock hang-session: not answering session/new");
+            }
+            Scenario::ChildInCwd => {
+                let cwd = params.and_then(|p| p.get("cwd")).and_then(Value::as_str);
+                if cwd.is_none() || spawn_grandchild(false, cwd) == 0 {
+                    send(&wire::error(id, -32603, "child did not start"));
+                } else {
+                    send(&wire::result(id, wire::new_session_result()));
+                }
             }
             // `no-modes` answers exactly like `echo`: neither `modes` nor `configOptions`.
             _ => send(&wire::result(id, wire::new_session_result())),
@@ -231,14 +241,14 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
             ));
         }
         Scenario::Stubborn => {
-            let pid = spawn_grandchild(false);
+            let pid = spawn_grandchild(false, None);
             send(&wire::text_chunk(&format!("grandchild pid {pid}")));
             end_turn(id);
         }
         Scenario::OrphanStdio => {
             // The grandchild inherits stdout, so the pipe stays open after this process exits.
             // The pid text is an addition to the spec so tests can clean the grandchild up.
-            let pid = spawn_grandchild(true);
+            let pid = spawn_grandchild(true, None);
             send(&wire::text_chunk(&format!("grandchild pid {pid}")));
             end_turn(id);
             std::thread::sleep(Duration::from_millis(100));
@@ -279,7 +289,8 @@ fn run_prompt(ctx: &Ctx, id: &Value, text: &str) {
         | Scenario::AuthRequired
         | Scenario::NoModes
         | Scenario::HangSession
-        | Scenario::StderrEnv => echo(id, text),
+        | Scenario::StderrEnv
+        | Scenario::ChildInCwd => echo(id, text),
     }
 }
 
@@ -880,10 +891,11 @@ fn oversize() {
 }
 
 /// Starts this binary as `--scenario sleep-forever` and returns its pid (0 if it did not start).
-/// stdin and stderr are always null; stdout is inherited only for `orphan-stdio`.
+/// stdin and stderr are always null; stdout is inherited only for `orphan-stdio`. `cwd` is its
+/// working directory (none: this process's).
 // The grandchild is meant to outlive the mock, so the "zombie process" lint does not apply.
 #[allow(clippy::zombie_processes)]
-fn spawn_grandchild(inherit_stdout: bool) -> u32 {
+fn spawn_grandchild(inherit_stdout: bool, cwd: Option<&str>) -> u32 {
     let Ok(exe) = std::env::current_exe() else {
         return 0;
     };
@@ -892,7 +904,11 @@ fn spawn_grandchild(inherit_stdout: bool) -> u32 {
     } else {
         Stdio::null()
     };
-    Command::new(exe)
+    let mut command = Command::new(exe);
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    command
         .args(["--scenario", "sleep-forever"])
         .stdin(Stdio::null())
         .stdout(stdout)
@@ -1478,6 +1494,7 @@ mod tests {
             "hang-session",
             "stderr-env",
             "agy-like",
+            "child-in-cwd",
         ] {
             assert!(Scenario::parse(name).is_some(), "{name}");
         }

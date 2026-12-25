@@ -234,6 +234,11 @@ fn proc_cmdlines() -> Vec<(u32, String)> {
 
 /// True while any process runs the executable at `path` (a [`unique_mock_copy`]).
 pub fn image_running(path: &Path) -> bool {
+    image_count(path) > 0
+}
+
+/// How many processes run the executable at `path` (a [`unique_mock_copy`]).
+pub fn image_count(path: &Path) -> usize {
     #[cfg(windows)]
     {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -244,12 +249,16 @@ pub fn image_running(path: &Path) -> bool {
         let want = format!("\"{name}\"");
         String::from_utf8_lossy(&out.stdout)
             .lines()
-            .any(|row| row.split(',').next() == Some(want.as_str()))
+            .filter(|row| row.split(',').next() == Some(want.as_str()))
+            .count()
     }
     #[cfg(unix)]
     {
         let needle = path.to_string_lossy().into_owned();
-        proc_cmdlines().iter().any(|(_, c)| c.contains(&needle))
+        proc_cmdlines()
+            .iter()
+            .filter(|(_, c)| c.contains(&needle))
+            .count()
     }
 }
 
