@@ -44,6 +44,10 @@
     "allow-task-resume",
     "allow-task-retry",
     "allow-review-accept-without-pr",
+    "allow-review-findings",
+    "allow-review-proceed-to-pr",
+    "allow-review-send-back",
+    "allow-review-rerun",
     "allow-task-push",
     "allow-task-pr-preview",
     "allow-task-create-pr",
@@ -58,6 +62,8 @@
     "allow-policy-settings-save",
     "allow-checks-load",
     "allow-checks-save",
-    "allow-check-templates"
+    "allow-check-templates",
+    "allow-dogfood-summary",
+    "allow-dogfood-export"
   ]
 }

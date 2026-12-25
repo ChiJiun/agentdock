@@ -66,6 +66,10 @@ pub fn run() {
             commands::tasks::task_resume,
             commands::tasks::task_retry,
             commands::review::review_accept_without_pr,
+            commands::review::review_findings,
+            commands::review::review_proceed_to_pr,
+            commands::review::review_send_back,
+            commands::review::review_rerun,
             commands::publish::task_push,
             commands::publish::task_pr_preview,
             commands::publish::task_create_pr,
@@ -80,7 +84,9 @@ pub fn run() {
             commands::policy_settings::policy_settings_save,
             commands::check_settings::checks_load,
             commands::check_settings::checks_save,
-            commands::check_settings::check_templates
+            commands::check_settings::check_templates,
+            commands::dogfood::dogfood_summary,
+            commands::dogfood::dogfood_export
         ])
         .setup(|app| {
             smoke::install(app);

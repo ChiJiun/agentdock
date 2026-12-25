@@ -280,7 +280,7 @@ fn unknown_finish_check_is_refused_before_append() {
         observation: CiObservation {
             status: CiStatus::Success,
             plans: vec![CiEventPlan::Finish {
-                key: "ci\u{1f}build".into(),
+                key: "ci / build".into(),
                 state: CheckFinishState::Passed,
             }],
             decision: CiDecision::None,

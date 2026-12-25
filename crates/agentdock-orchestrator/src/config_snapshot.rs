@@ -102,6 +102,34 @@ pub fn snapshot_at_ready(
     }
 }
 
+/// The snapshot after AgentDock set `mode` again during the session (P3-12), with the source of
+/// the mechanism that set it; `None` when it already says so.
+pub(crate) fn mode_was_set(
+    prev: &SessionConfigReportedPayload,
+    mode: &str,
+    by_config_option: bool,
+) -> Option<SessionConfigReportedPayload> {
+    let source = if by_config_option {
+        ConfigValueSource::AcpConfigOptions
+    } else {
+        ConfigValueSource::AcpSessionModes
+    };
+    let mut next = prev.clone();
+    next.trigger = ConfigTrigger::AgentUpdate;
+    next.permission_mode = reported(mode, source);
+    (next.permission_mode != prev.permission_mode).then_some(next)
+}
+
+/// The mode the agent starts a session in, as `session/new` answered it.
+pub(crate) fn current_mode(info: &NewSessionInfo) -> Option<&str> {
+    info.current_mode.as_deref().or_else(|| {
+        info.config_options
+            .iter()
+            .find(|o| o.category.as_deref() == Some(MODE))
+            .and_then(|o| o.current_value.as_deref())
+    })
+}
+
 /// Applies one raw `session/update` object; returns Some(new payload) only when one of the four
 /// values changed.
 ///

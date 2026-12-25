@@ -24,7 +24,7 @@ Goals:
   - `approvals` (requested / approved by user / denied by user / decided by policy),
   - `adapters` used (adapter ids of the task's sessions),
   - `checks_failed_then_passed` (at least one local `failed` check followed later by an all-passed verifying round).
-- **Human intervention** (fixed definition): each of the following counts as 1: a `session.prompt_submitted` with `origin: user` after the first orchestrator prompt; an `approval.resolved` with actor `user`; a user-actor `task.state_changed` other than T01 (create) and T39/T28/T29 (the expected acceptance clicks are counted separately as `acceptances`); a `review_send_back`/`ci_send_back` (T27/T38 written on a user command — record the user command by checking `prompt.origin: user` of the send-back prompt).
+- **Human intervention** (fixed definition): each of the following counts as 1: a `session.prompt_submitted` with `origin: user` after the first orchestrator prompt; an `approval.resolved` with actor `user`; a user-actor `task.state_changed` other than T01 (create) and T39/T28/T29 (the expected acceptance clicks are counted separately as `acceptances`); a `review_send_back`/`ci_send_back` (T27/T38 written on a user command; recognized by the user's note, `session.summary_recorded{source: user_written}` with actor `user`, stored right before the state change. Its prompt has `origin: orchestrator` or `handoff`, like that of an automatic send-back).
 - `run_metrics(all tasks) -> RunSummary`: number of tasks, completed/failed/cancelled counts, failure rate, median and p90 `wall_clock_ms`, mean interventions, recovery success rate (`recovered_after_host_crash` / tasks that had a host crash), `concurrent_peak` (max number of tasks simultaneously in `preparing`…`ci`, from transition timestamps), and the **gate-8 checklist** booleans: ≥10 completed real tasks, ≥2 overlapped in time, ≥2 had `checks_failed_then_passed`, ≥1 recovered after an app interruption (`host_crashed` or user-closed app → `interrupted` → `completed`), and no task has an event-store integrity error.
 - Tauri command `dogfood_export(format: "markdown" | "csv", path, confirm_inside_repo)`: writes the table to a path the user typed (default `Documents\AgentDock-dogfood-<date>.md`; there is no save dialog in alpha because `tauri-plugin-dialog` is not audited, README open question 29), never inside a repository unless the user confirmed it.
 - **UI (review round 3)**: `DogfoodPanel`, the **Dogfood** section of P3-11's `SettingsView` (`SETTINGS_SECTIONS` gains `'dogfood'`; [ui-mount-map.md](ui-mount-map.md)): the `dogfood_summary` numbers and gate-8 checklist as text, a format choice, the path field with the default, and "Export"; a path inside a registered repository asks once more and then sends `confirm_inside_repo: true`. Without it the export command had no caller, and step 14 below could not be run.
@@ -62,16 +62,18 @@ New:
 
 - `crates/agentdock-core/src/metrics.rs`
 - `crates/agentdock-core/tests/metrics_fixtures.rs`
+- `crates/agentdock-core/src/text.rs` (`is_hidden`, moved from `verify.rs` so that the metrics and the worktree hold share one list)
 - `crates/agentdock-store/src/events_of_task.rs` (`Store::events_of_task`)
 - `src-tauri/src/commands/dogfood.rs`
-- `src/ipc/dogfood.ts`, `src/components/DogfoodPanel.tsx`, `src/components/DogfoodPanel.test.tsx`
+- `src/ipc/dogfood.ts`, `src/ipc/dogfood.test.ts`, `src/components/DogfoodPanel.tsx`, `src/components/DogfoodPanel.test.tsx`
+- `src-tauri/tests/fixtures/ipc/dogfood.json` (shared by the Rust and TS tests: the summary view, the format names and the error codes; CONVENTIONS, IPC-only values)
 - `docs/dogfood/README.md`
 - `docs/dogfood/log-template.md`
 - P9-2b: `docs/dogfood/real-agent-walkthrough.md` (§1 P9-2b steps, en with a zh-TW summary, each step's marker, packet and what to record)
 
-Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`; no dialog permission, the path is typed), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/components/SettingsView.tsx` (created by P3-11; the Dogfood section), `src/i18n/messages.ts`.
+Modified: `crates/agentdock-core/src/lib.rs`, `crates/agentdock-orchestrator/src/tasks/verify.rs` (`hidden_in_path` re-exports `is_hidden`), `crates/agentdock-store/src/lib.rs`, `src-tauri/src/commands.rs` (module root, `pub mod dogfood;`; CONVENTIONS §0 rule 8), `src-tauri/src/lib.rs` (`generate_handler!`), `src-tauri/build.rs` (AppManifest: `dogfood_summary`, `dogfood_export`), `src-tauri/capabilities/default.json` (`allow-dogfood-summary`, `allow-dogfood-export`; no dialog permission, the path is typed), `src-tauri/tests/command_registration.rs` (new if no earlier packet created it, README "Shared files"; `COMMANDS` gains both), `src/components/SettingsView.tsx` and its test (created by P3-11; the Dogfood section), `src/i18n/messages.ts`, `src/styles.css`.
 
-Crate deps used: agentdock-core: serde, serde_json; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, agentdock-store, serde, tauri
+Crate deps used: agentdock-core: serde, serde_json; agentdock-orchestrator: agentdock-core; agentdock-store: agentdock-core, rusqlite; src-tauri: agentdock-core, agentdock-store, serde, tauri
 
 ## 4. Public types and signatures
 
@@ -124,6 +126,17 @@ impl Store { pub fn events_of_task(&self, task: &TaskId) -> Result<Vec<EventEnve
 #[tauri::command] pub async fn dogfood_summary(state: tauri::State<'_, AppState>) -> Result<RunSummary, IpcError>;
 #[tauri::command] pub async fn dogfood_export(state: tauri::State<'_, AppState>, format: String, path: String, confirm_inside_repo: bool) -> Result<(), IpcError>;
 ```
+
+Implementation notes (P9-2a, where the code differs from the text above; the code is the authority):
+
+- `Gate8` also has `no_integrity_errors` (§1 asks for it) and `TaskMetrics` also has `integrity_errors`: known event types that do not decode, plus state changes that do not start from the current state. `decode_events` turns an undecodable payload into `EventBody::Opaque` so that it is counted.
+- T17–T19 with actor `user` are not a second intervention: the backend writes them for the same click as the `approval.resolved` before them (§6 `interventions_counted_by_definition` expects 1 for one approval).
+- `reported_cost` adds `increment` amounts and takes the last amount per session and unit of `cumulative` / `snapshot` ones: every adapter reports running totals today, and adding them would count the same money many times.
+- `dogfood_export` also asks when the target is below any folder that has a `.git` (task worktrees, repositories AgentDock does not know), requires the extension of the format, and never overwrites a file.
+- `interrupted{host_crashed}` is written by recovery at the next start of the app, so `active_ms` and `active_intervals` end at the task's last event that recovery did not write (recovery also writes the session, approval and check events before it, with the same late time). Work between that event and the crash is not counted.
+- A `handoff` prompt also starts the intervention count: it is the first prompt AgentDock sends in a session that starts from a summary.
+- The formula guard of the CSV also applies after a `;`, comma or tab inside a cell, because Excel splits at the list separator of the region.
+- Redaction reads each text as it was written, as one line without its hidden characters, and with its line breaks left out: a hidden character can split a secret, and it can be the boundary a rule needs in front of one. Where the results differ, the text ends there with `[REDACTED]`.
 
 ## 5. Implementation steps
 

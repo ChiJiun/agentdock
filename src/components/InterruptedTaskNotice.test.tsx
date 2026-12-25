@@ -6,11 +6,11 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import fixture from '../../src-tauri/tests/fixtures/ipc/task_view.json';
 import trust from '../../src-tauri/tests/fixtures/ipc/trust_view.json';
-import { InterruptedTaskNotice, REASON_KEYS } from './InterruptedTaskNotice';
+import { InterruptedTaskNotice, REASON_KEYS, REFUSAL_KEYS } from './InterruptedTaskNotice';
 import { LanguageProvider } from '../i18n/context';
 import type { Locale } from '../i18n/language';
 import { INTERRUPTION_REASONS, RESUME_PHASES, TASK_STATES, type InterruptionReason } from '../ipc/contract';
-import { TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
+import { DISPATCH_REFUSALS, TASK_ERROR_CODES, type TaskView } from '../ipc/tasks';
 import { TRUST_ERROR_CODES } from '../ipc/trust';
 import { catalogs } from '../i18n/messages';
 
@@ -151,6 +151,34 @@ describe('InterruptedTaskNotice', () => {
     const detail = 'bad template {detail} $& $1 $$';
     const { page } = await render({ ...task, interruption: { ...task.interruption!, detail } });
     expect(page.querySelector('.interrupted-detail')?.textContent).toBe(`Details: ${detail}`);
+  });
+
+  it('a refused adapter points to the settings, never to a sign-in', async () => {
+    const auth = (detail: string | undefined, reason: InterruptionReason = 'auth_required'): TaskView =>
+      ({ ...base, state: 'interrupted', interruption: { reason, phase: RESUME_PHASES[0], detail } });
+    const text = async (task: TaskView, locale: Locale) => {
+      const { page } = await render(task, vi.fn(), locale);
+      expect(page.querySelectorAll('button')).toHaveLength(2);
+      const shown = page.querySelector('p')?.textContent;
+      const code = DISPATCH_REFUSALS.some(refusal => refusal === task.interruption?.detail) && task.interruption?.reason === 'auth_required';
+      expect(page.querySelector('.interrupted-detail') === null).toBe(code || task.interruption?.detail === undefined);
+      act(() => root?.unmount());
+      container?.remove();
+      return shown;
+    };
+    for (const locale of ['en-US', 'zh-TW'] as const) {
+      const catalog = catalogs[locale];
+      for (const refusal of DISPATCH_REFUSALS) {
+        const shown = await text(auth(refusal), locale);
+        expect(shown).toBe(catalog[REFUSAL_KEYS[refusal]]);
+        expect(shown).toMatch(locale === 'en-US' ? /Settings → Agents/ : /設定 → Agent/);
+        expect(shown).not.toBe(catalog['tasks.interrupted.auth_required']);
+        expect(await text(auth(refusal, 'user_paused'), locale)).toBe(catalog['tasks.interrupted.user_paused']);
+      }
+      for (const other of [undefined, 'token expired', 'constructor']) {
+        expect(await text(auth(other), locale)).toBe(catalog['tasks.interrupted.auth_required']);
+      }
+    }
   });
 
   it('renders_nothing_unless_interrupted', async () => {

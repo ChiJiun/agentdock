@@ -21,9 +21,9 @@ use agentdock_core::payload::{
 };
 use agentdock_core::redact::Redactor;
 use agentdock_core::{
-    ActorKind, ApprovalReturnState, AuthorityId, CheckId, CheckOrigin, CheckpointId, EventBody,
-    EventEnvelope, GitSha, OperationId, OperationKind, OperationState, ProjectId,
-    ReconcileStrategy, ResumePhase, TaskId, TaskState, TaskTrigger, Timestamp,
+    canonical_sha256, ActorKind, ApprovalReturnState, AuthorityId, CheckId, CheckOrigin,
+    CheckpointId, EventBody, EventEnvelope, GitSha, OperationId, OperationKind, OperationState,
+    ProjectId, ReconcileStrategy, ResumePhase, TaskId, TaskState, TaskTrigger, Timestamp,
 };
 use agentdock_integrations::git::Git;
 use agentdock_integrations::github::read::PrState;
@@ -209,15 +209,21 @@ impl Fx {
         let mut fx = Fx::open(&base, TaskId::generate(), ProjectId::generate(), &gh_exe).await;
         fx.dir = Some(dir);
         fx.script(rules(&fx.plan.branch));
-        fx.mgr.create(&fx.plan).await.unwrap();
-        fx.append(
+        fx.start_task().await;
+        fx
+    }
+
+    /// `self.task`, from its worktree to `pr`.
+    async fn start_task(&mut self) {
+        self.mgr.create(&self.plan).await.unwrap();
+        self.append(
             ActorKind::User,
             EventBody::TaskCreated(TaskCreatedPayload {
                 objective: "P7-2b create PR".into(),
                 state: TaskState::Queued,
                 issue_url: None,
-                branch: Some(fx.plan.branch.clone()),
-                worktree_path: Some(fx.plan.path.to_string_lossy().into_owned()),
+                branch: Some(self.plan.branch.clone()),
+                worktree_path: Some(self.plan.path.to_string_lossy().into_owned()),
                 adapter_id: None,
                 auto_resume_policy: AutoResumePolicy {
                     on_quota_reset: false,
@@ -226,10 +232,9 @@ impl Fx {
             }),
         );
         use TaskState::*;
-        fx.move_to(Queued, Preparing, TaskTrigger::Scheduled);
-        fx.move_to(Preparing, Running, TaskTrigger::SessionReady);
-        fx.running_to_pr();
-        fx
+        self.move_to(Queued, Preparing, TaskTrigger::Scheduled);
+        self.move_to(Preparing, Running, TaskTrigger::SessionReady);
+        self.running_to_pr();
     }
 
     /// Services over an existing directory (also the crash child's and the parent's after it).
@@ -535,6 +540,67 @@ impl Fx {
     async fn refused(&self, req: PrRequest) -> PublishError {
         self.without_approval(req).await.unwrap_err()
     }
+
+    /// `other` is refused because only `original` is possible: by the preview, and by the creation
+    /// also when the user was shown that preview earlier. No card, no event, no `pr create`.
+    async fn base_locked(&self, other: &str, original: &str) {
+        let r = into(other);
+        let shown = canonical_sha256(&json!({
+            "repository": "o/r", "head": self.plan.branch, "base": other,
+            "title": r.title, "body": r.body, "draft": r.draft,
+        }))
+        .unwrap();
+        let (events, creates) = (self.head(), self.creates().len());
+        let svc = self.service();
+        let created = tokio::select! {
+            created = svc.create_pr(&self.task, r.clone(), &shown) => created,
+            () = self.decide(UserDecision::Deny) => panic!("{other}: asked for approval"),
+        };
+        let preview = svc.preview_pr(&self.task, r).await;
+        for (call, r) in [
+            ("create", created.map(drop)),
+            ("preview", preview.map(drop)),
+        ] {
+            assert!(
+                matches!(&r, Err(PublishError::BaseLocked { base }) if base == original),
+                "{call} into {other}: {r:?}"
+            );
+        }
+        assert_eq!(self.head(), events, "{other}: no events");
+        assert_eq!(self.creates().len(), creates, "{other}: no pr create");
+    }
+
+    /// The latest attempt, looked up once more.
+    async fn reconciled(&self) -> ReconcileFinding {
+        let op = self.ops(OperationKind::PrCreate).pop().unwrap().id;
+        self.service().reconcile(&op).await.unwrap().finding
+    }
+
+    /// The user resumes an interrupted task into `pr` (T44, T02, T07).
+    fn resume_into_pr(&self) {
+        let mut resume = task_change(
+            TaskState::Interrupted,
+            TaskState::Queued,
+            TaskTrigger::ResumeRequested,
+        );
+        resume.resume_phase = Some(ResumePhase::Pr);
+        self.append(ActorKind::User, EventBody::TaskStateChanged(resume));
+        self.move_to(
+            TaskState::Queued,
+            TaskState::Preparing,
+            TaskTrigger::Scheduled,
+        );
+        let mut restored = task_change(
+            TaskState::Preparing,
+            TaskState::Pr,
+            TaskTrigger::ResumePhaseRestored,
+        );
+        restored.resume_phase = Some(ResumePhase::Pr);
+        self.append(
+            ActorKind::Orchestrator,
+            EventBody::TaskStateChanged(restored),
+        );
+    }
 }
 
 fn req() -> PrRequest {
@@ -543,6 +609,13 @@ fn req() -> PrRequest {
         body: "第一行\n\nsecond line with \"quotes\"\n".into(),
         base: Some("main".into()),
         draft: false,
+    }
+}
+
+fn into(base: &str) -> PrRequest {
+    PrRequest {
+        base: Some(base.into()),
+        ..req()
     }
 }
 
@@ -1244,9 +1317,8 @@ async fn rename_during_create_never_opens_a_second_pr() {
         let evidence = fx.new_events().last().unwrap().payload["evidence"].clone();
         assert_eq!(evidence, GhError::RepoMoved.to_string());
 
-        let mut other = req();
-        other.base = Some("develop".into());
-        let e = fx.refused(other.clone()).await;
+        fx.base_locked("develop", "main").await;
+        let e = fx.refused(req()).await;
         assert!(
             matches!(e, PublishError::Gh(GhError::RepoMoved)),
             "case {i}: {e:?}"
@@ -1256,7 +1328,7 @@ async fn rename_during_create_never_opens_a_second_pr() {
         let rows = json!([row_in("o/renamed", &fx.plan.branch, 12, "open")]);
         let named = repo_is("o/renamed", "o/renamed", "main");
         fx.script(vec![lookup(rows), create(0, created_as), named]);
-        let pr = fx.approved(fx.service(), other).await.unwrap();
+        let pr = fx.approved(fx.service(), req()).await.unwrap();
         assert_eq!(
             (pr.number, pr.url.as_str(), pr.reused_existing),
             (12, created_as, true)
@@ -1323,31 +1395,39 @@ impl Fx {
 }
 
 fn into_develop() -> PrRequest {
-    PrRequest {
-        base: Some("develop".into()),
-        ..req()
-    }
+    into("develop")
 }
 
-/// The other request ended unclear while this one waited for GitHub: its PR may exist.
+/// The other request ended unclear while this one waited for GitHub: its PR may exist. Also when it
+/// was looked up meanwhile and not found: another base stays refused in the recording transaction.
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_attempt_blocks_a_request_that_passed_the_gate_before() {
-    let fx = Fx::new("race-unknown", |_| {
-        slow_name_check(vec![
-            lookup(json!([])),
-            once(create(0, "?")),
-            create(0, PR_URL),
-        ])
-    })
-    .await;
-    let late = fx.stuck_at_name_check(into_develop()).await;
-    let r = fx.approved(fx.service(), req()).await;
-    assert!(is_unknown(&r), "{r:?}");
-    let r = fx.ends_without_card(late).await;
-    assert!(matches!(r, Err(PublishError::NeedsReconcile)), "{r:?}");
-    assert_eq!(fx.creates().len(), 1);
-    assert_eq!(fx.pr_op().state, OperationState::OutcomeUnknown);
-    assert_replays(&fx.store);
+    for (late_base, reconciled) in [("main", false), ("develop", false), ("develop", true)] {
+        let case = format!("{late_base}, reconciled: {reconciled}");
+        let fx = Fx::new("race-unknown", |_| {
+            slow_name_check(vec![
+                lookup(json!([])),
+                once(create(0, "?")),
+                create(0, PR_URL),
+            ])
+        })
+        .await;
+        let late = fx.stuck_at_name_check(into(late_base)).await;
+        let r = fx.approved(fx.service(), req()).await;
+        assert!(is_unknown(&r), "{case}: {r:?}");
+        if reconciled {
+            assert_eq!(fx.reconciled().await, ReconcileFinding::NotApplied);
+        }
+        let r = fx.ends_without_card(late).await;
+        let refused = match &r {
+            Err(PublishError::NeedsReconcile) => late_base == "main",
+            Err(PublishError::BaseLocked { base }) => late_base == "develop" && base == "main",
+            _ => false,
+        };
+        assert!(refused, "{case}: {r:?}");
+        assert_eq!(fx.creates().len(), 1, "{case}");
+        assert_replays(&fx.store);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1467,12 +1547,9 @@ async fn gh_timeout_is_outcome_unknown() {
     assert!(of_type(&evs, "operation.failed").is_empty());
     assert!(fx.no_body_file_left());
     // Every other attempt of the task is blocked, also into another base.
-    let mut other = req();
-    other.base = Some("develop".into());
-    for r in [req(), other] {
-        let e = fx.refused(r).await;
-        assert!(matches!(e, PublishError::NeedsReconcile), "{e:?}");
-    }
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::NeedsReconcile), "{e:?}");
+    fx.base_locked("develop", "main").await;
     assert_replays(&fx.store);
 }
 
@@ -1755,6 +1832,201 @@ async fn superseding_create_after_not_applied() {
     assert_replays(&fx.store);
 }
 
+// ---- another base after an unclear attempt (owner decision, 2026-12-23) --------------------------
+
+/// The first attempt opened #12 into `main`, but GitHub's list misses it all along. Whatever
+/// follows, another base is refused until something certain is known; `main` follows Rule 5.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_base_is_refused_after_an_unclear_attempt() {
+    let (fx, _) = undecided("other-base").await;
+    fx.base_locked("develop", "main").await;
+    let e = fx.refused(req()).await;
+    assert!(matches!(e, PublishError::NeedsReconcile), "{e:?}");
+
+    assert_eq!(fx.reconciled().await, ReconcileFinding::NotApplied);
+    fx.base_locked("develop", "main").await;
+    assert_eq!(fx.creates().len(), 1, "the one that opened #12");
+
+    // GitHub refuses the duplicate: certain for this attempt, not for the first one.
+    fx.script(vec![lookup(json!([])), create(1, "")]);
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
+    assert_eq!(failed_none(&fx), GhError::Failed.to_string());
+    fx.base_locked("develop", "main").await;
+
+    // So does an attempt that never started.
+    let h = fx.spawn(fx.service(), req());
+    fx.decide(UserDecision::Deny).await;
+    let r = tokio::time::timeout(LONG, h).await.unwrap().unwrap();
+    let denied = matches!(r, Err(PublishError::Guard(GuardError::Denied)));
+    assert!(denied, "{r:?}");
+    fx.base_locked("develop", "main").await;
+
+    fx.script(vec![lookup_fails(), create(0, "?")]);
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
+    fx.base_locked("develop", "main").await;
+
+    // The list shows #12 at last: that is the pull request, and only then another base is a new
+    // question, answered as before (it is still open: reused).
+    let open = row(&fx.plan.branch, 12, "open");
+    fx.script(vec![lookup(json!([open.clone()])), create(0, "?")]);
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, true));
+    fx.script(vec![lookup(json!([])), pull("o/r", open), create(0, "?")]);
+    let pr = fx.approved(fx.service(), into_develop()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, true));
+    assert_eq!(fx.creates().len(), 2, "never one into another base");
+    assert_replays(&fx.store);
+}
+
+/// `undeterminable` lets the user decide about the same base only.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_base_is_refused_after_undeterminable() {
+    let (fx, _) = undecided("other-base-undeterminable").await;
+    fx.script(vec![lookup_fails()]);
+    assert_eq!(fx.reconciled().await, ReconcileFinding::Undeterminable);
+    fx.script(vec![lookup(json!([])), create(0, PR_URL)]);
+    fx.base_locked("develop", "main").await;
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+    // Certain now: once it is closed, another base is possible as before.
+    fx.script(vec![
+        lookup(json!([])),
+        pull("o/r", row(&fx.plan.branch, 12, "closed")),
+        create(0, "https://github.com/o/r/pull/13"),
+    ]);
+    let pr = fx.approved(fx.service(), into_develop()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (13, false));
+    assert_eq!(fx.creates().len(), 3);
+    assert_replays(&fx.store);
+}
+
+/// The pull request of the unclear attempt was found: another base follows the rules of a recorded
+/// one.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_base_is_possible_after_applied() {
+    let (fx, _) = undecided("other-base-applied").await;
+    fx.base_locked("develop", "main").await;
+    let b = fx.plan.branch.clone();
+    fx.script(vec![lookup(json!([row(&b, 12, "open")]))]);
+    assert_eq!(fx.reconciled().await, ReconcileFinding::Applied);
+    fx.script(vec![
+        lookup(json!([])),
+        pull("o/r", row(&b, 12, "closed")),
+        create(0, "https://github.com/o/r/pull/13"),
+    ]);
+    let pr = fx.approved(fx.service(), into_develop()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (13, false));
+}
+
+/// Nothing was sent, and nothing before it was unclear: every base stays possible.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_base_is_possible_after_a_certain_failure() {
+    let fx = Fx::new("other-base-failed", |_| {
+        vec![lookup(json!([])), once(create(1, "")), create(0, PR_URL)]
+    })
+    .await;
+    let r = fx.approved(fx.service(), req()).await;
+    assert!(matches!(r, Err(PublishError::Gh(GhError::Failed))), "{r:?}");
+    let pr = fx.approved(fx.service(), into_develop()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+    assert_eq!(fx.creates().len(), 2);
+}
+
+/// The unclear attempt is not the task's first one: its own base counts. An earlier pull request
+/// into another base is still returned (Rule 5), nothing is created.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_base_of_the_unclear_attempt_counts() {
+    let fx = Fx::new("other-base-later", |_| {
+        vec![lookup(json!([])), create(0, PR_URL)]
+    })
+    .await;
+    fx.approved(fx.service(), req()).await.unwrap();
+    let closed = pull("o/r", row(&fx.plan.branch, 12, "closed"));
+    fx.script(vec![lookup(json!([])), closed, create(0, "?")]);
+    let r = fx.approved(fx.service(), into_develop()).await;
+    assert!(is_unknown(&r), "{r:?}");
+    assert_eq!(fx.reconciled().await, ReconcileFinding::NotApplied);
+    fx.base_locked("trunk", "develop").await;
+    let pr = fx.without_approval(req()).await.unwrap();
+    assert_eq!((pr.number, pr.state), (12, Some(PrState::Closed)));
+}
+
+/// AgentDock does not normalize a base: it is recorded, compared and sent as written. Another
+/// spelling is another base, also when GitHub would take it for the same branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_spelling_of_the_base_is_another_base() {
+    let (fx, _) = undecided("other-base-spelling").await;
+    fx.reconciled().await;
+    for other in ["refs/heads/main", "heads/main", "Main", "MAIN"] {
+        fx.base_locked(other, "main").await;
+    }
+    // No base is the default branch: the same one here, another one after it was changed.
+    let mut unnamed = req();
+    unnamed.base = None;
+    fx.script(vec![
+        lookup(json!([])),
+        create(0, PR_URL),
+        repo_is("o/r", "o/r", "trunk"),
+    ]);
+    let e = fx.refused(unnamed.clone()).await;
+    assert!(
+        matches!(&e, PublishError::BaseLocked { base } if base == "main"),
+        "{e:?}"
+    );
+    fx.script(vec![lookup(json!([])), create(0, PR_URL)]);
+    let pr = fx.approved(fx.service(), unnamed).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+}
+
+/// One task's unclear attempt says nothing about another task of the same project.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_task_keeps_its_own_choice_of_base() {
+    let (mut fx, _) = undecided("other-base-tasks").await;
+    fx.reconciled().await;
+    let first = (fx.task.clone(), fx.plan.clone());
+    fx.task = TaskId::generate();
+    fx.plan = fx
+        .mgr
+        .plan(fx.src.to_str().unwrap(), &fx.task)
+        .await
+        .unwrap();
+    fx.start_task().await;
+    fx.push_succeeds().await;
+    fx.script(vec![lookup(json!([])), create(0, PR_URL)]);
+    let pr = fx.approved(fx.service(), into_develop()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+    // Nor does the other task's success end the first one's uncertainty.
+    (fx.task, fx.plan) = first;
+    fx.base_locked("develop", "main").await;
+}
+
+/// The decision is read from the store: a restart of the app changes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_base_is_refused_after_a_restart() {
+    let (mut fx, _) = undecided("other-base-restart").await;
+    let dir = fx.dir.take();
+    let (base, task, project, gh_exe) = (
+        fx.base.clone(),
+        fx.task.clone(),
+        fx.project.clone(),
+        fx.gh_exe.clone(),
+    );
+    drop(fx);
+    let mut fx = Fx::open(&base, task, project, &gh_exe).await;
+    fx.dir = dir;
+    fx.store.recover(Timestamp::now()).unwrap();
+    assert_eq!(fx.reconciled().await, ReconcileFinding::NotApplied);
+    fx.resume_into_pr();
+    fx.base_locked("develop", "main").await;
+    assert_eq!(fx.creates().len(), 1, "pr create ran once");
+    fx.script(vec![lookup(json!([])), create(0, PR_URL)]);
+    let pr = fx.approved(fx.service(), req()).await.unwrap();
+    assert_eq!((pr.number, pr.reused_existing), (12, false));
+    assert_replays(&fx.store);
+}
+
 /// A second PR round needs its own push; then the recorded PR is returned, never a new one.
 #[tokio::test(flavor = "multi_thread")]
 async fn second_round_needs_a_push_and_keeps_the_pr() {
@@ -1865,29 +2137,8 @@ async fn retry_after_crash_finds_pr() {
     assert_eq!(finding, ReconcileFinding::Applied);
     assert_eq!(fx.pr_op().state, OperationState::ReconciledApplied);
 
-    // The user resumes into `pr` (T44, T02, T07) and asks again: the reconciled PR is returned.
-    let mut resume = task_change(
-        TaskState::Interrupted,
-        TaskState::Queued,
-        TaskTrigger::ResumeRequested,
-    );
-    resume.resume_phase = Some(ResumePhase::Pr);
-    fx.append(ActorKind::User, EventBody::TaskStateChanged(resume));
-    fx.move_to(
-        TaskState::Queued,
-        TaskState::Preparing,
-        TaskTrigger::Scheduled,
-    );
-    let mut restored = task_change(
-        TaskState::Preparing,
-        TaskState::Pr,
-        TaskTrigger::ResumePhaseRestored,
-    );
-    restored.resume_phase = Some(ResumePhase::Pr);
-    fx.append(
-        ActorKind::Orchestrator,
-        EventBody::TaskStateChanged(restored),
-    );
+    // The user resumes into `pr` and asks again: the reconciled PR is returned.
+    fx.resume_into_pr();
     let again = fx.without_approval(req()).await.unwrap();
     assert_eq!((again.number, again.url.as_str()), (12, PR_URL));
     assert!(again.reused_existing);
