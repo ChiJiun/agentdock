@@ -149,6 +149,14 @@ export async function approvalSelectOption(taskId: string, approvalId: string, o
 
 ### P4-5b
 
+Note (PR 1a and 1b, 2026-12-25). Implemented before P4-5a and only for coding sessions. §3, §4, §6 and the steps below keep the original text; the code differs from it as follows.
+
+- **Interfaces**: there is no `SafetyStop`, `set_safety_stop`, `on_denial_limit` or tripped set. `ApprovalService` tells one `RefusalObserver` (`on_refusal(task, session)`) about every refusal of an ACP request, after its commit and after the answer to the agent, while it holds its own lock. `TaskService::watch_refusals` sets it (a `Weak` reference) and is called once, after `with_test_hooks`: in `src-tauri/src/bootstrap.rs` and in the test fixture. `Resolution` has the three values `Refused`, `Approved` and `Neutral`; `DenialCount` holds `u64`.
+- **Counting**: `crates/agentdock-orchestrator/src/tasks/denial.rs` takes the task lock, counts from the approvals projection and appends `session.denial_limit_reached` in one transaction. Nothing is kept in memory, so a restart loses nothing; that event is the mark that the session tripped.
+- **Pause**: up to three attempts of `phase_exit_locked` with `SafetyPause`, each with the task state read again, because the agent's next request (T12) does not take the task lock. If all fail, the agent's turn is cancelled unless a request is pending. `tick()` does not retry; the next refusal of the session pauses again without a second event. If the event itself is not written, only a log line follows and the next refusal counts again. `interruption.detail` is not set: the counts are in the event.
+- **Not done**: reviewer sessions have no limit (every request of a reviewer that is not read-only is denied by rule, so three in a row would end most rounds without a verdict); `denial_limits` in `policy.json` (step 2) is not read, 3 and 20 are fixed.
+- **UI**: the text of step 5 was already there (P8-3a); only its test is new.
+
 1. Write the §6 P4-5b tests.
 2. `PolicyFile` gains `#[serde(default)] denial_limits: Option<DenialLimits>`; validation 1..=1000 each.
 3. After `ApprovalService` commits a `denied` or `expired` resolution, or a `cancelled` one with `refusal` (P4-5a step 3c), of an ACP approval and has answered the agent: read the session's resolutions in `seq` order from projections (each row's `state` and `refusal` through `Resolution::from_projection`), `count`, `tripped`. `Some(reason)` and the session not yet marked tripped (in-memory set, keyed by session id) → mark, then `tokio::spawn(hook.on_denial_limit(..))`. Never call the hook while holding a store transaction or the ticket map lock. The agent may already have sent its next request; that is expected (step 4, `awaiting_approval`).

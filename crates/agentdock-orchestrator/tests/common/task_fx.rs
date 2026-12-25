@@ -27,7 +27,7 @@ use agentdock_orchestrator::{
 };
 use agentdock_policy::path_scope::WorkspaceScope;
 use agentdock_policy::trust::TrustStatus;
-use agentdock_store::{ArtifactStore, OpenOptions, Store};
+use agentdock_store::{ArtifactStore, OpenOptions, Projector, Store, MIGRATIONS};
 
 use super::{
     all_events, force_kill_image, gone_within, image_running, unique_mock_copy, TempDir, ADAPTER,
@@ -135,6 +135,10 @@ pub struct Opts {
     pub secrets: Vec<String>,
     /// Names of the environment variables the adapter's `auth_env_names` lists.
     pub auth_env_names: Vec<String>,
+    /// How long a permission request waits for the user.
+    pub acp_ttl: Duration,
+    /// Replaces the store's projector (to make a write fail).
+    pub projector: Option<Box<dyn Projector>>,
 }
 
 impl Default for Opts {
@@ -148,6 +152,8 @@ impl Default for Opts {
             client_fs: false,
             secrets: Vec::new(),
             auth_env_names: vec![],
+            acp_ttl: DEFAULT_ACP_TTL,
+            projector: None,
         }
     }
 }
@@ -172,6 +178,9 @@ pub struct Fx {
     pub settings: TaskSettings,
     /// The `gh` of the services [`Fx::build`] makes next (`pr_fx.rs` sets a fake one).
     pub gh: Option<Gh>,
+    pub acp_ttl: Duration,
+    /// The approval service of the `TaskService` that [`Fx::build`] made last.
+    pub approvals: Mutex<Option<Arc<ApprovalService>>>,
     /// Declared last: the store is closed before the directory is removed.
     pub dir: TempDir,
 }
@@ -215,13 +224,15 @@ impl Fx {
             )
             .unwrap(),
         );
-        let store = Arc::new(
-            Store::open(OpenOptions {
-                path: app_data.join("事件 store.db"),
-                authority: AuthorityId::local(),
-            })
-            .unwrap(),
-        );
+        let open = OpenOptions {
+            path: app_data.join("事件 store.db"),
+            authority: AuthorityId::local(),
+        };
+        let store = match opts.projector {
+            Some(projector) => Store::open_with(open, projector, MIGRATIONS),
+            None => Store::open(open),
+        };
+        let store = Arc::new(store.unwrap());
         let artifacts = Arc::new(ArtifactStore::open(&app_data.join("artifacts")).unwrap());
         let trust = Arc::new(TrustGate::new(
             app_data.join("workspace-trust.json"),
@@ -264,6 +275,8 @@ impl Fx {
                 max_repair_rounds: 3,
             },
             gh: None,
+            acp_ttl: opts.acp_ttl,
+            approvals: Mutex::new(None),
             dir,
         };
         fx.svc = Some(fx.build(opts.hooks));
@@ -277,8 +290,9 @@ impl Fx {
             self.store.clone(),
             self.app_data.join("policy.json"),
             Arc::new(SystemClock),
-            DEFAULT_ACP_TTL,
+            self.acp_ttl,
         ));
+        *self.approvals.lock().unwrap() = Some(approvals.clone());
         let (owner, repo) = (
             self.project.clone(),
             self.src.to_string_lossy().into_owned(),
@@ -340,7 +354,7 @@ impl Fx {
                 f(cfg);
             }
         }));
-        TaskService::new(
+        let svc = TaskService::new(
             TaskDeps {
                 store: self.store.clone(),
                 artifacts: self.artifacts.clone(),
@@ -360,7 +374,18 @@ impl Fx {
             },
             self.settings,
         )
-        .with_test_hooks(hooks)
+        .with_test_hooks(hooks);
+        svc.watch_refusals();
+        svc
+    }
+
+    /// The approval service the running agents ask.
+    pub fn approvals(&self) -> Arc<ApprovalService> {
+        self.approvals
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("service built")
     }
 
     pub fn svc(&self) -> &TaskService {

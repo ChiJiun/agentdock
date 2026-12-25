@@ -35,9 +35,8 @@ fn shown_text(p: &PendingApproval) -> Option<String> {
 }
 use agentdock_policy::classify::AutoKind;
 use agentdock_policy::{
-    classify_permission, save_toggles, DenialCount, PathIntent, PolicyClass, PolicyDigest,
-    PolicyFile, PolicyFileError, PolicyRule, PolicyStatus, RuleDecision, ScopeDecision,
-    WorkspaceScope,
+    classify_permission, save_toggles, PathIntent, PolicyClass, PolicyDigest, PolicyFile,
+    PolicyFileError, PolicyRule, PolicyStatus, RuleDecision, ScopeDecision, WorkspaceScope,
 };
 use agentdock_store::Store;
 use agentdock_store::{
@@ -3626,10 +3625,13 @@ impl RefusalObserver for Refusals {
             .any(|a| a.state == ApprovalState::Pending);
         let answered = self.mark.as_ref().map(|mark| {
             let deadline = Instant::now() + Duration::from_secs(10);
-            while !mark.exists() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            mark.exists()
+            // `block_in_place`: the task that writes the answer may be queued on this very worker.
+            tokio::task::block_in_place(|| {
+                while !mark.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                mark.exists()
+            })
         });
         self.seen.lock().unwrap().push(Notice {
             task: task.clone(),
@@ -3713,6 +3715,56 @@ async fn a_refusal_notifies_after_the_answer() {
     h.expiry.abort();
 }
 
+/// The same order when nobody decides: a policy denial and an expiry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_automatic_refusal_notifies_after_the_answer() {
+    for expires in [false, true] {
+        let h = harness("automatic refusal notice", Rules::None);
+        let mark = mark_of(&h.env.workdir);
+        let seen = observe(&h, Some(mark.clone()));
+        let text = if expires {
+            marked_edit(&h, &mark)
+        } else {
+            let outside = h.env.dir.path().join("outside.txt");
+            format!(
+                "EDIT-PATH: {}\nANSWER-MARK: {}",
+                outside.display(),
+                mark.display()
+            )
+        };
+        let (_sid, rt, turn) = start(&h, "scripted", &[], &text, None).await;
+        let state = if expires {
+            pending(&h).await;
+            assert_eq!(seen.count(), 0, "a request is not a refusal");
+            h.clock.advance(DEFAULT_ACP_TTL + Duration::from_secs(1));
+            "expired"
+        } else {
+            "denied"
+        };
+        assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+        seen.wait(1).await;
+        let last = resolutions(&h).pop().unwrap();
+        assert_eq!(last.payload["state"], state);
+        assert_eq!(last.actor.kind, ActorKind::Policy);
+        {
+            let notices = seen.seen.lock().unwrap();
+            assert!(
+                !notices[0].pending_left,
+                "{state}: notified before the commit"
+            );
+            assert_eq!(
+                notices[0].answered,
+                Some(true),
+                "{state}: notified before the agent was answered"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "reject-once");
+        close(&rt, SessionOutcome::Cancelled).await;
+        assert_replays(&h.env.store);
+        h.expiry.abort();
+    }
+}
+
 /// One session, one request per turn: every refusal notifies exactly once, nothing else does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_refusals_notify() {
@@ -3784,19 +3836,6 @@ async fn only_refusals_notify() {
     assert_eq!(refusal(&h, &p.approval_id), None);
     seen.wait(5).await;
 
-    // Refused, approved, approved, then four refusals and a plain cancel.
-    assert_eq!(
-        h.svc.denial_count(&sid).await.unwrap(),
-        DenialCount {
-            consecutive: 4,
-            total: 5
-        }
-    );
-    assert_eq!(
-        h.svc.denial_count(&SessionId::generate()).await.unwrap(),
-        DenialCount::default(),
-        "another session's requests were counted"
-    );
     close(&rt, SessionOutcome::Cancelled).await;
     seen.wait(5).await;
     for notice in seen.seen.lock().unwrap().iter() {
@@ -3883,35 +3922,25 @@ async fn next_pending(h: &H, after: Option<&ApprovalId>) -> PendingApproval {
     }
 }
 
-/// The mock's `EDIT-REPEAT` through the real runtime: one request after each answer, counted
-/// in request order.
+/// The mock's `EDIT-REPEAT` through the real runtime: one request after each answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn repeated_requests_are_counted_in_request_order() {
+async fn repeated_requests_are_asked_one_after_each_answer() {
     let h = harness("repeat", Rules::None);
     let seen = observe(&h, None);
     let target = h.env.workdir.join("edit me.txt");
     let text = format!("EDIT-REPEAT: 4 {}", target.display());
     let (sid, rt, turn) = start(&h, "scripted", &[], &text, None).await;
-    let count = |consecutive, total| DenialCount { consecutive, total };
     let decisions = [
-        (UserDecision::Deny, count(1, 1)),
-        (UserDecision::Deny, count(2, 2)),
-        (UserDecision::Approve, count(0, 2)),
-        (UserDecision::Deny, count(1, 3)),
+        UserDecision::Deny,
+        UserDecision::Deny,
+        UserDecision::Approve,
+        UserDecision::Deny,
     ];
     let mut last = None;
-    let mut before = count(0, 0);
-    for (decision, after) in decisions {
+    for decision in decisions {
         let p = next_pending(&h, last.as_ref()).await;
         assert_eq!(p.classified_kind, Some(WireClass::WorkspaceEdit));
-        assert_eq!(
-            h.svc.denial_count(&sid).await.unwrap(),
-            before,
-            "a pending request changes nothing"
-        );
         decide(&h, &p, decision).await;
-        assert_eq!(h.svc.denial_count(&sid).await.unwrap(), after);
-        before = after;
         last = Some(p.approval_id);
     }
     assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
