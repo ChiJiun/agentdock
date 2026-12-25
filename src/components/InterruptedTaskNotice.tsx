@@ -28,11 +28,10 @@ export const REFUSAL_KEYS: Record<DispatchRefusal, MessageKey> = {
   adapter_terms_unconfirmed: 'tasks.interrupted.adapterTermsUnconfirmed',
 };
 
-function textKey(interruption: NonNullable<TaskView['interruption']>): MessageKey {
-  const { reason, detail } = interruption;
+function refusalKey({ reason, detail }: NonNullable<TaskView['interruption']>): MessageKey | undefined {
   return reason === 'auth_required' && detail !== undefined && Object.hasOwn(REFUSAL_KEYS, detail)
     ? REFUSAL_KEYS[detail as DispatchRefusal]
-    : REASON_KEYS[reason];
+    : undefined;
 }
 
 /**
@@ -61,12 +60,14 @@ export function InterruptedTaskNotice({ task, onChanged }: { task: TaskView; onC
     }
   }, [dialogOpen, task.task_id]);
   if (interruption === null) return null;
+  const refused = refusalKey(interruption);
   const resume = async (returnFocus?: HTMLElement) => {
     setDialogFor(null);
     await run(() => taskResume(task.task_id), returnFocus ?? reviewButton.current);
   };
   return <section className="interrupted-notice" role="region" aria-label={tr('tasks.interrupted.title')}>
-    <p>{tr(textKey(interruption))}</p>
+    <p>{tr(refused ?? REASON_KEYS[interruption.reason])}</p>
+    {refused === undefined && interruption.detail && <p className="interrupted-detail">{tr('tasks.interrupted.detail', { detail: interruption.detail })}</p>}
     <div className="composer-buttons">
       {reason === 'workspace_trust_required' &&
         <button type="button" className="secondary-button" ref={reviewButton} disabled={busy} onClick={() => setDialogFor(task.task_id)}>{tr('tasks.action.reviewTrust')}</button>}

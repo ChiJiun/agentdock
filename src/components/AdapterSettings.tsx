@@ -61,7 +61,7 @@ const CWD_RULES: Record<string, MessageKey> = { 'task worktree': 'adapters.cwd.t
 const NO_MODE = '';
 
 type Failure = { code?: string; message: string };
-type Pending = { file: AdapterFile; previews: { config: AdapterConfig; preview: LaunchPreview }[]; removed: string[]; stale: string[] };
+type Pending = { file: AdapterFile; previews: { config: AdapterConfig; preview: LaunchPreview; dropped: string[] }[]; removed: string[]; stale: string[]; anchor?: string };
 
 function toFailure(err: unknown): Failure {
   const message = typeof err === 'object' && err !== null && typeof (err as { message?: unknown }).message === 'string'
@@ -89,6 +89,19 @@ export function planSave(current: AdapterFile, next: AdapterFile): { changed: Ad
     changed: next.adapters.filter(c => !current.adapters.some(o => sameConfig(o, c))),
     removed: current.adapters.filter(o => !next.adapters.some(c => c.id === o.id)).map(o => o.id),
   };
+}
+
+/** Like `AdapterConfig::to_command`: the script of `node_script` is the first argument. */
+const launchArgs = (c: AdapterConfig) => c.launch.type === 'node_script' ? [c.launch.script, ...c.args] : c.args;
+
+/** The arguments of `before` that `after` no longer passes, in order. */
+export function droppedArgs(before: AdapterConfig, after: AdapterConfig): string[] {
+  const kept = [...launchArgs(after)];
+  return launchArgs(before).filter(arg => {
+    const at = kept.indexOf(arg);
+    if (at >= 0) kept.splice(at, 1);
+    return at < 0;
+  });
 }
 
 /** Path text for comparing two launches: slashes unified, `\\?\` dropped, case folded for Windows paths. */
@@ -124,17 +137,24 @@ export function freeId(saved: AdapterConfig[], id: string): string {
 const isAntigravityId = (id: string) => /^antigravity(-\d+)?$/u.test(id);
 
 /**
- * The entry changed so that `AdapterConfig::check_launch_rules` accepts it (P3-12; Rust checks it again).
+ * An Antigravity entry starts agy itself, so a `node_script` entry whose "Node" is agy becomes an executable.
+ * Any other Node stays as it is: `node acp` would run a file named `acp` in the worktree.
+ */
+const directLaunch = (launch: Launch): Launch =>
+  launch.type === 'node_script' && /(^|[\\/])(agy|antigravity)(\.exe)?$/iu.test(launch.node) ? { type: 'executable', program: launch.node } : launch;
+
+/**
+ * The entry changed so that `AdapterConfig::check_launch_rules` accepts it (P3-12; Rust checks it again),
+ * except a `node_script` one that names no agy to start: see `canFix`.
  * It never sets `terms_ack_version`: only the user's own confirmation does.
  */
 export function fixEntry(config: AdapterConfig, saved: AdapterConfig[], needsBuiltin: boolean): AdapterConfig {
   const id = needsBuiltin && !isAntigravityId(config.id) ? freeId(saved, 'antigravity') : config.id;
-  const args = config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg));
-  if (!isAntigravityId(id)) return { ...config, id, args };
-  // What stands before `acp` was meant for another command line, for example a shell's.
-  const acp = args.indexOf('acp');
-  return { ...config, id, args: ['acp', ...(acp < 0 ? [] : args.slice(acp + 1))], permission_mode: 'default' };
+  if (!isAntigravityId(id)) return { ...config, id, args: config.args.filter(arg => !/^-[^=]*dangerously/iu.test(arg)) };
+  return { ...config, id, launch: directLaunch(config.launch), args: ['acp'], permission_mode: 'default' };
 }
+
+const canFix = (fixed: AdapterConfig) => !isAntigravityId(fixed.id) || fixed.launch.type === 'executable';
 
 /**
  * The detected Node script that replaces a saved `.cmd` shim: same package (same id base) installed
@@ -203,7 +223,13 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
     void load();
     discover();
   }, [desktop, load, discover]);
-  useEffect(() => { if (pending) previewHeading.current?.focus(); }, [pending]);
+  useEffect(() => {
+    if (!pending) return;
+    const heading = previewHeading.current;
+    heading?.focus();
+    const block = heading?.parentElement;
+    if (typeof block?.scrollIntoView === 'function') block.scrollIntoView({ block: 'nearest' });
+  }, [pending]);
   useEffect(() => { if (saved) savedNote.current?.focus(); }, [saved]);
   useEffect(() => { if (saveFailure) saveError.current?.focus(); }, [saveFailure]);
 
@@ -227,7 +253,7 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
   }
 
   /** Builds the next file from the one on disk now and shows the launch of every new or changed adapter; nothing is written yet. */
-  async function propose(build: (current: AdapterFile) => AdapterFile) {
+  async function propose(build: (current: AdapterFile) => AdapterFile, anchor?: string) {
     if (locked) return;
     returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setSaveFailure(undefined);
@@ -244,9 +270,13 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
         setNoChanges(true);
         return;
       }
-      const previews = await Promise.all(changed.map(async config => ({ config, preview: await adapterLaunchPreview(config) })));
+      // An edit keeps the position of its entry (a fix may change the id); a new entry comes after all others.
+      const previews = await Promise.all(changed.map(async config => {
+        const before = current.adapters[next.adapters.indexOf(config)];
+        return { config, preview: await adapterLaunchPreview(config), dropped: before ? droppedArgs(before, config) : [] };
+      }));
       const relaunched = changed.filter(c => current.adapters.some(o => o.id === c.id && !sameLaunch(o, c))).map(c => c.id);
-      setPending({ file: next, previews, removed, stale: [...relaunched, ...removed] });
+      setPending({ file: next, previews, removed, stale: [...relaunched, ...removed], anchor });
     } catch (err) {
       setSaveFailure(toFailure(err));
     } finally {
@@ -293,27 +323,34 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
     ({ ...current, adapters: current.adapters.map(a => (a.id === id ? edit(a) : a)) });
   const append = (config: AdapterConfig) => (current: AdapterFile): AdapterFile => ({ ...current, adapters: [...current.adapters, config] });
 
+  const anchored = pending?.anchor !== undefined && file?.adapters.some(a => a.id === pending.anchor) === true;
+  const previewBlock = pending && <div className="launch-preview" role="group" aria-labelledby="launch-preview-title" data-launch-preview>
+    <h5 id="launch-preview-title" tabIndex={-1} ref={previewHeading}>{tr('adapters.preview.title')}</h5>
+    {pending.previews.map(({ config, preview, dropped }) => <div key={config.id} className="launch-preview-item">
+      <strong>{config.label}</strong>
+      <p>{tr('adapters.preview.program')} <code>{preview.program}</code></p>
+      <p>{tr('adapters.preview.args')}</p>
+      {preview.args.length === 0 ? <p><small>{tr('adapters.preview.none')}</small></p>
+        : <ol className="launch-preview-args">{preview.args.map((arg, i) => <li key={i}><code>{arg}</code></li>)}</ol>}
+      {dropped.length > 0 && <div data-dropped-args>
+        <p>{tr('adapters.preview.droppedArgs')}</p>
+        <ul className="launch-preview-args">{dropped.map((arg, i) => <li key={i}><code>{arg}</code></li>)}</ul>
+      </div>}
+      <p>{tr('adapters.preview.cwd')} {Object.hasOwn(CWD_RULES, preview.cwd_rule) ? tr(CWD_RULES[preview.cwd_rule]!) : preview.cwd_rule}</p>
+      <p>{tr('adapters.preview.env')} {preview.env_names.length === 0 ? tr('adapters.preview.none') : preview.env_names.join(', ')}</p>
+    </div>)}
+    {pending.removed.length > 0 && <p className="adapter-error">{tr('adapters.preview.removed', { list: pending.removed.join(', ') })}</p>}
+    <div className="adapter-actions">
+      <button type="button" className="primary-button" disabled={saving} onClick={() => void confirm()}>{tr('adapters.preview.confirm')}</button>
+      <button type="button" disabled={saving} onClick={closePreview}>{tr('adapters.preview.cancel')}</button>
+    </div>
+  </div>;
+
   return <section className="adapter-settings" data-adapter-settings>
     {saveFailure && <p className="adapter-error" role="alert" tabIndex={-1} ref={saveError}>{failureText(saveFailure)}</p>}
     {saved && <p className="adapter-saved" role="status" tabIndex={-1} ref={savedNote}>{tr('adapters.saved')}</p>}
     {noChanges && <p className="adapter-saved" role="status">{tr('adapters.noChanges')}</p>}
-    {pending && <div className="launch-preview" role="group" aria-labelledby="launch-preview-title" data-launch-preview>
-      <h5 id="launch-preview-title" tabIndex={-1} ref={previewHeading}>{tr('adapters.preview.title')}</h5>
-      {pending.previews.map(({ config, preview }) => <div key={config.id} className="launch-preview-item">
-        <strong>{config.label}</strong>
-        <p>{tr('adapters.preview.program')} <code>{preview.program}</code></p>
-        <p>{tr('adapters.preview.args')}</p>
-        {preview.args.length === 0 ? <p><small>{tr('adapters.preview.none')}</small></p>
-          : <ol className="launch-preview-args">{preview.args.map((arg, i) => <li key={i}><code>{arg}</code></li>)}</ol>}
-        <p>{tr('adapters.preview.cwd')} {Object.hasOwn(CWD_RULES, preview.cwd_rule) ? tr(CWD_RULES[preview.cwd_rule]!) : preview.cwd_rule}</p>
-        <p>{tr('adapters.preview.env')} {preview.env_names.length === 0 ? tr('adapters.preview.none') : preview.env_names.join(', ')}</p>
-      </div>)}
-      {pending.removed.length > 0 && <p className="adapter-error">{tr('adapters.preview.removed', { list: pending.removed.join(', ') })}</p>}
-      <div className="adapter-actions">
-        <button type="button" className="primary-button" disabled={saving} onClick={() => void confirm()}>{tr('adapters.preview.confirm')}</button>
-        <button type="button" disabled={saving} onClick={closePreview}>{tr('adapters.preview.cancel')}</button>
-      </div>
-    </div>}
+    {!anchored && previewBlock}
 
     <h4>{tr('adapters.configured')}</h4>
     {loadFailure && <p className="adapter-error" role="alert">{failureText(loadFailure)}</p>}
@@ -327,7 +364,8 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
         const busy = testing[cfg.id] === true;
         const issue = Object.hasOwn(file.issues, cfg.id) ? file.issues[cfg.id] : undefined;
         const needsBuiltin = issue === 'adapter_requires_builtin' || report?.error_code === 'agent_requires_builtin_entry';
-        const fixable = needsBuiltin || issue === 'adapter_forbidden_arg' || issue === 'adapter_first_arg_fixed' || issue === 'adapter_mode_fixed';
+        const fixable = (needsBuiltin || issue === 'adapter_forbidden_arg' || issue === 'adapter_first_arg_fixed' || issue === 'adapter_mode_fixed')
+          && canFix(fixEntry(cfg, file.adapters, needsBuiltin));
         return <li key={cfg.id} className="adapter-row" data-adapter-id={cfg.id}>
           <div className="adapter-row-head">
             <strong>{cfg.label}</strong> <small>{cfg.id}</small>
@@ -347,13 +385,13 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
             <button type="button" aria-busy={busy} disabled={busy} onClick={() => void test(cfg.id)}>{tr('adapters.test')}</button>
             {fixable && <button type="button" disabled={locked} onClick={() => void propose(current => ({
               ...current, adapters: current.adapters.map(a => (a.id === cfg.id ? fixEntry(a, current.adapters, needsBuiltin) : a)),
-            }))}>{tr('adapters.issue.fix')}</button>}
-            {nodeScript && <button type="button" disabled={locked} onClick={() => void propose(update(cfg.id, a => ({ ...a, launch: nodeScript.suggested.launch })))}>{tr('adapters.useNodeScript')}</button>}
+            }), cfg.id)}>{tr('adapters.issue.fix')}</button>}
+            {nodeScript && <button type="button" disabled={locked} onClick={() => void propose(update(cfg.id, a => ({ ...a, launch: nodeScript.suggested.launch })), cfg.id)}>{tr('adapters.useNodeScript')}</button>}
           </div>
           {failure && <p className="adapter-error" role="alert">{failureText(failure, cfg.id)}</p>}
-          {report && <ReportDetails report={report} config={cfg} locked={locked} onPropose={() => void propose(update(cfg.id, a => ({ ...a, permission_mode: null })))}/>}
+          {report && <ReportDetails report={report} config={cfg} locked={locked} onPropose={() => void propose(update(cfg.id, a => ({ ...a, permission_mode: null })), cfg.id)}/>}
           {isAntigravityId(cfg.id) && issue === undefined && <AntigravityTerms acknowledged={cfg.terms_ack_version ?? null} locked={locked}
-            onSet={version => void propose(update(cfg.id, a => ({ ...a, terms_ack_version: version })))}/>}
+            onSet={version => void propose(update(cfg.id, a => ({ ...a, terms_ack_version: version })), cfg.id)}/>}
           {isAntigravityId(cfg.id) ? <p><small>{tr('adapters.mode.fixed')}</small></p>
             : report?.stage === 'done'
             ? <fieldset className="adapter-modes">
@@ -364,9 +402,10 @@ export function AdapterSettings({ onReport }: { onReport?: (report: AdapterRepor
                 {mode === NO_MODE ? tr('adapters.mode.none') : mode}
               </label>)}
               <button type="button" disabled={locked || choices[cfg.id] === undefined || choices[cfg.id] === (cfg.permission_mode ?? NO_MODE)}
-                onClick={() => { const mode = choices[cfg.id] === NO_MODE ? null : choices[cfg.id]; void propose(update(cfg.id, a => ({ ...a, permission_mode: mode }))); }}>{tr('adapters.mode.save')}</button>
+                onClick={() => { const mode = choices[cfg.id] === NO_MODE ? null : choices[cfg.id]; void propose(update(cfg.id, a => ({ ...a, permission_mode: mode })), cfg.id); }}>{tr('adapters.mode.save')}</button>
             </fieldset>
             : <p><small>{tr('adapters.mode.disabled')}</small></p>}
+          {anchored && pending?.anchor === cfg.id && previewBlock}
         </li>;
       })}
     </ul>}

@@ -5,11 +5,13 @@ pub mod adapter_test;
 pub mod approvals;
 pub mod attention;
 pub mod changes;
+pub mod check_settings;
 pub mod checks;
 pub mod environment;
 pub mod legacy_data;
 pub mod policy_settings;
 pub mod projects;
+pub mod publish;
 pub mod review;
 pub mod session_config;
 pub mod startup;
@@ -398,6 +400,7 @@ mod tests {
             entry("codex", &program, &["--dangerously-x"]),
             entry("claude", &program, &[]),
             entry("antigravity-2", &program, &["/c", "agy --dangerously-skip-permissions acp"]),
+            entry("antigravity-3", &agy, &["acp", "--gemini-dir", "x"]),
         ]});
         std::fs::write(&target, text.to_string()).unwrap();
         let state = ready_state(&dir);
@@ -411,7 +414,7 @@ mod tests {
         };
         let view = serde_json::to_value(list()).unwrap();
         assert_eq!(view["version"], 1);
-        assert_eq!(view["adapters"].as_array().unwrap().len(), 5);
+        assert_eq!(view["adapters"].as_array().unwrap().len(), 6);
         assert_eq!(
             view["issues"],
             serde_json::json!({
@@ -419,6 +422,7 @@ mod tests {
                 "antigravity": "adapter_mode_fixed",
                 "codex": "adapter_forbidden_arg",
                 "antigravity-2": "adapter_first_arg_fixed",
+                "antigravity-3": "adapter_first_arg_fixed",
             })
         );
 
@@ -438,6 +442,38 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), written, "file unchanged");
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The script of a hand-edited Antigravity entry is an argument in front of `acp`.
+    #[test]
+    fn adapters_list_reports_antigravity_node_scripts() {
+        let dir = temp_dir("script-issues");
+        let target = dir.join(ADAPTER_FILE_NAME);
+        let agy = dir.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::write(&agy, "").unwrap();
+        let entry = |id: &str, script: &str| {
+            serde_json::json!({"id": id, "label": id, "args": ["acp"], "permission_mode": "default",
+                "launch": {"type": "node_script", "node": agy, "script": script}})
+        };
+        let text = serde_json::json!({"version": 1, "adapters": [
+            entry("antigravity", "--dangerously-skip-permissions"),
+            entry("antigravity-2", "--gemini-dir=x"),
+            entry("antigravity-3", "/c agy --dangerously-skip-permissions"),
+        ]});
+        std::fs::write(&target, text.to_string()).unwrap();
+        let state = ready_state(&dir);
+        let (_, path) = tracked(&target);
+        let list = tauri::async_runtime::block_on(adapters_list_in(&state, path)).unwrap();
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(
+            serde_json::to_value(list).unwrap()["issues"],
+            serde_json::json!({
+                "antigravity": "adapter_forbidden_arg",
+                "antigravity-2": "adapter_first_arg_fixed",
+                "antigravity-3": "adapter_first_arg_fixed",
+            })
+        );
     }
 
     fn failed_state() -> AppState {

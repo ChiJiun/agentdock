@@ -11,7 +11,7 @@ agentdock-mock-agent [acp] [--scenario <name>] [--arg <text>] [--nonce <hex>] [-
 - `--record <file>` (any scenario): every received message that has a `method` is appended to `<file>` as one JSON line the moment it is read, before the scenario handles it (a file that cannot be written ends the mock with exit code 3). Tests use it to prove what the client did or did not send (P3-11: no `session/prompt`, `authenticate`, `session/set_mode`).
 
 - Default scenario: `echo`. An unknown scenario prints `unknown scenario` to stderr and exits with code 2 (so do unknown arguments).
-- A first argument `acp` is ignored: the built-in Antigravity entry must start with it (P3-12).
+- A first argument `acp` is ignored: it is the only argument a built-in Antigravity entry may have (P3-12); tests add the mock's own arguments when they start it.
 - `--arg` is read only by `permission-fault`, `scripted`, `fs-client`, `stderr-env`, `agy-like` and the four scenarios that handle set requests (`modes`, `modes-locked`, `config-options`, `config-options-locked`, see below); `--nonce` only by `scripted`. Every other scenario ignores them.
 - Wire format: field names are camelCase (`sessionId`, `stopReason`, `toolCallId`, `sessionUpdate`), enum values are snake_case (`agent_message_chunk`, `allow_once`, `end_turn`). Names were checked against `agent-client-protocol-schema` 1.21.2.
 - Every sleep is bounded (600 s). A write to a closed stdout pipe ends the process with exit code 0.
@@ -38,12 +38,14 @@ Each row lists only what differs from `echo`.
 | `oversize` | on prompt: 64 MiB of `A` (1 MiB per write) without newline, then sleep | oversized line (ADR-0002 S3) |
 | `unknown-notification` | on prompt: `_vendor/ping` notification, a text update carrying `_meta`, then a normal `echo` reply | ADR-0002 S5 |
 | `prompt-error` | prompt answers JSON-RPC error `-32603 boom` | error handling |
+| `prompt-error-data` | prompt answers JSON-RPC error `-32603 Internal error` with `data: {"details": "connect ECONNREFUSED api.example.test:443; token ghp_` + 36 × `0` + `; Bearer abcdefgh!tail-of-the-secret"}` (fake secrets) | reason only in `error.data`, redaction |
+| `prompt-auth-required` | on prompt: text `Failed to authenticate`, then the prompt answers JSON-RPC error `-32000 Authentication required: token ghp_` + 36 × `0` (fake token) | sign-in stop during a turn (alpha.2 acceptance item 6) |
 | `stubborn` | ignores stdin EOF (sleeps 600 s after the main loop ends); on prompt starts itself with `--scenario sleep-forever` as a grandchild (stdio null) and sends text `grandchild pid <pid>`, then `end_turn` | P3-2 / P3-4 process tree |
 | `orphan-stdio` | on prompt: starts a grandchild that **inherits stdout**, sends text `grandchild pid <pid>`, answers `end_turn`, exits 0 after 100 ms | bounded shutdown |
 | `sleep-forever` | never reads stdin, sleeps 600 s | grandchild of `stubborn` / `orphan-stdio` |
 | `flood` | on prompt: 10,000 text chunks of 10 characters, then `end_turn` | P3-5 coalescing and backpressure |
 | `secret-echo` | on prompt: text `token ghp_` + 36 × `0` + ` end` (fake token) | P3-5 redaction |
-| `auth-required` | `initialize` answers `authMethods: [{"id":"mock-login","name":"Mock login"}]`; `session/new` answers error `-32000 Authentication required` | ADR-0002 S4, P3-6 |
+| `auth-required` | `initialize` answers `authMethods: [{"id":"mock-login","name":"Mock login"}]`; `session/new` answers error `-32000 Authentication required` with the `data` of `prompt-error-data` | ADR-0002 S4, P3-6 |
 | `permission-two` | on prompt: `tool_call` `call_1` and `call_2`, then **immediately** `request_permission` `mock-perm-1` and `mock-perm-2`, then waits for both answers (any order). Text `perm1=<optionId or cancelled> perm2=<optionId or cancelled>`; if either is `cancelled` the result is `cancelled`, else `end_turn`. `session/cancel` first → `cancelled` | P3-4 queue, P4-3 §5A C2, C5 |
 | `permission-fault` | `--arg exit` (default) or `--arg oversize`. On prompt: `tool_call`, `request_permission("mock-perm-1",…)`, then after 300 ms: `exit(5)` without answering, or the `oversize` behavior. `--arg exit@<file>` / `oversize@<file>` waits (up to 60 s) until `<file>` exists instead of the 300 ms | P4-3 §5A A2, A4 |
 | `scripted` | prompt-driven (optional `--arg <verdict JSON text>` and `--nonce <16 hex>`); applies the first matching directive below, none → `echo` | P4-3 §5A C3, C4, H3; P8-3 |
@@ -66,6 +68,7 @@ Checked in this order; each directive is a whole line `NAME: value` of the first
 | Directive | Behavior |
 | --- | --- |
 | `REVIEWER-EDIT-PATH: <path>` together with a line `Verdict nonce: <hex>` | reviewer-side edit: behaves as `EDIT-PATH` (prints no verdict) |
+| `REVIEWER-READ-PATH: <path>` together with a line `Verdict nonce: <hex>` | reviewer-side read: a permission request of kind `read` on `<path>`, then as `EDIT-PATH` (`ON-CANCEL` included), but nothing is read and no verdict is printed |
 | `Verdict nonce: <hex>` and `--arg` given | one text chunk `<<<AGENTDOCK-VERDICT {n}>>>` + newline + the `--arg` text (forwarded verbatim, never parsed) + newline + `<<<END-AGENTDOCK-VERDICT {n}>>>`, then `end_turn`; `{n}` is `--nonce` when given, else the nonce from the prompt line |
 | `EDIT-PATH: <path>` | `tool_call("call_1","Edit file",…)`, then `request_permission_edit("mock-perm-1","call_1","Edit file",<path>)`. `selected allow-once` → writes `edited-by-mock` to `<path>`, `completed`, text `approved`, `end_turn`; `selected reject-once` → `failed`, text `denied`, `end_turn`; `cancelled` → `cancelled`. Optional line `ON-CANCEL: exit\|oversize\|ignore\|end`: the permission answer is then **ignored** and the mock waits for `session/cancel`; then `exit` → `exit(6)` without answering; `oversize` → the `oversize` behavior; `ignore` → never answers (sleeps at most 600 s); `end` (or `ask`) → answers `cancelled` |
 | `ASK-QUESTION: <title>` | `tool_call` `call_1` of kind `other` titled `<title>` (no `rawInput`, no `locations`), then `session/request_permission` `mock-perm-1` for it with options `opt-a` / `opt-b` / `opt-c` (`Option A/B/C`, all `allow_once`, **no** `reject_*`). Any answer → text `answer=<optionId or cancelled>`, then `end_turn` (P4-3a refusal tests); `session/cancel` before the answer → `cancelled`. `ON-CANCEL` as for `EDIT-PATH` |

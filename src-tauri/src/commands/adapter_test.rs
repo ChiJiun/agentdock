@@ -626,6 +626,56 @@ mod tests {
         assert!(root_kept);
     }
 
+    /// An entry written by hand is refused before anything starts (the empty "executable" would
+    /// give a report with `SpawnFailed`), and neither the preview nor a save accepts it.
+    #[test]
+    fn extra_arguments_of_a_hand_edited_antigravity_entry_are_refused() {
+        use tauri::async_runtime::block_on;
+        let base =
+            std::env::temp_dir().join(format!("agentdock-agy-extra-args-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let state = ready_state(&base);
+        let program = base.join(if cfg!(windows) { "agy.exe" } else { "agy" });
+        std::fs::write(&program, "").unwrap();
+        let path = base.join("adapters.json");
+        let test = |args: &[&str]| {
+            let mut cfg = plain_config("antigravity", program.clone());
+            cfg.permission_mode = Some("default".into());
+            cfg.args = args.iter().map(|&a| a.to_owned()).collect();
+            let file = agentdock_acp::AdapterFile {
+                version: 1,
+                adapters: vec![cfg.clone()],
+            };
+            std::fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+            let source = path.clone();
+            let tested = block_on(adapter_test_in(
+                &state,
+                move || Ok(source),
+                "antigravity".into(),
+            ));
+            let shown = block_on(adapter_launch_preview_in(&state, cfg));
+            (
+                tested.map(|r| r.error_code).map_err(|e| e.code),
+                shown.map(|p| p.args).map_err(|e| e.code),
+            )
+        };
+        let refused = || "adapter_first_arg_fixed".to_string();
+        let results = [
+            test(&["acp", "--debug"]),
+            test(&["acp", "/c", "agy --dangerously-skip-permissions acp"]),
+            test(&["acp"]),
+        ];
+        drop(state);
+        let _ = std::fs::remove_dir_all(&base);
+        let [extra, shell, good] = results;
+        assert_eq!(extra, (Err(refused()), Err(refused())));
+        assert_eq!(shell, (Err(refused()), Err(refused())));
+        assert_eq!(
+            good,
+            (Ok(Some(ProbeFailure::SpawnFailed)), Ok(vec!["acp".into()]))
+        );
+    }
+
     /// CI runners' temp dir is an 8.3 spelling (`RUNNER~1`); the scope check asks for such a
     /// path, so the scratch dir must be built from the canonical root.
     #[cfg(windows)]

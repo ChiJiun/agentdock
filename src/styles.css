@@ -750,6 +750,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 }
 .inspector-tabs {
   display:flex;
+  flex-wrap:wrap;
   gap:3px;
   padding:12px 12px 0;
   border-bottom:1px solid #34403a
@@ -1577,6 +1578,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .approval-card h3 { margin: 0; font-size: 14px; }
 .approval-card h3:focus-visible { outline: 2px solid #b4d6a5; outline-offset: 3px; }
 .approval-title { margin: 0; color: #a5b6aa; overflow-wrap: anywhere; }
+.interrupted-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-title-text { padding: 0 4px; border: 1px dashed #5f6d63; border-radius: 3px; color: #dfe7e1; }
 .approval-warning { margin: 0; padding: 4px 8px; border-left: 3px solid #e0a95b; border-radius: 3px; background: #2a2418; color: #f0dcae; font-size: 12px; }
 .approval-command { margin: 0; padding: 8px 10px; border-radius: 6px; background: #101313; font-family: "Cascadia Mono", Consolas, monospace; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -1588,6 +1590,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .approval-meta { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; font-size: 11px; color: #a5b6aa; }
 .approval-user-only { margin: 0; font-size: 12px; color: #f0dcae; }
 .approval-actions { display: flex; gap: 8px; }
+.task-failure-detail { white-space: pre-wrap; overflow-wrap: anywhere; }
 .approval-actions button { border: 1px solid #5f6d63; border-radius: 6px; background: transparent; color: inherit; padding: 6px 14px; }
 .approval-approve { border-color: #b4d6a5 !important; }
 .approval-card-resolved { border-color: #3a4440; padding: 8px 14px; }
@@ -1686,3 +1689,23 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .dialog-body p, .dialog-body ul { margin: 0; }
 .dialog-actions { justify-content: flex-start; margin-top: 4px; }
 .adapter-field select { padding: 6px 8px; border: 1px solid #526257; border-radius: 6px; background: #111615; color: inherit; }
+.check-editor, .check-settings { display: flex; flex-direction: column; gap: 8px; }
+.check-rows { display: contents; }
+.check-args { display: flex; flex-direction: column; gap: 6px; border: 1px solid #3a463e; border-radius: 6px; font-size: 12px; }
+.check-arg { flex-direction: row; gap: 6px; }
+.check-arg input, .check-arg textarea { flex: 1; min-width: 0; }
+.check-confirm { padding: 18px; }
+
+.findings-panel { display:flex; flex-direction:column; gap:10px; font-size:12px }
+.findings-panel h2, .findings-panel h3 { margin:0; font-size:12px }
+.findings-panel p { margin:0 0 4px }
+.findings-panel section { display:flex; flex-direction:column; gap:8px }
+.findings-panel code, .findings-panel strong, .finding-detail { overflow-wrap:anywhere }
+.finding-detail { white-space:pre-wrap }
+.finding-list { display:flex; flex-direction:column; gap:8px; margin:0; padding:0; list-style:none }
+.finding { padding:8px 10px; border:1px solid #34403a; border-radius:8px }
+.finding-tag { padding:1px 6px; border:1px solid currentColor; border-radius:4px; font-size:10px }
+.finding-blocking .finding-tag { color:#e0a58f }
+.finding-suggestion .finding-tag { color:#9fb8c9 }
+.review-send-back { display:flex; flex-direction:column; gap:6px }
+.review-send-back textarea { resize:vertical; font:inherit; color:inherit; background:transparent; border:1px solid #455b48; border-radius:8px; padding:8px }
