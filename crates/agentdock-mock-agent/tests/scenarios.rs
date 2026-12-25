@@ -602,6 +602,42 @@ fn scripted_edit_permission_writes_file_only_when_allowed() {
 }
 
 #[test]
+fn codex_patch_reports_the_diff_and_asks_without_it() {
+    let dir = test_dir("codex-patch");
+    let file = dir.join("never-written.txt");
+    let path = file.display().to_string();
+    let diff = json!({"type": "diff", "path": path, "oldText": null, "newText": "new"});
+    let patch = json!({"content": [diff], "locations": [{"path": path}]});
+    let mut c = start("scripted");
+    open_turn(&mut c, &format!("CODEX-PATCH: {patch}"));
+    let msgs = c.read_until(is_permission_request);
+    let call = msgs
+        .iter()
+        .find_map(|m| update_kind(m, "tool_call"))
+        .unwrap();
+    assert_eq!(call["toolCallId"], "call_1");
+    assert_eq!(call["content"], json!([diff]));
+    assert_eq!(call.get("locations"), None);
+    let asked = &msgs.last().unwrap()["params"]["toolCall"];
+    assert_eq!(asked["toolCallId"], "call_1");
+    assert_eq!(asked["kind"], "edit");
+    assert_eq!(asked["locations"], json!([{"path": path}]));
+    assert_eq!(asked.get("content"), None);
+    assert_eq!(asked.get("rawInput"), None);
+    send(&mut c, permission_reply("mock-perm-1", ALLOW));
+    let rest = c.read_until(|v| is_response_to(v, 3));
+    let done = rest
+        .iter()
+        .find_map(|m| update_kind(m, "tool_call_update"))
+        .unwrap();
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done.get("content"), None);
+    assert!(!file.exists());
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn scripted_edit_repeat_asks_again_after_every_answer() {
     let dir = test_dir("edit-repeat");
     let file = dir.join("repeated.txt");

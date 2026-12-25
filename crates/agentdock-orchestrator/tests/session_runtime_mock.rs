@@ -4,14 +4,19 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agentdock_acp::{CloseReason, StopReason};
+use agentdock_acp::{CloseReason, PermissionDecision, StopReason};
 use agentdock_core::output::OutputLimits;
 use agentdock_core::{SessionId, SessionOutcome, SessionRole, SessionState};
-use agentdock_orchestrator::{OrchestratorError, PromptOrigin, SessionConfig, SessionRuntime};
+use agentdock_orchestrator::reported_changes::{ReportedCall, ReportedEffect};
+use agentdock_orchestrator::{
+    BoxFut, OrchestratorError, PermissionContext, PermissionHandler, PromptOrigin, SessionConfig,
+    SessionRuntime,
+};
 use common::*;
+use serde_json::json;
 use tokio::sync::watch;
 
 const LONG: Duration = Duration::from_secs(30);
@@ -1414,4 +1419,89 @@ async fn edits_without_permission_flag() {
 
     rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
     assert_replays(&env.store);
+}
+
+/// Keeps what each permission request carried of the earlier report and answers `cancelled`: the
+/// mock then ends the turn without a final status for the tool call.
+struct Reports(Mutex<Vec<Option<ReportedCall>>>);
+
+impl PermissionHandler for Reports {
+    fn on_permission(&self, ctx: PermissionContext) -> BoxFut<'_> {
+        self.0.lock().unwrap().push(ctx.reported);
+        ctx.connection
+            .respond_permission(ctx.ticket, PermissionDecision::Cancelled)
+            .unwrap();
+        Box::pin(async {})
+    }
+    fn on_turn_cancel(&self, _: SessionId) -> BoxFut<'_> {
+        Box::pin(async {})
+    }
+    fn on_session_closed(&self, _: SessionId, _: CloseReason) -> BoxFut<'_> {
+        Box::pin(async {})
+    }
+}
+
+/// One turn per `CODEX-PATCH` value, in one session; the report each request carried.
+async fn reports_of(name: &str, patches: &[serde_json::Value]) -> Vec<Option<ReportedCall>> {
+    let env = Env::new(name);
+    let handler = Arc::new(Reports(Mutex::new(vec![])));
+    let (_abort_tx, abort) = watch::channel(false);
+    let rt = SessionRuntime::launch(
+        Arc::clone(&env.store),
+        Arc::clone(&env.artifacts),
+        env.config(mock_agent(), "scripted", &[]),
+        Arc::clone(&handler) as Arc<dyn PermissionHandler>,
+        abort,
+    )
+    .await
+    .expect("launch");
+    for patch in patches {
+        let prompt = format!("CODEX-PATCH: {patch}");
+        let turn = rt.prompt(&prompt, PromptOrigin::User);
+        assert_eq!(
+            tokio::time::timeout(LONG, turn).await.unwrap().unwrap().1,
+            StopReason::Cancelled
+        );
+    }
+    rt.shutdown(SessionOutcome::Cancelled).await.unwrap();
+    assert_replays(&env.store);
+    let mut got = handler.0.lock().unwrap();
+    std::mem::take(&mut *got)
+}
+
+fn codex_delete(reported_id: &str) -> serde_json::Value {
+    json!({"reported_id": reported_id, "locations": [{"path": "gone.txt"}],
+           "content": [{"type": "diff", "path": "gone.txt", "oldText": "old", "newText": ""}]})
+}
+
+fn emptied() -> Option<ReportedCall> {
+    Some(ReportedCall {
+        changes: vec![("gone.txt".into(), ReportedEffect::Emptied)],
+        more: false,
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_permission_context_carries_the_earlier_report() {
+    let got = reports_of("reported", &[codex_delete("call_1")]).await;
+    assert_eq!(got, [emptied()]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_report_of_the_previous_turn_is_gone() {
+    // The second turn asks for `call_1` again and reports only another call.
+    let turns = [codex_delete("call_1"), codex_delete("call_2")];
+    assert_eq!(
+        reports_of("reported stale", &turns).await,
+        [emptied(), None]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_call_s_report_is_not_used() {
+    let turns = [codex_delete("call_2"), codex_delete("call_1")];
+    assert_eq!(
+        reports_of("reported other", &turns).await,
+        [None, emptied()]
+    );
 }

@@ -70,6 +70,13 @@ pub fn tool_call_edit(id: &str, title: &str, path: &str) -> Value {
                   "locations":[{"path":path}]}}})
 }
 
+/// codex-acp's patch report (`scripted` `CODEX-PATCH`): the diffs, no `locations`.
+pub fn tool_call_patch(id: &str, content: &Value) -> Value {
+    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":SESSION_ID,
+        "update":{"sessionUpdate":"tool_call","toolCallId":id,"title":"Edit files","kind":"edit",
+                  "status":"in_progress","content":content}}})
+}
+
 /// A `tool_call` of kind `read` on `path`.
 pub fn tool_call_read(id: &str, title: &str, path: &str) -> Value {
     json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":SESSION_ID,
@@ -105,6 +112,13 @@ pub fn request_permission_edit(req_id: &str, tool_call_id: &str, title: &str, pa
 pub fn request_permission_read(req_id: &str, tool_call_id: &str, title: &str, path: &str) -> Value {
     let mut request = request_permission_edit(req_id, tool_call_id, title, path);
     request["params"]["toolCall"]["kind"] = json!("read");
+    request
+}
+
+/// codex-acp's patch permission request: kind, title and `locations`, no diff.
+pub fn request_permission_patch(req_id: &str, tool_call_id: &str, locations: &Value) -> Value {
+    let mut request = request_permission_edit(req_id, tool_call_id, "Edit files", "");
+    request["params"]["toolCall"]["locations"] = locations.clone();
     request
 }
 

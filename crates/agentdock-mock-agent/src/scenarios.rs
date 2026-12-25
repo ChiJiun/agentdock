@@ -1120,6 +1120,8 @@ fn scripted_turn(ctx: &Ctx, id: &Value, text: &str) {
         end_turn(id);
     } else if let Some(path) = directive(text, "EDIT-PATH") {
         scripted_edit(ctx, id, path, on_cancel, mark);
+    } else if let Some(patch) = directive(text, "CODEX-PATCH") {
+        codex_patch(ctx, id, patch);
     } else if let Some(title) = directive(text, "ASK-QUESTION") {
         ask_question(ctx, id, title, on_cancel, mark);
     } else if let Some(value) = directive(text, "EDIT-REPEAT") {
@@ -1178,6 +1180,25 @@ fn scripted_edit(
     finish_single_permission(id, answer, || {
         std::fs::write(path, EDIT_MARKER).map_err(|e| e.to_string())
     });
+}
+
+/// `CODEX-PATCH: <json>`: what codex-acp sends for a file change. `<json>` is an object with the
+/// `content` of the `tool_call` update, the `locations` of the permission request for `call_1`,
+/// and optionally `reported_id`, the tool call id of the update. Nothing is ever written.
+fn codex_patch(ctx: &Ctx, id: &Value, patch: &str) {
+    let Ok(patch) = serde_json::from_str::<Value>(patch) else {
+        end_turn(id);
+        return;
+    };
+    let reported = patch["reported_id"].as_str().unwrap_or("call_1");
+    send(&wire::tool_call_patch(reported, &patch["content"]));
+    send(&wire::request_permission_patch(
+        PERM_1,
+        "call_1",
+        &patch["locations"],
+    ));
+    let answer = wait_answers(ctx, &[PERM_1]).and_then(|a| a.into_iter().next());
+    finish_single_permission(id, answer, || Ok(()));
 }
 
 /// `<n> <path>` of `EDIT-REPEAT`: `n` is clamped to 1..=50; the path is the rest of the line.
