@@ -7,6 +7,7 @@ pub mod attention;
 pub mod changes;
 pub mod check_settings;
 pub mod checks;
+pub mod ci;
 pub mod dogfood;
 pub mod environment;
 pub mod legacy_data;

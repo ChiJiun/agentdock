@@ -8,6 +8,8 @@ import {
   isPrCiStatusView, taskAcceptCi, taskCiSendBack, taskFailPr, taskPrCheck, taskPrStatus, type PrCiStatusView,
 } from './ci';
 import { CHECK_STATES, OPERATION_KINDS } from './contract';
+import { TASK_ERROR_CODES } from './tasks';
+import fixture from '../../src-tauri/tests/fixtures/ipc/pr_status_view.json';
 import { BLOCKERS, CI_CHECK, CI_STATUSES, PR_VIEW, PULL_REQUEST, ciView, operation } from '../testing/prStatus';
 
 const internals = window as unknown as Record<string, unknown>;
@@ -24,9 +26,18 @@ describe('PR and CI status IPC (P8-4)', () => {
     delete internals.__TAURI_INTERNALS__;
   });
 
-  it('samples_cover_every_kind', () => {
-    expect(BLOCKERS.map(b => b.kind)).toEqual([...PUBLISH_BLOCKER_KINDS]);
-    expect(CI_STATUSES.map(s => s.kind)).toEqual([...CI_STATUS_KINDS]);
+  it('fixture_matches_every_view_value_and_error', () => {
+    for (const [name, view] of Object.entries(fixture.views)) expect(isPrCiStatusView(view), name).toBe(true);
+    expect(fixture.publish_blockers.map(b => b.kind)).toEqual([...PUBLISH_BLOCKER_KINDS]);
+    expect(fixture.ci_statuses.map(s => s.kind)).toEqual([...CI_STATUS_KINDS]);
+    expect(fixture.ci_watch_states).toEqual([...CI_WATCH_STATES]);
+    expect(fixture.action_actors).toEqual([...ACTION_ACTORS]);
+    expect(fixture.action_reasons).toEqual([...ACTION_REASONS]);
+    expect(fixture.views.open_operations.open_operations.map(o => o.state)).toEqual([...OPEN_OPERATION_STATES]);
+    const { plain, not_accepted } = fixture.errors;
+    expect(TASK_ERROR_CODES).toEqual(expect.arrayContaining([plain.code, not_accepted.code]));
+    expect(plain).not.toHaveProperty('reason');
+    expect(ACTION_REASONS).toContain(not_accepted.reason);
   });
 
   it('accepts_every_phase_blocker_status_and_value', () => {

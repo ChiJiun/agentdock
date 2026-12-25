@@ -110,6 +110,11 @@ impl ProjectServicesCache {
         let known = lock(&self.failed).get(project).cloned();
         known.unwrap_or(ProjectUnavailable::NotReady)
     }
+
+    #[cfg(test)]
+    pub(crate) fn clear(&self) {
+        lock(&self.map).clear();
+    }
 }
 
 /// The task service's project lookup. Fails closed: an unknown or removed project (or a store

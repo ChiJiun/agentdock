@@ -1,7 +1,8 @@
 //! PR-phase commands (P7-2b-3): push the task branch, show and create its pull request, and look
 //! up an operation whose outcome is unknown. Each maps to one `PublishService` method; the push
 //! and the PR creation go through `ApprovalService::execute_guarded` there, so nothing is sent
-//! before the user approves the card. Their promise resolves after the decision and the effect.
+//! before the user approves the card. Their promise resolves after the decision, the effect and
+//! one try to move the task on to `ci` (T34, P8-4).
 //!
 //! There is no `task_commit`: `task_done` commits and records the checkpoint before the checks. A
 //! commit made in `pr` would only turn the next push into `untested_commit`.
@@ -14,18 +15,20 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agentdock_core::payload::operation::ReconcileFinding;
-use agentdock_core::{OperationId, Sha256Hex};
+use agentdock_core::{OperationId, Sha256Hex, TaskId};
 use agentdock_integrations::git::write::WriteError;
 use agentdock_integrations::git::GitError;
 use agentdock_integrations::github::GhError;
 use agentdock_orchestrator::tasks::hidden_in_path;
-use agentdock_orchestrator::{GuardError, PrPreview, PrRequest, PublishError, PublishedPr};
+use agentdock_orchestrator::{
+    GuardError, PrPreview, PrRequest, PublishError, PublishedPr, TaskError,
+};
 use serde::Serialize;
 
 use super::checks::host_path_dirs;
-use super::tasks::{task_id, task_services};
+use super::tasks::{task_error_code, task_id, task_services};
 use super::IpcError;
-use crate::state::AppState;
+use crate::state::{AppState, Ready};
 
 /// Codes of the lookups before `PublishService` is reached.
 pub const PUBLISH_SETUP_CODES: [&str; 5] = [
@@ -319,6 +322,20 @@ impl From<PrText> for PrRequest {
     }
 }
 
+/// T34 when the publish step that just succeeded was the last thing missing; otherwise
+/// `task_pr_status` tells what is. The step itself is done and must not be reported as failed, so
+/// an error is only logged, by its code: wrapped errors can quote a path or a URL.
+async fn enter_ci_if_published(ready: &Ready, task: &TaskId) {
+    match ready.tasks.publish_gate(task).await {
+        // `Transition`: not in `pr` (any more), or something changed while GitHub was read.
+        Ok(_) | Err(TaskError::Transition(_)) => {}
+        Err(e) => eprintln!(
+            "agentdock: the check after a publish step failed ({})",
+            task_error_code(&e)
+        ),
+    }
+}
+
 /// Pushes the task branch to `origin` after the user approves it (task in `pr`).
 #[tauri::command]
 pub async fn task_push(
@@ -336,17 +353,19 @@ pub(crate) async fn task_push_in(
     let ready = state.ready()?;
     let task = task_id(raw_task_id)?;
     let services = task_services(&ready, &task, path_dirs).await?;
-    match services.publish.push(&task).await {
-        Ok(remote_sha) => Ok(PushView {
+    let view = match services.publish.push(&task).await {
+        Ok(remote_sha) => PushView {
             remote_sha,
             already_pushed: false,
-        }),
-        Err(PublishError::AlreadyDone { remote_sha }) => Ok(PushView {
+        },
+        Err(PublishError::AlreadyDone { remote_sha }) => PushView {
             remote_sha,
             already_pushed: true,
-        }),
-        Err(e) => Err(publish_error(&e)),
-    }
+        },
+        Err(e) => return Err(publish_error(&e)),
+    };
+    enter_ci_if_published(&ready, &task).await;
+    Ok(view)
 }
 
 /// Read-only: exactly what `task_create_pr` would send for the same arguments. The approval card
@@ -417,7 +436,9 @@ pub(crate) async fn task_create_pr_in(
         Sha256Hex::parse(shown_digest).map_err(|_| publish_error(&PublishError::PreviewChanged))?;
     let services = task_services(&ready, &task, path_dirs).await?;
     let created = services.publish.create_pr(&task, text.into(), &shown).await;
-    created.map_err(|e| publish_error(&e))
+    let created = created.map_err(|e| publish_error(&e))?;
+    enter_ci_if_published(&ready, &task).await;
+    Ok(created)
 }
 
 /// Read-only lookup on the remote of one `outcome_unknown` operation of the task, and its
@@ -444,9 +465,9 @@ pub(crate) async fn operation_reconcile_in(
     let services = task_services(&ready, &task, path_dirs).await?;
     // `PublishService` finds the task from the operation: another task's operation would be
     // probed with the services of this task's project.
-    let store = Arc::clone(&ready.store);
+    let (store, id) = (Arc::clone(&ready.store), task.clone());
     let operations = super::when_ready(state, move || {
-        store.operations_of(&task).map_err(|_| IpcError {
+        store.operations_of(&id).map_err(|_| IpcError {
             code: "internal".to_owned(),
             message: "the publish operation did not complete".to_owned(),
         })
@@ -455,18 +476,20 @@ pub(crate) async fn operation_reconcile_in(
     if !operations.iter().any(|o| o.id == operation) {
         return Err(unknown());
     }
-    match services.publish.reconcile(&operation).await {
-        Ok(r) => Ok(ReconcileView {
-            finding: r.finding,
-            evidence: r.evidence,
-        }),
-        Err(e) => Err(publish_error(&e)),
+    let found = services.publish.reconcile(&operation).await;
+    let found = found.map_err(|e| publish_error(&e))?;
+    if found.finding == ReconcileFinding::Applied {
+        enter_ci_if_published(&ready, &task).await;
     }
+    Ok(ReconcileView {
+        finding: found.finding,
+        evidence: found.evidence,
+    })
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashSet;
     use std::path::Path;
@@ -481,8 +504,8 @@ mod tests {
     };
     use agentdock_core::{
         Actor, ActorKind, ApprovalReturnState, CheckId, CheckOrigin, CheckpointId, EventBody,
-        EventEnvelope, GitSha, OperationKind, ProjectId, ReconcileStrategy, Redaction, TaskId,
-        TaskState, TaskTrigger, Timestamp,
+        EventEnvelope, GitSha, OperationKind, ProjectId, ReconcileStrategy, Redaction, TaskState,
+        TaskTrigger, Timestamp,
     };
     use agentdock_integrations::git::write::{Committed, RangeFile};
     use agentdock_integrations::github::read::PrState;
@@ -494,7 +517,6 @@ mod tests {
 
     use crate::bootstrap::PR_BODY_DIR;
     use crate::commands::tasks::{ensure_project, project_lookup};
-    use crate::state::Ready;
 
     fn fixture() -> Value {
         serde_json::from_str(include_str!("../../tests/fixtures/ipc/publish_view.json")).unwrap()
@@ -640,7 +662,7 @@ mod tests {
 
     // ---- commands -------------------------------------------------------------------------------
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(crate) fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "agent dock 測試-publish-{tag}-{}",
             std::process::id()
@@ -650,7 +672,7 @@ mod tests {
         dir
     }
 
-    fn ready_state(dir: &Path) -> AppState {
+    pub(crate) fn ready_state(dir: &Path) -> AppState {
         let state = AppState::default();
         let boot = crate::bootstrap::bootstrap(crate::bootstrap::BootstrapInput {
             data_dir: dir.join("app data"),
@@ -795,16 +817,19 @@ mod tests {
         PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text))
     }
 
-    struct Fx {
-        state: AppState,
-        ready: Arc<Ready>,
+    /// The commit of [`Fx::pushed`]; it names no commit.
+    pub(crate) const PUSHED_SHA: &str = "0000000000000000000000000000000000000001";
+
+    pub(crate) struct Fx {
+        pub(crate) state: AppState,
+        pub(crate) ready: Arc<Ready>,
         dir: PathBuf,
         repo: PathBuf,
         gh: PathBuf,
-        project: ProjectId,
-        task: TaskId,
+        pub(crate) project: ProjectId,
+        pub(crate) task: TaskId,
         /// The fake `gh` first: the real one is never found.
-        path_dirs: Vec<PathBuf>,
+        pub(crate) path_dirs: Vec<PathBuf>,
     }
 
     impl Drop for Fx {
@@ -816,7 +841,7 @@ mod tests {
 
     impl Fx {
         /// A registered project whose services are built, and a task of it in `pr` with a worktree.
-        fn new(tag: &str) -> Fx {
+        pub(crate) fn new(tag: &str) -> Fx {
             Self::build(tag, true)
         }
 
@@ -990,9 +1015,12 @@ mod tests {
         }
 
         /// The events of an approved, successful `git_push` of this round; nothing is pushed.
-        fn pushed(&self) {
-            let sha = "0".repeat(39) + "1";
-            self.checkpoint(TaskState::Pr, &sha);
+        pub(crate) fn pushed(&self) {
+            self.pushed_commit(PUSHED_SHA);
+        }
+
+        fn pushed_commit(&self, sha: &str) {
+            self.checkpoint(TaskState::Pr, sha);
             let req = OperationRequest {
                 task_id: self.task.clone(),
                 kind: OperationKind::GitPush,
@@ -1037,7 +1065,26 @@ mod tests {
             .unwrap();
         }
 
-        fn script(&self, rules: Value) {
+        pub(crate) fn state_now(&self) -> TaskState {
+            let row = self.ready.store.task(&self.task).unwrap();
+            row.unwrap().state
+        }
+
+        /// Preview, `task_create_pr` with its digest, the user's approval, and the answer.
+        pub(crate) fn create_pr(&self) -> Result<PublishedPr, PublishIpcError> {
+            let (state, dirs) = (&self.state, &self.path_dirs);
+            let task = self.task.as_str();
+            let preview = block_on(task_pr_preview_in(state, task, text(), dirs)).unwrap();
+            let digest = preview.digest.as_str();
+            std::thread::scope(|s| {
+                let created =
+                    s.spawn(|| block_on(task_create_pr_in(state, task, text(), digest, dirs)));
+                self.approve();
+                created.join().unwrap()
+            })
+        }
+
+        pub(crate) fn script(&self, rules: Value) {
             std::fs::write(
                 self.gh.join("fake-gh.json"),
                 json!({ "rules": rules }).to_string(),
@@ -1087,17 +1134,34 @@ mod tests {
         }
     }
 
-    fn create_rule() -> Value {
+    /// PR 12 with head `sha`, as `gh api` reads it. Before [`repo_rule`], which matches its path.
+    pub(crate) fn pull_rule(sha: &str, draft: bool) -> Value {
+        let pr = json!({ "number": 12, "html_url": "https://github.com/o/r/pull/12",
+            "state": "open", "draft": draft, "merged_at": null,
+            "head": { "ref": "task", "sha": sha, "repo": { "full_name": "o/r" } },
+            "base": { "ref": "main" }, "user": { "login": "someone" } });
+        json!({ "argv_prefix": ["api"], "contains": "repos/o/r/pulls/12",
+                "stdout": pr.to_string() })
+    }
+
+    /// The one CI check of PR 12, in `bucket`.
+    pub(crate) fn checks_rule(bucket: &str) -> Value {
+        let rows = json!([{ "workflow": "CI", "name": "build", "bucket": bucket,
+            "link": "https://github.com/o/r/actions/runs/7" }]);
+        json!({ "argv_prefix": ["pr", "checks", "12"], "stdout": rows.to_string() })
+    }
+
+    pub(crate) fn create_rule() -> Value {
         json!({ "argv_prefix": ["pr", "create"], "stdout": "https://github.com/o/r/pull/12",
                 "copy_body_file": "sent-body.md" })
     }
 
-    fn repo_rule() -> Value {
+    pub(crate) fn repo_rule() -> Value {
         json!({ "argv_prefix": ["api"], "contains": "repos/o/r",
                 "stdout": json!({ "full_name": "o/r", "default_branch": "main" }).to_string() })
     }
 
-    fn no_pr_rule() -> Value {
+    pub(crate) fn no_pr_rule() -> Value {
         json!({ "argv_prefix": ["api"], "contains": "/pulls?state=all&head=o:", "stdout": "[]" })
     }
 
@@ -1154,6 +1218,70 @@ mod tests {
         assert!(body_file.is_absolute() && !body_file.exists());
         let received = std::fs::read_to_string(fx.gh.join("sent-body.md")).unwrap();
         assert_eq!(received, preview.body);
+    }
+
+    #[test]
+    fn create_pr_moves_the_task_to_ci() {
+        let fx = Fx::new("gate-create");
+        fx.pushed();
+        fx.script(json!([
+            pull_rule(PUSHED_SHA, false),
+            no_pr_rule(),
+            create_rule(),
+            repo_rule(),
+        ]));
+        assert_eq!(fx.create_pr().unwrap().number, 12);
+        assert_eq!(fx.state_now(), TaskState::Ci);
+    }
+
+    /// A later round finds the pull request there: the push alone is what was missing.
+    #[test]
+    fn a_push_moves_the_task_to_ci_when_its_pull_request_exists() {
+        let fx = Fx::new("gate-push");
+        let branch = format!("refs/heads/{}", fx.branch());
+        let head = git_ok(&fx.repo, &["rev-parse", &branch]);
+        fx.pushed_commit(&head);
+        let rules = |draft| {
+            json!([
+                pull_rule(&head, draft),
+                no_pr_rule(),
+                create_rule(),
+                repo_rule()
+            ])
+        };
+        fx.script(rules(true));
+        fx.create_pr().unwrap();
+        assert_eq!(fx.state_now(), TaskState::Pr, "still a draft");
+        fx.script(rules(false));
+        let push = task_push_in(&fx.state, fx.task.as_str(), &fx.path_dirs);
+        assert!(block_on(push).unwrap().already_pushed);
+        assert_eq!(fx.state_now(), TaskState::Ci);
+    }
+
+    /// The pull request exists although the check after it cannot even start.
+    #[test]
+    fn gate_error_does_not_fail_create_pr() {
+        let fx = Fx::new("gate-error");
+        fx.pushed();
+        let mut create = create_rule();
+        create["wait_for_file"] = json!("go");
+        fx.script(json!([no_pr_rule(), create, repo_rule()]));
+        let created = std::thread::scope(|s| {
+            let created = s.spawn(|| fx.create_pr());
+            let deadline = Instant::now() + Duration::from_secs(300);
+            while fx.gh_calls().iter().all(|a| a[0] != "pr") {
+                assert!(Instant::now() < deadline, "gh pr create was not started");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let elsewhere = "https://example.invalid/o/r.git";
+            git_ok(&fx.repo, &["remote", "set-url", "origin", elsewhere]);
+            std::fs::write(fx.gh.join("go"), "").unwrap();
+            created.join().unwrap()
+        });
+        assert_eq!(created.unwrap().number, 12);
+        assert_eq!(fx.state_now(), TaskState::Pr);
+        let gate = block_on(fx.ready.tasks.publish_gate(&fx.task));
+        assert!(gate.is_err(), "{gate:?}");
     }
 
     /// Only what the task's state allows, and only the task's own operations.
@@ -1228,11 +1356,11 @@ mod tests {
 
         let found = json!([{ "number": 12, "html_url": "https://github.com/o/r/pull/12",
             "state": "open", "draft": false, "merged_at": null,
-            "head": { "ref": fx.branch(), "sha": "a".repeat(40), "repo": { "full_name": "o/r" } },
+            "head": { "ref": fx.branch(), "sha": PUSHED_SHA, "repo": { "full_name": "o/r" } },
             "base": { "ref": "main" }, "user": { "login": "someone" } }]);
         let mut lookup = no_pr_rule();
         lookup["stdout"] = json!(found.to_string());
-        fx.script(json!([lookup, repo_rule()]));
+        fx.script(json!([lookup, pull_rule(PUSHED_SHA, false), repo_rule()]));
         let r = block_on(operation_reconcile_in(
             state,
             task,
@@ -1242,6 +1370,7 @@ mod tests {
         .unwrap();
         assert_eq!(r.finding, ReconcileFinding::Applied);
         assert_eq!(r.evidence, "https://github.com/o/r/pull/12");
+        assert_eq!(fx.state_now(), TaskState::Ci, "nothing else was missing");
         let r = block_on(operation_reconcile_in(
             state,
             task,
