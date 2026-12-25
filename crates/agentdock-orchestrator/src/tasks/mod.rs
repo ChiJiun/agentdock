@@ -360,6 +360,11 @@ pub struct TaskTestHooks {
     pub ensure_ended: Option<TestHookFn>,
     /// Awaited when `ensure_implementation_session` starts, before it takes any lock.
     pub before_ensure: Option<TestHookFn>,
+    /// Awaited in `coding_turn`, between its look at the waiting prompts and at the session state.
+    pub coding_turn_between_reads: Option<TestHookFn>,
+    /// Awaited in `hand_over` right after it released the task lock, before the opening prompt is
+    /// written.
+    pub after_hand_over_unlock: Option<TestHookFn>,
 }
 
 /// Where a shutdown is about to run (the argument of [`TaskTestHooks::skip_shutdown`]).
@@ -794,15 +799,20 @@ impl TaskService {
                 row.state.as_str()
             )));
         }
-        let session = self.current_coding_session(task).await?;
-        let Some((id, SessionState::Idle)) = session else {
+        let turn = self.coding_turn(task).await?;
+        let Some(CodingTurn {
+            rt,
+            waiting,
+            state: SessionState::Idle,
+            ..
+        }) = turn
+        else {
             return Err(TaskError::Session(OrchestratorError::NotIdle(
-                session.map_or(SessionState::Closed, |(_, s)| s),
+                turn.map_or(SessionState::Closed, |t| t.state),
             )));
         };
-        let rt = self.session_runtime(&id);
         let rt = rt.ok_or(TaskError::Session(OrchestratorError::Closed))?;
-        if rt.prompt_waiting() {
+        if waiting {
             return Err(prompt_is_waiting());
         }
         let text = text.to_owned();
@@ -834,17 +844,13 @@ impl TaskService {
         if !matches!(row.state, TaskState::Running | TaskState::AwaitingApproval) {
             return Err(TaskError::NoLiveTurn);
         }
-        let live = self.current_coding_session(task).await?;
-        let (rt, state) = match live {
-            Some((id, state)) => (self.session_runtime(&id), state),
-            None => (None, SessionState::Closed),
-        };
+        let turn = self.coding_turn(task).await?.ok_or(TaskError::NoLiveTurn)?;
         drop(guard);
-        let rt = rt.ok_or(TaskError::NoLiveTurn)?;
-        if rt.prompt_waiting() {
+        let rt = turn.rt.ok_or(TaskError::NoLiveTurn)?;
+        if turn.waiting {
             rt.withdraw_waiting().await?;
         } else if matches!(
-            state,
+            turn.state,
             SessionState::Active | SessionState::AwaitingPermission
         ) {
             rt.cancel().await?;
@@ -993,6 +999,26 @@ impl TaskService {
         .await
     }
 
+    /// The task's current coding session, read under the task lock (a new session takes it too).
+    pub(crate) async fn coding_turn(&self, task: &TaskId) -> Result<Option<CodingTurn>, TaskError> {
+        let Some((session, _)) = self.current_coding_session(task).await? else {
+            return Ok(None);
+        };
+        let rt = self.session_runtime(&session);
+        let waiting = rt.as_ref().is_some_and(|rt| rt.prompt_waiting());
+        if let Some(hook) = &self.inner.hooks.coding_turn_between_reads {
+            hook().await;
+        }
+        let (store, id) = (Arc::clone(&self.inner.deps.store), session.clone());
+        let info = blocking(move || Ok(store.session_info(&id)?)).await?;
+        Ok(Some(CodingTurn {
+            session,
+            rt,
+            waiting,
+            state: info.map_or(SessionState::Closed, |i| i.state),
+        }))
+    }
+
     /// Runs a scheduler step in the background (after every state change).
     pub(crate) fn kick(&self) {
         let this = self.clone();
@@ -1004,6 +1030,15 @@ impl TaskService {
             });
         }
     }
+}
+
+/// A coding session as [`TaskService::coding_turn`] saw it. `waiting` was read before `state`
+/// (see [`SessionRuntime::prompt_waiting`]): nothing waiting and `Idle` means no turn is on its way.
+pub(crate) struct CodingTurn {
+    pub session: SessionId,
+    pub rt: Option<Arc<SessionRuntime>>,
+    pub waiting: bool,
+    pub state: SessionState,
 }
 
 /// A prompt that waits is a turn to come: the session counts as active.

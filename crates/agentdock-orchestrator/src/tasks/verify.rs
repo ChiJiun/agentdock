@@ -173,14 +173,14 @@ impl TaskService {
                 row.state.as_str()
             )));
         }
-        let session = match self.current_coding_session(task).await? {
-            Some((id, SessionState::Idle)) => id,
+        let (session, waiting) = match self.coding_turn(task).await? {
+            Some(turn) if turn.state == SessionState::Idle => (turn.session, turn.waiting),
             other => {
-                let state = other.map_or(SessionState::Closed, |(_, s)| s);
+                let state = other.map_or(SessionState::Closed, |t| t.state);
                 return Err(TaskError::Session(OrchestratorError::NotIdle(state)));
             }
         };
-        if self.prompt_waiting(&session) {
+        if waiting {
             return Err(prompt_is_waiting());
         }
         let project = (self.inner.deps.projects)(&row.project_id)?;

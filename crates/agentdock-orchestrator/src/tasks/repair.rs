@@ -650,7 +650,8 @@ impl TaskService {
                 PromptOrigin::Orchestrator,
             )
         };
-        self.send_orchestrator_prompt(task, rt, text, origin);
+        let waiting = rt.announce_prompt();
+        self.send_orchestrator_prompt(task, rt, text, origin, waiting);
         Ok(())
     }
 

@@ -68,8 +68,8 @@ pub struct ReviewerStatus {
     /// The open reviewer reached the denial limit and is being stopped.
     pub denial_limit: bool,
     /// The round in flight is over (its verdict is stored, or it failed) and its reviewer is being
-    /// closed: the view's `verdict` and `failure` are that round's own. Always `false` with
-    /// `close_failed`.
+    /// closed: the view's `failure`, and its `verdict` if the round recorded one, are that round's
+    /// own. Always `false` with `close_failed`.
     pub closing: bool,
 }
 
