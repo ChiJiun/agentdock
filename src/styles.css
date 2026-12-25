@@ -1693,6 +1693,11 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .dialog-body h3 { margin: 0; }
 .dialog-body p, .dialog-body ul { margin: 0; }
 .dialog-actions { justify-content: flex-start; margin-top: 4px; }
+.tier-badge { display: inline-block; padding: 1px 6px; border: 1px solid #5f6d63; border-radius: 4px; font-size: 11px; white-space: nowrap; }
+.tier-options { display: flex; flex-direction: column; gap: 6px; margin: 0; border: 1px solid #3a463e; border-radius: 6px; font-size: 12px; }
+.tier-options label { display: flex; align-items: center; gap: 8px; }
+.tier-evidence { padding-left: 18px; }
+.tier-evidence code { overflow-wrap: anywhere; }
 .adapter-field select { padding: 6px 8px; border: 1px solid #526257; border-radius: 6px; background: #111615; color: inherit; }
 .check-editor, .check-settings { display: flex; flex-direction: column; gap: 8px; }
 .check-rows { display: contents; }

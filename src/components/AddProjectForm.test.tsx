@@ -4,6 +4,7 @@ const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import tierFixture from '../../src-tauri/tests/fixtures/ipc/project_tier_view.json';
 import fixture from '../../src-tauri/tests/fixtures/ipc/project_view.json';
 import { AddProjectForm, PROJECT_ERROR_KEYS } from './AddProjectForm';
 import { LanguageProvider } from '../i18n/context';
@@ -35,15 +36,22 @@ async function type(input: HTMLInputElement, value: string) {
   });
 }
 
-async function submit(page: HTMLElement) {
-  await act(async () => {
-    page.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-  });
+async function press(page: HTMLElement, name: string) {
+  const button = [...page.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent!.trim() === name);
+  expect(button, name).toBeDefined();
+  await act(async () => { button!.click(); });
 }
+
+let preview: () => unknown;
+let register: () => unknown;
+const calls = (command: string) => tauri.invoke.mock.calls.filter(c => c[0] === command).map(c => c[1]);
 
 beforeEach(() => {
   internals.__TAURI_INTERNALS__ = {};
+  preview = () => tierFixture.view;
+  register = () => fixture.view;
   tauri.invoke.mockReset();
+  tauri.invoke.mockImplementation(async (command: string) => command === 'project_tier_preview' ? preview() : register());
 });
 
 afterEach(() => {
@@ -55,31 +63,89 @@ afterEach(() => {
 });
 
 describe('AddProjectForm', () => {
+  it('"Next" shows the tier assessment of the typed path inline and registers nothing', async () => {
+    const { page } = await render();
+    const typed = '  C:\\src\\my repo\\ ';
+    await type(page.querySelector('input')!, typed);
+    await press(page, 'Next');
+    expect(calls('project_tier_preview')).toEqual([{ path: typed }]);
+    expect(page.textContent).toContain('A new project starts at: Tier 2 · Team product');
+    expect(page.querySelector<HTMLInputElement>('input:checked')!.value).toBe('3');
+    expect(page.querySelector('form')).toBeNull();
+    expect(document.activeElement).toBe(page.querySelector('#add-project-title'));
+    expect(calls('project_register')).toEqual([]);
+
+    await press(page, 'Back');
+    expect(page.querySelector('input')!.value).toBe(typed);
+    expect(calls('project_register')).toEqual([]);
+  });
+
+  it('a lower tier than the start needs the second confirmation', async () => {
+    const { page } = await render();
+    await type(page.querySelector('input')!, 'C:\\r');
+    await press(page, 'Next');
+    await act(async () => { page.querySelector<HTMLInputElement>('input[value="1"]')!.click(); });
+    await press(page, 'Add project');
+    expect(calls('project_register')).toEqual([]);
+    await press(page, 'Lower to tier 1');
+    expect(calls('project_register')).toEqual([{ path: 'C:\\r', name: null, policyTier: 1, shownDigest: tierFixture.view.digest, confirmLower: true }]);
+  });
+
+  it('names the tier a removed project had in this folder', async () => {
+    preview = () => ({ ...tierFixture.view, current: 3, upgrade_suggested: false });
+    const { page } = await render();
+    await type(page.querySelector('input')!, 'C:\\r');
+    await press(page, 'Next');
+    expect(page.textContent).toContain('Previously, when this folder was a project: Tier 3');
+  });
+
+  it('assesses again when the assessment changed before the registration', async () => {
+    const { page, onAdded } = await render();
+    await type(page.querySelector('input')!, 'C:\\r');
+    await press(page, 'Next');
+    register = () => { throw { code: 'assessment_changed', message: 'x' }; };
+    preview = () => ({ ...tierFixture.view, suggested: 4, detector: 4, digest: 'new' });
+    await press(page, 'Add project');
+    expect(calls('project_tier_preview')).toHaveLength(2);
+    const alert = page.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toBe('The assessment changed. Review it again.');
+    expect(document.activeElement).toBe(alert);
+    register = () => fixture.view;
+    await press(page, 'Add project');
+    expect(calls('project_register').at(-1)).toMatchObject({ policyTier: 4, shownDigest: 'new' });
+    expect(onAdded).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failed preview stays on the folder step with its message', async () => {
+    preview = () => { throw { code: 'not_found', message: 'gone' }; };
+    const { page } = await render();
+    await type(page.querySelector('input')!, 'C:\\r');
+    await press(page, 'Next');
+    expect(page.querySelector('[role="alert"]')!.textContent).toBe(t('en-US', 'projects.error.not_found'));
+    expect(page.querySelector('input')!.value).toBe('C:\\r');
+  });
+
   it('sends the path unchanged and reports the registered view', async () => {
-    tauri.invoke.mockResolvedValue(fixture.view);
     const { page, onAdded } = await render();
     const [path, name] = [...page.querySelectorAll('input')];
     expect(path!.placeholder).toBe('C:\\src\\my-repo');
     const typed = '  C:\\src\\my repo\\ ';
     await type(path!, typed);
-    await submit(page);
-    expect(tauri.invoke).toHaveBeenCalledWith('project_register', { path: typed, name: null });
-    expect(onAdded).toHaveBeenCalledWith(fixture.view);
-
-    await type(path!, typed);
     await type(name!, '我的 repo');
-    await submit(page);
-    expect(tauri.invoke).toHaveBeenLastCalledWith('project_register', { path: typed, name: '我的 repo' });
+    await press(page, 'Next');
+    await press(page, 'Add project');
+    expect(calls('project_register')).toEqual([{ path: typed, name: '我的 repo', policyTier: 3, shownDigest: tierFixture.view.digest, confirmLower: false }]);
+    expect(onAdded).toHaveBeenCalledWith(fixture.view);
   });
 
   it('a name left blank sends no name, so the folder name is used', async () => {
-    tauri.invoke.mockResolvedValue(fixture.view);
     const { page } = await render();
     const [path, name] = [...page.querySelectorAll('input')];
     await type(path!, 'C:\\src\\my-repo');
     await type(name!, '   ');
-    await submit(page);
-    expect(tauri.invoke).toHaveBeenCalledWith('project_register', { path: 'C:\\src\\my-repo', name: null });
+    await press(page, 'Next');
+    await press(page, 'Add project');
+    expect(calls('project_register')[0]).toMatchObject({ path: 'C:\\src\\my-repo', name: null });
   });
 
   it('every error code has an en-US and zh-TW message', async () => {
@@ -87,10 +153,11 @@ describe('AddProjectForm', () => {
     for (const locale of ['en-US', 'zh-TW'] as const) {
       for (const code of PROJECT_ERROR_CODES) {
         expect(catalogs[locale][PROJECT_ERROR_KEYS[code]], `${locale} ${code}`).toBeTruthy();
-        tauri.invoke.mockRejectedValueOnce({ code, message: 'detail text' });
+        register = () => { throw { code, message: 'detail text' }; };
         const { page, onAdded } = await render(locale);
         await type(page.querySelector('input')!, 'C:\\src\\my-repo');
-        await submit(page);
+        await press(page, t(locale, 'projects.add.next'));
+        await press(page, t(locale, 'projects.add.submit'));
         const alert = page.querySelector('[role="alert"]')?.textContent;
         expect(alert, `${locale} ${code}`).toBe(t(locale, PROJECT_ERROR_KEYS[code], { detail: 'detail text' }));
         expect(onAdded).not.toHaveBeenCalled();

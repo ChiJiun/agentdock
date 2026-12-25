@@ -5,6 +5,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act, type ReactNode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import trustFixture from '../../src-tauri/tests/fixtures/ipc/trust_view.json';
+import tierFixture from '../../src-tauri/tests/fixtures/ipc/project_tier_view.json';
 import changesFixture from '../../src-tauri/tests/fixtures/ipc/changes_summary.json';
 import { AddProjectDialog } from './AddProjectDialog';
 import { CommitDialog } from './CommitDialog';
@@ -264,10 +265,11 @@ describe('Add project dialog shell', () => {
     expect(document.activeElement).toBe(opener);
   });
 
-  it('cannot be closed while the project is being registered, not by Escape and not by Cancel', async () => {
+  it('cannot be closed while the project is being registered, not by Escape and not by Back', async () => {
     let finish: ((view: unknown) => void) | undefined;
     tauri.invoke.mockImplementation((command: string) => command === 'project_register'
       ? new Promise(resolve => { finish = resolve; })
+      : command === 'project_tier_preview' ? Promise.resolve(tierFixture.view)
       : Promise.reject({ code: 'internal', message: `unmocked ${command}` }));
     const onClose = vi.fn();
     const page = await open(<AddProjectDialog onAdded={vi.fn()} onClose={onClose}/>);
@@ -278,14 +280,16 @@ describe('Add project dialog shell', () => {
       path.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await act(async () => { dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!.click(); });
+    await act(async () => { [...dialog.querySelectorAll('button')].find(b => b.textContent === 'Add project')!.click(); });
     expect(tauri.invoke).toHaveBeenCalledWith('project_register', expect.anything());
-    const cancel = [...dialog.querySelectorAll('button')].find(b => b.textContent === 'Cancel')!;
-    expect(cancel.disabled).toBe(true);
+    const back = [...dialog.querySelectorAll('button')].find(b => b.textContent === 'Back')!;
+    expect(back.disabled).toBe(true);
     await key(dialog, { key: 'Escape' });
     (document.activeElement as HTMLElement).blur();
     await key(document.body, { key: 'Escape' });
-    await act(async () => { cancel.click(); });
+    await act(async () => { back.click(); });
     expect(onClose).not.toHaveBeenCalled();
+    expect(dialog.querySelector('form')).toBeNull();
     await act(async () => { finish?.(new Error('stop')); });
     await wait(0);
     await key(dialog, { key: 'Escape' });
