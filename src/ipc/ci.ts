@@ -4,8 +4,7 @@ import { CHECK_STATES, OPERATION_KINDS, TASK_STATES, type CheckState, type Opera
 import { isPullRequestUrl } from './publish';
 
 // PR and CI phase status and commands (P8-4). `PrCiStatusView` in the orchestrator and `src-tauri/src/commands/ci.rs` are
-// the authority. Until the Rust commands and their fixture (`pr_status_view.json`) exist, `ci.test.ts` checks the arrays
-// here against `src/testing/prStatus.ts`, which that fixture replaces.
+// the authority; `ci.test.ts` compares the arrays here with `src-tauri/tests/fixtures/ipc/pr_status_view.json`.
 
 /** IPC-only: `PublishBlocker`, why the task has not entered `ci`. `git_hub_unavailable` is what serde makes of `GitHubUnavailable`. */
 export const PUBLISH_BLOCKER_KINDS = [
@@ -40,6 +39,10 @@ export const ACTION_REASONS = [
   'earlier_failure',
 ] as const;
 export type ActionReason = typeof ACTION_REASONS[number];
+
+/** How the commands here reject. The codes are `TASK_ERROR_CODES`; `reason` comes with `ci_not_accepted` only. */
+export interface CiIpcError { code: string; message: string; reason?: ActionReason; }
+
 export interface ActionView { actor: typeof ACTION_ACTORS[number]; available: boolean; reason: ActionReason | null; }
 
 /** `name` and `url` come from GitHub: plain text. `url` may have any scheme; only an `https:` one may ever become a link. */

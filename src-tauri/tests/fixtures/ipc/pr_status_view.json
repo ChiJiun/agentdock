@@ -1,0 +1,272 @@
+{
+  "views": {
+    "pr": {
+      "task_state": "pr",
+      "phase": {
+        "kind": "pr",
+        "blockers": null
+      },
+      "actions": {
+        "publish": {
+          "actor": "integration",
+          "available": false,
+          "reason": "not_evaluated"
+        },
+        "repair": {
+          "actor": "orchestrator",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "accept": {
+          "actor": "user",
+          "available": false,
+          "reason": "wrong_state"
+        }
+      },
+      "pull_request": null,
+      "pushed_sha": null,
+      "open_operations": [],
+      "can_give_up": false,
+      "ci_watch": "none"
+    },
+    "failed_push": {
+      "task_state": "pr",
+      "phase": {
+        "kind": "pr",
+        "blockers": [
+          {
+            "kind": "not_pushed_this_round"
+          },
+          {
+            "kind": "no_pr"
+          }
+        ]
+      },
+      "actions": {
+        "publish": {
+          "actor": "integration",
+          "available": false,
+          "reason": "publish_blocked"
+        },
+        "repair": {
+          "actor": "orchestrator",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "accept": {
+          "actor": "user",
+          "available": false,
+          "reason": "wrong_state"
+        }
+      },
+      "pull_request": null,
+      "pushed_sha": null,
+      "open_operations": [],
+      "can_give_up": true,
+      "ci_watch": "none"
+    },
+    "ci": {
+      "task_state": "ci",
+      "phase": {
+        "kind": "ci",
+        "status": {
+          "kind": "success"
+        },
+        "checks": [
+          {
+            "name": "CI / build",
+            "state": "passed",
+            "exit_code": null,
+            "url": "https://github.com/o/r/actions/runs/1/job/2"
+          }
+        ]
+      },
+      "actions": {
+        "publish": {
+          "actor": "integration",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "repair": {
+          "actor": "orchestrator",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "accept": {
+          "actor": "user",
+          "available": true,
+          "reason": null
+        }
+      },
+      "pull_request": {
+        "number": 12,
+        "url": "https://github.com/o/r/pull/12"
+      },
+      "pushed_sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "open_operations": [],
+      "can_give_up": false,
+      "ci_watch": "polling"
+    },
+    "open_operations": {
+      "task_state": "interrupted",
+      "phase": {
+        "kind": "outside"
+      },
+      "actions": {
+        "publish": {
+          "actor": "integration",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "repair": {
+          "actor": "orchestrator",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "accept": {
+          "actor": "user",
+          "available": false,
+          "reason": "wrong_state"
+        }
+      },
+      "pull_request": null,
+      "pushed_sha": null,
+      "open_operations": [
+        {
+          "operation_id": "op_01JD0000000000000000000001",
+          "kind": "git_push",
+          "state": "recorded"
+        },
+        {
+          "operation_id": "op_01JD0000000000000000000001",
+          "kind": "git_push",
+          "state": "started"
+        },
+        {
+          "operation_id": "op_01JD0000000000000000000001",
+          "kind": "git_push",
+          "state": "outcome_unknown"
+        }
+      ],
+      "can_give_up": false,
+      "ci_watch": "none"
+    },
+    "completed": {
+      "task_state": "completed",
+      "phase": {
+        "kind": "completed"
+      },
+      "actions": {
+        "publish": {
+          "actor": "integration",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "repair": {
+          "actor": "orchestrator",
+          "available": false,
+          "reason": "wrong_state"
+        },
+        "accept": {
+          "actor": "user",
+          "available": false,
+          "reason": "wrong_state"
+        }
+      },
+      "pull_request": null,
+      "pushed_sha": null,
+      "open_operations": [],
+      "can_give_up": false,
+      "ci_watch": "none"
+    }
+  },
+  "publish_blockers": [
+    {
+      "kind": "not_pushed_this_round"
+    },
+    {
+      "kind": "no_pr"
+    },
+    {
+      "kind": "unreconciled_operation",
+      "operation_id": "op_1"
+    },
+    {
+      "kind": "pr_not_open"
+    },
+    {
+      "kind": "pr_is_draft"
+    },
+    {
+      "kind": "pr_head_mismatch",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "found": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "kind": "pr_other_repository"
+    },
+    {
+      "kind": "git_hub_unavailable"
+    }
+  ],
+  "ci_statuses": [
+    {
+      "kind": "pending"
+    },
+    {
+      "kind": "success"
+    },
+    {
+      "kind": "failure",
+      "failed": [
+        "CI / build",
+        "lint"
+      ]
+    },
+    {
+      "kind": "no_checks"
+    },
+    {
+      "kind": "head_changed",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "found": "cccccccccccccccccccccccccccccccccccccccc"
+    },
+    {
+      "kind": "unavailable",
+      "consecutive_failures": 3
+    }
+  ],
+  "ci_watch_states": [
+    "none",
+    "starting",
+    "polling",
+    "stopped"
+  ],
+  "action_actors": [
+    "user",
+    "integration",
+    "orchestrator"
+  ],
+  "action_reasons": [
+    "wrong_state",
+    "publish_blocked",
+    "not_evaluated",
+    "ci_pending",
+    "ci_failed",
+    "no_checks",
+    "head_changed",
+    "ci_unavailable",
+    "earlier_failure"
+  ],
+  "errors": {
+    "plain": {
+      "code": "task_not_found",
+      "message": "task not found"
+    },
+    "not_accepted": {
+      "code": "ci_not_accepted",
+      "message": "CI does not allow completing the task now",
+      "reason": "earlier_failure"
+    }
+  }
+}
