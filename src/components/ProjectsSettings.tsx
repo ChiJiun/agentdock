@@ -17,7 +17,7 @@ export function ProjectsSettings({ onChanged }: { onChanged?: () => void }) {
   const changed = () => { load(); onChanged?.(); };
   return <div>
     {failure !== undefined && <p role="alert">{tr('tasks.shell.loadFailed', { message: failure })}</p>}
-    <ProjectList projects={projects} onRemoved={changed}/>
+    <ProjectList projects={projects} onRemoved={changed} onTierChanged={changed}/>
     <button type="button" className="primary-button" onClick={() => setAdding(true)}>{tr('tasks.sidebar.addProject')}</button>
     {adding && <AddProjectDialog onAdded={() => { setAdding(false); changed(); }} onClose={() => setAdding(false)}/>}
   </div>;

@@ -24,7 +24,7 @@ A small, machine-readable file that lets a repository say how careful an agent-d
 
 A tier never makes AgentDock less strict than tier 2's defaults in alpha.
 
-Until P2-10b merges, nothing writes a project's tier (no command appends `project.policy_tier_changed`), so every project reads as tier 2 and the tier 3 and tier 4 rows above never trigger in alpha. The enforcement (`tighten` at every approval decision) is wired before that, so it applies as soon as a tier can be set.
+The user sets the tier when adding the project ("Add project", second step) or later with "Change tier" in Settings → Projects (P2-10b); a project added earlier reads as tier 2. Nothing else writes a tier: a suggestion from the detector or this file is only shown.
 
 Scope (AgentDock ADR-0002 APR-11): the tier changes only approval requests that reach AgentDock (ACP permission requests) and operations AgentDock runs itself (`execute_guarded`). It does not change an agent runtime's own permission settings; an agent in its own bypass or full-access mode is not governed by it.
 

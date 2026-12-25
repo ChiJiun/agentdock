@@ -2,10 +2,14 @@ import { useEffect, useRef, useState } from 'react';
 import { useT } from '../i18n/context';
 import { projectRemove, type ProjectView } from '../ipc/projects';
 import { projectErrorText } from './AddProjectForm';
+import { PolicyTierBadge } from './PolicyTierBadge';
+import { PolicyTierDialog } from './PolicyTierDialog';
 
 export interface ProjectListProps {
   projects: ProjectView[];
   onRemoved: (projectId: string) => void;
+  /** A project's tier was recorded: read the projects again. */
+  onTierChanged: () => void;
 }
 
 /**
@@ -29,9 +33,10 @@ function idElementId(projectId: string): string {
   return `project-id-${projectId}`;
 }
 
-export function ProjectList({ projects, onRemoved }: ProjectListProps) {
+export function ProjectList({ projects, onRemoved, onTierChanged }: ProjectListProps) {
   const tr = useT();
   const [removing, setRemoving] = useState<ProjectView>();
+  const [tiering, setTiering] = useState<ProjectView>();
   const [notice, setNotice] = useState<string>();
   const [copied, setCopied] = useState<string>();
   const active = useRef(true);
@@ -81,7 +86,7 @@ export function ProjectList({ projects, onRemoved }: ProjectListProps) {
         return <li key={p.project_id} data-project-id={p.project_id}>
           <strong>{p.name}</strong> · <span>{p.local_path}</span>
           {' · '}<span data-testid="project-remote">{host ?? tr('projects.list.noRemoteHost')}</span>
-          {' · '}<span>{tr('projects.list.tier', { tier: p.policy_tier })}</span>
+          {' · '}<PolicyTierBadge tier={p.policy_tier}/>
           <div>
             <small>{tr('projects.list.projectId')} <code id={idElementId(p.project_id)}>{p.project_id}</code></small>{' '}
             <button type="button" onClick={() => void copy(p.project_id)}>
@@ -89,9 +94,11 @@ export function ProjectList({ projects, onRemoved }: ProjectListProps) {
             </button>{' '}
             <small>{tr('projects.list.copyHint')}</small>
           </div>
+          <button type="button" onClick={() => setTiering(p)}>{tr('projects.list.changeTier')}</button>{' '}
           <button type="button" onClick={() => setRemoving(p)}>{tr('projects.list.remove')}</button>
         </li>;
       })}</ul>}
+    {tiering !== undefined && <PolicyTierDialog projectId={tiering.project_id} projectName={tiering.name} onChanged={onTierChanged} onClose={() => setTiering(undefined)}/>}
     {removing !== undefined && <div className="switcher-backdrop">
       <section className="switcher" role="dialog" aria-modal="true" aria-labelledby="project-remove-title">
         <h2 id="project-remove-title">{tr('projects.remove.title', { name: removing.name })}</h2>

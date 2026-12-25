@@ -4,6 +4,7 @@ const tauri = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: tauri.invoke }));
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import tierFixture from '../../src-tauri/tests/fixtures/ipc/project_tier_view.json';
 import fixture from '../../src-tauri/tests/fixtures/ipc/project_view.json';
 import { ProjectList, remoteHost } from './ProjectList';
 import { LanguageProvider } from '../i18n/context';
@@ -22,10 +23,11 @@ async function render(projects: ProjectView[] = [project]) {
   document.body.appendChild(container);
   root = createRoot(container);
   const onRemoved = vi.fn();
+  const onTierChanged = vi.fn();
   await act(async () => {
-    root?.render(<LanguageProvider locale="en-US"><ProjectList projects={projects} onRemoved={onRemoved}/></LanguageProvider>);
+    root?.render(<LanguageProvider locale="en-US"><ProjectList projects={projects} onRemoved={onRemoved} onTierChanged={onTierChanged}/></LanguageProvider>);
   });
-  return { page: container, onRemoved };
+  return { page: container, onRemoved, onTierChanged };
 }
 
 function button(page: HTMLElement, text: string): HTMLButtonElement | undefined {
@@ -60,7 +62,20 @@ describe('ProjectList', () => {
     expect(text).not.toContain(project.remote_origin!);
     expect(text).not.toContain('owner/my-repo');
     expect(text).toContain(project.local_path);
-    expect(text).toContain('Tier 2');
+    expect(page.querySelector('[data-tier-badge="2"]')!.textContent).toBe('Tier 2 · Team product');
+  });
+
+  it('"Change tier" assesses that project, and a saved tier makes the shell read the projects again', async () => {
+    const other = { ...project, project_id: 'prj_other', name: 'Other' };
+    tauri.invoke.mockImplementation(async (command: string) => command === 'project_tier_assess' ? tierFixture.view : 3);
+    const { page, onTierChanged } = await render([project, other]);
+    await click([...page.querySelectorAll('button')].filter(b => b.textContent === 'Change tier')[1]);
+    expect(tauri.invoke).toHaveBeenCalledWith('project_tier_assess', { projectId: 'prj_other' });
+    expect(page.querySelector('[role="dialog"]')!.textContent).toContain('Policy tier of Other');
+    await click(button(page, 'Save tier'));
+    expect(tauri.invoke).toHaveBeenLastCalledWith('project_tier_set', expect.objectContaining({ projectId: 'prj_other', tier: 3 }));
+    expect(onTierChanged).toHaveBeenCalledTimes(1);
+    expect(page.querySelector('[role="dialog"]')).toBeNull();
   });
 
   it('remoteHost keeps the host of every remote form and nothing else', () => {

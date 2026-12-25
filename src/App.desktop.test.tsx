@@ -73,6 +73,7 @@ vi.mock('./components/AdapterSettings', () => ({ AdapterSettings: () => <div dat
 
 import { StrictMode, act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
+import tierFixture from '../src-tauri/tests/fixtures/ipc/project_tier_view.json';
 import App from './App';
 import { demoProjects, demoSessions } from './demo';
 import findingsFixture from '../src-tauri/tests/fixtures/ipc/findings_view.json';
@@ -148,6 +149,7 @@ beforeEach(() => {
       case 'startup_status': return { state: 'ready', recovered_items: 0 };
       case 'projects_list': return data.projects;
       case 'tasks_list': return data.tasks;
+      case 'project_tier_preview': return tierFixture.view;
       case 'project_register': {
         const added = project('p3', 'Gamma repo');
         data.projects = [...data.projects, added];
@@ -314,6 +316,8 @@ describe('desktop shell (Tauri mode)', () => {
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
     await click([...dialog.querySelectorAll<HTMLButtonElement>('button[type="submit"]')][0]);
+    expect(calls('project_register')).toHaveLength(0);
+    await click([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Add project'));
     expect(calls('project_register')).toHaveLength(1);
     expect(q(page, '[role="dialog"]')).toBeNull();
     expect(button(page, 'Gamma repo')!.getAttribute('aria-current')).toBe('page');
