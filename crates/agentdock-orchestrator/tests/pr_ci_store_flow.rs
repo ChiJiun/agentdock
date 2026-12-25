@@ -17,6 +17,7 @@ use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::{
     AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind,
 };
+use agentdock_core::payload::operation::ReconcileFinding;
 use agentdock_core::payload::ApprovalRequestedPayload;
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalReturnState, ApprovalScope,
@@ -35,7 +36,7 @@ use agentdock_orchestrator::tasks::{
 use agentdock_orchestrator::{EffectOutcome, TaskError, TaskTestHooks, UserDecision};
 use agentdock_store::{OpenOptions, Store};
 use common::pr_fx::{held, pull, sha, PrFx, REPO};
-use common::task_fx::{git_ok, is_task_change, task_changes, tc};
+use common::task_fx::{git_ok, is_task_change, task_changes, tc, Fx as TaskFx};
 use common::{all_events, append_to, assert_replays, session_change, task_change, TempDir};
 use serde_json::json;
 
@@ -859,4 +860,83 @@ async fn blockers_are_kept_for_their_round_only() {
     let restarted = fx.build(TaskTestHooks::default());
     let kept = restarted.publish_blockers(&fx.task).await.unwrap();
     assert_eq!(kept, None, "another process");
+}
+
+// ---- resuming into `pr` / `ci` with an unknown outcome -----------------------------------------
+
+/// `resume` is refused and writes nothing.
+async fn resume_refused(fx: &PrFx, svc: &agentdock_orchestrator::TaskService) {
+    let before = head_seq(fx);
+    let refused = svc.resume(&fx.task).await;
+    assert!(
+        matches!(refused, Err(TaskError::OperationUnreconciled)),
+        "{refused:?}"
+    );
+    assert_eq!(head_seq(fx), before);
+    assert_eq!(fx.state(), TaskState::Interrupted);
+}
+
+/// T07 / T08 would be refused after the relaunch and the task would fail, where T47 is refused by
+/// the same condition: the task stays `interrupted`, also for the service of the next app start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_into_pr_with_an_unknown_operation_is_refused() {
+    let fx = PrFx::published("resume-unknown-pr").await;
+    fx.push_unknown(&sha(2)).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    resume_refused(&fx, fx.svc()).await;
+    resume_refused(&fx, &fx.build(TaskTestHooks::default())).await;
+    assert_replays(&fx.store);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_into_ci_with_an_unknown_operation_is_refused() {
+    let fx = PrFx::published("resume-unknown-ci").await;
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    let target = json!({
+        "description": "comment on PR #12",
+        "pr_number": 12,
+        "content_sha256": "0".repeat(64),
+    });
+    fx.unknown(OperationKind::PrComment, target).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    resume_refused(&fx, fx.svc()).await;
+    assert_replays(&fx.store);
+}
+
+/// The way out: once the result was looked up, the task goes on in the same PR round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_after_reconcile_works() {
+    let fx = PrFx::published("resume-reconciled").await;
+    let lost = fx.push_unknown(&sha(2)).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    resume_refused(&fx, fx.svc()).await;
+
+    fx.reconciled(&lost, ReconcileFinding::NotApplied);
+    fx.svc().resume(&fx.task).await.unwrap();
+    fx.wait_task(&fx.task, TaskState::Pr).await;
+    fx.script(vec![open_at(&sha(1))]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()), "the round is the same");
+    fx.svc().cancel(&fx.task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// T04 has no such condition: the agent can go on working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_into_running_is_not_blocked() {
+    let fx = TaskFx::new("resume-unknown-running").await;
+    let (task, _) = fx.running_idle("SAY: ok").await;
+    let fx = PrFx::of(fx, task);
+    let target = json!({
+        "description": "write to an external service",
+        "endpoint": "https://example.invalid/",
+        "content_sha256": "0".repeat(64),
+    });
+    fx.unknown(OperationKind::ExternalWrite, target).await;
+    fx.svc().pause(&fx.task).await.unwrap();
+    fx.svc().resume(&fx.task).await.unwrap();
+    fx.wait_task(&fx.task, TaskState::Running).await;
+    fx.svc().cancel(&fx.task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
 }

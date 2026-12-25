@@ -10,13 +10,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentdock_core::payload::check::CheckFinishState;
+use agentdock_core::payload::operation::ReconcileFinding;
 use agentdock_core::payload::task::{AutoResumePolicy, CheckpointWorktree};
 use agentdock_core::payload::{
-    CheckFinishedPayload, CheckStartedPayload, TaskCheckpointRecordedPayload, TaskCreatedPayload,
+    CheckFinishedPayload, CheckStartedPayload, OperationReconciledPayload,
+    TaskCheckpointRecordedPayload, TaskCreatedPayload,
 };
 use agentdock_core::{
-    ActorKind, ApprovalReturnState, AuthorityId, CheckId, CheckOrigin, CheckpointId, EventBody,
-    GitSha, OperationId, OperationKind, ReconcileStrategy, TaskId, TaskState, TaskTrigger,
+    ActorKind, AdapterId, ApprovalReturnState, AuthorityId, CheckId, CheckOrigin, CheckpointId,
+    EventBody, GitSha, OperationId, OperationKind, ReconcileStrategy, TaskId, TaskState,
+    TaskTrigger,
 };
 use agentdock_integrations::github::read::PrState;
 use agentdock_integrations::github::{Gh, MAX_STDOUT};
@@ -27,7 +30,7 @@ use agentdock_orchestrator::{
 use serde_json::{json, Value};
 
 use super::task_fx::{git_ok, Fx, LONG};
-use super::{append_to, fake_gh_bin, install_exe, task_change};
+use super::{append_to, fake_gh_bin, install_exe, task_change, ADAPTER};
 
 /// `origin`'s repository.
 pub const REPO: &str = "o/r";
@@ -63,6 +66,15 @@ pub fn held(mut rule: Value, file: &str) -> Value {
     rule
 }
 
+fn approvals(fx: &Fx) -> Arc<ApprovalService> {
+    Arc::new(ApprovalService::new(
+        fx.store.clone(),
+        fx.app_data.join("policy.json"),
+        Arc::new(SystemClock),
+        DEFAULT_ACP_TTL,
+    ))
+}
+
 pub struct PrFx {
     pub fx: Fx,
     /// In `pr`, with no push and no pull request yet.
@@ -82,6 +94,20 @@ impl std::ops::Deref for PrFx {
 }
 
 impl PrFx {
+    /// The operations of a `task` that `fx`'s own service took this far, with no `gh`.
+    pub fn of(fx: Fx, task: TaskId) -> PrFx {
+        let approvals = approvals(&fx);
+        let branch = fx.store.task(&task).unwrap().unwrap().branch.unwrap();
+        let gh_dir = fx.dir.path().to_path_buf();
+        PrFx {
+            fx,
+            task,
+            branch,
+            approvals,
+            gh_dir,
+        }
+    }
+
     pub async fn new(tag: &str) -> PrFx {
         // `Fx::new` moves the home directory, which `cargo build` needs.
         let gh_bin = fake_gh_bin();
@@ -92,12 +118,7 @@ impl PrFx {
         let gh = Gh::discover(Some(&gh_exe), &[]).await.unwrap();
         fx.gh = Some(gh.with_limits(LONG, MAX_STDOUT));
         fx.svc = Some(fx.build(TaskTestHooks::default()));
-        let approvals = Arc::new(ApprovalService::new(
-            fx.store.clone(),
-            fx.app_data.join("policy.json"),
-            Arc::new(SystemClock),
-            DEFAULT_ACP_TTL,
-        ));
+        let approvals = approvals(&fx);
 
         let task = TaskId::generate();
         let plan = fx.mgr.plan(fx.src.to_str().unwrap(), &task).await.unwrap();
@@ -117,7 +138,7 @@ impl PrFx {
                 issue_url: None,
                 branch: Some(plan.branch),
                 worktree_path: Some(plan.path.to_string_lossy().into_owned()),
-                adapter_id: None,
+                adapter_id: Some(AdapterId::parse(ADAPTER).unwrap()),
                 auto_resume_policy: AutoResumePolicy {
                     on_quota_reset: false,
                     on_rate_limit: false,
@@ -208,14 +229,20 @@ impl PrFx {
     ) -> tokio::task::JoinHandle<Result<Value, GuardError>> {
         let reconcile_strategy = match kind {
             OperationKind::GitPush => ReconcileStrategy::RemoteRefCompare,
-            _ => ReconcileStrategy::PrLookupByHead,
+            OperationKind::PrCreate => ReconcileStrategy::PrLookupByHead,
+            _ => ReconcileStrategy::None,
+        };
+        let return_state = match self.state() {
+            TaskState::Running => ApprovalReturnState::Running,
+            TaskState::Ci => ApprovalReturnState::Ci,
+            _ => ApprovalReturnState::Pr,
         };
         let req = OperationRequest {
             task_id: self.task.clone(),
             kind,
             target,
             reconcile_strategy,
-            return_state: Some(ApprovalReturnState::Pr),
+            return_state: Some(return_state),
             supersedes_operation_id: None,
         };
         let approvals = self.approvals.clone();
@@ -272,16 +299,18 @@ impl PrFx {
                 "ref": format!("refs/heads/{}", self.branch), "expected_sha": sha })
     }
 
-    async fn approved(
+    /// [`PrFx::start`], approved by the user, and its end.
+    pub async fn approved(
         &self,
         kind: OperationKind,
         target: Value,
         outcome: EffectOutcome,
     ) -> (OperationId, Result<Value, GuardError>) {
+        let before = self.state();
         let run = self.start(kind, target, outcome);
         self.decide(UserDecision::Approve).await;
         let result = run.await.unwrap();
-        assert_eq!(self.state(), TaskState::Pr, "back from the approval");
+        assert_eq!(self.state(), before, "back from the approval");
         (self.last_operation(), result)
     }
 
@@ -298,11 +327,16 @@ impl PrFx {
 
     /// The events of an approved `git_push` of `sha` whose result nobody knows.
     pub async fn push_unknown(&self, sha: &str) -> OperationId {
+        self.unknown(OperationKind::GitPush, self.push_target(sha))
+            .await
+    }
+
+    /// The events of an approved operation whose result nobody knows.
+    pub async fn unknown(&self, kind: OperationKind, target: Value) -> OperationId {
         let lost = EffectOutcome::Unknown {
             error: "simulated".into(),
         };
-        let pushed = self.approved(OperationKind::GitPush, self.push_target(sha), lost);
-        let (op, result) = pushed.await;
+        let (op, result) = self.approved(kind, target, lost).await;
         assert!(
             matches!(result, Err(GuardError::OutcomeUnknown)),
             "{result:?}"
@@ -324,6 +358,18 @@ impl PrFx {
         let (op, result) = self.approved(OperationKind::PrCreate, target, done).await;
         result.unwrap();
         op
+    }
+
+    /// What `operation_reconcile` writes for `op` once the remote was looked at.
+    pub fn reconciled(&self, op: &OperationId, finding: ReconcileFinding) {
+        self.append(
+            ActorKind::Integration,
+            EventBody::OperationReconciled(OperationReconciledPayload {
+                operation_id: op.clone(),
+                finding,
+                evidence: Some("simulated".into()),
+            }),
+        );
     }
 
     // ---- fake gh ------------------------------------------------------------------------------

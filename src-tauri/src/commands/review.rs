@@ -48,6 +48,7 @@ pub(crate) fn review_only_code(e: &TaskError) -> Option<&'static str> {
         TaskError::UnverifiedItems { .. } => Some("unverified_items"),
         TaskError::ReviewerRunning { .. } => Some("reviewer_running"),
         TaskError::NoMergeableVerdict => Some("no_mergeable_verdict"),
+        TaskError::CommitAlreadyPushed => Some("commit_already_pushed"),
         TaskError::Transition(_)
         | TaskError::NotFound
         | TaskError::BadObjective
@@ -59,6 +60,7 @@ pub(crate) fn review_only_code(e: &TaskError) -> Option<&'static str> {
         | TaskError::CommittedStillDirty
         | TaskError::ChecksRunning
         | TaskError::WorktreeChangedAfterChecks
+        | TaskError::OperationUnreconciled
         | TaskError::Uninterruptible
         | TaskError::NoLiveTurn
         | TaskError::Worktree(_)

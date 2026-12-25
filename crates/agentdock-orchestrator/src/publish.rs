@@ -857,6 +857,23 @@ pub(crate) fn tested_checkpoint(
     Ok(row)
 }
 
+/// A `git_push` of `sha` by this task, in any PR round, succeeded or was reconciled applied: `push`
+/// answers [`PublishError::AlreadyDone`] for it from then on ([`previous_attempt`]).
+pub(crate) fn commit_pushed(
+    tx: &Tx<'_>,
+    task: &TaskId,
+    sha: &GitSha,
+) -> agentdock_store::Result<bool> {
+    let pushes: i64 = tx.sql().query_row(
+        "SELECT COUNT(*) FROM operations WHERE task_id = ?1 AND kind = 'git_push' \
+         AND state IN ('succeeded', 'reconciled_applied') \
+         AND json_extract(target_json, '$.expected_sha') = ?2",
+        [task.as_str(), sha.as_str()],
+        |r| r.get(0),
+    )?;
+    Ok(pushes > 0)
+}
+
 /// Steps 3 and 4 of §5 P7-2a `push`, read in one transaction: the tested commit, then the
 /// previous attempt with the same idempotency key. `Ok(supersedes)`.
 fn push_gate(

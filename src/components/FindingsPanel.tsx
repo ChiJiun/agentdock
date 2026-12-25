@@ -18,6 +18,7 @@ const ERROR_TEXT_CODES: readonly string[] = [...TASK_ERROR_CODES, 'starting', 's
 const COMPLETE_TEXT: Readonly<Record<string, MessageKey>> = {
   reviewer_running: 'tasks.error.reviewer_running',
   no_mergeable_verdict: 'tasks.error.no_mergeable_verdict',
+  commit_already_pushed: 'tasks.error.commit_already_pushed',
   bad_objective: 'tasks.error.bad_objective',
   worktree_changed_after_checks: 'review.error.worktreeChanged',
   worktree_not_ready: 'review.error.worktreeNotReady',

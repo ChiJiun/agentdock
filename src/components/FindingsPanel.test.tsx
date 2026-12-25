@@ -368,7 +368,7 @@ describe('FindingsPanel commands', () => {
     const text = own[code] ?? en[`tasks.error.${code}` as keyof typeof en];
     expect(alertText(page)).toContain(text);
     expect(alertText(page)).not.toContain('raw-backend-text');
-    if (!own[code] && !['reviewer_running', 'no_mergeable_verdict', 'bad_objective'].includes(code)) expect(alertText(page)).toContain(en['review.error.nextStep']);
+    if (!own[code] && !['reviewer_running', 'no_mergeable_verdict', 'commit_already_pushed', 'bad_objective'].includes(code)) expect(alertText(page)).toContain(en['review.error.nextStep']);
   });
 
   it('says pause or cancel when reviewer_running carries close_failed, and reads the panel again', async () => {
