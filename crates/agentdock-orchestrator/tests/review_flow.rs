@@ -19,21 +19,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentdock_core::metrics::{decode_events, task_metrics};
+use agentdock_core::payload::common::Failure;
+use agentdock_core::payload::operation::{FailureEffect, ReconcileFinding};
 use agentdock_core::payload::session::{
     DenialLimits, DenialTrip, SessionDenialLimitReachedPayload,
 };
 use agentdock_core::payload::session::{ReviewVerdict, ReviewVerdictError};
 use agentdock_core::{
-    ActorKind, EventBody, EventEnvelope, SessionId, SessionRole, SessionState, TaskId, TaskState,
+    ActorKind, EventBody, EventEnvelope, OperationKind, SessionId, SessionRole, SessionState,
+    TaskId, TaskState, TaskTrigger,
 };
 use agentdock_orchestrator::acceptance::AcceptanceStatus;
 use agentdock_orchestrator::tasks::{
     EditLaunchFn, FindingsView, ReviewFailure, ReviewFailureCode, ReviewerStatus, TestHookFn,
 };
 use agentdock_orchestrator::{AcceptanceService, ChecklistInput};
-use agentdock_orchestrator::{ReviewFault, SessionConfig, ShutdownSite, TaskError, TaskTestHooks};
+use agentdock_orchestrator::{
+    EffectOutcome, GuardError, ReviewFault, SessionConfig, ShutdownSite, TaskError, TaskTestHooks,
+};
+use common::pr_fx::PrFx;
 use common::task_fx::*;
-use common::{all_events, assert_replays, force_kill_image, TempDir};
+use common::{all_events, assert_replays, force_kill_image, task_change, TempDir};
 use tokio::sync::Notify;
 
 const MERGEABLE: &str = r#"{"verdict":"mergeable","blocking":[],"suggestions":[]}"#;
@@ -2377,6 +2383,131 @@ async fn proceed_and_rerun_need_the_tested_worktree() {
     fx.svc().review_proceed_to_pr(&task, &[]).await.unwrap();
     assert_eq!(fx.state(&task), TaskState::Pr);
     fx.svc().cancel(&task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+// ---- a commit this task already pushed (P8-4) --------------------------------------------------
+
+/// A task that `review_proceed_to_pr` took to `pr`, and its tested commit.
+async fn in_pr(tag: &str) -> (PrFx, String) {
+    let hooks = TaskTestHooks::default();
+    let fx = Fx::with(tag, opts(verdict_edit(MERGEABLE), hooks)).await;
+    let task = to_review(&fx).await;
+    verdicts(&fx, &task, 1).await;
+    fx.svc().review_proceed_to_pr(&task, &[]).await.unwrap();
+    let head = verdict_head(&fx, &task);
+    (PrFx::of(fx, task), head)
+}
+
+/// The commit of the latest verdict.
+fn verdict_head(fx: &Fx, task: &TaskId) -> String {
+    let evs = fx.task_events(task);
+    let last = of_type(&evs, "session.review_verdict_recorded");
+    let head = last.last().unwrap().payload["head_sha"].as_str();
+    head.unwrap().to_owned()
+}
+
+/// T34 and T38 by events alone.
+async fn sent_back_by_ci(fx: &PrFx) {
+    use TaskState::{Ci, Pr, Running};
+    fx.pr_created(12, "main").await;
+    fx.move_to(Pr, Ci, TaskTrigger::PrPublished);
+    fx.move_to(Ci, Running, TaskTrigger::CiFailed);
+}
+
+async fn refused_as_pushed(fx: &PrFx) {
+    let before = all_events(&fx.store).len();
+    let refused = fx.svc().review_proceed_to_pr(&fx.task, &[]).await;
+    assert!(
+        matches!(refused, Err(TaskError::CommitAlreadyPushed)),
+        "{refused:?}"
+    );
+    assert_eq!(all_events(&fx.store).len(), before, "nothing written");
+    assert_eq!(fx.state(), TaskState::Review);
+}
+
+/// `push` would answer `AlreadyDone`, so the new PR round could never reach `ci`, and `pr` has no
+/// way back to `running`. The task stays in `review`, where it can still be completed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proceeding_with_a_pushed_commit_is_refused() {
+    let (fx, head) = in_pr("rv-pushed").await;
+    fx.push_succeeds(&head).await;
+    sent_back_by_ci(&fx).await;
+    fx.svc().implementation_done(&fx.task, None).await.unwrap();
+    verdicts(&fx, &fx.task, 2).await;
+    assert_eq!(verdict_head(&fx, &fx.task), head, "no new commit");
+    refused_as_pushed(&fx).await;
+    fx.svc().accept_without_pr(&fx.task, &[]).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// The other way out: sent back, the agent's new commit starts the round. Here the first push only
+/// counts because it was reconciled as applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn proceeding_with_a_new_commit_is_allowed() {
+    let (fx, head) = in_pr("rv-new-commit").await;
+    let lost = fx.push_unknown(&head).await;
+    fx.reconciled(&lost, ReconcileFinding::Applied);
+    sent_back_by_ci(&fx).await;
+    fx.svc().implementation_done(&fx.task, None).await.unwrap();
+    verdicts(&fx, &fx.task, 2).await;
+    refused_as_pushed(&fx).await;
+
+    let back = fx.svc().review_send_back(&fx.task, "change something");
+    back.await.unwrap();
+    wait_repair_prompts(&fx, &fx.task, 1).await;
+    coding_idle(&fx, &fx.task).await;
+    std::fs::write(fx.worktree_of(&fx.task).join("fix.txt"), "fix\n").unwrap();
+    let done = fx.svc().implementation_done(&fx.task, Some("Add fix.txt"));
+    done.await.unwrap();
+    verdicts(&fx, &fx.task, 3).await;
+    assert_ne!(verdict_head(&fx, &fx.task), head);
+    let proceed = fx.svc().review_proceed_to_pr(&fx.task, &[]);
+    proceed.await.unwrap();
+    assert_eq!(fx.state(), TaskState::Pr);
+    fx.svc().cancel(&fx.task).await.unwrap();
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// After a push that failed the user gives up (T36) and retries: the commit never reached the
+/// remote, so it may start a new round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_push_does_not_block_proceeding() {
+    let (fx, head) = in_pr("rv-failed-push").await;
+    let rejected = EffectOutcome::Failed {
+        effect: FailureEffect::None,
+        error: "simulated".into(),
+    };
+    let target = fx.push_target(&head);
+    let (_, result) = fx.approved(OperationKind::GitPush, target, rejected).await;
+    assert!(matches!(result, Err(GuardError::Failed(_))), "{result:?}");
+    let failed = (TaskState::Pr, TaskState::Failed);
+    let mut t36 = task_change(failed.0, failed.1, TaskTrigger::OperationFailed);
+    t36.failure = Some(Failure {
+        code: "operation_failed".into(),
+        message: None,
+    });
+    fx.append(ActorKind::Orchestrator, EventBody::TaskStateChanged(t36));
+
+    let coding = fx.sessions(&fx.task).len();
+    fx.svc().retry(&fx.task).await.unwrap();
+    fx.wait_task(&fx.task, TaskState::Running).await;
+    fx.wait_events(&fx.task, "the handoff prompt", |evs| {
+        let new = &fx.sessions(&fx.task)[coding].id;
+        !of_session(evs, new, "session.prompt_submitted").is_empty()
+    })
+    .await;
+    done_again(&fx, &fx.task).await;
+    verdicts(&fx, &fx.task, 2).await;
+    assert_eq!(verdict_head(&fx, &fx.task), head);
+    let proceed = fx.svc().review_proceed_to_pr(&fx.task, &[]);
+    proceed.await.unwrap();
+    assert_eq!(fx.state(), TaskState::Pr);
+    fx.svc().cancel(&fx.task).await.unwrap();
     fx.no_process_left().await;
     assert_replays(&fx.store);
 }

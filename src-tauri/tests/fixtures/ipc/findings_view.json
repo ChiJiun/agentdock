@@ -38,5 +38,5 @@
     "not_recorded",
     "not_sent_back"
   ],
-  "error_codes": ["no_mergeable_verdict", "reviewer_running", "unverified_items"]
+  "error_codes": ["commit_already_pushed", "no_mergeable_verdict", "reviewer_running", "unverified_items"]
 }

@@ -24,7 +24,7 @@ use super::{
     blocking, change, run_tx, transition, valid_text, PhaseExit, TaskError, TaskFailureCode,
     TaskGuard, TaskService,
 };
-use crate::publish::tested_checkpoint;
+use crate::publish::{commit_pushed, tested_checkpoint};
 
 /// T27 is written: what the implementation session is told, once the task lock is released.
 pub(super) struct SendBack {
@@ -147,8 +147,9 @@ impl TaskService {
     /// T28 (user): `review → pr`. In this order, each refusal writing nothing: the gate above;
     /// the latest round's verdict is `mergeable`, of this stay in `review` and about the tested
     /// commit (else `NoMergeableVerdict`); the worktree still is that commit, with no change (else
-    /// `WorktreeChangedAfterChecks`); `acknowledged_ids` equal the unverified acceptance items as
-    /// a set, compared in the transaction that appends T28 (else `UnverifiedItems`).
+    /// `WorktreeChangedAfterChecks`); this task did not push that commit before (else
+    /// `CommitAlreadyPushed`); `acknowledged_ids` equal the unverified acceptance items as a set
+    /// (else `UnverifiedItems`). The last two are read in the transaction that appends T28.
     pub async fn review_proceed_to_pr(
         &self,
         task: &TaskId,
@@ -167,14 +168,18 @@ impl TaskService {
                 if !this.verdict_is_current(tx, &row, &verdict)? {
                     return Err(TaskError::NoMergeableVerdict);
                 }
-                Ok((row, verdict.payload.head_sha.as_str().to_owned()))
+                Ok((row, verdict.payload.head_sha))
             })
         })
         .await?;
-        self.require_tested_worktree(&row, Some(tested)).await?;
+        self.require_tested_worktree(&row, Some(tested.as_str().to_owned()))
+            .await?;
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
         blocking(move || {
             run_tx(&store, |tx| {
+                if commit_pushed(tx, &id, &tested)? {
+                    return Err(TaskError::CommitAlreadyPushed);
+                }
                 let mut p = change(TaskState::Review, TaskState::Pr, TaskTrigger::ReviewPassed);
                 p.acceptance_ack = acknowledgement(tx, &id, &wanted)?;
                 transition(tx, &store, &id, p, ActorKind::User, None)

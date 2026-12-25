@@ -62,6 +62,7 @@ use tokio::sync::{watch, Notify, OwnedMutexGuard};
 use crate::approvals::ApprovalService;
 use crate::checks::CheckService;
 use crate::publish::PublishService;
+use crate::publish_pr::publish_basis;
 use crate::session_runtime::{PromptOrigin, SessionConfig, SessionRuntime};
 use crate::trust_gate::TrustGate;
 use crate::{DispatchRefusal, OrchestratorError};
@@ -182,6 +183,15 @@ pub enum TaskError {
     /// tested commit in this stay in `review` (blocking, unparseable, older, or none).
     #[error("no current review verdict allows a PR")]
     NoMergeableVerdict,
+    /// `review_proceed_to_pr` (P8-4): the tested commit is one this task already pushed. `push`
+    /// would answer `AlreadyDone`, so the new PR round would never have a push of its own and T34
+    /// would stay out of reach.
+    #[error("this commit was already pushed; a new pull request round needs a new commit")]
+    CommitAlreadyPushed,
+    /// `resume` into `pr` or `ci` (P8-4) while an operation of the task is not reconciled: T07 and
+    /// T08 would be refused after the relaunch and the task would fail, where T47 is refused too.
+    #[error("an operation of this task has an unknown outcome")]
+    OperationUnreconciled,
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     /// `stop_turn`: the task's coding session is not running a turn.
@@ -892,7 +902,8 @@ impl TaskService {
     }
 
     /// T44 (user) with `resume_phase` = `interruption.phase`, then normal scheduling. Refused with
-    /// nothing written when the task's adapter may not be dispatched to.
+    /// nothing written when the task's adapter may not be dispatched to, and into `pr` or `ci` with
+    /// `OperationUnreconciled` until every operation is reconciled.
     pub async fn resume(&self, task: &TaskId) -> Result<(), TaskError> {
         let guard = self.lock_task(task).await;
         self.recorded_adapter_allowed(task, TaskState::Interrupted)
@@ -911,6 +922,11 @@ impl TaskService {
                         row.state.as_str()
                     )));
                 };
+                if matches!(interruption.phase, ResumePhase::Pr | ResumePhase::Ci)
+                    && !publish_basis(tx, &id)?.open.is_empty()
+                {
+                    return Err(TaskError::OperationUnreconciled);
+                }
                 let mut p = change(
                     TaskState::Interrupted,
                     TaskState::Queued,

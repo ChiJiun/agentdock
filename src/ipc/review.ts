@@ -8,7 +8,7 @@ import { REVIEW_VERDICTS, REVIEW_VERDICT_ERRORS, type ReviewVerdict, type Review
 // (and `REVIEW_ERROR_CODES` by `TaskActions.test.tsx` too).
 
 /** IPC-only: the codes of `review.rs` that the task commands do not already list (`unverified_items` carries `ids`, `reviewer_running` carries `close_failed`). */
-export const REVIEW_ERROR_CODES = ['no_mergeable_verdict', 'reviewer_running', 'unverified_items'] as const;
+export const REVIEW_ERROR_CODES = ['commit_already_pushed', 'no_mergeable_verdict', 'reviewer_running', 'unverified_items'] as const;
 
 /** IPC-only: `ReviewFailureCode`, why a round ended without a usable verdict (findings_view.json `failure_codes`). */
 export const REVIEW_FAILURE_CODES = [

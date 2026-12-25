@@ -55,6 +55,8 @@
     "no_mergeable_verdict",
     "adapter_not_allowed",
     "adapter_terms_unconfirmed",
+    "commit_already_pushed",
+    "operation_unreconciled",
     "checks_config_invalid",
     "sensitive_files",
     "bad_message",
