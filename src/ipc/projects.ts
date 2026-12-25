@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { isTauri } from './commands';
+import type { TierChoice } from './projectTier';
 
 // Project registry (P2-9b). The Rust `ProjectView` in `src-tauri/src/commands/projects.rs` is the
 // authority; the shape and the error codes are checked against
@@ -8,6 +9,8 @@ import { isTauri } from './commands';
 export const PROJECT_ERROR_CODES = [
   'not_found', 'not_repo_root', 'already_registered', 'nested_path', 'unknown_project',
   'has_open_tasks', 'bad_name', 'untrusted_repo_config', 'git_failed', 'store_failed',
+  // `project_register` with a tier only.
+  'assessment_changed', 'lower_not_confirmed', 'trust_failed', 'bad_tier',
 ] as const;
 export type ProjectErrorCode = typeof PROJECT_ERROR_CODES[number];
 
@@ -49,10 +52,14 @@ export async function projectsList(): Promise<ProjectView[]> {
   return result;
 }
 
-/** `path` is sent exactly as typed; the backend trims and canonicalizes it. */
-export async function projectRegister(path: string, name?: string): Promise<ProjectView> {
+/**
+ * `path` is sent exactly as typed; the backend trims and canonicalizes it. `tier` is the user's choice after
+ * `projectTierPreview` of the same path.
+ */
+export async function projectRegister(path: string, name?: string, tier?: TierChoice): Promise<ProjectView> {
   requireTauri('project_register');
-  const result: unknown = await invoke('project_register', { path, name: name ?? null });
+  const chosen = tier === undefined ? {} : { policyTier: tier.tier, shownDigest: tier.shownDigest, confirmLower: tier.confirmLower };
+  const result: unknown = await invoke('project_register', { path, name: name ?? null, ...chosen });
   if (!isProjectView(result)) throw new Error('project_register returned an unexpected shape');
   return result;
 }

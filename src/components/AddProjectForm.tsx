@@ -22,6 +22,10 @@ export const PROJECT_ERROR_KEYS: Record<ProjectErrorCode, MessageKey> = {
   untrusted_repo_config: 'projects.error.untrusted_repo_config',
   git_failed: 'projects.error.git_failed',
   store_failed: 'projects.error.store_failed',
+  assessment_changed: 'projects.error.assessment_changed',
+  lower_not_confirmed: 'projects.error.lower_not_confirmed',
+  trust_failed: 'projects.error.trust_failed',
+  bad_tier: 'projects.error.bad_tier',
 };
 
 function errorMessage(err: unknown): string {

@@ -104,3 +104,11 @@ export const OPERATION_KINDS = [
   'external_write',
 ] as const;
 export type OperationKind = typeof OPERATION_KINDS[number];
+
+/** `/$defs/DeclarationState/properties/status` (P2-10b). */
+export const DECLARATION_STATUSES = ['absent', 'not_read_untrusted', 'valid', 'invalid', 'too_large'] as const;
+export type DeclarationStatus = typeof DECLARATION_STATUSES[number];
+
+/** `/$defs/TierEvidence/properties/signal` (P2-10b). */
+export const TIER_SIGNAL_KINDS = ['file_name', 'file_extension', 'dir_has_files', 'only_docs', 'dependency', 'declaration'] as const;
+export type TierSignalKind = typeof TIER_SIGNAL_KINDS[number];

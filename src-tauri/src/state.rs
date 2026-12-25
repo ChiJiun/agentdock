@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use agentdock_core::redact::Redactor;
+use agentdock_orchestrator::project_tier::ProjectTierService;
 use agentdock_orchestrator::projects::ProjectService;
 use agentdock_orchestrator::{AcceptanceService, ApprovalService, TaskService, TrustGate};
 use agentdock_store::{ArtifactStore, RecoveryReport, Store};
@@ -36,6 +37,8 @@ pub struct Ready {
     pub checks: crate::commands::checks::ChecksRuntime,
     /// The project registry (P2-9b).
     pub project_registry: Arc<ProjectService>,
+    /// Tier assessments and the user's confirmed tier (P2-10b); `project_registry` shares it.
+    pub project_tiers: Arc<ProjectTierService>,
     /// Tasks (P8-3a): scheduling, preparation, pause / cancel / resume / retry. The scheduler
     /// loop is started by `crate::run` after startup (`commands::tasks::warm_projects_then_tick`).
     pub tasks: TaskService,

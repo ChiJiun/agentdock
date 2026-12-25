@@ -27,6 +27,8 @@ const MIRRORS: Record<string, string> = {
   REVIEW_VERDICT_ERRORS: '/$defs/SessionReviewVerdictRecordedPayload/properties/error',
   RECONCILE_FINDINGS: '/$defs/OperationReconciledPayload/properties/finding',
   OPERATION_KINDS: '/$defs/OperationKind',
+  DECLARATION_STATUSES: '/$defs/DeclarationState/properties/status',
+  TIER_SIGNAL_KINDS: '/$defs/TierEvidence/properties/signal',
 };
 
 function at(pointer: string): unknown {
