@@ -589,6 +589,46 @@ mod tests {
         drop(ready);
         let _ = std::fs::remove_dir_all(dir);
     }
+    /// Detection to saved entry (PR #265): adding a detected `agy` passes the launch rules and
+    /// confirms nothing, so no task can use it before the user confirms the terms.
+    #[test]
+    fn a_detected_agy_is_saved_unconfirmed() {
+        use tauri::async_runtime::block_on;
+        let dir = temp_dir("detected-agy");
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(if cfg!(windows) { "agy.exe" } else { "agy" }), "").unwrap();
+        let ready = ready_state(&dir);
+        let env = DiscoverEnv {
+            npm_global_roots: vec![],
+            path_dirs: vec![bin],
+            agent_bin_dirs: vec![],
+        };
+        let found = block_on(adapters_discover_in(&ready, move || discover(&env))).unwrap();
+        assert_eq!(found.len(), 1, "{found:?}");
+        let file = AdapterFile {
+            version: 1,
+            adapters: vec![found[0].suggested.clone()],
+        };
+        let target = dir.join(ADAPTER_FILE_NAME);
+        let path = target.clone();
+        block_on(adapters_save_in(
+            &ready,
+            move || Ok(path),
+            file.clone(),
+            shown(&file),
+        ))
+        .unwrap();
+        let listed = block_on(adapters_list_in(&ready, move || Ok(target))).unwrap();
+        assert!(listed.issues.is_empty(), "{:?}", listed.issues);
+        let saved = &listed.file.adapters[0];
+        assert_eq!(saved.id, "antigravity");
+        assert_eq!(saved.terms_ack_version, None);
+        assert!(!saved.terms_acknowledged());
+        drop(ready);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn error_codes_are_stable_snake_case() {
         let err = adapter_error(AdapterError::Duplicate("claude".into()));
