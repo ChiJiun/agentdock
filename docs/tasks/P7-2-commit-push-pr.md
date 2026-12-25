@@ -15,7 +15,7 @@ Goals:
 
 - `commit_all`: in the task worktree, `git add -A` + `git commit`, with a commit message the user confirmed or edited in the UI. If sensitive files (P7-1 `is_sensitive_path`) are staged, refuse and reset the index (index only; the working tree is untouched). After the commit, write `task.checkpoint_recorded` (with `worktree{head_sha, branch, dirty}`, `dirty` probed with `status_counts` after the commit).
 - `push`: pushes only the task's own branch (`agentdock/task-*`, P5-2), fast-forward only (no `+` in the refspec, no `--force`), in contract order through `execute_guarded`: `operation.recorded` → `approval.requested(host_policy)` → T33 → user approval → T18 → `operation.started` → push → `operation.succeeded` / `failed` (fixture 01 events 38–44).
-- **Only the tested commit may be pushed**: HEAD must equal the `head_sha` of the checkpoint recorded when the task last entered `verifying`, and every local check after that must have passed; otherwise refuse with "content changed after checks; go back to running and verify again" (matches PR #29: "reviewed commit, PR head and CI commit must be the tested commit").
+- **Only the tested commit may be pushed**: HEAD must equal the `head_sha` of the checkpoint recorded when the task last entered `verifying`, and every local check after that must have passed; otherwise refuse with "content changed after checks; go back to running and verify again" (matches PR #29: "reviewed commit, PR head and CI commit must be the tested commit"). *Note 2026-12-18: the "task branch only" push invariant is amended by [ADR-0008](../decisions/0008-workflow-profiles-and-default-branch-push.md): AgentDock itself pushes to the registered default branch only through the human-only `default_branch_push` of a tier-0 project with `direct_push_allowed`, the tested commit, fast-forward only (P2-11 PR 8a / 8b); an agent's own commands in skip mode follow ADR-0008 §6.*
 - `create_pr`: after a successful push, create a PR through `execute_guarded`. The effect first looks up an open PR for the head branch and returns it if found (a retry after a crash never opens a second PR).
 - Reconciliation (read-only): `reconcile_push` (`git ls-remote` vs `expected_sha`) and `reconcile_pr_create` (PR lookup by head) write `operation.reconciled{finding, evidence}`.
 - PR title and body go through `Redactor` before sending; **if redaction changes the text, refuse to send** (never silently rewrite text the user approved) and ask the user to edit it.
@@ -24,7 +24,7 @@ Non-goals:
 
 - `pr_update`, `pr_comment`, `pr_merge` (P8-4; merge is only ever approved by the user).
 - Force push (a `destructive_command`, not offered in alpha), rebase, squash, history rewriting.
-- Pushing any ref other than the task branch; pushing to forks (alpha only pushes to `origin`, the same GitHub repo).
+- Pushing any ref other than the task branch; pushing to forks (alpha only pushes to `origin`, the same GitHub repo). *Note 2026-12-18: see [ADR-0008](../decisions/0008-workflow-profiles-and-default-branch-push.md); AgentDock itself pushes the default branch only through `default_branch_push`; an agent's own commands in skip mode follow ADR-0008 §6.*
 - Auto-generating commit messages or PR bodies (the agent may draft them, but they must be shown to the user and confirmed on the approval card).
 - State transitions T28/T34 (P8-3; this packet only returns results).
 
