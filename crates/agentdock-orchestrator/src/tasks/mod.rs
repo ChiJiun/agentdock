@@ -22,6 +22,7 @@
 
 mod ci_exits;
 pub mod ci_phase;
+mod ci_view;
 mod ci_watcher;
 mod denial;
 pub mod event_append;
@@ -74,6 +75,7 @@ pub use ci_phase::{
     diff_ci_checks, next_poll_delay, read_ci_snapshot, wants_repair, CiDecision, CiEventPlan,
     CiFlowState, CiObservation, CiStatus, KnownCheck, CI_POLL, CI_POLL_MAX,
 };
+pub use ci_view::{OpenOperation, PrCiStatusView, RecordedPr};
 pub use ci_watcher::CiWatchState;
 pub use event_append::{
     batch_for_accept_result, batch_for_ci_integration, batch_for_phase_outcome,
@@ -192,10 +194,15 @@ pub enum TaskError {
     /// would stay out of reach.
     #[error("this commit was already pushed; a new pull request round needs a new commit")]
     CommitAlreadyPushed,
-    /// `resume` into `pr` or `ci` (P8-4) while an operation of the task is not reconciled: T07 and
-    /// T08 would be refused after the relaunch and the task would fail, where T47 is refused too.
+    /// An operation of the task is not reconciled (P8-4). `resume` into `pr` or `ci`: T07 and T08
+    /// would be refused after the relaunch and the task would fail, where T47 is refused too.
+    /// `fail_pr`: the task would be in `failed` with the same dead end. `accept_ci`: T39 needs it.
     #[error("an operation of this task has an unknown outcome")]
     OperationUnreconciled,
+    /// `accept_ci` (P8-4): GitHub, read for this command, or the checks recorded in this stay in
+    /// `ci` are not all green.
+    #[error("CI does not allow completing the task now")]
+    CiNotAccepted { reason: ActionReason },
     #[error("a started operation cannot be interrupted")]
     Uninterruptible,
     /// `stop_turn`: the task's coding session is not running a turn.
@@ -274,6 +281,8 @@ task_failure_codes! {
     ResumeRefused => "resume_refused",
     RepairLimit => "repair_limit",
     AbandonedByUser => "abandoned_by_user",
+    // T36, only on the user's command (`fail_pr`).
+    OperationFailed => "operation_failed",
 }
 
 /// A `Failure` whose message is redacted and bounded, with the redaction rules that fired on it
@@ -287,7 +296,6 @@ pub(crate) struct TaskFailure {
 /// What `phase_exit` writes as the task transition and which session outcome it passes
 /// (P4-3 §5A row H8).
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // `Complete` (P8-4) has no caller yet.
 pub(crate) enum PhaseExit {
     Cancel,
     Pause,

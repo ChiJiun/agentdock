@@ -44,6 +44,7 @@ fn project(store: &Store, task: &TaskId) -> agentdock_orchestrator::tasks::PrCiP
     let checks = store.checks_of(task).unwrap();
     project_phase(&PhaseInputs {
         task_state: row.state,
+        return_state: None,
         checks: &checks,
         live_status: None,
         publish_blockers: None,

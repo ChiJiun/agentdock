@@ -293,6 +293,26 @@ fn check_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CheckRow> {
     })
 }
 
+/// The task's operations, in recording order.
+fn operations_of(conn: &rusqlite::Connection, task: &TaskId) -> Result<Vec<OperationRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT operation_id, task_id, kind, idempotency_key, state, approval_id, target_json, \
+         supersedes_operation_id FROM operations WHERE task_id = ?1 ORDER BY recorded_seq",
+    )?;
+    let rows = stmt.query_map([task.as_str()], operation_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// The task's checks, in start order.
+fn checks_of(conn: &rusqlite::Connection, task: &TaskId) -> Result<Vec<CheckRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT check_id, task_id, name, origin, state, exit_code, started_seq FROM checks \
+         WHERE task_id = ?1 ORDER BY started_seq",
+    )?;
+    let rows = stmt.query_map([task.as_str()], check_row)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 impl Tx<'_> {
     /// [`Store::task`] inside the caller's transaction: sees the events appended in it so far.
     pub fn task(&self, id: &TaskId) -> Result<Option<TaskRow>> {
@@ -301,6 +321,16 @@ impl Tx<'_> {
         ))?;
         let mut rows = stmt.query_map([id.as_str()], task_row)?;
         Ok(rows.next().transpose()?)
+    }
+
+    /// [`Store::operations_of`] as seen by this transaction.
+    pub fn operations_of(&self, task: &TaskId) -> Result<Vec<OperationRow>> {
+        operations_of(self.sql(), task)
+    }
+
+    /// [`Store::checks_of`] as seen by this transaction.
+    pub fn checks_of(&self, task: &TaskId) -> Result<Vec<CheckRow>> {
+        checks_of(self.sql(), task)
     }
 }
 
@@ -423,23 +453,11 @@ impl Store {
 
     /// The task's operations, in recording order.
     pub fn operations_of(&self, task: &TaskId) -> Result<Vec<OperationRow>> {
-        let guard = self.lock();
-        let mut stmt = guard.conn.prepare(
-            "SELECT operation_id, task_id, kind, idempotency_key, state, approval_id, target_json, \
-             supersedes_operation_id FROM operations WHERE task_id = ?1 ORDER BY recorded_seq",
-        )?;
-        let rows = stmt.query_map([task.as_str()], operation_row)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        operations_of(&self.lock().conn, task)
     }
 
     /// The task's checks, in start order.
     pub fn checks_of(&self, task: &TaskId) -> Result<Vec<CheckRow>> {
-        let guard = self.lock();
-        let mut stmt = guard.conn.prepare(
-            "SELECT check_id, task_id, name, origin, state, exit_code, started_seq FROM checks \
-             WHERE task_id = ?1 ORDER BY started_seq",
-        )?;
-        let rows = stmt.query_map([task.as_str()], check_row)?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        checks_of(&self.lock().conn, task)
     }
 }

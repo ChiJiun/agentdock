@@ -57,6 +57,7 @@
     "adapter_terms_unconfirmed",
     "commit_already_pushed",
     "operation_unreconciled",
+    "ci_not_accepted",
     "checks_config_invalid",
     "sensitive_files",
     "bad_message",
@@ -92,6 +93,7 @@
     "preparation_failed",
     "resume_refused",
     "repair_limit",
-    "abandoned_by_user"
+    "abandoned_by_user",
+    "operation_failed"
   ]
 }

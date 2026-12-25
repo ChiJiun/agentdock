@@ -10,7 +10,9 @@ use agentdock_core::{ActorKind, TaskId, TaskState, TaskTrigger};
 use agentdock_integrations::github::read::{pr_head, PrRef, PrState};
 use agentdock_integrations::github::{Gh, GhError, GitHubRepo};
 use agentdock_policy::path_scope::ScopedPath;
+use agentdock_store::{TaskRow, Tx};
 
+use super::projection::shown_state;
 use super::{blocking, change, lock, run_tx, transition, TaskError, TaskService};
 use crate::publish_pr::{pr_round, publish_basis};
 
@@ -106,6 +108,26 @@ fn not_in_pr(state: TaskState) -> TaskError {
     ))
 }
 
+/// What a gate found last, with the PR round (`tasks.pr_round_start_seq`) it looked at.
+pub(super) type KeptBlockers = (i64, Vec<PublishBlocker>);
+
+/// `kept` while the task is in the `pr` phase of that round. Two gates can run at once: the one that
+/// ends last keeps its blockers although the other already moved the task to `ci`.
+pub(super) fn current_blockers(
+    tx: &Tx<'_>,
+    row: &TaskRow,
+    kept: Option<KeptBlockers>,
+) -> agentdock_store::Result<Option<Vec<PublishBlocker>>> {
+    let return_state = row.awaiting.as_ref().map(|(_, state)| *state);
+    if shown_state(row.state, return_state) != TaskState::Pr {
+        return Ok(None);
+    }
+    let now = pr_round(tx, &row.id)?;
+    Ok(kept
+        .filter(|(round, _)| now == Some(*round))
+        .map(|(_, blockers)| blockers))
+}
+
 impl TaskService {
     /// T34 (`pr → ci`, actor `integration`) when the store and GitHub, read now, agree: this
     /// round's latest push is the head of the task's open, non-draft pull request in `origin`'s
@@ -178,19 +200,26 @@ impl TaskService {
         Ok(found)
     }
 
-    /// What the latest [`TaskService::publish_gate`] of the task's current PR round found.
-    /// `None`: not evaluated in this round by this process, which never means that it passed.
+    pub(super) fn kept_blockers(&self, task: &TaskId) -> Option<KeptBlockers> {
+        lock(&self.inner.publish_blockers).get(task).cloned()
+    }
+
+    /// What the latest [`TaskService::publish_gate`] of the task's current PR round found, while
+    /// the task is in `pr` (or awaits an approval there). `None`: not evaluated in this round by
+    /// this process, which never means that it passed.
     pub async fn publish_blockers(
         &self,
         task: &TaskId,
     ) -> Result<Option<Vec<PublishBlocker>>, TaskError> {
-        let kept = lock(&self.inner.publish_blockers).get(task).cloned();
-        let Some((round, blockers)) = kept else {
-            return Ok(None);
-        };
+        let kept = self.kept_blockers(task);
         let (store, id) = (Arc::clone(&self.inner.deps.store), task.clone());
-        let now = blocking(move || Ok(store.transact(|tx| pr_round(tx, &id))?)).await?;
-        Ok((now == Some(round)).then_some(blockers))
+        blocking(move || {
+            run_tx(&store, |tx| {
+                let row = tx.task(&id)?.ok_or(TaskError::NotFound)?;
+                Ok(current_blockers(tx, &row, kept)?)
+            })
+        })
+        .await
     }
 }
 

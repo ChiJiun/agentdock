@@ -20,23 +20,24 @@ use agentdock_core::payload::check::CheckFinishState;
 use agentdock_core::payload::common::{
     AcpPermissionContext, AcpPermissionOption, AcpPermissionOptionKind, Failure,
 };
-use agentdock_core::payload::operation::ReconcileFinding;
+use agentdock_core::payload::operation::{FailureEffect, ReconcileFinding};
 use agentdock_core::payload::{
     ApprovalRequestedPayload, CheckFinishedPayload, CheckStartedPayload,
 };
 use agentdock_core::{
     acp_permission_fingerprint, ActorKind, ApprovalId, ApprovalReturnState, ApprovalScope,
     ApprovalSource, AuthorityId, CheckId, CheckOrigin, CheckState, EventBody, EventEnvelope,
-    OperationKind, PolicyClass, ProjectId, Redaction, SessionState, SessionTrigger, TaskId,
-    TaskState, TaskTrigger, Timestamp,
+    OperationKind, OperationState, PolicyClass, ProjectId, Redaction, SessionState, SessionTrigger,
+    TaskId, TaskState, TaskTrigger, Timestamp,
 };
 use agentdock_integrations::github::read::{CiBucket, CiCheck, CiSnapshot, CiVerdict, PrState};
 use agentdock_orchestrator::tasks::{
     accept_event, accept_refusal, batch_for_ci_integration, ci_round, diff_ci_checks,
     execute_batch, known_ci_checks, project_phase, ActionReason, AppendBatch, AppendExecution,
-    CiDecision, CiEventPlan, CiFlowState, CiIntegrationOutcome, CiObservation, CiStatus,
-    CiWatchState, EventAppendContext, KnownCheck, PhaseInputs, PhaseOutcome, PublishBlocker,
-    StayReason, StoreSink, TestHookFn,
+    CiCheckView, CiDecision, CiEventPlan, CiFlowState, CiIntegrationOutcome, CiObservation,
+    CiStatus, CiWatchState, EventAppendContext, KnownCheck, OpenOperation, PhaseInputs,
+    PhaseOutcome, PhaseView, PrCiStatusView, PublishBlocker, RecordedPr, StayReason, StoreSink,
+    TestHookFn,
 };
 use agentdock_orchestrator::{EffectOutcome, TaskError, TaskTestHooks, UserDecision};
 use agentdock_store::{CheckRow, OpenOptions, Store};
@@ -532,6 +533,7 @@ fn a_failed_run_blocks_accept_after_a_green_rerun() {
     let checks = fx.store.checks_of(&fx.task).unwrap();
     let view = project_phase(&PhaseInputs {
         task_state: fx.state(),
+        return_state: None,
         checks: &checks,
         entered_ci_seq: u64::try_from(round).ok(),
         live_status: Some(&CiStatus::Success),
@@ -1056,6 +1058,7 @@ fn accept_refused(fx: &PrFx) -> Option<ActionReason> {
     let (_, live) = fx.svc().ci_watch(&fx.task);
     let view = project_phase(&PhaseInputs {
         task_state: fx.state(),
+        return_state: None,
         checks: &checks,
         entered_ci_seq: round.and_then(|r| u64::try_from(r).ok()),
         live_status: live.as_ref(),
@@ -2057,4 +2060,558 @@ async fn user_and_watcher_send_back_at_once_write_one_t38() {
     assert_eq!(prompts(&fx.task_events(&fx.task)).len(), 2);
     assert_eq!(fx.state(), TaskState::Running);
     cancelled(&fx).await;
+}
+
+// ---- accepting, giving up and the status (P8-4 `accept_ci`, `fail_pr`, `pr_status`) -------------
+
+async fn status(fx: &PrFx) -> PrCiStatusView {
+    fx.svc().pr_status(&fx.task).await.unwrap()
+}
+
+/// `accept_ci` refused with `reason`: the task stays in `ci` with its watch, and T39 is not there.
+async fn not_accepted(fx: &PrFx, reason: ActionReason) {
+    let refused = fx.svc().accept_ci(&fx.task).await;
+    assert!(
+        matches!(&refused, Err(TaskError::CiNotAccepted { reason: r }) if *r == reason),
+        "{reason:?}: {refused:?}"
+    );
+    assert_eq!(fx.state(), TaskState::Ci);
+    let view = status(fx).await;
+    assert_eq!(view.phase.actions.accept.reason, Some(reason));
+    assert_ne!(view.ci_watch, CiWatchState::None);
+}
+
+fn t39(fx: &PrFx) -> Option<(String, String, String, String)> {
+    let mut changes = task_changes(&fx.task_events(&fx.task));
+    changes.retain(|c| c.1 == "completed");
+    changes.pop()
+}
+
+fn comment_target() -> serde_json::Value {
+    json!({
+        "description": "comment on PR #12",
+        "pr_number": 12,
+        "content_sha256": "0".repeat(64),
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ci_success_waits_for_user_then_accept_closes_the_session() {
+    let green = checks(&[("ci", "build", "pass")]);
+    let fx = ci_with_agent("ci-accept", Opts::default(), green).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    fx.wait_gh_calls(fx.gh_paths().len() + 6).await;
+    assert_eq!(fx.state(), TaskState::Ci, "green CI waits for the user");
+    let session = fx.sessions(&fx.task)[0].id.clone();
+
+    fx.svc().accept_ci(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+    let accepted = tc("ci", "completed", "ci_passed_accepted", "user");
+    assert_eq!(t39(&fx), Some(accepted));
+    fx.wait_session(&fx.task, SessionState::Closed).await;
+    let events = fx.task_events(&fx.task);
+    let closed = session_moved(&events, &session, "idle", "closed").unwrap();
+    assert_eq!(closed.payload["outcome"], "succeeded");
+    let gone = (CiWatchState::None, None);
+    wait_until("no watch", || fx.svc().ci_watch(&fx.task) == gone).await;
+    assert_eq!(status(&fx).await.phase.phase, PhaseView::Completed);
+
+    let again = fx.svc().accept_ci(&fx.task).await;
+    assert!(matches!(again, Err(TaskError::Transition(_))), "{again:?}");
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+#[test]
+fn agent_cannot_accept_ci() {
+    let fx = Fx::at(HAPPY, 52);
+    let (mut sink, round) = (fx.sink(), fx.round().unwrap());
+    let passed = [row(Some("ci"), "build", CiBucket::Pass)];
+    assert!(is_appended(&fx.poll(&mut sink, round, &passed)));
+    let t39 = |actor| {
+        let accepted = task_change(
+            TaskState::Ci,
+            TaskState::Completed,
+            TaskTrigger::CiPassedAccepted,
+        );
+        let body = vec![EventBody::TaskStateChanged(accepted)];
+        append_to(&fx.store, &fx.project, &fx.task, None, actor, body)
+    };
+    for actor in [
+        ActorKind::Adapter,
+        ActorKind::Policy,
+        ActorKind::Orchestrator,
+    ] {
+        assert!(t39(actor).is_err(), "{actor:?}");
+        assert_eq!(fx.state(), TaskState::Ci);
+    }
+    t39(ActorKind::User).unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_checks_cannot_complete() {
+    let fx = PrFx::published("accept-none").await;
+    let rules = vec![open_at(&sha(1)), no_checks()];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    not_accepted(&fx, ActionReason::NoChecks).await;
+    assert!(ci_rows(&fx).is_empty());
+}
+
+/// What the last poll found is not enough: a check appeared since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_reads_github_again() {
+    let fx = PrFx::published("accept-again").await;
+    let build = ("ci", "build", "pass");
+    let rules = vec![open_at(&sha(1)), checks(&[build])];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    assert_eq!(accept_refused(&fx), None, "as far as the last poll knows");
+
+    let pending = checks(&[build, ("ci", "deploy", "pending")]);
+    fx.script(vec![open_at(&sha(1)), pending]);
+    not_accepted(&fx, ActionReason::CiPending).await;
+    let deploy = state_of("ci / deploy", CheckState::Running);
+    assert!(ci_states(&fx).contains(&deploy));
+
+    let green = checks(&[build, ("ci", "deploy", "pass")]);
+    fx.script(vec![open_at(&sha(1)), green]);
+    fx.svc().accept_ci(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+    assert_replays(&fx.store);
+}
+
+/// A check went from passed to failed between two polls (rerun on GitHub). Nothing is recorded for
+/// a run that already ended, so the store alone would let the user complete the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_sees_a_failure_that_the_store_does_not_have() {
+    let fx = PrFx::published("accept-flip").await;
+    let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "pass")])];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    assert_eq!(accept_refused(&fx), None);
+
+    fx.script(vec![open_at(&sha(1)), checks(&[("ci", "build", "fail")])]);
+    let before = head_seq(&fx);
+    not_accepted(&fx, ActionReason::CiFailed).await;
+    let passed = [state_of("ci / build", CheckState::Passed)];
+    assert_eq!(ci_states(&fx), passed, "the store still says passed");
+    assert_eq!(head_seq(&fx), before, "nothing was written");
+}
+
+/// CI that failed since the last poll does what every poll does: the task goes back to the agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_of_a_failed_ci_sends_the_task_back() {
+    let fx = PrFx::published("accept-failed").await;
+    let pending = checks(&[("ci", "build", "pending")]);
+    let fx = enter_ci(
+        fx,
+        TaskTestHooks::default(),
+        vec![open_at(&sha(1)), pending],
+    )
+    .await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Pending).await;
+    fx.script(vec![open_at(&sha(1)), failing("build")]);
+    let refused = fx.svc().accept_ci(&fx.task).await;
+    let failed = ActionReason::CiFailed;
+    assert!(
+        matches!(&refused, Err(TaskError::CiNotAccepted { reason }) if *reason == failed),
+        "{refused:?}"
+    );
+    assert_eq!((t38s(&fx).len(), t39(&fx)), (1, None));
+    cancelled(&fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_needs_the_pushed_head_and_a_readable_github() {
+    let fx = PrFx::published("accept-head").await;
+    let green = checks(&[("ci", "build", "pass")]);
+    let rules = vec![open_at(&sha(1)), green.clone()];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    let before = head_seq(&fx);
+
+    let mut down = open_at(&sha(1));
+    down["exit"] = json!(1);
+    down["stdout"] = json!("");
+    fx.script(vec![down]);
+    not_accepted(&fx, ActionReason::CiUnavailable).await;
+    fx.script(vec![open_at(&sha(2)), green.clone()]);
+    not_accepted(&fx, ActionReason::HeadChanged).await;
+    assert_eq!(status(&fx).await.ci_watch, CiWatchState::Stopped);
+    assert_eq!(head_seq(&fx), before);
+
+    fx.script(vec![open_at(&sha(1)), green]);
+    fx.svc().accept_ci(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+}
+
+/// The store refuses T39 for good in a stay in which a run failed; the next stay starts anew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_after_a_rerun_is_refused_then_pause_and_resume_allow_it() {
+    let red = checks(&[("ci", "build", "fail"), ("ci", "docs", "pending")]);
+    let fx = ci_with_agent("accept-rerun", Opts::default(), red).await;
+    wait_until("both checks", || ci_rows(&fx).len() == 2).await;
+    let green = checks(&[("ci", "build", "pass"), ("ci", "docs", "pass")]);
+    fx.script(vec![open_at(&sha(1)), green]);
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    wait_until("docs", || {
+        ci_states(&fx).contains(&state_of("ci / docs", CheckState::Passed))
+    })
+    .await;
+
+    let before = head_seq(&fx);
+    not_accepted(&fx, ActionReason::EarlierFailure).await;
+    assert_eq!(head_seq(&fx), before, "nothing cancelled, nothing closed");
+    fx.wait_session(&fx.task, SessionState::Idle).await;
+
+    fx.svc().pause(&fx.task).await.unwrap();
+    resumed_into_ci(&fx).await;
+    fx.svc().accept_ci(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// T39 needs every operation reconciled: refused before anything is cancelled or closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn accept_with_an_unknown_operation_leaves_the_session_alone() {
+    let green = checks(&[("ci", "build", "pass")]);
+    let fx = ci_with_agent("accept-unknown", Opts::default(), green).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    let lost = fx.unknown(OperationKind::PrComment, comment_target()).await;
+    let before = head_seq(&fx);
+    let refused = fx.svc().accept_ci(&fx.task).await;
+    assert!(
+        matches!(refused, Err(TaskError::OperationUnreconciled)),
+        "{refused:?}"
+    );
+    assert_eq!(head_seq(&fx), before);
+    fx.wait_session(&fx.task, SessionState::Idle).await;
+
+    fx.reconciled(&lost, ReconcileFinding::Undeterminable);
+    fx.svc().accept_ci(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Completed);
+    fx.no_process_left().await;
+    assert_replays(&fx.store);
+}
+
+/// An approved operation of `kind` that failed before it had any effect.
+async fn failed_operation(fx: &PrFx, kind: OperationKind, target: serde_json::Value) {
+    let failed = EffectOutcome::Failed {
+        effect: FailureEffect::None,
+        error: "simulated".into(),
+    };
+    fx.approved(kind, target, failed).await.1.unwrap_err();
+}
+
+/// `fail_pr` is refused and writes nothing, and the view says so.
+async fn give_up_refused(fx: &PrFx) -> TaskError {
+    assert!(!status(fx).await.can_give_up);
+    let (before, state) = (head_seq(fx), fx.state());
+    let refused = fx.svc().fail_pr(&fx.task).await.unwrap_err();
+    assert_eq!((head_seq(fx), fx.state()), (before, state));
+    refused
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn give_up_after_failed_push_writes_t36() {
+    let fx = PrFx::published_with_agent("give-up", Opts::default()).await;
+    failed_operation(&fx, OperationKind::GitPush, fx.push_target(&sha(2))).await;
+    assert_eq!(fx.state(), TaskState::Pr, "never by itself");
+    assert!(status(&fx).await.can_give_up);
+
+    fx.svc().fail_pr(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Failed);
+    let events = fx.task_events(&fx.task);
+    let last = task_changes(&events).pop().unwrap();
+    assert_eq!(last, tc("pr", "failed", "operation_failed", "orchestrator"));
+    let t36 = task_change_to(&events, "failed").unwrap();
+    assert_eq!(t36.payload["failure"]["code"], "operation_failed");
+    fx.wait_session(&fx.task, SessionState::Closed).await;
+    let session = fx.sessions(&fx.task)[0].id.clone();
+    let events = fx.task_events(&fx.task);
+    let closed = session_moved(&events, &session, "idle", "closed").unwrap();
+    assert_eq!(closed.payload["outcome"], "failed");
+    assert!(!status(&fx).await.can_give_up);
+
+    fx.svc().retry(&fx.task).await.expect("not a dead end");
+    fx.wait_task(&fx.task, TaskState::Running).await;
+    cancelled(&fx).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn give_up_needs_a_failed_latest_publish() {
+    let fx = PrFx::new("give-up-when").await;
+    let transition = |e: TaskError| assert!(matches!(e, TaskError::Transition(_)), "{e:?}");
+    transition(give_up_refused(&fx).await);
+    failed_operation(&fx, OperationKind::GitPush, fx.push_target(&sha(1))).await;
+    assert!(status(&fx).await.can_give_up);
+    fx.push_succeeds(&sha(2)).await;
+    transition(give_up_refused(&fx).await);
+
+    let target = json!({ "description": "create PR", "ref": fx.branch, "base": "develop" });
+    failed_operation(&fx, OperationKind::PrCreate, target).await;
+    assert!(status(&fx).await.can_give_up);
+    // Another kind of operation is no publish: the failed one is still the latest.
+    let commented = EffectOutcome::Succeeded { result: json!({}) };
+    let comment = fx.approved(OperationKind::PrComment, comment_target(), commented);
+    comment.await.1.unwrap();
+    assert!(status(&fx).await.can_give_up);
+
+    fx.pr_created(12, "main").await;
+    transition(give_up_refused(&fx).await);
+    fx.script(vec![open_at(&sha(2)), no_checks()]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::NoChecks).await;
+    transition(give_up_refused(&fx).await);
+    assert_replays(&fx.store);
+}
+
+/// In `failed` nothing could reconcile the operation, and T47 is refused until it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn give_up_waits_for_an_unknown_operation() {
+    let fx = PrFx::new("give-up-unknown").await;
+    let lost = fx.unknown(OperationKind::PrComment, comment_target()).await;
+    failed_operation(&fx, OperationKind::GitPush, fx.push_target(&sha(1))).await;
+    let refused = give_up_refused(&fx).await;
+    assert!(
+        matches!(refused, TaskError::OperationUnreconciled),
+        "{refused:?}"
+    );
+
+    fx.reconciled(&lost, ReconcileFinding::Undeterminable);
+    assert!(status(&fx).await.can_give_up);
+    fx.svc().fail_pr(&fx.task).await.unwrap();
+    assert_eq!(fx.state(), TaskState::Failed);
+    assert_replays(&fx.store);
+}
+
+/// A push that still runs may succeed: giving up neither ends the task nor aborts the push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn give_up_does_not_touch_a_running_push() {
+    let fx = PrFx::new("give-up-running").await;
+    let done = EffectOutcome::Succeeded {
+        result: json!({ "remote_sha": sha(1) }),
+    };
+    let (end, ended) = tokio::sync::oneshot::channel::<()>();
+    let until = async move { ended.await.unwrap() };
+    let target = fx.push_target(&sha(1));
+    let push = fx.start_until(OperationKind::GitPush, target, done, until);
+    fx.decide(UserDecision::Approve).await;
+    fx.wait_task(&fx.task, TaskState::Pr).await;
+    let started = [OperationState::Started];
+    let open = |view: PrCiStatusView| -> Vec<OperationState> {
+        view.open_operations.iter().map(|o| o.state).collect()
+    };
+    let deadline = Instant::now() + LONG;
+    while open(status(&fx).await) != started {
+        assert!(Instant::now() < deadline, "the push did not start");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let refused = give_up_refused(&fx).await;
+    assert!(
+        matches!(refused, TaskError::OperationUnreconciled),
+        "{refused:?}"
+    );
+    assert_eq!(open(status(&fx).await), started);
+    end.send(()).unwrap();
+    push.await.unwrap().unwrap();
+    assert_eq!(status(&fx).await.pushed_sha, Some(sha(1)));
+    assert_replays(&fx.store);
+}
+
+/// While the card of an operation is open the panel stays, with nothing to press.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_keeps_the_phase_while_an_approval_is_open() {
+    let fx = PrFx::published("status-card").await;
+    let first = status(&fx).await;
+    assert_eq!(first.phase.phase, PhaseView::Pr { blockers: None });
+    let recorded = RecordedPr {
+        number: 12,
+        url: "https://github.com/o/r/pull/12".into(),
+    };
+    assert_eq!(first.pull_request.as_ref(), Some(&recorded));
+    assert_eq!(first.pushed_sha, Some(sha(1)));
+    assert!(first.open_operations.is_empty());
+    assert_eq!(first.ci_watch, CiWatchState::None);
+
+    fx.script(vec![pull(REPO, 12, PrState::Draft, &sha(1))]);
+    let draft = blocked(&fx).await;
+    let done = EffectOutcome::Succeeded {
+        result: json!({ "remote_sha": sha(2) }),
+    };
+    let push = fx.start(OperationKind::GitPush, fx.push_target(&sha(2)), done);
+    fx.wait_task(&fx.task, TaskState::AwaitingApproval).await;
+    let wrong_state = |view: &PrCiStatusView| {
+        assert_eq!(view.phase.task_state, TaskState::AwaitingApproval);
+        assert!(!view.can_give_up);
+        let a = &view.phase.actions;
+        for action in [&a.publish, &a.repair, &a.accept] {
+            assert_eq!(action.reason, Some(ActionReason::WrongState));
+        }
+    };
+    let view = status(&fx).await;
+    wrong_state(&view);
+    let kept = Some(draft.clone());
+    assert_eq!(view.phase.phase, PhaseView::Pr { blockers: kept });
+    let waiting = OpenOperation {
+        operation_id: fx.last_operation(),
+        kind: OperationKind::GitPush,
+        state: OperationState::Recorded,
+    };
+    assert_eq!(view.open_operations, [waiting]);
+    fx.decide(UserDecision::Approve).await;
+    push.await.unwrap().unwrap();
+
+    fx.script(vec![open_at(&sha(2)), checks(&[("ci", "build", "pass")])]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    let green = status(&fx).await;
+    let build = CiCheckView {
+        name: "ci / build".into(),
+        state: CheckState::Passed,
+        exit_code: None,
+        url: Some(CHECK_LINK.into()),
+    };
+    let in_ci = PhaseView::Ci {
+        status: CiStatus::Success,
+        checks: vec![build],
+    };
+    assert_eq!(green.phase.phase, in_ci);
+    assert!(green.phase.actions.accept.available);
+    let json = serde_json::to_value(&green).unwrap();
+    assert_eq!(json["task_state"], "ci");
+    assert_eq!(json["phase"]["kind"], "ci");
+    assert_eq!(json["ci_watch"], "polling");
+    assert_eq!(json["pull_request"]["number"], 12);
+
+    let done = EffectOutcome::Succeeded { result: json!({}) };
+    let comment = fx.start(OperationKind::PrComment, comment_target(), done);
+    fx.wait_task(&fx.task, TaskState::AwaitingApproval).await;
+    let view = status(&fx).await;
+    wrong_state(&view);
+    assert_eq!(view.phase.phase, in_ci);
+    assert_eq!(view.ci_watch, CiWatchState::Polling);
+    let before = head_seq(&fx);
+    let refused = fx.svc().accept_ci(&fx.task).await;
+    assert!(
+        matches!(refused, Err(TaskError::Transition(_))),
+        "{refused:?}"
+    );
+    assert_eq!(head_seq(&fx), before, "the card is still open");
+    fx.decide(UserDecision::Approve).await;
+    comment.await.unwrap().unwrap();
+    assert_replays(&fx.store);
+}
+
+#[test]
+fn status_after_restart_names_the_pull_request_and_open_operations() {
+    let rt = runtime();
+    let (mut fx, lost) = rt.block_on(async {
+        let fx = PrFx::published("status-restart").await;
+        let lost = fx.push_unknown(&sha(2)).await;
+        (fx, lost)
+    });
+    fx.fx.crash(rt);
+    let rt = runtime();
+    rt.block_on(async {
+        fx.fx.restart(TaskTestHooks::default());
+        assert_eq!(fx.state(), TaskState::Interrupted);
+        let view = status(&fx).await;
+        assert_eq!(view.phase.phase, PhaseView::Outside);
+        assert_eq!(view.pull_request.map(|pr| pr.number), Some(12));
+        assert_eq!(view.pushed_sha, Some(sha(1)));
+        let unknown = OpenOperation {
+            operation_id: lost,
+            kind: OperationKind::GitPush,
+            state: OperationState::OutcomeUnknown,
+        };
+        assert_eq!(view.open_operations, [unknown]);
+        assert!(!view.can_give_up);
+    });
+}
+
+/// Of two checks at once the one that ends last found a draft, but the other already moved the task
+/// to `ci`: what it found does not count any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_gate_leaves_no_blockers_in_ci() {
+    let fx = PrFx::published("gate-late").await;
+    let draft = pull(REPO, 12, PrState::Draft, &sha(1));
+    fx.script(vec![times(1, held(draft, ANSWER)), open_at(&sha(1))]);
+    let late = spawn_gate(&fx);
+    fx.wait_gh_calls(1).await;
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    fx.let_through(ANSWER);
+    let found = Err(vec![PublishBlocker::PrIsDraft]);
+    assert_eq!(late.await.unwrap().unwrap(), found);
+    assert_eq!(fx.state(), TaskState::Ci);
+    assert_eq!(kept_blockers(&fx).await, None);
+}
+
+/// The next stay in `ci` began (by events alone) and no tick replaced the watch yet: its green
+/// answer was about the commit before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_does_not_show_the_watch_of_an_earlier_stay() {
+    let fx = PrFx::published("status-stale").await;
+    let rules = vec![open_at(&sha(1)), checks(&[("ci", "build", "pass")])];
+    let fx = enter_ci(fx, TaskTestHooks::default(), rules).await;
+    wait_watch(&fx, CiWatchState::Polling, CiStatus::Success).await;
+    fx.sent_back_to_pr();
+    fx.push_succeeds(&sha(2)).await;
+    fx.move_to(TaskState::Pr, TaskState::Ci, TaskTrigger::PrPublished);
+    let old = (CiWatchState::Polling, Some(CiStatus::Success));
+    assert_eq!(fx.svc().ci_watch(&fx.task), old);
+
+    let view = status(&fx).await;
+    assert_eq!(view.ci_watch, CiWatchState::None);
+    let unread = PhaseView::Ci {
+        status: CiStatus::NoChecks,
+        checks: vec![],
+    };
+    assert_eq!(view.phase.phase, unread);
+    assert_eq!(view.pushed_sha, Some(sha(2)));
+}
+
+// ---- the publish gate and reconciled operations -------------------------------------------------
+
+/// Neither the push nor the pull request ever reported success: both were looked up afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_passes_with_reconciled_operations() {
+    let fx = PrFx::new("gate-reconciled").await;
+    let push = fx.push_unknown(&sha(1)).await;
+    fx.reconciled(&push, ReconcileFinding::Applied);
+    let target = json!({ "description": "create PR", "ref": fx.branch, "base": "main" });
+    let create = fx.unknown(OperationKind::PrCreate, target).await;
+    let url = "https://github.com/o/r/pull/12";
+    fx.reconciled_with(&create, ReconcileFinding::Applied, url);
+
+    let view = status(&fx).await;
+    assert_eq!(view.pull_request.map(|pr| pr.url), Some(url.into()));
+    assert_eq!(view.pushed_sha, Some(sha(1)));
+    fx.script(vec![open_at(&sha(1))]);
+    assert_eq!(gate(&fx).await.unwrap(), Ok(()));
+    assert_eq!(fx.gh_paths()[0], PULL_12);
+    assert_eq!(fx.state(), TaskState::Ci);
+    assert_replays(&fx.store);
+}
+
+/// T34 would be refused by the store too, as an error; the gate names the operation instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gate_names_an_operation_lost_while_it_read() {
+    let fx = PrFx::published("gate-lost").await;
+    fx.script(vec![held(open_at(&sha(1)), ANSWER)]);
+    let reading = spawn_gate(&fx);
+    fx.wait_gh_calls(1).await;
+    let lost = fx.unknown(OperationKind::PrComment, comment_target()).await;
+    let before = head_seq(&fx);
+    fx.let_through(ANSWER);
+
+    let found = vec![PublishBlocker::UnreconciledOperation {
+        operation_id: lost.as_str().to_owned(),
+    }];
+    assert_eq!(reading.await.unwrap().unwrap(), Err(found.clone()));
+    assert_eq!(head_seq(&fx), before);
+    assert!(t34s(&fx).is_empty());
+    assert_eq!(kept_blockers(&fx).await, Some(found));
 }
