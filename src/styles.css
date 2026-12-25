@@ -1700,6 +1700,17 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible 
 .check-arg input, .check-arg textarea { flex: 1; min-width: 0; }
 .check-confirm { padding: 18px; }
 
+.pr-phase-panel { display:flex; flex-direction:column; gap:8px; margin:12px 0; padding:12px 14px; border:1px solid #455b48; border-radius:8px; font-size:12px }
+.pr-phase-panel:focus-visible { outline:2px solid #b4d6a5; outline-offset:2px }
+.pr-phase-panel h2 { margin:0; font-size:13px }
+.pr-phase-panel p { margin:0 0 4px }
+.pr-phase-panel ul { display:flex; flex-direction:column; gap:8px; margin:0; padding-left:18px }
+.pr-phase-panel code, .pr-evidence { overflow-wrap:anywhere }
+.pr-evidence { white-space:pre-wrap }
+.pr-steps { display:flex; flex-wrap:wrap; gap:6px 18px; margin:0; padding:0; list-style:none }
+.pr-steps [aria-current] { font-weight:600 }
+.pr-step-state { color:#9fb0a4; font-weight:400 }
+
 .findings-panel { display:flex; flex-direction:column; gap:10px; font-size:12px }
 .findings-panel h2, .findings-panel h3 { margin:0; font-size:12px }
 .findings-panel p { margin:0 0 4px }

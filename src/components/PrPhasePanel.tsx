@@ -1,0 +1,223 @@
+import { useEffect, useId, useReducer, useRef, useState, type ReactElement } from 'react';
+import { useT } from '../i18n/context';
+import { singleLine } from '../ipc/approvals';
+import { taskPrCheck, type OpenOperation, type PrCiStatusView, type PublishBlocker } from '../ipc/ci';
+import type { OperationKind } from '../ipc/contract';
+import { operationReconcile, publishFailureOf, taskPush } from '../ipc/publish';
+import type { TaskView } from '../ipc/tasks';
+import { PublishDetails, problemText } from './publishProblem';
+import { startPrCommand, type PrOutcome, type PrWork, type PrWorks } from './prWorks';
+import { refocus } from './TaskActions';
+import { usePrStatus } from './usePrStatus';
+
+type Translate = ReturnType<typeof useT>;
+type StepState = 'todo' | 'now' | 'busy' | 'done';
+type CiPhase = Extract<PrCiStatusView['phase'], { kind: 'ci' }>;
+
+const STEPS = ['push', 'create', 'ci'] as const;
+const short = (sha: string) => sha.slice(0, 12);
+const statusKey = (v: PrCiStatusView) => JSON.stringify([v.pushed_sha, v.pull_request?.number, v.open_operations]);
+
+function operationText(kind: OperationKind): 'push' | 'create' | 'other' {
+  return kind === 'git_push' ? 'push' : kind === 'pr_create' ? 'create' : 'other';
+}
+
+/** `null` while the CI watcher has not read GitHub in this stay: whatever the status says then is not an answer. */
+function ciText(tr: Translate, { ci_watch, actions }: PrCiStatusView, { status }: CiPhase): string | null {
+  if (ci_watch === 'none' || ci_watch === 'starting') return null;
+  switch (status.kind) {
+    case 'success': return tr(actions.accept.reason === 'earlier_failure' ? 'ci.earlier_failure' : 'ci.success');
+    case 'failure': return tr('ci.failure', { names: status.failed.map(name => singleLine(name, false).text).join(', ') });
+    case 'head_changed': return tr('ci.head_changed', { expected: short(status.expected), found: short(status.found) || tr('pr.shaUnread') });
+    case 'unavailable': return tr('ci.unavailable', { count: status.consecutive_failures });
+    default: return tr(`ci.${status.kind}`);
+  }
+}
+
+function stepStates(view: PrCiStatusView, sending: PrWork['sending']): StepState[] {
+  if (view.phase.kind === 'ci') {
+    const waiting = view.ci_watch === 'none' || view.ci_watch === 'starting' || view.phase.status.kind === 'pending';
+    return ['done', 'done', waiting ? 'busy' : 'now'];
+  }
+  const running = (kind: OperationKind) => view.open_operations.some(o => o.kind === kind && o.state === 'started');
+  const waits = view.open_operations.length > 0;
+  const push = view.pushed_sha !== null ? 'done' : running('git_push') || (sending?.kind === 'push' && !waits) ? 'busy' : 'now';
+  const create = view.pull_request !== null ? 'done' : push !== 'done' ? 'todo' : running('pr_create') ? 'busy' : 'now';
+  return [push, create, push === 'done' && create === 'done' ? 'now' : 'todo'];
+}
+
+/** The steps before these say it for `not_pushed_this_round` and `no_pr`. */
+function blockerText(tr: Translate, blocker: PublishBlocker): string | null {
+  switch (blocker.kind) {
+    case 'not_pushed_this_round': case 'no_pr': return null;
+    case 'pr_head_mismatch': return tr('pr.blocker.pr_head_mismatch', { expected: short(blocker.expected), found: short(blocker.found) || tr('pr.shaUnread') });
+    default: return tr(`pr.blocker.${blocker.kind}`);
+  }
+}
+
+/** The desktop app cannot open a browser: the address is text to select or copy, never a link. */
+function PullRequestAddress({ url }: { url: string }) {
+  const tr = useT();
+  const [copy, setCopy] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const onCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopy('copied');
+    } catch {
+      setCopy('failed');
+    }
+  };
+  return <p className="pr-address">
+    <code>{url}</code> <button type="button" className="secondary-button" onClick={() => void onCopy()}>{tr('pr.copyLink')}</button>{' '}
+    <span role="status">{copy !== 'idle' && tr(copy === 'copied' ? 'pr.linkCopied' : 'pr.copyFailed')}</span>
+  </p>;
+}
+
+type PanelProps = { task: TaskView; works: PrWorks; onChanged: () => void };
+
+function Panel({ task, works, onChanged }: PanelProps): ReactElement | null {
+  const tr = useT();
+  const id = task.task_id;
+  const { view, failed: unread, stale, reload, invalidate } = usePrStatus(id, task.state);
+  const [, redraw] = useReducer((n: number) => n + 1, 0);
+  const [ended, commandEnded] = useReducer((n: number) => n + 1, 0);
+  const uid = useId();
+  const root = useRef<HTMLElement>(null);
+  const alertEl = useRef<HTMLDivElement>(null);
+  /** The button of the last command, and "Read again": disabled or gone when the answer comes. */
+  const pressed = useRef<HTMLElement | null>(null);
+  const reloadPressed = useRef<HTMLElement | null>(null);
+  const alive = useRef(true);
+  useEffect(() => {
+    alive.current = true;
+    return () => { alive.current = false; };
+  }, []);
+
+  // `works` is not React state: also a command that an earlier mount of this panel started is followed here.
+  const { sending, outcome } = works.get(id) ?? {};
+  useEffect(() => {
+    void sending?.done.then(() => {
+      if (!alive.current) return;
+      invalidate();
+      commandEnded();
+    });
+  }, [sending, invalidate]);
+  // After the render that shows the outcome: only then is the alert there to take the focus.
+  useEffect(() => {
+    refocus(pressed.current, () => alertEl.current ?? root.current);
+    pressed.current = null;
+  }, [ended]);
+  useEffect(() => {
+    if (unread !== null) return;
+    refocus(reloadPressed.current, () => root.current);
+    reloadPressed.current = null;
+  }, [unread]);
+
+  const start = (button: HTMLElement, command: Parameters<typeof startPrCommand>[2], action: () => Promise<PrOutcome | undefined>) => {
+    pressed.current = button;
+    startPrCommand(works, id, command, action, onChanged);
+    redraw();
+  };
+  const push = (button: HTMLElement) => start(button, { kind: 'push', family: 'publish' },
+    async () => (await taskPush(id)).already_pushed ? { kind: 'already_pushed' } : undefined);
+  const check = (button: HTMLElement) => start(button, { kind: 'check', family: 'task' }, async () => {
+    const checked = await taskPrCheck(id);
+    return checked.phase.kind === 'pr' && checked.phase.blockers !== null
+      ? { kind: 'checked', key: statusKey(checked), blockers: checked.phase.blockers } : undefined;
+  });
+  const reconcile = (button: HTMLElement, op: OpenOperation) => start(button, { kind: 'reconcile', family: 'publish' },
+    async () => ({ kind: 'reconciled', ...await operationReconcile(id, op.operation_id) }));
+
+  const left = task.state === 'interrupted' || task.state === 'failed';
+  const awaiting = task.state === 'awaiting_approval';
+  const phase = view?.phase.kind;
+  const ops = view?.open_operations ?? [];
+  const unknown = ops.filter(o => o.state === 'outcome_unknown');
+  const open = ops.find(o => o.state !== 'outcome_unknown');
+  const failed = outcome?.kind === 'failed' ? outcome : undefined;
+  const finding = outcome?.kind === 'reconciled' ? outcome : undefined;
+  const quiet = unknown.length === 0 && failed === undefined && finding === undefined && sending === undefined && unread === null;
+  if (quiet && (left || (view !== null && phase !== 'pr' && phase !== 'ci'))) return null;
+
+  // Unknown or outdated status keeps every command off.
+  const blocked = view === null || unread !== null || stale || sending !== undefined;
+  const recheck = (primary: boolean) => <div className="composer-buttons">
+    <button type="button" className={primary ? 'primary-button' : 'secondary-button'} disabled={blocked} onClick={e => check(e.currentTarget)}>{tr('pr.recheck')}</button>
+  </div>;
+
+  const step = (shown: PrCiStatusView): ReactElement | null => {
+    if (shown.phase.kind === 'ci') return <>
+      {shown.pull_request !== null && <PullRequestAddress key={shown.pull_request.url} url={shown.pull_request.url}/>}
+      <p role="status">{ciText(tr, shown, shown.phase) ?? tr('ci.starting')}</p>
+      {recheck(false)}
+    </>;
+    if (shown.phase.kind !== 'pr') return null;
+    if (shown.pushed_sha === null) {
+      if (outcome?.kind === 'already_pushed' && !stale) return <p>{tr('pr.push.sameCommit')}</p>;
+      return <>
+        <p id={`${uid}-push`}>{tr('pr.push.help')}</p>
+        <div className="composer-buttons">
+          <button type="button" className="primary-button" aria-describedby={`${uid}-push`} disabled={blocked} onClick={e => push(e.currentTarget)}>{tr('pr.push')}</button>
+        </div>
+      </>;
+    }
+    const pushed = <p>{tr('pr.pushed', { sha: short(shown.pushed_sha) })}</p>;
+    if (shown.pull_request === null) return <>{pushed}<p>{tr('pr.needPr')}</p></>;
+    const blockers = outcome?.kind === 'checked' && outcome.key === statusKey(shown) ? outcome.blockers : shown.phase.blockers;
+    const reasons = (blockers ?? []).map(b => blockerText(tr, b)).filter(text => text !== null);
+    return <>
+      {pushed}
+      <PullRequestAddress key={shown.pull_request.url} url={shown.pull_request.url}/>
+      <div role="status">
+        {blockers === null && <p>{tr('pr.notChecked')}</p>}
+        {reasons.length > 0 && <ul>{reasons.map((text, n) => <li key={n}>{text}</li>)}</ul>}
+      </div>
+      {recheck(true)}
+    </>;
+  };
+
+  const progress = sending?.kind === 'check' || sending?.kind === 'reconcile' ? 'pr.sending.check'
+    : open?.state === 'recorded' || (awaiting && open === undefined) ? 'pr.waitApproval'
+      : open !== undefined ? `pr.sending.${operationText(open.kind)}` as const
+        : sending !== undefined ? 'pr.sending.push' : null;
+  const failure = failed?.family === 'publish' ? publishFailureOf(failed.err) : undefined;
+  return <section className="pr-phase-panel" aria-label={tr('pr.title')} tabIndex={-1} ref={root}>
+    <h2>{tr('pr.title')}</h2>
+    {unread !== null && <div role="alert">
+      <p>{tr('pr.loadFailed', { message: problemText(tr, unread.err, 'task') })}</p>
+      <button type="button" className="secondary-button" onClick={e => { reloadPressed.current = e.currentTarget; reload(); }}>{tr('pr.reload')}</button>
+    </div>}
+    {view !== null && !left && (phase === 'pr' || phase === 'ci') && <ol className="pr-steps">
+      {stepStates(view, sending).map((state, n) => <li key={STEPS[n]} aria-current={state === 'now' || state === 'busy' ? 'step' : undefined}>
+        <span>{tr(`pr.step.${STEPS[n]!}`)}</span> <span className="pr-step-state">{tr(`pr.stepState.${state}`)}</span>
+      </li>)}
+    </ol>}
+    <div role="status">
+      {view === null && unread === null && sending === undefined && <p>{tr('pr.loading')}</p>}
+      {progress !== null && <p>{tr(progress)}</p>}
+      {finding !== undefined && <p>{tr(`pr.finding.${finding.finding}`)}</p>}
+      {finding?.finding === 'undeterminable' && <p className="pr-evidence">{finding.evidence}</p>}
+    </div>
+    {unknown.length > 0 ? <>
+      <ul>
+        {unknown.map(op => <li key={op.operation_id}>
+          <p id={`${uid}-${op.operation_id}`}>{tr(`pr.unknown.${operationText(op.kind)}`)}</p>
+          <button type="button" className="primary-button" aria-describedby={`${uid}-${op.operation_id}`} disabled={blocked} onClick={e => reconcile(e.currentTarget, op)}>{tr('pr.check')}</button>
+        </li>)}
+      </ul>
+      {left && <p>{tr(task.state === 'failed' ? 'pr.unknown.beforeRetry' : 'pr.unknown.beforeResume')}</p>}
+    </> : view !== null && !left && !awaiting && open === undefined && sending?.kind !== 'push' && step(view)}
+    {failed !== undefined && <div role="alert" tabIndex={-1} ref={alertEl}>
+      <p>{problemText(tr, failed.err, failed.family)}</p>
+      {failure !== undefined && <PublishDetails failure={failure}/>}
+    </div>}
+  </section>;
+}
+
+/**
+ * Push, pull request and CI of the selected task (P8-4 step 5). Mounted only while `showsPrPanel`, between the task header
+ * and the conversation; it stays mounted during `awaiting_approval`, where a push waits for the approval card below.
+ */
+export function PrPhasePanel(props: PanelProps) {
+  return <Panel key={props.task.task_id} {...props}/>;
+}

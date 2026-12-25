@@ -1,0 +1,78 @@
+import type { PublishBlocker } from '../ipc/ci';
+import type { ReconcileFinding, TaskState } from '../ipc/contract';
+import type { TaskView } from '../ipc/tasks';
+import type { PublishFamily } from './publishProblem';
+
+/** How the last command of a task ended, when the task's own status does not show it. */
+export type PrOutcome =
+  | { kind: 'failed'; family: PublishFamily; err: unknown }
+  | { kind: 'already_pushed' }
+  /** `key`: the status the blockers belong to (`statusKey`). */
+  | { kind: 'checked'; key: string; blockers: PublishBlocker[] }
+  | { kind: 'reconciled'; finding: ReconcileFinding; evidence: string };
+
+export interface PrWork {
+  /** The state last listed. */
+  state: TaskState;
+  /** The command in progress. `done` never rejects: it ends after `outcome` is written. */
+  sending?: { kind: 'push' | 'check' | 'reconcile'; done: Promise<void> };
+  outcome?: PrOutcome;
+}
+
+/**
+ * The tasks known to be in the PR part of the workflow, by id. Kept in memory by `DesktopWorkspace`, because a push
+ * outlives the panel: it settles only after the user decided its approval and the push ended.
+ */
+export type PrWorks = Map<string, PrWork>;
+
+/** `undefined`: the state alone does not tell, an approval or a failure belongs to any phase. */
+function inPrPart(task: TaskView): boolean | undefined {
+  switch (task.state) {
+    case 'pr': case 'ci': return true;
+    case 'interrupted': return task.interruption?.phase === 'pr' || task.interruption?.phase === 'ci';
+    case 'awaiting_approval': case 'failed': return undefined;
+    default: return false;
+  }
+}
+
+/** One approval round trip (T19): why it ended must survive the way back to `pr`. */
+const APPROVAL_LOOP: readonly TaskState[] = ['pr', 'awaiting_approval'];
+
+/** Call it with every task list, before the list is rendered. */
+export function notePrTasks(works: PrWorks, tasks: readonly TaskView[]): void {
+  for (const task of tasks) {
+    const work = works.get(task.task_id);
+    const inside = inPrPart(task);
+    if (work === undefined) {
+      if (inside) works.set(task.task_id, { state: task.state });
+    } else if (inside === false && work.sending === undefined) {
+      works.delete(task.task_id);
+    } else {
+      if (work.state !== task.state && !(APPROVAL_LOOP.includes(work.state) && APPROVAL_LOOP.includes(task.state))) work.outcome = undefined;
+      work.state = task.state;
+    }
+  }
+}
+
+/** Only then is `task_pr_status` read: every other task has nothing to show and must not depend on that command. */
+export function showsPrPanel(works: PrWorks, task: TaskView): boolean {
+  return inPrPart(task) !== false && works.has(task.task_id);
+}
+
+/** Starts `action` unless a command of this task runs. The outcome is written even when no panel is mounted any more. */
+export function startPrCommand(
+  works: PrWorks, taskId: string, command: { kind: NonNullable<PrWork['sending']>['kind']; family: PublishFamily },
+  action: () => Promise<PrOutcome | undefined>, onChanged: () => void,
+): void {
+  const work = works.get(taskId);
+  if (work === undefined || work.sending !== undefined) return;
+  work.outcome = undefined;
+  const done = action()
+    .catch((err: unknown): PrOutcome => ({ kind: 'failed', family: command.family, err }))
+    .then(outcome => {
+      work.sending = undefined;
+      work.outcome = outcome;
+      onChanged();
+    });
+  work.sending = { kind: command.kind, done };
+}
