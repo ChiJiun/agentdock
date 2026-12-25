@@ -424,13 +424,21 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Instant;
 
+    use agentdock_core::payload::check::CheckFinishState;
+    use agentdock_core::payload::{CheckFinishedPayload, CheckStartedPayload};
     use agentdock_core::redact::Redactor;
-    use agentdock_core::{AdapterId, AuthorityId, EventEnvelope, ProjectId};
+    use agentdock_core::{
+        ActorKind, AdapterId, AuthorityId, CheckId, CheckOrigin, EventBody, EventEnvelope,
+        ProjectId,
+    };
     use agentdock_store::{ArtifactStore, OpenOptions, Store};
 
     use super::*;
     use crate::approvals::{ApprovalService, SystemClock, DEFAULT_ACP_TTL};
-    use crate::tasks::{ProjectUnavailable, TaskDeps, TaskSettings, TaskTestHooks};
+    use crate::tasks::{
+        append_task_event, ProjectServices, ProjectUnavailable, TaskDeps, TaskSettings,
+        TaskTestHooks,
+    };
     use crate::trust_gate::TrustGate;
 
     async fn wait_for(what: &str, holds: impl Fn() -> bool) {
@@ -441,10 +449,13 @@ mod tests {
         }
     }
 
-    /// The first poll panics: the next tick gives the watch one new loop, which waits before it
-    /// polls. Without it nothing would read CI again for as long as the stay lasts.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_watch_whose_loop_panicked_goes_on_after_a_tick() {
+    /// A service over a new store with one task, which is in `ci`, and the store's directory.
+    fn task_in_ci(
+        projects: impl Fn(&ProjectId) -> Result<Arc<ProjectServices>, ProjectUnavailable>
+            + Send
+            + Sync
+            + 'static,
+    ) -> (TaskService, Arc<Store>, TaskId, std::path::PathBuf) {
         const HAPPY: &str =
             include_str!("../../../../docs/contracts/fixtures/01-happy-path-pr.jsonl");
         let dir = std::env::temp_dir().join(format!(
@@ -468,9 +479,6 @@ mod tests {
             task = event.task_id.clone();
             store.replay_fixture_event(event).unwrap();
         }
-        let task = task.unwrap();
-        let polls = Arc::new(AtomicU32::new(0));
-        let seen = Arc::clone(&polls);
         let svc = TaskService::new(
             TaskDeps {
                 store: Arc::clone(&store),
@@ -486,14 +494,96 @@ mod tests {
                     dir.join("trust.json"),
                     dir.join("rules.json"),
                 )),
-                projects: Arc::new(move |_: &ProjectId| {
-                    assert!(seen.fetch_add(1, Ordering::SeqCst) > 0, "simulated panic");
-                    Err(ProjectUnavailable::NotReady)
-                }),
+                projects: Arc::new(projects),
                 adapters: Arc::new(|_: &AdapterId| None),
             },
             TaskSettings::default(),
         );
+        (svc, store, task.unwrap(), dir)
+    }
+
+    fn ci_event(store: &Store, task: &TaskId, body: EventBody) {
+        let project = store.task(task).unwrap().unwrap().project_id;
+        let (ids, actor) = ((&project, task), ActorKind::Integration);
+        store
+            .transact(|tx| append_task_event(tx, store, ids, actor, None, body))
+            .unwrap();
+    }
+
+    fn started(store: &Store, task: &TaskId, name: &str) -> CheckId {
+        let check_id = CheckId::generate();
+        let payload = CheckStartedPayload {
+            check_id: check_id.clone(),
+            name: name.into(),
+            origin: CheckOrigin::Ci,
+            command: None,
+            cwd: None,
+            external_url: None,
+        };
+        ci_event(store, task, EventBody::CheckStarted(payload));
+        check_id
+    }
+
+    fn finished(store: &Store, task: &TaskId, check_id: CheckId, state: CheckFinishState) {
+        let payload = CheckFinishedPayload {
+            check_id,
+            state,
+            exit_code: None,
+            duration_ms: None,
+            artifact: None,
+        };
+        ci_event(store, task, EventBody::CheckFinished(payload));
+    }
+
+    /// GitHub started a check again after the poll that asked for the send-back: T38 would end
+    /// that run as `cancelled`.
+    #[tokio::test]
+    async fn a_failed_ci_waits_for_a_check_that_runs_again() {
+        let (svc, store, task, dir) = task_in_ci(|_| Err(ProjectUnavailable::NotReady));
+        let round = store.transact(|tx| ci_round(tx, &task)).unwrap().unwrap();
+        let state = || store.task(&task).unwrap().unwrap().state;
+        let lint = started(&store, &task, "ci / lint");
+        finished(&store, &task, lint, CheckFinishState::Failed);
+        let build = started(&store, &task, "ci / build");
+        svc.after_ci_failure(&task, round).await.unwrap();
+        assert_eq!(state(), TaskState::Ci);
+
+        finished(&store, &task, build, CheckFinishState::Passed);
+        svc.after_ci_failure(&task, round).await.unwrap();
+        assert_ne!(state(), TaskState::Ci);
+        drop(svc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_ci_without_a_recorded_failure_is_logged() {
+        let (svc, store, task, dir) = task_in_ci(|_| Err(ProjectUnavailable::NotReady));
+        let round = store.transact(|tx| ci_round(tx, &task)).unwrap().unwrap();
+        let build = started(&store, &task, "ci / build");
+        finished(&store, &task, build, CheckFinishState::Passed);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let failure = || runtime.block_on(svc.after_ci_failure(&task, round));
+        let (done, events) = crate::approvals::tests::logged(failure);
+        done.unwrap();
+        let named = |e: &&String| e.contains("not sent back") && e.contains(task.as_str());
+        assert_eq!(events.iter().filter(named).count(), 1, "{events:?}");
+        assert_eq!(store.task(&task).unwrap().unwrap().state, TaskState::Ci);
+        drop((svc, store));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first poll panics: the next tick gives the watch one new loop, which waits before it
+    /// polls. Without it nothing would read CI again for as long as the stay lasts.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_watch_whose_loop_panicked_goes_on_after_a_tick() {
+        let polls = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&polls);
+        let (svc, store, task, dir) = task_in_ci(move |_| {
+            assert!(seen.fetch_add(1, Ordering::SeqCst) > 0, "simulated panic");
+            Err(ProjectUnavailable::NotReady)
+        });
         // Longer than a loaded host needs for the ticks below.
         let interval = Duration::from_secs(2);
         let svc = svc.with_test_hooks(TaskTestHooks {

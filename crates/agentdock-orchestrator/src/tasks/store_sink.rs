@@ -47,7 +47,7 @@ pub fn known_ci_checks(
     round: i64,
 ) -> agentdock_store::Result<BTreeMap<String, KnownCheck>> {
     let mut stmt = tx.sql().prepare(
-        "SELECT name, check_id, state != 'running' FROM checks \
+        "SELECT name, check_id, state != 'running', state = 'failed' FROM checks \
          WHERE task_id = ?1 AND origin = 'ci' AND started_seq > ?2 ORDER BY started_seq",
     )?;
     let mut rows = stmt.query((task.as_str(), round))?;
@@ -55,8 +55,12 @@ pub fn known_ci_checks(
     while let Some(row) = rows.next()? {
         let id: String = row.get(1)?;
         let check_id = CheckId::parse(&id).map_err(|e| StoreError::Rejected(e.to_string()))?;
-        let finished = row.get(2)?;
-        known.insert(row.get(0)?, KnownCheck { check_id, finished });
+        let check = KnownCheck {
+            check_id,
+            finished: row.get(2)?,
+            failed: row.get(3)?,
+        };
+        known.insert(row.get(0)?, check);
     }
     Ok(known)
 }

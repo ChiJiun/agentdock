@@ -34,6 +34,8 @@ pub enum CiStatus {
 pub struct KnownCheck {
     pub check_id: CheckId,
     pub finished: bool,
+    /// It ended as `failed`.
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,7 @@ impl CiFlowState {
             KnownCheck {
                 check_id,
                 finished: false,
+                failed: false,
             },
         );
     }
@@ -129,9 +132,10 @@ impl CiFlowState {
     }
 
     /// Marks a known check finished after the event writer commits the finish.
-    pub fn record_finished(&mut self, key: &str) {
+    pub fn record_finished(&mut self, key: &str, state: CheckFinishState) {
         if let Some(known) = self.known.get_mut(key) {
             known.finished = true;
+            known.failed = state == CheckFinishState::Failed;
         }
     }
 
@@ -244,7 +248,21 @@ pub fn diff_ci_checks(
     snapshot: &CiSnapshot,
 ) -> Vec<CiEventPlan> {
     let mut plans = Vec::new();
-    for (key, check) in merged(&snapshot.checks) {
+    let rows = merged(&snapshot.checks);
+    // A running check that GitHub no longer lists ends like a skipped one (below): nobody would
+    // finish it, and the store refuses T39 while it runs. Not while anything is pending or nothing
+    // is listed: it may come back.
+    if !rows.is_empty() && !has_pending(snapshot) {
+        for (key, _) in known.iter().filter(|(_, k)| !k.finished) {
+            if !rows.contains_key(key) {
+                plans.push(CiEventPlan::Finish {
+                    key: key.clone(),
+                    state: CheckFinishState::Cancelled,
+                });
+            }
+        }
+    }
+    for (key, check) in rows {
         if check.bucket == CiBucket::Skipping {
             // Never `passed`: a skipped run is no evidence (PRL-6). The contract has no state for
             // it, and a check left `running` could never end.
@@ -272,11 +290,17 @@ pub fn diff_ci_checks(
                     plans.push(CiEventPlan::Finish { key, state });
                 }
             }
-            Some(_) => {
+            Some(known_check) => {
                 // P8-4: a re-run starts a new id only when the bucket returns
                 // to pending; a repeated terminal snapshot is idempotent.
                 if finish.is_none() {
                     plans.push(start(&key));
+                } else if finish == Some(CheckFinishState::Failed) && !known_check.failed {
+                    // Failed without a pending in between: a commit status (`codecov/patch`), or
+                    // the other row of the label. Only a recorded failure sends the task back.
+                    plans.push(start(&key));
+                    let state = CheckFinishState::Failed;
+                    plans.push(CiEventPlan::Finish { key, state });
                 }
             }
         }
@@ -310,8 +334,13 @@ fn terminal_state(bucket: CiBucket) -> Option<CheckFinishState> {
 /// task back. Read from the rows as `gh` gave them: one label can stand for a failed and a pending
 /// row.
 pub fn wants_repair(snapshot: &CiSnapshot) -> bool {
-    let any = |bucket| snapshot.checks.iter().any(|c| c.bucket == bucket);
-    any(CiBucket::Fail) && !any(CiBucket::Pending)
+    let failed = |c: &CiCheck| c.bucket == CiBucket::Fail;
+    snapshot.checks.iter().any(failed) && !has_pending(snapshot)
+}
+
+fn has_pending(snapshot: &CiSnapshot) -> bool {
+    let pending = |c: &CiCheck| c.bucket == CiBucket::Pending;
+    snapshot.checks.iter().any(pending)
 }
 
 /// Longest `CheckStartedPayload.name` in `agentdock.schema.json`.
@@ -436,8 +465,15 @@ mod tests {
             KnownCheck {
                 check_id: CheckId::generate(),
                 finished,
+                failed: false,
             },
         )])
+    }
+
+    fn known_failed() -> BTreeMap<String, KnownCheck> {
+        let mut known = known(true);
+        known.values_mut().for_each(|k| k.failed = true);
+        known
     }
 
     #[test]
@@ -644,13 +680,70 @@ mod tests {
 
     #[test]
     fn finished_terminal_check_is_not_restarted() {
-        for bucket in [CiBucket::Pass, CiBucket::Fail, CiBucket::Cancel] {
+        for (known, bucket) in [
+            (known(true), CiBucket::Pass),
+            (known(true), CiBucket::Cancel),
+            (known_failed(), CiBucket::Fail),
+            (known_failed(), CiBucket::Pass),
+        ] {
             let plans = diff_ci_checks(
-                &known(true),
+                &known,
                 &snapshot(vec![check("build", Some("ci"), bucket)], CiVerdict::Success),
             );
-            assert!(plans.is_empty());
+            assert!(plans.is_empty(), "{bucket:?}");
         }
+    }
+
+    /// A commit status goes from passed to failed without a pending; so does a label whose first
+    /// row was cancelled while the second still ran.
+    #[test]
+    fn a_failure_after_another_result_is_a_new_run() {
+        for rows in [
+            vec![CiBucket::Fail],
+            vec![CiBucket::Cancel, CiBucket::Fail],
+            vec![CiBucket::Fail, CiBucket::Pending],
+        ] {
+            let rows = rows.into_iter().map(|b| check("build", Some("ci"), b));
+            let failed = snapshot(rows.collect(), CiVerdict::Failure);
+            let plans = diff_ci_checks(&known(true), &failed);
+            assert_eq!(started_names(&plans), ["ci / build"]);
+            let [CiEventPlan::Start { .. }, CiEventPlan::Finish { key, state }] = &plans[..] else {
+                panic!("{plans:?}");
+            };
+            assert_eq!(
+                (key.as_str(), *state),
+                ("ci / build", CheckFinishState::Failed)
+            );
+        }
+    }
+
+    #[test]
+    fn a_running_check_that_is_no_longer_listed_ends_once_nothing_is_pending() {
+        let listed = |bucket| {
+            let rows = vec![check("lint", Some("ci"), bucket)];
+            snapshot(rows, CiVerdict::Pending)
+        };
+        let mut before = known(false);
+        let lint = known(true).remove("ci / build").unwrap();
+        before.insert("ci / lint".to_owned(), lint);
+        for bucket in [CiBucket::Pass, CiBucket::Cancel, CiBucket::Skipping] {
+            assert_eq!(
+                diff_ci_checks(&before, &listed(bucket)),
+                [CiEventPlan::Finish {
+                    key: "ci / build".to_owned(),
+                    state: CheckFinishState::Cancelled,
+                }],
+                "{bucket:?}"
+            );
+        }
+        let plans = diff_ci_checks(&before, &listed(CiBucket::Pending));
+        assert_eq!(started_names(&plans), ["ci / lint"]);
+        assert_eq!(plans.len(), 1);
+        let nothing = snapshot(Vec::new(), CiVerdict::NoChecks);
+        assert!(diff_ci_checks(&before, &nothing).is_empty());
+
+        before.values_mut().for_each(|k| k.finished = true);
+        assert!(diff_ci_checks(&before, &listed(CiBucket::Pass)).is_empty());
     }
 
     #[test]
@@ -667,7 +760,7 @@ mod tests {
                 CiEventPlan::Start { key, .. } => {
                     flow.record_started(key.clone(), CheckId::generate());
                 }
-                CiEventPlan::Finish { key, .. } => flow.record_finished(key),
+                CiEventPlan::Finish { key, state } => flow.record_finished(key, *state),
             }
         }
         let second = flow.observe_snapshot(&snap);

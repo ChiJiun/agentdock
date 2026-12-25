@@ -2735,7 +2735,7 @@ impl PermissionHandler for ApprovalService {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use agentdock_core::redact::MAX_JSON_DEPTH;
     use agentdock_core::sha256_bytes;
@@ -2825,7 +2825,7 @@ mod tests {
 
     /// The fields of every `tracing` event `f` emits on this thread (no `tracing-subscriber` in
     /// `Cargo.lock`: a minimal subscriber written here, P4-7 §6 PR 4 `save_log_has_no_content`).
-    fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    pub(crate) fn logged<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
         use tracing::span::{Attributes, Id, Record};
 
         #[derive(Clone, Default)]

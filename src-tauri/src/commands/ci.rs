@@ -384,6 +384,37 @@ mod tests {
         assert_eq!(view.pull_request.unwrap().number, 12);
     }
 
+    /// After a start of the app nothing has built the project's services yet.
+    #[test]
+    fn check_again_builds_the_project_services() {
+        let fx = Fx::new("ci-services");
+        fx.pushed();
+        let (state, task, dirs) = (&fx.state, fx.task.as_str(), &fx.path_dirs);
+        let rules = |draft: bool| {
+            json!([
+                pull_rule(PUSHED_SHA, draft),
+                checks_rule("pending"),
+                no_pr_rule(),
+                create_rule(),
+                repo_rule()
+            ])
+        };
+        fx.script(rules(true));
+        fx.create_pr().unwrap();
+        assert_eq!(fx.state_now(), TaskState::Pr);
+
+        fx.script(rules(false));
+        fx.ready.projects.clear();
+        block_on(task_pr_check_in(state, task, dirs)).unwrap();
+        assert_eq!(fx.state_now(), TaskState::Ci);
+        fx.ready.projects.clear();
+        let view = block_on(task_pr_check_in(state, task, dirs)).unwrap();
+        let PhaseView::Ci { status, .. } = view.phase.phase else {
+            panic!("not in ci")
+        };
+        assert_eq!(status, CiStatus::Pending);
+    }
+
     #[test]
     fn send_back_needs_a_note_and_leaves_ci() {
         let fx = Fx::new("ci-back");
