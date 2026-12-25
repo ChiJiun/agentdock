@@ -25,6 +25,7 @@ const MIRRORS: Record<string, string> = {
   REVIEW_VERDICTS: '/$defs/SessionReviewVerdictRecordedPayload/properties/verdict',
   REVIEW_VERDICT_ERRORS: '/$defs/SessionReviewVerdictRecordedPayload/properties/error',
   RECONCILE_FINDINGS: '/$defs/OperationReconciledPayload/properties/finding',
+  OPERATION_KINDS: '/$defs/OperationKind',
 };
 
 function at(pointer: string): unknown {

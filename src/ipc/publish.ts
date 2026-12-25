@@ -90,10 +90,14 @@ export function isPrPreview(v: unknown): v is PrPreview {
 }
 
 /** The URL becomes a link: only `https://github.com/<owner>/<repo>/pull/<number>` of this very number. */
+export function isPullRequestUrl(url: unknown, number: unknown): url is string {
+  if (!Number.isSafeInteger(number) || typeof url !== 'string') return false;
+  const match = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/([1-9][0-9]*)$/.exec(url);
+  return match !== null && Number(match[1]) === number;
+}
+
 export function isPublishedPr(v: unknown): v is PublishedPr {
-  if (!isObject(v) || !Number.isSafeInteger(v.number) || typeof v.url !== 'string') return false;
-  const url = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/([1-9][0-9]*)$/.exec(v.url);
-  return url !== null && Number(url[1]) === v.number && typeof v.reused_existing === 'boolean' &&
+  return isObject(v) && isPullRequestUrl(v.url, v.number) && typeof v.reused_existing === 'boolean' &&
     (v.state === undefined || oneOf(PR_STATES, v.state));
 }
 

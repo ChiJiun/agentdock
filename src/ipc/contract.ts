@@ -93,3 +93,10 @@ export type AttentionReason = typeof ATTENTION_REASONS[number];
 /** `/$defs/OperationReconciledPayload/properties/finding` (P7-2b). */
 export const RECONCILE_FINDINGS = ['applied', 'not_applied', 'undeterminable'] as const;
 export type ReconcileFinding = typeof RECONCILE_FINDINGS[number];
+
+/** `/$defs/OperationKind` (P8-4). */
+export const OPERATION_KINDS = [
+  'git_push', 'pr_create', 'pr_update', 'pr_comment', 'pr_merge', 'branch_delete', 'worktree_remove', 'destructive_command',
+  'external_write',
+] as const;
+export type OperationKind = typeof OPERATION_KINDS[number];
