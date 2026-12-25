@@ -34,6 +34,19 @@ describe('tasks IPC (P8-3a a3-1)', () => {
     }
   });
 
+  it('every_task_error_says_what_to_do_next', () => {
+    const codes = [
+      'worktree_not_ready', 'checks_config_invalid', 'session_failed', 'project_unavailable', 'git_unavailable', 'worktree_failed',
+      'checks_failed', 'internal', 'transition_refused', 'startup_failed', 'publish_failed', 'commit_identity_missing',
+      'committed_without_checkpoint', 'git_timeout', 'git_failed', 'bad_git_argument', 'untrusted_repo_config', 'unsafe_repo_layout',
+      'submodule_limit',
+    ] as const;
+    for (const code of codes) {
+      expect(catalogs['zh-TW'][`tasks.error.${code}`], code).toMatch(/請|再按|再試/);
+      expect(catalogs['en-US'][`tasks.error.${code}`], code).toMatch(/Check|Look|Open|Wait|Restart|restart|Install|Fix|Remove|Finish|Clean|press|run /);
+    }
+  });
+
   it('texts_that_quote_the_backend_have_its_placeholder', () => {
     for (const locale of ['en-US', 'zh-TW'] as const) {
       const table = catalogs[locale] as Readonly<Record<string, string>>;

@@ -154,7 +154,7 @@ describe('TaskSessionPane', () => {
     const form = page.querySelector<HTMLFormElement>('form.composer')!;
     expect(form.hidden).toBe(false);
     expect(form.querySelector('textarea')!.value).toBe('keep me');
-    expect(form.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state; the state may have just changed. Check the task\'s current state.');
   });
 
   it('a new live session starts without the Pause timer of the one it replaced', async () => {

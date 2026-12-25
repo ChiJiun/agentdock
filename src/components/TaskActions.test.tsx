@@ -108,7 +108,7 @@ describe('TaskActions', () => {
     tauri.invoke.mockRejectedValueOnce({ code: errorCode('transition_refused'), message: 'raw' });
     const { page, onChanged } = await render(view('running'));
     await click(button(page, 'Pause'));
-    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state; the state may have just changed. Check the task\'s current state.');
     expect(onChanged).not.toHaveBeenCalled();
     expect(button(page, 'Pause')!.disabled).toBe(false);
   });
@@ -369,7 +369,7 @@ describe('TaskActions complete without PR (P8-3c)', () => {
     const { page } = await render(reviewView(false));
     await click(button(page, COMPLETE));
     await click(button(page, CONFIRM));
-    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state.');
+    expect(page.querySelector('[role="alert"]')?.textContent).toBe('The task cannot do that in its current state; the state may have just changed. Check the task\'s current state.');
     expect(button(page, CONFIRM)).toBeDefined();
   });
 
