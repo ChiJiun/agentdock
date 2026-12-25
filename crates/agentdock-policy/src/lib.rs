@@ -15,11 +15,13 @@
 //! * [`fs_guard`] (P4-6b): secret-file reads and protected-path writes an ACP client fs
 //!   request is refused for, on top of [`path_scope`].
 //! * [`tier`] (P2-10a): the project policy tier detector (read-only, bounded, no process).
+//! * [`denial`] (P4-5b): how a session's approvals count toward its denial limit.
 
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 pub mod classify;
+pub mod denial;
 pub mod fs_guard;
 pub mod path_scope;
 pub mod rules;
@@ -32,6 +34,7 @@ pub use classify::{
     classify_permission_with_path, is_policy_file, Classification, Platform, PolicyClass,
     MAX_INPUT_BYTES, MAX_UNWRAP_DEPTH,
 };
+pub use denial::{DenialCount, Resolution, DEFAULT_DENIAL_LIMITS};
 pub use fs_guard::{is_protected_write, is_secret_read};
 pub use path_scope::{
     AskReason, DenyReason, PathIntent, ScopeDecision, ScopedPath, WorkspaceScope,

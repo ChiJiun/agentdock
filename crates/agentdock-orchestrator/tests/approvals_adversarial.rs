@@ -25,8 +25,8 @@ use agentdock_core::{
 use agentdock_orchestrator::card_text::flatten;
 use agentdock_orchestrator::{
     timestamp_after, ApprovalError, ApprovalService, BoxFut, CancelActor, Clock, OrchestratorError,
-    PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, Revealed, SessionConfig,
-    SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
+    PendingApproval, PermissionContext, PermissionHandler, PromptOrigin, RefusalObserver, Revealed,
+    SessionConfig, SessionRuntime, UserDecision, DEFAULT_ACP_TTL,
 };
 
 /// The card's command with its markers written out (`card_text::flatten`).
@@ -35,8 +35,9 @@ fn shown_text(p: &PendingApproval) -> Option<String> {
 }
 use agentdock_policy::classify::AutoKind;
 use agentdock_policy::{
-    classify_permission, save_toggles, PathIntent, PolicyClass, PolicyDigest, PolicyFile,
-    PolicyFileError, PolicyRule, PolicyStatus, RuleDecision, ScopeDecision, WorkspaceScope,
+    classify_permission, save_toggles, DenialCount, PathIntent, PolicyClass, PolicyDigest,
+    PolicyFile, PolicyFileError, PolicyRule, PolicyStatus, RuleDecision, ScopeDecision,
+    WorkspaceScope,
 };
 use agentdock_store::Store;
 use agentdock_store::{
@@ -3594,4 +3595,337 @@ async fn tier4_ui_auto_command_asks() {
     assert_eq!(tier_of(&h), PolicyTier::Tier4);
     asks(&h, &rt, &sw, execute("cargo test"), WireClass::Command).await;
     finish_command_session(h, rt).await;
+}
+
+// ---- refusal observer (P4-5b PR 1a) ---------------------------------------------------------
+
+/// One `on_refusal` call: whom it named, whether an approval of that task was still `pending`
+/// in the store at that moment and, with a mark file, whether the mock already had its answer.
+struct Notice {
+    task: TaskId,
+    session: SessionId,
+    pending_left: bool,
+    answered: Option<bool>,
+}
+
+struct Refusals {
+    store: Arc<Store>,
+    /// The mock's `ANSWER-MARK` file. The observer waits for it (tests only; a product observer
+    /// never blocks): a notification sent before the answer would never see it.
+    mark: Option<PathBuf>,
+    seen: Mutex<Vec<Notice>>,
+}
+
+impl RefusalObserver for Refusals {
+    fn on_refusal(&self, task: &TaskId, session: &SessionId) {
+        let pending_left = self
+            .store
+            .approvals_of(task)
+            .unwrap()
+            .iter()
+            .any(|a| a.state == ApprovalState::Pending);
+        let answered = self.mark.as_ref().map(|mark| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !mark.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            mark.exists()
+        });
+        self.seen.lock().unwrap().push(Notice {
+            task: task.clone(),
+            session: session.clone(),
+            pending_left,
+            answered,
+        });
+    }
+}
+
+impl Refusals {
+    fn count(&self) -> usize {
+        self.seen.lock().unwrap().len()
+    }
+
+    /// Waits until `n` refusals were seen; more than `n` fails at once.
+    async fn wait(&self, n: usize) {
+        let deadline = Instant::now() + LONG;
+        loop {
+            let seen = self.count();
+            assert!(seen <= n, "{seen} refusals notified, {n} expected");
+            if seen == n {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{seen} of {n} refusals notified");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+fn observe(h: &H, mark: Option<PathBuf>) -> Arc<Refusals> {
+    let seen = Arc::new(Refusals {
+        store: Arc::clone(&h.env.store),
+        mark,
+        seen: Mutex::new(vec![]),
+    });
+    h.svc
+        .set_refusal_observer(Arc::clone(&seen) as Arc<dyn RefusalObserver>);
+    seen
+}
+
+async fn decide(h: &H, p: &PendingApproval, decision: UserDecision) {
+    h.svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            decision,
+            &p.operation_fingerprint,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_notifies_after_the_answer() {
+    let h = harness("refusal notice", Rules::None);
+    let mark = mark_of(&h.env.workdir);
+    let seen = observe(&h, Some(mark.clone()));
+    let ignored = observe(&h, None);
+    let (sid, rt, turn) = start(&h, "scripted", &[], &marked_edit(&h, &mark), None).await;
+    let p = pending(&h).await;
+    assert_eq!(seen.count(), 0, "a request is not a refusal");
+    decide(&h, &p, UserDecision::Deny).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    seen.wait(1).await;
+    {
+        let notices = seen.seen.lock().unwrap();
+        assert_eq!(notices[0].task, h.env.task);
+        assert_eq!(notices[0].session, sid);
+        assert!(!notices[0].pending_left, "notified before the commit");
+        assert_eq!(
+            notices[0].answered,
+            Some(true),
+            "notified before the agent was answered"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&mark).unwrap(), "reject-once");
+    assert_eq!(ignored.count(), 0, "a second observer replaced the first");
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+/// One session, one request per turn: every refusal notifies exactly once, nothing else does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_refusals_notify() {
+    let h = harness("only refusals", Rules::File(UI_COMMAND));
+    let seen = observe(&h, None);
+    let (rt, sw) = switched(&h).await;
+    let sid = h.env.store.sessions_of(&h.env.task).unwrap()[0].id.clone();
+    let asked = execute("git fetch origin");
+
+    // The user denies.
+    asks(&h, &rt, &sw, asked.clone(), WireClass::Unclassified).await;
+    seen.wait(1).await;
+
+    // The policy approves; the user approves.
+    auto(&h, &rt, &sw, execute("cargo test"), "ui.auto.command").await;
+    *sw.tool_call.lock().unwrap() = asked.clone();
+    let turn = prompt(&rt, "go");
+    let p = pending(&h).await;
+    decide(&h, &p, UserDecision::Approve).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Approved);
+    seen.wait(1).await;
+
+    // The policy denies (a path outside the worktree).
+    let outside = h.env.dir.path().join("outside.txt");
+    *sw.tool_call.lock().unwrap() = json!({"toolCallId": "call_1", "title": "Edit file",
+        "kind": "edit", "locations": [{"path": outside.to_string_lossy()}]});
+    finished(prompt(&rt, "go")).await.unwrap();
+    let last = resolutions(&h).pop().unwrap();
+    assert_eq!(last.payload["state"], "denied");
+    assert_eq!(last.actor.kind, ActorKind::Policy);
+    seen.wait(2).await;
+
+    // The user approves a request that has no allow option: what is written is a denial.
+    *sw.tool_call.lock().unwrap() = asked.clone();
+    *sw.options.lock().unwrap() = Some(vec![option("reject-once", PermissionKind::RejectOnce)]);
+    let turn = prompt(&rt, "go");
+    let p = pending(&h).await;
+    decide(&h, &p, UserDecision::Approve).await;
+    finished(turn).await.unwrap();
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Denied);
+    seen.wait(3).await;
+
+    // The user denies a request that has no reject option: `cancelled` with a refusal marker.
+    *sw.options.lock().unwrap() = Some(vec![option("allow-once", PermissionKind::AllowOnce)]);
+    let turn = prompt(&rt, "go");
+    let p = pending(&h).await;
+    decide(&h, &p, UserDecision::Deny).await;
+    finished(turn).await.unwrap();
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Cancelled);
+    assert_eq!(refusal(&h, &p.approval_id).as_deref(), Some("denied"));
+    seen.wait(4).await;
+
+    // The request expires.
+    *sw.options.lock().unwrap() = None;
+    let turn = prompt(&rt, "go");
+    let p = pending(&h).await;
+    h.clock.advance(DEFAULT_ACP_TTL + Duration::from_secs(1));
+    wait_approval_state(&h, &p.approval_id, ApprovalState::Expired).await;
+    finished(turn).await.unwrap();
+    seen.wait(5).await;
+
+    // The turn is cancelled: `cancelled` without a refusal marker.
+    let turn = prompt(&rt, "go");
+    let p = pending(&h).await;
+    rt.cancel().await.unwrap();
+    assert_eq!(finished(turn).await.unwrap(), StopReason::Cancelled);
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Cancelled);
+    assert_eq!(refusal(&h, &p.approval_id), None);
+    seen.wait(5).await;
+
+    // Refused, approved, approved, then four refusals and a plain cancel.
+    assert_eq!(
+        h.svc.denial_count(&sid).await.unwrap(),
+        DenialCount {
+            consecutive: 4,
+            total: 5
+        }
+    );
+    assert_eq!(
+        h.svc.denial_count(&SessionId::generate()).await.unwrap(),
+        DenialCount::default(),
+        "another session's requests were counted"
+    );
+    close(&rt, SessionOutcome::Cancelled).await;
+    seen.wait(5).await;
+    for notice in seen.seen.lock().unwrap().iter() {
+        assert_eq!(notice.task, h.env.task);
+        assert_eq!(notice.session, sid);
+        assert!(!notice.pending_left, "notified before the commit");
+    }
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+/// Refuses every `approval.resolved` while `fail` is set, so its transaction rolls back.
+struct FailResolve {
+    inner: ContractProjector,
+    fail: Arc<AtomicBool>,
+}
+
+impl Projector for FailResolve {
+    fn apply(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        event: &EventEnvelope,
+        body: &EventBody,
+    ) -> Result<(), String> {
+        self.inner.apply(tx, event, body)?;
+        if matches!(body, EventBody::ApprovalResolved(_)) && self.fail.load(Ordering::SeqCst) {
+            return Err("injected commit failure".into());
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_commit_does_not_notify() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let env = env_with("refusal rollback", |_| {
+        Some(Box::new(FailResolve {
+            inner: ContractProjector::new().unwrap(),
+            fail: Arc::clone(&fail),
+        }))
+    });
+    let h = harness_with(env, Rules::None);
+    let seen = observe(&h, None);
+    let target = h.env.workdir.join("edit me.txt");
+    let (_sid, rt, turn) = start(&h, "scripted", &[], &edit_prompt(&target, None), None).await;
+    let p = pending(&h).await;
+    let failed = h
+        .svc
+        .resolve_by_user(
+            &h.env.task,
+            &p.approval_id,
+            UserDecision::Deny,
+            &p.operation_fingerprint,
+        )
+        .await;
+    assert!(
+        matches!(failed, Err(ApprovalError::Rejected(_))),
+        "{failed:?}"
+    );
+    assert_eq!(approval_state(&h, &p.approval_id), ApprovalState::Pending);
+    assert!(of_type(&h.env.events(), "approval.resolved").is_empty());
+    assert_eq!(seen.count(), 0, "a rolled-back denial was notified");
+
+    // The same denial, once it commits, is notified.
+    fail.store(false, Ordering::SeqCst);
+    decide(&h, &p, UserDecision::Deny).await;
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    seen.wait(1).await;
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
+}
+
+/// The next pending approval of the task that is not `after`.
+async fn next_pending(h: &H, after: Option<&ApprovalId>) -> PendingApproval {
+    let deadline = Instant::now() + LONG;
+    loop {
+        let p = pending(h).await;
+        if Some(&p.approval_id) != after {
+            return p;
+        }
+        assert!(Instant::now() < deadline, "no further request");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The mock's `EDIT-REPEAT` through the real runtime: one request after each answer, counted
+/// in request order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn repeated_requests_are_counted_in_request_order() {
+    let h = harness("repeat", Rules::None);
+    let seen = observe(&h, None);
+    let target = h.env.workdir.join("edit me.txt");
+    let text = format!("EDIT-REPEAT: 4 {}", target.display());
+    let (sid, rt, turn) = start(&h, "scripted", &[], &text, None).await;
+    let count = |consecutive, total| DenialCount { consecutive, total };
+    let decisions = [
+        (UserDecision::Deny, count(1, 1)),
+        (UserDecision::Deny, count(2, 2)),
+        (UserDecision::Approve, count(0, 2)),
+        (UserDecision::Deny, count(1, 3)),
+    ];
+    let mut last = None;
+    let mut before = count(0, 0);
+    for (decision, after) in decisions {
+        let p = next_pending(&h, last.as_ref()).await;
+        assert_eq!(p.classified_kind, Some(WireClass::WorkspaceEdit));
+        assert_eq!(
+            h.svc.denial_count(&sid).await.unwrap(),
+            before,
+            "a pending request changes nothing"
+        );
+        decide(&h, &p, decision).await;
+        assert_eq!(h.svc.denial_count(&sid).await.unwrap(), after);
+        before = after;
+        last = Some(p.approval_id);
+    }
+    assert_eq!(finished(turn).await.unwrap(), StopReason::EndTurn);
+    assert!(printed(&h, &sid).contains("repeat done"));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "edited-by-mock");
+    let evs = h.env.events();
+    assert_eq!(of_type(&evs, "approval.requested").len(), 4);
+    let states: Vec<&str> = of_type(&evs, "approval.resolved")
+        .iter()
+        .map(|e| e.payload["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["denied", "denied", "approved", "denied"]);
+    seen.wait(3).await;
+    close(&rt, SessionOutcome::Cancelled).await;
+    assert_replays(&h.env.store);
+    h.expiry.abort();
 }
