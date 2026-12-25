@@ -25,6 +25,7 @@ import { t } from '../i18n/messages';
 import { DELIVERIES, isTranscriptPage, NOTICE_CODES, TRANSCRIPT_ITEM_KINDS, type TranscriptPage } from '../ipc/transcript';
 import { SHORTENED } from '../lib/transcriptState';
 import { DELIVERY_REFRESH_MS, TranscriptView } from './TranscriptView';
+import ownSource from './TranscriptView.test.tsx?raw';
 import { simPage, wholeItems, type SimEvent } from './transcriptSim';
 import { trackTest, trackedTestSettled } from '../testing/trackedTest';
 
@@ -42,7 +43,9 @@ let clock: number | undefined;
 let root: Root | undefined;
 let container: HTMLDivElement | undefined;
 
-const flush = async () => { for (let i = 0; i < 4; i++) await act(async () => { await new Promise(r => setTimeout(r, 0)); }); };
+const flush = async () => { for (let i = 0; i < 4; i++) await act(async () => { await new Promise(r => setImmediate(r)); }); };
+const fakeTimers = (...toFake: 'Date'[]) => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', ...toFake] });
+const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 const calls = (command = 'transcript_page') => tauri.invoke.mock.calls.filter(c => c[0] === command).map(c => c[1] as Record<string, unknown>);
 const cursors = () => calls().map(a => ({ after: a.afterSeq, before: a.beforeSeq }));
 const seqsOnScreen = (page: HTMLElement) => [...page.querySelectorAll('.transcript-item')].map(e => e.getAttribute('data-seq'));
@@ -66,6 +69,12 @@ const button = (page: HTMLElement, name: string) => [...page.querySelectorAll('b
 
 const delta = (seq: number, text: string, extra: Partial<Extract<SimEvent, { kind: 'delta' }>> = {}): SimEvent => ({ seq, kind: 'delta', turn: 't1', text, ...extra });
 const noise = (from: number, count: number): SimEvent[] => Array.from({ length: count }, (_, i) => ({ seq: from + i, kind: 'noise' as const }));
+/** Every seq from `from` to `to` is an event, but only those in `seqs` make an item: mounting hundreds of items is what made these tests slow (#259). */
+const sparse = (from: number, to: number, seqs: number[], make: (seq: number) => SimEvent, rest = (event: SimEvent) => event): SimEvent[] =>
+  noise(from, to - from + 1).map(e => seqs.includes(e.seq) ? make(e.seq) : rest(e));
+/** Only the newest plan is drawn, so `sparse(…, asPlan)` holds an item for every event and still mounts few. */
+const asPlan = ({ seq }: SimEvent): SimEvent => ({ seq, kind: 'plan', entries: ['step'] });
+const doneTool = (seq: number): SimEvent => ({ seq, kind: 'tool', id: `c${seq}`, status: 'completed' });
 const prompt = (seq: number, turn = 't1', text = 'Fix it.'): SimEvent => ({ seq, kind: 'prompt', turn, text });
 const agentTexts = (page: HTMLElement) => [...page.querySelectorAll('.transcript-agent .transcript-text, .transcript-thought .transcript-text')].map(e => e.textContent);
 
@@ -94,12 +103,20 @@ afterEach(async () => {
   try {
     await trackedTestSettled();
   } finally {
+    vi.useRealTimers();
     act(() => root?.unmount());
     root = undefined;
     container?.remove();
     container = undefined;
     delete internals.__TAURI_INTERNALS__;
   }
+});
+
+describe('this test file', () => {
+  it('waits_for_no_real_timer', () => {
+    expect(ownSource).toContain('advanceTimersByTimeAsync');
+    expect(ownSource).not.toMatch(/setTimeout\(/);
+  });
 });
 
 describe('TranscriptView items (fixture transcript_page.json)', () => {
@@ -196,12 +213,12 @@ describe('TranscriptView items (fixture transcript_page.json)', () => {
 
 describe('TranscriptView paging and following', () => {
   it('the_latest_page_is_read_first_and_load_earlier_sends_before_seq_equal_to_first_seq', async () => {
-    world.s1 = Array.from({ length: 1200 }, (_, i) => delta(i + 1, 'x', { turn: `t${i}` }));
+    const text = (seq: number) => delta(seq, 'x', { turn: `t${seq}` });
+    world.s1 = [...sparse(1, 700, [1, 200, 201, 700], text), ...sparse(701, 1200, [701, 1200], text, asPlan)];
     const { page } = await render();
     expect(cursors()[0]).toEqual({ after: null, before: null });
     expect(calls()[0]!.limit).toBe(500);
-    expect(seqsOnScreen(page)).toHaveLength(500);
-    expect(seqsOnScreen(page)[0]).toBe('701');
+    expect(seqsOnScreen(page)).toEqual(['701', '1199', '1200']);
     await act(async () => { button(page, 'Load earlier')?.click(); });
     await flush();
     const before = calls().filter(a => a.beforeSeq !== null);
@@ -211,21 +228,15 @@ describe('TranscriptView paging and following', () => {
   });
 
   it('load_earlier_puts_items_in_front_and_replaces_nothing', async () => {
-    world.s1 = [prompt(1), ...Array.from({ length: 1199 }, (_, i) => ({ seq: i + 2, kind: 'tool' as const, id: `c${i}`, status: 'completed' }))];
+    world.s1 = [prompt(1), ...sparse(2, 200, [2, 100, 200], doneTool), ...sparse(201, 700, [201, 450, 700], doneTool, asPlan), ...sparse(701, 1200, [701, 950, 1200], doneTool)];
     const { page } = await render();
-    const latest = seqsOnScreen(page);
-    expect(latest).toHaveLength(500);
+    expect(seqsOnScreen(page)).toEqual(['701', '950', '1200']);
     await act(async () => { button(page, 'Load earlier')?.click(); });
     await flush();
-    const second = seqsOnScreen(page);
-    expect(second).toHaveLength(1000);
-    expect(second.slice(500)).toEqual(latest);
+    expect(seqsOnScreen(page)).toEqual(['201', '450', '699', '700', '701', '950', '1200']);
     await act(async () => { button(page, 'Load earlier')?.click(); });
     await flush();
-    const all = seqsOnScreen(page);
-    expect(all).toHaveLength(1200);
-    expect(new Set(all).size).toBe(1200);
-    expect(all.map(Number)).toEqual([...all.map(Number)].sort((a, b) => a - b));
+    expect(seqsOnScreen(page)).toEqual(['1', '2', '100', '200', '201', '450', '699', '700', '701', '950', '1200']);
     expect(button(page, 'Load earlier')).toBeUndefined();
   });
 
@@ -244,8 +255,8 @@ describe('TranscriptView paging and following', () => {
   it('more_than_one_page_of_new_events_is_read_until_caught_up', async () => {
     world.s1 = [delta(1, 'a')];
     const { page } = await render();
-    await grow('s1', Array.from({ length: 1300 }, (_, i) => ({ seq: i + 2, kind: 'tool' as const, id: `c${i}`, status: 'completed' })));
-    expect(seqsOnScreen(page)).toHaveLength(1301);
+    await grow('s1', sparse(2, 1301, [2, 250, 501, 502, 750, 1001, 1002, 1150, 1301], doneTool, asPlan));
+    expect(seqsOnScreen(page)).toEqual(['1', '2', '250', '501', '502', '750', '1001', '1002', '1150', '1300', '1301']);
   });
 
   it('a_text_split_by_the_page_edge_is_joined_across_cjk_and_emoji_and_nothing_is_lost_or_doubled', async () => {
@@ -298,15 +309,12 @@ describe('TranscriptView paging and following', () => {
   });
 
   it('load_earlier_does_not_join_when_the_latest_page_starts_with_an_event_that_made_no_item', async () => {
-    const events: SimEvent[] = [];
-    for (let seq = 1; seq <= 1000; seq++) {
-      events.push(seq === 500 ? delta(seq, 'hello ') : seq === 502 ? delta(seq, 'world')
-        : seq === 501 ? { seq, kind: 'noise' } : { seq, kind: 'tool', id: `c${seq}`, status: 'completed' });
-    }
-    world.s1 = events;
+    world.s1 = sparse(1, 1000, [1, 499, 500, 502, 503, 1000], seq =>
+      seq === 500 ? delta(seq, 'hello ') : seq === 502 ? delta(seq, 'world') : doneTool(seq));
     const { page } = await render();
     await act(async () => { button(page, 'Load earlier')?.click(); });
     await flush();
+    expect(seqsOnScreen(page)).toEqual(['1', '499', '500', '502', '503', '1000']);
     expect(agentTexts(page)).toEqual(['hello ', 'world']);
   });
 
@@ -325,7 +333,7 @@ describe('TranscriptView paging and following', () => {
   });
 
   it('the_log_is_focusable_and_focus_is_not_lost_when_load_earlier_goes_away', async () => {
-    world.s1 = Array.from({ length: 700 }, (_, i) => delta(i + 1, 'x', { turn: `t${i}` }));
+    world.s1 = sparse(1, 700, [1, 200, 201, 700], seq => delta(seq, 'x', { turn: `t${seq}` }));
     const { page } = await render();
     const log = page.querySelector<HTMLElement>('[role="log"]')!;
     expect(log.getAttribute('aria-live')).toBe('polite');
@@ -340,7 +348,7 @@ describe('TranscriptView paging and following', () => {
   });
 
   it('load_earlier_clicked_again_while_it_is_still_loading_sends_one_request', async () => {
-    world.s1 = Array.from({ length: 700 }, (_, i) => delta(i + 1, 'x', { turn: `t${i}` }));
+    world.s1 = sparse(1, 700, [1, 200, 201, 700], seq => delta(seq, 'x', { turn: `t${seq}` }));
     const { page } = await render();
     holdAll = true;
     const more = button(page, 'Load earlier')!;
@@ -350,11 +358,11 @@ describe('TranscriptView paging and following', () => {
     holdAll = false;
     await act(async () => { held.splice(0).forEach(h => h.release()); });
     await flush();
-    expect(seqsOnScreen(page)).toHaveLength(700);
+    expect(seqsOnScreen(page)).toEqual(['1', '200', '201', '700']);
   });
 
   it('a_late_load_earlier_answer_of_the_old_session_leaves_the_new_one_alone', async () => {
-    world.a = Array.from({ length: 700 }, (_, i) => delta(i + 1, 'a', { turn: `a${i}` }));
+    world.a = sparse(1, 700, [1, 200, 201, 700], seq => delta(seq, 'a', { turn: `a${seq}` }));
     failing.add('b');
     const { page, rerender } = await render('a');
     holdAll = true;
@@ -392,16 +400,24 @@ describe('TranscriptView paging and following', () => {
     const turns = ['t1', 't2'];
     let seq = 0;
     const events: SimEvent[] = [];
-    for (let round = 0; round < 40; round++) {
+    for (let round = 0; round < 18; round++) {
       events.push({ seq: ++seq, kind: 'prompt', turn: turns[round % 2]!, text: `p${round}` });
       for (let i = 0; i < 17 + (round % 5) * 13; i++) {
-        events.push(round % 7 === 3 && i === 9 ? { seq: ++seq, kind: 'noise' } : delta(++seq, i % 3 ? '你' : '😀', { turn: turns[round % 2]!, channel: i % 11 === 0 ? 'agent_thought' : 'agent_message' }));
+        events.push(round % 7 === 3 && i === 9 ? { seq: ++seq, kind: 'noise' } : delta(++seq, i % 3 ? '你' : '😀', { turn: turns[round % 2]!, channel: i % 29 === 0 ? 'agent_thought' : 'agent_message' }));
       }
       events.push({ seq: ++seq, kind: 'tool', id: `c${round}`, status: 'pending' }, { seq: ++seq, kind: 'tool', id: `c${round}`, status: 'completed' }, { seq: ++seq, kind: 'end' });
     }
-    world.s1 = events.slice(0, 333);
+    const label = (e: SimEvent) => e.kind === 'delta' ? e.channel : e.kind === 'tool' ? e.status : e.kind;
+    const pairAt = (at: number) => `${label(events[at - 1]!)}|${label(events[at]!)}`;
+    const first = 560;
+    const cuts = new Map<string, number>();
+    for (let at = first; at < events.length; at++) if (!cuts.has(pairAt(at))) cuts.set(pairAt(at), at);
+    expect([...cuts.keys()].sort()).toEqual([...new Set(events.slice(1).map((_, i) => pairAt(i + 1)))].sort());
+    const edges = [...cuts.values(), events.length];
+    world.s1 = events.slice(0, edges[0]);
     const { page } = await render();
-    for (let at = 333; at < events.length; at += 211) await grow('s1', events.slice(at, at + 211));
+    for (let i = 1; i < edges.length; i++) await grow('s1', events.slice(edges[i - 1], edges[i]));
+    expect(button(page, 'Load earlier')).toBeTruthy();
     while (page.querySelector('.transcript-earlier')) {
       await act(async () => { button(page, 'Load earlier')?.click(); });
       await flush();
@@ -430,11 +446,11 @@ describe('tool_call rows', () => {
 
 describe('rendering cost', () => {
   it('a_store_change_renders_only_the_new_items', async () => {
-    world.s1 = Array.from({ length: 300 }, (_, i): SimEvent => ({ seq: i + 1, kind: 'tool', id: `c${i}`, status: 'completed' }));
+    world.s1 = Array.from({ length: 300 }, (_, i) => doneTool(i + 1));
     const { page } = await render();
     expect(page.querySelectorAll('.transcript-item')).toHaveLength(300);
     const before = vi.mocked(useT).mock.calls.length;
-    await grow('s1', [{ seq: 301, kind: 'tool', id: 'c300', status: 'completed' }]);
+    await grow('s1', [doneTool(301)]);
     expect(page.querySelectorAll('.transcript-item')).toHaveLength(301);
     const renders = vi.mocked(useT).mock.calls.length - before;
     expect(renders).toBeGreaterThan(0);
@@ -534,18 +550,19 @@ describe('delivery of a prompt that was still sent', () => {
   });
 
   it('the_same_through_the_one_second_wait', async () => {
+    fakeTimers('Date');
     world.s1 = [prompt(1, 't1')];
     const { page } = await render();
     await grow('s1', noise(2, 1));
     await grow('s1', [delta(3, 'answer', { turn: 't1' }), { seq: 4, kind: 'end' }]);
     await grow('s1', [prompt(5, 't2')]);
     expect(deliveryText(page)[0]).toBe(t('en-US', 'transcript.delivery.sent'));
-    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 200)); });
+    await advance(DELIVERY_REFRESH_MS + 200);
     await flush();
     expect(deliveryText(page)).toEqual(wholeDelivery(world.s1));
     const reads = calls().filter(a => a.afterSeq === 0).length;
     await grow('s1', noise(6, 1));
-    await act(async () => { await new Promise(r => setTimeout(r, 50)); });
+    await advance(50);
     expect(calls().filter(a => a.afterSeq === 0)).toHaveLength(reads);
   });
 
@@ -559,6 +576,7 @@ describe('delivery of a prompt that was still sent', () => {
   });
 
   it('waiting_prompts_wake_at_the_earliest_deadline', async () => {
+    fakeTimers();
     const spy = vi.spyOn(Date, 'now').mockImplementation(() => clock ?? 0);
     try {
       clock = 10_000;
@@ -569,7 +587,9 @@ describe('delivery of a prompt that was still sent', () => {
       expect(reads(1)).toBe(1);
       await grow('s1', noise(4, 1));
       clock = 11_200;
-      await act(async () => { await new Promise(r => setTimeout(r, 350)); });
+      await advance(199);
+      expect(reads(1)).toBe(1);
+      await advance(1);
       await flush();
       expect(reads(1)).toBe(2);
     } finally {
@@ -599,18 +619,20 @@ describe('delivery of a prompt that was still sent', () => {
   });
 
   it('a_prompt_with_no_evidence_before_the_next_turn_is_read_exactly_once_after_it_arrives', async () => {
+    fakeTimers('Date');
     world.s1 = [prompt(1, 't1')];
     await render();
     await grow('s1', [prompt(2, 't2')]);
     const reads = () => calls().filter(a => a.afterSeq === 0).length;
     expect(reads()).toBe(1);
     for (let seq = 3; seq <= 7; seq++) await grow('s1', noise(seq, 1));
-    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 200)); });
+    await advance(DELIVERY_REFRESH_MS + 200);
     await flush();
     expect(reads()).toBe(1);
   });
 
   it('a_failed_read_of_a_prompt_is_tried_again_without_a_new_store_change', async () => {
+    fakeTimers('Date');
     world.s1 = [prompt(1)];
     await render();
     const reads = () => calls().filter(a => a.afterSeq === 0).length;
@@ -622,12 +644,13 @@ describe('delivery of a prompt that was still sent', () => {
     await grow('s1', noise(2, 1));
     expect(reads()).toBe(1);
     tauri.invoke.mockImplementation(ok);
-    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 300)); });
+    await advance(DELIVERY_REFRESH_MS + 300);
     await flush();
     expect(reads()).toBe(2);
   });
 
   it('the_same_prompt_is_read_again_at_most_once_a_second_and_a_waiting_read_still_happens', async () => {
+    fakeTimers('Date');
     world.s1 = [prompt(1)];
     await render();
     const reads = () => calls().filter(a => a.afterSeq === 0).length;
@@ -635,10 +658,12 @@ describe('delivery of a prompt that was still sent', () => {
     await grow('s1', [delta(3, 'y', { turn: 't9' })]);
     await grow('s1', [delta(4, 'z', { turn: 't9' })]);
     expect(reads()).toBe(1);
-    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 150)); });
+    await advance(DELIVERY_REFRESH_MS - 1);
+    expect(reads()).toBe(1);
+    await advance(1);
     await flush();
     expect(reads()).toBe(2);
-    await act(async () => { await new Promise(r => setTimeout(r, DELIVERY_REFRESH_MS + 150)); });
+    await advance(DELIVERY_REFRESH_MS + 150);
     expect(reads()).toBe(2);
   });
 });
@@ -665,7 +690,7 @@ describe('a result of an earlier session never reaches the new one', () => {
   });
 
   it('a_load_earlier_answer_of_the_old_session_is_dropped', async () => {
-    world.a = Array.from({ length: 700 }, (_, i) => delta(i + 1, 'a', { turn: `a${i}` }));
+    world.a = sparse(1, 700, [1, 200, 201, 700], seq => delta(seq, 'a', { turn: `a${seq}` }));
     world.b = [delta(1, 'only B')];
     const { page, rerender } = await render('a');
     expect(button(page, 'Load earlier')).toBeTruthy();
