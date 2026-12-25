@@ -20,6 +20,9 @@ use agentdock_integrations::worktree::{
 };
 use agentdock_policy::path_scope::{PathIntent, ScopeDecision, WorkspaceScope};
 
+#[path = "support/exe.rs"]
+mod exe;
+
 const IDENT: &[&str] = &[
     "-c",
     "user.name=t",
@@ -723,6 +726,78 @@ async fn failed_checkout_removes_only_new_branch() {
     assert!(branch_exists(&fx.src, &reused.branch), "{undo}");
     assert!(undo.contains("kept"), "{undo}");
     assert_eq!(branches(&fx.src), before, "no other branch changed");
+}
+
+/// A `git` that answers `worktree add` with the text of `answer` and exit code 128 while that file
+/// exists, and is the real git otherwise.
+#[cfg(unix)]
+async fn failing_worktree_add(fx: &Fx, answer: &Path) -> WorktreeManager {
+    let script = fx.base.join("fake git");
+    let real = git_exe();
+    exe::write_exec_script(
+        &script,
+        &format!(
+            "#!/bin/sh\ncase \" $* \" in\n*' worktree add '*)\n  if [ -f '{answer}' ]; then \
+             cat '{answer}' >&2; exit 128; fi;;\nesac\nexec '{real}' \"$@\"\n",
+            answer = answer.display(),
+            real = real.display(),
+        ),
+    );
+    let git = Git::discover(
+        Some(&script),
+        &path_dirs(),
+        fx.base.join("empty hooks"),
+        Arc::new(Redactor::new(&[], &[])),
+    )
+    .await
+    .unwrap();
+    WorktreeManager::new(
+        git,
+        WorkspaceScope::new(std::slice::from_ref(&fx.src)).unwrap(),
+        fx.root.clone(),
+    )
+    .unwrap()
+}
+
+/// A refused symbolic link has its own error, and is rolled back exactly like `GitFailed`.
+#[cfg(unix)]
+#[tokio::test]
+async fn symlink_error_rolls_back() {
+    let fx = fixture().await;
+    let answer = fx.base.join("worktree add stderr");
+    let mgr = failing_worktree_add(&fx, &answer).await;
+    let symlink = "Preparing worktree (checking out 'x')\n\
+                   error: unable to create symlink link: Permission denied\n\
+                   fatal: Could not reset index file to revision 'HEAD'.\n";
+    let other = symlink.replace(
+        "symlink link: Permission denied",
+        "file a: Permission denied",
+    );
+    let fresh = fx.plan(&TaskId::generate()).await;
+    let reused = fx.plan(&TaskId::generate()).await;
+    ok(&fx.src, &["branch", "--no-track", &reused.branch, "HEAD"]);
+    let before = branches(&fx.src);
+
+    for plan in [&fresh, &reused] {
+        std::fs::write(&answer, &other).unwrap();
+        let r = mgr.create(plan).await;
+        let Err(WorktreeError::GitFailed { undo: expected, .. }) = r else {
+            panic!("expected GitFailed, got {r:?}");
+        };
+        std::fs::write(&answer, symlink).unwrap();
+        let r = mgr.create(plan).await;
+        let Err(WorktreeError::SymlinkNotPermitted { undo }) = r else {
+            panic!("expected SymlinkNotPermitted, got {r:?}");
+        };
+        assert_eq!(undo, expected);
+        assert_eq!(branches(&fx.src), before, "{undo}");
+        assert!(!plan.path.exists());
+    }
+
+    // Once Git may create the link, the same plan works.
+    std::fs::remove_file(&answer).unwrap();
+    let created = mgr.create(&fresh).await.unwrap();
+    assert!(!created.reused_existing_branch && !created.already_existed);
 }
 
 // ---- Round 2 (review of PR #120) ----

@@ -87,6 +87,7 @@
     "git_unavailable",
     "repository_unavailable",
     "worktree",
+    "worktree_symlink_not_permitted",
     "adapter_unavailable",
     "launch_failed",
     "auth_required",

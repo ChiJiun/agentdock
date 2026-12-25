@@ -42,7 +42,7 @@ static GIT_HOME: OnceLock<PathBuf> = OnceLock::new();
 
 /// Points every variable git uses to find the user's configuration at a private directory, once
 /// per test process, before the first git runs (as P6-1b's tests do).
-fn isolate_git_env() {
+pub fn isolate_git_env() {
     GIT_HOME.get_or_init(|| {
         // `cargo build` of the mock agent needs the real HOME (cargo and rustup homes): build
         // it before HOME moves.

@@ -102,6 +102,10 @@ pub enum WorktreeError {
     /// `undo` says what was rolled back and what was left.
     #[error("git failed: {detail}; {undo}")]
     GitFailed { detail: String, undo: String },
+    /// Windows refused the link: no Developer Mode and no symlink privilege. `undo` as in
+    /// [`WorktreeError::GitFailed`].
+    #[error("Git could not create a symbolic link in the worktree; {undo}")]
+    SymlinkNotPermitted { undo: String },
     #[error(transparent)]
     Git(#[from] GitError),
 }
@@ -344,14 +348,18 @@ impl WorktreeManager {
             .await
         {
             Ok(out) if out.status == 0 => None,
-            Ok(out) => Some(exit_detail(&out)),
-            Err(e) => Some(e.to_string()),
+            Ok(out) => Some((exit_detail(&out), is_symlink_permission_error(&out.stderr))),
+            Err(e) => Some((e.to_string(), false)),
         };
-        if let Some(detail) = failure {
+        if let Some((detail, symlink_refused)) = failure {
             let undo = self
                 .undo_failed_create(plan, &branch_ref, &base_sha, created_branch)
                 .await;
-            return Err(WorktreeError::GitFailed { detail, undo });
+            return Err(if symlink_refused {
+                WorktreeError::SymlinkNotPermitted { undo }
+            } else {
+                WorktreeError::GitFailed { detail, undo }
+            });
         }
 
         // 6. Verify: in place, and registered for this branch.
@@ -746,6 +754,19 @@ fn exit_detail(out: &GitOutput) -> String {
     format!("git exited with {}: {}", out.status, out.stderr)
 }
 
+/// True when Git's stderr says a symbolic link could not be created for lack of permission.
+/// `stderr` is [`GitOutput`]'s (one line, cut to its first characters), so each `error:` part is
+/// looked at on its own; a message cut before its reason does not count.
+pub(crate) fn is_symlink_permission_error(stderr: &str) -> bool {
+    stderr
+        .split("fatal: ")
+        .flat_map(|part| part.split("error: "))
+        .any(|message| {
+            message.starts_with("unable to create symlink ")
+                && message.trim_end().ends_with(": Permission denied")
+        })
+}
+
 /// Whether a failed run may have started git (so its effect is unknown).
 fn may_have_run(e: &GitError) -> bool {
     matches!(
@@ -784,5 +805,32 @@ mod tests {
             common_dir(top.path()),
             Some(top.path().join("sub").join("gitdir"))
         );
+    }
+
+    /// stderr of `git worktree add` as [`GitOutput`] holds it, recorded with git
+    /// 2.45.0.windows.1 (Developer Mode off, `core.symlinks=true`).
+    const RECORDED: &str = "Preparing worktree (checking out 'agentdock/task-0123456789ab') \
+        error: unable to create symlink link: Permission denied \
+        fatal: Could not reset index file to revision 'HEAD'.";
+
+    #[test]
+    fn symlink_permission_stderr_classified() {
+        assert!(is_symlink_permission_error(RECORDED));
+        for link in ["docs/a link", "連結/x"] {
+            let stderr = RECORDED.replace("symlink link:", &format!("symlink {link}:"));
+            assert!(is_symlink_permission_error(&stderr), "{stderr}");
+        }
+        for unrelated in [
+            "",
+            "fatal: 'x' already exists",
+            // Another reason, also next to a permission error of an ordinary file.
+            "error: unable to create symlink link: File name too long \
+             error: unable to create file a.txt: Permission denied \
+             fatal: Could not reset index file to revision 'HEAD'.",
+            "error: unable to create file symlink: Permission denied",
+            "error: unable to create symlink link: Permission",
+        ] {
+            assert!(!is_symlink_permission_error(unrelated), "{unrelated}");
+        }
     }
 }

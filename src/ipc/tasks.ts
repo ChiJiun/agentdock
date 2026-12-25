@@ -25,7 +25,7 @@ export type DispatchRefusal = typeof DISPATCH_REFUSALS[number];
 
 /** IPC-only: task_view.json `failure_codes` (Rust `TaskFailureCode`). */
 export const TASK_FAILURE_CODES = [
-  'project_unavailable', 'git_unavailable', 'repository_unavailable', 'worktree', 'adapter_unavailable', 'launch_failed',
+  'project_unavailable', 'git_unavailable', 'repository_unavailable', 'worktree', 'worktree_symlink_not_permitted', 'adapter_unavailable', 'launch_failed',
   'auth_required', 'preparation_failed', 'resume_refused', 'repair_limit', 'abandoned_by_user', 'operation_failed',
 ] as const;
 export type TaskFailureCode = typeof TASK_FAILURE_CODES[number];

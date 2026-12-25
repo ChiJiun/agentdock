@@ -10,6 +10,7 @@ const FAILURE_KEYS: Record<TaskFailureCode, FailureKeys> = {
   git_unavailable: { reason: 'tasks.failed.git_unavailable', next: 'tasks.failed.next.git' },
   repository_unavailable: { reason: 'tasks.failed.repository_unavailable', next: 'tasks.failed.next.repository', settings: 'projects' },
   worktree: { reason: 'tasks.failed.worktree', next: 'tasks.failed.next.general' },
+  worktree_symlink_not_permitted: { reason: 'tasks.failed.worktree_symlink_not_permitted', next: 'tasks.failed.next.symlink' },
   adapter_unavailable: { reason: 'tasks.failed.adapter_unavailable', next: 'tasks.failed.next.adapter', settings: 'agents' },
   launch_failed: { reason: 'tasks.failed.launch_failed', next: 'tasks.failed.next.launch', settings: 'agents' },
   auth_required: { reason: 'tasks.failed.auth_required', next: 'tasks.failed.next.signIn', settings: 'agents' },
