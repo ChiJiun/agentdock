@@ -1,5 +1,6 @@
 import type { PublishBlocker } from '../ipc/ci';
 import type { ReconcileFinding, TaskState } from '../ipc/contract';
+import type { PrPreview, PrState, PrText } from '../ipc/publish';
 import type { TaskView } from '../ipc/tasks';
 import type { PublishFamily } from './publishProblem';
 
@@ -9,14 +10,22 @@ export type PrOutcome =
   | { kind: 'already_pushed' }
   /** `key`: the status the blockers belong to (`statusKey`). */
   | { kind: 'checked'; key: string; blockers: PublishBlocker[] }
-  | { kind: 'reconciled'; finding: ReconcileFinding; evidence: string };
+  | { kind: 'reconciled'; finding: ReconcileFinding; evidence: string }
+  /** No `state`: it could not be read. */
+  | { kind: 'created'; reused: boolean; state?: PrState };
+
+/** What the user writes. An empty `base`: the repository's default branch. */
+export interface PrForm { title: string; body: string; base: string; draft: boolean }
 
 export interface PrWork {
   /** The state last listed. */
   state: TaskState;
   /** The command in progress. `done` never rejects: it ends after `outcome` is written. */
-  sending?: { kind: 'push' | 'check' | 'reconcile'; done: Promise<void> };
+  sending?: { kind: 'push' | 'check' | 'reconcile' | 'preview' | 'create'; done: Promise<void> };
   outcome?: PrOutcome;
+  form?: PrForm;
+  /** What the user was shown, and the very request it was made from: only these two are sent. */
+  preview?: { text: PrText; shown: PrPreview };
 }
 
 /**
@@ -38,6 +47,11 @@ function inPrPart(task: TaskView): boolean | undefined {
 /** One approval round trip (T19): why it ended must survive the way back to `pr`. */
 const APPROVAL_LOOP: readonly TaskState[] = ['pr', 'awaiting_approval'];
 
+/** `created` also outlives the step to `ci`, which the backend takes by itself as soon as the pull request is there. */
+function outcomeStays({ outcome, state }: PrWork, next: TaskState): boolean {
+  return state === next || (APPROVAL_LOOP.includes(state) && (APPROVAL_LOOP.includes(next) || (outcome?.kind === 'created' && next === 'ci')));
+}
+
 /** Call it with every task list, before the list is rendered. */
 export function notePrTasks(works: PrWorks, tasks: readonly TaskView[]): void {
   for (const task of tasks) {
@@ -48,7 +62,7 @@ export function notePrTasks(works: PrWorks, tasks: readonly TaskView[]): void {
     } else if (inside === false && work.sending === undefined) {
       works.delete(task.task_id);
     } else {
-      if (work.state !== task.state && !(APPROVAL_LOOP.includes(work.state) && APPROVAL_LOOP.includes(task.state))) work.outcome = undefined;
+      if (!outcomeStays(work, task.state)) work.outcome = undefined;
       work.state = task.state;
     }
   }
