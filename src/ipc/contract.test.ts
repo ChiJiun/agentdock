@@ -19,6 +19,7 @@ const MIRRORS: Record<string, string> = {
   TASK_STATES: '/$defs/TaskState',
   RESUME_PHASES: '/$defs/ResumePhase',
   INTERRUPTION_REASONS: '/$defs/InterruptionReason',
+  ATTENTION_KINDS: '/$defs/AttentionKind',
   ATTENTION_REASONS: '/$defs/AttentionReason',
   SESSION_ROLES: '/$defs/SessionRole',
   SESSION_STATES: '/$defs/SessionState',

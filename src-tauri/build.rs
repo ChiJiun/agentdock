@@ -12,6 +12,7 @@ fn main() {
             "adapter_launch_preview",
             "startup_status",
             "attention_list",
+            "acknowledge_opened",
             "workspace_trust_status",
             "workspace_trust_confirm",
             "workspace_trust_revoke",
