@@ -10,7 +10,7 @@
 //! bounded wait for an event that must not come.
 //!
 //! Not here: `reviewer_never_gets_questions` (needs P4-5a) and
-//! `reviewer_denial_limit_through_hook` (needs P4-5b).
+//! `reviewer_denial_limit_through_hook` (P4-5b gives a reviewer session no limit yet).
 
 mod common;
 

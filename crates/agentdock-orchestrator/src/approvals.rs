@@ -54,7 +54,7 @@ use agentdock_core::{
     Sha256Hex, TaskId, TaskState, TaskTrigger, Timestamp, TurnId,
 };
 use agentdock_policy::classify::AutoExclusions;
-use agentdock_policy::denial::{self, DenialCount, Resolution};
+use agentdock_policy::denial::Resolution;
 use agentdock_policy::rules::exclude_from_auto;
 use agentdock_policy::tier::{tighten, PolicyTier};
 use agentdock_policy::{
@@ -1814,16 +1814,10 @@ impl ApprovalService {
         }
     }
 
-    /// The denial count of `session` from the projection (P4-5b).
-    pub async fn denial_count(&self, session: &SessionId) -> Result<DenialCount, ApprovalError> {
-        let store = Arc::clone(&self.store);
-        let session = session.clone();
-        blocking(move || {
-            run_tx(&store, |tx| {
-                session_resolutions(tx, &session).map(denial::count)
-            })
-        })
-        .await?
+    /// Whether [`ApprovalService::set_refusal_observer`] was called (tests of the app's wiring).
+    #[doc(hidden)]
+    pub fn has_refusal_observer(&self) -> bool {
+        self.refusal_observer.get().is_some()
     }
 
     /// The redactor of titles and option names (the app's, with its known secrets and home

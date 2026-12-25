@@ -22,6 +22,7 @@
 
 pub mod ci_phase;
 mod ci_watcher;
+mod denial;
 pub mod event_append;
 mod phase_exit;
 pub mod phase_plan;
@@ -379,6 +380,13 @@ pub struct TaskTestHooks {
     pub after_hand_over_unlock: Option<TestHookFn>,
     /// Replaces [`CI_POLL`]; the back-off keeps its factors.
     pub ci_poll: Option<std::time::Duration>,
+    /// Awaited when a refusal is handled (`denial.rs`), before it takes the task lock.
+    pub refusal_before_lock: Option<TestHookFn>,
+    /// Awaited under the task lock before each attempt to pause at the denial limit, between the
+    /// reading of the task state and `phase_exit_locked`.
+    pub refusal_before_pause: Option<TestHookFn>,
+    /// Awaited when a refusal has been handled, whatever it found or did.
+    pub refusal_ended: Option<TestHookFn>,
 }
 
 /// Where a shutdown is about to run (the argument of [`TaskTestHooks::skip_shutdown`]).

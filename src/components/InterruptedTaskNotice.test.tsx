@@ -119,6 +119,15 @@ describe('InterruptedTaskNotice', () => {
     }
   });
 
+  it.each([
+    ['en-US', 'Stopped after repeated denials. Review what the agent tried, then resume or cancel.', ['Resume task', 'Cancel task']],
+    ['zh-TW', '因為多次被拒絕而停止。請檢視 agent 嘗試做的事，再決定繼續或取消任務。', ['繼續任務', '取消任務']],
+  ] as const)('denial_limit_offers_resume_and_cancel (%s)', async (locale, text, buttons) => {
+    const { page } = await render(interrupted('denial_limit_reached'), vi.fn(), locale);
+    expect([...page.querySelectorAll('p')].map(p => p.textContent)).toEqual([text]);
+    expect([...page.querySelectorAll('button')].map(b => b.textContent)).toEqual(buttons);
+  });
+
   it('agent_detail_is_shown_as_plain_text_below_the_reason', async () => {
     const withDetail = fixture.view_with_detail as TaskView;
     const detail = withDetail.interruption!.detail!;

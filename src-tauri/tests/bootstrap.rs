@@ -113,6 +113,13 @@ fn fresh_data_dir_starts_ready() {
 }
 
 #[test]
+fn the_denial_limit_is_wired() {
+    let tmp = TempDir::new("denial limit");
+    let ready = start(&tmp.data_dir()).unwrap();
+    assert!(ready.approvals.has_refusal_observer());
+}
+
+#[test]
 fn recovery_runs_before_ready() {
     let tmp = TempDir::new("recovery");
     let dir = tmp.data_dir();
